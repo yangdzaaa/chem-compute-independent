@@ -420,6 +420,63 @@ def test_task_goal_limit_fails_explicitly_and_legacy_text_still_recovers():
     assert task_recovery_card({"task_intent": {"goal": GOAL_A}})["goal"] == GOAL_A
 
 
+def test_failed_goal_feedback_replays_saved_event_without_task_or_engine_reexecution(
+    project, monkeypatch
+):
+    from chem_compute_ops.project_task_store import latest_task, save_task_event
+
+    server, args, _ = project
+    first = capture(args["project_root"])
+    root = Path(args["project_root"])
+    values = {**args, "objective_ref": first["objective_ref"], "branch_ref": "stability",
+              "research_question_ref": "question.stability"}
+    result = {"status": "completed", "job_id": "123", "scheduler_terminal_confirmed": True}
+    engine_calls = []
+
+    def forbidden_engine(*args, **kwargs):
+        engine_calls.append((args, kwargs))
+        pytest.fail("feedback recovery reexecuted an engine tool")
+
+    monkeypatch.setattr(load_mcp_module("mcp_research_execution"), "invoke_mcp_tool", forbidden_engine)
+
+    def failed_feedback(*_args):
+        raise OSError("goal store temporarily unavailable after durable task commit")
+
+    returned = deepcopy(result)
+    with monkeypatch.context() as failing:
+        failing.setattr(ResearchPlanStore, "record_task_result", failed_feedback)
+        reference = save_task_event(values, action="status", result=returned)
+    assert "research_result_feedback_pending" in returned["warnings"]
+    saved = latest_task(values)
+    assert saved["status"] == "completed" and saved["job_ids"] == ["123"]
+    history_tool = server.build_tools("compute")["chem_compute_project_tasks"].handler
+    history_arguments = {"project_root": str(root), "task_id": args["task_id"], "view": "history"}
+    before_history = history_tool(history_arguments)
+    assert before_history["total"] == 1
+    restored = server.chem_compute_research_list_plans(
+        {"project_root": str(root), "objective_ref": first["objective_ref"]}
+    )
+    assert restored["tasks"][0]["stage"] == "completed"
+    assert not restored["objective"]["branch_states"]["stability"].get("task_evidence")
+
+    # Retry only the already saved observation through the existing task event path.
+    repaired = save_task_event(values, action="status", result=deepcopy(result))
+    assert repaired == reference
+    assert latest_task(values)["event_id"] == saved["event_id"]
+    assert history_tool(history_arguments) == before_history
+    store = ResearchPlanStore(root)
+    objective = store.read_objective(first["objective_ref"])
+    evidence = objective["branch_states"]["stability"]["task_evidence"][args["task_id"]]
+    assert evidence["record_ref"] == reference and evidence["event_id"] == saved["event_id"]
+    assert evidence["status"] == "completed"
+    assert objective["objective_status"] == "active"
+    before_objective = store.path(first["objective_ref"]).read_bytes()
+    assert save_task_event(values, action="status", result=deepcopy(result)) == reference
+    assert store.path(first["objective_ref"]).read_bytes() == before_objective
+    assert history_tool(history_arguments) == before_history
+    assert engine_calls == []
+
+
 def test_user_edit_inside_overview_machine_block_is_never_overwritten(project):
     from chem_compute_ops.project_layout import update_overview
 

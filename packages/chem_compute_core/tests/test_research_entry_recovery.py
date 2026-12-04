@@ -739,6 +739,50 @@ def test_final_save_failure_keeps_uncertain_marker_and_never_replays(entry, monk
     assert calls == []
 
 
+def test_interruption_after_durable_submission_keeps_marker_and_never_replays(entry, monkeypatch):
+    from chem_compute_ops.project_task_store import latest_task, save_task_event
+
+    server, args, calls, _, store = entry
+    evidence = store.project_root.with_name(store.project_root.name + "-evidence")
+    evidence.mkdir()
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(evidence))
+    invoke = load_mcp_module("mcp_research_execution").invoke_mcp_tool
+    submitted = []
+
+    def interrupted(group, name, tools, arguments, **kwargs):
+        result = invoke(group, name, tools, arguments, **kwargs)
+        if name.endswith("_submit"):
+            values = {**arguments, "engine": "vasp", "backend": "remote"}
+            payload = {**result["payload"], "status": "submitted", "job_id": "123"}
+            reference = save_task_event(values, action="submit", result=payload)
+            submitted.append((values, reference))
+            raise SystemExit("process stopped after durable submission receipt")
+        return result
+
+    with monkeypatch.context() as failing:
+        failing.setattr(load_mcp_module("mcp_research_execution"), "invoke_mcp_tool", interrupted)
+        with pytest.raises(SystemExit, match="after durable submission"):
+            server.chem_compute_research_orchestrate(args)
+
+    assert len(submitted) == 1
+    values, reference = submitted[0]
+    task = latest_task(values)
+    assert task["status"] == "submitted" and task["job_ids"]
+    fresh = ResearchPlanStore(store.project_root)
+    plan = next(item for item in fresh.list_summaries()["plans"] if item["status"] == "executing")
+    calls.clear()
+    blocked = server.chem_compute_research_orchestrate(args)
+    assert blocked["status"] == "blocked"
+    assert "research_execution_requires_reconciliation" in blocked["blockers"]
+    assert calls == []
+    restored = server.chem_compute_research_list_plans({
+        "project_root": str(store.project_root), "objective_ref": values["objective_ref"],
+    })
+    assert restored["tasks"][0]["task_id"] == values["task_id"]
+    assert reference.endswith(task["event_id"])
+    assert fresh.read(plan["plan_id"])["latest_receipt"]["status"] == "executing"
+
+
 def test_continue_save_failure_leaves_original_token_usable(entry, monkeypatch):
     server, args, calls, _, store = entry
     first = server.chem_compute_research_orchestrate(args)

@@ -9,6 +9,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
 
+from chem_compute_core.file_output import publish_new_bytes
 from chem_compute_core.workflow_envelope import OutputRef, StageReceipt
 from chem_compute_vasp.modeling import (
     AdsorbateModelingRequest,
@@ -190,13 +191,11 @@ def _path(invocation: Any, stage: Any) -> Any:
 def _save(invocation: Any, payload: Any) -> Any:
     data = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
     path = _path(invocation, invocation.stage.stage_id)
-    if path.exists():
+    try:
+        publish_new_bytes(path, data)
+    except FileExistsError:
         if path.is_symlink() or path.read_bytes() != data:
-            raise ValueError("adsorption_checkpoint_conflict")
-    else:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("xb") as stream:
-            stream.write(data)
+            raise ValueError("adsorption_checkpoint_conflict") from None
     digest = hashlib.sha256(data).hexdigest()
     return OutputRef(workflow_id=invocation.workflow_id, recipe_id=invocation.recipe_id,
                      stage_id=invocation.stage.stage_id, attempt_id=invocation.attempt_id,

@@ -8,6 +8,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
 
+from chem_compute_core.file_output import publish_new_bytes
 from chem_compute_core.workflow_envelope import OutputRef, StageReceipt
 from chem_compute_vasp.modeling.specialized import (
     build_specialized_series,
@@ -119,13 +120,11 @@ def _path(invocation: Any, name: Any) -> Any:
 def _save(invocation: Any, payload: Any) -> Any:
     path = _path(invocation, invocation.stage.stage_id)
     content = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
-    if path.exists():
+    try:
+        publish_new_bytes(path, content)
+    except FileExistsError:
         if path.is_symlink() or path.read_bytes() != content:
-            raise ValueError("specialized_receipt_file_conflict")
-    else:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("xb") as stream:
-            stream.write(content)
+            raise ValueError("specialized_receipt_file_conflict") from None
     return _ref(invocation, "specialized-record:", hashlib.sha256(content).hexdigest())
 
 

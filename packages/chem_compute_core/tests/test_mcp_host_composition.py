@@ -39,3 +39,40 @@ assert store.task_integrations() is before
         check=False,
     )
     assert process.returncode == 0, process.stderr
+
+
+def test_compute_host_and_catalog_do_not_import_optional_pillow() -> None:
+    root = Path(__file__).resolve().parents[3]
+    runtime = root / "tools" / "mcp"
+    code = """
+import importlib.abc
+import sys
+
+class NoPillow(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == 'PIL' or fullname.startswith('PIL.'):
+            raise ModuleNotFoundError('Pillow is not installed in the portable core', name=fullname)
+        return None
+
+sys.meta_path.insert(0, NoPillow())
+import chem_mcp_server
+from mcp_tool_registry import build_tools
+catalog = build_tools('compute')
+assert 'chem_compute_project_tasks' in catalog
+assert not any(name == 'PIL' or name.startswith('PIL.') for name in sys.modules)
+"""
+    process = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=runtime,
+        env={
+            **os.environ,
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONPATH": os.pathsep.join(
+                str(path) for path in sorted((root / "packages").glob("*/src"))
+            ),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert process.returncode == 0, process.stderr

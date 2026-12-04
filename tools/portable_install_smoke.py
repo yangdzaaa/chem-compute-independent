@@ -32,10 +32,21 @@ async def smoke(base: Path):
     installer = load("portable_installer_smoke", ROOT / "tools/mcp/install_portable_mcp.py")
     manager = load("portable_manager_smoke", ROOT / "tools/mcp/manage_portable_mcp.py")
     codex_install = load("codex_install_smoke", ROOT / "tools/codex_install.py")
+    parity = load("portable_parity_smoke", ROOT / "tools/mcp/runtime_parity.py")
+    profiles = load("portable_profiles_smoke", ROOT / "tools/mcp/mcp_profiles.py")
+    source_runtime_sha256 = parity.runtime_content_sha256(ROOT / "tools/mcp", ROOT / "packages")
     original = installer.install(base / "original")
     moved = base / "relocated source snapshot"
     original.rename(moved)
     second = installer.install(base / "second")
+    installed_runtime_sha256 = parity.runtime_content_sha256(moved / "tools/mcp", moved / "packages")
+    assert installed_runtime_sha256 == source_runtime_sha256
+    assert (
+        parity.runtime_content_sha256(second / "tools/mcp", second / "packages")
+        == source_runtime_sha256
+    )
+    manifest = json.loads((moved / "install-manifest.json").read_text(encoding="utf-8"))
+    expected_version = f"{profiles.MCP_PROTOCOL_VERSION}+sha256.{source_runtime_sha256[:12]}"
     verification = codex_install.verify_install(second)
     assert verification["status"] == "verified", verification
     assert verification["integrity_verified"] is True
@@ -82,6 +93,7 @@ async def smoke(base: Path):
     )
     async with stdio_client(params) as streams, ClientSession(*streams) as session:
         init = await session.initialize()
+        assert init.serverInfo.version == expected_version
         tools = await session.list_tools()
         names = [tool.name for tool in tools.tools]
         assert "chem_compute_project_cancel" in names
@@ -90,6 +102,8 @@ async def smoke(base: Path):
             "chem_compute_project_tasks", {"project_root": str(project)}
         )
         assert not outcome.isError
+        tasks_payloads = [json.loads(block.text) for block in outcome.content if block.type == "text"]
+        assert len(tasks_payloads) == 1 and tasks_payloads[0].get("status") == "ok", tasks_payloads
     request = base / "tasks-request.json"
     request.write_text(json.dumps({"project_root": str(project)}), encoding="utf-8")
     cli = subprocess.run(
@@ -111,7 +125,7 @@ async def smoke(base: Path):
     )
     assert cli.returncode == 0, cli.stderr
     cli_result = json.loads(cli.stdout)
-    assert cli_result.get("status") == "ok" or not cli_result.get("isError", True)
+    assert cli_result.get("status") == "ok", cli_result
     receipt = {
         "status": "ok",
         "platform": sys.platform,
@@ -119,6 +133,14 @@ async def smoke(base: Path):
         "relocated_release": str(moved),
         "runtime": str(runtime),
         "server_version": init.serverInfo.version,
+        "source_identity": {
+            "source_commit": manifest["source_commit"],
+            "source_tree_dirty": manifest["source_tree_dirty"],
+            "package_versions": manifest["package_versions"],
+            "source_runtime_sha256": source_runtime_sha256,
+            "installed_runtime_sha256": installed_runtime_sha256,
+            "runtime_version_match": True,
+        },
         "tool_count": len(names),
         "codex_verify": verification,
         "runtime_handshake": {

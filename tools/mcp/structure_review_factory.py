@@ -52,10 +52,6 @@ from chem_compute_vasp.neb_project_qualification import (
     VaspNebQualificationTaskContext,
 )
 from chem_compute_vasp.neb_structure_review import VaspNebPathEvidence
-from chem_compute_vasp.production_structure_review import (
-    ProductionVaspStructureReviewRequestResolver,
-    VaspDualRenderBackend,
-)
 from chem_compute_vasp.scientific_gates import VaspScientificGateAssessment
 from chem_compute_vasp.structure_review_lifecycle import (
     VaspStructureReviewCandidateCoordinator,
@@ -689,6 +685,10 @@ def _compose_service(
     project_paths: StructureReviewProjectPaths,
     client: object | None,
 ) -> StructureReviewService | CodexHostStructureReviewRuntime:
+    from chem_compute_vasp.production_structure_review import (
+        ProductionVaspStructureReviewRequestResolver,
+        VaspDualRenderBackend,
+    )
     from chem_compute_vasp.render_ovito import probe_ovito_render_profile
 
     ovito_profile = probe_ovito_render_profile(settings.ovito_python_executable)

@@ -319,10 +319,12 @@ class ResearchPlanStore:
                 "research_question_ref"
             ):
                 raise ResearchPlanStoreError("research_branch_reference_mismatch")
-            state.setdefault("task_evidence", {})[record["task_id"]] = {
+            fact = {
                 "record_ref": record_ref,
                 "event_id": record.get("event_id"),
                 "research_question_ref": record["research_question_ref"],
+                **({"recorded_at_ns": record["recorded_at_ns"]}
+                   if type(record.get("recorded_at_ns")) is int else {}),
                 **{
                     key: record.get(key)
                     for key in (
@@ -339,6 +341,19 @@ class ResearchPlanStore:
                     )
                 },
             }
+            evidence = state.setdefault("task_evidence", {})
+            previous = evidence.get(record["task_id"], {})
+            if previous == fact:
+                return
+            previous_time = previous.get("recorded_at_ns")
+            current_time = fact.get("recorded_at_ns")
+            # Feedback can arrive after a newer task event was already projected.
+            # Use the durable task event order, never retry arrival order.
+            if type(previous_time) is int and (
+                type(current_time) is not int or current_time < previous_time
+            ):
+                return
+            evidence[record["task_id"]] = fact
             if state["status"] == "pending":
                 state["status"] = "in_progress"
             self._write(objective)

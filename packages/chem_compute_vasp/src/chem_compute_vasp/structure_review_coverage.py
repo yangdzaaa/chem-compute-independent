@@ -5,8 +5,6 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from PIL import Image
-
 if __package__:
     from .structure_review_profiles import (
         RenderBackendProfile,
@@ -119,6 +117,8 @@ def validate_projected_render_coverage(
     profile: RenderBackendProfile,
 ) -> None:
     """Validate atom projections, safe framing, and visible cell edges."""
+
+    from PIL import Image
 
     if not panel_path.is_file():
         raise RenderIntegrityError(f"{_label(profile)}_output_panel_missing")
