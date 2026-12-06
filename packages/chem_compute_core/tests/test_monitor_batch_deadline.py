@@ -35,8 +35,8 @@ def test_monitor_batches_share_deadline_and_keep_completed_evidence(monkeypatch)
     assert result["status"] == "partial"
     assert result["queue"]["jobs"][0]["job_id"] == "1"
     assert result["tasks"][-1]["status"] == "timeout"
-    assert "squeue -h" in calls[0]["remote_command"]
-    assert "squeue -h" not in calls[1]["remote_command"]
+    assert 'squeue -u "$(id -un)" -h' in calls[0]["remote_command"]
+    assert "squeue -u" not in calls[1]["remote_command"]
 
 
 def test_monitor_script_bounds_sources_and_reads_structures_before_accounting():
