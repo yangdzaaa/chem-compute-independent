@@ -199,6 +199,24 @@ For active Slurm step usage, call `remote_scheduler` with `scheduler_command="ss
 
 ## Missing MCP Means Product Gap
 
+For scheduler observations, inspect both the invocation status and the inner
+`completeness`. A partial queue cannot establish that an omitted job has ended or
+that no duplicate exists. Scope scheduler reads to the remote account and exact
+project/job set. Prefer bounded task files before optional topology/accounting
+sources; retain successful observations when another source fails. A progressing
+first SCF without a CONTCAR is startup evidence, not an ionic stall. Diagnose from
+unchanged electronic/output progress or an actual convergence/error condition.
+
+For a successful SSH submit, retain the exact executed command and digest and use
+the actual command receipt (`submitted` or `completed`, return code zero, concrete
+job ID). Scheduler completion remains a separate observation. A verified task may
+record a site script such as `sbatch --parsable do.pbs`, whose resources are declared
+in the script. Keep the recorded target, directory and resources within the current
+project lease. If an old adopted task lacks input identity, repeat the existing
+adopt operation with its same job/target/directory and complete four-input hashes;
+the service verifies those files remotely before binding them to that same task.
+Do not create a replacement calculation merely to repair this record.
+
 When a runbook needs a tool or gate that is absent from the live router catalog, fails in the current implementation, or whose schema cannot express the required operation, record the product gap using this shape. First check current tool discovery/schema and the actual blocker; an old skill or documentation list is not proof that a tool is absent. For ordinary work, MCP being incomplete is not by itself a reason to stop: continue over SSH/shell/scp and the scheduler when the user's existing authorization covers the same target, path, action and resources. Do not bypass a genuine authorization, technical or `controlled`-mode gate.
 
 When the task has a durable task record, append a clearly labeled `MCP gap (not scientific evidence)` note with `chem_compute_project_tasks(view=annotate)` and reference the observed MCP tool/schema response in `evidence_refs`. Include the gap and direct-route outcome in the completion report too. If no appropriate task record exists, report the gap in the completion report; do not create a parallel JSON/event log or claim the product received feedback through an external tracker.

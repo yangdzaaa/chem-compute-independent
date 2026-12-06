@@ -89,6 +89,7 @@ def remote_slurm_queue(arguments: JsonDict) -> JsonDict:
         command,
         tool_id="squeue",
         side_effect_level="P3_remote_probe",
+        preserve_stdout=True,
     )
     raw_lines = [line for line in stdout.splitlines() if line.strip()]
     jobs, parse_failures = parse_squeue_rows_with_diagnostics(stdout)

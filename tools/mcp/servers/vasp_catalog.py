@@ -1162,6 +1162,8 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
             input_schema=object_schema(
                 {
                     "workdir": {"type": "string"},
+                    "input_directory": {"type": "string"},
+                    "scientific_spec": {"type": "object"},
                     "task_family": {"type": "string"},
                     "runbook": {"type": "string"},
                     "profile": {"type": "string"},

@@ -122,6 +122,7 @@ class LocalMLIPScreeningSpec(BaseModel):
     dtype: Literal["float32", "float64"] = "float32"
     python_environment: str | None = Field(default=None, min_length=1, max_length=64, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
     runtime_timeout_seconds: int = Field(default=600, ge=1, le=900)
+    threads: int | None = Field(default=None, gt=0, strict=True)
     optimizer_id: Literal["none", "BFGS", "FIRE"] = "none"
     fmax_ev_per_angstrom: float | None = Field(default=None, gt=0, le=0.5)
     max_steps: int | None = Field(default=None, ge=1, le=50)

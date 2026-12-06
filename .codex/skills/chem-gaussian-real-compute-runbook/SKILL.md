@@ -124,6 +124,16 @@ Do not report `scientifically_successful` unless product evidence and claim gate
 
 ## Recovery Rule
 
+Before continuing a historical attempt, check its verified descendants and retain
+separate geometry and electronic-checkpoint parent identities. Reuse an accepted
+matching stage instead of repeating an old next-action entry. Normal termination
+and one imaginary frequency do not establish the requested TS: inspect its mode,
+species/H connectivity and IRC endpoint connection to the intended reaction. Keep
+minimum, TS and incomplete scan acceptance separate. Pair geometry/static/frequency
+states using the same declared method, electronic state, temperature, solvent and
+standard-state convention before combining thermochemical terms. If a continuation
+changes those choices, preserve it as an explicit method branch and assess it anew.
+
 Use recovery tools only inside the authorization boundary:
 
 - classify error before proposing recovery

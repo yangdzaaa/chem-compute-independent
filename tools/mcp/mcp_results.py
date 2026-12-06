@@ -37,20 +37,21 @@ def mcp_business_result_status(payload: JsonDict) -> str:
         .strip()
         .lower()
     )
-    if raw_status in {"block", "blocked"}:
+    if raw_status in {"block", "blocked", "denied"}:
         return "blocked"
     if raw_status in {
         "error",
         "failed",
         "failure",
         "invalid",
+        "rejected",
         "parse_empty",
         "remote_unreachable",
         "permission_denied",
         "scheduler_mismatch",
     }:
         return "failed"
-    if raw_status in {"partial", "partial_ok", "partial_failed", "warning", "warn"}:
+    if raw_status in {"partial", "partial_ok", "partial_failed", "warning", "warn", "parse_warning"} or payload.get("completeness") == "partial":
         return "partial"
     if raw_status:
         return "ok"

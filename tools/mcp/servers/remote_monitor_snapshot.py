@@ -880,12 +880,12 @@ def build_remote_vasp_monitor_snapshot_script(
     from servers import remote_cluster as cluster
 
     lines = max(1, min(lines, 500))
-    commands = [
+    shared_commands = [
         _emit_command(
             "queue",
             "",
             "monitor_queue_command_failed",
-            "squeue -h -o '%i|%P|%j|%u|%T|%M|%D|%R|%Z'",
+            'squeue -u "$(id -un)" -h -o \'%i|%P|%j|%u|%T|%M|%D|%R|%Z\'',
         ),
         _emit_command(
             "nodes",
@@ -901,7 +901,10 @@ def build_remote_vasp_monitor_snapshot_script(
         ),
     ]
     if not include_shared_sources:
-        commands = []
+        shared_commands = []
+    # Preserve task files before a slow or large scheduler observation can use
+    # the shared deadline. Frames remain sequential, so their bytes cannot mix.
+    commands = []
     job_commands = []
     for job_id in job_ids:
         job_commands.extend(
@@ -973,6 +976,7 @@ def build_remote_vasp_monitor_snapshot_script(
                 "fi",
             ])
             commands.append(_emit_command("convergence", workdir, "convergence_evidence_unavailable", command))
+    commands.extend(shared_commands)
     commands.extend(job_commands)
     return "\n".join(
         [

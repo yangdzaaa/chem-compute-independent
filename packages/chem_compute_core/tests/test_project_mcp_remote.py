@@ -3126,7 +3126,7 @@ def test_remote_vasp_monitor_snapshot_uses_one_guarded_bounded_remote_batch(
     assert len(calls) == 1
     command = calls[0]["remote_command"]
     for required in (
-        "squeue -h -o",
+        'squeue -u "$(id -un)" -h -o',
         "sinfo -h -N -o",
         "scontrol show partition -o",
         "scontrol show job",

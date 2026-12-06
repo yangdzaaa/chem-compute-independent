@@ -8,14 +8,15 @@ import re
 from pathlib import Path
 
 from chem_compute_core.file_output import write_new_text
+from chem_compute_vasp.structure_tail import is_ionic_velocity_block
 from chem_mcp_shared import JsonDict
 
 
 def parse_poscar(path: Path) -> JsonDict:
-    return _parse_poscar_bytes(path.read_bytes())
+    return _parse_poscar_bytes(path.read_bytes(), allow_velocity_block=path.name.upper() == "CONTCAR")
 
 
-def _parse_poscar_bytes(source: bytes) -> JsonDict:
+def _parse_poscar_bytes(source: bytes, *, allow_velocity_block: bool = False) -> JsonDict:
     lines = source.decode("utf-8", errors="replace").splitlines()
     if len(lines) < 8:
         raise ValueError("poscar_too_short")
@@ -74,7 +75,7 @@ def _parse_poscar_bytes(source: bytes) -> JsonDict:
         raise ValueError("poscar_coordinate_count_mismatch")
     atom_symbols = [
         symbol
-        for symbol, count in zip(symbols, counts, strict=True)
+        for symbol, count in zip(symbols, counts)  # noqa: B905 - lengths checked above; remote Python 3.6
         for _ in range(count)
     ]
     coordinates: list[list[float]] = []
@@ -95,7 +96,10 @@ def _parse_poscar_bytes(source: bytes) -> JsonDict:
             if len(flags) != 3 or any(flag.upper() not in {"T", "F"} for flag in flags):
                 raise ValueError("poscar_selective_flags_invalid")
             selective_flags.append([flag.upper() == "T" for flag in flags])
-    if any(line.strip() for line in lines[cursor + atom_count :]):
+    tail = lines[cursor + atom_count :]
+    if any(line.strip() for line in tail) and not (
+        allow_velocity_block and is_ionic_velocity_block(tail, atom_count)
+    ):
         raise ValueError("poscar_nonempty_trailing_content")
     if coordinate_mode in {"d", "direct"}:
         cartesian = [frac_to_cart(coord, lattice) for coord in coordinates]

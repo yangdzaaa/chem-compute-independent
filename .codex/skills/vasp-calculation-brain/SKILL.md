@@ -135,6 +135,14 @@ Every calculation recommendation in prose or a handoff carries `value`, `role`, 
 
 ## Scientific gates
 
+For ML-preoptimized adsorption inputs, use `chem-ml-real-compute-runbook`'s handoff
+criteria: compare a representative target-DFT pilot with the preserved geometric
+baseline before expanding an unvalidated batch. Keep raw/frozen reaction forces
+separate from movable-atom vector-norm forces. Record stage-specific atom roles and
+constraints; review metal/support coordination before freezing a parent geometry.
+An intact-state target needs both numerical and identity acceptance, while an
+observed reaction endpoint remains useful under its correct branch and label.
+
 - Do not call a calculation converged because it exited normally, reached `NELM`/`NSW`, or produced a `CONTCAR`.
 - Distinguish “optimization output, unverified”, “numerically relaxed under the recorded constraints”, and “physically assessed for the stated use”. Before calling a structure optimized, inspect final electronic/ionic evidence, the actual stopping criterion, active degrees of freedom, and structural identity. A constrained local relaxation does not establish a global minimum or MD suitability by itself.
 - For a parent-child workflow, derive a child calculation's actual structure from the accepted parent artifact and record its hash and transformation. Drafting scripts in advance is allowed; placeholder geometries and scheduler `afterok` dependencies never substitute for scientific acceptance of the parent.

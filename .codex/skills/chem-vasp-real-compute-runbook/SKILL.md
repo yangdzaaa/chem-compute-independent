@@ -84,6 +84,28 @@ Use the router field `decision_context` with `research_decision_package_ref`, `m
 
 ## Candidate Prescreen and VASP Handoff
 
+Keep separate atom-role maps and selective masks for ML preparation, DFT relaxation,
+static calculations and local frequency displacements. After reordering, adding an
+adsorbate or making a child run, verify the actual mapped atoms rather than freezing
+a historical first-N prefix. Inspect the parent catalyst geometry before freezing
+it; freezing a migrated metal does not restore its intended coordination. State
+whether catalyst metals are substrate or active atoms for this stage.
+
+For an intact-intermediate task, preserve explicit project `scientific_spec` bond,
+hydrogen-owner and parent constraints through preparation, submission and acceptance.
+The adsorption recipe forwards this same specification into final family acceptance.
+Numerical convergence and chemical identity must both hold before advancing to
+static/frequency/free-energy use. Keep dissociation as a separately labelled branch.
+Use system-specific reviewed contact ranges; VESTA lines and universal distance
+cutoffs do not establish chemical bonding. Match the final CONTCAR to the last
+complete force block and preserve energy definitions and method/reference pairing.
+
+Collected `CONTCAR` can contain a standard ionic velocity block. The output readers
+recognize it while preserving the original bytes; new submission `POSCAR` checks
+remain strict. Render a reviewed new input from the structure rather than editing
+the original output to make an audit pass. On an older cluster, use the compatible
+remote recovery helper and verified parent hashes; never overwrite its source run.
+
 Use `chem_compute_project_structure_screen` when a checked candidate manifest or an adsorption request should be prescreened before VASP. The adsorption route calls the registered VASP candidate generator, then ranks candidates with either `ase_emt` or an explicitly selected local MLIP and returns a stable Top-K plus an in-memory VASP preparation preview. Discover the current schema before calling it; the registered mode is `preview` or `execute_local`. The `local_mlip` option binds a supported model ID, local absolute weight path and SHA-256, and explicit `cpu`, `mps`, or `cuda` device. `CHEM_LOCAL_MLIP_PYTHONS` can register named absolute Python interpreters and compatible model IDs; select `python_environment` when needed, while a single compatible entry can be resolved automatically. Keep a virtual environment's configured `bin/python` path as-is, including its symlink, because resolving it can bypass that environment's `site-packages`. Missing or ambiguous registry matches are reported, and an unregistered setup uses the MCP process interpreter. MCP does not download weights or install packages. MatGL directory weights use a sorted relative-path/content digest, while other supported models use a single checkpoint file; SevenNet also requires an explicit `model_modal`. The receipt includes model/version/weight/device/runtime provenance, eV energy, per-atom eV/Å forces, and force summaries. Optional FIRE or BFGS relaxation requires explicit `fmax_ev_per_angstrom` (0 < value ≤ 0.5) and `max_steps` (1–50), and binds the optimized structure hash into the VASP preview. Set `deduplicate_geometry=true` to cluster equivalent scored or relaxed geometries within their substrate/composition/constraint group before Top-K selection; the receipt records member IDs, representatives, selection reasons, hashes, and the `geometry_match_ltol`, `geometry_match_stol`, and `geometry_match_angle_tol_deg` tolerances.
 
 This is an engineering prescreen only: the manifest issuer is not authenticated, EMT and MLIP scores are not DFT energies, and the operation does not write files, materialize POTCAR, upload inputs, submit jobs, or establish scientific qualification. It does not automatically dispatch the selected candidates or return a ready-to-run prepare request. After reviewing a candidate, create a separate task and explicitly provide its selected `poscar_preview` as `input_bundle_arguments.poscar_content` to `chem_compute_project_prepare`; inspect input/readback verification, then explicitly submit with `chem_compute_project_submit` if appropriate. Attach the candidate identity only when the current prepare schema accepts the complete hash-bound `candidate_source`; do not claim the lineage is bound when it is only present in the screen response.

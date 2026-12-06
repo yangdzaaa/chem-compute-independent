@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from chem_compute_vasp.force_metrics import parse_force_metrics
+from chem_compute_vasp.structure_tail import is_ionic_velocity_block
 
 JsonDict = dict[str, Any]
 
@@ -247,7 +248,9 @@ def parse_poscar(path: Path) -> JsonDict:
         nonempty_tail_lines = [
             index + cursor + atom_count + 1 for index, line in enumerate(tail_lines) if line.strip()
         ]
-        if nonempty_tail_lines:
+        if nonempty_tail_lines and not (
+            path.name.upper() == "CONTCAR" and is_ionic_velocity_block(tail_lines, atom_count)
+        ):
             problems.append("poscar_nonempty_trailing_content")
         if len(coordinates) != atom_count and "poscar_coordinate_count_mismatch" not in problems:
             problems.append("poscar_coordinate_count_mismatch")
