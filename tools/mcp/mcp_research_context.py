@@ -144,3 +144,45 @@ def _research_bind_task(plan: JsonDict, tool_name: str, arguments: JsonDict) -> 
     if any(arguments.get(key) and arguments[key] != value for key, value in expected.items()):
         raise ValueError("research_step_branch_binding_mismatch")
     return {**arguments, **expected}
+
+
+def _revised_research_scope(store: Any, plan: JsonDict, branch_ref: str | None = None) -> JsonDict | None:
+    """Check the saved scientific scope before dispatching another stage."""
+    objective_ref = plan.get("objective_ref")
+    if not objective_ref:
+        return None
+    objective = store.read_objective(objective_ref)
+    saved = plan.get("scope_manifest") or {}
+    scope = (objective or {}).get("scope_manifest") or {}
+    branch_ref = branch_ref or (plan.get("planning_context") or {}).get("branch_ref")
+
+    def branch_scope(manifest: JsonDict) -> JsonDict:
+        if not branch_ref:
+            return manifest
+        return {
+            **manifest,
+            "branches": [item for item in manifest.get("branches", []) if item["branch_ref"] == branch_ref],
+        }
+
+    reason = None
+    if objective is None:
+        reason = "research_objective_missing"
+    elif branch_ref and (objective["branch_states"].get(branch_ref) or {}).get("status") == "deferred":
+        reason = "research_plan_branch_deferred"
+    elif branch_scope(saved) != branch_scope(scope) or (
+        not branch_ref and plan.get("goal_revision") != objective["goal_revision"]
+    ):
+        reason = "research_plan_scope_revised"
+    if reason is None:
+        return None
+    latest = plan.get("latest_receipt") or {}
+    return {
+        **_research_blocked(reason, plan=_research_plan_view(plan)),
+        "objective_ref": objective_ref,
+        "branch_ref": branch_ref,
+        "plan_goal_revision": plan.get("goal_revision"),
+        "current_goal_revision": (objective or {}).get("goal_revision"),
+        "stage_bindings": latest.get("stage_bindings", []),
+        "next_action_handoffs": latest.get("next_action_handoffs", []),
+        "next_action": "请核对已保存的任务与作业回执。后续派发需要按当前目标建立修订计划。",
+    }

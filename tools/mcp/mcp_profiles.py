@@ -202,6 +202,7 @@ DAILY_COMPUTE_TOOL_NAMES = frozenset(
         "chem_compute_project_reconcile",
         "chem_compute_project_cancel",
         "chem_compute_project_adjust_queue",
+        "chem_compute_project_route",
         "chem_compute_project_workflow",
         "chem_compute_project_batch",
         "chem_compute_project_tasks",

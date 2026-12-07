@@ -220,6 +220,127 @@ def test_detached_worker_continues_real_enqueued_recipe_after_call_returns(
     assert latest["last_progress_at"] > 0
 
 
+def test_workflow_create_starts_once_through_public_mcp(project, screening_arguments, monkeypatch):
+    import time
+
+    server = _fresh_server(monkeypatch)
+    tools = server.build_tools("compute")
+    route = server.invoke_mcp_tool(
+        "compute", "chem_compute_project_route", tools, {"delivery_target": "results"},
+        execution_mode="assist",
+    )["payload"]
+    assert route["next_tool"] == "chem_compute_project_workflow"
+    assert route["stages"][-3:] == ["collect", "analyze", "qualify"]
+    args = {
+        "project_root": str(project), "workflow_id": "create-and-start",
+        "recipe_batch": {
+            "recipe_id": screening_arguments["recipe_id"],
+            "shared_inputs": screening_arguments["recipe_inputs"],
+            "items": [{}],
+        },
+        "max_seconds": 30, "poll_seconds": 1,
+        "action": route["next_arguments"]["action"],
+        "start_on_create": route["next_arguments"]["start_on_create"],
+    }
+
+    def call(arguments):
+        response = server.invoke_mcp_tool(
+            "compute", "chem_compute_project_workflow", tools, arguments, execution_mode="assist"
+        )
+        assert response["call_status"] == "ok", response
+        return response["payload"]
+
+    preview = call(args)
+    assert preview["status"] == "planned"
+    assert preview["start_on_create"] is True
+    request = {**args, "execute": True}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = pool.map(call, [request, request])
+    assert {first["status"], second["status"]} == {"started", "already_running"}
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        latest = call({"workflow_id": args["workflow_id"], "project_root": str(project)})
+        if latest["workflow"]["status"] == "completed":
+            break
+        time.sleep(0.1)
+    assert latest["workflow"]["status"] == "completed", latest
+    branch = latest["workflow"]["branches"][0]
+    assert branch["result"]["status"] == "completed"
+    assert branch["result"]["stage_bindings"][-1]["output_refs"]
+    assert call(request)["status"] == "completed"
+    assert call({**request, "max_seconds": 31})["blockers"] == ["workflow_create_request_conflict"]
+
+
+def test_scope_revision_blocks_only_the_changed_queued_branch(
+    project, screening_arguments, monkeypatch
+):
+    from copy import deepcopy
+
+    server = _fresh_server(monkeypatch)
+    calls = []
+    _observe_tool_calls(server, monkeypatch, calls)
+    scope = {
+        "branches": [
+            {"branch_ref": "AgSn", "research_question_ref": "question.AgSn",
+             "question": "AgSn branch", "frozen_layers": 2},
+            {"branch_ref": "Sn", "research_question_ref": "question.Sn",
+             "question": "Sn branch", "frozen_layers": 2},
+        ]
+    }
+    common = {**screening_arguments, "scope_manifest": scope, "execute": True}
+    changed = server.chem_compute_research_orchestrate({**common, "branch_ref": "AgSn"})
+    untouched = server.chem_compute_research_orchestrate({**common, "branch_ref": "Sn"})
+    assert changed["status"] == untouched["status"] == "waiting"
+    assert calls == []
+    revised_scope = deepcopy(scope)
+    revised_scope["branches"][0]["frozen_layers"] = 3
+    revision = server.chem_compute_research_orchestrate({
+        **common, "objective_ref": changed["objective_ref"],
+        "research_question": "Change the AgSn fixed layers to three", "scope_manifest": revised_scope,
+        "execute": False, "objective_update_only": True,
+    })
+    assert revision["status"] == "saved"
+    blocked = _continue(server, project, changed, execute=True)
+    assert blocked["blockers"] == ["research_plan_scope_revised"]
+    assert blocked["branch_ref"] == "AgSn"
+    assert blocked["current_goal_revision"] == 2
+    assert blocked["stage_bindings"] == changed["stage_bindings"]
+    assert calls == []
+    final = _continue(server, project, untouched, execute=True)
+    assert final["status"] == "completed", final
+    assert len(calls) == 1
+    new_plan = server.chem_compute_research_orchestrate({
+        **common, "objective_ref": changed["objective_ref"],
+        "research_question": "Change the AgSn fixed layers to three", "scope_manifest": revised_scope,
+        "branch_ref": "AgSn", "execute": False,
+    })["plan"]
+    assert new_plan["parent_plan_id"] == changed["plan_id"]
+
+
+def test_workflow_version_change_preserves_the_checkpoint(project, screening_arguments, monkeypatch):
+    _fresh_server(monkeypatch)
+    import project_worker
+
+    args = {
+        "project_root": str(project), "workflow_id": "version-check",
+        "recipe_batch": {
+            "recipe_id": screening_arguments["recipe_id"],
+            "shared_inputs": screening_arguments["recipe_inputs"], "items": [{}],
+        },
+        "action": "create", "execute": True, "max_seconds": 60,
+    }
+    created = project_worker.workflow_control(args)
+    assert created["status"] == "created"
+    checkpoint = project_worker.workflow_directory(args) / "state.json"
+    before = checkpoint.read_bytes()
+    monkeypatch.setattr(project_worker, "source_fingerprint", lambda: "e" * 64)
+    blocked = project_worker.workflow_control({**args, "action": "start"})
+    assert blocked["blockers"] == ["worker_source_changed"]
+    assert blocked["next_tool"] == "chem_compute_research_list_plans"
+    assert checkpoint.read_bytes() == before
+    assert project_worker.workflow_control({**args, "action": "status"})["worker_running"] is False
+
+
 def test_recipe_batch_initializes_native_plans_and_recovers_without_replaying_stage(
     project, screening_arguments, monkeypatch
 ):

@@ -63,11 +63,15 @@ def source_fingerprint():
 
 
 def workflow_control(arguments):
+    from chem_compute_ops._file_lock import project_file_lock
     from project_tasks import hydrate_task, task_directory
     from project_vasp import scoped_paths
 
     directory = workflow_directory(arguments)
     action = arguments.get("action", "status")
+    start_on_create = arguments.get("start_on_create", False)
+    if start_on_create and action != "create":
+        raise ValueError("workflow_start_on_create_requires_create")
     if action in {"create", "start", "resume"}:
         from daily_execution import daily_automation_mode
 
@@ -103,7 +107,7 @@ def workflow_control(arguments):
             context = {
                 key: value
                 for key, value in values.items()
-                if key not in {"branches", "stages", "action"}
+                if key not in {"branches", "stages", "action", "start_on_create"}
             }
             context.update(engine="vasp", backend="remote", execute=True, execution_mode=mode)
             for index, stage in enumerate(stages):
@@ -130,8 +134,10 @@ def workflow_control(arguments):
                 raise ValueError("workflow_initial_directory_mismatch")
             rows.append({"context": context, "stages": stages, "index": 0, "status": "waiting"})
         if arguments.get("execute") is not True:
-            return {"status": "planned", "branches": rows, "max_seconds": seconds}
-        directory.mkdir(parents=True, exist_ok=False)
+            return {
+                "status": "planned", "branches": rows, "max_seconds": seconds,
+                "start_on_create": start_on_create,
+            }
         plan = {
             "version": 1,
             "branches": rows,
@@ -147,8 +153,32 @@ def workflow_control(arguments):
                 "max_concurrent_plans": arguments.get("max_concurrent_plans", 6),
             } if research_batch else {}),
         }
-        atomic_json(directory / "state.json", plan)
-        return {"status": "created", "workflow_dir": str(directory)}
+        if not start_on_create:
+            directory.mkdir(parents=True, exist_ok=False)
+            atomic_json(directory / "state.json", plan)
+            return {"status": "created", "workflow_dir": str(directory)}
+        # Save the request identity before starting, so a lost reply can be
+        # retried without replacing the checkpoint or extending its deadline.
+        request = {key: value for key, value in arguments.items() if key != "project_root"}
+        _, project_root = task_directory({**arguments, "task_id": arguments["workflow_id"]})
+        request["project_root"] = str(project_root)
+        request["execution_mode"] = str(mode)
+        plan["create_request_sha256"] = hashlib.sha256(
+            json.dumps(request, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+        ).hexdigest()
+        directory.parent.mkdir(parents=True, exist_ok=True)
+        with project_file_lock(directory.parent / "workflow-control"):
+            if directory.is_symlink():
+                raise ValueError("workflow_not_found")
+            checkpoint = directory / "state.json"
+            if checkpoint.is_file():
+                state = json.loads(checkpoint.read_text())
+                if state.get("create_request_sha256") != plan["create_request_sha256"]:
+                    raise ValueError("workflow_create_request_conflict")
+            else:
+                directory.mkdir(exist_ok=True)
+                atomic_json(checkpoint, plan)
+            return _start_workflow(directory, repeat_create=True)
     if not directory.is_dir() or directory.is_symlink():
         raise ValueError("workflow_not_found")
     state = json.loads((directory / "state.json").read_text())
@@ -195,36 +225,60 @@ def workflow_control(arguments):
         (directory / "stop").unlink(missing_ok=True)
         action = "start"
     if action == "start":
-        if time.time() >= state["deadline"] or (directory / "stop").exists():
-            raise ValueError("workflow_expired_or_stopped")
-        try:
-            with worker_lock(directory):
-                pass
-        except (BlockingIOError, OSError):
-            return {"status": "already_running", "workflow_dir": str(directory)}
-        # A process holds the same lock for its lifetime; multiple starts cannot submit twice.
-        with (directory / "worker.log").open("ab", buffering=0) as log:
-            options = (
-                {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS}
-                if os.name == "nt"
-                else {"start_new_session": True}
-            )
-            child = subprocess.Popen(
-                [sys.executable, str(Path(__file__).resolve()), str(directory)],
-                stdin=subprocess.DEVNULL,
-                stdout=log,
-                stderr=log,
-                cwd=directory,
-                env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
-                **options,
-            )
-        return {
-            "status": "started",
-            "pid": child.pid,
-            "workflow_dir": str(directory),
-            "host_must_remain_running": True,
-        }
+        with project_file_lock(directory.parent / "workflow-control"):
+            return _start_workflow(directory)
     raise ValueError("workflow_action_invalid")
+
+
+def _start_workflow(directory, *, repeat_create=False):
+    state = json.loads((directory / "state.json").read_text())
+    response = {"workflow_dir": str(directory)}
+    if repeat_create:
+        if state["status"] not in {"ready", "running"}:
+            return {**response, "status": state["status"]}
+        if (directory / "stop").exists():
+            return {**response, "status": "stop_requested"}
+        if time.time() >= state["deadline"]:
+            return {**response, "status": "expired"}
+    if time.time() >= state["deadline"] or (directory / "stop").exists():
+        raise ValueError("workflow_expired_or_stopped")
+    try:
+        with worker_lock(directory):
+            pass
+    except (BlockingIOError, OSError):
+        return {**response, "status": "already_running"}
+    # An interrupted installation can leave a readable checkpoint. Return its
+    # identity before spawning a worker from a different version.
+    if source_fingerprint() != state["source_sha256"]:
+        return {
+            **response, "status": "blocked", "blockers": ["worker_source_changed"],
+            "expected_source_sha256": state["source_sha256"],
+            "plan_ids": [row["plan_id"] for row in state["branches"] if "plan_id" in row],
+            "task_ids": [stage["task_id"] for row in state["branches"] for stage in row.get("stages", [])],
+            "next_tool": "chem_compute_research_list_plans" if state.get("workflow_kind") == "research_queue" else "chem_compute_project_tasks",
+        }
+    with (directory / "worker.log").open("ab", buffering=0) as log:
+        options = (
+            {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS}
+            if os.name == "nt"
+            else {"start_new_session": True}
+        )
+        child = subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), str(directory)],
+            stdin=subprocess.DEVNULL, stdout=log, stderr=log, cwd=directory,
+            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}, **options,
+        )
+    # The caller holds the control lock while the child acquires its lifetime
+    # lock and publishes its PID. A slow child still cannot dispatch twice.
+    until = time.monotonic() + 2
+    while time.monotonic() < until:
+        process = directory / "process.json"
+        if process.is_file() and json.loads(process.read_text()).get("pid") == child.pid:
+            break
+        if child.poll() is not None:
+            return {**response, "status": "blocked", "blockers": ["workflow_worker_launch_failed"]}
+        time.sleep(0.02)
+    return {**response, "status": "started", "pid": child.pid, "host_must_remain_running": True}
 
 
 def tick(directory, state, facade, task_tools):
@@ -542,12 +596,16 @@ def advance_research_branch(directory, state, branch):
                 "project_root": state["project_root"], "plan_id": branch["plan_id"],
                 "resume_token": latest.get("resume_token"), "execute": True,
                 "dispatch_limit": 0 if observation_only else 1,
-            })
+            }, observe_only=observation_only)
         return {
             **branch, "status": "waiting" if result.get("status") == "waiting" else "completed" if result.get("status") == "completed" else "blocked",
             "wait_reason": "paused_future_stage" if observation_only else "queued_recipe" if result.get("status") == "waiting" else None,
             "last_observed_at": time.time(),
-            "result": {key: result.get(key) for key in ("status", "plan_id", "resume_token", "stage_bindings", "blockers", "failure_observations")},
+            "result": {key: result[key] for key in (
+                "status", "plan_id", "objective_ref", "branch_ref", "resume_token",
+                "stage_bindings", "blockers", "failure_observations", "next_action",
+                "next_action_handoffs", "qualification_ceiling",
+            ) if key in result},
         }
     except Exception as exc:
         return {**branch, "status": "blocked", "wait_reason": "branch_failure", "error": str(exc)}
@@ -769,6 +827,12 @@ def stop_local_operations(directory, *, execute, executor=subprocess.run, signal
 
 def run(directory):
     # Internal source worker; public control is the project workflow MCP tool.
+    with worker_lock(directory):
+        atomic_json(directory / "process.json", {"pid": os.getpid(), "started_at": time.time()})
+        _run_locked(directory)
+
+
+def _run_locked(directory):
     repo = Path(__file__).resolve().parents[2]
     for source in repo.glob("packages/*/src"):
         sys.path.insert(0, str(source))
@@ -785,31 +849,27 @@ def run(directory):
         tool.name.removeprefix("chem_compute_project_"): tool.handler
         for tool in project_task_tools(run_remote_process, facade=facade)
     }
-    with worker_lock(directory):
-        # Only the process that actually owns the lifetime lock publishes its
-        # identity; a racing second start must not replace it with a losing PID.
-        atomic_json(directory / "process.json", {"pid": os.getpid(), "started_at": time.time()})
-        state = json.loads((directory / "state.json").read_text())
-        if source_fingerprint() != state["source_sha256"]:
-            state.update(status="blocked", error="worker_source_changed")
+    state = json.loads((directory / "state.json").read_text())
+    if source_fingerprint() != state["source_sha256"]:
+        state.update(status="blocked", error="worker_source_changed")
+        atomic_json(directory / "state.json", state)
+        return
+    stop_heartbeat = threading.Event()
+    heartbeat = threading.Thread(target=service_heartbeat, args=(directory, stop_heartbeat, state), daemon=True)
+    heartbeat.start()
+    try:
+        while True:
+            state = tick(directory, state, facade, tools)
             atomic_json(directory / "state.json", state)
-            return
-        stop_heartbeat = threading.Event()
-        heartbeat = threading.Thread(target=service_heartbeat, args=(directory, stop_heartbeat, state), daemon=True)
-        heartbeat.start()
-        try:
-            while True:
-                state = tick(directory, state, facade, tools)
-                atomic_json(directory / "state.json", state)
-                if state["status"] != "running":
-                    return
-                for _ in range(state["poll_seconds"]):
-                    if (directory / "stop").exists() or time.time() >= state["deadline"]:
-                        break
-                    time.sleep(1)
-        finally:
-            stop_heartbeat.set()
-            heartbeat.join(timeout=1)
+            if state["status"] != "running":
+                return
+            for _ in range(state["poll_seconds"]):
+                if (directory / "stop").exists() or time.time() >= state["deadline"]:
+                    break
+                time.sleep(1)
+    finally:
+        stop_heartbeat.set()
+        heartbeat.join(timeout=1)
 
 
 if __name__ == "__main__":

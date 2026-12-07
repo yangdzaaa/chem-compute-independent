@@ -676,6 +676,27 @@ class _ProjectVaspActions:
         return result
 
     def route(self, arguments):
+        from chem_compute_campaign.workflow_recipe_registry import (
+            VASP_CANDIDATE_LIFECYCLE_RECIPE_ID,
+        )
+
+        if arguments.get("delivery_target") == "results":
+            return {
+                "status": "ok",
+                "execution_mode": "assist",
+                "delivery_target": "scientific_results",
+                "next_tool": "chem_compute_project_workflow",
+                "next_arguments": {
+                    "action": "create",
+                    "start_on_create": True,
+                    "recipe_batch": {"recipe_id": VASP_CANDIDATE_LIFECYCLE_RECIPE_ID},
+                },
+                "required_context": ["project_root", "workflow_id", "max_seconds", "recipe_batch.items"],
+                "stages": ["prepare", "submit", "monitor", "collect", "analyze", "qualify"],
+                "resume_tool": "chem_compute_project_workflow",
+                "resume_arguments": {"action": "status"},
+                "uncertain_submit_tool": "chem_compute_project_reconcile",
+            }
         return {
             "status": "ok",
             "execution_mode": "assist",
@@ -1146,6 +1167,7 @@ def _project_vasp_action_tools(actions):
                     **common,
                     "workflow_id": {"type": "string"},
                     "action": {"type": "string", "enum": ["create", "start", "status", "pause_submissions", "pause_local", "stop_local", "resume", "stop"]},
+                    "start_on_create": {"type": "boolean", "description": "Start the saved workflow in the same call as create with execute=true. Identical retries reuse the checkpoint and deadline."},
                     "branches": {"type": "array", "items": {"type": "object"}},
                     "plan_ids": {"type": "array", "minItems": 1, "maxItems": 2000, "items": {"type": "string"}, "description": "Exact existing queue-backed research plans, initialized with execute=true and dispatch_limit=0. Reuses saved stages and submission receipts."},
                     "recipe_batch": {"type": "object", "description": "Explicit recipe_id, shared_inputs and items (each overrides shared recipe inputs). The worker initializes and persists one queued research plan per item before executing stages.", "properties": {
@@ -1164,7 +1186,7 @@ def _project_vasp_action_tools(actions):
         ToolSpec(
             "chem_compute_project_route",
             "Shortest daily calculation route and reusable project context.",
-            object_schema({}),
+            object_schema({"delivery_target": {"type": "string", "enum": ["submission", "results"]}}),
             guarded(actions.route),
         ),
         ToolSpec(

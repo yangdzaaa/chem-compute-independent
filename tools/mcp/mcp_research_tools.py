@@ -161,11 +161,20 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
             "research-plan." + hashlib.sha256((plan.plan_id + ":queue").encode()).hexdigest()[:24]
         )
         plan = plan.model_copy(update={"plan_id": plan_payload["plan_id"]})
-    saved_plan = ResearchPlanStore(project_root).read(plan_payload["plan_id"])
+    store = ResearchPlanStore(project_root)
+    saved_plan = store.read(plan_payload["plan_id"])
     if saved_plan and saved_plan.get("parent_plan_id"):
         plan_payload["parent_plan_id"] = saved_plan["parent_plan_id"]
-    elif objective.get("active_plan_id") and objective["active_plan_id"] != plan_payload["plan_id"]:
-        plan_payload["parent_plan_id"] = objective["active_plan_id"]
+    elif not saved_plan:
+        branch_ref = arguments.get("branch_ref")
+        if branch_ref:
+            for candidate_id in reversed(objective.get("plan_refs", [])):
+                candidate = store.read(candidate_id)
+                if candidate and (candidate.get("planning_context") or {}).get("branch_ref") == branch_ref:
+                    plan_payload["parent_plan_id"] = candidate_id
+                    break
+        elif objective.get("active_plan_id"):
+            plan_payload["parent_plan_id"] = objective["active_plan_id"]
     if request.recipe_id is None:
         plan_payload.pop("recipe_id", None)
         plan_payload.pop("recipe_inputs", None)
@@ -402,7 +411,7 @@ def chem_compute_research_list_plans(arguments: JsonDict) -> JsonDict:
     }
 
 
-def chem_compute_research_continue(arguments: JsonDict) -> JsonDict:
+def chem_compute_research_continue(arguments: JsonDict, *, observe_only: bool = False) -> JsonDict:
     from chem_compute_campaign.autonomous_orchestration import (
         AutonomousResearchRequest,
         AutonomousRunReceipt,
@@ -451,6 +460,7 @@ def chem_compute_research_continue(arguments: JsonDict) -> JsonDict:
                     plan,
                     dispatch_limit=arguments.get("dispatch_limit", 1),
                     consumed_token=supplied_token,
+                    observe_only=observe_only,
                 )
             if (
                 not supplied_token

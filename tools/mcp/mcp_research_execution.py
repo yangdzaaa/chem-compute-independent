@@ -13,12 +13,20 @@ from mcp_research_context import (
     _research_blocked,
     _research_persistence_error,
     _research_plan_view,
+    _revised_research_scope,
 )
 from mcp_tool_registry import build_tools
 
+_NEW_COMPUTE_TOOLS = {
+    "chem_compute_project_prepare",
+    "chem_compute_project_submit",
+    "chem_compute_project_structure_screen",
+}
+
 
 def _run_queued_research(
-    store, plan: JsonDict, *, dispatch_limit: int, consumed_token: str | None = None
+    store, plan: JsonDict, *, dispatch_limit: int, consumed_token: str | None = None,
+    observe_only: bool = False,
 ) -> JsonDict:
     from chem_compute_campaign.queued_recipe import (
         PROFILE,
@@ -43,6 +51,8 @@ def _run_queued_research(
     # operational inputs, then recover them from the existing durable adapter
     # state on later calls; never dispatch the redacted view as real input.
     plan = {**saved, **plan, "plan_content_sha256": saved["plan_content_sha256"]}
+    if dispatch_limit and (revision := _revised_research_scope(store, saved)) is not None:
+        return revision
     tools = build_tools("compute")
     root = store.project_root
     recipe = get_default_workflow_recipe_registry().recipe(
@@ -68,6 +78,10 @@ def _run_queued_research(
 
     def invoke(tool_name, tool_arguments):
         tool_arguments = _research_bind_task(plan, tool_name, tool_arguments)
+        if tool_name in _NEW_COMPUTE_TOOLS and (
+            revision := _revised_research_scope(store, saved, tool_arguments.get("branch_ref"))
+        ) is not None:
+            return revision
         if "project_root" in tools[tool_name].input_schema.get("properties", {}):
             tool_arguments.setdefault("project_root", str(root))
         result = invoke_mcp_tool(
@@ -128,6 +142,7 @@ def _run_queued_research(
             operation_authorizer=authorize_operation,
             limit=dispatch_limit,
             reconcile_only=prior is not None,
+            observe_only=observe_only,
         )
         payload["continuation_request_ref"] = consumed_token
     try:
@@ -153,6 +168,13 @@ def _run_queued_research(
         }
     return {
         **payload,
+        **{
+            key: value
+            for key, value in {
+                "objective_ref": saved.get("objective_ref"),
+                "branch_ref": (saved.get("planning_context") or {}).get("branch_ref"),
+            }.items() if value is not None
+        },
         "plan": _research_plan_view(plan),
         "plan_persistence": {"status": "saved", "recoverable": True},
     }
@@ -170,6 +192,9 @@ def _run_persisted_research(
     from chem_compute_campaign.workflow_recipe_registry import get_default_workflow_recipe_registry
 
     recipe_registry = get_default_workflow_recipe_registry()
+    saved = store.read(plan["plan_id"]) or plan
+    if (revision := _revised_research_scope(store, saved)) is not None:
+        return revision
 
     plan_id = plan["plan_id"]
     marker = {
@@ -189,6 +214,10 @@ def _run_persisted_research(
     def invoke_project_tool(tool_name: str, tool_arguments: dict[str, Any]) -> JsonDict:
         nonlocal side_effects
         tool_arguments = _research_bind_task(plan, tool_name, tool_arguments)
+        if tool_name in _NEW_COMPUTE_TOOLS and (
+            revision := _revised_research_scope(store, saved, tool_arguments.get("branch_ref"))
+        ) is not None:
+            return revision
         if "project_root" in tools[tool_name].input_schema.get("properties", {}):
             tool_arguments.setdefault("project_root", str(store.project_root))
         result = invoke_mcp_tool(

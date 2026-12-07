@@ -387,6 +387,7 @@ def advance_queued_recipe(
     operation_authorizer: Any,
     limit: int = 1,
     reconcile_only: bool = False,
+    observe_only: bool = False,
 ) -> dict[str, Any]:
     """Enqueue idempotently and advance at most ``limit`` registered stages."""
     if type(limit) is not int or not 0 <= limit <= 20:
@@ -445,7 +446,7 @@ def advance_queued_recipe(
         task = queue.get_task(f"{plan_id}.{stage.stage_id}")
         if (
             not reconcile_only
-            and limit > 0
+            and (limit > 0 or observe_only)
             and task.run_id
             and task.state in {QueueTaskState.DISPATCHED, QueueTaskState.RUNNING}
         ):
@@ -457,7 +458,7 @@ def advance_queued_recipe(
     )
     dispatched = (
         ()
-        if reconcile_only or limit == 0
+        if reconcile_only or observe_only or limit == 0
         else orchestrator.dispatch_ready_tasks(campaign_id=plan_id, limit=limit)
     )
     schedule = orchestrator.poll_and_update(campaign_id=plan_id, graph_id=plan_id, nodes=nodes)
