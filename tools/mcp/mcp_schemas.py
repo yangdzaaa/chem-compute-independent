@@ -549,6 +549,8 @@ def mcp_discovery_output_schema() -> JsonDict:
             "stage": {"type": ["string", "null"], "enum": [*MCP_DISCOVERY_STAGE_TOOLS, None]},
             "schema_version": {"type": "string"},
             "not_modified": {"type": "boolean"},
+            "empty_reason": {"type": "string"},
+            "next_call": {"type": "object"},
             "call_with": {"type": "string", "enum": ["direct", "chem_compute_call_tool"]},
             "error": {"type": ["object", "null"]},
             "can_promote_to_success": {"type": "boolean", "const": False},

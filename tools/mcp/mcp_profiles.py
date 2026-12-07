@@ -142,6 +142,7 @@ MCP_DISCOVERY_STAGE_TOOLS = {
         "remote_jobsub",
         "remote_stage_gaussian_bundle", "gaussian_render_input", "gaussian_audit_input",
         "gaussian_audit_modredundant", "md_system_preflight", "md_engine_gromacs_run",
+        "mlip_runtime_profile", "mlip_select_model_weight", "mlip_prepare_batch_manifest",
         "ml_train_prepare_training_manifest",
         "ml_train_prepare_vasp_candidate", "ml_train_prepare_inputs",
     }),
@@ -152,12 +153,14 @@ MCP_DISCOVERY_STAGE_TOOLS = {
         "issue_vasp_neb_continuation_submission", "remote_submit_gaussian_slurm",
         "remote_submit_canonical_gaussian_task", "gaussian_submit_ready_task",
         "md_engine_gromacs_run", "ml_train_submit_vasp_state",
+        "mlip_submit_batch",
     }),
     "monitor": frozenset({
         "chem_compute_project_status", "chem_compute_project_tasks", "chem_compute_background_monitor",
         "chem_compute_project_adopt", "chem_compute_project_recover", "chem_compute_project_reconcile",
         "chem_compute_project_cancel",
         "chem_compute_project_adjust_queue", "remote_slurm_queue", "remote_job_detail",
+        "chem_compute_project_workflow", "chem_compute_research_list_plans", "mlip_batch_status",
         "remote_vasp_progress", "remote_vasp_monitor_snapshot", "monitor_vasp_campaign_readonly",
         "remote_gaussian_status", "remote_gaussian_progress", "md_engine_gromacs_run",
         "ml_train_inspect_metrics",
@@ -166,6 +169,7 @@ MCP_DISCOVERY_STAGE_TOOLS = {
         "chem_compute_project_collect", "remote_collect_vasp_artifacts",
         "remote_collect_gaussian_outputs", "transfer_collect_task_artifacts_with_hash",
         "md_engine_gromacs_run",
+        "mlip_collect_batch_results",
         "ml_train_prepare_published_state_collection", "ml_train_prepare_materialized_state_collection",
     }),
     "analyze": frozenset({
@@ -176,6 +180,8 @@ MCP_DISCOVERY_STAGE_TOOLS = {
         "md_engine_gromacs_run", "md_analysis_energy_table", "md_analysis_rdf_from_distances",
         "md_analysis_diffusion_from_msd",
         "ml_train_evaluate_predictions", "ml_train_validate_ranking",
+        "mlip_compare_model_agreement", "mlip_collect_batch_results",
+        "vasp_real_adsorption_qualify",
     }),
 }
 

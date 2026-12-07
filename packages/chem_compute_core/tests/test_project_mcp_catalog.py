@@ -222,6 +222,24 @@ def test_daily_mcp_catalog_indexes_existing_gromacs_operations(tmp_path: Path) -
         process.wait()
 
 
+def test_discovery_finds_mlip_analysis_and_guides_empty_stage_queries():
+    from _mcp_router_helpers import load_chem_mcp_server
+
+    discover = load_chem_mcp_server().chem_compute_list_tools
+    ml = discover({"server": "mlip", "stage": "analyze"})
+    assert "mlip_compare_model_agreement" in {tool["name"] for tool in ml["tools"]}
+    assert discover({"server": "md", "stage": "analyze"})["server"] == "md-analysis"
+    assert discover({"server": "md", "stage": "prepare"})["server"] == "md-engine"
+    assert discover({"server": "literature"})["server"] == "literature-source"
+    empty = discover({"server": "mlip", "stage": "modeling"})
+    assert empty["empty_reason"] == "stage_filter_matches_no_tools"
+    follow_up = discover(empty["next_call"]["arguments"])
+    assert follow_up["tool_count"] == empty["available_tool_count"]
+    unknown = discover({"server": "mlip", "tool": "mlip_missing"})
+    assert unknown["error"]["code"] == "unknown_tool"
+    assert "empty_reason" not in unknown
+
+
 def test_compute_discovery_refresh_invalidates_cached_tool_schema(monkeypatch) -> None:
     monkeypatch.syspath_prepend(str(ROOT / "tools" / "mcp"))
     from tools.mcp import chem_mcp_server as server

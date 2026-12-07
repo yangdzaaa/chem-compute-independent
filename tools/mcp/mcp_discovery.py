@@ -47,6 +47,8 @@ def normalize_compute_server_name(value: Any) -> str:
         "transfer": "remote-transfer",
         "remote-transfer": "remote-transfer",
         "compute": "compute",
+        "md": "md-engine",
+        "literature": "literature-source",
     }
     return aliases.get(text, text)
 
@@ -157,6 +159,8 @@ def chem_compute_list_tools(arguments: JsonDict, *, catalog: Callable) -> JsonDi
     server = normalize_compute_server_name(arguments.get("server"))
     requested_tool = str(arguments.get("tool") or "").strip() or None
     stage = str(arguments.get("stage") or "").strip().lower() or None
+    if raw_server == "md" and stage == "analyze":
+        server = "md-analysis"
     result: JsonDict = {
         "contract_version": "chem.mcp.discovery.v1",
         "status": "error",
@@ -232,4 +236,14 @@ def chem_compute_list_tools(arguments: JsonDict, *, catalog: Callable) -> JsonDi
         not_modified=not_modified,
         call_with="direct" if server == "compute" else "chem_compute_call_tool",
     )
+    if stage is not None and view.tool_count == 0:
+        result["empty_reason"] = "stage_filter_matches_no_tools"
+        result["next_call"] = {
+            "tool": "chem_compute_list_tools",
+            "arguments": {
+                "server": "chem-compute" if server == "compute" else server,
+                "detail": "full" if requested_tool else "index",
+                **({"tool": requested_tool} if requested_tool else {}),
+            },
+        }
     return result

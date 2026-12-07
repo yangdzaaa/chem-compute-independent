@@ -392,6 +392,15 @@ def task_recovery_card(record: JsonDict) -> JsonDict:
         **research_references(record),
         "stage": stage,
         "next_action": next_action,
+        **({
+            "next_call": {
+                "tool": "chem_compute_project_reconcile",
+                "arguments": {
+                    "task_id": record["task_id"],
+                    **({"project_root": record["project_root"]} if record.get("project_root") else {}),
+                },
+            },
+        } if next_action == "reconcile" and record.get("task_id") else {}),
         "submission_state": "submit_ready" if stage == "prepared" and next_action == "submit" else (
             "configuration_required" if next_action == "configure" else stage),
         "input_revision": record.get("input_revision", int(bool(record.get("input_identity")))),
