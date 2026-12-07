@@ -62,6 +62,8 @@ def _finite_outcar_energy_number(token: str) -> float | None:
 class ElectronicCycleTracker:
     """Track the existing OUTCAR cycle/EDIFF observations from the consumed text."""
 
+    ITERATION = re.compile(r"Iteration\s+(\d+)\(\s*(\d+)\)")
+
     def __init__(self) -> None:
         self.cycles = 0
         self.all_cycles_converged = True
@@ -69,8 +71,8 @@ class ElectronicCycleTracker:
         self.converged = False
 
     def consume_line(self, line: str) -> None:
-        iteration = re.search(r"Iteration\s+\d+\(\s*(\d+)\)", line)
-        if iteration and int(iteration[1]) == 1:
+        iteration = self.ITERATION.search(line)
+        if iteration and int(iteration[2]) == 1:
             if self.current:
                 self.all_cycles_converged &= self.converged
             self.cycles += 1
@@ -87,8 +89,105 @@ class ElectronicCycleTracker:
         }
 
 
+class RelaxationStep:
+    """Bind the last force table to its OUTCAR iteration and ionic energy footer."""
+
+    def __init__(self) -> None:
+        self.line_number = 0
+        self.iteration: int | None = None
+        self.cycle = 0
+        self.cell: list[tuple[float, ...]] | None = None
+        self.cell_rows: list[tuple[float, ...]] | None = None
+        self.cell_cycle: int | None = None
+        self.input_cell: list[tuple[float, ...]] | None = None
+        self.input_positions: list[tuple[float, ...]] | None = None
+        self.reading_input_positions = False
+        self.force_cycle = 0
+        self.step: JsonDict = {}
+
+    def consume_line(self, line: str, forces: ForceMetrics) -> None:
+        self.line_number += 1
+        if iteration := ElectronicCycleTracker.ITERATION.search(line):
+            self.iteration = int(iteration[1])
+            if int(iteration[2]) == 1:
+                self.cycle += 1
+        if "direct lattice vectors" in line and "reciprocal lattice vectors" in line:
+            self.cell = None
+            self.cell_rows = []
+        elif self.cell_rows is not None:
+            values = [_finite_outcar_energy_number(part) for part in line.split()[:3]]
+            if len(values) != 3 or any(value is None for value in values):
+                self.cell_rows = None
+            else:
+                self.cell_rows.append(tuple(value for value in values if value is not None))
+                if len(self.cell_rows) == 3:
+                    self.cell, self.cell_rows = self.cell_rows, None
+                    self.cell_cycle = self.cycle
+                    if not self.cycle:
+                        self.input_cell = self.cell
+
+        if not self.cycle and "position of ions in fractional coordinates" in line:
+            self.input_positions = []
+            self.reading_input_positions = True
+        elif self.reading_input_positions and self.input_positions is not None:
+            values = [_finite_outcar_energy_number(part) for part in line.split()]
+            if len(values) != 3 or any(value is None for value in values):
+                self.reading_input_positions = False
+            else:
+                self.input_positions.append(tuple(value for value in values if value is not None))
+                self.reading_input_positions = len(self.input_positions) != forces.atom_count
+
+        if "TOTAL-FORCE" in line.upper():
+            self.force_cycle = self.cycle
+            self.step = {
+                "ionic_iteration": self.iteration,
+                "force_table_line": self.line_number,
+                "cell_ang": self.cell,
+                "cell_from_force_iteration": self.cell_cycle == self.cycle,
+                "energy_footer_line": None,
+                "ionic_accuracy_reached": False,
+                "energy_footer_count": 0,
+                "energies_ev": {},
+            }
+        if not self.step or not forces.latest_complete or self.force_cycle != self.cycle:
+            return
+        if "FREE ENERGIE OF THE ION-ELECTRON SYSTEM" in line:
+            self.step["energy_footer_count"] += 1
+            self.step["energy_footer_line"] = self.line_number
+            self.step["energies_ev"] = {}
+        if (
+            self.step["energy_footer_line"] is not None
+            and "energy_sigma0_ev" not in self.step["energies_ev"]
+        ):
+            if energy := _OUTCAR_TOTAL_ENERGY_RECORD.search(line):
+                self.step["energies_ev"].setdefault(
+                    "free_energy_ev", _finite_outcar_energy_number(energy[1])
+                )
+            for key, pattern in _OUTCAR_OTHER_ENERGIES.items():
+                if energy := pattern.search(line):
+                    self.step["energies_ev"][key] = _finite_outcar_energy_number(energy[1])
+        if "reached required accuracy" in line.lower():
+            self.step["ionic_accuracy_reached"] = True
+
+    def result(self, forces: ForceMetrics) -> JsonDict:
+        if not self.step:
+            return {}
+        return {
+            **self.step,
+            "input_cell_ang": self.input_cell,
+            "input_positions_direct": self.input_positions,
+            "force_table_is_final": bool(self.force_cycle and self.force_cycle == self.cycle),
+            "force_table_complete": forces.latest_complete,
+            "positions_ang": forces.last_positions if forces.latest_complete else [],
+        }
+
+
 def stream_outcar_summary(
-    path: Path, buffer_bytes: int = 2_000_000, *, poscar_path: Path | None = None
+    path: Path,
+    buffer_bytes: int = 2_000_000,
+    *,
+    poscar_path: Path | None = None,
+    capture_relaxation_step: bool = False,
 ) -> JsonDict:
     summary: JsonDict = {
         "completed": False,
@@ -126,11 +225,11 @@ def stream_outcar_summary(
         mask = poscar_free_mask(structure) if structure.is_file() else None
     except (ValueError, IndexError, OSError) as exc:
         summary["force_mask_warning"] = str(exc)
-    forces = ForceMetrics(mask)
+    forces = ForceMetrics(mask, capture_final_step=capture_relaxation_step)
+    relaxation = RelaxationStep() if capture_relaxation_step else None
 
     def consume(text: str) -> None:
         nonlocal tail
-        forces.consume(text)
         window = tail + text
         lower = window.lower()
         summary["completed"] |= (
@@ -145,6 +244,9 @@ def stream_outcar_summary(
         if summary["version_line"] is None:
             summary["version_line"] = first_matching_line(text, "vasp.")
         for line in text.splitlines():
+            forces.consume_line(line)
+            if relaxation is not None:
+                relaxation.consume_line(line, forces)
             if (sample := parse_outcar_loop_seconds(line)) is not None:
                 tag, seconds = sample
                 loop_counts[tag] += 1
@@ -200,6 +302,9 @@ def stream_outcar_summary(
 
     summary.update(scan_text_log(path, consume, buffer_bytes=buffer_bytes))
     summary.update(forces.result())
+    if relaxation is not None:
+        summary["force_history_scope"] = "last_complete_block"
+        summary["final_ionic_step"] = relaxation.result(forces)
     if any(loop_counts.values()) or any(value is not None for value in timing.values()):
         timing.update(
             electronic_samples=loop_counts["LOOP"],

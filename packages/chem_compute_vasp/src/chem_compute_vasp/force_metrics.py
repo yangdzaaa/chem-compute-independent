@@ -10,7 +10,9 @@ from typing import Any
 
 
 class ForceMetrics:
-    def __init__(self, mask: Sequence[Sequence[bool]] | None = None):
+    def __init__(
+        self, mask: Sequence[Sequence[bool]] | None = None, *, capture_final_step: bool = False
+    ):
         self.mask = tuple(tuple(row) for row in mask) if mask is not None else None
         if self.mask is not None and (
             not self.mask
@@ -25,12 +27,17 @@ class ForceMetrics:
         self.atom_count = len(self.mask) if self.mask else None
         self.latest_complete = False
         self.history: list[dict[str, float | int | None]] = []
+        self.capture_final_step = capture_final_step
+        self.positions: list[tuple[float, ...]] = []
+        self.last_positions: list[tuple[float, ...]] = []
 
     def finish_block(self) -> None:
         rows, self.rows = self.rows, None
+        positions, self.positions = self.positions, []
         self.latest_complete = False
         if rows and (self.atom_count is None or len(rows) == self.atom_count):
             self.last = rows
+            self.last_positions = positions
             self.latest_complete = True
             self.steps += 1
             values = [math.hypot(*row) for row in rows]
@@ -44,6 +51,8 @@ class ForceMetrics:
                 if self.mask is not None
                 else []
             )
+            if self.capture_final_step:
+                self.history.clear()
             self.history.append(
                 {
                     "step": self.steps,
@@ -58,38 +67,46 @@ class ForceMetrics:
 
     def consume(self, text: str) -> None:
         for line in text.splitlines():
-            count = re.search(r"\bNIONS\s*=\s*(\d+)", line)
-            if count and self.mask is None:
-                self.atom_count = int(count[1])
-            if "TOTAL-FORCE" in line.upper():
-                # A new header cannot complete a truncated previous block.
-                self.rows = []
-                self.latest_complete = False
-                self.summary_force = None
-                continue
-            if self.rows is not None:
-                parts = line.split()
-                if len(parts) == 7 and parts[0].isdigit() and int(parts[0]) == len(self.rows) + 1:
-                    parts = parts[1:]
-                if len(parts) == 6:
-                    try:
-                        values = tuple(float(v) for v in parts)
-                    except ValueError:
-                        values = ()
-                    if len(values) == 6 and all(math.isfinite(v) for v in values):
-                        self.rows.append(values[3:])
-                        continue
-                if self.rows:
-                    self.finish_block()
-                elif not line.strip() or set(line.strip()) <= {"-"}:
-                    continue
-                else:
-                    self.rows = None
-            match = re.search(r"FORCES\s+max\s+atom\s+([+\-\d.Ee]+)", line, re.I)
-            if match:
+            self.consume_line(line)
+
+    def consume_line(self, line: str) -> None:
+        count = re.search(r"\bNIONS\s*=\s*(\d+)", line)
+        if count and self.mask is None:
+            self.atom_count = int(count[1])
+        if "TOTAL-FORCE" in line.upper():
+            # A new header cannot complete a truncated previous block.
+            self.rows = []
+            self.positions = []
+            self.latest_complete = False
+            self.summary_force = None
+            return
+        if self.rows is not None:
+            parts = line.split()
+            if len(parts) == 7 and parts[0].isdigit() and int(parts[0]) == len(self.rows) + 1:
+                parts = parts[1:]
+            if len(parts) == 6:
+                try:
+                    values = tuple(float(v) for v in parts)
+                except ValueError:
+                    values = ()
+                if len(values) == 6 and all(math.isfinite(v) for v in values):
+                    self.rows.append((values[3], values[4], values[5]))
+                    if self.capture_final_step:
+                        self.positions.append(values[:3])
+                    return
+            separator = set(line.strip()) <= {"-"}
+            if self.rows and (separator or not self.capture_final_step):
+                self.finish_block()
+            elif not separator:
+                self.rows = None
+        match = re.search(r"FORCES\s+max\s+atom\s+([+\-\d.Ee]+)", line, re.I)
+        if match:
+            try:
                 value = float(match[1])
-                if math.isfinite(value):
-                    self.summary_force = value
+            except ValueError:
+                return
+            if math.isfinite(value):
+                self.summary_force = value
 
     def result(self) -> dict[str, Any]:
         # Never accept an unterminated table at EOF as a complete ionic step.

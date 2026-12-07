@@ -881,7 +881,10 @@ def scientific_source(args, *, workdir=None):
     for name in ("POSCAR", "CONTCAR"):
         (path / name).write_text(geometry)
     (path / "OUTCAR").write_text(
-        "Iteration 1( 1)\nEDIFF is reached\nTOTAL-FORCE\n---\n0 0 0 .04 0 0\n\nreached required accuracy\nGeneral timing and accounting informations\n"
+        "Iteration 1( 1)\nEDIFF is reached\nTOTAL-FORCE\n---\n0 0 0 .04 0 0\n\n"
+        "FREE ENERGIE OF THE ION-ELECTRON SYSTEM (eV)\n"
+        "free energy TOTEN = -11.0 eV\nenergy(sigma->0) = -10.5\n"
+        "reached required accuracy\nGeneral timing and accounting informations\n"
     )
     (path / "INCAR").write_text("NSW=800\nIBRION=2\nISTART=0\nICHARG=2\n")
     for name in ("KPOINTS", "POTCAR"):
@@ -954,6 +957,8 @@ def test_force_converged_dissociated_species_cannot_advance(project):
     (path / "OUTCAR").write_text(
         "Iteration 1( 1)\nEDIFF is reached\nTOTAL-FORCE\n---\n"
         "0 0 5 .01 0 0\n0 0 8.594 0 .01 0\n\n"
+        "FREE ENERGIE OF THE ION-ELECTRON SYSTEM (eV)\n"
+        "free energy TOTEN = -11.0 eV\nenergy(sigma->0) = -10.5\n"
         "reached required accuracy\nGeneral timing and accounting informations\n"
     )
     spec = {**args["scientific_spec"], "bonds": [

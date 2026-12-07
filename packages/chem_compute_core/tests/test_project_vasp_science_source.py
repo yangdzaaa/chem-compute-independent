@@ -91,7 +91,7 @@ def science_source_case(request, project, monkeypatch):
     payloads = {
         "OUTCAR": (original / "OUTCAR")
         .read_bytes()
-        .replace(b"TOTAL-FORCE", b"energy(sigma->0) = -10.5\nTOTAL-FORCE"),
+        .replace(b"0 0 0 .04", b"0.1 0 0 .04"),
         "CONTCAR": final_geometry,
     }
     if layout == "full":
@@ -216,6 +216,29 @@ def test_public_assessment_revalidates_declared_model_in_prepared_task(project):
     (source / "KPOINTS").write_text("different sampling\n")
     changed_input = _public(case, "vasp_assess", request)
     assert changed_input["blockers"] == ["assessed_scientific_input_changed"]
+
+
+def test_mismatched_collected_force_geometry_cannot_advance(science_source_case, monkeypatch):
+    case = science_source_case
+    case.payloads["OUTCAR"] = case.payloads["OUTCAR"].replace(
+        b"0.1 0 0 .04", b"3.1 0 0 .04"
+    )
+    _collect(case, monkeypatch)
+    request = {key: case.arguments[key] for key in ("project_root", "task_id")}
+    assessment = _public(case, "vasp_assess", request | {"execute": True})
+    assert assessment["status"] == "blocked", assessment
+    assert assessment["blockers"] == ["relaxation_final_force_geometry_mismatch"]
+    assert assessment["scientific_qualification_passed"] is False
+
+    next_task_id = "mismatched-static-next"
+    result = _public(case, "advance", request | {"execute": True, "new_task_id": next_task_id})
+    assert result["status"] == "blocked", result
+    assert result["blockers"] == assessment["blockers"]
+    assert result["submission_performed"] is False
+
+    from project_tasks import latest_task
+
+    assert not latest_task(request | {"task_id": next_task_id})
 
 
 def test_public_collected_source_reaches_actual_assessment_and_continuation(

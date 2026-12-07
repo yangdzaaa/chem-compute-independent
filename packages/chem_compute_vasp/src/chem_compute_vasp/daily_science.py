@@ -114,7 +114,9 @@ def _read_single_vasp(source: Any) -> Any:
     return atoms
 
 
-def compare_geometry_text(reference: str, current: str, spec: dict[str, Any]) -> dict[str, Any]:
+def compare_geometry_text(
+    reference: str, current: str, spec: dict[str, Any], *, allow_cell_change: bool = False
+) -> dict[str, Any]:
     import numpy as np
     from ase.geometry import find_mic
 
@@ -125,12 +127,15 @@ def compare_geometry_text(reference: str, current: str, spec: dict[str, Any]) ->
         blockers.append("selective_dynamics_mask_changed")
     if parent.get_chemical_symbols() != atoms.get_chemical_symbols():
         return {"blockers": ["structure_species_or_order_changed"]}
-    if not np.allclose(
+    if not allow_cell_change and not np.allclose(
         parent.cell, atoms.cell, atol=float(spec.get("cell_tolerance_ang", 1e-8)), rtol=0
     ):
         return {"blockers": ["structure_cell_changed"]}
     if not np.isfinite(atoms.positions).all() or not np.isfinite(parent.positions).all():
         return {"blockers": ["structure_coordinates_nonfinite"]}
+    if allow_cell_change:
+        # VASP selective dynamics flags refer to direct coordinates.
+        parent.set_cell(atoms.cell, scale_atoms=True, apply_constraint=False)
     delta, _ = find_mic(  # type: ignore[no-untyped-call]
         atoms.positions - parent.positions, parent.cell, pbc=True
     )
@@ -261,6 +266,63 @@ def electronic_and_modes(path: Path) -> dict[str, Any]:
     return result
 
 
+def _check_relaxation_geometry(
+    step: dict[str, Any], original: str, final: str, *, allow_cell_change: bool
+) -> list[str]:
+    import numpy as np
+    from ase.geometry import find_mic
+
+    atoms = _read_single_vasp(io.StringIO(final))
+    inputs = _read_single_vasp(io.StringIO(original))
+    blockers = []
+    # Native OUTCAR prints force positions to five decimal places in angstroms.
+    tolerance = 2e-5
+    step["position_tolerance_ang"] = tolerance
+    input_cell = step.get("input_cell_ang")
+    if input_cell is None:
+        step["input_cell_matches"] = None
+    else:
+        step["input_cell_matches"] = bool(np.allclose(input_cell, inputs.cell, atol=tolerance, rtol=0))
+        if not step["input_cell_matches"]:
+            blockers.append("relaxation_outcar_input_cell_mismatch")
+    input_positions = step.pop("input_positions_direct")
+    step["input_geometry_matches"] = None
+    if input_positions is not None:
+        if len(input_positions) != len(inputs):
+            blockers.append("relaxation_outcar_input_geometry_incomplete")
+        else:
+            _, initial_distances = find_mic(  # type: ignore[no-untyped-call]
+                np.asarray(input_positions) @ inputs.cell - inputs.positions,
+                inputs.cell,
+                pbc=True,
+            )
+            step["input_geometry_matches"] = bool(np.max(initial_distances) <= tolerance)
+            if not step["input_geometry_matches"]:
+                blockers.append("relaxation_outcar_input_geometry_mismatch")
+    cell = step.get("cell_ang")
+    if cell is None:
+        step["cell_source"] = "CONTCAR"
+    else:
+        step["cell_source"] = "OUTCAR"
+        if not np.allclose(cell, atoms.cell, atol=tolerance, rtol=0):
+            blockers.append("relaxation_final_force_cell_mismatch")
+    if allow_cell_change and (cell is None or not step["cell_from_force_iteration"]):
+        blockers.append("relaxation_final_outcar_cell_missing")
+
+    positions = step.pop("positions_ang")
+    if len(positions) != len(atoms) or not np.isfinite(atoms.positions).all():
+        return [*blockers, "relaxation_final_force_geometry_unavailable"]
+    _, distances = find_mic(  # type: ignore[no-untyped-call]
+        np.asarray(positions) - atoms.positions, atoms.cell, pbc=True
+    )
+    atom_index = int(np.argmax(distances))
+    step["max_position_delta_ang"] = float(distances[atom_index])
+    step["max_position_delta_atom_1based"] = atom_index + 1
+    if distances[atom_index] > tolerance:
+        blockers.append("relaxation_final_force_geometry_mismatch")
+    return blockers
+
+
 def assess_directory(
     directory: Path,
     spec: dict[str, Any],
@@ -286,8 +348,18 @@ def assess_directory(
     if spec.get("frozen_parent_path"):
         inputs.append(Path(spec["frozen_parent_path"]))
     hashes = {str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in inputs}
-    geometry = compare_geometry_text(reference.read_text(), current.read_text(), spec)
-    summary = stream_outcar_summary(directory / "OUTCAR", poscar_path=inputs_directory / "POSCAR")
+    original_poscar = inputs_directory / "POSCAR"
+    final = current.read_text()
+    # ISIF 3 through 8 permit changes to cell shape or volume.
+    allow_cell_change = stage == "relax" and incar_values(
+        (inputs_directory / "INCAR").read_text()
+    ).get("ISIF") in {"3", "4", "5", "6", "7", "8"}
+    geometry = compare_geometry_text(
+        reference.read_text(), final, spec, allow_cell_change=allow_cell_change
+    )
+    summary = stream_outcar_summary(
+        directory / "OUTCAR", poscar_path=original_poscar, capture_relaxation_step=stage == "relax"
+    )
     electronic = electronic_and_modes(directory / "OUTCAR")
     blockers = list(geometry["blockers"])
     xml_path = directory / "vasprun.xml"
@@ -295,6 +367,7 @@ def assess_directory(
     if type(require_xml) is not bool:
         raise ValueError("require_vasprun_xml_must_be_boolean")
     xml = {"status": "missing", "required": require_xml}
+    parsed_xml = None
     if xml_path.is_symlink() or (xml_path.exists() and not xml_path.is_file()):
         xml["status"] = "invalid"
         blockers.append("vasprun_xml_not_regular_file")
@@ -334,15 +407,42 @@ def assess_directory(
         if not math.isfinite(threshold) or threshold <= 0:
             raise ValueError("force_threshold_invalid")
         force = summary["active_max_force_ev_per_ang"]
-        if not any(any(row) for row in poscar_free_mask(inputs_directory / "POSCAR")):
+        step = summary["final_ionic_step"]
+        if not any(any(row) for row in poscar_free_mask(original_poscar)):
             blockers.append("relaxation_has_no_active_degrees_of_freedom")
         if (
             force is None
             or force > threshold
-            or not summary["reached_required_accuracy"]
+            or not step.get("ionic_accuracy_reached")
             or not summary["latest_force_block_complete"]
         ):
             blockers.append("ionic_or_active_force_not_converged")
+        if not step.get("force_table_complete") or not step.get("force_table_is_final"):
+            step.pop("positions_ang", None)
+            step.pop("input_positions_direct", None)
+            blockers.append("relaxation_final_ionic_step_incomplete")
+        else:
+            blockers.extend(
+                _check_relaxation_geometry(
+                    step, original_poscar.read_text(), final, allow_cell_change=allow_cell_change
+                )
+            )
+            energies = step["energies_ev"]
+            energy = energies.get("free_energy_ev")
+            if step["energy_footer_count"] != 1 or energy is None:
+                blockers.append("relaxation_final_ionic_energy_unverified")
+            elif energy != summary["free_energy_ev"] or (
+                energies.get("energy_sigma0_ev") != electronic["energy_sigma0_ev"]
+            ):
+                blockers.append("relaxation_final_outcar_energy_mismatch")
+            if parsed_xml is not None and xml["status"] == "complete":
+                xml_energy = parsed_xml["free_energy_ev"]
+                if step["ionic_iteration"] != parsed_xml["calculation_count"]:
+                    blockers.append("relaxation_vasprun_ionic_step_mismatch")
+                if xml_energy is None:
+                    blockers.append("relaxation_final_vasprun_energy_missing")
+                elif energy is not None and not math.isclose(xml_energy, energy, abs_tol=1e-5, rel_tol=0):
+                    blockers.append("relaxation_final_vasprun_energy_mismatch")
     thermochemistry = None
     if stage == "frequency":
         values = incar_values((inputs_directory / "INCAR").read_text())

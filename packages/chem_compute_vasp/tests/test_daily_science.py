@@ -65,12 +65,14 @@ def outcar(*, cycles=1, imaginary=False, unconverged=False):
         if not unconverged:
             lines += ["aborting loop because EDIFF is reached"]
     lines += [
-        "energy(sigma->0) = -10.5",
         "TOTAL-FORCE (eV/Angst)",
         "---",
         "0 0 0 .8 0 0",
         "1 0 0 .04 0 0",
         "",
+        "FREE ENERGIE OF THE ION-ELECTRON SYSTEM (eV)",
+        "free energy TOTEN = -11.0 eV",
+        "energy(sigma->0) = -10.5",
         "reached required accuracy",
     ]
     if cycles > 1:
@@ -98,16 +100,129 @@ def test_active_force_and_chemical_identity_are_independent(tmp_path):
     assert "chemical_bond_changed:1:2" in assess_directory(root, spec())["blockers"]
 
 
+def test_relaxation_blocks_force_table_for_different_geometry(tmp_path):
+    root = directory(tmp_path)
+    log = root / "OUTCAR"
+    log.write_text(log.read_text().replace("0 0 0 .8 0 0", "3 0 0 .8 0 0"))
+
+    result = assess_directory(root, spec())
+
+    assert result["status"] == "blocked", result
+    assert "relaxation_final_force_geometry_mismatch" in result["blockers"]
+    step = result["summary"]["final_ionic_step"]
+    assert step["max_position_delta_atom_1based"] == 1
+    assert step["max_position_delta_ang"] == pytest.approx(3)
+
+
+@pytest.mark.parametrize(
+    ("mutation", "blocker"),
+    [
+        ("swap_positions", "relaxation_final_force_geometry_mismatch"),
+        ("truncated_table", "relaxation_final_ionic_step_incomplete"),
+        ("new_electronic_cycle", "final_electronic_cycle_not_converged"),
+        ("new_cycle_with_old_forces", "relaxation_final_ionic_step_incomplete"),
+        ("missing_ionic_energy", "relaxation_final_ionic_energy_unverified"),
+        ("foreign_outcar_energy", "relaxation_final_outcar_energy_mismatch"),
+    ],
+)
+def test_relaxation_checks_the_last_ionic_step(tmp_path, mutation, blocker):
+    root = directory(tmp_path)
+    log = root / "OUTCAR"
+    original = log.read_text()
+    if mutation == "swap_positions":
+        modified = original.replace("0 0 0 .8 0 0\n1 0 0 .04 0 0", "1 0 0 .8 0 0\n0 0 0 .04 0 0")
+    elif mutation == "truncated_table":
+        modified = original + "Iteration 2( 1)\nTOTAL-FORCE\n---\n0 0 0 .01 0 0\n"
+    elif mutation == "new_electronic_cycle":
+        modified = original.replace(
+            "TOTAL-FORCE", "Iteration 2( 1)\nNELM reached\nTOTAL-FORCE"
+        )
+    elif mutation == "new_cycle_with_old_forces":
+        modified = original + "Iteration 2( 1)\nEDIFF is reached\nreached required accuracy\n"
+    elif mutation == "missing_ionic_energy":
+        modified = original.replace("FREE ENERGIE OF THE ION-ELECTRON SYSTEM (eV)\n", "")
+    else:
+        modified = original + "free energy TOTEN = -99.0 eV\n"
+    log.write_text(modified)
+
+    assert blocker in assess_directory(root, spec())["blockers"]
+
+
+def test_relaxation_accepts_periodic_geometry_and_declared_bond_breaking(tmp_path):
+    root = directory(tmp_path)
+    (root / "CONTCAR").write_text(structure(h=2.2))
+    log = root / "OUTCAR"
+    log.write_text(log.read_text().replace("1 0 0 .04", "12.200001 0 0 .04"))
+
+    result = assess_directory(root, {**spec(), "bonds": [], "hydrogen_owners": []})
+    assert result["status"] == "accepted", result
+    assert result["summary"]["final_ionic_step"]["max_position_delta_ang"] < 2e-5
+    assert "chemical_bond_changed:1:2" in assess_directory(root, spec())["blockers"]
+
+
+@pytest.mark.parametrize(
+    ("force_cell_x", "blocker"),
+    [(11, None), (10, "relaxation_final_force_cell_mismatch")],
+)
+def test_relaxation_variable_triclinic_cell_matches_periodic_force_positions(
+    tmp_path, force_cell_x, blocker
+):
+    root = directory(tmp_path)
+    (root / "INCAR").write_text("ISIF = 3\nIBRION = 2\n")
+    initial = structure().replace("0 10 0\n", "2 10 0\n")
+    (root / "POSCAR").write_text(initial)
+    (root / "CONTCAR").write_text(initial.replace("10 0 0\n", "11 0 0\n", 1))
+    log = root / "OUTCAR"
+    lattice = "direct lattice vectors                 reciprocal lattice vectors\n"
+    log.write_text(
+        lattice + "10 0 0\n2 10 0\n0 0 10\n"
+        + log.read_text().replace("TOTAL-FORCE", lattice + f"{force_cell_x} 0 0\n2 10 0\n0 0 10\nTOTAL-FORCE")
+        .replace("1 0 0 .04", "3 10 0 .04")
+    )
+
+    result = assess_directory(root, spec())
+    assert result["blockers"] == ([] if blocker is None else [blocker])
+
+
+def test_relaxation_blocks_motion_of_a_fixed_atom_in_matching_outputs(tmp_path):
+    root = directory(tmp_path)
+    (root / "CONTCAR").write_text(structure(support=0.1))
+    log = root / "OUTCAR"
+    log.write_text(log.read_text().replace("0 0 0 .8", "0.1 0 0 .8"))
+
+    assert assess_directory(root, spec())["blockers"] == ["frozen_parent_coordinates_changed"]
+
+
+def test_relaxation_rejects_outcar_with_different_initial_geometry(tmp_path):
+    root = directory(tmp_path)
+    log = root / "OUTCAR"
+    log.write_text(
+        "position of ions in fractional coordinates (direct lattice)\n"
+        "0 0 0\n0.4 0 0\n\n" + log.read_text()
+    )
+
+    result = assess_directory(root, spec())
+    assert result["blockers"] == ["relaxation_outcar_input_geometry_mismatch"]
+    assert result["summary"]["final_ionic_step"]["input_geometry_matches"] is False
+
+
 def test_relaxation_xml_integrity_is_independent_of_outcar_convergence(tmp_path):
     root = directory(tmp_path)
     profile = {**spec(), "require_vasprun_xml": True}
     assert assess_directory(root, profile)["blockers"] == ["vasprun_xml_required"]
 
     xml = root / "vasprun.xml"
-    xml.write_text("<modeling><calculation/></modeling>", encoding="utf-8")
+    calculation = '<calculation><energy><i name="e_fr_energy">-11.0</i></energy></calculation>'
+    xml.write_text(f"<modeling>{calculation}</modeling>", encoding="utf-8")
     qualified = assess_directory(root, profile)
     assert qualified["status"] == "accepted"
     assert qualified["vasprun_xml"]["status"] == "complete"
+
+    xml.write_text(f"<modeling>{calculation.replace('-11.0', '-21.0')}</modeling>", encoding="utf-8")
+    assert assess_directory(root, profile)["blockers"] == ["relaxation_final_vasprun_energy_mismatch"]
+
+    xml.write_text(f"<modeling>{calculation * 2}</modeling>", encoding="utf-8")
+    assert assess_directory(root, profile)["blockers"] == ["relaxation_vasprun_ionic_step_mismatch"]
 
     xml.write_text("<modeling><calculation/>", encoding="utf-8")
     blocked = assess_directory(root, profile)
