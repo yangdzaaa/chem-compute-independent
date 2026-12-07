@@ -430,34 +430,50 @@ def _activate(root: Path, release: Path, python: Path) -> dict:
             message="release_verification_failed",
         )
     previous = _read_state(path, missing_ok=True)
-    if previous.get("current") == {
-        "release": verification["release"],
-        "python": str(python.absolute()),
-    }:
-        return _success_state(previous)
     current = {"release": verification["release"], "python": str(python.absolute())}
-    state = {
-        "version": "chem.compute.active-release.v1",
-        "current": current,
-        "previous": previous.get("current"),
-    }
     launcher = root / "launch_active.py"
-    source = """from pathlib import Path
+    launcher_header = """from pathlib import Path
 import json, os, sys
 root=Path(__file__).resolve().parent
 state=json.loads((root/"active-release.json").read_text(encoding="utf-8"))["current"]
 python=Path(state["python"])
 launch=Path(state["release"])/"launch.py"
-os.execv(str(python),[str(python),"-I",str(launch),*sys.argv[1:]])
 """
+    legacy_source = launcher_header + 'os.execv(str(python),[str(python),"-I",str(launch),*sys.argv[1:]])\n'
+    source = legacy_source
+    if os.name == "nt":
+        # subprocess quotes Windows arguments and keeps the launcher attached to stdio.
+        source = launcher_header + (
+            'import subprocess\n'
+            'args = [str(python), "-I", str(launch), *sys.argv[1:]]\n'
+            'raise SystemExit(subprocess.run(args, check=False).returncode)\n'
+        )
     if not launcher.exists():
         with launcher.open("x", encoding="utf-8") as handle:
             handle.write(source)
-    elif launcher.read_text(encoding="utf-8") != source:
-        raise _manager_failure(
-            "active_launcher_modified",
-            "恢复 manager launch_active.py, 或使用新的隔离 manager root.",
-        )
+    else:
+        installed_source = launcher.read_text(encoding="utf-8")
+        if installed_source != source:
+            if installed_source != legacy_source:
+                raise _manager_failure(
+                    "active_launcher_modified",
+                    "恢复 manager launch_active.py, 或使用新的隔离 manager root.",
+                )
+            fd, name = tempfile.mkstemp(prefix=".launcher-", dir=root)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(source)
+                os.replace(name, launcher)
+            finally:
+                Path(name).unlink(missing_ok=True)
+
+    if previous.get("current") == current:
+        return _success_state(previous)
+    state = {
+        "version": "chem.compute.active-release.v1",
+        "current": current,
+        "previous": previous.get("current"),
+    }
     fd, name = tempfile.mkstemp(prefix=".activate-", dir=root)
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         json.dump(state, handle, indent=2)
