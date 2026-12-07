@@ -1,0 +1,12 @@
+{
+  "profile_id": "method.vasp.si-static-validation",
+  "version": "1",
+  "engine_family": "vasp",
+  "stage": "static",
+  "species": ["Si"],
+  "required_incar": {"ENCUT": "350", "IBRION": "-1", "NSW": "0"},
+  "require_vasprun_xml": true,
+  "energy_field": "energy_sigma0_ev",
+  "energy_unit": "eV",
+  "basis": "Two-atom silicon static validation input replayed under VASP 6.2.1."
+}

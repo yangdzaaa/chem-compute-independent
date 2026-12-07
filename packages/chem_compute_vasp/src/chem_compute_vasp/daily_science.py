@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import math
 import re
+from importlib.resources import files
 from pathlib import Path
 from typing import Any
 
@@ -323,6 +325,16 @@ def _check_relaxation_geometry(
     return blockers
 
 
+def resolve_scientific_method(spec: dict[str, Any]) -> dict[str, Any] | None:
+    if spec.get("method_profile") != "method.vasp.si-static-validation":
+        return None
+    data = files("chem_compute_vasp").joinpath("si_static_validation_v1.json").read_bytes()
+    profile = json.loads(data)
+    if spec["method_version"] != profile["version"]:
+        raise ValueError("scientific_method_version_unavailable")
+    return {**profile, "sha256": hashlib.sha256(data).hexdigest()}
+
+
 def assess_directory(
     directory: Path,
     spec: dict[str, Any],
@@ -334,6 +346,7 @@ def assess_directory(
         raise ValueError("scientific_stage_invalid")
     if not spec.get("method_profile") or not spec.get("method_version"):
         raise ValueError("explicit_method_profile_and_version_required")
+    method = resolve_scientific_method(spec)
     inputs_directory = input_directory if input_directory is not None else directory
     for name, root in (
         ("POSCAR", inputs_directory),
@@ -350,10 +363,9 @@ def assess_directory(
     hashes = {str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in inputs}
     original_poscar = inputs_directory / "POSCAR"
     final = current.read_text()
+    values = incar_values((inputs_directory / "INCAR").read_text())
     # ISIF 3 through 8 permit changes to cell shape or volume.
-    allow_cell_change = stage == "relax" and incar_values(
-        (inputs_directory / "INCAR").read_text()
-    ).get("ISIF") in {"3", "4", "5", "6", "7", "8"}
+    allow_cell_change = stage == "relax" and values.get("ISIF") in {"3", "4", "5", "6", "7", "8"}
     geometry = compare_geometry_text(
         reference.read_text(), final, spec, allow_cell_change=allow_cell_change
     )
@@ -362,10 +374,21 @@ def assess_directory(
     )
     electronic = electronic_and_modes(directory / "OUTCAR")
     blockers = list(geometry["blockers"])
+    if method:
+        if stage != method["stage"]:
+            blockers.append("scientific_method_stage_mismatch")
+        atoms = _read_single_vasp(original_poscar)
+        if sorted(set(atoms.get_chemical_symbols())) != method["species"]:
+            blockers.append("scientific_method_species_mismatch")
+        for tag, expected in method["required_incar"].items():
+            if _finite_outcar_energy_number(values.get(tag, "")) != float(expected):
+                blockers.append("scientific_method_incar_mismatch:" + tag)
     xml_path = directory / "vasprun.xml"
     require_xml = spec.get("require_vasprun_xml", False)
     if type(require_xml) is not bool:
         raise ValueError("require_vasprun_xml_must_be_boolean")
+    if method and method["require_vasprun_xml"]:
+        require_xml = True
     xml = {"status": "missing", "required": require_xml}
     parsed_xml = None
     if xml_path.is_symlink() or (xml_path.exists() and not xml_path.is_file()):
@@ -445,7 +468,6 @@ def assess_directory(
                     blockers.append("relaxation_final_vasprun_energy_mismatch")
     thermochemistry = None
     if stage == "frequency":
-        values = incar_values((inputs_directory / "INCAR").read_text())
         if values.get("IBRION") != "5":
             blockers.append("local_frequency_requires_ibrion_5")
         mask = poscar_free_mask(inputs_directory / "POSCAR")
@@ -504,6 +526,7 @@ def assess_directory(
         "stage": stage,
         "method_profile": spec["method_profile"],
         "method_version": spec["method_version"],
+        **({"applied_method": method} if method else {}),
         "geometry": geometry,
         "summary": summary,
         "electronic": electronic,

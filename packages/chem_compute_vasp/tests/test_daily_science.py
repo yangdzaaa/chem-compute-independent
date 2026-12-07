@@ -326,6 +326,28 @@ def test_scientific_checks_require_versioned_profile(tmp_path: Path):
         assess_directory(directory(tmp_path), {})
 
 
+def test_packaged_si_profile_checks_actual_input_and_requires_xml(tmp_path):
+    root = directory(tmp_path)
+    method = {"method_profile": "method.vasp.si-static-validation", "method_version": "1"}
+    incar = root / "INCAR"
+    incar.write_text("ENCUT = 350.0\nIBRION = -1\nNSW = 0\n")
+    poscar = root / "POSCAR"
+    poscar.write_text(structure().replace("O H\n1 1", "Si\n2"))
+    missing = assess_directory(root, method, stage="static")
+    assert missing["blockers"] == ["vasprun_xml_required"]
+    (root / "vasprun.xml").write_text("<modeling><calculation/></modeling>")
+    applied = assess_directory(root, method, stage="static")
+    assert applied["status"] == "accepted"
+    assert len(applied["applied_method"]["sha256"]) == 64
+
+    poscar.write_text(structure())
+    incar.write_text(incar.read_text().replace("350.0", "300"))
+    changed = assess_directory(root, method, stage="static")
+    assert changed["blockers"] == [
+        "scientific_method_incar_mismatch:ENCUT", "scientific_method_species_mismatch",
+    ]
+
+
 @pytest.mark.parametrize("stage", ["static", "frequency"])
 @pytest.mark.parametrize(
     "token",

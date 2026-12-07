@@ -733,7 +733,7 @@ class _ProjectVaspActions:
         return result
 
     def assess_source(self, values, record, *, required_inputs=("INCAR", "POSCAR")):
-        from chem_compute_vasp.daily_science import assess_directory
+        from chem_compute_vasp.daily_science import assess_directory, resolve_scientific_method
         from chem_compute_vasp.model_identity import (
             MODEL_REQUIRED_INPUT_NAMES,
             bind_model_identity,
@@ -748,6 +748,9 @@ class _ProjectVaspActions:
         context = configured_authorization_context(values)
         project = Path(context["project_root"])
         spec = dict(values.get("scientific_spec") or {})
+        method = resolve_scientific_method(spec)
+        if method and method["require_vasprun_xml"]:
+            values = {**values, "scientific_spec": {**spec, "require_vasprun_xml": True}}
         model_identity = (record or {}).get("model_identity")
         if normalize_model_identity_spec(spec) is not None or model_identity is not None:
             if model_identity is None:
