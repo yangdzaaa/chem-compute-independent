@@ -11,8 +11,9 @@ from pathlib import Path, PurePosixPath
 
 from chem_compute_gaussian.daily_inputs import _input_checks as _input_checks
 from chem_compute_gaussian.daily_inputs import _memory_mb as _memory_mb
+from chem_compute_ops.project_authorization_scope import is_unlimited_slurm_time
 from chem_mcp_shared import JsonDict, fetch_remote_file_snapshot, run_remote_process
-from daily_execution import submit_daily_script
+from daily_execution import resolve_partition_walltime, submit_daily_script
 
 from servers import gaussian, remote_cluster
 from servers.authorization import (
@@ -61,9 +62,10 @@ def daily_gaussian_request_blockers(arguments: JsonDict) -> list[str]:
         or resources["ntasks"] < 1
     ):
         blockers.append("explicit_ntasks_required")
-    if not re.fullmatch(
-        r"\d+:\d{2}:\d{2}", str(resources.get("walltime") or "")
-    ) or not parse_walltime_seconds(str(resources.get("walltime") or "")):
+    walltime = str(resources.get("walltime") or "").strip()
+    if walltime and not is_unlimited_slurm_time(walltime) and (
+        not re.fullmatch(r"\d+:\d{2}:\d{2}", walltime) or not parse_walltime_seconds(walltime)
+    ):
         blockers.append("explicit_walltime_required")
     if not _memory_mb(str(resources.get("mem") or "")):
         blockers.append("explicit_memory_required")
@@ -105,6 +107,17 @@ def daily_gaussian_submit(arguments: JsonDict) -> JsonDict:
     blockers.extend(daily_gaussian_request_blockers(arguments))
     if blockers:
         return result
+    walltime = str(resources.get("walltime") or "").strip()
+    if not walltime:
+        resolved, details, error = resolve_partition_walltime(
+            arguments, target, str(resources["partition"]), executor=run_remote_process,
+        )
+        result["partition_limits"] = details
+        if resolved is None:
+            blockers.append(error or "partition_limits_unavailable")
+            return result
+        walltime = resolved
+    resources["walltime"] = "UNLIMITED" if is_unlimited_slurm_time(walltime) else walltime
     log_name = Path(name).stem + ".log"
     if not dry_run:
         if arguments.get("project_lease_path"):
@@ -183,7 +196,8 @@ def daily_gaussian_submit(arguments: JsonDict) -> JsonDict:
         mem=f"{_memory_mb(str(resources['mem']))}M",
         scratch_root=workdir + "/.scratch",
     )
-    script = script.replace("#SBATCH --exclusive\n", f"#SBATCH --time={resources['walltime']}\n")
+    scheduler_time = "0" if resources["walltime"] == "UNLIMITED" else resources["walltime"]
+    script = script.replace("#SBATCH --exclusive\n", f"#SBATCH --time={scheduler_time}\n")
     script = script.replace(
         "set -euo pipefail",
         "set -euo pipefail\nset -o noclobber" + (f"\nmodule load {module}" if module else ""),

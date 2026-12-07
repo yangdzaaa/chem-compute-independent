@@ -11,7 +11,7 @@ def _project_lease(
     *,
     gpu_limit: int | None = 1,
     max_cpus: int = 8,
-    max_walltime_minutes: int = 60,
+    max_walltime_minutes: int | None = 60,
     gpu_limit_text: bool = False,
 ):
     from tools.mcp.servers import authorization
@@ -39,14 +39,15 @@ def _project_lease(
                 if gpu_limit is not None
                 else "max_nodes=1 max_ntasks=64 max_mem=8G"
             ),
-            "walltime_budget": f"max_walltime={max_walltime_minutes // 60:02}:00:00",
+            "walltime_budget": ("UNLIMITED" if max_walltime_minutes is None
+                                else f"max_walltime={max_walltime_minutes // 60:02}:00:00"),
             **(
                 {
                     "resource_limits": {
                         "max_nodes": 1,
                         "max_cpus": max_cpus,
                         "max_gpus": gpu_limit,
-                        "max_walltime_minutes": max_walltime_minutes,
+                        **({"max_walltime_minutes": max_walltime_minutes} if max_walltime_minutes is not None else {}),
                         "max_storage_gb": 0,
                     }
                 }
@@ -62,6 +63,17 @@ def _project_lease(
         "project_lease_path": lease["lease_path"],
     }
     return authorization, lease, context
+
+
+def test_unlimited_project_lease_keeps_structured_cpu_and_gpu_caps(tmp_path, monkeypatch):
+    authorization, _, context = _project_lease(tmp_path, monkeypatch, max_walltime_minutes=None)
+    scope = {"target": "test-cluster", "engine": "vasp", "operation": "submit",
+             "remote_paths": ["/scratch/project/task-1"]}
+    resources = {"nodes": 1, "ntasks": 8, "gpus": 1, "walltime": "UNLIMITED"}
+    for value, blockers in [(resources, []), ({**resources, "ntasks": 9}, ["authorization_resource_budget_exceeded"])]:
+        checked = authorization.validate_project_lease_scope(context, **scope, resources=value)
+        assert checked["blockers"] == blockers
+        assert checked["resource_scope"]["limits"]["walltime_seconds"] is None
 
 
 def test_project_lease_checks_resources_and_remote_paths_before_append(tmp_path, monkeypatch):

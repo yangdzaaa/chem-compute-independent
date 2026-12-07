@@ -70,7 +70,7 @@ def test_assess_walltime_budget_flags_only_insufficient_remaining_time() -> None
     ("job", "tail", "reason"),
     [
         ({"JobState": "COMPLETED", "TimeLimit": "01:00:00", "RunTime": "00:59:00"}, "LOOP: cpu time 8: real time 8", "job_not_running"),
-        ({"JobState": "RUNNING", "TimeLimit": "UNLIMITED", "RunTime": "00:10:00"}, "LOOP: cpu time 8: real time 8", "finite_slurm_time_unavailable"),
+        ({"JobState": "RUNNING", "RunTime": "00:10:00"}, "LOOP: cpu time 8: real time 8", "finite_slurm_time_unavailable"),
         ({"JobState": "RUNNING", "TimeLimit": "01:00:00", "RunTime": "00:10:00"}, "DAV: 1", "outcar_loop_timing_unavailable"),
     ],
 )
@@ -79,6 +79,12 @@ def test_assess_walltime_budget_returns_unknown_without_required_evidence(
 ) -> None:
     result = assess_walltime_budget(job, tail)
     assert result == {"status": "unknown", "reason": reason}
+
+
+def test_observed_unlimited_time_is_not_a_missing_limit() -> None:
+    assert assess_walltime_budget({"JobState": "RUNNING", "TimeLimit": "UNLIMITED"}, "") == {
+        "status": "unlimited", "reason": "slurm_time_limit_unlimited", "remaining_seconds": None,
+    }
 
 
 def test_assess_walltime_budget_rejects_unbounded_loop_count() -> None:

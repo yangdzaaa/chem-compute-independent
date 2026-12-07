@@ -14,6 +14,8 @@ from typing import Any
 import yaml
 from chem_compute_core.runtime_support import JsonDict, optional_string
 
+from chem_compute_ops.project_authorization_scope import is_unlimited_slurm_time
+
 
 def record_project_execution(arguments: JsonDict) -> JsonDict:
     from chem_compute_ops.project_authorization import (
@@ -238,7 +240,11 @@ def _ssh_submit_command_blockers(
                 working_dir_bound = True
             expected = workdir if field == "workdir" else resources.get(field)
             if field == "walltime":
-                matches = parse_walltime_seconds(value) == parse_walltime_seconds(expected)
+                if is_unlimited_slurm_time(expected):
+                    matches = is_unlimited_slurm_time(value)
+                else:
+                    seconds = parse_walltime_seconds(value)
+                    matches = bool(seconds) and seconds == parse_walltime_seconds(expected)
             elif field == "mem":
                 matches = parse_resource_memory_mb(value) == parse_resource_memory_mb(expected)
             elif field == "exclude_nodes":
@@ -304,7 +310,7 @@ def _ssh_fallback_receipt_fields(arguments: JsonDict) -> tuple[JsonDict, list[st
         or positive_int(resources.get("ntasks")) is None
         or not isinstance(resources.get("walltime"), str)
         or (not parse_walltime_seconds(resources.get("walltime"))
-            and str(resources.get("walltime")).strip().upper() != "UNLIMITED")
+            and not is_unlimited_slurm_time(resources.get("walltime")))
     ):
         blockers.append("authorization_resource_scope_missing")
     if not command_hash or not re.fullmatch(r"[a-f0-9]{64}", command_hash):

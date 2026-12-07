@@ -19,6 +19,7 @@ def receipt(command="sbatch --parsable do.pbs"):
 
 @pytest.mark.parametrize("command", [
     "sbatch --parsable do.pbs",
+    "sbatch --parsable --time=0 do.pbs",
     "sbatch --parsable /owned/project/run/submit.sbatch",
     "ssh own-cluster 'cd /owned/project/run && sbatch --parsable do.pbs'",
 ])
@@ -32,6 +33,7 @@ def test_bound_site_script_submission_accepts_actual_receipt(command):
 @pytest.mark.parametrize("command", [
     "sbatch --parsable /other/run/do.pbs",
     "sbatch --ntasks=8 --parsable do.pbs",
+    "sbatch --time=invalid --parsable do.pbs",
     "sbatch do.pbs; rm -rf /owned/project/run",
 ])
 def test_bound_site_receipt_still_rejects_path_command_or_resource_drift(command):

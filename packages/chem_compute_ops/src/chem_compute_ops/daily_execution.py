@@ -27,6 +27,68 @@ _DAILY_EXECUTION_JOB_ID_RE = re.compile(r"^[0-9]+(?:_[0-9]+)?$")
 _DAILY_EXECUTION_TARGET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 
 
+def resolve_partition_walltime(
+    arguments: JsonDict, target: str, partition: str, *, executor: Callable[..., JsonDict]
+) -> tuple[str | None, JsonDict, str | None]:
+    """Resolve Slurm's effective default for an omitted walltime."""
+    fixture = arguments.get("fixture_partition_stdout")
+    if fixture is not None:
+        stdout = str(fixture)
+    else:
+        execution = executor(
+            target=target,
+            remote_command="scontrol show partition -o",
+            timeout_seconds=int(arguments.get("timeout_seconds") or 60),
+            tool_id="scontrol-partitions",
+            side_effect_level="P3_remote_probe",
+        )
+        if execution.get("status") != "completed":
+            return None, {"status": execution.get("status")}, "partition_limits_unavailable"
+        stdout = str(execution.get("stdout") or "")
+    requested = set(partition.split(","))
+    rows = {}
+    for line in stdout.splitlines():
+        fields = dict(re.findall(r"(?:^|\s)(PartitionName|DefaultTime|MaxTime)=(\S+)", line))
+        name = fields.get("PartitionName")
+        if name in requested and name is not None:
+            rows[name] = {"default_time": fields.get("DefaultTime"), "max_time": fields.get("MaxTime")}
+    if set(rows) != requested or any(None in row.values() for row in rows.values()):
+        return None, {"status": "unavailable", "partitions": rows}, "partition_limits_missing"
+    details = {"status": "unavailable", "partitions": rows}
+    effective_times: set[str] = set()
+    for row in rows.values():
+        default = str(row["default_time"]).upper()
+        maximum = str(row["max_time"]).upper()
+        effective = maximum if default == "NONE" else default
+        limit_seconds = _partition_time_seconds(maximum)
+        effective_seconds = _partition_time_seconds(effective)
+        if (
+            (maximum != "UNLIMITED" and limit_seconds is None)
+            or (effective != "UNLIMITED" and effective_seconds is None)
+            or (limit_seconds is not None and (
+                effective_seconds is None or effective_seconds > limit_seconds
+            ))
+        ):
+            return None, details, "partition_walltime_invalid"
+        if effective_seconds is not None:
+            hours, remainder = divmod(effective_seconds, 3600)
+            minutes, seconds = divmod(remainder, 60)
+            effective = f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+        effective_times.add(effective)
+    if len(effective_times) != 1:
+        return None, details, "partition_limits_conflicting"
+    walltime = effective_times.pop()
+    return walltime, {**details, "status": "resolved", "effective_walltime": walltime}, None
+
+
+def _partition_time_seconds(value: str) -> int | None:
+    match = re.fullmatch(r"(?:(\d+)-)?(\d+):([0-5]\d):([0-5]\d)", value)
+    if match is None:
+        return None
+    days, hours, minutes, seconds = (int(part or 0) for part in match.groups())
+    return (days * 86400 + hours * 3600 + minutes * 60 + seconds) or None
+
+
 def record_daily_execution(
     arguments: JsonDict | None = None,
     *,

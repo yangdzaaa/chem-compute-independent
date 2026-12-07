@@ -136,8 +136,11 @@ def evaluate_resource_scope(ticket: JsonDict, resources: JsonDict) -> JsonDict:
     text_nodes = parse_int_limit(budget_text, ["max_nodes", "nodes"])
     text_tasks = parse_int_limit(budget_text, ["max_ntasks", "ntasks", "tasks", "cores", "cpus"])
     text_gpus = parse_int_limit(budget_text, ["max_gpus", "gpus", "gpu"])
+    unlimited_authorized = str(ticket.get("walltime_budget") or "").strip().upper() == "UNLIMITED"
     text_walltime = (
-        parse_walltime_seconds(optional_string(ticket.get("walltime_budget")))
+        parse_walltime_limit_seconds(str(ticket.get("resource_budget") or ""))
+        if unlimited_authorized
+        else parse_walltime_seconds(optional_string(ticket.get("walltime_budget")))
         or parse_walltime_limit_seconds(budget_text)
     )
 
@@ -176,8 +179,7 @@ def evaluate_resource_scope(ticket: JsonDict, resources: JsonDict) -> JsonDict:
         blockers.append("authorization_gpu_budget_exceeded")
     if not gpu_valid:
         blockers.append("authorization_gpu_scope_invalid")
-    unlimited_requested = str(resources.get("walltime") or "").strip().upper() == "UNLIMITED"
-    unlimited_authorized = str(ticket.get("walltime_budget") or "").strip().upper() == "UNLIMITED"
+    unlimited_requested = is_unlimited_slurm_time(resources.get("walltime"))
     if unlimited_requested and limits["walltime_seconds"] is not None:
         blockers.append("authorization_walltime_budget_exceeded")
     elif (
@@ -295,6 +297,13 @@ def parse_walltime_limit_seconds(text: str) -> int | None:
         return int(hour_match.group(1)) * 3600
     return None
 
+
+
+def is_unlimited_slurm_time(value: object) -> bool:
+    return isinstance(value, str) and (
+        value.strip().upper() == "UNLIMITED"
+        or re.fullmatch(r"0+(?::00){0,2}", value.strip()) is not None
+    )
 
 
 def parse_walltime_seconds(value: str | None) -> int | None:

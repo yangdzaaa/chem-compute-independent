@@ -199,6 +199,14 @@ For active Slurm step usage, call `remote_scheduler` with `scheduler_command="ss
 
 ## Missing MCP Means Product Gap
 
+When the user authorizes jobs without a walltime cap, use
+`walltime_budget="UNLIMITED"` in the project lease. Keep applicable node, CPU,
+GPU and storage limits in `resource_limits` and omit `max_walltime_minutes`.
+Use `resources.walltime="UNLIMITED"` to request no limit explicitly. A review
+interval in the stop condition is a reminder. Slurm reads and MCP calls can
+still have their own operation timeouts. Read back the actual Slurm `TimeLimit`
+and continue monitoring the job for failure or stalled progress.
+
 For scheduler observations, inspect both the invocation status and the inner
 `completeness`. A partial queue cannot establish that an omitted job has ended or
 that no duplicate exists. Scope scheduler reads to the remote account and exact
