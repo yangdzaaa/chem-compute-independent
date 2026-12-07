@@ -212,12 +212,92 @@ def test_detached_worker_continues_real_enqueued_recipe_after_call_returns(
             break
         time.sleep(0.1)
     assert latest["workflow"]["status"] == "completed", latest
+    completion = latest["completion"]
+    assert completion["outcome"] == "completed_without_scientific_qualification"
+    assert completion["branches"][0]["plan_id"] == queued["plan_id"]
+    assert completion["resume"]["arguments"]["workflow_id"] == args["workflow_id"]
     receipt = ResearchPlanStore(project).read(queued["plan_id"])["latest_receipt"]
     assert receipt["status"] == "completed"
     assert [row["state"] for row in receipt["queue_tasks"]] == ["completed", "completed"]
     assert receipt["stage_receipts"][-1]["execution_performed"] is True
     assert latest["service_heartbeat"]["pid"] == started["pid"]
     assert latest["last_progress_at"] > 0
+
+
+def test_startup_recovers_started_but_not_create_only_or_stopped_workflows(
+    project, screening_arguments, monkeypatch
+):
+    import os
+
+    _fresh_server(monkeypatch)
+    import project_worker
+
+    args = {
+        "project_root": str(project), "action": "create", "execute": True,
+        "max_seconds": 60,
+        "recipe_batch": {
+            "recipe_id": screening_arguments["recipe_id"],
+            "shared_inputs": screening_arguments["recipe_inputs"], "items": [{}],
+        },
+    }
+    states = {}
+    for workflow_id in ("started", "paused", "only-created", "stopped", "expired"):
+        request = {**args, "workflow_id": workflow_id}
+        assert project_worker.workflow_control(request)["status"] == "created"
+        directory = project_worker.workflow_directory(request)
+        states[workflow_id] = directory
+        if workflow_id != "only-created":
+            (directory / "start-requested").touch()
+    (states["paused"] / "pause-local").touch()
+    (states["stopped"] / "stop").touch()
+    import json
+
+    checkpoint = states["expired"] / "state.json"
+    state = json.loads(checkpoint.read_text())
+    project_worker.atomic_json(checkpoint, {**state, "deadline": 0})
+    started = []
+
+    def restart(directory, **kwargs):
+        started.append(directory)
+        return {"status": "started", "pid": 1}
+
+    monkeypatch.setattr(project_worker, "_start_workflow", restart)
+    project_worker.recover_project_workflows(os.environ["CHEM_COMPUTE_EVIDENCE_ROOT"])
+    assert set(started) == {states["started"], states["paused"]}
+    assert (states["paused"] / "pause-local").is_file()
+
+
+def test_workflow_completion_reuses_existing_codex_delivery_receipt(project, monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    _fresh_server(monkeypatch)
+    from project_worker import _record_workflow_completion, workflow_directory
+
+    directory = workflow_directory({"project_root": str(project), "workflow_id": "notify"})
+    directory.mkdir(parents=True)
+    deliveries = []
+
+    def send(arguments, **kwargs):
+        deliveries.append(arguments)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("project_monitor_delivery.subprocess.run", send)
+    state = {
+        "project_root": str(project), "created_at": 1, "status": "completed",
+        "codex_wakeup": {"enabled": True, "thread_id": "fixture-thread", "cli_path": "codex"},
+        "branches": [{"status": "completed", "plan_id": "research-plan.fixture"}],
+    }
+    _record_workflow_completion(directory, state)
+    first = json.loads((directory / "completion.json").read_text())
+    # Simulate interruption after the transport receipt is durable.
+    (directory / "completion.json").unlink()
+    _record_workflow_completion(directory, state)
+    second = json.loads((directory / "completion.json").read_text())
+    assert first["event_id"] == second["event_id"]
+    assert first["delivery_status"] == second["delivery_status"] == "queued"
+    assert len(deliveries) == 1
+    assert "workflow_id=notify" in deliveries[0][5]
 
 
 def test_workflow_create_starts_once_through_public_mcp(project, screening_arguments, monkeypatch):

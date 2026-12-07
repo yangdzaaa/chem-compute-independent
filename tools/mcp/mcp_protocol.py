@@ -9,6 +9,7 @@ from mcp.server import InitializationOptions, NotificationOptions, Server
 from mcp.server.stdio import stdio_server
 from mcp_schemas import mcp_sdk_tool as mcp_sdk_tool
 from project_background import recover_background_monitors
+from project_worker import recover_project_workflows
 
 from mcp import types as mcp_types
 
@@ -32,6 +33,8 @@ async def run_sdk_mcp_server(
     # Reattach active monitor registrations after an MCP process restart. The
     # registry is evidence-root scoped and workers remain read-only/bounded.
     recover_background_monitors()
+    if server == "compute":
+        recover_project_workflows()
 
     @app.list_tools()
     async def list_tools() -> list[mcp_types.Tool]:

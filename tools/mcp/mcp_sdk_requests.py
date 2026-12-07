@@ -103,6 +103,9 @@ def _sdk_request_thread_binding(
     if (
         canonical_tool not in _REQUEST_CONTEXT_BINDING_TOOLS | _DIRECT_SLURM_SUBMIT_TOOLS
         and canonical_tool not in {"chem_compute_project_prepare", "chem_compute_research_orchestrate"}
+        and not (
+            canonical_tool == "chem_compute_project_workflow" and arguments.get("action") == "create"
+        )
     ):
         return None, None
     identifiers = _request_context_thread_identifiers(app)

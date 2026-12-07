@@ -267,6 +267,23 @@ STATE_TEXT = {
 
 
 def readable_wakeup(state: JsonDict, events: list[JsonDict]) -> str:
+    if events and events[0]["event_type"] == "workflow_finished":
+        details = events[0]["details"]
+        reference = details["resume"]["arguments"]
+        outcome = {
+            "scientifically_qualified": "科学验收通过",
+            "completed_without_scientific_qualification": "流程已结束，科学资格仍需确认",
+            "finished_with_blocks": "部分任务需要处理",
+            "blocked": "流程需要处理",
+            "stopped": "已停止后续推进",
+            "expired": "达到流程时限",
+        }[details["outcome"]]
+        return (
+            f"工作流 {reference['workflow_id']} {outcome}。\n"
+            f"使用 {details['resume']['tool']} 查询阶段回执和后续操作。\n"
+            f"project_root={reference['project_root']}\nworkflow_id={reference['workflow_id']}\n"
+            f"event_id={events[0]['event_id']}"
+        )
     settings = state.get("settings") or {}
     name = settings.get("display_name") or Path(state.get("project_root") or "计算项目").name
     job_ids = settings.get("job_ids") or []

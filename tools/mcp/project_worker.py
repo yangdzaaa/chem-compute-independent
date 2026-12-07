@@ -62,12 +62,63 @@ def source_fingerprint():
     return digest.hexdigest()
 
 
+def recover_project_workflows(evidence_root=None):
+    """Resume authorized checkpoints when the compute MCP server starts."""
+    from chem_compute_core.execution_mode import configured_execution_mode
+    from chem_compute_ops._file_lock import project_file_lock
+    from chem_compute_ops.project_authorization import configured_authorization_context
+
+    root = evidence_root or os.environ.get("CHEM_COMPUTE_EVIDENCE_ROOT")
+    if not root or configured_execution_mode().value == "controlled":
+        return
+    root = Path(root).expanduser()
+    if not root.is_absolute() or not root.is_dir() or root.resolve() != root:
+        return
+    for pattern in ("daily-tasks/*/workflow", "projects/*/daily-tasks/*/workflow"):
+        for directory in root.glob(pattern):
+            checkpoint = directory / "state.json"
+            requested = directory / "start-requested"
+            if (not requested.is_file() or requested.is_symlink()
+                or not checkpoint.is_file() or checkpoint.resolve() != checkpoint):
+                continue
+            try:
+                state = json.loads(checkpoint.read_text())
+                if state.get("version") != 1 or not state.get("project_root"):
+                    continue
+                project = configured_authorization_context(
+                    {"project_root": state["project_root"], "evidence_root": str(root)},
+                    create_directories=False,
+                )
+                expected = Path(project["evidence_root"]) / "daily-tasks" / directory.parent.name / "workflow"
+                if expected != directory:
+                    continue
+                with project_file_lock(directory.parent / "workflow-control"):
+                    state = json.loads(checkpoint.read_text())
+                    if state["status"] not in {"ready", "running"}:
+                        try:
+                            with worker_lock(directory):
+                                _record_workflow_completion(directory, state)
+                        except BlockingIOError:
+                            pass
+                        continue
+                    if state["deadline"] <= time.time() or (directory / "stop").exists():
+                        continue
+                    result = _start_workflow(directory, repeat_create=True)
+                    if result["status"] in {"started", "blocked"}:
+                        atomic_json(directory / "recovery.json", {**result, "recorded_at": time.time()})
+            except (KeyError, OSError, TypeError, ValueError):
+                # One unavailable project should not prevent the server from
+                # recovering the other projects or serving read-only requests.
+                continue
+
+
 def workflow_control(arguments):
     from chem_compute_ops._file_lock import project_file_lock
     from project_tasks import hydrate_task, task_directory
     from project_vasp import scoped_paths
 
-    directory = workflow_directory(arguments)
+    task_path, project_root = task_directory({**arguments, "task_id": arguments["workflow_id"]})
+    directory = task_path / "workflow"
     action = arguments.get("action", "status")
     start_on_create = arguments.get("start_on_create", False)
     if start_on_create and action != "create":
@@ -147,12 +198,18 @@ def workflow_control(arguments):
             "source_sha256": source_fingerprint(),
             "status": "ready",
             "execution_mode": str(mode),
+            "project_root": str(project_root),
             **({
                 "workflow_kind": "research_queue",
-                "project_root": str(Path(arguments["project_root"]).resolve()),
                 "max_concurrent_plans": arguments.get("max_concurrent_plans", 6),
             } if research_batch else {}),
         }
+        from project_background import current_sdk_monitor_thread
+        from project_monitor_config import _codex_cli_path
+
+        thread = current_sdk_monitor_thread()
+        if thread and (cli := _codex_cli_path()):
+            plan["codex_wakeup"] = {"enabled": True, "thread_id": thread, "cli_path": cli}
         if not start_on_create:
             directory.mkdir(parents=True, exist_ok=False)
             atomic_json(directory / "state.json", plan)
@@ -160,7 +217,6 @@ def workflow_control(arguments):
         # Save the request identity before starting, so a lost reply can be
         # retried without replacing the checkpoint or extending its deadline.
         request = {key: value for key, value in arguments.items() if key != "project_root"}
-        _, project_root = task_directory({**arguments, "task_id": arguments["workflow_id"]})
         request["project_root"] = str(project_root)
         request["execution_mode"] = str(mode)
         plan["create_request_sha256"] = hashlib.sha256(
@@ -190,6 +246,13 @@ def workflow_control(arguments):
                 alive = False
         except (BlockingIOError, OSError):
             alive = True
+        recovery_path = directory / "recovery.json"
+        recovery = json.loads(recovery_path.read_text()) if recovery_path.is_file() else None
+        completion_path = directory / "completion.json"
+        completion = (
+            json.loads(completion_path.read_text()) if completion_path.is_file()
+            else workflow_completion(directory, state)
+        ) if state["status"] not in {"running", "ready"} else None
         return {
             "status": "ok", "workflow": state,
             "stop_requested": (directory / "stop").exists(),
@@ -198,7 +261,16 @@ def workflow_control(arguments):
             "worker_running": alive, "service_heartbeat": heartbeat,
             "computation_processes": heartbeat.get("computation_processes") if heartbeat else {"status": "unknown", "processes": []},
             "last_progress_at": state.get("last_progress_at"),
-            "progression_status": "worker_exited" if not alive and state.get("status") in {"running", "ready"} else state.get("status"),
+            "recovery": recovery,
+            "completion": completion,
+            "progression_status": (
+                "recovery_blocked" if not alive and recovery and recovery["status"] == "blocked"
+                and state["status"] in {"running", "ready"} else
+                "worker_exited" if not alive and (
+                    state["status"] == "running"
+                    or (state["status"] == "ready" and (directory / "start-requested").is_file())
+                ) else state["status"]
+            ),
         }
     if action == "stop_local":
         return stop_local_operations(directory, execute=arguments.get("execute") is True)
@@ -249,14 +321,18 @@ def _start_workflow(directory, *, repeat_create=False):
         return {**response, "status": "already_running"}
     # An interrupted installation can leave a readable checkpoint. Return its
     # identity before spawning a worker from a different version.
-    if source_fingerprint() != state["source_sha256"]:
+    current_source = source_fingerprint()
+    if current_source != state["source_sha256"]:
         return {
             **response, "status": "blocked", "blockers": ["worker_source_changed"],
             "expected_source_sha256": state["source_sha256"],
+            "current_source_sha256": current_source,
             "plan_ids": [row["plan_id"] for row in state["branches"] if "plan_id" in row],
             "task_ids": [stage["task_id"] for row in state["branches"] for stage in row.get("stages", [])],
             "next_tool": "chem_compute_research_list_plans" if state.get("workflow_kind") == "research_queue" else "chem_compute_project_tasks",
         }
+    (directory / "start-requested").touch(exist_ok=True)
+    (directory / "completion.json").unlink(missing_ok=True)
     with (directory / "worker.log").open("ab", buffering=0) as log:
         options = (
             {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS}
@@ -279,6 +355,82 @@ def _start_workflow(directory, *, repeat_create=False):
             return {**response, "status": "blocked", "blockers": ["workflow_worker_launch_failed"]}
         time.sleep(0.02)
     return {**response, "status": "started", "pid": child.pid, "host_must_remain_running": True}
+
+
+def workflow_completion(directory, state):
+    if state["status"] not in {"completed", "finished_with_blocks", "blocked", "stopped", "expired"}:
+        return None
+    workflow_id = directory.parent.name
+    project_root = state.get("project_root") or (state["branches"][0].get("context") or {}).get("project_root")
+    branches = []
+    for branch in state["branches"]:
+        result = branch.get("result") or {}
+        branches.append({
+            "plan_id": branch.get("plan_id"),
+            "objective_ref": result.get("objective_ref"),
+            "branch_ref": result.get("branch_ref") or branch.get("branch_id"),
+            "status": branch["status"],
+            "task_ids": [stage["task_id"] for stage in branch.get("stages", [])],
+            "blockers": result.get("blockers") or ([branch["error"]] if branch.get("error") else []),
+            "stage_bindings": result.get("stage_bindings", []),
+            "next_action_handoffs": result.get("next_action_handoffs", []),
+        })
+    if state["status"] != "completed":
+        outcome = state["status"]
+    elif branches and all((row.get("result") or {}).get("scientific_qualification_passed") is True
+                          for row in state["branches"]):
+        outcome = "scientifically_qualified"
+    else:
+        outcome = "completed_without_scientific_qualification"
+    return {
+        "event_id": hashlib.sha256(f"{project_root}|{workflow_id}|{state['created_at']}|{outcome}".encode()).hexdigest(),
+        "outcome": outcome,
+        "branches": branches,
+        "resume": {"tool": "chem_compute_project_workflow", "arguments": {
+            "action": "status", "project_root": project_root, "workflow_id": workflow_id,
+        }},
+    }
+
+
+def _record_workflow_completion(directory, state):
+    completion = workflow_completion(directory, state)
+    if completion is None:
+        return
+    path = directory / "completion.json"
+    if path.is_file():
+        saved = json.loads(path.read_text())
+        if saved.get("event_id") == completion["event_id"]:
+            completion = saved
+    atomic_json(path, completion)
+    if not state.get("codex_wakeup") or completion.get("delivery_status") in {"queued", "uncertain"}:
+        return
+    from project_monitor_delivery import _dispatch_pending_wakeups
+    from project_monitor_store import _append_event, _load_wakeup_receipts
+    from project_monitor_values import _utc_now
+
+    event = {
+        "event_id": completion["event_id"],
+        "dedupe_key": completion["event_id"],
+        "event_type": "workflow_finished",
+        "observed_at": _utc_now(),
+        "details": {"outcome": completion["outcome"], "resume": completion["resume"]},
+    }
+    _append_event(directory, event)
+    result = _dispatch_pending_wakeups(directory, {
+        "monitor_id": "workflow." + directory.parent.name,
+        "project_root": completion["resume"]["arguments"]["project_root"],
+        "codex_wakeup": state["codex_wakeup"],
+        "settings": {"wake_on": ["workflow_finished"]},
+    })
+    if result is None:
+        result = next(
+            (entry for entry in reversed(_load_wakeup_receipts(directory))
+             if completion["event_id"] in entry.get("event_ids", [])),
+            None,
+        )
+    if result:
+        completion["delivery_status"] = result["status"]
+        atomic_json(path, completion)
 
 
 def tick(directory, state, facade, task_tools):
@@ -597,6 +749,10 @@ def advance_research_branch(directory, state, branch):
                 "resume_token": latest.get("resume_token"), "execute": True,
                 "dispatch_limit": 0 if observation_only else 1,
             }, observe_only=observation_only)
+        result["scientific_qualification_passed"] = any(
+            row.get("scientific_qualification_passed") is True
+            for row in result.get("stage_receipts", [])
+        )
         return {
             **branch, "status": "waiting" if result.get("status") == "waiting" else "completed" if result.get("status") == "completed" else "blocked",
             "wait_reason": "paused_future_stage" if observation_only else "queued_recipe" if result.get("status") == "waiting" else None,
@@ -604,7 +760,7 @@ def advance_research_branch(directory, state, branch):
             "result": {key: result[key] for key in (
                 "status", "plan_id", "objective_ref", "branch_ref", "resume_token",
                 "stage_bindings", "blockers", "failure_observations", "next_action",
-                "next_action_handoffs", "qualification_ceiling",
+                "next_action_handoffs", "qualification_ceiling", "scientific_qualification_passed",
             ) if key in result},
         }
     except Exception as exc:
@@ -862,6 +1018,7 @@ def _run_locked(directory):
             state = tick(directory, state, facade, tools)
             atomic_json(directory / "state.json", state)
             if state["status"] != "running":
+                _record_workflow_completion(directory, state)
                 return
             for _ in range(state["poll_seconds"]):
                 if (directory / "stop").exists() or time.time() >= state["deadline"]:
