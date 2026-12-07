@@ -9,7 +9,7 @@ Use the database task reference returned by MCP for continuation and audit. Quer
 
 ## Core Rule
 
-Prefer the published `chem_compute_project_*` schemas for daily VASP work. Reuse discovered schemas throughout the same workflow. For an unfamiliar domain tool, request its specific live schema through `chem_compute_list_tools` and invoke it through `chem_compute_call_tool`. Refresh discovery if the tool version or profile changes or a schema error needs diagnosis. MCP is not the only execution route: for a user-requested, authorized calculation, direct SSH/shell/scp and scheduler commands are allowed when the MCP path is unavailable, incomplete, or blocked by MCP-specific ticket/path behavior. Keep the exact user-authorized target, directory, action, and resource scope; a tool blocker neither grants nor revokes that authority.
+Use `chem_compute_project_*` or the applicable domain tool first for every VASP operation, including read-only probes. For an unfamiliar domain tool, inspect its live schema through `chem_compute_list_tools` and invoke it through `chem_compute_call_tool`. Refresh discovery on schema errors or profile changes. Follow the same-operation SSH fallback rule in `chem-real-compute-orchestration` when the applicable call cannot complete the task.
 
 Chem Compute MCP is actively improving. Confirm an apparent missing or incomplete capability against live discovery, then continue through the authorized direct route for ordinary work when it can complete the same operation. Record the exact MCP gap and direct-route outcome as described in `chem-real-compute-orchestration`; keep it separate from scientific qualification. `controlled` gates still apply.
 

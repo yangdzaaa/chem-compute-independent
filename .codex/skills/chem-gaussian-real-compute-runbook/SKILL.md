@@ -9,7 +9,7 @@ Keep the MCP `task_id` and `task_record_ref`; query existing receipts through `c
 
 ## Core Rule
 
-Prefer `chem_compute_project_*` for ordinary Gaussian work. Discover domains with `chem_compute_list_servers`, inspect the live `gaussian` and `remote-cluster` schemas with `chem_compute_list_tools`, and invoke domain tools through `chem_compute_call_tool`. Generated contract docs and names in this skill are examples, not a complete live inventory. SSH/shell/scp and scheduler commands are also valid routes for a user-requested, authorized calculation when MCP is unavailable, incomplete, or blocked by MCP-specific behavior. Preserve the user's exact target, paths, actions, and resource scope; a tool blocker neither grants nor revokes authority.
+Use `chem_compute_project_*` or the applicable domain tool first for every Gaussian operation. Discover the live `gaussian` and `remote-cluster` schemas with `chem_compute_list_tools` and invoke domain tools through `chem_compute_call_tool`. Follow the same-operation SSH fallback rule in `chem-real-compute-orchestration` when the applicable call cannot complete the task.
 
 Chem Compute MCP is actively improving. Confirm an apparent missing or incomplete capability against live discovery, then use the authorized direct route for ordinary work if it can complete the same operation. Record the exact MCP gap and direct-route outcome as described in `chem-real-compute-orchestration`; keep this separate from Gaussian termination and scientific qualification. `controlled` gates still apply.
 

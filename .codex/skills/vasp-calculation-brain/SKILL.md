@@ -5,7 +5,7 @@ description: Design, prepare, run, diagnose, and assess VASP calculations, with 
 
 # VASP Calculation Brain
 
-Act as a scientific-method and evidence advisor for VASP planning, preparation, diagnosis, and assessment. In this Chem Compute project, pair this skill with `chem-vasp-real-compute-runbook`: this skill owns scientific reasoning and evidence review, while MCP project tools are the preferred integrated route. If an ordinary user-authorized calculation is blocked by an MCP implementation or MCP-specific ticket/path behavior, continue through SSH/shell/scp and the scheduler when the user's existing authorization covers the exact target, path, action, and resources. An MCP blocker neither grants authority nor revokes existing authority. Do not bypass a genuine authorization boundary or a required gate of the selected `controlled` workflow. The bundled Python planners and checkers remain side-effect-free with respect to VASP and schedulers; they do not grant permission or execute jobs.
+Act as a scientific-method and evidence advisor for VASP planning, preparation, diagnosis, and assessment. Pair this skill with `chem-vasp-real-compute-runbook` for actual computation. Use the applicable MCP tool first and follow the same-operation fallback rule in `chem-real-compute-orchestration` when it cannot perform the authorized step. The bundled Python planners and checkers advise on methods and assess evidence.
 
 ## Chem Compute project adapter
 

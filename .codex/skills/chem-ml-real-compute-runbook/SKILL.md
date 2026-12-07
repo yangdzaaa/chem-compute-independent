@@ -7,7 +7,7 @@ description: Use when preparing, authorizing, training, evaluating, or independe
 
 Use the MCP `task_id` and `task_record_ref` for continuation. Query existing receipts with `chem_compute_project_tasks`; attach new model/scientific checks with `view=annotate`, `note` and `evidence_refs` on the same task. Do not duplicate full MCP replies in per-call JSON or session caches. Actual datasets, models and required checkpoints remain files. Upload only explicit runtime dependencies; keep review JSON, hash manifests and macOS metadata local. Export reviews only when requested and read/acknowledge monitor events through the background tool.
 
-Prefer `chem_compute_project_*` for daily project work. Discover the live `ml-data`, `ml-train`, and `mlip` schemas with `chem_compute_list_tools`, then call domain tools through `chem_compute_call_tool`; domain names identify catalog groups, not independent required product entrypoints. SSH/shell/scp and scheduler/backend commands are also allowed for a user-requested, authorized calculation or training task when MCP is unavailable, incomplete, or blocked by MCP-specific behavior. Preserve the user's target, paths, actions, resource limits, and authorization scope; an MCP blocker does not itself grant or revoke authority.
+Use `chem_compute_project_*` or the applicable domain tool first for every ML operation. Discover live `ml-data`, `ml-train`, and `mlip` schemas with `chem_compute_list_tools` and invoke domain tools through `chem_compute_call_tool`. Follow the same-operation SSH fallback rule in `chem-real-compute-orchestration` when the applicable call cannot complete the task.
 
 ## Ordinary Work: assist and reproducible
 
