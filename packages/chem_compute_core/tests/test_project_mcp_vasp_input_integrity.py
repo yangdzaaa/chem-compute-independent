@@ -9,7 +9,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from _mcp_test_helpers import import_vasp_server, write_minimal_vasp_input_set
+from _mcp_test_helpers import (
+    import_structure_server,
+    import_vasp_server,
+    write_minimal_vasp_input_set,
+)
 
 
 def _write_two_species_inputs(workdir: Path) -> tuple[Path, Path]:
@@ -448,6 +452,95 @@ def test_vasp_validate_input_set_rejects_nonempty_poscar_tail_and_accepts_clean_
     assert accepted["structure"]["parseable"] is True
     assert accepted["structure"]["atom_count"] == 1
     assert accepted["structure"]["problems"] == []
+
+
+@pytest.mark.parametrize(
+    ("tail", "valid_output"),
+    [
+        (b"\r\n0 0 0\r\n0.01 0.02 0.03\r\n", True),
+        (b"Cartesian\r\n0 0 0\r\n0.01 0.02 0.03\r\n", True),
+        (b"Cartesian\r\n0 0 0\r\n", False),
+    ],
+)
+def test_compile_new_poscar_from_contcar_preserves_every_geometry_byte(
+    tmp_path: Path, tail: bytes, valid_output: bool
+) -> None:
+    vasp = import_vasp_server()
+    _, potcar = _write_two_species_inputs(tmp_path / "source")
+    source = potcar.with_name("CONTCAR.vasp")
+    geometry = (
+        b"Optimized Fe O\r\n1.00\r\n10 0 0\r\n0 10 0\r\n0 0 20\r\nFe O\r\n1 1\r\n"
+        b"Selective dynamics\r\nDirect\r\n0.1000000000000001 0.2 0.3 F F F\r\n"
+        b"0.4 0.5 0.6 T F T\r\n"
+    )
+    original = geometry + tail
+    source.write_bytes(original)
+    destination = tmp_path / "static"
+    result = vasp.vasp_input_bundle_compile(
+        {
+            "workdir": str(destination),
+            "task_family": "static",
+            "poscar_path": str(source),
+            "potcar_path": str(potcar),
+            "kpoints": [1, 1, 1],
+            "write": True,
+        }
+    )
+
+    assert result["status"] == "compiled", result
+    assert (destination / "POSCAR").read_bytes() == (geometry if valid_output else original)
+    summary = result["input_summary"]
+    assert summary["status"] == ("ok" if valid_output else "invalid")
+    if not valid_output:
+        assert "poscar_nonempty_trailing_content" in summary["problems"]
+    assert source.read_bytes() == original
+
+
+@pytest.mark.parametrize(
+    ("output_name", "format_args", "has_velocities"),
+    [
+        ("POSCAR", {}, False),
+        ("optimized.vasp", {"output_format": "vasp"}, False),
+        ("CONTCAR.vasp", {}, True),
+        ("optimized.extxyz", {}, True),
+    ],
+)
+def test_ase_conversion_omits_velocities_only_for_poscar_exports(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    output_name: str,
+    format_args: dict[str, str],
+    has_velocities: bool,
+) -> None:
+    from ase.io import read
+    from numpy.testing import assert_allclose
+
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(tmp_path))
+    monkeypatch.setenv("CHEM_COMPUTE_PYTHON_MAIN", sys.executable)
+    source = tmp_path / "CONTCAR"
+    original = (
+        b"Fe O\n1\n10 0 0\n0 10 0\n0 0 20\nFe O\n1 1\nSelective dynamics\nDirect\n"
+        b"0.1 0.2 0.3 F F F\n0.4 0.5 0.6 T F T\nCartesian\n0 0 0\n0.01 0 0.03\n"
+    )
+    source.write_bytes(original)
+    output = tmp_path / output_name
+    structure = import_structure_server()
+
+    result = structure.structure_convert_with_ase(
+        {"input_path": str(source), "output_path": str(output), **format_args}
+    )
+
+    assert result["status"] == "completed", result
+    output_atoms = read(output, **({"format": "vasp"} if output.suffix == ".vasp" else {}))
+    assert output_atoms.has("momenta") is has_velocities
+    source_atoms = read(source)
+    assert output_atoms.get_chemical_symbols() == source_atoms.get_chemical_symbols()
+    assert_allclose(output_atoms.positions, source_atoms.positions, atol=1e-13, rtol=0)
+    assert_allclose(output_atoms.cell.array, source_atoms.cell.array, atol=1e-13, rtol=0)
+    if not has_velocities:
+        parsed = structure.parse_poscar(output)
+        assert parsed["selective_flags"] == [[False, False, False], [True, False, True]]
+    assert source.read_bytes() == original
 
 
 def test_vasp_audit_poscar_reports_coordinate_mode_and_selective_mask_errors(

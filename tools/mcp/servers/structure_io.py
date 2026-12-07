@@ -61,6 +61,7 @@ def structure_convert_with_ase(arguments: JsonDict, *, process_executor) -> Json
         _ASE_EXCLUSIVE_WRITE
         + """
 from ase.io import iread, read
+from ase.io.formats import filetype, get_compression
 import sys
 input_path, output_path, input_format, output_format, frame = sys.argv[1:6]
 append_paths = sys.argv[6:]
@@ -80,7 +81,12 @@ if append_paths:
         raise ValueError("trajectory_has_no_frames")
 else:
     atoms = read(input_path, format=input_format or None, index=int(frame) if frame else None)
-write(output_path, atoms, format=output_format or None)
+output_type = output_format or filetype(str(Path(output_path).absolute()), read=False)
+output_name = Path(get_compression(output_path)[0]).name.upper()
+if output_type == "vasp" and output_name.split(".", 1)[0] != "CONTCAR":
+    for image in atoms if append_paths else [atoms]:
+        image.set_momenta(None)
+write(output_path, atoms, format=output_type)
 print(f"converted {len(atoms)} frames" if append_paths else f"converted {len(atoms)} atoms")
 """
     )

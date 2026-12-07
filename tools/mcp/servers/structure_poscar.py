@@ -16,6 +16,20 @@ def parse_poscar(path: Path) -> JsonDict:
     return _parse_poscar_bytes(path.read_bytes(), allow_velocity_block=path.name.upper() == "CONTCAR")
 
 
+def strip_poscar_velocity_block(source: bytes) -> bytes:
+    """Copy the geometry verbatim when the only extra data is ionic velocities."""
+    try:
+        parsed = _parse_poscar_bytes(source, allow_velocity_block=True)
+    except ValueError:
+        return source
+    geometry_end = 8 + int(parsed["selective_dynamics"]) + len(parsed["atom_symbols"])
+    lines = source.splitlines(keepends=True)
+    tail = [line.decode("utf-8", errors="replace") for line in lines[geometry_end:]]
+    if is_ionic_velocity_block(tail, len(parsed["atom_symbols"])):
+        return b"".join(lines[:geometry_end])
+    return source
+
+
 def _parse_poscar_bytes(source: bytes, *, allow_velocity_block: bool = False) -> JsonDict:
     lines = source.decode("utf-8", errors="replace").splitlines()
     if len(lines) < 8:
@@ -65,6 +79,8 @@ def _parse_poscar_bytes(source: bytes, *, allow_velocity_block: bool = False) ->
     selective = lines[cursor].strip().lower().startswith("s")
     if selective:
         cursor += 1
+    if cursor >= len(lines):
+        raise ValueError("poscar_coordinate_mode_invalid")
     mode_fields = lines[cursor].strip().lower().split()
     coordinate_mode = mode_fields[0] if mode_fields else ""
     if coordinate_mode not in {"d", "direct", "c", "cartesian", "k"}:

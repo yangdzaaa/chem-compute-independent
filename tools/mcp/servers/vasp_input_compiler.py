@@ -37,6 +37,7 @@ from chem_mcp_shared import (
 )
 
 from servers.authorization import AuthorizationTicketRootPolicyError, assert_no_reparse_path
+from servers.structure_poscar import strip_poscar_velocity_block
 from servers.vasp_incar_profiles import (
     DEFAULT_BAND_LINE_PATH,
     INCAR_PROFILE_DEFAULTS,
@@ -445,7 +446,14 @@ def _read_input_sources(
                         "can_promote_to_success": False,
                     }
                 ) from None
-            planned[name] = source_path.read_bytes()
+            content = source_path.read_bytes()
+            if (
+                name == "POSCAR"
+                and family not in {"aimd", "restart"}
+                and source_path != workdir / name
+            ):
+                content = strip_poscar_velocity_block(content)
+            planned[name] = content
             copied_files.append(name)
     return copied_files
 

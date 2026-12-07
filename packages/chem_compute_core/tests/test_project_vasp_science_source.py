@@ -92,7 +92,7 @@ def science_source_case(request, project, monkeypatch):
         "OUTCAR": (original / "OUTCAR")
         .read_bytes()
         .replace(b"0 0 0 .04", b"0.1 0 0 .04"),
-        "CONTCAR": final_geometry,
+        "CONTCAR": final_geometry + b"\n0.01 0.02 0.03\n",
     }
     if layout == "full":
         payloads.update(
@@ -289,6 +289,7 @@ def test_public_collected_source_reaches_actual_assessment_and_continuation(
     assert prepared["status"] == "stage_inputs_prepared", prepared
     assert not prepared["submission_performed"]
     assert (destination / "POSCAR").read_bytes() == case.final_geometry
+    assert (case.collected_directory / "CONTCAR").read_bytes() == case.payloads["CONTCAR"]
     assert (case.original / "POSCAR").read_bytes() == case.original_geometry
     assert (destination / "KPOINTS").read_bytes() == (case.original / "KPOINTS").read_bytes()
     incar = (destination / "INCAR").read_text(encoding="utf-8")

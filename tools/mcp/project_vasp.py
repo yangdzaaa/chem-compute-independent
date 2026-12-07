@@ -22,6 +22,7 @@ from servers.authorization import (
     assert_no_reparse_path,
     configured_authorization_context,
 )
+from servers.structure_poscar import strip_poscar_velocity_block
 
 INPUTS = ("INCAR", "POSCAR", "KPOINTS", "POTCAR")
 CHECKPOINTS = ("WAVECAR", "CHGCAR")
@@ -908,6 +909,8 @@ class _ProjectVaspActions:
         }
         if hashlib.sha256(data["POSCAR"]).hexdigest() != assessment["input_sha256"][str(geometry)]:
             raise ValueError("assessed_stage_geometry_changed")
+        if previous_stage == "relax":
+            data["POSCAR"] = strip_poscar_velocity_block(data["POSCAR"])
         if binding is not None and hashlib.sha256(
             data["KPOINTS"]
         ).hexdigest() != original_input_digest(record, "KPOINTS"):
