@@ -42,6 +42,8 @@ def _route_specs_for_question(question: ResearchQuestionModel) -> list[dict[str,
         return _spectroscopy_routes(question)
     if research_task_kind == "transition_state_irc":
         return _transition_state_irc_routes(question)
+    if research_task_kind == "reaction_mechanism":
+        return _reaction_mechanism_routes(question)
     if research_task_kind == "surface_coverage":
         return _surface_coverage_routes(question)
     if research_task_kind == "solvent_interface":
@@ -642,6 +644,24 @@ def _spectroscopy_routes(question: ResearchQuestionModel) -> list[dict[str, obje
             expected_artifacts=["spectroscopy_preview_report"],
             expected_evidence_level="engineering_preview",
         ),
+    ]
+
+
+def _reaction_mechanism_routes(question: ResearchQuestionModel) -> list[dict[str, object]]:
+    preview = _transition_state_irc_routes(question)[1]
+    return [
+        {
+            **preview,
+            "modeling_assumptions": [
+                "Define the proposed elementary steps, intermediate identities and competing pathways.",
+                "Bind endpoint geometries, electronic states, comparators and reference conditions for each branch.",
+            ],
+            "parameter_decision_candidates": [
+                *preview["parameter_decision_candidates"],
+                "parameter.reaction.reference_states",
+                "parameter.reaction.competitor_paths",
+            ],
+        }
     ]
 
 

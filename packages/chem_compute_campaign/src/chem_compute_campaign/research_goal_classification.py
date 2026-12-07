@@ -140,6 +140,16 @@ def _classify_goal(user_goal_text: str) -> _GoalClassification:
             ("adsorption_energy", "adsorption_sites"),
         ),
         (
+            "reaction_mechanism",
+            "molecular_or_reaction",
+            (
+                "reaction mechanism", "reaction pathway", "reaction pathways",
+                "radical coupling", "cross-coupling mechanism", "反应机理", "反应机制",
+                "反应路径", "反应历程", "自由基偶联", "脱卤到偶联",
+            ),
+            ("reaction_path", "competing_pathways", "activation_barriers"),
+        ),
+        (
             "diffusion",
             "solid_state",
             ("diffusion", "migration barrier", "neb", "扩散", "迁移势垒"),

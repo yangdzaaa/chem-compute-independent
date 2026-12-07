@@ -80,6 +80,23 @@ def manifest_b():
     }
 
 
+def test_adsorption_screening_and_follow_up_mechanism_both_have_routes(tmp_path):
+    server = load_chem_mcp_server()
+    result = server.chem_compute_research_orchestrate({
+        "project_root": str(tmp_path), "research_question": GOAL_B,
+        "materials": ["Zn", "Fe", "Ni", "Pb", "Cu", "Sn", "Al"],
+        "available_resources": {"project_root": str(tmp_path)}, "scope_manifest": manifest_b(),
+        "execute": False,
+    })
+    plan = result["plan"]
+    assert set(plan["research_task_kinds"]) == {"surface_adsorption", "reaction_mechanism"}
+    routes = {item["task_family"]: item for item in plan["route_candidates"]}
+    assert routes["reaction_mechanism"]["workflow_type"] == "reaction_path_preview"
+    assert "parameter.reaction.reference_states" in routes["reaction_mechanism"]["parameter_decision_candidates"]
+    assert plan["scope_manifest"]["branches"] == manifest_b()["branches"]
+    assert "execution_route_unavailable:reaction_mechanism" in plan["needs_information"]
+
+
 def capture(root, goal=GOAL_A, manifest=None):
     return load_chem_mcp_server().chem_compute_research_orchestrate(
         {
