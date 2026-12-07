@@ -114,6 +114,14 @@ def test_relaxation_blocks_force_table_for_different_geometry(tmp_path):
     assert step["max_position_delta_ang"] == pytest.approx(3)
 
 
+def test_relaxation_reports_empty_contcar_after_failed_startup(tmp_path):
+    root = directory(tmp_path)
+    (root / "CONTCAR").write_text("")
+
+    with pytest.raises(ValueError, match="scientific_output_empty:CONTCAR"):
+        assess_directory(root, spec())
+
+
 @pytest.mark.parametrize(
     ("mutation", "blocker"),
     [

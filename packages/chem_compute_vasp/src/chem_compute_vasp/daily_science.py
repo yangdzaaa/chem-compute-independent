@@ -363,6 +363,8 @@ def assess_directory(
     hashes = {str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in inputs}
     original_poscar = inputs_directory / "POSCAR"
     final = current.read_text()
+    if stage == "relax" and not final.strip():
+        raise ValueError("scientific_output_empty:CONTCAR")
     values = incar_values((inputs_directory / "INCAR").read_text())
     # ISIF 3 through 8 permit changes to cell shape or volume.
     allow_cell_change = stage == "relax" and values.get("ISIF") in {"3", "4", "5", "6", "7", "8"}
