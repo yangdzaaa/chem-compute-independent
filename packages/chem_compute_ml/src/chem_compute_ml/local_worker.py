@@ -14,7 +14,9 @@ from typing import Any, cast
 def _calculator(payload: Any) -> Any:
     torch = importlib.import_module("torch")
 
-    torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", "2")))
+    torch.set_num_threads(int(
+        payload.get("threads") or os.environ.get("CHEM_MLIP_THREADS") or os.environ.get("OMP_NUM_THREADS", "2")
+    ))
     model_id = payload["model_id"]
     weights_path = payload["weights_path"]
     device = payload["device"]
@@ -236,7 +238,18 @@ def _run_payload(payload: Any) -> Any:
     return {
         "status": "ok",
         "package_version": package_version,
+        "runtime_resources": runtime_resources(),
         "records": records,
+    }
+
+
+def runtime_resources() -> dict[str, Any]:
+    torch = importlib.import_module("torch")
+    return {
+        "torch_num_threads": torch.get_num_threads(),
+        "environment": {name: os.environ.get(name) for name in (
+            "OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "VECLIB_MAXIMUM_THREADS",
+        )},
     }
 
 

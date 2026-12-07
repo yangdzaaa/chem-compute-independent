@@ -12,8 +12,6 @@ from importlib.metadata import version
 from pathlib import Path
 from typing import Any, SupportsFloat, SupportsIndex, SupportsInt, cast
 
-from PIL import Image
-
 if __package__:
     from .structure_review_coverage import _matches_expected_atom_color
     from .structure_review_profiles import (
@@ -361,6 +359,8 @@ def _validate_ovito_output_coverage(
     semantic: StructureSemanticRecord,
     profile: RenderBackendProfile,
 ) -> None:
+    from PIL import Image
+
     if not panel_path.is_file():
         raise RenderIntegrityError("ovito_output_panel_missing")
     if len(target) != 3:

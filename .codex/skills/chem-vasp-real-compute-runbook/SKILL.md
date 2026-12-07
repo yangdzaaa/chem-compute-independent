@@ -9,7 +9,7 @@ Use the database task reference returned by MCP for continuation and audit. Quer
 
 ## Core Rule
 
-Prefer the published `chem_compute_project_*` schemas for daily VASP work. Reuse discovered schemas throughout the same workflow. For an unfamiliar domain tool, request its specific live schema through `chem_compute_list_tools` and invoke it through `chem_compute_call_tool`. Refresh discovery if the tool version or profile changes or a schema error needs diagnosis. MCP is not the only execution route: for a user-requested, authorized calculation, direct SSH/shell/scp and scheduler commands are allowed when the MCP path is unavailable, incomplete, or blocked by MCP-specific ticket/path behavior. Keep the exact user-authorized target, directory, action, and resource scope; a tool blocker neither grants nor revokes that authority.
+Use `chem_compute_project_*` or the applicable domain tool first for every VASP operation, including read-only probes. For an unfamiliar domain tool, inspect its live schema through `chem_compute_list_tools` and invoke it through `chem_compute_call_tool`. Refresh discovery on schema errors or profile changes. Follow the same-operation SSH fallback rule in `chem-real-compute-orchestration` when the applicable call cannot complete the task.
 
 Chem Compute MCP is actively improving. Confirm an apparent missing or incomplete capability against live discovery, then continue through the authorized direct route for ordinary work when it can complete the same operation. Record the exact MCP gap and direct-route outcome as described in `chem-real-compute-orchestration`; keep it separate from scientific qualification. `controlled` gates still apply.
 
@@ -29,7 +29,7 @@ For new MCP-managed project work, the task record binds a readable local run und
 - Input consistency, task-family checks, geometry, input hashes, remote path boundaries, budget, duplicate-job checks, and existing-output protection remain necessary.
 - A hash-bound `reviewed_slurm_script` may list multiple candidate nodes for a request whose `resources.nodes` is smaller than the list. Keep `authorized_nodes` equal to the script's candidate list. Preflight still requires each candidate to exist, be eligible for the selected partition and resources, and remain inside the authorized scope. The script digest binds the reviewed bytes, and the submitted script is preserved unchanged.
 - If remote input staging wrote the expected files before a later preparation check failed, retrying the same task and remote path can verify and reuse the directory when its complete file tree contains only the expected inputs and image directories and every staged hash matches. A mismatch, symlink, or extra output blocks reuse without replacing existing files.
-- Structured project lease limits `max_nodes`, `max_cpus`, and `max_walltime_minutes` are copied into VASP submit authorization and combined with text budgets using the tighter limit. State these values explicitly in `resource_limits`; memory limits and any required excluded nodes continue to come from the lease resource budget text.
+- Structured project lease limits are combined with text budgets using the tighter limit. For authorized untimed jobs, set `walltime_budget="UNLIMITED"` and omit `resource_limits.max_walltime_minutes`. Use `resources.walltime="UNLIMITED"` to explicitly request Slurm `--time=0`, including when a jobsub template has a finite time. Confirm the scheduler's `TimeLimit` on readback. Memory limits and required node exclusions come from the lease resource budget text.
 - A project status response should retain the scheduler snapshot time and source observations. Missing fields may be filled from a second successful scheduler source. Conflicting job ID, state, exit code, work directory, or active queue state remains `unknown`; use a bounded, read-only check of the exact job with `sacct`, `scontrol`, and `squeue` before acting on a disputed terminal state.
 - When MCP cannot submit an otherwise authorized ordinary task and SSH is used, record the SSH fallback against the same immutable project lease with `execution_source="ssh_fallback"`, the exact command SHA-256, target, remote workdir, resources, `dry_run`, and the actual scheduler receipt. This appends an SSH-sourced record only. It does not execute SSH or submit through MCP, and an SSH result must not be described as MCP submission success. Use the legacy ticket recorder only when an existing controlled or historical caller explicitly supplies a ticket.
 - Built-in INCAR preparation for `relax`, `slab`, and `adsorption` defaults to the group relaxation layout `group-relaxation-v1` with `NELMIN=5` and `NELM=200`. The renderer keeps the English headings and tag comments alongside a Chinese parameter explanation and the reason for the selected value. Use `input_bundle_arguments.incar_overrides` for task-specific values, including the optimizer step, spin, smearing, dispersion, and parallel settings. The compiler reports `incar_template_version`. An explicit `vaspkit_incar_template` selects the native template.
@@ -60,7 +60,7 @@ remain unconfirmed; Slurm COMPLETED never substitutes for scientific qualificati
 
 ## Remote Inspection and Developer Validation
 
-Read-only remote inspection and input snapshots do not need a run write ticket. Prefer the current VASP MCP snapshot/audit path to check remote inputs; if transport or snapshot support fails, use authorized SSH inspection for an ordinary calculation rather than treating the MCP failure as a stop condition. Snapshot evidence must preserve the distinction between original remote POTCAR metadata (hash, byte size, dataset terminator count) and the local redacted `POTCAR.symbols` proxy. Use the proxy only for element order and safe family/mapping summaries; never treat its hash, byte size, or missing terminator lines as evidence about the original POTCAR.
+Use the current VASP MCP snapshot/audit tool first for read-only remote input checks. Apply the shared fallback rule if the applicable read cannot complete. Snapshot evidence must preserve the distinction between original remote POTCAR metadata (hash, byte size, dataset terminator count) and the local redacted `POTCAR.symbols` proxy. Use the proxy only for element order and safe family/mapping summaries; never treat its hash, byte size, or missing terminator lines as evidence about the original POTCAR.
 
 For bounded development verification, use an applicable task authorization already supplied by the repository. Before any remote write, confirm the remote user identity and user-owned test root through read-only inspection, then use a unique isolated task directory under that root. Keep writes and any created jobs/artifacts within that directory; this authorization does not cover shared or production paths, or other users' jobs/data. For ordinary calculations, use the directory and scope authorized for that user task. A product MCP snapshot failure does not by itself block SSH inspection or execution; distinguish direct execution evidence from MCP/CLI acceptance and scientific qualification. Keep evidence outside the repository in `CHEM_COMPUTE_EVIDENCE_ROOT`.
 
@@ -83,6 +83,28 @@ Pass the decision and authority references in the controlled router call's decis
 Use the router field `decision_context` with `research_decision_package_ref`, `method_decision_ref`, `modeling_decision_ref`, non-empty `parameter_decision_set_refs`, `task_center_admission_ref`, `state_center_snapshot_ref`, and a 64-hex `state_center_snapshot_sha256`.
 
 ## Candidate Prescreen and VASP Handoff
+
+Keep separate atom-role maps and selective masks for ML preparation, DFT relaxation,
+static calculations and local frequency displacements. After reordering, adding an
+adsorbate or making a child run, verify the actual mapped atoms rather than freezing
+a historical first-N prefix. Inspect the parent catalyst geometry before freezing
+it; freezing a migrated metal does not restore its intended coordination. State
+whether catalyst metals are substrate or active atoms for this stage.
+
+For an intact-intermediate task, preserve explicit project `scientific_spec` bond,
+hydrogen-owner and parent constraints through preparation, submission and acceptance.
+The adsorption recipe forwards this same specification into final family acceptance.
+Numerical convergence and chemical identity must both hold before advancing to
+static/frequency/free-energy use. Keep dissociation as a separately labelled branch.
+Use system-specific reviewed contact ranges; VESTA lines and universal distance
+cutoffs do not establish chemical bonding. Match the final CONTCAR to the last
+complete force block and preserve energy definitions and method/reference pairing.
+
+Collected `CONTCAR` can contain a standard ionic velocity block. The output readers
+recognize it while preserving the original bytes; new submission `POSCAR` checks
+remain strict. Render a reviewed new input from the structure rather than editing
+the original output to make an audit pass. On an older cluster, use the compatible
+remote recovery helper and verified parent hashes; never overwrite its source run.
 
 Use `chem_compute_project_structure_screen` when a checked candidate manifest or an adsorption request should be prescreened before VASP. The adsorption route calls the registered VASP candidate generator, then ranks candidates with either `ase_emt` or an explicitly selected local MLIP and returns a stable Top-K plus an in-memory VASP preparation preview. Discover the current schema before calling it; the registered mode is `preview` or `execute_local`. The `local_mlip` option binds a supported model ID, local absolute weight path and SHA-256, and explicit `cpu`, `mps`, or `cuda` device. `CHEM_LOCAL_MLIP_PYTHONS` can register named absolute Python interpreters and compatible model IDs; select `python_environment` when needed, while a single compatible entry can be resolved automatically. Keep a virtual environment's configured `bin/python` path as-is, including its symlink, because resolving it can bypass that environment's `site-packages`. Missing or ambiguous registry matches are reported, and an unregistered setup uses the MCP process interpreter. MCP does not download weights or install packages. MatGL directory weights use a sorted relative-path/content digest, while other supported models use a single checkpoint file; SevenNet also requires an explicit `model_modal`. The receipt includes model/version/weight/device/runtime provenance, eV energy, per-atom eV/Å forces, and force summaries. Optional FIRE or BFGS relaxation requires explicit `fmax_ev_per_angstrom` (0 < value ≤ 0.5) and `max_steps` (1–50), and binds the optimized structure hash into the VASP preview. Set `deduplicate_geometry=true` to cluster equivalent scored or relaxed geometries within their substrate/composition/constraint group before Top-K selection; the receipt records member IDs, representatives, selection reasons, hashes, and the `geometry_match_ltol`, `geometry_match_stol`, and `geometry_match_angle_tol_deg` tolerances.
 

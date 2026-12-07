@@ -419,7 +419,7 @@ def project_prepare_tools(_handlers, StructureScreeningWorkflowRequest) -> list[
                     "logical_task_id": {"type": "string"},
                     "campaign_root": {"type": "string"},
                     "parameters": {"type": "object"},
-                    "resources": {"type": "object", "description": "Explicit scheduler resources. Supply nodes, ntasks, partition, walltime, and memory when the selected daily adapter requires them; site defaults are not inferred."},
+                    "resources": {"type": "object", "description": "Scheduler resources including nodes, ntasks, partition and memory as required by the daily adapter. VASP and Gaussian accept walltime=UNLIMITED or read the Slurm partition default when walltime is omitted."},
                     "project_lease_path": {"type": "string"},
                     "lease_id": {"type": "string"},
                     "input_bundle_arguments": {
@@ -631,7 +631,7 @@ def project_action_tools(_handlers, native_output_definitions, native_output_sch
                     },
                     "logical_task_id": {"type": "string"},
                     "parameters": {"type": "object"},
-                    "resources": {"type": "object", "description": "Explicit Slurm resources. Daily VASP submit requires nodes, ntasks (or whole-node max_ntasks), partition, walltime and memory when enforced by its adapter, plus authorized_nodes when pinning hosts. Values must match reviewed Slurm directives. The MCP does not assume UNLIMITED walltime or a memory default. For one heterogeneous whole node use nodes=1, whole_node=true, max_ntasks=<CPU ceiling>, partition=<comma-separated allowed partitions>, and optional exclude_nodes=[...], omitting ntasks. MPI ranks come from SLURM_CPUS_ON_NODE at runtime."},
+                    "resources": {"type": "object", "description": "Explicit Slurm resources. Supply nodes, ntasks (or whole-node max_ntasks), partition and memory as required by the adapter, plus authorized_nodes when pinning hosts. Use walltime=UNLIMITED for an untimed VASP or Gaussian job. Omitting walltime uses the observed Slurm partition default. Values must match reviewed Slurm directives. For one heterogeneous whole node use nodes=1, whole_node=true, max_ntasks=<CPU ceiling>, partition=<comma-separated allowed partitions>, and optional exclude_nodes=[...], omitting ntasks. MPI ranks come from SLURM_CPUS_ON_NODE at runtime."},
                     "submit_arguments": {"type": "object"},
                     **adsorption_policy_schema_properties(),
                     "execute": {"type": "boolean"},

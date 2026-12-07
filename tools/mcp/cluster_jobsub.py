@@ -11,6 +11,7 @@ import shlex
 import uuid
 from pathlib import Path, PurePosixPath
 
+from chem_compute_ops.project_authorization_scope import is_unlimited_slurm_time
 from chem_mcp_shared import JsonDict, quote_linux
 from servers.adsorption_policy_schema import adsorption_policy_schema_properties
 
@@ -146,6 +147,8 @@ def plan_jobsub_submission(
     filename += ".slurm"
     template_resources = jobsub_script_resources(script)
     effective_resources = {**template_resources, **resources}
+    if is_unlimited_slurm_time(effective_resources.get("walltime")):
+        effective_resources["walltime"] = "UNLIMITED"
     nodes = effective_resources["nodes"]
     ntasks = effective_resources["ntasks"]
     per_node_gpus = re.search(r"^#SBATCH\s+--(gres|gpus-per-node)[=\s]+([^\n]+)", script, re.MULTILINE)
@@ -163,7 +166,9 @@ def plan_jobsub_submission(
         native_value = template_resources.get(key)
         if key == "gpus" and per_node_gpus:
             native_value = template_resources["gpus"] * nodes // template_resources["nodes"]
-        if key in resources and resources[key] != native_value:
+        if key == "walltime" and key in resources and is_unlimited_slurm_time(resources[key]):
+            options.append("--time=0")
+        elif key in resources and resources[key] != native_value:
             if key == "gpus" and per_node_gpus:
                 count = resources["gpus"] // nodes
                 if per_node_gpus[1] == "gres":

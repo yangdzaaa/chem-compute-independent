@@ -76,13 +76,15 @@ def assess_walltime_budget(
     *,
     minimum_electronic_loops: int = 10,
 ) -> dict[str, Any]:
-    """Classify only when job state, finite walltime fields, and LOOP timing exist."""
+    """Report unlimited jobs and estimate walltime risk for finite allocations."""
 
     if type(minimum_electronic_loops) is not int or not 1 <= minimum_electronic_loops <= 100:
         raise ValueError("walltime_minimum_electronic_loops_out_of_range")
-    state = str(job.get("JobState") or job.get("State") or "").split()[0].upper()
-    if state != "RUNNING":
+    state = str(job.get("JobState") or job.get("State") or "").upper().split(maxsplit=1)
+    if not state or state[0] != "RUNNING":
         return {"status": "unknown", "reason": "job_not_running"}
+    if str(job.get("TimeLimit") or "").strip().upper() == "UNLIMITED":
+        return {"status": "unlimited", "reason": "slurm_time_limit_unlimited", "remaining_seconds": None}
     time_limit = parse_slurm_duration(job.get("TimeLimit"))
     run_time = parse_slurm_duration(job.get("RunTime"))
     loop_seconds = last_electronic_loop_seconds(outcar_tail)

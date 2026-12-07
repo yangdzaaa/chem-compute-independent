@@ -499,7 +499,7 @@ def test_local_mlip_registered_worker_binds_scores_forces_and_relaxed_structure(
             stderr="",
         )
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr("servers.vasp_modeling_tools.run_local_process", fake_run)
     receipt, package_version, actual_weights = _screen_with_registered_local_mlip_runtime(
         request,
         runtime_id="mace-py312",

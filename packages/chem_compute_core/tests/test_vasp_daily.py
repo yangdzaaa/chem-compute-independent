@@ -246,8 +246,9 @@ def test_daily_vasp_submitted_job_records_completed_execution(daily, monkeypatch
 
 @pytest.mark.parametrize("job_name", [None, "ZRT_PHE_END_R1"])
 @pytest.mark.parametrize("candidate_count", [1, 4])
+@pytest.mark.parametrize("unlimited", [False, True])
 def test_daily_vasp_submits_reviewed_script_without_rewriting(
-    daily, monkeypatch, tmp_path, job_name, candidate_count
+    daily, monkeypatch, tmp_path, job_name, candidate_count, unlimited
 ):
     module, arguments, workdir, _ = daily
     script = """#!/bin/bash -l
@@ -278,6 +279,9 @@ mpirun -np "${SLURM_NTASKS}" vasp_std
     script = script.replace("--nodelist=node-a", "--nodelist=" + ",".join(candidates))
     arguments["authorized_nodes"] = candidates
     arguments["resources"]["mem"] = "1024M"
+    if unlimited:
+        script = script.replace("#SBATCH --time=00:05:00\n", "")
+        arguments["resources"]["walltime"] = "UNLIMITED"
     if job_name is not None:
         arguments["job_name"] = job_name
         mismatched = module.daily_vasp_submit(
@@ -301,6 +305,7 @@ mpirun -np "${SLURM_NTASKS}" vasp_std
     sbatch.write_text(
         '#!/bin/bash\ntest -z "${SBATCH_NTASKS:-}" || exit 1\n'
         'test -z "${SLURM_CLUSTERS:-}" || exit 1\n'
+        'printf "%s\\n" "$@" >received.args\n'
         'cat >received.sbatch\nprintf "12345;test-cluster\\n"\n'
     )
     sbatch.chmod(0o755)
@@ -343,6 +348,7 @@ mpirun -np "${SLURM_NTASKS}" vasp_std
     assert result["logical_task_id"] == "daily-relax"
     assert result["job_name"] == (job_name or "daily-relax")
     assert (workdir / "received.sbatch").read_bytes() == script.encode()
+    assert ("--time=0" in (workdir / "received.args").read_text().splitlines()) is unlimited
     assert result["reviewed_slurm_script_sha256"] == arguments["reviewed_slurm_script_sha256"]
     assert not module.daily_vasp_submit(arguments)["submission_performed"]
 
@@ -593,7 +599,7 @@ def test_daily_vasp_omitted_walltime_uses_unlimited_partition_default(daily) -> 
     result = module.daily_vasp_submit(arguments)
     assert result["status"] == "planned", result
     assert result["resources"]["walltime"] == "UNLIMITED"
-    assert "#SBATCH --time=" not in result["slurm_script"]
+    assert "#SBATCH --time=0\n" in result["slurm_script"]
     assert result["partition_limits"]["effective_walltime"] == "UNLIMITED"
 
 
@@ -638,16 +644,16 @@ def test_daily_vasp_omitted_walltime_checks_effective_lease_limit(daily, monkeyp
     assert result["submission_performed"] is False
 
 
-def test_daily_vasp_unlimited_walltime_omits_scheduler_time(daily, monkeypatch) -> None:
+def test_daily_vasp_explicit_unlimited_overrides_scheduler_default(daily, monkeypatch) -> None:
     module, arguments, _, _ = daily
     arguments["resources"]["walltime"] = "UNLIMITED"
     result = module.daily_vasp_submit(arguments)
     assert result["status"] == "planned", result
-    assert "#SBATCH --time=" not in result["slurm_script"]
+    assert "#SBATCH --time=0\n" in result["slurm_script"]
     assert result["resources"]["walltime"] == "UNLIMITED"
 
 
-def test_reviewed_script_requires_no_time_for_unlimited_walltime(daily) -> None:
+def test_reviewed_script_accepts_only_unlimited_or_omitted_time(daily) -> None:
     module, arguments, _, _ = daily
     resources = {**arguments["resources"], "walltime": "UNLIMITED"}
     script = (
@@ -657,6 +663,10 @@ def test_reviewed_script_requires_no_time_for_unlimited_walltime(daily) -> None:
     )
     digest = hashlib.sha256(script.encode()).hexdigest()
     assert module.validate_reviewed_slurm_script(script, digest, resources, "daily-relax") == ["node-a"]
+    unlimited_script = script.replace("#SBATCH --ntasks=2\n", "#SBATCH --ntasks=2\n#SBATCH --time=0\n")
+    assert module.validate_reviewed_slurm_script(
+        unlimited_script, hashlib.sha256(unlimited_script.encode()).hexdigest(), resources, "daily-relax",
+    ) == ["node-a"]
     finite_script = script.replace("#SBATCH --ntasks=2\n", "#SBATCH --ntasks=2\n#SBATCH --time=01:00:00\n")
     with pytest.raises(ValueError, match="resource_mismatch:time"):
         module.validate_reviewed_slurm_script(

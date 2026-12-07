@@ -748,6 +748,11 @@ def test_standard_project_walltime_is_enforced(project):
     assert evaluate_resource_scope(ticket, {"nodes": 1, "ntasks": 2, "walltime": "00:03:00"})[
         "blockers"
     ] == ["authorization_walltime_budget_exceeded"]
+    assert evaluate_resource_scope(ticket, {"walltime": "0"})["blockers"] == ["authorization_walltime_budget_exceeded"]
+    assert evaluate_resource_scope(
+        {**ticket, "walltime_budget": "UNLIMITED", "stop_condition": "Inspect again after 5 minutes"},
+        {"walltime": "UNLIMITED"},
+    )["blockers"] == []
 
 
 @pytest.mark.parametrize(

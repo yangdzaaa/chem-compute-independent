@@ -1109,11 +1109,15 @@ def _qualify_vasp_candidate(
         gate_arguments = invocation.arguments.get("qualification_arguments") or {}
         if not isinstance(gate_arguments, Mapping):
             raise ValueError("workflow_vasp_qualification_arguments_invalid")
+        gate_arguments = dict(gate_arguments)
+        if invocation.arguments.get("scientific_spec") is not None:
+            gate_arguments["scientific_spec"] = invocation.arguments["scientific_spec"]
+            gate_arguments["input_directory"] = invocation.arguments["workdir"]
         tool_arguments = {
             "engine": "vasp",
             "task_family": task_family,
             "workdir": local_dir,
-            "gate_arguments": dict(gate_arguments),
+            "gate_arguments": gate_arguments,
             "execute": True,
         }
     except (KeyError, TypeError, ValueError) as exc:
@@ -1433,7 +1437,7 @@ def _prepare_vasp_candidate(
             "execute": True,
         }
         for name in (
-            "resources", "timeout_seconds", "project_lease_path", "lease_id",
+            "resources", "timeout_seconds", "project_lease_path", "lease_id", "scientific_spec",
             "jobsub", "expected_input_identity", "remote_input_sources",
             "adsorption_scientific_policy", "adsorption_scientific_review",
             "adsorbate_indices", "slab_indices", "fixed_layer_indices", "adsorbate_bond_pairs",
@@ -1581,6 +1585,7 @@ def _project_lifecycle_arguments(
         "jobsub",
         "adsorption_scientific_policy",
         "adsorption_scientific_review",
+        "scientific_spec",
         "adsorbate_indices", "slab_indices", "fixed_layer_indices", "adsorbate_bond_pairs",
         "require_selective_dynamics", "selective_dynamics_policy", "min_adsorbate_height",
         "min_adsorbate_slab_distance", "min_lateral_image_distance", "min_vacuum_thickness",

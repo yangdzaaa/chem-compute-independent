@@ -201,7 +201,7 @@ def _progress_events(state, snapshot, summary, add):
         if progress["scheduler_state"] != "RUNNING":
             continue
         previous = previous_progress.get(job) or {}
-        same_allocation = progress["allocation_epoch"] == previous.get("allocation_epoch")
+        same_allocation = bool(previous) and progress["allocation_epoch"] == previous.get("allocation_epoch")
         checkpoint = progress["checkpoint_mtime_epoch_seconds"]
         last_checkpoint = previous.get("checkpoint_mtime_epoch_seconds")
         if same_allocation and type(checkpoint) is int and (
@@ -214,15 +214,16 @@ def _progress_events(state, snapshot, summary, add):
             or progress["checkpoint_present"] is not False
         ):
             continue
-        count = previous_counts.get(job, 0) + 1 if same_allocation else 1
-        diagnosis_counts[job] = count
-        if count >= state["settings"]["stall_after"] and (
+        advancing = same_allocation and (
             progress["electronic_step"] != previous.get("electronic_step")
             or progress["last_output_mtime_epoch_seconds"] != previous.get("last_output_mtime_epoch_seconds")
-        ):
+        )
+        count = 0 if advancing else (previous_counts.get(job, 0) + 1 if same_allocation else 1)
+        diagnosis_counts[job] = count
+        if same_allocation and count >= state["settings"]["stall_after"]:
             add(
                 "scientific_progress_needs_diagnosis", "warning", f"{job}:{progress['allocation_epoch']}",
-                {**progress, "reason": "output_advances_without_ionic_step_or_checkpoint",
+                {**progress, "reason": "first_scf_output_not_advancing",
                  "consecutive_observations": count},
             )
 

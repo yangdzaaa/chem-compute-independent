@@ -193,6 +193,31 @@ def test_adoption_hashes_never_skip_owner_or_workdir_check(project):
     assert result["blockers"] == ["job_owner_or_workdir_not_verified"]
 
 
+def test_existing_adopted_task_can_bind_previously_missing_input_identity(project):
+    _, args, _ = project
+    from project_tasks import latest_task
+
+    hashes = {name: "a" * 64 for name in ("INCAR", "POSCAR", "KPOINTS", "POTCAR")}
+
+    def executor(**kwargs):
+        return {"status": "completed", "stdout": (
+            f"OWNER=me\nWORKDIR={args['remote_workdir']}\nSCHEDULER_WORKDIR={args['remote_workdir']}\n"
+            f"SOURCE=sacct\n123|me|{args['remote_workdir']}|COMPLETED|0:0\n"
+            + "".join(f"INPUT|{name}|{digest}\n" for name, digest in hashes.items())
+        )}
+
+    request = {**args, "job_id": "123", "execute": True}
+    assert tool("adopt", executor)(request)["status"] == "adopted"
+    previous = latest_task(args)
+    assert previous["input_identity"] == {}
+    result = tool("adopt", executor)({**request, "input_hashes": hashes})
+    assert result["input_identity_bound"] is True
+    current = latest_task(args)
+    assert current["job_ids"] == previous["job_ids"]
+    assert {key: value["sha256"] for key, value in current["input_identity"].items()} == hashes
+    assert current["scientific_qualification_passed"] is False
+
+
 def test_historical_job_continues_through_adopt_reconcile_and_cancel(project, monkeypatch):
     server, args, _ = project
     from project_tasks import latest_task
@@ -918,6 +943,29 @@ def test_advance_failed_science_creates_no_next_task(project):
     )
     assert result["status"] == "blocked"
     assert not (Path(args["project_root"]) / "03_计算" / "daily_1_静态计算_01").exists()
+
+
+def test_force_converged_dissociated_species_cannot_advance(project):
+    _, args, _ = project
+    args, path = scientific_source(args)
+    initial = "NO\n1\n12 0 0\n0 12 0\n0 0 20\nN O\n1 1\nCartesian\n0 0 5\n0 0 6.5\n"
+    (path / "POSCAR").write_text(initial)
+    (path / "CONTCAR").write_text(initial.replace("6.5", "8.594"))
+    (path / "OUTCAR").write_text(
+        "Iteration 1( 1)\nEDIFF is reached\nTOTAL-FORCE\n---\n"
+        "0 0 5 .01 0 0\n0 0 8.594 0 .01 0\n\n"
+        "reached required accuracy\nGeneral timing and accounting informations\n"
+    )
+    spec = {**args["scientific_spec"], "bonds": [
+        {"i_1based": 1, "j_1based": 2, "min_ang": 1.0, "max_ang": 1.8},
+    ]}
+    result = tool("advance", None)({
+        **args, "scientific_spec": spec, "new_task_id": "blocked-dissociated",
+        "new_remote_workdir": "/scratch/project/calculations/blocked_dissociated_01", "execute": True,
+    })
+    assert result["status"] == "blocked", result
+    assert "chemical_bond_changed:1:2" in str(result)
+    assert not (Path(args["project_root"]) / "03_计算").exists()
 
 
 def test_reusing_accepted_terminal_source_does_not_depend_on_retired_slurm_id(project):

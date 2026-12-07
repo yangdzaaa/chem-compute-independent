@@ -25,7 +25,7 @@ from chem_compute_core.execution_mode import (
     active_execution_mode,
     configured_execution_mode,
 )
-from chem_compute_core.local_process import local_science_environment
+from chem_compute_core.local_process import local_science_environment, run_local_process
 from chem_compute_vasp.incar_annotations import missing_task_parameter_reasons
 from chem_compute_vasp.input_compile import (
     VaspDailyInputRenderingReceipt,
@@ -338,6 +338,7 @@ def _screen_with_registered_local_mlip_runtime(
     *,
     runtime_id: str,
     python_executable: str,
+    runtime_resources: JsonDict | None = None,
 ) -> tuple[Any, str, str]:
     spec = request.local_mlip
     if spec is None:
@@ -351,6 +352,7 @@ def _screen_with_registered_local_mlip_runtime(
         "variant": "orb_v3" if spec.model_id == "orb" else spec.variant,
         "head": spec.head,
         "dtype": spec.dtype,
+        "threads": spec.threads,
         "optimizer_id": spec.optimizer_id,
         "fmax_ev_per_angstrom": spec.fmax_ev_per_angstrom,
         "max_steps": spec.max_steps,
@@ -367,14 +369,11 @@ def _screen_with_registered_local_mlip_runtime(
         raise ValueError("local_mlip_worker_input_exceeds_64_mib")
     worker_path = Path(__file__).resolve().parents[1] / "local_mlip_worker.py"
     try:
-        completed = subprocess.run(
+        completed = run_local_process(
             [python_executable, "-I", str(worker_path)],
-            input=encoded,
-            capture_output=True,
-            text=True,
+            input_text=encoded,
             timeout=spec.runtime_timeout_seconds,
-            check=False,
-            env=local_science_environment(),
+            env=local_science_environment(threads=spec.threads),
         )
     except subprocess.TimeoutExpired as exc:
         raise ValueError("local_mlip_runtime_timeout") from exc
@@ -456,6 +455,8 @@ def _screen_with_registered_local_mlip_runtime(
     if final_digest != weights_sha256:
         raise ValueError("local_mlip_weights_changed_during_inference")
 
+    if runtime_resources is not None:
+        runtime_resources.update(result.get("runtime_resources") or {})
     receipt = build_candidate_screening_receipt(
         request,
         score_values=score_values,
@@ -693,6 +694,7 @@ def vasp_modeling_structure_screen_preview(arguments: JsonDict) -> JsonDict:
     backend_version = None
     receipt = None
     runtime_id = None
+    runtime_resources: JsonDict = {}
     if request.local_mlip is not None:
         runtime_id, python_executable, runtime_error = _resolve_local_mlip_runtime(
             request.local_mlip
@@ -715,12 +717,16 @@ def vasp_modeling_structure_screen_preview(arguments: JsonDict) -> JsonDict:
                     request,
                     runtime_id=runtime_id,
                     python_executable=python_executable,
+                    runtime_resources=runtime_resources,
                 )
                 backend_version = receipt.backend_version
             else:
                 calculator, backend_version, weights_sha256 = _local_mlip_calculator(
                     request.local_mlip
                 )
+                from chem_compute_ml.local_worker import runtime_resources as worker_resources
+
+                runtime_resources.update(worker_resources())
 
                 def calculator_factory() -> Any:
                     return calculator
@@ -747,6 +753,7 @@ def vasp_modeling_structure_screen_preview(arguments: JsonDict) -> JsonDict:
             "device": request.local_mlip.device,
             "python_environment": runtime_id or "mcp-process",
             "python_executable": python_executable if runtime_id else sys.executable,
+            "runtime_resources": runtime_resources,
             "optimizer_id": request.local_mlip.optimizer_id,
             "fmax_ev_per_angstrom": request.local_mlip.fmax_ev_per_angstrom,
             "max_steps": request.local_mlip.max_steps,
@@ -777,6 +784,21 @@ def vasp_modeling_structure_screen_preview(arguments: JsonDict) -> JsonDict:
         receipt=receipt,
         output_ref=output_ref,
     )
+    snapshots = {entry.candidate_id: entry.structure for entry in request.manifest.candidates}
+    force_summaries = []
+    for score in receipt.candidate_scores:
+        if score.forces_ev_per_angstrom is None:
+            continue
+        frozen = {index for group in snapshots[score.candidate_id].constraints for index in group}
+        active_max = max((math.sqrt(sum(value * value for value in force))
+                          for index, force in enumerate(score.forces_ev_per_angstrom) if index not in frozen), default=0.0)
+        force_summaries.append({
+            "candidate_id": score.candidate_id,
+            "raw_force_max_ev_per_angstrom": score.force_max_ev_per_angstrom,
+            "active_force_max_ev_per_angstrom": active_max,
+            "active_atom_count": score.atom_count - len(frozen),
+            "force_definition": "maximum_per_atom_vector_norm",
+        })
     return {
         "status": "ok",
         "operation": "structure_screening_and_vasp_prepare_preview",
@@ -801,6 +823,7 @@ def vasp_modeling_structure_screen_preview(arguments: JsonDict) -> JsonDict:
         "prescreen_receipt": _dump(receipt),
         "prescreen_output_ref": _dump(output_ref),
         "prescreen_output_sha256": receipt.output_sha256,
+        "force_summaries": force_summaries,
         "ranking": [
             {
                 "candidate_id": item.candidate_id,

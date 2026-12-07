@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from chem_compute_core.contracts import EngineFamily
-from PIL import Image, ImageDraw
 
 from chem_compute_core import (
     ArtifactDigestBinding,
@@ -769,6 +768,8 @@ def _write_neb_path_view(
     image_ids: tuple[str, ...],
     destination: Path,
 ) -> None:
+    from PIL import Image, ImageDraw
+
     if len(panel_paths) != len(image_ids) or not panel_paths:
         raise VaspDualRenderBackendError("NEB path contact-sheet inputs mismatch")
     cell_size = 512
@@ -802,6 +803,8 @@ def _write_neb_path_contact_sheet(
     view_paths: tuple[Path, ...],
     destination: Path,
 ) -> None:
+    from PIL import Image
+
     if len(view_paths) != len(REQUIRED_VIEW_IDS):
         raise VaspDualRenderBackendError("NEB path view contact-sheet inputs mismatch")
     opened = []
@@ -826,6 +829,8 @@ def _path_view_artifact(
     backend_id: str,
     view_id: str,
 ) -> RenderedViewArtifact:
+    from PIL import Image
+
     artifact_bytes = path.read_bytes()
     with Image.open(io.BytesIO(artifact_bytes)) as source:
         rgba = source.convert("RGBA")

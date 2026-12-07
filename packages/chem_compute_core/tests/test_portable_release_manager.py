@@ -6,6 +6,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from _mcp_router_helpers import load_chem_mcp_server
@@ -46,6 +47,44 @@ def test_immutable_activation_and_rollback_reverify_each_release(tmp_path):
     assert json.loads((root / "active-release.json").read_text())["current"]["release"] == str(
         first
     )
+
+
+def test_windows_activation_upgrades_original_launcher_and_preserves_arguments(monkeypatch, tmp_path):
+    load_chem_mcp_server()
+    manager = importlib.import_module("manage_portable_mcp")
+    root = tmp_path / "manager"
+    release = tmp_path / "release with spaces"
+    release.mkdir()
+    (release / "launch.py").write_text(
+        "import json, sys\n"
+        "print(json.dumps(sys.argv[1:]))\n"
+        "raise SystemExit(17)\n",
+        encoding="utf-8",
+    )
+    manager_os = Mock(wraps=manager.os)
+    manager_os.name = "posix"
+    monkeypatch.setattr(manager, "os", manager_os)
+    monkeypatch.setattr(
+        manager, "diagnose", lambda release, python: {"status": "ok", "release": str(release)}
+    )
+    manager.activate(root, release, Path(sys.executable))
+    launcher = root / "launch_active.py"
+    legacy_source = launcher.read_text(encoding="utf-8")
+
+    manager_os.name = "nt"
+    result = manager.activate(root, release, Path(sys.executable))
+    assert launcher.read_text(encoding="utf-8") != legacy_source
+    assert result["previous"] is None
+    arguments = ["project with spaces", 'quote " and backslash \\']
+    launch = subprocess.run(
+        [sys.executable, "-I", str(launcher), *arguments],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert launch.returncode == 17, launch.stderr
+    assert json.loads(launch.stdout) == arguments
 
 
 def test_manager_rejects_empty_manifest_without_executing_launcher(tmp_path):

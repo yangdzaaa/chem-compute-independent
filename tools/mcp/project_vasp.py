@@ -630,8 +630,7 @@ class _ProjectVaspActions:
         if engine not in {"vasp", "gaussian", "md", "ml"}:
             raise ValueError("unsupported_engine")
         _, project = task_directory(arguments)
-        if latest_task(arguments):
-            raise ValueError("task_record_already_exists")
+        existing = latest_task(arguments)
         input_hashes = arguments.get("input_hashes")
         if input_hashes is not None and (
             engine != "vasp" or not isinstance(input_hashes, dict)
@@ -640,6 +639,15 @@ class _ProjectVaspActions:
                    for value in input_hashes.values())
         ):
             raise ValueError("complete_vasp_input_hashes_required")
+        if existing:
+            context = existing.get("context") or {}
+            if (
+                not input_hashes or existing.get("input_identity")
+                or existing.get("job_ids") != [str(arguments.get("job_id"))]
+                or any(context.get(key) != arguments.get(key) for key in ("target", "remote_workdir"))
+                or context.get("backend") != "remote"
+            ):
+                raise ValueError("task_record_already_exists")
         result = verify_project_scheduler_job(
             arguments,
             self.executor,
@@ -659,9 +667,12 @@ class _ProjectVaspActions:
                 **recorded_context, "engine": engine, "backend": "remote",
                 "scheduler_workdir": result["job_identity"]["scheduler_workdir"],
             },
-            action="adopt",
+            action="reconcile" if existing else "adopt",
             result=result,
+            **({"expected_event_id": existing["event_id"]} if existing else {}),
         )
+        if existing:
+            result["input_identity_bound"] = True
         return result
 
     def route(self, arguments):

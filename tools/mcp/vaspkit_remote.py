@@ -14,6 +14,7 @@ from pathlib import Path
 
 from chem_compute_vasp.daily_science import _read_single_vasp, compare_geometry_text, incar_values
 from chem_compute_vasp.force_metrics import poscar_mask_text
+from chem_compute_vasp.structure_tail import is_ionic_velocity_block
 from chem_compute_vasp.vaspkit_runtime import (
     VASPKIT_FIXED_STRUCTURE,
     vaspkit_task_error,
@@ -279,6 +280,8 @@ def recovery_script(source, arguments, record, *, old, new):
         structure.invert_3x3,
         structure.cart_to_frac,
         structure.frac_to_cart,
+        is_ionic_velocity_block,
+        structure._parse_poscar_bytes,
         parse_poscar,
         structure.normalize_selective_dynamics_policy,
         structure.infer_slab_layers,

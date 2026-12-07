@@ -52,6 +52,7 @@ def workflow_inputs(tmp_path):
             "resources": {"nodes": 1, "ntasks": 1, "walltime": "00:05:00"}, "timeout_seconds": 60,
             "submit_authorized": True, "artifact_names": ["OUTCAR"], "analysis_kind": "output", "qualification_arguments": {},
             "jobsub": {"software": "vasp-cpu", "version": "fixture", "variant": "std"},
+            "scientific_spec": {"method_profile": "fixture", "method_version": "1", "bonds": []},
             "adsorption_scientific_policy": {"version": "project-rules-v1"}},
     }
 
@@ -106,6 +107,7 @@ def test_multimodel_relax_rescore_selection_and_submit_reuse_completed_checkpoin
             assert {row["comparison_group"] for row in args["arguments"]["result_rows"]} == {"Cu111-O"}
             return mlip_compare_model_agreement(args["arguments"])
         if tool == "chem_compute_project_prepare":
+            assert args["scientific_spec"] == inputs["execution"]["scientific_spec"]
             selected.update(args)
             if frozen:
                 assert "input_bundle_arguments" not in args
@@ -123,6 +125,7 @@ def test_multimodel_relax_rescore_selection_and_submit_reuse_completed_checkpoin
                         "candidate-source.json": {"sha256": hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()},
                     }}}
         if tool == "chem_compute_project_submit":
+            assert args["scientific_spec"] == inputs["execution"]["scientific_spec"]
             assert args["adsorption_scientific_policy"] == inputs["execution"]["adsorption_scientific_policy"]
             assert args["jobsub"] == inputs["execution"]["jobsub"]
             assert args["expected_input_identity"]["POSCAR"]["sha256"] == selected["candidate_source"]["poscar_sha256"]

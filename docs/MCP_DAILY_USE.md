@@ -2,6 +2,13 @@
 
 目标是让 Codex 根据实际任务选择工具，准备输入、检查、提交、观察、回收和解释。默认 `assist`；`reproducible` 也不要求完整科研决策证明。只有明确选择 `controlled` 或正式发布科研结论时才进入完整治理流程。
 
+每个计算操作先调用适用的 Chem Compute MCP 工具，包括只读查询。发生真实工具缺口时，
+只在当前用户授权内对同一目标、动作、目录或作业使用直连。先修正参数错误，提交状态不明时先核对作业。
+本仓库的 `.codex/hooks.json` 为本地 Codex 提供 shell 执行前检查和 MCP 结果检查。首次使用时，
+在桌面版「设置 → Hooks」或 CLI 的 `/hooks` 审阅和信任这两项。需要覆盖其他计算目录时，可将这两项
+配置到用户 hook，命令指向安装副本的 `tools/mcp/codex_remote_route_hook.py`，并为每个计算主机指定
+`--target <SSH 别名>`。本地 hook 用同一轮调用结果配对常见 SSH 和传输命令。
+
 ## 可选的文件存储、检索与缓存
 
 `chem-compute services` 与 MCP 的 `services` 领域使用同一实现。连接信息默认读取

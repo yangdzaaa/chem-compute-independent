@@ -14,6 +14,8 @@ from typing import Any
 import yaml
 from chem_compute_core.runtime_support import JsonDict, optional_string
 
+from chem_compute_ops.project_authorization_scope import is_unlimited_slurm_time
+
 
 def record_project_execution(arguments: JsonDict) -> JsonDict:
     from chem_compute_ops.project_authorization import (
@@ -164,7 +166,10 @@ def record_project_execution(arguments: JsonDict) -> JsonDict:
 
 
 
-def _ssh_submit_command_blockers(command: Any, *, target: Any, workdir: Any, resources: Any, dry_run: Any) -> Any:
+def _ssh_submit_command_blockers(
+    command: Any, *, target: Any, workdir: Any, resources: Any, dry_run: Any,
+    bound_task: bool = False,
+) -> Any:
     from chem_compute_ops.project_authorization import (
         parse_resource_memory_mb,
         parse_walltime_seconds,
@@ -174,11 +179,12 @@ def _ssh_submit_command_blockers(command: Any, *, target: Any, workdir: Any, res
     """Recognize a bounded sbatch receipt descriptor or a simple SSH/cd wrapper."""
     try:
         words = shlex.split(command)
-        if words[:1] != ["ssh"]:
+        if words[:1] == ["ssh"]:
+            if len(words) != 3 or words[1] != target:
+                return ["authorization_target_mismatch"]
+            command = words[2]
+        elif not bound_task:
             return ["authorization_command_not_allowed"]
-        if len(words) != 3 or words[1] != target:
-            return ["authorization_target_mismatch"]
-        command = words[2]
         lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|<>()")
         lexer.whitespace_split = True
         lexer.commenters = ""
@@ -188,6 +194,8 @@ def _ssh_submit_command_blockers(command: Any, *, target: Any, workdir: Any, res
     if any(char in command for char in "\x00\r\n`$"):
         return ["ssh_fallback_command_invalid"]
     if words[:1] == ["cd"]:
+        if words[1:2] == ["--"]:
+            words = [words[0], *words[2:]]
         if len(words) < 4 or words[1] != workdir or words[2] != "&&":
             return ["authorization_remote_path_out_of_scope"]
         words = words[3:]
@@ -200,7 +208,7 @@ def _ssh_submit_command_blockers(command: Any, *, target: Any, workdir: Any, res
         "--chdir": "workdir", "-D": "workdir", "--exclude": "exclude_nodes",
     }
     index, scripts, seen_options = 1, 0, set()
-    working_dir_bound = command.lstrip().startswith("cd ")
+    working_dir_bound = bound_task or command.lstrip().startswith("cd ")
     test_only = False
     while index < len(words):
         word = words[index]
@@ -232,7 +240,11 @@ def _ssh_submit_command_blockers(command: Any, *, target: Any, workdir: Any, res
                 working_dir_bound = True
             expected = workdir if field == "workdir" else resources.get(field)
             if field == "walltime":
-                matches = parse_walltime_seconds(value) == parse_walltime_seconds(expected)
+                if is_unlimited_slurm_time(expected):
+                    matches = is_unlimited_slurm_time(value)
+                else:
+                    seconds = parse_walltime_seconds(value)
+                    matches = bool(seconds) and seconds == parse_walltime_seconds(expected)
             elif field == "mem":
                 matches = parse_resource_memory_mb(value) == parse_resource_memory_mb(expected)
             elif field == "exclude_nodes":
@@ -256,9 +268,12 @@ def _ssh_submit_command_blockers(command: Any, *, target: Any, workdir: Any, res
             scripts += 1
             if scripts > 1:
                 return ["ssh_fallback_command_invalid"]
-    required_fields = {"nodes", "ntasks", "walltime"}
-    required_fields.update(name for name in ("mem", "partition", "exclude_nodes") if resources.get(name))
-    if resources.get("whole_node") is True:
+    # A facade-bound task has independently verified job/workdir/input identity.
+    # Its script may carry SBATCH resources instead of command-line overrides.
+    required_fields = set() if bound_task else {"nodes", "ntasks", "walltime"}
+    if not bound_task:
+        required_fields.update(name for name in ("mem", "partition", "exclude_nodes") if resources.get(name))
+    if not bound_task and resources.get("whole_node") is True:
         required_fields.add("whole_node")
     if scripts != 1 or not working_dir_bound or not required_fields.issubset(seen_options):
         return ["ssh_fallback_command_invalid"]
@@ -281,6 +296,7 @@ def _ssh_fallback_receipt_fields(arguments: JsonDict) -> tuple[JsonDict, list[st
     command_hash = optional_string(arguments.get("command_sha256"))
     dry_run = arguments.get("dry_run")
     blockers: list[str] = []
+    field_errors: list[JsonDict] = []
     if not target:
         blockers.append("authorization_target_mismatch")
     if not workdir or not workdir.startswith("/") or ".." in PurePosixPath(workdir).parts:
@@ -293,7 +309,8 @@ def _ssh_fallback_receipt_fields(arguments: JsonDict) -> tuple[JsonDict, list[st
         positive_int(resources.get("nodes")) is None
         or positive_int(resources.get("ntasks")) is None
         or not isinstance(resources.get("walltime"), str)
-        or not parse_walltime_seconds(resources.get("walltime"))
+        or (not parse_walltime_seconds(resources.get("walltime"))
+            and not is_unlimited_slurm_time(resources.get("walltime")))
     ):
         blockers.append("authorization_resource_scope_missing")
     if not command_hash or not re.fullmatch(r"[a-f0-9]{64}", command_hash):
@@ -305,6 +322,7 @@ def _ssh_fallback_receipt_fields(arguments: JsonDict) -> tuple[JsonDict, list[st
     blockers.extend(_ssh_submit_command_blockers(
         str(arguments["command"]), target=target, workdir=normalized_workdir,
         resources=resources, dry_run=dry_run,
+        bound_task=bool(arguments.get("task_id") and arguments.get("input_hashes")),
     ))
 
     receipt = arguments.get("job_receipt")
@@ -315,8 +333,9 @@ def _ssh_fallback_receipt_fields(arguments: JsonDict) -> tuple[JsonDict, list[st
         or str(receipt.get("status")) != str(arguments.get("status"))
     ):
         blockers.append("ssh_fallback_job_receipt_required")
-    elif (arguments.get("status") == "completed") != (receipt.get("return_code") == 0):
+    elif (arguments.get("status") in {"completed", "submitted", "accepted", "ok"}) != (receipt.get("return_code") == 0):
         blockers.append("ssh_fallback_job_receipt_mismatch")
+        field_errors.append({"field": "job_receipt.return_code", "expected": "0 for successful submit", "observed": receipt.get("return_code")})
     if arguments.get("return_code") is not None and arguments["return_code"] != receipt.get("return_code"):
         blockers.append("ssh_fallback_job_receipt_mismatch")
     if receipt.get("resources") is not None and receipt["resources"] != resources:
@@ -334,7 +353,7 @@ def _ssh_fallback_receipt_fields(arguments: JsonDict) -> tuple[JsonDict, list[st
         blockers.append("ssh_fallback_job_id_invalid")
     if dry_run is True and ids:
         blockers.append("ssh_fallback_dry_run_has_job_id")
-    if dry_run is False and arguments.get("status") == "completed" and not ids:
+    if dry_run is False and receipt.get("return_code") == 0 and not ids:
         blockers.append("ssh_fallback_job_receipt_required")
     if receipt.get("target") and receipt.get("target") != target:
         blockers.append("ssh_fallback_job_receipt_mismatch")
@@ -354,6 +373,7 @@ def _ssh_fallback_receipt_fields(arguments: JsonDict) -> tuple[JsonDict, list[st
             for key, value in receipt.items()
             if key in {"status", "job_id", "job_ids", "return_code", "target", "workdir", "resources", "stdout_summary", "stderr_summary"}
         },
+        **({"field_errors": field_errors} if field_errors else {}),
     }, blockers
 
 
@@ -482,7 +502,8 @@ def authorization_record_execution(arguments: JsonDict) -> JsonDict:
             return {"status": "denied", "blockers": ["execution_record_authorization_binding_ambiguous"]}
         fallback_fields, blockers = _ssh_fallback_receipt_fields(arguments)
         if blockers:
-            return {"status": "denied", "blockers": sorted(set(blockers))}
+            return {"status": "denied", "blockers": sorted(set(blockers)),
+                    "field_errors": fallback_fields.get("field_errors", [])}
         authorization = validate_project_lease_scope(
             arguments,
             target=fallback_fields["target"],

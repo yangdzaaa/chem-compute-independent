@@ -271,7 +271,7 @@ def project_lease_schema() -> dict[str, object]:
                 }
                 for name, minimum in _PROJECT_RESOURCE_MINIMUMS.items()
             },
-            "required": list(_PROJECT_RESOURCE_MINIMUMS),
+            "required": [name for name in _PROJECT_RESOURCE_MINIMUMS if name != "max_walltime_minutes"],
             "additionalProperties": False,
         },
         "runner_profile_refs": {
@@ -281,7 +281,7 @@ def project_lease_schema() -> dict[str, object]:
             "items": {"type": "string", "minLength": 1},
         },
         "max_concurrent_nodes": {"type": "integer", "minimum": 1},
-        "walltime_budget": {"type": "string"},
+        "walltime_budget": {"type": "string", "description": "Use UNLIMITED for no job time cap and omit resource_limits.max_walltime_minutes."},
         "allowed_operations": {"type": "array", "items": {"type": "string"}},
         "expected_artifacts": {"type": "array", "items": {"type": "string"}},
         "stop_condition": {"type": "string"},
@@ -413,10 +413,13 @@ def validate_project_execution_limits(arguments: JsonDict) -> JsonDict:
     result: JsonDict = {}
     if "resource_limits" in arguments:
         limits = arguments["resource_limits"]
-        if not isinstance(limits, dict) or set(limits) != set(_PROJECT_RESOURCE_MINIMUMS):
+        required = set(_PROJECT_RESOURCE_MINIMUMS)
+        if str(arguments.get("walltime_budget") or "").strip().upper() == "UNLIMITED":
+            required.discard("max_walltime_minutes")
+        if not isinstance(limits, dict) or not required <= limits.keys() <= _PROJECT_RESOURCE_MINIMUMS.keys():
             raise AuthorizationTicketRootPolicyError("project_execution_limits_invalid")
-        for name, minimum in _PROJECT_RESOURCE_MINIMUMS.items():
-            number = limits[name]
+        for name, number in limits.items():
+            minimum = _PROJECT_RESOURCE_MINIMUMS[name]
             types = (int, float) if name == "max_storage_gb" else (int,)
             try:
                 valid = type(number) in types and math.isfinite(number) and number >= minimum

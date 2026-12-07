@@ -7,7 +7,7 @@ description: Use when preparing, authorizing, training, evaluating, or independe
 
 Use the MCP `task_id` and `task_record_ref` for continuation. Query existing receipts with `chem_compute_project_tasks`; attach new model/scientific checks with `view=annotate`, `note` and `evidence_refs` on the same task. Do not duplicate full MCP replies in per-call JSON or session caches. Actual datasets, models and required checkpoints remain files. Upload only explicit runtime dependencies; keep review JSON, hash manifests and macOS metadata local. Export reviews only when requested and read/acknowledge monitor events through the background tool.
 
-Prefer `chem_compute_project_*` for daily project work. Discover the live `ml-data`, `ml-train`, and `mlip` schemas with `chem_compute_list_tools`, then call domain tools through `chem_compute_call_tool`; domain names identify catalog groups, not independent required product entrypoints. SSH/shell/scp and scheduler/backend commands are also allowed for a user-requested, authorized calculation or training task when MCP is unavailable, incomplete, or blocked by MCP-specific behavior. Preserve the user's target, paths, actions, resource limits, and authorization scope; an MCP blocker does not itself grant or revoke authority.
+Use `chem_compute_project_*` or the applicable domain tool first for every ML operation. Discover live `ml-data`, `ml-train`, and `mlip` schemas with `chem_compute_list_tools` and invoke domain tools through `chem_compute_call_tool`. Follow the same-operation SSH fallback rule in `chem-real-compute-orchestration` when the applicable call cannot complete the task.
 
 ## Ordinary Work: assist and reproducible
 
@@ -33,9 +33,37 @@ Use default `assist` mode for daily work. Neither `assist` nor `reproducible` re
 - For a selected remote MLIP batch, prefer `chem_compute_project_submit(engine="ml", execute=true)` with `structures`, a new `manifest_path`, and the selected model/weight/operation in `parameters`. It delegates to `mlip_submit_batch`, creates the manifest and runs the CPU batch internally, returning the manifest hash, task count and result summary. A synchronous batch has no Slurm job ID. Omit `structures` when resuming an existing manifest; keep `mlip_prepare_batch_manifest` for explicit manifest preparation or inspection. Batch operations reuse the existing project authorization scope and keep their current execution/resource limits.
 - `ml_train_prepare_inputs`, `ml_train_evaluation_preview` and training manifests prepare or inspect data only. The current ML helper has no training execution backend and does not train or dispatch. Report a successful preview or manifest as preparation; use an explicitly configured external training backend only when the user's task and authorization cover it. Other remote writes reuse an existing project scope; do not request duplicate manual tickets for each permitted step.
 - Validate actual data units and labels, dataset/model/checkpoint identity, resource limits, split consistency, path boundaries, and prevention of overwrite. Expose seed and parameter choices rather than silently changing them.
-- Prefer router execution paths. If MCP blocks an ordinary task because of an implementation gap or MCP-specific ticket/path restriction, continue through SSH/shell when the user's existing authorization covers that exact task and scope. Resolve technical failures and do not bypass real authorization or resource limits. Bounded developer validation follows repository standing authority rather than product ticket paperwork.
+- Start each operation through the current router. Apply the shared fallback rule within existing authorization and use the isolated test scope for developer validation.
 
 For model-quality claims, assess leakage, independent validation, uncertainty, seed variation, subgroup error, and out-of-distribution behavior. Missing independent evaluation prevents a validated-performance claim; it does not prohibit exploratory training or scoring. MLIP-relaxed structures remain screening/input proposals until independently validated. Preserve `publication_ready=false` unless a separate product claim gate passes.
+
+## Preoptimization Handoff
+
+Choose models by their verified elements, electronic-state support, head/modal and
+training purpose. Consensus ranks apply only within one substrate/composition/state
+group; model agreement is not calibrated confidence in the target DFT surface.
+Preserve a geometric/manual baseline and more than one relevant binding mode when
+assessing a new system. Before expanding an expensive DFT batch, use an authorized
+representative pilot to measure target-DFT residual forces, identity retention and
+cost to the same convergence criterion. Report screening-only work as uncalibrated
+when DFT was not requested. Neither an ML force threshold nor a lower initial DFT
+force proves an overall speedup or a stable adsorption state.
+
+For local screening, `local_mlip.threads` sets an explicit worker budget. Otherwise
+the shared worker honors `CHEM_MLIP_THREADS`, then `OMP_NUM_THREADS`, then its two-thread
+default. Check `model_provenance.runtime_resources` for observed Torch threads and
+thread environment; multiply each worker budget by actual concurrency. A requested
+thread count or CPU utilization alone is not proof of the worker configuration.
+Read `force_summaries` for raw and movable-atom maxima; both use per-atom vector norms.
+Keep fixed-atom reaction forces separate from the optimizer's active force.
+
+Bind the exact optimized bytes, original atom identities and selected model recipe
+into the VASP handoff. Review internal bonds, H ownership, declared stereochemistry,
+surface contact and constraints. A missing check remains unknown. Preserve
+dissociated or proton-transferred endpoints under their observed identity; exclude
+them only from a requested intact-state branch, not from unrelated reaction studies
+or valid nonequilibrium training data. Do not force a target identity by silently
+freezing its bond. Early identity stopping is used only when requested/configured.
 
 ## Controlled Work Only
 

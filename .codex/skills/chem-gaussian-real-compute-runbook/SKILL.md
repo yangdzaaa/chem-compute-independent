@@ -9,7 +9,7 @@ Keep the MCP `task_id` and `task_record_ref`; query existing receipts through `c
 
 ## Core Rule
 
-Prefer `chem_compute_project_*` for ordinary Gaussian work. Discover domains with `chem_compute_list_servers`, inspect the live `gaussian` and `remote-cluster` schemas with `chem_compute_list_tools`, and invoke domain tools through `chem_compute_call_tool`. Generated contract docs and names in this skill are examples, not a complete live inventory. SSH/shell/scp and scheduler commands are also valid routes for a user-requested, authorized calculation when MCP is unavailable, incomplete, or blocked by MCP-specific behavior. Preserve the user's exact target, paths, actions, and resource scope; a tool blocker neither grants nor revokes authority.
+Use `chem_compute_project_*` or the applicable domain tool first for every Gaussian operation. Discover the live `gaussian` and `remote-cluster` schemas with `chem_compute_list_tools` and invoke domain tools through `chem_compute_call_tool`. Follow the same-operation SSH fallback rule in `chem-real-compute-orchestration` when the applicable call cannot complete the task.
 
 Chem Compute MCP is actively improving. Confirm an apparent missing or incomplete capability against live discovery, then use the authorized direct route for ordinary work if it can complete the same operation. Record the exact MCP gap and direct-route outcome as described in `chem-real-compute-orchestration`; keep this separate from Gaussian termination and scientific qualification. `controlled` gates still apply.
 
@@ -24,6 +24,7 @@ Use `assist` for ordinary calculations; `reproducible` also does not require the
 - Read-only status, log reading, and local parsing need no write ticket. `chem_compute_project_collect` defaults to a preview; `execute=true` performs collection under the applicable project authorization scope.
 - Apply later user-authorized resource/action changes before consulting old ticket limits. Create a new ID through the existing `authorization_create_project_lease`, preserve the previous execution record, and pass the returned `lease_path` explicitly as `project_lease_path`; do not reuse a stale ticket or ask for the same permission again. Reconcile the new scheduler resources with `%nprocshared` and `%mem`. Retain constraints the user did not change; an agent's earlier resource choice is not itself a user limit.
 - With complete input and execution choices, call `chem_compute_project_submit(execute=true)` directly when the user requests calculation. Keep explicit target, project work directory, input and resource limits; the service performs preflight internally. Use `execute=false` only when the user requests a preview, scientific choices remain unresolved or diagnosis needs it. `chem_compute_project_prepare(execute=true)` remains available for preparing/staging inputs independently. Reuse the existing project lease for ordinary remote writes and calculation.
+- Use `resources.walltime="UNLIMITED"` for an explicitly untimed Gaussian Slurm job. When omitted, the daily submit route reads the selected partition's effective default. Match the effective limit to the project lease.
 - Once submission returns a trusted job ID, wait for monitor events; do not immediately run a fixed sequence of status, queue, detail and progress. The same persisted task/input/resources reuse the confirmed job; only an uncertain response or conflicting identity requires reconcile. Input corrections preserve the original delivery goal and return to `submit_ready` after preparation succeeds.
 - `chem_compute_project_status` defaults to lightweight scheduler observation. Request progress or intermediate logs explicitly when needed for diagnosis. Requested collection runs once with `execute=true`; a file-list preview is only needed when explicitly requested.
 - Daily molecular preparation can use `input_bundle_arguments` with exactly one `smiles` or read-only XYZ/MOL/SDF `structure_path`, plus explicit `scientific_spec` values for method+basis or route, integer charge and multiplicity, and resource limits. The supported preparation path renders a single-section Cartesian input, stages it, verifies readback, and runs submission preflight; custom basis/ECP, Link1, or checkpoint-read cases need their specialized path. `execute=false` does not render or stage files.
@@ -123,6 +124,16 @@ failed
 Do not report `scientifically_successful` unless product evidence and claim gates exist and pass.
 
 ## Recovery Rule
+
+Before continuing a historical attempt, check its verified descendants and retain
+separate geometry and electronic-checkpoint parent identities. Reuse an accepted
+matching stage instead of repeating an old next-action entry. Normal termination
+and one imaginary frequency do not establish the requested TS: inspect its mode,
+species/H connectivity and IRC endpoint connection to the intended reaction. Keep
+minimum, TS and incomplete scan acceptance separate. Pair geometry/static/frequency
+states using the same declared method, electronic state, temperature, solvent and
+standard-state convention before combining thermochemical terms. If a continuation
+changes those choices, preserve it as an explicit method branch and assess it anew.
 
 Use recovery tools only inside the authorization boundary:
 

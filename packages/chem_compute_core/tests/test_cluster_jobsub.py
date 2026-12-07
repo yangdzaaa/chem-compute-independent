@@ -164,7 +164,8 @@ def test_daily_vasp_uses_target_profile_and_submits_native_file(cluster, monkeyp
     assert duplicate["submission_uncertain"] is True
 
 
-def test_generic_generate_then_submit_preserves_threaded_template_and_input_argument(cluster, monkeypatch):
+@pytest.mark.parametrize("unlimited", [False, True])
+def test_generic_generate_then_submit_preserves_threaded_template_and_input_argument(cluster, monkeypatch, unlimited):
     jobsub, _, _, workdir, command = cluster
     auth = importlib.import_module("servers.authorization")
     scopes, records = [], []
@@ -182,6 +183,7 @@ def test_generic_generate_then_submit_preserves_threaded_template_and_input_argu
         "jobsub": {"command": str(command), "software": "cp2k", "version": "2026.1"},
         "input_hashes": {input_path.name: hashlib.sha256(input_path.read_bytes()).hexdigest()},
         "script_arguments": [input_path.name], "job_name": "cp2k-task",
+        **({"resources": {"walltime": "UNLIMITED"}} if unlimited else {}),
     }
     generated = jobsub.remote_jobsub({**args, "action": "generate"})
     assert generated["status"] == "generated", generated
@@ -193,6 +195,7 @@ def test_generic_generate_then_submit_preserves_threaded_template_and_input_argu
     argv = json.loads((workdir / "sbatch-arguments.json").read_text())
     assert argv[-2:] == ["jobsub_cp2k_2026.1.slurm", input_path.name]
     assert "--cpus-per-task=1" not in argv
+    assert ("--time=0" in argv) is unlimited
     assert len((workdir / "jobsub.log").read_text().splitlines()) == 1
     assert [record["event"] for record in records] == ["started", "completed", "started", "completed"]
 

@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 from chem_compute_core.slurm_queue import validate_dependency
+from chem_compute_ops.project_authorization_scope import is_unlimited_slurm_time
 from chem_mcp_shared import (
     JsonDict,
     quote_linux,
@@ -25,7 +26,7 @@ from cluster_jobsub import (
     resolve_jobsub_profile,
 )
 from daily_execution import active_queue_guard as _active_queue_guard
-from daily_execution import submit_daily_script
+from daily_execution import resolve_partition_walltime, submit_daily_script
 
 from servers import vasp
 from servers.authorization import (
@@ -54,68 +55,6 @@ _NO_OVERWRITE = (
     "stdout",
     "stderr",
 )
-
-
-def resolve_partition_walltime(
-    arguments: JsonDict, target: str, partition: str
-) -> tuple[str | None, JsonDict, str | None]:
-    """Resolve Slurm's effective default for an omitted walltime."""
-    fixture = arguments.get("fixture_partition_stdout")
-    if fixture is not None:
-        stdout = str(fixture)
-    else:
-        execution = run_remote_process(
-            target=target,
-            remote_command="scontrol show partition -o",
-            timeout_seconds=int(arguments.get("timeout_seconds") or 60),
-            tool_id="scontrol-partitions",
-            side_effect_level="P3_remote_probe",
-        )
-        if execution.get("status") != "completed":
-            return None, {"status": execution.get("status")}, "partition_limits_unavailable"
-        stdout = str(execution.get("stdout") or "")
-    requested = set(partition.split(","))
-    rows = {}
-    for line in stdout.splitlines():
-        fields = dict(re.findall(r"(?:^|\s)(PartitionName|DefaultTime|MaxTime)=(\S+)", line))
-        name = fields.get("PartitionName")
-        if name in requested and name is not None:
-            rows[name] = {"default_time": fields.get("DefaultTime"), "max_time": fields.get("MaxTime")}
-    if set(rows) != requested or any(None in row.values() for row in rows.values()):
-        return None, {"status": "unavailable", "partitions": rows}, "partition_limits_missing"
-    details = {"status": "unavailable", "partitions": rows}
-    effective_times: set[str] = set()
-    for row in rows.values():
-        default = str(row["default_time"]).upper()
-        maximum = str(row["max_time"]).upper()
-        effective = maximum if default == "NONE" else default
-        limit_seconds = _partition_time_seconds(maximum)
-        effective_seconds = _partition_time_seconds(effective)
-        if (
-            (maximum != "UNLIMITED" and limit_seconds is None)
-            or (effective != "UNLIMITED" and effective_seconds is None)
-            or (limit_seconds is not None and (
-                effective_seconds is None or effective_seconds > limit_seconds
-            ))
-        ):
-            return None, details, "partition_walltime_invalid"
-        if effective_seconds is not None:
-            hours, remainder = divmod(effective_seconds, 3600)
-            minutes, seconds = divmod(remainder, 60)
-            effective = f"{hours:02d}:{minutes:02d}:{seconds:02d}"
-        effective_times.add(effective)
-    if len(effective_times) != 1:
-        return None, details, "partition_limits_conflicting"
-    walltime = effective_times.pop()
-    return walltime, {**details, "status": "resolved", "effective_walltime": walltime}, None
-
-
-def _partition_time_seconds(value: str) -> int | None:
-    match = re.fullmatch(r"(?:(\d+)-)?(\d+):([0-5]\d):([0-5]\d)", value)
-    if match is None:
-        return None
-    days, hours, minutes, seconds = (int(part or 0) for part in match.groups())
-    return (days * 86400 + hours * 3600 + minutes * 60 + seconds) or None
 
 
 def inspect_neb_input_tree(arguments: JsonDict, snapshot: Path) -> JsonDict:
@@ -313,10 +252,11 @@ def validate_reviewed_slurm_script(
             raise ValueError("reviewed_slurm_script_exclusive_required")
     elif options.pop("ntasks", None) != str(resources["ntasks"]):
         raise ValueError("reviewed_slurm_script_resource_mismatch:ntasks")
+    script_has_walltime = "time" in options
     script_walltime = options.pop("time", None)
     requested_walltime = str(resources.get("walltime") or "")
-    if requested_walltime.upper() == "UNLIMITED":
-        walltime_matches = script_walltime is None
+    if is_unlimited_slurm_time(requested_walltime):
+        walltime_matches = is_unlimited_slurm_time(script_walltime) or not script_has_walltime
     else:
         walltime_matches = parse_walltime_seconds(script_walltime) == parse_walltime_seconds(
             requested_walltime
@@ -509,7 +449,7 @@ def _normalize_daily_request(arguments, result, *, render_only, plan_only):
     walltime = str(resources.get("walltime") or "")
     if not walltime and not blockers:
         resolved_walltime, partition_limits, error = resolve_partition_walltime(
-            arguments, target, partition
+            arguments, target, partition, executor=run_remote_process,
         )
         result["partition_limits"] = partition_limits
         if error:
@@ -517,7 +457,7 @@ def _normalize_daily_request(arguments, result, *, render_only, plan_only):
         else:
             resources["walltime"] = resolved_walltime
             walltime = str(resolved_walltime)
-    unlimited_walltime = walltime.upper() == "UNLIMITED"
+    unlimited_walltime = is_unlimited_slurm_time(walltime)
     if walltime and not unlimited_walltime and (
         not re.fullmatch(r"[0-9]+(?::[0-9]{1,2}){1,2}", walltime)
         or not parse_walltime_seconds(walltime)
@@ -752,14 +692,10 @@ def _render_resource_plan(nodes, request, result, arguments, *, plan_only):
             job_name=job_name,
             partition=partition,
             node=node_list,
-            runtime=runtime,
+            runtime={**runtime, "walltime": "0"} if unlimited_walltime else runtime,
             module=module or "__none__",
             executable=executable,
         )
-        if unlimited_walltime:
-            script = "\n".join(
-                line for line in script.splitlines() if not line.startswith("#SBATCH --time=")
-            ) + "\n"
         # Keep arbitrary workdir characters out of SBATCH directives; pass cwd as an argument.
         script = (
             "\n".join(
@@ -838,6 +774,7 @@ def _render_resource_plan(nodes, request, result, arguments, *, plan_only):
             "selected_partition": partition,
             "resources": {key: value for key, value in resources.items() if not (whole_node and key == "ntasks")},
             "slurm_script": script,
+            **({"scheduler_options": ["--time=0"]} if reviewed is not None and unlimited_walltime else {}),
         }
     )
     result["script_sha256"] = hashlib.sha256(script.encode("utf-8")).hexdigest()
@@ -1174,6 +1111,8 @@ def _execute_daily_submission(request, result, arguments, script, hashes, protec
                 }
         jobsub_plan = result.get("jobsub")
         file_submission = {}
+        if result.get("scheduler_options"):
+            file_submission["scheduler_options"] = tuple(result["scheduler_options"])
         if jobsub_plan:
             file_submission = {
                 "submission_script_file": jobsub_plan["script_filename"],

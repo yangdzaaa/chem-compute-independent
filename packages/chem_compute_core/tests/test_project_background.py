@@ -622,36 +622,39 @@ def test_vasp_submission_registers_scientific_monitor_at_bound_workdir(monitor_c
     assert len(calls) == 1
 
 
-def test_running_vasp_monitor_reports_scf_diagnosis_without_qualifying(tmp_path):
+@pytest.mark.parametrize("advancing", [True, False])
+def test_running_vasp_monitor_reports_scf_diagnosis_without_qualifying(tmp_path, advancing):
     state = monitor_state()
     workdir = state["settings"]["workdirs"][0]
     started = datetime.now(UTC)
     for index in range(3):
+        progress_index = index if advancing else 0
         observed = snapshot(observed_at=(started + timedelta(minutes=index)).isoformat())
         observed["jobs"]["lookup_by_job"]["41544"].update(
             WorkDir=workdir, RunTime="00:10:00", TimeLimit="01:00:00",
         )
         observed["progress"][0].update(
             resolved_workdir=workdir,
-            outcar_tail=f"NELM = 60\nIteration 1({57 + index})\nLOOP: cpu time 10: real time 15\n",
-            oszicar_tail=f"DAV: {57 + index} -4.000000E+02\n",
+            outcar_tail=f"NELM = 60\nIteration 1({57 + progress_index})\nLOOP: cpu time 10: real time 15\n",
+            oszicar_tail=f"DAV: {57 + progress_index} -4.000000E+02\n",
             files={
-                "OUTCAR": {"size": 1024 + index, "mtime_epoch_seconds": 100 + index},
+                "OUTCAR": {"size": 1024 + progress_index, "mtime_epoch_seconds": 100 + progress_index},
                 "CONTCAR": {"exists": False, "size": None},
             },
         )
         state = background.monitor_tick(tmp_path, state, lambda _arguments, observed=observed: observed)
 
     progress = state["last_summary"]["scientific_progress"][0]
-    assert progress["electronic_step"] == 59
+    assert progress["electronic_step"] == (59 if advancing else 57)
     assert progress["ionic_steps_completed"] == 0
     assert progress["scf_cap_reached"] is False
-    assert progress["last_output_mtime_epoch_seconds"] == 102
+    assert progress["last_output_mtime_epoch_seconds"] == (102 if advancing else 100)
     assert progress["checkpoint_mtime_epoch_seconds"] is None
     assert progress["remaining_walltime_seconds"] == 3000
     assert state["last_summary"]["can_promote_to_success"] is False
     events = background._load_events(tmp_path)
-    assert [event["event_type"] for event in events] == ["scientific_progress_needs_diagnosis"]
+    diagnoses = [event for event in events if event["event_type"] == "scientific_progress_needs_diagnosis"]
+    assert len(diagnoses) == (0 if advancing else 1), state.get("first_scf_observations")
 
 
 def test_vasp_monitor_reports_scheduler_change_and_new_checkpoint_once(tmp_path):

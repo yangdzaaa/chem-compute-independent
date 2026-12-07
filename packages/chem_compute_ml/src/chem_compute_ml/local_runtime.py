@@ -76,6 +76,7 @@ def local_inference(arguments: dict[str, Any], *, relax: bool = False) -> dict[s
 
 
 def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any]:
+    import numpy as np
     from ase.io import read, write
 
     source = Path(arguments["structure"]).expanduser().resolve(strict=True)
@@ -199,6 +200,11 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
         if geometry["species"] != symbols or geometry["pbc"] != pbc:
             raise ValueError("local_worker_changed_composition_or_boundary")
         cast(Any, atoms.set_positions)(geometry["positions_angstrom"])
+        active_forces = np.array(forces, dtype=float)
+        for constraint in atoms.constraints:
+            constraint.adjust_forces(atoms, active_forces)
+        row["active_force_max_ev_per_angstrom"] = float(np.linalg.norm(active_forces, axis=1).max())
+        row["force_max_scope"] = "all_atoms_raw"
         row["geometry_sha256"] = hashlib.sha256(
             json.dumps(geometry, sort_keys=True).encode()
         ).hexdigest()
@@ -216,6 +222,7 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
             "records": rows,
             "package_version": computed["package_version"],
             "model_identity": identity,
+            "runtime_resources": computed.get("runtime_resources"),
             "ranking": sorted(range(len(rows)), key=lambda i: energies[i]),
             "execution_completed": True, "output_parsed": True, "integrity_passed": True,
             "files_written": output is not None,

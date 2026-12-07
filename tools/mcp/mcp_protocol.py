@@ -12,6 +12,14 @@ from project_background import recover_background_monitors
 
 from mcp import types as mcp_types
 
+_COMPUTE_INSTRUCTIONS = (
+    "Use Chem Compute MCP first for every calculation operation, including read-only "
+    "inspection, submission, monitoring, file transfer and collection. Use the matching "
+    "project or domain tool and correct request errors using its live schema. Direct SSH "
+    "is a fallback only for the same authorized operation and scope after a demonstrated "
+    "tool gap. Reconcile uncertain submissions before retrying."
+)
+
 
 async def run_sdk_mcp_server(
     server: str,
@@ -42,6 +50,7 @@ async def run_sdk_mcp_server(
             InitializationOptions(
                 server_name=server_name,
                 server_version=server_version,
+                instructions=_COMPUTE_INSTRUCTIONS if server == "compute" else None,
                 capabilities=app.get_capabilities(
                     notification_options=NotificationOptions(),
                     experimental_capabilities={},

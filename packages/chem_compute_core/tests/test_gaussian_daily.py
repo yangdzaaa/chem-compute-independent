@@ -64,6 +64,20 @@ def test_gaussian_daily_preview_without_molecule_or_research_tickets(daily, monk
     assert not result["publication_ready"]
 
 
+@pytest.mark.parametrize("walltime", [None, "UNLIMITED"])
+def test_gaussian_daily_plans_unlimited_partition_or_explicit_request(daily, walltime):
+    module, args, _ = daily
+    if walltime is None:
+        args["resources"].pop("walltime")
+        args["fixture_partition_stdout"] = "PartitionName=short DefaultTime=NONE MaxTime=UNLIMITED"
+    else:
+        args["resources"]["walltime"] = walltime
+    result = module.daily_gaussian_submit(args)
+    assert result["status"] == "planned", result
+    assert result["resources"]["walltime"] == "UNLIMITED"
+    assert "#SBATCH --time=0\n" in result["slurm_script"]
+
+
 def test_gaussian_daily_submitted_job_records_completed_execution(daily, monkeypatch):
     module, args, _ = daily
     recorded = []

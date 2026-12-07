@@ -9,6 +9,7 @@ from chem_compute_vasp.analyze import (
     analyze_vasp_real_adsorption_outputs,
 )
 from chem_compute_vasp.daily_inputs import normalize_task_family as normalize_task_family
+from chem_compute_vasp.daily_science import assess_directory
 from chem_compute_vasp.parse import VaspRealOutputDirectoryRequest, parse_vasp_real_output_directory
 from chem_mcp_shared import JsonDict, optional_string
 from pydantic import ValidationError
@@ -43,6 +44,17 @@ def vasp_acceptance_by_family(arguments: JsonDict) -> JsonDict:
         }
     )
     blockers = list(family_result["blockers"])
+    scientific_assessment = None
+    if arguments.get("scientific_spec") is not None:
+        stage = {"adsorption": "relax", "slab": "relax"}.get(family, family)
+        try:
+            scientific_assessment = assess_directory(
+                workdir, arguments["scientific_spec"], stage=stage,
+                input_directory=Path(arguments.get("input_directory") or workdir).resolve(),
+            )
+            blockers.extend(scientific_assessment["blockers"])
+        except (KeyError, OSError, TypeError, ValueError) as exc:
+            blockers.append("scientific_assessment_unavailable:" + str(exc))
     if family == "neb" and parser_result.get("status") != "ok":
         blockers.append("neb_parser_result_incomplete")
     matrix = VASP_TASK_FAMILY_MATRIX.get(family, {})
@@ -65,6 +77,7 @@ def vasp_acceptance_by_family(arguments: JsonDict) -> JsonDict:
         "postprocess_route": postprocess,
         "task_readiness_audit": task_readiness_audit,
         "result_qualification": result_qualification,
+        **({"scientific_assessment": scientific_assessment} if scientific_assessment is not None else {}),
         "blockers": sorted(set(blockers)),
         "evidence_ceiling": "developer_tool_result_qualification_gate_only",
         "qualification_boundary": (
