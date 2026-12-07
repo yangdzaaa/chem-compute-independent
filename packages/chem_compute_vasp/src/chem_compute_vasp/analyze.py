@@ -211,7 +211,10 @@ def analyze_vasp_real_adsorption_outputs(
 
         data = package.parsed_result.data
         energy = data.get("energy_summary", {}).get("selected_total_energy_ev")
-        force = data.get("force_summary", {}).get("selected_max_force_ev_per_ang")
+        force_summary = data.get("force_summary", {})
+        force = force_summary.get("outcar_active_max_force_ev_per_ang")
+        if force is None:
+            force = force_summary.get("selected_max_force_ev_per_ang")
         energies[name] = float(energy) if isinstance(energy, (int, float)) else None
         force_values[name] = float(force) if isinstance(force, (int, float)) else None
         convergence = data.get("convergence_summary", {})

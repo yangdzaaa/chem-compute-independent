@@ -34,7 +34,7 @@ from chem_compute_core.contracts import (
 from pydantic import BaseModel, Field
 
 from chem_compute_vasp.fixture_replay import replay_oszicar_fixture
-from chem_compute_vasp.force_metrics import parse_force_metrics
+from chem_compute_vasp.force_metrics import parse_force_metrics, poscar_mask_text
 from chem_compute_vasp.text_output import (
     ElectronicCycleTracker,
     collect_outcar_error_markers,
@@ -412,23 +412,19 @@ def parse_vasp_real_output_directory(
         artifacts.append(artifact)
         artifacts_by_filename[filename] = artifact
 
-    outcar = _parse_outcar_text(payloads.get("OUTCAR", b"").decode("utf-8", errors="replace"))
+    outcar_text = payloads.get("OUTCAR", b"").decode("utf-8", errors="replace")
+    poscar_text = payloads.get("POSCAR", b"").decode("utf-8", errors="replace")
+    outcar = _parse_outcar_text(outcar_text)
     xml_modes: dict[str, list[str]] = {}
     vasprun = _parse_vasprun_text(
         payloads.get("vasprun.xml", b"").decode("utf-8", errors="replace"),
         mode_parameters=xml_modes,
     )
-    _bind_static_observations(
-        payloads.get("OUTCAR", b"").decode("utf-8", errors="replace"), outcar, xml_modes
-    )
+    _bind_static_observations(outcar_text, outcar, xml_modes)
     contcar = _parse_contcar_text(payloads.get("CONTCAR", b"").decode("utf-8", errors="replace"))
     outcar_blockers = _parser_blockers(outcar=outcar, vasprun=vasprun, contcar=contcar)
     blockers.extend(outcar_blockers)
-    blockers.extend(
-        _structure_identity_blockers(
-            payloads.get("POSCAR", b"").decode("utf-8", errors="replace"), contcar
-        )
-    )
+    blockers.extend(_structure_identity_blockers(poscar_text, contcar))
     structure_hashes = {
         "poscar_sha256": _artifact_sha256(artifacts_by_filename, "POSCAR"),
         "contcar_sha256": _artifact_sha256(artifacts_by_filename, "CONTCAR"),
@@ -520,6 +516,9 @@ def parse_vasp_real_output_directory(
             "force_summary": {
                 "outcar_max_force_ev_per_ang": outcar["max_force_ev_per_ang"],
                 "vasprun_max_force_ev_per_ang": vasprun["max_force_ev_per_ang"],
+                "outcar_active_max_force_ev_per_ang": _active_outcar_force(
+                    outcar_text, poscar_text, outcar
+                ),
                 "selected_max_force_ev_per_ang": outcar["max_force_ev_per_ang"]
                 if outcar["max_force_ev_per_ang"] is not None
                 else vasprun["max_force_ev_per_ang"],
@@ -701,6 +700,18 @@ def _parse_outcar_text(text: str) -> dict[str, Any]:
         **({"run_header_count": run_header_count} if run_header_count > 1 else {}),
         **forces,
     }
+
+
+def _active_outcar_force(outcar_text: str, poscar_text: str, outcar: dict[str, Any]) -> float | None:
+    if not outcar["latest_force_block_complete"]:
+        return None
+    try:
+        mask = poscar_mask_text(poscar_text)
+    except (IndexError, ValueError):
+        return None
+    if len(mask) != outcar["force_row_count"]:
+        return None
+    return parse_force_metrics(outcar_text, mask)["active_max_force_ev_per_ang"]
 
 
 def _parse_vasprun_text(

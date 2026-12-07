@@ -39,7 +39,10 @@ def _write_run(root: Path, label: str, energy: float, *, converged: bool = True)
 
 
 def _parse_run(root: Path, label: str, energy: float, *, converged: bool = True):
-    run_dir = _write_run(root, label, energy, converged=converged)
+    return _parse_directory(_write_run(root, label, energy, converged=converged), label)
+
+
+def _parse_directory(run_dir: Path, label: str):
     contcar_hash = sha256((run_dir / "CONTCAR").read_bytes()).hexdigest()
     poscar_hash = sha256((run_dir / "POSCAR").read_bytes()).hexdigest()
     return parse_vasp_real_output_directory(
@@ -87,6 +90,25 @@ def test_real_output_parser_and_adsorption_analysis_pass(tmp_path: Path) -> None
     assert result.report["claim_eligibility_ceiling"] == "engineering_validation"
     assert result.publication_ready is False
     assert result.evidence_record is not None
+
+
+def test_adsorption_force_threshold_uses_only_active_components(tmp_path: Path) -> None:
+    request = _analysis_request(tmp_path)
+    run_dir = Path(request.slab_adsorbate.output_directory)
+    outcar_path = run_dir / "OUTCAR"
+    outcar = outcar_path.read_text(encoding="utf-8").replace(
+        "    2      1.50000      1.50000      1.50000     -0.01000      0.00000      0.02000\n",
+        "    2      1.50000      1.50000      1.50000     -0.01000      0.00000      0.02000\n"
+        "    3      0.75000      0.75000      0.75000      0.30000      0.00000      0.00000\n",
+    )
+    outcar_path.write_text(outcar, encoding="utf-8")
+    package = _parse_directory(run_dir, "slab_adsorbate")
+
+    result = analyze_vasp_real_adsorption_outputs(request.model_copy(update={"slab_adsorbate": package}))
+
+    assert package.parsed_result.data["force_summary"]["outcar_max_force_ev_per_ang"] == pytest.approx(0.3)
+    assert result.report["force_values_ev_per_ang"]["slab_adsorbate"] == pytest.approx(0.02236068)
+    assert result.qualification_gate.status.value == "pass"
 
 
 def test_real_output_parser_blocks_missing_required_file(tmp_path: Path) -> None:
