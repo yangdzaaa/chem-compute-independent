@@ -423,7 +423,7 @@ def generate_remote_potcar_default(arguments: JsonDict) -> JsonDict:
             "workdir": workdir,
             "command": command,
             "authorization": authorization,
-            "blockers": ["authorization_ticket_required"],
+            "blockers": authorization.get("blockers") or ["authorization_ticket_required"],
             "side_effect_level": "P4_remote_write",
             "can_promote_to_success": False,
         }

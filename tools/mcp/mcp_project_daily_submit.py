@@ -51,11 +51,7 @@ def _project_facade_daily_submit(
         ):
             if field not in arguments and saved_plan.get(field) is not None:
                 arguments[field] = saved_plan[field]
-    prepared_plan = (
-        arguments.get("_project_preparation_plan")
-        if engine == "vasp" and arguments.get("execute") is True
-        else None
-    )
+    prepared_plan = arguments.get("_project_preparation_plan") if engine == "vasp" else None
     if prepared_plan:
         arguments = {
             **arguments,

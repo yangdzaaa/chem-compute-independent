@@ -329,6 +329,13 @@ def test_prepared_bundle_reuses_snapshot_and_blocks_changed_script_at_submit(
     assert repeated["prepare_stages"]["remote_staging"]["reused_existing_inputs"] is True
     assert len(staged) == 1
 
+    preview = call("submit", {
+        **request, "authorized_nodes": ["n1", "n3"], "launcher": "mpirun",
+        "background_monitor": False, "execute": False,
+    })
+    assert "prepared_authorized_nodes_changed" in preview["blockers"]
+    assert scheduler_calls == []
+
     changed = server.chem_compute_project_submit({**request, "launcher": "srun", "background_monitor": False})
     assert "prepared_script_sha256_changed" in changed["blockers"]
     assert scheduler_calls == []

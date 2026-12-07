@@ -421,7 +421,7 @@ def remote_project_tree(arguments: JsonDict) -> JsonDict:
         return blocker
     assert backend is not None
     project_root = str(arguments["project_root"])
-    max_depth = int(arguments.get("max_depth") or 3)
+    max_depth = int(arguments.get("max_depth", 3))
     max_entries = int(arguments.get("max_entries") or 300)
     if backend == "local":
         entries = local_project_tree(
@@ -438,7 +438,7 @@ def remote_project_tree(arguments: JsonDict) -> JsonDict:
         }
     find_script = (
         f"find {quote_linux(project_root)} -maxdepth {max_depth} "
-        f"-printf '%y|%s|%p\\n' 2>/dev/null | head -n {max_entries}"
+        f"-printf '%y:%u|%s|%p\\n' 2>/dev/null | head -n {max_entries}"
     )
     stdout, execution = remote_text_or_fixture(
         arguments,
@@ -1028,6 +1028,7 @@ def parse_find_rows(stdout: str, root: str) -> list[JsonDict]:
         if len(parts) != 3:
             continue
         raw_type, raw_size, path = parts
+        raw_type, _, owner = raw_type.partition(":")
         relative = "." if path == root_text else path.removeprefix(root_text + "/")
         entries.append(
             {
@@ -1035,6 +1036,7 @@ def parse_find_rows(stdout: str, root: str) -> list[JsonDict]:
                 "relative_path": relative,
                 "type": "dir" if raw_type == "d" else "file" if raw_type == "f" else raw_type,
                 "size": int(raw_size) if raw_size.isdigit() else None,
+                **({"owner": owner} if owner else {}),
             }
         )
     return entries

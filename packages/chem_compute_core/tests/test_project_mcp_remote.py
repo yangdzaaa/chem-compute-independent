@@ -1898,6 +1898,23 @@ def test_remote_backend_resolvers_fail_closed_without_remote_calls(
     assert calls == []
 
 
+def test_remote_project_tree_can_verify_root_owner_without_reading_children(monkeypatch):
+    sys.path.insert(0, str(ROOT / "tools" / "mcp"))
+    remote_cluster = importlib.import_module("servers.remote_cluster")
+    commands = []
+
+    def observe(arguments, command, **kwargs):
+        commands.append(command)
+        return "d:test-owner|4096|/scratch/project\n", {"status": "completed"}
+
+    monkeypatch.setattr(remote_cluster, "remote_text_or_fixture", observe)
+    result = remote_cluster.remote_project_tree(
+        {"backend": "remote", "project_root": "/scratch/project", "max_depth": 0}
+    )
+    assert result["entries"][0]["owner"] == "test-owner"
+    assert "-maxdepth 0" in commands[0]
+
+
 def test_remote_cluster_backend_schema_is_enum_and_router_handler_fails_closed() -> None:
     sys.path.insert(0, str(ROOT / "tools" / "mcp"))
     import chem_mcp_server

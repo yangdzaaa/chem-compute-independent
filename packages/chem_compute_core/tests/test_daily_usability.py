@@ -579,6 +579,7 @@ def test_public_prepare_generates_missing_potcar_remotely_and_records_identity(
             assert arguments["write"] is True
             assert "authorization_ticket_path" not in arguments
             assert arguments["project_lease_path"] == lease["lease_path"]
+            assert "lease_id" not in arguments
             assert arguments["project_operation"] == "prepare"
             return {
                 "call_status": "ok",

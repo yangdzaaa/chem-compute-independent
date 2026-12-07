@@ -156,11 +156,13 @@ def _stage_remote_potcar(intent, potentials, stage_info, *, project_root, target
         or remote_project_root_for_target(target, fallback_root=REMOTE_PROJECT_ROOT)[0],
         "profile": "vaspkit_default",
         "write": True,
-        "project_lease_path": arguments.get("project_lease_path"),
-        "lease_id": arguments.get("lease_id"),
+        "project_root": str(project_root),
         "project_operation": "prepare",
         "timeout_seconds": int(arguments.get("timeout_seconds") or 600),
     }
+    for key in ("project_lease_path", "lease_id"):
+        if value := optional_string(arguments.get(key)):
+            potcar_arguments[key] = value
     for source in (input_bundle_arguments, nested_preflight, arguments):
         for key in ("potential_family", "potential_mapping"):
             if source.get(key) is not None:
