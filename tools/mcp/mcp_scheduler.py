@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -171,23 +172,30 @@ def remote_scheduler(arguments: JsonDict, *, process_executor, remote_executor) 
         )
         if block:
             return block
-    result = remote_executor(
-        target=target,
-        remote_command=quote_linux_args([scheduler_command, *args]),
-        timeout_seconds=timeout_seconds,
-        expected_outputs=[],
-        tool_id=scheduler_command,
-        side_effect_level=side_effect_level,
+    def execute(command_args: list[str]) -> JsonDict:
+        return remote_executor(
+            target=target,
+            remote_command=quote_linux_args([scheduler_command, *command_args]),
+            timeout_seconds=timeout_seconds,
+            expected_outputs=[],
+            tool_id=scheduler_command,
+            side_effect_level=side_effect_level,
+        )
+
+    result = execute(args)
+    if scheduler_command != "sstat":
+        return result
+    has_alloc_cpus = not (
+        result.get("exit_code") == 1
+        and re.search(r'invalid field requested:\s*["\']?AllocCPUS\b', str(result.get("stderr") or ""), re.I)
     )
-    if scheduler_command == "sstat":
-        return _structure_sstat_result(result, requested_job_id=job_id)
-    return result
+    if not has_alloc_cpus:
+        result = execute([*args[:-1], "--format=JobID,MaxRSS,AveRSS,AveCPU"])
+    return _structure_sstat_result(result, requested_job_id=job_id, has_alloc_cpus=has_alloc_cpus)
 
 
 def _remote_scheduler_sstat_job_id(args: list[str]) -> tuple[str | None, str | None]:
     """Accept a single Slurm ID and harmless output-format flags only."""
-    import re
-
     job_ids: list[str] = []
     allowed_fields = {"JobID", "AllocCPUS", "MaxRSS", "AveRSS", "AveCPU"}
     index = 0
@@ -218,13 +226,12 @@ def _remote_scheduler_sstat_job_id(args: list[str]) -> tuple[str | None, str | N
     if len(job_ids) != 1:
         return None, "sstat_requires_exactly_one_job_id"
     job_id = job_ids[0]
-    if not re.fullmatch(r"[0-9]+(?:_[0-9]+)?(?:\.[0-9]+)?(?:\+[0-9]+)?", job_id):
+    if not re.fullmatch(r"[0-9]+(?:_[0-9]+)?(?:\.(?:[0-9]+|batch|extern|interactive))?(?:\+[0-9]+)?", job_id):
         return None, "sstat_job_id_invalid"
     return job_id, None
 
 
-def _structure_sstat_result(result: JsonDict, *, requested_job_id: str) -> JsonDict:
-    import re
+def _structure_sstat_result(result: JsonDict, *, requested_job_id: str, has_alloc_cpus: bool) -> JsonDict:
     from datetime import UTC, datetime
 
     observed_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
@@ -234,6 +241,8 @@ def _structure_sstat_result(result: JsonDict, *, requested_job_id: str) -> JsonD
         # Keep empty trailing fields: Slurm may leave a metric unavailable while
         # still returning the complete parsable2 row.
         fields = line.strip().split("|")
+        if not has_alloc_cpus and len(fields) == 4:
+            fields.insert(1, "")
         if len(fields) != 5:
             continue
         job_step_id, alloc_cpus, max_rss, ave_rss, ave_cpu = fields

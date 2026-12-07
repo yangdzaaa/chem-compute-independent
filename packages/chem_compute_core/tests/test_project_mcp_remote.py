@@ -1164,6 +1164,31 @@ def test_remote_scheduler_sstat_preserves_missing_and_empty_metrics(
     assert empty["job_steps"] == []
 
 
+def test_remote_scheduler_sstat_retries_without_unsupported_alloc_cpus(monkeypatch):
+    import shlex
+
+    sys.path.insert(0, str(ROOT / "tools" / "mcp"))
+    import chem_mcp_server
+
+    calls = []
+
+    def execute(**kwargs):
+        calls.append(shlex.split(kwargs["remote_command"]))
+        if len(calls) == 1:
+            return {"status": "failed", "exit_code": 1,
+                    "stderr": 'sstat: error: Invalid field requested: "AllocCPUS"\n'}
+        return {"status": "completed", "exit_code": 0, "stdout": "45705.batch|128M|64M|00:04:22\n"}
+
+    monkeypatch.setattr(load_mcp_module("mcp_execution_ports"), "run_remote_process", execute)
+    result = chem_mcp_server.remote_scheduler({"scheduler_command": "sstat", "args": ["-j", "45705.batch"]})
+
+    assert len(calls) == 2
+    assert calls[1] == [*calls[0][:-1], "--format=JobID,MaxRSS,AveRSS,AveCPU"]
+    assert result["usage_status"] == "partial"
+    assert result["missing_metrics"] == ["45705.batch:alloc_cpus"]
+    assert result["job_steps"][0]["metrics"]["max_rss"]["value"] == 128
+
+
 def test_remote_scheduler_sstat_and_unknown_command_return_structured_blocks(
     monkeypatch: Any,
 ) -> None:
