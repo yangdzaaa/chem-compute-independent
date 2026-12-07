@@ -11,9 +11,10 @@ from datetime import UTC, datetime
 from decimal import ROUND_HALF_EVEN, Decimal
 from importlib.metadata import version
 from pathlib import Path
-from typing import Any, SupportsFloat, SupportsIndex, SupportsInt, cast
+from typing import TYPE_CHECKING, Any, SupportsFloat, SupportsIndex, SupportsInt, cast
 
-from PIL import Image
+if TYPE_CHECKING:
+    from PIL import Image
 
 if __package__:
     from .structure_review_coverage import validate_atom_style_visibility
@@ -458,6 +459,8 @@ def _inspect_rgba_image(
     require_gate: bool,
     expected_atom_styles: Sequence[Mapping[str, object]] | None = None,
 ) -> ImageIntegrity:
+    from PIL import Image
+
     artifact_bytes = path.read_bytes()
     with Image.open(io.BytesIO(artifact_bytes)) as image:
         if image.size != expected_size:
@@ -557,6 +560,8 @@ def canonicalize_rgba_png(
     *,
     expected_atom_styles: Sequence[Mapping[str, object]] | None = None,
 ) -> ImageIntegrity:
+    from PIL import Image
+
     with Image.open(source) as image:
         rgba = image.convert("RGBA")
     target.write_bytes(_canonical_png_bytes(rgba))
@@ -569,6 +574,8 @@ def build_contact_sheet(
     *,
     expected_atom_styles: Sequence[Mapping[str, object]] | None = None,
 ) -> ImageIntegrity:
+    from PIL import Image
+
     if len(panel_paths) != 4:
         raise RenderIntegrityError("contact_sheet_requires_four_panels")
     contact = Image.new("RGBA", (2048, 2048), (255, 255, 255, 255))
