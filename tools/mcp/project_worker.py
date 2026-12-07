@@ -511,26 +511,35 @@ def tick(directory, state, facade, task_tools):
             ):
                 raise ValueError("upstream_scheduler_failed")
             if not branch.get("source_dir"):
+                from chem_compute_ops.retained_collection import load_retained_vasp_collection
+                from chem_compute_vasp.daily_science import resolve_scientific_method
                 from project_layout import allocate_run
 
-                source = Path(allocate_run({k: v for k, v in args.items()
-                                            if k not in {"workdir", "local_bundle_dir"}})["local"])
-                collected = facade["collect"](
-                    {
-                        **args,
-                        "local_dir": str(source),
-                        "artifact_names": ["INCAR", "POSCAR", "KPOINTS", "OUTCAR", "CONTCAR"],
-                    }
-                )
-                if collected.get("status") != "collected":
-                    raise ValueError("stage_collection_failed")
-                for name in ("INCAR", "POSCAR", "KPOINTS"):
-                    expected = record.get("input_identity", {}).get(name, {}).get("sha256")
-                    if (
-                        not expected
-                        or hashlib.sha256((source / name).read_bytes()).hexdigest() != expected
-                    ):
-                        raise ValueError("collected_input_identity_mismatch:" + name)
+                scientific_spec = args.get("scientific_spec") or {}
+                method = resolve_scientific_method(scientific_spec)
+                artifact_names = ["INCAR", "POSCAR", "KPOINTS", "OUTCAR", "CONTCAR"]
+                if scientific_spec.get("require_vasprun_xml") or (method and method["require_vasprun_xml"]):
+                    artifact_names.append("vasprun.xml")
+                retained = load_retained_vasp_collection(args)
+                if retained and set(artifact_names) <= {
+                    item["name"] for item in retained[2]["artifacts"]
+                }:
+                    source = retained[0]
+                else:
+                    source = Path(allocate_run({k: v for k, v in args.items()
+                                                if k not in {"workdir", "local_bundle_dir"}})["local"])
+                    collected = facade["collect"](
+                        {**args, "local_dir": str(source), "artifact_names": artifact_names}
+                    )
+                    if collected.get("status") != "collected":
+                        raise ValueError("stage_collection_failed")
+                    for name in ("INCAR", "POSCAR", "KPOINTS"):
+                        expected = record.get("input_identity", {}).get(name, {}).get("sha256")
+                        if (
+                            not expected
+                            or hashlib.sha256((source / name).read_bytes()).hexdigest() != expected
+                        ):
+                            raise ValueError("collected_input_identity_mismatch:" + name)
                 branch["source_dir"] = str(source)
                 atomic_json(directory / "state.json", state)
             args.update(source_dir=branch["source_dir"], stage=current["stage"])
@@ -992,7 +1001,7 @@ def _run_locked(directory):
     repo = Path(__file__).resolve().parents[2]
     for source in repo.glob("packages/*/src"):
         sys.path.insert(0, str(source))
-    from mcp_process import run_process, run_remote_process
+    from mcp_execution_ports import run_process, run_remote_process
     from project_host import project_task_tools, shared_project_action
 
     facade = {
