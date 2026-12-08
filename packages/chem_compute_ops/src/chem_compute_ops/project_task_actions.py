@@ -248,6 +248,7 @@ class _ProjectTaskActions:
                         "task_id",
                         "stage",
                         "next_action",
+                        "next_call",
                         "input_revision",
                         "input_identity",
                         "job_ids",

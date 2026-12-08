@@ -335,6 +335,44 @@ def _observed_task_stage(record: JsonDict, result: JsonDict) -> str:
     return "planned"
 
 
+def _task_next_call(record: JsonDict, action: str) -> JsonDict | None:
+    if not record.get("task_id"):
+        return None
+    arguments = {"task_id": record["task_id"]}
+    if record.get("project_root"):
+        arguments["project_root"] = record["project_root"]
+    if action == "reconcile":
+        return {"tool": "chem_compute_project_reconcile", "arguments": arguments}
+
+    context = record.get("context") or {}
+    if "project_root" not in arguments or context.get("engine") != "vasp":
+        return None
+    arguments["execute"] = True
+    if action == "monitor" and record.get("job_ids"):
+        return {"tool": "chem_compute_project_status", "arguments": arguments}
+    if action == "analyze" and record.get("retained_vasp_collection"):
+        return {"tool": "chem_compute_project_vasp_assess", "arguments": arguments}
+    if (
+        action == "collect"
+        and record.get("scheduler_terminal_confirmed") is True
+        and context.get("backend") == "remote"
+        and context.get("task_family") in {"relax", "adsorption", "static", "frequency"}
+    ):
+        names = ["OUTCAR"]
+        if context["task_family"] in {"relax", "adsorption"}:
+            names.append("CONTCAR")
+        spec = context.get("scientific_spec") or {}
+        if context["task_family"] == "static" or spec.get("require_vasprun_xml") is True:
+            names.append("vasprun.xml")
+        if not context.get("workdir"):
+            names.extend(("INCAR", "POSCAR", "KPOINTS"))
+        return {
+            "tool": "chem_compute_project_collect",
+            "arguments": {**arguments, "artifact_names": names},
+        }
+    return None
+
+
 def task_recovery_card(record: JsonDict) -> JsonDict:
     """Project a short, read-only continuation from an existing task event."""
     stage = _canonical_task_stage(record.get("lifecycle_stage") or _observed_task_stage(record, {}))
@@ -387,20 +425,13 @@ def task_recovery_card(record: JsonDict) -> JsonDict:
     }
     if preparation.get("lease_id"):
         scope["lease_id"] = preparation["lease_id"]
+    next_call = _task_next_call(record, next_action)
     return {
         "task_id": record.get("task_id"),
         **research_references(record),
         "stage": stage,
         "next_action": next_action,
-        **({
-            "next_call": {
-                "tool": "chem_compute_project_reconcile",
-                "arguments": {
-                    "task_id": record["task_id"],
-                    **({"project_root": record["project_root"]} if record.get("project_root") else {}),
-                },
-            },
-        } if next_action == "reconcile" and record.get("task_id") else {}),
+        **({"next_call": next_call} if next_call else {}),
         "submission_state": "submit_ready" if stage == "prepared" and next_action == "submit" else (
             "configuration_required" if next_action == "configure" else stage),
         "input_revision": record.get("input_revision", int(bool(record.get("input_identity")))),

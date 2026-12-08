@@ -180,6 +180,46 @@ def _collect(case, monkeypatch):
         monkeypatch.setattr(load_mcp_module("mcp_project_results"), name, forbidden)
 
 
+def test_daily_task_card_connects_vasp_status_collection_and_assessment(
+    science_source_case, monkeypatch
+):
+    from project_tasks import save_task_event
+
+    case = science_source_case
+    monkeypatch.setenv("CHEM_COMPUTE_TOOL_PROFILE", "daily")
+    identity = {key: case.arguments[key] for key in ("project_root", "task_id")}
+
+    def follow(card):
+        call = card["next_call"]
+        assert {key: call["arguments"][key] for key in identity} == identity
+        return _public(case, call["tool"].removeprefix("chem_compute_project_"), call["arguments"])
+
+    submitted = _public(case, "tasks", identity)["task"]
+    assert submitted["next_call"]["tool"] == "chem_compute_project_status"
+    assert case.calls == []
+    save_task_event(
+        case.arguments,
+        action="reconcile",
+        result={
+            "status": "observed",
+            "job_ids": ["123"],
+            "scheduler_terminal_confirmed": True,
+            "accounting": {"123": {"state": "COMPLETED", "exit_code": "0:0"}},
+        },
+    )
+    terminal = _public(case, "tasks", identity)["task"]
+    assert terminal["next_call"]["tool"] == "chem_compute_project_collect"
+    collected = follow(terminal)
+    assert collected["status"] == "collected", collected
+    assert collected["task_card"]["next_call"]["tool"] == "chem_compute_project_vasp_assess"
+    transfers = list(case.calls)
+    assessed = follow(collected["task_card"])
+    assert assessed["status"] == "accepted", assessed
+    assert assessed["scientific_qualification_passed"] is True
+    assert "next_call" not in assessed["task_card"]
+    assert case.calls == transfers
+
+
 def test_public_assessment_revalidates_declared_model_in_prepared_task(project):
     from chem_compute_vasp.model_identity import bind_model_identity
     from project_tasks import latest_task, save_task_event

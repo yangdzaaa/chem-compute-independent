@@ -203,6 +203,7 @@ DAILY_COMPUTE_TOOL_NAMES = frozenset(
         "chem_compute_project_status",
         "chem_compute_project_collect",
         "chem_compute_project_analyze",
+        "chem_compute_project_vasp_assess",
         "chem_compute_project_adopt",
         "chem_compute_project_recover",
         "chem_compute_project_reconcile",

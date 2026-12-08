@@ -465,7 +465,10 @@ def test_terminal_scheduler_observation_is_not_cleared_by_later_running_read(pro
 
     saved = latest_task(args)
     assert saved["scheduler_terminal_confirmed"] is True
-    assert task_recovery_card(saved)["stage"] == "completed"
+    card = task_recovery_card(saved)
+    assert card["stage"] == "completed"
+    assert card["next_call"]["tool"] == "chem_compute_project_collect"
+    assert card["next_call"]["arguments"]["artifact_names"] == ["OUTCAR", "vasprun.xml"]
 
 
 @pytest.mark.parametrize("terminal_stage", ["failed", "timeout", "cancelled"])
@@ -498,7 +501,9 @@ def test_failed_terminal_scheduler_observation_is_not_cleared_by_later_running_r
 
     saved = latest_task(args)
     assert saved["scheduler_terminal_confirmed"] is True
-    assert task_recovery_card(saved)["stage"] == terminal_stage
+    card = task_recovery_card(saved)
+    assert card["stage"] == terminal_stage
+    assert "next_call" not in card
 
 
 def test_read_only_observation_cannot_clear_pending_submission(project, monkeypatch):
@@ -561,6 +566,8 @@ def test_compact_hook_resumes_only_tasks_from_its_own_codex_session(project, mon
         {**args, "execute": True, "task_intent": {"goal": "this text stays in the task record"}},
     )
     assert prepared.structuredContent["task_card"]["next_action"] == "submit"
+    with sdk_monitor_thread_binding("compact.session"):
+        save_task_event(args, action="submit", result={"status": "submitted", "job_id": "123"})
     with sdk_monitor_thread_binding("different.session"):
         save_task_event(
             {**args, "task_id": "other-task"},
@@ -581,10 +588,14 @@ def test_compact_hook_resumes_only_tasks_from_its_own_codex_session(project, mon
     cards = json.loads(output["additionalContext"].removeprefix("Chem Compute 持久任务恢复 "))
     assert len(cards) == 1
     assert cards[0]["task_id"] == args["task_id"]
-    assert cards[0]["stage"] == "prepared"
-    assert cards[0]["next_action"] == "submit"
+    assert cards[0]["stage"] == "submitted"
+    assert cards[0]["next_action"] == "monitor"
+    assert cards[0]["next_call"] == {
+        "tool": "chem_compute_project_status",
+        "arguments": {"project_root": args["project_root"], "task_id": args["task_id"], "execute": True},
+    }
     assert cards[0]["input_revision"] == 0
-    assert cards[0]["job_ids"] == []
+    assert cards[0]["job_ids"] == ["123"]
     assert cards[0]["input_identity"] == {}
     assert set(evidence.rglob("*.json")) == before
 
