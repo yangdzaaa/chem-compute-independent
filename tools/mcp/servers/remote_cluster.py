@@ -3,6 +3,7 @@ from __future__ import annotations
 import posixpath
 import re
 from pathlib import Path
+from time import monotonic
 
 from chem_compute_core.transport_observation import (
     TransportExecutionLocation,
@@ -346,14 +347,24 @@ def remote_job_detail(arguments: JsonDict) -> JsonDict:
     jobs: list[JsonDict] = []
     failed_by_job: dict[str, JsonDict] = {}
     fallback_used = False
-    for job_id in job_ids:
-        command = quote_linux_args(["scontrol", "show", "job", job_id, "-o"])
-        stdout, execution = remote_text_or_fixture(
-            arguments,
+    timeout = int(arguments.get("timeout_seconds") or 60)
+    deadline = monotonic() + timeout
+    fixture_mode = arguments.get("fixture_stdout") is not None
+
+    def probe(command: str, tool_id: str) -> tuple[str, JsonDict]:
+        remaining = deadline - monotonic()
+        if not fixture_mode and remaining <= 0:
+            return "", {"status": "not_run", "failure_class": "job_detail_deadline_exceeded", "tool_id": tool_id}
+        return remote_text_or_fixture(
+            {**arguments, "timeout_seconds": max(1, min(timeout, int(remaining)))},
             command,
-            tool_id="scontrol",
+            tool_id=tool_id,
             side_effect_level="P3_remote_probe",
         )
+
+    for job_id in job_ids:
+        command = quote_linux_args(["scontrol", "show", "job", job_id, "-o"])
+        stdout, execution = probe(command, "scontrol")
         executions.append(execution)
         failed_by_job.setdefault(job_id, {})["primary"] = execution
         parsed_jobs = parse_scontrol_jobs(stdout)
@@ -372,12 +383,7 @@ def remote_job_detail(arguments: JsonDict) -> JsonDict:
                     "-P",
                 ]
             )
-            sacct_stdout, sacct_execution = remote_text_or_fixture(
-                arguments,
-                sacct_command,
-                tool_id="sacct",
-                side_effect_level="P3_remote_probe",
-            )
+            sacct_stdout, sacct_execution = probe(sacct_command, "sacct")
             executions.append(sacct_execution)
             failed_by_job.setdefault(job_id, {})["fallback"] = sacct_execution
             sacct_jobs = parse_sacct_jobs(sacct_stdout)

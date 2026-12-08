@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import time
 import uuid
 from datetime import UTC, datetime
@@ -30,15 +31,23 @@ from project_monitor_values import (
     _utc_now,
     current_sdk_monitor_thread,
 )
-from servers.authorization import configured_authorization_context
+from servers.authorization import EVIDENCE_ROOT_ENV
 
 
 def recover_background_monitors(evidence_root: str | Path | None = None) -> JsonDict:
     """Scan persisted monitor states and restart active workers after MCP restart."""
     if evidence_root is None:
-        try:
-            evidence_root = configured_authorization_context({})["evidence_root"]
-        except (KeyError, OSError, ValueError):
+        # Startup has no project identity. The configured base contains the
+        # existing evidence for every project served by this MCP process.
+        configured_root = os.environ.get(EVIDENCE_ROOT_ENV)
+        if not configured_root:
+            return {"status": "skipped", "reason": "evidence_root_unavailable", "scanned": 0}
+        evidence_root = Path(configured_root)
+        if (
+            not evidence_root.is_absolute()
+            or evidence_root.resolve() != evidence_root
+            or not evidence_root.is_dir()
+        ):
             return {"status": "skipped", "reason": "evidence_root_unavailable", "scanned": 0}
     evidence_path = Path(evidence_root).expanduser().resolve()
     roots: list[Path] = []

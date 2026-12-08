@@ -34,14 +34,6 @@ def monitor_context(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
             "evidence_root": str(evidence_root),
         },
     )
-    monkeypatch.setattr(
-        __import__('project_monitor_registration'),
-        "configured_authorization_context",
-        lambda _arguments: {
-            "project_root": str(project_root),
-            "evidence_root": str(evidence_root),
-        },
-    )
     monkeypatch.setattr(__import__('project_monitor_config'), "assert_no_reparse_path", lambda *_args: None)
     monkeypatch.setattr("chem_mcp_shared.normalize_remote_target", lambda _target: "yzw-cluster")
     return project_root, evidence_root
@@ -1175,10 +1167,15 @@ def test_changed_worker_blocks_incompatible_or_untrusted_records(tmp_path, monke
     assert deliveries == []
 
 
-def test_startup_recovery_scans_project_scoped_monitor_roots(monitor_context, monkeypatch):
+@pytest.mark.parametrize("explicit_root", [True, False])
+def test_startup_recovery_scans_project_scoped_monitor_roots(monitor_context, monkeypatch, explicit_root):
     _project_root, evidence_root = monitor_context
     directory = evidence_root / "projects" / "project-hash" / "background-monitors" / "monitor.nested"
     directory.mkdir(parents=True)
+    unrelated_evidence = evidence_root / "projects" / "other-project"
+    unrelated_evidence.mkdir()
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(evidence_root))
+    monkeypatch.chdir(unrelated_evidence)
     state = {
         **monitor_state(),
         "monitor_id": "monitor.nested",
@@ -1193,7 +1190,7 @@ def test_startup_recovery_scans_project_scoped_monitor_roots(monitor_context, mo
     monkeypatch.setattr(__import__('project_monitor_control'), "_spawn_worker", lambda _directory: 5151)
     monkeypatch.setattr(__import__('project_monitor_registration'), "_spawn_worker", lambda _directory: 5151)
 
-    result = background.recover_background_monitors(evidence_root)
+    result = background.recover_background_monitors(evidence_root if explicit_root else None)
 
     assert result["scanned"] == 1
     assert result["restarted"] == 1

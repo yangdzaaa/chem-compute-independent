@@ -160,7 +160,11 @@ def scheduler_observation_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="remote_job_detail",
-            description="Return parsed scheduler job details for one or more Slurm job IDs.",
+            description=(
+                "Return parsed scheduler job details for one or more Slurm job IDs. "
+                "The timeout is shared across all controller and accounting queries. "
+                "Results collected before the deadline remain available."
+            ),
             input_schema=object_schema(
                 {
                     "target": {"type": "string"},

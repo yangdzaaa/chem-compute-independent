@@ -2251,6 +2251,34 @@ def test_remote_job_detail_reports_missing_jobs_without_batch_failure() -> None:
     assert payload["execution"]["status"] == "partial_ok"
 
 
+def test_remote_job_detail_shares_timeout_across_jobs_and_accounting(monkeypatch) -> None:
+    monkeypatch.syspath_prepend(str(ROOT / "tools" / "mcp"))
+    from servers import remote_cluster
+
+    elapsed = 0
+    timeouts = []
+    monkeypatch.setattr(remote_cluster, "monotonic", lambda: elapsed)
+
+    def probe(arguments, _command, *, tool_id, **_kwargs):
+        nonlocal elapsed
+        timeouts.append((tool_id, arguments["timeout_seconds"]))
+        if len(timeouts) == 1:
+            elapsed = 7
+            return "JobId=40764 JobState=RUNNING\n", {"status": "completed"}
+        elapsed += arguments["timeout_seconds"]
+        return "", {"status": "failed", "failure_class": "timeout"}
+
+    monkeypatch.setattr(remote_cluster, "remote_text_or_fixture", probe)
+    payload = remote_cluster.remote_job_detail({
+        "target": "default", "job_ids": ["40764", "40761"], "include_sacct": True, "timeout_seconds": 10,
+    })
+
+    assert timeouts == [("scontrol", 10), ("sacct", 3)]
+    assert payload["found_job_ids"] == ["40764"]
+    assert payload["missing_job_ids"] == ["40761"]
+    assert payload["failed_by_job"]["40761"]["primary"]["failure_class"] == "job_detail_deadline_exceeded"
+
+
 def monitor_snapshot_frame(
     *,
     source: str,
