@@ -304,7 +304,6 @@ from mcp_profiles import (
     REGISTERED_RECIPE_IDS,
     SERVER_CHOICES,
     SERVER_MODULES,
-    compute_tool_profile,
 )
 from mcp_project_analysis_ports import (
     parse_local_vaspkit_band_gap_summary,
@@ -550,17 +549,11 @@ from servers.authorization import (
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Chem Compute project MCP servers.")
-    parser.add_argument(
-        "--server",
-        required=True,
-        choices=SERVER_CHOICES,
-        help="Which project MCP server to expose over stdio.",
-    )
-    args = parser.parse_args(argv)
+    parser = argparse.ArgumentParser(description="Chem Compute unified MCP server.")
+    parser.parse_args(argv)
     _configure_persistent_authority_from_environment()
-    _preload_configured_structure_review_runtime(args.server)
-    anyio.run(run_sdk_mcp_server, args.server)
+    _preload_configured_structure_review_runtime("compute")
+    anyio.run(run_sdk_mcp_server, "compute")
     return 0
 
 

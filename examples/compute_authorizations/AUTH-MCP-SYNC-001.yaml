@@ -22,7 +22,6 @@ infrastructure:
   repo_root: "D:\\SYSTEM\\Desktop\\chem_compute_codex_workspace"
   config_path: "%USERPROFILE%\\.codex\\config.toml"
   python_runtime: "B:\\Chem_Compute\\.venv-main\\Scripts\\python.exe"
-  config_profile: router
   update_config: false
 
 allowed_operations:

@@ -76,7 +76,7 @@ async def smoke(base: Path):
     env["CHEM_COMPUTE_PROJECT_ROOT"] = str(project)
     params = StdioServerParameters(
         command=sys.executable,
-        args=["-I", str(runtime / "launch_active.py"), "--server", "compute"],
+        args=["-I", str(runtime / "launch_active.py")],
         env=env,
         cwd=str(project),
     )

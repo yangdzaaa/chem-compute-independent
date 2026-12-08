@@ -186,7 +186,6 @@ def test_daily_task_card_connects_vasp_status_collection_and_assessment(
     from project_tasks import save_task_event
 
     case = science_source_case
-    monkeypatch.setenv("CHEM_COMPUTE_TOOL_PROFILE", "daily")
     identity = {key: case.arguments[key] for key in ("project_root", "task_id")}
 
     def follow(card):

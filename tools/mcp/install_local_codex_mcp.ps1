@@ -6,8 +6,6 @@ param(
     [string]$EvidenceRoot = "",
     [string]$AuthorizationTicketRoot = "",
     [string]$ExpectedConfigSha256 = "",
-    [ValidateSet("full", "router", "hybrid")]
-    [string]$ConfigProfile = "router",
     [switch]$UpdateConfig
 )
 
@@ -26,50 +24,7 @@ $RepoRoot = [System.IO.Path]::GetFullPath($RepoRoot)
 $CodexMcpRoot = [System.IO.Path]::GetFullPath($CodexMcpRoot)
 $RuntimeRoot = Join-Path -Path $CodexMcpRoot -ChildPath "chem-compute-project-mcp"
 $RuntimeWrappers = Join-Path -Path $RuntimeRoot -ChildPath "wrappers"
-$RouterServer = @{ Name = "chem-compute"; Script = "chem-compute-mcp.ps1"; Argument = "compute" }
-$Servers = @(
-    @{ Name = "chem-design-kb"; Script = "chem-design-kb-mcp.ps1" },
-    @{ Name = "chem-legacy-reuse"; Script = "chem-legacy-reuse-mcp.ps1" },
-    @{ Name = "chem-local-runtime"; Script = "chem-local-runtime-mcp.ps1" },
-    @{ Name = "chem-wsl-runtime"; Script = "chem-wsl-runtime-mcp.ps1" },
-    @{ Name = "chem-remote-cluster"; Script = "chem-remote-cluster-mcp.ps1" },
-    @{ Name = "chem-remote-transfer"; Script = "chem-remote-transfer-mcp.ps1" },
-    @{ Name = "chem-vaspkit-vtst"; Script = "chem-vaspkit-vtst-mcp.ps1" },
-    @{ Name = "chem-authorization"; Script = "chem-authorization-mcp.ps1" },
-    @{ Name = "chem-repair-verify"; Script = "chem-repair-verify-mcp.ps1" },
-    @{ Name = "chem-vasp"; Script = "chem-vasp-mcp.ps1" },
-    @{ Name = "chem-structure"; Script = "chem-structure-mcp.ps1" },
-    @{ Name = "chem-defect"; Script = "chem-defect-mcp.ps1" },
-    @{ Name = "chem-electronic-post"; Script = "chem-electronic-post-mcp.ps1" },
-    @{ Name = "chem-visualization"; Script = "chem-visualization-mcp.ps1" },
-    @{ Name = "chem-gaussian"; Script = "chem-gaussian-mcp.ps1" },
-    @{ Name = "chem-md-engine"; Script = "chem-md-engine-mcp.ps1" },
-    @{ Name = "chem-md-analysis"; Script = "chem-md-analysis-mcp.ps1" },
-    @{ Name = "chem-ml-data"; Script = "chem-ml-data-mcp.ps1" },
-    @{ Name = "chem-mlip"; Script = "chem-mlip-mcp.ps1" },
-    @{ Name = "chem-literature-source"; Script = "chem-literature-source-mcp.ps1" },
-    @{ Name = "chem-codex-ops"; Script = "chem-codex-ops-mcp.ps1" },
-    @{ Name = "chem-ml-train"; Script = "chem-ml-train-mcp.ps1" },
-    @{ Name = "chem-knowledge-claim"; Script = "chem-knowledge-claim-mcp.ps1" },
-    @{ Name = "chem-report-render"; Script = "chem-report-render-mcp.ps1" },
-    @{ Name = "chem-notebook-experiment"; Script = "chem-notebook-experiment-mcp.ps1" },
-    @{ Name = "chem-qc-workflow"; Script = "chem-qc-workflow-mcp.ps1" },
-    @{ Name = "chem-reaction-profile"; Script = "chem-reaction-profile-mcp.ps1" },
-    @{ Name = "chem-spectroscopy"; Script = "chem-spectroscopy-mcp.ps1" },
-    @{ Name = "chem-method-advisor"; Script = "chem-method-advisor-mcp.ps1" }
-)
-$AllServers = @($RouterServer) + $Servers
-
-function Get-ChemMcpServerArgument {
-    param(
-        [string]$ServerName,
-        [string]$ExplicitArgument = ""
-    )
-    if ($ExplicitArgument) {
-        return $ExplicitArgument
-    }
-    return $ServerName.Substring("chem-".Length)
-}
+$Server = @{ Name = "chem-compute"; Script = "chem-compute-mcp.ps1" }
 
 function Assert-PathInsideRoot {
     param(
@@ -194,7 +149,6 @@ function Resolve-LocalProtocolPython {
 
 function New-ChemMcpWrapperContent {
     param(
-        [string]$ServerArgument,
         [string]$ProtocolPythonExe
     )
     $configuredProtocolPython = $ProtocolPythonExe.Replace("'", "''")
@@ -235,7 +189,7 @@ if (`$ConfiguredProtocolPython) {
 if (-not `$PythonExe) {
     throw "Chem MCP protocol Python is not configured or does not exist"
 }
-& `$PythonExe `$Server --server $ServerArgument
+& `$PythonExe `$Server
 "@
 }
 
@@ -418,12 +372,9 @@ Reset-InstalledDirectory -Path $RuntimeWrappers -Root $RuntimeRoot
 
 $WrapperProtocolPythonExe = Resolve-LocalProtocolPython -ExplicitPath $ProtocolPython
 
-foreach ($server in $AllServers) {
-    $serverArgument = Get-ChemMcpServerArgument -ServerName $server.Name -ExplicitArgument $server.Argument
-    $wrapperContent = New-ChemMcpWrapperContent -ServerArgument $serverArgument -ProtocolPythonExe $WrapperProtocolPythonExe
-    Write-Utf8Document -Path (Join-Path -Path $CodexMcpRoot -ChildPath $server.Script) -Text $wrapperContent
-    Write-Utf8Document -Path (Join-Path -Path $RuntimeWrappers -ChildPath $server.Script) -Text $wrapperContent
-}
+$wrapperContent = New-ChemMcpWrapperContent -ProtocolPythonExe $WrapperProtocolPythonExe
+Write-Utf8Document -Path (Join-Path -Path $CodexMcpRoot -ChildPath $Server.Script) -Text $wrapperContent
+Write-Utf8Document -Path (Join-Path -Path $RuntimeWrappers -ChildPath $Server.Script) -Text $wrapperContent
 
 $installManifestPath = Write-InstallManifest -Root $RuntimeRoot
 $installedPackageSourceRoots = @(Get-InstalledPackageSourceRoots -Root $RuntimeRoot)
@@ -444,27 +395,20 @@ if ($UpdateConfig) {
     $configDirectory = Split-Path -Parent ([System.IO.Path]::GetFullPath($ConfigPath))
     [System.IO.Directory]::CreateDirectory($configDirectory) | Out-Null
     $document = Read-Utf8Document -Path $ConfigPath
-    $configText = Remove-ManagedChemMcpConfigBlocks -ConfigText $document.Text -ManagedServers $AllServers
+    $configText = Remove-ManagedChemMcpConfigBlocks -ConfigText $document.Text -ManagedServers @($Server)
     if ($configText -and -not ($configText.EndsWith("`n") -or $configText.EndsWith("`r"))) {
         $configText += [Environment]::NewLine
     }
-    $configuredServers = switch ($ConfigProfile) {
-        "router" { @($RouterServer) }
-        "hybrid" { $AllServers }
-        default { $Servers }
-    }
-    foreach ($server in $configuredServers) {
-        $name = $server.Name
-        $serverArgument = Get-ChemMcpServerArgument -ServerName $server.Name -ExplicitArgument $server.Argument
-        $escapedPython = $ProtocolPythonExe.Replace("'", "''")
-        $escapedServer = $serverScriptPath.Replace("'", "''")
-        $escapedPythonPath = $configPythonPath.Replace("'", "''")
-        $block = @"
+    $name = $Server.Name
+    $escapedPython = $ProtocolPythonExe.Replace("'", "''")
+    $escapedServer = $serverScriptPath.Replace("'", "''")
+    $escapedPythonPath = $configPythonPath.Replace("'", "''")
+    $block = @"
 
 [mcp_servers.$name]
 type = "stdio"
 command = '$escapedPython'
-args = ['$escapedServer', '--server', '$serverArgument']
+args = ['$escapedServer']
 startup_timeout_sec = 120
 tool_timeout_sec = 300
 
@@ -472,8 +416,7 @@ tool_timeout_sec = 300
 CHEM_COMPUTE_INSTALL_ROOT = '$RuntimeRoot'
 PYTHONPATH = '$escapedPythonPath'
 "@
-        $configText += $block
-    }
+    $configText += $block
     Write-Utf8Document -Path $ConfigPath -Text $configText -WithBom $document.HasBom
 }
 
@@ -490,17 +433,12 @@ $installSummary = [pscustomobject]@{
     config_path = $ConfigPath
     protocol_python = $(if ($UpdateConfig) { $ProtocolPythonExe } else { $null })
     wrapper_protocol_python = $(if ($WrapperProtocolPythonExe) { $WrapperProtocolPythonExe } else { $null })
-    server_count = $Servers.Count
-    installed_wrapper_count = $AllServers.Count
-    config_profile = $ConfigProfile
+    server_count = 1
+    installed_wrapper_count = 1
     configured_server_count = $(if (-not $UpdateConfig) {
         0
     } else {
-        switch ($ConfigProfile) {
-            "router" { 1 }
-            "hybrid" { $AllServers.Count }
-            default { $Servers.Count }
-        }
+        1
     })
     config_updated = [bool]$UpdateConfig
     config_preinstall_sha256 = $ObservedConfigSha256

@@ -73,8 +73,6 @@ def test_install_project_uses_existing_portable_installer_without_codex_registra
         sys.executable,
         "-I",
         str(install_root / "launch.py"),
-        "--server",
-        "compute",
     ]
     assert any(action["kind"] == "verify_install" for action in result["next_actions"])
     assert not any(action["kind"] == "install_project" for action in result["next_actions"])

@@ -42,7 +42,7 @@ async def run_sdk_mcp_server(
     call_tool_handler: Callable,
     server_version: str,
 ) -> None:
-    server_name = f"chem-{server}-mcp"
+    server_name = "chem-compute" if server == "compute" else f"chem-{server}-mcp"
     app = Server(server_name)
 
     @app.list_tools()

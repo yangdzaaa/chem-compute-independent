@@ -138,8 +138,8 @@ def test_compute_router_mcp_lists_and_calls_all_domain_servers() -> None:
         assert "gaussian" in servers["servers"]
         assert servers["server_count"] >= 28
         assert servers["router_only"] is True
-        assert servers["server_metadata"]["vasp"]["access"] == "diagnostic_direct_server"
-        assert servers["server_metadata"]["vasp"]["production_registration"] is False
+        assert servers["server_metadata"]["vasp"]["access"] == "chem_compute_internal_route"
+        assert servers["server_metadata"]["vasp"]["separate_mcp_registration"] is False
 
         remote_tools = call_mcp_tool(
             process,
@@ -328,9 +328,8 @@ def test_compute_router_discovery_exposes_selected_execution_mode(monkeypatch) -
     assert "decision_context" in controlled_tool["inputSchema"]["required"]
 
 
-def test_compute_router_discovery_defaults_to_index(monkeypatch) -> None:
+def test_compute_router_discovery_defaults_to_index() -> None:
     mcp_server = load_chem_mcp_server()
-    monkeypatch.setenv("CHEM_COMPUTE_TOOL_PROFILE", "daily")
 
     listing = mcp_server.chem_compute_list_tools({"server": "vasp"})
 
@@ -1118,20 +1117,13 @@ def test_compute_router_auto_binding_does_not_forge_project_lease_reference() ->
     assert binding["authorization_ref"]["ref_id"].startswith("authorization.pending.")
 
 
-def test_compute_router_legacy_profiles_preserve_catalog_and_schema_identity(monkeypatch) -> None:
+def test_compute_router_catalog_and_discovery_share_registered_tools() -> None:
     server = load_chem_mcp_server()
-    monkeypatch.setenv("CHEM_COMPUTE_TOOL_PROFILE", "daily")
-    daily = server.build_tools("compute")
-    assert "chem_compute_project_rebuild_projection" in daily
-    monkeypatch.setenv("CHEM_COMPUTE_TOOL_PROFILE", "full")
-    full = server.build_tools("compute")
-    assert set(daily) == set(full)
-    monkeypatch.setenv("CHEM_COMPUTE_TOOL_PROFILE", "unknown")
-    assert set(server.build_tools("compute")) == set(full)
-    identities = []
-    for profile in ("", "daily", "full"):
-        monkeypatch.setenv("CHEM_COMPUTE_TOOL_PROFILE", profile)
-        listing = server.chem_compute_list_tools({"server": "compute"})
-        assert {row["name"] for row in listing["tools"]} == set(full)
-        identities.append(listing["schema_version"])
-    assert len(set(identities)) == 1
+    tools = server.build_tools("compute")
+    assert "chem_compute_project_rebuild_projection" in tools
+    listing = server.chem_compute_list_tools({"server": "compute"})
+    assert {row["name"] for row in listing["tools"]} == set(tools)
+    cached = server.chem_compute_list_tools(
+        {"server": "compute", "if_schema_version": listing["schema_version"]}
+    )
+    assert cached["not_modified"] is True

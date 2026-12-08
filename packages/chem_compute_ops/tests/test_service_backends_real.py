@@ -41,7 +41,6 @@ def test_installed_mcp_cli_with_real_minio_qdrant_redis():
         os.environ,
         CHEM_COMPUTE_SERVICES_CONFIG=str(config),
         CHEM_COMPUTE_EXECUTION_MODE="assist",
-        CHEM_COMPUTE_TOOL_PROFILE="daily",
     )
     runtime = ServiceRuntime(project, config_path=config)
     evidence_results = {"launcher": str(launcher), "project": str(project), "operations": []}
@@ -77,7 +76,7 @@ def test_installed_mcp_cli_with_real_minio_qdrant_redis():
     async def exercise():
         parameters = StdioServerParameters(
             command=sys.executable,
-            args=["-I", str(launcher), "--server", "compute"],
+            args=["-I", str(launcher)],
             env=environment,
         )
         async with stdio_client(parameters) as streams, ClientSession(*streams) as session:

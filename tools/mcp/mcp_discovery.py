@@ -79,9 +79,9 @@ def chem_compute_list_servers(arguments: JsonDict) -> JsonDict:
     servers = compute_domain_servers()
     server_metadata = {
         server: {
-            "access": "diagnostic_direct_server",
+            "access": "chem_compute_internal_route",
             "recommended_entrypoint": "chem-compute",
-            "production_registration": False,
+            "separate_mcp_registration": False,
         }
         for server in servers
     }
@@ -95,8 +95,8 @@ def chem_compute_list_servers(arguments: JsonDict) -> JsonDict:
         "router_only": True,
         "server_metadata": server_metadata,
         "boundary": (
-            "router is the normal entrypoint; direct domain servers are diagnostic-only "
-            "and retain their original side-effect, authorization, and scientific-evidence boundaries"
+            "register only chem-compute; these are internal engine/domain routes discovered and invoked "
+            "through the same MCP session"
         ),
         "can_promote_to_success": False,
     }
@@ -145,8 +145,7 @@ def _mcp_discovery_view(
         for name in selected_names
     ]
     rows_json = json.dumps(rows, ensure_ascii=False, separators=(",", ":"))
-    # Legacy tool profiles do not change the effective catalog or its identity.
-    # Project leases constrain invocation, not schema visibility.
+    # This single MCP catalog is keyed by its actual execution mode, query and schemas.
     selection = json.dumps(
         [
             runtime_server_version(), server, mode.value, canonical_tool, stage, detail,

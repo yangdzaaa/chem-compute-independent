@@ -452,8 +452,7 @@ def test_user_edit_inside_overview_machine_block_is_never_overwritten(project):
     assert path.read_text(encoding="utf-8") == edited
 
 
-def test_installed_daily_catalog_can_discover_canonical_objectives(monkeypatch):
-    monkeypatch.setenv("CHEM_COMPUTE_TOOL_PROFILE", "daily")
+def test_unified_catalog_can_discover_canonical_objectives():
     tools = load_chem_mcp_server().build_tools("compute")
     assert {
         "chem_compute_research_list_plans",

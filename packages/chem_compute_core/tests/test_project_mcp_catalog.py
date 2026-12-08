@@ -20,12 +20,12 @@ def test_compute_router_discovers_facade_and_reuses_phase_schema(tmp_path: Path)
     process = start_mcp_server(
         "compute",
         env_overrides={
-            "CHEM_COMPUTE_TOOL_PROFILE": "daily",
             "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path),
         },
     )
     try:
-        initialize_mcp(process)
+        initialized = initialize_mcp(process)
+        assert initialized["result"]["serverInfo"]["name"] == "chem-compute"
         registered = mcp_request(
             process,
             {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
@@ -136,7 +136,6 @@ def test_daily_mcp_catalog_exposes_historical_job_recovery(tmp_path: Path) -> No
     process = start_mcp_server(
         "compute",
         env_overrides={
-            "CHEM_COMPUTE_TOOL_PROFILE": "daily",
             "CHEM_COMPUTE_PROJECT_ROOT": str(project_root),
             "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence"),
         },
@@ -192,7 +191,6 @@ def test_daily_mcp_catalog_indexes_existing_gromacs_operations(tmp_path: Path) -
     process = start_mcp_server(
         "compute",
         env_overrides={
-            "CHEM_COMPUTE_TOOL_PROFILE": "daily",
             "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path),
         },
     )
@@ -356,7 +354,7 @@ def test_compute_mcp_preloads_structure_review_before_event_loop(monkeypatch) ->
         lambda _entrypoint, server: events.append(("event_loop", server)),
     )
 
-    assert chem_mcp_server.main(["--server", "compute"]) == 0
+    assert chem_mcp_server.main([]) == 0
     assert events == [("preload", "compute"), ("event_loop", "compute")]
 
 

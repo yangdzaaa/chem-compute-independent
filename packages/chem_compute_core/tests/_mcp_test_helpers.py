@@ -287,13 +287,23 @@ def start_mcp_server(
         env["CHEM_COMPUTE_EVIDENCE_ROOT"] = str(
             Path(env["CHEM_COMPUTE_AUTHORIZATION_TICKET_ROOT"]).resolve().parent
         )
-    process = subprocess.Popen(
-        [
+    command = [sys.executable, str(ROOT / "tools" / "mcp" / "chem_mcp_server.py")]
+    if server != "compute":
+        # Isolated domain protocol tests inject handlers through the internal
+        # SDK seam. Production startup always serves the unified router.
+        command = [
             sys.executable,
-            str(ROOT / "tools" / "mcp" / "chem_mcp_server.py"),
-            "--server",
+            "-c",
+            "import sys, anyio; sys.path.insert(0, sys.argv[1]); "
+            "from mcp_sdk_requests import run_sdk_mcp_server; "
+            "from mcp_authority_runtime import _configure_persistent_authority_from_environment; "
+            "_configure_persistent_authority_from_environment(); "
+            "anyio.run(run_sdk_mcp_server, sys.argv[2])",
+            str(ROOT / "tools" / "mcp"),
             server,
-        ],
+        ]
+    process = subprocess.Popen(
+        command,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,

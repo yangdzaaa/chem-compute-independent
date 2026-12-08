@@ -43,7 +43,6 @@ def test_four_round_continuity_and_local_induction(case, tmp_path, monkeypatch):
     monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(evidence))
     monkeypatch.setenv("CHEM_COMPUTE_EXECUTION_MODE", "assist")
     monkeypatch.delenv("CHEM_COMPUTE_TASK_AUTHORITY_DSN", raising=False)
-    monkeypatch.setenv("CHEM_COMPUTE_TOOL_PROFILE", "daily")
     server = load_chem_mcp_server()
     tools = server.build_tools("compute")
     calls = []

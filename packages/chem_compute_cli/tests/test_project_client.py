@@ -140,7 +140,7 @@ def test_project_client_keeps_current_virtualenv_interpreter_and_routes_installe
     def run(command, **kwargs):
         assert command[0] == str(python) and command[1] == "-I"
         configuration = json.loads(command[-1])
-        assert configuration["args"][1] == str(root / "launch_active.py")
+        assert configuration["args"] == ["-I", str(root / "launch_active.py")]
         request = json.loads(kwargs["input"])
         assert request["action"] == action
         return SimpleNamespace(returncode=0, stdout='{"status":"planned"}', stderr="")

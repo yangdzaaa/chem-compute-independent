@@ -12,7 +12,8 @@ def main() -> int:
         json.dumps(
             {
                 "server_version": mcp_server.runtime_server_version(),
-                "server_choices": mcp_server.SERVER_CHOICES,
+                "mcp_entrypoint": "chem-compute",
+                "internal_domains": mcp_server.compute_domain_servers(),
                 "router_tools": sorted(mcp_server.build_tools("compute")),
             },
             ensure_ascii=True,

@@ -310,8 +310,6 @@ def _installed_server_parameters(paths: RuntimePaths) -> StdioServerParameters:
         command=str(paths.protocol_python),
         args=[
             str(paths.installation_root / "tools" / "mcp" / "chem_mcp_server.py"),
-            "--server",
-            "compute",
         ],
         env={
             "CHEM_COMPUTE_INSTALL_ROOT": str(paths.installation_root),

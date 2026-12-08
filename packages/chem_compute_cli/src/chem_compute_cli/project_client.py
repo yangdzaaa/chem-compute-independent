@@ -108,7 +108,7 @@ def call_project_action(
         raise ValueError("installed_project_runtime_missing")
     config = {
         "command": str(python),
-        "args": ["-I", str(launcher), "--server", "compute"],
+        "args": ["-I", str(launcher)],
         "env": dict(os.environ),
     }
     result = subprocess.run(

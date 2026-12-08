@@ -128,6 +128,7 @@ def test_missing_mlip_configuration_cannot_start_transport(monkeypatch: Any) -> 
 
 
 def test_installed_launcher_is_relocatable(tmp_path: Path) -> None:
+    import json
     import subprocess
 
     from _mcp_test_helpers import initialize_mcp, mcp_request
@@ -135,6 +136,14 @@ def test_installed_launcher_is_relocatable(tmp_path: Path) -> None:
     installer = importlib.import_module("install_portable_mcp")
     initial = tmp_path / "initial install"
     installer.install(initial)
+    assert json.loads((initial / "mcp-config.json").read_text()) == {
+        "mcpServers": {
+            "chem-compute": {
+                "command": sys.executable,
+                "args": ["-I", str(initial / "launch.py")],
+            }
+        }
+    }
     moved = tmp_path / "relocated install"
     initial.rename(moved)
     project = tmp_path / "real project"
@@ -156,11 +165,9 @@ def test_installed_launcher_is_relocatable(tmp_path: Path) -> None:
         timeout=20,
         check=True,
     )
-    import json
-
     assert all(Path(path).is_relative_to(moved) for path in json.loads(inspection.stdout))
     process = subprocess.Popen(
-        [sys.executable, "-I", str(moved / "launch.py"), "--server", "compute"],
+        [sys.executable, "-I", str(moved / "launch.py")],
         cwd=project,
         env=env,
         stdin=subprocess.PIPE,
@@ -169,7 +176,7 @@ def test_installed_launcher_is_relocatable(tmp_path: Path) -> None:
     )
     try:
         response = initialize_mcp(process)
-        assert "serverInfo" in response["result"]
+        assert response["result"]["serverInfo"]["name"] == "chem-compute"
         response = mcp_request(
             process, {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
         )

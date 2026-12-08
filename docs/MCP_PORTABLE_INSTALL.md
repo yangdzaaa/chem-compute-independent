@@ -114,7 +114,7 @@ Windows 路径可以使用 `C:/...`；macOS/Linux 使用 `/...`。目标目录�
 安装后通过以下入口运行；源码仓库可以移动或移除：
 
 ```text
-python /absolute/path/to/chem-mcp/launch.py --server compute
+python /absolute/path/to/chem-mcp/launch.py
 ```
 
 安装目录中的 `mcp-config.json` 提供 MCP 客户端连接片段。Codex 配置使用其中同样的 `command` 和 `args` 值，例如：
@@ -122,7 +122,7 @@ python /absolute/path/to/chem-mcp/launch.py --server compute
 ```toml
 [mcp_servers.chem-compute]
 command = "/absolute/path/to/environment/bin/python"
-args = ["-I", "/absolute/path/to/chem-mcp/launch.py", "--server", "compute"]
+args = ["-I", "/absolute/path/to/chem-mcp/launch.py"]
 startup_timeout_sec = 120
 tool_timeout_sec = 300
 ```
@@ -176,7 +176,7 @@ python /absolute/path/release/manage.py activate --manager-root /absolute/path/m
 python /absolute/path/release/manage.py rollback --manager-root /absolute/path/manager
 ```
 
-把 MCP 客户端的入口固定为 `/absolute/path/manager/launch_active.py`，保留 `-I` 和 `--server compute`；后续升级只需切换管理指针。Codex 支持 `codex mcp add chem-compute --env CHEM_COMPUTE_EVIDENCE_ROOT=/absolute/path/evidence -- /absolute/path/env/bin/python -I /absolute/path/manager/launch_active.py --server compute`，配置后按客户端提示重新载入。不要把真实项目或集群设成源码中的默认值。官方说明见 [Codex MCP 配置](https://developers.openai.com/codex/mcp)。安装器本身不会修改客户端配置，注册需明确执行该步骤。
+把 MCP 客户端的入口固定为 `/absolute/path/manager/launch_active.py`，保留 `-I`；后续升级只需切换管理指针。Codex 支持 `codex mcp add chem-compute --env CHEM_COMPUTE_EVIDENCE_ROOT=/absolute/path/evidence -- /absolute/path/env/bin/python -I /absolute/path/manager/launch_active.py`，配置后按客户端提示重新载入。不要把真实项目或集群设成源码中的默认值。官方说明见 [Codex MCP 配置](https://developers.openai.com/codex/mcp)。安装器本身不会修改客户端配置，注册需明确执行该步骤。
 
 命令行的 `chem-compute project <action> --request /absolute/path/request.json [--manager-root /absolute/path/manager]` 使用同一已安装 MCP 项目入口，支持准备、提交、状态、回收、分析、列任务、取消、核查和恢复。未提供 flag 时也可用 `CHEM_COMPUTE_MANAGER_ROOT`；两者都未设置时采用上方平台默认与旧路径回退规则。便携副本也可直接运行 `python -I /absolute/path/manager/launch_active.py --cli project tasks --request /absolute/path/request.json`；JSON 中仍需明确项目范围，写入仍检查许可。`chem-compute run` 仅为开发模拟，不生成真实计算证据。
 

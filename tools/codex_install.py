@@ -254,7 +254,7 @@ def install_project(
         }
 
     installed_requirements = installed / "requirements.txt"
-    launch_argv = [sys.executable, "-I", str(installed / "launch.py"), "--server", "compute"]
+    launch_argv = [sys.executable, "-I", str(installed / "launch.py")]
     verify_argv = [sys.executable, "-I", str(installed / "launch.py"), "--verify-install"]
     dependency_argv = [
         sys.executable,

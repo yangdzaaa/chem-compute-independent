@@ -263,7 +263,7 @@ def install(install_root: Path, *, launch_root: Path | None = None) -> Path:
         "mcpServers": {
             "chem-compute": {
                 "command": sys.executable,
-                "args": ["-I", str((launch_root or root) / "launch.py"), "--server", "compute"],
+                "args": ["-I", str((launch_root or root) / "launch.py")],
             }
         }
     }

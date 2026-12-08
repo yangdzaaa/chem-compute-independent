@@ -70,8 +70,7 @@ def test_research_recipe_schema_matches_registered_recipe_registry() -> None:
     assert "md.gromacs-lifecycle.v1" in tool.description
 
 
-def test_daily_profile_exposes_continuation_for_registered_recipes(monkeypatch) -> None:
-    monkeypatch.setenv("CHEM_COMPUTE_TOOL_PROFILE", "daily")
+def test_unified_catalog_exposes_continuation_for_registered_recipes() -> None:
     tools = load_chem_mcp_server().build_tools("compute")
     assert {
         "chem_compute_research_orchestrate", "chem_compute_research_continue",

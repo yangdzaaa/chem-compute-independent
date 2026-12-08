@@ -11,7 +11,6 @@ def test_service_domain_is_discoverable_and_invokes_production_workflow(tmp_path
     mcp_root = Path(__file__).resolve().parents[3] / "tools/mcp"
     monkeypatch.syspath_prepend(str(mcp_root))
     server = importlib.import_module("chem_mcp_server")
-    monkeypatch.setenv("CHEM_COMPUTE_TOOL_PROFILE", "daily")
     monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "evidence"))
     root = tmp_path / "project"
     root.mkdir()

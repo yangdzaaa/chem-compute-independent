@@ -5,17 +5,13 @@ from pathlib import Path
 from tools.mcp.runtime_parity import compare_runtime_files, file_hashes, runtime_content_sha256
 
 
-def test_source_wrapper_catalog_matches_all_server_choices(monkeypatch) -> None:
-    root = Path(__file__).parents[3]
-    monkeypatch.syspath_prepend(str(root / "tools" / "mcp"))
-    from chem_mcp_server import SERVER_CHOICES
-
+def test_source_has_one_unified_mcp_wrapper() -> None:
     wrapper_root = Path(__file__).parents[3] / "tools" / "mcp" / "wrappers"
     wrapper_names = {
         path.stem.removeprefix("chem-").removesuffix("-mcp")
         for path in wrapper_root.glob("chem-*-mcp.ps1")
     }
-    assert wrapper_names == set(SERVER_CHOICES)
+    assert wrapper_names == {"compute"}
 
 
 def test_server_version_includes_source_commit(monkeypatch) -> None:

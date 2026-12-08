@@ -1,7 +1,5 @@
-"""Published MCP servers and discovery selections."""
+"""Internal MCP domains and discovery contracts."""
 from __future__ import annotations
-
-import os
 
 SERVER_CHOICES = [
     "compute",
@@ -185,12 +183,6 @@ MCP_DISCOVERY_STAGE_TOOLS = {
         "visualization_scientific_plot",
     }),
 }
-
-
-def compute_tool_profile() -> str:
-    """Read legacy configuration for compatibility; never select tools with it."""
-    profile = (os.environ.get("CHEM_COMPUTE_TOOL_PROFILE") or "full").strip().lower()
-    return profile if profile in {"full", "daily"} else "full"
 
 
 PROJECT_FACADE_CONTRACT_VERSION = "chem.mcp.project-facade.v1"

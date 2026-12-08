@@ -354,8 +354,6 @@ def test_installed_mcp_client_matches_direct_codex_command(tmp_path: Path) -> No
     assert parameters.command == str(plan.main_python_executable)
     assert parameters.args == [
         str(plan.installation_root / "tools" / "mcp" / "chem_mcp_server.py"),
-        "--server",
-        "compute",
     ]
     assert parameters.cwd == plan.installation_root
     assert parameters.env == {

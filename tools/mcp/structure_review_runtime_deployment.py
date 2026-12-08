@@ -885,8 +885,6 @@ def _install_codex_mcp(
         str(plan.main_python_executable),
         "-ExpectedConfigSha256",
         plan.codex_config_preinstall_sha256,
-        "-ConfigProfile",
-        "router",
     ]
     if plan.update_codex_config:
         command.append("-UpdateConfig")
@@ -918,7 +916,6 @@ def _install_codex_mcp(
     return {
         "status": payload.get("status"),
         "runtime_root": payload.get("runtime_root"),
-        "config_profile": payload.get("config_profile"),
         "configured_server_count": payload.get("configured_server_count"),
         "config_updated": payload.get("config_updated"),
         "config_preinstall_sha256": payload.get("config_preinstall_sha256"),

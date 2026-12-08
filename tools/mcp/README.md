@@ -516,19 +516,20 @@ validation预览。方法规则见 `docs/method_profiles/ml_holdout_interval_cov
 
 Project-owned MCP servers live under `tools/mcp/` so they can be versioned with the repository and copied into each user's Codex MCP directory during setup. The stdio protocol layer uses the official Python `mcp` SDK; Chem Compute code owns only the tool business handlers, wrappers, and installer.
 
-Use `chem_compute_list_tools` with `server="chem-compute"` to discover the project tools exposed by the current profile. The response's `call_with` field identifies the invocation path. Call project tools directly and domain tools through `chem_compute_call_tool`.
+The installer exposes one MCP server, `chem-compute`. Use `chem_compute_list_servers` or `chem_compute_list_tools` to discover its project tools and internal engine/domain routes. Call project tools directly and domain tools through `chem_compute_call_tool` in this same session.
 
-When the tool name is unknown, pass `stage` as `modeling`, `prepare`, `submit`, `monitor`, `collect`, or `analyze`. The stage index lists common tools by name and short description. Pass a single `tool` with `detail="full"` for its schema, then reuse that schema for subsequent calls. For queries without `stage`, the default detail remains `summary` in the daily profile and `full` in other profiles.
+When the tool name is unknown, pass `stage` as `modeling`, `prepare`, `submit`, `monitor`, `collect`, or `analyze`. The stage index lists common tools by name and short description. Pass a single `tool` with `detail="full"` for its schema, then reuse that schema for subsequent calls. Without a stage or selected tool, discovery returns the compact index.
 
-The daily profile includes `chem_compute_project_adopt` and `chem_compute_project_reconcile` in the `monitor` index. When reconciliation or cancellation returns `task_record_missing`, use its `next_action` to verify and adopt the existing job, then call the indicated `resume_tool`.
+The `monitor` index includes `chem_compute_project_adopt` and `chem_compute_project_reconcile`. When reconciliation or cancellation returns `task_record_missing`, use its `next_action` to verify and adopt the existing job, then call the indicated `resume_tool`.
 
-Save the returned `schema_version` alongside the result to check for changes without downloading the schema again. Repeat the same server, tool or stage, detail, and execution mode with `if_schema_version` set to that value. When `not_modified` is true, reuse the saved result. Pass `refresh=true` to rebuild discovery after a tool or profile update. The schema token describes the discovery response and carries no execution authorization.
+Save the returned `schema_version` alongside the result to check for changes without downloading the schema again. Repeat the same engine/domain, tool or stage, detail, and execution mode with `if_schema_version` set to that value. When `not_modified` is true, reuse the saved result. Pass `refresh=true` to rebuild discovery after a tool update. The schema token describes the discovery response and carries no execution authorization.
 
 Record a completed SSH submission command with `chem_compute_real_run_record` and `execution_source="ssh_fallback"`. Use the existing `project_lease_path`, the actual command digest, target, remote workdir, resources, dry-run flag, and scheduler receipt. To attach the receipt to an existing prepared task, also supply `project_root` and `task_id`. The router checks the job owner, scheduler workdir, and retained input hashes with read-only probes, then records the SSH source in the task and lease evidence. The scheduler observation and command exit code remain distinct in the record.
 
 Include optional `scp_artifacts` entries with the file name, absolute `local_path` inside the project, and expected `sha256` for files already retrieved for that job. Chem Compute verifies the local bytes and records the project-relative path, digest, and byte count with the existing receipt. Use a fresh evidence `run_id` when adding artifacts after an earlier receipt was written.
 
-Implemented servers:
+Internal domains available through `chem_compute_list_tools` and
+`chem_compute_call_tool` (these are not separate MCP registrations):
 
 - `chem-design-kb-mcp`: design KB `DOC_INDEX.yaml` refresh, vector-index refresh, verification, query, slice gate, and bounded original document reading.
 - `chem-legacy-reuse-mcp`: old-project search, bounded file reading, legacy anchor lookup, and configured root listing.
@@ -551,7 +552,7 @@ Implemented servers:
 - `chem-spectroscopy-mcp`: Gaussian frequency parsing, IR broadening, XY export, and experimental peak comparison helpers.
 - `chem-method-advisor-mcp`: Gaussian method/route/basis/resource evidence advisor; it does not own final MethodDecision.
 
-These MCP servers are developer tools. They do not own product state, evidence promotion, authorization, or scientific conclusions.
+These internal domains provide tool implementations. Shared project operations own product state; domain discovery and successful tool calls do not establish scientific conclusions.
 
 ## 日常 VASP 收集结果复核与电化学标签
 
@@ -1143,25 +1144,11 @@ $repo = "D:\SYSTEM\Desktop\chem_compute_codex_workspace"
 & "$repo\tools\mcp\install_local_codex_mcp.ps1" -RepoRoot $repo -UpdateConfig
 ```
 
-The installer copies the MCP runtime to `C:\Users\<you>\.codex\mcp\chem-compute-project-mcp` and generates fast-start wrapper entrypoints in `C:\Users\<you>\.codex\mcp`. The project remains the source of truth for development; the local Codex directory is an install copy.
+The installer copies the MCP runtime to `C:\Users\<you>\.codex\mcp\chem-compute-project-mcp` and generates one `chem-compute-mcp.ps1` wrapper in `C:\Users\<you>\.codex\mcp`. The project remains the source of truth for development; the local Codex directory is an install copy.
 
-By design, the recommended Codex Desktop registration is `-ConfigProfile router`: Codex registers only the lightweight `chem-compute` router MCP. The router is the stable operator entrypoint for Chem Compute MCP work; it keeps the active Codex tool surface small while routing to domain MCP tools through governed calls.
+Codex registers a single `chem-compute` MCP. It routes to all internal domains through on-demand discovery, schema expansion, and tool calls.
 
-Codex starts each registered MCP server with the Python selected by `-ProtocolPython`, `CHEM_COMPUTE_PROTOCOL_PYTHON`, or the first `python` found in the current computer's `PATH`. The generated `chem-*.ps1` wrappers embed that local choice so a new process does not depend on the project installation directory. This only stabilizes the MCP protocol process. Scientific backends use the local environment variables and tools configured on that computer; no machine-specific drive or username is a project default. Do not duplicate heavy scientific dependencies into the protocol Python just because an MCP tool calls them.
-
-Use the router profile for normal local installation:
-
-```powershell
-$repo = "D:\SYSTEM\Desktop\chem_compute_codex_workspace"
-& "$repo\tools\mcp\install_local_codex_mcp.ps1" -RepoRoot $repo -UpdateConfig -ConfigProfile router
-```
-
-Use `-ConfigProfile full` or `-ConfigProfile hybrid` only for diagnostics or development sessions that intentionally need every individual domain MCP server exposed directly. Do not treat those profiles as the default production/operator registration.
-
-The `chem-compute` router is the normal contract. Every individual domain MCP
-server exposed by `full` or `hybrid` is a diagnostic direct entrypoint only;
-its presence, tool listing, or successful handler call does not authorize
-execution, establish scientific success, or promote a capability.
+Codex starts `chem-compute` with the Python selected by `-ProtocolPython`, `CHEM_COMPUTE_PROTOCOL_PYTHON`, or the first `python` found in the current computer's `PATH`. The generated wrapper embeds that local choice so a new process does not depend on the project installation directory. Scientific backends use the local environment variables and tools configured on that computer; no machine-specific drive or username is a project default. Do not duplicate heavy scientific dependencies into the protocol Python just because an MCP tool calls them.
 
 Run `uv sync --all-packages --all-extras --dev` before installation in a fresh clone so the official `mcp` SDK and test dependencies are available.
 
@@ -1182,40 +1169,9 @@ The report compares every MCP source byte and imports the installed router in
 a fresh process. A match is runtime freshness evidence only, not scientific
 validation or production readiness.
 
-The installer rewrites only the Chem Compute MCP entries it manages in `C:\Users\<you>\.codex\config.toml`; unrelated MCP entries such as Firecrawl, Serena, paper search, and patent search are preserved. It currently installs wrappers for these MCP server names, but the recommended router profile configures only the `chem-compute` router:
+The installer updates only `[mcp_servers.chem-compute]` and its environment in `C:\Users\<you>\.codex\config.toml`; unrelated MCP entries such as Firecrawl, Serena, paper search, and patent search are preserved.
 
 Authorization and evidence roots are project-scoped. The installer deliberately does not write `CHEM_COMPUTE_EVIDENCE_ROOT` or `CHEM_COMPUTE_AUTHORIZATION_TICKET_ROOT` into the global Codex configuration. Set `CHEM_COMPUTE_EVIDENCE_ROOT` to an absolute directory outside the source repository; a missing directory is created on first write. Set `CHEM_COMPUTE_PROJECT_ROOT` explicitly when the process working directory is not the calculation project. An unset or explicitly empty evidence root remains fail-closed. A ticket root supplied to the installer must be an existing child directory of the supplied evidence root; an unrelated project path is rejected before any install files are written. Project operations discover and reuse the project's existing lease and keep internal operation tickets out of the user request.
-
-- `chem-compute` router wrapper, configured by the recommended `-ConfigProfile router` profile and by `-ConfigProfile hybrid`
-- `chem-design-kb`
-- `chem-legacy-reuse`
-- `chem-local-runtime`
-- `chem-wsl-runtime`
-- `chem-remote-cluster`
-- `chem-remote-transfer`
-- `chem-vaspkit-vtst`
-- `chem-authorization`
-- `chem-repair-verify`
-- `chem-vasp`
-- `chem-structure`
-- `chem-defect`
-- `chem-electronic-post`
-- `chem-visualization`
-- `chem-gaussian`
-- `chem-md-engine`
-- `chem-md-analysis`
-- `chem-ml-data`
-- `chem-mlip`
-- `chem-literature-source`
-- `chem-codex-ops`
-- `chem-ml-train`
-- `chem-knowledge-claim`
-- `chem-report-render`
-- `chem-notebook-experiment`
-- `chem-qc-workflow`
-- `chem-reaction-profile`
-- `chem-spectroscopy`
-- `chem-method-advisor`
 
 Restart Codex after changing MCP configuration.
 

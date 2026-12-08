@@ -62,8 +62,6 @@ def _installed_mcp_server_parameters(
         command=str(plan.main_python_executable),
         args=[
             str(plan.installation_root / "tools" / "mcp" / "chem_mcp_server.py"),
-            "--server",
-            "compute",
         ],
         env={
             "CHEM_COMPUTE_INSTALL_ROOT": str(plan.installation_root),

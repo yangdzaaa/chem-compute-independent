@@ -33,7 +33,7 @@ Codex 配置（`~/.codex/config.toml`）：
 ```toml
 [mcp_servers.chem-compute]
 command = "/Users/yangz/Python/environments/main-py312/bin/python"
-args = ["-I", "/Users/yangz/Chem_Compute/mcp-c0c0c75/launch.py", "--server", "compute"]
+args = ["-I", "/Users/yangz/Chem_Compute/mcp-c0c0c75/launch.py"]
 startup_timeout_sec = 120
 tool_timeout_sec = 300
 env_vars = [
@@ -68,7 +68,7 @@ Materials Project 查询没有配置 `CHEM_COMPUTE_MATERIALS_PROJECT_API_KEY` �
 COD 公开 CIF 和 JARVIS-DFT 的公开 `JVASP-*` CIF 不需要密钥；NOMAD 公共记录通常可不配置 token，需要授权的记录才使用
 `CHEM_COMPUTE_NOMAD_ACCESS_TOKEN`。修改配置后重启 Codex。
 
-所有已注册工具使用同一目录，无须选择工具档位。先用 `chem_compute_list_servers` 或 `chem_compute_list_tools` 按引擎、阶段取得简短索引，选中工具后取得完整 schema，再通过 `chem_compute_call_tool` 或项目入口调用。旧 `CHEM_COMPUTE_TOOL_PROFILE=daily/full` 配置兼容保留，但不再影响工具集合、发现或调用。
+安装器只注册一个 `chem-compute` MCP 入口。通过 `chem_compute_list_servers` 或 `chem_compute_list_tools` 在该会话内按引擎、阶段发现内部路由，选中工具后取得 schema，再通过 `chem_compute_call_tool` 或项目入口调用。不需要配置多个引擎 MCP，也不再提供工具集档位。
 
 科学图通过 `visualization` 域的 `visualization_scientific_plot` 使用共享文档：`from_result` 复用已分析的 Gaussian/ORCA IR，`from_figure` 复用已有工作台图表；`load/save` 编辑数据、样式、标注与叠加，保存已有文件时传 `base_sha256`；`process` 调用同一 IR 展宽实现；`preview/export` 无界面生成预览或 600 DPI PNG、矢量 PDF。文档采用项目现有文件版本机制，可从工作台文件编辑器修改，也可由 Agent 经 MCP 接续。页面、字体与线宽使用物理单位，不依赖应用壳。项目分析的默认回执省略长数组；完整结果通过回执的 `details_call` 或 `receipt_detail=full` 取得。
 
