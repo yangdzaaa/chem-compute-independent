@@ -224,7 +224,7 @@ def test_source_stdio_discovery_and_evaluation(tmp_path, intervals):
     )
     try:
         initialize_mcp(process)
-        listing = call_mcp_tool(process, "chem_compute_list_tools", {"server": "ml-train"}, 2)
+        listing = call_mcp_tool(process, "chem_compute_list_tools", {"server": "ml-train", "tool": "ml_train_evaluate_predictions"}, 2)
         tool = next(
             item for item in listing["tools"] if item["name"] == "ml_train_evaluate_predictions"
         )

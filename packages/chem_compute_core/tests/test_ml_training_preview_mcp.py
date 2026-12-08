@@ -173,7 +173,7 @@ def test_daily_json_chain_without_authority_process_or_writes(
 
 def test_discovery_publishes_full_schema_and_daily_boundary():
     server = load_chem_mcp_server()
-    listing = server.chem_compute_list_tools({"server": "ml-train", "execution_mode": "assist"})
+    listing = server.chem_compute_list_tools({"server": "ml-train", "execution_mode": "assist", "detail": "full"})
     tools = {row["name"]: row for row in listing["tools"]}
     for name in ("ml_train_prepare_inputs", "ml_train_evaluation_preview"):
         tool = tools[name]

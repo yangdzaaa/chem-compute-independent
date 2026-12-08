@@ -437,7 +437,7 @@ def test_new_source_stdio_discovers_and_restores_the_pinned_check(tmp_path, queu
     )
     try:
         initialize_mcp(process)
-        listing = call_mcp_tool(process, "chem_compute_list_tools", {"server": "ml-train"}, 2)
+        listing = call_mcp_tool(process, "chem_compute_list_tools", {"server": "ml-train", "tool": "ml_train_check_queued_candidates"}, 2)
         tool = next(t for t in listing["tools"] if t["name"] == "ml_train_check_queued_candidates")
         assert tool["annotations"]["readOnlyHint"] is True
         replay = json.loads(json.dumps(expected["result"]["replay_request"]))

@@ -412,7 +412,7 @@ def test_new_source_stdio_discovers_and_recovers_progress(tmp_path, inspection_c
     )
     try:
         initialize_mcp(process)
-        listing = call_mcp_tool(process, "chem_compute_list_tools", {"server": "ml-train"}, 2)
+        listing = call_mcp_tool(process, "chem_compute_list_tools", {"server": "ml-train", "tool": TOOL}, 2)
         tool = next(t for t in listing["tools"] if t["name"] == TOOL)
         assert tool["annotations"]["readOnlyHint"] is True
         assert set(tool["inputSchema"]["required"]) == {

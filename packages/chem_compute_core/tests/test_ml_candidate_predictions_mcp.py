@@ -172,7 +172,7 @@ def test_source_stdio_discovery_and_import(tmp_path):
     )
     try:
         initialize_mcp(process)
-        listing = call_mcp_tool(process, "chem_compute_list_tools", {"server": "ml-train"}, 2)
+        listing = call_mcp_tool(process, "chem_compute_list_tools", {"server": "ml-train", "tool": "ml_train_import_candidate_predictions"}, 2)
         tool = next(
             item
             for item in listing["tools"]

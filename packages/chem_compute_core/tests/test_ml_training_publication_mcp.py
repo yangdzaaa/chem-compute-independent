@@ -121,7 +121,7 @@ def _resume(case, result, index):
 
 def test_daily_archive_publication_is_discoverable():
     result = load_chem_mcp_server().chem_compute_list_tools(
-        {"server": "ml-train", "execution_mode": "assist"}
+        {"server": "ml-train", "execution_mode": "assist", "detail": "full"}
     )
     names = {tool["name"] for tool in result["tools"]}
     assert "ml_train_publish_training_archive" in names

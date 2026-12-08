@@ -387,7 +387,7 @@ def test_daily_modes_and_new_source_process_recovery(publication_case):
     )
     try:
         initialize_mcp(process)
-        listing = call_mcp_tool(process, "chem_compute_list_tools", {"server": "vasp"}, 2)
+        listing = call_mcp_tool(process, "chem_compute_list_tools", {"server": "vasp", "tool": "vasp_input_publish_daily"}, 2)
         spec = next(t for t in listing["tools"] if t["name"] == "vasp_input_publish_daily")
         assert spec["annotations"]["readOnlyHint"] is False
         recovered = call_mcp_tool(

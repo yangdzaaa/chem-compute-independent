@@ -409,7 +409,7 @@ def test_source_stdio_discovers_and_recovers_collected_feedback(tmp_path, collec
     )
     try:
         initialize_mcp(process)
-        listing = call_mcp_tool(process, "chem_compute_list_tools", {"server": "ml-train"}, 2)
+        listing = call_mcp_tool(process, "chem_compute_list_tools", {"server": "ml-train", "tool": "ml_train_plan_collected_next_round"}, 2)
         tool = next(
             t for t in listing["tools"] if t["name"] == "ml_train_plan_collected_next_round"
         )

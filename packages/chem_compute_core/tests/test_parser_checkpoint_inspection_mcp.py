@@ -271,7 +271,7 @@ def test_source_compute_stdio_discovers_and_inspects_both_checkpoint_tools(tmp_p
         for index, (case, checkpoint) in enumerate(zip(CASES, checkpoints, strict=True)):
             server_name, tool_name, schema_version, *_ = case
             listing = call_mcp_tool(
-                process, "chem_compute_list_tools", {"server": server_name}, 3 + 2 * index
+                process, "chem_compute_list_tools", {"server": server_name, "tool": tool_name}, 3 + 2 * index
             )
             tool = next(tool for tool in listing["tools"] if tool["name"] == tool_name)
             assert tool["annotations"]["readOnlyHint"] is True

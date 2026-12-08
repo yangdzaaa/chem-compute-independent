@@ -262,7 +262,7 @@ def test_source_process_recovers_preparation_and_lists_schema(tmp_path, round_pr
     )
     try:
         initialize_mcp(process)
-        listing = call_mcp_tool(process, "chem_compute_list_tools", {"server": "ml-train"}, 2)
+        listing = call_mcp_tool(process, "chem_compute_list_tools", {"server": "ml-train", "tool": "ml_train_prepare_collected_next_round"}, 2)
         schema = next(
             t["inputSchema"]
             for t in listing["tools"]

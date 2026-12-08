@@ -81,7 +81,7 @@ def test_daily_tool_builds_consumable_manifest_and_replays_read_only(tmp_path, p
 
 def test_discovery_contains_full_nested_schema_and_readonly_annotations():
     listing = load_chem_mcp_server().chem_compute_list_tools(
-        {"server": "ml-train", "execution_mode": "assist"}
+        {"server": "ml-train", "execution_mode": "assist", "tool": TOOL}
     )
     tool = next(t for t in listing["tools"] if t["name"] == TOOL)
     assert tool["annotations"]["readOnlyHint"] is True

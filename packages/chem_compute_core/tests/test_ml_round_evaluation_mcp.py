@@ -444,7 +444,7 @@ def test_source_process_discovers_and_recovers_complete_evaluation(tmp_path, rou
     )
     try:
         initialize_mcp(process)
-        listing = call_mcp_tool(process, "chem_compute_list_tools", {"server": "ml-train"}, 2)
+        listing = call_mcp_tool(process, "chem_compute_list_tools", {"server": "ml-train", "tool": TOOL}, 2)
         schema = next(t["inputSchema"] for t in listing["tools"] if t["name"] == TOOL)
         assert "dataset_snapshot" not in schema["properties"]["prediction_spec"]["properties"]
         response = call_mcp_tool(

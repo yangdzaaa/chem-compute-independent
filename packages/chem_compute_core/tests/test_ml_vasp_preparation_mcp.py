@@ -379,7 +379,7 @@ def test_both_daily_modes_and_source_process_recovery(tmp_path, preparation_case
     )
     try:
         initialize_mcp(process)
-        listing = call_mcp_tool(process, "chem_compute_list_tools", {"server": "ml-train"}, 2)
+        listing = call_mcp_tool(process, "chem_compute_list_tools", {"server": "ml-train", "tool": "ml_train_prepare_vasp_candidate"}, 2)
         tool = next(t for t in listing["tools"] if t["name"] == "ml_train_prepare_vasp_candidate")
         assert tool["annotations"]["readOnlyHint"] is True
         restored = call_mcp_tool(
