@@ -397,6 +397,55 @@ def test_scope_revision_blocks_only_the_changed_queued_branch(
     assert new_plan["parent_plan_id"] == changed["plan_id"]
 
 
+def test_mixed_goal_resumes_screening_and_retains_missing_mechanism_reference(
+    project, screening_arguments, monkeypatch
+):
+    server = _fresh_server(monkeypatch)
+    calls = []
+    _observe_tool_calls(server, monkeypatch, calls)
+    question = "Screen adsorption on seven metals, then compare the Zn and Ni reaction mechanisms"
+    scope = {"branches": [
+        {"branch_ref": "screen", "research_question_ref": "question.screen",
+         "question": "Compare adsorption on Zn, Fe, Ni, Pb, Cu, Sn and Al"},
+        {"branch_ref": "mechanism", "research_question_ref": "question.mechanism",
+         "question": "Compare the Zn and Ni dehalogenation and coupling paths"},
+    ]}
+    queued = server.chem_compute_research_orchestrate({
+        **screening_arguments, "research_question": question, "scope_manifest": scope,
+        "branch_ref": "screen", "dispatch_limit": 0, "execute": True,
+    })
+    assert queued["status"] == "waiting", queued
+    gap = "Zn/Ni reaction reference states are missing"
+    objective_args = {"project_root": str(project), "objective_ref": queued["objective_ref"]}
+    saved = server.chem_compute_research_orchestrate({
+        **objective_args, "research_question": question, "objective_update_only": True,
+        "branch_updates": [{"branch_ref": "mechanism", "research_question_ref": "question.mechanism",
+                            "status": "blocked", "remaining_gaps": [gap]}],
+    })
+    assert saved["status"] == "saved", saved
+    assert calls == []
+
+    reconnected = load_chem_mcp_server()
+    validated = _continue(reconnected, project, queued, execute=True)
+    assert validated["status"] == "waiting", validated
+    assert [item["stage_id"] for item in validated["stage_receipts"]] == ["validate-manifest"]
+    assert calls == []
+    final = _continue(reconnected, project, validated, execute=True)
+    assert final["status"] == "completed", final
+    assert len(calls) == 1
+
+    recovered = reconnected.chem_compute_research_list_plans(objective_args)
+    assert recovered["status"] == "ok", recovered
+    objective = recovered["objective"]
+    assert objective["user_goal_text"] == question
+    assert objective["scope_manifest"] == scope
+    assert objective["objective_status"] != "completed"
+    assert objective["branch_states"]["mechanism"]["status"] == "blocked"
+    assert objective["branch_states"]["mechanism"]["remaining_gaps"] == [gap]
+    assert any(plan["plan_id"] == queued["plan_id"] and plan["status"] == "completed"
+               for plan in recovered["plans"])
+
+
 def test_workflow_version_change_preserves_the_checkpoint(project, screening_arguments, monkeypatch):
     _fresh_server(monkeypatch)
     import project_worker
