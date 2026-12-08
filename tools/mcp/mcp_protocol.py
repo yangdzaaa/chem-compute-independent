@@ -5,6 +5,7 @@ import logging
 from collections.abc import Callable
 from typing import Any
 
+import anyio
 from chem_compute_ops.sqlite_durable_state_store import DurableStateIntegrityError
 from chem_mcp_shared import JsonDict, ToolSpec
 from mcp.server import InitializationOptions, NotificationOptions, Server
@@ -25,6 +26,16 @@ _COMPUTE_INSTRUCTIONS = (
 )
 
 
+def _recover_persisted_work(server: str) -> None:
+    try:
+        recover_background_monitors()
+    except DurableStateIntegrityError as exc:
+        reason = "task database unavailable" if database_unavailable(exc) else "task database read failed"
+        logging.getLogger(__name__).warning("Monitor recovery deferred: %s", reason)
+    if server == "compute":
+        recover_project_workflows()
+
+
 async def run_sdk_mcp_server(
     server: str,
     tools: dict[str, ToolSpec],
@@ -33,16 +44,6 @@ async def run_sdk_mcp_server(
 ) -> None:
     server_name = f"chem-{server}-mcp"
     app = Server(server_name)
-    # Reattach active monitor registrations after an MCP process restart. The
-    # registry is evidence-root scoped and workers remain read-only/bounded.
-    try:
-        recover_background_monitors()
-    except DurableStateIntegrityError as exc:
-        if not database_unavailable(exc):
-            raise
-        logging.getLogger(__name__).warning("Monitor recovery deferred: task database unavailable")
-    if server == "compute":
-        recover_project_workflows()
 
     @app.list_tools()
     async def list_tools() -> list[mcp_types.Tool]:
@@ -54,17 +55,26 @@ async def run_sdk_mcp_server(
     ) -> mcp_types.CallToolResult | JsonDict:
         return await call_tool_handler(app, server, tools, name, arguments)
 
-    async with stdio_server() as (read_stream, write_stream):
-        await app.run(
-            read_stream,
-            write_stream,
-            InitializationOptions(
-                server_name=server_name,
-                server_version=server_version,
-                instructions=_COMPUTE_INSTRUCTIONS if server == "compute" else None,
-                capabilities=app.get_capabilities(
-                    notification_options=NotificationOptions(),
-                    experimental_capabilities={},
+    async def recover() -> None:
+        await anyio.to_thread.run_sync(_recover_persisted_work, server, abandon_on_cancel=True)
+
+    async with stdio_server() as (read_stream, write_stream), anyio.create_task_group() as background:
+        # The persisted registry can wait for its database while the MCP
+        # transport continues to serve discovery and unrelated tools.
+        background.start_soon(recover)
+        try:
+            await app.run(
+                read_stream,
+                write_stream,
+                InitializationOptions(
+                    server_name=server_name,
+                    server_version=server_version,
+                    instructions=_COMPUTE_INSTRUCTIONS if server == "compute" else None,
+                    capabilities=app.get_capabilities(
+                        notification_options=NotificationOptions(),
+                        experimental_capabilities={},
+                    ),
                 ),
-            ),
-        )
+            )
+        finally:
+            background.cancel_scope.cancel()
