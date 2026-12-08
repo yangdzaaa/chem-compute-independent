@@ -74,7 +74,11 @@ def scheduler_observation(scheduler: dict[str, Any], job_ids: list[str]) -> dict
         if isinstance(data.get("lookup_by_job"), dict):
             # Framed VASP monitor already validates per-source reads. Preserve its
             # missing/conflicting-source failures even if other jobs were observed.
-            if job in (data.get("errors_by_job") or {}):
+            job_errors = data.get("errors_by_job") or {}
+            if job in job_errors:
+                job_error = job_errors[job]
+                if isinstance(job_error, dict) and isinstance(job_error.get("failure_class"), str):
+                    item["failure_class"] = job_error["failure_class"]
                 continue
             receipt = data.get("execution") or {}
             if receipt.get("status") not in {"completed", "partial", "fixture"}:

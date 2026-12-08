@@ -5,8 +5,10 @@
 每个计算操作先调用适用的 Chem Compute MCP 工具，包括只读查询。发生真实工具缺口时，
 只在当前用户授权内对同一目标、动作、目录或作业使用直连。先修正参数错误，提交状态不明时先核对作业。
 经用户授权的软件安装、MPI 与 module 配置等集群运维可走直连。MCP 的计算路由由日常计算流程执行。
-本仓库的 `.codex/hooks.json` 提供会话压缩后的任务恢复。此前配置过 `codex_remote_route_hook.py` 的本机，
-应从用户级 `~/.codex/hooks.json` 移除指向该脚本的 `PreToolUse` 和 `PostToolUse` 条目。
+本仓库的 `.codex/hooks.json` 提供会话压缩后的任务恢复。用户级 `~/.codex/hooks.json` 可以为指定计算主机
+注册安装副本的 `tools/mcp/codex_remote_route_hook.py`，通过 `--target <SSH 别名>` 限定范围。
+`PreToolUse` 提示适用的计算工具。`PostToolUse` 根据 MCP 回执核对本轮的目标、操作和目录或作业号。
+同一目录的提交回执明确显示状态未确认时，钩子要求先核对原作业。用户授权的软件运维按现场范围执行。
 
 ## 可选的文件存储、检索与缓存
 

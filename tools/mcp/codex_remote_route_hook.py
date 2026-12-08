@@ -1,4 +1,4 @@
-"""Require a matching MCP attempt before Codex runs a direct cluster command."""
+"""Guide Codex to Chem Compute tools and catch uncertain repeat submissions."""
 
 from __future__ import annotations
 
@@ -34,10 +34,22 @@ _TOOLS = {
 _GAPS = {"unknown_tool", "tool_not_implemented", "operation_not_implemented", "tool_unavailable"}
 _READ_FAILURES = {
     "timeout", "remote_timeout", "monitor_deadline_exceeded", "monitor_source_timeout",
+    "job_detail_deadline_exceeded",
     "stdout_truncated", "remote_snapshot_stdout_truncated", "remote_file_snapshot_too_large",
     "mcp_connection_unavailable", "mcp_transport_closed",
 }
 _READS = {"queue", "status", "cluster", "read", "observe"}
+_ROUTE_HINTS = {
+    "queue": "remote_slurm_queue",
+    "status": "remote_job_detail",
+    "cluster": "remote_node_status",
+    "read": "remote_tail_file",
+    "observe": "chem_compute_project_status",
+    "prepare": "chem_compute_project_prepare",
+    "submit": "chem_compute_project_submit",
+    "collect": "chem_compute_project_collect",
+    "cancel": "chem_compute_project_cancel",
+}
 _MAX_AGE_SECONDS = 900
 _SSH_CLIENTS = {"ssh", "scp", "sftp", "rsync"}
 _SSH_ARGS = {"-o", "-F", "-i", "-J", "-l", "-p", "-P", "-S", "-b", "-B", "-c", "-D", "-L", "-R", "-W", "-w"}
@@ -97,9 +109,11 @@ def _remote_actions(command: str):
             job = next(iter(job_ids), "")
             action = "cancel" if program == "scancel" else "status" if job else "queue"
             yield action, job
-        elif program in {"sinfo", "id", "hostname"} or (program == "scontrol" and args[:1] == ["show"]):
+        elif program == "sinfo" or (program == "scontrol" and args[:1] == ["show"]):
             yield "cluster", ""
-        elif program in {"sbatch", "qsub"}:
+        elif program in {"sbatch", "qsub", "jobsub"}:
+            if any(arg in {"--version", "-V", "--help", "--usage", "--test-only"} for arg in args):
+                continue
             directory = next((_absolute(arg.split("=", 1)[1]) for arg in args if arg.startswith("--chdir=")), cwd)
             yield "submit", directory
         elif program in {"cat", "tail", "head", "stat", "ls", "sha256sum", "readlink", "test"}:
@@ -178,7 +192,7 @@ def _mcp_attempt(event: dict):
     args = call.get("arguments", call)
     if not action or not isinstance(args, dict) or any(
         item.get("execution_mode") == "controlled" for item in (call, args)
-    ) or any(key.startswith("fixture_") for key in args):
+    ) or args.get("backend") == "local" or any(key.startswith("fixture_") for key in args):
         return None
     target = args.get("target")
     if not isinstance(target, str) or not target or target == "default":
@@ -210,8 +224,25 @@ def _mcp_attempt(event: dict):
     execution = _object(payload.get("execution"))
     codes = {code for code in (error.get("code"), payload.get("failure_class"), execution.get("failure_class")) if isinstance(code, str)}
     codes.update(item for item in (payload.get("blockers") or []) if isinstance(item, str))
+    if action == "status" and scope:
+        if scope in (payload.get("found_job_ids") or []):
+            return (_host(target), action, scope), ""
+        job_result = _object(_object(payload.get("failed_by_job")).get(scope))
+        observation = _object(_object(payload.get("details")).get("scheduler_observation"))
+        codes.update(
+            item["failure_class"]
+            for item in [*job_result.values(), *(observation.get("jobs") or [])]
+            if isinstance(item, dict)
+            and item.get("job_id", scope) == scope
+            and isinstance(item.get("failure_class"), str)
+        )
     denied = any(isinstance(code, str) and ("permission_denied" in code or "authorization" in code) for code in codes)
-    failed = str(result.get("result_status") or payload.get("status") or "").lower() in {"blocked", "failed", "error", "partial"}
+    status = str(payload.get("status") or result.get("result_status") or "").lower()
+    failed = status in {"block", "blocked", "failed", "error", "partial", "partial_ok", "remote_unreachable", "unknown"}
+    if action == "submit" and scope and (
+        status == "uncertain" or payload.get("submission_uncertain") is True
+    ):
+        return (_host(target), action, scope), "reconcile"
     allowed = failed and not denied and bool(codes & _GAPS)
     if action in _READS:
         allowed |= not denied and (
@@ -224,7 +255,7 @@ def _mcp_attempt(event: dict):
         ) and not any(payload.get(field) or stage.get(field) for field in (
             "submission_attempted", "submission_performed", "scheduler_accepted", "execution_performed",
         )) and (action == "cancel" or args.get("execute") is True or args.get("dry_run") is False)
-    return (_host(target), action, scope), allowed
+    return (_host(target), action, scope), "fallback" if allowed else ""
 
 
 def _state_path(state: Path, event: dict, request: tuple) -> Path:
@@ -239,24 +270,25 @@ def _matching_evidence(state: Path, event: dict, target: str, action: str, scope
         candidates.extend((target, action, str(parent)) for parent in PurePosixPath(scope).parents if str(parent) != "/")
     for request in candidates:
         try:
-            if time.time() - _state_path(state, event, request).stat().st_mtime <= _MAX_AGE_SECONDS:
-                return True
+            path = _state_path(state, event, request)
+            if time.time() - path.stat().st_mtime <= _MAX_AGE_SECONDS:
+                return path.read_text(encoding="utf-8")
         except FileNotFoundError:
             continue
-    return False
+    return ""
 
 
-def _process(event: dict, targets: set[str], state: Path) -> str | None:
+def _process(event: dict, targets: set[str], state: Path) -> dict | None:
     current_turn = bool(event.get("session_id") and event.get("turn_id"))
     post_tool = event.get("hook_event_name") == "PostToolUse"
     if post_tool and event.get("tool_name") != "Bash":
         if current_turn and event.get("tool_name", "").startswith(("mcp__chem-compute__", "mcp__chem_compute__")):
             attempt = _mcp_attempt(event)
             if attempt:
-                request, allowed = attempt
+                request, decision = attempt
                 path = _state_path(state, event, request)
-                if allowed:
-                    path.touch()
+                if decision:
+                    path.write_text(decision, encoding="utf-8")
                 else:
                     path.unlink(missing_ok=True)
         return None
@@ -266,22 +298,30 @@ def _process(event: dict, targets: set[str], state: Path) -> str | None:
     try:
         requests = list(_direct_requests(command, targets))
     except ValueError:
-        if re.search(r"\b(?:ssh|scp|sftp|rsync)\b", command) and (not targets or any(target in command for target in targets)):
-            requests = [("", "", "")]
-        else:
-            return None
+        return None
+    advice = None
     for target, action, scope in requests:
         if post_tool:
             if action in {"submit", "cancel"} and current_turn:
                 _state_path(state, event, (target, action, scope)).unlink(missing_ok=True)
             continue
-        if not (action and current_turn and _matching_evidence(state, event, target, action, scope)):
-            return (
-                "计算集群直连被拦截。请先在本轮对同一目标、操作和目录或作业调用 Chem Compute MCP。"
-                "只有可核对的能力缺口或适用的只读故障才允许本步直连。"
-                "使用单条 SSH/SCP/rsync 命令并写明目标路径或作业号。"
+        if action not in _ROUTE_HINTS:
+            continue
+        decision = _matching_evidence(state, event, target, action, scope) if current_turn else ""
+        if decision == "reconcile":
+            return {
+                "permissionDecision": "deny",
+                "permissionDecisionReason": (
+                    "同一目录的 MCP 提交状态未确认。"
+                    "先用 chem_compute_project_reconcile 核对原作业。"
+                ),
+            }
+        if not decision:
+            advice = (
+                f"科研计算操作可优先调用 Chem Compute 的 {_ROUTE_HINTS[action]} 并使用原目标、目录或作业号。"
+                "经授权的软件安装、模块配置和运维验收可沿用直连。"
             )
-    return None
+    return {"additionalContext": advice} if advice else None
 
 
 def main() -> None:
@@ -302,10 +342,9 @@ def main() -> None:
                     path.unlink(missing_ok=True)
             except FileNotFoundError:
                 pass
-    reason = _process(event, {_host(target) for target in options.target}, state)
-    if reason:
-        print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
-                                                "permissionDecisionReason": reason}}, ensure_ascii=False))
+    feedback = _process(event, {_host(target) for target in options.target}, state)
+    if feedback:
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", **feedback}}, ensure_ascii=False))
 
 
 if __name__ == "__main__":

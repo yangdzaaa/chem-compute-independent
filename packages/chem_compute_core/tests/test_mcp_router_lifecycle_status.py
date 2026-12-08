@@ -33,7 +33,10 @@ def test_compute_router_project_status_forwards_explicit_remote_root(
             arguments,
             {
                 "status": "partial" if scheduler_unavailable else "completed",
-                "jobs": {"lookup_by_job": {"123": None}},
+                "jobs": {
+                    "lookup_by_job": {"123": None},
+                    "errors_by_job": {"123": {"failure_class": "monitor_deadline_exceeded"}},
+                },
                 "progress": (
                     [{"workdir": workdir, "status": "ok"}]
                     if arguments["arguments"].get("workdirs") else []
@@ -57,6 +60,7 @@ def test_compute_router_project_status_forwards_explicit_remote_root(
             "include_scheduler": scheduler_unavailable,
             "include_progress": not scheduler_unavailable,
             "include_intermediate": False,
+            "timeout_seconds": 15,
             "execute": True,
         },
         execution_mode="assist",
@@ -66,9 +70,12 @@ def test_compute_router_project_status_forwards_explicit_remote_root(
     (request,) = delegated
     assert request["tool"] == "remote_vasp_monitor_snapshot"
     assert request["arguments"]["remote_root"] == remote_root
+    assert request["arguments"]["timeout_seconds"] == 15
     if scheduler_unavailable:
         assert request["arguments"]["workdirs"] == []
         assert outcome["payload"]["scheduler_terminal_confirmed"] is False
+        scheduler = outcome["payload"]["details"]["scheduler_observation"]
+        assert scheduler["jobs"][0]["failure_class"] == "monitor_deadline_exceeded"
         next_call = outcome["payload"]["next_call"]
         assert next_call["tool"] == "chem_compute_call_tool"
         assert next_call["arguments"] == {

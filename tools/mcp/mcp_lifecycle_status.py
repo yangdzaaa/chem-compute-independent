@@ -331,6 +331,9 @@ def chem_compute_real_run_status(arguments: JsonDict) -> JsonDict:
             "job_ids": job_ids if include_scheduler else [],
             "workdirs": workdirs if include_progress else [],
         }
+        timeout = arguments.get("timeout_seconds")
+        if type(timeout) is int:
+            snapshot_args["timeout_seconds"] = min(timeout, 300)
         if optional_string(arguments.get("remote_root")):
             snapshot_args["remote_root"] = optional_string(arguments.get("remote_root"))
         if optional_string(arguments.get("queue_workdir_prefix")):

@@ -41,9 +41,9 @@ def test_queue_gap_is_limited_to_same_target_turn_and_operation(tmp_path):
     [("schema_validation_failed", "remote-cluster"), ("unknown_tool", "vasp"),
      ("authorization_scope_denied", "remote-cluster")],
 )
-def test_non_gap_cannot_authorize_ssh(tmp_path, code, server):
+def test_non_gap_keeps_the_route_reminder(tmp_path, code, server):
     _process(result("remote_slurm_queue", {}, {"status": "error", "error": {"code": code}}, server=server), _TARGETS, tmp_path)
-    assert _process(shell("ssh compute-host squeue"), _TARGETS, tmp_path)
+    assert "additionalContext" in _process(shell("ssh compute-host squeue"), _TARGETS, tmp_path)
 
 
 def test_submit_requires_non_execution_at_same_directory_and_expires_on_fallback(tmp_path):
@@ -70,14 +70,42 @@ def test_file_timeout_does_not_release_other_paths_or_cancel(tmp_path):
 
 @pytest.mark.parametrize("command", [
     "git push origin HEAD", "ssh office-host uptime", "rg 'ssh compute-host' README.md",
+    "ssh compute-host", "ssh compute-host 'id -un && sbatch --version'",
+    "ssh compute-host 'module load orca/6.1.1 && orca --version'",
+    "ssh compute-host 'sbatch --test-only orca-smoke.slurm'",
 ])
 def test_unrelated_commands_unchanged(tmp_path, command):
     assert _process(shell(command), _TARGETS, tmp_path) is None
 
 
 @pytest.mark.parametrize("command", [
-    "ssh compute-host", "scp compute-host:/project/a/OUTCAR ./", "rsync ./INCAR compute-host:/project/a/",
+    "scp compute-host:/project/a/OUTCAR ./", "rsync ./INCAR compute-host:/project/a/",
     "true;\nssh compute-host squeue", "bash -lc 'ssh compute-host squeue'", "timeout 5 ssh compute-host squeue",
 ])
-def test_direct_cluster_commands_without_mcp_evidence_are_blocked(tmp_path, command):
-    assert _process(shell(command), _TARGETS, tmp_path)
+def test_direct_cluster_commands_without_mcp_evidence_get_a_reminder(tmp_path, command):
+    feedback = _process(shell(command), _TARGETS, tmp_path)
+    assert "additionalContext" in feedback
+    assert "permissionDecision" not in feedback
+
+
+def test_uncertain_mcp_submission_stops_repeat_for_same_directory(tmp_path):
+    args = {"remote_workdir": "/project/a", "dry_run": False}
+    _process(result(
+        "remote_submit_canonical_vasp_task", args,
+        {"result_status": "unknown", "result": {"status": "uncertain", "submission_uncertain": True}},
+        server="vasp",
+    ), _TARGETS, tmp_path)
+    command = "ssh compute-host 'cd /project/a && sbatch do.slurm'"
+    feedback = _process(shell(command), _TARGETS, tmp_path)
+    assert feedback["permissionDecision"] == "deny"
+    assert "chem_compute_project_reconcile" in feedback["permissionDecisionReason"]
+    assert "additionalContext" in _process(shell(command.replace("/project/a", "/project/b")), _TARGETS, tmp_path)
+
+
+def test_job_detail_timeout_uses_per_job_receipt(tmp_path):
+    _process(result("remote_job_detail", {"job_ids": ["123"]}, {
+        "result_status": "partial",
+        "result": {"status": "partial_ok", "failed_by_job": {"123": {"primary": {"failure_class": "timeout"}}}},
+    }), _TARGETS, tmp_path)
+    assert _process(shell("ssh compute-host 'scontrol show job 123 -o'"), _TARGETS, tmp_path) is None
+    assert "additionalContext" in _process(shell("ssh compute-host 'scontrol show job 124 -o'"), _TARGETS, tmp_path)
