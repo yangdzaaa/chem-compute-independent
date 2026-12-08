@@ -127,7 +127,7 @@ class _ProjectTaskActions:
             project = str(Path(configured_authorization_context(arguments)["project_root"]).resolve())
             task_id, _ = parse_task_record_ref(arguments["record_ref"], project)
             arguments = {**arguments, "task_id": task_id}
-        summary = arguments.get("view") == "summary"
+        summary = arguments.get("view", "summary") == "summary"
         if arguments.get("task_id"):
             record = (
                 read_task_record(arguments["record_ref"], arguments)

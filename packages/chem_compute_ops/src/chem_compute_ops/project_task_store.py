@@ -449,6 +449,14 @@ def task_recovery_card(record: JsonDict) -> JsonDict:
     context = record.get("context") or {}
     preparation = record.get("preparation_plan") or {}
     native_check = preparation.get("check")
+    observations = preparation.get("source_input_observations") or {}
+    check_stale = False
+    if observations and record.get("project_root"):
+        from chem_compute_ops.project_execution import source_observations_current
+
+        check_stale = not source_observations_current(Path(record["project_root"]), observations)
+        if check_stale and stage == "prepared" and next_action == "submit":
+            next_action = "prepare"
     if stage == "prepared" and isinstance(native_check, dict) and native_check.get("can_submit") is not True:
         next_action = "configure"
     diagnosis = record.get("failure_diagnosis") or {}
@@ -479,6 +487,9 @@ def task_recovery_card(record: JsonDict) -> JsonDict:
         "submission_state": "submit_ready" if stage == "prepared" and next_action == "submit" else (
             "configuration_required" if next_action == "configure" else stage),
         "input_revision": record.get("input_revision", int(bool(record.get("input_identity")))),
+        "checked_version": preparation.get("check_id"), "checked_at": preparation.get("checked_at"),
+        "check_stale": check_stale,
+        "source_version_status": "changed" if check_stale else "no_change_signaled" if observations else "not_rechecked",
         "input_identity": _safe_input_identity(record),
         "job_ids": record.get("job_ids") or [],
         **(

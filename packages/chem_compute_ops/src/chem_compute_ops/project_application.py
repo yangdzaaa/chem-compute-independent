@@ -96,7 +96,7 @@ class ProjectApplication:
             if action == "history":
                 request["view"] = "history"
                 action = "tasks"
-            if action == "tasks" and request.get("view") == "summary" and not request.get("task_id"):
+            if action == "tasks" and request.get("view") in {None, "summary"} and not request.get("task_id"):
                 # The page already contains each record. Enrich that page once
                 # instead of loading every task again after reducing it to cards.
                 request["view"] = "full"
