@@ -15,7 +15,7 @@ from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from chem_compute_core.runtime_support import JsonDict
@@ -99,6 +99,7 @@ CONTEXT_FIELDS = (
     "workdir",
     "task_family",
     "input_file",
+    "gaussian_log_name",
     "tpr_path",
     "deffnm",
     "logical_task_id",
@@ -276,6 +277,17 @@ def _task_stage_rank(value: object) -> int:
         return -1
 
 
+def _has_collected_gaussian_analysis(record: JsonDict) -> bool:
+    return bool(
+        (record.get("context") or {}).get("engine") == "gaussian"
+        and record.get("scheduler_terminal_confirmed") is True
+        and record.get("output_origin") == "collected"
+        and record.get("parser_contract")
+        and record.get("analysis_id")
+        and record.get("output_identity")
+    )
+
+
 def _observed_task_stage(record: JsonDict, result: JsonDict) -> str:
     action, status = record.get("action"), record.get("status")
     assessment = record.get("assessment")
@@ -286,7 +298,12 @@ def _observed_task_stage(record: JsonDict, result: JsonDict) -> str:
         and record.get("output_origin") in {"collected", "local_import"}
     ):
         return "scientifically_qualified"
-    if action == "collect" and status == "collected":
+    if action == "collect" and (
+        status == "collected"
+        or (status == "ok" and record.get("output_origin") == "collected" and record.get("output_identity"))
+    ):
+        return "collected"
+    if _has_collected_gaussian_analysis(record):
         return "collected"
     if action == "record_ssh_fallback":
         fallback = result.get("ssh_fallback_execution") or record.get("ssh_fallback_execution") or {}
@@ -335,7 +352,7 @@ def _observed_task_stage(record: JsonDict, result: JsonDict) -> str:
     return "planned"
 
 
-def _task_next_call(record: JsonDict, action: str) -> JsonDict | None:
+def _task_next_call(record: JsonDict, action: str, *, stop_after: str | None) -> JsonDict | None:
     if not record.get("task_id"):
         return None
     arguments = {"task_id": record["task_id"]}
@@ -345,17 +362,42 @@ def _task_next_call(record: JsonDict, action: str) -> JsonDict | None:
         return {"tool": "chem_compute_project_reconcile", "arguments": arguments}
 
     context = record.get("context") or {}
-    if "project_root" not in arguments or context.get("engine") != "vasp":
+    engine = context.get("engine")
+    if "project_root" not in arguments:
         return None
     arguments["execute"] = True
-    if action == "monitor" and record.get("job_ids"):
+    if action == "monitor" and record.get("job_ids") and (
+        engine in {"vasp", "gaussian"}
+        or (engine == "md" and context.get("remote_workdir"))
+        or (engine == "ml" and context.get("manifest_path"))
+    ):
         return {"tool": "chem_compute_project_status", "arguments": arguments}
-    if action == "analyze" and record.get("retained_vasp_collection"):
+    if engine == "vasp" and action == "analyze" and record.get("retained_vasp_collection"):
         return {"tool": "chem_compute_project_vasp_assess", "arguments": arguments}
+    if action != "collect":
+        return None
     if (
-        action == "collect"
-        and record.get("scheduler_terminal_confirmed") is True
+        engine == "ml"
         and context.get("backend") == "remote"
+        and record.get("mlip_batch")
+        and context.get("manifest_path")
+    ):
+        return {"tool": "chem_compute_project_collect", "arguments": arguments}
+    if record.get("scheduler_terminal_confirmed") is not True or context.get("backend") != "remote":
+        return None
+    if engine == "gaussian" and context.get("remote_workdir"):
+        log_name = context.get("gaussian_log_name")
+        if not log_name and context.get("input_file"):
+            log_name = PurePosixPath(context["input_file"]).stem + ".log"
+        if log_name:
+            arguments["artifact_names"] = [log_name]
+            if stop_after != "collected":
+                arguments.update(parse=True, gaussian_log_name=log_name)
+            return {"tool": "chem_compute_project_collect", "arguments": arguments}
+    if engine == "md" and context.get("remote_workdir") and context.get("tpr_path"):
+        return {"tool": "chem_compute_project_collect", "arguments": arguments}
+    if (
+        engine == "vasp"
         and context.get("task_family") in {"relax", "adsorption", "static", "frequency"}
     ):
         names = ["OUTCAR"]
@@ -386,6 +428,8 @@ def task_recovery_card(record: JsonDict) -> JsonDict:
         "collected": "analyze",
         "scientifically_qualified": "done",
     }.get(stage, "review")
+    if next_action in {"collect", "analyze"} and _has_collected_gaussian_analysis(record):
+        next_action = "review"
     stop_after = intent.get("stop_after")
     if (
         _task_stage_rank(stage) >= 0
@@ -425,7 +469,7 @@ def task_recovery_card(record: JsonDict) -> JsonDict:
     }
     if preparation.get("lease_id"):
         scope["lease_id"] = preparation["lease_id"]
-    next_call = _task_next_call(record, next_action)
+    next_call = _task_next_call(record, next_action, stop_after=stop_after)
     return {
         "task_id": record.get("task_id"),
         **research_references(record),

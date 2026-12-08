@@ -75,6 +75,10 @@ def test_completed_mlip_batch_is_persisted_and_reused_without_dispatch(completed
     assert first["status"] == "completed"
     assert first["task_card"]["stage"] == "completed"
     assert first["task_card"]["next_action"] == "collect"
+    assert first["task_card"]["next_call"] == {
+        "tool": "chem_compute_project_collect",
+        "arguments": {"project_root": request["project_root"], "task_id": request["task_id"], "execute": True},
+    }
     assert record["mlip_batch"]["result_summary"] == summary
     assert len(record["mlip_batch"]["request_sha256"]) == 64
     assert record["job_ids"] == []

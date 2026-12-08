@@ -140,6 +140,12 @@ def _tracked_project_status(arguments: JsonDict) -> JsonDict:
                 and scheduler.get("status")
             ):
                 extra["status"] = scheduler["status"]
+                if (
+                    payload.get("status_evidence_complete") is True
+                    and payload.get("scheduler_terminal_confirmed") is True
+                    and scheduler.get("job_id")
+                ):
+                    extra["scheduler_terminal_confirmed"] = True
         return _project_facade_projection(
             action="status",
             project_root=project_root,

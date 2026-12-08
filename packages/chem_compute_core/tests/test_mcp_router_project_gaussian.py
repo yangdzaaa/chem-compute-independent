@@ -269,11 +269,11 @@ def test_compute_router_project_gaussian_analyze_collects_remote_log_before_pars
     assert call_order == ["remote_collect_gaussian_outputs", "gaussian_parse_log_summary"]
 
 
-@pytest.mark.parametrize("collect_and_parse", [False, True])
+@pytest.mark.parametrize("entry", ["analyze", "collect", "resume"])
 def test_compute_router_project_gaussian_assist_analyze_reads_declared_log_per_file(
     monkeypatch,
     tmp_path: Path,
-    collect_and_parse: bool,
+    entry: str,
 ) -> None:
     mcp_server = load_chem_mcp_server()
     project_root = tmp_path / "project"
@@ -356,7 +356,41 @@ def test_compute_router_project_gaussian_assist_analyze_reads_declared_log_per_f
         "local_dir": "04_分析/gaussian-assist",
         "execute": True,
     }
-    if collect_and_parse:
+    if entry == "resume":
+        from project_tasks import save_task_event
+
+        evidence_root = tmp_path / "evidence"
+        evidence_root.mkdir()
+        monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(evidence_root))
+        identity = {key: arguments[key] for key in ("project_root", "task_id")}
+        context = {
+            **arguments,
+            "workdir": str(local_dir),
+            "remote_root": "/home/gengzi/yzw/gaussian",
+            "input_file": "job.gjf",
+        }
+        save_task_event(context, action="submit", result={"status": "submitted", "job_id": "123"})
+        tools = mcp_server.build_tools("compute")
+        submitted = mcp_server.invoke_mcp_tool("compute", "chem_compute_project_tasks", tools, identity)
+        assert submitted["payload"]["task"]["next_call"]["tool"] == "chem_compute_project_status"
+        save_task_event(
+            context,
+            action="status",
+            result={"status": "completed", "scheduler_terminal_confirmed": True},
+        )
+        terminal = mcp_server.invoke_mcp_tool("compute", "chem_compute_project_tasks", tools, identity)
+        call = terminal["payload"]["task"]["next_call"]
+        assert call["tool"] == "chem_compute_project_collect"
+        assert call["arguments"]["parse"] is True
+        outcome = mcp_server.invoke_mcp_tool("compute", call["tool"], tools, call["arguments"])
+        assert outcome["call_status"] == "ok", outcome["error"]
+        result = outcome["payload"]
+        recovered = mcp_server.invoke_mcp_tool("compute", "chem_compute_project_tasks", tools, identity)
+        card = recovered["payload"]["task"]
+        assert card["stage"] == "collected"
+        assert card["next_action"] == "review"
+        assert "next_call" not in card
+    elif entry == "collect":
         outcome = mcp_server.invoke_mcp_tool(
             "compute",
             "chem_compute_project_collect",

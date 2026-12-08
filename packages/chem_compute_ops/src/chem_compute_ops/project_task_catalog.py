@@ -30,7 +30,7 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
         *_store.task_integrations().engine_tools(executor, facade=facade),
         ToolSpec(
             "chem_compute_project_tasks",
-            "Resume an existing calculation by reading its task card. Use `next_call` when present for reconciliation, VASP status, collection or assessment. Also lists recent tasks and restores tasks after Codex compaction.",
+            "Resume an existing calculation by reading its task card. Use `next_call` when present for reconciliation, status, collection or VASP assessment. Also lists recent tasks and restores tasks after Codex compaction.",
             object_schema(
                 {
                     "project_root": {"type": "string"},

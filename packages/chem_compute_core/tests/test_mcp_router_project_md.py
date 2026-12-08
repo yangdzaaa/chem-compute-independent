@@ -162,9 +162,11 @@ def test_compute_router_project_facade_reports_md_and_ml_capabilities_without_fa
     assert ml_submit["can_promote_to_success"] is False
 
 
+@pytest.mark.parametrize("entry", ["collect", "resume"])
 def test_compute_router_project_md_collect_transfers_declared_artifacts_and_builds_analysis_handoff(
     monkeypatch,
     tmp_path: Path,
+    entry: str,
 ) -> None:
     mcp_server = load_chem_mcp_server()
     project_root = tmp_path / "project"
@@ -222,6 +224,19 @@ def test_compute_router_project_md_collect_transfers_declared_artifacts_and_buil
     )
 
     def fake_delegate(**kwargs):
+        if kwargs["arguments"].get("operation") == "status":
+            assert kwargs["arguments"]["job_id"] == "123"
+            return router_stub_result(
+                mcp_server,
+                kwargs,
+                {
+                    "status": "ok",
+                    "job_id": "123",
+                    "status_evidence_complete": True,
+                    "scheduler_terminal_confirmed": True,
+                    "scheduler": {"job_id": "123", "status": "completed", "job_exit_code": "0:0"},
+                },
+            )
         xtc_sha256 = hashlib.sha256(b"collected:nvt.xtc").hexdigest()
         log_sha256 = hashlib.sha256(b"collected:nvt.log").hexdigest()
         return router_stub_result(
@@ -266,20 +281,46 @@ def test_compute_router_project_md_collect_transfers_declared_artifacts_and_buil
     monkeypatch.setattr(load_mcp_module('mcp_project_results'), "lifecycle_delegate_tool", fake_delegate)
     monkeypatch.setattr(load_mcp_module('mcp_project_results'), "remote_transfer_get", fake_transfer)
 
-    result = mcp_server.chem_compute_project_collect(
-        {
-            "project_root": str(project_root),
-            "task_id": "md-collect-01",
-            "engine": "md",
-            "backend": "remote",
-            "target": "yzw-cluster",
-            "remote_workdir": "/home/gengzi/yzw/md/task-1",
-            "tpr_path": "md.tpr",
-            "local_dir": "04_分析/md-collect-01",
-            "artifact_names": ["nvt.xtc", "nvt.log"],
-            "execute": True,
-        }
-    )
+    arguments = {
+        "project_root": str(project_root),
+        "task_id": "md-collect-01",
+        "engine": "md",
+        "backend": "remote",
+        "target": "yzw-cluster",
+        "remote_root": "/home/gengzi/yzw/md",
+        "remote_workdir": "/home/gengzi/yzw/md/task-1",
+        "tpr_path": "md.tpr",
+        "local_dir": "04_分析/md-collect-01",
+        "artifact_names": ["nvt.xtc", "nvt.log"],
+        "execute": True,
+    }
+    if entry == "resume":
+        from project_tasks import save_task_event
+
+        evidence_root = tmp_path / "evidence"
+        evidence_root.mkdir()
+        monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(evidence_root))
+        identity = {key: arguments[key] for key in ("project_root", "task_id")}
+        save_task_event(arguments, action="submit", result={"status": "submitted", "job_id": "123"})
+        tools = mcp_server.build_tools("compute")
+
+        def invoke(name, arguments):
+            response = mcp_server.invoke_mcp_tool("compute", name, tools, arguments)
+            assert response["call_status"] == "ok", response
+            return response["payload"]
+
+        card = invoke("chem_compute_project_tasks", identity)["task"]
+        call = card["next_call"]
+        assert call["tool"] == "chem_compute_project_status"
+        status = invoke(call["tool"], call["arguments"])
+        assert status["scheduler_terminal_confirmed"] is True
+        call = status["task_card"]["next_call"]
+        assert call["tool"] == "chem_compute_project_collect"
+        result = invoke(call["tool"], call["arguments"])
+        assert result["task_card"]["stage"] == "collected"
+        assert result["task_card"]["next_action"] == "analyze"
+    else:
+        result = mcp_server.chem_compute_project_collect(arguments)
 
     assert result["status"] == "ok"
     assert result["side_effects_executed"] is True
