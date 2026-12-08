@@ -1,30 +1,5 @@
 {
   "hooks": {
-    "PreToolUse": [
-      {
-        "matcher": "^Bash$",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 \"$(git rev-parse --show-toplevel)/tools/mcp/codex_remote_route_hook.py\"",
-            "timeout": 5,
-            "statusMessage": "Checking Chem Compute route"
-          }
-        ]
-      }
-    ],
-    "PostToolUse": [
-      {
-        "matcher": "^(Bash$|mcp__chem[-_]compute__)",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 \"$(git rev-parse --show-toplevel)/tools/mcp/codex_remote_route_hook.py\"",
-            "timeout": 5
-          }
-        ]
-      }
-    ],
     "SessionStart": [
       {
         "matcher": "^compact$",
