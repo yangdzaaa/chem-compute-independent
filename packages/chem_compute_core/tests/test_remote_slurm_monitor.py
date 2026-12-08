@@ -82,6 +82,26 @@ def job_result(
     return monitor.remote_slurm_monitor_snapshot({"target": "test-cluster", "job_ids": [job_id]})
 
 
+def test_disabled_accounting_preserves_exact_controller_and_is_probed_once(monkeypatch):
+    calls = []
+
+    def probe(_arguments, _command, *, tool_id, **_kwargs):
+        calls.append(tool_id)
+        if tool_id == "slurm-scontrol:123":
+            return source(scontrol_row("123", "COMPLETED"))
+        if tool_id == "slurm-sacct:123":
+            return "", {"status": "failed", "stderr": "Slurm accounting storage is disabled"}
+        return source("", status="failed", exit_code=1)
+
+    monkeypatch.setattr(monitor.remote_cluster, "remote_text_or_fixture", probe)
+    result = monitor.remote_slurm_monitor_snapshot({"target": "test-cluster", "job_ids": ["123", "124"]})
+    assert calls == ["slurm-scontrol:123", "slurm-sacct:123", "slurm-scontrol:124"]
+    assert result["jobs"]["lookup_by_job"]["123"]["JobState"] == "COMPLETED"
+    assert result["jobs"]["lookup_by_job"]["124"] is None
+    assert result["jobs"]["errors_by_job"]["124"]["failure_class"] == "scheduler_accounting_unavailable"
+    assert result["sources"][1]["resolved_by"] == "scontrol:123"
+
+
 def test_normal_terminal_snapshot_keeps_scheduler_identity(monkeypatch: pytest.MonkeyPatch):
     result = job_result(
         monkeypatch,

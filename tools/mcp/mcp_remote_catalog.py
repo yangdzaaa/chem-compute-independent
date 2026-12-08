@@ -163,7 +163,8 @@ def scheduler_observation_tools(_handlers) -> list[ToolSpec]:
             description=(
                 "Return parsed scheduler job details for one or more Slurm job IDs. "
                 "The timeout is shared across all controller and accounting queries. "
-                "Results collected before the deadline remain available."
+                "Results collected before the deadline remain available. If Slurm accounting is "
+                "disabled or refuses connections, return any available controller records."
             ),
             input_schema=object_schema(
                 {

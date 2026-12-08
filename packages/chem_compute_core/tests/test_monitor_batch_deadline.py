@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib
+import subprocess
 import sys
 from pathlib import Path
 
@@ -47,6 +48,26 @@ def test_monitor_script_bounds_sources_and_reads_structures_before_accounting():
     assert "timeout --kill-after=1s 5.000s" in script
     assert "monitor_source_timeout" in script
     assert script.index("POSCAR") < script.index("sacct -j")
+
+
+def test_monitor_script_skips_remaining_accounting_after_connection_refused():
+    monitor = importlib.import_module("servers.remote_monitor_snapshot")
+    script = monitor.build_remote_vasp_monitor_snapshot_script(
+        ["123", "124"], [], 8, include_shared_sources=False,
+    )
+    shell_fixture = (
+        'scontrol() { echo "JobId=$3 JobState=RUNNING"; }\n'
+        "sacct() { echo 'sacct: error: slurmdbd: Connection refused' >&2; return 1; }\n"
+        "export -f scontrol sacct\n"
+    )
+    result = subprocess.run(
+        ["bash", "-c", shell_fixture + script], capture_output=True, check=True, text=True, timeout=10,
+    )
+    frames = {frame["source_id"]: frame for frame in monitor.parse_remote_vasp_monitor_frames(result.stdout)}
+    assert frames["scontrol:124"]["status"] == "observed"
+    assert "Connection refused" in frames["sacct:123"]["payload"]
+    assert frames["sacct:124"]["payload"] == ""
+    assert frames["sacct:124"]["failure_class"] == "scheduler_accounting_unavailable"
 
 
 def test_queue_truncated_at_valid_row_reports_partial(monkeypatch):

@@ -2560,6 +2560,7 @@ def monitor_snapshot_fixture(
     workdir: str,
     scontrol_status: str = "observed",
     scontrol_failure_class: str = "",
+    accounting_error: str | None = None,
     progress_path_status: str = "observed",
     include_missing_optional_log: bool = False,
     progress_tail: str | None = None,
@@ -2650,7 +2651,9 @@ def monitor_snapshot_fixture(
         monitor_snapshot_frame(
             source="sacct",
             key="41544",
-            payload=(
+            status="failed" if accounting_error else "observed",
+            failure_class="scheduler_accounting_lookup_failed" if accounting_error else "",
+            payload=accounting_error or (
                 "JobID|JobName|State|ExitCode|NodeList|WorkDir\n"
                 f"41544|vasp-neb|RUNNING|0:0|cn5|{workdir}"
             ),
@@ -2999,6 +3002,32 @@ def test_remote_vasp_monitor_snapshot_accepts_exact_accounting_after_scontrol_ev
     assert source["required"] is False
     assert "resolved_by_exact_sacct" in source["limitations"]
     assert payload["status"] == "completed"
+
+
+@pytest.mark.parametrize("scontrol_status", ["observed", "missing"])
+def test_remote_vasp_monitor_snapshot_handles_refused_accounting(scontrol_status):
+    from servers import remote_cluster
+
+    workdir = "/home/gengzi/yzw/vasp/projects/neb-run"
+    payload = remote_cluster.remote_vasp_monitor_snapshot({
+        "target": "default", "job_ids": ["41544"], "workdirs": [workdir],
+        "fixture_stdout": monitor_snapshot_fixture(
+            workdir=workdir, scontrol_status=scontrol_status,
+            accounting_error="sacct: error: slurmdbd: Sending PersistInit msg: Connection refused",
+        ),
+    })
+    assert payload["progress"][0]["workdir"] == workdir
+    source = next(item for item in payload["sources"] if item["source_id"] == "sacct:41544")
+    assert payload["jobs"]["accounting_by_job"]["41544"] is None
+    if scontrol_status == "observed":
+        assert payload["status"] == "completed"
+        assert payload["jobs"]["lookup_by_job"]["41544"]["JobState"] == "RUNNING"
+        assert source["status"] == "missing" and source["required"] is False
+        assert "scheduler_accounting_unavailable" in source["limitations"]
+    else:
+        assert payload["status"] == "partial"
+        assert payload["jobs"]["lookup_by_job"]["41544"] is None
+        assert payload["jobs"]["errors_by_job"]["41544"]["failure_class"] == "scheduler_accounting_unavailable"
 
 
 def test_remote_vasp_monitor_snapshot_reports_optional_missing_log_without_degrading() -> None:

@@ -14,6 +14,16 @@ from chem_compute_core.runtime_support import (
     run_remote_snapshot_process,
 )
 
+SLURM_ACCOUNTING_UNAVAILABLE = "scheduler_accounting_unavailable"
+SLURM_ACCOUNTING_UNAVAILABLE_PATTERN = (
+    r"[Aa]ccounting storage is disabled|sacct: command not found|"
+    r"(slurmdbd|slurm_persist_conn|[Pp]roblem talking to the database).*[Cc]onnection refused"
+)
+
+
+def slurm_accounting_unavailable(message: object) -> bool:
+    return bool(re.search(SLURM_ACCOUNTING_UNAVAILABLE_PATTERN, str(message or ""), re.IGNORECASE))
+
 
 def remote_text_or_fixture(
     arguments: JsonDict,

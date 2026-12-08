@@ -34,6 +34,11 @@ from chem_compute_core.transport_observation import (
     TransportPathStatus,
     TransportReceiptStatus,
 )
+from chem_compute_ops.remote_observation import (
+    SLURM_ACCOUNTING_UNAVAILABLE,
+    SLURM_ACCOUNTING_UNAVAILABLE_PATTERN,
+    slurm_accounting_unavailable,
+)
 from chem_compute_vasp.custodian_vasp_signatures import CUSTODIAN_VASP_ERROR_PATTERNS
 from chem_compute_vasp.text_output import OUTCAR_ERROR_PATTERNS, STDERR_ERROR_PATTERNS
 from chem_compute_vasp.walltime_monitor import (
@@ -599,6 +604,8 @@ def _remote_vasp_monitor_snapshot(arguments: JsonDict) -> JsonDict:
         ):
             # Slurm may purge the live record while sacct retains the allocation.
             frame.update(status="missing", failure_class=None)
+        if frame["source"] == "sacct" and frame["status"] == "failed" and slurm_accounting_unavailable(frame["payload"]):
+            frame["failure_class"] = SLURM_ACCOUNTING_UNAVAILABLE
     is_fixture = execution.get("status") == "fixture"
     receipt_status = _transport_status(execution.get("status"))
     if (
@@ -771,6 +778,15 @@ def _project_monitor_snapshot(*, cluster, target, observed_at, frames, execution
                 "required": False,
                 "limitations": (*source.limitations, "resolved_by_exact_sacct"),
             })
+        if frame["source"] == "sacct" and frame.get("failure_class") == SLURM_ACCOUNTING_UNAVAILABLE:
+            exact_job = jobs.lookup_by_job.get(str(frame["key"]))
+            if exact_job is not None and exact_job.get("detail_source") != "sacct":
+                source = source.model_copy(update={
+                    "required": False,
+                    "status": MonitorSourceStatus.MISSING,
+                    "error": None,
+                    "limitations": (*source.limitations, SLURM_ACCOUNTING_UNAVAILABLE),
+                })
         sources_list.append(source)
     sources = tuple(sources_list)
     all_logs = tuple([*logs, *(log for image in images for log in image.logs)])
@@ -982,15 +998,22 @@ def build_remote_vasp_monitor_snapshot_script(
         [
             "set +e",
             "export LC_ALL=C",
+            f"accounting_unavailable_pattern={quote_linux(SLURM_ACCOUNTING_UNAVAILABLE_PATTERN)}",
+            "accounting_unavailable=0",
             "hex_text() { printf '%s' \"$1\" | od -An -v -tx1 | tr -d ' \\n'; }",
             "emit_monitor_frame() {",
             "  source=$1; key=$2; failure_class=$3; shift 3",
             "  started=$(date -u +%Y-%m-%dT%H:%M:%SZ)",
-            '  if command -v timeout >/dev/null 2>&1; then',
+            '  if [ "$source" = sacct ] && [ "$accounting_unavailable" -eq 1 ]; then',
+            "    payload=; rc=1",
+            '  elif command -v timeout >/dev/null 2>&1; then',
             f'    payload=$(timeout --kill-after=1s {source_timeout_seconds:.3f}s "$@" 2>&1); rc=$?',
             '  else payload=$("$@" 2>&1); rc=$?; fi',
             "  completed=$(date -u +%Y-%m-%dT%H:%M:%SZ)",
-            '  if [ "$rc" -eq 0 ]; then status=observed; failure=; '
+            '  if [ "$source" = sacct ] && { [ "$accounting_unavailable" -eq 1 ] || '
+            ' { [ "$rc" -ne 0 ] && [[ "$payload" =~ $accounting_unavailable_pattern ]]; }; }; then '
+            f"accounting_unavailable=1; status=failed; failure={SLURM_ACCOUNTING_UNAVAILABLE}; "
+            'elif [ "$rc" -eq 0 ]; then status=observed; failure=; '
             'elif [ "$rc" -eq 44 ]; then status=missing; failure=; '
             'elif [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then status=failed; failure=monitor_source_timeout; '
             "else status=failed; failure=$failure_class; fi",
@@ -1435,6 +1458,8 @@ def _job_observations(
             failure = (
                 "scheduler_job_duplicate"
                 if duplicate
+                else SLURM_ACCOUNTING_UNAVAILABLE
+                if sacct and sacct.get("failure_class") == SLURM_ACCOUNTING_UNAVAILABLE
                 else next(
                     (
                         frame.get("failure_class")

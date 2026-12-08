@@ -16,6 +16,10 @@ from chem_compute_core.transport_observation import (
     TransportPathStatus,
     TransportReceiptStatus,
 )
+from chem_compute_ops.remote_observation import (
+    SLURM_ACCOUNTING_UNAVAILABLE,
+    slurm_accounting_unavailable,
+)
 from chem_compute_ops.remote_observation import compact_process_result as compact_process_result
 from chem_compute_ops.remote_observation import parse_sacct_jobs as parse_sacct_jobs
 from chem_compute_ops.remote_observation import parse_scontrol_jobs as parse_scontrol_jobs
@@ -347,6 +351,7 @@ def remote_job_detail(arguments: JsonDict) -> JsonDict:
     jobs: list[JsonDict] = []
     failed_by_job: dict[str, JsonDict] = {}
     fallback_used = False
+    accounting_unavailable = False
     timeout = int(arguments.get("timeout_seconds") or 60)
     deadline = monotonic() + timeout
     fixture_mode = arguments.get("fixture_stdout") is not None
@@ -373,6 +378,11 @@ def remote_job_detail(arguments: JsonDict) -> JsonDict:
             if not arguments.get("include_sacct"):
                 continue
         if bool(arguments.get("include_sacct")):
+            if accounting_unavailable:
+                failed_by_job[job_id]["fallback"] = {
+                    "status": "not_run", "failure_class": SLURM_ACCOUNTING_UNAVAILABLE,
+                }
+                continue
             sacct_command = quote_linux_args(
                 [
                     "sacct",
@@ -384,8 +394,15 @@ def remote_job_detail(arguments: JsonDict) -> JsonDict:
                 ]
             )
             sacct_stdout, sacct_execution = probe(sacct_command, "sacct")
-            executions.append(sacct_execution)
             failed_by_job.setdefault(job_id, {})["fallback"] = sacct_execution
+            if sacct_execution.get("status") not in {"fixture", "completed"} and slurm_accounting_unavailable(
+                sacct_execution.get("stderr")
+            ):
+                accounting_unavailable = True
+                sacct_execution["failure_class"] = SLURM_ACCOUNTING_UNAVAILABLE
+            executions.append(sacct_execution)
+            if accounting_unavailable:
+                continue
             sacct_jobs = parse_sacct_jobs(sacct_stdout)
             if sacct_jobs:
                 if execution.get("status") in {"fixture", "completed"} and parsed_jobs:
@@ -397,7 +414,11 @@ def remote_job_detail(arguments: JsonDict) -> JsonDict:
                 else:
                     fallback_used = True
                     jobs.extend(enrich_job_detail_paths(sacct_jobs))
-    ok = all(execution.get("status") in {"fixture", "completed"} for execution in executions)
+    ok = all(
+        execution.get("status") in {"fixture", "completed"}
+        or execution.get("failure_class") == SLURM_ACCOUNTING_UNAVAILABLE
+        for execution in executions
+    )
     found_job_ids = sorted({str(job.get("JobId") or job.get("JobID")) for job in jobs})
     missing_job_ids = [job_id for job_id in job_ids if job_id not in set(found_job_ids)]
     all_requested_found = not missing_job_ids
@@ -414,6 +435,7 @@ def remote_job_detail(arguments: JsonDict) -> JsonDict:
         "found_job_ids": found_job_ids,
         "missing_job_ids": missing_job_ids,
         "failed_by_job": failed_by_job,
+        **({"accounting_unavailable": True} if accounting_unavailable else {}),
         "jobs": jobs,
         "execution": merge_job_detail_executions(executions, status_override=status),
         "boundary": "parsed scheduler job detail snapshot only",

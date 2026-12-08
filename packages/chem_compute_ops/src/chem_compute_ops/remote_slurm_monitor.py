@@ -420,6 +420,7 @@ def remote_slurm_monitor_snapshot(arguments: JsonDict) -> JsonDict:
         )
 
     command_prefix = ["env", "TZ=UTC"] if arguments.get("_scheduler_timezone") == "UTC" else []
+    accounting_unavailable = False
 
     for job_id in job_ids:
         scontrol_command = quote_linux_args([*command_prefix, "scontrol", "show", "job", job_id, "-o"])
@@ -435,6 +436,9 @@ def remote_slurm_monitor_snapshot(arguments: JsonDict) -> JsonDict:
                 "status": "not_run",
                 "failure_class": "unsupported_job_identity",
             }
+        elif accounting_unavailable:
+            sacct_stdout = ""
+            sacct_execution = {"status": "not_run", "failure_class": remote_cluster.SLURM_ACCOUNTING_UNAVAILABLE}
         else:
             sacct_command = quote_linux_args(
                 [*command_prefix, "sacct", "-j", job_id, f"--format={_SACCT_FORMAT}", "-P"]
@@ -450,6 +454,11 @@ def remote_slurm_monitor_snapshot(arguments: JsonDict) -> JsonDict:
                     f"slurm-sacct:{job_id}",
                 )
                 sacct_execution["resource_fields_available"] = False
+            if not _execution_succeeded(sacct_execution) and remote_cluster.slurm_accounting_unavailable(
+                sacct_execution.get("stderr")
+            ):
+                accounting_unavailable = True
+                sacct_execution["failure_class"] = remote_cluster.SLURM_ACCOUNTING_UNAVAILABLE
         sacct_ok = _execution_succeeded(sacct_execution)
         sources.extend(
             [
@@ -475,6 +484,11 @@ def remote_slurm_monitor_snapshot(arguments: JsonDict) -> JsonDict:
         )
         lookup[job_id] = selected
         accounting_by_job[job_id] = accounting
+        if sacct_execution.get("failure_class") == remote_cluster.SLURM_ACCOUNTING_UNAVAILABLE:
+            if not failure and selected is not None and controller_row is not None:
+                sources[-1].update(status="missing", required=False, resolved_by=f"scontrol:{job_id}")
+            elif failure == "scheduler_job_not_found":
+                failure = remote_cluster.SLURM_ACCOUNTING_UNAVAILABLE
         if (
             not failure and selected is not None and selected is accounting and sacct_ok
             and not scontrol_ok
