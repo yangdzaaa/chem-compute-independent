@@ -119,6 +119,39 @@ def _stage_remote_potcar(intent, potentials, stage_info, *, project_root, target
     neb_contents = intent.neb_contents
     candidate_source_path = intent.candidate_source_path
     from project_vasp import stage_remote_inputs
+    from servers.vasp_submit_authorization import validate_vasp_mutation_authorization
+
+    potcar_arguments: JsonDict = {
+        "backend": "remote",
+        "target": target,
+        "workdir": remote_workdir,
+        "remote_root": optional_string(arguments.get("remote_root"))
+        or remote_project_root_for_target(target, fallback_root=REMOTE_PROJECT_ROOT)[0],
+        "profile": "vaspkit_default",
+        "write": True,
+        "project_root": str(project_root),
+        "project_operation": "prepare",
+        "timeout_seconds": int(arguments.get("timeout_seconds") or 600),
+    }
+    for key in ("project_lease_path", "lease_id"):
+        if value := optional_string(arguments.get(key)):
+            potcar_arguments[key] = value
+    for source in (input_bundle_arguments, nested_preflight, arguments):
+        for key in ("potential_family", "potential_mapping"):
+            if source.get(key) is not None:
+                potcar_arguments.setdefault(key, source[key])
+    authorization = validate_vasp_mutation_authorization(
+        potcar_arguments, action="generate_potcar_default", expected_artifacts=["POTCAR"],
+    )
+    if authorization.get("status") != "authorized":
+        blocked = {
+            "status": "blocked",
+            "blockers": authorization.get("blockers") or ["authorization_ticket_required"],
+            "authorization": authorization,
+            "files_written": False,
+        }
+        stage_info["remote_potcar_generation"] = blocked
+        return blocked, stage_info, None
 
     staged = stage_remote_inputs(
         {
@@ -148,25 +181,6 @@ def _stage_remote_potcar(intent, potentials, stage_info, *, project_root, target
             stage_info,
             None,
         )
-    potcar_arguments: JsonDict = {
-        "backend": "remote",
-        "target": target,
-        "workdir": remote_workdir,
-        "remote_root": optional_string(arguments.get("remote_root"))
-        or remote_project_root_for_target(target, fallback_root=REMOTE_PROJECT_ROOT)[0],
-        "profile": "vaspkit_default",
-        "write": True,
-        "project_root": str(project_root),
-        "project_operation": "prepare",
-        "timeout_seconds": int(arguments.get("timeout_seconds") or 600),
-    }
-    for key in ("project_lease_path", "lease_id"):
-        if value := optional_string(arguments.get(key)):
-            potcar_arguments[key] = value
-    for source in (input_bundle_arguments, nested_preflight, arguments):
-        for key in ("potential_family", "potential_mapping"):
-            if source.get(key) is not None:
-                potcar_arguments.setdefault(key, source[key])
     generated = delegate(
         server="vasp",
         tool="generate_potcar_default",

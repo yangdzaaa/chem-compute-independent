@@ -762,6 +762,56 @@ def test_public_prepare_stops_after_remote_potcar_generation_failure(project, mo
     assert "POTCAR" not in str(result["payload"]["prepare_stages"].get("input_identity", {}))
 
 
+def test_public_prepare_checks_potcar_scope_before_remote_staging(project, monkeypatch):
+    import project_vasp
+    from servers import authorization, vasp_daily
+
+    server, args, evidence = project
+    lease = authorization.authorization_create_project_lease(
+        {
+            "project_root": args["project_root"],
+            "evidence_root": str(evidence),
+            "target": args["target"],
+            "remote_root": args["remote_root"],
+            "engines": ["vasp"],
+            "allowed_operations": ["prepare"],
+            "resource_budget": "nodes<=1; ntasks<=2",
+            "walltime_budget": "00:02:00",
+            "ttl_seconds": 600,
+        }
+    )
+    assert lease["status"] == "ok", lease
+
+    def delegate(*, server, tool, arguments):
+        assert tool == "vasp_input_bundle_compile"
+        return {"call_status": "ok", "result": {"status": "partial"}}
+
+    monkeypatch.setattr("mcp_project_preparation.lifecycle_delegate_tool", delegate)
+    monkeypatch.setattr(vasp_daily, "daily_vasp_submit", lambda *a, **kw: {"status": "planned"})
+    monkeypatch.setattr(
+        project_vasp, "stage_remote_inputs",
+        lambda *_a, **_kw: pytest.fail("remote staging started before the POTCAR scope check"),
+    )
+    result = server.invoke_mcp_tool(
+        "compute", "chem_compute_project_prepare", server.build_tools("compute"),
+        {
+            **args,
+            "local_bundle_dir": str(calculation_bundle(args)),
+            "input_bundle_arguments": {"task_family": "static"},
+            "project_lease_path": lease["lease_path"],
+            "execute": True,
+        },
+        execution_mode="assist",
+    )
+
+    assert result["call_status"] == "ok", result
+    payload = result["payload"]
+    assert payload["status"] == "blocked"
+    assert payload["blockers"] == ["authorization_artifact_scope_missing"]
+    assert payload["prepare_stages"]["remote_potcar_generation"]["authorization"]["artifact_scope"]["request"] == ["POTCAR"]
+    assert "remote_staging" not in payload["prepare_stages"]
+
+
 def test_public_prepare_preview_cannot_write_local_inputs_or_remote_potcar(project, monkeypatch):
     import project_vasp
     from servers import vasp_daily
