@@ -20,6 +20,8 @@ from chem_compute_core.molecular_spectroscopy import build_infrared_spectrum
 
 from chem_compute_orca.inputs import NUMBER
 
+PARSER_CONTRACT = "orca.native-output.v2"
+
 
 def current_segment(text: str) -> tuple[str, dict[str, Any]]:
     starts = [m.start() for m in re.finditer(r"^[ \t]*Program Version\s+\S+", text, re.M)]
@@ -117,8 +119,15 @@ def printed_vibrations(text: str) -> dict[str, Any]:
 def _cclib(text: str) -> dict[str, Any]:
     from cclib.parser import ORCA
 
+    print_limits = re.findall(r"\*Only the first (\d+) virtual orbitals were printed", text)
     try:
-        parser = ORCA(io.StringIO(text), loglevel=logging.CRITICAL)
+        reader = ORCA
+        if "ORCA LEAN-SCF" in text:
+            from chem_compute_orca.cclib_reader import Orca611Reader, reader_text
+
+            reader = Orca611Reader
+            text = reader_text(text)
+        parser = reader(io.StringIO(text), loglevel=logging.CRITICAL)
         data = parser.parse().getattributes(tolists=True)
     except Exception as exc:
         return {"status": "unavailable", "reason": type(exc).__name__}
@@ -152,6 +161,8 @@ def _cclib(text: str) -> dict[str, Any]:
         "pressure",
     )
     metadata = dict(data.get("metadata", {}))
+    if print_limits:
+        metadata["virtual_orbital_print_limit"] = int(print_limits[-1])
     for key in ("wall_time", "cpu_time"):
         durations = metadata.pop(key, None)
         if durations is not None:
@@ -208,7 +219,7 @@ def parse_output(path: Path, *, use_cclib: bool = True) -> dict[str, Any]:
         stick["mode_index"] = mode
     return {
         "engine": "orca",
-        "parser_contract": "orca.native-output.v1",
+        "parser_contract": PARSER_CONTRACT,
         "source_sha256": digest,
         "source": str(path),
         "source_unchanged": unchanged,
@@ -252,3 +263,52 @@ def assess_output(parsed: dict[str, Any], expected: dict[str, Any]) -> dict[str,
         "method_species_binding": "not_assessed",
         "scientifically_qualified": False,
     }
+
+
+def input_binding(
+    parsed: dict[str, Any], expected: dict[str, Any], geometry: dict[str, Any]
+) -> dict[str, Any]:
+    """Compare printed engine requests and initial atom mapping to the sealed input."""
+    from ase.data import chemical_symbols
+
+    reader = parsed.get("cclib") or {}
+    data, metadata = reader.get("data", {}), reader.get("metadata", {})
+    result = {
+        "version": "orca.printed-input-binding.v1",
+        "coordinate_tolerance_angstrom": 1e-6,
+        "observed_methods": metadata.get("methods"),
+        "observed_basis": metadata.get("basis_set"),
+        "status": "unavailable",
+        "blockers": [],
+    }
+    if reader.get("status") != "ok" or geometry.get("blockers"):
+        result["reason"] = "orca_input_binding_geometry_or_reader_unavailable"
+        return result
+    keywords = metadata.get("keywords")
+    if keywords is None or any(
+        key not in data for key in ("charge", "mult", "atomnos", "atomcoords")
+    ):
+        result["reason"] = "orca_printed_input_binding_fields_missing"
+        return result
+    blockers = []
+    if sorted(str(word).casefold() for word in keywords) != sorted(
+        expected["keywords"].casefold().split()
+    ):
+        blockers.append("orca_printed_keywords_input_mismatch")
+    for key, printed in (("charge", "charge"), ("multiplicity", "mult")):
+        if data[printed] != expected[key]:
+            blockers.append("orca_printed_" + key + "_input_mismatch")
+    symbols = [chemical_symbols[number] for number in data["atomnos"]]
+    positions = data["atomcoords"][0] if data["atomcoords"] else []
+    if symbols != geometry["symbols"]:
+        blockers.append("orca_initial_atom_mapping_input_mismatch")
+    elif len(positions) != len(geometry["positions"]) or any(
+        len(left) != 3
+        or any(
+            not math.isclose(float(a), float(b), abs_tol=1e-6, rel_tol=0)
+            for a, b in zip(left, right, strict=True)
+        )
+        for left, right in zip(positions, geometry["positions"], strict=True)
+    ):
+        blockers.append("orca_initial_coordinates_input_mismatch")
+    return {**result, "status": "blocked" if blockers else "verified", "blockers": blockers}

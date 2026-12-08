@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import io
 import json
 from datetime import timedelta
 from types import SimpleNamespace
 
-from chem_compute_orca.results import assess_output, parse_output
+from chem_compute_orca.results import assess_output, input_binding, parse_output
 
 # Synthetic format witnesses, not real software execution evidence.
 OUTPUT = """Program Version 6.1.0
@@ -115,3 +116,87 @@ def test_cclib_elapsed_times_can_be_persisted_with_explicit_units(tmp_path, monk
     json.dumps(parsed, allow_nan=False)
     assert parsed["cclib"]["metadata"]["wall_time_seconds"] == [3.5]
     assert parsed["cclib"]["metadata"]["cpu_time_seconds"] == [7.0]
+
+
+def test_orca611_lean_scf_final_convergence_does_not_require_legacy_banner():
+    from chem_compute_orca.cclib_reader import Orca611Reader
+
+    parser = Orca611Reader(io.StringIO(""))
+    parser.before_parsing()
+    parser.extract(iter(()), "                                      ORCA LEAN-SCF\n")
+    final = iter(
+        [
+            "  Last Energy change         ...    2.0281e-09  Tolerance :   1.0000e-08\n",
+            "  Last MAX-Density change    ...    1.5600e-05  Tolerance :   1.0000e-07\n",
+            "  Last RMS-Density change    ...    6.7674e-06  Tolerance :   5.0000e-09\n",
+        ]
+    )
+    parser.scftargets = []
+    parser._append_scfvalues_scftargets(final, "SCF CONVERGENCE")
+    assert parser.scfvalues == [[[2.0281e-9, 1.56e-5, 6.7674e-6]]]
+    assert parser.scftargets == [[1.0e-8, 1.0e-7, 5.0e-9]]
+
+
+def test_orca611_orbital_footnote_is_not_parsed_as_an_orbital():
+    from chem_compute_orca.cclib_reader import reader_text
+
+    rows = "  0   2.0000  -20.0  -544.2\n  1   0.0000  0.5  13.6\n"
+    text = rows + "*Only the first 10 virtual orbitals were printed.\n"
+    assert reader_text(text) == rows + "\n"
+
+
+def test_orca611_dipole_metadata_keeps_the_complete_cartesian_table():
+    from chem_compute_orca.cclib_reader import reader_text
+
+    table = "  X    Y    Z\nElectronic contribution: 0 0 0\nNuclear contribution: 1 0 0\n---\nTotal Dipole Moment : 1 0 0\n"
+    banner = "DIPOLE MOMENT\n-------------\n"
+    source = (
+        banner
+        + "\nMethod : SCF\nType of density : Electron Density\nMultiplicity : 1\nIrrep : 0\nEnergy : -74.9 Eh\nBasis : AO\n"
+        + table
+    )
+    assert reader_text(source) == banner + table
+
+
+def test_orca611_enthalpy_sentinel_alias_preserves_all_printed_numbers():
+    from chem_compute_orca.cclib_reader import reader_text
+
+    text = "Total thermal energy ... -74.93869190 Eh\nThermal Enthalpy correction ... 0.00094421 Eh\nTotal Enthalpy ... -74.93774769 Eh\n"
+    assert reader_text(text) == text.replace("Total thermal energy", "Total free energy")
+
+
+def test_printed_input_binding_detects_a_different_basis_charge_or_geometry():
+    expected = {"keywords": "HF STO-3G Opt Freq", "charge": 0, "multiplicity": 1}
+    geometry = {
+        "symbols": ["H", "H"],
+        "positions": [[0.0, 0.0, 0.0], [0.0, 0.0, 0.8]],
+        "blockers": [],
+    }
+    parsed = {
+        "cclib": {
+            "status": "ok",
+            "metadata": {"keywords": ["HF", "STO-3G", "Opt", "Freq"]},
+            "data": {
+                "charge": 0,
+                "mult": 1,
+                "atomnos": [1, 1],
+                "atomcoords": [geometry["positions"]],
+            },
+        }
+    }
+    assert input_binding(parsed, expected, geometry)["status"] == "verified"
+    parsed["cclib"]["metadata"]["keywords"][1] = "def2-SVP"
+    assert (
+        "orca_printed_keywords_input_mismatch"
+        in input_binding(parsed, expected, geometry)["blockers"]
+    )
+    parsed["cclib"]["data"]["charge"] = 1
+    assert (
+        "orca_printed_charge_input_mismatch"
+        in input_binding(parsed, expected, geometry)["blockers"]
+    )
+    geometry["positions"] = [[0.0, 0.0, 0.0], [0.0, 0.0, 1.8]]
+    assert (
+        "orca_initial_coordinates_input_mismatch"
+        in input_binding(parsed, expected, geometry)["blockers"]
+    )

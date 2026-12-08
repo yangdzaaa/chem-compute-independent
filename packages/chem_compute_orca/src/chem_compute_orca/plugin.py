@@ -34,7 +34,7 @@ from chem_compute_core.local_engine_files import (
 )
 
 from chem_compute_orca.inputs import audit_input
-from chem_compute_orca.results import assess_output, parse_output
+from chem_compute_orca.results import PARSER_CONTRACT, assess_output, parse_output
 
 
 class OrcaEngine:
@@ -108,7 +108,7 @@ class OrcaEngine:
             raise ValueError("artifact_changed_before_parsing")
         return ParsedResult(
             task_id=artifact.producer_ref or artifacts.run_id,
-            parser_id="orca.native-output.v1",
+            parser_id=PARSER_CONTRACT,
             data=data,
             artifact_refs=[artifact.artifact_id],
         )

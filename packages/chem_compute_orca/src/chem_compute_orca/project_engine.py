@@ -13,7 +13,13 @@ from chem_compute_core.project_structure_io import read_xyz_structure
 from chem_compute_core.runtime_support import quote_linux
 
 from chem_compute_orca.inputs import audit_input, inspect_input
-from chem_compute_orca.results import assess_output, current_segment, parse_output
+from chem_compute_orca.results import (
+    PARSER_CONTRACT,
+    assess_output,
+    current_segment,
+    input_binding,
+    parse_output,
+)
 from chem_compute_orca.workbench_adapter import OrcaWorkbenchAdapter
 
 
@@ -156,7 +162,20 @@ class OrcaProjectEngine(NativeProjectEngine):
     def output_names(self, arguments: dict[str, Any]) -> list[str]:
         stem = Path(arguments.get("input_file") or "input.inp").stem
         return [
-            stem + suffix for suffix in (".out", ".xyz", ".trj", ".hess", ".gbw", ".engrad")
+            stem + suffix
+            for suffix in (
+                ".out",
+                ".xyz",
+                ".trj",
+                ".hess",
+                ".gbw",
+                ".engrad",
+                "_trj.xyz",
+                ".property.txt",
+                ".opt",
+                ".densities",
+                ".densitiesinfo",
+            )
         ] + ["stdout", "stderr"]
 
     def log_names(self, arguments: dict[str, Any]) -> list[str]:
@@ -229,6 +248,23 @@ class OrcaProjectEngine(NativeProjectEngine):
         parsed = parse_output(workdir / name)
         audit = audit_input((workdir / Path(arguments["input_file"]).name).read_text())
         parsed["quality"] = assess_output(parsed, audit)
+        input_path = workdir / Path(arguments["input_file"]).name
+        container = inspect_input(input_path.read_text())
+        match = container["geometry_match"]
+        geometry_path = (
+            workdir / container["dependencies"][0]
+            if match and match[1].lower() == "xyzfile"
+            else input_path
+        )
+        geometry = OrcaWorkbenchAdapter().read_structure(
+            geometry_path.name, geometry_path.read_bytes()
+        )
+        binding = input_binding(parsed, audit, geometry)
+        parsed["input_binding"] = binding
+        parsed["quality"]["method_species_binding"] = binding["status"]
+        if binding["blockers"]:
+            parsed["quality"]["blockers"].extend(binding["blockers"])
+            parsed["quality"]["status"] = "blocked"
         structures = []
         data = parsed["cclib"].get("data", {})
         if data.get("atomcoords") and data.get("atomnos"):
@@ -248,7 +284,7 @@ class OrcaProjectEngine(NativeProjectEngine):
             "details": {"analysis": parsed},
             "analysis_result": parsed,
             "output_parsed": True,
-            "parser_contract": "orca.native-output.v1",
+            "parser_contract": PARSER_CONTRACT,
             "structure_preview_unavailable": not structures,
             "visualization_structures": structures,
             "warnings": parsed["warnings"],

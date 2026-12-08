@@ -27,7 +27,18 @@ def test_native_orca_resources_and_launch_contract():
     assert '"$orca_executable"' in script
     assert "h2.out" in script
     assert all(
-        name in engine.output_names(arguments) for name in ["h2.hess", "h2.gbw", "h2.xyz", "h2.trj"]
+        name in engine.output_names(arguments)
+        for name in [
+            "h2.hess",
+            "h2.gbw",
+            "h2.xyz",
+            "h2.trj",
+            "h2_trj.xyz",
+            "h2.property.txt",
+            "h2.opt",
+            "h2.densities",
+            "h2.densitiesinfo",
+        ]
     )
 
 
