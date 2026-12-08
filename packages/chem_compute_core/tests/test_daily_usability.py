@@ -93,6 +93,23 @@ def test_project_queue_counts_jobs_running_at_project_root(tmp_path):
     assert result.stdout.strip() == "afterany:1"
 
 
+def test_one_locked_queue_source_keeps_cross_owner_workdir_conflicts(tmp_path):
+    from chem_compute_core.slurm_queue import project_queue_guard
+    from chem_compute_ops.daily_execution import active_queue_guard
+
+    workdir = str(tmp_path / "run")
+    count = tmp_path / "queue-calls"
+    fixture = f"123|{workdir}|1|foreign-job|another-user"
+    script = "\n".join([
+        "set -e", f"root={shlex.quote(str(tmp_path))}", f"path={shlex.quote(workdir)}",
+        "flock() { :; }", f"squeue() {{ echo query >> {shlex.quote(str(count))}; printf '%s\\n' {shlex.quote(fixture)}; }}",
+        *project_queue_guard(str(tmp_path), 2, 1), *active_queue_guard(workdir),
+    ])
+    result = subprocess.run(["bash", "-c", script], text=True, capture_output=True)
+    assert result.returncode != 0
+    assert count.read_text().splitlines() == ["query"]
+
+
 @pytest.mark.parametrize(
     "owner,path,accepted",
     [

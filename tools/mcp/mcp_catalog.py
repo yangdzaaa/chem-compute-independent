@@ -768,6 +768,7 @@ def project_action_tools(_handlers, native_output_definitions, native_output_sch
                     "project_root": {"type": "string", "minLength": 1},
                     "task_id": {"type": "string", "minLength": 1},
                     "engine": {"type": "string", "enum": ["md", "gaussian", "orca", "vasp"]},
+                    "receipt_detail": {"type": "string", "enum": ["summary", "full"]},
                     **{key: {"type": "string", "minLength": 1, "maxLength": 128}
                        for key in ("objective_ref", "research_question_ref", "branch_ref")},
                     "workdir": {"type": "string"},

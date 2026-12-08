@@ -30,9 +30,11 @@ remaining = int(sys.argv[2]) - int(sys.argv[3])
 jobs = []
 for line in sys.stdin:
     fields = line.rstrip('\n').split('|')
-    if len(fields) not in (3, 4):
+    if len(fields) not in (3, 4, 5):
         raise ValueError('scheduler_queue_row_invalid')
     job, path, nodes = (value.strip() for value in fields[:3])
+    if len(fields) == 5 and fields[4].strip() != sys.argv[4]:
+        continue
     actual = os.path.realpath(path)
     if actual != root and not actual.startswith(root.rstrip('/') + '/'):
         continue
@@ -48,8 +50,9 @@ print('afterany:' + ':'.join(row[0] for row in jobs) if jobs else '')
         'test ! -L "$root/.chem-compute-queue.lock"',
         'exec 9>"$root/.chem-compute-queue.lock"',
         "flock -x -w 30 9",
-        'queue=$(squeue --noheader --array --user="$(id -un)" --states=PENDING,RUNNING,CONFIGURING,COMPLETING --format="%i|%Z|%D|%j")',
-        'queue_conflict_rows=$(while IFS="|" read -r job directory nodes name; do '
+        'queue_owner=$(id -un)',
+        'queue=$(squeue --noheader --array --states=PENDING,RUNNING,CONFIGURING,COMPLETING --format="%i|%Z|%D|%j|%u")',
+        'queue_conflict_rows=$(while IFS="|" read -r job directory nodes name owner; do '
         'test -z "$job" || printf "%s|%s\\n" "$name" "$directory"; done <<< "$queue")',
         'project_dependency=$(printf "%s\\n" "$queue" | '
         + "python3 -c "
@@ -61,5 +64,5 @@ print('afterany:' + ':'.join(row[0] for row in jobs) if jobs else '')
         )
         + " "
         + shlex.quote(root)
-        + f" {maximum_nodes} {requested_nodes})",
+        + f' {maximum_nodes} {requested_nodes} "$queue_owner")',
     ]
