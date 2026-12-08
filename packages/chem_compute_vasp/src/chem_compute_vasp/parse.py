@@ -334,6 +334,7 @@ def parse_vasp_real_output_directory(
     canonical_execution_context: CanonicalExecutionContext | None = None,
     run_handle: RunHandle | None = None,
     collected_artifacts: Mapping[str, ArtifactReceipt] | None = None,
+    contents: Mapping[str, bytes] | None = None,
 ) -> VaspRealOutputPackage:
     """Parse one collected VASP directory without starting or modifying a run.
 
@@ -391,7 +392,7 @@ def parse_vasp_real_output_directory(
             elif filename == "POSCAR" and request.expected_poscar_sha256 is not None:
                 blockers.append("missing_poscar_for_expected_hash")
             continue
-        content = path.read_bytes()
+        content = contents[filename] if contents is not None and filename in contents else path.read_bytes()
         payloads[filename] = content
         if original_artifacts is not None:
             artifact = original_artifacts[filename]

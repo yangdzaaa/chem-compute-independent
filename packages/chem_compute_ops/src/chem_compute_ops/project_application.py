@@ -96,6 +96,10 @@ class ProjectApplication:
             if action == "history":
                 request["view"] = "history"
                 action = "tasks"
+            if action == "tasks" and request.get("view") == "summary" and not request.get("task_id"):
+                # The page already contains each record. Enrich that page once
+                # instead of loading every task again after reducing it to cards.
+                request["view"] = "full"
             if action in {"tasks", "reconcile", "cancel", "recover", "rebuild_projection"}:
                 return self._enrich_listing(self._task_action(action, request)) if action == "tasks" else self._task_action(action, request)
             if action not in {"check", "prepare", "submit", "status", "logs", "collect", "analyze"}:
@@ -141,10 +145,10 @@ class ProjectApplication:
         from chem_compute_ops.project_execution import (
             _signature,
             resource_configuration,
-            source_inputs_current,
+            source_observations_current,
         )
 
-        def enrich(record: Any) -> Any:
+        def enrich(record: Any, *, listing: bool = False) -> Any:
             if not isinstance(record, dict) or not record.get("task_id"):
                 return record
             full = record if "context" in record else self.task(record["task_id"]) or record
@@ -152,7 +156,7 @@ class ProjectApplication:
             hydrated = {**self.configuration, **full.get("context", {})}
             check = plan.get("check") or {}
             stale = bool(plan.get("check_id")) and (
-                not source_inputs_current(self.project_root, plan.get("source_input_identity") or {})
+                not source_observations_current(self.project_root, plan.get("source_input_observations") or {})
                 or plan.get("configuration_sha256") != _signature(resource_configuration(hydrated))
             )
             can_submit = bool(plan.get("check_id")) and check.get("can_submit") is True and not stale and not (
@@ -176,6 +180,7 @@ class ProjectApplication:
             context = full.get("context") or {}
             operations = full.get("operation_results") or {}
             observed = full.get("last_observation") or operations.get("status") or {}
+            attempt = full.get("last_observation_attempt") or {}
             snapshot = observed.get("scheduler") or {}
             jobs = full.get("job_ids") or []
             first_job = str(jobs[0]) if jobs else None
@@ -194,6 +199,9 @@ class ProjectApplication:
             query_status = "not_observed" if not snapshot else (
                 "failed" if not raw_job else "unverified" if job_error or not identity_verified else "available"
             )
+            if attempt.get("status") in {"unknown", "blocked", "error"} and (identity_verified or not raw_job):
+                query_status = "failed"
+                diagnostics.extend(attempt.get("diagnostics") or [])
             action_reasons = {
                 "prepare": "本任务已绑定运行记录。如需重算请从“恢复 / 下一轮”创建独立运行。",
                 "submit": "需要对已保存输入完成有效检查。且本任务尚未提交。",
@@ -233,6 +241,8 @@ class ProjectApplication:
                 "end_time": scheduler_time.get("end_utc"), "elapsed": scheduler_time.get("elapsed"),
                 "time_limit": scheduler_time.get("time_limit"), "exit_code": raw_job.get("ExitCode") or "Not provided",
                 "error": job_error, "query_status": query_status,
+                "last_attempt": attempt, "last_successful_observed_at": observed.get("observed_at"),
+                "stale": attempt.get("status") in {"unknown", "blocked", "error"},
                 "identity_verified": identity_verified, "diagnostics": diagnostics,
             }
             logs = observed.get("logs")
@@ -260,9 +270,17 @@ class ProjectApplication:
                 card.update(next_action="configure", submission_state="configuration_required")
             check_status = "stale" if stale else ("blocked" if check.get("blockers") else (
                 "ready" if can_submit else "configuration_required" if plan.get("check_id") else "not_checked"))
-            return {**record, "title": title, "display_name": title, "engine": context.get("engine"),
+            base = {key: value for key, value in record.items() if not listing or key not in {
+                "operation_results", "last_observation", "preparation_plan", "input_snapshots"}}
+            if listing:
+                from chem_compute_ops.task_record_storage import task_record_ref
+
+                base["task_record_ref"] = task_record_ref(full, current=True)
+            return {**base, "title": title, "display_name": title, "engine": context.get("engine"),
                 "backend": context.get("backend"), "task_phase": state, "stage": state,
                 "check_status": check_status, "configuration_blockers": check.get("configuration_blockers") or [],
+                "checked_version": plan.get("check_id"), "checked_at": plan.get("checked_at"),
+                "source_version_status": "changed_or_unchecked" if stale else "no_change_signaled",
                 "scheduler_resources": full.get("scheduler_resources") or {},
                 "scheduler": scheduler, "progress": observed.get("progress"), "logs": logs,
                 "job_id": first_job, "phase": state,
@@ -276,7 +294,7 @@ class ProjectApplication:
                 "input_state": "待检查" if stale or not plan.get("check_id") else "已检查"}
 
         if isinstance(result.get("tasks"), list):
-            result["tasks"] = [enrich(item) for item in result["tasks"]]
+            result["tasks"] = [enrich(item, listing=True) for item in result["tasks"]]
         if isinstance(result.get("task"), dict):
             result["task"] = enrich(result["task"])
         return result

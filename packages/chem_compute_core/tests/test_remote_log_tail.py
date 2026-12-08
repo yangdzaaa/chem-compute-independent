@@ -21,19 +21,44 @@ def module():
     return importlib.import_module("remote_log_tail")
 
 
-def capture(root, names, transform=None):
+def capture(root, names, transform=None, previous=None):
     reader = module()
     root = root.resolve()
     command = shlex.split(
         reader.build_remote_log_tail_command(
-            workdir=str(root), names=names, remote_root=str(root.parent)
+            workdir=str(root), names=names, remote_root=str(root.parent), previous=previous
         )
     )
     command[0] = sys.executable
     if transform:
         command[2] = transform(command[2])
     result = subprocess.run(command, capture_output=True, text=True, timeout=5, check=True)
-    return reader.decode_remote_log_tails(result.stdout, names=names)
+    return reader.decode_remote_log_tails(result.stdout, names=names, previous=previous)
+
+
+def test_unchanged_tail_uses_version_cursor_and_invalidates_on_rewrite_rotation_and_truncation(tmp_path):
+    path = tmp_path / "run.log"
+    path.write_bytes(b"energy=-75.0\npartial")
+    first = capture(tmp_path, [path.name])
+    assert first[0]["last_line_complete"] is False
+
+    def forbid_read(program):
+        return program.replace("rows = []", "os.pread = lambda *args: (_ for _ in ()).throw(AssertionError('unchanged log was read'))\nrows = []")
+
+    reused = capture(tmp_path, [path.name], transform=forbid_read, previous=first)
+    assert reused[0]["reused"] and reused[0]["text"] == first[0]["text"]
+    before = path.stat()
+    path.write_bytes(b"energy=-76.0\npartial")
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    rewritten = capture(tmp_path, [path.name], previous=reused)
+    assert not rewritten[0]["reused"] and "-76.0" in rewritten[0]["text"]
+    path.rename(tmp_path / "old.log")
+    path.write_bytes(b"new\n")
+    rotated = capture(tmp_path, [path.name], previous=rewritten)
+    assert not rotated[0]["reused"] and rotated[0]["last_line_complete"]
+    path.write_bytes(b"")
+    truncated = capture(tmp_path, [path.name], previous=rotated)
+    assert not truncated[0]["reused"] and truncated[0]["text"] == ""
 
 
 def test_tail_has_bounded_bytes_and_hash_and_preserves_empty_log(tmp_path):

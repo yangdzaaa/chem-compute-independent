@@ -295,7 +295,6 @@ from mcp_process import (
     run_process,
 )
 from mcp_profiles import (
-    DAILY_COMPUTE_TOOL_NAMES,
     MCP_DISCOVERY_DETAILS,
     MCP_DISCOVERY_STAGE_TOOLS,
     MCP_DISCOVERY_SUMMARY_MAX_ENUM_VALUES,

@@ -6,7 +6,11 @@ import json
 from pathlib import Path
 from typing import Any, ClassVar
 
-from chem_compute_core.project_engine import NativeProjectEngine, project_source
+from chem_compute_core.project_engine import (
+    NativeProjectEngine,
+    analysis_runtime_versions,
+    project_source,
+)
 from chem_compute_core.project_runtime_ports import project_runtime_scope
 
 from chem_compute_ml import mlip_runtime
@@ -15,6 +19,7 @@ from chem_compute_ml import mlip_runtime
 class MlProjectEngine(NativeProjectEngine):
     engine_id = "ml"
     adapter_version = "chem.compute.ml.manifest-batch.v1"
+    analysis_version = "mlip.batch-results.v1"
     capabilities: ClassVar[dict[str, Any]] = {
         "input_mode": "existing_chem_mlip_batch_manifest_v1",
         "supported_task_families": ["existing_mlip_score_relax_batch"],
@@ -109,7 +114,10 @@ class MlProjectEngine(NativeProjectEngine):
                     return observed
                 return self.runtime.collect(args, self.output_names(args), require_terminal=False)
             if action == "analyze":
-                return self.runtime.analyze(args, self.parse)
+                return self.runtime.analyze({**args, "analysis_method_version": self.analysis_version,
+                                             "analysis_runtime_versions": analysis_runtime_versions(),
+                                             "_analysis_input_names": (),
+                                             "_analysis_byte_budget": 64 * 1024 * 1024}, self.parse)
         except (ValueError, OSError, KeyError, TypeError) as exc:
             return {"status": "blocked", "blockers": [str(exc)], "can_submit": False}
         return {"status": "blocked", "blockers": ["mlip_project_action_not_supported"]}
@@ -120,8 +128,11 @@ class MlProjectEngine(NativeProjectEngine):
 
     def parse(self, workdir: Path, arguments: Any) -> Any:
         names = self.output_names(arguments)
-        summary = json.loads((workdir / names[1]).read_text(encoding="utf-8"))
-        rows = [json.loads(line) for line in (workdir / names[0]).read_text(encoding="utf-8").splitlines() if line.strip()]
+        contents = arguments.get("_analysis_bytes") or {}
+        def read(name):
+            return contents[name].decode("utf-8") if name in contents else (workdir / name).read_text(encoding="utf-8")
+        summary = json.loads(read(names[1]))
+        rows = [json.loads(line) for line in read(names[0]).splitlines() if line.strip()]
         return {"status": "analyzed", "result": {"summary": summary, "results": rows},
                 "details": {"analysis": {"summary": summary, "results": rows}}, "output_parsed": True,
                 "parser_contract": "mlip.batch-results.v1",

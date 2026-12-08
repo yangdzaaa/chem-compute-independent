@@ -28,6 +28,7 @@ IR_PROFILE = {
 def build_infrared_spectrum(
     vibrations: dict[str, Any], *, source_sha256: str, segment_index: int,
     schema_version: str = IR_SPECTRUM_SCHEMA,
+    processing: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Keep source-order modes, zero intensity and missing intensities distinct.
 
@@ -35,13 +36,21 @@ def build_infrared_spectrum(
     remain unscaled, including imaginary modes; rigid modes are not inferred
     from a frequency threshold. cclib supplies Gaussian IR intensities in km/mol.
     """
+    profile = {**IR_PROFILE, **(processing or {})}
+    if set(processing or {}) - {"fwhm_cm1", "frequency_scale_factor", "normalized", "samples", "range_padding_fwhm"}:
+        raise ValueError("unsupported_ir_processing_parameter")
+    for key in ("fwhm_cm1", "frequency_scale_factor", "range_padding_fwhm"):
+        if isinstance(profile[key], bool) or not isinstance(profile[key], (float, int)) or not math.isfinite(profile[key]) or profile[key] <= 0:
+            raise ValueError("invalid_ir_processing_parameter:" + key)
+    if type(profile["samples"]) is not int or not 2 <= profile["samples"] <= 100001 or type(profile["normalized"]) is not bool:
+        raise ValueError("invalid_ir_sampling_or_normalization")
     result: dict[str, Any] = {
         "schema_version": schema_version,
         "source_sha256": source_sha256,
         "segment_index": segment_index,
-        "profile": dict(IR_PROFILE),
+        "profile": profile,
         "x_axis_unit": "cm⁻¹",
-        "y_axis_unit": "(km/mol)/(cm⁻¹)",
+        "y_axis_unit": "relative" if profile["normalized"] else "(km/mol)/(cm⁻¹)",
         "stick_intensity_unit": "km/mol",
         "status": "unavailable",
         "sticks": [],
@@ -69,18 +78,21 @@ def build_infrared_spectrum(
     if not sticks:
         result["reason"] = "no_available_ir_modes"
         return result
-    fwhm = IR_PROFILE["fwhm_cm1"]
-    padding = IR_PROFILE["range_padding_fwhm"] * fwhm
-    lower = min(stick["x"] for stick in sticks) - padding
-    upper = max(stick["x"] for stick in sticks) + padding
+    fwhm = profile["fwhm_cm1"]
+    padding = profile["range_padding_fwhm"] * fwhm
+    scale = profile["frequency_scale_factor"]
+    lower = min(stick["x"] for stick in sticks) * scale - padding
+    upper = max(stick["x"] for stick in sticks) * scale + padding
     points = []
-    for index in range(IR_PROFILE["samples"]):
-        x = lower + (upper - lower) * index / (IR_PROFILE["samples"] - 1)
+    for index in range(profile["samples"]):
+        x = lower + (upper - lower) * index / (profile["samples"] - 1)
         y = math.fsum(
-            stick["y"] * (2 / (math.pi * fwhm)) / (1 + (2 * (x - stick["x"]) / fwhm) ** 2)
+            stick["y"] * (2 / (math.pi * fwhm)) / (1 + (2 * (x - stick["x"] * scale) / fwhm) ** 2)
             for stick in sticks
         )
         points.append({"x": x, "y": y})
+    if profile["normalized"] and (maximum := max(point["y"] for point in points)) > 0:
+        points = [{"x": point["x"], "y": point["y"] / maximum} for point in points]
     return {
         **result,
         "status": "available",

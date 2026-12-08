@@ -436,6 +436,9 @@ def remote_slurm_monitor_snapshot(arguments: JsonDict) -> JsonDict:
                 "status": "not_run",
                 "failure_class": "unsupported_job_identity",
             }
+        elif controller_row is not None and _state(controller_row) in _ACTIVE_STATES:
+            sacct_stdout = ""
+            sacct_execution = {"status": "not_run", "failure_class": "not_required_for_active_job"}
         elif accounting_unavailable:
             sacct_stdout = ""
             sacct_execution = {"status": "not_run", "failure_class": remote_cluster.SLURM_ACCOUNTING_UNAVAILABLE}
@@ -484,6 +487,9 @@ def remote_slurm_monitor_snapshot(arguments: JsonDict) -> JsonDict:
         )
         lookup[job_id] = selected
         accounting_by_job[job_id] = accounting
+        if sacct_execution.get("failure_class") == "not_required_for_active_job":
+            sources[-1].update(status="not_required", required=False, resolved_by=f"scontrol:{job_id}")
+            sources[-1].pop("error", None)
         if sacct_execution.get("failure_class") == remote_cluster.SLURM_ACCOUNTING_UNAVAILABLE:
             if not failure and selected is not None and controller_row is not None:
                 sources[-1].update(status="missing", required=False, resolved_by=f"scontrol:{job_id}")

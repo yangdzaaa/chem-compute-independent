@@ -3,17 +3,14 @@ from __future__ import annotations
 
 from chem_mcp_shared import ToolSpec
 from mcp_loader import load_server_module_tools
-from mcp_profiles import DAILY_COMPUTE_TOOL_NAMES, SERVER_MODULES, compute_tool_profile
+from mcp_profiles import SERVER_MODULES
 
 
 def build_tools(server: str) -> dict[str, ToolSpec]:
     if server == "compute":
         from mcp_router_catalog import compute_router_tools
 
-        tools = {tool.name: tool for tool in compute_router_tools()}
-        if compute_tool_profile() == "daily":
-            tools = {name: tool for name, tool in tools.items() if name in DAILY_COMPUTE_TOOL_NAMES}
-        return tools
+        return {tool.name: tool for tool in compute_router_tools()}
     if server == "design-kb":
         from mcp_design_knowledge import design_kb_tools
 

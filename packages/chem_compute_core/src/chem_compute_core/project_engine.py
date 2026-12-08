@@ -4,8 +4,22 @@ from __future__ import annotations
 
 import hashlib
 import re
+from functools import lru_cache
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any, cast
+
+
+@lru_cache(maxsize=1)
+def analysis_runtime_versions() -> dict[str, str]:
+    """Versions of scientific readers loaded by this interpreter generation."""
+    result = {}
+    for name in ("numpy", "ase", "cclib", "pymatgen"):
+        try:
+            result[name] = version(name)
+        except PackageNotFoundError:
+            result[name] = "unavailable"
+    return result
 
 
 def project_source(arguments: dict[str, Any], value: str) -> Path:
@@ -73,8 +87,10 @@ class NativeProjectEngine:
                 return cast(dict[str, Any], self.runtime.submit(args, script, self.output_names(args)))
             if action == "status":
                 result = self.runtime.observe(args, self.log_names(args))
-                if result.get("logs"):
-                    result["progress"] = self.progress(result["logs"], args)
+                if result.get("logs") and not result.get("progress_reused"):
+                    complete = [{**row, "text": row.get("text", "").rsplit("\n", 1)[0] + "\n" if "\n" in row.get("text", "") else ""}
+                                if row.get("last_line_complete") is False else row for row in result["logs"]]
+                    result["progress"] = self.progress(complete, args)
                 return cast(dict[str, Any], result)
             if action == "collect":
                 requested = args.get("artifact_names") or self.output_names(args)
@@ -82,7 +98,11 @@ class NativeProjectEngine:
                     return {"status": "blocked", "blockers": ["artifact_not_in_engine_allowlist"]}
                 return cast(dict[str, Any], self.runtime.collect(args, requested))
             if action == "analyze":
-                return cast(dict[str, Any], self.runtime.analyze(args, self.parse))
+                return cast(dict[str, Any], self.runtime.analyze(
+                    {**args, "analysis_method_version": getattr(self, "analysis_version", self.adapter_version),
+                     "analysis_runtime_versions": analysis_runtime_versions(),
+                     "_analysis_input_names": getattr(self, "analysis_input_files", ()),
+                     "_analysis_byte_budget": 64 * 1024 * 1024 if getattr(self, "analysis_reads_bytes", False) else 0}, self.parse))
         except (ValueError, OSError, KeyError, TypeError) as exc:
             return {"status": "blocked", "blockers": [str(exc)], "can_submit": False,
                     "engine": self.engine_id, "engine_adapter_version": self.adapter_version}

@@ -27,6 +27,62 @@ def task_record_receipt(reference: str) -> JsonDict:
     }
 
 
+def compact_analysis_payload(result: JsonDict) -> JsonDict:
+    """Keep scientific arrays once; redundant wrappers reference that object."""
+    analysis = result.get("analysis_result")
+    primary = result.get("result")
+    if not isinstance(analysis, dict) or not analysis:
+        if isinstance(primary, dict) and (result.get("details") or {}).get("analysis") == primary:
+            return {**result, "details": {**result["details"], "analysis": {"$ref": "#/result"}}}
+        return result
+
+    def deduplicate(value: Any) -> Any:
+        if isinstance(value, dict):
+            if value == analysis:
+                return {"$ref": "#/analysis_result"}
+            return {key: deduplicate(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [deduplicate(item) for item in value]
+        return value
+
+    output = {key: value if key == "analysis_result" else deduplicate(value)
+              for key, value in result.items()}
+    if isinstance(primary, dict) and (result.get("details") or {}).get("analysis") == primary:
+        output["details"] = {**output["details"], "analysis": {"$ref": "#/result"}}
+    return output
+
+
+def project_result_receipt(result: JsonDict) -> JsonDict:
+    """Bound default host replies after persistence and projection consumed data."""
+    reference = result.get("task_record_ref")
+    if not isinstance(reference, str) or not reference.startswith("chem-task://"):
+        return result
+    omitted = [False]
+
+    def summarize(value: Any, path: str) -> Any:
+        if isinstance(value, str) and len(value.encode("utf-8")) > 2000:
+            omitted[0] = True
+            return {"bytes": len(value.encode("utf-8")), "record_ref": reference, "json_pointer": path}
+        if isinstance(value, list) and len(value) > 12:
+            omitted[0] = True
+            return {"count": len(value), "record_ref": reference, "json_pointer": path}
+        if isinstance(value, dict):
+            return {key: summarize(item, path + "/" + key.replace("~", "~0").replace("/", "~1"))
+                    for key, item in value.items()}
+        if isinstance(value, list):
+            return [summarize(item, path + "/" + str(index)) for index, item in enumerate(value)]
+        return value
+
+    output = dict(result)
+    for key in ("analysis_result", "result", "details", "artifacts", "collection", "visualization_structures"):
+        if key in output:
+            output[key] = summarize(output[key], "/operation_results/" + str(result.get("action")) + "/" + key)
+    if omitted[0]:
+        output["details_call"] = {"tool": "chem_compute_project_tasks", "arguments": {
+            "project_root": result.get("project_root"), "record_ref": reference, "view": "full"}}
+    return output
+
+
 def parse_task_record_ref(reference: str, project_root: str) -> tuple[str, str | None]:
     match = _REF.fullmatch(reference)
     if not match or match[1] != hashlib.sha256(project_root.encode()).hexdigest():
@@ -66,7 +122,7 @@ def apply_record_changes(record: JsonDict, changes: list[JsonDict]) -> JsonDict:
 
 
 def task_event(record: JsonDict, previous: JsonDict) -> JsonDict:
-    ignored = {"last_observation", "last_queried_at_ns", "repeat_count", "last_repeated_at_ns"}
+    ignored = {"last_observation", "last_observation_attempt", "last_queried_at_ns", "repeat_count", "last_repeated_at_ns"}
     old = {key: value for key, value in previous.items() if key not in ignored}
     new = {key: value for key, value in record.items() if key not in ignored}
     return {
@@ -86,7 +142,9 @@ def meaningful_task_change(previous: JsonDict, record: JsonDict, result: JsonDic
         return True
     action = record["action"]
     # Every executed attempt remains separate, including failures with equal text.
-    if action not in {"status", "reconcile", "prepare", "submit", "submit_intent"}:
+    if action not in {"status", "reconcile", "prepare", "submit", "submit_intent", "collect"} and not (
+        action == "analyze" and result.get("analysis_reused") is True
+    ):
         return True
     if action in {"submit", "submit_intent"} and (
         record.get("submission_uncertain")

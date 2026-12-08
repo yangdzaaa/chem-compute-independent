@@ -24,6 +24,8 @@ from chem_compute_gaussian.workbench_adapter import GaussianWorkbenchAdapter
 class GaussianProjectEngine(NativeProjectEngine):
     engine_id = "gaussian"
     adapter_version = "chem.compute.gaussian.native-project.v1"
+    analysis_version = "gaussian.toolkit.native.v2"
+    analysis_reads_bytes = True
     capabilities: ClassVar[dict[str, Any]] = {
         "input_mode": "existing_explicit_cartesian_gjf_com",
         "supported_task_families": ["single_point", "optimization", "frequency", "opt_freq"],
@@ -124,7 +126,8 @@ class GaussianProjectEngine(NativeProjectEngine):
     def parse(self, workdir: Path, arguments: Any) -> Any:
         name = self.output_names(arguments)[0]
         parsed = toolkit.parse_gaussian_file({"path": str(workdir / name),
-            "python": sys.executable, "use_cclib": True})
+            "python": sys.executable, "use_cclib": True,
+            "_source_bytes": (arguments.get("_analysis_bytes") or {}).get(name)})
         geometry = (parsed.get("parsed") or {}).get("cclib", {}).get("geometry_xyz")
         return {"status": "analyzed", "result": parsed, "details": {"analysis": parsed},
                 "analysis_result": parsed.get("parsed") or {},

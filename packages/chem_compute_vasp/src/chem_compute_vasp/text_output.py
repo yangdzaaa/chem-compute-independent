@@ -188,6 +188,7 @@ def stream_outcar_summary(
     *,
     poscar_path: Path | None = None,
     capture_relaxation_step: bool = False,
+    contents: bytes | None = None,
 ) -> JsonDict:
     summary: JsonDict = {
         "completed": False,
@@ -300,7 +301,7 @@ def stream_outcar_summary(
                     )
         tail = window[-512:]
 
-    summary.update(scan_text_log(path, consume, buffer_bytes=buffer_bytes))
+    summary.update(scan_text_log(path, consume, buffer_bytes=buffer_bytes, contents=contents))
     summary.update(forces.result())
     if relaxation is not None:
         summary["force_history_scope"] = "last_complete_block"

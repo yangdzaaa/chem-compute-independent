@@ -25,6 +25,9 @@ from chem_compute_vasp.text_output import stream_outcar_summary
 class VaspProjectEngine(NativeProjectEngine):
     engine_id = "vasp"
     adapter_version = "chem.compute.vasp.native-project.v1"
+    analysis_version = "vasp.output.real_directory.v2"
+    analysis_reads_bytes = True
+    analysis_input_files = ("POSCAR",)
     capabilities: ClassVar[dict[str, Any]] = {
         "input_mode": "complete_local_native_bundle",
         "supported_task_families": ["static", "single_point", "relax", "optimization"],
@@ -192,10 +195,11 @@ class VaspProjectEngine(NativeProjectEngine):
                 "observed_incar": incar_values(texts.get("OUTCAR", ""))}
 
     def parse(self, workdir: Path, arguments: Any) -> Any:
+        contents = arguments.get("_analysis_bytes") or {}
         package = parse_vasp_real_output_directory(VaspRealOutputDirectoryRequest(
-            task_id=arguments["task_id"], run_label=workdir.name, output_directory=str(workdir)))
+            task_id=arguments["task_id"], run_label=workdir.name, output_directory=str(workdir)), contents=contents)
         payload = package.model_dump(mode="json")
-        summary = stream_outcar_summary(workdir / "OUTCAR", poscar_path=workdir / "POSCAR")
+        summary = stream_outcar_summary(workdir / "OUTCAR", poscar_path=workdir / "POSCAR", contents=contents.get("OUTCAR"))
         analysis = {"energy_ev": summary.get("total_energy_ev"),
             "max_force_ev_per_ang": summary.get("max_force_ev_per_ang"), "outcar_summary": summary,
             "convergence": payload["parsed_result"]["data"].get("convergence_summary"),
@@ -203,7 +207,7 @@ class VaspProjectEngine(NativeProjectEngine):
             "qualification_ceiling": "not_qualified"}
         geometry = workdir / "CONTCAR"
         structures = ([{"role": "observed", "format": "vasp", "source_name": "CONTCAR",
-                        "data": geometry.read_text(encoding="utf-8")}]
+                        "data": contents["CONTCAR"].decode("utf-8") if "CONTCAR" in contents else geometry.read_text(encoding="utf-8")}]
                       if geometry.is_file() and geometry.stat().st_size <= 2_000_000 else [])
         return {"status": "analyzed", "result": payload, "details": {"analysis": payload},
                 "analysis_result": analysis,

@@ -212,7 +212,8 @@ def router_discovery_tools(_handlers) -> list[ToolSpec]:
                         "enum": list(MCP_DISCOVERY_DETAILS),
                         "description": (
                             "Use index for tool names and short descriptions (the stage default), "
-                            "summary for field names (the daily profile default), or full for schemas."
+                            "summary for field names, or full for schemas. The default is index; "
+                            "selecting one tool defaults to its full schema."
                         ),
                     },
                     "stage": {"type": "string", "enum": list(MCP_DISCOVERY_STAGE_TOOLS)},

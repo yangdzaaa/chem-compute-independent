@@ -511,7 +511,7 @@ def parse_gaussian_file(arguments: JsonDict, *, kind: str = "generic") -> JsonDi
     path = Path(str(arguments["path"])).resolve()
     limit = int(arguments.get("max_bytes", 4_000_000))
     scanner = GaussianLogScanner(source=str(path))
-    readback = scan_text_log(path, scanner.consume, buffer_bytes=limit)
+    readback = scan_text_log(path, scanner.consume, buffer_bytes=limit, contents=arguments.get("_source_bytes"))
     parsed = scanner.result()
     parsed.update(readback)
     cclib_data = (
@@ -597,7 +597,7 @@ try:
     # cclib rewinds file objects; isolate this step with bounded temporary spooling.
     with tempfile.NamedTemporaryFile(mode="w+", suffix=".log", encoding="utf-8") as segment:
         digest = hashlib.sha256()
-        with open(sys.argv[1], "rb") as source:
+        with (sys.stdin.buffer if sys.argv[4] == "stdin" else open(sys.argv[1], "rb")) as source:
             for number, raw in enumerate(source, 1):
                 digest.update(raw)
                 if number >= int(sys.argv[2]):
@@ -636,10 +636,11 @@ except Exception as exc:
     print(json.dumps({"status": "BLOCK", "blockers": ["cclib_exception"], "error": type(exc).__name__ + ": " + str(exc)}))
 """
     try:
+        source_bytes = (arguments or {}).get("_source_bytes")
         completed = subprocess.run(
-            [python, "-c", code, str(path), str(segment_start_line), source_sha256 or ""],
-            text=True,
-            stdin=subprocess.DEVNULL,
+            [python, "-c", code, str(path), str(segment_start_line), source_sha256 or "", "stdin" if source_bytes is not None else "file"],
+            text=source_bytes is None,
+            **({"input": source_bytes} if source_bytes is not None else {"stdin": subprocess.DEVNULL}),
             capture_output=True,
             timeout=int((arguments or {}).get("timeout_seconds") or 60),
             check=False,
@@ -651,13 +652,14 @@ except Exception as exc:
             "error": str(exc),
             "python": python,
         }
-    stdout = completed.stdout.strip()
+    stdout = completed.stdout.decode("utf-8", errors="replace").strip() if isinstance(completed.stdout, bytes) else completed.stdout.strip()
     try:
         payload = json.loads(stdout) if stdout else {}
     except json.JSONDecodeError:
         payload = {"status": "BLOCK", "blockers": ["cclib_invalid_json"], "stdout": stdout}
     payload["exit_code"] = completed.returncode
-    payload["stderr"] = completed.stderr[-4000:]
+    stderr = completed.stderr.decode("utf-8", errors="replace") if isinstance(completed.stderr, bytes) else completed.stderr
+    payload["stderr"] = stderr[-4000:]
     payload["python"] = python
     if payload.get("status") == "ok" and not (arguments or {}).get("include_cclib_arrays"):
         payload["data"] = summarize_cclib_data(dict(payload.get("data") or {}))

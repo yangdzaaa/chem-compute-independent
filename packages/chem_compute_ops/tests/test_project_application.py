@@ -836,9 +836,9 @@ def test_native_collect_parse_and_new_run_preserve_parent(application, engine, r
         return {"status": "completed", "exit_code": 0, "stdout": stdout, "stderr": ""}
 
     def transfer(*, expected_outputs, **values):
-        assert expected_outputs == [values["command"][-1]]
-        name = values["command"][-2].rsplit("/", 1)[-1]
-        Path(values["command"][-1]).write_bytes(outputs[name])
+        assert len(expected_outputs) == len(values["command"][2:-1])
+        for path in expected_outputs:
+            Path(path).write_bytes(outputs[Path(path).name])
         return {"status": "completed", "exit_code": 0}
 
     runtime.executor, runtime.transfer = executor, transfer

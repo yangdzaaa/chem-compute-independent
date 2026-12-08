@@ -351,12 +351,21 @@ def daily_input_guard(
     ]
 
 
+def submission_receipt_owned_by_caller(arguments: JsonDict) -> bool:
+    """Internal same-operation handoff; public MCP schemas reject this field."""
+    return arguments.get("_submission_receipt_owner") == {
+        key: arguments.get(key) for key in (
+            "run_id", "project_lease_path", "target", "engine", "workdir", "resources")
+    }
+
+
 def active_queue_guard(workdir: str, logical_id: str = "") -> tuple[str, ...]:
     """Recheck this task under the remote workdir reservation."""
     requested_workdir = quote_linux(workdir.rstrip("/"))
     return (
         "submission_blocker=scheduler_observation_failed",
-        "queue_rows=$(squeue --noheader --states=PENDING,RUNNING,CONFIGURING,COMPLETING --format='%j|%Z')",
+        'if [[ ${queue_conflict_rows+x} ]]; then queue_rows="$queue_conflict_rows"; else '
+        "queue_rows=$(squeue --noheader --states=PENDING,RUNNING,CONFIGURING,COMPLETING --format='%j|%Z'); fi",
         'while IFS= read -r queue_row; do',
         '    if [[ -z "$queue_row" ]]; then continue; fi',
         '    [[ "$queue_row" == *"|"* ]] || exit 1',

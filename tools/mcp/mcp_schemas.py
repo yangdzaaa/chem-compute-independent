@@ -24,7 +24,6 @@ from mcp_profiles import (
     MCP_DISCOVERY_SUMMARY_MAX_PROPERTIES as MCP_DISCOVERY_SUMMARY_MAX_PROPERTIES,
 )
 from mcp_profiles import PROJECT_FACADE_CONTRACT_VERSION as PROJECT_FACADE_CONTRACT_VERSION
-from mcp_profiles import compute_tool_profile as compute_tool_profile
 from project_background import submission_monitor_options_schema
 
 from mcp import types as mcp_types
@@ -343,12 +342,7 @@ def _mcp_discovery_schema_summary(schema: object, *, depth: int = 0) -> JsonDict
 def _mcp_discovery_detail(arguments: JsonDict) -> str:
     raw_detail = arguments.get("detail")
     if raw_detail is None or str(raw_detail).strip() == "":
-        if arguments.get("stage"):
-            return "index"
-        # The daily profile is the normal Codex installation profile.  Keep
-        # full output as the backwards-compatible default for direct callers
-        # and non-daily installations.
-        return "summary" if compute_tool_profile() == "daily" else "full"
+        return "full" if arguments.get("tool") else "index"
     detail = str(raw_detail).strip().lower()
     if detail not in MCP_DISCOVERY_DETAILS:
         allowed = ", ".join(MCP_DISCOVERY_DETAILS)

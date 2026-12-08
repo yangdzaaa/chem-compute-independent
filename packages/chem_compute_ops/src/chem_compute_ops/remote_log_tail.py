@@ -20,6 +20,7 @@ LOG_TAIL_MAX_FILES = 4
 _SCHEMA = "chem.compute.log-tail.v1"
 _TAIL_SOURCE = """import base64, errno, hashlib, json, os, stat, sys
 workdir, names, limit = sys.argv[1], json.loads(sys.argv[2]), int(sys.argv[3])
+previous = json.loads(sys.argv[4]) if len(sys.argv) > 4 else {}
 rows = []
 parent = None
 try:
@@ -37,17 +38,25 @@ try:
             if not stat.S_ISREG(before.st_mode):
                 row["status"] = "unsafe"
             else:
+                signature = lambda s: [s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns]
+                version = signature(before)
+                if previous.get(name) == version:
+                    current = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                    if signature(current) == version:
+                        row.update(status="not_modified", file_version=version)
+                        rows.append(row)
+                        continue
                 offset = max(0, before.st_size - limit)
                 data = os.pread(fd, min(limit, before.st_size), offset)
                 after = os.fstat(fd)
                 current = os.stat(name, dir_fd=parent, follow_symlinks=False)
-                signature = lambda s: (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
                 if signature(before) != signature(after) or signature(after) != signature(current) or len(data) != before.st_size - offset:
                     row["status"] = "changed"
                 else:
                     row.update(status="observed", size_bytes=before.st_size,
                                offset_bytes=offset, captured_bytes=len(data),
                                truncated=offset > 0, mtime_ns=before.st_mtime_ns,
+                               file_version=version, last_line_complete=not data or data.endswith(b"\\n"),
                                tail_sha256=hashlib.sha256(data).hexdigest(),
                                content_base64=base64.b64encode(data).decode("ascii"))
         except OSError as exc:
@@ -65,7 +74,8 @@ print(json.dumps({"schema": "chem.compute.log-tail.v1", "files": rows}, separato
 """
 
 
-def build_remote_log_tail_command(*, workdir: str, names: list[str], remote_root: str) -> str:
+def build_remote_log_tail_command(*, workdir: str, names: list[str], remote_root: str,
+                                  previous: list[dict[str, Any]] | None = None) -> str:
     if remote_read_path_blocker(workdir, remote_root=remote_root):
         raise ValueError("log_tail_workdir_invalid")
     if (
@@ -77,11 +87,14 @@ def build_remote_log_tail_command(*, workdir: str, names: list[str], remote_root
     ):
         raise ValueError("log_tail_request_invalid")
     return quote_linux_args(
-        ["python3", "-c", _TAIL_SOURCE, workdir, json.dumps(names), str(LOG_TAIL_MAX_BYTES)]
+        ["python3", "-c", _TAIL_SOURCE, workdir, json.dumps(names), str(LOG_TAIL_MAX_BYTES),
+         json.dumps({row["name"]: row["file_version"] for row in previous or []
+                     if row.get("status") == "observed" and row.get("file_version")})]
     )
 
 
-def decode_remote_log_tails(stdout: str, *, names: list[str]) -> list[dict[str, Any]]:
+def decode_remote_log_tails(stdout: str, *, names: list[str],
+                            previous: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
     """Reject incomplete, changed or oversized transport frames before domain use."""
     if len(stdout.encode("utf-8")) > LOG_TAIL_MAX_FILES * (LOG_TAIL_MAX_BYTES * 2 + 1024):
         raise ValueError("log_tail_response_too_large")
@@ -93,8 +106,15 @@ def decode_remote_log_tails(stdout: str, *, names: list[str]) -> list[dict[str, 
         if len(rows) != len(names) or [row["name"] for row in rows] != names:
             raise ValueError
         decoded = []
+        prior = {row["name"]: row for row in previous or []}
         for row in rows:
             status = row["status"]
+            if status == "not_modified":
+                saved = prior.get(row["name"]) or {}
+                if not saved.get("file_version") or saved["file_version"] != row.get("file_version") or saved.get("status") != "observed":
+                    raise ValueError
+                decoded.append({**saved, "reused": True})
+                continue
             if status not in {"observed", "missing", "unsafe", "changed", "unavailable"}:
                 raise ValueError
             metadata = {"name": row["name"], "status": status}
@@ -126,6 +146,14 @@ def decode_remote_log_tails(stdout: str, *, names: list[str]) -> list[dict[str, 
                     }
                 )
                 metadata["text"] = content.decode("utf-8", errors="replace")
+                if "file_version" in row:
+                    if (not isinstance(row["file_version"], list) or len(row["file_version"]) != 5
+                            or any(type(value) is not int or value < 0 for value in row["file_version"])
+                            or row["file_version"][2] != row["size_bytes"]):
+                        raise ValueError
+                    metadata["file_version"] = row["file_version"]
+                    metadata["last_line_complete"] = row.get("last_line_complete") is True
+                    metadata["reused"] = False
             decoded.append(metadata)
         return decoded
     except (ValueError, KeyError, TypeError, AttributeError) as exc:

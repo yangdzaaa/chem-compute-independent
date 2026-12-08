@@ -13,6 +13,7 @@ import re
 import shutil
 import tempfile
 import uuid
+from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any, cast
@@ -44,14 +45,24 @@ from chem_compute_ops.remote_artifact_manifest import (
 )
 from chem_compute_ops.remote_log_tail import build_remote_log_tail_command, decode_remote_log_tails
 from chem_compute_ops.remote_slurm_monitor import remote_slurm_monitor_snapshot
+from chem_compute_ops.task_record_storage import compact_analysis_payload
 
 
 def file_identity(path: Path) -> JsonDict:
     digest = hashlib.sha256()
+    size = 0
     with path.open("rb") as stream:
+        before = os.fstat(stream.fileno())
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(block)
-    return {"sha256": digest.hexdigest(), "bytes": path.stat().st_size}
+            size += len(block)
+        after = os.fstat(stream.fileno())
+    current = path.stat()
+    def version(value):
+        return (value.st_dev, value.st_ino, value.st_mode, value.st_size, value.st_mtime_ns, value.st_ctime_ns)
+    if version(before) != version(after) or version(after) != version(current) or size != after.st_size:
+        raise ValueError("file_changed_during_identity_capture")
+    return {"sha256": digest.hexdigest(), "bytes": size}
 
 
 def source_inputs_current(project: Path, identity: JsonDict) -> bool:
@@ -64,6 +75,25 @@ def source_inputs_current(project: Path, identity: JsonDict) -> bool:
         except (OSError, ValueError):
             return False
     return bool(identity)
+
+
+def file_observation(path: Path) -> list[int]:
+    """Change signal only; a content identity is still required at execution."""
+    value = path.stat(follow_symlinks=False)
+    return [value.st_dev, value.st_ino, value.st_mode, value.st_size,
+            value.st_mtime_ns, value.st_ctime_ns]
+
+
+def source_observations_current(project: Path, observations: JsonDict) -> bool:
+    try:
+        for relative, expected in observations.items():
+            path = project / relative
+            assert_no_reparse_path(project, path)
+            if file_observation(path) != expected:
+                return False
+    except (OSError, ValueError):
+        return False
+    return bool(observations)
 
 
 def _blocked(code: str, **values: Any) -> JsonDict:
@@ -171,6 +201,7 @@ class ProjectExecutionRuntime:
             contents: dict[str, bytes] = {}
             original: JsonDict = {}
             source_identity: JsonDict = {}
+            source_observations: JsonDict = {}
             if not sources or len(sources) > 64:
                 return _blocked("source_input_file_count_invalid")
             for name, path in sources.items():
@@ -197,6 +228,9 @@ class ProjectExecutionRuntime:
                 source_identity[path.relative_to(project).as_posix()] = {
                     "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data),
                 }
+                source_observations[path.relative_to(project).as_posix()] = [
+                    after.st_dev, after.st_ino, after.st_mode, after.st_size,
+                    after.st_mtime_ns, after.st_ctime_ns]
             if not contents:
                 return _blocked("source_input_files_required")
             expected_bundle = arguments.get("_expected_bundle_identity")
@@ -209,12 +243,14 @@ class ProjectExecutionRuntime:
             if checks.get("blockers"):
                 return {**checks, "status": "blocked", "can_submit": False,
                         "source_input_identity": source_identity}
-            identity = {name: {"sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
-                        for name, data in contents.items()}
+            identity = {name: source_identity[path.relative_to(project).as_posix()]
+                        for name, path in original.items()}
             effective = {**arguments, "input_file": checks.get("input_file") or arguments.get("input_file")}
             check_id = "check." + _signature({"inputs": identity,
                 "configuration": resource_configuration(effective), "checks": checks})
             plan = {"local_bundle_dir": str(workdir), "source_input_identity": source_identity,
+                    "source_input_observations": source_observations,
+                    "checked_at": datetime.now(UTC).isoformat(),
                     "input_identity": identity, "check_id": check_id, "check": checks,
                     "configuration_sha256": _signature(resource_configuration(effective)),
                     "engine_adapter_version": checks.get("engine_adapter_version"),
@@ -237,7 +273,7 @@ class ProjectExecutionRuntime:
                 try:
                     for name, data in contents.items():
                         write_new_bytes(staging / name, data)
-                    if not source_inputs_current(project, source_identity):
+                    if not source_observations_current(project, source_observations):
                         return _blocked("source_input_changed_during_prepare")
                     # The project lock also serializes cooperative bundle
                     # publication. A conflicting non-cooperative directory is
@@ -249,7 +285,7 @@ class ProjectExecutionRuntime:
                 finally:
                     if staging.exists():
                         shutil.rmtree(staging)
-            if not source_inputs_current(project, source_identity):
+            if not source_observations_current(project, source_observations):
                 return _blocked("source_input_changed_during_prepare")
             return {**checks, "status": "prepared", "can_submit": checks.get("can_submit", True),
                     "workdir": str(workdir), "input_file": checks.get("input_file"),
@@ -273,17 +309,25 @@ class ProjectExecutionRuntime:
         if plan.get("configuration_sha256") != _signature(resource_configuration(arguments)):
             return _blocked("execution_configuration_changed_check_stale", check_stale=True), record
         bundle = Path(plan["local_bundle_dir"])
+        contents = {}
         for name, expected in record.get("input_identity", {}).items():
             path = bundle / name
-            if path.is_symlink() or not path.is_file() or file_identity(path)["sha256"] != expected.get("sha256"):
+            before = file_observation(path) if path.is_file() else None
+            if path.is_symlink() or before is None:
                 return _blocked("sealed_input_identity_changed"), record
+            data = path.read_bytes()
+            if (hashlib.sha256(data).hexdigest() != expected.get("sha256")
+                    or file_observation(path) != before):
+                return _blocked("sealed_input_identity_changed"), record
+            contents[name] = data
         remote_dependencies = plan.get("check", {}).get("remote_input_identity") or {}
         if remote_dependencies:
             current = self.inspect_dependencies(arguments, list(remote_dependencies),
                 plan["check"].get("remote_dependency_roots") or [])
             if current != remote_dependencies:
                 return _blocked("remote_input_dependency_changed_check_stale", check_stale=True), record
-        return None, record
+        return None, {**record, "_prepared_contents": contents,
+                      "_prepared_configuration_sha256": _signature(resource_configuration(arguments))}
 
     def submit(self, arguments: JsonDict, script: str, protected_outputs: list[str]) -> JsonDict:
         failure, record = self.check_prepared(arguments)
@@ -312,7 +356,8 @@ class ProjectExecutionRuntime:
         staged = stage_new_remote_files({**arguments, "max_input_file_bytes": 128_000_000,
                                         "_stream_remote_script": True}, self.executor,
             {name: bundle / name for name in record["input_identity"]},
-            engine=arguments["engine"], action="project_workbench_stage")
+            engine=arguments["engine"], action="project_workbench_stage",
+            contents=record["_prepared_contents"])
         if staged.get("status") not in {"staged", "prepared", "completed"} or staged.get("blockers"):
             return {**staged, "status": "blocked", "can_submit": False}
         receipt_args = {**arguments, "project_lease_path": authorization["lease_path"],
@@ -362,15 +407,18 @@ class ProjectExecutionRuntime:
                     identity_observed_at=snapshot.get("observed_at"))
         return scheduler_identity
 
-    def stage_prepared(self, arguments: JsonDict) -> JsonDict:
-        failure, record = self.check_prepared(arguments)
+    def stage_prepared(self, arguments: JsonDict, *, prepared_record: JsonDict | None = None) -> JsonDict:
+        failure, record = self.check_prepared(arguments) if prepared_record is None else (None, prepared_record)
         if failure:
             return failure
+        if record.get("_prepared_configuration_sha256") != _signature(resource_configuration(arguments)):
+            return _blocked("execution_configuration_changed_check_stale")
         bundle = Path(record["preparation_plan"]["local_bundle_dir"])
         return cast(JsonDict, stage_new_remote_files({**arguments, "max_input_file_bytes": 128_000_000,
                                        "_stream_remote_script": True}, self.executor,
             {name: bundle / name for name in record["input_identity"]},
-            engine=arguments["engine"], action="project_workbench_stage"))
+            engine=arguments["engine"], action="project_workbench_stage",
+            contents=record["_prepared_contents"]))
 
     def inspect_dependencies(self, arguments: JsonDict, paths: list[str], allowed_roots: list[str]) -> JsonDict:
         """Hash only explicit remote dependencies selected by an engine profile."""
@@ -468,10 +516,12 @@ class ProjectExecutionRuntime:
                   "scientific_qualification_passed": False}
         if pending_identity:
             result["scheduler_identity"] = pending_identity
-        if arguments.get("include_logs") or arguments.get("include_progress"):
+        if arguments.get("include_logs") or (arguments.get("include_progress") and status != "pending"):
             names = log_names[:4]
+            previous_logs = (record.get("last_observation") or {}).get("logs") or []
+            previous_logs = previous_logs if isinstance(previous_logs, list) else []
             command = build_remote_log_tail_command(workdir=arguments["remote_workdir"],
-                names=names, remote_root=arguments["remote_root"])
+                names=names, remote_root=arguments["remote_root"], previous=previous_logs)
             # Structured JSON log frames exceed the general command runner's
             # 20k-character display tail. The bounded snapshot transport keeps
             # the complete frame for the existing decoder and checksum checks.
@@ -479,9 +529,12 @@ class ProjectExecutionRuntime:
                             and self.snapshot_executor is not None else self.executor)
             execution = log_executor(target=arguments.get("target"), remote_command=command,
                 timeout_seconds=60, tool_id="project-log-tail", side_effect_level="P3_remote_probe")
-            result["logs"] = decode_remote_log_tails(str(execution.get("stdout") or ""), names=names) if (
+            result["logs"] = decode_remote_log_tails(str(execution.get("stdout") or ""), names=names, previous=previous_logs) if (
                 execution.get("status") == "completed" and execution.get("exit_code") == 0
             ) else [{"name": name, "status": "unavailable"} for name in names]
+            if result["logs"] and all(row.get("reused") for row in result["logs"]):
+                result["progress"] = (record.get("last_observation") or {}).get("progress")
+                result["progress_reused"] = result["progress"] is not None
         return result
 
     def collect(self, arguments: JsonDict, names: list[str], *, require_terminal: bool=True) -> JsonDict:
@@ -506,26 +559,20 @@ class ProjectExecutionRuntime:
         remote = str(arguments["remote_workdir"])
         scoped_paths(arguments, remote)
         maximum = int(arguments.get("max_collection_bytes") or 512 * 1024 * 1024)
-        # Discover only the declared allowlist. The canonical manifest protocol
-        # then hashes those exact files before and after their transfer.
-        probe = "\n".join(["set -euo pipefail", self._remote_workdir_guard(arguments),
-            *[f"if test -f {quote_linux(name)} && test ! -L {quote_linux(name)}; then printf '%s\\n' {quote_linux(name)}; fi" for name in names]])
-        discovered = self.executor(target=arguments["target"], remote_command="bash -lc " + quote_linux(probe),
-            timeout_seconds=60, tool_id="project-artifact-list", side_effect_level="P3_remote_probe")
-        if discovered.get("status") != "completed" or discovered.get("exit_code") != 0:
-            return _blocked("artifact_discovery_failed", execution=discovered)
-        present = str(discovered.get("stdout") or "").splitlines()
-        if not present or len(set(present)) != len(present) or any(name not in names for name in present):
-            return _blocked("collected_outputs_missing_or_invalid")
-        manifest = self._manifest(arguments, present, maximum)
+        manifest = self._manifest(arguments, names, maximum, allow_missing=True)
         if isinstance(manifest, dict) and manifest.get("status") == "blocked":
             return manifest
+        present = list(manifest)
+        if not present:
+            return _blocked("collected_outputs_missing_or_invalid")
         artifacts, identity = [], {}
+        failures = []
         context = configured_authorization_context(arguments)
         temp_parent = Path(context["evidence_root"]) / "collection-staging"
         temp_parent.mkdir(exist_ok=True)
         with (project_file_lock(project_files_lock(arguments)),
               tempfile.TemporaryDirectory(prefix="collect-", dir=temp_parent) as temporary):
+            pending = []
             for name, (digest, size) in manifest.items():
                 destination = workdir / name
                 assert_no_reparse_path(project, destination)
@@ -533,33 +580,47 @@ class ProjectExecutionRuntime:
                 if destination.exists() and not reused:
                     return _blocked("collected_output_conflict:" + name)
                 if not reused:
-                    staged = Path(temporary) / name
-                    copied = self.transfer(command=["scp", "--", f"{arguments['target']}:{remote}/{name}", str(staged)],
-                        timeout_seconds=int(arguments.get("timeout_seconds") or 300), workdir=temporary,
-                        expected_outputs=[str(staged)],
-                        tool_id="scp", env_id="remote:" + arguments["target"], side_effect_level="P2_local_file_write")
-                    if copied.get("status") != "completed" or copied.get("exit_code") != 0 or not staged.is_file():
-                        return _blocked("artifact_transfer_failed:" + name, execution=copied)
-                    if file_identity(staged) != {"sha256": digest, "bytes": size}:
-                        return _blocked("artifact_transfer_hash_mismatch:" + name)
+                    pending.append(name)
                 identity[name] = {"sha256": digest, "bytes": size}
                 artifacts.append({"name": name, "local_path": str(destination), "local_sha256": digest,
                                   "remote_sha256": digest, "size": size, "reused": reused})
-            if self._manifest(arguments, present, maximum) != manifest:
+            if pending:
+                paths = [str(Path(temporary) / name) for name in pending]
+                self.transfer(command=["scp", "--",
+                    *[f"{arguments['target']}:{remote}/{name}" for name in pending],
+                    paths[0] if len(paths) == 1 else temporary + "/"],
+                    timeout_seconds=int(arguments.get("timeout_seconds") or 300), workdir=temporary,
+                    expected_outputs=paths, tool_id="scp", env_id="remote:" + arguments["target"],
+                    side_effect_level="P2_local_file_write")
+                for name in pending:
+                    staged = Path(temporary) / name
+                    if not staged.is_file():
+                        failures.append("artifact_transfer_failed:" + name)
+                        identity.pop(name)
+                    elif file_identity(staged) != identity[name]:
+                        failures.append("artifact_transfer_hash_mismatch:" + name)
+                        identity.pop(name)
+            artifacts = [item for item in artifacts if item["name"] in identity]
+            if not identity:
+                return _blocked("artifact_transfer_failed", failures=failures)
+            verified_manifest = {name: manifest[name] for name in identity}
+            if self._manifest(arguments, list(identity), maximum) != verified_manifest:
                 return _blocked("remote_outputs_changed_during_collection")
             workdir.mkdir(parents=True, exist_ok=True)
             for item in artifacts:
                 if not item["reused"]:
                     write_new_bytes(Path(item["local_path"]), (Path(temporary) / item["name"]).read_bytes())
-        return {"status": "collected", "output_identity": identity, "output_origin": "collected",
+        collection_status = "partial" if failures else "completed"
+        return {"status": "partial" if failures else "collected", "output_identity": identity, "output_origin": "collected",
                 "output_collected": True, "integrity_passed": True,
                 "files_written": any(not item["reused"] for item in artifacts),
-                "collection_status": "completed", "collect_executed": True,
-                "artifacts": artifacts, "collection": {"collection_status": "completed", "artifacts": artifacts},
+                "collection_status": collection_status, "collect_executed": True,
+                "blockers": failures, "next_action": "collect" if failures else "analyze",
+                "artifacts": artifacts, "collection": {"collection_status": collection_status, "artifacts": artifacts},
                 "scheduler_terminal_confirmed": bool(require_terminal), "scientific_qualification_passed": False,
                 "remote_collection_observation": RemoteCollectionObservationV1.issue(
                     engine=arguments["engine"], target=arguments["target"], resolved_remote_workdir=remote,
-                    requested_artifacts=[{"name": name, "role": "engine_output"} for name in present],
+                    requested_artifacts=[{"name": name, "role": "engine_output"} for name in identity],
                     artifacts=[{"name": name, "role": "engine_output", "byte_size": item["bytes"],
                                 "local_sha256": item["sha256"], "remote_sha256": item["sha256"]}
                                for name, item in identity.items()],
@@ -570,13 +631,13 @@ class ProjectExecutionRuntime:
             f"path=$(readlink -f -- {quote_linux(arguments['remote_workdir'])})",
             'case "$path" in "$root"/*) ;; *) exit 64;; esac', 'cd -- "$path"'])
 
-    def _manifest(self, arguments: dict[str, Any], names: Any, maximum: Any) -> Any:
-        command = self._remote_workdir_guard(arguments) + "\n" + quote_linux_args(artifact_manifest_command(names, maximum))
+    def _manifest(self, arguments: dict[str, Any], names: Any, maximum: Any, *, allow_missing: bool = False) -> Any:
+        command = self._remote_workdir_guard(arguments) + "\n" + quote_linux_args(artifact_manifest_command(names, maximum, allow_missing=allow_missing))
         result = self.executor(target=arguments["target"], remote_command="bash -lc " + quote_linux("set -euo pipefail\n" + command),
             timeout_seconds=120, tool_id="project-artifact-manifest", side_effect_level="P3_remote_probe")
         if result.get("status") != "completed" or result.get("exit_code") != 0:
             return _blocked("artifact_manifest_unavailable", execution=result)
-        return parse_artifact_manifest(str(result.get("stdout") or ""), filenames=names, max_bytes=maximum)
+        return parse_artifact_manifest(str(result.get("stdout") or ""), filenames=names, max_bytes=maximum, allow_missing=allow_missing)
 
     def analyze(self, arguments: JsonDict, parser: Any) -> JsonDict:
         record = latest_task(arguments) or {}
@@ -584,20 +645,62 @@ class ProjectExecutionRuntime:
         if not identity:
             return _blocked("collected_output_identity_required")
         root = Path(arguments["workdir"])
+        observations = {}
+        contents = {}
+        remaining = min(int(arguments.get("_analysis_byte_budget") or 0), 64 * 1024 * 1024)
+
+        def verified_identity(path: Path) -> JsonDict:
+            nonlocal remaining
+            if 0 <= path.stat().st_size <= remaining:
+                raw = path.read_bytes()
+                contents[path.name] = raw
+                remaining -= len(raw)
+                return {"sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw)}
+            return file_identity(path)
+
         for name, expected in identity.items():
             path = root / name
-            if path.is_symlink() or not path.is_file() or file_identity(path)["sha256"] != expected["sha256"]:
+            observations[name] = file_observation(path)
+            if path.is_symlink() or not path.is_file() or verified_identity(path)["sha256"] != expected["sha256"]:
                 return _blocked("collected_output_identity_changed:" + name)
-        result = parser(root, arguments)
-        for name, expected in identity.items():
-            if file_identity(root / name)["sha256"] != expected["sha256"]:
+        inputs = record.get("input_identity") or {}
+        selected_inputs = arguments.get("_analysis_input_names")
+        if selected_inputs is not None:
+            inputs = {name: expected for name, expected in inputs.items() if name in selected_inputs}
+        for name, expected in inputs.items():
+            path = root / name
+            observations[name] = file_observation(path)
+            if path.is_symlink() or verified_identity(path)["sha256"] != expected["sha256"]:
+                return _blocked("analysis_input_identity_changed:" + name)
+        # Include all effective options, not just the parser's visible defaults.
+        # Request/run bookkeeping cannot affect numerical analysis identity.
+        options = {key: value for key, value in arguments.items() if not key.startswith("_")
+                   and key not in {"execute", "dry_run", "run_id", "observed_at", "timeout_seconds",
+                                   "background_monitor", "codex_thread_id", "receipt_detail",
+                                   "project_lease_path", "lease_id", "authorization_ticket_path",
+                                   "resources", "target", "remote_root", "remote_workdir"}}
+        signature = _signature({"outputs": identity, "inputs": inputs, "options": options,
+                                "analysis_contract": "native-analysis-reuse.v1"})
+        prior = (record.get("operation_results") or {}).get("analyze") or {}
+        reused = prior.get("analysis_signature") == signature and prior.get("output_parsed") is True
+        result = deepcopy(prior) if reused else parser(root, {**arguments, "_analysis_bytes": contents})
+        for name, observed in observations.items():
+            # Content was hashed above. Device/inode/ctime/mtime/size/mode
+            # detect replacement, truncate, rewrite and restoration during
+            # parsing without a second whole-file hash. This is not an mtime
+            # cache: every separate request verifies the actual content.
+            if file_observation(root / name) != observed:
                 return _blocked("output_changed_during_analysis:" + name)
         parser_contract = result.get("parser_contract") or "project-engine-analysis.v1"
-        return {**result, "output_identity": identity, "output_origin": record.get("output_origin"),
+        return compact_analysis_payload({**result, "output_identity": identity, "output_origin": record.get("output_origin"),
                 "output_collected": True, "integrity_passed": True,
                 "parser_contract": parser_contract,
-                "analysis_id": "analysis." + _signature({"outputs": identity, "parser": parser_contract}),
-                "scientific_qualification_passed": False, "publication_ready": False}
+                "analysis_method_version": arguments.get("analysis_method_version"),
+                "analysis_runtime_versions": arguments.get("analysis_runtime_versions") or {},
+                "parser_parameters": arguments.get("parser_parameters") or {},
+                "analysis_id": "analysis." + signature, "analysis_signature": signature,
+                "analysis_reused": reused,
+                "scientific_qualification_passed": False, "publication_ready": False})
 
 
 def scheduler_resources(row: JsonDict) -> JsonDict:

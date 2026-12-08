@@ -44,7 +44,6 @@ env_vars = [
 [mcp_servers.chem-compute.env]
 CHEM_COMPUTE_EVIDENCE_ROOT = "/Users/yangz/Chem_Compute/evidence"
 CHEM_COMPUTE_EXECUTION_MODE = "assist"
-CHEM_COMPUTE_TOOL_PROFILE = "daily"
 ```
 
 结构来源的密钥只通过 MCP 进程环境变量读取，不会从聊天内容、项目文件或
@@ -69,7 +68,9 @@ Materials Project 查询没有配置 `CHEM_COMPUTE_MATERIALS_PROJECT_API_KEY` �
 COD 公开 CIF 和 JARVIS-DFT 的公开 `JVASP-*` CIF 不需要密钥；NOMAD 公共记录通常可不配置 token，需要授权的记录才使用
 `CHEM_COMPUTE_NOMAD_ACCESS_TOKEN`。修改配置后重启 Codex。
 
-`CHEM_COMPUTE_TOOL_PROFILE = "daily"` 只向 Codex 暴露 12 个日常工具（准备、提交、查进度、回收、分析、取消和后台监控等），其余工具仍可通过 `chem_compute_call_tool` 调用；不设置或设为 `full` 时暴露全部 50 个。
+所有已注册工具使用同一目录，无须选择工具档位。先用 `chem_compute_list_servers` 或 `chem_compute_list_tools` 按引擎、阶段取得简短索引，选中工具后取得完整 schema，再通过 `chem_compute_call_tool` 或项目入口调用。旧 `CHEM_COMPUTE_TOOL_PROFILE=daily/full` 配置兼容保留，但不再影响工具集合、发现或调用。
+
+科学图通过 `visualization` 域的 `visualization_scientific_plot` 使用共享文档：`from_result` 复用已分析的 Gaussian/ORCA IR，`from_figure` 复用已有工作台图表；`load/save` 编辑数据、样式、标注与叠加，保存已有文件时传 `base_sha256`；`process` 调用同一 IR 展宽实现；`preview/export` 无界面生成预览或 600 DPI PNG、矢量 PDF。文档采用项目现有文件版本机制，可从工作台文件编辑器修改，也可由 Agent 经 MCP 接续。页面、字体与线宽使用物理单位，不依赖应用壳。项目分析的默认回执省略长数组；完整结果通过回执的 `details_call` 或 `receipt_detail=full` 取得。
 
 远端调用时传入项目的 `remote_root`（例如 `/home/<user>/yzw/<project>`）即可，不再必须设置全局 `CHEM_REMOTE_PROJECT_ROOT`。历史授权运维 smoke 记录覆盖了若干具体路径：Gaussian H2 单点 job `41242`/`41300`（`TEST-0580`/`TEST-0682`）、VASP Si 弛豫 job `41249`（`TEST-0583`），以及 GROMACS 2022.2 的 10-step toy Argon job `41305`（`TEST-0683`）。这些记录证明对应历史版本和限定任务的执行、解析或基础 gate 检查，不证明所有引擎的准备、提交、观察、收回、分析和取消流程均已端到端通过，也不证明当前源码/安装副本一致、生产就绪或科学结论成立。归档命令、job、产物摘要和限制可从历史 `docs/execution/TEST_EVIDENCE.md` 与 `COMPUTE_RUN_REGISTRY.md` 查阅：`git show eb10183a11994178a0d5081a563a51277fc35806:docs/execution/TEST_EVIDENCE.md`（`TEST-0580`/`TEST-0583`）及 `git show b64f86291317ce048af63bca96cacf540f8cfe10:docs/execution/TEST_EVIDENCE.md`（`TEST-0682`/`TEST-0683`）；同两个 commit 的 `docs/execution/COMPUTE_RUN_REGISTRY.md` 保存对应运行登记。
 

@@ -26,7 +26,11 @@ from cluster_jobsub import (
     resolve_jobsub_profile,
 )
 from daily_execution import active_queue_guard as _active_queue_guard
-from daily_execution import resolve_partition_walltime, submit_daily_script
+from daily_execution import (
+    resolve_partition_walltime,
+    submission_receipt_owned_by_caller,
+    submit_daily_script,
+)
 
 from servers import vasp
 from servers.authorization import (
@@ -1055,7 +1059,7 @@ def _execute_daily_submission(request, result, arguments, script, hashes, protec
             result.update({"status": "blocked", "can_submit": False})
             return result
     execution_record_args = None
-    if checked.get("project_lease_path"):
+    if checked.get("project_lease_path") and not submission_receipt_owned_by_caller(checked):
         execution_record_args = {
             "project_lease_path": authorization.get("lease_path"),
             "lease_id": authorization.get("lease_id"),

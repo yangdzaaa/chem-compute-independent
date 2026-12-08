@@ -175,7 +175,8 @@ def test_current_controller_activity_overrides_old_accounting_terminal(
     )
 
     assert result["jobs"]["lookup_by_job"]["123"]["JobState"] == "RUNNING"
-    assert result["jobs"]["accounting_by_job"]["123"]["JobState"] == "PREEMPTED"
+    assert result["jobs"]["accounting_by_job"]["123"] is None
+    assert result["sources"][1]["status"] == "not_required"
 
 
 def test_array_parent_metadata_is_rejected_without_querying_accounting(
@@ -334,7 +335,7 @@ def test_queries_only_requested_job_with_wide_accounting_fields(
         del side_effect_level
         calls.append((tool_id, command))
         stdout = (
-            scontrol_row("123", "RUNNING")
+            scontrol_row("123", "COMPLETED")
             if tool_id == "slurm-scontrol:123"
             else SACCT_HEADER + "\n" + sacct_row("123", "RUNNING")
         )

@@ -17,7 +17,26 @@ MAIN_PYTHON = str(B_DRIVE_MAIN_PYTHON)
 
 
 def tools() -> list[ToolSpec]:
+    from chem_compute_core.scientific_plot import ScientificPlot, SpectrumProcessing
+
+    document_schema = ScientificPlot.model_json_schema()
+    definitions = document_schema.pop("$defs", {})
+    plot_schema = object_schema({
+        "operation": {"type": "string", "enum": ["validate", "from_result", "from_figure", "load", "save", "process", "preview", "export"]},
+        "project_root": {"type": "string"}, "path": {"type": "string"},
+        "task_id": {"type": "string"}, "figure_id": {"type": "string"},
+        "document": document_schema, "base_sha256": {"type": "string"},
+        "dataset_id": {"type": "string"}, "processing": SpectrumProcessing.model_json_schema(),
+        "output_stem": {"type": "string"},
+    }, required=["operation"])
+    plot_schema["$defs"] = definitions
     return [
+        ToolSpec(name="visualization_scientific_plot",
+            description=("Create, edit, overlay, reopen and export a portable scientific figure document. "
+                "from_result reuses an existing Gaussian/ORCA IR analysis; from_figure reuses a workbench figure. "
+                "save uses base_sha256 for existing files; process uses the existing IR kernel. "
+                "preview exports a PNG; export writes 600 DPI PNG and vector PDF with physical styles and source references."),
+            input_schema=plot_schema, handler=visualization_scientific_plot),
         ToolSpec(
             name="visualization_profile",
             description="Return audited visualization and rendering helpers.",
@@ -66,6 +85,58 @@ def tools() -> list[ToolSpec]:
             handler=visualization_vesta_entrypoint,
         ),
     ]
+
+
+def visualization_scientific_plot(arguments: JsonDict) -> JsonDict:
+    from chem_compute_core.scientific_plot import ScientificPlot, SpectrumProcessing
+    from chem_compute_ops.project_application import ProjectApplication
+    from chem_compute_ops.project_file_store import ProjectFileStore
+    from chem_compute_ops.project_plots import ProjectPlotService, plot_from_figure
+    from chem_compute_ops.workbench_projection_models import WorkbenchFigure
+    from chem_compute_ops.workbench_projection_store import workbench_projection_path
+
+    try:
+        operation = arguments["operation"]
+        if operation == "validate":
+            document = ScientificPlot.model_validate(arguments["document"])
+            return {"status": "valid", "figure_identity": document.identity()}
+        application = ProjectApplication(arguments["project_root"])
+        files = ProjectFileStore(application.project_root, application.authority_context["evidence_root"],
+            durable_store=application.durable_store, protection_snapshot=application.protection_snapshot)
+        plots = ProjectPlotService(files)
+        path = arguments.get("path")
+        if operation == "from_result":
+            record = application.task(arguments["task_id"]) or {}
+            result = (record.get("operation_results") or {}).get("analyze") or {}
+            document = plots.from_result({**result, "analysis_id": record.get("analysis_id"),
+                "calculation_id": record.get("calculation_id")}, task_id=arguments["task_id"],
+                engine=(record.get("context") or {}).get("engine", "unknown"))
+        elif operation == "from_figure":
+            projection_path = workbench_projection_path(application.project_root).relative_to(application.project_root).as_posix()
+            projection = files.get(projection_path, format="json")["content"]
+            raw = next((item for item in projection.get("figures", []) if item["figure_id"] == arguments["figure_id"]), None)
+            if raw is None:
+                raise ValueError("project_figure_not_found")
+            document = plot_from_figure(WorkbenchFigure.model_validate(raw))
+        elif operation in {"load", "process", "preview", "export"}:
+            document, revision = plots.load(path)
+            if operation == "load":
+                return {"status": "ok", "path": path, "sha256": revision,
+                        "document": document.model_dump(mode="json")}
+            if operation == "process":
+                document = plots.process(document, arguments["dataset_id"], SpectrumProcessing.model_validate(arguments["processing"]))
+                return {"status": "saved", **plots.save(path, document, base_sha256=revision)}
+            stem = arguments.get("output_stem") or str(Path(path).with_suffix("")) + "." + document.identity()[:12]
+            return {"status": "exported", **plots.export(document, output_stem=stem, preview=operation == "preview")}
+        elif operation == "save":
+            document = ScientificPlot.model_validate(arguments["document"])
+        else:
+            raise ValueError("unknown_scientific_plot_operation")
+        if path:
+            return {"status": "saved", **plots.save(path, document, base_sha256=arguments.get("base_sha256"))}
+        return {"status": "ok", "document": document.model_dump(mode="json"), "figure_identity": document.identity()}
+    except (ValueError, OSError, KeyError, TypeError) as exc:
+        return {"status": "blocked", "blockers": [str(exc)]}
 
 
 def visualization_profile(_arguments: JsonDict) -> JsonDict:

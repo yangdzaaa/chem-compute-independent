@@ -20,7 +20,6 @@ from mcp_identity import runtime_server_version as runtime_server_version
 from mcp_profiles import MCP_DISCOVERY_DETAILS as MCP_DISCOVERY_DETAILS
 from mcp_profiles import MCP_DISCOVERY_STAGE_TOOLS as MCP_DISCOVERY_STAGE_TOOLS
 from mcp_profiles import SERVER_CHOICES as SERVER_CHOICES
-from mcp_profiles import compute_tool_profile as compute_tool_profile
 from mcp_results import canonical_mcp_error as canonical_mcp_error
 from mcp_schemas import _mcp_discovery_detail as _mcp_discovery_detail
 from mcp_schemas import mcp_tool_discovery_row as mcp_tool_discovery_row
@@ -115,16 +114,20 @@ _MCP_DISCOVERY_CACHE_LOCK = Lock()
 
 
 @lru_cache(maxsize=64)
+def _mcp_discovery_catalog(server: str, catalog: Callable) -> dict:
+    return catalog(server)
+
+
+@lru_cache(maxsize=64)
 def _mcp_discovery_view(
     server: str,
     mode: ExecutionMode,
-    profile: str,
     stage: str | None,
     requested_tool: str | None,
     detail: str,
     catalog: Callable,
 ) -> _MCPDiscoveryView:
-    available_tools = catalog(server)
+    available_tools = _mcp_discovery_catalog(server, catalog)
     available_names = tuple(sorted(available_tools))
     selected_names = available_names
     canonical_tool = None
@@ -142,11 +145,11 @@ def _mcp_discovery_view(
         for name in selected_names
     ]
     rows_json = json.dumps(rows, ensure_ascii=False, separators=(",", ":"))
-    # The discovery schema varies with execution mode and the exposed tool
-    # profile. Project leases constrain invocation, not schema visibility.
+    # Legacy tool profiles do not change the effective catalog or its identity.
+    # Project leases constrain invocation, not schema visibility.
     selection = json.dumps(
         [
-            runtime_server_version(), server, profile, mode.value, canonical_tool, stage, detail,
+            runtime_server_version(), server, mode.value, canonical_tool, stage, detail,
             available_names,
         ]
     )
@@ -215,8 +218,12 @@ def chem_compute_list_tools(arguments: JsonDict, *, catalog: Callable) -> JsonDi
     with _MCP_DISCOVERY_CACHE_LOCK:
         if refresh:
             _mcp_discovery_view.cache_clear()
+            _mcp_discovery_catalog.cache_clear()
+        if requested_tool is not None:
+            requested_tool = normalize_tool_call_name(
+                server, requested_tool, _mcp_discovery_catalog(server, catalog))
         view = _mcp_discovery_view(
-            server, execution_mode, compute_tool_profile(), stage, requested_tool, detail, catalog
+            server, execution_mode, stage, requested_tool, detail, catalog
         )
     result["available_tool_count"] = len(view.available_names)
     if view.schema_version is None:

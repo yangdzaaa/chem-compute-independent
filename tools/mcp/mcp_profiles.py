@@ -1,4 +1,4 @@
-"""Published MCP servers, profiles and discovery selections."""
+"""Published MCP servers and discovery selections."""
 from __future__ import annotations
 
 import os
@@ -182,50 +182,13 @@ MCP_DISCOVERY_STAGE_TOOLS = {
         "ml_train_evaluate_predictions", "ml_train_validate_ranking",
         "mlip_compare_model_agreement", "mlip_collect_batch_results",
         "vasp_real_adsorption_qualify",
+        "visualization_scientific_plot",
     }),
 }
 
 
-DAILY_COMPUTE_TOOL_NAMES = frozenset(
-    {
-        "chem_compute_list_servers",
-        "chem_compute_list_tools",
-        "chem_compute_call_tool",
-        "chem_compute_mp_status",
-        "chem_compute_mp_search",
-        "chem_compute_mp_fetch",
-        "chem_compute_mp_fetch_many",
-        "chem_compute_mp_fetch_all",
-        "chem_compute_mp_get_phase_diagram_from_elements",
-        "chem_compute_project_prepare",
-        "chem_compute_project_structure_screen",
-        "chem_compute_project_submit",
-        "chem_compute_project_status",
-        "chem_compute_project_collect",
-        "chem_compute_project_analyze",
-        "chem_compute_project_vasp_assess",
-        "chem_compute_project_adopt",
-        "chem_compute_project_recover",
-        "chem_compute_project_reconcile",
-        "chem_compute_project_cancel",
-        "chem_compute_project_adjust_queue",
-        "chem_compute_project_route",
-        "chem_compute_project_workflow",
-        "chem_compute_project_batch",
-        "chem_compute_project_tasks",
-        "chem_compute_project_rebuild_projection",
-        "chem_compute_real_run_record",
-        "chem_compute_real_run_qualify",
-        "chem_compute_research_orchestrate",
-        "chem_compute_research_list_plans",
-        "chem_compute_research_replan",
-        "chem_compute_research_continue",
-        "chem_compute_background_monitor",
-    }
-)
-
-
 def compute_tool_profile() -> str:
+    """Read legacy configuration for compatibility; never select tools with it."""
     profile = (os.environ.get("CHEM_COMPUTE_TOOL_PROFILE") or "full").strip().lower()
     return profile if profile in {"full", "daily"} else "full"
 

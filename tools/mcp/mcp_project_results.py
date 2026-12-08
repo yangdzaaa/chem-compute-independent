@@ -1,9 +1,10 @@
 """Project collection and analysis actions over retained original sources."""
 from __future__ import annotations
 
-from functools import partial
+from functools import partial, wraps
 from pathlib import Path
 
+from chem_compute_ops.task_record_storage import project_result_receipt
 from chem_mcp_shared import JsonDict
 from mcp_lifecycle_collect import chem_compute_real_run_collect as chem_compute_real_run_collect
 from mcp_md_collection import (
@@ -35,6 +36,15 @@ def _project_facade_collect_gromacs_artifacts(
     return implementation__project_facade_collect_gromacs_artifacts(delegated, arguments=arguments, project_root=project_root, local_dir=local_dir, remote_workdir=remote_workdir, checksum_tool=remote_checksum, download=remote_transfer_get)
 
 
+def _result_receipt(handler):
+    @wraps(handler)
+    def call(arguments):
+        result = handler(arguments)
+        return result if arguments.get("receipt_detail") == "full" else project_result_receipt(result)
+    return call
+
+
+@_result_receipt
 def chem_compute_project_collect(arguments: JsonDict) -> JsonDict:
     """Collect project outputs, optionally parsing the verified bytes in the same call."""
 
@@ -55,6 +65,7 @@ def _project_facade_collect(arguments: JsonDict) -> JsonDict:
     return implementation__project_facade_collect(arguments, engine_call=_project_facade_engine_call, native_application=_shared_project_application_result, legacy_collect=chem_compute_real_run_collect, checksum_tool=remote_checksum, download=remote_transfer_get, resolve_source=resolve_remote_transfer_source)
 
 
+@_result_receipt
 @project_authorization_call
 @partial(project_task_call, action_name="analyze")
 def chem_compute_project_analyze(arguments: JsonDict) -> JsonDict:

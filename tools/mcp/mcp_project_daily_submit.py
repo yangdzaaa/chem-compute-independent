@@ -67,7 +67,8 @@ def _project_facade_daily_submit(
     }
     ticket: JsonDict | None = None
     project_authorization: JsonDict | None = None
-    run_id = "daily." + uuid.uuid4().hex
+    run_id = str(arguments.get("run_id") or "daily." + uuid.uuid4().hex)
+    daily_arguments["run_id"] = run_id
     record_args: JsonDict = {}
     if arguments.get("execute") is True:
         legacy_ticket = optional_string(arguments.get("authorization_ticket_path"))
@@ -110,6 +111,9 @@ def _project_facade_daily_submit(
                 "result_summary": f"{runtime_server_version()} task={task_id} workdir={remote_workdir}",
             }
             started = record_project_execution({**record_args, "event": "started", "status": "started"})
+            daily_arguments["_submission_receipt_owner"] = {
+                key: daily_arguments.get(key) for key in (
+                    "run_id", "project_lease_path", "target", "engine", "workdir", "resources")}
         else:
             ticket = {
                 "status": "authorized",
@@ -151,7 +155,7 @@ def _project_facade_daily_submit(
             "exception_type": type(exc).__name__,
             "retry_permitted": False,
         }
-    if project_authorization is not None:
+    if project_authorization is not None and not result.get("execution_record"):
         try:
             result["execution_record"] = record_project_execution(
                 {

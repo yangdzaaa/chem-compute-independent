@@ -137,7 +137,7 @@ def _base_task_record(action: Any, arguments: dict[str, Any], result: dict[str, 
         ),
         "input_identity": identity,
     }
-    for key in ("operation_results", "supplements", "last_observation", "last_queried_at_ns"):
+    for key in ("operation_results", "supplements", "last_observation", "last_observation_attempt", "last_queried_at_ns"):
         if key in previous:
             record[key] = deepcopy(previous[key])
     for key in ("source_input_identity", "check_id", "scheduler_identity", "scheduler_resources"):
@@ -338,6 +338,7 @@ def _analysis_values(record: Any, previous: Any, result: dict[str, Any], *, acti
             "origin": record["output_origin"],
             "parser": record["parser_contract"],
             "options": record["parser_parameters"],
+            **({"native_signature": result["analysis_signature"]} if result.get("analysis_signature") else {}),
         }
         record["analysis_id"] = (
             "analysis."
@@ -347,7 +348,9 @@ def _analysis_values(record: Any, previous: Any, result: dict[str, Any], *, acti
         )
     elif (
         action in {"collect", "analyze"} or "intermediate_observation_status" in result
-    ) and "output_identity" in result:
+    ) and "output_identity" in result and (
+        action != "collect" or result["output_identity"] != previous.get("output_identity")
+    ):
         # Collected bytes without a successful parser cannot inherit an older analysis.
         record["analysis_id"] = None
 
@@ -417,7 +420,26 @@ def _history_values(record: Any, previous: Any, arguments: dict[str, Any], resul
     meaningful = meaningful_task_change(previous, record, result)
     if action in {"status", "reconcile"}:
         record["last_queried_at_ns"] = time.time_ns()
-        record["last_observation"] = deepcopy(result)
+        fields = {"status", "scheduler", "scheduler_states", "scheduler_resources", "job_ids",
+                  "scheduler_terminal_confirmed", "scheduler_identity_verified", "submission_uncertain",
+                  "observed_at", "logs", "progress", "blockers", "warnings", "failure_diagnosis",
+                  "scientific_qualification_passed", "parser_contract", "analysis_id"}
+        observation = {key: deepcopy(value) for key, value in result.items() if key in fields}
+        failed = result.get("status") in {"unknown", "blocked", "error"}
+        record["last_observation_attempt"] = {"observed_at": result.get("observed_at"),
+            "status": result.get("status"), "blockers": result.get("blockers") or [],
+            "diagnostics": [{"source_id": source.get("source_id"), **(source.get("error") or {})}
+                            for source in (result.get("scheduler") or {}).get("sources", [])
+                            if source.get("error")]}
+        if not failed or not previous.get("last_observation"):
+            record["last_observation"] = observation
+        if result.get("analysis_result"):
+            from chem_compute_ops.task_record_storage import compact_analysis_payload
+
+            record.setdefault("operation_results", {})["status_analysis"] = compact_analysis_payload({
+                key: value for key, value in result.items() if key in {
+                    "analysis_result", "analysis_id", "output_identity", "parser_contract"}})
+            record["last_observation"]["analysis_ref"] = "#/operation_results/status_analysis"
     else:
         record["operation_results"] = {
             **previous.get("operation_results", {}), action: deepcopy({

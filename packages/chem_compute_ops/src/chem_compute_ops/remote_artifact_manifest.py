@@ -48,7 +48,8 @@ def collect(name, remaining):
     return {"filename": name, "sha256": digest.hexdigest(), "byte_size": size}
 
 budget = int(sys.argv[1])
-names = sys.argv[2:]
+allow_missing = sys.argv[2:3] == ["--allow-missing"]
+names = sys.argv[3:] if allow_missing else sys.argv[2:]
 if (budget < 0 or not names or len(names) != len(set(names))
         or any(n in ("", ".", "..") or "/" in n
                or any(c in n for c in "\\r\\n\\0") for n in names)):
@@ -56,7 +57,12 @@ if (budget < 0 or not names or len(names) != len(set(names))
 artifacts = []
 remaining = budget
 for name in names:
-    item = collect(name, remaining)
+    try:
+        item = collect(name, remaining)
+    except FileNotFoundError:
+        if allow_missing:
+            continue
+        raise
     artifacts.append(item)
     remaining -= item["byte_size"]
 print(json.dumps({"schema_version": "chem.compute.remote-artifact-manifest.v1",
@@ -81,12 +87,13 @@ def validate_manifest_request(filenames: list[str], max_bytes: int) -> None:
         raise ValueError("collection requires unique safe declared filenames")
 
 
-def artifact_manifest_command(filenames: list[str], max_bytes: int) -> list[str]:
+def artifact_manifest_command(filenames: list[str], max_bytes: int, *, allow_missing: bool = False) -> list[str]:
     return [
         "python3",
         "-c",
         "exec(" + repr(_READ_MANIFEST_PROGRAM) + ")",
         str(max_bytes),
+        *(["--allow-missing"] if allow_missing else []),
         *filenames,
     ]
 
@@ -105,7 +112,7 @@ def _reject_constant(value: str) -> None:
 
 
 def parse_artifact_manifest(
-    stdout: str, *, filenames: list[str], max_bytes: int
+    stdout: str, *, filenames: list[str], max_bytes: int, allow_missing: bool = False
 ) -> dict[str, tuple[str, int]]:
     validate_manifest_request(filenames, max_bytes)
     try:
@@ -119,7 +126,7 @@ def parse_artifact_manifest(
         or set(payload) != {"schema_version", "artifacts"}
         or payload["schema_version"] != ARTIFACT_MANIFEST_VERSION
         or not isinstance(payload["artifacts"], list)
-        or len(payload["artifacts"]) != len(filenames)
+        or (not allow_missing and len(payload["artifacts"]) != len(filenames))
     ):
         raise ValueError("collection manifest version or coverage is invalid")
     found: dict[str, tuple[str, int]] = {}
@@ -138,6 +145,6 @@ def parse_artifact_manifest(
         ):
             raise ValueError("collection manifest identity, hash or size is invalid")
         found[name] = (digest, size)
-    if set(found) != set(filenames) or sum(size for _, size in found.values()) > max_bytes:
+    if (not allow_missing and set(found) != set(filenames)) or sum(size for _, size in found.values()) > max_bytes:
         raise ValueError("collection manifest coverage or byte budget is invalid")
     return found

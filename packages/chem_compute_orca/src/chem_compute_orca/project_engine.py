@@ -33,6 +33,9 @@ def memory_mb(value: str) -> int:
 class OrcaProjectEngine(NativeProjectEngine):
     engine_id = "orca"
     adapter_version = "chem.compute.orca.native-project.v1"
+    analysis_version = PARSER_CONTRACT
+    analysis_reads_bytes = True
+    analysis_input_files = None
     capabilities: ClassVar[dict[str, Any]] = {
         "input_mode": "existing_inp_cartesian_xyz_or_xyzfile",
         "supported_task_families": ["single_point", "optimization", "frequency", "opt_freq"],
@@ -245,11 +248,17 @@ class OrcaProjectEngine(NativeProjectEngine):
 
     def parse(self, workdir: Path, arguments: dict[str, Any]) -> dict[str, Any]:
         name = self.output_names(arguments)[0]
-        parsed = parse_output(workdir / name)
-        audit = audit_input((workdir / Path(arguments["input_file"]).name).read_text())
-        parsed["quality"] = assess_output(parsed, audit)
+        contents = arguments.get("_analysis_bytes") or {}
+
+        def read(path):
+            return contents[path.name] if path.name in contents else path.read_bytes()
+
+        parsed = parse_output(workdir / name, raw=contents.get(name))
         input_path = workdir / Path(arguments["input_file"]).name
-        container = inspect_input(input_path.read_text())
+        input_text = read(input_path).decode("utf-8")
+        audit = audit_input(input_text)
+        parsed["quality"] = assess_output(parsed, audit)
+        container = inspect_input(input_text)
         match = container["geometry_match"]
         geometry_path = (
             workdir / container["dependencies"][0]
@@ -257,7 +266,7 @@ class OrcaProjectEngine(NativeProjectEngine):
             else input_path
         )
         geometry = OrcaWorkbenchAdapter().read_structure(
-            geometry_path.name, geometry_path.read_bytes()
+            geometry_path.name, read(geometry_path)
         )
         binding = input_binding(parsed, audit, geometry)
         parsed["input_binding"] = binding

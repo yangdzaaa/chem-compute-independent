@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import importlib
+import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -48,6 +50,31 @@ def test_monitor_script_bounds_sources_and_reads_structures_before_accounting():
     assert "timeout --kill-after=1s 5.000s" in script
     assert "monitor_source_timeout" in script
     assert script.index("POSCAR") < script.index("sacct -j")
+
+
+def test_adaptive_pending_sample_skips_accounting_nodes_and_scientific_files(tmp_path):
+    monitor = importlib.import_module("servers.remote_monitor_snapshot")
+    counts = tmp_path / "calls"
+    fixture = (
+        'squeue() { echo squeue >> "$CHEM_SAMPLE_CALLS"; }\n'
+        'scontrol() { echo scontrol >> "$CHEM_SAMPLE_CALLS"; echo "JobId=123 JobState=PENDING WorkDir=/test/run"; }\n'
+        'sacct() { echo sacct >> "$CHEM_SAMPLE_CALLS"; }\n'
+        'sinfo() { echo sinfo >> "$CHEM_SAMPLE_CALLS"; }\n'
+        'export -f squeue scontrol sacct sinfo\n'
+    )
+    script = monitor.build_remote_vasp_monitor_snapshot_script(
+        ["123"], ["/test/run"], 8, adaptive_sampling=True, include_convergence_evidence=True)
+    completed = subprocess.run(["bash", "-c", fixture + script], capture_output=True,
+        text=True, check=True, timeout=10, env={**os.environ, "CHEM_SAMPLE_CALLS": str(counts)})
+    frames = {frame["source_id"]: frame for frame in monitor.parse_remote_vasp_monitor_frames(completed.stdout)}
+    assert counts.read_text().splitlines() == ["squeue", "scontrol"]
+    for name in ("sacct:123", "nodes", "partitions", "progress:/test/run", "images:/test/run", "convergence:/test/run"):
+        assert frames[name]["status"] == "not_applicable"
+        assert not monitor._source_observation(frames[name]).required
+    report = os.environ.get("CHEM_COMPUTE_SAMPLING_REPORT")
+    if report:
+        Path(report).write_text(json.dumps({"commands": counts.read_text().splitlines(),
+                                           "reply_bytes": len(completed.stdout.encode())}))
 
 
 def test_monitor_script_skips_remaining_accounting_after_connection_refused():

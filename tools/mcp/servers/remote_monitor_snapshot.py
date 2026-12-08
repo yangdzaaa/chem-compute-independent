@@ -500,6 +500,7 @@ def _remote_vasp_monitor_snapshot(arguments: JsonDict) -> JsonDict:
                         include_structure_files=include_structure_files,
                         include_convergence_evidence=include_convergence_evidence,
                         include_shared_sources=batch_index == 0,
+                        adaptive_sampling=arguments.get("_adaptive_sampling") is True,
                         source_timeout_seconds=min(5, remaining),
                     )
                 ),
@@ -891,6 +892,7 @@ def build_remote_vasp_monitor_snapshot_script(
     include_structure_files: bool = False,
     include_convergence_evidence: bool = False,
     include_shared_sources: bool = True,
+    adaptive_sampling: bool = False,
     source_timeout_seconds: float = 5,
 ) -> str:
     from servers import remote_cluster as cluster
@@ -918,6 +920,13 @@ def build_remote_vasp_monitor_snapshot_script(
     ]
     if not include_shared_sources:
         shared_commands = []
+    elif adaptive_sampling:
+        shared_commands = [
+            _emit_command("queue", "", "monitor_queue_command_failed",
+                "squeue --jobs=" + quote_linux(",".join(job_ids))
+                + " -h -o '%i|%P|%j|%u|%T|%M|%D|%R|%Z'"),
+            "emit_monitor_skip nodes ''", "emit_monitor_skip partitions ''",
+        ] if job_ids else ["emit_monitor_skip queue ''", "emit_monitor_skip nodes ''", "emit_monitor_skip partitions ''"]
     # Preserve task files before a slow or large scheduler observation can use
     # the shared deadline. Frames remain sequential, so their bytes cannot mix.
     commands = []
@@ -941,7 +950,17 @@ def build_remote_vasp_monitor_snapshot_script(
                 ),
             ]
         )
+        if adaptive_sampling:
+            controller, accounting = job_commands[-2:]
+            job_commands[-2:] = [controller,
+                "monitor_active=0; "
+                'if [[ " $payload " =~ [[:space:]]JobState=(PENDING|RUNNING|CONFIGURING|COMPLETING)[[:space:]] ]]; then '
+                'monitor_active=1; if [[ " $payload " == *" JobState=PENDING "* '
+                '&& " $payload " =~ [[:space:]]WorkDir=([^[:space:]]+) ]]; then '
+                'pending_workdirs+=("${BASH_REMATCH[1]}"); fi; fi',
+                f"if (( monitor_active )); then emit_monitor_skip sacct {quote_linux(job_id)}; else {accounting}; fi"]
     for workdir in workdirs:
+        start = len(commands)
         if include_structure_files:
             commands.append(_guarded_structure_file_frames_script(workdir))
         commands.append(
@@ -992,15 +1011,23 @@ def build_remote_vasp_monitor_snapshot_script(
                 "fi",
             ])
             commands.append(_emit_command("convergence", workdir, "convergence_evidence_unavailable", command))
-    commands.extend(shared_commands)
-    commands.extend(job_commands)
+        if adaptive_sampling:
+            commands[start:] = [f"if monitor_workdir_pending {quote_linux(workdir)}; then",
+                f"emit_monitor_skip progress {quote_linux(workdir)}",
+                f"emit_monitor_skip images {quote_linux(workdir)}",
+                *([f"emit_monitor_skip convergence {quote_linux(workdir)}"] if include_convergence_evidence else []),
+                "else", *commands[start:], "fi"]
+    commands = [*shared_commands, *job_commands, *commands] if adaptive_sampling else [*commands, *shared_commands, *job_commands]
     return "\n".join(
         [
             "set +e",
             "export LC_ALL=C",
             f"accounting_unavailable_pattern={quote_linux(SLURM_ACCOUNTING_UNAVAILABLE_PATTERN)}",
             "accounting_unavailable=0",
+            "pending_workdirs=()",
+            'monitor_workdir_pending() { local item; for item in "${pending_workdirs[@]}"; do [[ "$item" != "$1" ]] || return 0; done; return 1; }',
             "hex_text() { printf '%s' \"$1\" | od -An -v -tx1 | tr -d ' \\n'; }",
+            "emit_monitor_skip() { printf '__CHEM_MONITOR_FRAME__|v1|%s|%s|not_applicable||||0\\n\\n' \"$1\" \"$(hex_text \"$2\")\"; }",
             "emit_monitor_frame() {",
             "  source=$1; key=$2; failure_class=$3; shift 3",
             "  started=$(date -u +%Y-%m-%dT%H:%M:%SZ)",
@@ -1383,7 +1410,7 @@ def _source_observation(frame: JsonDict) -> MonitorSourceObservation:
     return MonitorSourceObservation(
         source_id=str(frame["source_id"]),
         kind=SOURCE_KINDS[str(frame["source"])],
-        required=str(frame["source"]) not in {"log", "images", "parser_file", "image_file", "convergence"},
+        required=status != MonitorSourceStatus.NOT_APPLICABLE and str(frame["source"]) not in {"log", "images", "parser_file", "image_file", "convergence"},
         status=status,
         raw_started_at=frame.get("raw_started_at"),
         raw_completed_at=frame.get("raw_completed_at"),

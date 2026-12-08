@@ -13,7 +13,11 @@ from chem_compute_gaussian.daily_inputs import _input_checks as _input_checks
 from chem_compute_gaussian.daily_inputs import _memory_mb as _memory_mb
 from chem_compute_ops.project_authorization_scope import is_unlimited_slurm_time
 from chem_mcp_shared import JsonDict, fetch_remote_file_snapshot, run_remote_process
-from daily_execution import resolve_partition_walltime, submit_daily_script
+from daily_execution import (
+    resolve_partition_walltime,
+    submission_receipt_owned_by_caller,
+    submit_daily_script,
+)
 
 from servers import gaussian, remote_cluster
 from servers.authorization import (
@@ -238,7 +242,7 @@ def daily_gaussian_submit(arguments: JsonDict) -> JsonDict:
                 blockers.extend(authorization.get("blockers") or ["project_lease_required"])
                 result.update({"status": "BLOCK", "can_submit": False})
                 return result
-            execution_record_args = {
+            execution_record_args = None if submission_receipt_owned_by_caller(arguments) else {
                 "project_lease_path": authorization.get("lease_path"),
                 "lease_id": authorization.get("lease_id"),
                 "project_root": arguments.get("project_root"),
@@ -251,9 +255,8 @@ def daily_gaussian_submit(arguments: JsonDict) -> JsonDict:
                 "resources": resources,
                 "run_id": str(arguments.get("run_id") or f"gaussian.submit.{uuid.uuid4().hex}"),
             }
-            started = record_project_execution(
-                {**execution_record_args, "event": "started", "status": "started"}
-            )
+            started = {"status": "ok"} if execution_record_args is None else record_project_execution(
+                {**execution_record_args, "event": "started", "status": "started"})
             if started.get("status") != "ok":
                 result["authorization"] = started
                 blockers.extend(started.get("blockers") or ["project_lease_required"])

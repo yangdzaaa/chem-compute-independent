@@ -144,7 +144,7 @@ def test_compute_router_mcp_lists_and_calls_all_domain_servers() -> None:
         remote_tools = call_mcp_tool(
             process,
             "chem_compute_list_tools",
-            {"server": "remote-cluster"},
+            {"server": "remote-cluster", "detail": "full"},
             3,
         )
         assert "remote_slurm_queue" in {tool["name"] for tool in remote_tools["tools"]}
@@ -311,9 +311,9 @@ def test_compute_router_discovery_exposes_selected_execution_mode(monkeypatch) -
     mcp_server = load_chem_mcp_server()
     monkeypatch.delenv("CHEM_COMPUTE_EXECUTION_MODE", raising=False)
 
-    assist = mcp_server.chem_compute_list_tools({"server": "vasp"})
+    assist = mcp_server.chem_compute_list_tools({"server": "vasp", "detail": "full"})
     controlled = mcp_server.chem_compute_list_tools(
-        {"server": "vasp", "execution_mode": "controlled"}
+        {"server": "vasp", "execution_mode": "controlled", "detail": "full"}
     )
     assist_tool = next(
         tool for tool in assist["tools"] if tool["name"] == "vasp_input_bundle_compile"
@@ -328,19 +328,18 @@ def test_compute_router_discovery_exposes_selected_execution_mode(monkeypatch) -
     assert "decision_context" in controlled_tool["inputSchema"]["required"]
 
 
-def test_compute_router_daily_discovery_defaults_to_compact_summary(monkeypatch) -> None:
+def test_compute_router_discovery_defaults_to_index(monkeypatch) -> None:
     mcp_server = load_chem_mcp_server()
     monkeypatch.setenv("CHEM_COMPUTE_TOOL_PROFILE", "daily")
 
     listing = mcp_server.chem_compute_list_tools({"server": "vasp"})
 
-    assert listing["detail"] == "summary"
+    assert listing["detail"] == "index"
     assert listing["tool_count"] == listing["available_tool_count"]
     assert len(json.dumps(listing, ensure_ascii=False)) < 60_000
     row = next(item for item in listing["tools"] if item["name"] == "vasp_profile")
-    assert row["schema_detail"] == "summary"
     assert "inputSchema" not in row
-    assert "field_names" in row["input_schema_summary"]
+    assert set(row) == {"name", "description"}
 
     full = mcp_server.chem_compute_list_tools(
         {"server": "vasp", "tool": "vasp_profile", "detail": "full"}
@@ -354,7 +353,7 @@ def test_compute_router_daily_discovery_defaults_to_compact_summary(monkeypatch)
 def test_compute_router_discovery_exposes_remote_gromacs_run() -> None:
     mcp_server = load_chem_mcp_server()
 
-    listed = mcp_server.chem_compute_list_tools({"server": "md-engine"})
+    listed = mcp_server.chem_compute_list_tools({"server": "md-engine", "tool": "md_engine_gromacs_run"})
 
     tool = next(item for item in listed["tools"] if item["name"] == "md_engine_gromacs_run")
     assert tool["inputSchema"]["properties"]["operation"]["enum"] == [
@@ -1119,14 +1118,20 @@ def test_compute_router_auto_binding_does_not_forge_project_lease_reference() ->
     assert binding["authorization_ref"]["ref_id"].startswith("authorization.pending.")
 
 
-def test_compute_router_daily_profile_exposes_only_daily_tools(monkeypatch) -> None:
+def test_compute_router_legacy_profiles_preserve_catalog_and_schema_identity(monkeypatch) -> None:
     server = load_chem_mcp_server()
     monkeypatch.setenv("CHEM_COMPUTE_TOOL_PROFILE", "daily")
     daily = server.build_tools("compute")
-    assert set(daily) == set(server.DAILY_COMPUTE_TOOL_NAMES)
     assert "chem_compute_project_rebuild_projection" in daily
     monkeypatch.setenv("CHEM_COMPUTE_TOOL_PROFILE", "full")
     full = server.build_tools("compute")
-    assert set(daily) < set(full)
+    assert set(daily) == set(full)
     monkeypatch.setenv("CHEM_COMPUTE_TOOL_PROFILE", "unknown")
     assert set(server.build_tools("compute")) == set(full)
+    identities = []
+    for profile in ("", "daily", "full"):
+        monkeypatch.setenv("CHEM_COMPUTE_TOOL_PROFILE", profile)
+        listing = server.chem_compute_list_tools({"server": "compute"})
+        assert {row["name"] for row in listing["tools"]} == set(full)
+        identities.append(listing["schema_version"])
+    assert len(set(identities)) == 1

@@ -58,7 +58,7 @@ class MdProjectEngine(NativeProjectEngine):
             if failure:
                 return failure
             if arguments.get("execute") is True:
-                staged = self.runtime.stage_prepared(args)
+                staged = self.runtime.stage_prepared(args, prepared_record=record)
                 if staged.get("blockers"):
                     return staged
             args["expected_input_identity"] = record["input_identity"]

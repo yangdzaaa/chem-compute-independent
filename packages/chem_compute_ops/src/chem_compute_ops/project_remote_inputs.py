@@ -155,7 +155,8 @@ def mutation(
         return result
 
 
-def stage_new_remote_files(arguments: dict[str, Any], executor: Any, files: Any, *, engine: Any, action: Any) -> Any:
+def stage_new_remote_files(arguments: dict[str, Any], executor: Any, files: Any, *, engine: Any, action: Any,
+                           contents: dict[str, bytes] | None = None) -> Any:
     """Stage bounded inputs or safely reuse an exact existing input directory."""
     workdir = str(arguments.get("remote_workdir") or "")
     root = scoped_paths(arguments, workdir)
@@ -181,7 +182,9 @@ def stage_new_remote_files(arguments: dict[str, Any], executor: Any, files: Any,
         resolved = path.resolve()
         cached = local_cache.get(resolved)
         if cached is None:
-            data = path.read_bytes()
+            data = contents[name] if contents is not None else path.read_bytes()
+            if not 0 < len(data) <= max_file_bytes:
+                raise ValueError("local_input_missing_or_unsafe")
             cached = (data, hashlib.sha256(data).hexdigest(), len(data))
             local_cache[resolved] = cached
         data, digest, size = cached

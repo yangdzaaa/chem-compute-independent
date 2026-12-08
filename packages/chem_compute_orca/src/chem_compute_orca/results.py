@@ -185,9 +185,9 @@ def _cclib(text: str) -> dict[str, Any]:
     }
 
 
-def parse_output(path: Path, *, use_cclib: bool = True) -> dict[str, Any]:
+def parse_output(path: Path, *, use_cclib: bool = True, raw: bytes | None = None) -> dict[str, Any]:
     before = path.stat()
-    raw = path.read_bytes()
+    raw = path.read_bytes() if raw is None else raw
     text = raw.decode("utf-8", errors="replace")
     segment, source = current_segment(text)
     digest = hashlib.sha256(raw).hexdigest()

@@ -117,6 +117,7 @@ def monitor_tick(
     }
     if state["settings"].get("monitor_kind", "vasp") == "vasp":
         arguments.update(
+            _adaptive_sampling=True,
             include_parser_files=False,
             include_structure_files=bool(state["settings"].get("scientific_profile")),
             lines=DEFAULT_MONITOR_LINES,
