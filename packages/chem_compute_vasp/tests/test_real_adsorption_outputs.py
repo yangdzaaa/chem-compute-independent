@@ -1,5 +1,6 @@
 from hashlib import sha256
 from pathlib import Path
+from xml.etree import ElementTree
 
 import pytest
 from chem_compute_core.contracts import (
@@ -18,13 +19,31 @@ from chem_compute_vasp import (
 FIXTURE_DIRECTORY = Path(__file__).parent / "fixtures"
 
 
-def _write_run(root: Path, label: str, energy: float, *, converged: bool = True) -> Path:
+def _write_run(
+    root: Path, label: str, energy: float, *, converged: bool = True, atoms=(0, 1, 2)
+) -> Path:
     run_dir = root / label
     run_dir.mkdir()
     outcar = (FIXTURE_DIRECTORY / "outcar_minimal_converged.txt").read_text(encoding="utf-8")
     vasprun = (FIXTURE_DIRECTORY / "vasprun_minimal_converged.xml").read_text(encoding="utf-8")
-    poscar = (FIXTURE_DIRECTORY / "contcar_minimal_converged.txt").read_bytes()
-    contcar = (FIXTURE_DIRECTORY / "contcar_minimal_converged.txt").read_bytes()
+    poscar = (FIXTURE_DIRECTORY / "contcar_minimal_converged.txt").read_text(encoding="utf-8").splitlines()
+    species = poscar[5].split()
+    poscar[5] = " ".join(species[index] for index in atoms)
+    poscar[6] = " ".join("1" for _ in atoms)
+    geometry = "\n".join(poscar[:9] + [poscar[9 + index] for index in atoms]) + "\n"
+    outcar_lines = outcar.splitlines()
+    force_lines = [*outcar_lines[3:5], "    3      0.75000      0.75000      0.75000      0.00000      0.00000      0.00000"]
+    selected_force_lines = [
+        f"{number:5d}{force_lines[index][5:]}" for number, index in enumerate(atoms, start=1)
+    ]
+    outcar = "\n".join(outcar_lines[:3] + selected_force_lines + outcar_lines[5:]) + "\n"
+    xml = ElementTree.fromstring(vasprun)
+    forces = xml.find("./calculation/varray[@name='forces']")
+    assert forces is not None
+    for index, row in enumerate(list(forces)):
+        if index not in atoms:
+            forces.remove(row)
+    vasprun = ElementTree.tostring(xml, encoding="unicode")
     outcar = outcar.replace("-12.34560000", f"{energy:.8f}")
     vasprun = vasprun.replace("-12.34560000", f"{energy:.8f}")
     if not converged:
@@ -33,16 +52,17 @@ def _write_run(root: Path, label: str, energy: float, *, converged: bool = True)
         )
     (run_dir / "OUTCAR").write_text(outcar, encoding="utf-8")
     (run_dir / "vasprun.xml").write_text(vasprun, encoding="utf-8")
-    (run_dir / "POSCAR").write_bytes(poscar)
-    (run_dir / "CONTCAR").write_bytes(contcar)
+    (run_dir / "POSCAR").write_text(geometry, encoding="utf-8")
+    (run_dir / "CONTCAR").write_text(geometry, encoding="utf-8")
     return run_dir
 
 
-def _parse_run(root: Path, label: str, energy: float, *, converged: bool = True):
-    return _parse_directory(_write_run(root, label, energy, converged=converged), label)
+def _parse_run(root: Path, label: str, energy: float, *, converged: bool = True, atoms=(0, 1, 2)):
+    run_dir = _write_run(root, label, energy, converged=converged, atoms=atoms)
+    return _parse_directory(run_dir, label, atom_count=len(atoms))
 
 
-def _parse_directory(run_dir: Path, label: str):
+def _parse_directory(run_dir: Path, label: str, *, atom_count: int = 3):
     contcar_hash = sha256((run_dir / "CONTCAR").read_bytes()).hexdigest()
     poscar_hash = sha256((run_dir / "POSCAR").read_bytes()).hexdigest()
     return parse_vasp_real_output_directory(
@@ -52,7 +72,7 @@ def _parse_directory(run_dir: Path, label: str):
             output_directory=str(run_dir),
             expected_contcar_sha256=contcar_hash,
             expected_poscar_sha256=poscar_hash,
-            expected_atom_count=3,
+            expected_atom_count=atom_count,
             execution_evidence_ref=f"execution.{label}",
         )
     )
@@ -61,8 +81,8 @@ def _parse_directory(run_dir: Path, label: str):
 def _analysis_request(root: Path):
     return VaspRealAdsorptionAnalysisRequest(
         task_id="task.vasp.adsorption.real",
-        clean_slab=_parse_run(root, "clean_slab", -10.0),
-        isolated_adsorbate=_parse_run(root, "isolated_adsorbate", -1.5),
+        clean_slab=_parse_run(root, "clean_slab", -10.0, atoms=(0,)),
+        isolated_adsorbate=_parse_run(root, "isolated_adsorbate", -1.5, atoms=(1, 2)),
         slab_adsorbate=_parse_run(root, "slab_adsorbate", -12.3456),
         reference_state_ref="reference.vasp.adsorbate",
         method_profile_ref="vasp.pbe-slab.v1",
@@ -97,8 +117,7 @@ def test_adsorption_force_threshold_uses_only_active_components(tmp_path: Path) 
     run_dir = Path(request.slab_adsorbate.output_directory)
     outcar_path = run_dir / "OUTCAR"
     outcar = outcar_path.read_text(encoding="utf-8").replace(
-        "    2      1.50000      1.50000      1.50000     -0.01000      0.00000      0.02000\n",
-        "    2      1.50000      1.50000      1.50000     -0.01000      0.00000      0.02000\n"
+        "    3      0.75000      0.75000      0.75000      0.00000      0.00000      0.00000\n",
         "    3      0.75000      0.75000      0.75000      0.30000      0.00000      0.00000\n",
     )
     outcar_path.write_text(outcar, encoding="utf-8")
@@ -109,6 +128,22 @@ def test_adsorption_force_threshold_uses_only_active_components(tmp_path: Path) 
     assert package.parsed_result.data["force_summary"]["outcar_max_force_ev_per_ang"] == pytest.approx(0.3)
     assert result.report["force_values_ev_per_ang"]["slab_adsorbate"] == pytest.approx(0.02236068)
     assert result.qualification_gate.status.value == "pass"
+
+
+def test_adsorption_blocks_wrong_reference_composition_even_with_verified_hashes(tmp_path: Path) -> None:
+    request = _analysis_request(tmp_path)
+    run_dir = Path(request.isolated_adsorbate.output_directory)
+    for filename in ("POSCAR", "CONTCAR"):
+        path = run_dir / filename
+        path.write_text(path.read_text(encoding="utf-8").replace("\nC O\n", "\nN O\n"), encoding="utf-8")
+    wrong_reference = _parse_directory(run_dir, "isolated_adsorbate", atom_count=2)
+    assert wrong_reference.parser_quality_gate.status.value == "pass"
+
+    result = analyze_vasp_real_adsorption_outputs(request.model_copy(update={"isolated_adsorbate": wrong_reference}))
+
+    assert result.qualification_gate.blockers == ["adsorption_reference_composition_mismatch"]
+    assert result.qualification_gate.status.value == "blocked"
+    assert result.report["adsorption_energy_ev"] is None
 
 
 def test_real_output_parser_blocks_missing_required_file(tmp_path: Path) -> None:

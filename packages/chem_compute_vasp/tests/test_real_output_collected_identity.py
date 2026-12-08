@@ -79,14 +79,15 @@ def test_unbound_parser_receipt_is_stable_for_complete_force_fixture(collected_c
     request, _ = collected_case
     package = parse_vasp_real_output_directory(request)
     assert package.parser_quality_gate.status is GateStatus.PASS
+    assert "outcar_active_max_force_ev_per_ang" in package.parsed_result.data["force_summary"]
     digest = sha256(
         json.dumps(
             package.parsed_result.model_dump(mode="json"), sort_keys=True, separators=(",", ":")
         ).encode()
     ).hexdigest()
-    assert digest == "0601ddd743ee385b7e9beae69a25dabd7c888b5c499485ea46836faf9e362fcd"
+    assert digest == "1a6224499cfe2853652aedc70becba3ea0cf25df33129edae6d58f2bbcfe5005"
     assert package.parser_receipt.ref().ref_id == (
-        "parser-receipt.74170f83e5bca9f36fc2f6e5cb15f6178d42488ad4cd38cb12a52879f6467093"
+        "parser-receipt.e1932c996c18d8b30c61f2f4a6c65e6bd65c3c7bb1c7fcf1accb79682599c5d2"
     )
 
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from collections import Counter
 
 from chem_compute_core.contracts import (
     AnalysisResult,
@@ -191,6 +192,7 @@ def analyze_vasp_real_adsorption_outputs(
     energies: dict[str, float | None] = {}
     force_values: dict[str, float | None] = {}
     structure_hashes: dict[str, str | None] = {}
+    compositions: dict[str, Counter[str]] = {}
 
     for name, package in runs.items():
         parser_gate_refs.append(package.parser_quality_gate.gate_id)
@@ -210,6 +212,12 @@ def analyze_vasp_real_adsorption_outputs(
             blockers.append(f"{name}:execution_evidence_missing")
 
         data = package.parsed_result.data
+        structure = data.get("contcar_summary", {})
+        if structure.get("valid"):
+            composition: Counter[str] = Counter()
+            for species, count in zip(structure["species"], structure["counts"], strict=True):
+                composition[species] += count
+            compositions[name] = composition
         energy = data.get("energy_summary", {}).get("selected_total_energy_ev")
         force_summary = data.get("force_summary", {})
         force = force_summary.get("outcar_active_max_force_ev_per_ang")
@@ -251,11 +259,17 @@ def analyze_vasp_real_adsorption_outputs(
         blockers.append("surface_coverage_unknown")
     if not request.kpoint_density_ok:
         blockers.append("kpoint_density_not_proven")
+    composition_mismatch = len(compositions) == len(runs) and (
+        compositions["clean_slab"] + compositions["isolated_adsorbate"]
+        != compositions["slab_adsorbate"]
+    )
+    if composition_mismatch:
+        blockers.append("adsorption_reference_composition_mismatch")
     if any(energy is None or not math.isfinite(energy) for energy in energies.values()):
         blockers.append("adsorption_energy_inputs_incomplete")
 
     adsorption_energy = None
-    if not any(energy is None for energy in energies.values()):
+    if not composition_mismatch and not any(energy is None for energy in energies.values()):
         adsorption_energy = (
             _require_energy(energies["slab_adsorbate"])
             - _require_energy(energies["clean_slab"])
@@ -296,6 +310,7 @@ def analyze_vasp_real_adsorption_outputs(
         "adsorption_energy_ev": adsorption_energy,
         "force_values_ev_per_ang": force_values,
         "structure_hashes": structure_hashes,
+        "compositions": {role: dict(composition) for role, composition in compositions.items()},
         "reference_state_ref": request.reference_state_ref,
         "method_profile_ref": request.method_profile_ref,
         "structure_package_ref": request.structure_package_ref,
