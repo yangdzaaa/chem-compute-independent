@@ -604,7 +604,7 @@ class ProjectExecutionRuntime:
             if not identity:
                 return _blocked("artifact_transfer_failed", failures=failures)
             verified_manifest = {name: manifest[name] for name in identity}
-            if self._manifest(arguments, list(identity), maximum) != verified_manifest:
+            if pending and self._manifest(arguments, list(identity), maximum) != verified_manifest:
                 return _blocked("remote_outputs_changed_during_collection")
             workdir.mkdir(parents=True, exist_ok=True)
             for item in artifacts:

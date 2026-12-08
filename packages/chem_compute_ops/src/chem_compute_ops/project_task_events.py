@@ -441,11 +441,13 @@ def _history_values(record: Any, previous: Any, arguments: dict[str, Any], resul
                     "analysis_result", "analysis_id", "output_identity", "parser_contract"}})
             record["last_observation"]["analysis_ref"] = "#/operation_results/status_analysis"
     else:
+        from chem_compute_ops.task_record_storage import compact_operation_payload
+
         record["operation_results"] = {
-            **previous.get("operation_results", {}), action: deepcopy({
+            **previous.get("operation_results", {}), action: deepcopy(compact_operation_payload({
                 key: value for key, value in result.items()
                 if not key.startswith("_") and key not in {"task_card", "preparation_plan", "input_identity"}
-            }),
+            })),
         }
     if not meaningful:
         for key in ("event_id", "recorded_at_ns", "action"):

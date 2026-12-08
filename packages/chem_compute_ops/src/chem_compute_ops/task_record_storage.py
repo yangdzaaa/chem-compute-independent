@@ -52,11 +52,20 @@ def compact_analysis_payload(result: JsonDict) -> JsonDict:
     return output
 
 
+def compact_operation_payload(result: JsonDict) -> JsonDict:
+    output = compact_analysis_payload(result)
+    collection = output.get("collection")
+    if isinstance(collection, dict) and isinstance(output.get("artifacts"), list) and collection.get("artifacts") == output["artifacts"]:
+        output = {**output, "collection": {**collection, "artifacts": {"$ref": "#/artifacts"}}}
+    return output
+
+
 def project_result_receipt(result: JsonDict) -> JsonDict:
     """Bound default host replies after persistence and projection consumed data."""
     reference = result.get("task_record_ref")
     if not isinstance(reference, str) or not reference.startswith("chem-task://"):
         return result
+    result = compact_operation_payload(result)
     omitted = [False]
 
     def summarize(value: Any, path: str) -> Any:
