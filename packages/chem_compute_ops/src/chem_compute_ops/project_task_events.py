@@ -474,6 +474,17 @@ def _save_task_event_locked(arguments: JsonDict, *, action: str, result: JsonDic
     _observation_values(record, previous, result, action=action, same_calculation=same_calculation)
     _analysis_values(record, previous, result, action=action, same_calculation=same_calculation)
     _qualification_values(record, previous, result, same_calculation=same_calculation)
+    if (
+        same_calculation
+        and job_ids
+        and not record["failure_diagnosis"]
+        and record["lifecycle_stage"] in {"failed", "timeout", "cancelled"}
+        and record["lifecycle_stage"] == previous.get("lifecycle_stage")
+    ):
+        # A scheduler-only poll may confirm the same failure without reading its logs.
+        record["failure_diagnosis"] = tasks._safe_failure_diagnosis(
+            previous.get("failure_diagnosis"), job_ids=job_ids
+        )
     meaningful = _history_values(record, previous, arguments, result, action=action, thread_id=thread_id)
     # A first database event is self-contained, including an imported legacy task.
     old = previous if (tasks.read_task_authority(arguments) or {}).get("payload", {}).get("record") else {}

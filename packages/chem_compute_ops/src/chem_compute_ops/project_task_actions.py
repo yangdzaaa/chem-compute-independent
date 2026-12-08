@@ -252,6 +252,8 @@ class _ProjectTaskActions:
                         "input_revision",
                         "input_identity",
                         "job_ids",
+                        "failure_domain",
+                        "failure_codes",
                         "objective_ref",
                         "research_question_ref",
                         "branch_ref",

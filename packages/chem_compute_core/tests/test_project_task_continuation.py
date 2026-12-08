@@ -879,9 +879,17 @@ def test_status_event_cannot_raise_qualification_without_persisted_assessment(pr
 
 @pytest.mark.parametrize("failure_code", ["scheduler_boot_failure", "vasp_launcher_missing"])
 def test_cluster_environment_failure_is_persisted_as_review_without_retry(project, failure_code):
-    _, args, _evidence = project
+    server, args, _evidence = project
     from chem_compute_ops.workbench_result_notes import build_status_note
-    from project_tasks import latest_task, read_task_authority, save_task_event, task_recovery_card
+    from project_background import sdk_monitor_thread_binding
+    from project_host import mcp_task_integrations
+    from project_tasks import (
+        latest_task,
+        read_task_authority,
+        save_task_event,
+        task_integrations_scope,
+        task_recovery_card,
+    )
 
     diagnosis = {
         "schema_version": "chem.compute.vasp.failure-diagnosis.v1",
@@ -934,6 +942,26 @@ def test_cluster_environment_failure_is_persisted_as_review_without_retry(projec
     assert authority["payload"]["failure_diagnosis"]["observations"] == [
         {"code": failure_code}
     ]
+
+    with task_integrations_scope(mcp_task_integrations()), sdk_monitor_thread_binding("failure-review.session"):
+        save_task_event(
+            args,
+            action="status",
+            result={"status": "failed", "job_id": "123", "scheduler_terminal_confirmed": True},
+        )
+    assert task_recovery_card(latest_task(args))["failure_codes"] == [failure_code]
+    assert read_task_authority(args)["payload"]["failure_diagnosis"]["job_id"] == "123"
+    listing = task_tool(server, "tasks", lambda **_: pytest.fail("no remote call"))
+    hook = listing(
+        {"project_root": args["project_root"], "view": "compact", "session_id": "failure-review.session"}
+    )
+    context = hook["hookSpecificOutput"]["additionalContext"]
+    cards = json.loads(context.removeprefix("Chem Compute 持久任务恢复 "))
+    assert cards[0]["failure_domain"] == "cluster_environment"
+    assert cards[0]["failure_codes"] == [failure_code]
+
+    save_task_event(args, action="status", result={"status": "running", "job_id": "456"})
+    assert "failure_codes" not in task_recovery_card(latest_task(args))
 
 
 def test_stale_daily_task_event_cannot_replace_newer_authority(project):
