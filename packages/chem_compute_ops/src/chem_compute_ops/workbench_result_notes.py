@@ -72,6 +72,15 @@ _MESSAGES: dict[str, tuple[Literal["info", "review"], str]] = {
     "gaussian_thermochemistry_incomplete": ("review", "热化学数据尚不完整, 缺项保持空缺"),
     "gaussian_route_metadata_missing": ("review", "方法和计算任务说明尚不完整"),
     "imaginary_frequencies": ("review", "检测到虚频, 需结合稳定态或过渡态目的判断"),
+    "orca_normal_termination_missing": ("review", "ORCA 当前输出段未提供正常终止标记"),
+    "orca_error_termination": ("review", "ORCA 当前输出段出现运行或自洽错误标记"),
+    "orca_output_changed_during_parse": ("review", "ORCA 输出在解析期间发生变化, 请重新读取"),
+    "orca_final_energy_missing": ("review", "ORCA 当前输出段缺少最终能量"),
+    "orca_optimization_not_converged": ("review", "本次请求了优化, ORCA 当前输出段未确认优化收敛"),
+    "orca_vibrational_frequencies_missing": ("review", "本次请求了频率, 当前输出段缺少振动频率表"),
+    "orca_imaginary_frequencies_for_minimum": ("review", "当前最小值频率检查检测到虚频"),
+    "orca_paired_ir_intensities_missing": ("review", "当前输出段的频率和 km/mol 红外强度未完整配对"),
+    "cclib_enrichment_unavailable": ("review", "基础输出已读取, 振动位移、轨道和热化学的补充解析暂不可用"),
 }
 
 
@@ -369,6 +378,25 @@ def build_result_note(
         if "imaginary_frequencies" in codes:
             actions.append("确认计算目标是稳定态还是过渡态, 检查虚频振动模式及其与反应坐标的关系。")
         actions.append("核对方法、基组、荷电与自旋, 以及该任务所需的优化和热化学证据。")
+    elif engine == "orca":
+        quality = data.get("quality")
+        if isinstance(quality, Mapping):
+            codes.extend(str(code) for code in quality.get("blockers", []))
+        if data.get("normal_termination") is True:
+            findings.append("ORCA 当前输出段包含正常终止标记。")
+        elif data:
+            codes.append("orca_normal_termination_missing")
+        if data.get("error_markers"):
+            codes.append("orca_error_termination")
+        if data.get("optimization_converged") is True:
+            findings.append("当前输出段包含几何优化收敛标记。")
+        vibrations = data.get("vibrations")
+        if isinstance(vibrations, Mapping) and vibrations.get("vibfreqs"):
+            findings.append(f"已读取 {len(vibrations['vibfreqs'])} 个非零或有 IR 强度的振动模式, 波数单位 cm⁻¹。")
+        spectrum = data.get("ir_spectrum")
+        if isinstance(spectrum, Mapping) and spectrum.get("status") == "available":
+            findings.append("红外谱使用本段按模式编号配对的 km/mol 原始强度, 保留零强度。")
+        actions.append("核对输入与当前输出段的方法、基组、电荷、多重度及目标驻点。")
     elif engine in {"gromacs", "md"}:
         findings.append(
             "曲线可用于查看已采集区间的变化; 统计收敛与采样充分性尚需单独核查。"

@@ -358,6 +358,64 @@ def test_agent_draft_human_parameter_edit_and_agent_analysis_share_one_task(appl
         assert history["events"][-1]["task_id"] == "water"
 
 
+def test_orca_agent_draft_human_edit_and_agent_analysis_share_one_task(application):
+    repo = Path(__file__).resolve().parents[3]
+    sys.path.insert(0, str(repo / "tools" / "mcp"))
+    import chem_mcp_server
+    from chem_compute_ops.project_file_store import ProjectFileStore
+    from chem_compute_ops.workbench_api import create_workbench_app
+    from chem_compute_ops.workbench_service import WorkbenchProject, WorkbenchService
+    from chem_compute_orca.workbench_adapter import OrcaWorkbenchAdapter
+    from starlette.testclient import TestClient
+
+    app, _, root, evidence = application
+    (root / "inputs/water.inp").write_text(
+        "! HF STO-3G SP\n%maxcore 256\n%scf MaxIter 200 end\n"
+        "* xyz 0 1\nO 0 0 0\nH 0 0 .95\nH .9 0 -.3\n*\n")
+    common = {**app.configuration, "task_id": "water-orca", "engine": "orca",
+              "input_path": "inputs/water.inp", "input_file": "water.inp",
+              "display_name": "ORCA 水分子", "remote_name": "water_orca"}
+    draft = chem_mcp_server.chem_compute_project_prepare({**common, "execute": False})
+    assert draft["status"] == "planned", draft
+    files = ProjectFileStore(root, evidence, durable_store=app.durable_store,
+                            adapters=[OrcaWorkbenchAdapter()], is_protected=app.is_protected)
+    project = WorkbenchProject(root=root, files=files, application=app)
+    service = WorkbenchService([project], evidence_root=evidence, stores={project.id: app.durable_store},
+                               static_root=repo / "apps/research_workbench")
+    with TestClient(create_workbench_app(service), base_url="http://127.0.0.1") as client:
+        prefix = "/api/projects/" + project.id
+        response = client.put(prefix + "/parameters/inputs/water.inp", json={"engine": "orca",
+            "base_sha256": file_identity(root / "inputs/water.inp")["sha256"],
+            "updates": {"keywords": "HF STO-3G Opt Freq"}})
+        assert response.status_code == 200, response.text
+        prepared = chem_mcp_server.chem_compute_project_prepare({**common, "execute": True})
+        assert prepared["status"] == "prepared", prepared
+        bundle = Path(prepared["preparation_plan"]["local_bundle_dir"])
+        assert b"%scf MaxIter 200 end" in (bundle / "water.inp").read_bytes()
+        # Synthetic output exercises handoff and projection; it is not real ORCA evidence.
+        (bundle / "water.out").write_text(
+            "Program Version 6.1.0\nFINAL SINGLE POINT ENERGY -75.0\n"
+            "THE OPTIMIZATION HAS CONVERGED\nVIBRATIONAL FREQUENCIES\n"
+            "6: 1000.00 cm**-1\n7: 2000.00 cm**-1\n8: 3000.00 cm**-1\n"
+            "IR SPECTRUM\nMode freq eps Int T**2 TX TY TZ\ncm**-1 L/(mol*cm) km/mol a.u.\n"
+            "6: 1000.00 0.01 42.0 0.1 ( 0 0 0 )\n7: 2000.00 0 0.0 0 ( 0 0 0 )\n"
+            "8: 3000.00 0.02 84.0 0.2 ( 0 0 0 )\n****ORCA TERMINATED NORMALLY****\n")
+        collected = app.call("collect", {"task_id": "water-orca", "backend": "local", "execute": True,
+                                          "artifact_names": ["water.out"]})
+        assert collected["status"] == "collected", collected
+        analyzed = chem_mcp_server.chem_compute_project_analyze({
+            "project_root": str(root), "task_id": "water-orca", "engine": "orca", "execute": True})
+        assert analyzed["status"] == "analyzed", analyzed
+        parsed = analyzed["analysis_result"]
+        assert parsed["vibrations"]["vibirs"] == [42.0, 0.0, 84.0]
+        assert parsed["quality"]["status"] == "pass"
+        projection = client.get("/projection.json", params={"project": project.id}).json()
+        spectrum = next(item for item in projection["figures"] if item["figure_type"] == "spectrum")
+        assert spectrum["analysis_id"] == analyzed["analysis_id"]
+        assert spectrum["output_identity"] == analyzed["output_identity"]
+        assert len(spectrum["series"][0]["points"]) == 1001
+
+
 def test_independent_scheduler_resources_and_unknown_identity(application, monkeypatch):
     app, runtime, _, _ = application
     prepare = prepare_gaussian(app)

@@ -1,0 +1,255 @@
+"""ORCA scientific adapter over the shared project execution port."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+from pathlib import Path
+from typing import Any, ClassVar
+
+from chem_compute_core.project_engine import NativeProjectEngine, project_source, resource_blockers
+from chem_compute_core.project_structure_io import read_xyz_structure
+from chem_compute_core.runtime_support import quote_linux
+
+from chem_compute_orca.inputs import audit_input, inspect_input
+from chem_compute_orca.results import assess_output, current_segment, parse_output
+from chem_compute_orca.workbench_adapter import OrcaWorkbenchAdapter
+
+
+def memory_mb(value: str) -> int:
+    match = re.fullmatch(r"(\d+)([KMGT])B?", value, re.I)
+    if not match:
+        raise ValueError("explicit_memory_required")
+    return int(int(match[1]) * {"K": 1 / 1024, "M": 1, "G": 1024, "T": 1024**2}[match[2].upper()])
+
+
+class OrcaProjectEngine(NativeProjectEngine):
+    engine_id = "orca"
+    adapter_version = "chem.compute.orca.native-project.v1"
+    capabilities: ClassVar[dict[str, Any]] = {
+        "input_mode": "existing_inp_cartesian_xyz_or_xyzfile",
+        "supported_task_families": ["single_point", "optimization", "frequency", "opt_freq"],
+        "recovery_modes": ["original", "final_geometry"],
+        "limitations": [
+            "One molecular job per task; compound and specialized workflows need separate adapters.",
+            "Executable, version and method availability must be verified on the selected site.",
+            "Printed km/mol IR columns are required; transition dipole squares are kept distinct.",
+        ],
+    }
+
+    def sources(self, arguments: dict[str, Any]) -> dict[str, Path]:
+        selected = arguments.get("input_path") or arguments.get("input_file")
+        if not selected:
+            raise ValueError("orca_input_file_required")
+        path = project_source(arguments, selected)
+        if path.suffix.lower() != ".inp":
+            raise ValueError("orca_inp_required")
+        sources = {path.name: path}
+        for name in audit_input(path.read_text(encoding="utf-8"))["dependencies"]:
+            if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", name):
+                raise ValueError("orca_dependency_requires_same_directory_basename:" + name)
+            sources[name] = path.parent / name
+        for value in arguments.get("input_paths") or []:
+            child = project_source(arguments, value)
+            if child.name in sources and child != sources[child.name]:
+                raise ValueError("input_basename_conflict")
+            sources[child.name] = child
+        return sources
+
+    def check(self, contents: dict[str, bytes], arguments: dict[str, Any]) -> dict[str, Any]:
+        names = [name for name in contents if Path(name).suffix.lower() == ".inp"]
+        if len(names) != 1:
+            raise ValueError("one_orca_input_file_required")
+        name = names[0]
+        text = contents[name].decode("utf-8")
+        audit = audit_input(text)
+        blockers = audit["blockers"].copy()
+        configuration = resource_blockers(arguments)
+        resources = arguments.get("resources") or {}
+        warnings = []
+        if resources.get("nodes", 1) != 1:
+            configuration.append("orca_native_requires_one_node")
+        if audit["nprocs"] != resources.get("ntasks"):
+            blockers.append("orca_nprocs_resource_mismatch")
+        if audit["maxcore_mb"] is None or audit["maxcore_mb"] < 1:
+            blockers.append("orca_explicit_maxcore_mb_required")
+        elif not configuration:
+            total = audit["maxcore_mb"] * audit["nprocs"]
+            available = memory_mb(resources["mem"])
+            if total > available:
+                blockers.append("orca_maxcore_exceeds_allocated_memory")
+            elif total > available * 0.75:
+                warnings.append("orca_maxcore_above_75_percent_of_allocation")
+        for dependency in audit["dependencies"]:
+            if dependency not in contents:
+                blockers.append("orca_input_dependency_missing:" + dependency)
+            elif dependency.lower().endswith(".xyz"):
+                geometry = read_xyz_structure("orca", dependency, contents[dependency])
+                blockers.extend(geometry["blockers"])
+                if not geometry["blockers"]:
+                    xyz = "\n".join(
+                        symbol + " " + " ".join(map(str, position))
+                        for symbol, position in zip(
+                            geometry["symbols"], geometry["positions"], strict=True
+                        )
+                    )
+                    state = audit_input(
+                        f"! {audit['keywords']}\n* xyz {audit['charge']} {audit['multiplicity']}\n{xyz}\n*\n"
+                    )
+                    blockers.extend(state["blockers"])
+                    audit["atom_count"] = state["atom_count"]
+        base = re.search(r'(?im)^\s*%base\s+"?([^"\s]+)"?', text)
+        if base and base[1] != Path(name).stem:
+            blockers.append("orca_base_must_match_input_stem")
+        script = self.script({**arguments, "input_file": name}) if not configuration else None
+        return {
+            "blockers": list(dict.fromkeys(blockers)),
+            "warnings": warnings,
+            "can_submit": not blockers and not configuration,
+            "configuration_blockers": configuration,
+            "input_file": name,
+            "input_audit": audit,
+            "engine_adapter_version": self.adapter_version,
+            "slurm_script_sha256": hashlib.sha256(script.encode()).hexdigest() if script else None,
+        }
+
+    def script(self, arguments: dict[str, Any]) -> str:
+        resources = arguments["resources"]
+        name = Path(arguments["input_file"]).name
+        module = str(arguments.get("module") or os.environ.get("CHEM_COMPUTE_ORCA_MODULE") or "")
+        executable = str(
+            arguments.get("executable") or os.environ.get("CHEM_COMPUTE_ORCA_EXECUTABLE") or "orca"
+        )
+        if not re.fullmatch(r"[A-Za-z0-9_./+-]+", executable) or (
+            module and not re.fullmatch(r"[A-Za-z0-9_./+-]+", module)
+        ):
+            raise ValueError("invalid_orca_executable_or_module")
+        return "\n".join(
+            [
+                "#!/bin/bash",
+                f"#SBATCH --job-name={Path(name).stem}",
+                f"#SBATCH --partition={resources['partition']}",
+                "#SBATCH --nodes=1",
+                f"#SBATCH --ntasks={resources['ntasks']}",
+                "#SBATCH --cpus-per-task=1",
+                f"#SBATCH --mem={memory_mb(resources['mem'])}M",
+                f"#SBATCH --time={resources['walltime']}",
+                "#SBATCH --output=stdout",
+                "#SBATCH --error=stderr",
+                "set -euo pipefail",
+                "set -o noclobber",
+                *(["module load " + quote_linux(module)] if module else []),
+                "export OMP_NUM_THREADS=1",
+                "export MKL_NUM_THREADS=1",
+                "orca_executable=$(command -v -- " + quote_linux(executable) + ")",
+                'orca_executable=$(readlink -f -- "$orca_executable")',
+                'test -x "$orca_executable"',
+                '"$orca_executable" '
+                + quote_linux(name)
+                + " > "
+                + quote_linux(Path(name).stem + ".out"),
+                "",
+            ]
+        )
+
+    def output_names(self, arguments: dict[str, Any]) -> list[str]:
+        stem = Path(arguments.get("input_file") or "input.inp").stem
+        return [
+            stem + suffix for suffix in (".out", ".xyz", ".trj", ".hess", ".gbw", ".engrad")
+        ] + ["stdout", "stderr"]
+
+    def log_names(self, arguments: dict[str, Any]) -> list[str]:
+        return [self.output_names(arguments)[0], "stdout", "stderr"]
+
+    def recovery_artifact_name(self, arguments: dict[str, Any]) -> str:
+        return self.output_names(arguments)[0]
+
+    def progress(self, logs: list[dict[str, Any]], arguments: dict[str, Any]) -> dict[str, Any]:
+        name = self.output_names(arguments)[0]
+        item = next((entry for entry in logs if entry["name"] == name), {})
+        text, _ = current_segment(str(item.get("text") or ""))
+        normal = bool(re.search(r"\*+\s*ORCA TERMINATED NORMALLY\s*\*+", text))
+        error = bool(
+            re.search(r"ORCA finished by error termination|ORCA TERMINATED ABNORMALLY", text)
+        )
+        phase = (
+            "terminated"
+            if normal
+            else "error"
+            if error
+            else "frequencies"
+            if "VIBRATIONAL FREQUENCIES" in text
+            else "optimization"
+            if "GEOMETRY OPTIMIZATION CYCLE" in text
+            else "running"
+        )
+        return {
+            "status": "observed" if item.get("status") == "observed" else "unavailable",
+            "percentage": None,
+            "phase": phase,
+            "normal_termination_observed": normal,
+            "optimization_convergence_observed": "THE OPTIMIZATION HAS CONVERGED" in text,
+            "source_file": {
+                key: item[key]
+                for key in ("name", "tail_sha256", "mtime_ns", "truncated")
+                if key in item
+            },
+        }
+
+    def final_geometry_inputs(
+        self, inputs: dict[str, bytes], output: Path, arguments: dict[str, Any]
+    ) -> dict[str, bytes]:
+        name = Path(arguments["input_file"]).name
+        parsed = parse_output(output)
+        data = parsed["cclib"].get("data", {})
+        if not parsed["source_unchanged"] or not data.get("atomcoords"):
+            raise ValueError("orca_complete_final_geometry_unavailable")
+        from ase.data import chemical_symbols
+
+        adapter = OrcaWorkbenchAdapter()
+        container = inspect_input(inputs[name].decode("utf-8"))
+        match = container["geometry_match"]
+        geometry_name = (
+            container["dependencies"][0] if match and match[1].lower() == "xyzfile" else name
+        )
+        original = adapter.read_structure(geometry_name, inputs[geometry_name])
+        geometry = {
+            **original,
+            "positions": data["atomcoords"][-1],
+            "symbols": [chemical_symbols[n] for n in data["atomnos"]],
+        }
+        return {
+            **inputs,
+            geometry_name: adapter.write_structure(geometry_name, inputs[geometry_name], geometry),
+        }
+
+    def parse(self, workdir: Path, arguments: dict[str, Any]) -> dict[str, Any]:
+        name = self.output_names(arguments)[0]
+        parsed = parse_output(workdir / name)
+        audit = audit_input((workdir / Path(arguments["input_file"]).name).read_text())
+        parsed["quality"] = assess_output(parsed, audit)
+        structures = []
+        data = parsed["cclib"].get("data", {})
+        if data.get("atomcoords") and data.get("atomnos"):
+            from ase.data import chemical_symbols
+
+            rows = [
+                chemical_symbols[n] + " " + " ".join(map(str, position))
+                for n, position in zip(data["atomnos"], data["atomcoords"][-1], strict=True)
+            ]
+            xyz = f"{len(rows)}\nORCA observed geometry\n" + "\n".join(rows) + "\n"
+            structures.append(
+                {"role": "observed", "format": "xyz", "source_name": name, "data": xyz}
+            )
+        return {
+            "status": "analyzed",
+            "result": {"parsed": parsed},
+            "details": {"analysis": parsed},
+            "analysis_result": parsed,
+            "output_parsed": True,
+            "parser_contract": "orca.native-output.v1",
+            "structure_preview_unavailable": not structures,
+            "visualization_structures": structures,
+            "warnings": parsed["warnings"],
+        }

@@ -1,0 +1,106 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+from chem_compute_orca.project_engine import OrcaProjectEngine
+
+INPUT = b"! HF STO-3G Opt Freq\n%pal nprocs 2 end\n%maxcore 256\n* xyz 0 1\nH 0 0 0\nH 0 0 0.8\n*\n"
+RESOURCES = {"nodes": 1, "ntasks": 2, "mem": "1GB", "partition": "test", "walltime": "00:05:00"}
+
+
+def test_native_orca_resources_and_launch_contract():
+    engine = OrcaProjectEngine(None)
+    arguments = {
+        "resources": RESOURCES,
+        "input_file": "h2.inp",
+        "module": "ORCA/6.1",
+        "executable": "/software/orca/orca",
+    }
+    checked = engine.check({"h2.inp": INPUT}, arguments)
+    assert checked["can_submit"], checked
+    script = engine.script(arguments)
+    assert "#SBATCH --ntasks=2" in script
+    assert "#SBATCH --cpus-per-task=1" in script
+    assert "OMP_NUM_THREADS=1" in script
+    assert "mpirun" not in script
+    assert '"$orca_executable"' in script
+    assert "h2.out" in script
+    assert all(
+        name in engine.output_names(arguments) for name in ["h2.hess", "h2.gbw", "h2.xyz", "h2.trj"]
+    )
+
+
+@pytest.mark.parametrize(
+    "resources, expected",
+    [
+        ({**RESOURCES, "ntasks": 4}, "orca_nprocs_resource_mismatch"),
+        ({**RESOURCES, "mem": "128M"}, "orca_maxcore_exceeds_allocated_memory"),
+    ],
+)
+def test_native_orca_input_and_scheduler_resources_must_agree(resources, expected):
+    result = OrcaProjectEngine(None).check({"h2.inp": INPUT}, {"resources": resources})
+    assert not result["can_submit"]
+    assert expected in result["blockers"]
+
+
+def test_native_external_geometry_stays_in_the_same_immutable_bundle(tmp_path):
+    geometry = tmp_path / "h2.xyz"
+    geometry.write_text("2\nH2\nH 0 0 0\nH 0 0 .8\n")
+    source = tmp_path / "h2.inp"
+    source.write_text('! HF STO-3G\n%pal nprocs 2 end\n%maxcore 256\n* xyzfile 0 1 "h2.xyz"\n')
+    engine = OrcaProjectEngine(None)
+    files = engine.sources({"project_root": str(tmp_path), "input_path": "h2.inp"})
+    assert files == {"h2.inp": source, "h2.xyz": geometry}
+    contents = {name: Path(path).read_bytes() for name, path in files.items()}
+    result = engine.check(contents, {"resources": RESOURCES})
+    assert result["can_submit"], result
+    assert result["input_audit"]["atom_count"] == 2
+    contents.pop("h2.xyz")
+    assert (
+        "orca_input_dependency_missing:h2.xyz"
+        in engine.check(contents, {"resources": RESOURCES})["blockers"]
+    )
+
+
+def test_external_final_geometry_recovery_updates_xyz_and_preserves_input(monkeypatch, tmp_path):
+    import chem_compute_orca.project_engine as module
+
+    monkeypatch.setattr(
+        module,
+        "parse_output",
+        lambda path: {
+            "source_unchanged": True,
+            "cclib": {
+                "data": {"atomnos": [1, 1], "atomcoords": [[[0.0, 0.0, 0.0], [0.0, 0.0, 0.75]]]}
+            },
+        },
+    )
+    original = {
+        "h2.inp": b'! HF STO-3G\n* xyzfile 0 1 "h2.xyz"\n',
+        "h2.xyz": b"2\nH2\nH 0 0 0\nH 0 0 .8\n",
+    }
+    recovered = OrcaProjectEngine(None).final_geometry_inputs(
+        original, tmp_path / "h2.out", {"input_file": "h2.inp"}
+    )
+    assert recovered["h2.inp"] == original["h2.inp"]
+    geometry = module.OrcaWorkbenchAdapter().read_structure("h2.xyz", recovered["h2.xyz"])
+    assert geometry["positions"][1][2] == 0.75
+
+
+def test_progress_observes_the_current_output_tail_without_inventing_percentage():
+    engine = OrcaProjectEngine(None)
+    progress = engine.progress(
+        [
+            {
+                "name": "h2.out",
+                "status": "observed",
+                "truncated": True,
+                "text": "GEOMETRY OPTIMIZATION CYCLE 2\n",
+            }
+        ],
+        {"input_file": "h2.inp"},
+    )
+    assert progress["phase"] == "optimization"
+    assert progress["percentage"] is None
+    assert progress["source_file"]["truncated"]

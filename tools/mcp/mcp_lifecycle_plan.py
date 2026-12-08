@@ -20,7 +20,7 @@ def chem_compute_real_run_plan(arguments: JsonDict) -> JsonDict:
         default=active_execution_mode() or configured_execution_mode(),
     )
     if mode is not ExecutionMode.CONTROLLED:
-        if engine not in {"vasp", "gaussian", "md", "ml", "structure"}:
+        if engine not in {"vasp", "gaussian", "orca", "md", "ml", "structure"}:
             return {
                 "status": "BLOCK",
                 "blockers": ["unsupported_engine"],

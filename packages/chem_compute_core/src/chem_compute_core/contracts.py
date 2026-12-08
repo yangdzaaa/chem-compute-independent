@@ -15,6 +15,7 @@ from chem_compute_core.recovery_receipts import RecoveryProposalReceipt
 class EngineFamily(StrEnum):
     VASP = "vasp"
     GAUSSIAN = "gaussian"
+    ORCA = "orca"
     MD = "md"
     ML = "ml"
     LITERATURE = "literature"

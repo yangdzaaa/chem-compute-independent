@@ -1,0 +1,138 @@
+"""Lossless ORCA input inspection; scientific choices stay explicit in the input.
+
+The native molecular route supports one job with Cartesian xyz/xyzfile geometry.
+Other ORCA blocks are preserved rather than normalized into another engine's model.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+from typing import Any
+
+NUMBER = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[EeDd][-+]?\d+)?"
+ATOM = re.compile(rf"^\s*([A-Za-z]{{1,2}})\s+({NUMBER})\s+({NUMBER})\s+({NUMBER})\s*(?:#.*)?$")
+GEOMETRY = re.compile(r"^\s*\*\s*(xyzfile|xyz)\s+(-?\d+)\s+([1-9]\d*)([^\r\n]*)", re.M | re.I)
+
+
+def inspect_input(text: str) -> dict[str, Any]:
+    if not isinstance(text, str) or "\0" in text:
+        raise ValueError("orca_input_text_invalid")
+    # Replace comment bytes with spaces to retain exact offsets for edits.
+    visible = re.sub(r"#[^\r\n]*", lambda m: " " * len(m[0]), text)
+    keywords = list(re.finditer(r"^[ \t]*!([^\r\n]*)", visible, re.M))
+    geometries = list(GEOMETRY.finditer(visible))
+    pal = list(re.finditer(r"%pal\b.*?\bend\b", visible, re.I | re.S))
+    nprocs = list(re.finditer(r"\bnprocs\s+(\d+)\b", pal[0][0], re.I)) if len(pal) == 1 else []
+    maxcore = list(re.finditer(r"%maxcore\s+(\d+)\b", visible, re.I))
+    blockers = []
+    if not keywords:
+        blockers.append("orca_explicit_keywords_required")
+    if len(geometries) != 1:
+        blockers.append("orca_one_explicit_xyz_geometry_required")
+    if re.search(r"\$(?:new_job|compound)\b", visible, re.I):
+        blockers.append("orca_multiple_jobs_require_separate_tasks")
+    if len(pal) > 1 or len(nprocs) > 1 or len(maxcore) > 1:
+        blockers.append("orca_duplicate_resource_blocks")
+    words = " ".join(m[1].strip() for m in keywords)
+    shorthand = re.findall(r"\bPAL(\d+)\b", words, re.I)
+    if (shorthand and pal) or len(shorthand) > 1:
+        blockers.append("orca_parallel_resource_conflict")
+    cores = int(nprocs[0][1]) if nprocs else int(shorthand[0]) if shorthand else 1
+    if (pal and not nprocs) or cores < 1:
+        blockers.append("orca_nprocs_invalid")
+    geometry = geometries[0] if len(geometries) == 1 else None
+    atoms = []
+    rows = []
+    dependencies = []
+    if geometry:
+        if geometry[1].lower() == "xyzfile":
+            filename = re.fullmatch(r'\s*(?:"([^"\r\n]+)"|([^\s]+))\s*', geometry[4])
+            if not filename:
+                blockers.append("orca_xyzfile_reference_invalid")
+            else:
+                dependencies.append(filename[1] or filename[2])
+        else:
+            closing = re.search(r"^[ \t]*\*[ \t\r]*$", visible[geometry.end() :], re.M)
+            if not closing:
+                blockers.append("orca_xyz_geometry_unterminated")
+            else:
+                start = visible.find("\n", geometry.end()) + 1
+                end = geometry.end() + closing.start()
+                offset = start
+                for line in text[start:end].splitlines(keepends=True):
+                    if line.strip() and not line.lstrip().startswith("#"):
+                        match = ATOM.fullmatch(line.rstrip("\r\n"))
+                        if not match:
+                            blockers.append("orca_cartesian_atom_invalid")
+                        else:
+                            values = [
+                                float(v.replace("D", "E").replace("d", "e"))
+                                for v in match.groups()[1:]
+                            ]
+                            atoms.append((match[1], values))
+                            rows.append((offset, offset + len(line)))
+                    offset += len(line)
+                if not atoms:
+                    blockers.append("orca_xyz_geometry_empty")
+    for match in re.finditer(r'(?im)^\s*%moinp\s+"([^"\r\n]+)"', visible):
+        dependencies.append(match[1])
+    task_words = set(words.lower().split())
+    return {
+        "text": text,
+        "keywords": words,
+        "keyword_matches": keywords,
+        "geometry_match": geometry,
+        "pal_matches": pal,
+        "nprocs_matches": nprocs,
+        "maxcore_matches": maxcore,
+        "nprocs": cores,
+        "maxcore_mb": int(maxcore[0][1]) if len(maxcore) == 1 else None,
+        "charge": int(geometry[2]) if geometry else None,
+        "multiplicity": int(geometry[3]) if geometry else None,
+        "atoms": atoms,
+        "atom_rows": rows,
+        "dependencies": list(dict.fromkeys(dependencies)),
+        "optimization_requested": bool(
+            task_words & {"opt", "tightopt", "looseopt", "verytightopt", "copt"}
+        ),
+        "frequency_requested": bool(task_words & {"freq", "anfreq", "numfreq"}),
+        "blockers": list(dict.fromkeys(blockers)),
+    }
+
+
+def audit_input(text: str) -> dict[str, Any]:
+    from ase.data import atomic_numbers
+
+    parsed = inspect_input(text)
+    blockers = parsed["blockers"].copy()
+    atoms = parsed["atoms"]
+    if atoms:
+        if any(
+            symbol not in atomic_numbers or not all(math.isfinite(v) for v in xyz)
+            for symbol, xyz in atoms
+        ):
+            blockers.append("orca_unknown_element_or_nonfinite_coordinate")
+        elif parsed["charge"] is not None:
+            electrons = sum(atomic_numbers[symbol] for symbol, _ in atoms) - parsed["charge"]
+            unpaired = parsed["multiplicity"] - 1
+            if electrons <= 0 or unpaired > electrons or (electrons - unpaired) % 2:
+                blockers.append("orca_electron_multiplicity_parity_mismatch")
+    return {
+        key: parsed[key]
+        for key in (
+            "keywords",
+            "nprocs",
+            "maxcore_mb",
+            "charge",
+            "multiplicity",
+            "dependencies",
+            "optimization_requested",
+            "frequency_requested",
+        )
+    } | {
+        "blockers": list(dict.fromkeys(blockers)),
+        "warnings": [],
+        "atom_count": len(atoms),
+        "defaults_applied": False,
+    }

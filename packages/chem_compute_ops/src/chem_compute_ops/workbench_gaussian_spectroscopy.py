@@ -15,18 +15,18 @@ from chem_compute_ops.workbench_projection_text import _identifier, _stable_id
 
 
 def gaussian_ir_figures(
-    analysis: Mapping[str, Any], *, task_id: str, source_id: str
+    analysis: Mapping[str, Any], *, task_id: str, source_id: str, engine: str = "gaussian"
 ) -> list[WorkbenchFigure]:
     spectrum = analysis.get("ir_spectrum")
     if (
         not isinstance(spectrum, Mapping)
-        or spectrum.get("schema_version") != "chem.compute.gaussian.ir-spectrum.v1"
+        or spectrum.get("schema_version") != f"chem.compute.{engine}.ir-spectrum.v1"
         or spectrum.get("source_sha256") != analysis.get("source_sha256")
     ):
         return []
     if spectrum.get("status") != "available" and analysis.get("job_type") != "frequency":
         return []
-    task_key = f"gaussian:{_identifier(task_id)}"
+    task_key = f"{engine}:{_identifier(task_id)}"
     reference = WorkbenchReference(ref_id=source_id, ref_type="run") if source_id else None
     points = [
         WorkbenchFigurePoint(
@@ -42,10 +42,10 @@ def gaussian_ir_figures(
     return [
         WorkbenchFigure(
             task_ids=[task_key],
-            figure_id=_stable_id(f"figure:gaussian:{task_id}:ir"),
+            figure_id=_stable_id(f"figure:{engine}:{task_id}:ir"),
             figure_type="spectrum",
             chart_type="line",
-            title=f"Gaussian · {task_id} · 红外光谱",
+            title=f"{'Gaussian' if engine == 'gaussian' else 'ORCA'} · {task_id} · 红外光谱",
             x_axis_label="波数",
             x_axis_unit=spectrum["x_axis_unit"],
             y_axis_label="红外强度密度",
@@ -55,7 +55,7 @@ def gaussian_ir_figures(
             series=[
                 WorkbenchFigureSeries(
                     task_ids=[task_key],
-                    series_id=_stable_id(f"series:gaussian:{task_id}:ir"),
+                    series_id=_stable_id(f"series:{engine}:{task_id}:ir"),
                     label="IR",
                     points=points,
                 )

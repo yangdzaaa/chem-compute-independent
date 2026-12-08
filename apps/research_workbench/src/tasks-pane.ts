@@ -43,7 +43,7 @@ export class TasksPane {
     toolbar.append(refresh);
     const create = document.createElement("details");
     const summary = document.createElement("summary"); summary.textContent = "从项目输入创建任务";
-    for (const id of ["vasp", "gaussian", "gromacs", "ml"]) { const option = document.createElement("option"); option.value = id; option.textContent = id; this.engine.append(option); }
+    for (const id of ["vasp", "gaussian", "orca", "gromacs", "ml"]) { const option = document.createElement("option"); option.value = id; option.textContent = id; this.engine.append(option); }
     this.engine.setAttribute("aria-label", "新任务引擎");
     this.input.placeholder = "项目输入相对路径"; this.input.setAttribute("aria-label", "任务输入相对路径");
     const newTask = this.createButton; newTask.textContent = "检查并准备任务";
@@ -66,7 +66,7 @@ export class TasksPane {
     window.addEventListener("pagehide", () => { this.closed = true; for (const operation of this.operations.values()) if (operation.timer) clearTimeout(operation.timer); }, { once: true });
   }
 
-  selectInput(path: string): void { this.input.value = path; if (/\.(?:gjf|com)$/i.test(path)) this.engine.value = "gaussian"; else if (/\.tpr$/i.test(path)) this.engine.value = "gromacs"; }
+  selectInput(path: string): void { this.input.value = path; if (/\.(?:gjf|com)$/i.test(path)) this.engine.value = "gaussian"; else if (/\.inp$/i.test(path)) this.engine.value = "orca"; else if (/\.tpr$/i.test(path)) this.engine.value = "gromacs"; }
   get taskId(): string | null { return this.selectedId; }
   async selectTask(id: string): Promise<void> { this.selectedId = id; await this.refresh(); this.selectResult(this.selectedId); }
 

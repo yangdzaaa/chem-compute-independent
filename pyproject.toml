@@ -16,6 +16,7 @@ chem-compute-core = { workspace = true }
 chem-compute-cli = { workspace = true }
 chem-compute-vasp = { workspace = true }
 chem-compute-gaussian = { workspace = true }
+chem-compute-orca = { workspace = true }
 chem-compute-md = { workspace = true }
 chem-compute-ml = { workspace = true }
 chem-compute-campaign = { workspace = true }
@@ -80,6 +81,7 @@ packages = [
   "chem_compute_cli",
   "chem_compute_vasp",
   "chem_compute_gaussian",
+  "chem_compute_orca",
   "chem_compute_md",
   "chem_compute_ml",
   "chem_compute_campaign",

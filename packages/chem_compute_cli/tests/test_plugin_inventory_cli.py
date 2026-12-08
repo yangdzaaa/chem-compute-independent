@@ -15,6 +15,7 @@ def test_plugin_list_keeps_text_inventory_compatible() -> None:
         "gaussian.default",
         "md.default",
         "ml.default",
+        "orca.default",
     ]
 
 
@@ -32,6 +33,7 @@ def test_plugin_list_json_is_registry_backed_and_scoped() -> None:
         "gaussian.default",
         "md.default",
         "ml.default",
+        "orca.default",
     ]
     assert all(item["registered"] is True for item in payload["plugins"])
     assert all(item["execution_available"] is False for item in payload["plugins"])
@@ -61,7 +63,7 @@ def test_plugin_inspect_without_id_returns_full_inventory() -> None:
     assert result.exit_code == 0, result.output
     payload = json.loads(result.stdout)
     assert payload["schema_version"] == "chem_compute.cli.plugin_inventory.v1"
-    assert len(payload["plugins"]) == 4
+    assert len(payload["plugins"]) == 5
 
 
 def test_plugin_inspect_unknown_id_fails_closed() -> None:

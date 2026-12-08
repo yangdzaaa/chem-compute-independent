@@ -6,6 +6,7 @@ requires-python = ">=3.12,<3.13"
 dependencies = [
   "chem-compute-core",
   "chem-compute-gaussian",
+  "chem-compute-orca",
   "chem-compute-knowledge",
   "chem-compute-lit",
   "chem-compute-md",

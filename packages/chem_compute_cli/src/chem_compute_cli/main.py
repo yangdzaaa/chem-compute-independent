@@ -89,7 +89,7 @@ _PLUGIN_INVENTORY_LIMITATIONS = [
     "Built-in registry discovery does not prove an external executable is installed.",
     "Runner availability, authorization, scientific qualification, and claim release require separate gates.",
 ]
-_BUILTIN_PLUGIN_ORDER = ("vasp.default", "gaussian.default", "md.default", "ml.default")
+_BUILTIN_PLUGIN_ORDER = ("vasp.default", "gaussian.default", "md.default", "ml.default", "orca.default")
 
 app = typer.Typer(help="chem-compute Research OS CLI")
 dev_app = typer.Typer(help="Developer commands")

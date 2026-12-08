@@ -766,7 +766,7 @@ def project_action_tools(_handlers, native_output_definitions, native_output_sch
                     "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 7200},
                     "project_root": {"type": "string", "minLength": 1},
                     "task_id": {"type": "string", "minLength": 1},
-                    "engine": {"type": "string", "enum": ["md", "gaussian", "vasp"]},
+                    "engine": {"type": "string", "enum": ["md", "gaussian", "orca", "vasp"]},
                     **{key: {"type": "string", "minLength": 1, "maxLength": 128}
                        for key in ("objective_ref", "research_question_ref", "branch_ref")},
                     "workdir": {"type": "string"},

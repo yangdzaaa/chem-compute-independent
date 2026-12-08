@@ -88,7 +88,7 @@ PROJECT_LEASE_VERSION = "chem.compute.project-lease.v1"
 # A project lease has no implicit duration. This is only a safety ceiling for
 # an explicitly confirmed duration or end time.
 PROJECT_LEASE_MAX_TTL_SECONDS = 365 * 24 * 60 * 60
-PROJECT_LEASE_DEFAULT_ENGINES = ("vasp", "gaussian", "md", "ml", "structure")
+PROJECT_LEASE_DEFAULT_ENGINES = ("vasp", "gaussian", "orca", "md", "ml", "structure")
 PROJECT_LEASE_DEFAULT_OPERATIONS = (
     "prepare",
     "submit",

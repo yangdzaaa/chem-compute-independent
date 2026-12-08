@@ -69,6 +69,27 @@ def test_vasp_negative_or_unknown_diagnostic_remains_review(tmp_path, warning):
     assert warning in [item["code"] for item in note(payload)["diagnostics"]]
 
 
+def test_orca_frequency_and_quality_findings_are_visible_on_the_task(tmp_path):
+    payload = record(tmp_path, "orca", {
+        "normal_termination": True, "optimization_converged": True,
+        "vibrations": {"vibfreqs": [1000., 2000., 3000.]},
+        "ir_spectrum": {"status": "available"},
+        "quality": {"status": "blocked", "blockers": ["orca_imaginary_frequencies_for_minimum"]},
+    })
+    result = note(payload)
+    assert result["state"] == "review"
+    assert "3 个" in " ".join(result["findings"])
+    assert "正常终止" in " ".join(result["findings"])
+    assert "虚频" in " ".join(item["message"] for item in result["diagnostics"])
+    assert payload["qualification_ceiling"] == "not_qualified"
+
+
+def test_orca_missing_current_termination_needs_attention(tmp_path):
+    payload = record(tmp_path, "orca", {"normal_termination": False})
+    assert payload["tasks"][0]["needs_attention"]
+    assert note(payload)["diagnostics"][0]["code"] == "orca_normal_termination_missing"
+
+
 def test_gaussian_normal_termination_and_imaginary_frequency_are_conditional(tmp_path):
     payload = record(
         tmp_path,

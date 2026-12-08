@@ -30,6 +30,7 @@ members = [
     "chem-compute-md",
     "chem-compute-ml",
     "chem-compute-ops",
+    "chem-compute-orca",
     "chem-compute-research-os",
     "chem-compute-vasp",
 ]
@@ -361,6 +362,7 @@ dependencies = [
     { name = "chem-compute-lit" },
     { name = "chem-compute-md" },
     { name = "chem-compute-ml" },
+    { name = "chem-compute-orca" },
     { name = "chem-compute-vasp" },
     { name = "pydantic" },
 ]
@@ -373,6 +375,7 @@ requires-dist = [
     { name = "chem-compute-lit", editable = "packages/chem_compute_lit" },
     { name = "chem-compute-md", editable = "packages/chem_compute_md" },
     { name = "chem-compute-ml", editable = "packages/chem_compute_ml" },
+    { name = "chem-compute-orca", editable = "packages/chem_compute_orca" },
     { name = "chem-compute-vasp", editable = "packages/chem_compute_vasp" },
     { name = "pydantic", specifier = ">=2.10" },
 ]
@@ -546,6 +549,23 @@ requires-dist = [
     { name = "starlette", specifier = ">=1.3.1,<2" },
     { name = "uvicorn", marker = "sys_platform != 'emscripten'", specifier = ">=0.49,<1" },
     { name = "zstandard", specifier = ">=0.25,<1" },
+]
+
+[[package]]
+name = "chem-compute-orca"
+version = "0.1.0"
+source = { editable = "packages/chem_compute_orca" }
+dependencies = [
+    { name = "ase" },
+    { name = "cclib" },
+    { name = "chem-compute-core" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "ase", specifier = ">=3.24,<4" },
+    { name = "cclib", specifier = ">=1.8.1,<2" },
+    { name = "chem-compute-core", editable = "packages/chem_compute_core" },
 ]
 
 [[package]]

@@ -125,7 +125,8 @@ def _numeric_figures(
         )
     if engine == "gaussian":
         figures.extend(_gaussian_geometry_figures(analysis, task_id=task_id, source_id=source_id))
-        figures.extend(gaussian_ir_figures(analysis, task_id=task_id, source_id=source_id))
+    if engine in {"gaussian", "orca"}:
+        figures.extend(gaussian_ir_figures(analysis, task_id=task_id, source_id=source_id, engine=engine))
     return figures
 
 

@@ -42,7 +42,7 @@ export class ParametersPane {
   ) {
     host.classList.add("wb-parameters-pane");
     const toolbar = document.createElement("div"); toolbar.className = "wb-toolbar";
-    for (const engine of ["vasp", "gaussian", "gromacs", "ml"]) {
+    for (const engine of ["vasp", "gaussian", "orca", "gromacs", "ml"]) {
       const option = document.createElement("option"); option.value = engine; option.textContent = engine; this.engine.append(option);
     }
     this.engine.setAttribute("aria-label", "参数引擎");
