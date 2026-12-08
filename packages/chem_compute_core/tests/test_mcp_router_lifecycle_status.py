@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from _mcp_router_cases import router_project_identity as router_project_identity
 from _mcp_router_cases import router_stub_error, write_router_authorization_ticket
 from _mcp_router_helpers import (
@@ -12,8 +13,9 @@ from _mcp_router_helpers import (
 )
 
 
+@pytest.mark.parametrize("scheduler_unavailable", [False, True])
 def test_compute_router_project_status_forwards_explicit_remote_root(
-    monkeypatch, tmp_path: Path
+    monkeypatch, tmp_path: Path, scheduler_unavailable: bool,
 ) -> None:
     evidence = tmp_path / "evidence"
     evidence.mkdir()
@@ -29,7 +31,14 @@ def test_compute_router_project_status_forwards_explicit_remote_root(
         return router_stub_result(
             server,
             arguments,
-            {"status": "completed", "progress": [{"workdir": workdir, "status": "ok"}]},
+            {
+                "status": "partial" if scheduler_unavailable else "completed",
+                "jobs": {"lookup_by_job": {"123": None}},
+                "progress": (
+                    [{"workdir": workdir, "status": "ok"}]
+                    if arguments["arguments"].get("workdirs") else []
+                ),
+            },
         )
 
     monkeypatch.setattr(load_mcp_module("mcp_router_call"), "chem_compute_call_tool", snapshot_result)
@@ -44,8 +53,9 @@ def test_compute_router_project_status_forwards_explicit_remote_root(
             "target": "test-cluster",
             "remote_root": remote_root,
             "remote_workdir": workdir,
-            "include_scheduler": False,
-            "include_progress": True,
+            "job_ids": ["123"],
+            "include_scheduler": scheduler_unavailable,
+            "include_progress": not scheduler_unavailable,
             "include_intermediate": False,
             "execute": True,
         },
@@ -56,7 +66,23 @@ def test_compute_router_project_status_forwards_explicit_remote_root(
     (request,) = delegated
     assert request["tool"] == "remote_vasp_monitor_snapshot"
     assert request["arguments"]["remote_root"] == remote_root
-    assert request["arguments"]["workdirs"] == [workdir]
+    if scheduler_unavailable:
+        assert request["arguments"]["workdirs"] == []
+        assert outcome["payload"]["scheduler_terminal_confirmed"] is False
+        next_call = outcome["payload"]["next_call"]
+        assert next_call["tool"] == "chem_compute_call_tool"
+        assert next_call["arguments"] == {
+            "server": "remote-cluster",
+            "tool": "remote_vasp_progress",
+            "arguments": {
+                "target": "test-cluster",
+                "remote_root": remote_root,
+                "workdirs": [workdir],
+            },
+        }
+    else:
+        assert request["arguments"]["workdirs"] == [workdir]
+        assert "next_call" not in outcome["payload"]
 
 
 def test_compute_router_vasp_status_delegates_once_to_atomic_snapshot(monkeypatch) -> None:

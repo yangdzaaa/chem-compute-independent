@@ -5,13 +5,44 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import time
+from collections.abc import Callable
 from datetime import UTC, datetime
+from functools import wraps
 from pathlib import Path
 
 from chem_compute_core.durable_state import DurableStateKey, DurableStateWriteRequest
+from chem_compute_ops.sqlite_durable_state_store import DurableStateIntegrityError
 
 SCOPE = "background_monitor"
 REGISTRY_SCOPE = "background_monitor_registry"
+
+
+def database_unavailable(error: DurableStateIntegrityError) -> bool:
+    if not os.environ.get("CHEM_COMPUTE_TASK_AUTHORITY_DSN"):
+        return False
+    from psycopg import OperationalError
+
+    cause = error.__cause__
+    if not isinstance(cause, OperationalError):
+        return False
+    state = cause.sqlstate
+    return state is None or state.startswith("08") or state in {"57P01", "57P02", "57P03"}
+
+
+def _retry_database[**P, T](operation: Callable[P, T]) -> Callable[P, T]:
+    @wraps(operation)
+    def run(*args: P.args, **kwargs: P.kwargs) -> T:
+        for delay in (1, 2, 4):
+            try:
+                return operation(*args, **kwargs)
+            except DurableStateIntegrityError as exc:
+                if not database_unavailable(exc):
+                    raise
+                time.sleep(delay)
+        return operation(*args, **kwargs)
+
+    return run
 
 
 def store(directory: Path, *, read_only: bool = False):
@@ -43,6 +74,7 @@ def available(directory: Path) -> bool:
     )
 
 
+@_retry_database
 def read(directory: Path, component: str):
     if available(directory):
         record = store(directory, read_only=True).read(
@@ -69,6 +101,7 @@ def legacy_worker_storage(directory: Path) -> bool:
     ) is None
 
 
+@_retry_database
 def write(directory: Path, component: str, payload: dict, *, immutable: bool = False) -> bool:
     backend = store(directory)
     key = DurableStateKey(scope=SCOPE, entity_id=prefix(directory) + component)
@@ -91,6 +124,7 @@ def write(directory: Path, component: str, payload: dict, *, immutable: bool = F
     raise ValueError("monitor_storage_revision_conflict")
 
 
+@_retry_database
 def rows(directory: Path, component: str, *, limit: int = 10_000) -> list[dict]:
     if not available(directory):
         return []
@@ -102,6 +136,7 @@ def rows(directory: Path, component: str, *, limit: int = 10_000) -> list[dict]:
     ]
 
 
+@_retry_database
 def registry(directory: Path, payload: dict) -> None:
     backend = store(directory)
     key = DurableStateKey(scope=REGISTRY_SCOPE, entity_id=prefix(directory).rstrip(":"))
@@ -118,6 +153,7 @@ def registry(directory: Path, payload: dict) -> None:
     )
 
 
+@_retry_database
 def registered_directories(root: Path) -> list[Path]:
     directory = root / "background-monitors" / "_lookup"
     if not available(directory):

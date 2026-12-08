@@ -1,13 +1,16 @@
 """SDK stdio lifecycle; dispatch and tool bindings are supplied by the host."""
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from typing import Any
 
+from chem_compute_ops.sqlite_durable_state_store import DurableStateIntegrityError
 from chem_mcp_shared import JsonDict, ToolSpec
 from mcp.server import InitializationOptions, NotificationOptions, Server
 from mcp.server.stdio import stdio_server
 from mcp_schemas import mcp_sdk_tool as mcp_sdk_tool
+from monitor_storage import database_unavailable
 from project_background import recover_background_monitors
 from project_worker import recover_project_workflows
 
@@ -32,7 +35,12 @@ async def run_sdk_mcp_server(
     app = Server(server_name)
     # Reattach active monitor registrations after an MCP process restart. The
     # registry is evidence-root scoped and workers remain read-only/bounded.
-    recover_background_monitors()
+    try:
+        recover_background_monitors()
+    except DurableStateIntegrityError as exc:
+        if not database_unavailable(exc):
+            raise
+        logging.getLogger(__name__).warning("Monitor recovery deferred: task database unavailable")
     if server == "compute":
         recover_project_workflows()
 

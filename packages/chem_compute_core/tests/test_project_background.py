@@ -1038,6 +1038,29 @@ def test_startup_recovery_restarts_dead_active_worker(monitor_context, monkeypat
     assert directory in __import__("monitor_storage").registered_directories(evidence_root)
 
 
+def test_monitor_storage_retries_database_disconnect_without_changing_state_key(tmp_path, monkeypatch):
+    import monitor_storage
+    from chem_compute_ops.sqlite_durable_state_store import DurableStateIntegrityError
+
+    psycopg = pytest.importorskip("psycopg")
+    monkeypatch.setenv("CHEM_COMPUTE_TASK_AUTHORITY_DSN", "postgresql://localhost/monitor_test")
+    monkeypatch.setattr(time, "sleep", lambda _seconds: None)
+    attempted = []
+
+    def fetch(key):
+        attempted.append(key)
+        if len(attempted) == 1:
+            try:
+                raise psycopg.errors.AdminShutdown("database restarting")
+            except psycopg.Error as exc:
+                raise DurableStateIntegrityError("durable state read failed") from exc
+        return SimpleNamespace(payload={"status": "monitoring"})
+
+    monkeypatch.setattr(monitor_storage, "store", lambda *_args, **_kwargs: SimpleNamespace(read=fetch))
+    assert monitor_storage.read(tmp_path, "state.json") == {"status": "monitoring"}
+    assert len(attempted) == 2 and attempted[0] == attempted[1]
+
+
 def test_startup_recovery_restarts_active_state_without_process_receipt(
     monitor_context, monkeypatch
 ):

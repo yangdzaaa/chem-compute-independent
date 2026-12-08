@@ -187,7 +187,7 @@ def _copy_workbench(source_root: Path, destination_root: Path) -> None:
         shutil.copy2(path, target)
 
 
-def install(install_root: Path) -> Path:
+def install(install_root: Path, *, launch_root: Path | None = None) -> Path:
     root = install_root.expanduser().absolute()
     if root.is_symlink() or root.exists():
         raise ValueError("install_root_must_be_new: existing installations are never overwritten")
@@ -263,7 +263,7 @@ def install(install_root: Path) -> Path:
         "mcpServers": {
             "chem-compute": {
                 "command": sys.executable,
-                "args": ["-I", str(root / "launch.py"), "--server", "compute"],
+                "args": ["-I", str((launch_root or root) / "launch.py"), "--server", "compute"],
             }
         }
     }
@@ -318,18 +318,21 @@ def install_overwrite(install_root: Path) -> Path:
     if not (root / "install-manifest.json").is_file() or not (root / "launch.py").is_file():
         raise ValueError("install_root_not_managed_chem_compute_install")
 
-    backup = Path(tempfile.mkdtemp(prefix=f".{root.name}.backup-", dir=str(root.parent)))
-    backup.rmdir()
-    os.replace(root, backup)
-    try:
-        installed = install(root)
-    except Exception:
-        if root.exists():
-            shutil.rmtree(root)
-        os.replace(backup, root)
-        raise
-    shutil.rmtree(backup)
-    return installed
+    root = root.resolve()
+    if root.is_relative_to(SOURCE_ROOT) or SOURCE_ROOT.is_relative_to(root):
+        raise ValueError("install_root_must_be_outside_source_repository")
+    with tempfile.TemporaryDirectory(prefix=f".{root.name}.stage-", dir=root.parent) as directory:
+        staged = install(Path(directory) / "install", launch_root=root)
+        backup = Path(tempfile.mkdtemp(prefix=f".{root.name}.backup-", dir=root.parent))
+        backup.rmdir()
+        os.replace(root, backup)
+        try:
+            os.replace(staged, root)
+        except BaseException:
+            os.replace(backup, root)
+            raise
+        shutil.rmtree(backup)
+    return root
 
 
 def main() -> None:

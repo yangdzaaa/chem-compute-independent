@@ -91,6 +91,23 @@ def test_installer_rejects_existing_and_source_destinations(tmp_path: Path) -> N
         installer.install(ROOT / "must-not-create-portable-install")
 
 
+def test_installer_keeps_current_launcher_available_while_copying_update(tmp_path, monkeypatch):
+    installer = importlib.import_module("install_portable_mcp")
+    root = tmp_path / "portable installation"
+    root.mkdir()
+    (root / "install-manifest.json").write_text("{}")
+    (root / "launch.py").write_text("old launcher")
+
+    def interrupted_copy(_staged_root, **_kwargs):
+        assert (root / "launch.py").read_text() == "old launcher"
+        raise OSError("copy interrupted")
+
+    monkeypatch.setattr(installer, "install", interrupted_copy)
+    with pytest.raises(OSError, match="copy interrupted"):
+        installer.install_overwrite(root)
+    assert (root / "launch.py").read_text() == "old launcher"
+
+
 def test_missing_mlip_configuration_cannot_start_transport(monkeypatch: Any) -> None:
     from servers import mlip
 

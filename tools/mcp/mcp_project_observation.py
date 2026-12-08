@@ -182,6 +182,30 @@ def _tracked_project_status(arguments: JsonDict) -> JsonDict:
     observation = delegated.get("scheduler_observation")
     if observe and isinstance(observation, dict):
         status_extra["observed_at"] = observation.get("observed_at") or datetime.now(UTC).isoformat()
+        if (
+            engine == "vasp"
+            and backend == "remote"
+            and status_arguments["include_scheduler"]
+            and not status_arguments["include_progress"]
+            and observation.get("status") == "unknown"
+            and status_arguments["job_ids"]
+            and status_arguments["target"]
+            and status_arguments["remote_root"]
+            and remote_workdir
+        ):
+            status_extra["next_step"] = "调度状态待核实。可先读取已绑定目录的 VASP 输出。"
+            status_extra["next_call"] = {
+                "tool": "chem_compute_call_tool",
+                "arguments": {
+                    "server": "remote-cluster",
+                    "tool": "remote_vasp_progress",
+                    "arguments": {
+                        "target": status_arguments["target"],
+                        "remote_root": status_arguments["remote_root"],
+                        "workdirs": [remote_workdir],
+                    },
+                },
+            }
         evidence_blockers = delegated.get("status_evidence_blockers")
         if isinstance(evidence_blockers, list):
             ignored = {
