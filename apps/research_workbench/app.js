@@ -540,7 +540,7 @@ function renderScientificFigures() {
       return {
         ...common,
         type: "scatter",
-        mode: figure.chart_type === "line" ? (figure.figure_type === "dos" ? "lines" : "lines+markers") : "markers",
+        mode: figure.chart_type === "line" ? (["dos", "spectrum"].includes(figure.figure_type) ? "lines" : "lines+markers") : "markers",
         connectgaps: false,
         line: { color, width: 1.8, dash: style.dash },
       };

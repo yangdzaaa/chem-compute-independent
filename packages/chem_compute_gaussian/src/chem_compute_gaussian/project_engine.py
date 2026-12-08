@@ -131,5 +131,5 @@ class GaussianProjectEngine(NativeProjectEngine):
                 "structure_preview_unavailable": not bool(geometry),
                 "visualization_structures": [{"role": "observed", "format": "xyz", "source_name": name,
                                                "data": geometry}] if geometry else [],
-                "output_parsed": True, "parser_contract": "gaussian.toolkit.native.v1",
+                "output_parsed": True, "parser_contract": "gaussian.toolkit.native.v2",
                 "warnings": parsed.get("parsed", {}).get("warnings", [])}

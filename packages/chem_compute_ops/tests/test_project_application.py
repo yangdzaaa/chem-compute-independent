@@ -286,6 +286,78 @@ def test_mcp_uses_same_native_service_and_history(application):
     assert "indexed_scheduler_job_required" in status["blockers"]
 
 
+def test_agent_draft_human_parameter_edit_and_agent_analysis_share_one_task(application):
+    import time
+
+    repo = Path(__file__).resolve().parents[3]
+    sys.path.insert(0, str(repo / "tools" / "mcp"))
+    import chem_mcp_server
+    from chem_compute_gaussian.workbench_adapter import GaussianWorkbenchAdapter
+    from chem_compute_ops.project_file_store import ProjectFileStore
+    from chem_compute_ops.workbench_api import create_workbench_app
+    from chem_compute_ops.workbench_service import WorkbenchProject, WorkbenchService
+    from starlette.testclient import TestClient
+
+    app, _, root, evidence = application
+    (root / "inputs/water.gjf").write_text(
+        "%nprocshared=1\n%mem=1GB\n#p HF/STO-3G SP\n\nH2\n\n0 1\n"
+        "H 0.0 0.0 0.0\nH 0.0 0.0 0.8\n\n"
+    )
+    common = {**app.configuration, "task_id": "water", "engine": "gaussian",
+              "input_path": "inputs/water.gjf", "input_file": "water.gjf",
+              "display_name": "分子频率", "remote_name": "molecule_freq"}
+    draft = chem_mcp_server.chem_compute_project_prepare({**common, "execute": False})
+    assert draft["status"] == "planned", draft
+    files = ProjectFileStore(root, evidence, durable_store=app.durable_store,
+        adapters=[GaussianWorkbenchAdapter()], is_protected=app.is_protected)
+    project = WorkbenchProject(root, files, app)
+    static = evidence / "static"
+    static.mkdir()
+    service = WorkbenchService([project], stores={project.id: app.durable_store},
+        evidence_root=evidence, static_root=static)
+    with TestClient(create_workbench_app(service), base_url="http://127.0.0.1") as client:
+        prefix = f"/api/projects/{project.id}"
+        parameters = client.get(prefix + "/parameters/inputs/water.gjf").json()
+        edited = client.put(prefix + "/parameters/inputs/water.gjf", json={
+            "base_sha256": parameters["source_sha256"],
+            "updates": {"route": "#p HF/STO-3G Opt Freq"},
+        })
+        assert edited.status_code == 200, edited.text
+        prepared = chem_mcp_server.chem_compute_project_prepare({**common, "execute": True})
+        assert prepared["status"] == "prepared", (prepared.get("blockers"), prepared.get("details"))
+        bundle = Path(prepared["workdir"])
+        assert b"#p HF/STO-3G Opt Freq" in (bundle / "water.gjf").read_bytes()
+        assert app.task("water")["event_id"] == prepared["event_id"]
+        archive = Path(__file__).resolve().parents[2] / "chem_compute_core/tests/fixtures/reference_state_calibration/h2_thermo_41472.log"
+        (bundle / "water.log").write_bytes(archive.read_bytes())
+        # A human imports an existing calculation; no scheduler is involved.
+        response = client.post(prefix + "/tasks/water/collect", json={
+            "arguments": {"backend": "local", "artifact_names": ["water.log"]}})
+        assert response.status_code == 202, response.text
+        operation_id = response.json()["operation_id"]
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            operation = client.get("/api/operations/" + operation_id).json()
+            if operation["status"] in {"completed", "failed"}:
+                break
+            time.sleep(0.01)
+        assert operation["result"]["status"] == "collected", operation
+        analyzed = chem_mcp_server.chem_compute_project_analyze({
+            "project_root": str(root), "task_id": "water", "execute": True})
+        assert analyzed["status"] == "analyzed", analyzed
+        assert analyzed["analysis_result"]["ir_spectrum"]["status"] == "available"
+        assert app.task("water")["event_id"] == analyzed["event_id"]
+        projection = client.get("/projection.json", params={"project": project.id}).json()
+        spectrum = next(item for item in projection["figures"] if item["figure_type"] == "spectrum")
+        assert spectrum["analysis_id"] == analyzed["analysis_id"]
+        assert spectrum["output_identity"] == analyzed["output_identity"]
+        assert len(spectrum["series"][0]["points"]) == 1001
+        tasks = client.get(prefix + "/tasks/").json()["tasks"]
+        assert [task["task_id"] for task in tasks] == ["water"]
+        history = app.call("history", {"task_id": "water"})
+        assert history["events"][-1]["task_id"] == "water"
+
+
 def test_independent_scheduler_resources_and_unknown_identity(application, monkeypatch):
     app, runtime, _, _ = application
     prepare = prepare_gaussian(app)

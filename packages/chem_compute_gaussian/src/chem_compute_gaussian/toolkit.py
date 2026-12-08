@@ -536,6 +536,14 @@ def parse_gaussian_file(arguments: JsonDict, *, kind: str = "generic") -> JsonDi
         parsed.update(source_unchanged=False, truncated=True)
     if cclib_data.get("status") == "ok":
         parsed["cclib"] = cclib_data.get("data", {})
+    from chem_compute_gaussian.spectroscopy import build_infrared_spectrum
+
+    cclib = parsed.get("cclib", {})
+    parsed["ir_spectrum"] = build_infrared_spectrum(
+        cclib.get("vibrations", cclib),
+        source_sha256=parsed["source_sha256"],
+        segment_index=parsed["log_scope"]["segment_index"],
+    )
     return boundary_payload(
         {"kind": kind, "path": str(path), "parsed": parsed, "input_refs": [str(path)]},
         status="ok",
@@ -603,7 +611,7 @@ try:
         print(json.dumps({"status": "BLOCK", "blockers": ["cclib_parse_returned_none"]}))
     else:
         attrs = {}
-        for name in ["scfenergies", "atomnos", "atomcoords", "vibfreqs", "homos", "moenergies"]:
+        for name in ["scfenergies", "atomnos", "atomcoords", "vibfreqs", "vibirs", "homos", "moenergies"]:
             if hasattr(data, name):
                 value = getattr(data, name)
                 try:
@@ -658,6 +666,9 @@ except Exception as exc:
 
 def summarize_cclib_data(data: JsonDict) -> JsonDict:
     summary: JsonDict = {}
+    summary["vibrations"] = {
+        name: data[name] for name in ("vibfreqs", "vibirs") if name in data
+    }
     for name in ("geometry_xyz", "geometry_diagnostic"):
         if name in data:
             summary[name] = data[name]

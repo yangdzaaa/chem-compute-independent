@@ -9,6 +9,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from chem_compute_ops.workbench_gaussian_geometry import GEOMETRY_LABELS, geometry_tables
+from chem_compute_ops.workbench_gaussian_spectroscopy import gaussian_ir_figures
 from chem_compute_ops.workbench_projection_models import (
     WorkbenchFigure,
     WorkbenchFigurePoint,
@@ -124,6 +125,7 @@ def _numeric_figures(
         )
     if engine == "gaussian":
         figures.extend(_gaussian_geometry_figures(analysis, task_id=task_id, source_id=source_id))
+        figures.extend(gaussian_ir_figures(analysis, task_id=task_id, source_id=source_id))
     return figures
 
 
