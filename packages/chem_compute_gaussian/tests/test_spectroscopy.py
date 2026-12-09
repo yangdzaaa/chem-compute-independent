@@ -63,3 +63,17 @@ def test_new_incomplete_job_does_not_reuse_previous_spectrum(tmp_path):
     parsed = parse_gaussian_file({"path": str(path), "use_cclib": True})["parsed"]
     assert parsed["ir_spectrum"]["status"] == "unavailable"
     assert parsed["ir_spectrum"]["points"] == []
+
+
+def test_complete_reader_keeps_real_modes_thermal_units_and_explicit_segment():
+    from chem_compute_gaussian.scientific_reader import read_scientific
+
+    result = read_scientific(str(ARCHIVE), ARCHIVE.read_bytes())
+    assert result["source"]["segment_index"] == 1
+    assert result["data"]["vibfreqs"] == [5481.1263]
+    assert len(result["data"]["vibdisps"][0]) == 2
+    selected = read_scientific(str(ARCHIVE), ARCHIVE.read_bytes(), segment_index=1)
+    assert selected["data"]["freeenergy"] == result["data"]["freeenergy"]
+    assert result["data"]["temperature"] == 298.15
+    with pytest.raises(ValueError, match="segment_index"):
+        read_scientific(str(ARCHIVE), ARCHIVE.read_bytes(), segment_index=999)

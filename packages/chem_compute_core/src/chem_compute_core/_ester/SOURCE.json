@@ -1,0 +1,110 @@
+{
+  "version": "2.2.3",
+  "upstream": "https://github.com/Ahey1/Ester-Studio/releases/tag/v2.2.3",
+  "license": "../ester_studio_LICENSE.txt",
+  "changes": "Package-relative imports, attribution headers and trailing blank line normalization; no bundled executable.",
+  "modules": [
+    {
+      "module": "analysis_result_wire",
+      "upstream_path": "desktop/chemistry/analysis_result_wire.py",
+      "upstream_sha256": "eaa86c51531002304210bda04ea132575f5d4ed6e7128e20984756bedd0e0d9c",
+      "integrated_sha256": "38f97b1d0f091bb9985bc3335c14c364c6c4fc651c6bfa6199cad0b4aca76b95"
+    },
+    {
+      "module": "bader_analysis",
+      "upstream_path": "desktop/chemistry/bader_analysis.py",
+      "upstream_sha256": "a5f671c5874f9f7d7bbdc1ae92f57fd8d145f6a827969a01891713011470e538",
+      "integrated_sha256": "7100bde5412a41a70aa6d52ab153d4935ed119e76e6e690b027fd054c2f9f293"
+    },
+    {
+      "module": "excitation_analysis",
+      "upstream_path": "desktop/chemistry/excitation_analysis.py",
+      "upstream_sha256": "76719f884614a023e62a2963cbe8fa81c54f599d0993178ead61512c40958ea2",
+      "integrated_sha256": "34ea0865150e9cbe9228c0f3d019773871a22e25a503123314e27dae842bc02e"
+    },
+    {
+      "module": "grid_generation",
+      "upstream_path": "desktop/chemistry/grid_generation.py",
+      "upstream_sha256": "83c5e8ab5b8dde27d9b9d8f3bec06743273936f8585934fc82cfabb2b825a191",
+      "integrated_sha256": "b38d82f5c12a4801699ce944bbfb8be5c5c4fe92daea04ccbeeda3c99470bb60"
+    },
+    {
+      "module": "grid_native_analysis",
+      "upstream_path": "desktop/chemistry/grid_native_analysis.py",
+      "upstream_sha256": "c96bf9411ef8210241d208fea27268cb633b92361b27eaafa1c2d914a424bc0b",
+      "integrated_sha256": "f969c83d796ea4df021d8164e25b1fe5d01bac30042f9af263134bbf026e3b18"
+    },
+    {
+      "module": "gxtb_molden",
+      "upstream_path": "desktop/chemistry/gxtb_molden.py",
+      "upstream_sha256": "9a9a20db3d1190b60aedcff079b19835a192c6566f0ba4477e80385fe99f92a8",
+      "integrated_sha256": "ea15ba69ed03194720578ef43d71ce985408930fe972f0cb27381191d4c86574"
+    },
+    {
+      "module": "hirshfeld_analysis",
+      "upstream_path": "desktop/chemistry/hirshfeld_analysis.py",
+      "upstream_sha256": "dddfc11dac44b031b0ce7ea00e65a952f51434bcf5f0c3565a856c7d6d0ee878",
+      "integrated_sha256": "a9cc0d94d9bd562250d8e143dc88e6ccd6f2ab94b7f2a29d68ff1940a543e752"
+    },
+    {
+      "module": "hirshfeld_session",
+      "upstream_path": "desktop/chemistry/hirshfeld_session.py",
+      "upstream_sha256": "1dcbf43c267298a4db2730eaf93ca30a19b715b45bf4e21bae67a4aa202cef5c",
+      "integrated_sha256": "80b108e9231ebdf377e4f188f015ea0065d84582e275ebc0912fa9916c2171b6"
+    },
+    {
+      "module": "interaction_analysis",
+      "upstream_path": "desktop/chemistry/interaction_analysis.py",
+      "upstream_sha256": "54240c562c97525cc1f4b24373710bcbd22e0a58d447d7c3bee80d4b5e21c6a6",
+      "integrated_sha256": "43f6a2544f7a49ef7ec132ad4e28137aa53c57629ee3f6450fdc24f6544d8ab3"
+    },
+    {
+      "module": "multiwfn_progress",
+      "upstream_path": "desktop/chemistry/multiwfn_progress.py",
+      "upstream_sha256": "702b7c5da8d3f9476d169a082c987f2b5162daa38b8d0ecc286bab694afa66a1",
+      "integrated_sha256": "93a73622b0d0f7d5845065b1600684f8dcd9e0c7088dbc6448044da4ac4fd873"
+    },
+    {
+      "module": "multiwfn_resources",
+      "upstream_path": "desktop/chemistry/multiwfn_resources.py",
+      "upstream_sha256": "088421932aa389b2c6ee6c5c96cbb5dccd47d6c768b9c56a1dde98f09be2c15b",
+      "integrated_sha256": "4c65bcb2717d57ff42a239967f41728eabc1992c47a8db01d4d55cf1f2940cf8"
+    },
+    {
+      "module": "orbitals",
+      "upstream_path": "desktop/chemistry/orbitals.py",
+      "upstream_sha256": "aeb987e4c81c08c3303cdc3bb13482f92e61682fb84b3fbcc70514f9356f6845",
+      "integrated_sha256": "65b909879d8b113358b4ac4be04b116bbc982351a59c4e38b7f7d9713d80754d"
+    },
+    {
+      "module": "orca_excitation",
+      "upstream_path": "desktop/chemistry/orca_excitation.py",
+      "upstream_sha256": "1d4c626b544637accae72e670894eefa4b291faca5c6d98dd9fd9c7410fd92c0",
+      "integrated_sha256": "84a346eeba93bce34cc56233e40ea622dfb0ea4a1295ca310e2cf4c9e5bba8a6"
+    },
+    {
+      "module": "reactivity_analysis",
+      "upstream_path": "desktop/chemistry/reactivity_analysis.py",
+      "upstream_sha256": "b425e27d128682a4507c33cbb86031b33e016c303a36dc76fe665f940e3ab49e",
+      "integrated_sha256": "6da34988ae1d228e359e0d629a192451f47c3b6969300a9dbad00ade2c871b3c"
+    },
+    {
+      "module": "surface_analysis",
+      "upstream_path": "desktop/chemistry/surface_analysis.py",
+      "upstream_sha256": "bb3bd1f2d48ba3548861584714f3f84fdfbd0a891613e7f223165310abd91558",
+      "integrated_sha256": "7cfcbd51bda28809d142b28dd0d5b55a70adb3d9091569d1567d136fb59a97e2"
+    },
+    {
+      "module": "wavefunction_analysis",
+      "upstream_path": "desktop/chemistry/wavefunction_analysis.py",
+      "upstream_sha256": "b5287ba4b1606136a7992192782cb73c3e02d52478a95f352e2bea6c510921eb",
+      "integrated_sha256": "a9380454f2d1ef3e40944182f44832d3935a6bf3d57f192428aaa38a465aaef6"
+    },
+    {
+      "module": "wavefunction_prerequisites",
+      "upstream_path": "desktop/chemistry/wavefunction_prerequisites.py",
+      "upstream_sha256": "e1dfc112a07f52e429e09e7b70f916aeb8fc44c0d53c428739b2365855ba595f",
+      "integrated_sha256": "4d960acde82f9ae115dfa653e84f82bc3f289881c28fa4d23adccc5d5c1e71f4"
+    }
+  ]
+}

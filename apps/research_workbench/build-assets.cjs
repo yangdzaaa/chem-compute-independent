@@ -45,7 +45,7 @@ for (const folder of packages.sort()) {
   notices.push(`${pkg.name} ${pkg.version}\nLicense: ${typeof pkg.license === "string" ? pkg.license : JSON.stringify(pkg.license ?? "See package notice")}\n${licenseFiles.map(name => `${name}\n${fs.readFileSync(path.join(folder, name), "utf8")}`).join("\n")}\n`);
 }
 fs.writeFileSync(path.join(bundle, "THIRD_PARTY_LICENSES.txt"), notices.join("\n========================================\n\n").replace(/\r\n/g, "\n"));
-const files = ["workbench.html", "THIRD_PARTY.md", "index.html", "app.js", "styles.css", "task_scope.js",
+const files = ["workbench.html", "analysis.html", "analysis.js", "analysis.css", "THIRD_PARTY.md", "index.html", "app.js", "styles.css", "task_scope.js",
   ...walk(bundle).filter(file => !file.endsWith("asset-manifest.json")).map(file => path.relative(root, file)),
   ...walk(path.join(root, "vendor")).map(file => path.relative(root, file))
 ].sort();

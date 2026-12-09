@@ -359,9 +359,15 @@ def _execute_invocation_handler(request, authority_receipt, lifecycle_state):
         # output_path is an input and its handler checks project confinement
         # before reading either file. MCP annotations are not an exemption.
         reads_existing_output = request.canonical_tool == "vasp_modeling_import_remote_mlip_relaxation"
+        project_file_owner = request.canonical_tool in {
+            "visualization_scientific_plot", "visualization_molecular_analysis"
+        }
+        # Shared project services already enforce confinement, sealed inputs,
+        # compare-and-swap and durable revisions. Generic output staging would
+        # replace their project-relative output_path with an external path.
         output_block = (
             local_output_block(request.canonical_tool, handler_arguments)
-            if request.execution_mode is not ExecutionMode.CONTROLLED and not reads_existing_output
+            if request.execution_mode is not ExecutionMode.CONTROLLED and not reads_existing_output and not project_file_owner
             else None
         )
         try:
@@ -369,7 +375,7 @@ def _execute_invocation_handler(request, authority_receipt, lifecycle_state):
                 output_block
                 if output_block is not None
                 else request.tool.handler(handler_arguments)
-                if reads_existing_output
+                if reads_existing_output or project_file_owner
                 else call_with_output_guard(request.tool.handler, handler_arguments)
             )
         except FileExistsError:

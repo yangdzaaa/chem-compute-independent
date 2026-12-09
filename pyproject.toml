@@ -67,6 +67,8 @@ select = ["E", "F", "I", "B", "UP", "SIM", "RUF"]
 ignore = ["E501"]
 
 [tool.ruff.lint.per-file-ignores]
+# Fixed upstream numerical code; preserve the reviewed source and its provenance.
+"packages/chem_compute_core/src/chem_compute_core/_ester/*.py" = ["ALL"]
 # These set sys.path or skip on a missing driver before importing.
 "examples/campaign_queue_replay_demo*.py" = ["E402"]
 "packages/chem_compute_core/tests/test_real_postgresql_integration.py" = ["E402"]

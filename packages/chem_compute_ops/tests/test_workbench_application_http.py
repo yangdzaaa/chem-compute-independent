@@ -28,6 +28,24 @@ class Application:
         return {"status": "ok", "action": action, "task_id": arguments["task_id"]}
 
 
+def test_analysis_http_uses_same_portable_documents_as_agent(setup):
+    from chem_compute_ops.project_analysis import ProjectAnalysisService
+
+    service, project, _ = setup
+    project.analysis = ProjectAnalysisService(project.files)
+    with TestClient(create_workbench_app(service), base_url="http://127.0.0.1") as client:
+        url = f"/api/projects/{project.id}/analysis"
+        cap = client.post(url, json={"operation": "capabilities"})
+        assert cap.status_code == 200 and "vibration" in cap.json()["operations"]
+        document = {"schema_version": "chem.compute.molecular-scene.v1", "scene_id": "shared",
+            "atomnos": [1], "frames": [[[0, 0, 0]]]}
+        saved = client.post(url, json={"operation": "save", "path": "scene.json", "document": document})
+        assert saved.status_code == 200
+        readback = project.analysis.execute({"operation": "load", "path": "scene.json"})
+        assert readback["sha256"] == saved.json()["sha256"]
+        assert readback["document"]["scene_id"] == "shared"
+
+
 @pytest.fixture
 def setup(tmp_path):
     root = tmp_path / "project"

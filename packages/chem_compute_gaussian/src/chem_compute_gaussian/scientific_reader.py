@@ -1,0 +1,41 @@
+"""Lossless last-segment scientific quantities for shared analysis documents."""
+from __future__ import annotations
+
+import io
+import logging
+from pathlib import Path
+from typing import Any
+
+from cclib.parser import FChk, Gaussian
+from chem_compute_core.molecular_analysis import scientific_json
+
+from chem_compute_gaussian.toolkit import parse_gaussian_text
+
+VERSION = "gaussian.scientific-reader.v1"
+
+
+def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None) -> dict[str, Any]:
+    text = raw.decode("utf-8", errors="replace")
+    if Path(path).suffix.lower() in {".fchk", ".fch"}:
+        parser, segment, source = FChk, text, {"segment_index": 0, "format": "fchk"}
+    else:
+        from chem_compute_gaussian.log_segments import GaussianLogBoundary
+
+        boundary = GaussianLogBoundary()
+        lines = text.splitlines(keepends=True)
+        starts = [0]
+        for index, line in enumerate(lines):
+            if boundary.consume_line(line):
+                starts.append(index)
+        selected = len(starts) - 1 if segment_index is None else segment_index
+        if type(selected) is not int or not 0 <= selected < len(starts):
+            raise ValueError("gaussian_segment_index_out_of_range")
+        end = starts[selected + 1] if selected + 1 < len(starts) else len(lines)
+        segment = "".join(lines[starts[selected]:end])
+        source = {**parse_gaussian_text(segment)["log_scope"], "segment_index": selected,
+            "segment_count": len(starts), "start_line": starts[selected] + 1, "end_line": end}
+        parser = Gaussian
+    data = parser(io.StringIO(segment), loglevel=logging.CRITICAL).parse()
+    if data is None:
+        raise ValueError("gaussian_scientific_data_unavailable")
+    return {"data": scientific_json(data.getattributes(tolists=True)), "source": source, "parser_version": VERSION}

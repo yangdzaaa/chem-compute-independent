@@ -1,0 +1,84 @@
+from __future__ import annotations
+
+import json
+
+import pytest
+from chem_compute_core.molecular_analysis import result_document
+from chem_compute_ops.project_analysis import ProjectAnalysisService
+from chem_compute_ops.project_file_store import ProjectFileError, ProjectFileStore
+
+pytest_plugins = ("packages.chem_compute_ops.tests.test_project_application",)
+
+
+def test_shared_analysis_parser_reuse_edit_handoff_revisions_and_export(application):
+    app, _, root, evidence = application
+    files = ProjectFileStore(root, evidence, durable_store=app.durable_store)
+    calls = []
+    def reader(path, raw):
+        calls.append(raw)
+        return {"data": {"atomnos": [1, 1], "atomcoords": [[[0, 0, 0], [0, 0, 1]]],
+            "etenergies": [20000], "etoscs": [.5]}, "source": {"segment_index": 0}}
+    service = ProjectAnalysisService(files, readers={"gaussian": ("test.v1", reader)})
+    (root / "output.log").write_text("first source")
+    request = {"operation": "import", "engine": "gaussian", "source_path": "output.log"}
+    first = service.execute(request)
+    again = service.execute(request)
+    assert len(calls) == 1 and again["parser_reused"]
+    assert first["document"]["analysis_id"] == again["document"]["analysis_id"]
+    saved = service.execute({"operation": "scene", "document": first["document"], "output_path": "view.scene.json"})
+    loaded = service.execute({"operation": "load", "path": saved["path"]})
+    human = loaded["document"]
+    human["camera"]["azimuth"] = 90
+    service.execute({"operation": "save", "path": saved["path"], "document": human, "base_sha256": loaded["sha256"]})
+    assert service.execute({"operation": "load", "path": saved["path"]})["document"]["camera"]["azimuth"] == 90
+    with pytest.raises(ProjectFileError):
+        service.execute({"operation": "save", "path": saved["path"], "document": human, "base_sha256": loaded["sha256"]})
+    assert len(service.execute({"operation": "revisions", "path": saved["path"]})["revisions"]) >= 2
+    spectrum = service.execute({"operation": "uv_vis", "document": first["document"],
+        "parameters": {"fwhm": .2}, "plot_path": "uv.plot.json"})
+    assert spectrum["result"]["plot"]["figure_identity"]
+    (root / "output.log").write_text("changed source")
+    changed = service.execute(request)
+    assert len(calls) == 2 and changed["document"]["analysis_id"] != first["document"]["analysis_id"]
+    xlsx = service.execute({"operation": "export_data", "document": first["document"], "format": "xlsx", "output_path": "result.xlsx"})
+    assert (root / xlsx["result"]["path"]).read_bytes().startswith(b"PK")
+
+
+def test_native_backend_reports_windows_configuration_gap_without_execution(application, monkeypatch):
+    app, _, root, evidence = application
+    files = ProjectFileStore(root, evidence, durable_store=app.durable_store)
+    service = ProjectAnalysisService(files)
+    monkeypatch.delenv("CHEM_COMPUTE_MULTIWFN_EXECUTABLE", raising=False)
+    (root / "sample.fchk").write_text("owned test wavefunction")
+    result = service.execute({"operation": "multiwfn", "source_path": "sample.fchk", "family": "wavefunction", "parameters": {}})
+    assert result["blockers"] == ["multiwfn_executable_not_configured"]
+
+
+def test_analysis_document_numeric_identity_changes_for_units_and_source():
+    data = {"scfenergies": [-10]}
+    first = result_document(data, engine="orca", source={"sha256": "a" * 64})
+    other = result_document(data, engine="orca", source={"sha256": "b" * 64})
+    assert first["analysis_id"] != other["analysis_id"]
+    assert json.loads(json.dumps(first))["units"]["scfenergies"] == "eV"
+
+
+def test_native_analysis_reuses_content_and_backend_identity(application, monkeypatch):
+    from chem_compute_core import multiwfn_backend
+
+    app, _, root, evidence = application
+    service = ProjectAnalysisService(ProjectFileStore(root, evidence, durable_store=app.durable_store))
+    (root / "source.fchk").write_text("immutable source")
+    backend = {"configured": True, "binary_sha256": "a", "settings_sha256": "b"}
+    monkeypatch.setattr(multiwfn_backend, "backend_identity", lambda: backend)
+    calls = []
+    def run(request, **kwargs):
+        calls.append(request)
+        return {"status": "analyzed", "analysis_id": "analysis.mock", "result": {"value": 1}}
+    monkeypatch.setattr(multiwfn_backend, "run", run)
+    request = {"operation": "multiwfn", "source_path": "source.fchk", "family": "wavefunction", "parameters": {"method": "mulliken"}}
+    service.execute(request)
+    repeated = service.execute(request)
+    assert len(calls) == 1 and repeated["analysis_reused"]
+    backend["binary_sha256"] = "changed"
+    service.execute(request)
+    assert len(calls) == 2

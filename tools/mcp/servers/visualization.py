@@ -14,9 +14,11 @@ from chem_mcp_shared import (
 )
 
 MAIN_PYTHON = str(B_DRIVE_MAIN_PYTHON)
+_ANALYSIS_SERVICES = {}
 
 
 def tools() -> list[ToolSpec]:
+    from chem_compute_core.molecular_operations import OPERATIONS
     from chem_compute_core.scientific_plot import ScientificPlot, SpectrumProcessing
 
     document_schema = ScientificPlot.model_json_schema()
@@ -28,9 +30,41 @@ def tools() -> list[ToolSpec]:
         "document": document_schema, "base_sha256": {"type": "string"},
         "dataset_id": {"type": "string"}, "processing": SpectrumProcessing.model_json_schema(),
         "output_stem": {"type": "string"},
+        "formats": {"type": "array", "items": {"type": "string", "enum": ["png", "pdf", "svg"]}},
     }, required=["operation"])
     plot_schema["$defs"] = definitions
     return [
+        ToolSpec(name="visualization_molecular_analysis",
+            description=("Advanced Gaussian/ORCA analysis and portable molecular scenes. "
+                "Import complete output, fchk or hess once; derive UV-Vis, Raman, spin-resolved orbitals, "
+                "trajectory/internal coordinates, thermochemistry and NMR tables, vibration animations; "
+                "sample CUBE profiles/slices/contours, integrate/combine full grids, generate mapped isosurfaces. "
+                "Save/load/revise the same project documents; export PNG/PDF/SVG/GIF/XYZ/XLSX. "
+                "Multiwfn operations use CHEM_COMPUTE_MULTIWFN_EXECUTABLE on the destination computer. "
+                "Use capabilities first for supported operations and explicit parameters."),
+            input_schema=object_schema({
+                "operation": {"type": "string", "enum": OPERATIONS},
+                "project_root": {"type": "string"}, "path": {"type": "string"},
+                "source_path": {"type": "string"}, "engine": {"type": "string", "enum": ["gaussian", "orca"]},
+                "task_id": {"type": "string"},
+                "segment_index": {"type": "integer", "minimum": 0},
+                "output_path": {"type": "string"}, "output_stem": {"type": "string"},
+                "plot_path": {"type": "string"}, "plot_base_sha256": {"type": "string"},
+                "base_sha256": {"type": "string"}, "revision_id": {"type": "string"},
+                "document": {"type": "object"}, "parameters": {"type": "object"},
+                "field_path": {"type": "string"}, "grid": {"type": "object"},
+                "scalar_unit": {"type": "string"}, "component": {"type": "string"},
+                "max_points": {"type": "integer", "minimum": 1, "maximum": 2000000},
+                "other_fields": {"type": "array", "items": {"type": "object"}}, "mapping": {"type": "object"},
+                "formats": {"type": "array", "items": {"type": "string", "enum": ["png", "pdf", "svg"]}},
+                "dpi": {"type": "integer", "minimum": 72, "maximum": 1200},
+                "format": {"type": "string", "enum": ["json", "xlsx", "xyz", "cube", "obj", "ply"]},
+                "family": {"type": "string", "enum": ["orbitals", "wavefunction", "surface", "grid", "interaction", "hirshfeld", "excitation", "reactivity"]},
+                "native_operation": {"type": "string"}, "resources": {"type": "object"},
+                "source_descriptor": {"type": "object"}, "companions": {"type": "object"},
+                "analysis_parameters": {"type": "object"},
+                "artifact_directory": {"type": "string"},
+            }, required=["operation", "project_root"]), handler=visualization_molecular_analysis),
         ToolSpec(name="visualization_scientific_plot",
             description=("Create, edit, overlay, reopen and export a portable scientific figure document. "
                 "from_result reuses an existing Gaussian/ORCA IR analysis; from_figure reuses a workbench figure. "
@@ -87,6 +121,28 @@ def tools() -> list[ToolSpec]:
     ]
 
 
+def visualization_molecular_analysis(arguments: JsonDict) -> JsonDict:
+    from chem_compute_campaign.project_analysis import build_analysis_readers
+    from chem_compute_campaign.project_fields import build_project_field_registry
+    from chem_compute_ops.project_analysis import ProjectAnalysisService
+    from chem_compute_ops.project_application import ProjectApplication
+    from chem_compute_ops.project_file_store import ProjectFileStore
+
+    try:
+        application = ProjectApplication(arguments["project_root"])
+        files = ProjectFileStore(application.project_root, application.authority_context["evidence_root"],
+            durable_store=application.durable_store, protection_snapshot=application.protection_snapshot)
+        key = (str(application.project_root), str(application.authority_context["evidence_root"]))
+        service = _ANALYSIS_SERVICES.get(key)
+        if service is None:
+            service = ProjectAnalysisService(files, readers=build_analysis_readers(),
+                field_registry=build_project_field_registry(), read_task=application.task)
+            _ANALYSIS_SERVICES[key] = service
+        return service.execute(arguments)
+    except (ValueError, OSError, KeyError, TypeError, IndexError) as exc:
+        return {"status": "blocked", "blockers": [str(exc)], "error_code": getattr(exc, "code", type(exc).__name__)}
+
+
 def visualization_scientific_plot(arguments: JsonDict) -> JsonDict:
     from chem_compute_core.scientific_plot import ScientificPlot, SpectrumProcessing
     from chem_compute_ops.project_application import ProjectApplication
@@ -127,7 +183,7 @@ def visualization_scientific_plot(arguments: JsonDict) -> JsonDict:
                 document = plots.process(document, arguments["dataset_id"], SpectrumProcessing.model_validate(arguments["processing"]))
                 return {"status": "saved", **plots.save(path, document, base_sha256=revision)}
             stem = arguments.get("output_stem") or str(Path(path).with_suffix("")) + "." + document.identity()[:12]
-            return {"status": "exported", **plots.export(document, output_stem=stem, preview=operation == "preview")}
+            return {"status": "exported", **plots.export(document, output_stem=stem, preview=operation == "preview", formats=arguments.get("formats"))}
         elif operation == "save":
             document = ScientificPlot.model_validate(arguments["document"])
         else:

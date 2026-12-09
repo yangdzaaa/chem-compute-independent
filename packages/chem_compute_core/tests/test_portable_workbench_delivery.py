@@ -11,6 +11,9 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[3]
 ASSETS = (
+    "analysis.html",
+    "analysis.js",
+    "analysis.css",
     "index.html",
     "app.js",
     "styles.css",

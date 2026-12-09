@@ -1,0 +1,39 @@
+"""ORCA output/HESS quantities for portable shared scientific operations."""
+from __future__ import annotations
+
+import hashlib
+import re
+from pathlib import Path
+from typing import Any
+
+from chem_compute_orca.hess_reader import parse_hess
+from chem_compute_orca.results import _cclib, current_segment, printed_vibrations
+
+VERSION = "orca.scientific-reader.v1"
+
+
+def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None) -> dict[str, Any]:
+    text = raw.decode("utf-8", errors="replace")
+    if Path(path).suffix.lower() == ".hess":
+        return {"data": parse_hess(text), "source": {"segment_index": 0, "format": "hess"}, "parser_version": VERSION}
+    segment, source = current_segment(text)
+    if segment_index is not None:
+        starts = [match.start() for match in re.finditer(r"^[ \t]*Program Version\s+\S+", text, re.M)]
+        jobs = [match.start() for match in re.finditer(r"^[ \t]*\*?[ \t]*JOB NUMBER\s+(?:[2-9]|[1-9]\d+)\b", text, re.M)]
+        boundaries = sorted({0, *starts[1:], *jobs, len(text)})
+        if type(segment_index) is not int or not 0 <= segment_index < len(boundaries) - 1:
+            raise ValueError("orca_segment_index_out_of_range")
+        start, end = boundaries[segment_index:segment_index + 2]
+        segment = text[start:end]
+        source = {"segment_index": segment_index, "segment_count": len(boundaries) - 1,
+            "start_line": text.count("\n", 0, start) + 1, "end_line": text.count("\n", 0, end)}
+    read = _cclib(segment)
+    if read["status"] != "ok":
+        raise ValueError("orca_scientific_data_unavailable:" + str(read.get("reason")))
+    data = read["data"]
+    # Printed IR mode identities override no other scientific quantity.
+    vibrations = printed_vibrations(segment)
+    if vibrations.get("vibfreqs"):
+        data["printed_vibrations"] = vibrations
+        data["source_sha256"] = hashlib.sha256(raw).hexdigest()
+    return {"data": data, "source": source, "parser_version": VERSION}

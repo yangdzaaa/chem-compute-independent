@@ -47,6 +47,11 @@ class PlotSeriesStyle(PlotStroke):
     marker_edge_width_pt: Nonnegative = 1.5
     opacity: Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)] = 1
     fill: Literal["none", "solid", "gradient"] = "none"
+    display: Literal["curve", "sticks", "curve_and_sticks"] = "curve"
+    x_scale: Finite = 1
+    x_offset: Finite = 0
+    y_scale: Finite = 1
+    y_offset: Finite = 0
 
 
 class PlotPage(PlotModel):
@@ -155,6 +160,16 @@ class PlotDataset(PlotModel):
     raw_sticks: list[PlotStick] = Field(default_factory=list)
     processing: SpectrumProcessing | None = None
     processing_id: str | None = None
+    sticks: list[PlotPoint] = Field(default_factory=list)
+    stick_unit: str | None = None
+
+
+class PlotInset(PlotModel):
+    inset_id: str
+    box: tuple[Finite, Finite, Positive, Positive]
+    x_bounds: tuple[Finite, Finite]
+    y_bounds: tuple[Finite, Finite]
+    dataset_ids: list[str] = Field(default_factory=list)
 
 
 class PlotAnnotation(PlotModel):
@@ -187,6 +202,7 @@ class ScientificPlot(PlotModel):
     style: PlotStyle = Field(default_factory=PlotStyle)
     annotations: list[PlotAnnotation] = Field(default_factory=list)
     guides: list[PlotGuide] = Field(default_factory=list)
+    insets: list[PlotInset] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def compatible_datasets(self) -> ScientificPlot:
@@ -202,6 +218,12 @@ class ScientificPlot(PlotModel):
                 if dataset is None or (annotation.point_id is not None and not any(
                     point.point_id == annotation.point_id for point in dataset.points)):
                     raise ValueError("plot_annotation_target_missing")
+        for inset in self.insets:
+            x, y, width, height = inset.box
+            if (x < 0 or y < 0 or x + width > 1 or y + height > 1
+                or inset.x_bounds[0] >= inset.x_bounds[1] or inset.y_bounds[0] >= inset.y_bounds[1]
+                or set(inset.dataset_ids) - set(identifiers)):
+                raise ValueError("invalid_plot_inset")
         return self
 
     def identity(self) -> str:

@@ -1,0 +1,415 @@
+"""Shared advanced analysis/scene operations for GUI, MCP and desktop hosts."""
+from __future__ import annotations
+
+import base64
+import hashlib
+import io
+import json
+import os
+import tempfile
+from pathlib import Path
+from typing import Any
+
+from chem_compute_core.molecular_operations import OPERATIONS as OPERATIONS
+from chem_compute_core.molecular_scene import MolecularScene, render_animation, render_scene
+from chem_compute_core.scientific_plot import (
+    PlotAxis,
+    PlotDataset,
+    PlotPoint,
+    PlotSource,
+    ScientificPlot,
+)
+
+from chem_compute_core import molecular_analysis as molecular
+from chem_compute_core import multiwfn_backend, scalar_analysis
+from chem_compute_ops.project_file_store import ProjectFileStore
+from chem_compute_ops.project_plots import ProjectPlotService
+
+
+class ProjectAnalysisService:
+    def __init__(self, files: ProjectFileStore, *, readers=None, field_registry=None, read_task=None):
+        self.files, self.readers, self.field_registry = files, readers or {}, field_registry
+        self.read_task = read_task
+        import threading
+
+        self._cancelled = threading.Event()
+
+    def cancel(self):
+        self._cancelled.set()
+        return {"status": "cancellation_requested"}
+
+    def _load(self, path):
+        with self.files.open_binary(path) as stream:
+            return json.loads(stream.read())
+
+    def _save(self, path, document, base=None):
+        saved = self.files.save(path, {"format": "text", "type": "file",
+            "content": json.dumps(document, ensure_ascii=False, allow_nan=False, indent=2) + "\n", "base_sha256": base})
+        return {"status": "saved", "path": path, "sha256": saved["hash"],
+            "analysis_id": document.get("analysis_id"), "schema_version": document.get("schema_version")}
+
+    def _source(self, path):
+        with self.files.open_binary(path) as stream:
+            before = os.fstat(stream.fileno())
+            raw = stream.read()
+            after = os.fstat(stream.fileno())
+            if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+                raise ValueError("source_changed_during_analysis_read")
+        return raw, hashlib.sha256(raw).hexdigest()
+
+    def _grid(self, request):
+        if request.get("grid"):
+            return request["grid"]
+        path = request["field_path"]
+        with self.files.open_binary(path) as stream:
+            grid = self.field_registry.read_field(path, stream,
+                component=request.get("component"), max_points=request.get("max_points", 2_000_000))
+        if request.get("scalar_unit"):
+            grid["unit"] = request["scalar_unit"]
+            grid["unit_declaration"] = "explicit user analysis parameter"
+        return grid
+
+    def execute(self, request: dict[str, Any]) -> dict[str, Any]:
+        operation = request["operation"]
+        if operation == "cancel":
+            return self.cancel()
+        if operation == "capabilities":
+            import inspect
+
+            functions = {"uv_vis": molecular.spectrum, "raman": molecular.spectrum,
+                "vibration": molecular.vibration_frames, "trajectory": molecular.trajectory,
+                "profile": scalar_analysis.profile, "slice": scalar_analysis.slice_grid,
+                "integrate": scalar_analysis.integrate, "combine": scalar_analysis.combine,
+                "isosurface": scalar_analysis.isosurface}
+            return {"status": "ok", "schema_version": molecular.VERSION, "operations": OPERATIONS,
+                "engines": sorted(self.readers), "multiwfn": multiwfn_backend.capabilities(),
+                "parameter_signatures": {name: str(inspect.signature(function)) for name, function in functions.items()},
+                "scene_schema": MolecularScene.model_json_schema(),
+                "source_index_base": 0, "frontend_framework_required": False}
+        if operation == "from_task":
+            record = self.read_task(request["task_id"]) if self.read_task else None
+            if not record:
+                raise ValueError("analyzed_project_task_required")
+            result = (record.get("operation_results") or {}).get("analyze") or {}
+            parsed = result.get("analysis_result") or (result.get("result") or {}).get("parsed") or {}
+            cclib = parsed.get("cclib") or {}
+            data = cclib.get("data", cclib)
+            if not data.get("atomcoords"):
+                raise ValueError("task_complete_scientific_arrays_unavailable_reanalyze_or_import_output")
+            document = molecular.result_document(data, engine=(record.get("context") or {}).get("engine", request.get("engine", "unknown")),
+                source={"task_id": request["task_id"], "task_analysis_id": record.get("analysis_id"),
+                    "calculation_id": record.get("calculation_id"), "output_identity": record.get("output_identity"),
+                    "parser_contract": result.get("parser_contract"), "sha256": parsed.get("source_sha256")})
+            return self._finish(request, document)
+        if operation == "import":
+            path, engine = request["source_path"], request["engine"]
+            raw, digest = self._source(path)
+            version, reader = self.readers[engine]
+            # Content + reader version identifies reuse; unchanged import never reruns a parser.
+            cache = self.files.evidence_root / "molecular-analysis" / self.files.project_identity
+            cache.mkdir(parents=True, exist_ok=True)
+            key = molecular.identity([digest, engine, version, path, request.get("segment_index")])
+            cached = cache / (key + ".json")
+            reused = cached.is_file()
+            if reused:
+                document = json.loads(cached.read_text())
+            else:
+                parsed = reader(path, raw, **({"segment_index": request["segment_index"]} if request.get("segment_index") is not None else {}))
+                document = molecular.result_document(parsed["data"], engine=engine,
+                    source={"path": path, "sha256": digest, "parser_version": version, **parsed["source"]})
+                from chem_compute_ops.project_field_store import ProjectFieldStore
+
+                ProjectFieldStore._write_cache(cached, document)
+            if request.get("output_path"):
+                return {**self._save(request["output_path"], document, request.get("base_sha256")), "parser_reused": reused}
+            return {"status": "ok", "document": document, "parser_reused": reused}
+        if operation == "load":
+            raw, digest = self._source(request["path"])
+            return {"status": "ok", "document": json.loads(raw), "sha256": digest}
+        if operation == "save":
+            document = request["document"]
+            if document.get("schema_version") == "chem.compute.molecular-scene.v1":
+                document = MolecularScene.model_validate(document).model_dump(mode="json")
+            elif document.get("schema_version") == molecular.VERSION:
+                document = molecular.result_document(document["data"], engine=document["engine"], source=document["source"])
+            return self._save(request["path"], document, request.get("base_sha256"))
+        if operation == "revisions":
+            return {"status": "ok", "revisions": self.files.list_revisions(request["path"])}
+        if operation == "restore":
+            return {"status": "restored", **self.files.restore_revision(request["path"], request["revision_id"], base_sha256=request["base_sha256"])}
+        if operation in {"field", "profile", "slice", "integrate", "isosurface", "combine"}:
+            grid = self._grid(request)
+            parameters = request.get("parameters") or {}
+            if operation == "field":
+                result = grid
+            elif operation == "combine":
+                result = scalar_analysis.combine([grid, *[self._grid(item) for item in request["other_fields"]]], **parameters)
+            elif operation == "isosurface":
+                result = scalar_analysis.isosurface(grid, mapping=self._grid(request["mapping"]) if request.get("mapping") else None, **parameters)
+            else:
+                result = getattr(scalar_analysis, {"slice": "slice_grid"}.get(operation, operation))(grid, **parameters)
+            return self._finish(request, result)
+        if operation == "convert_wavefunction":
+            return self._convert_wavefunction(request)
+        if operation in {"wavefunction", "multiwfn"}:
+            return self._wavefunction(request)
+        document = request.get("document") or self._load(request["path"])
+        if document.get("schema_version") == molecular.VERSION:
+            expected = "analysis." + molecular.identity({key: value for key, value in document.items() if key != "analysis_id"})
+            if expected != document.get("analysis_id"):
+                raise ValueError("analysis_document_identity_mismatch_save_edited_data_first")
+        parameters = request.get("parameters") or {}
+        if operation == "slice_export":
+            return {"status": "exported", "artifacts": [self._binary(request["output_stem"] + "." + format,
+                scalar_analysis.render_slice(document, format=format, dpi=request.get("dpi", 600)))
+                for format in request.get("formats", ["png", "pdf"])]}
+        if operation in {"render", "animation", "sequence"}:
+            scene = MolecularScene.model_validate(document)
+            if operation == "animation":
+                self._cancelled.clear()
+                formats = {"gif": render_animation(scene, cancelled=self._cancelled.is_set, **parameters)}
+            elif operation == "sequence":
+                if len(scene.frames) > 360:
+                    raise ValueError("sequence_frame_limit")
+                self._cancelled.clear()
+                formats = {}
+                for index in range(len(scene.frames)):
+                    if self._cancelled.is_set():
+                        raise ValueError("sequence_cancelled")
+                    formats[f"{index:04d}.png"] = render_scene(scene, format="png", dpi=request.get("dpi", 120), frame_index=index)
+            else:
+                formats = {format: render_scene(scene, format=format, dpi=request.get("dpi", 600))
+                    for format in request.get("formats", ["png", "pdf"])}
+            return {"status": "exported", "scene_identity": scene.identity(),
+                "artifacts": [self._binary(request["output_stem"] + "." + format, raw) for format, raw in formats.items()]}
+        if operation == "plot_export":
+            plot = ScientificPlot.model_validate(document)
+            return {"status": "exported", **ProjectPlotService(self.files).export(plot,
+                output_stem=request["output_stem"], formats=request.get("formats"))}
+        if operation == "scene":
+            data = document["data"]
+            result = MolecularScene(scene_id=document["analysis_id"], atomnos=data["atomnos"],
+                frames=data["atomcoords"], source={"analysis_id": document["analysis_id"], **document["source"]}, **parameters).model_dump(mode="json")
+        elif operation == "vibration":
+            animation = molecular.vibration_frames(document, **parameters)
+            result = MolecularScene(scene_id=document["analysis_id"] + ".mode." + str(parameters["mode_index"]),
+                atomnos=animation["atomnos"], frames=animation["frames"], source={**animation, "frames": None}).model_dump(mode="json")
+        elif operation in {"uv_vis", "raman"}:
+            result = molecular.spectrum(document, kind=operation, **parameters)
+            if request.get("plot_path") and result["status"] == "available":
+                plot = ScientificPlot(figure_id=result["processing_id"], title=operation,
+                    kind="spectrum", x_axis=PlotAxis(label=operation, unit=result["x_unit"]),
+                    y_axis=PlotAxis(label="Intensity", unit=result["y_unit"]),
+                    datasets=[PlotDataset(dataset_id=operation, label=document["engine"],
+                        points=[PlotPoint(**point) for point in result["points"]], x_unit=result["x_unit"], y_unit=result["y_unit"],
+                        source=PlotSource(engine=document["engine"], analysis_id=document["analysis_id"], parser_contract=molecular.VERSION),
+                        sticks=[PlotPoint(x=point["x"], y=point["weight"], point_id=str(point["index"])) for point in result["sticks"]],
+                        stick_unit="f" if operation == "uv_vis" else "relative Stokes intensity")])
+                result["plot"] = ProjectPlotService(self.files).save(request["plot_path"], plot, base_sha256=request.get("plot_base_sha256"))
+        elif operation == "orbitals":
+            result = molecular.frontier_orbitals(document)
+        elif operation in {"tables", "trajectory"}:
+            result = getattr(molecular, operation)(document, **parameters)
+        elif operation == "export_data":
+            return {"status": "exported", "result": self._export_data(request, document)}
+        else:
+            raise ValueError("unknown_scientific_analysis_operation")
+        return self._finish(request, result)
+
+    def _finish(self, request, result):
+        if request.get("output_path"):
+            return self._save(request["output_path"], result, request.get("base_sha256"))
+        return {"status": "ok", "result": result}
+
+    def _binary(self, path, raw):
+        from chem_compute_ops.project_file_store import ProjectFileError
+
+        digest = hashlib.sha256(raw).hexdigest()
+        try:
+            existing = self.files.get(path, content=False)
+        except ProjectFileError as exc:
+            if exc.status_code != 404:
+                raise
+        else:
+            if existing.get("hash") == digest:
+                return {"path": path, "sha256": digest, "bytes": len(raw), "reused": True}
+        result = self.files.save(path, {"format": "base64", "type": "file", "content": base64.b64encode(raw).decode("ascii")})
+        return {"path": path, "sha256": result["hash"], "bytes": len(raw), "reused": False}
+
+    def _convert_wavefunction(self, request):
+        from chem_compute_core.runtime_support import run_process
+
+        engine = request["engine"]
+        variable = "CHEM_COMPUTE_ORCA_2MKL_EXECUTABLE" if engine == "orca" else "CHEM_COMPUTE_FORMCHK_EXECUTABLE"
+        executable = os.environ.get(variable)
+        if not executable or not Path(executable).is_file():
+            return {"status": "blocked", "blockers": ["wavefunction_converter_not_configured"], "configuration_variable": variable}
+        raw, digest = self._source(request["source_path"])
+        expected_suffix = ".gbw" if engine == "orca" else ".chk"
+        if Path(request["source_path"]).suffix.lower() != expected_suffix:
+            raise ValueError("wavefunction_converter_requires_" + expected_suffix)
+        output_path = request["output_path"]
+        root = self.files.evidence_root / "molecular-conversion"
+        root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="convert-", dir=root) as directory:
+            work = Path(directory)
+            (work / ("source" + expected_suffix)).write_bytes(raw)
+            args = [executable, "source", "-molden"] if engine == "orca" else [executable, "source.chk", "source.fchk"]
+            expected = work / ("source.molden.input" if engine == "orca" else "source.fchk")
+            execution = run_process(command=args, workdir=str(work), expected_outputs=[str(expected)],
+                timeout_seconds=int((request.get("parameters") or {}).get("timeout_seconds", 120)),
+                tool_id="orca_2mkl" if engine == "orca" else "formchk", env_id="configured_local",
+                side_effect_level="P2_local_file_write")
+            if execution.get("exit_code") != 0 or not expected.is_file():
+                return {"status": "blocked", "blockers": ["wavefunction_conversion_failed"], "execution": execution}
+            inspected = multiwfn_backend.inspect_wavefunction(expected)
+            return {"status": "converted", "source_sha256": digest, "execution": execution,
+                "wavefunction": {key: value for key, value in inspected.items() if key != "sourcePath"},
+                "artifact": self._binary(output_path, expected.read_bytes())}
+
+    def _wavefunction(self, request):
+        # Keep all native inputs in a private snapshot. Native code never reads a mutable project path.
+        raw, digest = self._source(request["source_path"]) if request.get("source_path") else (None, None)
+        work_root = self.files.evidence_root / "molecular-native" / self.files.project_identity
+        work_root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="operation-", dir=work_root) as name:
+            work = Path(name)
+            source = work / ("source" + Path(request["source_path"]).suffix) if raw is not None else None
+            if source is not None:
+                source.write_bytes(raw)
+            if request["operation"] == "wavefunction":
+                result = multiwfn_backend.inspect_wavefunction(source)
+                result["sourcePath"] = request["source_path"]
+                return self._finish(request, result)
+            source_descriptor = {"kind": "wavefunction", **(request.get("source_descriptor") or {})}
+            if source is not None:
+                source_descriptor["sourcePath"], source_descriptor["sourceRevision"] = str(source), digest
+            elif source_descriptor["kind"] not in {"structure", "grid-structure", "hirshfeld-cluster", "cube-pair"}:
+                raise ValueError("wavefunction_source_path_required")
+            else:
+                source_descriptor["sourceRevision"] = molecular.identity(source_descriptor)
+            def snapshot_descriptors(value):
+                if isinstance(value, dict):
+                    value = dict(value)
+                    if "project_path" in value:
+                        content, revision = self._source(value.pop("project_path"))
+                        target = work / (hashlib.sha256(content).hexdigest()[:16] + ".cube")
+                        target.write_bytes(content)
+                        value.update(path=str(target), sourceRevision=revision)
+                    elif "path" in value or "sourcePath" in value:
+                        for key in ("path", "sourcePath"):
+                            if key in value and not Path(value[key]).is_relative_to(work):
+                                raise ValueError("native_material_requires_project_path")
+                    return {key: snapshot_descriptors(item) for key, item in value.items()}
+                if isinstance(value, list):
+                    return [snapshot_descriptors(item) for item in value]
+                return value
+            source_descriptor = snapshot_descriptors(source_descriptor)
+            companions = dict(request.get("companions") or {})
+            for key, specification in list(companions.items()):
+                if isinstance(specification, dict) and "project_path" in specification:
+                    companion_raw, revision = self._source(specification["project_path"])
+                    target = work / (key + Path(specification["project_path"]).suffix)
+                    target.write_bytes(companion_raw)
+                    companions[key] = {"path": str(target), "revision": revision}
+            companions = snapshot_descriptors(companions)
+            parameters = snapshot_descriptors(request.get("parameters") or {})
+            def stable_material(value):
+                if isinstance(value, dict):
+                    return {key: stable_material(item) for key, item in value.items() if key not in {"path", "sourcePath"}}
+                if isinstance(value, list):
+                    return [stable_material(item) for item in value]
+                return value
+            backend = multiwfn_backend.backend_identity()
+            cache_root = self.files.evidence_root / "molecular-native-results" / self.files.project_identity
+            cache_root.mkdir(parents=True, exist_ok=True)
+            cache_key = molecular.identity([digest,
+                {key: value for key, value in request.items() if key in {"family", "native_operation", "parameters", "analysis_parameters", "resources", "source_descriptor"}},
+                {key: value.get("revision") if isinstance(value, dict) else value for key, value in companions.items()},
+                stable_material(source_descriptor), backend])
+            cached = cache_root / (cache_key + ".json")
+            if cached.is_file():
+                saved = json.loads(cached.read_text())
+                if all(self.files.get(item["path"], content=False).get("hash") == item["sha256"] for item in saved.get("artifacts", [])):
+                    return {**saved, "analysis_reused": True}
+            outcome = multiwfn_backend.run({**request, "operation": request.get("native_operation", "run"),
+                "source": source_descriptor, "companions": companions, "parameters": parameters,
+                "_backend_identity": backend}, workspace=work / "native")
+            if outcome.get("native_artifact_paths"):
+                directory = request.get("artifact_directory") or "04_分析/" + outcome["analysis_id"].replace(".", "_")[:30]
+                from chem_compute_ops.project_file_store import ProjectFileError
+
+                current = ""
+                for part in Path(directory).parts:
+                    current = current + "/" + part if current else part
+                    try:
+                        self.files.get(current, content=False)
+                    except ProjectFileError as exc:
+                        if exc.status_code != 404:
+                            raise
+                        self.files.save(current, {"type": "directory"})
+                outcome["artifacts"] = [self._binary(directory + "/" + Path(path).name, Path(path).read_bytes())
+                    for path in outcome.pop("native_artifact_paths")]
+            if outcome["status"] != "blocked":
+                from chem_compute_ops.project_field_store import ProjectFieldStore
+
+                ProjectFieldStore._write_cache(cached, outcome)
+                outcome["analysis_reused"] = False
+            return self._finish(request, outcome) if outcome["status"] != "blocked" else outcome
+
+    def _export_data(self, request, document):
+        format = request.get("format", "json")
+        if format == "json":
+            return self._save(request["output_path"], document, request.get("base_sha256"))
+        if format == "xyz":
+            from ase import Atoms
+            from ase.io import write
+
+            data = document.get("data", document)
+            stream = io.StringIO()
+            frames = data.get("atomcoords", data.get("frames"))
+            write(stream, [Atoms(numbers=data["atomnos"], positions=frame) for frame in frames], format="extxyz")
+            return self._binary(request["output_path"], stream.getvalue().encode())
+        if format == "cube":
+            import numpy as np
+            from ase import Atoms
+            from ase.io.cube import write_cube
+
+            values, origin, steps = scalar_analysis.checked_grid(document, quantitative=True)
+            structure = document["structure"]
+            atoms = Atoms(symbols=structure.get("symbols"), numbers=structure.get("atomnos"),
+                positions=structure["positions"], cell=steps * np.asarray(values.shape)[:, None])
+            with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as stream:
+                write_cube(stream, atoms, data=values, origin=origin,
+                    comment="Chem Compute scalar " + str(document.get("unit", "Not provided")))
+                stream.seek(0)
+                return self._binary(request["output_path"], stream.read().encode())
+        if format in {"obj", "ply"}:
+            vertices, faces = document["vertices"], document["faces"]
+            if format == "obj":
+                text = "\n".join(["# Chem Compute mesh; coordinates angstrom",
+                    *["v " + " ".join(map(str, row)) for row in vertices],
+                    *["f " + " ".join(str(i + 1) for i in row) for row in faces]])
+            else:
+                text = "\n".join(["ply", "format ascii 1.0", "comment coordinates angstrom",
+                    f"element vertex {len(vertices)}", "property float x", "property float y", "property float z",
+                    f"element face {len(faces)}", "property list uchar int vertex_indices", "end_header",
+                    *[" ".join(map(str, row)) for row in vertices], *["3 " + " ".join(map(str, row)) for row in faces]])
+            return self._binary(request["output_path"], (text + "\n").encode())
+        if format == "xlsx":
+            import openpyxl
+
+            book = openpyxl.Workbook()
+            sheet = book.active
+            sheet.title = "Scientific data"
+            sheet.append(["Quantity", "Value", "Unit", "Analysis reference"])
+            for key, value in document.get("data", document).items():
+                text = json.dumps(value, ensure_ascii=False)
+                for index in range(0, max(len(text), 1), 30000):
+                    chunk = text[index:index + 30000]
+                    sheet.append([key, "'" + chunk if chunk.startswith(("=", "+", "-", "@")) else chunk,
+                        str(molecular.UNITS.get(key, "Not provided")), document.get("analysis_id")])
+            stream = io.BytesIO()
+            book.save(stream)
+            return self._binary(request["output_path"], stream.getvalue())
+        raise ValueError("unsupported_scientific_data_export")

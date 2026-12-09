@@ -1,0 +1,274 @@
+"""Portable molecular analyses over cclib quantities, independent of engines/UI.
+
+Spectral projections and Cartesian mode normalization adapt Ester Studio 2.2.3
+spectroscopy.ts and scientific-analysis.ts (Zixuan Zhang, unofficial adaptation;
+see ester_studio_LICENSE.txt). Raw quantities always retain cclib's units.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+from typing import Any
+
+import numpy as np
+from scipy.constants import Boltzmann, Planck, c, electron_volt, physical_constants
+
+VERSION = "chem.compute.molecular-analysis.v1"
+EV_NM = Planck * c / electron_volt * 1e9
+HARTREE_EV = physical_constants["Hartree energy in eV"][0]
+WAVENUMBER_EV = Planck * c * 100 / electron_volt
+UNITS = {"atomcoords": "angstrom", "atommasses": "dalton", "scfenergies": "eV",
+    "moenergies": "eV", "etenergies": "cm^-1", "vibfreqs": "cm^-1",
+    "vibirs": "km/mol", "vibramans": "angstrom^4/dalton", "enthalpy": "hartree",
+    "freeenergy": "hartree", "zpve": "hartree", "entropy": "hartree/K",
+    "temperature": "K", "pressure": "atm", "moments": {"origin": "angstrom", "dipole": "debye", "higher_multipoles": "cclib documented order-dependent units"},
+    "nmrtensors": "ppm", "nmrcouplingtensors": "Hz"}
+
+
+def identity(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, allow_nan=False,
+        separators=(",", ":")).encode()).hexdigest()
+
+
+def finite(value: Any) -> bool:
+    return type(value) in (float, int) and math.isfinite(value)
+
+
+def scientific_json(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {str(key): scientific_json(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [scientific_json(item) for item in value]
+    if hasattr(value, "tolist"):
+        return scientific_json(value.tolist())
+    if hasattr(value, "total_seconds"):
+        return {"seconds": value.total_seconds()}
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
+
+
+def result_document(data: dict[str, Any], *, engine: str, source: dict[str, Any]) -> dict[str, Any]:
+    # A lossless data object is saved once; views refer to its content identity.
+    document = {"schema_version": VERSION, "engine": engine, "source": source,
+        "units": UNITS, "data": scientific_json(data),
+        "numerical_conventions": {"reader_values": "cclib native units and its own versioned conversion constants",
+            "spectral_cm1_to_ev": WAVENUMBER_EV, "spectral_ev_nm": EV_NM,
+            "spectral_constants": "exact SI h,c,e; converted values do not overwrite source quantities"},
+        "scientific_qualification_passed": False}
+    document["analysis_id"] = "analysis." + identity(document)
+    return document
+
+
+def frontier_orbitals(document: dict[str, Any]) -> dict[str, Any]:
+    data = document["data"]
+    energies, homos = data.get("moenergies", []), data.get("homos", [])
+    occupations = data.get("mooccs", [])
+    channels = []
+    for spin, values in enumerate(energies):
+        occupied = occupations[spin] if spin < len(occupations) else None
+        homo = homos[min(spin, len(homos) - 1)] if homos else None
+        if occupied is not None and len(occupied) != len(values):
+            raise ValueError("orbital_occupation_energy_count_mismatch")
+        if occupied is None and homo is None:
+            channels.append({"spin": spin, "status": "occupation_unavailable"})
+            continue
+        rows = []
+        for i, energy in enumerate(values):
+            if not finite(energy):
+                continue
+            if occupied is not None:
+                occupation = occupied[i]
+                occupied_flag = occupation > 1e-8
+            else:
+                occupied_flag = i <= homo
+                if len(energies) > 1:
+                    occupation = int(occupied_flag)
+                elif len(homos) > 1:
+                    occupation = int(i <= homos[0]) + int(i <= homos[1])
+                elif data.get("mult", 1) == 1:
+                    occupation = 2 * int(occupied_flag)
+                else:
+                    occupation = None
+            rows.append({"index": i, "energy": energy, "occupation": occupation, "occupied": occupied_flag})
+        filled = [row for row in rows if row["occupied"]]
+        empty = [row for row in rows if not row["occupied"]]
+        h = max(filled, key=lambda row: row["energy"], default=None)
+        lumo = min(empty, key=lambda row: row["energy"], default=None)
+        channels.append({"spin": "restricted" if len(energies) == 1 else ("alpha" if spin == 0 else "beta"),
+            "orbitals": rows, "homo": h, "lumo": lumo,
+            "gap": lumo["energy"] - h["energy"] if h and lumo else None,
+            "occupation_source": "printed" if occupied is not None else "cclib.homos"})
+    return {"channels": channels, "unit": "eV", "index_base": 0,
+        "definition": "occupied/unoccupied orbital gap per spin channel", "analysis_id": document["analysis_id"]}
+
+
+def spectrum(document: dict[str, Any], *, kind: str, fwhm: float,
+    axis: str = "eV", peak_shape: str = "gaussian", samples: int = 1001,
+    bounds: list[float] | None = None, normalize: bool = False, scale_factor: float = 1,
+    laser_wavelength_nm: float | None = None, temperature_k: float | None = None,
+    activity_convention: str | None = None, activity_laser_wavelength_nm: float | None = None,
+) -> dict[str, Any]:
+    if kind not in {"uv_vis", "raman"} or peak_shape not in {"gaussian", "lorentzian"}:
+        raise ValueError("unsupported_spectrum_kind_or_peak_shape")
+    if not finite(fwhm) or fwhm <= 0 or not finite(scale_factor) or scale_factor <= 0:
+        raise ValueError("positive_spectrum_width_and_scale_required")
+    if type(samples) is not int or not 2 <= samples <= 100001:
+        raise ValueError("spectrum_samples_out_of_range")
+    data, sticks, omitted = document["data"], [], []
+    if kind == "uv_vis":
+        if axis not in {"eV", "nm"}:
+            raise ValueError("absorption_axis_requires_eV_or_nm")
+        strengths = data.get("etoscs", [])
+        for index, energy in enumerate(data.get("etenergies", [])):
+            strength = strengths[index] if index < len(strengths) else None
+            if not finite(energy) or energy <= 0 or not finite(strength) or strength < 0:
+                omitted.append({"index": index, "reason": "missing_or_invalid_energy_or_oscillator_strength"})
+                continue
+            sticks.append({"index": index, "energy_ev": energy * WAVENUMBER_EV, "weight": strength})
+        unit, x_unit = "f/eV", axis
+    else:
+        if not all(finite(v) and v > 0 for v in (laser_wavelength_nm, temperature_k)):
+            raise ValueError("raman_requires_positive_laser_wavelength_nm_and_temperature_k")
+        if activity_convention not in {"static", "dynamic"}:
+            raise ValueError("raman_activity_convention_must_be_explicit_static_or_dynamic")
+        if activity_convention == "dynamic" and (
+            not finite(activity_laser_wavelength_nm)
+            or not math.isclose(activity_laser_wavelength_nm, laser_wavelength_nm, abs_tol=1e-9)):
+            raise ValueError("dynamic_raman_excitation_wavelength_mismatch")
+        laser = 1e7 / laser_wavelength_nm
+        activities = data.get("vibramans", [])
+        for index, frequency in enumerate(data.get("vibfreqs", [])):
+            activity = activities[index] if index < len(activities) else None
+            if not finite(frequency) or not 0 < frequency < laser or not finite(activity) or activity < 0:
+                omitted.append({"index": index, "reason": "missing_activity_or_non_stokes_mode"})
+                continue
+            # Raman population and laser factors use raw frequency; scaling is display only.
+            thermal = -math.expm1(-Planck * c * 100 * frequency / (Boltzmann * temperature_k))
+            weight = (laser - frequency) ** 4 * activity / (frequency * thermal)
+            sticks.append({"index": index, "frequency_cm1": frequency, "weight": weight})
+        unit, x_unit = "relative Stokes intensity/(cm^-1)", "cm^-1"
+    if not sticks:
+        return {"status": "unavailable", "reason": "no_usable_spectral_data", "omitted": omitted}
+    centers = [row["energy_ev"] if kind == "uv_vis" else row["frequency_cm1"] * scale_factor for row in sticks]
+    low, high = min(centers) - 5 * fwhm, max(centers) + 5 * fwhm
+    if kind == "uv_vis":
+        low = max(min(centers) / 10, low)
+        if axis == "nm":
+            low, high = EV_NM / high, EV_NM / low
+    low, high = bounds if bounds is not None else (low, high)
+    if not finite(low) or not finite(high) or low >= high or (kind == "uv_vis" and low <= 0):
+        raise ValueError("spectrum_bounds_invalid")
+    x = np.linspace(low, high, samples)
+    evaluated = EV_NM / x if kind == "uv_vis" and axis == "nm" else x
+    y = np.zeros(samples)
+    for center, row in zip(centers, sticks, strict=True):
+        delta = (evaluated - center) / fwhm
+        kernel = (math.sqrt(4 * math.log(2) / math.pi) / fwhm * np.exp(-4 * math.log(2) * delta**2)
+            if peak_shape == "gaussian" else 2 / (math.pi * fwhm) / (1 + 4 * delta**2))
+        y += row["weight"] * kernel
+        row["x"] = EV_NM / center if kind == "uv_vis" and axis == "nm" else center
+    divisor = float(y.max()) if normalize and y.max() > 0 else 1.0
+    y /= divisor
+    parameters = {"kind": kind, "axis": x_unit, "fwhm": fwhm, "peak_shape": peak_shape,
+        "samples": samples, "bounds": [low, high], "normalize": normalize, "scale_factor": scale_factor,
+        "laser_wavelength_nm": laser_wavelength_nm, "temperature_k": temperature_k,
+        "activity_convention": activity_convention, "activity_laser_wavelength_nm": activity_laser_wavelength_nm}
+    return {"status": "available", "points": [{"x": float(a), "y": float(b)} for a, b in zip(x, y, strict=True)],
+        "sticks": sticks, "omitted": omitted, "x_unit": x_unit, "y_unit": "relative" if normalize else unit,
+        "fwhm_unit": "eV" if kind == "uv_vis" else "cm^-1", "normalization_divisor": divisor,
+        "wavelength_view": "energy-domain ordinate evaluated at hc/lambda; no density Jacobian" if axis == "nm" else None,
+        "parameters": parameters, "processing_id": identity([VERSION, document["analysis_id"], parameters])}
+
+
+def vibration_frames(document: dict[str, Any], *, mode_index: int, amplitude_angstrom: float,
+    frame_count: int = 24, frame_index: int = -1, displacement_convention: str = "cartesian",
+) -> dict[str, Any]:
+    if type(frame_count) is not int or not 2 <= frame_count <= 360 or not finite(amplitude_angstrom) or amplitude_angstrom < 0:
+        raise ValueError("invalid_vibration_amplitude_or_frame_count")
+    data = document["data"]
+    coordinates = np.asarray(data["atomcoords"][frame_index], dtype=float)
+    if type(mode_index) is not int or mode_index < 0:
+        raise ValueError("zero_based_mode_index_required")
+    vector = np.asarray(data["vibdisps"][mode_index], dtype=float)
+    if vector.shape != coordinates.shape or coordinates.shape != (len(data["atomnos"]), 3):
+        raise ValueError("mode_atom_inventory_mismatch")
+    if displacement_convention == "mass_weighted":
+        masses = np.asarray(data["atommasses"], dtype=float)
+        if masses.shape != (len(coordinates),) or not np.isfinite(masses).all() or (masses <= 0).any():
+            raise ValueError("positive_atomic_masses_required")
+        vector = vector / np.sqrt(masses[:, None])
+    elif displacement_convention != "cartesian":
+        raise ValueError("explicit_displacement_convention_required")
+    norm = float(np.max(np.linalg.norm(vector, axis=1)))
+    if not np.isfinite(vector).all() or not np.isfinite(coordinates).all() or norm <= 0:
+        raise ValueError("finite_nonzero_mode_required")
+    vector = vector / norm
+    frames = [(coordinates + amplitude_angstrom * math.sin(2 * math.pi * index / frame_count) * vector).tolist()
+              for index in range(frame_count)]
+    return {"atomnos": data["atomnos"], "frames": frames, "unit": "angstrom", "mode_index": mode_index,
+        "frequency_cm1": data.get("vibfreqs", [])[mode_index], "analysis_id": document["analysis_id"],
+        "amplitude_angstrom": amplitude_angstrom, "displacement_convention": displacement_convention,
+        "normalization": "maximum Cartesian atom displacement equals requested amplitude"}
+
+
+def trajectory(document: dict[str, Any], *, coordinate: list[int] | None = None,
+    reference_energy_ev: float | None = None) -> dict[str, Any]:
+    from ase import Atoms
+
+    data = document["data"]
+    frames, energies = data.get("atomcoords", []), data.get("scfenergies", [])
+    if coordinate is not None and (len(coordinate) not in {2, 3, 4} or len(set(coordinate)) != len(coordinate)):
+        raise ValueError("coordinate_requires_two_three_or_four_distinct_atom_indices")
+    aligned = len(frames) == len(energies)
+    reference = reference_energy_ev if reference_energy_ev is not None else energies[0] if energies else None
+    rows = []
+    for index, frame in enumerate(frames):
+        atoms = Atoms(numbers=data["atomnos"], positions=frame)
+        measured = None
+        if coordinate:
+            if any(type(i) is not int or not 0 <= i < len(atoms) for i in coordinate):
+                raise ValueError("coordinate_atom_index_out_of_range")
+            if len(coordinate) == 2:
+                measured = float(atoms.get_distance(*coordinate))
+            elif len(coordinate) == 3:
+                measured = float(atoms.get_angle(*coordinate))
+            else:
+                try:
+                    measured = float(atoms.get_dihedral(*coordinate))
+                except ZeroDivisionError:
+                    measured = None
+        energy = energies[index] if aligned else None
+        rows.append({"frame_index": index, "coordinates": frame, "energy_ev": energy,
+            "relative_energy_ev": energy - reference if energy is not None and reference is not None else None,
+            "coordinate": measured, "source_frame": index})
+    return {"frames": rows, "atomnos": data.get("atomnos"), "analysis_id": document["analysis_id"],
+        "energy_alignment": "one_to_one" if aligned else "unavailable; SCF/geometry counts differ",
+        "reference_energy_ev": reference, "coordinate_atoms": coordinate,
+        "coordinate_unit": "angstrom" if coordinate and len(coordinate) == 2 else "degree" if coordinate else None,
+        "native_path": {key: data[key] for key in ("optstatus", "scanparm", "scanenergies", "scancoords") if key in data}}
+
+
+def tables(document: dict[str, Any]) -> dict[str, Any]:
+    data = document["data"]
+    electronic_ev = (data.get("scfenergies") or [None])[-1]
+    thermal = {key: data[key] for key in ("enthalpy", "freeenergy", "entropy", "zpve", "temperature", "pressure") if key in data}
+    if electronic_ev is not None:
+        from cclib.parser.utils import convertor
+
+        electronic_hartree = float(convertor(electronic_ev, "eV", "hartree"))
+        thermal["electronic_energy_hartree"] = electronic_hartree
+        thermal["correction_reference"] = "last SCF energy, inverse of cclib's own eV conversion"
+        for key in ("enthalpy", "freeenergy"):
+            if finite(thermal.get(key)):
+                thermal[key + "_correction_hartree"] = thermal[key] - electronic_hartree
+    return {"analysis_id": document["analysis_id"], "units": document["units"],
+        "atomic_properties": {key: data[key] for key in ("atomnos", "atomcharges", "atomspins", "moments", "nmrtensors", "nmrcouplingtensors") if key in data},
+        "excited_states": [{"index": i, "energy_cm1": energy, "energy_ev": energy * WAVENUMBER_EV,
+            "wavelength_nm": EV_NM / (energy * WAVENUMBER_EV) if energy > 0 else None,
+            **{key: data[key][i] for key in ("etoscs", "etsecs", "etsyms", "etdips", "etmagdips", "etrotats") if i < len(data.get(key, []))}}
+            for i, energy in enumerate(data.get("etenergies", []))],
+        "thermochemistry": thermal,
+        "convergence": {key: data[key] for key in ("scfvalues", "scftargets", "geovalues", "geotargets", "optstatus", "optdone") if key in data},
+        "vibrations": {key: data[key] for key in ("vibfreqs", "vibirs", "vibramans", "vibdisps", "vibrmasses", "vibfconsts") if key in data}}

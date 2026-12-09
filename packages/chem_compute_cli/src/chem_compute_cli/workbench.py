@@ -153,9 +153,11 @@ def _add_running_project(state: dict[str, Any], root: str) -> dict[str, Any]:
 
 def build_project(root: Path, *, configuration: dict[str, Any], catalog_entry: dict[str, Any] | None = None) -> Any:
     """Compose a project independently, preserving its original authority root."""
+    from chem_compute_campaign.project_analysis import build_analysis_readers
     from chem_compute_campaign.project_fields import build_project_field_registry
     from chem_compute_campaign.project_scientific import build_scientific_adapters
     from chem_compute_campaign.project_workbench import build_project_engines
+    from chem_compute_ops.project_analysis import ProjectAnalysisService
     from chem_compute_ops.project_application import ProjectApplication
     from chem_compute_ops.project_execution import ProjectExecutionRuntime
     from chem_compute_ops.project_field_store import ProjectFieldStore
@@ -210,7 +212,9 @@ def build_project(root: Path, *, configuration: dict[str, Any], catalog_entry: d
             "authority_backend": "postgresql" if getattr(application.durable_store, "dsn", None) else "sqlite",
             "default_profile_warning": defaults_warning,
             "task_actions": sorted(TASK_ACTIONS - {"adopt"})},
-        fields=ProjectFieldStore(files, build_project_field_registry()))
+        fields=ProjectFieldStore(files, build_project_field_registry()),
+        analysis=ProjectAnalysisService(files, readers=build_analysis_readers(),
+            field_registry=build_project_field_registry(), read_task=application.task))
 
 
 def build_service(configuration: dict[str, Any]) -> Any:

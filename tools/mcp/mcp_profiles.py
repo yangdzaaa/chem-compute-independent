@@ -181,6 +181,7 @@ MCP_DISCOVERY_STAGE_TOOLS = {
         "mlip_compare_model_agreement", "mlip_collect_batch_results",
         "vasp_real_adsorption_qualify",
         "visualization_scientific_plot",
+        "visualization_molecular_analysis",
     }),
 }
 

@@ -24,7 +24,7 @@ from chem_compute_gaussian.workbench_adapter import GaussianWorkbenchAdapter
 class GaussianProjectEngine(NativeProjectEngine):
     engine_id = "gaussian"
     adapter_version = "chem.compute.gaussian.native-project.v1"
-    analysis_version = "gaussian.toolkit.native.v2"
+    analysis_version = "gaussian.toolkit.native.v3"
     analysis_reads_bytes = True
     capabilities: ClassVar[dict[str, Any]] = {
         "input_mode": "existing_explicit_cartesian_gjf_com",
@@ -126,7 +126,7 @@ class GaussianProjectEngine(NativeProjectEngine):
     def parse(self, workdir: Path, arguments: Any) -> Any:
         name = self.output_names(arguments)[0]
         parsed = toolkit.parse_gaussian_file({"path": str(workdir / name),
-            "python": sys.executable, "use_cclib": True,
+            "python": sys.executable, "use_cclib": True, "include_cclib_arrays": True,
             "_source_bytes": (arguments.get("_analysis_bytes") or {}).get(name)})
         geometry = (parsed.get("parsed") or {}).get("cclib", {}).get("geometry_xyz")
         return {"status": "analyzed", "result": parsed, "details": {"analysis": parsed},
@@ -134,5 +134,5 @@ class GaussianProjectEngine(NativeProjectEngine):
                 "structure_preview_unavailable": not bool(geometry),
                 "visualization_structures": [{"role": "observed", "format": "xyz", "source_name": name,
                                                "data": geometry}] if geometry else [],
-                "output_parsed": True, "parser_contract": "gaussian.toolkit.native.v2",
+                "output_parsed": True, "parser_contract": "gaussian.toolkit.native.v3",
                 "warnings": parsed.get("parsed", {}).get("warnings", [])}

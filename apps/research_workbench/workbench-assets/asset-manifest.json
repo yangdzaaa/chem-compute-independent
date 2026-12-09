@@ -2,6 +2,9 @@
   "schema_version": "chem_compute.workbench.assets.v1",
   "files": [
     "THIRD_PARTY.md",
+    "analysis.css",
+    "analysis.html",
+    "analysis.js",
     "app.js",
     "index.html",
     "styles.css",
@@ -141,6 +144,9 @@
   ],
   "sha256": {
     "THIRD_PARTY.md": "a0385dae1da287553cefb93b6f91f7fc2527d5a07799b1e08bba50011261002e",
+    "analysis.css": "829fa45b33f3f75a4735adbe022a4656146489e4625636fbe51133e7b962213a",
+    "analysis.html": "3940ff33cf837efbf55dcc83edb5eb9cd4ea64cbd42ea2b3bbdc0896135ca80a",
+    "analysis.js": "a7afcad9c738fbce5df1899969b7c5e48021a406acedef08571ec436547ce24c",
     "app.js": "124adb2bda8cee08080d0b51dbd090d3fbf50c064e6f4ca3709f0206f9be358a",
     "index.html": "900851df6ceca5533a9adca095fb90b37cb2f1bce108d9ff2f64ee352432fc19",
     "styles.css": "82f514ce4aa4c0e112b5828eba0362ee42530183e904d9d6be4feb8f996d16b9",
@@ -276,7 +282,7 @@
     "workbench-assets/eeccf4f66002c6f2ba24.woff": "3f6d3488cf65374f6f676c315340b0ac2be832bd55240c809448e36ef9b96326",
     "workbench-assets/workbench.js": "c5295cd1b261a29f4f04b12f8628966ac0b3b0985a88f899ebe2f29f965abaa6",
     "workbench-assets/workbench.js.LICENSE.txt": "1835d7e3aaa9e39a508fdcd80681154f6366af49f06c8660f86fd931fb5c426c",
-    "workbench.html": "47770b859ad1bc58f4ae1ff127547398441468a3f014170d84ec65ff5b42aa06"
+    "workbench.html": "5360efd5a050097ccbd4bcb418d6bc39b59f9d061d72b69ddad3610383aa6012"
   },
   "upstreams": {
     "jupyterlab": {

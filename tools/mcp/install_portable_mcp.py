@@ -16,6 +16,9 @@ from pathlib import Path
 
 SOURCE_ROOT = Path(__file__).resolve().parents[2]
 WORKBENCH_ASSETS = (
+    "analysis.html",
+    "analysis.js",
+    "analysis.css",
     "index.html",
     "app.js",
     "styles.css",
@@ -232,7 +235,7 @@ def install(install_root: Path, *, launch_root: Path | None = None) -> Path:
         if (SOURCE_ROOT / directory).is_dir():
             shutil.copytree(SOURCE_ROOT / directory, root / directory, ignore=ignore)
     (root / "docs").mkdir()
-    for name in ("MCP_DAILY_USE.md", "MCP_PORTABLE_INSTALL.md"):
+    for name in ("MCP_DAILY_USE.md", "MCP_PORTABLE_INSTALL.md", "advanced-molecular-analysis.md", "advanced-analysis-windows-handoff.md"):
         shutil.copy2(SOURCE_ROOT / "docs" / name, root / "docs" / name)
     reference = Path("docs/usage/VASP_INCAR_TAG_REFERENCE.md")
     (root / reference.parent).mkdir()

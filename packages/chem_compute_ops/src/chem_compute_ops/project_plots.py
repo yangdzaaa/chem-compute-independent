@@ -96,11 +96,12 @@ class ProjectPlotService:
         output.y_axis.unit = dataset.y_unit
         return ScientificPlot.model_validate(output.model_dump())
 
-    def export(self, document: ScientificPlot, *, output_stem: str, preview: bool = False) -> dict[str, Any]:
+    def export(self, document: ScientificPlot, *, output_stem: str, preview: bool = False,
+        formats: list[str] | None = None) -> dict[str, Any]:
         if PurePosixPath(output_stem).name in {"", ".", ".."}:
             raise ValueError("plot_export_stem_required")
         artifacts = []
-        for format in (("png",) if preview else ("png", "pdf")):
+        for format in (("png",) if preview else formats or ("png", "pdf")):
             data = render_plot(document, format=format, dpi=120 if preview else 600)
             digest = hashlib.sha256(data).hexdigest()
             path = output_stem + (".preview" if preview else "") + "." + format

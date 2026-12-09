@@ -1,0 +1,192 @@
+"""Headless adapter for the original Ester numerical backends.
+
+The host supplies owned immutable files, an executable and an isolated work
+directory. No desktop lifetime, global module path or bundled binary is used.
+"""
+from __future__ import annotations
+
+import hashlib
+import importlib
+import os
+import shutil
+from pathlib import Path
+from typing import Any
+
+from chem_compute_core.molecular_analysis import identity
+
+FAMILIES = {
+    "wavefunction": {"charges": ["mulliken", "lowdin", "adch", "hirshfeld", "hirshfeld-i", "cm5", "resp", "scpa", "bader"],
+        "bond-orders": ["mayer", "wiberg-lowdin", "mulliken", "laplacian", "fuzzy"], "composition": ["mulliken", "scpa"]},
+    "orbitals": ["generate", "export_cube"],
+    "surface": ["analyze", "region", "distribution", "generate"],
+    "grid": ["generate", "analyze_basins", "analyze_topology"],
+    "interaction": ["generate", "contributions"],
+    "hirshfeld": ["analyze"],
+    "excitation": ["run"],
+    "reactivity": ["run"],
+}
+
+
+def capabilities(executable: str | None = None) -> dict[str, Any]:
+    executable = executable or os.environ.get("CHEM_COMPUTE_MULTIWFN_EXECUTABLE")
+    path = Path(executable).expanduser() if executable else None
+    return {"backend": "Multiwfn", "adapter_version": "ester-studio.multiwfn.v2.2.3",
+        "configured": bool(path and path.is_file()), "executable": str(path) if path else None,
+        "configuration_variable": "CHEM_COMPUTE_MULTIWFN_EXECUTABLE", "families": FAMILIES,
+        "execution_available": bool(path and path.is_file()),
+        "native_numeric_validation": "requires configured native executable"}
+
+
+def inspect_wavefunction(path: str | Path) -> dict[str, Any]:
+    from chem_compute_core._ester.orbitals import inspect_wavefunction as inspect
+
+    return inspect(path)
+
+
+def backend_identity(executable: str | None = None) -> dict[str, Any]:
+    configured = capabilities(executable)
+    if not configured["configured"]:
+        return configured
+    path = Path(configured["executable"])
+    with path.open("rb") as stream:
+        configured["binary_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
+    settings = path.parent / "settings.ini"
+    configured["settings_sha256"] = hashlib.sha256(settings.read_bytes()).hexdigest() if settings.is_file() else None
+    return configured
+
+
+def _jsonable(value):
+    from chem_compute_core._ester.analysis_result_wire import ExportFile, ExportRows, PackedArray
+
+    if isinstance(value, PackedArray):
+        return value.array.tolist()
+    if isinstance(value, ExportRows):
+        return {"cube_text": "\n".join(value.rows) + "\n"}
+    if isinstance(value, ExportFile):
+        return {"native_export_path": str(value.path), "sha256": value.revision}
+    if isinstance(value, dict):
+        return {str(key): _jsonable(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(item) for item in value]
+    if hasattr(value, "tolist"):
+        return value.tolist()
+    return str(value) if isinstance(value, Path) else value
+
+
+def run(request: dict[str, Any], *, workspace: Path, executable: str | None = None) -> dict[str, Any]:
+    configured = request.get("_backend_identity") or backend_identity(executable)
+    if not configured["configured"]:
+        return {"status": "blocked", "blockers": ["multiwfn_executable_not_configured"], "backend": configured}
+    family = request["family"]
+    operation = request.get("operation", "run")
+    if family not in FAMILIES:
+        raise ValueError("unsupported_multiwfn_analysis_family")
+    source = request["source"]
+    parameters = dict(request.get("parameters") or {})
+    resources = request.get("resources")
+    if (not resources or type(resources.get("threads")) is not int or resources["threads"] < 1
+        or type(resources.get("memoryBudgetBytes")) is not int or resources["memoryBudgetBytes"] < 1):
+        raise ValueError("explicit_multiwfn_threads_and_memory_budget_required")
+    context = dict(source.get("context") or {})
+    binary_sha256, settings_sha256 = configured["binary_sha256"], configured["settings_sha256"]
+    def material_identity(value):
+        if isinstance(value, dict):
+            return {key: material_identity(item) for key, item in value.items() if key not in {"path", "sourcePath"}}
+        if isinstance(value, list):
+            return [material_identity(item) for item in value]
+        return value
+
+    analysis_id = "analysis." + identity([family, operation,
+        material_identity(source), parameters,
+        resources, binary_sha256, settings_sha256,
+        {key: value.get("revision") if isinstance(value, dict) else value for key, value in request.get("companions", {}).items()}])
+    context.update(sourceId=context.get("sourceId", "source." + source.get("sourceRevision", "")[:16]),
+        sourceRevision=source.get("sourceRevision", context.get("sourceRevision")),
+        generation=context.get("generation", 0), sourceFrameIndex=context.get("sourceFrameIndex", 0))
+    context.setdefault("jobIndex", None)
+    stamp = {**context, "analysisId": analysis_id, "requestId": "request." + identity(parameters)[:20]}
+    source = {**source, "context": context}
+    source.setdefault("sourceId", context["sourceId"])
+    if family == "grid" and source.get("kind") == "wavefunction":
+        source["kind"] = "grid-wavefunction"
+    if family == "hirshfeld":
+        source = {"kind": "hirshfeld-cluster", "cluster": {**source["cluster"],
+            "sourceId": context["sourceId"], "sourceRevision": context["sourceRevision"]}, "context": context}
+    workspace.mkdir(parents=True, exist_ok=True)
+    opened = {"sessionId": analysis_id, "source": source, "resources": resources,
+        "executable": configured["executable"], "workspacePath": str(workspace)}
+    closed = None
+    artifact_paths = []
+
+    def retain_outputs():
+        destination = workspace / "retained"
+        destination.mkdir(exist_ok=True)
+        for path in list(workspace.rglob("*")):
+            if (not path.is_file() or path.is_relative_to(destination)
+                or path.name in {"source.fchk", "source.fch", "source.molden", "source.wfn", "source.wfx", "settings.ini"}):
+                continue
+            relative = path.relative_to(workspace).as_posix()
+            target = destination / (hashlib.sha256(relative.encode()).hexdigest()[:12] + "_" + path.name)
+            shutil.copyfile(path, target)
+            artifact_paths.append(target)
+
+    if family == "wavefunction":
+        from chem_compute_core._ester.wavefunction_analysis import analyze
+
+        def capture(evidence):
+            (workspace / "native-output.txt").write_text(evidence.get("nativeOutput", ""))
+            for name, text in evidence.get("files", {}).items():
+                (workspace / Path(name).name).write_text(text)
+
+        result = analyze({**opened, "sourcePath": source["sourcePath"],
+            "sourceRevision": source["sourceRevision"], "request": parameters, "captureEvidence": True},
+            evidence_callback=capture)
+        retain_outputs()
+    elif family == "orbitals":
+        from chem_compute_core._ester.orbitals import MultiwfnSession
+
+        closed = MultiwfnSession(configured["executable"], source["sourcePath"], parameters["grid"],
+            resources["threads"], resources["memoryBudgetBytes"], str(workspace), mode="selected")
+        try:
+            result = list(closed.generate(parameters.get("orbital_ids"), selected_only=True))
+            for orbital_id in parameters.get("orbital_ids", []):
+                closed.write_cube(orbital_id, workspace / (orbital_id.replace(":", "_") + ".cube"))
+            retain_outputs()
+        finally:
+            closed.close()
+        closed = None
+    elif family in {"excitation", "reactivity"}:
+        module_name, name = ("excitation_analysis", "ExcitationAnalysisService") if family == "excitation" else ("reactivity_analysis", "ReactivityAnalysisService")
+        closed = getattr(importlib.import_module("chem_compute_core._ester." + module_name), name)(str(workspace))
+        try:
+            closed.handle({**opened, **request.get("companions", {}), "command": "open"})
+            result = closed.handle({"command": "run", "request": {**parameters, "stamp": stamp}})
+            result = _jsonable(result)
+            retain_outputs()
+        finally:
+            closed.close()
+        closed = None
+    else:
+        module_name, name = {"surface": ("surface_analysis", "SurfaceAnalysisSession"),
+            "grid": ("grid_generation", "GridGenerationSession"),
+            "interaction": ("interaction_analysis", "InteractionAnalysisSession"),
+            "hirshfeld": ("hirshfeld_session", "HirshfeldAnalysisSession")}[family]
+        if operation not in FAMILIES[family]:
+            raise ValueError("unsupported_multiwfn_operation")
+        closed = getattr(importlib.import_module("chem_compute_core._ester." + module_name), name)(opened)
+        try:
+            # Surface region/distribution/generation depend on its numerical analysis.
+            if family == "surface" and operation != "analyze":
+                closed.analyze({**request["analysis_parameters"], "stamp": stamp})
+            if family == "interaction" and operation == "contributions":
+                closed.generate({**request["analysis_parameters"], "stamp": stamp})
+            result = getattr(closed, operation)({**parameters, "stamp": stamp})
+            result = _jsonable(result)
+            retain_outputs()
+        finally:
+            closed.close()
+        closed = None
+    return {"status": "analyzed", "analysis_id": analysis_id, "backend": configured,
+        "result": _jsonable(result), "native_artifact_paths": [str(path) for path in artifact_paths],
+        "binary_sha256": binary_sha256, "settings_sha256": settings_sha256,
+        "scientific_qualification_passed": False}

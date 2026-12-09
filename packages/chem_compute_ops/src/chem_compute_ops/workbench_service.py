@@ -68,6 +68,7 @@ class WorkbenchProject:
     defaults: dict[str, Any] = field(default_factory=dict)
     capabilities: dict[str, Any] = field(default_factory=dict)
     fields: Any = None
+    analysis: Any = None
 
     def __post_init__(self) -> None:
         self.root = self.root.expanduser().resolve(strict=True)

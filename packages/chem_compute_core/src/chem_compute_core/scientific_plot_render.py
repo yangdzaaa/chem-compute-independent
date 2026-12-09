@@ -47,12 +47,14 @@ def build_figure(plot: ScientificPlot):
         if spec.minor_ticks and spec.scale == "linear":
             axis.set_minor_locator(AutoMinorLocator(spec.minor_ticks + 1))
     visible = [dataset for dataset in plot.datasets if dataset.style.visible]
+    stick_axes = None
+    stick_axis_unit = None
     for index, dataset in enumerate(visible):
         appearance = dataset.style
         color = appearance.color or (
             SERIES_PALETTE[index % len(SERIES_PALETTE)] if len(visible) > 1 else "#111111")
-        x = [point.x for point in dataset.points]
-        y = [point.y if point.y is not None else math.nan for point in dataset.points]
+        x = [point.x * appearance.x_scale + appearance.x_offset for point in dataset.points]
+        y = [point.y * appearance.y_scale + appearance.y_offset if point.y is not None else math.nan for point in dataset.points]
         options = {"color": color, "alpha": appearance.opacity, "label": dataset.label,
             "linewidth": appearance.width_pt, "linestyle": _DASH[appearance.dash],
             "marker": _MARKER[appearance.marker], "markersize": appearance.marker_size_pt,
@@ -64,12 +66,30 @@ def build_figure(plot: ScientificPlot):
         if plot.kind == "bar":
             axes.bar(x, y, color=color, alpha=appearance.opacity, label=dataset.label,
                      edgecolor=color, linewidth=appearance.width_pt)
-        else:
+        elif appearance.display != "sticks":
             axes.plot(x, y, **options)
+        if appearance.display in {"sticks", "curve_and_sticks"}:
+            sticks = dataset.sticks or dataset.points
+            target_axes = axes
+            if dataset.stick_unit and dataset.stick_unit != dataset.y_unit:
+                if stick_axes is None:
+                    stick_axes = axes.twinx()
+                    stick_axis_unit = dataset.stick_unit
+                    stick_axes.set_ylabel("Stick intensity [" + dataset.stick_unit + "]", fontproperties=font(style.y_axis_font or style.axis_font))
+                    stick_axes.tick_params(direction=style.tick_direction, width=style.axis_width_pt, length=style.major_tick_length_pt)
+                if stick_axis_unit != dataset.stick_unit:
+                    raise ValueError("overlaid_sticks_require_same_intensity_unit")
+                target_axes = stick_axes
+            target_axes.vlines([point.x * appearance.x_scale + appearance.x_offset for point in sticks if point.y is not None],
+                appearance.y_offset, [point.y * appearance.y_scale + appearance.y_offset for point in sticks if point.y is not None],
+                colors=color, linewidth=appearance.width_pt, alpha=appearance.opacity, label=dataset.label if appearance.display == "sticks" else None)
         if any(point.error is not None or point.error_low is not None or point.error_high is not None for point in dataset.points):
-            axes.errorbar(x, y, yerr=[
-                [point.error_low if point.error_low is not None else point.error or 0 for point in dataset.points],
-                [point.error_high if point.error_high is not None else point.error or 0 for point in dataset.points]],
+            errors = [
+                [abs(appearance.y_scale) * (point.error_low if point.error_low is not None else point.error or 0) for point in dataset.points],
+                [abs(appearance.y_scale) * (point.error_high if point.error_high is not None else point.error or 0) for point in dataset.points]]
+            if appearance.y_scale < 0:
+                errors.reverse()
+            axes.errorbar(x, y, yerr=errors,
                 fmt="none", ecolor=color, elinewidth=appearance.width_pt, alpha=appearance.opacity)
         if appearance.fill == "solid":
             axes.fill_between(x, y, 0, color=color, alpha=appearance.opacity * 0.2)
@@ -104,9 +124,25 @@ def build_figure(plot: ScientificPlot):
             if point.y is None:
                 raise ValueError("plot_annotation_targets_missing_value")
             x, y = point.x, point.y
+            x = x * dataset.style.x_scale + dataset.style.x_offset
+            y = y * dataset.style.y_scale + dataset.style.y_offset
         axes.text(x, y, annotation.text,
             transform=axes.transAxes if annotation.coordinates == "paper" else axes.transData,
             fontproperties=font(annotation.font or style.annotation_font))
+    for inset in plot.insets:
+        child = axes.inset_axes(inset.box)
+        for dataset in visible:
+            if inset.dataset_ids and dataset.dataset_id not in inset.dataset_ids:
+                continue
+            appearance = dataset.style
+            child.plot([point.x * appearance.x_scale + appearance.x_offset for point in dataset.points],
+                [point.y * appearance.y_scale + appearance.y_offset if point.y is not None else math.nan for point in dataset.points],
+                color=appearance.color or "#111111", linewidth=appearance.width_pt, linestyle=_DASH[appearance.dash])
+        child.set_xlim(*inset.x_bounds)
+        child.set_ylim(*inset.y_bounds)
+        for label in (*child.get_xticklabels(), *child.get_yticklabels()):
+            label.set_fontproperties(font(style.tick_font))
+        child.tick_params(direction=style.tick_direction, width=style.axis_width_pt, length=style.major_tick_length_pt)
     for dimension, spec in (("x", plot.x_axis), ("y", plot.y_axis)):
         if spec.tick_labels:
             getattr(axes, "set_" + dimension + "ticks")(list(spec.tick_labels), list(spec.tick_labels.values()))
@@ -124,6 +160,9 @@ def build_figure(plot: ScientificPlot):
                      length=style.minor_tick_length_pt, colors=style.axis_color, top=False, right=False)
     for label in (*axes.get_xticklabels(), *axes.get_yticklabels()):
         label.set_fontproperties(font(style.tick_font))
+    if stick_axes is not None:
+        for label in stick_axes.get_yticklabels():
+            label.set_fontproperties(font(style.tick_font))
     axes.grid(style.grid)
     if style.show_legend and visible:
         axes.legend(loc=style.legend_position, prop=font(style.legend_font), frameon=False)

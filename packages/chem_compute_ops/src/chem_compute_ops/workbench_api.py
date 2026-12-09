@@ -214,6 +214,35 @@ def create_workbench_app(service: WorkbenchService) -> Starlette:
         )
         return JSONResponse(result)
 
+    async def scientific_analysis(request: Request) -> Response:
+        project = service.project(request.path_params["project_id"])
+        if project.analysis is None:
+            return JSONResponse({"error": "project_analysis_unavailable"}, status_code=503)
+        result = await run_in_threadpool(project.analysis.execute, await _body(request))
+        return JSONResponse(result)
+
+    async def scientific_plot(request: Request) -> Response:
+        from chem_compute_core.scientific_plot import ScientificPlot, SpectrumProcessing
+
+        from .project_plots import ProjectPlotService
+
+        project = service.project(request.path_params["project_id"])
+        plots = ProjectPlotService(project.files)
+        body = await _body(request)
+        operation, path = body["operation"], body.get("path")
+        if operation == "save":
+            return JSONResponse(plots.save(path, ScientificPlot.model_validate(body["document"]), base_sha256=body.get("base_sha256")))
+        document, revision = await run_in_threadpool(plots.load, path)
+        if operation == "load":
+            return JSONResponse({"status": "ok", "document": document.model_dump(mode="json"), "sha256": revision})
+        if operation == "process":
+            processed = plots.process(document, body["dataset_id"], SpectrumProcessing.model_validate(body["processing"]))
+            return JSONResponse(plots.save(path, processed, base_sha256=body.get("base_sha256", revision)))
+        if operation in {"preview", "export"}:
+            return JSONResponse(await run_in_threadpool(plots.export, document,
+                output_stem=body["output_stem"], preview=operation == "preview", formats=body.get("formats")))
+        raise ValueError("unknown_scientific_plot_operation")
+
     async def field_data(request: Request) -> Response:
         if request.method != "POST":
             return JSONResponse({"error": "post_required"}, status_code=405)
@@ -387,6 +416,8 @@ def create_workbench_app(service: WorkbenchService) -> Starlette:
 
     prefix = "/api/projects/{project_id}"
     routes = [
+        Route(prefix + "/analysis", scientific_analysis, methods=["POST"]),
+        Route(prefix + "/plots", scientific_plot, methods=["POST"]),
         Route("/health", health),
         Route("/api/health", health),
         Route("/api/projects", projects, methods=["GET", "POST"]),

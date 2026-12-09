@@ -582,6 +582,8 @@ import json
 import sys
 
 def jsonable(value):
+    if hasattr(value, "total_seconds"):
+        return {"seconds": value.total_seconds()}
     if hasattr(value, "tolist"):
         return jsonable(value.tolist())
     if isinstance(value, (list, tuple)):
@@ -611,7 +613,7 @@ try:
         print(json.dumps({"status": "BLOCK", "blockers": ["cclib_parse_returned_none"]}))
     else:
         attrs = {}
-        for name in ["scfenergies", "atomnos", "atomcoords", "vibfreqs", "vibirs", "homos", "moenergies"]:
+        for name in data.getattributes():
             if hasattr(data, name):
                 value = getattr(data, name)
                 try:

@@ -76,6 +76,8 @@ COD 公开 CIF 和 JARVIS-DFT 的公开 `JVASP-*` CIF 不需要密钥；NOMAD �
 
 源码位于 exFAT 外置盘时，`uv sync` 需加 `--link-mode=copy`；pypi.org 不通时使用 `--index-url https://pypi.tuna.tsinghua.edu.cn/simple`。修改源码后可对当前已绑定的 Chem Compute 副本使用 `--overwrite` 直接覆盖安装；它只接受带 `install-manifest.json` 的既有副本，并在失败时恢复原目录。
 
+Gaussian/ORCA 高级分析通过同一 MCP 的 `visualization_molecular_analysis` 调用共享底层：完整结果、UV-Vis/Raman、轨道、振动动画、轨迹、CUBE 切片/积分/等值面与场景导出；Multiwfn 在目标 Windows 电脑通过 `CHEM_COMPUTE_MULTIWFN_EXECUTABLE` 配置。[操作与单位说明](docs/advanced-molecular-analysis.md)。
+
 ## 目标形态
 
 本仓库被定义为一个 greenfield monorepo：
