@@ -523,10 +523,14 @@ def _review_saddle(root, family, tags, mode, options, report):
     import numpy as np
     from ase.geometry import find_mic
     from ase.io.vasp import read_vasp
+    from chem_compute_vasp.force_metrics import parse_force_metrics
 
     from servers.vasp_campaign_snapshot import read_campaign_outcar_tail
 
     config = options["saddle_review"]
+    method = {"ENCUT", "ISPIN", "NELECT", "GGA", "METAGGA", "LDAU", "LDAUL", "LDAUU", "LDAUJ",
+              "LHFCALC", "HFSCREEN", "AEXX", "IVDW", "LSOL", "EB_K", "EFIELD", "LDIPOL", "IDIPOL",
+              "DIPOL", "LSORBIT", "SAXIS", "LNONCOLLINEAR", "ISMEAR", "SIGMA"}
     if family == "neb":
         directories = sorted((p for p in root.iterdir() if p.is_dir() and p.name.isdecimal()),
                              key=lambda p: int(p.name))
@@ -538,6 +542,9 @@ def _review_saddle(root, family, tags, mode, options, report):
     energies = []
     for i, directory in enumerate(directories):
         label = directory.name
+        local_tags = parse_incar(directory / "INCAR")
+        if any(local_tags[k] != tags[k] for k in method.intersection(local_tags, tags)):
+            raise ValueError("path_method_mismatch:" + label)
         internal = 0 < i < len(directories) - 1
         filename = "CONTCAR" if internal and mode != "preflight" else "POSCAR"
         if not (directory / filename).is_file():
@@ -568,8 +575,10 @@ def _review_saddle(root, family, tags, mode, options, report):
                 or (internal and "reached required accuracy" not in cycle.lower())):
             raise ValueError("image_convergence_unverified:" + label)
         energies.append(summary["total_energy_ev"])
+        metrics = parse_force_metrics(cycle)
+        valid_force = metrics["latest_force_block_complete"] and metrics["force_row_count"] == len(atoms)
         row.update(energy_ev=energies[-1], outcar_sha256=summary["source_sha256"],
-                   max_force_ev_ang=summary["max_force_ev_per_ang"])
+                   max_force_ev_ang=metrics.get("max_force_ev_per_ang") if valid_force else None)
     steps = [find_mic(b.positions - a.positions, a.cell)[0]
              for a, b in pairwise(geometries)]
     report.update(step_norms_ang=[float(np.linalg.norm(s)) for s in steps],
@@ -590,8 +599,11 @@ def _review_saddle(root, family, tags, mode, options, report):
     vib = directories[peak] / "vib"
     if not (vib / "OUTCAR").is_file():
         raise ValueError("missing_frequency_outcar")
-    if parse_incar(vib / "INCAR").get("IBRION") not in {"5", "6", "7", "8"}:
+    vib_tags = parse_incar(vib / "INCAR")
+    if vib_tags.get("IBRION") not in {"5", "6", "7", "8"}:
         raise ValueError("saddle_frequency_method_missing")
+    if any(tags.get(k) != vib_tags.get(k) for k in method):
+        raise ValueError("saddle_frequency_method_mismatch")
     freq = stream_outcar_summary(vib / "OUTCAR")
     if not freq["completed"] or freq["error_markers"] or not freq["electronic_cycles"]["all_cycles_converged"]:
         raise ValueError("frequency_output_incomplete")

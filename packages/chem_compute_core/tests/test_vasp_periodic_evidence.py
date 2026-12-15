@@ -285,6 +285,9 @@ def test_saddle_path_stdio(tmp_path, route):
     result = run()
     assert result["absolute_overlap"] == pytest.approx(1)
     assert result["reverse_ev"] == pytest.approx(.8)
+    (vib / "INCAR").write_text("IBRION=5\nLSOL=T\n")
+    assert "saddle_frequency_method_mismatch" in run()["blockers"]
+    (vib / "INCAR").write_text("IBRION=5\n")
     (tmp_path / "00").rename(tmp_path / "initial")
     (tmp_path / "02").rename(tmp_path / "final")
     for name in ("CONTCAR", "OUTCAR", "vib"):
