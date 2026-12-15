@@ -479,6 +479,7 @@ def analyze_frames(
 def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=None, **options):
     import mdtraj as md
 
+    isolate = options.pop("isolate_failures", False)
     if replicas:
         groups = [dict(paths=paths, seed=seed, thermo=options.pop("thermo", None)), *replicas]
         if any(g.get("thermo") for g in groups) and not all(g.get("thermo") for g in groups):
@@ -490,18 +491,33 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         if len(set(files)) != len(files):
             raise ValueError("trajectory reused between replicas")
         states = options.pop("resume_state", {}) or {}
-        runs = [
-            analyze_segments(
-                g["paths"],
-                topology,
-                discard_ps,
-                stride,
-                seed=g["seed"],
-                resume_state=states.get(str(g["seed"])),
-                **(options | ({"thermo": g["thermo"]} if g.get("thermo") else {})),
+        runs = []
+        failures = []
+        for g in groups:
+            try:
+                run = analyze_segments(
+                    g["paths"],
+                    topology,
+                    discard_ps,
+                    stride,
+                    seed=g["seed"],
+                    resume_state=states.get(str(g["seed"])),
+                    **(options | ({"thermo": g["thermo"]} if g.get("thermo") else {})),
+                )
+            except (OSError, ValueError, EOFError, RuntimeError) as error:
+                if not isolate:
+                    raise
+                failures.append(dict(seed=g["seed"], error=str(error)))
+            else:
+                runs.append(run)
+        if failures:
+            return dict(
+                status="partial" if runs else "failed",
+                replicas=runs,
+                failed_replicas=failures,
+                blockers=["incomplete_replicas"],
+                scientific_qualification_passed=False,
             )
-            for g in groups
-        ]
         ensemble = {}
         for label in ("C", "N"):
             means = np.array([r[label]["mol_L"] for r in runs])

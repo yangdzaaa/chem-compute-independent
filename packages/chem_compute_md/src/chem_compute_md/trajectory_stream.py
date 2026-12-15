@@ -188,7 +188,13 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         json.dumps([_identity(topology), discard, stride, seed, options], sort_keys=True).encode()
     ).hexdigest()
     files = [_identity(p) for p in paths]
-    state = state or {}
+    state = dict(state or {})
+    rebuilt = False
+    if state:
+        expected = state.pop("state_sha256", None)
+        if expected != hashlib.sha256(json.dumps(state, sort_keys=True).encode()).hexdigest():
+            state = {}
+            rebuilt = True
     done = len(state.get("files", []))
     growing = options.get("growing", False)
     if (
@@ -296,7 +302,11 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         m2=m2.tolist(),
         pending=pending.tolist(),
     )
+    summary["state_sha256"] = hashlib.sha256(
+        json.dumps(summary, sort_keys=True).encode()
+    ).hexdigest()
     result = dict(
+        rebuilt_corrupt_state=rebuilt,
         frames=selected,
         new_frames=selected - initial,
         blocks=count,

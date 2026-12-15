@@ -229,6 +229,23 @@ def test_engine_units(series, tmp_path):
         analyze_segments([str(dump)], native=native, **args)
 
 
+def test_corrupt_and_partial(series, tmp_path):
+    args, write = series
+    path = write("a.xtc", range(8))
+    other = write("b.trr", range(8))
+    config = args | dict(detail="density", seed=3, replicas=[dict(seed=5, paths=[other])])
+    initial = analyze_segments([path], **config)
+    state = initial["resume_state"]
+    state["3"]["mean"][0][0] += 1
+    recovered = analyze_segments([path], resume_state=state, **config)
+    assert recovered["ensemble"] == initial["ensemble"]
+    assert [r["new_frames"] for r in recovered["replicas"]] == [8, 0]
+    (tmp_path / "b.trr").unlink()
+    partial = analyze_segments([path], isolate_failures=True, **config)
+    assert partial["status"] == "partial" and "ensemble" not in partial
+    assert partial["failed_replicas"][0]["seed"] == 5
+
+
 def test_chunks(series):
     args, write = series
     full = write("whole.xtc", range(12))
