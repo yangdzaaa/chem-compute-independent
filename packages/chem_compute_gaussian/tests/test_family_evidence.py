@@ -58,6 +58,7 @@ def test_repeated_oniom_gridpoint_does_not_supply_missing_layers():
 def test_oniom_rejects_wrong_layer_roles_and_unfinished_cycle():
     for log in (
         EVIDENCE["oniom"].replace("high", "low"),
+        EVIDENCE["oniom"].replace("= -6.0", "= -5.9"),
         EVIDENCE["oniom"] + "\n" + EVIDENCE["oniom"].splitlines()[0],
     ):
         assert gate_gaussian_result("oniom", {"log_text": log + END})["status"] == "BLOCK"

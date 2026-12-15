@@ -294,6 +294,22 @@ class FamilyEvidenceScanner:
                 and sorted(r["index"] for r in rows) == list(range(1, len(rows) + 1))
                 and self._extrapolated is not None
             )
+            if result["oniom_layers_complete"]:
+                subtract = (
+                    {("low", "model")}
+                    if roles == two
+                    else {("low", "intermediate"), ("medium", "model")}
+                )
+                reconstructed = sum(
+                    (-1 if (r["method"], r["system"]) in subtract else 1) * r["energy_hartree"]
+                    for r in rows
+                )
+                result["oniom_reconstructed_hartree"] = reconstructed
+                result["oniom_residual_hartree"] = self._extrapolated - reconstructed
+                result["oniom_tolerance_hartree"] = 3e-6
+                result["oniom_layers_complete"] = (
+                    abs(result["oniom_residual_hartree"]) <= result["oniom_tolerance_hartree"]
+                )
         for direction, points in self._irc_points.items():
             result[f"irc_{direction}_points"] = len(points)
             result[f"irc_{direction}_point_numbers"] = sorted(points)
