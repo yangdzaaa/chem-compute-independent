@@ -3,7 +3,7 @@
 import math
 import re
 
-from .results import NUMBER
+from .results import NUMBER, starts_job
 
 
 def advance(state, raw):
@@ -11,17 +11,12 @@ def advance(state, raw):
     offset = state.get("offset", 0)
     for data in raw.splitlines(keepends=True):
         line = data.decode(errors="replace").strip()
-        version = re.match(r"Program Version\s+\S+", line)
-        if (version and state.get("version_seen")) or (
-            offset and re.match(r"\*?\s*JOB NUMBER\s+(?:[2-9]|[1-9]\d+)\b", line)
-        ):
+        if starts_job(line, state) and offset:
             p = state["progress"] = dict(segment=p["segment"] + 1, termination="pending")
             state["start"] = offset
             state.setdefault("starts", [0]).append(offset)
             state.pop("frequencies", None)
             state.pop("table", None)
-        if version:
-            state["version_seen"] = True
         offset += len(data)
         if m := re.fullmatch(rf"FINAL SINGLE POINT ENERGY\s+({NUMBER})", line):
             value = float(m[1].replace("D", "E").replace("d", "e"))

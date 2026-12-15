@@ -15,7 +15,7 @@ from chem_compute_orca.results import (
     without_credits,
 )
 
-VERSION = "orca.scientific-reader.v8"
+VERSION = "orca.scientific-reader.v9"
 
 
 def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, irc_role=None, fragment_energy=False, summary_level=None, progress_state=None, spectral=False) -> dict[str, Any]:
@@ -28,17 +28,7 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
         if fragment_energy or summary_level is not None:
             raise ValueError("orca_single_point_output_required")
         return {"data": parse_hess(text), "source": {"segment_index": 0, "format": "hess"}, "parser_version": VERSION}
-    segment, source = current_segment(text)
-    if segment_index is not None:
-        starts = [match.start() for match in re.finditer(r"^[ \t]*Program Version\s+\S+", text, re.M)]
-        jobs = [match.start() for match in re.finditer(r"^[ \t]*\*?[ \t]*JOB NUMBER\s+(?:[2-9]|[1-9]\d+)\b", text, re.M)]
-        boundaries = sorted({0, *starts[1:], *jobs, len(text)})
-        if type(segment_index) is not int or not 0 <= segment_index < len(boundaries) - 1:
-            raise ValueError("orca_segment_index_out_of_range")
-        start, end = boundaries[segment_index:segment_index + 2]
-        segment = text[start:end]
-        source = {"segment_index": segment_index, "segment_count": len(boundaries) - 1,
-            "start_line": text.count("\n", 0, start) + 1, "end_line": text.count("\n", 0, end)}
+    segment,source=current_segment(text,segment_index)
     if spectral:
         if "ORCA TERMINATED NORMALLY" not in segment or re.search(r"error termination|SCF NOT CONVERGED",segment,re.I):
             raise ValueError("complete_orca_output_required")
