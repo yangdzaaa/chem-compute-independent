@@ -40,6 +40,20 @@ NMR 和 TDDFT 分别检查屏蔽张量和激发能数量，缺失时查看 cclib
 `format="xyz"` 和 `parameters={"frame_index":1}`（从 0 编号），可供 ORCA
 `xyzfile` 读取。省略帧号时导出所有帧。
 
+`irc_endpoints` 用同一引擎的两份单向路径输出与两份独立的优化频率输出核对端点。
+传入 `engine`，并在 `parameters` 内提供以下字段。
+
+- `sources` 按 `forward`、`reverse`、`reactant`、`product` 分别提供项目相对
+  `path`、从公共原子序号到该输出行号的零基排列 `atom_map` 和可选 `segment_index`。
+- `atomnos`、`charge`、`multiplicity` 指定公共原子序数序列和电子态。
+  `expected_bonds` 的 `reactant` 和 `product` 分别列出全部成键原子对。
+- `bond_scale` 乘以 ASE 共价半径之和作为连通阈值。`max_rmsd_angstrom` 限制
+  两路起点之间及末帧与相应极小值之间刚体对齐后的 RMSD。
+
+仅接受可定位单向点号、末帧和完成标记的输出。相同元素标记的同构图不作区分，
+构象异构和立体异构需另行复核。`result.status=matched` 仅表示上述检查通过。
+核查映射、模式及势能面后再用于机理解释。单份路径门检保留点号诊断，无法单独验收端点。
+
 | 操作 | 语义 |
 |---|---|
 | orbitals | 分 restricted/alpha/beta 能级、占据和 HOMO/LUMO；轨道能隙不作光学带隙 |

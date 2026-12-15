@@ -23,7 +23,11 @@ def test_specialized_gate_requires_actual_family_data(kind, tmp_path):
         "parsed"
     ]
     result = gate_gaussian_result(kind, {"parsed": parsed, "spin_tolerance": 0.05})
-    assert result["status"] == "PASS", result["blockers"]
+    if kind == "irc":
+        assert result["status"] == "BLOCK"
+        assert result["blockers"] == ["irc_endpoint_identity_requires_irc_endpoints"]
+    else:
+        assert result["status"] == "PASS", result["blockers"]
     assert not result["can_promote_to_claim_evidence"]
     assert (
         gate_gaussian_result(kind, {"log_text": END, "spin_tolerance": 0.05})["status"] == "BLOCK"
@@ -41,10 +45,9 @@ def test_irc_distinct_points_and_completion_after_last_requested_direction():
     )
     partial = forward + "Reaction path calculation complete." + reverse.split("Reaction")[0] + END
     assert gate_gaussian_result("irc", {"log_text": partial})["status"] == "BLOCK"
-    assert (
-        gate_gaussian_result("irc", {"log_text": partial, "irc_directions": ["forward"]})["status"]
-        == "PASS"
-    )
+    assert gate_gaussian_result("irc", {"log_text": partial, "irc_directions": ["forward"]})[
+        "blockers"
+    ] == ["irc_endpoint_identity_requires_irc_endpoints"]
 
 
 def test_repeated_oniom_gridpoint_does_not_supply_missing_layers():

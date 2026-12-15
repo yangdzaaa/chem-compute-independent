@@ -86,6 +86,19 @@ class ProjectAnalysisService:
                 "parameter_signatures": {name: str(inspect.signature(function)) for name, function in functions.items()},
                 "scene_schema": MolecularScene.model_json_schema(),
                 "source_index_base": 0, "frontend_framework_required": False}
+        if operation == "irc_endpoints":
+            from chem_compute_core.molecular_irc import assess_paths
+
+            engine = request["engine"]
+            version, reader = self.readers[engine]
+
+            def read(spec, role):
+                raw, digest = self._source(spec["path"])
+                record = reader(spec["path"], raw, segment_index=spec.get("segment_index"), irc_role=role)
+                return {**record, "path": spec["path"], "sha256": digest, "reader": version}
+
+            result = assess_paths(request.get("parameters") or {}, read)
+            return self._finish(request, {**result, "engine": engine})
         if operation == "from_task":
             record = self.read_task(request["task_id"]) if self.read_task else None
             if not record:

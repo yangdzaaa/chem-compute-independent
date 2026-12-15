@@ -1,0 +1,63 @@
+"""ORCA separated path and optimized endpoint output evidence."""
+
+import itertools
+import re
+
+from ase.data import atomic_numbers
+
+from .results import printed_vibrations
+
+
+def endpoint_record(segment, role):
+    if not re.search(r"\*+\s*ORCA TERMINATED NORMALLY\s*\*+", segment) or re.search(
+        r"error termination|NOT CONVERGED|QMMM|QM/MM", segment, re.I
+    ):
+        raise ValueError(role + "_orca_termination_or_layer_invalid")
+    state = []
+    for label in ("Total Charge", "Multiplicity"):
+        values = set(re.findall(rf"(?im)^[ \t]*{label}[^\n]*?\.\.+\s*(-?\d+)\s*$", segment))
+        if len(values) != 1:
+            raise ValueError(role + "_state_missing_or_mixed")
+        state.append(int(values.pop()))
+    frames = []
+    headers = list(re.finditer(r"(?im)^[ \t]*CARTESIAN COORDINATES \(ANGSTROEM\)[ \t]*$", segment))
+    for i, header in enumerate(headers):
+        nums, xyz = [], []
+        block = segment[header.end() : headers[i + 1].start() if i + 1 < len(headers) else None]
+        for line in block.splitlines()[2:]:
+            if not line.strip():
+                break
+            fields = line.split()
+            if len(fields) != 4:
+                raise ValueError(role + "_invalid_cartesian_row")
+            nums.append(atomic_numbers[fields[0].capitalize()])
+            xyz.append(list(map(float, fields[1:])))
+        if not nums:
+            raise ValueError(role + "_empty_cartesian_frame")
+        frames.append((nums, xyz))
+    record = {"frames": frames, "state": state}
+    directions = {
+        s.lower().replace("backward", "reverse")
+        for s in re.findall(
+            r"(?im)^[ *-]*IRC\s+(?:DIRECTION\s*[:=]?\s*)?(FORWARD|REVERSE|BACKWARD)\b", segment
+        )
+    }
+    if role in ("forward", "reverse"):
+        steps = list(re.finditer(r"(?im)^[ *-]*IRC STEP\s+(\d+)", segment))
+        points = [int(m[1]) for m in steps]
+        if (
+            directions != {role}
+            or len(points) < 2
+            or len(frames) < len(points)
+            or any(b != a + 1 for a, b in itertools.pairwise(points))
+            or headers[-1].start() < steps[-1].end()
+            or not re.search(r"(?im)^[ *-]*IRC (?:HAS )?CONVERGED\b", segment[headers[-1].end() :])
+        ):
+            raise ValueError(role + "_incomplete_or_mixed_path")
+        record["points"] = points
+    else:
+        opt = segment.rfind("THE OPTIMIZATION HAS CONVERGED")
+        if opt < 0 or directions:
+            raise ValueError(role + "_stationary_point_missing")
+        record["frequencies_cm1"] = printed_vibrations(segment[opt:])["vibfreqs"]
+    return record

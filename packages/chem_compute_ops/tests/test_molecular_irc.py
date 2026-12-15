@@ -1,0 +1,112 @@
+import pytest
+from chem_compute_ops.project_analysis import ProjectAnalysisService
+from chem_compute_ops.project_file_store import ProjectFileStore
+
+pytest_plugins = ("packages.chem_compute_ops.tests.test_project_application",)
+
+
+def witness(engine, role):
+    direction = role in ("forward", "reverse")
+    product = role in ("forward", "product")
+
+    def frame(x):
+        if engine == "orca":
+            return f"CARTESIAN COORDINATES (ANGSTROEM)\n------------------\n C 0 0 0\n O 2.8 0 0\n H {x} 0 0\n\n"
+        return f" Standard orientation:\n -----\n Center Atomic Atomic Coordinates (Angstroms)\n Number Number Type X Y Z\n -----\n 1 6 0 0 0 0\n 2 8 0 2.8 0 0\n 3 1 0 {x} 0 0\n -----\n"
+
+    end = frame(1.85 if product else 1.08)
+    if engine == "orca":
+        text = "Total Charge Charge .... 0\nMultiplicity Mult .... 2\n"
+        if direction:
+            text += (
+                f"IRC {role.upper()}\n"
+                + frame(1.4)
+                + "IRC STEP 1\n"
+                + frame(1.5)
+                + "IRC STEP 2\n"
+                + end
+                + "IRC HAS CONVERGED\n"
+            )
+        else:
+            text += (
+                end
+                + "THE OPTIMIZATION HAS CONVERGED\nVIBRATIONAL FREQUENCIES\n"
+                + "".join(
+                    f"{i}: {v}.00 cm**-1\n" for i, v in enumerate([0] * 5 + [100, 200, 300, 400])
+                )
+                + "NORMAL MODES\n"
+            )
+        return text + "FINAL SINGLE POINT ENERGY -112.5\n****ORCA TERMINATED NORMALLY****\n"
+    text = "Charge = 0 Multiplicity = 2\n"
+    if direction:
+        text += (
+            frame(1.4)
+            + f"Point Number 1 in {role.upper()} path direction.\n"
+            + frame(1.5)
+            + f"Point Number 2 in {role.upper()} path direction.\n"
+            + end
+            + "Reaction path calculation complete.\n"
+        )
+    else:
+        text += (
+            end
+            + "Optimization completed.\nStationary point found.\n Frequencies -- 100 200 300\n Frequencies -- 400\n"
+        )
+    return text + "SCF Done: E(UHF) = -112.5\nNormal termination of Gaussian\n"
+
+
+def request(engine):
+    return {
+        "operation": "irc_endpoints",
+        "engine": engine,
+        "parameters": {
+            "charge": 0,
+            "multiplicity": 2,
+            "atomnos": [6, 8, 1],
+            "bond_scale": 1.2,
+            "max_rmsd_angstrom": 0.1,
+            "sources": {
+                role: {"path": role + ".out", "atom_map": [0, 1, 2]}
+                for role in ("forward", "reverse", "reactant", "product")
+            },
+            "expected_bonds": {"reactant": [[0, 2]], "product": [[1, 2]]},
+        },
+    }
+
+
+@pytest.mark.parametrize("engine", ["orca", "gaussian"])
+def test_path(application, engine):
+    app, _, root, evidence = application
+    reader = __import__(
+        "chem_compute_" + engine + ".scientific_reader", fromlist=["read_scientific"]
+    )
+    service = ProjectAnalysisService(
+        ProjectFileStore(root, evidence, durable_store=app.durable_store),
+        readers={engine: (reader.VERSION, reader.read_scientific)},
+    )
+    args = request(engine)
+    for role in args["parameters"]["sources"]:
+        (root / (role + ".out")).write_text(witness(engine, role))
+    result = service.execute(args)["result"]
+    assert result["status"] == "matched" and result["assignment"]["forward"] == "product"
+    assert not result["scientifically_qualified"]
+    for role, old, new in [
+        ("forward", "1.85", "1.08"),
+        ("forward", "2.8", "5.8"),
+        ("reactant", "100", "-100"),
+        ("product", ".... 2" if engine == "orca" else "= 2", "= 4"),
+        (
+            "reverse",
+            "IRC HAS CONVERGED" if engine == "orca" else "Reaction path calculation complete.",
+            "",
+        ),
+    ]:
+        path = root / (role + ".out")
+        initial = path.read_text()
+        path.write_text(initial.replace(old, new))
+        assert service.execute(args)["result"]["status"] == "blocked"
+        path.write_text(initial)
+    args["parameters"]["sources"]["reverse"]["atom_map"] = [0, 1, 1]
+    assert service.execute(args)["result"]["status"] == "blocked"
+    del args["parameters"]["sources"]["reverse"]
+    assert service.execute(args)["result"]["status"] == "blocked"

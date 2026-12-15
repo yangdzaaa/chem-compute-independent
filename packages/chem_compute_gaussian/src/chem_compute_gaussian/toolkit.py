@@ -742,6 +742,8 @@ def gate_gaussian_result(gate_kind: str, arguments: JsonDict) -> JsonDict:
     if gate_kind not in GATE_EXPECTATIONS:
         blockers.append("unknown_gate_kind")
     blockers.extend(family_blockers(gate_kind, parsed, arguments))
+    if gate_kind == "irc" and not blockers:
+        blockers.append("irc_endpoint_identity_requires_irc_endpoints")
     if parsed.get("error_termination"):
         blockers.append("gaussian_error_termination")
     if parsed.get("truncated"):

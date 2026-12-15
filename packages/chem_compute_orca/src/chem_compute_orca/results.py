@@ -320,6 +320,8 @@ def assess_output(parsed: dict[str, Any], expected: dict[str, Any]) -> dict[str,
             blockers.append("orca_excitation_energy_invalid")
     if expected.get("irc_requested") and not parsed.get("irc_converged"):
         blockers.append("orca_irc_convergence_unverified")
+    elif expected.get("irc_requested"):
+        blockers.append("irc_endpoint_identity_requires_irc_endpoints")
     if expected.get("scan_requested"):
         points = parsed.get("scan_points", [])
         if (
