@@ -36,6 +36,64 @@ class InterfaceSample(BaseModel):
     target: Literal["dft", "aimd"]
     pbc: list[bool] = Field(min_length=3, max_length=3)
     frames: list[Frame] = Field(min_length=2)
+    exports: list[Literal["cp2k", "qe", "xtb", "crest", "plumed", "pyscf"]] = Field(
+        default_factory=list
+    )
+    charge: int | None = None
+    spin: int | None = Field(default=None, ge=0)
+
+
+def _fragments(sample, atoms, index):
+    files = {}
+    periodic = "".join(axis for axis, enabled in zip("XYZ", sample.pbc, strict=True) if enabled)
+    cell = [" ".join(map(str, row)) for row in atoms.cell.tolist()]
+    xyz = StringIO()
+    write(xyz, atoms, format="xyz")
+    coords = "\n".join(xyz.getvalue().splitlines()[2:])
+    if "cp2k" in sample.exports:
+        vectors = "\n".join(f"{k} {v}" for k, v in zip("ABC", cell, strict=True))
+        files["cp2k"] = (
+            f"&SUBSYS\n&CELL\n{vectors}\nPERIODIC {periodic or 'NONE'}\n&END CELL\n"
+            f"&COORD\n{coords}\n&END COORD\n&END SUBSYS\n"
+        )
+    if "qe" in sample.exports:
+        if periodic != "XYZ":
+            raise ValueError("qe_requires_periodic_cell")
+        files["qe"] = (
+            "CELL_PARAMETERS angstrom\n"
+            + "\n".join(cell)
+            + "\nATOMIC_POSITIONS angstrom\n"
+            + coords
+            + "\n"
+        )
+    if "plumed" in sample.exports:
+        if periodic and periodic != "XYZ":
+            raise ValueError("plumed_partial_pbc_not_supported")
+        suffix = "" if periodic else " NOPBC"
+        files["plumed"] = "UNITS LENGTH=A\n" + "".join(
+            f"d{i}: DISTANCE ATOMS={index[sample.center] + 1},{index[pid] + 1}{suffix}\n"
+            for i, pid in enumerate(sample.neighbors, 1)
+        )
+    molecular = set(sample.exports) & {"xtb", "crest", "pyscf"}
+    if molecular:
+        if periodic or sample.charge is None or sample.spin is None:
+            raise ValueError("isolated_molecule_charge_and_2S_required")
+        electrons = int(atoms.numbers.sum()) - sample.charge
+        if electrons <= 0 or electrons < sample.spin or (electrons - sample.spin) % 2:
+            raise ValueError("incompatible_charge_and_spin")
+        for name in sorted(molecular - {"pyscf"}):
+            files[name] = {
+                "xyz": xyz.getvalue(),
+                "args": ["--chrg", str(sample.charge), "--uhf", str(sample.spin)],
+            }
+        if "pyscf" in molecular:
+            files["pyscf"] = {
+                "atom": [[a.symbol, a.position.tolist()] for a in atoms],
+                "unit": "Angstrom",
+                "charge": sample.charge,
+                "spin": sample.spin,
+            }
+    return files
 
 
 def select_snapshot(data):
@@ -100,6 +158,7 @@ def select_snapshot(data):
         "coordination_histogram": {str(k): v for k, v in counts.items()},
         "selection": "first_frame_of_most_frequent_count",
         "geometry_only": True,
+        "fragments": _fragments(sample, atoms, index),
         "poscar": output.getvalue(),
         "poscar_unit": "angstrom",
         "requires": [

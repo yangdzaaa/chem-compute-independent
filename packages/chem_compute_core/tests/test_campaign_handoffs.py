@@ -153,6 +153,33 @@ def test_bad_ts(kinetics, change):
     assert plan(kinetics, "microkinetics")["status"] == "BLOCK"
 
 
+def test_periodic_fragments(interface):
+    entry = plan(dict(interface, exports=["cp2k", "qe", "plumed"]))["required_followups"][0]
+    files = entry["fragments"]
+    cp = read(StringIO(files["cp2k"]), format="cp2k-restart")
+    assert cp.get_distance(0, 1, mic=True) == pytest.approx(1)
+    prefix = "&SYSTEM\n ibrav=0, nat=2, ntyp=2\n/\nATOMIC_SPECIES\nPt 195 Pt.upf\nO 16 O.upf\n"
+    qe = read(StringIO(prefix + files["qe"]), format="espresso-in")
+    assert qe.get_distance(0, 1, mic=True) == pytest.approx(1)
+    assert "DISTANCE ATOMS=1,2" in files["plumed"]
+
+
+def test_molecular_exports(interface):
+    data = dict(interface, exports=["xtb", "crest", "pyscf"], charge=0, spin=0, target="dft")
+    assert plan(data)["status"] == "BLOCK"
+    data.update(pbc=[False] * 3)
+    for frame in data["frames"]:
+        frame["symbols"] = ["H", "H"]
+        frame["positions"][1][0] = 0.074
+    files = plan(data)["required_followups"][0]["fragments"]
+    assert read(StringIO(files["xtb"]["xyz"]), format="xyz").get_distance(0, 1) == pytest.approx(
+        0.74
+    )
+    assert files["crest"]["args"] == ["--chrg", "0", "--uhf", "0"]
+    assert files["pyscf"]["atom"][1][1][0] == pytest.approx(0.74)
+    assert plan(dict(data, spin=1))["status"] == "BLOCK"
+
+
 def test_bad_connectivity(kinetics):
     kinetics["steps"][0]["verified_endpoints"] = ["B", "C"]
     assert plan(kinetics, "microkinetics")["status"] == "BLOCK"
