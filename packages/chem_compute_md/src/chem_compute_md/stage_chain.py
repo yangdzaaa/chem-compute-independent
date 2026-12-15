@@ -181,7 +181,25 @@ def stage_plan(options, coordinate, topology):
             previous = base
         lines.append(f"test -s {previous}.xtc || test -s {previous}.trr")
         replicas.append(dict(seed=seed, bash="\n".join(lines) + "\n", production_prefix=previous))
+    production = settings["production"]
+    interval = int(production.get("nstxout-compressed", "0"))
+    suffix = "xtc"
+    if not 0 < interval <= int(production["nsteps"]):
+        interval = int(production["nstxout"])
+        suffix = "trr"
+    final = int(production.get("init-step", "0")) + int(production["nsteps"])
+    groups = [dict(paths=[r["production_prefix"] + "." + suffix], seed=r["seed"]) for r in replicas]
+    inputs = dict(
+        **groups[0],
+        topology=coordinate,
+        step_interval=interval,
+        expected_last_step=final - final % interval,
+    )
+    if len(groups) > 1:
+        inputs["replicas"] = groups[1:]
     return dict(
+        interface_inputs=inputs,
+        frame_interval_ps=interval * float(production["dt"]),
         replicas=replicas,
         resume=resume,
         equilibration_checks=checks,

@@ -62,6 +62,10 @@ def test_stream_resume(series):
     assert first["pending_frames"] == 1 and "time_ps" not in first
     resumed = analyze_segments([left, right], resume_state=first["resume_state"], **opts)
     assert resumed["new_frames"] == 5
+    check = analyze_segments(
+        [full], **args, precision=dict(min_blocks=4, max_sem_mol_L=0.001, max_half_drift_mol_L=0.01)
+    )
+    assert check["precision"]["C"]["within_limits"] == [False, False]
     for k in ["C", "N"]:
         for field in ["mol_L", "block_sem_mol_L"]:
             assert resumed[k][field] == pytest.approx(a[k][field])

@@ -437,6 +437,19 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                     key: value["replica_sem_mol_L"] for key, value in ensemble.items()
                 }
         extra = {}
+        if "precision" in runs[0]:
+            extra["precision"] = {}
+            for label in ("C", "N"):
+                flags = [r["precision"][label]["within_limits"] for r in runs]
+                extra["precision"][label] = {
+                    "within_limits": (
+                        np.all(flags, axis=0)
+                        & (
+                            np.array(ensemble[label]["replica_sem_mol_L"])
+                            <= options["precision"]["max_sem_mol_L"]
+                        )
+                    ).tolist()
+                }
         if "transport" in runs[0]:
             from chem_compute_md.region_transport import ensemble as combine_transport
 
@@ -495,7 +508,19 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
     xyz, times, steps, cells = [np.concatenate(v) for v in zip(*parts, strict=True)]
     parts.clear()
     removed = sum(row[1] for row in history)
+    precision = options.pop("precision", None)
     result = analyze_frames(times_ps=times, boxes_nm=cells, xyz_nm=xyz, stride=stride, **options)
+    if precision:
+        result["precision"] = {}
+        for label in ("C", "N"):
+            row = result[label]
+            ok = (
+                (result["blocks"] >= precision["min_blocks"])
+                & (np.array(row["block_sem_mol_L"]) <= precision["max_sem_mol_L"])
+                & (np.abs(row["half_drift_mol_L"]) <= precision["max_half_drift_mol_L"])
+                & (np.array(row["mol_L"]) > 0)
+            )
+            result["precision"][label] = {"within_limits": ok.tolist(), "limits": precision}
     for snapshot in result.get("snapshots", []):
         index = start + snapshot["frame"] * stride
         local = index

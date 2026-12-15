@@ -29,6 +29,9 @@ def plan(**options):
 def test_pipeline(tmp_path):
     checks = {"npt": {"Density": [990, 1010, 5, 4]}}
     result = plan(equilibration=checks)["pipeline"]
+    analysis = result["interface_inputs"]
+    assert analysis["step_interval"] == 10 and analysis["expected_last_step"] == 100
+    assert analysis["replicas"] == [dict(seed=11, paths=["r11_production.xtc"])]
     script = result["replicas"][0]["bash"]
     assert "-t r7_nvt.cpt" in script and "-t r7_npt.cpt" in script
     assert "gen-seed = 11" in result["replicas"][1]["bash"]
