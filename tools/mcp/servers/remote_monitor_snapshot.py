@@ -651,7 +651,7 @@ def _remote_vasp_monitor_snapshot(arguments: JsonDict) -> JsonDict:
         execution=execution, receipt_status=receipt_status, blockers=blockers,
         job_ids=job_ids, is_fixture=is_fixture, queue_workdir_prefix=queue_workdir_prefix,
         walltime_minimum_loops=walltime_minimum_loops,
-        include_convergence_evidence=include_convergence_evidence,
+        include_convergence_evidence=include_convergence_evidence, status_only=status_only,
     )
     result["deadline_exceeded"] = deadline_exceeded
     result["timeout_seconds"] = timeout_seconds
@@ -682,7 +682,9 @@ def _remote_vasp_monitor_snapshot(arguments: JsonDict) -> JsonDict:
                     task.update(status=row.get("path_status") or "unknown", errors=[row.get("error") or {}])
                 elif unavailable := [{"file": name, **(meta.get("error") or {})}
                                      for name, meta in row.get("files", {}).items()
-                                     if meta.get("path_status") == "failed"]:
+                                     if meta.get("path_status") == "failed"] + [
+                                         {"file": name, "failure_class": meta["failure_class"]}
+                                         for name, meta in row.get("excluded_outputs", {}).items()]:
                     task.update(status="partial", errors=unavailable)
     return result
 
@@ -708,7 +710,7 @@ def _monitor_task_results(frames: list[JsonDict], workdirs: list[str]) -> list[J
 def _project_monitor_snapshot(*, cluster, target, observed_at, frames, execution,
                               receipt_status, blockers, job_ids, is_fixture,
                               queue_workdir_prefix, walltime_minimum_loops,
-                              include_convergence_evidence):
+                              include_convergence_evidence, status_only=False):
     topology: dict[str, list[str]] = {}
     queue_raw_jobs: list[JsonDict] = []
     queue_parse_failures: list[str] = []
@@ -769,6 +771,8 @@ def _project_monitor_snapshot(*, cluster, target, observed_at, frames, execution
         )
     try:
         progress = _progress_observations(cluster, frames, transport_capped=not is_fixture)
+        if status_only:
+            _exclude_unverified_outputs(progress, jobs.lookup_by_job)
     except (TypeError, ValueError):
         _mark_observed_frames_failed(
             frames,
@@ -1107,7 +1111,8 @@ def _status_commands(cluster, job_ids, workdirs, lines, include_shared):
     """Use one SSH call with isolated pipes for four concurrent, read-only probes."""
     if any(not re.fullmatch(r"[0-9]+(?:_[0-9]+)?", job) for job in job_ids):
         raise ValueError("monitor_status_only_exact_job_ids_required")
-    commands = [r'''
+    commands = ["scope_root=" + quote_linux(_MONITOR_ROOT.get().rstrip("/")), r'''
+export TZ=UTC0 SLURM_TIME_FORMAT=standard
 run_group() {
   local probe=$1
   shift
@@ -1147,14 +1152,23 @@ fi'''
             "emit_monitor_frame queue '' monitor_queue_command_failed bash -c "
             + quote_linux(query) + " _ " + quote_linux(",".join(job_ids)),
             r'''
-if [[ "$status" == observed ]]; then queue_rows=$payload; fi
+queue_ok=0
+if [[ "$status" == observed ]]; then
+  queue_rows=$payload
+  if awk -F'|' 'NF && (NF!=10 || $1 !~ /^[0-9]+(_[0-9]+)?$/ || !$5 || !$9 || seen[$1]++) {exit 1}' <<< "$queue_rows"; then queue_ok=1; fi
+fi
+controls=()
+absent=()
+fallback=()
 account_ids=
 for job in "${ids[@]}"; do
-  active=0
+  active=0; present=0
   while IFS='|' read -r id part name owner state rest; do
     [[ "$id" == "$job" ]] || continue
+    present=1
     case "$state" in RUNNING|PENDING|CONFIGURING|COMPLETING) active=1 ;; esac
   done <<< "$queue_rows"
+  if (( present || !queue_ok )); then controls+=("$job"); else absent+=("$job"); fi
   if (( active )); then
     emit_monitor_skip sacct "$job"
   else
@@ -1164,12 +1178,37 @@ done
 read_control() {
   emit_monitor_frame scontrol "$1" scheduler_job_lookup_failed bash -c 'scontrol show job "$1" -o' _ "$1"
 }
+exec 7< <(run_group read_control "${controls[@]}")
 if [[ -n "$account_ids" ]]; then
-  exec 7< <(emit_monitor_frame sacct "$account_ids" scheduler_accounting_lookup_failed bash -c \
-    'sacct -j "$1" --format=JobID,JobName,State,ExitCode,NodeList,WorkDir,Start,Submit,AllocCPUS,AllocTRES,ElapsedRaw,NTasks,TotalCPU,MaxRSS --units=M -P' _ "$account_ids")
+  emit_monitor_frame sacct "$account_ids" scheduler_accounting_lookup_failed bash -c \
+    'sacct -j "$1" --format=JobID,JobName,State,ExitCode,NodeList,WorkDir,Start,Submit,AllocCPUS,AllocTRES,ElapsedRaw,NTasks,TotalCPU,MaxRSS --units=M -P' _ "$account_ids"
+  # Skip a controller lookup only for one exact, dated terminal allocation
+  # absent from a successful, well-formed live queue. Never substitute a step.
+  resolved=
+  if [[ "$status" == observed && -n "$scope_root" ]]; then
+    resolved=$(SCOPE_ROOT="$scope_root/" awk -F'|' '
+      NR==1 {
+        if ($1!="JobID" || $3!="State" || $4!="ExitCode" || $6!="WorkDir" || $7!="Start" || $8!="Submit") exit
+        width=NF; next
+      }
+      $1 ~ /^[0-9]+(_[0-9]+)?$/ {
+        seen[$1]++
+        if (NF!=width || index($6,ENVIRON["SCOPE_ROOT"])!=1 || $6 ~ /\/\.\.?($|\/)/) next
+        if ($7 !~ /^[0-9]+-[0-9]+-[0-9]+T[0-9]+:[0-9]+:[0-9]+$/ ||
+            $8 !~ /^[0-9]+-[0-9]+-[0-9]+T[0-9]+:[0-9]+:[0-9]+$/ || $7<$8) next
+        if (($3=="COMPLETED" && $4=="0:0") ||
+            ($3 ~ /^(CANCELLED( by [0-9]+)?|FAILED|TIMEOUT|OUT_OF_MEMORY|NODE_FAIL|BOOT_FAIL|DEADLINE|PREEMPTED)$/ && $4 ~ /^[0-9]+:[0-9]+$/)) ok[$1]=1
+      }
+      END {for (j in ok) if (seen[j]==1) printf ",%s,",j}
+    ' <<< "$payload")
+  fi
+  for job in "${absent[@]}"; do
+    if [[ "$resolved" == *",$job,"* ]]; then emit_monitor_skip scontrol "$job"
+    else fallback+=("$job"); fi
+  done
 fi
-run_group read_control "${ids[@]}"
-if [[ -n "$account_ids" ]]; then cat <&7; exec 7<&-; fi
+cat <&7; exec 7<&-
+run_group read_control "${fallback[@]}"
 ''',
         ])
     if workdirs:
@@ -1771,6 +1810,50 @@ def _progress_observations(
                 )
             )
     return tuple(_bounded_progress_task(task, transport_capped=transport_capped) for task in tasks)
+
+
+def _exclude_unverified_outputs(progress, lookup):
+    """Do not attribute a previous allocation's tails or fatal markers to a reused path."""
+    fields = {
+        "OUTCAR": ("outcar_tail", "latest_outcar_iteration", "latest_outcar_loop",
+                   "outcar_nelm", "recent_outcar_forces"),
+        "OSZICAR": ("oszicar_tail", "recent_oszicar_ionic"),
+        "vasp.err": ("vasp_err_tail",),
+        "CONTCAR": (),
+    }
+    for task in progress:
+        workdir = task.get("workdir")
+        matches = [job for job in lookup.values() if job and job.get("WorkDir") == workdir]
+        start = None
+        if (len(matches) == 1 and task.get("resolved_workdir") == workdir
+                and "T" in str(matches[0].get("StartTime"))):
+            try:
+                # The status-only Slurm client runs in UTC, independently of the MCP host.
+                stamp = datetime.fromisoformat(str(matches[0].get("StartTime")))
+                start = (stamp if stamp.tzinfo else stamp.replace(tzinfo=UTC)).timestamp()
+            except (ValueError, OverflowError):
+                pass
+        for name, keys in fields.items():
+            meta = task.get("files", {}).get(name, {})
+            if meta.get("path_status") != "observed" and not any(task.get(k) for k in keys):
+                continue
+            mtime = meta.get("mtime_epoch_seconds")
+            if not meta.get("resolved_path") or meta["resolved_path"] != posixpath.join(workdir, name):
+                reason = "output_path_unverified"
+            elif start is None or type(mtime) is not int:
+                reason = "output_allocation_time_unverified"
+            elif mtime < start:
+                reason = "output_predates_allocation"
+            else:
+                continue
+            for key in keys:
+                task.pop(key, None)
+            # Keep file existence independent from evidence of the current run.
+            task.setdefault("excluded_outputs", {})[name] = {
+                "failure_class": reason, "mtime_epoch_seconds": meta.pop("mtime_epoch_seconds", None),
+            }
+            if name == "CONTCAR":
+                task["excluded_outputs"][name]["size"] = meta.pop("size", None)
 
 
 def _path(

@@ -50,13 +50,13 @@ scontrol() {
     echo "control $*" >> "$COUNTS"
     if [[ "$3" == 108 ]]; then echo 'slurm_load_jobs error: Invalid job id specified' >&2; return 1; fi
     state=RUNNING; if [[ "$3" == 107 ]]; then state=PENDING; fi
-    echo "JobId=$3 JobState=$state WorkDir=$ROOT/long-工作目录-$3 TimeLimit=01:00:00"
+    echo "JobId=$3 JobState=$state WorkDir=$ROOT/long-工作目录-$3 TimeLimit=01:00:00 StartTime=2023-11-14T22:13:19"
 }
 sacct() {
     echo "acct $*" >> "$COUNTS"
-    echo 'JobID|State|ExitCode|WorkDir'
-    echo "108|COMPLETED|0:0|$ROOT/long-工作目录-108"
-    echo '108.batch|FAILED|1:0|/wrong-step'
+    echo 'JobID|JobName|State|ExitCode|NodeList|WorkDir|Start|Submit'
+    echo "108|vasp|COMPLETED|0:0|cn1|$ROOT/long-工作目录-108|2023-11-14T22:13:19|2023-11-14T22:03:19"
+    echo '108.batch|vasp|FAILED|1:0|cn1|/wrong-step||'
 }
 stat() { echo "25 1700000000"; }
 export -f squeue scontrol sacct stat
@@ -99,6 +99,89 @@ export -f squeue scontrol sacct stat
     calls = counts.read_text().splitlines()
     assert len([line for line in calls if line.startswith("acct ")]) == 1
     assert any("--jobs=" + ",".join(ids) in line for line in calls)
+    assert len([line for line in calls if line.startswith("control ")]) == 7
+    assert not any("show job 108 " in line for line in calls)
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_status_only_skips_controller_only_for_unambiguous_finished_allocations(tmp_path, monkeypatch, partial):
+    import shlex
+
+    cluster = importlib.import_module("servers.remote_cluster")
+    calls = tmp_path / "calls"
+    shell = r"""
+squeue() { if [[ "$BAD" == yes ]]; then echo '8|incomplete'; fi; }
+scontrol() { echo "$3" >> "$CALLS"; echo 'slurm_load_jobs error: Invalid job id specified' >&2; return 1; }
+sacct() {
+    echo 'JobID|JobName|State|ExitCode|NodeList|WorkDir|Start|Submit'
+    for id in 1 2 2 3 4 5 6 7.batch 8_2; do
+        state=COMPLETED; path="$ROOT/$id"; rc=0:0
+        case "$id" in
+            3) state=RUNNING ;;
+            4) path=/other ;;
+            5) rc=1:0 ;;
+            6) path="$ROOT/../other" ;;
+            8_2) state=TIMEOUT; rc=0:15 ;;
+        esac
+        echo "$id|vasp|$state|$rc|cn1|$path|2023-11-14T22:13:19|2023-11-14T22:03:19"
+    done
+}
+export -f squeue scontrol sacct
+"""
+
+    def execute(**kwargs):
+        completed = subprocess.run(["bash", "-c", shell + shlex.split(kwargs["remote_command"])[2]],
+            env={**os.environ, "CALLS": str(calls), "ROOT": str(tmp_path), "BAD": "yes" if partial else "no"},
+            capture_output=True, check=True, timeout=15)
+        assert not completed.stderr, completed.stderr
+        return {"status": "completed", "_stdout_bytes": completed.stdout}
+
+    ids = ["1", "2", "3", "4", "5", "6", "7", "8_2"]
+    monkeypatch.setattr(cluster, "run_remote_snapshot_process", execute)
+    result = cluster.remote_vasp_monitor_snapshot({
+        "target": "default", "remote_root": str(tmp_path), "job_ids": ids, "status_only": True,
+    })
+    assert sorted(calls.read_text().splitlines()) == (ids if partial else ids[1:7])
+    assert result["jobs"]["lookup_by_job"]["8_2"]["JobState"] == "TIMEOUT"
+    assert result["jobs"]["errors_by_job"]["2"]["failure_class"] == "scheduler_job_duplicate"
+    if not partial:
+        previous = calls.read_text()
+        complete = cluster.remote_vasp_monitor_snapshot({
+            "target": "default", "remote_root": str(tmp_path), "job_ids": ["1", "8_2"], "status_only": True,
+        })
+        assert complete["status"] == "completed"
+        assert calls.read_text() == previous
+
+
+@pytest.mark.parametrize("start", ["2023-11-14T22:13:20", "Unknown"])
+def test_status_only_running_job_excludes_stale_signals_before_classification(start):
+    cluster = importlib.import_module("servers.remote_cluster")
+    directory = "/test/1"
+    progress = "__CHEM_TASK__|/test/1\n"
+    for name, mtime, tail in [("OUTCAR", 1699999999, "ZBRENT: fatal error in bracketing"),
+                               ("OSZICAR", 1700000001, "DAV: 2 -80.5")]:
+        path = f"{directory}/{name}".encode().hex()
+        progress += f"__CHEM_FILE_META__|{name}|observed|128|{path}||{mtime}\n"
+        progress += f"__CHEM_TAIL__|{name}\n{tail}\n__CHEM_ENDTAIL__\n"
+    progress += "__CHEM_LATEST_ITERATION__|Iteration 33(7)\n__CHEM_FORCE_SUMMARY__|FORCES: max atom 1.5"
+    frames = (
+        monitor_snapshot_frame(source="queue", payload="1|c|v|u|RUNNING|0|1|cn1|/test/1|")
+        + monitor_snapshot_frame(source="scontrol", key="1",
+                                 payload=f"JobId=1 JobState=RUNNING StartTime={start} WorkDir=/test/1")
+        + monitor_snapshot_frame(source="progress", key=directory, payload=progress)
+    )
+    result = cluster.remote_vasp_monitor_snapshot({
+        "status_only": True, "job_ids": ["1"], "workdirs": [directory], "fixture_stdout": frames,
+    })
+    assert result["jobs"]["lookup_by_job"]["1"]["JobState"] == "RUNNING"
+    item = result["progress"][0]
+    assert not item.get("outcar_tail") and not item.get("latest_outcar_iteration")
+    assert not item.get("recent_outcar_forces") and not result["fatal_markers"]
+    assert bool(item.get("oszicar_tail")) is (start != "Unknown")
+    assert item["excluded_outputs"]["OUTCAR"]["failure_class"] == (
+        "output_predates_allocation" if start != "Unknown" else "output_allocation_time_unverified"
+    )
+    assert result["tasks"][0]["status"] == "partial"
 
 
 def test_status_only_accounting_exact_allocation_and_missing_identity():
