@@ -81,6 +81,29 @@ See the executable [request examples](../packages/chem_compute_core/tests/test_c
   per marker. These screening thresholds do not establish independence.
   Selectivity is a molar share of listed nonnegative net product fluxes
   at the requested time. Uncertainties cover sampling only.
+* For [multiple trajectories](../packages/chem_compute_core/tests/test_md_replica_handoff.py)
+  pass the complete MD result with replicas and ensemble. Supply
+  `replica_paths` in run order when snapshots omit source paths.
+  Mean profiles and joint contact probabilities give each run equal weight.
+  Tied modes choose the first observed composition in input order.
+  Include `independent_replicas_ref` for between-run errors. Independent
+  seeds alone cannot establish independence. With three or more such runs
+  and two occupied runs per marker, paired delete-one-run estimates replace
+  block resampling. These errors hold geometry and energies fixed.
+* The [periodic example](../packages/chem_compute_core/tests/test_campaign_periodic_handoff.py)
+  supplies `vasp` settings to render the selected geometry in memory.
+  Flags follow trajectory order. Use the returned particle order in the
+  rendered files. Attach the original frame reference and observed POSCAR,
+  INCAR, KPOINTS and POTCAR hashes to static assessments or AIMD summaries.
+  A matched AIMD observation reports trajectory length and temperature only.
+  For one mapped adsorbate omit its network `g_ev` and provide
+  `periodic_state` with its static assessment, reference energy, atom IDs,
+  thermochemical corrections and signed reference coefficients. Other
+  states and barriers remain explicit. `yield_per_site` integrates signed
+  net reservoir production over the chosen interval. Optional
+  `sensitivity_ev` maps transition-state IDs to central difference half
+  steps. Both barriers change together at fixed reaction free energy.
+  Check sensitivity to step size before interpreting a derivative.
 
 ## Method profiles
 

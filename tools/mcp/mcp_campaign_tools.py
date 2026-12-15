@@ -309,7 +309,20 @@ def chem_compute_campaign_plan_followups(arguments: JsonDict) -> JsonDict:
             elif isinstance(task["handoff"], dict) and task["handoff"].get("model") == "open":
                 from chem_compute_campaign.open_kinetics import open_transient
 
-                followups.append(open_transient(task["handoff"]))
+                data = task["handoff"]
+                mapped = None
+                if "periodic_state" in data:
+                    from chem_compute_campaign.periodic_handoff import bind_periodic_state
+                    from project_vasp import _ProjectVaspActions
+                    from servers.vasp_modeling_tools import vasp_input_render_daily
+
+                    data, mapped = bind_periodic_state(
+                        data, vasp_input_render_daily, _ProjectVaspActions(None).free_energy
+                    )
+                prediction = open_transient(data)
+                if mapped:
+                    prediction["periodic_state"] = mapped
+                followups.append(prediction)
                 caveats.append("endpoint_residual_only_check_time_and_initial_state_sensitivity")
             else:
                 from chem_compute_campaign.kinetic_handoff import kinetic_transient
