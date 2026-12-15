@@ -133,7 +133,9 @@ def fixed_charge_work_function_series(
         if (curve["electrode"] not in {"SHE", "RHE", "custom"} or not curve["reference_ref"].strip()
                 or reference_ev <= 0):
             raise ValueError("explicit_absolute_electrode_reference_required")
-        if curve["electrode"] == "RHE" and (not math.isfinite(curve["ph"]) or curve["temperature_k"] <= 0):
+        if curve["electrode"] == "RHE" and (
+            not math.isfinite(curve["ph"]) or not 0 < curve["temperature_k"] < math.inf
+        ):
             raise ValueError("rhe_requires_ph_and_temperature")
         uncertainty = curve["reference_uncertainty_v"]
         tolerance = curve["target_tolerance_v"]
@@ -145,6 +147,8 @@ def fixed_charge_work_function_series(
             raise ValueError("target_requires_monotone_charge_potential_series")
         targets = []
         for requested in curve["target_potentials_v"]:
+            if not math.isfinite(requested):
+                raise ValueError("finite_target_potential_required")
             closest = int(np.argmin(abs(v - requested)))
             deviation = float(v[closest] - requested)
             item = {"potential_v": requested, "nearest_charge_e": float(q[closest]),

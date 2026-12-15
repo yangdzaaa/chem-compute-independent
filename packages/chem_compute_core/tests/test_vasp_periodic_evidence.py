@@ -139,9 +139,40 @@ def test_barrier_requires_three_complete_frequency_runs(tmp_path):
     assert state["outcar_sha256"] in term.evidence_ref
 
 
-def test_charge_interpolation_requires_completed_bracketing_runs(tmp_path):
-    import_vasp_server()
-    from servers.vasp_charge_post import vasp_charge_post_check
+@pytest.fixture
+def route():
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+
+    process = start_mcp_server("vasp")
+    try:
+        initialize_mcp(process)
+        yield lambda name, root, **kw: call_mcp_tool(process, name, {"workdir": str(root), **kw})
+    finally:
+        process.kill()
+        process.wait()
+
+
+def test_soc_axis_comparison_stdio(tmp_path, route):
+    for label, axis, energy in (("z", "0 0 1", -10), ("x", "1 0 0", -9.998)):
+        path = tmp_path / label
+        write_minimal_vasp_input_set(path)
+        (path / "INCAR").write_text(f"LSORBIT=T\nSAXIS={axis}\nNSW=0\nMAGMOM=0 0 1\n")
+        (path / "OUTCAR").write_text(
+            f"LSORBIT = T\nSAXIS = {axis}\nIteration 1( 1)\naborting loop because EDIFF is reached\n"
+            f"free energy TOTEN = {energy} eV\nGeneral timing and accounting informations\n"
+        )
+
+    def compare():
+        return route("vasp_soc_magnetism_check", tmp_path, anisotropy_directories=["z", "x"])
+
+    assert compare()["rows"][1]["relative_mev_per_cell"] == pytest.approx(2)
+    (path / "OUTCAR").write_text((path / "OUTCAR").read_text().replace("1 0 0", "0 0 1"))
+    assert compare()["retry_labels"] == ["x"]
+
+
+def test_charge_interpolation_requires_completed_bracketing_runs(tmp_path, route):
+    def vasp_charge_post_check(args):
+        return route("vasp_charge_post_check", tmp_path, fixed_charge_series=args["fixed_charge_series"])
 
     series = {"vacuum_side": "upper", "reference_energy_ev": 4.5, "target_potential_v": 0.25,
               "points": [{"outcar": str(i), "charge_e": i} for i in (-1, 0, 1)]}
@@ -165,7 +196,7 @@ def test_charge_interpolation_requires_completed_bracketing_runs(tmp_path):
     assert curve["targets"][2]["status"] == "outside_range"
     assert curve["constant_potential_verified"] is False
     batch["energy_convention"] = "grand_potential"
-    assert vasp_charge_post_check(dict(args, fixed_charge_series=batch))["status"] == "BLOCK"
+    assert vasp_charge_post_check(dict(args, fixed_charge_series=batch))["status"] == "error"
     with (tmp_path / "1").open("a") as handle:
         handle.write(" LSOL = T\n EFIELD = 0.1\n")
     assert vasp_charge_post_check(args)["status"] == "BLOCK"

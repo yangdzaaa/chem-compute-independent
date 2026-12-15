@@ -618,6 +618,11 @@ def family_gate_tools(_handlers) -> list[ToolSpec]:
                 {
                     "workdir": {"type": "string"},
                     "include_site_moments": {"type": "boolean"},
+                    "anisotropy_directories": {
+                        "type": "array", "minItems": 2, "uniqueItems": True,
+                        "items": {"type": "string", "minLength": 1},
+                        "description": "Static SOC subdirectories differing only in SAXIS. Compare TOTEN in meV/cell.",
+                    },
                     "spin_comparison": {
                         "type": "object",
                         "description": "Compare static collinear MAGMOM seeds at fixed geometry, retaining every solution.",
