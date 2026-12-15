@@ -32,6 +32,9 @@ class Candidate(_Record):
 
 
 class Sample(Candidate):
+    reference: str | None = None
+    settings_hash: str | None = None
+    task_id: str | None = None
     source_sha256: str | None = Field(default=None, pattern="^[a-fA-F0-9]{64}$")
     material_class: str | None = None
     material_id: str
@@ -90,6 +93,31 @@ def _metrics(rows):
     return dict(
         count=len(rows), mae=mean_absolute_error(y, pred), rmse=root_mean_squared_error(y, pred)
     )
+
+
+def _strata(records):
+    bins = {}
+    for r in records:
+        bins.setdefault((r["element"], r["species"]), []).append(r)
+    reports = []
+    for (element, species), items in bins.items():
+        count = len({r["group"] for r in items})
+        reports.append(
+            dict(
+                element=element,
+                species=species,
+                independent_groups=count,
+                status="descriptive"
+                if count >= 2 and element and species
+                else "insufficient_support",
+                **_metrics(items),
+                baseline=dict(
+                    method="training_median",
+                    **_metrics([dict(r, prediction=r["baseline_prediction"]) for r in items]),
+                ),
+            )
+        )
+    return reports
 
 
 def _check_groups(rows, field):
@@ -168,6 +196,12 @@ def grouped_regression(raw, *, matrix_spec=None):
     if len(set(names)) != len(names) or batch.target.name in names:
         raise ValueError("duplicate_feature_or_target_leakage")
     rows = batch.rows
+    contexts = {(r.settings_hash, r.reference) for r in rows}
+    if len(contexts) != 1 or any(bool(a) != bool(b) for a, b in contexts):
+        raise ValueError("mixed_or_incomplete_label_settings_or_reference")
+    tasks = [r.task_id for r in rows if r.task_id]
+    if tasks and (len(tasks) != len(rows) or len(set(tasks)) != len(tasks)):
+        raise ValueError("duplicate_or_missing_label_task")
     seen = set()
     for row in rows + batch.candidates:
         if row.sample_id in seen or len(row.values) != len(names):
@@ -211,6 +245,7 @@ def grouped_regression(raw, *, matrix_spec=None):
         held = [rows[i] for i in test]
         model.fit(x[train], y[train])
         results = predict(train, held)
+        median = float(np.median(y[train]))
         for r, i in zip(results, test, strict=True):
             r.update(
                 fold=fold,
@@ -218,13 +253,15 @@ def grouped_regression(raw, *, matrix_spec=None):
                 label=rows[i].label,
                 material_id=rows[i].material_id,
                 parent_id=rows[i].parent_id,
+                element=rows[i].element,
+                species=rows[i].species,
+                baseline_prediction=median,
             )
         summary = dict(fold=fold, **_metrics(results))
         if batch.leave_out_by:
             category = getattr(held[0], batch.leave_out_by)
             for prediction in results:
                 prediction["held_out"] = category
-            median = float(np.median(y[train]))
             baseline = _metrics([dict(r, prediction=median) for r in results])
             summary.update(
                 held_out=category,
@@ -250,6 +287,10 @@ def grouped_regression(raw, *, matrix_spec=None):
         parameters=model.get_params(),
         split="GroupKFold on connected material_id or parent_id",
         folds=folds,
+        oof_strata=_strata(predictions),
+        label_context=dict(settings_hash=rows[0].settings_hash, reference=rows[0].reference)
+        if rows[0].reference
+        else None,
         predictions=[by_id[r.sample_id] for r in rows],
         metrics=_metrics(predictions),
         outside_range_metrics=_metrics([r for r in predictions if r["outside_features"]]),
@@ -267,6 +308,7 @@ def grouped_regression(raw, *, matrix_spec=None):
                 element=row.element,
                 species=row.species,
                 label=row.label,
+                baseline_prediction=float(np.median(y)),
             )
         calibration = intervals(
             [dict(split="train", element=r.element) for r in rows] + predictions, batch.coverage
@@ -279,6 +321,7 @@ def grouped_regression(raw, *, matrix_spec=None):
                 )
         result.update(
             calibration=calibration,
+            test_strata=_strata([r for r in predictions if r["split"] == "test"]),
             test_metrics=_metrics([r for r in predictions if r["split"] == "test"]),
             split="Explicit train/calibration/test with material, parent and rotation isolation",
             interpretation="OOF metrics on training only. Final forest fits train only. Group maximum absolute residual intervals. Tree spread is uncalibrated.",

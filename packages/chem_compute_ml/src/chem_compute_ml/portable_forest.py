@@ -51,6 +51,24 @@ def export(model, result, batch, spec):
         features=result["request"]["features"],
         target=result["request"]["target"],
         matrix_spec=spec,
+        label_context=result["label_context"],
+        calibration={
+            k: v
+            for k, v in result.get("calibration", {}).items()
+            if k in ("status", "nominal", "radius", "calibration_groups")
+        },
+        seen={
+            field: sorted({getattr(r, field) for r in batch.rows if getattr(r, field)})
+            for field in (
+                "sample_id",
+                "source_sha256",
+                "task_id",
+                "material_id",
+                "rotation_group",
+                "parent_id",
+            )
+        },
+        leave_out_by=batch.leave_out_by,
         request_sha256=result["request_sha256"],
         trees=trees,
     )
@@ -135,12 +153,23 @@ def predict(raw):
             sums[j] += tree[i][4]
     if not np.isfinite(sums).all():
         raise ValueError("nonfinite_prediction")
+    predictions = [
+        dict(sample_id=k, prediction=float(v)) for k, v in zip(ids, sums / len(trees), strict=True)
+    ]
+    calibration = artifact.get("calibration", {})
+    if calibration.get("status") == "empirical":
+        radius = calibration["radius"]
+        if type(radius) not in (int, float) or radius < 0:
+            raise ValueError("invalid_calibration_radius")
+        for prediction in predictions:
+            prediction.update(
+                lower=prediction["prediction"] - radius, upper=prediction["prediction"] + radius
+            )
     return dict(
         target=Column.model_validate(artifact["target"]).model_dump(),
         artifact_sha256=request.expected_sha256,
         origin_authenticated=False,
-        predictions=[
-            dict(sample_id=k, prediction=float(v))
-            for k, v in zip(ids, sums / len(trees), strict=True)
-        ],
+        predictions=predictions,
+        calibration=calibration,
+        independent_validation=False,
     )
