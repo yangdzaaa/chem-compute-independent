@@ -19,6 +19,7 @@ from chem_compute_ml.candidate_predictions import (
     MlCandidatePredictionRequest,
     import_ml_candidate_predictions,
 )
+from chem_compute_ml.grouped_regression import GroupedRegression, grouped_regression
 from chem_compute_ml.input_objects import (
     MlInputObjectPreviewRequest,
     prepare_ml_input_object_preview,
@@ -128,10 +129,11 @@ def tools() -> list[ToolSpec]:
                 " Optional interval_spec selects v2 interval rows and recomputes full holdout "
                 "coverage/widths under explicit nominal level, tolerance, method and unit. "
                 "Returned calibration evidence binds these counts, without certifying uncertainty."
+                " Alternatively request.operation=grouped_regression_v1 fits a local in-memory "
+                "random forest on inline values in features order. Supply source and unit per "
+                "column, global material and parent IDs. Returns grouped CV and candidate predictions."
             ),
-            input_schema=_artifact_scope_schema(
-                _dataset_schema("request", MlPredictionEvaluationRequest)
-            ),
+            input_schema=_evaluation_schema(),
             handler=ml_train_evaluate_predictions,
             annotations=_preview_annotations(),
         ),
@@ -261,6 +263,15 @@ def _preview_schema(*, evaluation: bool) -> JsonDict:
             "description": "Omitted mode inherits the active daily route.",
         }
     return _artifact_scope_schema(schema) if evaluation else schema
+
+
+def _evaluation_schema() -> JsonDict:
+    schema = _artifact_scope_schema(_dataset_schema("request", MlPredictionEvaluationRequest))
+    regression = _dataset_schema("request", GroupedRegression)
+    schema["$defs"].update(regression["$defs"])
+    props = schema["properties"]
+    props["request"] = {"oneOf": [props["request"], regression["properties"]["request"]]}
+    return schema
 
 
 def _artifact_scope_schema(schema: JsonDict) -> JsonDict:
@@ -442,6 +453,29 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
         project = resolve_project_root(arguments["project_root"])
         scope = _artifact_read_scope(arguments)
         raw = arguments["request"]
+        if isinstance(raw, dict) and raw.get("operation") == "grouped_regression_v1":
+            if scope is not None:
+                raise ValueError("inline_regression_does_not_read_artifacts")
+            try:
+                receipt = grouped_regression(raw)
+            except ImportError as exc:
+                return _preview_result(
+                    operation,
+                    mode,
+                    status="BLOCK",
+                    blockers=["regression_dependency_missing"],
+                    message=str(exc),
+                )
+            return _preview_result(
+                "grouped_regression_v1",
+                mode,
+                receipt=receipt,
+                training_executed=True,
+                training_backend_available=True,
+                evaluation_executed=True,
+                metric_origin="grouped_out_of_fold",
+                independent_validation=False,
+            )
         _check_prediction_evaluation_paths(project, raw, artifact_read_root=scope)
         receipt = evaluate_ml_prediction_artifact(
             MlPredictionEvaluationRequest.model_validate_json(json.dumps(raw, allow_nan=False))
