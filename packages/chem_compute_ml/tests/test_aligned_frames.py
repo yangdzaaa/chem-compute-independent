@@ -2,6 +2,7 @@ from copy import deepcopy
 from pathlib import Path
 
 import pytest
+from chem_compute_ml.aligned_validation import digest
 
 
 def batch():
@@ -78,6 +79,76 @@ def call(monkeypatch):
         return out["result"]
 
     return run
+
+
+def plan():
+    initial = batch()["aligned_frames"][0]["dft"]
+    original = {k: initial[k] for k in ("geometry", "active_mask")}
+    origin = dict(
+        pair_id="one",
+        parent_id="p",
+        metal="Cu",
+        facet="111",
+        adsorbate="NO",
+        dft_settings_hash="same",
+        acceptance_rule="stable",
+        environment="cpu",
+        initial=original,
+        adsorption=dict(adsorbate_indices=[1, 2]),
+        height_scan=dict(offsets_A=[-0.1, 0, 0.1], budget=3),
+        relaxed=[
+            dict(
+                **original,
+                initial_hash=digest(original),
+                trajectory=dict(identity="changed"),
+                dissociated=True,
+            )
+        ],
+    )
+    return dict(result_rows=[], abc_plan=dict(origins=[origin], holdout_metals=["Cu"]))
+
+
+def test_all_arms(call):
+    req = plan()
+    other = deepcopy(req["abc_plan"]["origins"][0])
+    other.update(pair_id="two", relaxed=[dict(status="failed", reason="model")])
+    req["abc_plan"]["origins"].append(other)
+    out = call(req)["abc"]
+    assert len(out["paired"]["origins"]) == 2 and not out["paired"]["runs"]
+    assert digest(out["paired"]) == out["paired_sha256"]
+    rows = out["structures"]
+    assert [r["arm"] for r in rows[:5]] == list("ABBBC")
+    assert len({r["initial_hash"] for r in rows}) == 1
+    assert rows[4]["identity"] == "dissociated"
+    assert rows[-1]["status"] == "failed"
+    assert rows[1]["geometry"]["positions_angstrom"][1][2] == 1.9
+
+
+def test_wrong_start(call):
+    req = plan()
+    req["abc_plan"]["origins"][0]["relaxed"][0]["initial_hash"] = "different"
+    assert call(req)["abc"]["structures"][-1]["status"] == "unmatched"
+
+
+def test_frozen_displacements_and_failed_relaxation(call):
+    req = plan()
+    item = req["abc_plan"]["origins"][0]
+    item["initial"]["active_mask"][1] = [0] * 3
+    item["relaxed"][0]["initial_hash"] = digest(item["initial"])
+    item["relaxed"][0]["geometry"] = deepcopy(item["initial"]["geometry"])
+    item["relaxed"][0]["geometry"]["positions_angstrom"][1][2] += 0.3
+    item["relaxed"].append(dict(status="blocked", reason="unsupported"))
+    rows = call(req)["abc"]["structures"]
+    assert [r["status"] for r in rows] == [
+        "original",
+        "incompatible",
+        "proposal",
+        "incompatible",
+        "incompatible",
+        "failed",
+    ]
+    assert rows[-2]["reason"] == "constraint_conflict"
+    assert rows[-1]["reason"] == "unsupported"
 
 
 def test_alignment(call):

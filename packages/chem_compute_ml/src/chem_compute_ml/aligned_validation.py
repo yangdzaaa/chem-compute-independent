@@ -12,6 +12,143 @@ def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
+def plan_branches(plan):
+    """Retain every proposed structure. Do not fabricate task outcomes."""
+    import numpy as np
+    from ase import Atoms
+
+    from chem_compute_ml.adsorption_scan import scan_positions
+
+    origins = []
+    structures = []
+    ids = set()
+    partitions = {}
+    held = plan["holdout_metals"]
+    if not plan["origins"] or not isinstance(held, list):
+        raise ValueError("invalid_origins_or_holdouts")
+    for item in plan["origins"]:
+        origin = {
+            k: item[k]
+            for k in (
+                "pair_id",
+                "parent_id",
+                "metal",
+                "facet",
+                "adsorbate",
+                "dft_settings_hash",
+                "acceptance_rule",
+                "environment",
+            )
+        }
+        pid = origin["pair_id"]
+        if pid in ids or not all(origin.values()):
+            raise ValueError("invalid_or_duplicate_origin")
+        ids.add(pid)
+        initial = item["initial"]
+        geo = initial["geometry"]
+        mask = initial["active_mask"]
+        start = digest(dict(geometry=geo, active_mask=mask))
+        if item.get("initial_hash", start) != start:
+            raise ValueError("origin_hash_mismatch")
+        for field, key in (("geometry", digest(geo)), ("parent", origin["parent_id"])):
+            test = origin["metal"] in held
+            if partitions.setdefault((field, key), test) != test:
+                raise ValueError("parent_or_geometry_leakage")
+        origins.append(dict(origin, initial_hash=start))
+        atoms = Atoms(
+            geo["species"],
+            positions=geo["positions_angstrom"],
+            cell=geo["cell_angstrom"],
+            pbc=geo["pbc"],
+        )
+        if not len(atoms) or np.shape(mask) != (len(atoms), 3) or not np.isin(mask, [0, 1]).all():
+            raise ValueError("invalid_initial_mask")
+        frozen = ~np.asarray(mask, dtype=bool)
+        partial = (frozen.any(axis=1) & ~frozen.all(axis=1)).any()
+        if partial and initial.get("mask_basis") != "direct":
+            raise ValueError("partial_mask_requires_direct_basis")
+
+        def conflicts(positions, atoms=atoms, frozen=frozen):
+            delta = atoms.cell.scaled_positions(np.asarray(positions, float) - atoms.positions)
+            delta[:, atoms.pbc] -= np.rint(delta[:, atoms.pbc])
+            return bool(np.any(np.abs(delta[frozen]) > 1e-8))
+
+        base = dict(pair_id=pid, initial_hash=start)
+        if partial:
+            base["mask_basis"] = "direct"
+        structures.append(
+            dict(
+                base,
+                arm="A",
+                status="original",
+                geometry=geo,
+                active_mask=mask,
+                structure_sha256=start,
+            )
+        )
+        try:
+            positions = scan_positions(atoms, item["adsorption"], item["height_scan"])
+            for i, pos in enumerate(positions):
+                frame = dict(geometry=dict(geo, positions_angstrom=pos), active_mask=mask)
+                if conflicts(pos):
+                    structures.append(
+                        dict(
+                            base,
+                            arm="B",
+                            index=i,
+                            status="incompatible",
+                            reason="constraint_conflict",
+                        )
+                    )
+                    continue
+                structures.append(
+                    dict(
+                        base,
+                        arm="B",
+                        index=i,
+                        status="proposal",
+                        **frame,
+                        structure_sha256=digest(frame),
+                    )
+                )
+        except (KeyError, ValueError, IndexError, TypeError) as exc:
+            structures.append(dict(base, arm="B", status="failed", reason=str(exc)))
+        if not item.get("relaxed"):
+            structures.append(dict(base, arm="C", status="pending"))
+        for i, r in enumerate(item.get("relaxed", [])):
+            out = dict(base, arm="C", index=i, weight_ref=r.get("weight_ref"))
+            structures.append(out)
+            if r.get("status", "ok") != "ok":
+                out.update(status="failed", reason=r.get("reason") or r["status"])
+                continue
+            if r.get("initial_hash") != start:
+                out.update(status="unmatched", observed_hash=r.get("initial_hash"))
+                continue
+            end = r.get("geometry", {})
+            if (
+                any(end.get(k) != geo[k] for k in ("species", "cell_angstrom", "pbc"))
+                or r.get("active_mask") != mask
+                or (partial and r.get("mask_basis") != "direct")
+                or np.shape(end.get("positions_angstrom")) != (len(atoms), 3)
+            ):
+                out.update(status="incompatible")
+                continue
+            if conflicts(end["positions_angstrom"]):
+                out.update(status="incompatible", reason="constraint_conflict")
+                continue
+            frame = dict(geometry=end, active_mask=mask)
+            out.update(
+                frame,
+                status="proposal",
+                structure_sha256=digest(frame),
+                identity="dissociated"
+                if r.get("dissociated")
+                else r.get("trajectory", {}).get("identity", "unknown"),
+            )
+    paired = dict(origins=origins, holdout_metals=held, runs=[])
+    return dict(paired=paired, paired_sha256=digest(paired), structures=structures, closed=False)
+
+
 def _state(ml, dft):
     if dft.get("converged") is not True or not dft.get("settings_hash"):
         raise ValueError("unconfirmed_dft_settings_or_convergence")

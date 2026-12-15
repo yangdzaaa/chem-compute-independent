@@ -39,6 +39,10 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
         return {"status": "blocked", "blockers": [issue], "comparison_groups": []}
     audits = {}
     try:
+        if "abc_plan" in arguments:
+            from chem_compute_ml.aligned_validation import plan_branches
+
+            audits["abc"] = plan_branches(arguments["abc_plan"])
         if "aligned_frames" in arguments:
             from chem_compute_ml.aligned_validation import align
 
