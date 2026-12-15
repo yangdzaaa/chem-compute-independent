@@ -6,8 +6,7 @@ from pathlib import Path
 import numpy as np
 
 
-def colvar_data(spec, time_range_ps=None):
-    path = Path(spec["path"])
+def _colvar_segment(spec, path):
     if path.stat().st_size > 32 * 1024**2:
         raise ValueError("COLVAR exceeds 32 MiB")
     data = path.read_bytes()
@@ -33,6 +32,33 @@ def colvar_data(spec, time_range_ps=None):
     t *= dict(fs=0.001, ps=1.0, ns=1000.0)[spec["time_unit"]]
     if np.any(np.diff(t) <= 0) or not np.allclose(np.diff(t), t[1] - t[0]):
         raise ValueError("time reset or uneven COLVAR sampling")
+    return np.column_stack([t, x, w]), hashlib.sha256(data).hexdigest()
+
+
+def colvar_data(spec, time_range_ps=None):
+    paths = [Path(spec["path"]), *map(Path, spec.get("continuations", []))]
+    if sum(p.stat().st_size for p in paths) > 32 * 1024**2:
+        raise ValueError("combined COLVAR exceeds 32 MiB")
+    parts = []
+    hashes = []
+    removed = 0
+    for path in paths:
+        segment, digest = _colvar_segment(spec, path)
+        if digest in hashes:
+            raise ValueError("reused COLVAR segment")
+        hashes.append(digest)
+        if parts:
+            prior = np.concatenate(parts)
+            start = np.searchsorted(prior[:, 0], segment[0, 0])
+            overlap = len(prior) - int(start)
+            if overlap >= len(segment) or not np.array_equal(prior[start:], segment[:overlap]):
+                raise ValueError("conflicting or redundant COLVAR restart")
+            segment = segment[overlap:]
+            removed += overlap
+        parts.append(segment)
+    t, x, w = np.concatenate(parts).T
+    if not np.allclose(np.diff(t), t[1] - t[0], atol=0):
+        raise ValueError("gap in COLVAR restart")
     w *= {"kJ/mol": 1.0, "kcal/mol": 4.184}[spec["energy_unit"]]
     if time_range_ps is not None:
         keep = (t >= time_range_ps[0]) & (t <= time_range_ps[1])
@@ -40,7 +66,11 @@ def colvar_data(spec, time_range_ps=None):
             raise ValueError("insufficient equilibrated samples")
         t, x, w = t[keep], x[keep], w[keep]
     return dict(samples=x.tolist(), rbias_kj_mol=w.tolist()), dict(
-        sha256=hashlib.sha256(data).hexdigest(),
+        sha256=hashes[0]
+        if len(hashes) == 1
+        else hashlib.sha256("".join(hashes).encode()).hexdigest(),
+        segment_sha256=hashes,
+        duplicates_removed=removed,
         cv=spec["cv"],
         cv_unit=spec["cv_unit"],
         time_range_ps=[float(t[0]), float(t[-1])],

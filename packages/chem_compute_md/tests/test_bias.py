@@ -20,6 +20,50 @@ def test_wham_known_occupations_and_block_overlap():
         profile(**args, windows=[left, right], min_overlap=0.5)
 
 
+@pytest.mark.parametrize("rows", ["1 2 9\n2 3 1", "3 2 1\n4 3 1", "0 1 1\n1 2 1"])
+def test_invalid_restart(tmp_path, rows):
+    head = "#! FIELDS time cv rbias\n"
+    first = tmp_path / "first"
+    first.write_text(head + "0 1 1\n1 2 1")
+    second = tmp_path / "second"
+    second.write_text(head + rows)
+    with pytest.raises(ValueError, match="COLVAR"):
+        profile(
+            [0, 2, 4],
+            300,
+            colvar=dict(
+                path=str(first),
+                continuations=[str(second)],
+                time_unit="ps",
+                cv_unit="nm",
+                energy_unit="kJ/mol",
+                cv="cv",
+                bias="rbias",
+            ),
+        )
+
+
+def test_periodic_bias():
+    args = dict(edges=[-180, -90, 0, 90, 180], temperature_k=300, period=360, cv_unit="deg")
+    result = profile(
+        **args, metadynamics=dict(samples=[180, -180, 135, -225], rbias_kj_mol=[0] * 4)
+    )
+    assert result["probability_mass"] == pytest.approx([0.5, 0, 0, 0.5])
+    assert result["empty_bins"] == [1, 2]
+    windows = [
+        dict(center=c, k=0.0001, samples=[c - 90, c, c + 90], temperature_k=300, cv_unit="deg")
+        for c in [-135, -45, 45, 135]
+    ]
+    result = profile(**args, windows=windows)
+    assert result["probability_mass"] == pytest.approx([0.25] * 4)
+    assert len(result["neighbor_overlap"]) == 4
+    windows[1]["temperature_k"] = 350
+    with pytest.raises(ValueError, match="temperature"):
+        profile(**args, windows=windows)
+    with pytest.raises(ValueError, match="period"):
+        profile(**(args | dict(period=180)), windows=windows)
+
+
 def test_wham():
     options = dict(edges=[0, 1, 2], temperature_k=300)
     left = dict(center=0.5, k=10, samples=[0.5] * 8 + [1.5])
