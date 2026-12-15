@@ -133,6 +133,55 @@ def test_model_and_frequency_failures(application, engine):
     assert result["reactions"][0]["status"] == "blocked"
 
 
+def test_solution_ensemble_reduction(application):
+    app, _, root, evidence = application
+    reader = importlib.import_module("chem_compute_orca.scientific_reader")
+    service = ProjectAnalysisService(
+        ProjectFileStore(root, evidence, durable_store=app.durable_store),
+        readers={"orca": (reader.VERSION, reader.read_scientific)},
+    )
+    args = batch(root, "orca")
+    p = args["parameters"]
+    p["environment"] = "CPCM(water)"
+    p["species"].pop("ts")
+    for name in ("reactant", "product"):
+        spec = p["species"][name]
+        spec["conformers"] = spec["conformers"][:1]
+        filename = root / (name + ".out")
+        text = filename.read_text().replace("! HF", "! CPCM(water) HF")
+        filename.write_text(text)
+        reduced = name + "-reduced"
+        (root / (reduced + ".out")).write_text(
+            text.replace("Charge .... 0", "Charge .... -1").replace("Mult .... 2", "Mult .... 1")
+        )
+        p["species"][reduced] = {
+            **spec,
+            "charge": -1,
+            "multiplicity": 1,
+            "conformers": [{"path": reduced + ".out", "degeneracy": 1}],
+        }
+    p["reactions"] = [
+        dict(
+            label="redox",
+            exchange=dict(
+                kind="reduction",
+                initial="reactant",
+                final="reactant-reduced",
+                reference_initial="product",
+                reference_final="product-reduced",
+                reference_label="synthetic",
+                reference_value=0.3,
+                electrons=1,
+            ),
+        )
+    ]
+    assert service.execute(args)["result"]["reactions"][0][
+        "reduction_potential_v"
+    ] == pytest.approx(0.3)
+    p["target"] = "1atm"
+    assert service.execute(args)["result"]["status"] == "blocked"
+
+
 def fragment_example():
     z = [6, 8, 1]
     xyz = [[0, 0, 0], [2.8, 0, 0], [1.85, 0, 0]]
