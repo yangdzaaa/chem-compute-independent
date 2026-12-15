@@ -20,3 +20,19 @@ description: Use for ORCA-specific molecular input review, geometry optimization
 3. 先读 `frequency_failures` 和 `case_diagnostic`。数值频率位移输入读取失败、Hessian 不完整时，记录错误行并停止驻点、振动光谱和热化学判断。按 `review:R12` 核对虚频模式和预期反应坐标。按 `review:R14` 说明自由能的温度、压力或浓度与标准态。检查静态能和频率是否基于兼容几何。
 4. 激发态按 `review:R13` 区分跃迁与连续谱，记录根编号、能量、强度与展宽。核磁按 `review:R34` 核实参考物、方法、屏蔽单位及近似。
 5. 按任务分列计算状态、已解析观察量、质量限制和下一项最有信息量的检查。
+
+## 本地分子轮询与恢复
+
+先查 `chem_compute_list_tools(server="visualization", tool="visualization_molecular_analysis", detail="full")`。在 `chem_compute_call_tool` 使用同一 server 和 tool，将项目绝对路径填入下列 arguments。
+
+```json
+{"project_root":"/path/to/project","operation":"output_summaries","parameters":{"sources":[{"engine":"orca","path":"run.out","level":"FINAL"}]}}
+```
+
+批量时向 `sources` 追加对象，设 `parameters.workers=2`、`detail="compact"`。逐行看 `progress`、`delta`、`status`、`reason`，从 `io` 核对实际读取量。FINAL 需要独立单点或已确认的优化驻点最终能。QM/MM 层级不清时保留阻断。 观察量不能代替科学验收。
+
+普通增长文件自动复核前缀。已经分别保存且核对过的分片可在单个 source 加 `parts=[{"path":"run.out","sha256":"首片完整摘要"},{"path":"next.part","sha256":"次片完整摘要"}]`，按顺序追加，首片与 path 一致。摘要不符时先核对来源。读取期间变化则重试该项，必要时用 `parameters.refresh=true` 冷读复验。
+
+同文件两向 IRC 在 `irc_endpoints` 的 `parameters.sources.forward` 和 `reverse` 填同一路径及各自零基 `segment_index`、`atom_map`。另给反应物和产物极小值、预期键、电荷、自旋、键长倍率和 RMSD 容差。把同一参数对象传给 `reaction_free_energies` 的 TS 构象 `irc`，复核一个虚频及路径起点。
+
+Multiwfn 先用 `operation="capabilities"` 核对后端。小样例使用 `operation="multiwfn"`、`source_path`、`resources={"threads":1,"memoryBudgetBytes":536870912}`。规范闭壳层 FCHK 用 `family="reactivity"`、`native_operation="run"`，确认 condensed 可用后再引用冻结轨道 Hirshfeld 指标。ESP 用 `surface/analyze` 与 `parameters={"function":"esp","isovalue":0.001,"quantitativeGrid":{"mode":"spacing","spacingBohr":0.5}}`。RDG 用 `interaction/generate` 与 `parameters={"method":"rdg","fragments":[],"quality":{"mode":"dimensions","dimensions":[20,20,20]}}`。网格仅供试跑。将返回的分析对象作为 `export_data` 的 document，指定 `format="xlsx"` 和新 output_path，三维场保留原 Cube 和 SHA-256。
