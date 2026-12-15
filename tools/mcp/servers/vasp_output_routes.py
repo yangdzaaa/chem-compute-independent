@@ -584,7 +584,7 @@ def vasp_parse_aimd(arguments: JsonDict) -> JsonDict:
 
 
 def _drift_segments(steps: list[JsonDict], dt: float, window: int) -> list[JsonDict]:
-    from statistics import linear_regression
+    from statistics import linear_regression, stdev
 
     rows = []
     start = 0
@@ -600,8 +600,10 @@ def _drift_segments(steps: list[JsonDict], dt: float, window: int) -> list[JsonD
             row["blockers"].append("insufficient_samples")
         else:
             times = [i * dt for i in range(len(group))]
-            for key, unit in (("temperature", "k"), ("energy", "ev")):
+            for key, unit in (("temperature", "k"), ("energy", "ev"), ("magnetization", "mu_b")):
                 values = [step[key] for step in group]
+                if key == "magnetization" and all(v is None for v in values):
+                    continue
                 if None in values:
                     row["blockers"].append(key + "_missing")
                     continue
@@ -610,6 +612,7 @@ def _drift_segments(steps: list[JsonDict], dt: float, window: int) -> list[JsonD
                 row[f"{key}_slope_{unit}_ps"] = slope
                 row[f"{key}_rmse_{unit}"] = math.sqrt(sum(x*x for x in residuals) / len(group))
                 row[f"{key}_mean_{unit}"] = sum(values) / len(group)
+                row[f"{key}_sample_sd_{unit}"] = stdev(values)
         rows.append(row)
         start = end
     return rows
@@ -649,6 +652,19 @@ def parse_aimd_result(workdir: Path, *, window: int | None = None) -> JsonDict:
                 conditions={k: incar.get(k) for k in ("MDALGO", "SMASS", "TEBEG", "TEEND", "NBLOCK")},
                 scope="OSZICAR.E trend only; thermostat work and equilibration not verified",
             )
+            if (workdir / "OUTCAR").is_file():
+                from chem_compute_vasp.text_output import stream_outcar_summary
+
+                history = stream_outcar_summary(workdir / "OUTCAR")["aimd_temperature_history"]
+                cross = dict(status="unavailable", observations=len(history), tolerance_k=0.1)
+                if history and len(history) == len(temperatures) == len(md_steps):
+                    delta = max(abs(r["temperature_k"] - t) for r,t in zip(history, temperatures, strict=True))
+                    cross.update(max_difference_k=delta, status="consistent" if delta <= 0.1 else "conflict")
+                    if delta > 0.1:
+                        blockers.append("temperature_source_conflict")
+                elif history:
+                    blockers.append("temperature_history_length_mismatch")
+                segments["temperature_crosscheck"] = cross
     return {
         **segments,
         "status": "partial" if blockers else "ok",
@@ -713,12 +729,14 @@ def parse_oszicar_md(path: Path) -> list[JsonDict]:
                     "step": int(step_match.group(1)),
                     "temperature": last_finite_record_float(line, r"\bT\s*="),
                     "energy": last_finite_record_float(line, r"\bE\s*="),
+                    "magnetization": last_finite_record_float(line, r"\bmag\s*=")
+                    if re.search(r"\bmag\s*=\s*\S+\s*$", line, re.I) else None,
                 }
             )
     return steps
 
 
-def _mesh_thermal(path: Path, temperatures: list[float]) -> JsonDict:
+def _mesh_thermal(path: Path, temperatures: list[float], targets: list[float]) -> JsonDict:
     import numpy as np
     import yaml
     from phonopy.phonon.thermal_properties import mode_cv, mode_F, mode_S, mode_ZPE
@@ -756,6 +774,23 @@ def _mesh_thermal(path: Path, temperatures: list[float]) -> JsonDict:
                   excluded_gamma_zero_modes=int((frequencies == 0).sum()),
                   scope="sampled_q_points_only", mesh_convergence_verified=False)
     if result["imaginary_modes"]:
+        projections = []
+        for point in points:
+            for index, band in enumerate(point["band"], 1):
+                if float(band["frequency"]) >= 0:
+                    continue
+                row = dict(q=point["q-position"], band=index, frequency_thz=float(band["frequency"]),
+                           status="missing_eigenvector")
+                if "eigenvector" in band:
+                    vector = np.asarray(band["eigenvector"], dtype=float)
+                    if vector.shape != (atoms,3,2) or not np.isfinite(vector).all():
+                        raise ValueError("invalid_complex_mode_shape")
+                    weights = np.square(vector).sum(axis=(1,2))
+                    if not 0 < weights.sum() < math.inf:
+                        raise ValueError("invalid_complex_mode_norm")
+                    row.update(status="normalized_squared_eigenvector", atom_weights=(weights/weights.sum()).tolist())
+                projections.append(row)
+        result["imaginary_projections"] = projections
         return dict(result, status="blocked", blockers=["imaginary_modes_on_mesh"])
     positive = frequencies > 0
     energies = frequencies[positive] * get_physical_units().THzToEv
@@ -776,7 +811,21 @@ def _mesh_thermal(path: Path, temperatures: list[float]) -> JsonDict:
             raise ValueError("thermal_terms_outside_numeric_range")
         rows.append(dict(temperature_k=t, helmholtz_ev=free, entropy_ev_k=entropy,
                          internal_energy_ev=internal, heat_capacity_ev_k=cv))
-    return dict(result, status="review", blockers=[], zero_point_energy_ev=zpe, thermal_rows=rows)
+    series = sorted(rows, key=lambda r: r["temperature_k"])
+    axis = [r["temperature_k"] for r in series]
+    free_values = [r["helmholtz_ev"] for r in series]
+    interpolation = []
+    for t in targets:
+        item = dict(temperature_k=t, status="outside_range")
+        if axis[0] <= t <= axis[-1]:
+            value = float(np.interp(t, axis, free_values))
+            direct = float(factors @ mode_F(t, energies)) if t else zpe
+            if not math.isfinite(direct):
+                raise ValueError("interpolation_check_outside_numeric_range")
+            item.update(status="linear", helmholtz_ev=value, direct_ev=direct, error_ev=value-direct)
+        interpolation.append(item)
+    return dict(result, status="review", blockers=[], zero_point_energy_ev=zpe, thermal_rows=rows,
+                interpolation=interpolation)
 
 
 def vasp_parse_phonon(arguments: JsonDict) -> JsonDict:
@@ -786,7 +835,7 @@ def vasp_parse_phonon(arguments: JsonDict) -> JsonDict:
     result = parse_phonon_result(workdir)
     if temperatures := arguments.get("mesh_temperatures_k"):
         try:
-            result["mesh_review"] = _mesh_thermal(workdir / "mesh.yaml", temperatures)
+            result["mesh_review"] = _mesh_thermal(workdir / "mesh.yaml", temperatures, arguments.get("interpolate_k", []))
         except (ImportError, OSError, KeyError, TypeError, ValueError, ArithmeticError) as exc:
             result["mesh_review"] = {"status": "unavailable", "blockers": [str(exc)]}
         if result["mesh_review"]["blockers"]:
@@ -986,11 +1035,17 @@ def parse_elastic_eos_result(workdir: Path, *, fit: str | None = None) -> JsonDi
         try:
             eos = EquationOfState(volumes, [r["energy"] for r in rows], eos=fit)
             v, e, b = eos.fit()
+            residual = eos.func(np.asarray(volumes), *eos.eos_parameters) - np.array([r["energy"] for r in rows])
+            if not np.isfinite(residual).all():
+                raise ValueError("nonfinite_eos_residual")
             if not min(volumes) < v < max(volumes) or b <= 0 or not np.isfinite([v, e, b]).all():
                 raise ValueError("unbracketed_or_unstable_eos")
         except (ValueError, RuntimeError, ArithmeticError, np.linalg.LinAlgError) as exc:
             return {**result, "blockers": [str(exc)]}
         return {**result, "status": "review", "fit": {"model": fit, "volume_angstrom3": float(v),
+                "energy_rmse_ev": float(np.sqrt(np.mean(residual**2))),
+                "predicted_minus_observed_ev": residual.tolist(),
+                "largest_residual_label": rows[int(np.argmax(np.abs(residual)))]["label"],
                 "minimum_energy_ev": float(e), "bulk_modulus_gpa": float(b / GPa)}}
     return {
         "status": "ok",

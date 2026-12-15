@@ -97,6 +97,8 @@ def _convergence_series(request: dict[str, Any], parameters: dict[str, Any]) -> 
             raise ValueError("surface_supercell_requires_in_plane_repeats")
         if observable == "surface_energy":
             required.add("surface_faces")
+            if "reservoirs" in parameters:
+                required.add("reservoirs")
             if parameters.get("surface_faces") not in ("symmetric", "asymmetric_average"):
                 raise ValueError("surface_faces_require_symmetric_or_asymmetric_average")
             tolerance_key = "tolerance_ev_per_angstrom2"
@@ -165,7 +167,29 @@ def _convergence_series(request: dict[str, Any], parameters: dict[str, Any]) -> 
                 raise ValueError("invalid_surface_area")
             counted = atoms if observable == "surface_energy" else atoms[atoms.get_tags() == 1]
             coefficient = len(counted) / len(reference.species)
-            if any(n * len(reference.species) != Counter(reference.species)[symbol] * len(counted)
+            if "reservoirs" in parameters:
+                spec = parameters["reservoirs"]
+                bulk = Counter(reference.species)
+                slab = Counter(counted.get_chemical_symbols())
+                anchor = spec["anchor"]
+                if not bulk[anchor] or not slab[anchor] or not spec["reference_ref"].strip():
+                    raise ValueError("invalid_bulk_anchor_or_reference")
+                coefficient = slab[anchor] / bulk[anchor]
+                excess = {s: slab[s] - coefficient*bulk[s] for s in sorted(set(bulk) | set(slab))
+                          if slab[s]*bulk[anchor] != slab[anchor]*bulk[s]}
+                mu, bounds = spec["chemical_potentials_ev"], spec["bounds_ev"]
+                if not excess or set(excess) != set(mu) or set(bounds) != set(mu) or any(
+                    len(bounds[s]) != 2 or not -np.inf < bounds[s][0] <= mu[s] <= bounds[s][1] < np.inf
+                    for s in mu
+                ):
+                    raise ValueError("excess_species_and_finite_bounds_required")
+                matrix = np.asarray(spec["in_plane_matrix"])
+                if (matrix.shape != (2,2) or matrix.dtype.kind not in "iu" or np.linalg.det(matrix) <= 0
+                        or not np.allclose(matrix @ np.asarray(reference.lattice_angstrom)[:2],
+                                           np.asarray(source.lattice_angstrom)[:2], atol=2e-6, rtol=0)):
+                    raise ValueError("surface_reference_strain_mismatch")
+                meta["excess_atoms"] = excess
+            elif any(n * len(reference.species) != Counter(reference.species)[symbol] * len(counted)
                    for symbol, n in Counter(counted.get_chemical_symbols()).items()):
                 raise ValueError("reference_stoichiometry_mismatch")
             if observable == "adsorption_energy" and not coefficient.is_integer():
@@ -245,6 +269,10 @@ def _surface_report(rows: list[dict[str, Any]], parameters: dict[str, Any],
                 return {"status": "incomparable_settings", "recommended_value": None}
         coefficient = meta["reference_coefficient"]
         difference = group[0]["energy_ev"] - coefficient * group[-1]["energy_ev"]
+        if "excess_atoms" in meta:
+            spec = parameters["reservoirs"]
+            mu = spec["chemical_potentials_ev"]
+            difference -= sum(n * mu[s] for s,n in meta["excess_atoms"].items())
         if not surface:
             difference -= group[1]["energy_ev"]
         denominator = 2 * meta["area_angstrom2"] if surface else coefficient
@@ -265,10 +293,23 @@ def _surface_report(rows: list[dict[str, Any]], parameters: dict[str, Any],
                              mapping=relaxed_row["metadata"]["mapping"],
                              active_max_force_ev_per_ang=relaxed_row["active_max_force_ev_per_ang"])
         numbers.append(component[selected_reference + "_value"])
+        if "excess_atoms" in meta:
+            shifts = [[-n*(x-mu[s])/denominator for x in spec["bounds_ev"][s]]
+                      for s,n in meta["excess_atoms"].items()]
+            component.update(excess_atoms=meta["excess_atoms"],
+                             reservoir_range=[numbers[-1]+sum(map(fn,shifts)) for fn in (min,max)])
         values.append(meta["value"])
         components.append({**component, "energies_ev": {item["key"]: item["energy_ev"] for item in group},
                            "reference_coefficient": coefficient, "area_angstrom2": meta["area_angstrom2"]})
     spans = [max(numbers[i:]) - min(numbers[i:]) for i in range(len(numbers))]
+    if "reservoirs" in parameters:
+        from itertools import permutations
+
+        slopes = [{s: -n/c["denominator"] for s,n in c["excess_atoms"].items()} for c in components]
+        for i in range(len(numbers)-1):
+            spans[i] = max(numbers[j]-numbers[k]+sum(
+                max((slopes[j][s]-slopes[k][s])*(v-mu[s]) for v in spec["bounds_ev"][s])
+                for s in mu) for j,k in permutations(range(i,len(numbers)),2))
     selected = next((i for i, span in enumerate(spans[:-2]) if span <= tolerance), None)
     result = {"observable": parameters["observable"], "unit": unit, "observable_values": numbers,
               "components": components, "remaining_range": spans, "tolerance": tolerance,
@@ -289,6 +330,9 @@ def _surface_report(rows: list[dict[str, Any]], parameters: dict[str, Any],
         for name in ("frozen", "relaxed"):
             data = [component[name + "_value"] for component in components]
             result["reference_ranges"][name] = [max(data[i:]) - min(data[i:]) for i in range(len(data))]
+    if "reservoirs" in parameters:
+        result.update(reservoirs=parameters["reservoirs"], definition="(E_slab - n E_bulk - sum(excess * mu)) / (2 A)",
+                      convergence_scope="worst_case_over_independent_chemical_bounds")
     if selected is not None:
         entry = series[selected * width]
         if paired:
@@ -472,6 +516,12 @@ def _surface_free_energy(root: Path, result: dict[str, Any], spec: dict[str, Any
             surface["deformation_free_energy_ev"] = (
                 component["deformation_ev"] + corrections["scan"] - corrections["relaxed_clean"])
         surface["selected_ev_per_angstrom2"] = surface[report["clean_reference"] + "_ev_per_angstrom2"]
+        if "reservoirs" in report:
+            if spec.get("reservoir_temperature_k") != temperature or spec.get("reservoir_ref") != report["reservoirs"]["reference_ref"]:
+                raise ValueError("reservoir_free_energy_temperature_or_reference_mismatch")
+            shift = surface["selected_ev_per_angstrom2"] - component[report["clean_reference"]+"_value"]
+            surface.update(reservoirs=report["reservoirs"], reservoir_range_ev_per_angstrom2=[
+                x+shift for x in component["reservoir_range"]])
         return surface
     n = component["molecules_per_cell"]
     adjustment = spec["reference_adjustment_ev_per_molecule"]

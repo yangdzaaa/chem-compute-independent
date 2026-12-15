@@ -201,8 +201,38 @@ def _charge_envelope(rows, scan, refs):
         hull.append((line, x if hull else -math.inf))
     transitions = [dict(from_q=a["q"], to_q=b["q"], above_vbm_ev=x)
                    for (a,_),(b,x) in pairwise(hull) if 0 < x < gap]
+    stable = []
+    for i, (line, start) in enumerate(hull):
+        stop = min(gap, hull[i+1][1]) if i+1 < len(hull) else gap
+        if max(0, start) < stop:
+            stable.append(dict(q=line["q"], above_vbm_ev=[max(0,start),stop]))
+    phases = scan.get("phase_constraints", [])
+    if phases:
+        from scipy.optimize import linprog
+
+        matrix, limits = [], []
+        for phase in phases:
+            c = phase["coefficients"]
+            if not c or not set(c) <= set(mu) or not phase["reference"].strip():
+                raise ValueError("invalid_phase_constraint")
+            matrix.append([c.get(s,0) for s in mu])
+            limit = phase["upper_ev"] - sum(c[s]*mu[s] for s in c)
+            if limit < -1e-9:
+                raise ValueError("reference_outside_phase_region:" + phase["reference"])
+            limits.append(limit)
+        shifts = []
+        for sign in (1,-1):
+            fit = linprog([-sign*reference[1][s] for s in mu], A_ub=matrix, b_ub=limits,
+                          bounds=[(bounds[s][0]-mu[s],bounds[s][1]-mu[s]) for s in mu])
+            if not fit.success:
+                raise ValueError("phase_region_optimization_failed")
+            shifts.append(sign*float(fit.fun))
+        for line in lines:
+            line["chemical_range_at_vbm_ev"] = [line["at_vbm_ev"]+shift for shift in shifts]
     return dict(lines=lines, transitions=transitions, band_gap_ev=gap, band_edge_ref=scan["band_edge_ref"],
-                bounds_scope="independent_intervals_no_phase_diagram", correction_verified=False)
+                stable_intervals=stable, phase_constraints=phases,
+                bounds_scope="declared_phase_region" if phases else "independent_intervals_no_phase_diagram",
+                correction_verified=False)
 
 
 def _static_comparison(rows):

@@ -696,7 +696,20 @@ def _compare_endpoints(request: VaspNebBarrierQualificationRequest, result: Json
                               points=[PlotPoint(x=i + offset, y=value) for i, value in enumerate(levels)
                                       for offset in (-.21, .21)])],
     )
-    return {"status": "review", "closure_error_ev": residual, "reaction_free_energy_ev": delta,
+    from scipy.constants import Boltzmann, electron_volt, h
+
+    kt = Boltzmann * harmonic["temperature_k"]
+    tst = {"status": "review", "transmission_coefficient": 1.0, "scope": "unimolecular_harmonic",
+           "mode_direction_verified": False}
+    for direction in ("forward", "reverse"):
+        barrier = harmonic[direction]["harmonic_free_energy_barrier_ev"]
+        if barrier < 0 or not math.isfinite(barrier):
+            tst = {"status": "unavailable", "reason": "invalid_or_negative_harmonic_barrier"}
+            break
+        log_rate = math.log(kt/h) - barrier * electron_volt / kt
+        tst[direction + "_log_s_inv"] = log_rate
+        tst[direction + "_s_inv"] = math.exp(log_rate)
+    return {"status": "review", "closure_error_ev": residual, "reaction_free_energy_ev": delta, "tst": tst,
             "scientific_plot": figure.model_dump(mode="json"), "relative_energies_ev": levels,
             "binding": "caller_supplied_endpoint_records", "constant_potential_barrier": False}
 

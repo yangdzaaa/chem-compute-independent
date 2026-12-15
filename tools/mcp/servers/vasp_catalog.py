@@ -348,6 +348,14 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                         "properties": {
                             "band_gap_ev": {"type": "number", "exclusiveMinimum": 0},
                             "band_edge_ref": {"type": "string", "minLength": 1},
+                            "phase_constraints": {
+                                "type": "array", "minItems": 1, "maxItems": 128,
+                                "description": "Each competing phase requires sum(coefficients * chemical potentials) <= upper_ev.",
+                                "items": {"type":"object","additionalProperties":False,
+                                          "properties":{"coefficients":{"type":"object","additionalProperties":{"type":"number"}},
+                                                        "upper_ev":{"type":"number"}, "reference":{"type":"string","minLength":1}},
+                                          "required":["coefficients","upper_ev","reference"]},
+                            },
                             "chemical_bounds_ev": {"type": "object", "additionalProperties": {
                                 "type": "array", "minItems": 2, "maxItems": 2, "items": {"type":"number"}}},
                             "states": {"type": "object", "additionalProperties": {
@@ -402,6 +410,8 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                         "description": (
                             "Use policy=static-specialized-series.v1 and tolerance_ev_per_atom. For a surface "
                             "observable replace that tolerance and supply reference_structure and reference_kpoints. "
+                            "Excess species require reservoirs with anchor element, reference_ref, chemical_potentials_ev, bounds_ev "
+                            "and integer 2x2 in_plane_matrix mapping bulk to source. Thermal review needs reservoir_ref and reservoir_temperature_k. "
                             "surface_energy requires bulk reference, surface_faces=symmetric or asymmetric_average "
                             "and tolerance_ev_per_angstrom2. adsorption_energy requires molecular reference, "
                             "adsorbate_indices_1based and tolerance_ev_per_adsorbate. Optional adsorbed_faces "
@@ -1004,6 +1014,11 @@ def output_tools(_handlers) -> list[ToolSpec]:
                     "temperature_k": {"type": "number", "exclusiveMinimum": 0},
                     "expected_mode_count": {"type": "integer", "minimum": 1},
                     "transition_state": {"type": "boolean"},
+                    "interpolate_k": {
+                        "type": "array", "minItems": 1, "maxItems": 128, "uniqueItems": True,
+                        "items": {"type": "number", "minimum": 0},
+                        "description": "Interpolate Helmholtz energies inside mesh_temperatures_k and report error against direct evaluation.",
+                    },
                     "mesh_temperatures_k": {
                         "type": "array", "minItems": 1, "maxItems": 128, "uniqueItems": True,
                         "items": {"type": "number", "minimum": 0},

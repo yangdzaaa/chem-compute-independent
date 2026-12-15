@@ -26,6 +26,7 @@ def test_equation_of_state_and_charged_defect_stdio(tmp_path):
             return call_mcp_tool(process, "vasp_parse_elastic_eos", {"workdir": str(tmp_path), "fit": "p3"})
         result = fit()
         assert result["fit"]["volume_angstrom3"] == pytest.approx(10)
+        assert result["fit"]["energy_rmse_ev"] < 1e-9
         assert result["fit"]["bulk_modulus_gpa"] == pytest.approx(160.21766)
         (tmp_path / "vol-9" / "OUTCAR").write_text("incomplete")
         assert fit()["retry_labels"] == ["vol-9"]
@@ -186,8 +187,15 @@ def test_mesh_thermal_stdio(tmp_path, route):
     assert zero["helmholtz_ev"] == pytest.approx(3 * 0.0041356677, rel=1e-5)
     assert hot["helmholtz_ev"] < zero["helmholtz_ev"]
     assert hot["internal_energy_ev"] == pytest.approx(hot["helmholtz_ev"] + 300 * hot["entropy_ev_k"])
+    thermal = route("vasp_parse_phonon", tmp_path, mesh_temperatures_k=[0,300],
+                    interpolate_k=[150,400])["mesh_review"]
+    mid, outside = thermal["interpolation"]
+    assert mid["helmholtz_ev"] == pytest.approx((zero["helmholtz_ev"]+hot["helmholtz_ev"])/2)
+    assert outside["status"] == "outside_range"
     path.write_text(sample.replace("frequency: 3", "frequency: -3"))
     assert run()["blockers"] == ["imaginary_modes_on_mesh"]
+    path.write_text(path.read_text().replace("frequency: -3", "frequency: -3, eigenvector: [[[0,1],[0,0],[0,0]]]"))
+    assert run()["imaginary_projections"][0]["atom_weights"] == [1.0]
     path.write_text(sample.replace("weight: 2", "weight: 1"))
     assert "thermal_rows" not in run()
 
@@ -246,14 +254,21 @@ def test_md_segments_stdio(tmp_path, route):
         f"Direct configuration= {i}\n0 0 0\n" for i in range(1, 7)))
     log = tmp_path / "OSZICAR"
     def trajectory(offset):
-        return "".join(f"{i} T= {300+i} E= {offset+.002*i} F= -7\n" for i in range(1, 4))
+        return "".join(f"{i} T= {300+i} E= {offset+.002*i} F= -7 mag= {i}\n" for i in range(1, 4))
     log.write_text(trajectory(0) + trajectory(10))
     def run():
         return route("vasp_parse_aimd", tmp_path, drift_window_steps=3)
     report = run()
     assert report["energy_drift"] is None
+    outcar = tmp_path / "OUTCAR"
+    outcar.write_text("".join(f"temperature T= {300+i} K\n" for i in [1,2,3,1,2,3]))
+    assert run()["temperature_crosscheck"]["max_difference_k"] == 0
+    outcar.write_text(outcar.read_text().replace("301","305"))
+    assert "temperature_source_conflict" in run()["blockers"]
     for segment in report["segments"]:
         assert segment["sample_span_ps"] == pytest.approx(.004)
+        assert segment["magnetization_mean_mu_b"] == pytest.approx(2)
+        assert segment["temperature_sample_sd_k"] == pytest.approx(1)
         assert segment["energy_slope_ev_ps"] == pytest.approx(1)
         assert segment["temperature_slope_k_ps"] == pytest.approx(500)
     log.write_text(trajectory(0).replace("E= 0.004", "E= ***"))
@@ -332,6 +347,11 @@ def test_charge_envelope_stdio(tmp_path, route):
     result = run()
     assert result["charge_envelope"]["transitions"][0]["above_vbm_ev"] == pytest.approx(.7)
     assert result["charge_envelope"]["lines"][0]["chemical_range_at_vbm_ev"] == pytest.approx([.3, 2.3])
+    scan["phase_constraints"] = [dict(coefficients={"H": 2}, upper_ev=-4, reference="H2")]
+    bound = run()["charge_envelope"]
+    assert bound["lines"][0]["chemical_range_at_vbm_ev"] == pytest.approx([.3,1.3])
+    assert bound["stable_intervals"][0]["above_vbm_ev"] == pytest.approx([0,.7])
+    del scan["phase_constraints"]
     scan["chemical_bounds_ev"]["H"] = [-1,0]
     assert "chemical_potential_outside_bounds" in run()["blockers"]
     scan["chemical_bounds_ev"]["H"] = [-3,-1]
