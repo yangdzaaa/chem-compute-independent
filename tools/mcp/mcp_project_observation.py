@@ -181,6 +181,10 @@ def _tracked_project_status(arguments: JsonDict) -> JsonDict:
     status_extra: JsonDict = {"status_executed": observe}
     observation = delegated.get("scheduler_observation")
     if observe and isinstance(observation, dict):
+        if engine == "vasp":
+            from quantum_failure_diagnosis import vasp_launch_evidence
+
+            status_extra["launch_evidence"] = vasp_launch_evidence(delegated)
         status_extra["observed_at"] = observation.get("observed_at") or datetime.now(UTC).isoformat()
         if (
             engine == "vasp"

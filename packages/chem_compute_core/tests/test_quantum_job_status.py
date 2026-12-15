@@ -309,10 +309,16 @@ def test_boot_failure_is_classified_as_scheduler_environment_failure(tmp_path):
     assert diagnosis["retry_performed"] is False
 
 
-def test_launcher_failure_is_classified_as_cluster_environment_failure(tmp_path):
+@pytest.mark.parametrize(("error", "expected"), [
+    ("mpirun: command not found", "vasp_launcher_missing"),
+    ("CHEM_START node=cn1 launcher=mpirun executable=vasp_std module=vasp/6\n"
+     "vasp_std: error while loading shared libraries: libiomp5.so: cannot open shared object file: No such file or directory",
+     "vasp_dynamic_library_missing"),
+])
+def test_launcher_failure_is_classified_as_cluster_environment_failure(tmp_path, error, expected):
     directory = tmp_path / "run"
     directory.mkdir()
-    (directory / "stderr").write_text("mpirun: command not found\n")
+    (directory / "stderr").write_text(error + "\n")
     observation = scheduler_observation(gaussian(row(state="FAILED")), ["123"])
 
     def local_reader(**kwargs):
@@ -329,11 +335,27 @@ def test_launcher_failure_is_classified_as_cluster_environment_failure(tmp_path)
         arguments={"remote_workdir": str(directory)},
     )
 
-    assert {item["code"] for item in diagnosis["observations"]} >= {
-        "vasp_launcher_missing"
-    }
+    assert expected in {item["code"] for item in diagnosis["observations"]}
+    if expected == "vasp_dynamic_library_missing":
+        assert diagnosis["startup"]["node"] == "cn1"
+        assert diagnosis["startup"]["missing_library"] == "libiomp5.so"
     assert diagnosis["failure_domain"] == "cluster_environment"
     assert diagnosis["retry_performed"] is False
+
+
+@pytest.mark.parametrize("status", ["pending", "running", "unknown"])
+def test_launch_evidence_requires_matching_job_and_progress(status):
+    from quantum_failure_diagnosis import vasp_launch_evidence
+
+    snapshot = {"jobs": {"lookup_by_job": {"3": {"WorkDir": "/run", "JobState": status.upper()}}},
+                "progress": [{"workdir": "/run", "resolved_workdir": "/run", "path_status": "observed",
+                              "outcar_tail": " vasp.6.4.3\nIteration    1(   1)"}]}
+    job = {"job_id": "3", "status": status, "workdir": "/run"}
+    result = {"scheduler_observation": {"jobs": [job]}, "monitor_snapshot": {"result": snapshot}}
+    evidence = vasp_launch_evidence(result)[0]
+    assert evidence["electronic_step_observed"] is (True if status == "running" else None)
+    job["workdir"] = "/other"
+    assert vasp_launch_evidence(result)[0]["electronic_step_observed"] is None
 
 
 @pytest.mark.parametrize(

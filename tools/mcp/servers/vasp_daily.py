@@ -451,6 +451,30 @@ def _normalize_daily_request(arguments, result, *, render_only, plan_only):
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*(?:,[A-Za-z0-9_][A-Za-z0-9_.-]*)*", partition):
         blockers.append("partition_invalid")
     walltime = str(resources.get("walltime") or "")
+    result["walltime_policy"] = {
+        "requested": walltime or None,
+        "source": ("explicit_unlimited" if is_unlimited_slurm_time(walltime)
+                   else "explicit" if walltime else "partition_default"),
+    }
+    if not walltime and jobsub_profile and not blockers:
+        # Native jobsub templates can specify a walltime distinct from the
+        # partition default. Resolve it before validating the effective budget.
+        if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", job_name):
+            blockers.append("job_name_invalid")
+            return None
+        preview = plan_jobsub_submission(
+            jobsub_profile, target=target, family=family, job_name=job_name,
+            resources=resources, excluded_nodes=[], timeout_seconds=int(arguments.get("timeout_seconds") or 120),
+            executor=run_remote_process,
+        )
+        if preview.get("blockers"):
+            blockers.extend(preview["blockers"])
+            return None
+        template = preview["template_resources"].get("walltime")
+        if template:
+            walltime = resources["walltime"] = template
+            result["walltime_policy"].update(source="jobsub_template", template=template)
+            result["jobsub"] = preview
     if not walltime and not blockers:
         resolved_walltime, partition_limits, error = resolve_partition_walltime(
             arguments, target, partition, executor=run_remote_process,
@@ -555,6 +579,11 @@ def _normalize_daily_request(arguments, result, *, render_only, plan_only):
             else {"status": "not_required"}
         )
     result["authorization"] = authorization
+    result["walltime_policy"].update(
+        effective=resources.get("walltime"),
+        authorized_max_seconds=((authorization.get("resource_scope") or {}).get("limits") or {}).get("walltime_seconds"),
+        partition_limits=result.get("partition_limits"),
+    )
     if (not dry_run or (plan_only and has_lease)) and authorization.get("status") != "authorized":
         blockers.extend(authorization.get("blockers") or ["authorization_ticket_required"])
         return None
@@ -666,17 +695,24 @@ def _render_resource_plan(nodes, request, result, arguments, *, plan_only):
     script = reviewed
     jobsub_plan = None
     if jobsub_profile:
-        jobsub_plan = plan_jobsub_submission(
+        jobsub_plan = result.get("jobsub") or plan_jobsub_submission(
             jobsub_profile, target=target, family=family, job_name=job_name,
             resources=resources, excluded_nodes=excluded,
             timeout_seconds=int(arguments.get("timeout_seconds") or 120),
             executor=run_remote_process,
         )
+        if result.get("jobsub") and excluded:
+            jobsub_plan["sbatch_options"].append("--exclude=" + ",".join(excluded))
         result["jobsub"] = jobsub_plan
         if jobsub_plan.get("blockers"):
             blockers.extend(jobsub_plan["blockers"])
             return ""
         resources.update(jobsub_plan["resources"])
+        result["walltime_policy"].update(
+            template=jobsub_plan["template_resources"].get("walltime"),
+            effective=resources.get("walltime"),
+            scheduler_options=jobsub_plan["sbatch_options"],
+        )
         checked["resources"] = resources
         if has_lease:
             effective_authorization = validate_project_lease_scope(
@@ -757,6 +793,9 @@ def _render_resource_plan(nodes, request, result, arguments, *, plan_only):
                 else 'srun --ntasks="$ranks"' + (f" --mpi={quote_linux(mpi_type)}" if mpi_type else "")
             )
         checks = (
+            'printf "CHEM_START node=%s launcher=%s executable=%s module=%s\\n" '
+            f'"${{SLURMD_NODENAME:-${{HOSTNAME:-unknown}}}}" {quote_linux(launcher_name)} '
+            f'{quote_linux(executable)} {quote_linux(module or "none")} >&2\n'
             f"command -v {quote_linux(launcher_name)} >/dev/null || "
             "{ printf '%s\\n' 'vasp_launcher_missing' >&2; exit 97; }\n"
             f"command -v {quote_linux(executable)} >/dev/null || "

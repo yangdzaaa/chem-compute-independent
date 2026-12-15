@@ -19,7 +19,62 @@ _CLUSTER_ENVIRONMENT_FAILURES = {
     "vasp_module_missing",
     "vasp_executable_missing",
     "vasp_mpi_library_missing",
+    "vasp_dynamic_library_missing",
 }
+
+_MISSING_LIBRARY = re.compile(
+    r"error while loading shared libraries:\s*([\w.+-]+\.so(?:\.\d+)*)\s*:"
+    r"\s*cannot open shared object file", re.I
+)
+_START = re.compile(
+    r"^CHEM_START node=([\w.-]+) launcher=([\w.+/-]+) executable=([\w.+/-]+) module=([\w.+/-]+)$",
+    re.M,
+)
+
+
+def vasp_launch_evidence(delegated: dict[str, Any]) -> list[dict[str, Any]]:
+    """Separate allocated nodes, observed engine output and diagnosis without another probe."""
+    from project_monitor_events import _vasp_scientific_progress
+
+    observation = delegated.get("scheduler_observation") or {}
+    snapshot = (delegated.get("monitor_snapshot") or {}).get("result") or {}
+    jobs = (snapshot.get("jobs") or {}).get("lookup_by_job") or {}
+    diagnosis = delegated.get("failure_diagnosis") or {}
+    rows = []
+    for item in observation.get("jobs", []):
+        job_id = item["job_id"]
+        state = item.get("status")
+        job = jobs.get(job_id) or {}
+        row = {"job_id": job_id, "scheduler_status": state, "phase": "unknown",
+               "engine_header_observed": None, "electronic_step_observed": None,
+               "allocated_nodes": None, "scientific_qualification_passed": False}
+        rows.append(row)
+        if state in {"pending", "waiting", "unknown"}:
+            row["phase"] = state
+            continue
+        if state == "running":
+            row["phase"] = "scheduler_running"
+        if job.get("WorkDir") and item.get("workdir") == job["WorkDir"]:
+            row["allocated_nodes"] = job.get("NodeList") or job.get("BatchHost")
+            summaries = _vasp_scientific_progress(snapshot, {"job_ids": [job_id]})
+            if summaries:
+                summary = summaries[0]
+                task = next(t for t in snapshot["progress"] if t.get("workdir") == job["WorkDir"]
+                            and t.get("resolved_workdir") == job["WorkDir"] and t.get("path_status") == "observed")
+                outcar_path = ((task.get("files") or {}).get("OUTCAR") or {}).get("resolved_path")
+                if (not outcar_path or outcar_path == posixpath.join(job["WorkDir"], "OUTCAR")) and re.search(
+                    r"(?im)^\s*vasp\.\d", task.get("outcar_tail") or ""
+                ):
+                    row.update(engine_header_observed=True, phase="engine_initialized")
+                if summary.get("electronic_step") or summary.get("ionic_steps_completed"):
+                    row.update(electronic_step_observed=True, phase="electronic_iteration_observed")
+        if diagnosis.get("job_id") == job_id:
+            row["startup"] = diagnosis.get("startup")
+            if diagnosis.get("failure_domain") == "cluster_environment":
+                row.update(phase="environment_failure", next_action="verify_environment_before_followups")
+            elif state == "failed":
+                row["phase"] = "failed_after_iterations" if row["electronic_step_observed"] else "failure_phase_unknown"
+    return rows
 
 
 def quantum_failure_diagnosis(
@@ -85,6 +140,7 @@ def quantum_failure_diagnosis(
         observations.append(
             {"code": scheduler_code, "source": "scheduler", "certainty": "observed"}
         )
+    startup = {}
     for row in rows:
         if row["status"] != "observed":
             continue
@@ -99,6 +155,11 @@ def quantum_failure_diagnosis(
                 set(collect_outcar_error_markers(text))
                 | {code for code, pattern in STDERR_ERROR_PATTERNS if pattern.search(text)}
             )
+            if match := _MISSING_LIBRARY.search(text):
+                markers.append("dynamic_library_missing")
+                startup["missing_library"] = match[1]
+            if context := _START.search(text):
+                startup.update(dict(zip(("node", "launcher", "executable", "module"), context.groups(), strict=True)))
         else:
             from chem_compute_gaussian.toolkit import classify_error_text
 
@@ -121,6 +182,7 @@ def quantum_failure_diagnosis(
         "expected_log_count": len(names),
         "logs": [{key: value for key, value in row.items() if key != "text"} for row in rows],
         "observations": observations,
+        **({"startup": startup} if startup else {}),
         **({"failure_domain": failure_domain} if failure_domain else {}),
         "retry_performed": False,
         "root_cause_confirmed": False,

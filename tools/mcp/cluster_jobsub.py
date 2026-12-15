@@ -206,6 +206,13 @@ def plan_jobsub_submission(
         "script_sha256": hashlib.sha256(script.encode("utf-8")).hexdigest(),
         "sbatch_options": options, "resources": effective_resources,
         "template_resources": template_resources,
+        "walltime_policy": {
+            "requested": resources.get("walltime"), "template": template_resources.get("walltime"),
+            "source": ("explicit_unlimited" if is_unlimited_slurm_time(resources.get("walltime"))
+                       else "explicit" if resources.get("walltime")
+                       else "jobsub_template" if template_resources.get("walltime") else "partition_default"),
+            "effective": effective_resources.get("walltime"),
+        },
     }
 
 

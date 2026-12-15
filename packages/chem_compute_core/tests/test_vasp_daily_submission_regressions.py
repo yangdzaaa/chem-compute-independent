@@ -179,11 +179,17 @@ def test_prepare_rejects_invalid_resources_before_staging(case, monkeypatch, exe
     assert not result["execution_performed"]
 
 
-def test_prepare_preview_resolves_partition_and_script_before_any_write(case, monkeypatch):
+@pytest.mark.parametrize("nested", [True, False])
+def test_prepare_preview_resolves_partition_and_script_before_any_write(case, monkeypatch, nested):
     server, args, project, _ = case
     from servers import vasp_daily
 
     bundle = bundle_at(project)
+    if nested:
+        dest = project / "03_计算/NO3RR221_20261215/Cu_FCC111/01_NO3"
+        dest.parent.mkdir(parents=True)
+        bundle = bundle.rename(dest)
+        args["remote_workdir"] = args["remote_root"] + "/Cu_FCC111/01_NO3"
     monkeypatch.setattr(
         load_mcp_module('mcp_lifecycle_preflight'), "lifecycle_delegate_tool",
         lambda **opts: {"call_status": "ok", "result": {"status": "ok"}}
@@ -226,6 +232,7 @@ def test_prepare_preview_resolves_partition_and_script_before_any_write(case, mo
     assert plan["selected_nodes"] == ["n2"]
     assert plan["authorized_nodes"] == ["n2"]
     assert plan["selected_partition"] == "test"
+    assert plan["walltime_policy"]["source"] == "explicit"
     assert plan["launcher"] == "mpirun"
     assert len(plan["script_sha256"]) == len(plan["resource_plan_sha256"]) == 64
     assert "slurm_script" not in plan

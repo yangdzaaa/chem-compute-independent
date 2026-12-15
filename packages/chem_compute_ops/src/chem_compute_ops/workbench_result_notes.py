@@ -203,6 +203,7 @@ _QUANTUM_FAILURES = {
     "vasp_launcher_missing": "启动节点的环境找不到计划使用的 MPI 启动器。",
     "vasp_executable_missing": "启动节点的环境找不到计划使用的 VASP 可执行文件。",
     "vasp_mpi_library_missing": "启动节点找不到计划使用的 MPI 库文件。",
+    "vasp_dynamic_library_missing": "启动节点无法加载运行所需的动态库。请核对模块版本和动态库搜索路径。",
     "vasp_module_missing": "启动节点的模块环境找不到计划加载的模块。",
     "vasp_zbrent_fatal_error": "VASP 日志出现 ZBRENT 搜索错误。",
     "vasp_edddav_error": "VASP 日志出现 EDDDAV 对角化错误。",

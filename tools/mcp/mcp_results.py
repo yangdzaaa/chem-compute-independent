@@ -127,7 +127,7 @@ def _daily_vasp_submission_receipt(submission: JsonDict) -> JsonDict:
             "status", "blockers", "warnings", "can_submit", "target", "workdir",
             "task_family", "job_id", "job_name", "selected_nodes", "eligible_nodes",
             "authorized_nodes",
-            "selected_partition", "resources", "partition_limits", "input_identity",
+            "selected_partition", "resources", "partition_limits", "walltime_policy", "input_identity",
             "submission_attempted", "submission_performed", "retry_permitted",
             "recording_error", "reviewed_slurm_script_sha256",
             "script_sha256", "resource_plan_sha256", "input_sha256", "launcher",
@@ -182,6 +182,14 @@ def _daily_project_receipt(payload: JsonDict) -> JsonDict:
         reused = payload.get("submission_reused") is True
         if payload.get("job_id") and (status in {"submitted", "already_running"} or reused):
             receipt = {key: payload[key] for key in ("status", "task_id", "job_id")}
+            if payload.get("persistence_status") == "failed" or payload.get("recording_error"):
+                receipt.update({
+                    key: payload[key] for key in (
+                        "persistence_status", "recording_error", "scheduler_accepted",
+                        "scheduler_request_sent", "retry_permitted", "next_action", "run_id",
+                        "scheduler_terminal_confirmed", "task_record_ref",
+                    ) if key in payload
+                })
             if reused and status != "already_running":
                 receipt["submission_reused"] = True
             monitor = payload.get("background_monitor")

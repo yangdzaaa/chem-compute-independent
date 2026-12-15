@@ -139,6 +139,17 @@ def test_menu_batch_can_fill_only_unspecified_native_options(cluster):
     assert preview["generation_argv"][1:6] == ["--batch", "--task", "3", "-s", "cp2k"]
 
 
+def test_daily_jobsub_retains_native_time_when_user_omits_it(cluster):
+    _, daily, arguments, _, command = cluster
+    arguments["jobsub"] = {"command": str(command), "software": "vasp-cpu", "version": "6.3.2", "variant": "std"}
+    del arguments["resources"]["walltime"]
+    result = daily.daily_vasp_submit(arguments)
+    assert result["status"] == "planned", result
+    assert result["walltime_policy"]["source"] == "jobsub_template"
+    assert result["walltime_policy"]["effective"] == "999:00:00"
+    assert not any(option.startswith("--time=") for option in result["jobsub"]["sbatch_options"])
+
+
 def test_daily_vasp_uses_target_profile_and_submits_native_file(cluster, monkeypatch):
     _, daily, arguments, workdir, command = cluster
     profile = {"command": str(command), "software": "vasp-cpu", "version": "6.3.2-baolu", "variant": "std"}
