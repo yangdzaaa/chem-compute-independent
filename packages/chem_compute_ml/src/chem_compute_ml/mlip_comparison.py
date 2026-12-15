@@ -296,6 +296,13 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
             except (ValueError, TypeError, OverflowError) as exc:
                 issues.append(dict(comparison_group=group, reason=str(exc)))
                 comparison["dft_check"] = dict(status="not_evaluated", reason=str(exc))
+    if "pair_plan" in arguments:
+        from chem_compute_ml.aligned_validation import paired_export
+
+        try:
+            paired_export(arguments, comparisons, audits["aligned"])
+        except (KeyError, TypeError, ValueError) as exc:
+            issues.append(dict(reason="paired_export_failed", detail=str(exc)))
     standalone = bool(audits) and not rows and "dft_rows" not in arguments
     return {
         **audits,
