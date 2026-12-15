@@ -164,6 +164,47 @@ def vasp_acceptance_check(arguments: JsonDict) -> JsonDict:
     }
 
 
+def _charge_envelope(rows, scan, refs):
+    gap = scan["band_gap_ev"]
+    if (not 0 < gap < math.inf or not scan["band_edge_ref"].strip()
+            or not 0 <= refs["fermi_level_ev"] <= gap):
+        raise ValueError("invalid_band_edges_or_fermi_level")
+    bounds = scan["chemical_bounds_ev"]
+    mu = refs["chemical_potentials_ev"]
+    if set(bounds) != set(mu) or any(not -math.inf < bounds[s][0] <= mu[s] <= bounds[s][1] < math.inf for s in mu):
+        raise ValueError("chemical_potential_outside_bounds")
+    lines = []
+    reference = None
+    for row in rows:
+        report = row["details"]["formation"]
+        key = report["sources"]["pristine"], report["atom_count_deltas"], report["method_sha256"]
+        if reference is not None and reference != key:
+            raise ValueError("different_defect_reference_or_composition")
+        reference = key
+        q = report["reference_inputs"]["charge_state"]
+        if any(line["q"] == q for line in lines):
+            raise ValueError("duplicate_charge_state")
+        intercept = report["formation_energy_ev"] - q * refs["fermi_level_ev"]
+        shifts = [[-n*(x-mu[s]) for x in bounds[s]] for s,n in report["atom_count_deltas"].items()]
+        lines.append(dict(q=q, label=row["label"], at_vbm_ev=intercept, at_cbm_ev=intercept+gap*q,
+                          chemical_range_at_vbm_ev=[intercept+sum(map(fn,shifts)) for fn in (min,max)]))
+    if len(lines) < 2:
+        raise ValueError("two_distinct_charge_states_required")
+    hull = []
+    for line in sorted(lines, key=lambda r: -r["q"]):
+        while hull:
+            prev, left = hull[-1]
+            x = (line["at_vbm_ev"] - prev["at_vbm_ev"]) / (prev["q"] - line["q"])
+            if x > left:
+                break
+            hull.pop()
+        hull.append((line, x if hull else -math.inf))
+    transitions = [dict(from_q=a["q"], to_q=b["q"], above_vbm_ev=x)
+                   for (a,_),(b,x) in pairwise(hull) if 0 < x < gap]
+    return dict(lines=lines, transitions=transitions, band_gap_ev=gap, band_edge_ref=scan["band_edge_ref"],
+                bounds_scope="independent_intervals_no_phase_diagram", correction_verified=False)
+
+
 def vasp_task_family_check(arguments: JsonDict) -> JsonDict:
     from servers.vasp_campaign_paths import snapshot_remote_single_vasp_workdir
     from servers.vasp_values import is_remote_backend
@@ -173,19 +214,35 @@ def vasp_task_family_check(arguments: JsonDict) -> JsonDict:
             raise ValueError("batch_requires_collected_local_directories")
         base = Path(arguments["workdir"]).resolve()
         shared = dict(arguments)
+        scan = shared.pop("charge_scan", None)
+        if scan and (shared["task_family"] != "defect" or "formation" not in shared
+                     or set(scan["states"]) != set(shared["series_directories"])):
+            raise ValueError("charge_scan_requires_matching_defect_formation_series")
         rows, ready, retry = [], [], []
         for label in shared.pop("series_directories"):
             try:
                 directory = (base / label).resolve()
                 if not directory.is_relative_to(base) or directory == base or not directory.is_dir():
                     raise ValueError("missing_or_invalid_directory")
-                row = vasp_task_family_check(dict(shared, workdir=str(directory)))
+                request = dict(shared, workdir=str(directory))
+                if scan:
+                    formation = dict(shared["formation"])
+                    for key in ("correction_terms_ev", "correction_evidence_refs"):
+                        formation.pop(key, None)
+                    request["formation"] = dict(formation, **scan["states"][label])
+                row = vasp_task_family_check(request)
             except (OSError, KeyError, ValueError, TypeError, IndexError) as exc:
                 row = {"status": "needs_attention", "blockers": [str(exc)]}
             rows.append({"label": label, **row})
             (ready if row["status"] == "ok" else retry).append(label)
-        return {"status": "needs_attention" if retry else "ok", "rows": rows, "ready": ready,
-                "retry": retry, "can_promote_to_success": False}
+        batch = {"status": "needs_attention" if retry else "ok", "rows": rows, "ready": ready,
+                 "retry": retry, "can_promote_to_success": False}
+        if scan and not retry and shared.get("mode", "acceptance") == "acceptance":
+            try:
+                batch["charge_envelope"] = _charge_envelope(rows, scan, shared["formation"])
+            except (KeyError, ValueError, TypeError) as exc:
+                batch.update(status="needs_attention", blockers=[str(exc)])
+        return batch
     if arguments["task_family"] == "convergence":
         from chem_compute_vasp.modeling.specialized import inspect_periodic_workflow
 
@@ -734,6 +791,7 @@ def check_charge_post(
 
 
 def _formation_pair(root: Path, params: JsonDict) -> JsonDict:
+    import hashlib
     from collections import Counter
 
     import numpy as np
@@ -800,7 +858,9 @@ def _formation_pair(root: Path, params: JsonDict) -> JsonDict:
         pristine_total_energy_ev=sources["pristine"]["toten_ev"], **args,
     )
     report = calculate_defect_formation_energy(request).model_dump(mode="json")
+    digest = hashlib.sha256(potcar + settings[1] + repr(sorted(settings[0].items())).encode())
     return dict(report, sources=sources, atom_count_deltas=deltas, reference_inputs=args,
+                method_sha256=digest.hexdigest(),
                 correction_verified=False, normalization="per_defect_supercell")
 
 

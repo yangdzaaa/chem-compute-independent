@@ -306,6 +306,37 @@ def test_saddle_path_stdio(tmp_path, route):
     assert "missing_outcar:02" in run()["blockers"]
 
 
+def test_charge_envelope_stdio(tmp_path, route):
+    import shutil
+
+    seed = tmp_path / "plus"
+    test_formation_pair_stdio(seed, route)
+    (seed / "bulk/KPOINTS").write_bytes((seed / "KPOINTS").read_bytes())
+    zero = tmp_path / "neutral"
+    shutil.copytree(seed, zero)
+    (zero / "INCAR").write_text("EDIFF=1E-5;ENCUT=400")
+    path = zero / "OUTCAR"
+    path.write_text(path.read_text().replace("NELECT = 1", "NELECT = 2").replace("-7 eV", "-6 eV"))
+    refs = dict(pristine_directory="bulk", chemical_potentials_ev={"H": -2},
+                chemical_potential_set_ref="gas", reference_state_refs=["H2"], charge_state=0,
+                fermi_level_ev=.5, valence_band_max_ev=.1)
+    scan = dict(band_gap_ev=2, band_edge_ref="bulk:vbm", chemical_bounds_ev={"H": [-3,-1]},
+                states=dict(plus=dict(charge_state=1, correction_terms_ev=[.2], correction_evidence_refs=["fnv:1"]),
+                            neutral=dict(charge_state=0)))
+    def run():
+        return route("vasp_task_family_check", tmp_path, task_family="defect", formation=refs,
+                     charge_scan=scan, series_directories=["plus","neutral"])
+    result = run()
+    assert result["charge_envelope"]["transitions"][0]["above_vbm_ev"] == pytest.approx(.7)
+    assert result["charge_envelope"]["lines"][0]["chemical_range_at_vbm_ev"] == pytest.approx([.3, 2.3])
+    scan["chemical_bounds_ev"]["H"] = [-1,0]
+    assert "chemical_potential_outside_bounds" in run()["blockers"]
+    scan["chemical_bounds_ev"]["H"] = [-3,-1]
+    shutil.copyfile(seed / "OUTCAR", zero / "OUTCAR")
+    scan["states"]["neutral"] = scan["states"]["plus"]
+    assert "duplicate_charge_state" in run()["blockers"]
+
+
 def test_output_recovery_stdio(tmp_path, route):
     write_minimal_vasp_input_set(tmp_path)
     (tmp_path / "INCAR").write_text("NSW=2\nIBRION=0\nPOTIM=1\nTEBEG=300\n")

@@ -338,6 +338,24 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                         },
                         "required": ["min_overlap", "force_limit_ev_ang"],
                     },
+                    "charge_scan": {
+                        "type": "object", "additionalProperties": False,
+                        "description": "Defect batch. Shared formation references, per-directory charge_state and optional correction_terms_ev/correction_evidence_refs. Chemical bounds [minimum,maximum] per species.",
+                        "properties": {
+                            "band_gap_ev": {"type": "number", "exclusiveMinimum": 0},
+                            "band_edge_ref": {"type": "string", "minLength": 1},
+                            "chemical_bounds_ev": {"type": "object", "additionalProperties": {
+                                "type": "array", "minItems": 2, "maxItems": 2, "items": {"type":"number"}}},
+                            "states": {"type": "object", "additionalProperties": {
+                                "type": "object", "additionalProperties": False,
+                                "properties": {
+                                    "charge_state": {"type": "integer"},
+                                    "correction_terms_ev": {"type": "array", "items": {"type": "number"}},
+                                    "correction_evidence_refs": {"type": "array", "items": {"type": "string"}},
+                                }, "required": ["charge_state"]}},
+                        },
+                        "required": ["band_gap_ev", "band_edge_ref", "chemical_bounds_ev", "states"],
+                    },
                     "formation": {
                         "type": "object", "additionalProperties": False,
                         "description": "Static defect and pristine subdirectory, same cell and settings. E_F relative to VBM. Corrections in eV.",
