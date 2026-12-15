@@ -31,6 +31,22 @@ from servers.adsorption_policy_schema import adsorption_policy_schema_properties
 from servers.authorization import execution_source_schema
 
 
+def _vasp_parse_options():
+    return {
+        "adsorbate_indices_1based": {
+            "type": "array", "items": {"type": "integer", "minimum": 1},
+            "minItems": 1, "uniqueItems": True,
+        },
+        "surface_normal": {
+            "type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3,
+        },
+        "reuse_parsed": {
+            "type": "boolean", "default": True,
+            "description": "Reuse a verified VASP output diagnosis for the same task, bytes and options.",
+        },
+    }
+
+
 def materials_project_router_tools(_handlers: dict[str, Any]) -> list[ToolSpec]:
     def delegate(structure_tool: str):
         def call(arguments: JsonDict) -> JsonDict:
@@ -711,6 +727,7 @@ def project_action_tools(_handlers, native_output_definitions, native_output_sch
                         "target": {"type": "string"},
                         "artifact_names": {"type": "array", "items": {"type": "string"}},
                         "parse": {"type": "boolean", "default": False},
+                        **_vasp_parse_options(),
                         "analysis_kind": {
                             "type": "string",
                             "enum": ["output", "convergence", "dos", "neb", "log"],
@@ -799,6 +816,7 @@ def project_action_tools(_handlers, native_output_definitions, native_output_sch
                     "log_path": {"type": "string"},
                     "gaussian_log_name": {"type": "string"},
                     "vasp_output_dir": {"type": "string"},
+                    **_vasp_parse_options(),
                     "artifact_names": {"type": "array", "items": {"type": "string"}},
                     "task_family": {"type": "string"},
                     "parser": {

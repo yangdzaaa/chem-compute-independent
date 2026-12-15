@@ -1,9 +1,15 @@
 """Invoke VASP parsers on collected snapshots and keep parsing separate from scientific assessment."""
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import re
+import tempfile
 import time
+from contextlib import ExitStack
+from functools import lru_cache
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 from chem_mcp_shared import JsonDict
@@ -14,6 +20,78 @@ from mcp_project_context import (
 )
 from mcp_project_context import _project_facade_projection as _project_facade_projection
 from mcp_project_context import _project_facade_result_payload as _project_facade_result_payload
+
+
+@lru_cache(maxsize=1)
+def _parser_version():
+    from mcp_identity import runtime_server_version
+
+    versions = [runtime_server_version()]
+    for lib in ("ase", "pymatgen", "pymatgen-core", "numpy"):
+        try:
+            versions.append(version(lib))
+        except PackageNotFoundError:
+            versions.append(None)
+    return versions
+
+
+def _digest(value):
+    data = json.dumps(value, sort_keys=True, allow_nan=False, separators=(",", ":")).encode()
+    return hashlib.sha256(data).hexdigest()
+
+
+def _diagnose_snapshot(delegate, options, identity, project_root, task_id):
+    """Serialize identical reads. Never replay an authorization, job or collection receipt."""
+    from chem_compute_ops._file_lock import project_file_lock
+
+    def diagnose():
+        return delegate(server="vasp", tool="vasp_diagnose_convergence", arguments=options)
+
+    root = os.environ.get("CHEM_COMPUTE_EVIDENCE_ROOT")
+    if not identity or not root or not Path(root).is_absolute():
+        return diagnose(), False
+    directory = Path(root) / "vasp-parses"
+    slot = directory / (_digest([str(project_root), task_id]) + ".json")
+    key = _digest([_parser_version(), identity, {k: v for k, v in options.items() if k != "workdir"}])
+    with ExitStack() as stack:
+        try:
+            if directory.is_symlink() or slot.is_symlink():
+                raise ValueError("unsafe_parse_cache")
+            directory.mkdir(mode=0o700, exist_ok=True)
+            stack.enter_context(project_file_lock(slot))
+        except (OSError, ValueError):
+            return diagnose(), False
+        try:
+            entry = json.loads(slot.read_text(encoding="utf-8"))
+            data = entry["diagnosis"]
+            if (entry["key"] == key and entry["digest"] == _digest([key, data])
+                    and isinstance(data, dict) and data.get("outcar_summary")):
+                return {"call_status": "ok", "result_status": "ok", "result": data}, True
+        except (OSError, ValueError, TypeError, KeyError):
+            pass
+        fresh = diagnose()
+        result = _project_facade_result_payload(fresh)
+        if (fresh.get("call_status", fresh.get("status")) == "ok"
+                and not _project_facade_delegated_blocked(fresh)
+                and result.get("status", "ok") == "ok" and result.get("outcar_summary")
+                and result["outcar_summary"].get("source_unchanged") is not False
+                and not result["outcar_summary"].get("truncated")
+                and ("OSZICAR" not in identity or result.get("oszicar_summary"))):
+            data = {k: result[k] for k in (
+                "status", "outcar_summary", "oszicar_summary", "contcar_summary", "convergence",
+                "failure_class", "trajectory_health", "output_trends", "iteration_limits",
+            ) if k in result}
+            temporary = None
+            try:
+                payload = {"key": key, "diagnosis": data, "digest": _digest([key, data])}
+                with tempfile.NamedTemporaryFile(mode="w", dir=directory, delete=False) as handle:
+                    temporary = Path(handle.name)
+                    json.dump(payload, handle, allow_nan=False)
+                temporary.replace(slot)
+            except (OSError, TypeError, ValueError):
+                if temporary is not None:
+                    temporary.unlink(missing_ok=True)
+        return fresh, False
 
 
 def _project_facade_vasp_parse_local_outputs(arguments: JsonDict, *, project_root: Path, task_id: str, workdir: Path, output_dir: Path, backend: str, execute_requested: bool, collection: JsonDict | None=None, internal_authorization: JsonDict | None=None, delegate) -> JsonDict:
@@ -43,6 +121,7 @@ def _project_facade_vasp_parse_local_outputs(arguments: JsonDict, *, project_roo
                 task_id=task_id,
                 workdir=workdir,
                 output_dir=snapshot.directory,
+                identity=snapshot.identity,
                 backend=backend,
                 execute_requested=execute_requested,
                 collection=collection,
@@ -80,7 +159,7 @@ def _project_facade_vasp_parse_local_outputs(arguments: JsonDict, *, project_roo
                 parser_parameters={
                     **{
                         key: arguments[key]
-                        for key in ("analysis_kind", "dos_projection", "dos_elements",
+                        for key in ("analysis_kind", "task_family", "dos_projection", "dos_elements",
                                     "adsorbate_indices_1based", "surface_normal")
                         if key in arguments
                     },
@@ -239,7 +318,13 @@ def _project_facade_vasp_parse_neb_outputs(arguments: JsonDict, *, project_root:
         )
 
 
-def _project_facade_vasp_parse_snapshot(arguments: JsonDict, *, project_root: Path, task_id: str, workdir: Path, output_dir: Path, backend: str, execute_requested: bool, collection: JsonDict | None=None, internal_authorization: JsonDict | None=None, delegate) -> JsonDict:
+def _project_facade_vasp_parse_snapshot(arguments: JsonDict, *, project_root: Path, task_id: str, workdir: Path, output_dir: Path, backend: str, execute_requested: bool, collection: JsonDict | None=None, internal_authorization: JsonDict | None=None, delegate, identity=None) -> JsonDict:
+    from chem_compute_core.execution_mode import (
+        ExecutionMode,
+        active_execution_mode,
+        configured_execution_mode,
+        normalize_execution_mode,
+    )
     from project_tasks import latest_task
 
     task_context = (
@@ -248,10 +333,14 @@ def _project_facade_vasp_parse_snapshot(arguments: JsonDict, *, project_root: Pa
         else None
     )
     saved_incar = ((task_context or {}).get("input_identity", {}).get("INCAR") or {}).get("text")
-    diagnosis = delegate(
-        server="vasp",
-        tool="vasp_diagnose_convergence",
-        arguments={
+    mode = normalize_execution_mode(
+        arguments.get("execution_mode"), default=active_execution_mode() or configured_execution_mode()
+    )
+    reusable = (execute_requested and mode != ExecutionMode.CONTROLLED
+                and arguments.get("reuse_parsed", True) is True
+                and arguments.get("analysis_kind", "output") in {"output", "convergence"})
+    diagnosis, reused = _diagnose_snapshot(
+        delegate, {
             "workdir": str(output_dir),
             **{k: arguments[k] for k in ("adsorbate_indices_1based", "surface_normal") if k in arguments},
             **({"incar_text": saved_incar} if saved_incar else {}),
@@ -260,7 +349,7 @@ def _project_facade_vasp_parse_snapshot(arguments: JsonDict, *, project_root: Pa
                 if optional_string(arguments.get("task_family"))
                 else {}
             ),
-        },
+        }, identity if reusable else None, project_root, task_id,
     )
     if _project_facade_delegated_blocked(diagnosis):
         return _project_facade_projection(
@@ -354,6 +443,7 @@ def _project_facade_vasp_parse_snapshot(arguments: JsonDict, *, project_root: Pa
         },
     }
     extra: JsonDict = {
+        "parse_reused": reused,
         "analysis_result": analysis_result,
         "analysis_feedback": _project_facade_vasp_analysis_feedback(
             analysis_result,

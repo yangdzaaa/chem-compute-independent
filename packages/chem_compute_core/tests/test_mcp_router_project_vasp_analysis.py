@@ -10,6 +10,43 @@ from _mcp_router_helpers import load_chem_mcp_server, load_mcp_module, router_st
 from chem_compute_core.execution_mode import execution_mode_scope
 
 
+def test_vasp_reuse_requires_current_bytes_options_and_intact_parse(tmp_path, monkeypatch):
+    parse = load_mcp_module("mcp_vasp_parse")
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(evidence))
+    monkeypatch.setattr(load_mcp_module("project_tasks"), "latest_task", lambda _: None)
+    out = tmp_path / "OUTCAR"
+    out.write_text("original")
+    calls = []
+
+    def delegate(**kw):
+        calls.append(kw)
+        return {"call_status": "ok", "result_status": "ok", "result": {"status": "ok", "outcar_summary": {
+            "total_energy_ev": -len(calls), "completed": True,
+        }}}
+
+    def run(**args):
+        return parse._project_facade_vasp_parse_local_outputs(
+            args, project_root=tmp_path, task_id="sample", workdir=tmp_path,
+            output_dir=tmp_path, backend="local", execute_requested=True, delegate=delegate,
+        )
+
+    first = run()
+    second = run()
+    assert len(calls) == 1 and second["parse_reused"]
+    assert second["analysis_result"] == first["analysis_result"]
+    assert second["can_promote_to_success"] is False
+    assert not run(adsorbate_indices_1based=[2])["parse_reused"]
+    out.write_text("modified")
+    assert not run(adsorbate_indices_1based=[2])["parse_reused"]
+    cache, = (evidence / "vasp-parses").glob("*.json")
+    cache.write_text(cache.read_text().replace("-3", "-9"))
+    assert not run(adsorbate_indices_1based=[2])["parse_reused"]
+    assert not run(reuse_parsed=False)["parse_reused"]
+    assert len(calls) == 5
+
+
 def test_compute_router_project_vasp_analyze_parses_local_outputs_and_returns_feedback(
     monkeypatch,
     tmp_path: Path,
