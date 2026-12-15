@@ -1,0 +1,310 @@
+"""Project-local molecular ensembles with source-bound IRC and thermochemistry."""
+
+from __future__ import annotations
+
+import math
+import re
+from collections import Counter
+from copy import deepcopy
+
+import numpy as np
+from scipy.constants import Avogadro, Boltzmann, R, atm
+from scipy.special import logsumexp
+
+from .molecular_analysis import finite, identity
+from .molecular_fragments import Energy, analyze_fragments
+from .molecular_irc import _rmsd, assess_paths
+from .molecular_thermochemistry import EH, entropy_floor
+
+KJ = EH * Avogadro / 1000
+ERRORS = (ValueError, TypeError, KeyError, IndexError, OSError, OverflowError)
+
+
+def _route(route, p):
+    def has(word):
+        return re.search(r"(?<![\w+-])" + re.escape(word) + r"(?![\w+-])", route, re.I)
+
+    if not has(p["method"]) or not has(p["basis"]):
+        raise ValueError("method_or_basis_not_confirmed")
+    if p["environment"] == "gas":
+        if re.search(r"scrf|cpcm|smd|cosmo|solvent", route, re.I):
+            raise ValueError("unexpected_solvation")
+    elif not has(p["environment"]):
+        raise ValueError("solvation_keywords_not_confirmed")
+
+
+def _read_energy(row, record, spec, conf, p, shift, engine, summary):
+    numbers, xyz = record["frames"][-1]
+    n = len(numbers)
+    if numbers != spec["atomnos"] or record["state"] != [spec["charge"], spec["multiplicity"]]:
+        raise ValueError("state_or_atom_order_mismatch")
+    charge, mult = record["state"]
+    nel = sum(numbers) - charge
+    if mult < 1 or mult > nel + 1 or (nel - mult + 1) % 2:
+        raise ValueError("invalid_multiplicity")
+    if not all(finite(record[k]) for k in ("temperature", "pressure", "freeenergy", "electronic")):
+        raise ValueError("nonfinite_thermochemistry")
+    if (
+        abs(record["temperature"] - p["temperature_k"]) > 0.001
+        or abs(record["pressure"] - 1) > 0.0001
+    ):
+        raise ValueError("temperature_or_reference_pressure_mismatch")
+    if not np.isfinite(xyz).all():
+        raise ValueError("nonfinite_coordinates")
+    freqs = record["frequencies_cm1"]
+    linear = np.linalg.matrix_rank(np.array(xyz) - np.mean(xyz, axis=0), tol=1e-5) == 1
+    ts = spec["role"] == "ts"
+    if (
+        spec["role"] not in ("ts", "minimum")
+        or n < 2
+        or len(freqs) != 3 * n - (5 if linear else 6)
+        or not all(finite(v) and v != 0 for v in freqs)
+        or sum(v < 0 for v in freqs) != int(ts)
+    ):
+        raise ValueError("stationary_point_modes_invalid")
+    row.update(
+        frequencies_cm1=freqs,
+        imaginary_cm1=[v for v in freqs if v < 0],
+        electronic_hartree=record["electronic"],
+        printed_g_hartree=record["freeenergy"],
+        thermal_correction_hartree=record["freeenergy"] - record["electronic"],
+        standard_shift_hartree=shift,
+        route=record["route"],
+        state=record["state"],
+    )
+    qh = cp = 0.0
+    if "qh_cutoff_cm1" in p:
+        if record.get("quasi_rrho_printed"):
+            raise ValueError("already_quasi_rrho")
+        qh = entropy_floor(
+            {**record, "vibfreqs": [v for v in freqs if v > 0]},
+            p["qh_cutoff_cm1"],
+            p.get("rrho_confirmed"),
+        )["delta_g_hartree"]
+    if "fragments" in conf:
+        report = analyze_fragments(engine, conf["fragments"], summary)
+        total = report["components"]["complex"]
+        if (
+            total["atomnos"] != numbers
+            or [total["charge"], total["multiplicity"]] != record["state"]
+            or any(total[k] != p[k] for k in ("method", "basis", "environment"))
+            or not np.allclose(xyz, total["xyz_angstrom"], atol=1e-5, rtol=0)
+        ):
+            raise ValueError("fragment_reference_mismatch")
+
+        if (
+            abs(Energy.model_validate(total).eh - record["electronic"]) > 1e-6
+            or "bsse" not in report
+        ):
+            raise ValueError("raw_electronic_energy_or_ghost_set_mismatch")
+        cp = report["bsse"]["hartree"]
+        row["fragments"] = report
+    row.update(
+        qh_shift_hartree=qh, bsse_hartree=cp, g_hartree=record["freeenergy"] + shift + qh + cp
+    )
+
+
+def _ensemble(rows, rt):
+    valid = [r for r in rows if r["status"] == "used"]
+    if not valid:
+        return {"status": "blocked", "used": 0, "requested": len(rows)}
+    minimum = min(r["g_hartree"] for r in valid)
+    weights = np.array([math.log(r["degeneracy"]) - (r["g_hartree"] - minimum) / rt for r in valid])
+    logz = float(logsumexp(weights))
+    for row, w in zip(valid, weights, strict=True):
+        row["weight"] = math.exp(float(w) - logz)
+    return {
+        "status": "complete" if len(valid) == len(rows) else "partial",
+        "used": len(valid),
+        "requested": len(rows),
+        "g_hartree": minimum - rt * logz,
+    }
+
+
+def _reaction(row, reaction, species, ensembles, conformers):
+    def side(coeffs):
+        if not coeffs or any(type(v) is not int or v < 1 for v in coeffs.values()):
+            raise ValueError("positive_stoichiometry_required")
+        atoms = Counter()
+        charge = 0
+        energy = []
+        for name, count in coeffs.items():
+            spec = species[name]
+            if spec["role"] != "minimum" or not ensembles[name]["used"]:
+                raise ValueError("minimum_ensemble_unavailable:" + name)
+            atoms.update({z: k * count for z, k in Counter(spec["atomnos"]).items()})
+            charge += count * spec["charge"]
+            energy.append(count * ensembles[name]["g_hartree"])
+        return atoms, charge, math.fsum(energy)
+
+    left, right = reaction["reactants"], reaction["products"]
+    atoms, charge, a = side(left)
+    atoms2, charge2, b = side(right)
+    if atoms != atoms2 or charge != charge2:
+        raise ValueError("reaction_not_balanced")
+    names = set(left) | set(right)
+    row.update(delta_g_kj_mol=(b - a) * KJ, reactants=left, products=right)
+    if "ts" in reaction:
+        ts = reaction["ts"]
+        if (
+            species[ts]["role"] != "ts"
+            or not ensembles[ts]["used"]
+            or species[ts]["charge"] != charge
+            or Counter(species[ts]["atomnos"]) != atoms
+        ):
+            raise ValueError("ts_unavailable_or_unbalanced")
+        for r in conformers:
+            if r["species"] != ts or r["status"] != "used":
+                continue
+            for role, side_names in (("reactant", left), ("product", right)):
+                endpoint = r["irc"]["records"][role]
+                if not any(
+                    c["species"] in side_names
+                    and c["status"] == "used"
+                    and c["sha256"] == endpoint["sha256"]
+                    and c["segment_index"] == endpoint["segment"]["segment_index"]
+                    for c in conformers
+                ):
+                    raise ValueError("irc_endpoint_outside_reaction:" + role)
+        names.add(ts)
+        g = ensembles[ts]["g_hartree"]
+        row.update(ts=ts, forward_barrier_kj_mol=(g - a) * KJ, reverse_barrier_kj_mol=(g - b) * KJ)
+    row["status"] = (
+        "complete" if all(ensembles[name]["status"] == "complete" for name in names) else "partial"
+    )
+
+
+def reaction_batch(engine, version, p, source, reader):
+    temperature = p["temperature_k"]
+    if (
+        not finite(temperature)
+        or temperature <= 0
+        or p["reference"] not in ("1atm", "1M")
+        or p["target"] not in ("1atm", "1M")
+    ):
+        raise ValueError("explicit_temperature_and_standard_states_required")
+    if not all(isinstance(p[k], str) and p[k].strip() for k in ("method", "basis", "environment")):
+        raise ValueError("explicit_electronic_model_required")
+    rt = Boltzmann * temperature / EH
+    shift = (
+        rt
+        * math.log(R * temperature * 1000 / atm)
+        * ((p["target"] == "1M") - (p["reference"] == "1M"))
+    )
+    cache = {}
+    snapshots = {}
+
+    def read(spec, role):
+        path = spec["path"]
+        if path not in snapshots:
+            snapshots[path] = source(path)
+        raw, digest = snapshots[path]
+        segment = spec.get("segment_index")
+        kind = role if role in ("forward", "reverse", "counterpoise") else "stationary"
+        key = (digest, segment, kind)
+        if key not in cache:
+            try:
+                if kind == "counterpoise":
+                    rec = reader(path, raw, segment_index=segment, fragment_energy=True)
+                else:
+                    rec = reader(path, raw, segment_index=segment, irc_role=kind)
+                    _route(rec["route"], p)
+                cache[key] = rec
+            except ERRORS as exc:
+                cache[key] = str(exc)
+        if isinstance(cache[key], str):
+            raise ValueError(cache[key])
+        return {**deepcopy(cache[key]), "sha256": digest, "path": path, "reader": version}
+
+    conformers = []
+    ensembles = {}
+    seen = set()
+    species = p["species"]
+    for name, spec in species.items():
+        rows = []
+        for i, conf in enumerate(spec["conformers"]):
+            row = dict(
+                species=name,
+                index=i,
+                status="blocked",
+                path=conf.get("path"),
+                degeneracy=conf.get("degeneracy"),
+            )
+            rows.append(row)
+            try:
+                if type(row["degeneracy"]) is not int or row["degeneracy"] < 1:
+                    raise ValueError("positive_integer_degeneracy_required")
+                record = read(conf, "stationary")
+                row.update(
+                    sha256=record["sha256"], segment_index=record["segment"]["segment_index"]
+                )
+                key = (row["sha256"], row["segment_index"])
+                if key in seen:
+                    raise ValueError("duplicate_conformer_use_degeneracy")
+                if "counterpoise" in conf and ("fragments" not in conf or engine != "gaussian"):
+                    raise ValueError("counterpoise_summary_requires_gaussian_fragments")
+                summary = (
+                    read(conf["counterpoise"], "counterpoise") if "counterpoise" in conf else None
+                )
+                _read_energy(row, record, spec, conf, p, shift, engine, summary)
+                if spec["role"] == "ts":
+                    path = assess_paths(conf["irc"], read)
+                    row["irc"] = path
+                    if (
+                        path["status"] != "matched"
+                        or path["atomnos"] != spec["atomnos"]
+                        or [path["charge"], path["multiplicity"]] != record["state"]
+                    ):
+                        raise ValueError("ts_irc_not_matched")
+                    for direction in ("forward", "reverse"):
+                        if (
+                            _rmsd(
+                                spec["atomnos"],
+                                record["frames"][-1][1],
+                                path["records"][direction]["first_angstrom"],
+                            )
+                            > path["max_rmsd_angstrom"]
+                        ):
+                            raise ValueError("ts_irc_origin_mismatch")
+                seen.add(key)
+                row["status"] = "used"
+            except ERRORS as exc:
+                row["reason"] = str(exc)
+                if row["path"] in snapshots:
+                    row["sha256"] = snapshots[row["path"]][1]
+        if len({"fragments" in r for r in rows if r["status"] == "used"}) > 1:
+            for r in rows:
+                if r["status"] == "used":
+                    r.update(status="blocked", reason="mixed_cp_and_uncorrected_conformers")
+        ensembles[name] = _ensemble(rows, rt)
+        conformers.extend(rows)
+    reactions = []
+    for reaction in p["reactions"]:
+        row = {"label": reaction["label"], "status": "blocked"}
+        try:
+            _reaction(row, reaction, species, ensembles, conformers)
+        except ERRORS as exc:
+            row["reason"] = str(exc)
+        reactions.append(row)
+    if not reactions:
+        raise ValueError("reactions_required")
+    status = (
+        "blocked"
+        if all(r["status"] == "blocked" for r in reactions)
+        else "partial"
+        if any(r["status"] != "complete" for r in [*reactions, *ensembles.values()])
+        else "complete"
+    )
+    return {
+        "schema_version": "molecular.reaction.v1",
+        "status": status,
+        "engine": engine,
+        "reader": version,
+        "analysis_id": identity([engine, version, p, [(k, v[1]) for k, v in snapshots.items()]]),
+        "conditions": {k: v for k, v in p.items() if k not in ("species", "reactions")},
+        "parse_count": len(cache),
+        "conformers": conformers,
+        "ensembles": ensembles,
+        "reactions": reactions,
+        "scientifically_qualified": False,
+    }

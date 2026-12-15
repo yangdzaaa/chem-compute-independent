@@ -89,6 +89,12 @@ class ProjectAnalysisService:
                 "scene_schema": MolecularScene.model_json_schema(),
                 "fragment_energies_schema": Components.model_json_schema(),
                 "source_index_base": 0, "frontend_framework_required": False}
+        if operation == "reaction_free_energies":
+            from chem_compute_core.molecular_reactions import reaction_batch
+
+            engine = request["engine"]
+            version, reader = self.readers[engine]
+            return self._finish(request, reaction_batch(engine,version,request["parameters"],self._source,reader))
         if operation == "fragment_energies":
             from chem_compute_core.molecular_fragments import analyze_fragments
 

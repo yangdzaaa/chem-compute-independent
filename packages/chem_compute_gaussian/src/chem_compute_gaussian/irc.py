@@ -65,4 +65,22 @@ def endpoint_record(segment, role):
             for row in re.findall(r"(?m)^\s*Frequencies\s+--\s*(.+)$", segment[opt:])
             for v in finite_numbers(row)
         ]
+    record["route"] = " ".join(re.findall(r"(?m)^[ \t]*#.*$", segment))
+    if role == "stationary":
+
+        def one(pattern):
+            matches = re.findall(pattern, segment, re.I)
+            if len(matches) != 1:
+                raise ValueError("gaussian_single_thermal_block_required")
+            return float(matches[0].replace("D", "E"))
+
+        record.update(
+            temperature=one(r"Temperature\s+([\d.]+)\s+Kelvin"),
+            pressure=one(r"Pressure\s+([\d.]+)\s+Atm"),
+            freeenergy=one(r"Sum of electronic and thermal Free Energies\s*=\s*([-\d.D+E]+)"),
+        )
+        energies = re.findall(r"SCF Done:\s+E\([^)]+\)\s*=\s*([-\d.D+E]+)", segment)
+        if not energies or re.search(r"EUMP2|CCSD\(|E\(CORR\)", segment, re.I):
+            raise ValueError("gaussian_unambiguous_scf_reference_required")
+        record["electronic"] = float(energies[-1].replace("D", "E"))
     return record
