@@ -591,6 +591,16 @@ def neb_tools(_handlers) -> list[ToolSpec]:
                             "expected_mode_count": {"type": "integer", "minimum": 2},
                             "initial_outcar": {"type": "string"},
                             "transition_outcar": {"type": "string"},
+                            "direction": {
+                                "type": "object", "additionalProperties": False,
+                                "properties": {
+                                    "image_structures": {"type":"array","items":{"type":"string"},"minItems":3},
+                                    "min_overlap": {"type":"number","exclusiveMinimum":0,"maximum":1},
+                                    "displacement_angstrom": {"type":"number","exclusiveMinimum":0},
+                                },
+                                "required": ["image_structures","min_overlap","displacement_angstrom"],
+                                "description": "Ordered observed geometry files. Orient the Cartesian imaginary mode toward the final image.",
+                            },
                             "final_outcar": {"type": "string"},
                             "endpoint_comparison": {
                                 "type": "object",

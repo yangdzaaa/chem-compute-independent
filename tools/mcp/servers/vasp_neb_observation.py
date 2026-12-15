@@ -638,6 +638,11 @@ def vasp_neb_qualify_barrier(arguments: JsonDict) -> JsonDict:
     if corrections := arguments.get("harmonic_correction"):
         try:
             result["harmonic_barriers"] = _neb_harmonic_barriers(result, corrections)
+            if "direction" in corrections:
+                try:
+                    result["harmonic_barriers"]["direction"] = _direction(request, result, corrections)
+                except (ValueError, KeyError, IndexError, OSError, StopIteration, RuntimeError) as exc:
+                    result["harmonic_barriers"]["direction"] = {"status":"blocked","reason":str(exc)}
             if "endpoint_comparison" in corrections:
                 result["endpoint_comparison"] = _compare_endpoints(
                     request, result, corrections["endpoint_comparison"]
@@ -647,10 +652,69 @@ def vasp_neb_qualify_barrier(arguments: JsonDict) -> JsonDict:
     return result
 
 
+def _direction(request, result, corrections):
+    from io import StringIO
+
+    import numpy as np
+    from ase.geometry import find_mic
+    from ase.io.vasp import read_vasp
+
+    spec = corrections["direction"]
+    geometries = []
+    for image, name in zip(request.observation.images, spec["image_structures"], strict=True):
+        text = Path(name).read_text()
+        if image.structure is None or parse_neb_structure_fingerprint(
+            text, source_file=image.structure.source_file
+        ) != image.structure:
+            raise ValueError("direction_structure_mismatch:" + image.image_id)
+        atoms = read_vasp(StringIO(text))
+        if geometries and (not np.array_equal(geometries[0].numbers, atoms.numbers)
+                           or not np.allclose(geometries[0].cell, atoms.cell, rtol=0, atol=1e-6)):
+            raise ValueError("direction_cell_or_species_mismatch")
+        geometries.append(atoms)
+    peak = [im.image_id for im in request.observation.images].index(result["transition_image_id"])
+    ts = geometries[peak]
+    path = Path(corrections["transition_outcar"])
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != result["harmonic_barriers"]["states"]["transition"]["outcar_sha256"]:
+        raise ValueError("frequency_file_changed")
+    stream = iter(raw.decode(errors="replace").splitlines())
+    for line in stream:
+        if re.search(r"\bf/i\s*=", line):
+            if next(stream).split()[-3:] != ["dx", "dy", "dz"]:
+                raise ValueError("mode_header_missing")
+            values = np.array([next(stream).split() for _ in ts], dtype=float)
+            break
+    else:
+        raise ValueError("mode_missing")
+    if (values.shape != (len(ts),6) or not np.isfinite(values).all()
+            or max(find_mic(values[:,:3]-ts.positions, ts.cell)[1]) > 1e-4):
+        raise ValueError("mode_position_mismatch")
+    mode = values[:,3:]
+    if not 0 < np.linalg.norm(mode) < math.inf:
+        raise ValueError("invalid_mode_norm")
+    mode /= np.linalg.norm(mode)
+    projections = []
+    for sign in (-1,1):
+        delta = sign*find_mic(geometries[peak+sign].positions-ts.positions, ts.cell)[0]
+        length = np.linalg.norm(delta)
+        if not 0 < length < math.inf:
+            raise ValueError("degenerate_neighbor")
+        projections.append(float(np.sum(delta*mode)/length))
+    if projections[0]*projections[1] <= 0 or min(map(abs,projections)) < spec["min_overlap"]:
+        raise ValueError("imaginary_mode_does_not_connect_neighbors")
+    step = mode * math.copysign(spec["displacement_angstrom"], projections[1])
+    return dict(status="review", signed_projections=projections, forward_displacement_angstrom=step.tolist(),
+                reverse_displacement_angstrom=(-step).tolist(), downhill_relaxations_verified=False)
+
+
 def _compare_endpoints(request: VaspNebBarrierQualificationRequest, result: JsonDict,
                        comparison: JsonDict) -> JsonDict:
     """Check same-composition paths. CHE reference shifts must cancel between endpoints."""
     harmonic = result["harmonic_barriers"]
+    direction_check = harmonic.get("direction")
+    if direction_check and direction_check["status"] != "review":
+        return {"status":"blocked","blockers":[direction_check["reason"]]}
     initial, final = comparison["initial"], comparison["final"]
     tolerance = comparison["tolerance_ev"]
     blockers = []
@@ -700,7 +764,7 @@ def _compare_endpoints(request: VaspNebBarrierQualificationRequest, result: Json
 
     kt = Boltzmann * harmonic["temperature_k"]
     tst = {"status": "review", "transmission_coefficient": 1.0, "scope": "unimolecular_harmonic",
-           "mode_direction_verified": False}
+           "mode_direction_verified": bool(direction_check), "direction": direction_check}
     for direction in ("forward", "reverse"):
         barrier = harmonic[direction]["harmonic_free_energy_barrier_ev"]
         if barrier < 0 or not math.isfinite(barrier):
@@ -819,7 +883,14 @@ def _neb_harmonic_barriers(result: JsonDict, settings: JsonDict) -> JsonDict:
     barriers = {}
     for direction, endpoint in (("forward", "initial"), ("reverse", "final")):
         electronic = result[f"{direction}_barrier_ev"]
+        du = states["transition"]["vibrational_internal_energy_ev"] - states[endpoint]["vibrational_internal_energy_ev"]
+        ds = states["transition"]["vibrational_entropy_ev_per_k"] - states[endpoint]["vibrational_entropy_ev_per_k"]
+        residual = du - settings["temperature_k"]*ds - (
+            states["transition"]["frequency_correction_ev"] - states[endpoint]["frequency_correction_ev"])
+        if not math.isfinite(residual) or abs(residual) > 1e-9:
+            raise ValueError("thermal_barrier_closure_failed")
         barriers[direction] = {
+            "delta_vibrational_energy_ev": du, "delta_entropy_ev_per_k": ds, "closure_error_ev": residual,
             "electronic_barrier_ev": electronic,
             "zero_point_corrected_barrier_ev": (
                 electronic
