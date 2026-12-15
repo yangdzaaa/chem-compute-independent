@@ -340,6 +340,11 @@ def test_charge_envelope_stdio(tmp_path, route):
     result = run()
     assert result["charge_envelope"]["transitions"][0]["above_vbm_ev"] == pytest.approx(.7)
     assert result["charge_envelope"]["lines"][0]["chemical_range_at_vbm_ev"] == pytest.approx([.3, 2.3])
+    scan["phase_constraints"] = [dict(coefficients={"H": 2}, upper_ev=-4, reference="H2")]
+    bound = run()["charge_envelope"]
+    assert bound["lines"][0]["chemical_range_at_vbm_ev"] == pytest.approx([.3,1.3])
+    assert bound["stable_intervals"][0]["above_vbm_ev"] == pytest.approx([0,.7])
+    del scan["phase_constraints"]
     scan["chemical_bounds_ev"]["H"] = [-1,0]
     assert "chemical_potential_outside_bounds" in run()["blockers"]
     scan["chemical_bounds_ev"]["H"] = [-3,-1]
