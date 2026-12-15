@@ -103,6 +103,22 @@ def test_result_view_does_not_reread_or_accept_unverified_data(project):
     assert "metrics" not in recorded_result_card(record)
 
 
+def test_explicit_summary_keeps_metrics_and_links_to_persisted_details(project):
+    server, args = project
+    output = str(Path(args["project_root"]) / "a")
+    receipt = server.chem_compute_project_analyze(dict(
+        args, task_id="brief", vasp_output_dir=output, task_family="relax",
+        execute=True, receipt_detail="summary",
+    ))
+    assert receipt["analysis_detail"] == "summary"
+    assert "outcar_summary" not in receipt["analysis_result"]
+    tasks = server.build_tools("compute")["chem_compute_project_tasks"].handler
+    record = tasks(receipt["details_call"]["arguments"])["task"]
+    raw = record["operation_results"]["analyze"]["analysis_result"]
+    assert raw["outcar_summary"]
+    assert raw["energy_ev"] == receipt["analysis_result"]["energy_ev"]
+
+
 def test_sampling_view_preserves_uncertainty_and_limits_series():
     from chem_compute_ops.project_task_store import analysis_metrics
 

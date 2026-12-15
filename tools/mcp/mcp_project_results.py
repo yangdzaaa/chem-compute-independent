@@ -49,6 +49,30 @@ def _result_receipt(handler):
     @wraps(handler)
     def call(arguments):
         result = handler(arguments)
+        if (
+            arguments.get("receipt_detail") == "summary"
+            and result.get("action") == "analyze"
+            and result.get("status") in {"ok", "completed"}
+            and str(result.get("task_record_ref", "")).startswith("chem-task://")
+            and (result.get("project_root") or arguments.get("project_root"))
+            and isinstance(result.get("analysis_result"), dict)
+        ):
+            metrics = analysis_metrics(result)
+            if metrics:
+                raw = result["analysis_result"]
+                for key in ("scientific_warnings", "warnings", "blockers", "limitations", "status"):
+                    if key in raw:
+                        metrics[key] = raw[key]
+                # Reduce only after the complete engine result has been recorded.
+                receipt = project_result_receipt(dict(result, analysis_result=metrics))
+                receipt.update(analysis_detail="summary", details_call={
+                    "tool": "chem_compute_project_tasks",
+                    "arguments": {
+                        "project_root": result.get("project_root") or arguments["project_root"],
+                        "record_ref": result["task_record_ref"], "view": "full",
+                    },
+                })
+                return receipt
         return result if arguments.get("receipt_detail") == "full" else project_result_receipt(result)
     return call
 
