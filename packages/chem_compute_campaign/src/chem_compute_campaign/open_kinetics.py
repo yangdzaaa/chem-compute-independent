@@ -157,7 +157,11 @@ def _profile_transient(data):
     md = runs[0]
     multi = len(runs) > 1
     cfg = LocalActivity.model_validate(data["local_activity"])
-    raw = {k: v for k, v in data.items() if k not in {"md_analysis", "local_activity"}}
+    raw = {
+        k: v
+        for k, v in data.items()
+        if k not in {"md_analysis", "local_activity", "sensitivity_ev"}
+    }
     net = OpenNetwork.model_validate(raw)
     if len(set(cfg.markers.values())) != 2 or len(set(cfg.products)) != len(cfg.products):
         raise ValueError("duplicate_marker_or_product")
@@ -188,8 +192,13 @@ def _profile_transient(data):
     ):
         raise ValueError("expected_distinct_external_products")
 
-    def evaluate(mean):
+    def evaluate(mean, ts=None, shift=0.0):
         request = net.model_dump()
+        if ts is not None:
+            step = next((s for s in request["steps"] if s["ts"] == ts), None)
+            if step is None:
+                raise ValueError("unknown_sensitivity_transition_state")
+            step["forward_barrier_ev"] += shift
         for key, c in zip(cfg.markers.values(), mean, strict=True):
             request["species"][key]["activity"] = float(c) / cfg.standard_mol_L
         out = open_transient(request)
@@ -202,7 +211,24 @@ def _profile_transient(data):
         )
         return out
 
-    result = evaluate(blocks.mean(axis=0))
+    mean = blocks.mean(axis=0)
+    result = evaluate(mean)
+    if "sensitivity_ev" in data:
+        shifts = data["sensitivity_ev"]
+        if not isinstance(shifts, dict) or not shifts:
+            raise ValueError("provide_barrier_perturbations_ev")
+        result["sensitivity"] = {}
+        for ts, h in shifts.items():
+            if type(h) not in (float, int) or not math.isfinite(h) or h <= 0:
+                raise ValueError("positive_perturbation_required")
+            low, high = evaluate(mean, ts, -h), evaluate(mean, ts, h)
+            entry = {"step_ev": h, "held_fixed": "state_free_energies_and_activities"}
+            for field in ("yield_per_site", "selectivity", "reservoir_production_per_site_s"):
+                if low[field] and high[field]:
+                    entry[field + "_per_ev"] = {
+                        k: (high[field][k] - low[field][k]) / (2 * h) for k in cfg.products
+                    }
+            result["sensitivity"][ts] = entry
     result.update(
         md_source=source,
         local_activity=cfg.model_dump(),
@@ -227,6 +253,7 @@ def _profile_transient(data):
     info.update(
         status=f"paired_delete_one_{unit}",
         production_sem=sem("reservoir_production_per_site_s"),
+        yield_sem=sem("yield_per_site"),
         all_residuals_within_tolerance=all(
             x["residual_within_tolerance"] for x in [result, *estimates]
         ),
@@ -248,7 +275,6 @@ def open_transient(data):
     kf = np.array([r["forward_s_inv"] for r in rates])
     kr = np.array([r["reverse_s_inv"] for r in rates])
     stoich = (right - left).T
-    surface = stoich[: len(x0)]
     fixed = np.array(list(external.values()))
 
     def flux(x):
@@ -257,20 +283,21 @@ def open_transient(data):
 
     with np.errstate(over="raise", invalid="raise"):
         solution = solve_ivp(
-            lambda t, x: surface @ flux(x),
+            lambda t, y: stoich @ flux(y[: len(x0)]),
             (0, net.time_s),
-            x0,
+            np.concatenate((x0, np.zeros_like(fixed))),
             method="BDF",
             rtol=1e-10,
             atol=1e-13,
         )
         if not solution.success:
             raise ValueError(f"integration_failed:{solution.message}")
-        if not np.isfinite(solution.y).all() or solution.y.min() < -1e-11:
+        surface = solution.y[: len(x0)]
+        if not np.isfinite(solution.y).all() or surface.min() < -1e-11:
             raise ValueError("nonphysical_surface_amount")
-        if not np.allclose(weights @ solution.y, capacity[:, None], atol=1e-11, rtol=1e-8):
+        if not np.allclose(weights @ surface, capacity[:, None], atol=1e-11, rtol=1e-8):
             raise ValueError("integrated_site_balance_failure")
-        x = np.maximum(solution.y[:, -1], 0.0)
+        x = np.maximum(surface[:, -1], 0.0)
         net_flux = flux(x)
         change = stoich @ net_flux
     if not np.isfinite(change).all():
@@ -280,6 +307,8 @@ def open_transient(data):
         rate["net_flux_per_site_s"] = value
     return {
         "type": "open_mass_action",
+        "kind": "prediction",
+        "yield_per_site": dict(zip(external, solution.y[len(x0) :, -1].tolist(), strict=True)),
         "normalization": "per_reference_site",
         "solver": "SciPy BDF",
         "time_s": net.time_s,

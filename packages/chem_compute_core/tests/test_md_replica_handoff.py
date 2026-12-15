@@ -140,3 +140,14 @@ def test_kinetic_replicas(multi):
     assert entry["uncertainty"]["status"] == "paired_delete_one_replica"
     assert entry["uncertainty"]["selectivity_sem"]["COout"] > 0
     assert entry["selectivity"]["COout"] == pytest.approx(7 / 19)
+
+
+def test_yield_sensitivity(multi):
+    data = coupled(multi)
+    data["sensitivity_ev"] = {"tsC": 0.001}
+    out = plan(data, "microkinetics")["required_followups"][0]
+    assert out["kind"] == "prediction"
+    assert out["yield_per_site"]["COout"] > 0
+    assert out["uncertainty"]["yield_sem"]["COout"] > 0
+    assert out["sensitivity"]["tsC"]["yield_per_site_per_ev"]["COout"] < 0
+    assert abs(sum(out["sensitivity"]["tsC"]["selectivity_per_ev"].values())) < 1e-9
