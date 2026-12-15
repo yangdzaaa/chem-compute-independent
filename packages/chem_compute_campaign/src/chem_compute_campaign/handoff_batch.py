@@ -6,6 +6,7 @@ from collections import OrderedDict
 from threading import Lock
 
 _cache = OrderedDict()
+_snapshots = OrderedDict()
 _lock = Lock()
 
 
@@ -33,12 +34,41 @@ def _evaluate(item, invoke, refresh):
     return result, False
 
 
+def _delta(rows, current, since):
+    token = hashlib.sha256(json.dumps(current, sort_keys=True).encode()).hexdigest()
+    with _lock:
+        previous = _snapshots.get(since)
+        if len(current) <= 2048:
+            _snapshots[token] = current
+            _snapshots.move_to_end(token)
+            if len(_snapshots) > 16:
+                _snapshots.popitem(last=False)
+        else:
+            token = None
+    removed = []
+    if previous is not None:
+        removed = sorted(previous.keys() - current.keys())
+        rows = [r for r in rows if previous.get(r["task_id"]) != current[r["task_id"]]]
+    return dict(
+        rows=rows, total=len(current), removed_ids=removed, snapshot_token=token,
+        baseline="matched" if previous is not None else "unavailable" if since else "initial",
+    )
+
+
 def replay(task, invoke):
     items = task["items"]
     ids = [item["task_id"] for item in items]
     requested = set(task.get("detail_ids", []))
-    if not ids or len(ids) != len(set(ids)) or not requested.issubset(ids):
+    if (not ids or not all(isinstance(k, str) and k for k in ids)
+            or len(ids) != len(set(ids)) or not requested.issubset(ids)):
         raise ValueError("unique_batch_ids_and_known_details_required")
+    since = task.get("since_token")
+    changes_only = task.get("changes_only", False)
+    if type(changes_only) is not bool or (
+        since is not None and (not changes_only or not isinstance(since, str))
+    ):
+        raise ValueError("since_token_requires_changes_only")
+    current = {}
     details = {}
     rows = []
     hits = failures = 0
@@ -79,11 +109,16 @@ def replay(task, invoke):
             failures += 1
             row["reason"] = str(result["caveats"][0])[:240]
         rows.append(row)
+        if changes_only:
+            # Include detail-only changes even when the summary is unchanged.
+            current[identifier] = hashlib.sha256(
+                json.dumps([item, result], sort_keys=True, ensure_ascii=False).encode()
+            ).hexdigest()
         if identifier in requested:
             details[identifier] = result
     return dict(
         status="ok" if not failures else "partial" if failures < len(rows) else "BLOCK",
-        rows=rows,
+        **(_delta(rows, current, since) if changes_only else {"rows": rows}),
         failed=failures,
         recomputed=len(rows) - hits,
         reused=hits,

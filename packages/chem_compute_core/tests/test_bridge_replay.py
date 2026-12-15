@@ -129,6 +129,26 @@ def test_batch_incremental():
     assert result["details"]["task1"] == fn({"task": items[1]})
     assert batch()["recomputed"] == 0
 
+    def delta(**options):
+        return fn({"task": dict(task_family="bridge_batch", items=items, changes_only=True, **options)})
+
+    initial = delta()
+    assert initial["rows"] == result["rows"]
+    previous = initial["snapshot_token"]
+    unchanged = delta(since_token=previous, detail_ids=["task1"])
+    assert unchanged["rows"] == []
+    assert unchanged["details"] == result["details"]
+    items.pop()
+    items[1]["gate_status"] = "PENDING"
+    changed = delta(since_token=previous)
+    assert changed["status"] == "partial" and changed["failed"] == 1
+    assert [row["task_id"] for row in changed["rows"]] == ["task1"]
+    assert changed["removed_ids"] == ["task3"]
+    assert changed["total"] == 3
+    assert delta(since_token=changed["snapshot_token"])["failed"] == 1
+    expired = delta(since_token="0" * 64)
+    assert expired["baseline"] == "unavailable" and len(expired["rows"]) == 3
+
 
 def test_source_observations():
     from test_campaign_handoffs import kinetics, plan

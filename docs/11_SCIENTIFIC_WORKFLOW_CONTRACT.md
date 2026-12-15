@@ -29,6 +29,12 @@ See the executable [request examples](../packages/chem_compute_core/tests/test_c
   Correct failed inputs and repeat. Only small successful inline results are
   cached in the same server process (2048 entries, 32 KiB each).
   Set `task.refresh=true` for full recomputation.
+  Set `task.changes_only=true` to obtain a full baseline, then resend the complete
+  batch with `task.since_token` set to the previous `snapshot_token`. A matched
+  baseline returns changed rows and `removed_ids`. Failures and totals cover
+  the entire batch. Requested details are returned even for unchanged rows.
+  The process keeps 16 snapshots of up to 2048 items. An unavailable baseline
+  returns all rows. A null token means the batch exceeded the snapshot limit.
 * For matched costs use `chem_compute_campaign_evidence_matrix` once. Set
   `paired` to the ML `aligned` object including its export digest and add
   `from_tasks=true` alongside the digest. Supply `tasks` with matching origin
