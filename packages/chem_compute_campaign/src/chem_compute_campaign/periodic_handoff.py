@@ -38,6 +38,8 @@ def periodic_plan(selected, settings, result, render):
     if selected["type"] == "aimd":
         if (
             tags.get("IBRION") != 0
+            or type(tags.get("NBLOCK", 1)) is not int
+            or not 1 <= tags.get("NBLOCK", 1) <= tags.get("NSW", 0)
             or tags.get("NSW", 0) <= 0
             or tags.get("POTIM", 0) <= 0
             or tags.get("TEBEG") != (source.get("replicas") or [source])[0]["temperature_k"]
@@ -98,13 +100,23 @@ def periodic_plan(selected, settings, result, render):
             result["status"] != "ok"
             or result["trajectory_broken"] is not False
             or result["oszicar_steps"] != tags["NSW"]
-            or result["xdatcar_steps"] != tags["NSW"]
+            or result.get("blockers")
+            or result["xdatcar_steps"] != tags["NSW"] // tags.get("NBLOCK", 1)
+            or result.get("timestep_fs", tags["POTIM"]) != tags["POTIM"]
+            or (
+                int(result.get("conditions", {}).get("NBLOCK") or 1) != tags.get("NBLOCK", 1)
+                and "conditions" in result
+            )
             or not math.isfinite(result["temperature_last"])
             or result["temperature_last"] <= 0
         ):
             raise ValueError("incomplete_aimd_trajectory")
         obs = dict(
             temperature_last_k=result["temperature_last"],
+            trajectory_frames=result["xdatcar_steps"],
+            timestep_fs=tags["POTIM"],
+            segments=result.get("segments"),
+            ensemble_equilibration_verified=False,
             steps=tags["NSW"],
             workdir=result["workdir"],
         )
@@ -118,6 +130,10 @@ def periodic_plan(selected, settings, result, render):
             or result["method_version"] != profile["version"]
             or result["summary"]["completed"] is not True
             or result["summary"]["error_markers"]
+            or result["summary"].get("source_unchanged") is False
+            or result["summary"].get("truncated") is True
+            or result["summary"].get("energy_sigma0_ev", result["electronic"]["energy_sigma0_ev"])
+            != result["electronic"]["energy_sigma0_ev"]
             or result["electronic"]["last_cycle_converged"] is not True
             or not math.isfinite(result["electronic"]["energy_sigma0_ev"])
         ):

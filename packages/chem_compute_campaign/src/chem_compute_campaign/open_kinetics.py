@@ -103,6 +103,13 @@ def _compile(net):
         raise ValueError("surface_and_reservoir_partition")
     if len({s.ts for s in net.steps}) != len(net.steps):
         raise ValueError("duplicate_transition_state")
+    channels = set()
+    for step in net.steps:
+        sides = frozenset(tuple(sorted(x.items())) for x in (step.reactants, step.products))
+        key = (sides, step.connectivity_evidence)
+        if key in channels:
+            raise ValueError("duplicate_reversible_channel")
+        channels.add(key)
     order = active + list(external)
     weights = np.array([[net.species[n].sites.get(p, 0) for n in active] for p in net.pools])
     left = np.array([[s.reactants.get(n, 0) for n in order] for s in net.steps])

@@ -3,6 +3,7 @@
 import hashlib
 import json
 from collections import OrderedDict
+from graphlib import TopologicalSorter
 from threading import Lock
 
 _cache = OrderedDict()
@@ -90,10 +91,32 @@ def replay(task, invoke):
     details = {}
     rows = []
     hits = failures = 0
-    for item in items:
-        identifier = item["task_id"]
+    by_id = {item["task_id"]: item for item in items}
+    graph = {}
+    for key, item in by_id.items():
+        deps = item.get("depends_on", [])
+        if (
+            not isinstance(deps, list)
+            or not all(isinstance(d, str) and d for d in deps)
+            or len(set(deps)) != len(deps)
+        ):
+            raise ValueError("unique_dependency_ids_required")
+        graph[key] = deps
+    fingerprints = {}
+    has_edges = any(graph.values())
+    for identifier in TopologicalSorter(graph).static_order():
+        if identifier not in by_id:
+            continue
+        item = by_id[identifier]
+        parents = {k: fingerprints.get(k) for k in graph[identifier]}
         try:
-            result, hit = _evaluate(item, invoke, task.get("refresh", False), snapshot)
+            if None in parents.values():
+                raise ValueError(
+                    "dependency_failed_or_missing:"
+                    + str([k for k, v in parents.items() if v is None])
+                )
+            bound = dict(item, _parent_digests=parents) if parents else item
+            result, hit = _evaluate(bound, invoke, task.get("refresh", False), snapshot)
             hits += int(hit)
         except (
             ValueError,
@@ -107,6 +130,10 @@ def replay(task, invoke):
             result = dict(status="BLOCK", caveats=[str(exc)], required_followups=[])
         row = dict(task_id=identifier, status=result["status"])
         if result["status"] == "ok":
+            if has_edges:
+                fingerprints[identifier] = hashlib.sha256(
+                    json.dumps([bound, result], allow_nan=False).encode()
+                ).hexdigest()
             value = result["required_followups"][0]
             row.update(
                 {
@@ -133,11 +160,11 @@ def replay(task, invoke):
             row["reason"] = str(result["caveats"][0])[:240]
         rows.append(row)
         if snapshot:
-            snapshot.records[identifier] = dict(item=item, result=result)
+            snapshot.records[identifier] = dict(item=item, result=result, parents=parents)
         elif changes_only:
             # Include detail-only changes even when the summary is unchanged.
             current[identifier] = hashlib.sha256(
-                json.dumps([item, result], sort_keys=True, ensure_ascii=False).encode()
+                json.dumps([item, result, parents], sort_keys=True, ensure_ascii=False).encode()
             ).hexdigest()
         if identifier in requested:
             details[identifier] = result

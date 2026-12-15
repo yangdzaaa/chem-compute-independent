@@ -156,7 +156,19 @@ See the executable [request examples](../packages/chem_compute_core/tests/test_c
   unresolved drift or distinct stationary candidates. They cannot prove
   uniqueness. Optional `product` and `step_ev` request a central difference
   of log production rate under a shared shift of both barriers.
-  Use one task per condition in `bridge_batch`. Regenerate older v1
+  Use one task per condition in `bridge_batch`. Declare the calibrated
+  `potential_range_v` and `ph_range` in `che` to block extrapolation on the
+  target scale. Without ranges the model has no calibration check.
+  For competing channels list the desired `products` in `steady_review`.
+  Supply `barrier_covariance_ev2` in step order together with the rate-control
+  product and perturbation. First-order standard deviations propagate
+  transition-state uncertainty with fixed state energies and activities.
+  Distinct parallel channels need separate connectivity evidence.
+  Batch items may list upstream task IDs in `depends_on`. This orders
+  evaluation and invalidates downstream cached results when inputs or
+  outputs change. Each item still supplies its own full scientific input.
+  Missing or blocked dependencies prevent dependent evaluation.
+  Regenerate older v1 and v2
   snapshots from full inputs before using incremental scans.
 * For [time-resolved local exposure](../packages/chem_compute_core/tests/test_joint_exposure.py)
   add `local_activity.exposure` with surface `site_particle_ids`, `radius_nm`,

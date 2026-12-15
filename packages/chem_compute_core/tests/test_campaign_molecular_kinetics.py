@@ -77,3 +77,11 @@ def test_molecular():
     assert sum(result["fractions"].values()) == pytest.approx(1)
     data["molecular"]["reactions"][0]["reverse_barrier_kj_mol"] += 1
     assert plan(data, "microkinetics")["status"] == "BLOCK"
+
+
+def test_router_receipt():
+    data = model()
+    data["molecular"] = dict(result=data["molecular"], status="ok")
+    assert plan(data, "microkinetics")["status"] == "ok"
+    data["molecular"]["status"] = "partial"
+    assert plan(data, "microkinetics")["status"] == "BLOCK"

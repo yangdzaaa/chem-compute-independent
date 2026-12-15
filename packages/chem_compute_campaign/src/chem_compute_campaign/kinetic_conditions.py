@@ -3,6 +3,7 @@
 import math
 from typing import Annotated, Literal
 
+import numpy as np
 from chem_compute_core.electrochemistry import (
     ElectrochemicalReservoirConvention,
     electrochemical_reservoir_corrections,
@@ -14,6 +15,8 @@ from .kinetic_handoff import Input, Name
 
 
 class Conditions(Input):
+    potential_range_v: list[float] | None = Field(default=None, min_length=2, max_length=2)
+    ph_range: list[float] | None = Field(default=None, min_length=2, max_length=2)
     model: Literal["linear_free_energy"]
     temperature_k: float = Field(gt=0)
     reference_ref: Name
@@ -30,6 +33,9 @@ class Conditions(Input):
 def condition(data):
     request = dict(data)
     cfg = Conditions.model_validate(request.pop("che"))
+    for bounds, x in ((cfg.potential_range_v, cfg.potential_v), (cfg.ph_range, cfg.ph)):
+        if bounds is not None and not bounds[0] <= x <= bounds[1]:
+            raise ValueError("CHE_outside_declared_range")
     shifts = electrochemical_reservoir_corrections(
         convention=cfg.convention,
         electrons_consumed=1,
@@ -85,6 +91,8 @@ def condition(data):
 
 
 class Review(Input):
+    products: list[Name] = Field(default_factory=list)
+    barrier_covariance_ev2: list[list[float]] | None = None
     initials: list[dict[Name, float]] = Field(min_length=1)
     coverage_tolerance: float = Field(gt=0)
     product: Name | None = None
@@ -94,6 +102,19 @@ class Review(Input):
 def steady_review(data, solve):
     request = dict(data)
     cfg = Review.model_validate(request.pop("steady_review"))
+    if cfg.products and (len(set(cfg.products)) != len(cfg.products) or len(cfg.products) < 2):
+        raise ValueError("distinct_products_required")
+    covariance = None
+    if cfg.barrier_covariance_ev2 is not None:
+        covariance = np.asarray(cfg.barrier_covariance_ev2)
+        if (
+            not cfg.product
+            or cfg.product not in cfg.products
+            or covariance.shape != (len(request["steps"]),) * 2
+            or not np.allclose(covariance, covariance.T, rtol=0, atol=1e-15)
+            or np.linalg.eigvalsh(covariance).min() < -1e-15
+        ):
+            raise ValueError("matched_positive_semidefinite_covariance_required")
     if "md_analysis" in request or (cfg.product is None) != (cfg.step_ev is None):
         raise ValueError("fixed_reservoir_review_and_paired_control_arguments_required")
     starts = [request["initial"], *cfg.initials]
@@ -129,10 +150,22 @@ def steady_review(data, solve):
     )
     if status == "unresolved":
         review["recovery"] = "extend_time_and_recheck_residual_and_coverage_drift"
+
+    def production(out):
+        return np.asarray([out["reservoir_production_per_site_s"][k] for k in cfg.products])
+
+    if cfg.products and status == "consistent_sampled_endpoints":
+        base = production(results[0])
+        if min(base) < 0 or base.sum() <= 0:
+            review["control_unavailable"] = "nonpositive_net_product"
+            return dict(results[0], steady_review=review)
+        review["selectivity"] = dict(zip(cfg.products, (base / base.sum()).tolist(), strict=True))
     if cfg.product and status == "consistent_sampled_endpoints":
         control = {}
+        gradients = []
         for i, step in enumerate(request["steps"]):
             values = []
+            samples = []
             for sign in (-1, 1):
                 steps = list(request["steps"])
                 steps[i] = dict(
@@ -146,6 +179,14 @@ def steady_review(data, solve):
                     )
                     return dict(results[0], steady_review=review)
                 values.append(math.log(rate))
+                if covariance is not None:
+                    flow = production(perturbed[0])
+                    if min(flow) < 0 or flow.sum() <= 0:
+                        review["control_unavailable"] = "invalid_perturbed_products"
+                        return dict(results[0], steady_review=review)
+                    samples.append(np.concatenate((flow, flow / flow.sum())))
+            if samples:
+                gradients.append((samples[1] - samples[0]) / (2 * cfg.step_ev))
             control[step["ts"]] = (
                 Boltzmann
                 * step["temperature_k"]
@@ -154,4 +195,15 @@ def steady_review(data, solve):
                 / (2 * cfg.step_ev)
             )
         review.update(product=cfg.product, step_ev=cfg.step_ev, degree_of_rate_control=control)
+        if gradients:
+            jac = np.asarray(gradients).T
+            sigma = np.sqrt(np.maximum(0, np.diag(jac @ covariance @ jac.T)))
+            review["barrier_order"] = list(control)
+            review["uncertainty_method"] = "first_order_fixed_state_energies"
+            for key, x in zip(
+                ("production_sigma_per_site_s", "selectivity_sigma"),
+                np.split(sigma, 2),
+                strict=True,
+            ):
+                review[key] = dict(zip(cfg.products, x.tolist(), strict=True))
     return dict(results[0], steady_review=review)

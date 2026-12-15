@@ -65,3 +65,24 @@ def test_invalid(multi, bad):
     if bad == "missing":
         r["snapshots"].pop()
     assert plan(data)["status"] == "BLOCK"
+
+
+def test_stride(multi):
+    data = setup_shell(multi)
+    data["target"] = "aimd"
+    data["vasp"]["incar_tags"].update(NSW=4, NBLOCK=2, POTIM=1.0, IBRION=0, TEBEG=300.0)
+    v = plan(data)["required_followups"][0]["vasp"]
+    data["vasp_result"] = dict(
+        frame_ref=v["frame_ref"],
+        input_sha256=v["input_sha256"],
+        workdir="fixture",
+        status="ok",
+        trajectory_broken=False,
+        xdatcar_steps=2,
+        oszicar_steps=4,
+        temperature_last=300.0,
+        conditions={"NBLOCK": "2"},
+    )
+    assert plan(data)["required_followups"][0]["vasp"]["observation"]["trajectory_frames"] == 2
+    data["vasp_result"]["conditions"]["NBLOCK"] = "3"
+    assert plan(data)["status"] == "BLOCK"
