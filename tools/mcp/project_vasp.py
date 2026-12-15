@@ -1150,12 +1150,42 @@ class _ProjectVaspActions:
     def free_energy(self, arguments):
         from chem_compute_vasp.daily_science import free_energy_components
 
-        return free_energy_components(
+        checks = {}
+        for state in arguments["states"]:
+            name = state["state_id"]
+            health = state.get("trajectory")
+            if state.get("excluded_from_target") or state.get("dissociated"):
+                raise ValueError(f"target_species_changed:{name}")
+            if health is not None:
+                if health.get("identity") != "graph_preserved" or health.get("retain_original_label") is not True:
+                    raise ValueError(f"target_species_not_confirmed:{name}")
+                if health["initial"]["bonds"] != health["final"]["bonds"]:
+                    raise ValueError(f"target_connectivity_changed:{name}")
+            formula = state.get("net_formula")
+            if formula is not None:
+                from fractions import Fraction
+
+                from ase.formula import Formula
+
+                balance = {}
+                terms = [(formula, 1)]
+                for ref, coefficient in arguments["reference_stoichiometry"][name].items():
+                    terms.append((state.get("reference_formulas", {}).get(ref, ref), coefficient))
+                for species, coefficient in terms:
+                    for element, count in Formula(species, strict=True).count().items():
+                        balance[element] = balance.get(element, 0) + Fraction(str(coefficient))*count
+                if any(balance.values()):
+                    raise ValueError(f"target_atom_balance_mismatch:{name}")
+            checks[name] = {"identity": "graph_preserved" if health else "not_evaluated",
+                            "element_balance": "balanced" if formula else "not_evaluated"}
+        result = free_energy_components(
             arguments["states"],
             arguments["reference_stoichiometry"],
             method_profile=arguments["method_profile"],
             temperature_k=float(arguments["temperature_k"]),
         )
+        result["state_checks"] = checks
+        return result
 
     def workflow(self, arguments):
         from project_worker import workflow_control
@@ -1310,7 +1340,7 @@ def _project_vasp_action_tools(actions):
         ),
         ToolSpec(
             "chem_compute_project_free_energy",
-            "Sum explicit VASP eV static, vibrational and signed reference contributions with method/temperature/evidence checks.",
+            "Sum VASP eV components. Pass each state's trajectory for target graph checks and net_formula (products minus bare support) plus reference_formulas to verify signed elemental balance. Missing checks remain not_evaluated.",
             object_schema(
                 {
                     "states": {"type": "array", "items": {"type": "object"}},

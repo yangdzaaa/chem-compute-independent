@@ -911,6 +911,26 @@ def test_public_prepare_rejects_conflicting_local_and_remote_poscar_sources(proj
     assert result["blockers"] == ["vasp_poscar_source_conflict"]
 
 
+def test_free_energy_rejects_changed_species_and_unbalanced_hydrogen(project):
+    from project_vasp import _ProjectVaspActions
+
+    state = {"state_id":"s","unit":"eV","method_profile":"test","temperature_k":298,
+             "delta_static_ev":0.5,"delta_frequency_ev":0.1,"delta_reference_ev":0.1,
+             "evidence":["verified"],"net_formula":"NH2OH",
+             "trajectory":{"identity":"changed","retain_original_label":False}}
+    args = {"states":[state],"reference_stoichiometry":{"s":{"H2":-1,"N2":-.5,"O2":-.5}},
+            "method_profile":"test","temperature_k":298}
+    action = _ProjectVaspActions(None)
+    with pytest.raises(ValueError,match="target_species"):
+        action.free_energy(args)
+    state["trajectory"]={"identity":"graph_preserved","retain_original_label":True,
+                         "initial":{"bonds":[[0,1]]},"final":{"bonds":[[0,1]]}}
+    with pytest.raises(ValueError,match="balance"):
+        action.free_energy(args)
+    args["reference_stoichiometry"]["s"]["H2"]=-1.5
+    assert action.free_energy(args)["state_checks"]["s"]["element_balance"]=="balanced"
+
+
 def test_public_tools_are_discoverable_in_assist_mode(project):
     server, _, _ = project
     names = set(server.build_tools("compute"))
