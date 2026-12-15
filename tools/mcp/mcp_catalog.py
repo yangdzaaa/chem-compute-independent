@@ -46,7 +46,7 @@ def _vasp_parse_options():
         },
         "reuse_parsed": {
             "type": "boolean", "default": True,
-            "description": "Reuse a verified VASP output diagnosis for the same task, bytes and options.",
+            "description": "Reuse verified VASP and native Gaussian (use_cclib=false) observations for matching bytes and parser options.",
         },
     }
 
@@ -302,6 +302,8 @@ def router_discovery_tools(_handlers) -> list[ToolSpec]:
                         "items": {"type": "string", "pattern": r"^[\w-]+(?:\.[\w-]+){0,7}$", "maxLength": 256},
                         "description": "Select result paths or columns, e.g. mesh or jobs.JobState. Check selection.missing. Failure receipts may be returned in full.",
                     },
+                    "max_workers": {"type": "integer", "minimum": 1, "maximum": 8, "default": 1,
+                                    "description": "Concurrent local batch reads. Results stay in request order."},
                     "batch": {
                         "type": "array", "minItems": 1, "maxItems": 100,
                         "items": object_schema({
@@ -831,6 +833,8 @@ def project_action_tools(_handlers, native_output_definitions, native_output_sch
                     "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 7200},
                     "project_root": {"type": "string", "minLength": 1},
                     "task_id": {"type": "string", "minLength": 1},
+                    "max_workers": {"type": "integer", "minimum": 1, "maximum": 8, "default": 1,
+                                    "description": "Concurrent local_outputs analyses. Each task is independently recorded."},
                     "local_outputs": {
                         "type": "object", "minProperties": 1, "maxProperties": 100,
                         "propertyNames": {"pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"},
@@ -840,7 +844,8 @@ def project_action_tools(_handlers, native_output_definitions, native_output_sch
                     "engine": {"type": "string", "enum": ["md", "gaussian", "orca", "vasp"]},
                     "receipt_detail": {
                         "type": "string", "enum": ["summary", "full"],
-                        "description": "Use summary for saved metrics, warnings and a full-details reference.",
+                        "default": "summary",
+                        "description": "Saved analyses return metrics, warnings and details_call. Use full for raw diagnostics. Explicit force reference requests default to full.",
                     },
                     **{key: {"type": "string", "minLength": 1, "maxLength": 128}
                        for key in ("objective_ref", "research_question_ref", "branch_ref")},

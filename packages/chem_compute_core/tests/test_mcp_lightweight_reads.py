@@ -20,6 +20,17 @@ def request():
     }
 
 
+def test_parallel_domain_batch_preserves_order_and_validates_each_input():
+    app = load_chem_mcp_server()
+    args = dict(request(), max_workers=3)
+    tool = app.build_tools("compute")["chem_compute_call_tool"]
+    validate(args, tool.input_schema)
+    reply = app.chem_compute_call_tool(args)
+    assert reply["result"]["max_workers"] == 3
+    assert [r["id"] for r in reply["result"]["items"]] == ["a", "bad", "c"]
+    assert reply["result"]["unsuccessful_ids"] == ["bad"]
+
+
 def test_batch_preserves_partial_results_and_isolation():
     app = load_chem_mcp_server()
     args = request()

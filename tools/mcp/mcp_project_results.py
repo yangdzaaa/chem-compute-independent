@@ -17,6 +17,7 @@ from mcp_lifecycle_collect import chem_compute_real_run_collect as chem_compute_
 from mcp_md_collection import (
     _project_facade_collect_gromacs_artifacts as implementation__project_facade_collect_gromacs_artifacts,
 )
+from mcp_operation_values import ordered_local_reads
 from mcp_profiles import PROJECT_FACADE_CONTRACT_VERSION
 from mcp_project_adapters import _project_facade_engine_call, _shared_project_application_result
 from mcp_project_analysis import (
@@ -64,7 +65,16 @@ def _result_receipt(handler):
                     if key in raw:
                         metrics[key] = raw[key]
                 # Reduce only after the complete engine result has been recorded.
-                receipt = project_result_receipt(dict(result, analysis_result=metrics))
+                compact = {k: v for k, v in result.items() if k not in {
+                    "analysis_result", "visualization_structures", "task_card", "parser_parameters",
+                }}
+                feedback = compact.get("analysis_feedback")
+                if isinstance(feedback, dict):
+                    compact["analysis_feedback"] = {
+                        k: v for k, v in feedback.items()
+                        if k not in {"observations", "possible_explanation", "experiment_correspondence"}
+                    }
+                receipt = project_result_receipt(dict(compact, analysis_result=metrics))
                 receipt.update(analysis_detail="summary", details_call={
                     "tool": "chem_compute_project_tasks",
                     "arguments": {
@@ -154,7 +164,9 @@ def chem_compute_project_analyze(arguments: JsonDict) -> JsonDict:
     )
     if set(arguments.get("analyze_arguments") or {}) - allowed_options:
         return dict(base, status="blocked", blockers=["batch_per_task_override_not_allowed"])
-    common = {k: v for k, v in arguments.items() if k not in {"local_outputs", "run_id"}}
+    workers = min(len(outputs), arguments.get("max_workers", 1))
+    base["max_workers"] = workers
+    common = {k: v for k, v in arguments.items() if k not in {"local_outputs", "run_id", "max_workers"}}
     # Resolve all paths before the first task write. Each child still goes through
     # the ordinary project authorization, context checks, snapshots and recording.
     for task, raw in outputs.items():
@@ -176,8 +188,8 @@ def chem_compute_project_analyze(arguments: JsonDict) -> JsonDict:
     rows = []
     allowed = False
     retry = []
-    for child in requests:
-        result = _analyze_one(child)
+    analyses = ordered_local_reads(_analyze_one, requests, workers)
+    for child, result in zip(requests, analyses, strict=True):
         allowed |= result.get("execution_allowed") is True
         row = {
             k: result[k]

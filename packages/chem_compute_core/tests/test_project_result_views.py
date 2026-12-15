@@ -25,6 +25,36 @@ def project(tmp_path, monkeypatch):
     return server, dict(project_root=str(project), engine="vasp", backend="local")
 
 
+def test_parallel_project_analysis_preserves_scope_order_and_failure(project, monkeypatch):
+    import contextvars
+    import threading
+
+    server, args = project
+    module = load_mcp_module("mcp_project_results")
+    original = module._analyze_one
+    barrier = threading.Barrier(2, timeout=5)
+    context = contextvars.ContextVar("test_project")
+    context.set("parent")
+
+    def check(child):
+        assert context.get() == "parent"
+        context.set(child["task_id"])
+        if child["task_id"] != "missing":
+            barrier.wait()
+        return original(child)
+
+    monkeypatch.setattr(module, "_analyze_one", check)
+    result = server.chem_compute_project_analyze(dict(
+        args, local_outputs={"first": "a", "next": "b", "missing": "missing"},
+        execute=True, max_workers=2, task_family="relax",
+    ))
+    assert result["max_workers"] == 2
+    assert result["recorded_count"] == 2
+    assert result["retry_task_ids"] == ["missing"]
+    assert [r["task_id"] for r in result["results"]] == ["first", "next", "missing"]
+    assert context.get() == "parent"
+
+
 def test_local_batch_retains_good_results_and_reuses_their_parses(project):
     server, args = project
     analyze = server.chem_compute_project_analyze
@@ -111,12 +141,34 @@ def test_explicit_summary_keeps_metrics_and_links_to_persisted_details(project):
         execute=True, receipt_detail="summary",
     ))
     assert receipt["analysis_detail"] == "summary"
+    assert "visualization_structures" not in receipt and "task_card" not in receipt
+    assert "qualification_ceiling" in receipt["analysis_result"]
     assert "outcar_summary" not in receipt["analysis_result"]
     tasks = server.build_tools("compute")["chem_compute_project_tasks"].handler
     record = tasks(receipt["details_call"]["arguments"])["task"]
     raw = record["operation_results"]["analyze"]["analysis_result"]
     assert raw["outcar_summary"]
     assert raw["energy_ev"] == receipt["analysis_result"]["energy_ev"]
+
+
+def test_force_ratio_requires_an_active_force_and_a_negative_ionic_threshold():
+    from chem_compute_ops.project_task_store import analysis_metrics
+
+    data = {
+        "diagnostic_summary": {"active_max_force_ev_per_ang": 0.015},
+        "max_force_ev_per_ang": 0.12,
+        "convergence": {"mode": "ionic_and_electronic", "thresholds": {"EDIFFG": -0.02}},
+    }
+
+    def summary():
+        return analysis_metrics({"analysis_result": data})["diagnostic_summary"]
+
+    assert summary()["active_force_to_target_ratio"] == pytest.approx(0.75)
+    data["convergence"]["thresholds"]["EDIFFG"] = 0.02
+    assert "active_force_to_target_ratio" not in summary()
+    data["convergence"]["thresholds"]["EDIFFG"] = -0.02
+    data["diagnostic_summary"].clear()
+    assert "active_force_to_target_ratio" not in summary()
 
 
 def test_sampling_view_preserves_uncertainty_and_limits_series():

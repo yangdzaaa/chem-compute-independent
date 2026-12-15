@@ -456,6 +456,7 @@ def analysis_metrics(receipt: JsonDict) -> JsonDict:
         "frequency_count",
         "imaginary_frequency_count",
         "parser_status",
+        "qualification_ceiling",
     )
     metrics = {k: data[k] for k in fields if data.get(k) is not None}
     convergence = data.get("convergence")
@@ -466,6 +467,14 @@ def analysis_metrics(receipt: JsonDict) -> JsonDict:
     for key in ("diagnostic_summary", "thermochemistry"):
         if isinstance(data.get(key), dict):
             metrics[key] = {k: v for k, v in data[key].items() if isinstance(v, (str, int, float))}
+    diagnostic = metrics.get("diagnostic_summary", {})
+    criteria = metrics.get("convergence", {})
+    thresholds = criteria.get("thresholds")
+    if criteria.get("mode") == "ionic_and_electronic" and isinstance(thresholds, dict):
+        target = thresholds.get("EDIFFG")
+        force = diagnostic.get("active_max_force_ev_per_ang")
+        if type(target) in (int, float) and target < 0 and type(force) in (int, float) and force >= 0:
+            diagnostic["active_force_to_target_ratio"] = force / abs(target)
     if isinstance(data.get("checks"), dict):
         metrics["checks"] = {
             k: v.get("status", "unknown") for k, v in data["checks"].items() if isinstance(v, dict)

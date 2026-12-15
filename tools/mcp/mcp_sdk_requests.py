@@ -230,6 +230,10 @@ async def _handle_sdk_call_tool(
     execution_binding = call_arguments.pop("execution_binding", None)
     execution_mode = call_arguments.pop("execution_mode", None)
     canonical_tool = normalize_tool_call_name(server, name, tools)
+    if server == "compute" and canonical_tool == "chem_compute_project_analyze":
+        call_arguments.setdefault(
+            "receipt_detail", "full" if call_arguments.get("include_force_reference") else "summary"
+        )
     binding_tool = canonical_tool
     binding_arguments: Mapping[str, object] = call_arguments
     nested_arguments: dict[str, object] | None = None

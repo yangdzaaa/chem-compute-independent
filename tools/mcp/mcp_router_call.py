@@ -29,6 +29,7 @@ from mcp_discovery import normalize_compute_server_name as normalize_compute_ser
 from mcp_discovery import raw_compute_server_name as raw_compute_server_name
 from mcp_discovery import suggest_compute_server as suggest_compute_server
 from mcp_invocation import invoke_mcp_tool as invoke_mcp_tool
+from mcp_operation_values import ordered_local_reads
 from mcp_profiles import LOCAL_BATCH_TOOLS
 from mcp_results import canonical_mcp_error as canonical_mcp_error
 from mcp_results import mcp_invocation_envelope as mcp_invocation_envelope
@@ -137,12 +138,17 @@ def _local_batch(arguments: JsonDict) -> JsonDict:
         }, server=server, requested_server=arguments["server"], execution_mode=mode.value)
     rows = []
     unsuccessful = []
-    base = {k: v for k, v in arguments.items() if k not in {"batch", "fields"}}
+    workers = min(len(calls), arguments.get("max_workers", 1))
+    base = {k: v for k, v in arguments.items() if k not in {"batch", "fields", "max_workers"}}
     base["execution_mode"] = mode.value
-    for item, kwargs in zip(items, calls, strict=True):
+
+    def dispatch(kwargs):
         reply = _dispatch_domain_call(dict(base, arguments=kwargs))
         if arguments.get("fields"):
             _select_fields(reply, arguments["fields"])
+        return reply
+
+    for item, reply in zip(items, ordered_local_reads(dispatch, calls, workers), strict=True):
         row = {k: reply[k] for k in ("status", "handler_executed", "run_id", "result")}
         if reply["status"] != "ok" or reply["result_status"] != "ok":
             unsuccessful.append(item["id"])
@@ -158,6 +164,7 @@ def _local_batch(arguments: JsonDict) -> JsonDict:
         "handler_executed": any(r["handler_executed"] for r in rows),
         "call_status": "ok", "result_status": status, "error": None,
         "payload": {"status": status, "items": rows, "unsuccessful_ids": unsuccessful,
+                    "max_workers": workers,
                     "fields": arguments.get("fields"), "can_promote_to_success": False},
     }, server=server, requested_server=arguments["server"], execution_mode=mode.value)
 

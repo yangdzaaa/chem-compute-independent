@@ -4,12 +4,32 @@ from __future__ import annotations
 
 import hashlib
 import re
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from pathlib import Path
 from typing import Any
 
 from chem_mcp_shared import JsonDict
 from chem_mcp_shared import local_command_path as resolve_local_command
 from chem_mcp_shared import normalize_remote_target as resolve_remote_target
+
+
+def ordered_local_reads(handler, requests, workers):
+    """Bound queued snapshots and keep a separate authorization context per item."""
+    if type(workers) is not int or not 1 <= workers <= 8:
+        raise ValueError("invalid_local_worker_count")
+    if workers == 1:
+        yield from map(handler, requests)
+        return
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="chem-read") as pool:
+        pending = deque()
+        for request in requests:
+            if len(pending) == workers:
+                yield pending.popleft().result()
+            pending.append(pool.submit(copy_context().run, handler, request))
+        while pending:
+            yield pending.popleft().result()
 
 
 def parse_marker(stdout: str, marker: str) -> str | None:
