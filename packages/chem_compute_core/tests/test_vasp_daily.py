@@ -925,6 +925,51 @@ def test_daily_vasp_configures_mpi_after_module_load(daily):
     )
 
 
+@pytest.mark.parametrize("module_ok", [True, False])
+def test_generated_script_captures_compute_node_before_module_load(daily, tmp_path, module_ok):
+    from quantum_failure_diagnosis import quantum_failure_diagnosis
+
+    module, args, workdir, _ = daily
+    preview = module.daily_vasp_submit({**args, "module": "vasp/custom", "mpi_type": "pmi2"})
+    assert preview["status"] == "planned"
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    for name, body in {
+        "module": "exit 0" if module_ok else "exit 1",
+        "srun": "echo 'vasp_std: error while loading shared libraries: libiomp5.so: cannot open shared object file' >&2; exit 127",
+        "vasp_std": "exit 1",
+    }.items():
+        command = tools / name
+        command.write_text("#!/bin/sh\n" + body + "\n")
+        command.chmod(0o755)
+    launched = subprocess.run(
+        ["/bin/bash", "-c", preview["slurm_script"]], cwd=workdir, capture_output=True, text=True,
+        env={"PATH": str(tools), "SLURMD_NODENAME": "node11", "SLURM_NTASKS": "2"},
+    )
+    assert launched.returncode != 0
+    (workdir / "slurm-123.out").write_text(launched.stderr)
+
+    def reader(**kwargs):
+        read = subprocess.run(["sh", "-c", kwargs["remote_command"]], check=True, capture_output=True, text=True)
+        return {"status": "completed", "exit_code": 0, "stdout": read.stdout}
+
+    diagnosis = quantum_failure_diagnosis(
+        engine="vasp", remote_root=str(workdir.parent), arguments={"remote_workdir": str(workdir)},
+        observation={"jobs": [{"status": "failed", "job_id": "123", "terminal_confirmed": True,
+                               "workdir": str(workdir), "source_kind": "remote"}]},
+        run_remote=reader,
+    )
+    assert diagnosis["failure_domain"] == "cluster_environment"
+    assert diagnosis["startup"]["node"] == "node11"
+    if module_ok:
+        assert diagnosis["startup"]["mpi_type"] == "pmi2"
+        assert diagnosis["startup"]["ntasks"] == 2
+        assert diagnosis["startup"]["missing_library"] == "libiomp5.so"
+    else:
+        assert "vasp_module_missing" in {entry["code"] for entry in diagnosis["observations"]}
+        assert "ntasks" not in diagnosis["startup"]
+
+
 def test_daily_script_classifies_missing_launcher_before_start(daily, tmp_path):
     from chem_compute_vasp.text_output import parse_vasp_stderr
 

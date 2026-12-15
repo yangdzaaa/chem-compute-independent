@@ -622,6 +622,24 @@ def guarded(handler):
     return call
 
 
+def _launch_profile(values):
+    nested = values.get("submit_arguments") or {}
+    if not isinstance(nested, dict):
+        raise ValueError("batch_submit_arguments_invalid")
+    runtime = {**values, **nested}
+    resources = runtime.get("resources") or {}
+    if not isinstance(resources, dict):
+        raise ValueError("batch_resources_invalid")
+    return json.dumps({
+        **{field: runtime.get(field) for field in (
+            "module", "executable", "launcher", "mpi_type", "mpi_library",
+            "jobsub", "reviewed_slurm_script_sha256",
+        )},
+        "target": values.get("target"),
+        "partition": resources.get("partition"),
+    }, sort_keys=True)
+
+
 class _ProjectVaspActions:
     def __init__(self, executor, *, facade=None):
         self.executor = executor
@@ -1104,6 +1122,7 @@ class _ProjectVaspActions:
             paths.add(task["remote_workdir"])
         outcomes = []
         page = tasks[offset:offset + limit]
+        environment_failures = {}
         reconcile, incomplete, reused = [], [], []
         failures = {"blocked", "block", "failed", "error", "uncertain", "unknown", ""}
         for task in page:
@@ -1118,6 +1137,7 @@ class _ProjectVaspActions:
                 values.pop(key, None)
             outcome = {"task_id": task["task_id"]}
             outcomes.append(outcome)
+            record = None
             try:
                 if mode == "adopt":
                     receipt = self.adopt(values)
@@ -1129,7 +1149,8 @@ class _ProjectVaspActions:
                     if receipt["status"] == "blocked" and failure_policy == "stop":
                         break
                     continue
-                _, record = hydrate_task(values)
+                hydrated, record = hydrate_task(values)
+                profile = _launch_profile(hydrated)
                 if record and record.get("submission_uncertain"):
                     outcome.update(
                         status="blocked", blockers=["submission_uncertain_reconcile_required"], next_action="reconcile",
@@ -1139,6 +1160,10 @@ class _ProjectVaspActions:
                     # it owns confirmed submission reuse and never needs a new prepare.
                     outcome["submission"] = self.facade["submit"](values)
                     outcome["status"] = outcome["submission"].get("status", "unknown")
+                elif profile in environment_failures:
+                    outcome.update(status="blocked", blockers=["prior_launcher_failure_in_batch"],
+                                   submission_attempted=False, next_action="verify_environment_before_followups",
+                                   environment_failure_task_id=environment_failures[profile])
                 else:
                     preparation = self.facade["prepare"](values)
                     outcome["preparation"] = preparation
@@ -1150,6 +1175,15 @@ class _ProjectVaspActions:
             except (OSError, TypeError, ValueError) as exc:
                 outcome.update(status="blocked", blockers=[str(exc) or "batch_item_failed"])
             reply = outcome.get("submission") or outcome
+            diagnosis = reply.get("failure_diagnosis") or (record or {}).get("failure_diagnosis") or {}
+            if (diagnosis.get("failure_domain") == "cluster_environment" and diagnosis.get("job_id")
+                    and diagnosis.get("job_id") in ((record or {}).get("job_ids") or [reply.get("job_id")])
+                    and any(item.get("code") in {
+                        "vasp_module_missing", "vasp_launcher_missing", "vasp_executable_missing",
+                        "vasp_mpi_library_missing", "vasp_dynamic_library_missing", "vasp_shared_library_missing",
+                    } for item in diagnosis.get("observations", []))):
+                environment_failures[_launch_profile((record or {}).get("context") or values)] = task["task_id"]
+                outcome["next_action"] = "verify_environment_before_followups"
             if reply.get("submission_reused"):
                 reused.append(task["task_id"])
             if (reply.get("persistence_status") == "failed" or reply.get("next_action") == "reconcile"
@@ -1345,7 +1379,7 @@ def _project_vasp_action_tools(actions):
         ),
         ToolSpec(
             "chem_compute_project_batch",
-            "Process tasks in supplied order. No implicit dependencies. Use submission_mode=adopt with job_id and input_hashes per task to verify and bind existing jobs without submitting. Repeat the same list with progress.next_offset for the next page. failure_policy=stop halts on failure.",
+            "Process tasks in supplied order. No implicit dependencies. Use submission_mode=adopt with job_id and input_hashes per task to verify and bind existing jobs without submitting. Repeat the same list with progress.next_offset for the next page. failure_policy=stop halts on failure. An observed launcher failure pauses unsubmitted rows with the same environment on this page. Check the environment before proceeding.",
             object_schema(
                 {
                     **common,

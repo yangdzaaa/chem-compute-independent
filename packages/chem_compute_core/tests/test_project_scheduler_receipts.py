@@ -123,6 +123,29 @@ def test_batch_stops_on_accepted_but_unsaved_submission(project):
     assert result["tasks"][0]["submission"]["job_id"] == "123"
 
 
+def test_batch_avoids_same_launcher_after_environment_failure(project):
+    _, args, _ = project
+    tasks = [{"task_id": key, "remote_workdir": args["remote_root"] + "/" + key} for key in ("Cu", "Ag", "Sn")]
+    tasks[2]["module"] = "different/module"
+    calls = []
+
+    def submit(values):
+        calls.append(values["task_id"])
+        if values["task_id"] == "Cu":
+            return {"status": "failed", "job_id": "101", "failure_diagnosis": {
+                "job_id": "101", "failure_domain": "cluster_environment",
+                "observations": [{"code": "vasp_dynamic_library_missing"}],
+            }}
+        return {"status": "submitted", "job_id": "103"}
+
+    batch = tool("batch", None, facade={"prepare": lambda _: {"status": "prepared"}, "submit": submit})
+    result = batch({**args, "execute": True, "tasks": tasks})
+    assert calls == ["Cu", "Sn"]
+    assert result["status"] == "partial"
+    assert result["tasks"][1]["environment_failure_task_id"] == "Cu"
+    assert result["tasks"][1]["submission_attempted"] is False
+
+
 def test_process_exit_during_nested_batch_reconciles_then_resumes(project, tmp_path):
     from chem_compute_ops.project_task_store import latest_task, project_task_call
 

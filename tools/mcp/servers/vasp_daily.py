@@ -758,8 +758,17 @@ def _render_resource_plan(nodes, request, result, arguments, *, plan_only):
                 f"#SBATCH --dependency={dependency}\n#SBATCH --kill-on-invalid-dep=yes\nset -euo pipefail\n",
                 1,
             )
-        if not module:
-            script = script.replace("module load __none__\n", "")
+        startup = (
+            'printf "CHEM_START node=%s launcher=%s executable=%s module=%s\\n" '
+            f'"${{SLURMD_NODENAME:-${{HOSTNAME:-unknown}}}}" {quote_linux(launcher_name)} '
+            f'{quote_linux(executable)} {quote_linux(module or "none")} >&2\n'
+        )
+        if module:
+            startup += (
+                f"module load {module} || "
+                "{ printf '%s\\n' 'vasp_module_missing' >&2; exit 97; }\n"
+            )
+        script = script.replace(f"module load {module or '__none__'}\n", startup)
         if resources.get("mem"):
             script = script.replace(
                 "set -euo pipefail\n", f"#SBATCH --mem={resources['mem']}\nset -euo pipefail\n", 1
@@ -793,13 +802,15 @@ def _render_resource_plan(nodes, request, result, arguments, *, plan_only):
                 else 'srun --ntasks="$ranks"' + (f" --mpi={quote_linux(mpi_type)}" if mpi_type else "")
             )
         checks = (
-            'printf "CHEM_START node=%s launcher=%s executable=%s module=%s\\n" '
-            f'"${{SLURMD_NODENAME:-${{HOSTNAME:-unknown}}}}" {quote_linux(launcher_name)} '
-            f'{quote_linux(executable)} {quote_linux(module or "none")} >&2\n'
             f"command -v {quote_linux(launcher_name)} >/dev/null || "
             "{ printf '%s\\n' 'vasp_launcher_missing' >&2; exit 97; }\n"
             f"command -v {quote_linux(executable)} >/dev/null || "
             "{ printf '%s\\n' 'vasp_executable_missing' >&2; exit 97; }\n"
+        )
+        mpi_setup += (
+            'printf "CHEM_RUNTIME mpi_type=%s ntasks=%s pmi_library=%s\\n" '
+            f'{quote_linux(mpi_type or "unspecified")} "${{SLURM_NTASKS:-unknown}}" '
+            '"${I_MPI_PMI_LIBRARY:-unspecified}" >&2\n'
         )
         script = script.replace(
             f"srun {executable}\n", f"{checks}{mpi_setup}{launcher} {executable}\n"

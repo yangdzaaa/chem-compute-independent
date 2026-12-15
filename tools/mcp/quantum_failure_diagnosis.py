@@ -20,6 +20,7 @@ _CLUSTER_ENVIRONMENT_FAILURES = {
     "vasp_executable_missing",
     "vasp_mpi_library_missing",
     "vasp_dynamic_library_missing",
+    "vasp_shared_library_missing",
 }
 
 _MISSING_LIBRARY = re.compile(
@@ -28,6 +29,10 @@ _MISSING_LIBRARY = re.compile(
 )
 _START = re.compile(
     r"^CHEM_START node=([\w.-]+) launcher=([\w.+/-]+) executable=([\w.+/-]+) module=([\w.+/-]+)$",
+    re.M,
+)
+_RUNTIME = re.compile(
+    r"^CHEM_RUNTIME mpi_type=([\w.-]+) ntasks=(\d+|unknown) pmi_library=([\w.+/ :\-]{1,512})$",
     re.M,
 )
 
@@ -156,10 +161,17 @@ def quantum_failure_diagnosis(
                 | {code for code, pattern in STDERR_ERROR_PATTERNS if pattern.search(text)}
             )
             if match := _MISSING_LIBRARY.search(text):
+                if "shared_library_missing" in markers:
+                    markers.remove("shared_library_missing")
                 markers.append("dynamic_library_missing")
                 startup["missing_library"] = match[1]
             if context := _START.search(text):
                 startup.update(dict(zip(("node", "launcher", "executable", "module"), context.groups(), strict=True)))
+            if re.search(r"^vasp_module_missing$", text, re.M) and "module_missing" not in markers:
+                markers.append("module_missing")
+            if runtime := _RUNTIME.search(text):
+                startup.update(mpi_type=runtime[1], ntasks=int(runtime[2]) if runtime[2].isdigit() else None,
+                               pmi_library=runtime[3] if runtime[3] != "unspecified" else None)
         else:
             from chem_compute_gaussian.toolkit import classify_error_text
 
