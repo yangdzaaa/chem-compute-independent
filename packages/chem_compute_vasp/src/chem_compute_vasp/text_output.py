@@ -39,7 +39,7 @@ _OUTCAR_TIMING_FIELDS = {
     "Elapsed time": "elapsed_seconds",
 }
 _VASP_FREQUENCY_MODE_RECORD = re.compile(
-    r"^\s*(\d+)\s+f\s*=\s*"
+    r"^\s*(\d+)\s+f(?P<imaginary>/i)?\s*=\s*"
     r"([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?)\s+THz\b"
     r"(.*)$",
     re.IGNORECASE,
@@ -290,19 +290,21 @@ def outcar_collector(
             if frequency_match:
                 try:
                     mode_index = int(frequency_match[1])
-                    frequency_thz = float(frequency_match[2])
+                    frequency_thz = float(frequency_match[3])
                 except ValueError:
                     mode_index = 0
                     frequency_thz = math.nan
                 if mode_index > 0 and math.isfinite(frequency_thz):
-                    cm_match = _VASP_FREQUENCY_CM_RECORD.search(frequency_match[3])
+                    cm_match = _VASP_FREQUENCY_CM_RECORD.search(frequency_match[4])
                     frequency_cm1 = (
                         float(cm_match[1])
                         if cm_match is not None
                         else frequency_thz * _THZ_TO_CM1
                     )
                     if math.isfinite(frequency_cm1):
-                        frequency_modes[mode_index] = frequency_cm1
+                        frequency_modes[mode_index] = (
+                            -abs(frequency_cm1) if frequency_match["imaginary"] else frequency_cm1
+                        )
             for energy in _OUTCAR_TOTAL_ENERGY_RECORD.finditer(line):
                 # The last record is authoritative even if it is empty or
                 # malformed: never retain an older energy or a numeric prefix.

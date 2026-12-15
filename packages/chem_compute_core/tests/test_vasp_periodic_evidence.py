@@ -1,0 +1,56 @@
+import pytest
+from _mcp_test_helpers import import_vasp_server, write_minimal_vasp_input_set
+
+
+def check(root, family, **options):
+    return import_vasp_server().vasp_task_family_check(
+        {"workdir": str(root), "task_family": family, **options}
+    )
+
+
+@pytest.mark.parametrize(("family", "tags"), [
+    ("cell_relax", "ISIF=3; IBRION=2; NSW=50"),
+    ("dimer", "IBRION=44; NSW=40"),
+    ("dft_u", "LDAU=T; LDAUL=2; LDAUU=4; LDAUJ=0"),
+    ("hse", "LHFCALC=T; HFSCREEN=0.2"),
+    ("implicit_solvent", "LSOL=T"),
+    ("constant_potential", "LSOL=T; EFERMI_REF=-4.6"),
+    ("electric_field", "IDIPOL=3; EFIELD=-0.1"),
+    ("optics", "LOPTICS=T"),
+    ("wannier90", "LWANNIER90=T"),
+    ("gw", "ALGO=GW0"),
+    ("bse", "ALGO=BSE"),
+])
+def test_method_requires_inputs_and_outputs(tmp_path, family, tags):
+    write_minimal_vasp_input_set(tmp_path)
+    assert check(tmp_path, family, mode="preflight")["blockers"]
+    (tmp_path / "INCAR").write_text("ENCUT=400\nEDIFF=1E-5\n" + tags + "\n")
+    assert not check(tmp_path, family, mode="preflight")["blockers"]
+    assert "method_outcar_missing" in check(tmp_path, family)["blockers"]
+
+
+def test_ts_handoff(tmp_path):
+    write_minimal_vasp_input_set(tmp_path)
+    (tmp_path / "INCAR").write_text("ENCUT=400\nEDIFF=1E-5\nIBRION=5\nNSW=1\n")
+    (tmp_path / "OUTCAR").write_text(
+        "1 f/i= 2 THz 66.7 cm-1 8.3 meV\n2 f = 3 THz 100 cm-1 12.4 meV\n"
+        "General timing and accounting informations for this job:\n"
+    )
+    options = dict(expected_frequency_modes=2, temperature_k=300)
+    result = check(tmp_path, "ts_frequency", **options)
+    assert not result["blockers"]
+    assert result["details"]["thermochemistry"]["excluded_imaginary_mode_indices"] == [1]
+    assert "unexpected_imaginary_mode_count" in check(tmp_path, "frequency", **options)["blockers"]
+    assert check(tmp_path, "ts_frequency", expected_frequency_modes=1)["blockers"]
+
+
+def test_ci_neb_and_aimd(tmp_path):
+    write_minimal_vasp_input_set(tmp_path)
+    (tmp_path / "INCAR").write_text("IMAGES=2\nIBRION=3\nPOTIM=-1\nNSW=-5\n")
+    for name in ("00", "01", "02"):
+        write_minimal_vasp_input_set(tmp_path / name)
+    blockers = check(tmp_path, "ci_neb")["blockers"]
+    assert {"ci_neb_requires_lclimb", "neb_image_count_or_sequence_mismatch",
+            "neb_image_incomplete_or_unconverged:01"}.issubset(blockers)
+    assert {"aimd_requires_ibrion_zero", "aimd_requires_positive_potim",
+            "aimd_requires_positive_nsw"}.issubset(check(tmp_path, "aimd")["blockers"])
