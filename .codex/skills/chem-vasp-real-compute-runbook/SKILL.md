@@ -241,6 +241,12 @@ failed
 
 Do not report `scientifically_successful` unless product evidence and claim gates exist and pass.
 
+## Check the executed input and first force frame
+
+For a Gamma-centered grid pass the explicit mesh and shift through preparation. Compare the generated and staged KPOINTS and inspect `trajectory_health.kpoints` in OUTCAR. When analyzing a relaxation use `receipt_detail="full"`, one-based `adsorbate_indices_1based` and an outward `surface_normal`. Request `include_force_reference=true` only for a same-frame comparison. A null reference leaves the comparison unresolved. Never substitute a later step. The mask uses VASP direct-coordinate flags. The force vectors are raw Cartesian eV/Å.
+
+Check the first and last SCF separately from NELM contact, count only complete ionic blocks, and retain restart segments. `parse_reused` records a verified snapshot cache hit. Set `reuse_parsed=false` for an independent reparse. Verify completeness of each source file before diagnosing input errors.
+
 ## Output Standard
 
 Report the requested operation, useful result, applicable checks, and remaining limitations. Do not demand every item below for a simple read or ordinary run. For controlled closeout, include:

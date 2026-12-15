@@ -37,6 +37,12 @@ Use default `assist` mode for daily work. Neither `assist` nor `reproducible` re
 
 For model-quality claims, assess leakage, independent validation, uncertainty, seed variation, subgroup error, and out-of-distribution behavior. Missing independent evaluation prevents a validated-performance claim; it does not prohibit exploratory training or scoring. MLIP-relaxed structures remain screening/input proposals until independently validated. Preserve `publication_ready=false` unless a separate product claim gate passes.
 
+## Compare against a DFT reference
+
+Use a full local score record and `trajectory_health.first_force_reference` from a matching project analysis. Supply them as `validation.frames[].ml` and `.dft` to `chem_compute_campaign_evidence_matrix`. Map each DFT atom to its zero-based ML index, specify groups in DFT order and declare position and near-zero force tolerances with units. Require matching cells, periodicity, masks and force basis. Keep near-zero vectors separate. Opposing net forces warrant retaining alternatives.
+
+For validation of discarded candidates, fix the candidate pool, validity rule, k and degeneracy tolerance first. Under `sampling="stratified_srswor"`, request `draw` with an integer seed and rejected_per_stratum. Save the selected IDs and probabilities before seeing DFT outcomes. Preserve failed runs. Missing rejected labels prevent a census claim. Keep parent rotations together across splits. Any group-specific reduction of decision weight needs held-out independent DFT labels and a declared error criterion.
+
 ## Preoptimization Handoff
 
 For a local adsorption screen use `mlip_runtime_profile(execution_site="local",live_probe=true)` to check weight digests. This does not load calculators. In `mlip_score_structure` or `mlip_relax_short` pass `threads`, `checkpoint=true` and, for large responses, `compact=true` (read `details_path` and verify `details_sha256`). Set `adsorption` with zero-based `adsorbate_indices`, optional `layers` from bottom to top, `surface_indices`, outward `normal`, `axis` and `site_A`. Supply project-specific `ranges` keyed by sorted element pair, such as Cu-O, as [lower,upper] in distance / ASE covalent radii sum. Per-index `pair_ranges` override the pair rule. Use reviewed force `limits` for normal, parallel, internal and slab (eV/Å) and torque_eV. Unspecified chemistry remains unverified. Use one molecule per rigid decomposition.

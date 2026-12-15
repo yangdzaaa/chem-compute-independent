@@ -159,6 +159,12 @@ observed reaction endpoint remains useful under its correct branch and label.
 - Before submitting costly runs, reconcile the declared method with the actual input bytes and record the initialization and restart-file strategy. Use the conditional startup review in [execution-authorization.md](references/execution-authorization.md); a clean input-parser report does not establish submission readiness.
 - Do not silently modify user files. Produce a proposed diff or a new draft and explain every material change.
 
+## Adsorption and magnetic controls
+
+Use explicit fragment and anchor maps. In `structure_adsorption_batch_preflight` a `fit_recheck` compares rigid and fitted coordinates in matching atom order. Retain rigid duplicates that separate after fitting. In `structure_build_reaction_complex` use `periodic_search` with project-specific fragment, image, surface and vacuum limits. Check coverage and fixed layers again after expansion. Geometric survival alone cannot establish binding.
+
+For endpoint alignment give `project_vasp_assess` a `scientific_spec.endpoint_alignment` with a verified atom map, stable substrate indices, normal and declared residual tolerance. Review dissociation, migration and spin states separately. Compare spin controls only after reviewing input hashes, NBANDS, numerical settings and execution differences. Distinguish missing mechanistic controls from evidence against a pathway.
+
 ## Remaining boundaries
 
 Do not distribute VASP, a license, or POTCAR data, bypass authentication/licensing/site controls, modify unrelated user work, cancel unestablished jobs, or invent calculation results. Use existing licensed installations and PAW data only within the user's authorized environment. Missing tools or access block the affected action, not all scientific preparation or analysis. When execution is unavailable or not authorized, produce a concrete handoff and state the actual missing tool, access, or permission; do not claim that this skill categorically forbids cluster operations.

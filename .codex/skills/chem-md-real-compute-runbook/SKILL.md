@@ -30,6 +30,10 @@ Use default `assist` mode for daily work. Neither `assist` nor `reproducible` re
 
 The current `md_analysis_energy_table` returns descriptive statistics with unverified units/sampling; `md_analysis_rdf_from_distances` returns an unnormalized raw histogram; `md_analysis_diffusion_from_msd` returns an estimate with source units, diffusion regime, PBC, correlation, uncertainty, and finite-size corrections unverified. None independently establishes statistical or scientific qualification. Record actual progress and collect useful outputs. Equilibration, effective sample size, uncertainty, replica agreement, finite-size/time-step sensitivity, and observable convergence determine what the outputs support. Missing statistical qualification limits the scientific conclusion; it does not prohibit an exploratory simulation or reading its results. Preserve `publication_ready=false` unless a separate product gate proves otherwise.
 
+## Reading short runs
+
+For XVG energy data give `md_analysis_energy_table` the file path and explicit column. Inspect `sampling_diagnostics`, the time span, unit labels, gaps and correlation. A 21-sample readback establishes readability only. For `md_analysis_diffusion_from_msd` supply dimensions, time and MSD units and the explicit lag interval. Verify unwrapping, drift and stability across fit windows before using an estimate. Keep thermodynamic and transport conclusions pending when uncertainty or equilibration is unresolved.
+
 ## Controlled Work Only
 
 Before controlled execution, require one persisted authority snapshot containing:
