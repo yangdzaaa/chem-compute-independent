@@ -1,0 +1,114 @@
+from pathlib import Path
+
+import pytest
+
+
+def case():
+    ids = [str(i) for i in range(6)]
+    matrix = dict(
+        samples=ids,
+        columns=[
+            dict(
+                site="metal",
+                orbital="s",
+                spin="combined",
+                metric=m,
+                unit="eV" if m.endswith("_ev") else "states",
+            )
+            for m in ["states", "center_ev", "width_ev", "near_fermi_states"]
+        ],
+        values=[[i, 0, 1, 2] for i in range(6)],
+        missing_reasons=[[None] * 4 for _ in ids],
+        provenance=[
+            dict(
+                id=k,
+                path=k + ".xml",
+                source_sha256=k * 64,
+                source_verified=True,
+                source_error=None,
+                fermi_ev=-2,
+                method=dict(ISPIN=1, ENCUT=450),
+                matrix_channel="unpolarized",
+                resolved_sites=[dict(site="metal", orbital="s", atoms=[1], species=["Cu"])],
+            )
+            for k in ids
+        ],
+        imputed=False,
+        method_compatibility_verified=False,
+        reference="E-E_F per sample",
+        normalization="cell or sum of selected atoms",
+        width="weighted standard deviation",
+        selections=[dict(site="metal", orbital="s", mapped=True)],
+        window_ev=[-1, 1],
+        near_fermi_ev=[-0.2, 0.2],
+    )
+    return dict(
+        operation="matrix_regression_v1",
+        feature_matrix=matrix,
+        labels=[
+            dict(
+                sample_id=k,
+                source_sha256=k * 64,
+                label=int(k) * 2,
+                material_id=k,
+                parent_id=k,
+                rotation_group=k,
+            )
+            for k in reversed(ids)
+        ],
+        target=dict(name="gap", source="experiment:v1", unit="eV"),
+        seed=7,
+        trees=5,
+        folds=2,
+    )
+
+
+def route(tmp_path, monkeypatch, request):
+    monkeypatch.syspath_prepend(
+        str(Path(__file__).resolve().parents[2] / "chem_compute_core/tests")
+    )
+    from _mcp_router_helpers import load_chem_mcp_server
+
+    return load_chem_mcp_server().chem_compute_call_tool(
+        dict(
+            server="ml-train",
+            tool="ml_train_evaluate_predictions",
+            arguments=dict(project_root=str(tmp_path), request=request),
+            execution_mode="assist",
+        )
+    )
+
+
+def test_alignment(tmp_path, monkeypatch):
+    result = route(tmp_path, monkeypatch, case())
+    assert result["result_status"] == "ok", result
+    assert [r["label"] for r in result["result"]["receipt"]["predictions"]] == list(range(0, 12, 2))
+
+
+@pytest.mark.parametrize(
+    "problem",
+    ["source", "missing", "order", "method", "unit", "label", "duplicate", "reference", "leak"],
+)
+def test_matrix_errors(problem, tmp_path, monkeypatch):
+    data = case()
+    m = data["feature_matrix"]
+    if problem == "source":
+        data["labels"][0]["source_sha256"] = "c" * 64
+    if problem == "missing":
+        m["values"][0][0] = None
+        m["missing_reasons"][0][0] = "site_map_missing"
+    if problem == "order":
+        m["provenance"].reverse()
+    if problem == "method":
+        m["provenance"][0]["method"]["ENCUT"] = 500
+    if problem == "unit":
+        m["columns"][0]["unit"] = "eV"
+    if problem == "label":
+        data["labels"].pop()
+    if problem == "duplicate":
+        m["provenance"][1]["source_sha256"] = data["labels"][-2]["source_sha256"] = "0" * 64
+    if problem == "reference":
+        m["reference"] = "vacuum"
+    if problem == "leak":
+        m["values"][1] = m["values"][0]
+    assert route(tmp_path, monkeypatch, data).get("result_status") != "ok"

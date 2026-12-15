@@ -24,6 +24,7 @@ from chem_compute_ml.input_objects import (
     MlInputObjectPreviewRequest,
     prepare_ml_input_object_preview,
 )
+from chem_compute_ml.matrix_regression import MatrixRegression, convert
 from chem_compute_ml.prediction_evaluation import (
     MlPredictionEvaluationRequest,
     build_ml_interval_calibration_evidence,
@@ -134,6 +135,7 @@ def tools() -> list[ToolSpec]:
                 "column, global material and parent IDs. Returns grouped CV and candidate predictions."
                 " For independent intervals set coverage and specify split=train/calibration/test,"
                 " rotation_group, element and species per row. verify_reload checks local skops roundtrip."
+                " matrix_regression_v1 accepts DOS feature_matrix and labels joined by sample_id and source_sha256."
             ),
             input_schema=_evaluation_schema(),
             handler=ml_train_evaluate_predictions,
@@ -269,10 +271,13 @@ def _preview_schema(*, evaluation: bool) -> JsonDict:
 
 def _evaluation_schema() -> JsonDict:
     schema = _artifact_scope_schema(_dataset_schema("request", MlPredictionEvaluationRequest))
-    regression = _dataset_schema("request", GroupedRegression)
-    schema["$defs"].update(regression["$defs"])
     props = schema["properties"]
-    props["request"] = {"oneOf": [props["request"], regression["properties"]["request"]]}
+    variants = [props["request"]]
+    for model in (GroupedRegression, MatrixRegression):
+        regression = _dataset_schema("request", model)
+        schema["$defs"].update(regression["$defs"])
+        variants.append(regression["properties"]["request"])
+    props["request"] = {"oneOf": variants}
     return schema
 
 
@@ -455,11 +460,19 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
         project = resolve_project_root(arguments["project_root"])
         scope = _artifact_read_scope(arguments)
         raw = arguments["request"]
-        if isinstance(raw, dict) and raw.get("operation") == "grouped_regression_v1":
+        if isinstance(raw, dict) and raw.get("operation") in (
+            "grouped_regression_v1",
+            "matrix_regression_v1",
+        ):
             if scope is not None:
                 raise ValueError("inline_regression_does_not_read_artifacts")
             try:
-                receipt = grouped_regression(raw)
+                operation = raw["operation"]
+                if operation == "matrix_regression_v1":
+                    batch, matrix = convert(raw)
+                    receipt = dict(grouped_regression(batch), matrix=matrix)
+                else:
+                    receipt = grouped_regression(raw)
             except ImportError as exc:
                 return _preview_result(
                     operation,
@@ -469,7 +482,7 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                     message=str(exc),
                 )
             return _preview_result(
-                "grouped_regression_v1",
+                operation,
                 mode,
                 receipt=receipt,
                 training_executed=True,
