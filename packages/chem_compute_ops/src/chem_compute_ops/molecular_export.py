@@ -68,6 +68,32 @@ def molecular_sheets(book, document):
             ],
             document["rows"],
         )
+        table(
+            "Progress",
+            [
+                "path",
+                "segment",
+                "termination",
+                "reason",
+                "energy_count",
+                "energy_trend_hartree",
+                "frequency_count",
+                "imaginary_count",
+                "scan_energy_count",
+                "scan_point",
+                "irc_forward_point",
+                "irc_reverse_point",
+                "irc_point",
+                "latest_complete_step",
+                "max_force_ratio_trend",
+                "max_gradient_ratio_trend",
+                "delta",
+                "partial_bytes",
+                "scientifically_qualified",
+                "io",
+            ],
+            ({**row, **row.get("progress", {})} for row in document["rows"]),
+        )
         pairs = []
         for row in document["rows"]:
             data = row.get("printed_electronic", {})

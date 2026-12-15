@@ -38,6 +38,7 @@ def advance(state, raw):
             electronic = ElectronicSummary()
             p = state["progress"] = {"termination": "pending"}
             state["start"] = offset
+            state.setdefault("starts", [0]).append(offset)
         offset += len(data)
         geometry.consume(line)
         lower = line.strip().lower()

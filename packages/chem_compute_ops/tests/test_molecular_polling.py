@@ -20,6 +20,8 @@ def poll(application):
             ProjectFileStore(root, evidence, durable_store=app.durable_store), readers=readers
         )
         spec = dict(path="run.log", engine=engine, level="SCF" if engine == "gaussian" else "FINAL")
+        if "segment_index" in opts:
+            spec["segment_index"] = opts.pop("segment_index")
         req = dict(operation="output_summaries", parameters=dict(sources=[spec], **opts))
         return service.execute(req)["result"]["rows"][0]
 
@@ -98,9 +100,25 @@ def test_verified_replay(poll, engine, head, step, end, restart):
     check("damaged_cache")
 
 
+def test_sealed_review_reused(poll):
+    path, run, _ = poll
+    original = "SCF Done: E(RHF) = -1.0\nNormal termination of Gaussian\n"
+    path.write_text(original + "--Link1--\nSCF Done: E(RHF) = -2.0\n")
+    assert run(segment_index=0)["io"]["final_review_bytes"] == len(original)
+    with path.open("a") as f:
+        f.write("SCF Done: E(RHF) = -3.0\n")
+    row = run(segment_index=0)
+    assert row["energy_hartree"] == -1 and row["io"]["review_reused"]
+    assert row["progress"]["segment"] == 1 and row["segment"] == 0
+    assert run()["status"] == "blocked"
+
+
 def test_orca_opt_final_and_ambiguous_sequence(poll):
     path, run, _ = poll
     text = """Program Version 6.1
+ With contributions from (in alphabetic order):
+ Developer : QM/MM, Optimizer
+ INPUT FILE
 FINAL SINGLE POINT ENERGY -1.0
 *** THE OPTIMIZATION HAS CONVERGED ***
 *** FINAL ENERGY EVALUATION AT THE STATIONARY POINT ***

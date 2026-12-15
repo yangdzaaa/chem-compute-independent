@@ -18,7 +18,7 @@ def stamp(stream):
 def snapshot(files, cache, reader, version, spec, refresh):
     path = spec["path"]
     key = identity(
-        [version, path, spec["engine"], spec["level"], spec.get("segment_index"), "poll.v1"]
+        [version, path, spec["engine"], spec["level"], spec.get("segment_index"), "poll.v2"]
     )
     target = cache / (key + ".json")
     old = {}
@@ -100,6 +100,7 @@ def snapshot(files, cache, reader, version, spec, refresh):
                     raise ValueError("segment_index_out_of_range")
                 if Path(path).suffix.lower() in {".hess", ".fchk", ".fch"}:
                     raise ValueError("text_output_required")
+                stop = size
                 if selected is None or selected == p["segment"]:
                     if pending.strip():
                         raise ValueError("partial_line_pending")
@@ -109,13 +110,20 @@ def snapshot(files, cache, reader, version, spec, refresh):
                     selected = None
                 else:
                     row["progress_scope"] = "latest_segment_only"
-                    stream.seek(0)
-                raw = stream.read(size - stream.tell())
-                io["read_bytes"] += len(raw)
-                io["final_review_bytes"] = len(raw)
-                result = reader(path, raw, segment_index=selected, summary_level=spec["level"])
-                if selected is None:
-                    result["segment"] = p["segment"]
+                    starts = state["starts"]
+                    stream.seek(starts[selected])
+                    stop = starts[selected + 1]
+                window = [stream.tell(), stop]
+                if state.get("review_window") == window:
+                    result = state["review"]
+                    io["review_reused"] = True
+                else:
+                    raw = stream.read(stop - stream.tell())
+                    io["read_bytes"] += len(raw)
+                    io["final_review_bytes"] = len(raw)
+                    result = reader(path, raw, summary_level=spec["level"])
+                    result["segment"] = p["segment"] if selected is None else selected
+                    state.update(review_window=window, review=result)
                 row.update(result, status="available")
             except (ValueError, IndexError, OverflowError) as exc:
                 row["reason"] = str(exc)

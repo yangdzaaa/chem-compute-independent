@@ -17,6 +17,8 @@ def advance(state, raw):
         ):
             p = state["progress"] = dict(segment=p["segment"] + 1, termination="pending")
             state["start"] = offset
+            state.setdefault("starts", [0]).append(offset)
+            state.pop("frequencies", None)
             state.pop("table", None)
         if version:
             state["version_seen"] = True

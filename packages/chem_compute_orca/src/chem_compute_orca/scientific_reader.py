@@ -12,9 +12,10 @@ from chem_compute_orca.results import (
     current_segment,
     printed_electronic,
     printed_vibrations,
+    without_credits,
 )
 
-VERSION = "orca.scientific-reader.v7"
+VERSION = "orca.scientific-reader.v8"
 
 
 def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, irc_role=None, fragment_energy=False, summary_level=None, progress_state=None) -> dict[str, Any]:
@@ -46,6 +47,7 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
             raise ValueError("unsupported_orca_total")
         if summary_level!="FINAL" and summary_level not in route.upper().split():
             raise ValueError("orca_method_not_confirmed")
+        segment = without_credits(segment)
         stationary = "FINAL ENERGY EVALUATION AT THE STATIONARY POINT"
         converged = "THE OPTIMIZATION HAS CONVERGED"
         done = "OPTIMIZATION RUN DONE"
@@ -74,7 +76,7 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
     if read["status"] != "ok":
         raise ValueError("orca_scientific_data_unavailable:" + str(read.get("reason")))
     data = read["data"]
-    if re.search(r"\bQM/?MM\b",segment,re.I):
+    if re.search(r"\bQM/?MM\b",without_credits(segment),re.I):
         data["energy_scope"] = "qmmm"
     data["printed_electronic"] = printed_electronic(segment)
     # Printed IR mode identities override no other scientific quantity.
