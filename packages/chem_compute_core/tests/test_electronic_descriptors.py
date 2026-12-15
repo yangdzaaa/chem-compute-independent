@@ -280,6 +280,18 @@ def check_dataset(tmp_path, module, options):
     assert dataset["rows"][1]["metal.ddec_net"] == 0.2
     rows, _ = _read_csv_rows(dataset["csv"].encode())
     assert _numeric(rows[0]["metal.bader_net"]) == 0.5
+    for i in ("1", "2"):
+        sub = tmp_path / i
+        pos = (sub / "CONTCAR").read_text()
+        (sub / "ELFCAR").write_text(pos + "\n1 1 2\n0.2 0.6\n")
+        (sub / "CHGDIFF").write_text(pos + "\n1 1 4\n-1 -1 1 1\n")
+    config["components"] += ["elf", "chgdiff", "occupied"]
+    extended = analyze()["dataset"]
+    assert extended["rows"][0]["metal.elf"] == pytest.approx(0.2)
+    assert extended["rows"][1]["metal.chgdiff"] == pytest.approx(1 / 64)
+    assert extended["rows"][0]["dos.metal.s.combined.occupied_states"] == pytest.approx(1)
+    assert extended["sources"]["1"]["elf"]["grid"] == [1, 1, 2]
+    config["components"] = config["components"][:3]
     (tmp_path / "1" / "ACF.dat").write_text("1 2 2 2 6.5 0 0\n2 0 0 0 7.5 0 0\n")
     partial = analyze()
     assert partial["status"] == "partial"

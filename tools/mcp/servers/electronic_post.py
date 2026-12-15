@@ -197,7 +197,7 @@ def dataset_schema():
             "components": {
                 "type": "array",
                 "uniqueItems": True,
-                "items": {"type": "string", "enum": ["locpot", "bader", "ddec", "moments", "cohp"]},
+                "items": {"type": "string", "enum": ["locpot", "bader", "ddec", "moments", "cohp","coop","elf","chgdiff","occupied"]},
             },
             "windows": object_schema({"lower": window, "upper": window}, ["lower", "upper"]),
             "max_range_ev": {"type": "number", "minimum": 0},
