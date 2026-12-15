@@ -47,6 +47,53 @@ def test_vasp_reuse_requires_current_bytes_options_and_intact_parse(tmp_path, mo
     assert len(calls) == 5
 
 
+def test_project_vasp_disk_full_retains_observations_and_guidance_on_cache_hit(
+    tmp_path, monkeypatch
+):
+    parse = load_mcp_module("mcp_vasp_parse")
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    monkeypatch.setattr(load_mcp_module("project_tasks"), "latest_task", lambda _: None)
+    (tmp_path / "OUTCAR").write_text("test output")
+    (tmp_path / "CONTCAR").write_text("truncated")
+    (tmp_path / "vasp.err").write_text("No space left on device")
+    calls = []
+
+    def delegate(**kw):
+        calls.append(kw["tool"])
+        return {"call_status": "ok", "result": {
+            "status": "ok",
+            "failure_class": "disk_full",
+            "suggested_next_action": "check disk space and checkpoint integrity",
+            "stderr_summary": {"markers": ["disk_full"], "tail": ["private stderr"]},
+            "contcar_summary": None,
+            "outcar_summary": {"completed": False, "latest_force_block_complete": False},
+            "trajectory_health": {"complete_steps": 3, "latest_frame_confirmed": False,
+                                  "last_scf_converged_step": 2},
+        }}
+
+    for reused in (False, True):
+        result = parse._project_facade_vasp_parse_local_outputs(
+            {}, project_root=tmp_path, task_id="full", workdir=tmp_path, output_dir=tmp_path,
+            backend="local", execute_requested=True, delegate=delegate,
+        )
+        assert result["parse_reused"] is reused
+        assert "vasp_runtime_error" in result["scientific_warnings"]
+        assert "vasp_output_incomplete" in result["scientific_warnings"]
+        assert "vasp_final_structure_observed" not in result["analysis_result"]["observations"]
+        assert not result.get("visualization_structures")
+        summary = result["analysis_result"]["diagnostic_summary"]
+        assert summary["stderr_markers"] == ["disk_full"]
+        assert summary["last_scf_converged_step"] == 2
+        assert summary["endpoint_scf_converged"] is None
+        assert summary["nonconverged_steps"] is None
+        assert summary["contcar_status"] == "unparsed"
+        assert "private stderr" not in str(result)
+        assert result["analysis_feedback"]["next_steps"][0] == "check disk space and checkpoint integrity"
+        assert result["analysis_feedback"]["recovery_tool"]["tool"] == "vasp_recovery_advice"
+        assert result["can_promote_to_success"] is False
+    assert calls == ["vasp_diagnose_convergence"]
+
+
 def test_compute_router_project_vasp_analyze_parses_local_outputs_and_returns_feedback(
     monkeypatch,
     tmp_path: Path,
@@ -67,7 +114,8 @@ def test_compute_router_project_vasp_analyze_parses_local_outputs_and_returns_fe
             payload = {
                 "status": "ok",
                 "failure_class": "converged",
-                "trajectory_health": {"endpoint_scf_converged":True, "segments":[{"nonconverged_steps":3}]},
+                "trajectory_health": {"complete_steps": 5, "endpoint_scf_converged": True,
+                                      "segments": [{"nonconverged_steps": 2}, {"nonconverged_steps": 1}]},
                 "convergence": {"status": "converged", "mode": "ionic"},
                 "outcar_summary": {
                     "completed": True,
@@ -75,6 +123,7 @@ def test_compute_router_project_vasp_analyze_parses_local_outputs_and_returns_fe
                     "nelm_reached": False,
                     "error_markers": [],
                     "max_force_ev_per_ang": 0.021,
+                    "active_max_force_ev_per_ang": 0.011,
                     "total_energy_ev": -123.45,
                 },
                 "oszicar_summary": {"last_free_energy": -123.45, "ionic_step_count": 3},
@@ -120,6 +169,11 @@ def test_compute_router_project_vasp_analyze_parses_local_outputs_and_returns_fe
     assert len(delegated_calls) == 1
     assert result["analysis_result"]["trajectory_health"]["endpoint_scf_converged"]
     assert "vasp_earlier_electronic_nonconvergence" in result["analysis_result"]["scientific_warnings"]
+    assert "vasp_earlier_electronic_nonconvergence" in result["scientific_warnings"]
+    summary = result["analysis_result"]["diagnostic_summary"]
+    assert summary["nonconverged_steps"] == 3 and summary["complete_steps"] == 5
+    assert summary["endpoint_scf_converged"] is True
+    assert summary["active_max_force_ev_per_ang"] == 0.011
     assert delegated_calls[0]["arguments"]["workdir"] != str(output_dir.resolve())
     assert set(result["output_identity"]) == {"OUTCAR", "OSZICAR", "CONTCAR"}
     stage = mcp_server.stage_response_projection(result)
@@ -141,6 +195,10 @@ def test_compute_router_project_vasp_dos_is_hash_bound_and_nonblocking(
     xml = output_dir / "vasprun.xml"
     xml.write_text("<modeling/>")
     calls = []
+    monkeypatch.setattr(
+        load_mcp_module("mcp_vasp_parse"), "file_sha256",
+        lambda _: pytest.fail("DOS should reuse verified snapshot digest"),
+    )
 
     def delegate(**kwargs):
         calls.append(kwargs)
@@ -410,6 +468,11 @@ def test_compute_router_project_vasp_read_only_collect_returns_observation(
     remote_workdir = f"{remote_root}/assist-collect"
     output_bytes = b"OUTCAR collect fixture"
     output_sha256 = hashlib.sha256(output_bytes).hexdigest()
+    monkeypatch.setattr(
+        load_mcp_module("mcp_vasp_collection"), "file_sha256",
+        lambda _: pytest.fail("duplicate unguarded file read before verified readback"),
+        raising=False,
+    )
 
     monkeypatch.setattr(
         load_mcp_module('mcp_project_analysis'),
@@ -752,6 +815,28 @@ def test_compute_router_project_vasp_readback_drift_blocks_observation_and_parse
     assert result["status"] == "blocked"
     assert "vasp_artifact_hash_mismatch" in result["blockers"]
     assert "collection_observation" not in result["vasp_collection"]
+
+
+def test_vasp_transfer_rejects_changed_remote_source_even_if_current_bytes_match(tmp_path):
+    module = load_mcp_module("mcp_vasp_collection")
+    hashes = iter(hashlib.sha256(data).hexdigest() for data in (b"before", b"after"))
+
+    def download(arguments):
+        Path(arguments["local_path"]).write_bytes(b"after")
+        return {"status": "completed"}
+
+    observed = module._project_facade_collect_vasp_read_only_outputs(
+        arguments={"target": "fixture", "remote_root": "/validation"},
+        project_root=tmp_path,
+        local_dir=tmp_path / "replay",
+        remote_workdir="/validation/test",
+        expected_artifacts=["vasprun.xml"],
+        checksum_tool=lambda _: {"status": "completed", "stdout": next(hashes)},
+        download=download,
+        resolve_source=lambda target, path, **kw: {"status": "completed", "path": path},
+    )
+    assert observed["result"]["blockers"] == ["vasp_artifact_source_changed:vasprun.xml"]
+    assert not observed["result"]["artifacts"]
 
 
 def test_compute_router_project_vasp_assist_requires_explicit_artifact_names(

@@ -80,7 +80,11 @@ def _diagnose_snapshot(delegate, options, identity, project_root, task_id):
             data = {k: result[k] for k in (
                 "status", "outcar_summary", "oszicar_summary", "contcar_summary", "convergence",
                 "failure_class", "trajectory_health", "output_trends", "iteration_limits",
+                "suggested_next_action",
             ) if k in result}
+            # Retain classified runtime evidence without caching user stderr text.
+            if result.get("stderr_summary"):
+                data["stderr_summary"] = {"markers": result["stderr_summary"].get("markers")}
             temporary = None
             try:
                 payload = {"key": key, "diagnosis": data, "digest": _digest([key, data])}
@@ -133,6 +137,9 @@ def _project_facade_vasp_parse_local_outputs(arguments: JsonDict, *, project_roo
                 not _project_facade_delegated_blocked(result)
                 and geometry.is_file()
                 and 0 < geometry.stat().st_size <= 2_000_000
+                and result.get("analysis_result", {}).get("diagnostic_summary", {}).get(
+                    "contcar_status"
+                ) != "unparsed"
             ):
                 result["visualization_structures"] = [
                     {
@@ -378,11 +385,12 @@ def _project_facade_vasp_parse_snapshot(arguments: JsonDict, *, project_root: Pa
         result,
         oszicar=oszicar,
         output_dir=output_dir,
+        collected=collection is not None,
     )
     if arguments.get("analysis_kind") == "dos":
         analysis_result["analysis_kind"] = "dos"
         xml = output_dir / "vasprun.xml"
-        digest = next(
+        digest = (identity or {}).get("vasprun.xml", {}).get("sha256") or next(
             (
                 item.get("local_sha256")
                 for item in (collection or {}).get("artifacts", [])
@@ -416,6 +424,7 @@ def _project_facade_vasp_parse_snapshot(arguments: JsonDict, *, project_root: Pa
                 if code
                 not in {
                     "vasp_contcar_missing",
+                    "vasp_contcar_not_collected",
                     "vasp_force_missing",
                     "vasp_energy_missing",
                     "vasp_output_missing",
@@ -458,7 +467,7 @@ def _project_facade_vasp_parse_snapshot(arguments: JsonDict, *, project_root: Pa
             if internal_authorization.get("mode") == "project_lease"
             else "internal_authorization"
         ] = internal_authorization
-    return _project_facade_projection(
+    projected = _project_facade_projection(
         action="analyze",
         project_root=project_root,
         task_id=task_id,
@@ -470,6 +479,52 @@ def _project_facade_vasp_parse_snapshot(arguments: JsonDict, *, project_root: Pa
         execute_requested=execute_requested,
         extra=extra,
     )
+    # The shared projection only recognizes cross-engine warning codes.
+    projected["scientific_warnings"] = sorted(
+        set(projected["scientific_warnings"]).union(scientific_warnings)
+    )
+    return projected
+
+
+def _diagnostic_summary(diagnosis, outcar, health, files):
+    """Preserve final and historical evidence when the full frame arrays are omitted."""
+    segments = health.get("segments") or []
+
+    def total(field):
+        values = [segment.get(field) for segment in segments]
+        return sum(values) if values and all(type(v) is int for v in values) else None
+
+    contcar = diagnosis.get("contcar_summary")
+    if not files["CONTCAR"]:
+        structure = "not_in_snapshot"
+    elif "contcar_summary" not in diagnosis:
+        structure = "not_evaluated"
+    elif not contcar or contcar.get("valid") is False:
+        structure = "unparsed"
+    else:
+        structure = "parsed"
+    force_trend = (diagnosis.get("output_trends") or {}).get("force_trend") or {}
+    return {
+        "outcar_completed": outcar.get("completed"),
+        "outcar_error_markers": outcar.get("error_markers"),
+        "stderr_markers": (diagnosis.get("stderr_summary") or {}).get("markers"),
+        "contcar_status": structure,
+        "complete_steps": health.get("complete_steps", outcar.get("complete_force_blocks")),
+        "latest_frame_confirmed": health.get("latest_frame_confirmed"),
+        "last_scf_converged_step": health.get("last_scf_converged_step"),
+        "endpoint_scf_converged": health.get("endpoint_scf_converged"),
+        "nonconverged_steps": total("nonconverged_steps"),
+        "unknown_scf_steps": total("unknown_scf_steps"),
+        "total_scf_iterations": total("total_scf_iterations"),
+        "nelm_limit_contacts": (diagnosis.get("iteration_limits") or {}).get("nelm_limit_contacts"),
+        "active_max_force_ev_per_ang": outcar.get("active_max_force_ev_per_ang"),
+        "active_max_force_atom_1based": outcar.get("active_max_force_atom_1based"),
+        "force_scope": outcar.get("force_scope"),
+        "force_trend": force_trend.get("label"),
+        "force_trend_basis": force_trend.get("source_field"),
+        "endpoint_force_below_negative_ediffg": health.get("endpoint_force_below_negative_ediffg"),
+        "kpoints_status": (health.get("kpoints") or {}).get("status"),
+    }
 
 
 def _project_facade_vasp_analysis_result(
@@ -477,6 +532,7 @@ def _project_facade_vasp_analysis_result(
     *,
     oszicar: JsonDict,
     output_dir: Path,
+    collected: bool = False,
 ) -> tuple[JsonDict, list[str]]:
     outcar = (
         diagnosis.get("outcar_summary") if isinstance(diagnosis.get("outcar_summary"), dict) else {}
@@ -492,13 +548,17 @@ def _project_facade_vasp_analysis_result(
     if energy is None:
         energy = oszicar.get("last_free_energy")
     max_force = outcar.get("max_force_ev_per_ang")
+    health = diagnosis.get("trajectory_health") or {}
+    summary = _diagnostic_summary(diagnosis, outcar, health, files)
     warnings: list[str] = []
     if not files["OUTCAR"] and not files["OSZICAR"]:
         warnings.append("vasp_output_missing")
     if not files["CONTCAR"]:
-        warnings.append("vasp_contcar_missing")
+        warnings.append("vasp_contcar_not_collected" if collected else "vasp_contcar_missing")
+    elif summary["contcar_status"] == "unparsed":
+        warnings.append("vasp_contcar_unparsed")
     if not files["vasprun.xml"]:
-        warnings.append("vasp_vasprun_missing")
+        warnings.append("vasp_vasprun_not_collected" if collected else "vasp_vasprun_missing")
     if energy is None:
         warnings.append("vasp_energy_missing")
     if max_force is None:
@@ -508,7 +568,6 @@ def _project_facade_vasp_analysis_result(
         or diagnosis.get("failure_class") == "completed_without_required_accuracy"
     ):
         warnings.append("vasp_not_converged")
-    health = diagnosis.get("trajectory_health") or {}
     if health.get("endpoint_scf_converged") is False:
         warnings.append("vasp_electronic_not_converged")
     elif any(s.get("nonconverged_steps") for s in health.get("segments", [])):
@@ -517,8 +576,12 @@ def _project_facade_vasp_analysis_result(
         warnings.append("vasp_nelm_reached")
     if health.get("kpoints", {}).get("status") == "mismatch":
         warnings.append("vasp_kpoints_mismatch")
-    if outcar.get("error_markers"):
+    if outcar.get("error_markers") or summary["stderr_markers"]:
         warnings.append("vasp_runtime_error")
+    if outcar.get("truncated") or (
+        outcar.get("latest_force_block_complete") is False and summary["complete_steps"]
+    ):
+        warnings.append("vasp_output_incomplete")
     observations: list[str] = []
     if energy is not None:
         observations.append(f"vasp_energy_ev:{energy}")
@@ -526,7 +589,7 @@ def _project_facade_vasp_analysis_result(
         observations.append(f"vasp_max_force_ev_per_ang:{max_force}")
     if convergence.get("status"):
         observations.append(f"vasp_convergence:{convergence['status']}")
-    if files["CONTCAR"]:
+    if summary["contcar_status"] == "parsed":
         observations.append("vasp_final_structure_observed")
     return (
         {
@@ -534,6 +597,8 @@ def _project_facade_vasp_analysis_result(
             "max_force_ev_per_ang": max_force,
             "convergence": convergence,
             "failure_class": diagnosis.get("failure_class"),
+            "suggested_next_action": diagnosis.get("suggested_next_action"),
+            "diagnostic_summary": summary,
             "trajectory_health": diagnosis.get("trajectory_health"),
             "output_trends": diagnosis.get("output_trends"),
             "iteration_limits": diagnosis.get("iteration_limits"),
@@ -558,6 +623,11 @@ def _project_facade_vasp_analysis_feedback(
         if isinstance(analysis_result.get("convergence"), dict)
         else {}
     )
+    action = analysis_result.get("suggested_next_action")
+    recovery = analysis_result.get("failure_class") in {
+        "disk_full", "stderr_runtime_error", "runtime_error_marker",
+        "electronic_nonconvergence", "completed_without_required_accuracy",
+    }
     return {
         "status": "observed" if not scientific_warnings else "review",
         "observations": list(analysis_result.get("observations") or []),
@@ -575,10 +645,16 @@ def _project_facade_vasp_analysis_feedback(
             )
         ),
         "next_steps": [
+            *([action] if action else []),
             "核对任务类型、交换相关方法、结构和参考态",
             "检查 OUTCAR/OSZICAR/CONTCAR/vasprun.xml 是否完整并复核收敛证据",
             "需要文章或正式证据时再进入严格结果资格和 claim 流程",
         ],
+        **({"recovery_tool": {
+            "server": "vasp", "tool": "vasp_recovery_advice",
+            "required_arguments": ["workdir"],
+            "scope": "local original outputs and checkpoints; no automatic restart",
+        }} if recovery else {}),
         "convergence_status": convergence.get("status"),
         "can_promote_to_success": False,
         "publication_ready": False,

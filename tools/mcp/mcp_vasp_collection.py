@@ -13,7 +13,6 @@ from mcp_collection_files import (
     _project_facade_readback_file_facts,
     _project_reuse_collected_file,
 )
-from mcp_operation_values import file_sha256 as file_sha256
 from mcp_operation_values import invalid_remote_artifact_pattern as invalid_remote_artifact_pattern
 from mcp_operation_values import normalize_remote_target as normalize_remote_target
 from mcp_operation_values import optional_string as optional_string
@@ -355,7 +354,6 @@ def _project_facade_collect_vasp_read_only_outputs(*, arguments: JsonDict, proje
         )
         checksum_parts = str(checksum.get("stdout") or "").strip().split()
         remote_sha256 = checksum_parts[0].lower() if checksum_parts else None
-        local_sha256 = file_sha256(local_path)
         if (
             checksum.get("status") not in {"completed", "ok"}
             or remote_sha256 is None
@@ -363,16 +361,18 @@ def _project_facade_collect_vasp_read_only_outputs(*, arguments: JsonDict, proje
         ):
             blockers.append(f"vasp_artifact_hash_read_failed:{name}")
             continue
-        if remote_sha256 != local_sha256.lower():
-            blockers.append(f"vasp_artifact_hash_mismatch:{name}")
+        if resume and remote_sha256 != resume["expected_sha256"]:
+            blockers.append(f"vasp_artifact_source_changed:{name}")
             continue
         try:
+            # The guarded readback checks file identity around the stream and
+            # computes both facts. A second plain hash would reread the same bytes.
             byte_size, readback_sha256 = _project_facade_readback_file_facts(local_path)
         except (OSError, ValueError):
             blockers.append(f"vasp_artifact_readback_failed:{name}")
             continue
         if readback_sha256 != remote_sha256:
-            blockers.append(f"vasp_artifact_readback_hash_mismatch:{name}")
+            blockers.append(f"vasp_artifact_hash_mismatch:{name}")
             continue
         transfer_artifacts = transfer.get("artifacts")
         transfer_size = (
