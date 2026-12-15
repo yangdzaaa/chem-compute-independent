@@ -138,6 +138,49 @@ def _fragments(sample, atoms, index):
     return files
 
 
+def _shell(md, frame, center, radius):
+    if (
+        type(radius) not in (float, int)
+        or not np.isfinite(radius)
+        or radius <= 0
+        or not hasattr(frame, "whole_xyz_nm")
+    ):
+        raise ValueError("positive_radius_and_whole_coordinates_required")
+    atoms = Atoms(
+        md.symbols, positions=np.asarray(frame.whole_xyz_nm) * 10, cell=frame.cell() * 10, pbc=True
+    )
+    origin = md.particle_ids.index(center)
+    keep = set(md.surface)
+    seen = set(keep)
+    for group in md.result.molecules:
+        ids = group.atom_indices
+        if (
+            seen.intersection(ids)
+            or len(set(ids)) != len(ids)
+            or min(ids) < 0
+            or max(ids) >= len(atoms)
+        ):
+            raise ValueError("invalid_molecule_membership")
+        seen.update(ids)
+        vectors = atoms.get_distances(origin, ids, mic=True, vector=True)
+        distances = np.linalg.norm(vectors, axis=1)
+        closest = int(distances.argmin())
+        if distances[closest] <= radius:
+            shift = atoms.positions[origin] + vectors[closest] - atoms.positions[ids[closest]]
+            atoms.positions[ids] += shift
+            keep.update(ids)
+    if len(seen) != len(atoms):
+        raise ValueError("complete_solvent_partition_required")
+    output = StringIO()
+    write(output, atoms[sorted(keep)], format="vasp", sort=False)
+    return dict(
+        poscar=output.getvalue(),
+        particle_ids=[md.particle_ids[j] for j in sorted(keep)],
+        radius_angstrom=radius,
+        geometry_only=True,
+    )
+
+
 def select_snapshot(data):
     if isinstance(data, dict) and "md_analysis" in data:
         from .md_profile import checked_runs, snapshot_input
@@ -153,6 +196,20 @@ def select_snapshot(data):
         md = runs[i]
         selected = _render(*samples[i], mode)
         frame = md.result.snapshots[md.result.time_ps.index(selected["time_ps"])]
+        selected["unique_geometry_count"] = len(
+            {
+                hashlib.sha256(np.round(np.vstack([f.cell(), f.xyz_nm]), 9).tobytes()).digest()
+                for run in runs
+                for f in run.result.snapshots
+            }
+        )
+        if "shell_radius_angstrom" in data:
+            groups = [m.atom_indices for m in md.result.molecules]
+            if not groups or any(
+                [m.atom_indices for m in run.result.molecules] != groups for run in runs
+            ):
+                raise ValueError("common_molecule_partition_required")
+            selected["shell"] = _shell(md, frame, selected["center"], data["shell_radius_angstrom"])
         source["selected_frame"] = frame.model_dump(exclude={"xyz_nm", "whole_xyz_nm"})
         if len(runs) > 1:
             source["selected_replica_index"] = i

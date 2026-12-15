@@ -7,7 +7,8 @@ from typing import Annotated, Literal
 
 import numpy as np
 from ase.data import atomic_numbers
-from pydantic import ConfigDict, Field
+from pydantic import ConfigDict, Field, PrivateAttr
+from scipy.signal import correlate
 
 from .kinetic_handoff import Input, Name
 
@@ -58,6 +59,25 @@ class Profile(Input):
     block_sem_mol_L: list[float]
 
 
+class Molecule(Input):
+    model_config = ConfigDict(extra="ignore")
+    atom_indices: Indices
+
+
+def _correlation(series):
+    """Positive-lag truncation diagnostic, never proof of independent blocks."""
+    x = series - series.mean()
+    n = len(x)
+    if n < 4 or np.ptp(series) == 0:
+        return {"effective_frames": None, "reason": "constant_or_short_trace"}
+    c = correlate(x, x, mode="full", method="auto")[n - 1 :]
+    rho = c[1:] / c[0]
+    positive = np.flatnonzero(rho <= 0)
+    stop = int(positive[0]) if len(positive) else len(rho)
+    g = 1 + 2 * float(rho[:stop].sum())
+    return {"effective_frames": n / g, "lag_one": float(rho[0]), "statistical_inefficiency": g}
+
+
 class Result(Input):
     model_config = ConfigDict(extra="ignore")
     status: Literal["ok"]
@@ -75,9 +95,12 @@ class Result(Input):
     N: Profile
     readiness: dict = Field(default_factory=dict)
     blockers: list = Field(default_factory=list)
+    molecules: list[Molecule] = Field(default_factory=list)
+    precision: dict = Field(default_factory=dict)
 
 
 class Analysis(Input):
+    _correlation: dict = PrivateAttr(default_factory=dict)
     result: Result
     paths: list[Name] = Field(min_length=1)
     topology: Name
@@ -242,6 +265,9 @@ class Analysis(Input):
             )
         blocks = np.array(densities).reshape(r.blocks, -1, 2, len(edges) - 1).mean(1) / 0.602214076
         for i, p in enumerate((r.C, r.N)):
+            self._correlation[("C", "N")[i]] = [
+                _correlation(x) for x in np.asarray(densities)[:, i, :].T
+            ]
             if not np.allclose(blocks[:, i], p.block_means_mol_L, rtol=1e-8, atol=1e-12):
                 raise ValueError("snapshot_density_mismatch")
 
@@ -257,6 +283,8 @@ class Analysis(Input):
             "time_range_ps": [r.time_ps[0], r.time_ps[-1]],
             "weighting": "uniform_frames",
             "snapshot_checked": bool(r.snapshots),
+            "correlation": self._correlation,
+            "precision": r.precision,
         }
 
 
@@ -375,7 +403,7 @@ def snapshot_input(data, md):
         md.particle_ids[i] for i in md.surface
     ]:
         raise ValueError("surface_center_and_complete_extract_required")
-    args = {k: v for k, v in data.items() if k != "md_analysis"}
+    args = {k: v for k, v in data.items() if k not in {"md_analysis", "shell_radius_angstrom"}}
     frames = [
         dict(
             time_ps=f.time_ps,
