@@ -85,6 +85,8 @@ def _daily_scheduler(
         "status": status,
         "identity": identity,
         "scheduler_state": row.get("raw_state"),
+        "dependency_status": current.get("dependency_status") if identity == "matched" else None,
+        "dependency": current.get("dependency") if identity == "matched" else None,
         "scheduler_terminal_confirmed": status != "unknown"
         and row.get("terminal_confirmed") is True,
         "resources": {k: v for k, v in resources.items() if v is not None}
@@ -143,6 +145,8 @@ def daily_job_summary(snapshot: JsonDict, job_id: str, workdir: str) -> JsonDict
             )
         return _daily_advice(summary)
     task = dict(tasks[0])
+    for name, exclusion in (task.get("excluded_outputs") or {}).items():
+        summary["warnings"].append(f"{exclusion.get('failure_class', 'excluded')}:{name}")
     if task.get("resolved_workdir") != workdir:
         summary["anomalies"].append("progress_directory_mismatch")
         return _daily_advice(summary)

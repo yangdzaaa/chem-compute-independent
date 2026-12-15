@@ -123,7 +123,7 @@ def _mcp_discovery_view(
     server: str,
     mode: ExecutionMode,
     stage: str | None,
-    requested_tool: str | None,
+    requested_tool: str | tuple[str, ...] | None,
     detail: str,
     catalog: Callable,
 ) -> _MCPDiscoveryView:
@@ -132,10 +132,10 @@ def _mcp_discovery_view(
     selected_names = available_names
     canonical_tool = None
     if requested_tool is not None:
-        canonical_tool = normalize_tool_call_name(server, requested_tool, available_tools)
-        if canonical_tool not in available_tools:
+        canonical_tool = requested_tool
+        selected_names = (requested_tool,) if isinstance(requested_tool, str) else requested_tool
+        if any(name not in available_tools for name in selected_names):
             return _MCPDiscoveryView(available_names)
-        selected_names = (canonical_tool,)
     if stage is not None:
         selected_names = tuple(
             name for name in selected_names if name in MCP_DISCOVERY_STAGE_TOOLS[stage]
@@ -213,6 +213,16 @@ def chem_compute_list_tools(arguments: JsonDict, *, catalog: Callable) -> JsonDi
             },
         )
         return result
+    group = arguments.get("tools")
+    if "tools" in arguments:
+        if ("tool" in arguments or not isinstance(group, list) or not 1 <= len(group) <= 32
+                or not all(isinstance(name, str) and name.strip() for name in group)):
+            result["error"] = canonical_mcp_error(
+                code="invalid_tool_selection", message="Use tool or a list of 1-32 tools.",
+                details={},
+            )
+            return result
+        result["requested_tools"] = group
     refresh = arguments.get("refresh") is True
     with _MCP_DISCOVERY_CACHE_LOCK:
         if refresh:
@@ -221,15 +231,23 @@ def chem_compute_list_tools(arguments: JsonDict, *, catalog: Callable) -> JsonDi
         if requested_tool is not None:
             requested_tool = normalize_tool_call_name(
                 server, requested_tool, _mcp_discovery_catalog(server, catalog))
-        view = _mcp_discovery_view(
-            server, execution_mode, stage, requested_tool, detail, catalog
-        )
+        selection = requested_tool
+        if group:
+            available = _mcp_discovery_catalog(server, catalog)
+            selection = tuple(dict.fromkeys(
+                normalize_tool_call_name(server, name.strip(), available) for name in group
+            ))
+        view = _mcp_discovery_view(server, execution_mode, stage, selection, detail, catalog)
     result["available_tool_count"] = len(view.available_names)
     if view.schema_version is None:
         result["error"] = canonical_mcp_error(
             code="unknown_tool",
             message="The requested Chem Compute MCP tool is not available.",
-            details={"canonical_tool": requested_tool, "available_tools": list(view.available_names)},
+            details={
+                "canonical_tool": next((n for n in selection if n not in view.available_names),
+                                       None) if group else requested_tool,
+                "available_tools": list(view.available_names),
+            },
         )
         return result
     not_modified = not refresh and arguments.get("if_schema_version") == view.schema_version
@@ -248,7 +266,8 @@ def chem_compute_list_tools(arguments: JsonDict, *, catalog: Callable) -> JsonDi
             "tool": "chem_compute_list_tools",
             "arguments": {
                 "server": "chem-compute" if server == "compute" else server,
-                "detail": "full" if requested_tool else "index",
+                "detail": "full" if selection else "index",
+                **({"tools": group} if group else {}),
                 **({"tool": requested_tool} if requested_tool else {}),
             },
         }

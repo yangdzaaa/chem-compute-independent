@@ -342,7 +342,7 @@ def _mcp_discovery_schema_summary(schema: object, *, depth: int = 0) -> JsonDict
 def _mcp_discovery_detail(arguments: JsonDict) -> str:
     raw_detail = arguments.get("detail")
     if raw_detail is None or str(raw_detail).strip() == "":
-        return "full" if arguments.get("tool") else "index"
+        return "full" if arguments.get("tool") or arguments.get("tools") else "index"
     detail = str(raw_detail).strip().lower()
     if detail not in MCP_DISCOVERY_DETAILS:
         allowed = ", ".join(MCP_DISCOVERY_DETAILS)
@@ -536,6 +536,7 @@ def mcp_discovery_output_schema() -> JsonDict:
             "server": {"type": "string"},
             "server_alias_used": {"type": ["string", "null"]},
             "requested_tool": {"type": ["string", "null"]},
+            "requested_tools": {"type": "array", "items": {"type": "string"}},
             "tool_count": {"type": "integer", "minimum": 0},
             "available_tool_count": {"type": "integer", "minimum": 0},
             "tools": {"type": "array", "items": {"type": "object"}},

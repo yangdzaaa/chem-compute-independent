@@ -1288,7 +1288,9 @@ def _project_vasp_action_tools(actions):
         {
             "execute": {"type": "boolean"},
             "remote_input_sources": {"type": "object"},
-            "scientific_spec": {"type": "object"},
+            "scientific_spec": {"type": "object", "description":
+                "Optional endpoint_alignment: candidate_poscar, candidate_indices_in_dft_order_1based, "
+                "stable_substrate_1based, adsorbate_indices_1based, surface_normal and max_stable_residual_ang."},
             "resources": {"type": "object"},
             "background_monitor": {"type": "boolean"},
             "codex_thread_id": {"type": "string"},

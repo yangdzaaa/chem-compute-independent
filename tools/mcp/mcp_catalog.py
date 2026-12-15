@@ -224,8 +224,13 @@ def router_discovery_tools(_handlers) -> list[ToolSpec]:
                         "type": "string",
                         "description": (
                             "Optional canonical tool name. Supplying it limits discovery to "
-                            "one tool and is recommended before requesting detail=full."
+                            "one tool. Use tools instead for a group."
                         ),
+                    },
+                    "tools": {
+                        "type": "array", "minItems": 1, "maxItems": 32, "uniqueItems": True,
+                        "items": {"type": "string", "minLength": 1},
+                        "description": "Ordered tool names on one server. Defaults to full schemas. Omit tool.",
                     },
                     "detail": {
                         "type": "string",
@@ -233,7 +238,7 @@ def router_discovery_tools(_handlers) -> list[ToolSpec]:
                         "description": (
                             "Use index for tool names and short descriptions (the stage default), "
                             "summary for field names, or full for schemas. The default is index; "
-                            "selecting one tool defaults to its full schema."
+                            "selecting tool or tools defaults to full schemas."
                         ),
                     },
                     "stage": {"type": "string", "enum": list(MCP_DISCOVERY_STAGE_TOOLS)},
@@ -517,10 +522,11 @@ def project_action_tools(_handlers, native_output_definitions, native_output_sch
         ToolSpec(
             name="chem_compute_project_status",
             description=(
-                "Observe one task's live scheduler state with a lightweight read-only query. "
-                "Use execute=false for a preview. Set include_progress=true for bounded "
-                "VASP/Gaussian engine progress and failure diagnostics, or "
-                "include_intermediate=true for a provisional result from one running job."
+                "Check a task by task_id with bounded live progress, or use include_progress=false "
+                "for scheduler only. One VASP overview call accepts task_ids, expected_jobs, "
+                "status_scope=project (recorded jobs or TSV manifest_path), or monitor_id "
+                "for a saved observation and worker health. Use execute=false for preview. "
+                "include_intermediate=true is only for a single running task."
             ),
             input_schema=object_schema(
                 {
@@ -544,7 +550,24 @@ def project_action_tools(_handlers, native_output_definitions, native_output_sch
                     "target": {"type": "string"},
                     "job_ids": {"type": "array", "items": {"type": "string"}},
                     "include_scheduler": {"type": "boolean"},
-                    "include_progress": {"type": "boolean", "default": False},
+                    "include_progress": {"type": "boolean", "default": True},
+                    "status_scope": {"type": "string", "enum": ["project"],
+                        "description": "VASP jobs in project_root, optionally supply a project-local TSV manifest_path with job_id and workdir. Saved states are ignored."},
+                    "task_ids": {"type":"array", "minItems":1, "uniqueItems":True,
+                        "items":{"type":"string","minLength":1}, "description":"VASP task bindings in one project and target."},
+                    "expected_jobs": {"type":"object","minProperties":1, "additionalProperties":{"type":"string","minLength":1},
+                        "description":"Exact Slurm ID to workdir (absolute or relative to remote_root)."},
+                    "monitor_id": {"type":"string", "minLength":1,
+                        "description":"Read the stored monitor snapshot and heartbeat only. Requires project_root. Check age_seconds."},
+                    "max_age_seconds": {"type":"integer","minimum":0,"default":0,
+                        "description":"Allow a cached batch observation no older than this. Zero requests a live read."},
+                    "changes_only": {"type":"boolean","default":False,
+                        "description":"Only show changed jobs since the last matching batch read, always return counts."},
+                    "offset": {"type":"integer","minimum":0,"default":0},
+                    "page_token": {"type":"string","pattern":"^[a-f0-9]{64}$",
+                        "description":"With next_offset, read a page from exactly the same overview without contacting Slurm. Repeat the original selectors."},
+                    "limit": {"type":"integer","minimum":1,"maximum":1000,"default":50,
+                        "description":"Overview page size. receipt_detail=full also lists unchanged pending jobs."},
                     "include_intermediate": {"type": "boolean", "default": False},
                     "require_authenticated_source": {"type": "boolean"},
                     "manifest_path": {"type": "string"},
@@ -555,7 +578,6 @@ def project_action_tools(_handlers, native_output_definitions, native_output_sch
                         "default": ExecutionMode.ASSIST.value,
                     },
                 },
-                required=["task_id"],
             ),
             handler=_handlers['chem_compute_project_status'],
             output_schema=project_facade_output_schema(),

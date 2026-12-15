@@ -110,8 +110,10 @@ def _update_monitor(directory: Path, arguments: JsonDict) -> JsonDict:
         }
 
 
-def background_monitor_control(arguments: JsonDict) -> JsonDict:
+def background_monitor_control(arguments: JsonDict, *, read_only: bool = False) -> JsonDict:
     action = str(arguments.get("action") or "").strip().lower()
+    if read_only and action not in {"status", "snapshot"}:
+        raise ValueError("read_only_monitor_action_required")
     if action == "start":
         return _start(arguments)
     if action == "recover_all":
@@ -121,7 +123,7 @@ def background_monitor_control(arguments: JsonDict) -> JsonDict:
     state = _read_state(directory)
     if action == "update":
         return _update_monitor(directory, arguments)
-    if action != "recover":
+    if action != "recover" and not read_only:
         state = _refresh_worker_state(directory, state)
     if action == "recover":
         if not _recoverable_monitor(state):
@@ -166,7 +168,8 @@ def background_monitor_control(arguments: JsonDict) -> JsonDict:
             _append_registry_event(directory, action="recovered", pid=pid)
             return {"status": "recovered", "monitor_id": monitor_id, "pid": pid, "can_promote_to_success": False}
     if action == "status":
-        _refresh_notification_delivery(directory, state)
+        if not read_only:
+            _refresh_notification_delivery(directory, state)
         heartbeat = _stored_json(directory / "heartbeat.json") or {}
         process = _stored_json(directory / "process.json") or {}
         stamp = _parse_utc_timestamp(heartbeat.get("heartbeat_at"))
@@ -181,6 +184,14 @@ def background_monitor_control(arguments: JsonDict) -> JsonDict:
             evidence = {"status": "overdue" if age > window else "recent" if age >= 0 else "unknown",
                         "age_seconds": age, "expected_within_seconds": window,
                         "heartbeat_at": heartbeat["heartbeat_at"], "pid": heartbeat["pid"]}
+        if read_only:
+            return {
+                "status": "ok",
+                "monitor": state,
+                "worker_heartbeat": evidence,
+                "latest_snapshot_ref": "chem-monitor://" + monitor_id + "/latest",
+                "can_promote_to_success": False,
+            }
         state["suppressed_event_count"] = _suppressed_event_count(directory)
         state["effective_notification_profile"] = state["settings"].get("effective_notification_profile", "legacy")
         return {

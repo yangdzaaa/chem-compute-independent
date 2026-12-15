@@ -1117,6 +1117,20 @@ def test_compute_router_auto_binding_does_not_forge_project_lease_reference() ->
     assert binding["authorization_ref"]["ref_id"].startswith("authorization.pending.")
 
 
+def test_batch_discovery_order_version_and_conflicts():
+    discover = load_chem_mcp_server().chem_compute_list_tools
+    names = ["remote_vasp_monitor_snapshot", "remote_slurm_queue"]
+    args = {"server": "remote-cluster", "tools": names}
+    listing = discover(args)
+    assert [row["name"] for row in listing["tools"]] == names
+    assert listing["detail"] == "full"
+    version = listing["schema_version"]
+    assert discover(dict(args, if_schema_version=version))["not_modified"]
+    assert not discover(dict(args, tools=names[::-1], if_schema_version=version))["not_modified"]
+    for extra in (dict(tool=names[0]), dict(tools=[]), dict(tools=[names[0], "missing"])):
+        assert discover({**args, **extra})["status"] == "error"
+
+
 def test_compute_router_catalog_and_discovery_share_registered_tools() -> None:
     server = load_chem_mcp_server()
     tools = server.build_tools("compute")

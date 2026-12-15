@@ -288,6 +288,8 @@ def test_snapshot_summary_checks_output_identity_and_incomplete_sources():
     path = "/p/a"
     snapshot = running_snapshot(path)
     assert summary(snapshot, "123", path)["warnings"] == ["first"]
+    snapshot["progress"][0]["excluded_outputs"] = {"vasp.err":{"failure_class":"stale_output"}}
+    assert "stale_output:vasp.err" in summary(snapshot, "123", path)["warnings"]
     assert summary(snapshot, "123", "/p/b")["status"] == "unknown"
     assert summary(snapshot, "123", "/p/b")["progress"] == {}
     assert summary(snapshot, "124", path)["identity"] == "unknown"
