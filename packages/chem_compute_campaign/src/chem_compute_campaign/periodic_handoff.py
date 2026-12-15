@@ -327,6 +327,14 @@ def review_periodic(data):
     """Preserve the source qualification ceiling for existing static observations."""
     if data.get("blockers"):
         raise ValueError("source_blocked:" + str(data["blockers"]))
+    if data.get("status") not in (None, "accepted", "ok"):
+        raise ValueError("source_not_accepted:" + str(data["status"]))
+    if "scientific_assessment" in data:
+        if data.get("task_family") != "static" or data.get("status") != "accepted":
+            raise ValueError("unverified_static_family")
+        data = data["scientific_assessment"]
+        if data.get("blockers") or "summary" not in data:
+            raise ValueError("unverified_static_assessment")
     if "energy_kind" in data:
         if (
             data["energy_kind"] != "e_0_energy"
@@ -379,6 +387,7 @@ def review_periodic(data):
     summary = data.get("summary", data)
     if (
         summary["completed"] is not True
+        or summary.get("truncated") is True
         or summary["error_markers"]
         or not summary["source_sha256"]
         or not math.isfinite(summary["energy_sigma0_ev"])

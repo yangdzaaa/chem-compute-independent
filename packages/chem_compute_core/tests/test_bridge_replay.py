@@ -148,6 +148,10 @@ def test_source_observations():
         plan(assessment, "periodic_review")["required_followups"][0]["input_sha256"]
         == assessment["input_sha256"]
     )
+    family = dict(status="accepted", task_family="static", scientific_assessment=assessment)
+    assert plan(family, "periodic_review")["status"] == "ok"
+    assert plan(dict(family, status="rejected"), "periodic_review")["status"] == "BLOCK"
+    assert plan(dict(summary, truncated=True), "periodic_review")["status"] == "BLOCK"
     summary["source_unchanged"] = False
     assert plan(assessment, "periodic_review")["status"] == "BLOCK"
     free = kinetics.__wrapped__()["free_energy"]
