@@ -95,6 +95,8 @@ def evaluate_scan(rows, scan):
                 "force_plus_gradient_eV_A": float(force[i] + gradient[i]),
                 "parallel_eV_A": raw["parallel"],
                 "torque_eV": raw["torque_eV"],
+                "internal_max_eV_A": raw.get("internal_max"),
+                "review_actions": row["force_metrics"].get("advice", []),
                 "min_distance_A": g["min_distance_A"],
                 "contacts": g["contacts"],
                 "bonds": g["bonds"],
@@ -121,6 +123,10 @@ def evaluate_scan(rows, scan):
             }
             valid = bool(
                 bracket
+                and not any(
+                    action.get("quantity") in ("internal", "parallel", "torque_eV")
+                    for action in row["force_metrics"].get("advice", [])
+                )
                 and all(r["within_limit"] is not False for r in limits.values())
                 and g["contacts"]
                 and not {"bonds", "contacts"}.intersection(g["incomplete"])

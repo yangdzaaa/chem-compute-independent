@@ -407,6 +407,15 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
                 ):
                     row["initial_force_metrics"] = force_metrics(initial, policy, first["raw_forces"])
                 health = trajectory(initial, atoms, policy, snapshots)
+                changes={c for event in health["events"] for c in event["changes"]}
+                health["review"]=dict(
+                    action="retain_changed_endpoint_separately" if not health["retain_original_label"]
+                    else "retain_initial_and_migrated_sites" if changes.intersection({"site_migration","anchor_switch","contact_loss_check_desorption"})
+                    else "retain_pending_independent_dft",
+                    changes=sorted(changes),
+                    force_actions=row["force_metrics"]["advice"],
+                    model_agreement="not_evaluated",
+                    stability_verified=False)
                 row["trajectory"] = health
                 row["dissociated"] = (
                     any("dissociation" in event["changes"] for event in health["events"])
@@ -535,6 +544,7 @@ def _adsorption_summary(row):
                 key: health[key]
                 for key in (
                     "identity",
+                    "review",
                     "retain_original_label",
                     "needs_dft",
                     "height_change_A",

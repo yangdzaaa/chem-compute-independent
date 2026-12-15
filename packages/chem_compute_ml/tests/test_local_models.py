@@ -240,6 +240,7 @@ def test_relax_compact_keeps_initial_final_and_skips_loading_on_reuse(local_mode
     assert summary["initial"]["advice"][0]["action"] == "increase_height"
     assert summary["final"]["com_height_A"] > summary["initial"]["com_height_A"]
     assert summary["trajectory"]["identity"] == "graph_preserved"
+    assert not summary["trajectory"]["review"]["stability_verified"]
     assert summary["trajectory"]["force_drop_fraction"] > 0
     detail = runtime.Path(first["details_path"]).read_bytes()
     assert hashlib.sha256(detail).hexdigest() == first["details_sha256"]

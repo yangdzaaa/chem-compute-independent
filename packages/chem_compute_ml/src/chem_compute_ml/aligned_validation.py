@@ -229,6 +229,12 @@ def paired_export(args, comparisons, aligned):
                         valid=dft.get("valid"),
                         dft_ev=dft["energy_ev"],
                         ml_ev=r["ml"]["energy_ev"],
+                        stratum=r.get("stratum"),
+                        **(
+                            {"inclusion_probability": r["inclusion_probability"]}
+                            if "inclusion_probability" in r
+                            else {}
+                        ),
                     )
                 )
             audit = screening(
@@ -240,9 +246,15 @@ def paired_export(args, comparisons, aligned):
                     composition=sorted(rows[0]["dft"]["geometry"]["species"]),
                     model_version=model,
                     dft_settings_hash=check["settings_hash"],
+                    **{k: plan[k] for k in ("sampling", "draw") if k in plan},
                 )
             )
             audit.update(
+                missed_ids=sorted(set(audit["target_ids"]) - kept)
+                if "target_ids" in audit
+                else None,
+                retained_count=len(kept),
+                rejected_count=len(rows) - len(kept),
                 requested_k=comparison["top_k"],
                 comparison_group=group,
                 arm=arm,
@@ -287,6 +299,8 @@ def paired_export(args, comparisons, aligned):
                     batch_sha256=aligned["batch_sha256"],
                     top_k_recall=audit["top_k_recall"],
                     false_elimination_rate=audit["false_elimination_rate"],
+                    screening_standard_error=audit["standard_error"],
+                    screening_status=audit["status"],
                 )
                 runs.append(dict(run, evidence_sha256=digest(run)))
     if len({(r["pair_id"], r["arm"]) for r in runs}) != len(runs):

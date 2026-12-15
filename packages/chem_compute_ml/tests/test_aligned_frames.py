@@ -151,6 +151,68 @@ def test_paired_export(call):
     assert not call(args)["aligned"]["paired"]["runs"]
 
 
+def test_compact_and_sampled(call):
+    args = paired_case()
+    args["tie_tolerance_ev"] = 0.01
+    for row in args["aligned_frames"]:
+        if row["candidate_id"] == "1":
+            row["dft"]["energy_ev"] = 0.005
+    full = call(args)["aligned"]
+    short = call(dict(args, compact=True))["aligned"]
+    assert full["paired_sha256"] == short["paired_sha256"]
+    assert short["summary"] == full["summary"]
+    assert "groups" not in short["frames"][0]
+    assert full["screening"][0]["missed_ids"] == ["1"]
+    args["pair_plan"].update(
+        arms={"B": "m1"}, sampling="stratified_srswor", draw=dict(seed=2, rejected_per_stratum=2)
+    )
+    for i in range(3, 6):
+        row = deepcopy(args["aligned_frames"][0])
+        row.update(candidate_id=str(i), pair_id=str(i), parent_id=str(i), initial_hash=str(i) * 64)
+        row["ml"]["energy_ev"] = i
+        row["dft"]["energy_ev"] = i
+        args["aligned_frames"].append(row)
+    args["aligned_frames"] = [r for r in args["aligned_frames"] if r["ml"]["weight_ref"] == "m1"]
+    for row in args["aligned_frames"][1:]:
+        row["dft"].pop("valid")
+    pending = call(args)["aligned"]["screening"][0]
+    for i, item in enumerate(pending["draw"]):
+        assert item["inclusion_probability"] == 0.4
+        args["aligned_frames"][int(item["candidate_id"])]["dft"]["valid"] = bool(i)
+    audit = call(args)["aligned"]["screening"][0]
+    assert audit["standard_error"] > 0 and audit["top_k_recall"] is None
+
+
+def test_unknown_state_does_not_weight():
+    from chem_compute_ml.dft_validation import _calibration
+
+    rows = [
+        dict(
+            metal="Cu",
+            model_version="m",
+            adsorbate="O",
+            parent_id=str(i),
+            force_spread=0.2,
+            ml=dict(charge=0, magnetic_state="uncontrolled"),
+            dft=dict(charge=0, magnetic_state="ISPIN=1", independent_label=True),
+        )
+        for i in range(2)
+    ]
+    report = _calibration(
+        rows,
+        [dict(groups=dict(all=dict(component_rmse=1)))] * 2,
+        dict(
+            edges=[0.1],
+            holdout_metals=["Cu"],
+            group="all",
+            max_component_rmse=0.1,
+            min_parents=2,
+            rule_id="test",
+        ),
+    )
+    assert report["records"][0]["advice"] is None and report["reliability_probability"] is None
+
+
 def test_endpoint_is_not_force_or_acceptance(call):
     args = batch()
     row = args["aligned_frames"][0]
