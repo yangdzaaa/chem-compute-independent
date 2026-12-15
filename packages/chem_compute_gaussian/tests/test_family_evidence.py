@@ -30,6 +30,21 @@ def test_specialized_gate_requires_actual_family_data(kind, tmp_path):
     )
 
 
+def test_repeated_oniom_gridpoint_does_not_supply_missing_layers():
+    log = (EVIDENCE["oniom"].splitlines()[0] + "\n") * 3 + "ONIOM: extrapolated energy = -6.0"
+    assert gate_gaussian_result("oniom", {"log_text": log + END})["status"] == "BLOCK"
+
+
+def test_counterpoise_interaction_and_incomplete_last_summary(tmp_path):
+    log = EVIDENCE["counterpoise"] + "\n sum of fragments = -1.19\n"
+    path = tmp_path / "cp.log"
+    path.write_text(log + END)
+    parsed = parse_gaussian_file({"path": str(path), "use_cclib": False})["parsed"]
+    assert parsed["family_evidence"]["cp_interaction_energy_hartree"] == pytest.approx(-0.01)
+    log += "Counterpoise corrected energy = -1.3"
+    assert gate_gaussian_result("counterpoise", {"log_text": log + END})["status"] == "BLOCK"
+
+
 def test_hidden_middle_error_is_not_lost(tmp_path):
     path = tmp_path / "middle.log"
     path.write_text("padding\n" * 1000 + "Error termination\n" + "padding\n" * 1000 + END)

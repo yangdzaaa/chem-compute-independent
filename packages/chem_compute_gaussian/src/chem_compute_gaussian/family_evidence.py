@@ -97,6 +97,10 @@ class FamilyEvidenceScanner:
         self._tensor: set[str] | None = None
         self._tensor_invalid = False
         self._incomplete_tensors = 0
+        self._layers: dict[int, float] = {}
+        self._cp_energy: float | None = None
+        self._bsse: float | None = None
+        self._fragment_sum: float | None = None
 
     def consume(self, text: str) -> None:
         lines = (self._tail + text).splitlines(keepends=True)
@@ -107,6 +111,27 @@ class FamilyEvidenceScanner:
         part = _extract_chunk_evidence(text)
         for line in text.splitlines():
             lower = line.lower()
+            if "oniom:" in lower:
+                point = re.search(r"oniom:\s*gridpoint\s+(\d+)", lower)
+                if point:
+                    index = int(point[1])
+                    if index == 1:
+                        self._layers.clear()
+                    energy = _last_value(line, rf"energy:\s*({NUMBER})")
+                    if energy is not None:
+                        self._layers[index] = energy
+                elif "extrapolated energy" in lower:
+                    self.evidence["oniom_gridpoints"] = [
+                        {"index": i, "energy_hartree": e} for i, e in self._layers.items()
+                    ]
+                    self._layers.clear()
+            if "counterpoise corrected energy" in lower:
+                self._cp_energy = _last_value(line, rf"corrected energy\s*=\s*({NUMBER})")
+                self._bsse = self._fragment_sum = None
+            if "bsse energy" in lower:
+                self._bsse = _last_value(line, rf"BSSE energy\s*=\s*({NUMBER})")
+            if "sum of fragments" in lower:
+                self._fragment_sum = _last_value(line, rf"sum of fragments\s*=\s*({NUMBER})")
             self._scan_line(lower.strip())
             if "isotropic" in lower and "=" in line:
                 self._finish_tensor()
@@ -228,6 +253,11 @@ class FamilyEvidenceScanner:
             self._consume_lines(self._tail)
             self._tail = ""
         result = dict(self.evidence)
+        result["counterpoise_corrected_energy_hartree"] = self._cp_energy
+        result["bsse_energy_hartree"] = self._bsse
+        if self._cp_energy is not None and self._fragment_sum is not None:
+            result["fragment_sum_hartree"] = self._fragment_sum
+            result["cp_interaction_energy_hartree"] = self._cp_energy - self._fragment_sum
         energies = []
         for table in self._segments:
             rows = table["points"]
@@ -325,7 +355,7 @@ def family_blockers(kind: str, parsed: dict[str, Any], arguments: dict[str, Any]
     elif kind == "oniom":
         if (
             evidence.get("oniom_extrapolated_energy_hartree") is None
-            or evidence.get("oniom_layer_energy_count", 0) < 3
+            or len(evidence.get("oniom_gridpoints", [])) < 3
         ):
             blockers.append("oniom_layer_or_extrapolated_energy_missing")
     elif kind == "open_shell":
