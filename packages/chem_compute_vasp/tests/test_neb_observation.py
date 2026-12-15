@@ -136,6 +136,29 @@ def _request(
     )
 
 
+def test_changed_image_only_and_recovery(monkeypatch):
+    from chem_compute_vasp import neb_observation as module
+
+    calls = []
+    parse = module._parse_image
+
+    def count(image):
+        calls.append(image.image_id)
+        return parse(image)
+
+    monkeypatch.setattr(module, "_parse_image", count)
+    first = _request(outcar=_file("01", "OUTCAR", OUTCAR + "\n "))
+    second = first.images[0].model_copy(update={"image_id": "02", "files": ()})
+    partial = first.model_copy(update={"images": (*first.images, second)})
+    parse_vasp_neb_observation(partial)
+    restored = second.model_copy(update={"files": first.images[0].files})
+    request = first.model_copy(update={"images": (*first.images, restored)})
+    result = parse_vasp_neb_observation(request)
+    assert calls == ["01", "02", "02"]
+    module._cached_image.cache_clear()
+    assert parse_vasp_neb_observation(request) == result
+
+
 def test_restart_does_not_inherit_old_force_or_accuracy():
     for suffix in ("vasp.6.4.3\n", "Iteration 8( 1)\n"):
         result = parse_vasp_neb_observation(_request(outcar=_file("01", "OUTCAR", OUTCAR + suffix)))

@@ -8,6 +8,7 @@ import math
 import re
 from datetime import datetime
 from enum import StrEnum
+from functools import lru_cache
 from pathlib import PurePosixPath
 from typing import Literal
 
@@ -326,7 +327,7 @@ def parse_vasp_neb_observation(request: VaspNebObservationRequest) -> VaspNebObs
                 )
             ),
         )
-    images = tuple(_parse_image(image) for image in request.images)
+    images = tuple(_cached_image(image) for image in request.images)
     if request.snapshot_runtime_fatal_markers:
         images = tuple(
             image
@@ -376,6 +377,12 @@ def parse_vasp_neb_observation(request: VaspNebObservationRequest) -> VaspNebObs
             )
         ),
     )
+
+
+@lru_cache(maxsize=32)
+def _cached_image(image: VaspNebImageInput) -> VaspNebImageObservation:
+    """Reuse only immutable file observations. Snapshot failures are applied separately."""
+    return _parse_image(image)
 
 
 def _parse_image(image: VaspNebImageInput) -> VaspNebImageObservation:
