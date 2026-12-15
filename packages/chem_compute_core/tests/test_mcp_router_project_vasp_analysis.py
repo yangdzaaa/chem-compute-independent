@@ -30,6 +30,7 @@ def test_compute_router_project_vasp_analyze_parses_local_outputs_and_returns_fe
             payload = {
                 "status": "ok",
                 "failure_class": "converged",
+                "trajectory_health": {"endpoint_scf_converged":True, "segments":[{"nonconverged_steps":3}]},
                 "convergence": {"status": "converged", "mode": "ionic"},
                 "outcar_summary": {
                     "completed": True,
@@ -79,6 +80,9 @@ def test_compute_router_project_vasp_analyze_parses_local_outputs_and_returns_fe
     assert result["analysis_feedback"]["publication_ready"] is False
     assert result["can_promote_to_success"] is False
     assert delegated_calls[0]["tool"] == "vasp_diagnose_convergence"
+    assert len(delegated_calls) == 1
+    assert result["analysis_result"]["trajectory_health"]["endpoint_scf_converged"]
+    assert "vasp_earlier_electronic_nonconvergence" in result["analysis_result"]["scientific_warnings"]
     assert delegated_calls[0]["arguments"]["workdir"] != str(output_dir.resolve())
     assert set(result["output_identity"]) == {"OUTCAR", "OSZICAR", "CONTCAR"}
     stage = mcp_server.stage_response_projection(result)

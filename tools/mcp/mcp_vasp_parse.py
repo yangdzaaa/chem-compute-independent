@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import re
+import time
 from pathlib import Path
 
 from chem_mcp_shared import JsonDict
@@ -30,11 +31,12 @@ def _project_facade_vasp_parse_local_outputs(arguments: JsonDict, *, project_roo
             collection=collection,
         delegate=delegate)
 
-    names = ("OUTCAR", "OSZICAR", "CONTCAR", "vasprun.xml", "vasp.err", "INCAR", "POSCAR", "runbook.md")
+    names = ("OUTCAR", "OSZICAR", "CONTCAR", "vasprun.xml", "vasp.err", "INCAR", "POSCAR", "KPOINTS", "runbook.md")
     try:
         with verified_output_snapshot(
             [output_dir / name for name in names], collection=collection
         ) as snapshot:
+            parse_start = time.monotonic()
             result = _project_facade_vasp_parse_snapshot(
                 arguments,
                 project_root=project_root,
@@ -46,6 +48,7 @@ def _project_facade_vasp_parse_local_outputs(arguments: JsonDict, *, project_roo
                 collection=collection,
                 internal_authorization=internal_authorization,
             delegate=delegate)
+            result["parse_seconds"] = time.monotonic() - parse_start
             geometry = snapshot.directory / "CONTCAR"
             if (
                 not _project_facade_delegated_blocked(result)
@@ -77,7 +80,8 @@ def _project_facade_vasp_parse_local_outputs(arguments: JsonDict, *, project_roo
                 parser_parameters={
                     **{
                         key: arguments[key]
-                        for key in ("analysis_kind", "dos_projection", "dos_elements")
+                        for key in ("analysis_kind", "dos_projection", "dos_elements",
+                                    "adsorbate_indices_1based", "surface_normal")
                         if key in arguments
                     },
                     **(
@@ -249,6 +253,7 @@ def _project_facade_vasp_parse_snapshot(arguments: JsonDict, *, project_root: Pa
         tool="vasp_diagnose_convergence",
         arguments={
             "workdir": str(output_dir),
+            **{k: arguments[k] for k in ("adsorbate_indices_1based", "surface_normal") if k in arguments},
             **({"incar_text": saved_incar} if saved_incar else {}),
             **(
                 {"task_type": arguments["task_family"]}
@@ -271,8 +276,8 @@ def _project_facade_vasp_parse_snapshot(arguments: JsonDict, *, project_root: Pa
         )
     result = _project_facade_result_payload(diagnosis)
     oszicar_path = output_dir / "OSZICAR"
-    oszicar: JsonDict = {}
-    if oszicar_path.is_file():
+    oszicar: JsonDict = dict(result.get("oszicar_summary") or {})
+    if oszicar_path.is_file() and not oszicar:
         oszicar_delegated = delegate(
             server="vasp",
             tool="vasp_parse_oszicar",
@@ -413,8 +418,15 @@ def _project_facade_vasp_analysis_result(
         or diagnosis.get("failure_class") == "completed_without_required_accuracy"
     ):
         warnings.append("vasp_not_converged")
-    if outcar.get("nelm_reached"):
+    health = diagnosis.get("trajectory_health") or {}
+    if health.get("endpoint_scf_converged") is False:
         warnings.append("vasp_electronic_not_converged")
+    elif any(s.get("nonconverged_steps") for s in health.get("segments", [])):
+        warnings.append("vasp_earlier_electronic_nonconvergence")
+    elif outcar.get("nelm_reached"):
+        warnings.append("vasp_nelm_reached")
+    if health.get("kpoints", {}).get("status") == "mismatch":
+        warnings.append("vasp_kpoints_mismatch")
     if outcar.get("error_markers"):
         warnings.append("vasp_runtime_error")
     observations: list[str] = []
@@ -432,6 +444,7 @@ def _project_facade_vasp_analysis_result(
             "max_force_ev_per_ang": max_force,
             "convergence": convergence,
             "failure_class": diagnosis.get("failure_class"),
+            "trajectory_health": diagnosis.get("trajectory_health"),
             "output_trends": diagnosis.get("output_trends"),
             "iteration_limits": diagnosis.get("iteration_limits"),
             "outcar_summary": outcar,

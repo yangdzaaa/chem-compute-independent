@@ -481,6 +481,7 @@ def mcp_invocation_output_schema() -> JsonDict:
                 "required": stage_required,
             },
             "contract_version": {"type": "string", "const": "chem.mcp.invocation.v1"},
+            "router_elapsed_s": {"type": "number", "minimum": 0, "description": "In-process dispatch including handler; excludes client transport."},
             "status": {
                 "type": "string",
                 "enum": ["ok", "partial", "blocked", "failed", "error"],

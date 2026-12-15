@@ -1,6 +1,8 @@
 """Mode-aware domain dispatch and internal lifecycle delegation."""
 from __future__ import annotations
 
+from time import monotonic
+
 from chem_compute_core.execution_mode import (
     ExecutionMode,
     active_execution_mode,
@@ -34,6 +36,13 @@ from mcp_tool_registry import build_tools
 
 
 def chem_compute_call_tool(arguments: JsonDict) -> JsonDict:
+    started = monotonic()
+    response = _dispatch_domain_call(arguments)
+    response["router_elapsed_s"] = monotonic() - started
+    return response
+
+
+def _dispatch_domain_call(arguments: JsonDict) -> JsonDict:
     raw_server = raw_compute_server_name(arguments.get("server"))
     server = normalize_compute_server_name(arguments.get("server"))
     raw_tool = str(arguments.get("tool") or "").strip()
