@@ -40,6 +40,21 @@ def current_segment(text: str) -> tuple[str, dict[str, Any]]:
     }
 
 
+def single_point_reference(segment: str) -> dict[str, Any]:
+    """Independent complex energy only. Never infer a CP sequence from line order."""
+    energies = re.findall(rf"^\s*FINAL SINGLE POINT ENERGY\s+({NUMBER})\s*$", segment, re.M)
+    if (
+        len(energies) != 1
+        or not re.search(r"\*+\s*ORCA TERMINATED NORMALLY\s*\*+", segment)
+        or re.search(r"BSSE|COUNTERPOISE|QM/?MM|SCF NOT CONVERGED|ERROR TERMINATION", segment, re.I)
+    ):
+        raise ValueError("orca_unambiguous_uncorrected_single_point_required")
+    value = float(energies[0].replace("D", "E").replace("d", "e"))
+    if not math.isfinite(value):
+        raise ValueError("orca_finite_single_point_required")
+    return {"complex_energy_hartree": value}
+
+
 def printed_electronic(text: str) -> dict[str, Any]:
     """Last printed spin expectation and thresholded Mayer pairs, zero-based."""
     spin = re.findall(rf"(?im)^\s*Expectation value of <S\*\*2>\s*[:=]\s*({NUMBER})", text)
@@ -289,7 +304,7 @@ def parse_output(path: Path, *, use_cclib: bool = True, raw: bytes | None = None
         "scan_points": scan_points,
         "irc_converged": bool(re.search(r"(?im)^\s*\**\s*IRC (?:HAS )?CONVERGED\b", segment)),
         "last_scf_energy_hartree": float(energy[-1]) if energy else None,
-        "energy_scope": "qmmm" if re.search(r"\bQM/?MM\b",segment,re.I) else "molecular",
+        "energy_scope": "qmmm" if re.search(r"\bQM/?MM\b", segment, re.I) else "molecular",
         "vibrations": vibrations,
         "printed_electronic": printed_electronic(segment),
         "ir_spectrum": spectrum,

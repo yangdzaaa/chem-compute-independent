@@ -76,6 +76,8 @@ class ProjectAnalysisService:
         if operation == "capabilities":
             import inspect
 
+            from chem_compute_core.molecular_fragments import Components
+
             functions = {"tables": molecular.tables, "uv_vis": molecular.spectrum, "raman": molecular.spectrum,
                 "vibration": molecular.vibration_frames, "trajectory": molecular.trajectory,
                 "profile": scalar_analysis.profile, "slice": scalar_analysis.slice_grid,
@@ -85,7 +87,20 @@ class ProjectAnalysisService:
                 "engines": sorted(self.readers), "multiwfn": multiwfn_backend.capabilities(),
                 "parameter_signatures": {name: str(inspect.signature(function)) for name, function in functions.items()},
                 "scene_schema": MolecularScene.model_json_schema(),
+                "fragment_energies_schema": Components.model_json_schema(),
                 "source_index_base": 0, "frontend_framework_required": False}
+        if operation == "fragment_energies":
+            from chem_compute_core.molecular_fragments import analyze_fragments
+
+            engine = request["engine"]
+            version, reader = self.readers[engine]
+            evidence = None
+            if request.get("source_path"):
+                path = request["source_path"]
+                raw, digest = self._source(path)
+                evidence = reader(path, raw, segment_index=request.get("segment_index"), fragment_energy=True)
+                evidence.update(path=path, sha256=digest, reader=version)
+            return self._finish(request, analyze_fragments(engine,request["parameters"],evidence))
         if operation == "irc_endpoints":
             from chem_compute_core.molecular_irc import assess_paths
 
