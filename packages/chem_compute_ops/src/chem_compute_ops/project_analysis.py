@@ -401,8 +401,14 @@ class ProjectAnalysisService:
                 stable_material(source_descriptor), backend])
             cached = cache_root / (cache_key + ".json")
             if cached.is_file():
-                saved = json.loads(cached.read_text())
-                if all(self.files.get(item["path"], content=False).get("hash") == item["sha256"] for item in saved.get("artifacts", [])):
+                try:
+                    entry = json.loads(cached.read_text())
+                    saved=entry["outcome"]
+                    valid=(entry["checksum"]==molecular.identity([cache_key,saved]) and all(
+                        self.files.get(item["path"],content=False).get("hash")==item["sha256"] for item in saved.get("artifacts",[])))
+                except (OSError,ValueError,KeyError,TypeError):
+                    valid=False
+                if valid:
                     response = self._finish(request, {**saved, "analysis_reused": True})
                     return {**response, "analysis_reused": True}
             outcome = multiwfn_backend.run({**request, "operation": request.get("native_operation", "run"),
@@ -426,7 +432,7 @@ class ProjectAnalysisService:
             if outcome["status"] != "blocked":
                 from chem_compute_ops.project_field_store import ProjectFieldStore
 
-                ProjectFieldStore._write_cache(cached, outcome)
+                ProjectFieldStore._write_cache(cached, {"outcome":outcome,"checksum":molecular.identity([cache_key,outcome])})
                 outcome["analysis_reused"] = False
             return self._finish(request, outcome) if outcome["status"] != "blocked" else outcome
 

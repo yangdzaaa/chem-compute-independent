@@ -23,6 +23,37 @@ def magnetic(text, s, gaussian):
         if len(matches) != 1 or not finite(freq) or freq <= 0 or num(matches[0]) <= 0:
             raise ValueError("single_printed_g_iso_and_positive_microwave_ghz_required")
         g = num(matches[0])
+        if "directions" in s:
+            import math
+
+            pattern = rf"(?im)^[ \t]*(?:g\(tot\)|g principal values\s*[:=])\s+({N})\s+({N})\s+({N})"
+            tensors = re.findall(pattern, text)
+            if len(tensors) != 1:
+                raise ValueError("unique_principal_g_values_required")
+            principal = list(map(num, tensors[0]))
+            if min(principal) <= 0 or abs(sum(principal) / 3 - g) > 0.0005:
+                raise ValueError("principal_g_trace_mismatch")
+            lines = []
+            for d in s["directions"]:
+                if (
+                    len(d) != 3
+                    or not all(finite(v) for v in d)
+                    or not math.isclose(math.hypot(*d), 1, abs_tol=1e-6)
+                ):
+                    raise ValueError("unit_direction_in_principal_frame_required")
+                geff = math.hypot(*(a * b for a, b in zip(principal, d, strict=True)))
+                lines.append(
+                    dict(
+                        g_iso=g,
+                        g_principal=principal,
+                        direction=d,
+                        g_effective=geff,
+                        microwave_ghz=freq,
+                        x=h * freq * 1e12 / (physical_constants["Bohr magneton"][0] * geff),
+                        model="principal frame, Zeeman only",
+                    )
+                )
+            return lines
         return [
             dict(
                 g_iso=g,
@@ -228,6 +259,67 @@ def batch(p, source, readers):
             if result["status"] != "available":
                 raise ValueError(result["reason"])
             result["sticks"] = [dict(v) for v in result["sticks"]]
+            if "native_assignments" in s:
+                assignments = s["native_assignments"]
+                if not assignments or not s["assignment_evidence"].strip():
+                    raise ValueError("assignment_evidence_required")
+                wave_path = s["wavefunction_path"]
+                if wave_path not in snapshots:
+                    snapshots[wave_path] = source(wave_path)
+                digest_wave = snapshots[wave_path][1]
+                for assignment in assignments:
+                    import json
+
+                    native_path = assignment["result_path"]
+                    if native_path not in snapshots:
+                        snapshots[native_path] = source(native_path)
+                    raw_native, native_hash = snapshots[native_path]
+                    native = json.loads(raw_native)
+                    if (
+                        native["schema_version"] != "molecular.native.v1"
+                        or native["source_sha256"] != digest_wave
+                        or native["status"] != "analyzed"
+                    ):
+                        raise ValueError("native_assignment_source_mismatch")
+                    lines = [r for r in result["sticks"] if r["index"] == assignment["index"]]
+                    if len(lines) != 1:
+                        raise ValueError("unknown_spectral_index")
+                    line = lines[0]
+                    link = dict(
+                        native_sha256=native_hash,
+                        wavefunction_sha256=digest_wave,
+                        analysis_id=native["analysis_id"],
+                        family=native["family"],
+                        basis="user_assignment",
+                    )
+                    if native["family"] == "reactivity":
+                        site = assignment["source_index"]
+                        atoms = [a for a in native["result"]["atoms"] if a["sourceIndex"] == site]
+                        if len(atoms) != 1 or (
+                            kind == "nmr"
+                            and (
+                                line["atom_index"] + 1 != site
+                                or atoms[0]["element"] != line["element"]
+                            )
+                        ):
+                            raise ValueError("native_assignment_atom_mismatch")
+                        link.update(atoms[0])
+                    elif native["family"] == "surface":
+                        link["extremum"] = next(
+                            (
+                                e
+                                for e in native["result"]["extrema"]
+                                if e["id"] == assignment["extremum"]
+                            ),
+                            None,
+                        )
+                        if link["extremum"] is None:
+                            raise ValueError("unknown_surface_extremum")
+                    elif native["family"] == "interaction":
+                        link["field"] = native["result"]["fields"][assignment["field"]]["id"]
+                    else:
+                        raise ValueError("unsupported_assignment_family")
+                    line.setdefault("native_links", []).append(link)
             for stick in result["sticks"]:
                 j = stick["index"]
                 if "mode_indices" in data:

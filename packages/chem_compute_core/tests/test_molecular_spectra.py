@@ -95,3 +95,13 @@ def test_tracking():
     )
     assert repeated["parsed_segments"] == 1 and repeated["processed_spectra"] == 2
     assert "previous_candidate_root" not in repeated["rows"][1]["sticks"][0]
+
+
+def test_epr_directions():
+    from chem_compute_core.molecular_spectra import magnetic
+
+    s = dict(kind="epr", microwave_ghz=9.5, directions=[[1, 0, 0], [0, 0, 1]])
+    a, b = magnetic(ORCA, s, False)
+    assert a["x"] / b["x"] == pytest.approx(2.003 / 2.001)
+    with pytest.raises(ValueError):
+        magnetic(ORCA.replace("iso= 2.002", "iso= 2.6"), s, False)
