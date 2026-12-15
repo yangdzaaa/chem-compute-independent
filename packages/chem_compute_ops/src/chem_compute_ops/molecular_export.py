@@ -31,6 +31,42 @@ def molecular_sheets(book, document):
                     cell.number_format = "0.00000000"
         sheet.auto_filter.ref = sheet.dimensions
 
+    if document.get("schema_version") == "molecular.crosscheck.v1":
+        rows = document["rows"]
+        table(
+            "Sources",
+            ["case", "path", "sha256", "status", "reason", "parameters"],
+            ({**r, "parameters": document["parameters"]["sources"][r["case"]]} for r in rows),
+        )
+        table(
+            "Checks",
+            [
+                "case",
+                "family",
+                "status",
+                "reason",
+                "method",
+                "total_e",
+                "norms",
+                "grid_points",
+                "mapping",
+                "unit",
+                "analysis_id",
+                "artifacts",
+            ],
+            ({"case": r["case"], **c} for r in rows for c in r.get("checks", [])),
+        )
+        table(
+            "Charges",
+            ["case", "sourceIndex", "element", "value_e"],
+            (
+                {"case": r["case"], **a, "value_e": a["value"]}
+                for r in rows
+                for c in r.get("checks", [])
+                for a in c.get("atoms", [])
+            ),
+        )
+        return
     if document.get("schema_version") == "molecular.spectra.v1":
         rows = document["rows"]
         table(
