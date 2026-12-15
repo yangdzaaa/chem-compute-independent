@@ -207,6 +207,26 @@ def test_engine_units(series, tmp_path):
         assert obs["time_ps"] == reference["time_ps"]
         assert obs["mobile_msd_nm2"] == pytest.approx(reference["mobile_msd_nm2"], abs=1e-6)
         assert obs["C"]["mol_L"] == pytest.approx(reference["C"]["mol_L"])
+    dump.write_text(
+        dump.read_text()
+        .replace("id element", "id type")
+        .replace(" Au ", " 1 ")
+        .replace(" C ", " 2 ")
+        .replace(" N ", " 3 ")
+        .replace(" O ", " 4 ")
+    )
+    native = dict(
+        engine="lammps_real",
+        dt=12.5,
+        step_interval=20,
+        first_step=0,
+        type_symbols=["Au", "C", "N", "O"],
+    )
+    typed = analyze_segments([str(dump)], native=native, **args)
+    assert typed["time_ps"] == reference["time_ps"]
+    dump.write_text(dump.read_text().replace("4 4 ", "9 4 ", 1))
+    with pytest.raises(ValueError, match="atom ID"):
+        analyze_segments([str(dump)], native=native, **args)
 
 
 def test_chunks(series):

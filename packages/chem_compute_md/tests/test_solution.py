@@ -82,6 +82,7 @@ def test_native_packmol(tmp_path, monkeypatch):
     xyz = []
     times = []
     cells = []
+    sim.reporters.append(app.DCDReporter("production.dcd", 2, enforcePeriodicBox=True))
     for _ in range(6):
         sim.step(2)
         state = sim.context.getState(positions=True, energy=True)
@@ -106,6 +107,22 @@ def test_native_packmol(tmp_path, monkeypatch):
         max_lag_frames=2,
     )
     assert stats["frames"] == 6 and stats["lag_ps"][-1] == pytest.approx(0.01)
+    sim.reporters.clear()
+    native = analyze_segments(
+        ["production.dcd"],
+        "input.gro",
+        0,
+        1,
+        native=dict(engine="openmm", dt=0.001, step_interval=2, first_step=22),
+        surface=[0],
+        carbon=[1],
+        nitrogen=[2],
+        edges_nm=[-0.9, 0, 0.9],
+        block_frames=2,
+        max_lag_frames=2,
+    )
+    assert native["time_ps"] == pytest.approx(stats["time_ps"])
+    assert native["mobile_msd_nm2"] == pytest.approx(stats["mobile_msd_nm2"], abs=1e-7)
 
 
 def test_target_and_ionic_strength():

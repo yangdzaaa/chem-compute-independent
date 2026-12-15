@@ -133,15 +133,40 @@ def native_frames(path, topology, spec, discard, stride, seed, options, analyze)
                 cells.append(frame.triclinic_dimensions * 0.1)
     elif engine in ("lammps_real", "lammps_metal"):
         x, cells = [], []
+        types = spec.get("type_symbols")
+        identity = None
         with open(path) as stream:
             for line in stream:
-                if line.startswith("ITEM: ATOMS") and not {"id", "element"}.issubset(
-                    line.split()[2:]
+                if not line.startswith("ITEM: ATOMS"):
+                    continue
+                cols = line.split()[2:]
+                if "id" not in cols or ("element" not in cols and not ("type" in cols and types)):
+                    raise ValueError("LAMMPS requires atom IDs and element or type_symbols")
+                ids = []
+                for _ in range(top.n_atoms):
+                    row = stream.readline().split()
+                    if len(row) != len(cols):
+                        raise ValueError("incomplete LAMMPS frame")
+                    ids.append(int(row[cols.index("id")]))
+                    if (
+                        types
+                        and "type" in cols
+                        and not 1 <= int(row[cols.index("type")]) <= len(types)
+                    ):
+                        raise ValueError("LAMMPS type missing from type_symbols")
+                if len(set(ids)) != top.n_atoms or (
+                    identity is not None and sorted(ids) != identity
                 ):
-                    raise ValueError("LAMMPS dump requires id and element")
+                    raise ValueError("unstable LAMMPS atom IDs")
+                identity = sorted(ids)
         for i, frame in enumerate(
             iread(
-                path, index=":", format="lammps-dump-text", order=True, units=engine.split("_")[1]
+                path,
+                index=":",
+                format="lammps-dump-text",
+                order=True,
+                units=engine.split("_")[1],
+                specorder=types,
             )
         ):
             if frame.info["timestep"] != first + i * step or not frame.pbc.all():
@@ -174,6 +199,8 @@ def native_frames(path, topology, spec, discard, stride, seed, options, analyze)
             step=first + i * step,
             seed=seed,
         )
+    if engine.startswith("lammps"):
+        result["lammps_ids"] = identity
     return dict(seed=seed, duplicates_removed=0, declared_time_grid=spec, **result)
 
 
