@@ -419,7 +419,10 @@ async def _run_protocol_session(
                         await session.initialize()
                         stage = "discovery"
                         discovery = _decode_tool_result(
-                            await session.call_tool("chem_compute_list_tools", {"server": "vasp"}),
+                            await session.call_tool(
+                                "chem_compute_list_tools",
+                                {"server": "vasp", "tool": TOOL_NAME, "detail": "full"},
+                            ),
                             operation=stage,
                         )
                         stage = "candidate"
