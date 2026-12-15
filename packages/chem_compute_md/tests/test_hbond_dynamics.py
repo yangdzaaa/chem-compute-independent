@@ -1,0 +1,70 @@
+import numpy as np
+import pytest
+from chem_compute_md.interface import analyze_frames
+
+
+def trace(mask, stride=1, lag=3):
+    n = len(mask)
+    spec = dict(triples=[[0, 1, 2]], max_da_nm=0.3, min_angle_deg=150)
+    if lag is not None:
+        spec["dynamics_max_lag_frames"] = lag
+    return analyze_frames(
+        times_ps=10 + np.arange(n) * 0.25,
+        boxes_nm=[[2] * 3] * n,
+        xyz_nm=[[[0, 0, 0], [0.1, 0, 0], [0.2 if m else 0.5, 0, 0]] for m in mask],
+        surface=[0],
+        carbon=[1],
+        nitrogen=[2],
+        edges_nm=[0, 0.5],
+        block_frames=1,
+        stride=stride,
+        hbonds=spec,
+    )
+
+
+def test_rebinding():
+    mask = [1, 1, 0, 1, 1, 0, 1, 1]
+    result = trace(mask, stride=2)
+    d = result["hydrogen_bonds"][0]["dynamics"]
+    assert d["occupied_origins"] == [6, 5, 4, 4]
+    assert d["continuous_survival"] == pytest.approx([1, 3 / 5, 0, 0])
+    assert d["intermittent_correlation"] == pytest.approx([1, 3 / 5, 0.5, 1])
+    assert d["complete_events"] == 1
+    assert d["mean_complete_residence_ps"] == 0.5
+    assert d["left_censored"] and d["right_censored"]
+    assert d["rebindings"] == 2
+    assert result["hydrogen_dynamics"]["lag_ps"] == [0, 0.25, 0.5, 0.75]
+    assert "dynamics" not in trace(mask, lag=None)["hydrogen_bonds"][0]
+
+
+def test_library():
+    ac = pytest.importorskip("MDAnalysis.lib.correlations").autocorrelation
+    mask = [1, 1, 0, 1, 1, 0, 1, 1]
+    _, survival, _ = ac([{1} if m else set() for m in mask], tau_max=3)
+    assert trace(mask)["hydrogen_bonds"][0]["dynamics"]["continuous_survival"] == pytest.approx(
+        survival
+    )
+
+
+def test_independent_replicas():
+    from chem_compute_md.hbond_dynamics import combine
+
+    first = trace([0, 1, 0, 0, 0, 0])
+    second = trace([0, 1, 1, 1, 0, 0])
+    absent = trace([0] * 6)
+    summary = combine([first, second, absent])["triples"][0]
+    assert summary["mean_complete_residence_ps"] == dict(
+        mean=0.5, sem=0.25, contributing_replicas=2
+    )
+    assert summary["continuous_survival"][2]["mean"] == pytest.approx(1 / 6)
+    second["hydrogen_dynamics"]["lag_ps"] = [0, 1, 2, 3]
+    assert combine([first, second])["per_replica_only"]
+
+
+@pytest.mark.parametrize("present", [False, True])
+def test_censoring(present):
+    d = trace([present] * 6)["hydrogen_bonds"][0]["dynamics"]
+    assert d["events"] == int(present)
+    assert d["mean_complete_residence_ps"] is None
+    assert d["continuous_survival"] == [1 if present else None] * 4
+    assert d["longest_observed_span_ps"] == (1.25 if present else None)

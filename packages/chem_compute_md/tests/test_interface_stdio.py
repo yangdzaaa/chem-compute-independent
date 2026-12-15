@@ -55,6 +55,9 @@ def test_router(tmp_path):
         block_frames=1,
         edges_nm=[0, 0.5],
         extract=[0, 1, 2],
+        hbonds=dict(
+            triples=[[0, 1, 2]], max_da_nm=0.58, min_angle_deg=0, dynamics_max_lag_frames=3
+        ),
         molecules=[dict(bonds=[[1, 2]], masses_da=[12, 14])],
     )
 
@@ -85,6 +88,15 @@ def test_router(tmp_path):
     result = reply["result"]
     assert result["ensemble"]["C"]["replica_sem_mol_L"] == [0]
     first = result["replicas"][0]
+    assert first["hydrogen_dynamics"]["lag_ps"] == [0, 1, 2, 3]
+    assert first["hydrogen_bonds"][0]["dynamics"]["events"] == 1
+    assert first["hydrogen_bonds"][0]["dynamics"]["left_censored"]
+    assert first["hydrogen_bonds"][0]["dynamics"]["longest_observed_span_ps"] == 3
+    assert first["hydrogen_bonds"][0]["dynamics"]["occupied_origins"] == [4, 4, 3, 2]
+    assert (
+        result["hydrogen_dynamics"]["triples"][0]["continuous_survival"][0]["contributing_replicas"]
+        == 2
+    )
     assert first["duplicates_removed"] == 2
     assert first["C"]["mol_L"] == pytest.approx([0.5 / 0.602214076])
     initial, snap, resumed = first["snapshots"]
