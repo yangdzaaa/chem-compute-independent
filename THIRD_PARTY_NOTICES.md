@@ -56,4 +56,4 @@ into the project's own renderer or modified. User-authorized code reuse:
 TASK-0314. The browser runtime requires WebGL; no npm or Python dependency
 installation is required for this resource.
 
-Dependencies used through package managers are tracked in `docs/execution/EXTERNAL_DEPENDENCY_REGISTRY.md`. Open-source reuse decisions are tracked in `docs/execution/OSS_REUSE_LEDGER.md`.
+See package metadata, `uv.lock`, portable requirements and the workbench lockfile for dependency versions. See [reuse policy](docs/23_OPEN_SOURCE_REUSE_POLICY.md) for license review.

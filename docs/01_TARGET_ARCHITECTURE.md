@@ -1,129 +1,16 @@
-# 01 Target Architecture
+# 运行架构
 
-## Architecture style
+## 入口和运行副本
 
-The target architecture is a monorepo-based, plugin-oriented Research OS:
+- Codex 连接一个 `chem-compute` MCP。项目操作由项目工具承接，领域工具由路由器发现和调用。见 [MCP 实现](../tools/mcp/README.md)。
+- [CLI 项目客户端](../packages/chem_compute_cli/src/chem_compute_cli/project_client.py)解析 manager 位置，用安装端的 MCP 会话调用项目工具。源码变更需要同步安装后才能影响该副本。
+- [本地工作台](local-project-workbench.md)通过本地服务访问项目文件和任务记录。浏览器使用[已构建资源](../apps/research_workbench/)，无需在每个项目启动独立的 Codex。
 
-```text
-chem-compute
-  packages/
-    chem_compute_core/         # shared domain model, runtime, policy, provenance, plugins
-    chem_compute_cli/          # single public CLI: chem-compute
-    chem_compute_vasp/         # VASP engine plugin
-    chem_compute_gaussian/     # Gaussian engine plugin
-    chem_compute_md/           # MD engine plugins and trajectory analysis
-    chem_compute_ml/           # ML training/inference/active learning
-    chem_compute_campaign/     # cross-engine DAG and campaign planning
-    chem_compute_knowledge/    # literature, memory, claim graph, hypothesis evidence
-    chem_compute_lit/          # literature connectors and ingestion adapters
-    chem_compute_ops/          # deployment, health, runner profiles, admin workflows
-```
+## 一次计算的数据流
 
-## Dependency direction
+1. 根据项目和任务身份恢复记录，确定当前引擎、目录、输入、授权范围和阶段。
+2. 引擎适配器检查输入和资源。项目入口组织准备与提交，共享运行时承接远程操作。任务记录保存尝试和调度器标识。
+3. 状态与日志分别反映调度进展和程序进展。收集核对来源、文件集合及摘要。解析使用与本次计算匹配的文件。
+4. 原始结果、分析、科学检查和图形分别保留来源。后续工作复用已有记录，修订文件时核对原版本。
 
-```text
-chem_compute_cli          -> core, campaign, ops
-chem_compute_campaign     -> core, engine plugin interfaces, knowledge
-chem_compute_knowledge    -> core
-chem_compute_lit          -> core, knowledge
-engine packages           -> core only
-chem_compute_ops          -> core
-chem_compute_core         -> no project package dependency
-```
-
-Engine packages must not import each other. Cross-engine composition belongs only in `chem_compute_campaign`.
-
-## Core ownership
-
-`chem_compute_core` owns the abstractions that must exist exactly once:
-
-- domain identifiers
-- task specs
-- workflow graph primitives
-- engine plugin protocol
-- artifact references and receipts
-- provenance events and lineage edges
-- validation gate models
-- compute authorization models
-- policy decisions
-- runner interfaces
-- remote execution ports
-- queue/event abstractions
-- schema registry
-- plugin registry
-- error taxonomy
-
-## Engine ownership
-
-Each engine package owns only engine-specific behavior:
-
-- input rendering
-- output parsing
-- engine-specific recovery detection and fixes
-- scientific validators for that engine
-- analysis routines
-- method profiles
-- capability probes
-
-## Research OS layers
-
-```text
-User / Codex / API / CLI
-        |
-chem_compute_cli
-        |
-Campaign and Hypothesis Orchestration
-        |
-Workflow DAG and Engine Plugin Registry
-        |
-Runners / Queues / Real Compute Authorization
-        |
-VASP / Gaussian / MD / ML / Literature / Knowledge plugins
-        |
-Artifact Lake + Metadata DB + Vector Retrieval + Event Stream
-        |
-Provenance / Evidence / Claim / Memory Graph
-```
-
-## Storage plane
-
-The deployment storage plane is:
-
-- PostgreSQL: authoritative metadata, workflow state, provenance tables, claims, hypotheses, structured facts, source registry.
-- MinIO/S3: immutable artifact lake for input bundles, logs, outputs, parsed artifacts, model weights, reports, and evidence packets.
-- Qdrant: vector retrieval for literature chunks, reports, logs, hypotheses, and semantic memory.
-- NATS JetStream: durable event stream for workflow events, run status, ingest events, and asynchronous workers.
-- Redis: short-lived leases, rate limits, caches, and non-authoritative coordination.
-
-PostgreSQL remains the source of truth. Qdrant, Redis, and graph/vector projections are rebuildable from PostgreSQL and MinIO.
-
-## Compute plane
-
-The compute plane is adapter-based:
-
-- local runner
-- subprocess runner
-- SSH runner
-- SLURM runner
-- container runner
-- cloud/HPC runner adapters
-
-A runner cannot execute real compute unless it receives a valid `ComputeAuthorization`.
-
-## Knowledge plane
-
-The knowledge plane connects:
-
-- literature sources
-- datasets
-- structures and molecules
-- calculations
-- artifacts
-- parsed results
-- evidence records
-- claims
-- hypotheses
-- campaigns
-- decisions
-
-Knowledge is not only vector retrieval. It is a typed, provenance-bound claim and evidence graph with vector search as an access path.
+项目任务存储、文件和可选服务见[数据边界](09_DATA_PLATFORM_CONTRACT.md)。[包职责](04_PACKAGE_BOUNDARIES.md)规定依赖方向，[架构地图](ARCHITECTURE_MAP.md)用于定位源码与测试。

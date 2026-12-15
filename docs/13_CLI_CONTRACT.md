@@ -1,50 +1,30 @@
-# 13 CLI Contract
+# chem-compute 命令行
 
-## Single command family
+[入口注册](../packages/chem_compute_cli/pyproject.toml)指向 [Typer 应用](../packages/chem_compute_cli/src/chem_compute_cli/main.py)。用 `chem-compute --help` 和子命令的 `--help` 核对当前安装。
 
-All public commands are under:
+## 常用操作
 
 ```bash
-chem-compute ...
-```
-
-Legacy CLIs are not supported.
-
-## Command groups
-
-```text
 chem-compute version
-chem-compute dev verify
-chem-compute config show
-chem-compute plugin list
-chem-compute plugin inspect
-chem-compute mission create
-chem-compute decision review
-chem-compute validate schema
-chem-compute auth create-compute
-chem-compute run submit
-chem-compute run observe
-chem-compute run logs
-chem-compute run collect
-chem-compute run cancel
-chem-compute campaign plan
-chem-compute campaign submit
-chem-compute campaign status
-chem-compute artifact register
-chem-compute artifact inspect
-chem-compute provenance trace
-chem-compute knowledge ingest
-chem-compute knowledge search
-chem-compute hypothesis create
-chem-compute hypothesis status
-chem-compute claim review
-chem-compute ops projection
-chem-compute ops report
-chem-compute ops repair-admit
-chem-compute ops repair-verify
-chem-compute ops repair-reenter
-chem-compute ops health
+chem-compute project tasks --request /absolute/path/request.json
+chem-compute workbench status
+chem-compute services --help
 ```
+
+`project` 接收动作名和 UTF-8 JSON 对象文件。查询已有任务时可使用 `{"project_root":"/absolute/path/to/project","view":"summary"}`，替换为实际项目。请求体直接传项目工具参数。manager 按 `--manager-root`、`CHEM_COMPUTE_MANAGER_ROOT`、平台默认路径解析。写入须满足执行参数和项目授权。
+
+- 任务生命周期包括 `prepare`、`submit`、`status`、`collect`、`analyze`、`tasks`、`cancel`、`reconcile`、`recover`、`adopt`。
+- 其他项目动作包括 `batch`、`workflow`、`advance`、`vasp_assess`、`route`、`free_energy`。各动作参数见[日常指南](MCP_DAILY_USE.md)。
+- [工作台](local-project-workbench.md)支持 `start`、`status`、`open` 和 `stop`。[服务命令](../packages/chem_compute_cli/src/chem_compute_cli/services.py)管理连接、存储、检索和迁移。
+
+## 开发与受控流程
+
+`run submit/observe/logs/collect/cancel` 用于开发模拟。真实计算使用项目入口。其余命令组按源码注册如下。
+
+- `dev verify`、`validate campaign-spec`、`campaign plan`、`campaign dry-run`
+- `mission create`、`decision review`、`claim review`
+- `artifact inspect`、`provenance trace`、`worker inspect`、`worker execute`
+- `ops projection`、`ops report`、`ops repair-admit`、`ops repair-verify`、`ops repair-reenter`
 
 插件发现命令使用当前仓库内置注册表，不执行 runner 或远端探测：
 
@@ -60,24 +40,4 @@ chem-compute plugin inspect --json
 能力，资格上限为 `engineering_validation`，并固定标记不可执行、未完成科学资格；它们
 不能替代 runner、授权、科学门禁或 claim release。
 
-## CLI rules
-
-- CLI functions must be thin.
-- CLI must call application services, not implement scientific logic.
-- CLI output must support machine-readable JSON for automation.
-- `chem-compute ops projection` must expose a read-only projection gap audit covering result level, evidence ceiling, release-decision gaps, overclaim risks, and negative-result structure gaps.
-- `chem-compute ops report --projection FILE --static-root DIR --output NEW_HTML` exports a fixed local review snapshot using the existing workbench assets. It returns JSON with the output hash and source fingerprint, never overwrites existing files, follows no source references, preserves qualification/stale/partial-result boundaries, and performs no claim release or calculation. It is a presentation export, not an evidence-store write or scientific-publication route.
-- Commands that may trigger real compute must require an authorization ID or authorization file.
-- Commands must log provenance events when they mutate state.
-
-## Exit codes
-
-```text
-0 success
-1 generic failure
-2 validation failure
-3 authorization failure
-4 infrastructure failure
-5 scientific gate blocked
-6 partial completion
-```
+命令退出状态、工具返回值和计算终态分别检查。项目客户端可能返回结构化错误，不能仅凭进程退出码判断作业成功。

@@ -1,23 +1,7 @@
-# Capability Record
+# 功能验证说明（按需使用）
 
-capability_id:
-title:
-owner_package:
-capability_type:
-status:
-promotion_level:
-validation_level:
-provides:
-requires:
-consumes:
-downstream_consumers:
-contracts:
-fixtures:
-evidence_refs:
-mock_dependencies:
-dry_run_dependencies:
-real_dependencies:
-known_limitations:
-promotion_policy:
-rollback_policy:
-last_verified:
+- 操作、入口、版本与适用范围
+- 样例、执行环境和复现条件
+- 源码、安装、真实执行各自的验证结果
+- 回收、解析和科学判断依据
+- 仍未验证的路径

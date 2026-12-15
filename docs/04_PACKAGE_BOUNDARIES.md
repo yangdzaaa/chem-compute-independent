@@ -24,6 +24,10 @@ Forbidden:
 - literature provider API specifics
 - campaign-specific planning policies
 
+## chem_compute_cli
+
+Owns the public `chem-compute` command, project client and command adapters. See [CLI contract](13_CLI_CONTRACT.md). Keep scientific logic in the responsible package.
+
 ## chem_compute_vasp
 
 Owns VASP plugin implementation.
@@ -59,6 +63,10 @@ Allowed:
 - post-processing
 
 Forbidden: same common-infrastructure duplication as VASP.
+
+## chem_compute_orca
+
+Owns ORCA input checks, project adapter, output and Hessian parsing, scientific reader and workbench adapter. Preserve unknown blocks and printed units. Use shared transport. See [package rules](../packages/chem_compute_orca/AGENTS.md).
 
 ## chem_compute_md
 
@@ -150,7 +158,7 @@ Forbidden:
 
 ## chem_compute_ops
 
-Owns deployment and operational workflows.
+Owns project task storage, service backends, deployment and operational workflows.
 
 Allowed:
 

@@ -78,7 +78,7 @@ Real compute may be executed, but every execution must be authorized, budgeted, 
 
 ## VI. Rebuildable projections
 
-Qdrant collections, Redis cache state, and optional graph projections must be rebuildable. PostgreSQL plus MinIO artifacts are the authoritative recovery base.
+Qdrant collections, Redis cache state, and optional graph projections must be rebuildable. For deployments using PostgreSQL and MinIO, preserve both the metadata and the corresponding artifacts. See [storage choices](09_DATA_PLATFORM_CONTRACT.md).
 
 ## VII. CLI single surface
 
@@ -86,4 +86,4 @@ All user-facing commands must be under `chem-compute`. Package-specific CLIs are
 
 ## VIII. Agent memory through files
 
-Architectural decisions, execution outcomes, risks, and component ownership must be recorded in repository files. Do not rely on conversation history.
+Keep architecture and package ownership in the repository. Record changes in commits and reports. Keep actual run evidence outside the repository under `CHEM_COMPUTE_EVIDENCE_ROOT`.

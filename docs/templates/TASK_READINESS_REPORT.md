@@ -1,27 +1,7 @@
-# Task Readiness Report
+# 问题复现准备（按需使用）
 
-task_id:
-task_title:
-requested_change:
-task_type:
-batch_mode:
-batch_goal:
-internal_checkpoints:
-affected_packages:
-candidate_capabilities:
-required_upstream_capabilities:
-downstream_consumers:
-dependency_gate:
-closure_gate:
-mock_dry_run_debt_gate:
-mainline_eligible:
-allowed_action_mode:
-closure_level_before:
-closure_level_after_expected:
-closed_loop_distance_effect:
-required_validation:
-batch_closeout_validation:
-promotion_target:
-ledger_updates:
-checkpoint_rollback_or_split_rule:
-stop_conditions:
+- 用户期望和当前表现
+- 可复现的版本、输入与操作
+- 影响包、最小修改与验证方法
+- 涉及真实执行时的现有授权、目标与资源
+- 未能复现或尚待核实的部分

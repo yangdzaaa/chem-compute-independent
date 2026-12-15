@@ -1,5 +1,7 @@
 # ADR-0012 Scientific evidence and repair governance contracts
 
+> 决策沿革。当前执行规则见[根约定](../../AGENTS.md)。
+
 ## Status
 
 Accepted

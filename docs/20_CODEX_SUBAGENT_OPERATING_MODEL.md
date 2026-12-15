@@ -1,42 +1,10 @@
-# 20 Codex Subagent Operating Model
+# Codex 的工具分工
 
-## Purpose
+本项目由 Codex 推进。任务范围由当前用户要求和[工作约定](../AGENTS.md)确定。代码索引、辅助工具和会话记忆只提供上下文。
 
-The codebase is expected to be too large for one context window. Subagents help parallelize exploration while the main Codex agent preserves architectural consistency.
+- `code-review-graph` 用于追踪模块依赖、调用链和相关测试。确认索引对应当前仓库，必要时核对更新时间。
+- `Serena` 用于查看文件符号、定义和引用。在涉及的包内核对具体实现。
+- `rg` 用于查文字、配置键和文档引用。索引与当前文件不一致时，直接核对工作区差异与聚焦测试。
+- `chem-compute` MCP 用于计算操作。读代码的两个工具不能替代计算入口。
 
-## Approved subagent roles
-
-```text
-architecture-reviewer
-core-contract-reviewer
-vasp-reviewer
-gaussian-reviewer
-md-reviewer
-ml-reviewer
-knowledge-reviewer
-data-platform-reviewer
-ops-security-reviewer
-test-ci-reviewer
-```
-
-## Subagent rules
-
-- Subagents inspect, summarize, and propose.
-- The main agent owns final edits.
-- Any architecture-impacting finding must be summarized in `docs/execution/SUBAGENT_REPORTS/`.
-- Subagent output cannot override ADRs or root AGENTS.md.
-- Conflicts must become entries in `docs/execution/OPEN_QUESTIONS.md` or a new ADR.
-
-## Standard subagent report
-
-```text
-Report ID:
-Role:
-Task ID:
-Files inspected:
-Findings:
-Architecture conflicts:
-Recommended changes:
-Risks:
-Evidence:
-```
+[启动提示](../prompts/CODEX_START_HERE.md) · [开发流程](../CONTRIBUTING.md)

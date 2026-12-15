@@ -1,8 +1,10 @@
 # ADR-0004-data-platform-postgres-minio-qdrant-nats-redis
 
+> 决策沿革。当前执行规则见[根约定](../../AGENTS.md)。
+
 ## Status
 
-Accepted
+Optional deployment profile. See [current project storage](../09_DATA_PLATFORM_CONTRACT.md).
 
 ## Title
 
@@ -19,7 +21,3 @@ The system needs durable metadata/provenance, immutable artifact storage, vector
 ## Consequences
 
 PostgreSQL and MinIO are authoritative. Qdrant and Redis are rebuildable. NATS carries durable workflow events.
-
-## Codex instruction
-
-Do not re-litigate this decision in ordinary implementation tasks. If a task discovers strong evidence that this ADR is wrong, create a new ADR that supersedes it and record the reason in `docs/execution/DECISION_LOG.md`.

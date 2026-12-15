@@ -1,64 +1,9 @@
-# Codex PR Report Template
+# Codex 变更报告
 
-Task ID:
-Task registry status:
-PR/Change ID:
-Operator:
+- 用户遇到的现象与复现步骤
+- 修改范围、用户可见效果与兼容性
+- 验证命令、实际结果、未验证范围
+- 如涉及计算，分别说明执行、回收、解析和科学资格
+- 提交号和安装同步状态
 
-## Summary
-
-## Required Reading Pack Followed
-
-## Architecture Docs Read
-
-## Files Changed
-
-## New Abstractions
-
-## Existing Abstractions Reused
-
-## Duplication Check
-
-## Real Compute Impact
-
-## Scientific Default Impact
-
-## Database/Object-Store Impact
-
-## CLI Impact
-
-## Validation Commands And Results
-
-## Ledger Updates
-
-## Remaining Risks
-
-## Follow-Up Tasks
-
-## Legacy Reuse Section
-
-```text
-Legacy paths inspected:
-Legacy tools reused:
-Reuse classification:
-New target package:
-Old coupling removed:
-Tests or fixtures migrated:
-Rejected duplicate infrastructure:
-Ledger updates:
-```
-
-## Open-Source Reuse Section
-
-```text
-Open-source reuse check performed:
-Search terms:
-Projects considered:
-Selected option:
-Selected option reason:
-Reuse mode:
-License evidence:
-Dependency registry updated:
-OSS reuse ledger updated:
-Reason for from-scratch implementation, if any:
-```
+详见[贡献指南](../../CONTRIBUTING.md)。

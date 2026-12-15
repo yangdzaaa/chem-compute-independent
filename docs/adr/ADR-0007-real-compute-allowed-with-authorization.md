@@ -1,8 +1,10 @@
 # ADR-0007-real-compute-allowed-with-authorization
 
+> 决策沿革。当前执行规则见[根约定](../../AGENTS.md)。
+
 ## Status
 
-Accepted for product execution; superseded for developer validation by ADR-0018
+Historical decision. See [current execution boundaries](../14_REAL_COMPUTE_AUTHORIZATION.md).
 
 ## Title
 
@@ -22,8 +24,3 @@ All Chem Compute product runs and persistent shared-infrastructure mutations
 require `ComputeAuthorization` and `ComputeRun` registry updates. Bounded
 developer validation is governed by ADR-0018 and uses an external concise
 validation receipt.
-
-## Codex instruction
-
-Do not re-litigate this decision in ordinary product-execution tasks. ADR-0018
-defines the developer-validation exception and its evidence boundary.

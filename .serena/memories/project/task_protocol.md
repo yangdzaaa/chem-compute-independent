@@ -1,13 +1,5 @@
-# Task Protocol
+# 任务流程
 
-For every non-trivial task:
-1. Identify authoritative docs and ADRs.
-2. Search component/interface registries before adding abstractions.
-3. Search mature open-source implementations before implementing non-trivial functionality.
-4. Record OSS reuse decisions in `docs/execution/OSS_REUSE_LEDGER.md` and dependency changes in `EXTERNAL_DEPENDENCY_REGISTRY.md`.
-5. If legacy code is inspected or adapted, read `docs/22_LEGACY_TOOL_REUSE_POLICY.md` and update `LEGACY_REUSE_LEDGER.md`.
-6. Update code and docs together.
-7. Run narrow then broader validation.
-8. Update `TASK_LOG.md`, `PR_LEDGER.md`, and `TEST_EVIDENCE.md` before completing a change.
+先核对用户本次要求、已有改动和相关包约定。按[贡献指南](../../../CONTRIBUTING.md)复现、修复、验证和交付。提交说明和中文汇报记录本轮工作。
 
-Real compute, SSH, SLURM, object-store writes, database migrations, queue consumers, VASP, Gaussian, MD, or ML training require compute authorization records before execution and run ledger updates after execution.
+计算操作包括只读查询都先走对应的 Chem Compute MCP 工具。遵守[根目录授权与后备规则](../../../AGENTS.md)。先核实已有作业，提交结果不明确时禁止重提。

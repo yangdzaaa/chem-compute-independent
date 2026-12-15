@@ -1,5 +1,7 @@
 # ADR-0003-research-os-scope
 
+> 决策沿革。当前执行规则见[根约定](../../AGENTS.md)。
+
 ## Status
 
 Accepted
@@ -19,7 +21,3 @@ The project must manage literature, hypotheses, active learning, memory, knowled
 ## Consequences
 
 Knowledge and campaign packages are first-class packages, not afterthoughts.
-
-## Codex instruction
-
-Do not re-litigate this decision in ordinary implementation tasks. If a task discovers strong evidence that this ADR is wrong, create a new ADR that supersedes it and record the reason in `docs/execution/DECISION_LOG.md`.

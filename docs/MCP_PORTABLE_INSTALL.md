@@ -84,6 +84,8 @@ Windows 使用 PowerShell 字面量参数。源码目录不完整时检查不会
 安装副本清单、文件哈希和指定运行依赖导入验证通过，`runtime_handshake_status` 仍为
 `not_checked`。清单记录来源提交和 dirty 状态，但不带数字签名。
 
+下文的环境目录是新机器布局示例。现有开发机使用已配置的 `main-py312`，无需另建同用途环境。
+
 本机 Mac 同时可以作为开发机和程序用户机。开发工作使用源码仓库外的开发虚拟环境；日常使用按上方目录规划建立独立安装副本和运行环境。安装接口仍不会修改 Codex 全局配置；需要在 Codex 中使用时，再由用户明确完成客户端注册步骤。实际 Windows/Linux 安装应在相应目标系统上验证。
 
 ### 安装副本中的科研工作台
@@ -211,6 +213,6 @@ export CHEM_REMOTE_PROJECT_ROOTS='{"cluster-a":"/home/user/projects/chem-a","clu
 
 旧变量 `CHEM_REMOTE_YZW_SSH_TARGET` 的显式配置仍可读取；新变量优先。旧审计文件不再决定实际执行的程序路径。本机命令默认按当前系统 `PATH` 查找，Windows 由标准库处理可执行扩展名；可选环境使用对应系统的 `bin` 或 `Scripts` 布局。
 
-本轮验证包括 macOS 上的独立安装、移动目录后启动、清除 `CHEM_*` 和 `PYTHONPATH` 后的工具发现、安装副本模块来源检查、目录隔离和只读 SSH。Windows 路径布局有回归覆盖，尚未在真实 Windows 主机重新安装验收。没有提交科学计算、更新远程运行脚本、发布科学结果或提升能力等级。
+以下为历史安装记录，当前副本需单独核验。此前验证包括 macOS 上的独立安装、移动目录后启动、清除 `CHEM_*` 和 `PYTHONPATH` 后的工具发现、安装副本模块来源检查、目录隔离和只读 SSH。Windows 路径布局有回归覆盖，尚未在真实 Windows 主机重新安装验收。没有提交科学计算、更新远程运行脚本、发布科学结果或提升能力等级。
 
 实现依据为 Python 官方的 [命令查找](https://docs.python.org/3.12/library/shutil.html#shutil.which)、[虚拟环境布局](https://docs.python.org/3.12/library/venv.html)和[解释器信息](https://docs.python.org/3.12/library/sys.html)。

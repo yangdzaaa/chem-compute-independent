@@ -10,7 +10,7 @@ Molecular dynamics engine package.
 - Do not create duplicate common infrastructure.
 - Do not import from sibling engine packages unless this package is `chem_compute_campaign` and the import is through approved plugin interfaces.
 - Do not import from `tools`, `examples`, `docs`, or legacy packages.
-- Update execution ledgers when changing this package.
+- Record changes in the commit and final report as specified in the root AGENTS.md.
 
 ## Validation
 

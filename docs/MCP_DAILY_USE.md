@@ -10,6 +10,12 @@
 `PreToolUse` 提示适用的计算工具。`PostToolUse` 根据 MCP 回执核对本轮的目标、操作和目录或作业号。
 同一目录的提交回执明确显示状态未确认时，钩子要求先核对原作业。用户授权的软件运维按现场范围执行。
 
+## 快速定位
+
+- 新项目先看[一次配置](#一次配置)和[日常调用](#日常调用)。已有任务先看[恢复任务](#找回中止和恢复任务)。
+- 分子计算见 [Gaussian](#从分子直接准备-gaussian-输入)、[ORCA](#orca) 和[高级分析](advanced-molecular-analysis.md)。轨迹见 [MD 统计](#md-辅助统计)。
+- 只使用默认本地文件时可跳过可选服务配置。
+
 ## 可选的文件存储、检索与缓存
 
 `chem-compute services` 与 MCP 的 `services` 领域使用同一实现。连接信息默认读取
@@ -283,7 +289,7 @@ Codex 可启动随程序提供的只读科研工作台，结果到达即更新�
 
 输入和执行要求完整、用户已要求计算时，直接调用 `chem_compute_project_submit(execute=true)`。检查、输入身份、授权范围、资源计划、防重复提交、记录和 monitor 注册由服务端完成。用户明确要求预览、科学选择未定或需要诊断时才单独运行 preview。取得可信 job ID 后等待监控事件，不固定追加 status、queue、detail 或 progress 调用。
 
-已有项目入口的 schema 可以直接调用并在同一工作流复用。需要查找域工具时，用 `chem_compute_list_tools` 按工具名或 modeling、prepare、submit、status、collect、analyze 阶段查询相关域；复用 `schema_version`，仅在版本变化或参数错误时刷新。daily 配置默认返回工具名、必填字段和字段清单，需核对完整参数时可定向传 `tool="工具名", detail="full"`。日常成功回执返回 status、task ID、job ID 和必要的 monitor 状态，诊断时可传 `receipt_detail="full"` 查看完整记录。
+已有项目入口的 schema 可以直接调用并在同一工作流复用。需要查找域工具时，用 `chem_compute_list_tools` 按工具名或 modeling、prepare、submit、status、collect、analyze 阶段查询相关域；复用 `schema_version`，仅在版本变化或参数错误时刷新。未选工具时默认 `detail="index"`，指定 `tool` 时默认 `detail="full"`。对同一查询用 `if_schema_version` 传回已缓存的版本。日常成功回执返回 status、task ID、job ID 和必要的 monitor 状态，诊断时可传 `receipt_detail="full"` 查看完整记录。
 
 | 目的 | 接口 | 实际行为 |
 |---|---|---|
@@ -378,6 +384,15 @@ Gaussian 使用同一提交入口，改 `engine=gaussian`，提供任务内输�
 VASP 的 MPI 配置必须匹配集群。Intel MPI 可能需要显式 `mpi_library` 和 `mpi_type`，也可配置 `CHEM_COMPUTE_VASP_PMI_LIBRARY`、`CHEM_COMPUTE_VASP_MPI_TYPE`。路径由安装环境提供，程序不固定某台机器的库位置。依据见 [Slurm 官方 MPI 指南](https://slurm.schedmd.com/mpi_guide.html)。
 
 VASP 可显式设置 `resources.mem`，例如 `2G`，检查值会实际写入调度脚本；项目范围声明内存上限时必须提供该请求。Gaussian 始终要求显式内存，并与输入中的 `%mem` 一致。
+
+## ORCA
+
+项目入口使用 `engine="orca"`。已有输入先用 `chem_compute_project_prepare` 检查，再按[日常调用](#日常调用)提交和跟踪。
+
+1. 选定一个 `.inp`。输入引用的依赖文件放在同一目录，引用使用文件名。显式附加文件不能与已有来源重名冲突。
+2. 原生 Slurm 路径使用单节点。输入并行进程数需匹配 `resources.ntasks`，显式设置正值 `%maxcore`。每进程内存乘进程数超过分配总量时检查阻断，超过 75% 但未超总量时给出提示。
+3. 可通过 `module` 和 `executable` 指定运行程序，也可配置 `CHEM_COMPUTE_ORCA_MODULE` 与 `CHEM_COMPUTE_ORCA_EXECUTABLE`。主输出按输入文件主名生成 `.out`。
+4. 按任务实际产物选择回收文件。轨迹关注 `_trj.xyz` 或 `.trj`，振动关注 `.hess`，波函数处理关注 `.gbw`。核对正常终止与目标步骤收敛后，再按[高级分析](advanced-molecular-analysis.md)选择计算段、检查单位与缺失数据。
 
 ## 从分子直接准备 Gaussian 输入
 

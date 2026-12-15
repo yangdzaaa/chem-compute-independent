@@ -10,7 +10,7 @@ Core contracts, models, and registries.
 - Do not create duplicate common infrastructure.
 - Do not import from sibling engine packages unless this package is `chem_compute_campaign` and the import is through approved plugin interfaces.
 - Do not import from `tools`, `examples`, `docs`, or legacy packages.
-- Update execution ledgers when changing this package.
+- Record changes in the commit and final report as specified in the root AGENTS.md.
 
 ## Validation
 
@@ -22,7 +22,7 @@ uv run python tools/verify_repo_contracts.py
 ```
 
 For a dependency-adoption-only task that changes package metadata, the lockfile,
-dependency smoke tests, and ledgers without changing production source, a public
+and dependency smoke tests without changing production source, a public
 contract, or scientific behavior, use the focused dependency test, `uv lock
 --check`, touched-file Ruff, and root contract verification. Do not run the full
 core package suite for that narrow case; the full suite remains required when an

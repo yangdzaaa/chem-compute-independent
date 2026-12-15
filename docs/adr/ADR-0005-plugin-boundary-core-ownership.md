@@ -1,5 +1,7 @@
 # ADR-0005-plugin-boundary-core-ownership
 
+> 决策沿革。当前执行规则见[根约定](../../AGENTS.md)。
+
 ## Status
 
 Accepted
@@ -19,7 +21,3 @@ The old system duplicated CAS, remote runners, validators, and approvals across 
 ## Consequences
 
 All engines implement the core plugin contract. Cross-engine orchestration belongs in campaign.
-
-## Codex instruction
-
-Do not re-litigate this decision in ordinary implementation tasks. If a task discovers strong evidence that this ADR is wrong, create a new ADR that supersedes it and record the reason in `docs/execution/DECISION_LOG.md`.

@@ -1,20 +1,8 @@
-This task may run real compute.
+# 涉及真实计算的修改
 
-Before executing anything:
+按[根目录工作约定](../AGENTS.md)判断当前授权范围，区分日常项目和隔离开发验证。操作步骤见[日常计算](../docs/MCP_DAILY_USE.md)。
 
-1. Read `AGENTS.md`.
-2. Read `docs/ARCHITECTURE_MAP.md`.
-3. Read `docs/execution/TASK_REGISTRY.md`.
-4. Read `docs/03_CODEX_EXECUTION_PROTOCOL.md`.
-5. Read `docs/14_REAL_COMPUTE_AUTHORIZATION.md`.
-6. Create or update a compute authorization file.
-7. Record the planned command or scheduler submission.
-8. Confirm resource budget and stop condition.
-9. Run through the approved Runner abstraction.
-
-After execution:
-
-1. Register artifacts.
-2. Update docs/execution/COMPUTE_RUN_REGISTRY.md.
-3. Update TEST_EVIDENCE.md if the run is validation-related.
-4. Record failures honestly.
+1. 明确目标、目录、动作、资源和停止条件。开发验证写入前只读确认身份、专用测试根目录及归属，使用唯一隔离子目录。
+2. 每项操作先用对应的 Chem Compute MCP 工具，先纠正请求参数。提交状态不明时按目标目录和作业核对。直连条件、范围和恢复 MCP 的要求遵循根目录约定。
+3. 在仓库外设置 `CHEM_COMPUTE_EVIDENCE_ROOT`。记录入口、命令、路径、作业号、状态、退出码、输出摘要、产物哈希及清理结果，脱敏凭据。
+4. 分别报告执行、回收、解析与科学资格。注明实际调用路径和未验证项。

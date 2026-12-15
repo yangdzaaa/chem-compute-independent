@@ -1,101 +1,28 @@
-# Architecture Map
+# Chem Compute 架构地图
 
-## Purpose
+[文档导航](README.md) · [开发流程](../CONTRIBUTING.md) · [近期变更](ASTRA_HANDOFF.md)
 
-This file is the repository navigation entry point. Use it to choose the smallest authoritative reading pack for a task. Do not use it as a full architecture description.
+先按用户遇到的操作定位入口，再查涉及包的 `AGENTS.md`。下列路径按职责分组，实际调用关系以当前实现和测试为准。
 
-## Read when
+## 从现象定位
 
-- Starting any non-trivial Codex task.
-- Choosing which contracts, ADRs, and registries to read.
-- Checking whether a change belongs in core, an engine package, campaign, knowledge, lit, ops, or CLI.
+- **工具不可见、schema 不匹配、安装版本不一致**　查看[安装器](../tools/codex_install.py)、[MCP 路由与适配](../tools/mcp/)和[路由测试](../packages/chem_compute_core/tests/test_project_mcp_router.py)。对照[安装指南](MCP_PORTABLE_INSTALL.md)区分源码、安装副本和活动会话。
+- **命令行与项目操作不一致**　查看[命令行包](../packages/chem_compute_cli/)和[项目客户端测试](../packages/chem_compute_cli/tests/test_project_client.py)。公开入口为 `chem-compute`。
+- **任务状态、准备、提交、回收或恢复异常**　从[日常流程测试](../packages/chem_compute_core/tests/test_daily_project_flow.py)对照项目入口和[共享运行时](../packages/chem_compute_core/)。具体引擎的输入、输出和科学检查回到对应包。
+- **结果数值、单位、轨迹或图形异常**　先区分源文件、引擎解析和共享分析。分别查[分子分析](../packages/chem_compute_core/src/chem_compute_core/molecular_analysis.py)、[场景](../packages/chem_compute_core/src/chem_compute_core/molecular_scene.py)或[绘图测试](../packages/chem_compute_core/tests/test_scientific_plot.py)。
+- **网页和 MCP 结果不一致**　按[工作台说明](local-project-workbench.md)核对项目、任务、文件版本和来源，再定位[应用](../apps/)与共享服务。
 
-## Do not use for
+## 包与契约
 
-- Recording task status. Use `docs/execution/TASK_REGISTRY.md`.
-- Recording execution evidence. Use `docs/execution/*_LEDGER.md`.
-- Recording irreversible architecture decisions. Use `docs/adr/`.
-- Describing implementation details. Use package docs, source, tests, and registries.
+[核心包](../packages/chem_compute_core/AGENTS.md)拥有领域模型、运行时、远端执行端口和插件注册。引擎包负责各自的输入、解析、恢复和科学检查。各引擎的约定见 [VASP](../packages/chem_compute_vasp/AGENTS.md)、[Gaussian](../packages/chem_compute_gaussian/AGENTS.md)、[ORCA](../packages/chem_compute_orca/AGENTS.md)、[MD](../packages/chem_compute_md/AGENTS.md)、[ML](../packages/chem_compute_ml/AGENTS.md)。
 
-## Reading Flow
+涉及既有跨引擎编排、知识、文献或运维时，分别查 [campaign](../packages/chem_compute_campaign/)、[knowledge](../packages/chem_compute_knowledge/)、[lit](../packages/chem_compute_lit/) 和 [ops](../packages/chem_compute_ops/)。普通 `assist` 和 `reproducible` 调用沿用日常项目流程。
 
-1. Read `AGENTS.md`.
-2. Read this file.
-3. Classify the work as `L0_trivial`, `L1_repair`, `L2_capability_slice`, or `L3_real_compute_or_infra` using `docs/03_CODEX_EXECUTION_PROTOCOL.md`.
-4. For `L2_capability_slice` and `L3_real_compute_or_infra`, run `B:\Chem_Compute\.venv-main\Scripts\python.exe tools\start_task_context.py` with the task ID or capability ID when available.
-5. Query the development-only design KB through `chem-design-kb` MCP or `tools/design_kb.py`; use returned pointers to select exact design-tree documents instead of loading the whole tree.
-6. Find the matching task route below.
-7. Read only the listed required documents, then add package-level `AGENTS.md`, relevant ADRs, and relevant registries.
-8. If the task has an entry in `docs/execution/TASK_REGISTRY.md`, follow that entry's required reading pack over any generic route here.
-9. If the task changes code, use `code-review-graph` for structural context and Serena for symbol-level navigation before reading broad source files.
+按需参考[架构约束](02_ARCHITECTURE_INVARIANTS.md)、[包边界](04_PACKAGE_BOUNDARIES.md)、[领域模型](05_DOMAIN_MODEL.md)、[插件契约](06_ENGINE_PLUGIN_CONTRACT.md)、[来源追溯](08_ARTIFACT_PROVENANCE_CONTRACT.md)和[科学检查](12_VALIDATION_AND_GATE_CONTRACT.md)。旧设计中的登记步骤见[历史说明](README.md#查设计沿革时)。
 
-Priority selection note: this map chooses the smallest reading pack; it does not choose the next task. Use the current priority lane and task rows in `docs/execution/TASK_REGISTRY.md` over generic routes here.
+## 依赖边界
 
-## System Map
-
-Daily `assist`/`reproducible` MCP calls use the existing engine and runner
-directly with operation-level safety checks. The research-decision path below
-is opt-in `controlled` orchestration, not a prerequisite for ordinary use.
-
-```text
-User / Codex / API
-  -> chem_compute_cli
-      -> chem_compute_campaign
-          -> ResearchDecisionPackage
-          -> chem_compute_core.workflow
-          -> chem_compute_core.plugin_registry
-          -> chem_compute_vasp
-          -> chem_compute_gaussian
-          -> chem_compute_md
-          -> chem_compute_ml
-          -> chem_compute_knowledge
-      -> chem_compute_ops
-
-chem_compute_core
-  -> PostgreSQL adapter port
-  -> MinIO/S3 adapter port
-  -> Qdrant adapter port
-  -> NATS adapter port
-  -> Redis adapter port
-  -> Runner ports
-
-Engine plugins
-  -> external executables only through Runner
-  -> artifacts only through ArtifactStore
-  -> events only through Provenance/EventBus
-```
-
-The desktop design tree, `DOC_INDEX.yaml`, `.kb` vector index, and `chem-design-kb` MCP are development-time navigation aids only. They are required for Codex development context retrieval, but they are not product runtime dependencies and must not be imported or required by production packages. MCP tools are expanded when a capability slice needs them; MCP completeness is not a product capability promotion criterion by itself.
-
-## Task Routes
-
-| Task type | Required reading pack | Optional follow-up |
-|---|---|---|
-| Repository governance, execution process, or documentation routing | `docs/00_PROJECT_CHARTER.md`; `docs/02_ARCHITECTURE_INVARIANTS.md`; `docs/03_CODEX_EXECUTION_PROTOCOL.md`; `docs/execution/README.md`; `docs/execution/TASK_REGISTRY.md` | `docs/adr/`; `docs/templates/` |
-| Core shared contracts or common infrastructure | `docs/01_TARGET_ARCHITECTURE.md`; `docs/02_ARCHITECTURE_INVARIANTS.md`; `docs/04_PACKAGE_BOUNDARIES.md`; `docs/execution/COMPONENT_REGISTRY.md`; `docs/execution/INTERFACE_REGISTRY.md` | `docs/05_DOMAIN_MODEL.md`; relevant schemas |
-| Research decision, candidate route, method/modeling/parameter selection, or Mission-to-TaskGraph compilation | `docs/04_PACKAGE_BOUNDARIES.md`; `docs/07_WORKFLOW_DAG_CONTRACT.md`; `docs/11_SCIENTIFIC_WORKFLOW_CONTRACT.md`; `docs/12_VALIDATION_AND_GATE_CONTRACT.md`; `D:\SYSTEM\Desktop\ChemCompute_终态设计文档树\01_总系统\07_科研决策核心对象字段字典.md`; `D:\SYSTEM\Desktop\ChemCompute_终态设计文档树\02_控制与编排\10_科研调研_方案生成_方法参数决策层.md`; `D:\SYSTEM\Desktop\ChemCompute_终态设计文档树\02_控制与编排\11_候选科研路线生成_评分_选择规则.md`; `D:\SYSTEM\Desktop\ChemCompute_终态设计文档树\08_实施规格\IMPLEMENTATION_QUEUE.yaml`; `D:\SYSTEM\Desktop\ChemCompute_终态设计文档树\08_实施规格\07_ACCEPTANCE_TEST_MATRIX.yaml` | `docs/execution/CAPABILITY_REGISTRY.md`; `docs/23_OPEN_SOURCE_REUSE_POLICY.md` |
-| Engine plugin work for VASP, Gaussian, MD, or ML | `docs/02_ARCHITECTURE_INVARIANTS.md`; `docs/04_PACKAGE_BOUNDARIES.md`; `docs/06_ENGINE_PLUGIN_CONTRACT.md`; `docs/11_SCIENTIFIC_WORKFLOW_CONTRACT.md`; `docs/12_VALIDATION_AND_GATE_CONTRACT.md` | package `AGENTS.md`; engine ADRs |
-| Campaign, workflow DAG, active learning, or cross-engine orchestration | `docs/04_PACKAGE_BOUNDARIES.md`; `docs/07_WORKFLOW_DAG_CONTRACT.md`; `docs/11_SCIENTIFIC_WORKFLOW_CONTRACT.md`; `docs/execution/COMPONENT_REGISTRY.md` | `docs/15_TEST_AND_EVIDENCE_CONTRACT.md` |
-| Artifact, provenance, evidence, claim release, or self-repair governance | `docs/02_ARCHITECTURE_INVARIANTS.md`; `docs/08_ARTIFACT_PROVENANCE_CONTRACT.md`; `docs/12_VALIDATION_AND_GATE_CONTRACT.md`; `docs/15_TEST_AND_EVIDENCE_CONTRACT.md`; `docs/adr/ADR-0012-scientific-evidence-and-repair-governance.md` | governance schemas |
-| Provider, secret, source, literature, or structure source integration | `docs/10_KNOWLEDGE_OS_CONTRACT.md`; `docs/17_SECURITY_AND_SECRETS.md`; `docs/19_EXTERNAL_REFERENCE_SOURCES.md`; `docs/execution/SOURCE_REGISTRY.md`; `docs/adr/ADR-0013-provider-secret-source-registry.md` | `docs/23_OPEN_SOURCE_REUSE_POLICY.md` |
-| Legacy code inspection, extraction, or comparison | `docs/22_LEGACY_TOOL_REUSE_POLICY.md`; `docs/23_OPEN_SOURCE_REUSE_POLICY.md`; `docs/execution/LEGACY_REUSE_LEDGER.md`; `docs/execution/OSS_REUSE_LEDGER.md` | legacy source registry entry |
-| Open-source dependency or official SDK selection | `docs/18_CODE_STYLE_AND_DEPENDENCY_POLICY.md`; `docs/23_OPEN_SOURCE_REUSE_POLICY.md`; `docs/execution/EXTERNAL_DEPENDENCY_REGISTRY.md`; `docs/execution/OSS_REUSE_LEDGER.md` | license/source docs |
-| Real compute, runner, SSH, SLURM, queue, object-store writes, or migrations | `docs/14_REAL_COMPUTE_AUTHORIZATION.md`; `docs/16_OBSERVABILITY_AND_OPERATIONS.md`; `docs/execution/COMPUTE_RUN_REGISTRY.md`; `docs/adr/ADR-0007-real-compute-allowed-with-authorization.md` | authorization example |
-| CLI behavior | `docs/04_PACKAGE_BOUNDARIES.md`; `docs/13_CLI_CONTRACT.md`; `docs/execution/INTERFACE_REGISTRY.md` | `packages/chem_compute_cli/AGENTS.md` |
-| Data platform, storage, events, or projections | `docs/09_DATA_PLATFORM_CONTRACT.md`; `docs/16_OBSERVABILITY_AND_OPERATIONS.md`; `docs/02_ARCHITECTURE_INVARIANTS.md` | `docs/adr/ADR-0004-data-platform-postgres-minio-qdrant-nats-redis.md` |
-
-## Ownership Boundaries
-
-| Area | Owner | Must not own |
-|---|---|---|
-| Shared domain, workflow, artifact, provenance, policy, validation, authorization, runner ports, plugin registry | `chem_compute_core` | Engine-specific rendering/parsing |
-| Public commands | `chem_compute_cli` | Scientific business logic |
-| VASP, Gaussian, MD, ML engine behavior | engine packages | Cross-engine orchestration or duplicated core infrastructure |
-| Campaign DAGs, hypothesis routing, active learning loops | `chem_compute_campaign` | Engine-specific command construction |
-| Literature, memory, entity normalization, claims, retrieval | `chem_compute_knowledge`, `chem_compute_lit` | Raw unregistered provider usage |
-| Deployment, runner profiles, health, operations | `chem_compute_ops` | Core contracts or engine logic |
-
-## Forbidden Shortcuts
+生产包不导入 `scripts`、`tools`、测试或示例。以下保留原架构中禁止的依赖方向和受控流程约束。
 
 ```text
 engine -> database direct writes without core repository/service

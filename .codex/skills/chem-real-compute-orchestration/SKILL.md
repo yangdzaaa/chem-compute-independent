@@ -1,6 +1,6 @@
 ---
 name: chem-real-compute-orchestration
-description: Use when coordinating Chem Compute real execution across MCP tools, SSH, SLURM, remote transfer, VASP, Gaussian, MD, ML, or authorization boundaries.
+description: Use when coordinating Chem Compute real execution across MCP tools, SSH, SLURM, remote transfer, VASP, Gaussian, ORCA, MD, ML, or authorization boundaries.
 ---
 
 # Chem Real Compute Orchestration
@@ -17,7 +17,9 @@ Daily task context, receipts and meaningful events live in the existing PostgreS
 
 Upload an explicit engine runtime input list. Keep provenance JSON, hash manifests, local databases, audit receipts, old outputs and macOS metadata local. Retain hash verification through remote readback and required script checks. Reuse identical staged inputs, keep existing outputs protected, copy parent checkpoints within the cluster when available, and report file/byte/reuse counts plus cleanup of this operation's temporary files. Existing remote historical files require a separately checked cleanup scope.
 
-Prefer the published `chem_compute_project_*` schemas for daily project work and reuse them throughout the workflow. If you need an unfamiliar domain tool, use `chem_compute_list_tools` for the relevant domain and supply its tool name when known. Use `chem_compute_list_servers` when the domain is unknown. Refresh discovery if the tool version or profile changes or a schema error needs diagnosis. Invoke domain tools through `chem_compute_call_tool` with their current `server`, `tool`, `arguments`, and `execution_mode`.
+Prefer the published `chem_compute_project_*` schemas for daily project work and reuse them throughout the workflow. If you need an unfamiliar domain tool, use `chem_compute_list_tools` for the relevant domain and supply its tool name when known. Use `chem_compute_list_servers` when the domain is unknown. Discovery defaults to `index` without a tool and `full` with a selected tool. Refresh discovery if the schema version or execution mode changes or a schema error needs diagnosis. Invoke domain tools through `chem_compute_call_tool` with their current `server`, `tool`, `arguments`, and `execution_mode`.
+
+For ORCA, use the project tools with `engine="orca"`. Check one `.inp`, same-directory dependencies, one node, process count against `ntasks`, and explicit `%maxcore` against total memory. Match the `.out` and any requested `.hess` or trajectory to this run. Consult `docs/MCP_DAILY_USE.md` for the project workflow.
 
 For daily work, use the project facade to inspect, prepare, submit, monitor, collect, and interpret. Reuse the same immutable `project_lease_path` and `lease_id` for ordinary project work. Before each remote write, validate the lease for engine, operation, target, remote path, and requested resources. Keep the lease bytes unchanged. Append lifecycle events to the separate `<lease_id>.project-execution.jsonl` log with a cross-process lock. Preserve reading and validation of historical operation tickets. Apply the fallback rule above when needed within existing user authorization. Read-only operations and published bounded MLIP/GROMACS paths do not need a research authorization packet.
 

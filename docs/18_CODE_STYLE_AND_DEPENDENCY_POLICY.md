@@ -2,7 +2,7 @@
 
 ## Python
 
-- Python `>=3.12`.
+- Python `>=3.12,<3.13`.
 - Prefer Python 3.12 locally.
 - Use type hints for public functions.
 - Use Pydantic v2 for serialized boundary models.
@@ -23,7 +23,7 @@ Use Ruff for linting/import sorting. Use mypy for static checks.
 
 ## Dependency admission
 
-Before adding a dependency, update `docs/execution/EXTERNAL_DEPENDENCY_REGISTRY.md` with:
+Explain any new dependency in the change report and update the owning package metadata and lockfile. Include the following details.
 
 - package
 - purpose

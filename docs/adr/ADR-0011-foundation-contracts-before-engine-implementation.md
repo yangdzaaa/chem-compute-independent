@@ -1,5 +1,7 @@
 # ADR-0011 Foundation contracts before engine implementation
 
+> 决策沿革。当前执行规则见[根约定](../../AGENTS.md)。
+
 ## Status
 
 Accepted

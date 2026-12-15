@@ -1,27 +1,3 @@
-# Common Commands
+# 本机命令
 
-Setup:
-```powershell
-uv sync --all-packages --all-extras --dev
-uv run pre-commit install
-```
-
-Validation:
-```powershell
-uv run python tools/verify_repo_contracts.py
-uv run pytest
-uv run ruff check .
-uv run mypy packages
-```
-
-Full make target:
-```powershell
-make all
-```
-
-Docker config check:
-```powershell
-docker compose config --quiet
-```
-
-The CI uses `uv lock --check` and `uv sync --locked --all-packages --all-extras --dev`; update `uv.lock` intentionally after dependency changes.
+从仓库根目录执行 `git status --short`，用 `rg` 定位代码和测试。Python 3.12、聚焦测试、专用 PostgreSQL 测试入口、Ruff 和安装验证见 [贡献指南](../../../CONTRIBUTING.md)。按涉及包补充验证，不默认安装全部 extras 或运行全仓套件。

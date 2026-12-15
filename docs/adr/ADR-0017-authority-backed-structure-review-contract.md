@@ -1,5 +1,7 @@
 # ADR-0017: Authority-backed structure review contract
 
+> 决策沿革。当前执行规则见[根约定](../../AGENTS.md)。
+
 ## Status
 
 Accepted
@@ -39,5 +41,3 @@ The implementation reuses the repository's Pydantic v2 model and trust-boundary 
 - `docs/12_VALIDATION_AND_GATE_CONTRACT.md`
 - `docs/15_TEST_AND_EVIDENCE_CONTRACT.md`
 - `docs/23_OPEN_SOURCE_REUSE_POLICY.md`
-- `docs/execution/readiness/TASK-0191.md`
-- `D:\SYSTEM\Desktop\ChemCompute_终态设计文档树\08_实施规格\04_SLICE_CARDS\SLICE-CORE-004-structure-review-contract.md`

@@ -16,7 +16,7 @@ Never commit:
 
 Production code reads secrets from environment variables or approved secret managers. The project may later add Vault, cloud secret manager, or HPC-specific secret adapters through `chem_compute_ops`.
 
-Provider integrations must use `SecretRef` records. A `SecretRef` stores the environment variable name, scope, description, and optional future secret-manager reference, but never the secret value. `docs/execution/SOURCE_REGISTRY.md` and `.env.example` may list environment variable names only.
+Provider integrations must use `SecretRef` records. A `SecretRef` stores the environment variable name, scope, description, and optional future secret-manager reference, but never the secret value. Use `.env.example` only for non-secret examples.
 
 ## Redaction
 
@@ -30,7 +30,7 @@ Logs and artifacts must be scanned or redacted for:
 
 ## Real compute safety
 
-Before executing real compute, Codex must show the command/submission descriptor in the compute authorization record and after execution record the actual command.
+Follow [execution scope](14_REAL_COMPUTE_AUTHORIZATION.md) and record the actual command outside the repository with credentials redacted.
 
 ## External code
 

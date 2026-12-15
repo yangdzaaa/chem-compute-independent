@@ -1,5 +1,7 @@
 # ADR-0008-scientific-workflow-redesign-governance
 
+> 决策沿革。当前执行规则见[根约定](../../AGENTS.md)。
+
 ## Status
 
 Accepted
@@ -19,7 +21,3 @@ The new system should not merely preserve old workflows. But scientific defaults
 ## Consequences
 
 Scientific changes require method profile, gate, evidence, and test updates.
-
-## Codex instruction
-
-Do not re-litigate this decision in ordinary implementation tasks. If a task discovers strong evidence that this ADR is wrong, create a new ADR that supersedes it and record the reason in `docs/execution/DECISION_LOG.md`.

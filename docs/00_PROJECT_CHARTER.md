@@ -1,44 +1,7 @@
-# 00 Project Charter
+# Chem Compute 的目标与范围
 
-## Purpose
+用户可以从 Codex、命令行和本地工作台进入已有计算项目，准备输入、查看检查结果、按授权执行、恢复任务、收回文件并解释结果。项目覆盖 VASP、Gaussian、ORCA、分子动力学与机器学习相关流程，各引擎的支持范围见[引擎契约](06_ENGINE_PLUGIN_CONTRACT.md)。
 
-`chem-compute` is first a practical Codex calculation tool, built as a greenfield monorepo with optional Research OS capabilities. Its purpose is to integrate VASP, Gaussian, molecular dynamics, machine learning, literature evidence, hypothesis management, campaign planning, provenance, and long-term knowledge into one coherent research system.
+当前维护范围见[根约定](../AGENTS.md)。修复以用户原操作可以完成、输入输出可查证、已有文件未被意外覆盖为验收依据。模拟、真实执行、收集、解析和科学结论分别核实。
 
-This repository is not a compatibility layer around the old code. It is the target architecture that replaces the separated systems.
-
-## Scope
-
-The system covers:
-
-- computational chemistry task definition
-- structure and molecular identity normalization
-- multi-engine workflow planning
-- VASP calculations
-- Gaussian calculations
-- molecular dynamics calculations
-- machine learning training, inference, uncertainty, and active learning
-- artifact capture and content addressing
-- provenance and lineage
-- evidence binding and claim governance
-- literature ingestion with primary-source filtering
-- hypothesis and campaign orchestration
-- real compute authorization and audit trails
-- one unified CLI: `chem-compute`
-
-## Operating principle
-
-The project must optimize for long-running agentic development. This means architecture, decisions, interfaces, and execution history must be recorded in files that Codex can repeatedly read without relying on transient context.
-
-## Out of scope
-
-- Preserving old import paths.
-- Preserving old CLIs.
-- Copying old duplicated CAS, remote execution, validator, or workflow frameworks.
-- Hiding scientific choices in implicit defaults.
-- Running unmanaged real compute without authorization and evidence logging.
-
-## Success definition
-
-Daily-tool acceptance has first priority: explicit project inputs and budgets can be prepared, checked, executed through a supported backend, observed, collected and interpreted with truthful limitations, reusable operation authorization and no unsafe overwrite. Ordinary `assist` and `reproducible` work does not depend on research-decision packages, TaskCenter/StateCenter, platform deployment or scientific capability promotion.
-
-Optional controlled-research acceptance is assessed separately. The system is successful when a research campaign can be expressed as a versioned specification, planned into a reproducible DAG, executed across multiple engines, captured into artifact/provenance stores, reviewed by scientific gates, connected to literature/hypotheses, and queried later through a unified knowledge layer.
+常规工作使用 `assist` 或 `reproducible`。受控研究使用对应的决策、证据和发布约束。研究编排、知识、数据服务等模块保留各自边界，日常使用从[项目操作](MCP_DAILY_USE.md)开始。

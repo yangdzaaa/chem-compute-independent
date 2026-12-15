@@ -8,15 +8,9 @@ Before editing, read:
 
 1. `AGENTS.md`
 2. `docs/ARCHITECTURE_MAP.md`
-3. `docs/execution/TASK_REGISTRY.md`
-4. `docs/03_CODEX_EXECUTION_PROTOCOL.md`
-5. `docs/22_LEGACY_TOOL_REUSE_POLICY.md`
-6. `docs/execution/LEGACY_REUSE_LEDGER.md`
-7. `docs/execution/COMPONENT_REGISTRY.md`
-8. `docs/execution/INTERFACE_REGISTRY.md`
-9. `docs/23_OPEN_SOURCE_REUSE_POLICY.md`
-10. `docs/execution/OSS_REUSE_LEDGER.md`
-11. `docs/adr/ADR-0009-legacy-tool-reuse-without-legacy-architecture.md`
+3. Relevant package `AGENTS.md`
+4. `CONTRIBUTING.md`
+5. `docs/adr/ADR-0009-legacy-tool-reuse-without-legacy-architecture.md`
 
 Allowed actions:
 
@@ -53,16 +47,7 @@ Before choosing, compare:
 - user-owned legacy implementation/configuration
 - narrow new implementation
 
-Every PR using legacy material must update:
-
-- `docs/execution/LEGACY_REUSE_LEDGER.md`
-- `docs/execution/OSS_REUSE_LEDGER.md` when external or official alternatives were compared
-- `docs/execution/TASK_LOG.md`
-- `docs/execution/PR_LEDGER.md`
-- `docs/execution/TEST_EVIDENCE.md`
-- `docs/execution/DUPLICATION_LEDGER.md` when rejecting old duplicate infrastructure
-
-Report:
+Report the reuse decision in the change summary:
 
 ```text
 Legacy paths inspected:
@@ -74,5 +59,4 @@ New target package:
 Old coupling removed:
 Tests or fixtures migrated:
 Rejected duplicate infrastructure:
-Ledger updates:
 ```

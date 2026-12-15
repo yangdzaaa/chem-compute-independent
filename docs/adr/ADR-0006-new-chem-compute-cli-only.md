@@ -1,5 +1,7 @@
 # ADR-0006-new-chem-compute-cli-only
 
+> 决策沿革。当前执行规则见[根约定](../../AGENTS.md)。
+
 ## Status
 
 Accepted
@@ -19,7 +21,3 @@ Multiple CLIs caused duplicated behavior and inconsistent validation.
 ## Consequences
 
 All public commands are grouped under `chem-compute`. CLI remains thin and delegates to application services.
-
-## Codex instruction
-
-Do not re-litigate this decision in ordinary implementation tasks. If a task discovers strong evidence that this ADR is wrong, create a new ADR that supersedes it and record the reason in `docs/execution/DECISION_LOG.md`.

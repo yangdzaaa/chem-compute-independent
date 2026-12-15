@@ -1,16 +1,7 @@
-You are working in the Chem Compute development repository.
+# Chem Compute 开工提示
 
-Read AGENTS.md first, then only the package AGENTS.md and source files the task touches.
-Use current source and existing shared abstractions.
+先读[根目录工作约定](../AGENTS.md)，再读[Astra 交接](../docs/ASTRA_HANDOFF.md)。按[架构地图](../docs/ARCHITECTURE_MAP.md)定位相关包，遵循包内工作约定。用户当前遇到的具体问题决定本轮范围。
 
-For a focused repair: reproduce the defect, make the smallest fix, run the affected
-tests and touched-file ruff check/format, then commit. Do not update docs/execution
-ledgers; the commit message and final report are the record.
+开发修复按[贡献指南](../CONTRIBUTING.md)复现、最小修改、验证和交付。保留已有改动与计算结果。日常计算按[操作指南](../docs/MCP_DAILY_USE.md)调用匹配的 MCP 工具。已有作业先核对状态，提交结果不明确时先对账。
 
-For daily calculations use docs/MCP_DAILY_USE.md and the project facade
-(chem_compute_project_prepare/submit/status/collect/analyze/cancel).
-Assist/reproducible need valid inputs and a project lease for remote writes only.
-Never treat source tests or parser output as scientific promotion.
-
-Report in Chinese: observable outcome, remaining boundaries, actual validation and commit state.
-Preserve user files and existing outputs.
+用中文汇报用户能观察到的结果、限制、实际验证和提交状态。分别说明源码测试、安装端验证和真实计算证据。
