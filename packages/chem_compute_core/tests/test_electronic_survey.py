@@ -71,6 +71,60 @@ def test_periodic_fourier(tmp_path):
         s.subtract_fragments(combined, parts, tmp_path, "periodic_fourier")
 
 
+def optical_inputs(root):
+    import hashlib
+
+    args = density_inputs(root)
+    args["dataset"]["spectra"] = dict(polarization=[1, 0, 0], response="density", limit=1000)
+    for item in args["dos_batch"]["samples"]:
+        path = root / item["path"]
+        rows = "<array><set><r>0 1 1 1 0 0 0</r><r>2 3 3 3 0 0 0</r></set></array>"
+        dielectric = f'<dielectricfunction comment="density"><real>{rows}</real><imag>{rows.replace("3 3 3", "4 4 4")}</imag></dielectricfunction>'
+        path.write_text(path.read_text().replace("</calculation>", dielectric + "</calculation>"))
+        item["source_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return args
+
+
+def test_separate_dataset_groups(tmp_path):
+    args = optical_inputs(tmp_path)
+    args["dos_batch"]["comparable_subsets"] = True
+    render = load_mcp_module("servers.electronic_post").sumo_band_dos_render
+    for key in ("3", "4"):
+        args["dataset"]["files"][key]["context"]["facet"] = "100"
+    result = render(args)
+    assert not result["dataset"]["csv"]
+    assert not result["feature_matrix"]["ml_export"]["csv"]
+    groups = result["dataset_subsets"]
+    assert [r["dataset"]["samples"] for r in groups] == [["1", "2"], ["3", "4"]]
+    assert all(r["dataset"]["csv"] for r in groups)
+    args["dos_batch"]["samples"][0]["task_id"] = "task3"
+    bad = render(args)
+    assert not bad["dataset_subsets"]
+
+
+def test_spectral_export(tmp_path):
+    import csv
+    import io
+
+    args = optical_inputs(tmp_path)
+    render = load_mcp_module("servers.electronic_post").sumo_band_dos_render
+    full = render(args)
+    rows = list(csv.DictReader(io.StringIO(full["spectra"]["csv"])))
+    assert {"absorption", "epsilon_real", "epsilon_imag", "cohp", "coop", "projection", "dos"} <= {
+        r["quantity"] for r in rows
+    }
+    assert next(r for r in rows if r["quantity"] == "projection")["element"] == "Fe"
+    assert full["dataset"]["csv"]
+    args["dataset"]["spectra"].update(offset=1, limit=3)
+    page = render(args)["spectra"]
+    assert list(csv.DictReader(io.StringIO(page["csv"]))) == rows[1:4]
+    assert page["next_offset"] == 4
+    args["dataset"]["spectra"]["response"] = "absent"
+    failed = render(args)
+    assert failed["spectra"]["issues"]["1"]["optics"]
+    assert failed["dataset"]["csv"] == full["dataset"]["csv"]
+
+
 def test_fragments(tmp_path):
     args = density_inputs(tmp_path)
     render = load_mcp_module("servers.electronic_post").sumo_band_dos_render

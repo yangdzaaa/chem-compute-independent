@@ -73,6 +73,42 @@ def local_pattern(state, values, threshold):
     return pattern, None if target is None else target == pattern
 
 
+def dataset_groups(base, config, batch, survey, audit, missing):
+    """Filter globally invalid identities before splitting methods by context."""
+    by_id = {s["id"]: s for s in batch["samples"]}
+    rejected = set()
+    for key, reasons in zip(base["feature_matrix"]["samples"], missing, strict=True):
+        if (
+            any(reasons)
+            or audit[key]["issues"]
+            or base.get("source_checks", {}).get(key, {}).get("status") != "matched"
+        ):
+            rejected.add(key)
+        if survey and survey["records"][key]["issues"]:
+            rejected.add(key)
+    for group in base["comparable_subsets"]:
+        if group["issues"]:
+            continue
+        candidates = defaultdict(list)
+        for key in group["feature_matrix"]["samples"]:
+            if key in rejected:
+                continue
+            spec = config["files"].get(key, {})
+            ctx = spec.get("context", {})
+            context = (ctx.get("facet"), ctx.get("magnetic_state"))
+            if "study" in config:
+                energy = spec.get("energy", {})
+                context += (
+                    energy.get("isolated", {}).get("source_sha256"),
+                    energy.get("coverage_ml"),
+                    spec.get("adsorption", {}).get("site_label"),
+                )
+            candidates[context].append(by_id[key])
+        for members in candidates.values():
+            if len(members) > 1:
+                yield members
+
+
 def survey_windows(root, config, batch, base, sources, audit, files):
     import numpy as np
 

@@ -373,6 +373,19 @@ def dataset_schema():
                 ["features"],
             ),
             "max_range_ev": {"type": "number", "minimum": 0},
+            "spectra": object_schema(
+                {
+                    "polarization": {
+                        "type": "array",
+                        "minItems": 3,
+                        "maxItems": 3,
+                        "items": {"type": "number"},
+                    },
+                    "response": identity,
+                    "offset": {"type": "integer", "minimum": 0},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 20000},
+                }
+            ),
             "grid_policy": {"type": "string", "enum": ["exact", "periodic_fourier"]},
             "local_potential": {
                 "type": "boolean",

@@ -289,6 +289,7 @@ def bond(directory, source, spec, sites, kind="cohp"):
         "length_angstrom": float(length),
         "translation": record["translation"],
         "spilling_percent": quality["spilling_by_occurrence_percent"],
+        **({"_spectrum": result} if spec.get("spectra") else {}),
         "reference": "LOBSTER Fermi",
         "fermi_ev": result["fermi_ev"],
         "integrals": integrals,
@@ -401,6 +402,7 @@ def aligned_bands(bands, platforms):
 
 def material_dataset(root, batch, config, *, cache=None, clean_run=False):
     pairing = any("pair" in spec for spec in config["files"].values())
+    spectral = "spectra" in config and not clean_run
     reused = []
     base = dos_batch(
         root,
@@ -411,7 +413,7 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
             "workers": config.get("workers", 1),
             "incremental": config.get("incremental", False),
             "energy": "study" in config or pairing or clean_run or "charge_tolerance_e" in config,
-            "survey": bool(config.get("dos_windows")) and not clean_run,
+            "survey": spectral or (bool(config.get("dos_windows")) and not clean_run),
         },
         reuse=reused,
         cache=cache,
@@ -506,6 +508,26 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                 sites = {}
                 break
         projected = None
+        if spectral and "polarization" in config["spectra"] and key in sources:
+            from chem_compute_vasp.electronic_bands import batch as band_batch
+
+            job = {k: prov[k] for k in ("id", "path", "source_sha256")}
+            job.update(
+                {k: v for k, v in config["spectra"].items() if k in ("polarization", "response")}
+            )
+            analysis = band_batch(
+                root,
+                dict(
+                    samples=[dict(job, kind="optics")],
+                    detail=True,
+                    incremental=config.get("incremental", False),
+                ),
+                cache=cache,
+            )
+            if analysis["errors"]:
+                record["_spectral_issues"] = {"optics": analysis["errors"][0]["reason"]}
+            else:
+                record["_optics"] = analysis["records"][0]
         ads = spec.get("adsorption", {})
         meta = {"task_id": prov.get("task_id"), **ads, "parent_verified": False}
         if ads:
@@ -529,7 +551,7 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                         root,
                         {
                             "samples": [item],
-                            "detail": "projection" in item,
+                            "detail": "projection" in item or spectral,
                             "incremental": config.get("incremental", False),
                         },
                         cache=cache,
@@ -537,6 +559,8 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                     if not result["records"]:
                         raise ValueError("bands_unavailable")
                     edges = result["records"][0]["edges"]
+                    if spectral:
+                        record["_bands"] = result["records"][0]
                     if "projection" in item:
                         projected = result["records"][0]
                     record["sampled_edges"] = edges
@@ -587,6 +611,8 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                 if component == "chgdiff" and "density_parts" in spec:
                     subset["density_parts"] = spec["density_parts"]
                 if component in ("cohp", "coop"):
+                    if spectral:
+                        subset["spectra"] = True
                     subset.update(
                         {
                             k: config[k]
@@ -684,8 +710,13 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
         hits += reused_components
     blockers = list(export["blockers"])
     survey = None
+    spectrum = None
+    if spectral:
+        from servers.electronic_spectral_export import spectra
+
+        spectrum = spectra(config, base, sources, audit)
     if not clean_run and (
-        "dos_windows" in config or any("context" in f for f in config["files"].values())
+        spectral or "dos_windows" in config or any("context" in f for f in config["files"].values())
     ):
         from servers.electronic_survey import survey_windows
 
@@ -746,6 +777,11 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
         "csv_available": bool(content),
     }
     extra = {}
+    if spectrum is not None:
+        extra["spectra"] = spectrum
+        summary["spectra"] = {k: spectrum[k] for k in ("issues", "total", "next_offset")}
+        if spectrum["issues"] and status == "ok":
+            status = "partial"
     if survey is not None:
         summary["survey"] = survey["summary"]
         extra["survey"] = survey
@@ -906,4 +942,30 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
         },
     }
     json.dumps(dataset, allow_nan=False)
+    if batch.get("comparable_subsets") and not clean_run:
+        from servers.electronic_survey import dataset_groups
+
+        groups = []
+        extra["dataset_subsets"] = groups
+        if not content:
+            for members in dataset_groups(base, config, batch, survey, audit, missing):
+                if len(members) == len(batch["samples"]):
+                    continue
+                files = {
+                    s["id"]: config["files"][s["id"]] for s in members if s["id"] in config["files"]
+                }
+                part = material_dataset(
+                    root,
+                    dict(batch, samples=members, comparable_subsets=False),
+                    dict(config, files=files, incremental=True),
+                    cache=cache,
+                )
+                if part["dataset"]["csv"]:
+                    groups.append(
+                        {
+                            k: part[k]
+                            for k in ("feature_matrix", "dataset", "adsorption_study")
+                            if k in part
+                        }
+                    )
     return {**base, **extra, "status": status, "dataset_summary": summary, "dataset": dataset}
