@@ -144,6 +144,13 @@ def preview(run, request):
         "target": target,
         "blockers": limits,
         "requires_matching_chgcar": target == "bands",
+        "required_artifacts": ["POSCAR", "INCAR", "KPOINTS"]
+        + (["CHGCAR"] if target == "bands" else []),
+        "parent_parameters": {
+            k: params.get(k)
+            for k in ("ISPIN", "LSORBIT", "LNONCOLLINEAR", "NELECT", "ENMAX", "LDAU", "LMAXMIX")
+        },
+        "write_policy": "preview_only_existing_directory_unchanged",
         "inputs": None
         if limits
         else {
@@ -353,7 +360,7 @@ def parsed(path, digest, recipe):
     return json.dumps(reader(path, item), allow_nan=False, separators=(",", ":"))
 
 
-def batch(root, options):
+def batch(root, options, *, cache=None):
     records = []
     errors = []
     hits = 0
@@ -369,13 +376,22 @@ def batch(root, options):
                 parent = checked_path(root, item["scf"], 512_000_000)
                 item = {**item, "scf": {**item["scf"], "path": str(parent)}}
             before = parsed.cache_info().hits
-            raw = parsed(
-                path,
-                item["source_sha256"],
-                json.dumps(
-                    {k: v for k, v in item.items() if k not in ("id", "source_sha256", "path")},
-                    sort_keys=True,
-                ),
+            recipe = json.dumps(
+                {k: v for k, v in item.items() if k not in ("id", "source_sha256", "path")},
+                sort_keys=True,
+            )
+
+            def compute(path=path, item=item, recipe=recipe):
+                raw = parsed(path, item["source_sha256"], recipe)
+                checked_path(root, item, 512_000_000)
+                if "scf" in item:
+                    checked_path(root, item["scf"], 512_000_000)
+                return raw
+
+            raw = (
+                cache.get(["analysis", item["source_sha256"], recipe], compute)
+                if cache
+                else compute()
             )
             checked_path(root, item, 512_000_000)
             if "scf" in item:
@@ -419,5 +435,6 @@ def batch(root, options):
         "records": records,
         "errors": errors,
         "reused": hits,
+        "disk_hits": cache.hits if cache else 0,
         "scientifically_qualified": False,
     }

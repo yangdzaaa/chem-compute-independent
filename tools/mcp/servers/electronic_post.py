@@ -107,6 +107,10 @@ def dos_schema():
                 "items": {"type": "number"},
             },
             "near_fermi_ev": {"type": "number", "exclusiveMinimum": 0},
+            "persistent_cache": {
+                "type": "boolean",
+                "description": "Reuse verified observations under CHEM_COMPUTE_EVIDENCE_ROOT.",
+            },
             "curves": {"type": "boolean"},
             "matrix_spin": {
                 "type": "string",
@@ -161,12 +165,28 @@ def analysis_schema():
                 },
                 "kpath": {"type": "string", "description": "Reciprocal line-mode KPOINTS text."},
                 "nedos": {"type": "integer", "minimum": 2},
+                "directory": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "New directory for local compiler preview only.",
+                },
+                "charge": object_schema(
+                    {
+                        "path": {"type": "string"},
+                        "source_sha256": {"type": "string", "pattern": "^[a-fA-F0-9]{64}$"},
+                    },
+                    ["path", "source_sha256"],
+                ),
             },
             ["target"],
         ),
     )
     return object_schema(
         {
+            "persistent_cache": {
+                "type": "boolean",
+                "description": "Reuse verified observations under CHEM_COMPUTE_EVIDENCE_ROOT.",
+            },
             "samples": {"type": "array", "minItems": 1, "maxItems": 16, "items": sample},
             "detail": {"type": "boolean"},
         },
@@ -190,6 +210,25 @@ def dataset_schema():
                 "additionalProperties": {"type": "string", "pattern": "^[a-fA-F0-9]{64}$"},
             },
             "bond_label": {"type": "string"},
+            "adsorption": object_schema(
+                {
+                    "parent_id": {"type": "string", "minLength": 1},
+                    "substrate_id": {"type": "string", "minLength": 1},
+                    "site_label": {"type": "string", "minLength": 1},
+                    "atoms": {
+                        "type": "array",
+                        "minItems": 1,
+                        "uniqueItems": True,
+                        "items": {"type": "integer", "minimum": 1},
+                    },
+                    "species": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {"type": "string", "enum": ["C", "H", "O", "N"]},
+                    },
+                },
+                ["parent_id", "substrate_id", "site_label", "atoms", "species"],
+            ),
         },
         ["directory"],
     )
@@ -198,7 +237,21 @@ def dataset_schema():
             "components": {
                 "type": "array",
                 "uniqueItems": True,
-                "items": {"type": "string", "enum": ["locpot", "bader", "ddec", "moments", "cohp","coop","elf","chgdiff","occupied"]},
+                "items": {
+                    "type": "string",
+                    "enum": [
+                        "locpot",
+                        "bader",
+                        "ddec",
+                        "moments",
+                        "cohp",
+                        "coop",
+                        "elf",
+                        "chgdiff",
+                        "occupied",
+                        "bands",
+                    ],
+                },
             },
             "windows": object_schema({"lower": window, "upper": window}, ["lower", "upper"]),
             "max_range_ev": {"type": "number", "minimum": 0},
@@ -649,15 +702,159 @@ def phonopy_run_and_parse(arguments: JsonDict) -> JsonDict:
     }
 
 
+def prepare_followup(root, record):
+    import numpy as np
+    from chem_compute_vasp.electronic_descriptors import checked_path
+    from pymatgen.io.vasp.inputs import Incar, Poscar
+    from pymatgen.io.vasp.outputs import Chgcar
+
+    from servers.vasp_input_compiler import vasp_input_bundle_compile
+
+    request = record["next"]
+    preview = record["preview"]
+    dest = root / request["directory"]
+    blockers = list(preview["blockers"])
+    result = {
+        "blockers": blockers,
+        "written": False,
+        "compiler_status": "not_called",
+        "tool": "vasp_input_bundle_compile",
+    }
+    if dest.is_symlink() or dest.exists() or not dest.resolve().is_relative_to(root):
+        blockers.append("destination_exists" if dest.exists() else "invalid_destination")
+    if blockers:
+        return result
+    files = preview["inputs"]
+    params = preview["parent_parameters"]
+    incar = Incar.from_str(files["INCAR"])
+    if params["ENMAX"] is not None:
+        incar["ENCUT"] = params["ENMAX"]
+    band = request["target"] == "bands"
+    if band:
+        if "charge" not in request:
+            blockers.append("matching_chgcar_missing")
+            return result
+        ref = request["charge"]
+        path = checked_path(root, ref, 512_000_000)
+        charge = Chgcar.from_file(str(path))
+        checked_path(root, ref, 512_000_000)
+        a = Poscar.from_str(files["POSCAR"]).structure
+        b = charge.structure
+        if (
+            a.species != b.species
+            or not np.allclose(a.lattice.matrix, b.lattice.matrix, atol=1e-5, rtol=0)
+            or any(
+                a.lattice.get_distance_and_image(x, y)[0] > 1e-5
+                for x, y in zip(a.frac_coords, b.frac_coords, strict=True)
+            )
+        ):
+            blockers.append("charge_geometry_mismatch")
+        grids = 4 if params["LSORBIT"] or params["LNONCOLLINEAR"] else params["ISPIN"]
+        if len(charge.data) != grids or not all(np.isfinite(v).all() for v in charge.data.values()):
+            blockers.append("charge_spin_grid_mismatch")
+        if (
+            params["NELECT"] is None
+            or abs(float(charge.data["total"].mean()) - params["NELECT"]) > 1e-3
+        ):
+            blockers.append("charge_electron_mismatch")
+        if params["LDAU"] and (params["LMAXMIX"] or 0) < 4:
+            blockers.append("charge_lmaxmix_insufficient")
+        result["charge"] = {**ref, "same_run_verified": False}
+        if blockers:
+            return result
+    args = dict(
+        workdir=str(dest),
+        task_family="dos_band" if band else "static",
+        poscar_content=files["POSCAR"],
+        prefer_vaspkit=False,
+        write=False,
+        defer_potcar=True,
+        incar_overrides={k: str(v) for k, v in incar.items()},
+    )
+    if band:
+        lines = []
+        for i, s in enumerate(files["KPOINTS"].splitlines()[4:]):
+            if not s.strip():
+                lines.append("")
+                continue
+            coords, _, label = s.partition("!")
+            lines.append(f"{label.strip() or 'K' + str(i)} {coords.strip()}")
+        args.update(
+            kpoints_strategy="line",
+            points_per_segment=int(files["KPOINTS"].splitlines()[1]),
+            line_path=lines,
+        )
+    else:
+        args.update(kpoints_strategy="gamma", kpoints=request["mesh"])
+    compiled = vasp_input_bundle_compile(args)
+    result.update(
+        arguments=args,
+        compiler_status=compiled["status"],
+        deferred=["POTCAR"] + (["CHGCAR"] if band else []),
+    )
+    blockers.extend(compiled.get("blockers", []))
+    if compiled["status"] == "preview":
+        from pymatgen.io.vasp.inputs import Kpoints
+
+        generated = compiled["files"]
+        actual = Incar.from_str(generated["INCAR"]["content"])
+        result["parameter_differences"] = [k for k in incar if str(actual.get(k)) != str(incar[k])]
+        if result["parameter_differences"]:
+            blockers.append("compiled_incar_mismatch")
+        expected = Kpoints.from_str(files["KPOINTS"])
+        try:
+            observed = Kpoints.from_str(generated["KPOINTS"]["content"])
+            same = (
+                expected.style == observed.style
+                and expected.num_kpts == observed.num_kpts
+                and np.allclose(expected.kpts, observed.kpts)
+            )
+        except (ValueError, TypeError, IndexError):
+            same = False
+        if not same and band:
+            # The shared line planner emits label-first points. Only translate
+            # when the planner preserved every requested endpoint.
+            text = generated["KPOINTS"]["content"].splitlines()
+            if [s.strip() for s in text[4:] if s.strip()] == [
+                s.strip() for s in lines if s.strip()
+            ] and int(text[1]) == expected.num_kpts:
+                result["kpoints_source"] = "verified_coordinate_first_preview"
+                result["KPOINTS"] = files["KPOINTS"]
+                same = True
+        if not same:
+            blockers.append("compiled_kpoints_mismatch_use_preview_kpoints")
+        result["kpoints_verified"] = bool(same)
+    return result
+
+
 def sumo_band_dos_render(arguments: JsonDict) -> JsonDict:
     workdir = Path(str(arguments["workdir"])).resolve()
+    cache = None
+    if arguments.get("parse_only") and any(
+        arguments.get(k, {}).get("persistent_cache") for k in ("analysis_batch", "dos_batch")
+    ):
+        from servers.electronic_cache import ElectronicCache
+
+        try:
+            cache = ElectronicCache()
+        except (OSError, ValueError) as exc:
+            return {"status": "blocked", "reason": str(exc)}
     if "analysis_batch" in arguments:
         from chem_compute_vasp.electronic_bands import batch
 
         if not arguments.get("parse_only") or "dataset" in arguments or "dos_batch" in arguments:
             return {"status": "blocked", "reason": "exclusive_parse_only_required"}
         try:
-            return batch(workdir, arguments["analysis_batch"])
+            response = batch(workdir, arguments["analysis_batch"], cache=cache)
+            for record in response["records"]:
+                if "directory" in record.get("next", {}):
+                    try:
+                        record["preparation"] = prepare_followup(workdir, record)
+                    except Exception as exc:
+                        record["preparation"] = {"blockers": [str(exc)[:140]], "written": False}
+                    if record["preparation"]["blockers"]:
+                        response["status"] = "partial"
+            return response
         except ValueError as exc:
             return {"status": "blocked", "reason": str(exc)}
     if "dataset" in arguments and "dos_batch" not in arguments:
@@ -671,8 +868,13 @@ def sumo_band_dos_render(arguments: JsonDict) -> JsonDict:
             if "dataset" in arguments:
                 from servers.electronic_dataset import material_dataset
 
-                return material_dataset(workdir, arguments["dos_batch"], arguments["dataset"])
-            return dos_batch(workdir, arguments["dos_batch"])
+                return material_dataset(
+                    workdir, arguments["dos_batch"], arguments["dataset"], cache=cache
+                )
+            result = dos_batch(workdir, arguments["dos_batch"], cache=cache)
+            if cache:
+                result["disk_hits"] = cache.hits
+            return result
         except ValueError as exc:
             return {"status": "blocked", "reason": str(exc)}
     run_result = None

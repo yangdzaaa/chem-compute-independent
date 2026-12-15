@@ -340,6 +340,21 @@ def check_dataset(tmp_path, module, options):
     assert dataset["rows"][1]["metal.ddec_net"] == 0.2
     rows, _ = _read_csv_rows(dataset["csv"].encode())
     assert _numeric(rows[0]["metal.bader_net"]) == 0.5
+    config["files"]["1"]["adsorption"] = {
+        "parent_id": "parent",
+        "substrate_id": "Fe",
+        "site_label": "metal",
+        "atoms": [2],
+        "species": ["O"],
+    }
+    tagged = analyze()
+    assert tagged["feature_matrix"] == full["feature_matrix"]
+    assert tagged["dataset"]["sample_metadata"]["1"]["ordered_elements"] == ["O"]
+    assert tagged["dataset_summary"]["groups"]["parent"]["samples"] == 1
+    assert "parent_id" in tagged["dataset"]["observations_csv"]
+    config["files"]["1"]["adsorption"]["species"] = ["C"]
+    assert analyze()["dataset"]["csv"] is None
+    del config["files"]["1"]["adsorption"]
     for i in ("1", "2"):
         sub = tmp_path / i
         pos = (sub / "CONTCAR").read_text()

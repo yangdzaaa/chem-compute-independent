@@ -253,12 +253,13 @@ def component_result(directory, component, digests, context):
     return json.dumps([values, details], allow_nan=False)
 
 
-def material_dataset(root, batch, config):
+def material_dataset(root, batch, config, *, cache=None):
     reused = []
     base = dos_batch(
         root,
         {**batch, "feature_matrix": True, "occupied": "occupied" in config["components"]},
         reuse=reused,
+        cache=cache,
     )
     matrix = base["feature_matrix"]
     export = matrix["ml_export"]
@@ -266,11 +267,14 @@ def material_dataset(root, batch, config):
     units = dict(export["feature_units"])
     components = config["components"]
     feature_source = {name: "dos" for name in units}
+    metadata = {}
 
     def register(name, component, unit):
         feature_source[name] = component
         units[name] = unit
 
+    if "bands" in components:
+        register("sampled_gap", "bands", "eV")
     if "locpot" in components:
         for side in ("lower", "upper"):
             register("work_function." + side, "locpot", "eV")
@@ -327,8 +331,32 @@ def material_dataset(root, batch, config):
             for r in prov["resolved_sites"]
             if r["atoms"]
         }
+        ads = spec.get("adsorption", {})
+        meta = metadata[key] = {"task_id": prov.get("task_id"), **ads, "parent_verified": False}
+        if ads:
+            ids = ads["atoms"]
+            symbols = sources.get(key, {}).get("symbols", [])
+            observed = [symbols[i - 1] for i in ids if 1 <= i <= len(symbols)]
+            meta["ordered_elements"] = observed
+            if len(observed) != len(ids) or observed != ads["species"]:
+                record["issues"]["adsorption"] = "adsorbate_element_order_mismatch"
+            elif ads["site_label"] not in {s["site"] for s in prov["resolved_sites"]}:
+                record["issues"]["adsorption"] = "site_label_unresolved"
         for component in components:
             try:
+                if component == "bands":
+                    from chem_compute_vasp.electronic_bands import batch as band_batch
+
+                    item = {k: prov[k] for k in ("id", "path", "source_sha256")}
+                    result = band_batch(root, {"samples": [item]}, cache=cache)
+                    if not result["records"]:
+                        raise ValueError("bands_unavailable")
+                    edges = result["records"][0]["edges"]
+                    record["sampled_edges"] = edges
+                    if edges["gap_ev"] is None:
+                        raise ValueError(edges["reason"])
+                    row["sampled_gap"] = edges["gap_ev"]
+                    continue
                 if component == "occupied":
                     for r in base["rows"]:
                         if r["id"] != key or not r["spin"]:
@@ -382,8 +410,16 @@ def material_dataset(root, batch, config):
                     sort_keys=True,
                 )
                 prior = component_result.cache_info().hits
+
+                def compute(
+                    directory=directory, component=component, before=before, context=context
+                ):
+                    return component_result(directory, component, tuple(before.items()), context)
+
                 values, extra = json.loads(
-                    component_result(directory, component, tuple(before.items()), context)
+                    cache.get(["companion", component, before, context], compute)
+                    if cache
+                    else compute()
                 )
                 hits += int(component_result.cache_info().hits > prior)
                 record.update(extra)
@@ -422,10 +458,22 @@ def material_dataset(root, batch, config):
             writer.writerow([p["id"], p["task_id"], p["source_sha256"], *(row[k] for k in units)])
         content = output.getvalue()
     status = "blocked" if not sources else "partial" if blockers else "ok"
+    groups = {}
+    for key, reasons in zip(matrix["samples"], missing, strict=True):
+        group = groups.setdefault(
+            metadata[key].get("parent_id", "unassigned"), {"samples": 0, "missing": {}, "issues": 0}
+        )
+        group["samples"] += 1
+        group["issues"] += len(audit[key]["issues"])
+        for reason in reasons:
+            if reason:
+                group["missing"][reason] = group["missing"].get(reason, 0) + 1
     summary = {
+        "groups": groups,
         "samples": len(rows),
         "reused_dos": len(reused),
         "reused_components": hits,
+        "disk_hits": cache.hits if cache else 0,
         "compatibility": base["compatibility"]["status"],
         "columns": len(units),
         "blockers": sorted(set(blockers)),
@@ -435,7 +483,56 @@ def material_dataset(root, batch, config):
     }
     if not config.get("detail"):
         return {"status": status, "dataset_summary": summary}
+    table = io.StringIO(newline="")
+    writer = csv.writer(table)
+    writer.writerow(
+        [
+            "sample_id",
+            "task_id",
+            "parent_id",
+            "substrate_id",
+            "site_label",
+            "adsorbate_atoms",
+            "species",
+            "feature",
+            "unit",
+            "value",
+            "missing_reason",
+            "source",
+            "source_sha256",
+            "issues",
+        ]
+    )
+    for key, row, reasons in zip(matrix["samples"], rows, missing, strict=True):
+        meta = metadata[key]
+        for name, reason in zip(units, reasons, strict=True):
+            component = feature_source[name]
+            source_hash = (
+                audit[key]["source_sha256"]
+                if component in ("dos", "bands", "occupied")
+                else audit[key]["hashes"].get(FILES[component][0])
+            )
+            writer.writerow(
+                [
+                    key,
+                    meta.get("task_id"),
+                    meta.get("parent_id"),
+                    meta.get("substrate_id"),
+                    meta.get("site_label"),
+                    json.dumps(meta.get("atoms", [])),
+                    ",".join(meta.get("species", [])),
+                    name,
+                    units[name],
+                    row[name],
+                    reason,
+                    component,
+                    source_hash,
+                    json.dumps(audit[key]["issues"]),
+                ]
+            )
     dataset = {
+        "observations_csv": table.getvalue(),
+        "observations_sha256": hashlib.sha256(table.getvalue().encode()).hexdigest(),
         "schema_version": "vasp.electronic.dataset.v1",
         "training_ready": False,
         "dos_recipe_sha256": export["recipe_sha256"],
@@ -444,6 +541,7 @@ def material_dataset(root, batch, config):
         "missing_reasons": missing,
         "feature_source": feature_source,
         "source_checks": base.get("source_checks", {}),
+        "sample_metadata": metadata,
         "compatibility": base["compatibility"],
         "dos_reference": matrix["reference"],
         "window_ev": matrix["window_ev"],

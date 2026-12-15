@@ -40,6 +40,42 @@ def test_followup_preserves_spin_and_path():
     assert preview(run, dict(target="dos", mesh=[4, 4, 1], nedos=500))["inputs"] is None
 
 
+def test_preparation_bridge(tmp_path):
+    from types import SimpleNamespace
+
+    from chem_compute_vasp.electronic_bands import preview
+    from pymatgen.core import Lattice, Structure
+
+    prepare_followup = load_mcp_module("servers.electronic_post").prepare_followup
+
+    run = SimpleNamespace(
+        incar={"ISPIN": 1, "ENCUT": 450, "ISMEAR": 0},
+        parameters={"NSW": 0, "ICHARG": 2, "ISPIN": 1, "ENMAX": 450, "NELECT": 1},
+        converged_ionic=True,
+        converged_electronic=True,
+        final_structure=Structure(Lattice.cubic(3), ["H"], [[0, 0, 0]]),
+    )
+    path = "line\n10\nLine-mode\nReciprocal\n0 0 0 ! G\n0.5 0 0 ! X\n"
+    request = dict(target="bands", kpath=path, directory="new")
+    record = {"next": request, "preview": preview(run, request)}
+    assert "matching_chgcar_missing" in prepare_followup(tmp_path, record)["blockers"]
+    import hashlib
+
+    charge = tmp_path / "CHGCAR"
+    charge.write_text("H\n1\n3 0 0\n0 3 0\n0 0 3\nH\n1\nDirect\n0 0 0\n\n1 1 2\n1 1\n")
+    request["charge"] = {
+        "path": "CHGCAR",
+        "source_sha256": hashlib.sha256(charge.read_bytes()).hexdigest(),
+    }
+    ready = prepare_followup(tmp_path, record)
+    assert ready["compiler_status"] == "preview", ready
+    assert ready["kpoints_verified"] and not ready["blockers"]
+    assert ready["arguments"]["write"] is False
+    assert not (tmp_path / "new").exists()
+    (tmp_path / "new").mkdir()
+    assert "destination_exists" in prepare_followup(tmp_path, record)["blockers"]
+
+
 def test_fixed_density_needs_matching_scf(monkeypatch, tmp_path):
     from types import SimpleNamespace
 
@@ -128,6 +164,39 @@ def _verify_scf_cache(tmp_path, scf):
     sample["scf"] = refreshed
     fresh = query()
     assert fresh["reused"] == 0 and fresh["records"][0]["fermi_ev"] == 1.5
+
+
+def test_disk_reuse(tmp_path, monkeypatch):
+    import hashlib
+
+    from chem_compute_vasp.electronic_bands import parsed
+
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "evidence"))
+    module = load_mcp_module("servers.electronic_post")
+    path = tmp_path / "a.eig"
+    path.write_text("1 1 1.0\n")
+    item = dict(
+        id="one",
+        kind="wannier_eig",
+        path=path.name,
+        source_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+    )
+    args = dict(
+        workdir=str(tmp_path),
+        parse_only=True,
+        analysis_batch=dict(samples=[item], detail=True, persistent_cache=True),
+    )
+    first = module.sumo_band_dos_render(args)
+    parsed.cache_clear()
+    second = module.sumo_band_dos_render(args)
+    assert first["records"] == second["records"]
+    assert second["disk_hits"] == 1
+    path.write_text("1 1 2.0\n")
+    assert module.sumo_band_dos_render(args)["status"] == "blocked"
+    item["source_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    changed = module.sumo_band_dos_render(args)
+    assert changed["disk_hits"] == 0
+    assert changed["records"][0]["eigenvalues_ev"] == [[2.0]]
 
 
 def test_spectroscopy_batch(tmp_path):

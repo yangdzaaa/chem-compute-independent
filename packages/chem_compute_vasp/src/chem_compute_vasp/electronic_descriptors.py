@@ -465,7 +465,7 @@ def cached_rows(root, sample_json, recipe_json):
     )
 
 
-def dos_batch(root: Path, options: dict, *, reuse=None) -> dict[str, Any]:
+def dos_batch(root: Path, options: dict, *, reuse=None, cache=None) -> dict[str, Any]:
     lo, hi = options["window_ev"]
     radius = options["near_fermi_ev"]
     attachments = {s["id"]: s["evidence"] for s in options["samples"] if "evidence" in s}
@@ -482,19 +482,23 @@ def dos_batch(root: Path, options: dict, *, reuse=None) -> dict[str, Any]:
     points = 0
     for sample in samples:
         try:
-            if reuse is None or options.get("curves"):
+            if (reuse is None and not cache) or options.get("curves"):
                 info, records = sample_rows(root, sample, options)
             else:
                 checked_path(root, sample)
                 recipe = {k: options[k] for k in ("window_ev", "near_fermi_ev", "selections")}
                 recipe["occupied"] = options.get("occupied", False)
                 before = cached_rows.cache_info().hits
-                info, records = json.loads(
-                    cached_rows(
+
+                def compute(sample=sample, recipe=recipe):
+                    return cached_rows(
                         root, json.dumps(sample, sort_keys=True), json.dumps(recipe, sort_keys=True)
                     )
+
+                info, records = json.loads(
+                    cache.get(["dos", sample, recipe], compute) if cache else compute()
                 )
-                if cached_rows.cache_info().hits > before:
+                if reuse is not None and cached_rows.cache_info().hits > before:
                     reuse.append(sample["id"])
         except Exception as exc:
             errors.append({**sample, "reason": str(exc)[:300], "type": type(exc).__name__})
