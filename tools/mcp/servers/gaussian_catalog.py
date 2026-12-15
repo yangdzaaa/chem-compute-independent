@@ -178,8 +178,8 @@ def basic_tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="gaussian_parse_log_summary",
-            description="Backward-compatible Gaussian log parser summary.",
-            input_schema=parse_schema(),
+            description="Read the current Gaussian segment once. Request checks to evaluate multiple evidence gates on the same parsed data.",
+            input_schema=parse_schema(with_checks=True),
             handler=parse_handler("summary"),
         ),
     ]
@@ -425,7 +425,7 @@ def renderer_and_parser_tools() -> list[ToolSpec]:
         ToolSpec(
             name=name,
             description=f"Parse Gaussian {kind} output using cclib when available plus text gates.",
-            input_schema=parse_schema(),
+            input_schema=parse_schema(with_checks=True),
             handler=parse_handler(kind),
         )
         for name, kind in PARSE_TOOLS.items()
@@ -645,9 +645,15 @@ def audit_schema(extra: JsonDict | None = None) -> JsonDict:
     return object_schema(properties)
 
 
-def parse_schema() -> JsonDict:
+def parse_schema(*, with_checks: bool = False) -> JsonDict:
+    extra = {"checks": {
+        "type": "array", "minItems": 1, "uniqueItems": True,
+        "items": {"enum": list(GATE_TOOLS.values())},
+        "description": "Independent checks in parsed.checks. Passing a gate does not confirm scientific qualification.",
+    }} if with_checks else {}
     return object_schema(
         {
+            **extra,
             "path": {"type": "string"},
             "log_text": {"type": "string"},
             "parsed": {"type": "object"},

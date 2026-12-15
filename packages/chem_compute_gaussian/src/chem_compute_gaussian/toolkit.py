@@ -613,9 +613,25 @@ try:
         print(json.dumps({"status": "BLOCK", "blockers": ["cclib_parse_returned_none"]}))
     else:
         attrs = {}
-        for name in data.getattributes():
+        # Only explicit full-array requests need MO coefficients, displacements,
+        # and every optimization frame in the subprocess JSON transport.
+        compact = sys.argv[5] == "compact"
+        names = ("vibfreqs", "vibirs", "homos", "atomnos", "atomcoords",
+                 "scfenergies", "moenergies") if compact else data.getattributes()
+        counts = {}
+        for name in names:
             if hasattr(data, name):
                 value = getattr(data, name)
+                if compact and name in ("atomnos", "atomcoords", "scfenergies", "moenergies"):
+                    counts[name] = len(value)
+                    if name == "atomcoords":
+                        value = [frame[:20] for frame in value[-1:]]
+                    elif name == "moenergies":
+                        value = [energies[:20] for energies in value[:2]]
+                    elif name == "scfenergies":
+                        value = value[-1:]
+                    else:
+                        value = value[:20]
                 try:
                     attrs[name] = jsonable(value)
                 except Exception:
@@ -633,14 +649,16 @@ try:
             attrs["geometry_xyz"] = "\n".join(lines) + "\n"
         except (AttributeError, ValueError, IndexError, TypeError):
             attrs["geometry_diagnostic"] = "complete_geometry_unavailable"
-        print(json.dumps({"status": "ok", "version": getattr(cclib, "__version__", "unknown"), "data": attrs}))
+        print(json.dumps({"status": "ok", "version": getattr(cclib, "__version__", "unknown"), "data": attrs, "counts": counts}))
 except Exception as exc:
     print(json.dumps({"status": "BLOCK", "blockers": ["cclib_exception"], "error": type(exc).__name__ + ": " + str(exc)}))
 """
     try:
         source_bytes = (arguments or {}).get("_source_bytes")
         completed = subprocess.run(
-            [python, "-c", code, str(path), str(segment_start_line), source_sha256 or "", "stdin" if source_bytes is not None else "file"],
+            [python, "-c", code, str(path), str(segment_start_line), source_sha256 or "",
+             "stdin" if source_bytes is not None else "file",
+             "full" if (arguments or {}).get("include_cclib_arrays") else "compact"],
             text=source_bytes is None,
             **({"input": source_bytes} if source_bytes is not None else {"stdin": subprocess.DEVNULL}),
             capture_output=True,
@@ -663,8 +681,13 @@ except Exception as exc:
     stderr = completed.stderr.decode("utf-8", errors="replace") if isinstance(completed.stderr, bytes) else completed.stderr
     payload["stderr"] = stderr[-4000:]
     payload["python"] = python
+    counts = payload.pop("counts", {})
     if payload.get("status") == "ok" and not (arguments or {}).get("include_cclib_arrays"):
         payload["data"] = summarize_cclib_data(dict(payload.get("data") or {}))
+        for field, key in (("atomnos", "atom_count"), ("atomcoords", "geometry_steps"),
+                           ("scfenergies", "scfenergies_count"), ("moenergies", "moenergy_sets")):
+            if key in payload["data"] and field in counts:
+                payload["data"][key] = counts[field]
     return payload
 
 

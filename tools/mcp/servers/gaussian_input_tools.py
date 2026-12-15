@@ -297,14 +297,26 @@ def parse_handler(kind: str):
             args["use_cclib"] = False
         if arguments.get("log_text") and not arguments.get("path"):
             parsed = toolkit.parse_gaussian_text(str(arguments["log_text"]))
-            return toolkit.boundary_payload(
+            result = toolkit.boundary_payload(
                 {"kind": kind, "parsed": parsed},
                 status="ok",
                 gaussian_normal_termination=bool(parsed["normal_termination"]),
                 scientific_gate_status="not_evaluated",
                 side_effect_level="P0_readonly",
             )
-        return toolkit.parse_gaussian_file(args, kind=kind)
+        else:
+            result = toolkit.parse_gaussian_file(args, kind=kind)
+        if args.get("checks"):
+            # Bind every check to this parse, even if a caller sent a previous parsed object.
+            parsed = result["parsed"]
+            checks = {}
+            for name in args["checks"]:
+                gate = toolkit.gate_gaussian_result(name, {**args, "parsed": parsed})
+                checks[name] = {
+                    key: gate[key] for key in ("status", "validation_scope", "warnings", "blockers")
+                }
+            parsed["checks"] = checks
+        return result
 
     return _handler
 

@@ -11,6 +11,15 @@ ARCHIVE = (
 )
 
 
+def test_compact_bridge_matches_explicit_full_cclib_projection():
+    from chem_compute_gaussian.toolkit import parse_with_cclib_bridge
+
+    full = parse_with_cclib_bridge(ARCHIVE, {"include_cclib_arrays": True})
+    compact = parse_with_cclib_bridge(ARCHIVE)
+    assert full["status"] == compact["status"] == "ok"
+    assert compact["data"] == summarize_cclib_data(full["data"])
+
+
 def test_real_frequency_output_keeps_ir_inactive_mode_and_source():
     parsed = parse_gaussian_file({"path": str(ARCHIVE), "use_cclib": True})["parsed"]
     spectrum = parsed["ir_spectrum"]

@@ -44,6 +44,7 @@ _PROJECT_SCIENTIFIC_WARNING_CODES = frozenset(
         "gaussian_thermochemistry_incomplete",
         "gaussian_route_metadata_missing",
         "gaussian_parser_warning",
+        "gaussian_check_blocked",
         "vasp_output_incomplete",
         "vasp_output_missing",
         "vasp_parser_warning",

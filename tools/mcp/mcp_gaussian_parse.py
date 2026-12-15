@@ -11,9 +11,17 @@ from mcp_project_context import (
 from mcp_project_context import _project_facade_result_payload as _project_facade_result_payload
 
 
-def _project_facade_gaussian_parse_snapshot(path: Path, *, parser_tool: str, max_bytes: object=None, collection: JsonDict | None=None, delegate) -> JsonDict:
+def _project_facade_gaussian_parse_snapshot(
+    path: Path, *, parser_tool: str, max_bytes: object = None, collection: JsonDict | None = None,
+    options: JsonDict | None = None, delegate,
+) -> JsonDict:
     from output_identity import verified_output_snapshot
 
+    options = options or {}
+    requested = {
+        key: options[key] for key in ("use_cclib", "checks", "spin_tolerance", "irc_directions")
+        if key in options
+    }
     try:
         with verified_output_snapshot([path], collection=collection) as snapshot:
             delegated = delegate(
@@ -22,6 +30,7 @@ def _project_facade_gaussian_parse_snapshot(path: Path, *, parser_tool: str, max
                 arguments={
                     "path": str(snapshot.directory / path.name),
                     "use_cclib": True,
+                    **requested,
                     **({"max_bytes": max_bytes} if max_bytes is not None else {}),
                 },
             )
@@ -33,7 +42,7 @@ def _project_facade_gaussian_parse_snapshot(path: Path, *, parser_tool: str, max
                 "output_identity": snapshot.identity,
                 "output_origin": snapshot.origin,
                 "parser_contract": "chem.compute.gaussian.text-summary.v3",
-                "parser_parameters": {"max_bytes": max_bytes},
+                "parser_parameters": {"max_bytes": max_bytes, **requested},
                 "structure_preview_unavailable": not bool(geometry_xyz),
                 "visualization_structures": [
                     {
@@ -100,8 +109,11 @@ def _project_facade_gaussian_analysis_result(
         observations.append("gaussian_normal_termination_observed")
     if parsed.get("last_scf_energy_hartree") is not None:
         observations.append("gaussian_scf_energy_observed")
-    if parsed.get("frequencies_cm1"):
-        observations.append(f"gaussian_frequency_count:{len(parsed['frequencies_cm1'])}")
+    count = parsed.get("frequency_count", len(parsed.get("frequencies_cm1") or []))
+    if count:
+        observations.append(f"gaussian_frequency_count:{count}")
+    if any(check["status"] != "PASS" for check in (parsed.get("checks") or {}).values()):
+        warnings.append("gaussian_check_blocked")
     if isinstance(thermochemistry, dict) and any(
         value is not None for value in thermochemistry.values()
     ):

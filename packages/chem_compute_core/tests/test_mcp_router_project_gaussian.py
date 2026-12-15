@@ -9,6 +9,47 @@ from _mcp_router_helpers import load_chem_mcp_server, load_mcp_module, router_st
 from chem_compute_core.execution_mode import execution_mode_scope
 
 
+def test_one_gaussian_read_returns_requested_checks_and_total_frequency_count(
+    tmp_path, monkeypatch
+):
+    server = load_chem_mcp_server()
+    toolkit = load_mcp_module("servers.gaussian_input_tools").toolkit
+    calls = []
+    scan = toolkit.scan_text_log
+
+    def counted(*args, **kwargs):
+        calls.append(args[0])
+        return scan(*args, **kwargs)
+
+    monkeypatch.setattr(toolkit, "scan_text_log", counted)
+    monkeypatch.setattr(
+        toolkit, "parse_with_cclib_bridge", lambda *a, **kw: pytest.fail("cclib disabled")
+    )
+    log = tmp_path / "sample.log"
+    log.write_text(
+        " SCF Done: E(RHF) = -12.34 A.U. after 5 cycles\n"
+        " Optimization completed.\n Stationary point found.\n"
+        + " Frequencies -- 123.0 456.0 789.0\n" * 6
+        + " Normal termination of Gaussian 16\n"
+    )
+    args = dict(
+        project_root=str(tmp_path), task_id="joint-log", engine="gaussian", backend="local",
+        log_path=log.name, execute=True,
+        analyze_arguments=dict(use_cclib=False, checks=["minimum", "thermochemistry"]),
+    )
+    result = server.chem_compute_project_analyze(args)
+    assert result["status"] == "ok", result
+    analysis = result["analysis_result"]
+    assert len(calls) == 1 and len(analysis["frequencies_cm1"]) == 12
+    assert "gaussian_frequency_count:18" in analysis["observations"]
+    assert analysis["checks"]["minimum"]["status"] == "PASS"
+    thermal = analysis["checks"]["thermochemistry"]
+    assert thermal["status"] == "BLOCK" and "thermochemistry_data_missing" in thermal["blockers"]
+    assert "parsed" not in thermal
+    assert "gaussian_check_blocked" in result["scientific_warnings"]
+    assert not result["can_promote_to_success"]
+
+
 def test_compute_router_project_gaussian_analyze_parses_local_log_and_returns_feedback(
     monkeypatch,
     tmp_path: Path,

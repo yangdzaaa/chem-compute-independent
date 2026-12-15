@@ -179,7 +179,9 @@ def _analyze_local_gaussian_log(*, arguments, backend, delegate, execute_request
         log_path,
         parser_tool=parser_tool,
         max_bytes=arguments.get("max_bytes"),
-    delegate=delegate)
+        options=arguments,
+        delegate=delegate,
+    )
     if _project_facade_delegated_blocked(delegated):
         return _project_facade_projection(
             action="analyze",
@@ -507,7 +509,9 @@ def _parse_collected_gaussian_log(*, arguments, project_root, task_id, workdir, 
         parser_tool=parser_tool,
         max_bytes=arguments.get("max_bytes"),
         collection=collection,
-    delegate=delegate)
+        options=arguments,
+        delegate=delegate,
+    )
     if _project_facade_delegated_blocked(parse_delegated):
         return _project_facade_projection(
             action="analyze",

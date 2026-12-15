@@ -274,6 +274,15 @@ def test_gaussian_tools_report_modredundant_scan_and_spin_diagnostics(tmp_path: 
         assert text_summary["status"] == "ok"
         assert text_summary["parsed"]["spin_diagnostics"]["s2_before"] == 1.005
         assert text_summary["parsed"]["failure_stage"] == "input_parsing"
+        combined = call_mcp_tool(
+            process, "gaussian_parse_log_summary", {
+                "log_text": log_text, "checks": ["scan", "open_shell"],
+                "parsed": {"normal_termination": True},
+            }, 6,
+        )
+        assert combined["parsed"]["checks"]["scan"]["blockers"] == gated["blockers"]
+        assert combined["scientific_gate_status"] == "not_evaluated"
+        assert not combined["can_promote_to_success"]
     finally:
         process.kill()
 
