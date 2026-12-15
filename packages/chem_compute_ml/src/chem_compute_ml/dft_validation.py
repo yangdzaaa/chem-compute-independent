@@ -122,6 +122,8 @@ def compare_frame(row):
             "dft_net_normal": float(fy.sum()),
             "n": len(indices),
             "component_mae": float(abs(err).mean()),
+            "vector_mae": float(np.linalg.norm(err, axis=1).mean()),
+            "vector_rmse": float(np.sqrt(np.mean(np.sum(err**2, axis=1)))),
             "component_rmse": float(np.sqrt(np.mean(err**2))),
             "max_vector_error": float(np.linalg.norm(err, axis=1).max()),
             "mean_cosine": float(cos.mean()) if cos.size else None,

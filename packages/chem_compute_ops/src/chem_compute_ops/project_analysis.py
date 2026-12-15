@@ -106,6 +106,10 @@ class ProjectAnalysisService:
                 "scene_schema": MolecularScene.model_json_schema(),
                 "fragment_energies_schema": Components.model_json_schema(),
                 "source_index_base": 0, "frontend_framework_required": False}
+        if operation == "output_summaries":
+            from chem_compute_ops.molecular_summaries import summaries
+
+            return self._finish(request, summaries(self,request))
         if operation == "reaction_free_energies":
             from chem_compute_core.molecular_reactions import reaction_batch
 
@@ -466,10 +470,10 @@ class ProjectAnalysisService:
             book = openpyxl.Workbook()
             sheet = book.active
             sheet.title = "Scientific data"
-            if document.get("schema_version") == "molecular.reaction.v1":
-                from chem_compute_ops.molecular_export import reaction_sheets
+            if document.get("schema_version") in ("molecular.reaction.v1","molecular.summary.v1") or "channels" in document or "excited_states" in document or ("points" in document and "processing_id" in document):
+                from chem_compute_ops.molecular_export import molecular_sheets
 
-                reaction_sheets(book,document)
+                molecular_sheets(book,document)
             sheet.append(["Quantity", "Value", "Unit", "Analysis reference"])
             for key, value in document.get("data", document).items():
                 text = json.dumps(value, ensure_ascii=False)

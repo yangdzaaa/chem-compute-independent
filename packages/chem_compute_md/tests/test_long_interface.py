@@ -96,6 +96,31 @@ def test_residence_diffusion(series):
     assert "occupancy_block_sem" in result["replicas"][0]["hydrogen_bonds"][0]
 
 
+@pytest.mark.parametrize("suffix", ["xtc", "trr"])
+def test_growth(series, tmp_path, suffix):
+    args, write = series
+    path = tmp_path / ("grow." + suffix)
+    data = tmp_path / ("source." + suffix)
+    write(data.name, range(12))
+    raw = data.read_bytes()
+    path.write_bytes(raw[: len(raw) // 2 + 12])
+    opts = args | dict(
+        detail="density", growing=True, orientation=[[1, 2]], rdf_edges_nm=[0, 0.3, 0.6]
+    )
+    a = analyze_segments([str(path)], **opts)
+    assert a["frames"] == 6 and a["pending_bytes"] == 12
+    with path.open("ab") as f:
+        f.write(raw[path.stat().st_size :])
+    b = analyze_segments([str(path)], resume_state=a["resume_state"], **opts)
+    assert b["new_frames"] == 6
+    expected = analyze_segments([str(data)], **(opts | dict(detail="full", growing=False)))
+    assert b["CN"]["rdf"] == pytest.approx(expected["CN"]["rdf"])
+    assert b["orientation_cos_normal"] == pytest.approx(expected["orientation_cos_normal"])
+    path.write_bytes(b"oops" + raw[4:])
+    with pytest.raises(ValueError, match="prefix"):
+        analyze_segments([str(path)], resume_state=a["resume_state"], **opts)
+
+
 def test_chunks(series):
     args, write = series
     full = write("whole.xtc", range(12))

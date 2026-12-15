@@ -427,6 +427,13 @@ def test_neb_thermal_endpoint_closure_stdio(tmp_path, monkeypatch):
         report = run()
         assert report["endpoint_comparison"]["closure_error_ev"] == pytest.approx(0)
         assert report["endpoint_comparison"]["reaction_free_energy_ev"] == pytest.approx(.2)
+        from chem_compute_core.scientific_plot import ScientificPlot
+        from chem_compute_core.scientific_plot_render import render_plot
+
+        diagram = ScientificPlot.model_validate(report["endpoint_comparison"]["scientific_plot"])
+        assert diagram.datasets[0].points[-1].y == pytest.approx(.2)
+        assert render_plot(diagram, format="pdf").startswith(b"%PDF")
+        assert render_plot(diagram, format="png").startswith(b"\x89PNG")
         binding["final"]["adsorption_free_energy_ev_per_cell"] += .2
         assert "reaction_barriers_do_not_close" in run()["endpoint_comparison"]["blockers"]
         (tmp_path / "transition").write_text((tmp_path / "initial").read_text())

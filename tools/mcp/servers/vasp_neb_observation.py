@@ -678,7 +678,26 @@ def _compare_endpoints(request: VaspNebBarrierQualificationRequest, result: Json
         blockers.append("endpoint_evidence_invalid:" + str(exc))
     if blockers:
         return {"status": "blocked", "blockers": blockers}
+    from chem_compute_core.scientific_plot import (
+        PlotAxis,
+        PlotDataset,
+        PlotPoint,
+        PlotStyle,
+        ScientificPlot,
+    )
+
+    levels = [0.0, harmonic["forward"]["harmonic_free_energy_barrier_ev"], delta]
+    figure = ScientificPlot(
+        figure_id="vasp-neb-reaction", title=f"Harmonic profile at {harmonic['temperature_k']:g} K",
+        x_axis=PlotAxis(label="Reaction coordinate", tick_labels={0: "Initial", 1: "TS", 2: "Final"}),
+        y_axis=PlotAxis(label="Relative free energy", unit="eV"),
+        style=PlotStyle(show_legend=False),
+        datasets=[PlotDataset(dataset_id="relative", label="Harmonic", y_unit="eV",
+                              points=[PlotPoint(x=i + offset, y=value) for i, value in enumerate(levels)
+                                      for offset in (-.21, .21)])],
+    )
     return {"status": "review", "closure_error_ev": residual, "reaction_free_energy_ev": delta,
+            "scientific_plot": figure.model_dump(mode="json"), "relative_energies_ev": levels,
             "binding": "caller_supplied_endpoint_records", "constant_potential_barrier": False}
 
 

@@ -157,15 +157,93 @@ def preview(run, request):
     }
 
 
-def bands(path, item):
-    import numpy as np
+def read_band_run(path):
+    """Avoid retaining every ion projection in the general Vasprun XML tree."""
+    from io import BytesIO
+
     from pymatgen.io.vasp.outputs import Vasprun
 
-    run = Vasprun(path, parse_potcar_file=False, parse_projected_eigen=False, parse_dos=True)
+    class BandRun(Vasprun):
+        def _parse(self, stream, **kwargs):
+            # Preserve the primary eigenvalue table, calculation metadata and DOS Fermi
+            # level. Projection weights are selected separately from the original file.
+            parser = ET.iterparse(stream, events=("start", "end"))
+            skip = None
+            for event, elem in parser:
+                if event == "start" and elem.tag in ("projected", "partial") and skip is None:
+                    skip = elem
+                elif event == "end" and skip is not None:
+                    elem.clear()
+                    if elem is skip:
+                        skip = None
+            for parent in parser.root.iter():
+                for child in list(parent):
+                    if child.tag in ("projected", "partial"):
+                        parent.remove(child)
+            return super()._parse(BytesIO(ET.tostring(parser.root, encoding="utf-8")), **kwargs)
+
+    return BandRun(path, parse_potcar_file=False, parse_projected_eigen=False, parse_dos=True)
+
+
+def scf_reference(run, ref):
+    from pathlib import Path
+
+    import numpy as np
+
+    parent = read_band_run(Path(ref["path"]))
+    p = parent.parameters
+    if (
+        not parent.converged_electronic
+        or p.get("NSW") != 0
+        or p.get("ICHARG", 11) >= 10
+        or parent.efermi is None
+        or not math.isfinite(parent.efermi)
+    ):
+        raise ValueError("static_scf_reference_required")
+    keys = [
+        "ISPIN",
+        "LSORBIT",
+        "LNONCOLLINEAR",
+        "ENMAX",
+        "GGA",
+        "NELECT",
+        "LDAU",
+        "LHFCALC",
+        "LMETAGGA",
+    ]
+    if p.get("LDAU"):
+        keys += ["LDAUTYPE", "LDAUU", "LDAUJ", "LDAUL"]
+    if p.get("LHFCALC"):
+        keys += ["AEXX", "HFSCREEN"]
+    if p.get("LMETAGGA"):
+        keys.append("METAGGA")
+    if (
+        not parent.potcar_symbols
+        or parent.potcar_symbols != run.potcar_symbols
+        or any(p.get(k) is None or p[k] != run.parameters.get(k) for k in keys)
+    ):
+        raise ValueError("scf_method_mismatch")
+    a, b = parent.final_structure, run.final_structure
+    if (
+        a.species != b.species
+        or not np.allclose(a.lattice.matrix, b.lattice.matrix, rtol=0, atol=1e-5)
+        or any(
+            a.lattice.get_distance_and_image(x, y)[0] > 1e-5
+            for x, y in zip(a.frac_coords, b.frac_coords, strict=True)
+        )
+    ):
+        raise ValueError("scf_geometry_mismatch")
+    return float(parent.efermi)
+
+
+def bands(path, item):
+    import numpy as np
+
+    run = read_band_run(path)
     params = run.parameters
     spinor = bool(params.get("LSORBIT") or params.get("LNONCOLLINEAR"))
     spin_count = 1 if spinor else params.get("ISPIN")
-    ef = run.efermi
+    ef = scf_reference(run, item["scf"]) if "scf" in item else run.efermi
     result = {
         "version": run.vasp_version,
         "spinor": spinor,
@@ -175,7 +253,7 @@ def bands(path, item):
         "ionic_converged": bool(run.converged_ionic),
         "fermi_ev": ef,
         "scope": "sampled XML kpoints only",
-        "reference": "E-E_F",
+        "reference": "E-E_F of matched SCF" if "scf" in item else "E-E_F",
         "channels": {},
     }
     if "next" in item:
@@ -188,7 +266,7 @@ def bands(path, item):
         result["edges"] = unknown("missing_bands_spin_or_fermi")
         return result
     count = params["NBANDS"]
-    if params.get("ICHARG", 0) >= 10:
+    if params.get("ICHARG", 0) >= 10 and "scf" not in item:
         result["reference_warning"] = "fixed_density_fermi_not_verified_against_scf"
     if item.get("kpath"):
         from pymatgen.io.vasp.inputs import Kpoints
@@ -287,6 +365,9 @@ def batch(root, options):
         ids.add(key)
         try:
             path = checked_path(root, item, 512_000_000)
+            if "scf" in item:
+                parent = checked_path(root, item["scf"], 512_000_000)
+                item = {**item, "scf": {**item["scf"], "path": str(parent)}}
             before = parsed.cache_info().hits
             raw = parsed(
                 path,
@@ -297,6 +378,8 @@ def batch(root, options):
                 ),
             )
             checked_path(root, item, 512_000_000)
+            if "scf" in item:
+                checked_path(root, item["scf"], 512_000_000)
             hits += int(parsed.cache_info().hits > before)
             data = json.loads(raw)
             if not options.get("detail"):

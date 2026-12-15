@@ -17,10 +17,10 @@ from chem_compute_orca.results import (
 VERSION = "orca.scientific-reader.v4"
 
 
-def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, irc_role=None, fragment_energy=False) -> dict[str, Any]:
+def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, irc_role=None, fragment_energy=False, summary_level=None) -> dict[str, Any]:
     text = raw.decode("utf-8", errors="replace")
     if Path(path).suffix.lower() == ".hess":
-        if fragment_energy:
+        if fragment_energy or summary_level is not None:
             raise ValueError("orca_single_point_output_required")
         return {"data": parse_hess(text), "source": {"segment_index": 0, "format": "hess"}, "parser_version": VERSION}
     segment, source = current_segment(text)
@@ -34,6 +34,16 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
         segment = text[start:end]
         source = {"segment_index": segment_index, "segment_count": len(boundaries) - 1,
             "start_line": text.count("\n", 0, start) + 1, "end_line": text.count("\n", 0, end)}
+    if summary_level is not None:
+        from .results import single_point_reference
+
+        route = " ".join(re.findall(r"(?m)^[ \t]*(?:\|\s*\d+>\s*)?!([^\n]*)",segment))
+        if summary_level not in ("MP2","RI-MP2","CCSD(T)","DLPNO-CCSD(T)","DLPNO-CCSD(T1)","FINAL"):
+            raise ValueError("unsupported_orca_total")
+        if summary_level!="FINAL" and summary_level not in route.upper().split():
+            raise ValueError("orca_method_not_confirmed")
+        energy=single_point_reference(segment)["complex_energy_hartree"]
+        return {"energy_hartree":energy,"segment":source["segment_index"],"route":route,"printed_electronic":printed_electronic(segment)}
     if fragment_energy:
         from .results import single_point_reference
 

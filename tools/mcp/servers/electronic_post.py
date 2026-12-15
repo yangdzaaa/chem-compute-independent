@@ -125,6 +125,7 @@ def dos_schema():
 def analysis_schema():
     sample = source_schema()
     sample["properties"].update(
+        scf=source_schema(),
         kind={
             "type": "string",
             "enum": ["bands", "optics", "gw", "wannier_eig"],
@@ -305,7 +306,7 @@ def tools() -> list[ToolSpec]:
                 {
                     "workdir": {"type": "string"},
                     "parse_only": {"type": "boolean"},
-                    "coop_label":{"type":"string","description":"COOPCAR.lobster curve label"},
+                    "coop_label": {"type": "string", "description": "COOPCAR.lobster curve label"},
                     "cohp_label": {
                         "type": "string",
                         "description": "Optional COHPCAR.lobster curve label, such as average or 1.",
@@ -331,11 +332,11 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="sumo_band_dos_render",
-            description="Use parse_only with dos_batch for XML PDOS and moments. One-based atoms, E-E_F windows and symmetric near_fermi_ev radius. Optional dataset joins per-sample files. Supply lower/upper fractional c windows and max_range_ev for LOCPOT, evidence.structure for CSV and detail=true for full data.",
+            description="Use parse_only with analysis_batch for XML bands, spin, projected weights, input previews, optical tensors, GW or Wannier .eig. Use dos_batch for XML PDOS and moments. One-based atoms, E-E_F windows and symmetric near_fermi_ev radius. Optional dataset joins per-sample files. Supply lower/upper fractional c windows and max_range_ev for LOCPOT, evidence.structure for CSV and detail=true for full data.",
             input_schema=object_schema(
                 {
-                    "analysis_batch":analysis_schema(),
-                    "dataset":dataset_schema(),
+                    "analysis_batch": analysis_schema(),
+                    "dataset": dataset_schema(),
                     "dos_batch": dos_schema(),
                     "workdir": {"type": "string"},
                     "parse_only": {"type": "boolean"},
@@ -652,9 +653,13 @@ def sumo_band_dos_render(arguments: JsonDict) -> JsonDict:
     workdir = Path(str(arguments["workdir"])).resolve()
     if "analysis_batch" in arguments:
         from chem_compute_vasp.electronic_bands import batch
+
         if not arguments.get("parse_only") or "dataset" in arguments or "dos_batch" in arguments:
-            return {"status":"blocked","reason":"exclusive_parse_only_required"}
-        return batch(workdir,arguments["analysis_batch"])
+            return {"status": "blocked", "reason": "exclusive_parse_only_required"}
+        try:
+            return batch(workdir, arguments["analysis_batch"])
+        except ValueError as exc:
+            return {"status": "blocked", "reason": str(exc)}
     if "dataset" in arguments and "dos_batch" not in arguments:
         return {"status": "blocked", "reason": "dos_batch_required"}
     if "dos_batch" in arguments:
@@ -984,10 +989,13 @@ def parse_wannier_summary(win: Path, wout: Path) -> JsonDict:
             num_wann = int(match.group(1))
     total_spread = None
     if wout.exists():
-        text=wout.read_text(encoding="utf-8", errors="replace")
-        values=re.findall(r"(?im)^\s*(?:Total spread|Omega Total|Total Spread \(Ang\^2\))\s*[:=]?\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[EeDd][+-]?\d+)?)\s*$",text)
+        text = wout.read_text(encoding="utf-8", errors="replace")
+        values = re.findall(
+            r"(?im)^\s*(?:Total spread|Omega Total|Total Spread \(Ang\^2\))\s*[:=]?\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[EeDd][+-]?\d+)?)\s*$",
+            text,
+        )
         if values:
-            total_spread=float(values[-1].upper().replace("D","E"))
+            total_spread = float(values[-1].upper().replace("D", "E"))
     return {
         "num_wann": num_wann,
         "total_spread": total_spread,
