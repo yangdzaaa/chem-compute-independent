@@ -17,6 +17,16 @@ from chem_compute_core.runtime_support import JsonDict, optional_string
 from chem_compute_ops.project_authorization_scope import is_unlimited_slurm_time
 
 
+def record_scheduler_outcome(recorder: Any, arguments: JsonDict) -> JsonDict:
+    """A failed local completion receipt cannot undo a scheduler request."""
+    try:
+        return recorder(arguments)
+    except Exception as exc:
+        return {"status": "failed", "error": type(exc).__name__,
+                "run_id": arguments.get("run_id"), "job_id": arguments.get("job_id"),
+                "next_action": "reconcile", "retry_permitted": False}
+
+
 def record_project_execution(arguments: JsonDict) -> JsonDict:
     from chem_compute_ops.project_authorization import (
         AuthorizationTicketRootPolicyError,

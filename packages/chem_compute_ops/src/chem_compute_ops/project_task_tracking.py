@@ -367,8 +367,10 @@ def _commit_execution_result(action: Any, hydrated: Any, result: dict[str, Any],
             result, tasks._submission_request_arguments(hydrated)
         )):
             reservation.unlink(missing_ok=True)
-    except (ValueError, OSError) as exc:
-        result["recording_error"] = str(exc)
+    except Exception as exc:
+        if action != "submit" and not isinstance(exc, (ValueError, OSError)):
+            raise
+        result["recording_error"] = str(exc) if isinstance(exc, (ValueError, OSError)) else type(exc).__name__
         result["retry_permitted"] = False
         if retained_pin is not None:
             result.update(
@@ -380,6 +382,16 @@ def _commit_execution_result(action: Any, hydrated: Any, result: dict[str, Any],
                 analysis_id=None,
             )
             result["blockers"] = [*(result.get("blockers") or []), str(exc)]
+    if action == "submit" and hydrated.get("backend") != "local":
+        receipt = result.get("execution_record") or submission.get("execution_record") or {}
+        failed = bool(result.get("recording_error") or submission.get("recording_error")
+                      or receipt.get("status", "ok") != "ok")
+        result["persistence_status"] = "failed" if failed else "saved"
+        result["scheduler_request_sent"] = True if result.get("job_id") else (
+            None if outcome["submission_uncertain"] else False
+        )
+        if failed or outcome["submission_uncertain"]:
+            result.update(next_action="reconcile", retry_permitted=False)
     return result
 
 
@@ -544,6 +556,15 @@ def project_task_call(handler: Any, *, action_name: str | None = None) -> Any:
                 return reservation
         try:
             result = handler(hydrated)
+        except (TimeoutError, ConnectionError) as exc:
+            if not (execute and action == "submit" and hydrated.get("backend") != "local"):
+                raise
+            result = _blocked_projection(action, hydrated, {
+                "status": "uncertain", "submission_uncertain": True,
+                "blockers": ["submission_connection_interrupted"], "exception_type": type(exc).__name__,
+                "execution_performed": None, "side_effects_executed": None,
+                "next_action": "reconcile", "retry_permitted": False,
+            }, execution_mode=mode)
         except Exception:
             _finish(action,
                 hydrated,

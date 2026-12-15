@@ -132,9 +132,9 @@ def stage_remote_inputs(arguments, executor):
                     f"printf '%s  %s\\n' {hashlib.sha256(data).hexdigest()} {quote_linux(workdir + '/' + name)} | sha256sum --status -c -",
                 ]
             )
-    from project_layout import remote_directory_commands, run_path
+    from project_layout import remote_directory_commands, reuse_only_remote_bundle
 
-    run_path(root, workdir, remote=True)
+    reuse_only = reuse_only_remote_bundle(root, workdir)
 
     command = "\n".join(
         [
@@ -143,7 +143,7 @@ def stage_remote_inputs(arguments, executor):
             # root. An existing destination is reusable only when its complete
             # file tree is the expected input tree and every file matches the
             # expected hash; no existing file is overwritten.
-            f"mkdir -p -- {quote_linux(root)}",
+            f"test -d {quote_linux(workdir)}" if reuse_only else f"mkdir -p -- {quote_linux(root)}",
             f"test ! -L {quote_linux(root)} || {{ echo remote_input_path_identity_conflict >&2; exit 73; }}",
             f"probe={quote_linux(workdir)}",
             f"while test \"$probe\" != {quote_linux(root.rstrip('/'))}; do",
@@ -151,12 +151,12 @@ def stage_remote_inputs(arguments, executor):
             '  probe=$(dirname -- "$probe")',
             'done',
             f"root=$(readlink -f -- {quote_linux(root)})",
-            *remote_directory_commands(root),
+            *([] if reuse_only else remote_directory_commands(root)),
             f"path=$(readlink -m -- {quote_linux(workdir)})",
             'case "$path" in "$root"/*) ;; *) exit 64;; esac',
             'created=0',
             *checks,
-            'mkdir -p -- "$(dirname -- "$path")"',
+            'test -d "$path"' if reuse_only else 'mkdir -p -- "$(dirname -- "$path")"',
             'if test -e "$path" || test -L "$path"; then',
             '  test -d "$path"; test ! -L "$path"',
             '  while IFS= read -r existing; do',
@@ -169,6 +169,7 @@ def stage_remote_inputs(arguments, executor):
             '    esac',
             '  done < <(find "$path" -mindepth 1 -print)',
             'else',
+            *(['  exit 73'] if reuse_only else []),
             '  mkdir -- "$path"',
             '  created=1',
             *(
@@ -643,12 +644,26 @@ class _ProjectVaspActions:
         if existing:
             context = existing.get("context") or {}
             if (
-                not input_hashes or existing.get("input_identity")
-                or existing.get("job_ids") != [str(arguments.get("job_id"))]
-                or any(context.get(key) != arguments.get(key) for key in ("target", "remote_workdir"))
+                existing.get("job_ids") != [str(arguments.get("job_id"))]
+                or any(context.get(key) != arguments.get(key) for key in ("target", "remote_workdir", "remote_root"))
+                or context.get("engine") != engine
+                or (context.get("scheduler_workdir") or context.get("remote_workdir"))
+                != (arguments.get("scheduler_workdir") or arguments.get("remote_workdir"))
                 or context.get("backend") != "remote"
             ):
                 raise ValueError("task_record_already_exists")
+            recorded = existing.get("input_identity") or {}
+            if input_hashes and recorded:
+                conflicts = [name for name, digest in input_hashes.items()
+                             if recorded.get(name, {}).get("sha256") != digest]
+                if conflicts:
+                    return {"status": "blocked", "blockers": ["adoption_input_identity_conflict"],
+                            "input_identity_mismatches": conflicts}
+            if not input_hashes or recorded:
+                return {"status": "already_adopted", "job_id": existing["job_ids"][0],
+                        "task_id": arguments["task_id"], "event_id": existing["event_id"],
+                        "input_identity_bound": bool(recorded), "reused": True,
+                        "live_state_verified": False, "side_effects_executed": False}
         result = verify_project_scheduler_job(
             arguments,
             self.executor,
@@ -1037,18 +1052,31 @@ class _ProjectVaspActions:
         return result
 
     def batch(self, arguments):
+        mode = arguments.get("submission_mode", "independent")
+        if mode not in {"array", "independent", "adopt"}:
+            raise ValueError("batch_mode_invalid")
+        tasks = arguments.get("tasks") or []
+        if mode != "adopt" and any(key in row for row in [arguments, *tasks] for key in ("job_id", "job_ids")):
+            raise ValueError("existing_jobs_require_adopt_mode")
         if arguments.get("submission_mode") == "array":
             from project_array import submit_project_array
 
             return submit_project_array(arguments, self.executor, self.facade)
-        tasks = arguments.get("tasks") or []
-        if not self.facade or not 1 <= len(tasks) <= 100:
+        if (not self.facade and mode != "adopt") or not 1 <= len(tasks) <= 10000:
             raise ValueError("bounded_task_batch_required")
+        offset, limit = arguments.get("offset", 0), arguments.get("limit", 100)
+        if type(offset) is not int or type(limit) is not int or not 0 <= offset < len(tasks) or not 1 <= limit <= 100:
+            raise ValueError("batch_page_invalid")
         failure_policy = arguments.get("failure_policy", "isolate")
         if failure_policy not in {"stop", "isolate"}:
             raise ValueError("batch_failure_policy_invalid")
-        ids, paths = set(), set()
+        ids, paths, jobs = set(), set(), set()
         for task in tasks:
+            if mode == "adopt":
+                job = (task.get("target", arguments.get("target")), str(task.get("job_id") or ""))
+                if not job[0] or not job[1] or job in jobs or not task.get("input_hashes"):
+                    raise ValueError("unique_job_and_input_hashes_required")
+                jobs.add(job)
             if (
                 task.get("task_id") in ids
                 or task.get("remote_workdir") in paths
@@ -1059,7 +1087,8 @@ class _ProjectVaspActions:
             ids.add(task["task_id"])
             paths.add(task["remote_workdir"])
         outcomes = []
-        for task in tasks:
+        page = tasks[offset:offset + limit]
+        for task in page:
             values = {
                 **arguments,
                 **task,
@@ -1067,9 +1096,17 @@ class _ProjectVaspActions:
                 "engine": "vasp",
             }
             values.pop("tasks", None)
+            for key in ("offset", "limit", "submission_mode", "failure_policy"):
+                values.pop(key, None)
             outcome = {"task_id": task["task_id"]}
             outcomes.append(outcome)
             try:
+                if mode == "adopt":
+                    receipt = self.adopt(values)
+                    outcome.update(status=receipt["status"], adoption=receipt)
+                    if receipt["status"] == "blocked" and failure_policy == "stop":
+                        break
+                    continue
                 _, record = hydrate_task(values)
                 if record and record.get("submission_uncertain"):
                     outcome.update(
@@ -1092,14 +1129,18 @@ class _ProjectVaspActions:
                 outcome.update(status="blocked", blockers=[str(exc) or "batch_item_failed"])
             if outcome.get("status", "").lower() in {"blocked", "block", "failed", "error", "uncertain", "unknown"} and failure_policy == "stop":
                 break
-        ok = len(outcomes) == len(tasks) and all(
-            "submission" in row
-            and row["submission"].get("status", "").lower()
+        ok = len(outcomes) == len(page) and all(
+            ("submission" in row or "adoption" in row)
+            and row["status"].lower()
             not in {"blocked", "block", "failed", "error", "uncertain", "unknown", ""}
             for row in outcomes
         )
+        end = offset + len(outcomes)
+        stopped = not ok and failure_policy == "stop"
         return {
-            "status": "completed" if ok else "partial" if failure_policy == "isolate" else "blocked",
+            "status": "blocked" if stopped else "partial" if not ok or end < len(tasks) else "completed",
+            "progress": {"offset": offset, "processed": len(outcomes), "total": len(tasks),
+                         "next_offset": end - 1 if stopped else end if end < len(tasks) else None},
             "tasks": outcomes,
             "failure_policy": failure_policy,
             "retry_permitted": False,
@@ -1246,18 +1287,20 @@ def _project_vasp_action_tools(actions):
         ),
         ToolSpec(
             "chem_compute_project_batch",
-            "Prepare and queue independent project task directories, reuse confirmed task receipts and isolate individual failures; failure_policy=stop halts at the first failure.",
+            "Process tasks in supplied order. No implicit dependencies. Use submission_mode=adopt with job_id and input_hashes per task to verify and bind existing jobs without submitting. Repeat the same list with progress.next_offset for the next page. failure_policy=stop halts on failure.",
             object_schema(
                 {
                     **common,
-                    "submission_mode": {"type": "string", "enum": ["independent", "array"]},
+                    "submission_mode": {"type": "string", "enum": ["independent", "array", "adopt"]},
+                    "offset": {"type": "integer", "minimum": 0},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 100},
                     "failure_policy": {"type": "string", "enum": ["isolate", "stop"], "default": "isolate"},
                     "array_concurrency": {"type": "integer", "minimum": 1},
                     "array_workdir": {"type": "string"},
                     "tasks": {
                         "type": "array",
                         "minItems": 1,
-                        "maxItems": 100,
+                        "maxItems": 10000,
                         "items": {"type": "object"},
                     },
                 },

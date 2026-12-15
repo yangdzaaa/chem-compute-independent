@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 
+from chem_compute_ops.project_authorization_records import record_scheduler_outcome
 from chem_mcp_shared import quote_linux
 from daily_execution import daily_automation_mode, daily_input_guard, submit_daily_script
 from project_tasks import hydrate_task, save_task_event
@@ -276,18 +277,24 @@ def _submit_project_array(arguments, executor, facade):
             "job_ids": [child] if child else [],
             "input_identity": preview["input_identity"],
         }
-        task_record_paths.append(save_task_event(values, action="submit", result=event))
+        try:
+            task_record_paths.append(save_task_event(values, action="submit", result=event))
+            persistence = "saved"
+        except Exception as exc:
+            persistence = "failed"
+            result.update(next_action="reconcile", recording_error=type(exc).__name__)
         children.append(
             {
                 "task_id": values["task_id"],
                 "remote_workdir": values["remote_workdir"],
                 "job_id": child,
+                "persistence_status": persistence,
             }
         )
         if index >= started_count:
             continue
         if record.get("project_lease_path"):
-            record_project_execution(
+            recorded = record_scheduler_outcome(record_project_execution,
                 {
                     **record,
                     "event": "completed" if result.get("submission_performed") else "failed",
@@ -298,7 +305,11 @@ def _submit_project_array(arguments, executor, facade):
                 }
             )
         else:
-            authorization_record_execution({**record, "status": result["status"], "job_id": child})
+            recorded = record_scheduler_outcome(authorization_record_execution,
+                {**record, "status": result["status"], "job_id": child})
+        if recorded.get("status") != "ok":
+            children[-1]["persistence_status"] = "failed"
+            result.update(next_action="reconcile", recording_error="execution_record_failed")
     monitor_result = {
         **result,
         "scheduler": "slurm",
@@ -308,7 +319,7 @@ def _submit_project_array(arguments, executor, facade):
         "task_record_refs": task_record_paths,
     }
     background_monitor = None
-    if execute and monitor_result["job_ids"]:
+    if execute and monitor_result["job_ids"] and not result.get("recording_error"):
         from project_background import register_submission_monitor
 
         try:

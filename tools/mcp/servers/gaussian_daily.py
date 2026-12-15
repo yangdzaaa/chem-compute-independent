@@ -288,7 +288,9 @@ def daily_gaussian_submit(arguments: JsonDict) -> JsonDict:
         result.update(submission)
         if execution_record_args is not None:
             event = "completed" if submission.get("submission_performed") else "failed"
-            result["execution_record"] = record_project_execution(
+            from chem_compute_ops.project_authorization_records import record_scheduler_outcome
+
+            result["execution_record"] = record_scheduler_outcome(record_project_execution,
                 {
                     **execution_record_args,
                     "event": event,

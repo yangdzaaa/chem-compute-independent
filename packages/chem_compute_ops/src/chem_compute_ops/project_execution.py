@@ -377,9 +377,15 @@ class ProjectExecutionRuntime:
             scheduler_dependency=str(arguments.get("scheduler_dependency") or ""),
             pre_submit_guard=active_queue_guard(workdir, str(arguments.get("logical_task_id") or "")),
         )
-        finished = record_project_execution({**receipt_args, "event": "completed" if result.get("job_id") else "failed",
+        from chem_compute_ops.project_authorization_records import record_scheduler_outcome
+
+        finished = record_scheduler_outcome(record_project_execution, {**receipt_args, "event": "completed" if result.get("job_id") else "failed",
             "status": result["status"], "job_id": result.get("job_id")})
-        scheduler_identity = self.capture_scheduler_identity(arguments, result.get("job_id"), owner=owner)
+        try:
+            scheduler_identity = self.capture_scheduler_identity(arguments, result.get("job_id"), owner=owner)
+        except (OSError, ValueError, TimeoutError) as exc:
+            scheduler_identity = {"owner": owner, "job_id": result.get("job_id"),
+                                  "observation_error": type(exc).__name__}
         return {**result, "submit_executed": result.get("submission_performed", False),
                 "scheduler_accepted": bool(result.get("job_id") and result.get("submission_performed")),
                 "input_identity": record["input_identity"], "staging": staged,

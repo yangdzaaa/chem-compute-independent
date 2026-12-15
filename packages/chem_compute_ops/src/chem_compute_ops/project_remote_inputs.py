@@ -160,9 +160,9 @@ def stage_new_remote_files(arguments: dict[str, Any], executor: Any, files: Any,
     """Stage bounded inputs or safely reuse an exact existing input directory."""
     workdir = str(arguments.get("remote_workdir") or "")
     root = scoped_paths(arguments, workdir)
-    from chem_compute_ops.project_layout import remote_directory_commands, run_path
+    from chem_compute_ops.project_layout import remote_directory_commands, reuse_only_remote_bundle
 
-    run_path(root, workdir, remote=True)
+    reuse_only = reuse_only_remote_bundle(root, workdir)
     project = Path(arguments["project_root"]).resolve()
     writes, expected = [], {}
     local_cache: dict[Path, tuple[bytes, str, int]] = {}
@@ -242,9 +242,9 @@ def stage_new_remote_files(arguments: dict[str, Any], executor: Any, files: Any,
             '  candidate=${candidate%/*}',
             '  [ -n "$candidate" ] || candidate=/',
             "done",
-            f"mkdir -p -- {quote_linux(root)}",
+            f"test -d {quote_linux(workdir)}" if reuse_only else f"mkdir -p -- {quote_linux(root)}",
             f"root=$(readlink -f -- {quote_linux(root)})",
-            *remote_directory_commands(root),
+            *([] if reuse_only else remote_directory_commands(root)),
             f"path=$(readlink -m -- {quote_linux(workdir)})",
             'case "$path" in "$root"/*) ;; *) exit 64;; esac',
             f"[ \"$path\" = {quote_linux(workdir)} ] || exit 68",
@@ -262,6 +262,7 @@ def stage_new_remote_files(arguments: dict[str, Any], executor: Any, files: Any,
             *["  " + line for line in existing_summaries],
             "  printf '__CHEM_INPUT_REUSED__ 1\\n'",
             "else",
+            *(["  exit 67"] if reuse_only else []),
             f"  mkdir -- {quote_linux(workdir)}",
             "  set -o noclobber",
             *["  " + write for write in writes],

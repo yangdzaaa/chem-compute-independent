@@ -64,7 +64,7 @@ def _remote_vasp_bundle_using_legacy_potcar(arguments: JsonDict) -> JsonDict:
     try:
         from project_layout import directory_path
 
-        checked_path = directory_path(root, path, role="03_计算")
+        checked_path = directory_path(root, path, role="03_计算", existing_bundle=True)
         local_bundle = checked_path.relative_to(root).as_posix()
     except (ValueError, OSError):
         return arguments

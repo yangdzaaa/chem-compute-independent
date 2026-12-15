@@ -99,7 +99,8 @@ def save_layout_state(backend: Any, key: Any, current: Any, payload: dict[str, A
     return receipt.status.value != "conflict"
 
 
-def directory_path(root: Any, value: Any, *, role: Any=None, remote: bool=False) -> Any:
+def directory_path(root: Any, value: Any, *, role: Any=None, remote: bool=False,
+                   existing_bundle: bool=False) -> Any:
     """Check directory depth at allocation and creation, including hidden paths."""
     cls = PurePosixPath if remote else Path
     base = cls(root)
@@ -120,7 +121,10 @@ def directory_path(root: Any, value: Any, *, role: Any=None, remote: bool=False)
         parts = path.relative_to(base).parts
     except ValueError as exc:
         raise ValueError("layout_path_outside_project") from exc
-    if not parts or len(parts) > 3:
+    if existing_bundle and not remote and path.is_dir():
+        if len(parts) < 2 or parts[0] != "03_计算" or "回收站" in parts:
+            raise ValueError("local_bundle_dir_layout_directory_role_invalid")
+    elif not parts or len(parts) > 3:
         raise ValueError("layout_directory_depth_exceeded")
     allowed = REMOTE_DIRECTORIES if remote else LOCAL_DIRECTORIES
     if parts[0] not in allowed or (role and parts[0] != role):
@@ -146,6 +150,21 @@ def run_path(root: Any, value: Any, *, remote: bool=False) -> Any:
     if len(parts) != 2 or re.search(r"_\d{2,}$", path.name) is None:
         raise ValueError("readable_sibling_run_name_required")
     return path
+
+
+def reuse_only_remote_bundle(root: str, workdir: str) -> bool:
+    """Nonstandard paths are valid sources, never implicit mkdir destinations."""
+    try:
+        run_path(root, workdir, remote=True)
+    except ValueError:
+        from chem_compute_core.runtime_support import remote_read_path_blocker
+
+        if (not PurePosixPath(workdir).is_absolute()
+                or PurePosixPath(workdir) == PurePosixPath(root)
+                or remote_read_path_blocker(workdir, remote_root=root)):
+            raise
+        return True
+    return False
 
 
 def remote_directory_commands(root: Any) -> Any:
@@ -233,6 +252,10 @@ def allocate_run(arguments: dict[str, Any], *, persist: bool=True, read_authorit
     root = Path(arguments["project_root"]).resolve()
     identity = str(arguments["task_id"])
     local_base, remote_base = run_names(arguments)
+    supplied = arguments.get("workdir") or arguments.get("local_bundle_dir")
+    local_source = directory_path(
+        root, supplied, role="03_计算", existing_bundle=bool(arguments.get("local_bundle_dir"))
+    ) if supplied else None
     for _ in range(20):
         if not persist and not read_authority:
             backend, key, current = None, None, None
@@ -243,8 +266,7 @@ def allocate_run(arguments: dict[str, Any], *, persist: bool=True, read_authorit
             item = bindings["runs"][identity]
             if arguments.get("display_name") and readable_base(str(arguments["display_name"])) != item["display_name"]:
                 raise ValueError("layout_display_name_already_bound")
-            supplied = arguments.get("workdir") or arguments.get("local_bundle_dir")
-            if supplied and str(directory_path(root, supplied, role="03_计算")) != item["local"]:
+            if supplied and str(local_source) != item["local"]:
                 raise ValueError("layout_run_path_already_bound")
             if arguments.get("remote_workdir"):
                 remote_path = str(PurePosixPath(arguments["remote_workdir"]))
@@ -278,9 +300,8 @@ def allocate_run(arguments: dict[str, Any], *, persist: bool=True, read_authorit
             "remote_name": f"{remote_base}_{sequence:02d}" if remote_base else None,
             "display_name": local_base, "sequence": sequence,
         }
-        supplied = arguments.get("workdir") or arguments.get("local_bundle_dir")
         if supplied:
-            item["local"] = str(directory_path(root, supplied, role="03_计算"))
+            item["local"] = str(local_source)
             if any(item["local"] == x["local"] for x in bindings["runs"].values()):
                 raise ValueError("layout_run_path_owned_by_another_task")
         if arguments.get("remote_workdir"):
@@ -300,7 +321,8 @@ def allocate_run(arguments: dict[str, Any], *, persist: bool=True, read_authorit
                 bindings["runs"], identity, target=arguments.get("target"),
                 path=item["remote_workdir"],
             )
-        directory_path(root, item["local"], role="03_计算")
+        if not supplied:
+            directory_path(root, item["local"], role="03_计算")
         bindings["runs"][identity] = item
         if not persist or save_layout_state(backend, key, current, bindings):
             return item
@@ -330,9 +352,13 @@ def bind_project_paths(arguments: dict[str, Any], *, action: Any, record: Any=No
     observing = action not in {"prepare", "submit"}
     if existing and observing:
         return args
-    for key in ("workdir", "local_bundle_dir"):
-        if args.get(key):
-            args[key] = str(run_path(root, args[key]))
+    source = None
+    if args.get("local_bundle_dir"):
+        source = directory_path(root, args["local_bundle_dir"], existing_bundle=True)
+        args["local_bundle_dir"] = str(source if source.is_dir() else run_path(root, source))
+    if args.get("workdir"):
+        work = directory_path(root, args["workdir"], existing_bundle=bool(source))
+        args["workdir"] = str(work if source == work and work.is_dir() else run_path(root, work))
     if args.get("workdir") and args.get("local_bundle_dir") and args["workdir"] != args["local_bundle_dir"]:
         raise ValueError("one_run_directory_required")
     if args.get("remote_root") and args.get("remote_workdir") and args.get("backend") != "local":
@@ -368,11 +394,8 @@ def bind_project_paths(arguments: dict[str, Any], *, action: Any, record: Any=No
     binding = allocate_run(
         args, persist=persist, read_authority=read_authority, revise_remote=revise_remote,
     )
-    for key in ("workdir", "local_bundle_dir"):
-        if args.get(key):
-            run_path(root, args[key])
-        elif key == "workdir":
-            args[key] = binding["local"]
+    if not args.get("workdir"):
+        args["workdir"] = binding["local"]
     if args.get("remote_root") and args.get("backend") != "local":
         if args.get("remote_workdir"):
             try:

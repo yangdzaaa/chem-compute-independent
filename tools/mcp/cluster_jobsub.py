@@ -432,10 +432,14 @@ def remote_jobsub(arguments: JsonDict) -> JsonDict:
         filename: {"sha256": digest}
         for digest, filename in re.findall(r"^CHEM_COMPUTE_JOBSUB_ARTIFACT ([a-f0-9]{64})  ([^\n]+)$", str((result.get("execution") or {}).get("stderr") or ""), re.MULTILINE)
     }
-    finished = record_project_execution({
+    from chem_compute_ops.project_authorization_records import record_scheduler_outcome
+
+    finished = record_scheduler_outcome(record_project_execution, {
         **record, "event": "completed" if result["status"] in {"generated", "submitted"} else "failed",
         "status": result["status"], "job_id": result.get("job_id"),
         "result_summary": "jobsub " + software + "/" + plan["profile"]["version"] + " " + plan["script_sha256"],
     })
+    if finished.get("status") != "ok":
+        result.update(persistence_status="failed", retry_permitted=False, next_action="reconcile")
     return {**result, "target": target, "jobsub": plan, "execution_record": finished, "files_written": bool(plan["generated_files"]),
             **({"adsorption_scientific_review": admission} if admission else {})}

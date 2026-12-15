@@ -537,13 +537,16 @@ trap finish_submit EXIT""",
         'printf "%s\\n" "$job" > .chem-compute-daily-submit.lock/job-id',
         'printf "%s\\n" "$job"',
     ]
-    execution = executor(
-        target=target,
-        remote_command="bash -lc " + quote_linux("\n".join(guard)),
-        timeout_seconds=timeout_seconds,
-        tool_id="jobsub-generate" if prepare_only else "sbatch",
-        side_effect_level="P4_remote_file_write" if prepare_only else "P5_remote_scheduler_write",
-    )
+    try:
+        execution = executor(
+            target=target,
+            remote_command="bash -lc " + quote_linux("\n".join(guard)),
+            timeout_seconds=timeout_seconds,
+            tool_id="jobsub-generate" if prepare_only else "sbatch",
+            side_effect_level="P4_remote_file_write" if prepare_only else "P5_remote_scheduler_write",
+        )
+    except (TimeoutError, ConnectionError) as exc:
+        execution = {"status": "unknown", "error": type(exc).__name__}
     match = re.fullmatch(r"([0-9]+)(?:;[^\s]+)?", str(execution.get("stdout") or "").strip())
     blocked = re.search(
         r"^CHEM_COMPUTE_SUBMIT_BLOCKED:([a-z_]+)$",

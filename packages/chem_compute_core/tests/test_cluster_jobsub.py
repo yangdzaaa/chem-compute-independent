@@ -392,8 +392,10 @@ def test_generic_submission_records_failure_and_preserves_active_workdir(cluster
         "jobsub": {"command": str(command), "software": "future-code", "version": "2030.2"},
     }
     if failure == "transport_exception":
-        with pytest.raises(TimeoutError):
-            jobsub.remote_jobsub(arguments)
+        result = jobsub.remote_jobsub(arguments)
+        assert result["status"] == "uncertain"
+        assert result["retry_permitted"] is False
+        assert result["next_action"] == "reconcile"
     else:
         result = jobsub.remote_jobsub(arguments)
         assert result["status"] == "blocked", result

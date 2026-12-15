@@ -21,6 +21,7 @@ from chem_compute_ops.project_authorization import (
     validate_authorization_ticket_scope,
     validate_project_lease_scope,
 )
+from chem_compute_ops.project_authorization_records import record_scheduler_outcome
 from chem_compute_ops.project_task_store import (
     CONTEXT_FIELDS,
     _calculation_id,
@@ -58,9 +59,47 @@ def guarded(handler: Any) -> Any:
     return call
 
 
+def _record_outcome(arguments: dict[str, Any], action: str, record: Any,
+                    result: dict[str, Any]) -> dict[str, Any]:
+    failed = (result.get("execution_record") or {}).get("status", "ok") != "ok"
+    try:
+        save_task_event(arguments, action=action, result={**result, "job_ids": result.get("job_ids")
+                        or record["job_ids"]}, expected_record=record)
+    except Exception as exc:
+        result["recording_error"] = type(exc).__name__
+        failed = True
+    result["persistence_status"] = "failed" if failed else "saved"
+    if failed or (action != "reconcile" and result.get("scheduler_accepted") is None):
+        result.update(next_action="reconcile", retry_permitted=False)
+    return result
+
+
+def _reserve_action(arguments: dict[str, Any], job_id: str, action: str) -> Path | None:
+    directory, _ = task_directory(arguments)
+    directory.mkdir(parents=True, exist_ok=True)
+    reservation = directory / f"{action}-{job_id}.reservation"
+    try:
+        with reservation.open("x", encoding="ascii") as stream:
+            stream.write("Reconcile before retry.\n")
+    except FileExistsError:
+        return None
+    return reservation
+
+
 class _ProjectTaskActions:
     def __init__(self, executor: Any) -> None:
         self.executor = executor
+
+    def _scheduler_request(self, **kwargs: Any) -> dict[str, Any]:
+        try:
+            return self.executor(**kwargs)
+        except Exception as exc:
+            return {"status": "unknown", "error": type(exc).__name__}
+
+    def _pending_action(self, job_id: str) -> dict[str, Any]:
+        return {**self.blocked("scheduler_action_requires_reconciliation"),
+                "job_id": job_id, "scheduler_accepted": None, "next_action": "reconcile",
+                "scheduler_request_sent": False, "retry_permitted": False}
 
     def blocked(self, code: Any) -> Any:
         return {"status": "blocked", "blockers": [code], "retry_permitted": False}
@@ -421,7 +460,15 @@ class _ProjectTaskActions:
             "submission_uncertain": not bool(matches or indexed_jobs),
         }
         if matches or accounting or (indexed_jobs and not record.get("job_ids")):
-            save_task_event(arguments, action="reconcile", result=result, expected_record=record)
+            _record_outcome(arguments, "reconcile", record, result)
+            if result["persistence_status"] == "saved":
+                directory, _ = task_directory(arguments)
+                for job in set(matches) | set(accounting):
+                    if re.fullmatch(r"\d+(?:_\d+)?", job):
+                        try:
+                            (directory / f"adjust_queue-{job}.reservation").unlink(missing_ok=True)
+                        except OSError:
+                            result.setdefault("warnings", []).append("adjustment_reservation_release_failed")
         return result
 
     def cancel(self, arguments: dict[str, Any]) -> Any:
@@ -451,11 +498,13 @@ class _ProjectTaskActions:
                 except (OSError, TypeError, ValueError) as exc:
                     result = self.blocked(str(exc) or "batch_cancel_failed")
                 results.append({**task, **result})
-            complete = all(row.get("status") in {"cancel_requested", "planned", "skipped"} for row in results)
+            complete = all(row.get("status") in {"cancel_requested", "planned", "skipped"}
+                           and row.get("persistence_status") != "failed" for row in results)
             return {
                 "status": "completed" if complete else "partial",
                 "tasks": results,
-                "side_effects_executed": any(row.get("side_effects_executed") for row in results),
+                "side_effects_executed": True if any(row.get("side_effects_executed") for row in results)
+                else None if any(row.get("status") == "cancel_unconfirmed" for row in results) else False,
                 "scheduler_terminal_confirmed": False,
             }
         arguments, record = hydrate_task(arguments)
@@ -560,7 +609,10 @@ class _ProjectTaskActions:
                 started = authorization_record_execution({**record_args, "status": "started"})
             if started.get("status") != "ok":
                 return started
-            execution = self.executor(
+            reservation = _reserve_action(arguments, requested, "cancel")
+            if reservation is None:
+                return self._pending_action(requested)
+            execution = self._scheduler_request(
                 target=arguments.get("target"),
                 remote_command="bash -lc " + quote_linux(command),
                 timeout_seconds=30,
@@ -585,8 +637,15 @@ class _ProjectTaskActions:
                     result["blockers"] = ["historical_job_owner_mismatch"]
                 elif "JOB_OWNER_OR_WORKDIR_MISMATCH" in stderr:
                     result["blockers"] = ["job_identity_mismatch"]
+            skipped = result["status"] == "skipped" or bool(result.get("blockers"))
+            result.update(run_id=run_id, scheduler_request_sent=False if skipped else
+                          True if result["status"] == "cancel_requested" else None,
+                          scheduler_accepted=False if skipped else
+                          True if result["status"] == "cancel_requested" else None)
+            if result["scheduler_accepted"] is None:
+                result.update(status="cancel_unconfirmed", side_effects_executed=None)
             if project_lease:
-                result["execution_record"] = record_project_execution(
+                result["execution_record"] = record_scheduler_outcome(record_project_execution,
                     {
                         **record_args,
                         "event": "completed" if result["status"] in {"cancel_requested", "skipped"} else "failed",
@@ -595,10 +654,12 @@ class _ProjectTaskActions:
                     }
                 )
             else:
-                result["execution_record"] = authorization_record_execution(
+                result["execution_record"] = record_scheduler_outcome(authorization_record_execution,
                     {**record_args, "status": result["status"]}
                 )
-            save_task_event(arguments, action="cancel", result=result)
+            _record_outcome(arguments, "cancel", record, result)
+            if skipped:
+                reservation.unlink(missing_ok=True)
             return result
 
     def adjust_queue(self, arguments: dict[str, Any]) -> Any:
@@ -689,7 +750,10 @@ class _ProjectTaskActions:
             started = record_project_execution({**operation, "event": "started"})
             if started.get("status") != "ok":
                 return started
-            execution = self.executor(
+            reservation = _reserve_action(arguments, job_id, "adjust_queue")
+            if reservation is None:
+                return self._pending_action(job_id)
+            execution = self._scheduler_request(
                 target=target,
                 remote_command="bash -lc " + quote_linux(command),
                 timeout_seconds=30,
@@ -699,7 +763,7 @@ class _ProjectTaskActions:
             )
             updated = execution.get("status") == "completed"
             result["status"] = "queue_update_accepted" if updated else "queue_update_unconfirmed"
-            execution_record = record_project_execution(
+            execution_record = record_scheduler_outcome(record_project_execution,
                 {
                     **operation,
                     "project_lease_path": started["authorization"]["lease_path"],
@@ -709,12 +773,20 @@ class _ProjectTaskActions:
                     "result_summary": f"{result['status']} {json.dumps(settings, sort_keys=True)}",
                 }
             )
-        return {
+        result = {
             **result,
             "execution": execution,
             "execution_record": execution_record,
             "side_effects_executed": True if updated else None,
+            "run_id": operation["run_id"],
+            "scheduler_request_sent": True if updated else None,
+            "scheduler_accepted": True if updated else None,
+            "scheduler_terminal_confirmed": False,
         }
+        _record_outcome(arguments, "adjust_queue", record, result)
+        if updated and result["persistence_status"] == "saved":
+            reservation.unlink(missing_ok=True)
+        return result
 
     def recover(self, arguments: dict[str, Any]) -> Any:
         source, record = hydrate_task(arguments)

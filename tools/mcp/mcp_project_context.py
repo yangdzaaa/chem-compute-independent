@@ -233,7 +233,7 @@ def _project_facade_resolve_local_path(
 
         try:
             if path != OBSERVATION_DIRECTORY.get():
-                directory_path(project_root, path)
+                directory_path(project_root, path, existing_bundle=field == "local_bundle_dir")
                 allowed = {"03_计算"} if field == "local_bundle_dir" else {"03_计算", "04_分析"}
                 if path.relative_to(project_root).parts[0] not in allowed:
                     raise ValueError("layout_directory_role_invalid")
