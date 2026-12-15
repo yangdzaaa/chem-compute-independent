@@ -163,6 +163,8 @@ def analyze_frames(
     sampling_diagnostics=False,
     shell=None,
     thermo=None,
+    sampling_tick_ps=None,
+    max_interval_ps=None,
 ):
     t, box, x = [np.asarray(a, float) for a in (times_ps, boxes_nm, xyz_nm)]
     n = len(t)
@@ -182,7 +184,30 @@ def analyze_frames(
         raise ValueError("invalid trajectory shapes, values or cell")
     if stride < 1 or n < 2:
         raise ValueError("require positive stride and multiple frames")
-    if np.any(np.diff(t) <= 0) or not np.allclose(
+    tick = sampling_tick_ps
+    if tick is not None or max_interval_ps is not None:
+        if (
+            not tick
+            or not max_interval_ps
+            or not np.isfinite([tick, max_interval_ps]).all()
+            or not 0 < tick <= max_interval_ps
+            or stride != 1
+            or max_lag_frames is not None
+            or sampling_diagnostics
+        ):
+            raise ValueError(
+                "irregular sampling needs positive tick and gap bound, stride=1, no frame lags or uniform diagnostics"
+            )
+        tol = max(1e-7, 2 * float(np.spacing(np.float32(abs(t).max()))))
+        ticks = np.rint((t - t[0]) / tick)
+        if (
+            tol >= tick / 2
+            or np.any(np.diff(ticks) <= 0)
+            or np.any(np.diff(t) > max_interval_ps + tol)
+            or not np.allclose(t - t[0], ticks * tick, rtol=0, atol=tol)
+        ):
+            raise ValueError("time outside declared tick grid or gap bound")
+    elif np.any(np.diff(t) <= 0) or not np.allclose(
         t - t[0],
         np.arange(n) * (t[-1] - t[0]) / (n - 1),
         rtol=0,
@@ -205,7 +230,7 @@ def analyze_frames(
     if hlag is not None:
         if (
             type(hlag) is not int
-            or not 1 <= hlag < n
+            or not 1 <= hlag <= (ticks[-1] if tick else n - 1)
             or n * len(hbonds["triples"]) * (hlag + 1) > 100_000_000
         ):
             raise ValueError(
@@ -254,6 +279,18 @@ def analyze_frames(
             "Unwrapping assumes sub-half-box displacements. Check drift and sampling before diffusion fits",
         ],
     )
+    if tick:
+        result["sampling_tick_ps"] = tick
+        result["limitations"].append(
+            "Frame summaries weight observations equally. time_mean_mol_L integrates left-held samples. Lag pairs require observed endpoints; continuity between samples is unknown."
+        )
+        for label, ids in (("C", carbon), ("N", nitrogen)):
+            counts = np.array([np.histogram(row, edges)[0] for row in z[:-1, ids]])
+            result[label]["time_mean_mol_L"] = np.average(
+                counts / (area[:-1, None] * np.diff(edges) * 0.602214076),
+                axis=0,
+                weights=np.diff(t),
+            ).tolist()
     if transport_fit_ps is not None:
         from chem_compute_md.region_transport import transport
 
@@ -269,6 +306,7 @@ def analyze_frames(
             {"C": carbon, "N": nitrogen},
             transport_fit_ps,
             block_frames * stride,
+            tick,
         )
     if fixed:
         result["mobile_msd_nm2"] = (disp[:, mobile] ** 2).sum(axis=2).mean(axis=1).tolist()
@@ -390,8 +428,8 @@ def analyze_frames(
             from chem_compute_md.hbond_dynamics import dynamics
 
             result["hydrogen_dynamics"] = dict(
-                lag_ps=(ht[: hlag + 1] - ht[0]).tolist(),
-                saved_frame_interval_ps=float((ht[-1] - ht[0]) / (len(ht) - 1)),
+                lag_ps=(np.arange(hlag + 1) * tick if tick else ht[: hlag + 1] - ht[0]).tolist(),
+                saved_frame_interval_ps=None if tick else float((ht[-1] - ht[0]) / (len(ht) - 1)),
                 frames=len(ht),
                 definition="All post-discard saved frames before stride. Conditional on an occupied origin with observed endpoint. Continuous requires all intervening frames; intermittent permits rebindings. Residence uses first occupied to first absent time for complete events only. Censored events excluded; short events may be unresolved.",
             )
@@ -410,7 +448,7 @@ def analyze_frames(
             edge = tuple(sorted((donor, acceptor)))
             details = {}
             if hlag is not None:
-                details["dynamics"] = dynamics(present, ht, hlag)
+                details["dynamics"] = dynamics(present, ht, hlag, tick)
                 present = present[::stride]
             contacts[edge] = contacts.get(edge, False) | present
             occupancy_blocks = present.reshape(-1, block_frames).mean(axis=1)
@@ -643,6 +681,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         options.pop("step_interval", None),
         options.pop("expected_last_step", None),
         history,
+        max_interval_ps=options.get("max_interval_ps"),
     )
     parts = []
     start = total = 0

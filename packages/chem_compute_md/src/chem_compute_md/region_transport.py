@@ -6,7 +6,7 @@ from chem_compute_md.hbond_dynamics import _summary
 from chem_compute_md.msd_fit import MsdFitParameters, fit_msd
 
 
-def _region(mask, t, disp, normal, params, lags):
+def _region(mask, t, disp, normal, params, lags, tick):
     changes = np.diff(mask.astype(np.int8), axis=0, prepend=0, append=0)
     ids, starts = np.where(changes.T == 1)
     _, ends = np.where(changes.T == -1)
@@ -15,7 +15,19 @@ def _region(mask, t, disp, normal, params, lags):
     alive = mask
     msd = []
     counts = []
-    for lag in range(len(lags)):
+    if tick is not None:
+        from chem_compute_md.hbond_dynamics import observed_pairs
+
+        for start, stop, survived in observed_pairs(mask, t, tick, len(lags) - 1):
+            row, col = np.where(survived)
+            counts.append(len(row))
+            delta = disp[stop[row], col] - disp[start[row], col]
+            msd.append(
+                float((np.cross(delta, normal[start[row]]) ** 2).sum(axis=1).mean())
+                if len(row)
+                else None
+            )
+    for lag in range(len(lags) if tick is None else 0):
         if lag:
             alive = alive[:-1] & mask[lag:]
         row, col = np.where(alive)
@@ -24,7 +36,11 @@ def _region(mask, t, disp, normal, params, lags):
         msd.append(
             float((np.cross(delta, normal[row]) ** 2).sum(axis=1).mean()) if len(row) else None
         )
-    fit = fit_msd(lags, msd, params) if None not in msd else {"reason": "no_continuous_origins"}
+    if tick is not None:
+        points = [(lag, v) for lag, v in zip(lags, msd, strict=True) if v is not None]
+        fit = fit_msd([p[0] for p in points], [p[1] for p in points], params)
+    else:
+        fit = fit_msd(lags, msd, params) if None not in msd else {"reason": "no_continuous_origins"}
     return dict(
         events=len(ids),
         complete_events=len(durations),
@@ -39,13 +55,13 @@ def _region(mask, t, disp, normal, params, lags):
     )
 
 
-def transport(z, edges, t, disp, normal, selections, window, block):
+def transport(z, edges, t, disp, normal, selections, window, block, tick=None):
     params = MsdFitParameters(
         dimensions=2, time_unit="ps", msd_unit="nm^2", fit_start=window[0], fit_end=window[1]
     )
-    dt = (t[-1] - t[0]) / (len(t) - 1)
+    dt = tick or (t[-1] - t[0]) / (len(t) - 1)
     limit = int(np.floor(params.fit_end / dt + 1e-6))
-    if limit >= block or limit < 2 or len(edges) * limit * z.size > 200000000:
+    if (limit >= block and tick is None) or limit < 2 or len(edges) * limit * z.size > 200000000:
         raise ValueError("require 3+ lags within each block and bounded region count")
     lags = (dt * np.arange(limit + 1)).tolist()
     # Fit the actual sample grid when the requested endpoints fall between samples.
@@ -65,11 +81,11 @@ def transport(z, edges, t, disp, normal, selections, window, block):
         bins[z[:, ids] == edges[-1]] = len(edges) - 2
         for i in range(len(edges) - 1):
             mask = bins == i
-            stats = _region(mask, t, positions, normal, params, lags)
+            stats = _region(mask, t, positions, normal, params, lags, tick)
             parts = []
             for start in range(0, len(t), block):
                 s = slice(start, start + block)
-                parts.append(_region(mask[s], t[s], positions[s], normal[s], params, lags))
+                parts.append(_region(mask[s], t[s], positions[s], normal[s], params, lags, tick))
             stats["blocks"] = aggregate(parts)
             result[label].append(stats)
     return result

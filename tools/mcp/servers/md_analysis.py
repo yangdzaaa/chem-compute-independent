@@ -89,6 +89,8 @@ def tools() -> list[ToolSpec]:
                     },
                     "edges_nm": edges,
                     "rdf_edges_nm": edges,
+                    "sampling_tick_ps": {"type":"number","exclusiveMinimum":0,"description":"Optional irregular time grid tick. Requires max_interval_ps and stride 1. H-bond lag counts then refer to ticks. Frame summaries remain observation-weighted."},
+                    "max_interval_ps": {"type":"number","exclusiveMinimum":0,"description":"Maximum admissible time gap on the declared tick grid."},
                     "layer_rdf_edges_nm": {**edges, "description":"Full detail only. Same-layer lateral C-N annuli from zero, nm. Includes intramolecular pairs."},
                     "hbonds": object_schema(
                         {

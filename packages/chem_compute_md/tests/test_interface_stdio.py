@@ -116,6 +116,13 @@ def test_router(tmp_path):
             )
             assert layered["layer_CN"]["coordination"]["mean"] == [[1, 1]]
             assert layered["orientation_cos_normal"]["replica_sem"] == [0]
+            ticks = await stream(request | dict(stride=1, sampling_tick_ps=0.5, max_interval_ps=1))
+            assert ticks["replicas"][0]["hydrogen_bonds"][0]["dynamics"]["occupied_origins"] == [
+                4,
+                0,
+                4,
+                0,
+            ]
             for run in layered["replicas"]:
                 assert run["shell"]["representative"]["atom_indices"] == [0, 1, 2]
             partial = await stream(

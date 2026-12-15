@@ -51,6 +51,33 @@ def series(tmp_path):
     return args, write
 
 
+def test_irregular_join(series):
+    args, write = series
+    paths = [write("a.trr", [0, 1, 3, 4]), write("b.xtc", [3, 4, 6, 7, 9, 10])]
+    with pytest.raises(ValueError, match="missing"):
+        analyze_segments(paths, **args)
+    args.update(
+        block_frames=4,
+        sampling_tick_ps=0.25,
+        max_interval_ps=0.5,
+        transport_fit_ps=[0, 0.75],
+        edges_nm=[0, 0.6],
+        hbonds=dict(
+            triples=[[0, 1, 2]], max_da_nm=0.75, min_angle_deg=0, dynamics_max_lag_frames=3
+        ),
+    )
+    run = analyze_segments(paths, **args)
+    assert run["duplicates_removed"] == 2
+    assert run["transport"]["C"][0]["surviving_origins"] == [8, 4, 3, 6]
+    assert run["transport"]["C"][0]["lateral_msd_nm2"] == pytest.approx(
+        [0, 0.01, 0.04, 0.09], abs=1e-6
+    )
+    assert run["hydrogen_dynamics"]["lag_ps"] == [0, 0.25, 0.5, 0.75]
+    assert run["C"]["time_mean_mol_L"] == pytest.approx(run["C"]["mol_L"])
+    with pytest.raises(ValueError, match="missing"):
+        analyze_segments(paths, **(args | dict(max_interval_ps=0.4)))
+
+
 def test_stream_resume(series):
     args, write = series
     full = write("whole.trr", range(12))

@@ -44,7 +44,16 @@ def _overlap(md, prior, current, t, atoms, chunk, step_interval):
     return matched
 
 
-def blocks(paths, atoms, chunk_frames, step_interval, expected_last_step, history, prior=None):
+def blocks(
+    paths,
+    atoms,
+    chunk_frames,
+    step_interval,
+    expected_last_step,
+    history,
+    prior=None,
+    max_interval_ps=None,
+):
     import mdtraj as md
 
     if not 1 <= chunk_frames <= 65536 or (step_interval is not None and step_interval < 1):
@@ -80,7 +89,12 @@ def blocks(paths, atoms, chunk_frames, step_interval, expected_last_step, histor
                     if dt is None:
                         dt = delta[0]
                     tol = max(1e-7, 2 * float(np.spacing(np.float32(abs(times).max()))))
-                    if np.any(delta <= 0) or not np.allclose(delta, dt, atol=tol, rtol=1e-5):
+                    valid = (
+                        np.all(delta <= max_interval_ps + tol)
+                        if max_interval_ps is not None
+                        else np.allclose(delta, dt, atol=tol, rtol=1e-5)
+                    )
+                    if np.any(delta <= 0) or not valid:
                         raise ValueError("time reset or missing saved frame")
                     if step_interval and np.any(np.diff(steps) != step_interval):
                         raise ValueError("missing or inconsistent integrator step")
