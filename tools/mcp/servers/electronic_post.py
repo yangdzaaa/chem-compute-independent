@@ -202,6 +202,25 @@ def dataset_schema():
                 "additionalProperties": {"type": "string", "pattern": "^[a-fA-F0-9]{64}$"},
             },
             "bond_label": {"type": "string"},
+            "adsorption": object_schema(
+                {
+                    "parent_id": {"type": "string", "minLength": 1},
+                    "substrate_id": {"type": "string", "minLength": 1},
+                    "site_label": {"type": "string", "minLength": 1},
+                    "atoms": {
+                        "type": "array",
+                        "minItems": 1,
+                        "uniqueItems": True,
+                        "items": {"type": "integer", "minimum": 1},
+                    },
+                    "species": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {"type": "string", "enum": ["C", "H", "O", "N"]},
+                    },
+                },
+                ["parent_id", "substrate_id", "site_label", "atoms", "species"],
+            ),
         },
         ["directory"],
     )
@@ -210,7 +229,21 @@ def dataset_schema():
             "components": {
                 "type": "array",
                 "uniqueItems": True,
-                "items": {"type": "string", "enum": ["locpot", "bader", "ddec", "moments", "cohp","coop","elf","chgdiff","occupied"]},
+                "items": {
+                    "type": "string",
+                    "enum": [
+                        "locpot",
+                        "bader",
+                        "ddec",
+                        "moments",
+                        "cohp",
+                        "coop",
+                        "elf",
+                        "chgdiff",
+                        "occupied",
+                        "bands",
+                    ],
+                },
             },
             "windows": object_schema({"lower": window, "upper": window}, ["lower", "upper"]),
             "max_range_ev": {"type": "number", "minimum": 0},
