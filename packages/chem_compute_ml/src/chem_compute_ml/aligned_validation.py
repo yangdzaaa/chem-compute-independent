@@ -504,6 +504,7 @@ def paired_export(args, comparisons, aligned):
                     top_k_recall=audit["top_k_recall"],
                     false_elimination_rate=audit["false_elimination_rate"],
                     screening_standard_error=audit["standard_error"],
+                    false_elimination_interval=audit["false_elimination_interval"],
                     screening_status=audit["status"],
                 )
                 runs.append(dict(run, evidence_sha256=digest(run)))

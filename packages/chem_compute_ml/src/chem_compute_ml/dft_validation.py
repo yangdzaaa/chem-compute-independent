@@ -206,6 +206,38 @@ def _group_metrics(x, y, normal, threshold):
     }
 
 
+def _finite_interval(totals):
+    """Invert equal-tail hypergeometric tests with simultaneous Bonferroni bounds."""
+    from scipy.stats import hypergeom
+
+    tail = 0.025 / sum(len(x) < N for _, N, x in totals)
+    bounds = [[0, 0], [0, 0]]
+    for rejected, N, x in totals:
+        n = len(x)
+
+        def lower(successes, N=N, n=n):
+            lo, hi = successes, N - n + successes
+            while lo < hi:
+                mid = (lo + hi) // 2
+                if hypergeom.sf(successes - 1, N, mid, n) >= tail:
+                    hi = mid
+                else:
+                    lo = mid + 1
+            return lo
+
+        bounds[rejected][0] += lower(sum(x))
+        bounds[rejected][1] += N - lower(n - sum(x))
+    (a, b), (c, d) = bounds
+    if not b + d:
+        return None
+    return dict(
+        lower=c / (c + b) if b else 1.0,
+        upper=d / (d + a) if d else 0.0,
+        confidence=0.95,
+        method="Bonferroni hypergeometric inversion under stratified SRSWOR; conditional on at least one valid candidate",
+    )
+
+
 def screening(data):
     """Finite-population combined ratio, linearized variance under stratified SRSWOR."""
     rows = data["candidates"]
@@ -243,6 +275,7 @@ def screening(data):
         "k": k,
         "degeneracy_ev": tol,
         "false_elimination_rate": None,
+        "false_elimination_interval": None,
         "top_k_recall": None,
         "spearman": None,
         "status": "insufficient_evidence",
@@ -351,6 +384,7 @@ def screening(data):
             )
             totals.append((int(not kept), N, outcomes))
         denom = sum(N * sum(x) / len(x) for _, N, x in totals)
+        result["false_elimination_interval"] = _finite_interval(totals)
         if denom:
             ratio = sum(d * N * sum(x) / len(x) for d, N, x in totals) / denom
             var = (

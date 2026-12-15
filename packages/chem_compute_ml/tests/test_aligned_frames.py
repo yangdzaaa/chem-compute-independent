@@ -273,6 +273,8 @@ def test_compact_and_sampled(call):
         (0.6 * 0.5 / 2) ** 0.5
     )
     assert audit["standard_error"] > 0 and audit["top_k_recall"] is None
+    assert audit["false_elimination_interval"]["lower"] == 0.5
+    assert audit["false_elimination_interval"]["upper"] == 0.8
 
 
 def test_unknown_state_does_not_weight():
