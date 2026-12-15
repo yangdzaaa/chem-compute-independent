@@ -133,10 +133,43 @@ def _parsed(result):
 
 def test_repeated_analysis_reuses_original_collection_without_remote(retained_case):
     case = retained_case
-    _parsed(_analyze(case))
+    first = _analyze(case)
+    _parsed(first)
+    assert first["parse_reused"] is False
     before = list(case.calls)
-    _parsed(_analyze(case))
+    repeated = _analyze(case)
+    _parsed(repeated)
+    assert repeated["parse_reused"] is True
+    assert repeated["analysis_result"] == first["analysis_result"]
+    assert case.calls == before
+    fresh = _analyze(case, reuse_parsed=False)
+    _parsed(fresh)
+    assert fresh["parse_reused"] is False
     assert case.calls[len(before) :] == ["parser"]
+
+
+def test_cached_diagnosis_is_scoped_to_project_task_and_parser_options(retained_case):
+    case = retained_case
+    parse = load_mcp_module("mcp_vasp_parse")
+    calls = []
+
+    def delegate(**kwargs):
+        calls.append(kwargs)
+        return {"call_status": "ok", "result": {"status": "ok", "outcar_summary": {"energy": 1}}}
+
+    def reused(project=case.project, task="first", **options):
+        return parse._diagnose_snapshot(
+            delegate, options, {"OUTCAR": {"sha256": "a" * 64, "bytes": 10}}, project, task
+        )[1]
+
+    assert not reused()
+    assert reused()
+    assert not reused(project=case.project.parent / "other")
+    assert not reused(task="second")
+    assert not reused(incar_text="NELM=100")
+    assert reused(incar_text="NELM=100")
+    assert not reused(incar_text="NELM=200")
+    assert len(calls) == 5
 
 
 def test_collect_then_analyze_reuses_original_collection(retained_case):
@@ -204,8 +237,9 @@ def test_retained_collection_reaches_actual_local_parser(retained_case, monkeypa
     first = _analyze(case)
     _parsed(first)
     _forbid_remote(case, monkeypatch)
-    monkeypatch.setattr(case.server, "lifecycle_delegate_tool", case.real_delegate)
-    recovered = _analyze(case)
+    monkeypatch.setattr(load_mcp_module("mcp_project_results"), "lifecycle_delegate_tool", case.real_delegate)
+    recovered = _analyze(case, reuse_parsed=False)
+    assert recovered["parse_reused"] is False
     assert recovered["status"] == "ok", recovered
     assert recovered["output_origin"] == "collected"
     assert recovered["output_identity"] == first["output_identity"]
@@ -267,7 +301,7 @@ def test_same_calculation_status_and_failed_analysis_keep_source_clear_success(
     assert case.tasks.latest_task(case.arguments)["retained_vasp_collection"] == binding
     _forbid_remote(case, monkeypatch)
     case.parser_failed = True
-    failed = _analyze(case)
+    failed = _analyze(case, reuse_parsed=False)
     assert failed["status"].lower() in {"blocked", "block"}, failed
     latest = case.tasks.latest_task(case.arguments)
     assert latest["retained_vasp_collection"] == binding
@@ -324,7 +358,7 @@ def test_parser_cannot_commit_after_source_or_calculation_changes(
             )
 
     case.parser_hook = mutate
-    result = _analyze(case)
+    result = _analyze(case, reuse_parsed=False)
     assert result["status"].lower() in {"blocked", "block"}, result
     assert not result.get("analysis_id"), result
     assert not result.get("output_identity"), result
@@ -351,7 +385,7 @@ def test_file_change_after_locked_pin_check_blocks_record_commit(retained_case, 
     monkeypatch.setattr(case.tasks, "_save_task_event_locked", change_after_pin_check)
     result = _analyze(case)
     assert entered == ["analyze"]
-    assert case.calls[calls_before:] == ["parser"]
+    assert case.calls[calls_before:] == []  # A cache hit still requires the locked source pin.
     assert result["recording_error"] == "output_manifest_hash_mismatch", result
     assert result["status"] == "blocked", result
     assert not result.get("execution_allowed")
@@ -435,7 +469,9 @@ def test_new_explicit_collection_directory_does_not_follow_old_directory_symlink
     result = _analyze(case, local_dir="03_计算/Cu111_static_02")
     _parsed(result)
     subsequent = case.calls[len(before) :]
-    assert subsequent.count("transfer") == 1 and subsequent.count("parser") == 1
+    assert subsequent.count("transfer") == 1 and subsequent.count("parser") == 0
+    assert result["parse_reused"] is True
+    assert Path(result["vasp_collection"]["local_dir"]).name == "Cu111_static_02"
     assert old_directory.is_symlink()
     assert (case.project / "03_计算/Cu111_static_02/OUTCAR").read_bytes() == case.file.read_bytes()
     assert (
