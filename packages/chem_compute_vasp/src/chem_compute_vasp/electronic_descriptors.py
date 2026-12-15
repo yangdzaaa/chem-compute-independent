@@ -103,6 +103,8 @@ def sample_rows(root, sample, options):
     info = {
         **sample,
         "fermi_ev": float(run.efermi),
+        "task_id_verified": False,
+        "spin_channels": ["up", "down", "sum"] if len(spins) == 2 else ["unpolarized"],
         "version": getattr(run, "vasp_version", None),
         "electronic_converged": getattr(run, "converged_electronic", None),
         "ionic_converged": getattr(run, "converged_ionic", None),
@@ -131,6 +133,11 @@ def sample_rows(root, sample, options):
     for selection in options["selections"]:
         base = {"id": sample["id"], "source_sha256": sample["source_sha256"], **selection}
         try:
+            if selection.get("mapped"):
+                mapped = sample.get("site_atoms", {}).get(selection["site"])
+                if not mapped:
+                    raise ValueError("site_map_missing")
+                selection = {**selection, "atoms": mapped}
             curves = {}
             for spin in spins:
                 ids, y = projected(run, selection, spin)
@@ -168,6 +175,7 @@ def sample_rows(root, sample, options):
             row = {
                 **base,
                 "atoms": ids,
+                "species": [run.atomic_symbols[i - 1] for i in ids],
                 "spin": name,
                 "states": area,
                 "negative_density_points": int((y < 0).sum()),
@@ -306,17 +314,76 @@ def observation(root, options, *, bands):
     return {"status": "ok", "scientifically_qualified": False, **options, **result}
 
 
-def feature_matrix(samples, rows, selections):
+def feature_matrix(samples, rows, selections, sources, errors, combined):
     """Keep missing samples and spin channels aligned without imputation."""
     metrics = ("states", "center_ev", "width_ev", "near_fermi_states")
     lookup = {(r["id"], r["site"], r["orbital"], r["spin"]): r for r in rows}
-    spins = [s for s in ("unpolarized", "up", "down", "sum") if any(r["spin"] == s for r in rows)]
+    spins = [
+        s
+        for s in ("unpolarized", "up", "down", "sum")
+        if any(s in src["spin_channels"] for src in sources)
+    ]
+    verified = {src["id"]: src for src in sources}
+    resolved = {}
+    channel = {}
+    for src in sources:
+        key = src["id"]
+        channel[key] = src["spin_channels"][-1]
+        resolved[key] = [
+            {
+                "site": r["site"],
+                "orbital": r["orbital"],
+                "atoms": r["atoms"],
+                "species": r["species"],
+            }
+            for r in rows
+            if r["id"] == key and r["spin"] == channel[key]
+        ]
+    if combined:
+        spins = ["combined"]
+        for r in rows:
+            if r["spin"] == channel[r["id"]]:
+                lookup[r["id"], r["site"], r["orbital"], "combined"] = r
+    failures = {err["id"]: err["reason"] for err in errors}
+
+    def reason(key, a, b, c, d):
+        if key in failures:
+            return failures[key]
+        if not combined and c not in verified[key]["spin_channels"]:
+            return "spin_not_applicable"
+        row = lookup.get((key, a, b, c))
+        if row is None:
+            return lookup[key, a, b, None]["missing"][0]
+        if row[d] is not None:
+            return None
+        return "near_fermi_outside_grid" if d == "near_fermi_states" else row["missing"][0]
+
     columns = [
         (sel["site"], sel["orbital"], s, m) for sel in selections for s in spins for m in metrics
     ]
     return {
         "samples": [item["id"] for item in samples],
-        "columns": [dict(site=a, orbital=b, spin=c, metric=d) for a, b, c, d in columns],
+        "columns": [
+            dict(site=a, orbital=b, spin=c, metric=d, unit="eV" if d.endswith("_ev") else "states")
+            for a, b, c, d in columns
+        ],
+        "provenance": [
+            {
+                **item,
+                "resolved_sites": resolved.get(item["id"], []),
+                "matrix_channel": channel.get(item["id"]) if combined else "resolved",
+                "task_id_verified": False,
+                **{
+                    k: verified.get(item["id"], {}).get(k)
+                    for k in ("version", "method", "electronic_converged", "ionic_converged")
+                },
+                "fermi_ev": verified.get(item["id"], {}).get("fermi_ev"),
+                "source_verified": item["id"] in verified,
+                "source_error": failures.get(item["id"]),
+            }
+            for item in samples
+        ],
+        "missing_reasons": [[reason(item["id"], *col) for col in columns] for item in samples],
         "values": [
             [lookup.get((item["id"], a, b, c), {}).get(d) for a, b, c, d in columns]
             for item in samples
@@ -330,6 +397,8 @@ def dos_batch(root: Path, options: dict) -> dict[str, Any]:
     lo, hi = options["window_ev"]
     radius = options["near_fermi_ev"]
     samples = options["samples"]
+    if any(sel.get("mapped") and "atoms" in sel for sel in options["selections"]):
+        raise ValueError("ambiguous_atom_mapping")
     if not all(map(math.isfinite, (lo, hi, radius))) or lo >= hi or radius <= 0:
         raise ValueError("invalid_energy_windows")
     for items, key in ((samples, "id"), (options["selections"], "site")):
@@ -364,5 +433,20 @@ def dos_batch(root: Path, options: dict) -> dict[str, Any]:
         "scientifically_qualified": False,
     }
     if options.get("feature_matrix"):
-        result["feature_matrix"] = feature_matrix(samples, rows, options["selections"])
+        matrix = feature_matrix(
+            samples,
+            rows,
+            options["selections"],
+            sources,
+            errors,
+            options.get("matrix_spin") == "combined",
+        )
+        matrix.update(
+            {
+                k: result[k]
+                for k in ("reference", "normalization", "width", "window_ev", "near_fermi_ev")
+            }
+        )
+        matrix["selections"] = options["selections"]
+        result["feature_matrix"] = matrix
     return result

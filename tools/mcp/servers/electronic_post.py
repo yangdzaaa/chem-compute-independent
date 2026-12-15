@@ -38,8 +38,29 @@ def source_schema():
 
 
 def dos_schema():
+    sample = source_schema()
+    sample["properties"].update(
+        task_id={
+            "type": "string",
+            "minLength": 1,
+            "description": "Caller-supplied upstream task identifier.",
+        },
+        site_atoms={
+            "type": "object",
+            "additionalProperties": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": True,
+                "items": {"type": "integer", "minimum": 1},
+            },
+        },
+    )
     selection = object_schema(
         {
+            "mapped": {
+                "type": "boolean",
+                "description": "Require this site's one-based atom list in each sample.site_atoms. Do not combine with atoms.",
+            },
             "site": {"type": "string", "minLength": 1},
             "element": {"type": "string"},
             "atoms": {
@@ -57,7 +78,7 @@ def dos_schema():
     )
     return object_schema(
         {
-            "samples": {"type": "array", "minItems": 1, "maxItems": 32, "items": source_schema()},
+            "samples": {"type": "array", "minItems": 1, "maxItems": 32, "items": sample},
             "selections": {"type": "array", "minItems": 1, "maxItems": 32, "items": selection},
             "window_ev": {
                 "type": "array",
@@ -67,6 +88,11 @@ def dos_schema():
             },
             "near_fermi_ev": {"type": "number", "exclusiveMinimum": 0},
             "curves": {"type": "boolean"},
+            "matrix_spin": {
+                "type": "string",
+                "enum": ["resolved", "combined"],
+                "description": "Combined uses unpolarized DOS or up+down before computing moments. Default resolved.",
+            },
             "feature_matrix": {
                 "type": "boolean",
                 "description": "Export ordered sample-by-feature JSON with nulls and explicit column identities.",

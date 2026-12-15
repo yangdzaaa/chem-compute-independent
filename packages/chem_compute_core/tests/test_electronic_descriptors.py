@@ -6,6 +6,73 @@ import pytest
 from _mcp_router_helpers import load_mcp_module
 
 
+def test_mixed_materials(tmp_path, monkeypatch):
+    from pymatgen.core import Lattice, Structure
+    from pymatgen.electronic_structure.core import Orbital, Spin
+
+    from chem_compute_vasp import dos
+
+    runs = {}
+    samples = []
+    for n, ef, symbols in [(1, 5, ["Fe", "O"]), (2, -2, ["O", "Ni"])]:
+        path = tmp_path / f"{n}.xml"
+        path.write_text(str(n))
+        samples.append(
+            dict(
+                id=str(n),
+                path=path.name,
+                source_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+                task_id=f"task-{n}",
+                site_atoms={"metal": [n]},
+            )
+        )
+        channels = {Spin.up: [1, 1, 1]}
+        if n == 2:
+            channels[Spin.down] = [2, 2, 2]
+        runs[path] = SimpleNamespace(
+            parameters={"ISPIN": n},
+            efermi=ef,
+            atomic_symbols=symbols,
+            final_structure=Structure(Lattice.cubic(4), symbols, [[0] * 3, [0.5] * 3]),
+            tdos=SimpleNamespace(energies=[ef - 1, ef, ef + 1], densities=channels),
+            pdos=[{Orbital.s: channels} if i == n else {} for i in (1, 2)],
+        )
+    monkeypatch.setattr(dos, "_load_vasprun", runs.__getitem__)
+    module = load_mcp_module("servers.electronic_post")
+    options = dict(
+        samples=samples,
+        selections=[dict(site="metal", orbital="s", mapped=True)],
+        feature_matrix=True,
+        window_ev=[-1, 1],
+        near_fermi_ev=0.25,
+    )
+
+    def analyze():
+        return module.sumo_band_dos_render(
+            dict(workdir=str(tmp_path), parse_only=True, dos_batch=options)
+        )
+
+    result = analyze()
+    assert result["status"] == "ok"
+    matrix = result["feature_matrix"]
+    assert matrix["columns"][1]["unit"] == "eV"
+    assert matrix["values"][0][:2] == [2, pytest.approx(0, abs=1e-12)]
+    assert matrix["values"][1][-4:-2] == [6, pytest.approx(0, abs=1e-12)]
+    assert matrix["missing_reasons"][1][0] == "spin_not_applicable"
+    assert matrix["provenance"][1]["task_id"] == "task-2"
+    assert matrix["provenance"][1]["fermi_ev"] == -2
+    assert result["rows"][-1]["atoms"] == [2]
+    assert result["rows"][-1]["species"] == ["Ni"]
+    options["matrix_spin"] = "combined"
+    combined = analyze()["feature_matrix"]
+    assert [row[0] for row in combined["values"]] == [2, 6]
+    assert combined["provenance"][1]["resolved_sites"][0]["species"] == ["Ni"]
+    assert combined["provenance"][0]["matrix_channel"] == "unpolarized"
+    assert combined["provenance"][1]["matrix_channel"] == "sum"
+    del samples[1]["site_atoms"]
+    assert analyze()["feature_matrix"]["missing_reasons"][1][-1] == "site_map_missing"
+
+
 def test_descriptor_batch(tmp_path, monkeypatch):
     from pymatgen.core import Lattice, Structure
     from pymatgen.electronic_structure.core import Orbital, Spin
