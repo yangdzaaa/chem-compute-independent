@@ -5,6 +5,7 @@ import json
 from datetime import timedelta
 from types import SimpleNamespace
 
+from chem_compute_orca.inputs import audit_input
 from chem_compute_orca.results import assess_output, input_binding, parse_output
 
 # Synthetic format witnesses, not real software execution evidence.
@@ -46,10 +47,43 @@ def parse(tmp_path, text):
     return parse_output(path, use_cclib=False)
 
 
+def test_ts_mode_identity_and_follow_up(tmp_path):
+    expected = audit_input("! OptTS Freq\n* xyz 0 1\nHe 0 0 0\n*")
+    assert expected["optimization_requested"]
+    for n in range(3):
+        text = OUTPUT
+        for i in range(n):
+            text = text.replace(f"{6 + i}: {1 + i}000", f"{6 + i}: -{1 + i}000")
+        result = assess_output(parse(tmp_path, text), expected)
+        assert (result["status"] == "pass") == (n == 1)
+        assert result["follow_up"] and not result["scientifically_qualified"]
+
+
+def test_requested_results_cannot_pass_on_final_energy_alone(tmp_path):
+    expected = audit_input(
+        "! NMR IRC Opt\n%geom Scan B 0 1 = 1, 2, 3 end end\n"
+        "%tddft nroots 2 end\n* xyz 0 1\nH 0 0 0\nH 0 0 1\n*"
+    )
+    parsed = parse(tmp_path, OUTPUT)
+    assert set(assess_output(parsed, expected)["blockers"]) == {
+        "orca_excited_states_incomplete",
+        "orca_nmr_shielding_missing",
+        "orca_scan_point_convergence_unverified",
+        "orca_irc_convergence_unverified",
+    }
+    parsed["cclib"]["data"] = {"etenergies": [12345, 14000], "nmrtensors": {"0": {"isotropic": 1}}}
+    assert assess_output(parsed, expected)["blockers"] == [
+        "orca_irc_convergence_unverified",
+        "orca_scan_point_convergence_unverified",
+    ]
+
+
 def test_printed_ir_mode_identity_units_and_explicit_zero(tmp_path):
     parsed = parse(tmp_path, OUTPUT)
     assert parsed["vibrations"]["vibirs"] == [42.0, 0.0, 84.0]
     assert parsed["last_scf_energy_hartree"] == -75.123456
+
+    assert parsed["scan_points"] == []
     assert len(parsed["ir_spectrum"]["points"]) == 1001
     assert [stick["mode_index"] for stick in parsed["ir_spectrum"]["sticks"]] == [6, 7, 8]
     assert (

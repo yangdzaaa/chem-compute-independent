@@ -78,6 +78,19 @@ def inspect_input(text: str) -> dict[str, Any]:
     for match in re.finditer(r'(?im)^\s*%moinp\s+"([^"\r\n]+)"', visible):
         dependencies.append(match[1])
     task_words = set(words.lower().split())
+    ts = "optts" in task_words
+    scan = re.search(r"(?is)%geom\b(?:(?!\bend\b).)*?\bscan\b(.*?)\bend\b", visible)
+    grid = (
+        re.fullmatch(
+            rf"\s*[BAD]\s+(?:\d+\s*){{2,4}}=\s*{NUMBER}\s*,\s*{NUMBER}\s*,\s*(\d+)\s*",
+            scan[1],
+            re.I,
+        )
+        if scan
+        else None
+    )
+    td = re.search(r"(?is)%(?:tddft|cis)\b(.*?)\bend\b", visible)
+    roots = re.search(r"(?i)\bnroots\s+(\d+)\b", td[1]) if td else None
     return {
         "text": text,
         "keywords": words,
@@ -93,9 +106,16 @@ def inspect_input(text: str) -> dict[str, Any]:
         "atoms": atoms,
         "atom_rows": rows,
         "dependencies": list(dict.fromkeys(dependencies)),
-        "optimization_requested": bool(
-            task_words & {"opt", "tightopt", "looseopt", "verytightopt", "copt"}
-        ),
+        "transition_state_requested": ts,
+        "scan_requested": bool(scan),
+        "scan_point_count": int(grid[1]) if grid else None,
+        "irc_requested": "irc" in task_words,
+        "nmr_requested": "nmr" in task_words,
+        "excited_states_requested": bool(td or task_words & {"tddft", "tda", "cis"}),
+        "requested_roots": int(roots[1]) if roots else None,
+        "optimization_requested": ts
+        or bool(scan)
+        or bool(task_words & {"opt", "tightopt", "looseopt", "verytightopt", "copt"}),
         "frequency_requested": bool(task_words & {"freq", "anfreq", "numfreq"}),
         "blockers": list(dict.fromkeys(blockers)),
     }
@@ -129,6 +149,13 @@ def audit_input(text: str) -> dict[str, Any]:
             "dependencies",
             "optimization_requested",
             "frequency_requested",
+            "transition_state_requested",
+            "scan_requested",
+            "scan_point_count",
+            "irc_requested",
+            "nmr_requested",
+            "excited_states_requested",
+            "requested_roots",
         )
     } | {
         "blockers": list(dict.fromkeys(blockers)),

@@ -172,6 +172,7 @@ def _cclib(text: str) -> dict[str, Any]:
         "scftargets",
         "optstatus",
         "scanparm",
+        "scannames",
         "scanenergies",
         "scancoords",
         "enthalpy",
@@ -215,6 +216,18 @@ def parse_output(path: Path, *, use_cclib: bool = True, raw: bytes | None = None
     versions = re.findall(r"\bProgram Version\s+(\S+)", text[: len(text) - len(segment)] + segment)
     energy = re.findall(rf"^\s*FINAL SINGLE POINT ENERGY\s+({NUMBER})\s*$", segment, re.M)
     vibrations = printed_vibrations(segment)
+    steps = list(re.finditer(r"RELAXED SURFACE SCAN STEP\s+(\d+)\b", segment))
+    scan_points = []
+    for i, step in enumerate(steps):
+        block = segment[step.end() : steps[i + 1].start() if i + 1 < len(steps) else None]
+        energies = re.findall(rf"^\s*FINAL SINGLE POINT ENERGY\s+({NUMBER})\s*$", block, re.M)
+        scan_points.append(
+            {
+                "point": int(step[1]),
+                "converged": "THE OPTIMIZATION HAS CONVERGED" in block,
+                "energy_hartree": float(energies[-1]) if energies else None,
+            }
+        )
     enrichment = _cclib(segment) if use_cclib else {"status": "not_requested"}
     after = path.stat()
     unchanged = (before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) == (
@@ -249,6 +262,8 @@ def parse_output(path: Path, *, use_cclib: bool = True, raw: bytes | None = None
         "normal_termination": normal,
         "error_markers": errors,
         "optimization_converged": bool(re.search(r"THE OPTIMIZATION HAS CONVERGED", segment)),
+        "scan_points": scan_points,
+        "irc_converged": bool(re.search(r"(?im)^\s*\**\s*IRC (?:HAS )?CONVERGED\b", segment)),
         "last_scf_energy_hartree": float(energy[-1]) if energy else None,
         "vibrations": vibrations,
         "ir_spectrum": spectrum,
@@ -269,18 +284,50 @@ def assess_output(parsed: dict[str, Any], expected: dict[str, Any]) -> dict[str,
         blockers.append("orca_final_energy_missing")
     if expected.get("optimization_requested") and not parsed["optimization_converged"]:
         blockers.append("orca_optimization_not_converged")
+    data = parsed.get("cclib", {}).get("data", {})
+    if expected.get("nmr_requested") and not data.get("nmrtensors"):
+        blockers.append("orca_nmr_shielding_missing")
+    if expected.get("excited_states_requested"):
+        energies = data.get("etenergies", [])
+        if len(energies) < (expected.get("requested_roots") or 1):
+            blockers.append("orca_excited_states_incomplete")
+        if any(not math.isfinite(e) or e <= 0 for e in energies):
+            blockers.append("orca_excitation_energy_invalid")
+    if expected.get("irc_requested") and not parsed.get("irc_converged"):
+        blockers.append("orca_irc_convergence_unverified")
+    if expected.get("scan_requested"):
+        points = parsed.get("scan_points", [])
+        if (
+            len(points) < 2
+            or len(points) != expected.get("scan_point_count")
+            or any(
+                p["point"] != i or not p["converged"] or p["energy_hartree"] is None
+                for i, p in enumerate(points, 1)
+            )
+        ):
+            blockers.append("orca_scan_point_convergence_unverified")
+    ts = expected.get("transition_state_requested")
     if expected.get("frequency_requested"):
         frequencies = parsed["vibrations"]["vibfreqs"]
         if not frequencies:
             blockers.append("orca_vibrational_frequencies_missing")
-        if any(value < 0 for value in frequencies):
+        if ts and sum(value < 0 for value in frequencies) != 1:
+            blockers.append("orca_ts_requires_one_imaginary_frequency")
+        if not ts and any(value < 0 for value in frequencies):
             blockers.append("orca_imaginary_frequencies_for_minimum")
-        if parsed["ir_spectrum"]["status"] != "available":
+        if not ts and parsed["ir_spectrum"]["status"] != "available":
             blockers.append("orca_paired_ir_intensities_missing")
     return {
         "status": "pass" if not blockers else "blocked",
         "blockers": blockers,
-        "scope": "termination_energy_and_requested_minimum_opt_freq",
+        "scope": "termination_energy_and_requested_output_evidence",
+        "follow_up": (
+            ["verify_imaginary_mode_and_irc_endpoints"]
+            if expected.get("frequency_requested")
+            else ["run_frequency_at_ts_geometry"]
+        )
+        if ts
+        else [],
         "method_species_binding": "not_assessed",
         "scientifically_qualified": False,
     }
