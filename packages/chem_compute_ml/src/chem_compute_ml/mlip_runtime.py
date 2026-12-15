@@ -79,6 +79,15 @@ MODEL_PYTHONS = {
 }
 
 
+def _calibration_schema():
+    from chem_compute_ml.split_calibration import Calibration
+
+    schema = Calibration.model_json_schema()
+    schema["properties"]["rows"]["items"] = schema.pop("$defs")["DeltaRow"]
+    schema["description"] = "Within-method energy changes for matching endpoints in eV. Supply one weight/head per model_ref, common settings_hash, domain_ref and global material, parent and rotation group IDs. Historical rows are descriptive only."
+    return schema
+
+
 def tools() -> list[ToolSpec]:
     specifications = [
         ToolSpec(
@@ -311,6 +320,11 @@ def tools() -> list[ToolSpec]:
             input_schema=object_schema(
                 {
                     "result_rows": {"type": "array", "items": {"type": "object"}},
+                    "calibration": _calibration_schema(),
+                    "screens": {
+                        "type": "array", "minItems": 1, "items": {"type": "object"},
+                        "description": "Use result_rows=[] for standalone audits. Supply composition, model_version, dft_settings_hash, validity_rule, k, degeneracy_ev, candidates with candidate_id, kept, valid (null if unknown), optional dft_ev. For sampling=stratified_srswor include stratum and inclusion_probability or draw={seed,rejected_per_stratum}.",
+                    },
                     "dft_rows": {
                         "type": "array",
                         "minItems": 1,

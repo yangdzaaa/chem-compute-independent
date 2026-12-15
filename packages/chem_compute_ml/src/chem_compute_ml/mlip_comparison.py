@@ -37,6 +37,21 @@ def _invalid_ranking_option(arguments: JsonDict) -> str | None:
 def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
     if issue := _invalid_ranking_option(arguments):
         return {"status": "blocked", "blockers": [issue], "comparison_groups": []}
+    audits = {}
+    try:
+        if "screens" in arguments:
+            from chem_compute_ml.dft_validation import screening
+
+            audits["screens"] = [screening(s) for s in arguments["screens"]]
+        if "calibration" in arguments:
+            from chem_compute_ml.split_calibration import calibrate
+
+            audits["calibration"] = calibrate(arguments["calibration"])
+    except (KeyError, ValueError, TypeError, OverflowError, AttributeError) as exc:
+        return {"status": "blocked", "blockers": [str(exc)[:500]], "can_promote_to_success": False}
+    limited = any(s["status"] == "insufficient_evidence" for s in audits.get("screens", [])) or any(
+        m["status"] != "empirical" for m in audits.get("calibration", {}).get("models", [])
+    )
     tie_tolerance = arguments.get("tie_tolerance_ev", 1e-6)
     top_k = arguments.get("top_k", 5)
     rows = [dict(row) for row in arguments.get("result_rows") or []]
@@ -271,11 +286,13 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
             except (ValueError, TypeError, OverflowError) as exc:
                 issues.append(dict(comparison_group=group, reason=str(exc)))
                 comparison["dft_check"] = dict(status="not_evaluated", reason=str(exc))
+    standalone = bool(audits) and not rows and "dft_rows" not in arguments
     return {
+        **audits,
         "status": "ok"
-        if comparisons and not unassigned_rows and not issues
+        if (standalone or comparisons) and not unassigned_rows and not issues and not limited
         else "partial"
-        if comparisons or any(d["force_comparison"] == "raw" for d in diagnostics)
+        if audits or comparisons or any(d["force_comparison"] == "raw" for d in diagnostics)
         else "blocked",
         "comparison_group_count": len(comparisons),
         "comparisons": comparisons,
