@@ -116,7 +116,7 @@ def slab(path, source, options):
     return values, details
 
 
-def site_properties(component, path, source, spec, sites):
+def site_properties(component, path, source, spec, sites, details=None):
     from servers.electronic_post import parse_bader_acf
 
     if component == "ddec":
@@ -125,12 +125,16 @@ def site_properties(component, path, source, spec, sites):
             raise ValueError("species_mismatch")
         match_positions(source, [r["xyz_angstrom"] for r in data])
         arrays = {"ddec_net": [r["net_charge_e"] for r in data]}
+        if details is not None:
+            details["ddec_sum_e"] = math.fsum(arrays["ddec_net"])
     elif component == "bader":
         data = parse_bader_acf(path)
         if data["atom_count"] != len(source["symbols"]):
             raise ValueError("atom_count_mismatch")
         match_positions(source, data["xyz_angstrom"])
         arrays = {"bader_basin": data["basin_electrons"]}
+        if details is not None and data["vacuum_e"] is not None:
+            details["bader_total_e"] = math.fsum(data["basin_electrons"]) + data["vacuum_e"]
         if "valence_e" in spec:
             if any(v <= 0 or not math.isfinite(v) for v in spec["valence_e"]):
                 raise ValueError("invalid_valence")
@@ -330,7 +334,7 @@ def component_result(directory, component, digests, context, stamps):
     else:
         if not sites:
             raise ValueError("site_selection_required")
-        values = site_properties(component, path, src, spec, sites)
+        values = site_properties(component, path, src, spec, sites, details)
         if component == "bader":
             details["declared_valence_e"] = spec.get("valence_e")
     unchanged(stamps)
@@ -365,7 +369,8 @@ def aligned_bands(bands, platforms):
     )
 
 
-def material_dataset(root, batch, config, *, cache=None):
+def material_dataset(root, batch, config, *, cache=None, clean_run=False):
+    pairing = any("pair" in spec for spec in config["files"].values())
     reused = []
     base = dos_batch(
         root,
@@ -375,7 +380,7 @@ def material_dataset(root, batch, config, *, cache=None):
             "occupied": "occupied" in config["components"],
             "workers": config.get("workers", 1),
             "incremental": config.get("incremental", False),
-            "energy": "study" in config,
+            "energy": "study" in config or pairing or clean_run,
         },
         reuse=reused,
         cache=cache,
@@ -586,7 +591,7 @@ def material_dataset(root, batch, config, *, cache=None):
                     )
 
                 values, extra = json.loads(
-                    cache.get(["companion.v2", component, before, context], compute)
+                    cache.get(["companion.v3", component, before, context], compute)
                     if cache
                     else compute()
                 )
@@ -679,6 +684,25 @@ def material_dataset(root, batch, config, *, cache=None):
         "csv_available": bool(content),
     }
     extra = {}
+    if pairing:
+        from servers.electronic_pairs import compare
+
+        paired = compare(
+            root,
+            batch,
+            config,
+            cache,
+            sources,
+            rows,
+            audit,
+            units,
+            feature_source,
+            material_dataset,
+        )
+        summary["pairs"] = paired["summary"]
+        extra["paired_changes"] = paired
+        if paired["summary"]["incomplete"] and status == "ok":
+            status = "partial"
     if "study" in config:
         from chem_compute_vasp.electronic_adsorption import study
 

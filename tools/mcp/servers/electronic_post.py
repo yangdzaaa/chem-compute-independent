@@ -226,6 +226,35 @@ def dataset_schema():
                 "additionalProperties": {"type": "string", "pattern": "^[a-fA-F0-9]{64}$"},
             },
             "bond_label": {"type": "string"},
+            "pair": object_schema(
+                {
+                    "directory": identity,
+                    "facet": identity,
+                    "site": identity,
+                    "clean_to_adsorbed": {
+                        "type": "array",
+                        "items": {"type": "integer", "minimum": 1},
+                        "uniqueItems": True,
+                        "minItems": 1,
+                    },
+                    "max_shift_angstrom": {"type": "number", "minimum": 0},
+                    "charge_tolerance_e": {"type": "number", "minimum": 0},
+                    "valence_e": {"type": "array", "items": {"type": "number"}},
+                    "bond_label": identity,
+                    "sha256": {
+                        "type": "object",
+                        "additionalProperties": {"type": "string", "pattern": "^[a-fA-F0-9]{64}$"},
+                    },
+                },
+                [
+                    "directory",
+                    "facet",
+                    "site",
+                    "clean_to_adsorbed",
+                    "max_shift_angstrom",
+                    "charge_tolerance_e",
+                ],
+            ),
             "band_projection": object_schema(
                 {"atom": {"type": "integer", "minimum": 1}, "orbital": identity},
                 ["atom", "orbital"],
