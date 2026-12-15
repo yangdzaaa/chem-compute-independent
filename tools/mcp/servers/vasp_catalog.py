@@ -331,6 +331,14 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                     "mode": {"type": "string"},
                     "expected_frequency_modes": {"type": "integer", "minimum": 1},
                     "temperature_k": {"type": "number", "exclusiveMinimum": 0},
+                    "axis_checks": {
+                        "type": "object",
+                        "description": "Other independent scans under workdir/<axis>/point-*. Each requires values and tolerance in the primary observable unit. Supply vacuum_angstrom for layers and matching relaxed_clean_references for paired scans.",
+                    },
+                    "free_energy": {
+                        "type": "object",
+                        "description": "Adsorption replay at selected point. Each states role needs structure_sha256 and expected_mode_count for its vib/OUTCAR. Supply temperature_k, reference_ref, reference_adjustment_ev_per_molecule and che (convention, potential_v, potential_reference_v, ph, ph_reference, electrons_consumed and protons_consumed per molecule).",
+                    },
                     "modeling_request": {
                         "type": "object",
                         "description": "For task_family=convergence, supply source_structure, increasing values and axis encut, kpoints, vacuum, layers (repeat unit without vacuum, add vacuum_angstrom), or supercell. Preflight previews bundles. Acceptance reads point-000 onward under workdir.",

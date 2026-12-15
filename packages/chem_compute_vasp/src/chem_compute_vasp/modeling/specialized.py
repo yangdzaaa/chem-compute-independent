@@ -375,6 +375,110 @@ def inspect_convergence(root: Path, request: dict[str, Any], parameters: dict[st
             "can_promote_to_success": False}
 
 
+def inspect_periodic_workflow(root: Path, request: dict[str, Any], parameters: dict[str, Any],
+                              preflight: bool, checks: dict[str, Any],
+                              thermal: dict[str, Any] | None) -> dict[str, Any]:
+    """Replay independent scans without silently combining their settings."""
+    result = inspect_convergence(root, request, parameters, preflight)
+    if not checks and thermal is None:
+        return result
+    missing = [] if result["status"] == "ok" else [request.get("axis", "primary")]
+    result["axis_checks"] = {}
+    result["missing_steps"] = missing
+    for axis, spec in checks.items():
+        try:
+            if axis == request["axis"] or axis not in {"encut", "kpoints", "supercell", "layers", "vacuum"}:
+                raise ValueError("invalid_or_duplicate_axis")
+            directory = (root / axis).resolve()
+            if not directory.is_relative_to(root) or directory == root:
+                raise ValueError("invalid_axis_directory")
+            model = dict(request, axis=axis, values=spec["values"])
+            model.pop("vacuum_angstrom", None)
+            if axis == "layers":
+                model["vacuum_angstrom"] = spec["vacuum_angstrom"]
+            params = dict(parameters)
+            key = next(k for k in params if k.startswith("tolerance_ev_per_"))
+            params[key] = spec["tolerance"]
+            if "relaxed_clean_references" in params:
+                params["relaxed_clean_references"] = spec["relaxed_clean_references"]
+            scan = inspect_convergence(directory, model, params, preflight)
+        except (ValueError, KeyError, TypeError, StopIteration) as exc:
+            scan = {"status": "needs_attention", "blockers": [str(exc)]}
+        result["axis_checks"][axis] = scan
+        if scan["status"] != "ok":
+            missing.append(axis)
+            result["blockers"].append("axis_incomplete:" + axis)
+    if thermal is not None and not preflight:
+        try:
+            if missing:
+                raise ValueError("complete_requested_scans_first")
+            result["free_energy"] = _adsorption_free_energy(root, result, thermal)
+        except (OSError, KeyError, TypeError, ValueError, IndexError) as exc:
+            missing.append("free_energy")
+            result["blockers"].append("free_energy:" + str(exc))
+    if missing:
+        result["status"] = "needs_attention"
+    return result
+
+
+def _adsorption_free_energy(root: Path, result: dict[str, Any], spec: dict[str, Any]) -> dict[str, Any]:
+    from chem_compute_core.electrochemistry import (
+        ElectrochemicalReservoirConvention,
+        electrochemical_reservoir_corrections,
+    )
+
+    from chem_compute_vasp.daily_science import outcar_harmonic_thermochemistry
+
+    report = result["details"]
+    if report.get("observable") != "adsorption_energy":
+        raise ValueError("requires_adsorption_energy_scan")
+    i = report["values"].index(report["recommended_value"])
+    component = report["components"][i]
+    n = component["molecules_per_cell"]
+    temperature = spec["temperature_k"]
+    adjustment = spec["reference_adjustment_ev_per_molecule"]
+    if not isinstance(spec["reference_ref"], str) or not spec["reference_ref"].strip() or not np.isfinite(adjustment):
+        raise ValueError("explicit_standard_state_reference_required")
+    che = dict(spec["che"])
+    convention = ElectrochemicalReservoirConvention.model_validate(che.pop("convention"))
+    electron, proton = electrochemical_reservoir_corrections(
+        convention=convention, temperature_k=temperature, **che
+    )
+    states = {}
+    corrections = {}
+    for point in result["points"]:
+        if point["value"] != report["recommended_value"]:
+            continue
+        role = point["role"]
+        binding = spec["states"][role]
+        if binding["structure_sha256"] != point["structure_sha256"]:
+            raise ValueError("frequency_structure_mismatch:" + role)
+        path = (root / point["key"] / "vib" / "OUTCAR").resolve()
+        if not path.is_relative_to(root / point["key"]) or not path.is_file():
+            raise ValueError("missing_frequency:" + role)
+        states[role] = outcar_harmonic_thermochemistry(
+            path, temperature=temperature, expected_mode_count=binding["expected_mode_count"]
+        )
+        corrections[role] = states[role]["frequency_correction_ev"]
+    molecular = corrections["reference"] + adjustment
+    common = -molecular + electron + proton
+    frozen = component["frozen_value"] + (corrections["scan"] - corrections["clean"]) / n + common
+    output = {"temperature_k": temperature, "che": spec["che"], "reference_ref": spec["reference_ref"],
+              "reference_adjustment_ev_per_molecule": adjustment, "states": states,
+              "electron_shift_ev_per_molecule": electron, "proton_shift_ev_per_molecule": proton,
+              "frozen_ev_per_molecule": frozen, "molecules_per_cell": n,
+              "adsorbates_per_angstrom2": component["adsorbates_per_angstrom2"],
+              "scope": "fixed_geometry_harmonic_plus_declared_standard_state_and_reservoir_shifts",
+              "frequency_binding": "caller_declared_structure_hash"}
+    if "relaxed_clean" in corrections:
+        cost = component["deformation_ev"] + corrections["clean"] - corrections["relaxed_clean"]
+        relaxed = component["relaxed_value"] + (corrections["scan"] - corrections["relaxed_clean"]) / n + common
+        output.update(relaxed_ev_per_molecule=relaxed, deformation_free_energy_ev=cost,
+                      closure_error_ev=(relaxed - frozen) * n - cost)
+    output["selected_ev_per_molecule"] = output[report["clean_reference"] + "_ev_per_molecule"]
+    return output
+
+
 def build_specialized_series(kind: str, request: dict[str, Any], parameters: dict[str, Any]) -> list[dict[str, Any]]:
     """Derive a bounded, ordered series. Inputs cannot supply their own task graph."""
     if parameters.get("policy") != SPECIALIZED_POLICY:

@@ -12,15 +12,16 @@ def snapshot(species, positions, fixed=(), length=5):
     ).model_dump(mode="json")
 
 
-def write_point(directory, point, energy):
+def write_point(directory, point, energy, encut=None):
     from pymatgen.io.vasp.inputs import Poscar
 
     directory.mkdir()
+    encut = encut or point["value"]
     poscar = point["input_bundle_arguments"]["poscar_content"]
     structure = Poscar.from_str(poscar).structure
     for filename in ("POSCAR", "CONTCAR"):
         (directory / filename).write_text(poscar)
-    (directory / "INCAR").write_text(f'ENCUT={point["value"]}\nNSW=0\nIBRION=-1\n')
+    (directory / "INCAR").write_text(f"ENCUT={encut}\nNSW=0\nIBRION=-1\n")
     (directory / "KPOINTS").write_text("Gamma\n0\nGamma\n1 1 1\n0 0 0\n")
     (directory / "OUTCAR").write_text("vasp.6.test\nGeneral timing and accounting informations\n")
     atoms = "".join(f"<rc><c>{s}</c><c>1</c></rc>" for s in structure.species)
@@ -36,7 +37,7 @@ def write_point(directory, point, energy):
         '<v name="usershift">0 0 0</v></generation><varray name="kpointlist"><v>0 0 0</v></varray>'
         '<varray name="weights"><v>1</v></varray></kpoints>'
         '<parameters><i name="NSW" type="int">0</i><i name="IBRION" type="int">-1</i>'
-        f'<i name="NELM" type="int">60</i><i name="ENCUT">{point["value"]}</i></parameters>'
+        f'<i name="NELM" type="int">60</i><i name="ENCUT">{encut}</i></parameters>'
         f'<atominfo><array name="atoms"><set>{atoms}</set></array></atominfo>'
         f'<structure name="initialpos">{geom}<calculation><scstep>{energies}</scstep>{energies}'
         f'<structure>{geom}<varray name="forces">' + "<v>0 0 0</v>" * len(structure)
@@ -87,6 +88,57 @@ def test_clean_reference_closure(tmp_path, count):
         del params["clean_reference"]
         assert call("acceptance")["details"]["observable_values"] == pytest.approx([row["frozen_value"]] * 3)
         params["clean_reference"] = "relaxed"
+        if count:
+            args["free_energy"] = dict(
+                temperature_k=300, reference_ref="fixture:standard", reference_adjustment_ev_per_molecule=0.0,
+                che=dict(potential_v=.4, potential_reference_v=.1, ph=7, ph_reference=0,
+                         electrons_consumed=1, protons_consumed=1,
+                         convention=dict(potential_scale="RHE", potential_reference_scale="RHE")),
+                states={},
+            )
+            for point in plan["points"]:
+                if point["value"] != 400:
+                    continue
+                path = tmp_path / point["key"] / "vib"
+                path.mkdir()
+                (path / "OUTCAR").write_text(
+                    "Iteration 1( 1)\naborting loop because EDIFF is reached\n"
+                    "1 f = 3 THz 100 cm-1 12.4 meV\nGeneral timing and accounting informations\n"
+                )
+                args["free_energy"]["states"][point["role"]] = dict(
+                    structure_sha256=point["structure_sha256"], expected_mode_count=1
+                )
+            corrected = call("acceptance")
+            assert corrected["status"] == "ok", corrected
+            thermal = corrected["free_energy"]
+            f = thermal["states"]["reference"]["frequency_correction_ev"]
+            assert thermal["relaxed_ev_per_molecule"] == pytest.approx(-1 + .4 / count - f + .3)
+            assert thermal["deformation_free_energy_ev"] == pytest.approx(.4)
+            assert thermal["closure_error_ev"] == pytest.approx(0)
+            args["free_energy"]["states"]["reference"]["structure_sha256"] = "0" * 64
+            failed = call("acceptance")
+            assert failed["status"] == "needs_attention"
+            assert "free_energy" not in failed
+            del args["free_energy"]
+        args["axis_checks"] = {"vacuum": {"values": [12, 15, 18], "tolerance": .0001}}
+        missing = call("acceptance")
+        assert missing["status"] == "needs_attention"
+        assert missing["details"]["status"] == "plateau"
+        assert "vacuum" in missing["missing_steps"]
+        if count == 0:
+            refs = params.pop("relaxed_clean_references")
+            threshold = params.pop("relaxed_force_threshold_ev_per_ang")
+            params.pop("clean_reference")
+            (tmp_path / "vacuum").mkdir()
+            for pt in call("preflight")["axis_checks"]["vacuum"]["points"]:
+                write_point(tmp_path / "vacuum" / pt["key"], pt,
+                            (-10 + .01 * (pt["value"] == 12)) if pt["role"] == "scan" else -6, 400)
+            assert call("acceptance")["missing_steps"] == ["vacuum"]
+            args["axis_checks"]["vacuum"]["tolerance"] = .0003
+            assert call("acceptance")["missing_steps"] == []
+            params.update(clean_reference="relaxed", relaxed_clean_references=refs,
+                          relaxed_force_threshold_ev_per_ang=threshold)
+        del args["axis_checks"]
         clean["indices_in_clean_order_1based"] = [1, 1]
         assert call("preflight")["status"] == "needs_attention"
         clean["indices_in_clean_order_1based"] = [2, 1]
