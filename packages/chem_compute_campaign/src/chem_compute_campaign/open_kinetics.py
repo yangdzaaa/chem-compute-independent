@@ -265,6 +265,15 @@ def _profile_transient(data):
 
 
 def open_transient(data):
+    if any(isinstance(s, dict) and "neb" in s for s in data.get("steps", [])):
+        from .periodic_handoff import bind_neb
+
+        request, evidence = bind_neb(data)
+        result = open_transient(request)
+        for rate in result["rates"]:
+            if rate["ts"] in evidence:
+                rate["neb_evidence"] = evidence[rate["ts"]]
+        return result
     if "md_analysis" in data or "local_activity" in data:
         return _profile_transient(data)
     net = OpenNetwork.model_validate(data)

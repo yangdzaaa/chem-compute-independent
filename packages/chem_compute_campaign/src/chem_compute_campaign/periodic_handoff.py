@@ -218,3 +218,104 @@ def bind_periodic_state(data, render, free_energy):
         selected_frame=selected["md_source"]["selected_frame"],
         input_sha256=plan["input_sha256"],
     )
+
+
+def bind_neb(data):
+    """Import thermal forward barriers only after checking endpoint closure."""
+    steps = []
+    evidence = {}
+    for original in data["steps"]:
+        row = dict(original)
+        steps.append(row)
+        if "neb" not in row:
+            continue
+        binding = row.pop("neb")
+        r = binding["report"]
+        if (
+            r["gate"]["status"] != "pass"
+            or r["qualification_ceiling"] != "internal_review_candidate"
+        ):
+            raise ValueError("neb_not_reviewable")
+        h = r["harmonic_barriers"]
+        if h["status"] != "review":
+            raise ValueError("harmonic_correction_unavailable:" + str(h.get("reason", "missing")))
+        comparison = r["endpoint_comparison"]
+        if comparison["status"] != "review" or comparison.get("blockers"):
+            raise ValueError("endpoint_review_failed:" + str(comparison.get("blockers")))
+        a, b = binding["initial"], binding["final"]
+        if (
+            "forward_barrier_ev" in row
+            or row["reactants"] != {a: 1}
+            or row["products"] != {b: 1}
+            or binding["reference_state"] != row["reference_state"]
+            or r["method_profile"]["profile_id"] != row["method_profile"]
+            or r["method_profile"]["profile_version"] != binding["method_version"]
+            or h["temperature_k"] != row["temperature_k"]
+            or h["transition_image_id"] != r["transition_image_id"]
+            or comparison["constant_potential_barrier"] is not False
+        ):
+            raise ValueError("neb_context_or_direction_mismatch")
+        states = h["states"]
+        for name in ("initial", "transition", "final"):
+            s = states[name]
+            if (
+                s["status"] != "computed"
+                or s["temperature_k"] != h["temperature_k"]
+                or not s["outcar_sha256"]
+                or s["includes_zero_point_energy"] is not True
+                or len(s["excluded_imaginary_mode_indices"]) != int(name == "transition")
+            ):
+                raise ValueError("invalid_neb_frequency_evidence")
+        barriers = []
+        for direction, name in (("forward", "initial"), ("reverse", "final")):
+            el = r[direction + "_barrier_ev"]
+            terms = h[direction]
+            if el != terms["electronic_barrier_ev"]:
+                raise ValueError("electronic_barrier_mismatch")
+            for key, field in (
+                ("zero_point_energy_ev", "zero_point_corrected_barrier_ev"),
+                ("frequency_correction_ev", "harmonic_free_energy_barrier_ev"),
+            ):
+                if not math.isclose(
+                    el + states["transition"][key] - states[name][key],
+                    terms[field],
+                    rel_tol=0,
+                    abs_tol=1e-9,
+                ):
+                    raise ValueError("neb_thermal_terms_inconsistent")
+            barriers.append(terms["harmonic_free_energy_barrier_ev"])
+        delta = barriers[0] - barriers[1]
+        tolerance = binding["tolerance_ev"]
+        species = data["species"]
+        if (
+            not math.isfinite(tolerance)
+            or tolerance <= 0
+            or not math.isclose(
+                r["reaction_energy_ev"],
+                r["forward_barrier_ev"] - r["reverse_barrier_ev"],
+                abs_tol=1e-9,
+            )
+            or not math.isclose(delta, h["reaction_harmonic_free_energy_ev"], abs_tol=1e-9)
+            or not math.isclose(
+                delta - comparison["reaction_free_energy_ev"],
+                comparison["closure_error_ev"],
+                abs_tol=1e-9,
+            )
+            or abs(comparison["closure_error_ev"]) > tolerance
+            or not math.isclose(
+                delta, species[b]["g_ev"] - species[a]["g_ev"], rel_tol=0, abs_tol=tolerance
+            )
+        ):
+            raise ValueError("network_neb_free_energy_mismatch")
+        row["forward_barrier_ev"] = barriers[0]
+        evidence[row["ts"]] = dict(
+            status="review",
+            qualification_id=r["qualification_id"],
+            forward=h["forward"],
+            reverse=h["reverse"],
+            constant_potential_barrier=False,
+            frequency_sha256={name: state["outcar_sha256"] for name, state in states.items()},
+            reference_state_source="caller",
+            closure_error_ev=comparison["closure_error_ev"],
+        )
+    return dict(data, steps=steps), evidence
