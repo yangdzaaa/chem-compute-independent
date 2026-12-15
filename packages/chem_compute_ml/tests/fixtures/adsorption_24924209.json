@@ -1,0 +1,702 @@
+{
+  "feature_matrix": {
+    "samples": [
+      "1",
+      "2",
+      "3",
+      "4"
+    ],
+    "columns": [
+      {
+        "site": "cell",
+        "orbital": "total",
+        "spin": "unpolarized",
+        "metric": "states",
+        "unit": "states"
+      },
+      {
+        "site": "cell",
+        "orbital": "total",
+        "spin": "unpolarized",
+        "metric": "center_ev",
+        "unit": "eV"
+      },
+      {
+        "site": "cell",
+        "orbital": "total",
+        "spin": "unpolarized",
+        "metric": "width_ev",
+        "unit": "eV"
+      },
+      {
+        "site": "cell",
+        "orbital": "total",
+        "spin": "unpolarized",
+        "metric": "near_fermi_states",
+        "unit": "states"
+      }
+    ],
+    "provenance": [
+      {
+        "id": "1",
+        "path": "1.xml",
+        "source_sha256": "272f8edee8da6aa61f3e439bb367438c32b7541e79c680f36cf4a2de14850532",
+        "task_id": "task1",
+        "resolved_sites": [
+          {
+            "site": "cell",
+            "orbital": "total",
+            "atoms": [],
+            "species": []
+          }
+        ],
+        "matrix_channel": "resolved",
+        "task_id_verified": false,
+        "version": "6.2.1",
+        "method": {
+          "ISPIN": 1,
+          "LSORBIT": false,
+          "LNONCOLLINEAR": false,
+          "LORBIT": 11,
+          "GGA": "PE",
+          "LMETAGGA": false,
+          "LHFCALC": false,
+          "LDAU": false,
+          "LUSE_VDW": false,
+          "PREC": "A",
+          "LASPH": false,
+          "NEDOS": 3,
+          "ICHARG": 2,
+          "EDIFF": 1e-05,
+          "ISMEAR": 0,
+          "SIGMA": 0.05,
+          "ENCUT": 450,
+          "IVDW": 11,
+          "kpoints": [
+            "Gamma",
+            [
+              1,
+              1,
+              1
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ]
+          ],
+          "vasp_version": "6.2.1",
+          "potential_family": "PAW_PBE",
+          "METAGGA": null
+        },
+        "electronic_converged": true,
+        "ionic_converged": true,
+        "fermi_ev": 0.0,
+        "source_verified": true,
+        "source_error": null
+      },
+      {
+        "id": "2",
+        "path": "2.xml",
+        "source_sha256": "3f8cec10ba2e4ebdf3e6dc0345c80cc3588f378c5fa4751e91f0bdb7518a3369",
+        "task_id": "task2",
+        "resolved_sites": [
+          {
+            "site": "cell",
+            "orbital": "total",
+            "atoms": [],
+            "species": []
+          }
+        ],
+        "matrix_channel": "resolved",
+        "task_id_verified": false,
+        "version": "6.2.1",
+        "method": {
+          "ISPIN": 1,
+          "LSORBIT": false,
+          "LNONCOLLINEAR": false,
+          "LORBIT": 11,
+          "GGA": "PE",
+          "LMETAGGA": false,
+          "LHFCALC": false,
+          "LDAU": false,
+          "LUSE_VDW": false,
+          "PREC": "A",
+          "LASPH": false,
+          "NEDOS": 3,
+          "ICHARG": 2,
+          "EDIFF": 1e-05,
+          "ISMEAR": 0,
+          "SIGMA": 0.05,
+          "ENCUT": 450,
+          "IVDW": 11,
+          "kpoints": [
+            "Gamma",
+            [
+              1,
+              1,
+              1
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ]
+          ],
+          "vasp_version": "6.2.1",
+          "potential_family": "PAW_PBE",
+          "METAGGA": null
+        },
+        "electronic_converged": true,
+        "ionic_converged": true,
+        "fermi_ev": 0.0,
+        "source_verified": true,
+        "source_error": null
+      },
+      {
+        "id": "3",
+        "path": "3.xml",
+        "source_sha256": "b40ec9b49a22a603e1fad443fd9c6ce23fc2676fd677d5f4285e631c09c4805b",
+        "task_id": "task3",
+        "resolved_sites": [
+          {
+            "site": "cell",
+            "orbital": "total",
+            "atoms": [],
+            "species": []
+          }
+        ],
+        "matrix_channel": "resolved",
+        "task_id_verified": false,
+        "version": "6.2.1",
+        "method": {
+          "ISPIN": 1,
+          "LSORBIT": false,
+          "LNONCOLLINEAR": false,
+          "LORBIT": 11,
+          "GGA": "PE",
+          "LMETAGGA": false,
+          "LHFCALC": false,
+          "LDAU": false,
+          "LUSE_VDW": false,
+          "PREC": "A",
+          "LASPH": false,
+          "NEDOS": 3,
+          "ICHARG": 2,
+          "EDIFF": 1e-05,
+          "ISMEAR": 0,
+          "SIGMA": 0.05,
+          "ENCUT": 450,
+          "IVDW": 11,
+          "kpoints": [
+            "Gamma",
+            [
+              1,
+              1,
+              1
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ]
+          ],
+          "vasp_version": "6.2.1",
+          "potential_family": "PAW_PBE",
+          "METAGGA": null
+        },
+        "electronic_converged": true,
+        "ionic_converged": true,
+        "fermi_ev": 0.0,
+        "source_verified": true,
+        "source_error": null
+      },
+      {
+        "id": "4",
+        "path": "4.xml",
+        "source_sha256": "50f482557d780f1a354acbc42ed549de76108eb9ea18dc958ac7812b4d530d19",
+        "task_id": "task4",
+        "resolved_sites": [
+          {
+            "site": "cell",
+            "orbital": "total",
+            "atoms": [],
+            "species": []
+          }
+        ],
+        "matrix_channel": "resolved",
+        "task_id_verified": false,
+        "version": "6.2.1",
+        "method": {
+          "ISPIN": 1,
+          "LSORBIT": false,
+          "LNONCOLLINEAR": false,
+          "LORBIT": 11,
+          "GGA": "PE",
+          "LMETAGGA": false,
+          "LHFCALC": false,
+          "LDAU": false,
+          "LUSE_VDW": false,
+          "PREC": "A",
+          "LASPH": false,
+          "NEDOS": 3,
+          "ICHARG": 2,
+          "EDIFF": 1e-05,
+          "ISMEAR": 0,
+          "SIGMA": 0.05,
+          "ENCUT": 450,
+          "IVDW": 11,
+          "kpoints": [
+            "Gamma",
+            [
+              1,
+              1,
+              1
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ]
+          ],
+          "vasp_version": "6.2.1",
+          "potential_family": "PAW_PBE",
+          "METAGGA": null
+        },
+        "electronic_converged": true,
+        "ionic_converged": true,
+        "fermi_ev": 0.0,
+        "source_verified": true,
+        "source_error": null
+      }
+    ],
+    "missing_reasons": [
+      [
+        null,
+        null,
+        null,
+        null
+      ],
+      [
+        null,
+        null,
+        null,
+        null
+      ],
+      [
+        null,
+        null,
+        null,
+        null
+      ],
+      [
+        null,
+        null,
+        null,
+        null
+      ]
+    ],
+    "values": [
+      [
+        2.0,
+        0.0,
+        0.5773502691896257,
+        0.5
+      ],
+      [
+        3.0,
+        0.0,
+        0.5270462766947299,
+        0.9375
+      ],
+      [
+        4.0,
+        0.0,
+        0.5,
+        1.375
+      ],
+      [
+        4.999999999999999,
+        2.2204460492503135e-17,
+        0.48304589153964794,
+        1.8125
+      ]
+    ],
+    "imputed": false,
+    "method_compatibility_verified": true,
+    "reference": "E-E_F per sample",
+    "normalization": "cell or sum of selected atoms",
+    "width": "weighted standard deviation",
+    "window_ev": [
+      -1,
+      1
+    ],
+    "near_fermi_ev": [
+      -0.25,
+      0.25
+    ],
+    "selections": [
+      {
+        "site": "cell",
+        "orbital": "total"
+      }
+    ],
+    "compatibility": {
+      "policy": "vasp.xml.dos.strict.v1",
+      "status": "compatible",
+      "issues": {},
+      "mismatches": {},
+      "reference": "E-E_F per sample",
+      "task_identity_verified": false,
+      "potential_bytes_verified": false,
+      "scope": "XML settings, automatic mesh, potential titles, atom counts and DOS Fermi alignment"
+    },
+    "training_ready": false,
+    "ml_export": {
+      "status": "features_only",
+      "training_ready": false,
+      "blockers": [],
+      "feature_columns": [
+        "dos.cell.total.unpolarized.states",
+        "dos.cell.total.unpolarized.center_ev",
+        "dos.cell.total.unpolarized.width_ev",
+        "dos.cell.total.unpolarized.near_fermi_states"
+      ],
+      "feature_units": {
+        "dos.cell.total.unpolarized.states": "states",
+        "dos.cell.total.unpolarized.center_ev": "eV",
+        "dos.cell.total.unpolarized.width_ev": "eV",
+        "dos.cell.total.unpolarized.near_fermi_states": "states"
+      },
+      "excluded_columns": [
+        "sample_id",
+        "task_id",
+        "source_sha256"
+      ],
+      "recipe_sha256": "f7c9c4644a248a60efbb5a8d16d9975efdf5590c532e8ace021c7411f5669158",
+      "csv": "sample_id,task_id,source_sha256,dos.cell.total.unpolarized.states,dos.cell.total.unpolarized.center_ev,dos.cell.total.unpolarized.width_ev,dos.cell.total.unpolarized.near_fermi_states\r\n1,task1,272f8edee8da6aa61f3e439bb367438c32b7541e79c680f36cf4a2de14850532,2.0,0.0,0.5773502691896257,0.5\r\n2,task2,3f8cec10ba2e4ebdf3e6dc0345c80cc3588f378c5fa4751e91f0bdb7518a3369,3.0,0.0,0.5270462766947299,0.9375\r\n3,task3,b40ec9b49a22a603e1fad443fd9c6ce23fc2676fd677d5f4285e631c09c4805b,4.0,0.0,0.5,1.375\r\n4,task4,50f482557d780f1a354acbc42ed549de76108eb9ea18dc958ac7812b4d530d19,4.999999999999999,2.2204460492503135e-17,0.48304589153964794,1.8125\r\n",
+      "sha256": "d5da6ae276e0a64276e2616d9dc3f7540135cef9c71aca82c4734e6a0f710b31",
+      "required_before_training": [
+        "task_identity_check",
+        "target_column_and_units",
+        "group_columns",
+        "split_column",
+        "leakage_review"
+      ]
+    }
+  },
+  "adsorption_study": {
+    "summary": {
+      "blockers": [],
+      "observations": 4,
+      "valid_energies": 4,
+      "strata": 1,
+      "labels": 4
+    },
+    "associations": [
+      {
+        "feature": "dos.cell.total.unpolarized.states",
+        "unit": "states",
+        "slope_unit": "(eV/cell)/(states)",
+        "repeat_observations": 0,
+        "repeats": {},
+        "observations": 4,
+        "excluded": [],
+        "configurations": 4,
+        "rotations": 4,
+        "parents": 4,
+        "materials": 4,
+        "pearson": -0.9999999999999998,
+        "spearman": -1.0,
+        "slope": -1.0000000000000004,
+        "intercept_ev": 1.0000000000000018,
+        "sensitivity": "direction_retained",
+        "material_means": {
+          "Fe": [
+            2.0,
+            -1.0
+          ],
+          "Co": [
+            3.0,
+            -2.0
+          ],
+          "Ni": [
+            4.0,
+            -3.0
+          ],
+          "Cu": [
+            4.999999999999999,
+            -4.0
+          ]
+        },
+        "leave_one_material_out": [
+          {
+            "material_id": "Fe",
+            "pearson": -1.0,
+            "spearman": -1.0,
+            "slope": -1.0000000000000004,
+            "intercept_ev": 1.0000000000000018
+          },
+          {
+            "material_id": "Co",
+            "pearson": -1.0,
+            "spearman": -1.0,
+            "slope": -1.0000000000000002,
+            "intercept_ev": 1.0000000000000004
+          },
+          {
+            "material_id": "Ni",
+            "pearson": -1.0,
+            "spearman": -1.0,
+            "slope": -1.0000000000000004,
+            "intercept_ev": 1.0000000000000004
+          },
+          {
+            "material_id": "Cu",
+            "pearson": -1.0,
+            "spearman": -1.0,
+            "slope": -1.0,
+            "intercept_ev": 1.0
+          }
+        ],
+        "stratum": {
+          "isolated_sha256": "213f31a6f23591ca752c73a6958a078500ac5a2435a2813013fad7ed21d80295",
+          "site": "cell",
+          "coverage_ml": 0.25,
+          "corrections": {
+            "EB_K": null,
+            "EFIELD": null,
+            "IDIPOL": null,
+            "LDIPOL": null,
+            "LSOL": null,
+            "NELECT_EXTRA": null
+          }
+        },
+        "samples": [
+          "1",
+          "2",
+          "3",
+          "4"
+        ]
+      }
+    ],
+    "observations_csv": "sample_id,task_id,source_sha256,material_id,substrate_id,parent_id,configuration_id,rotation_group,site_label,coverage_ml,delta_e_ev,reason,clean_sha256,isolated_sha256,dos.cell.total.unpolarized.states\r\n1,task1,272f8edee8da6aa61f3e439bb367438c32b7541e79c680f36cf4a2de14850532,Fe,Fe,Fe,top1,rot1,cell,0.25,-1.0,,09ae95fd039b3a2cf34458ec5b76f47d1952f3bda10ba50f5853500119db92f0,213f31a6f23591ca752c73a6958a078500ac5a2435a2813013fad7ed21d80295,2.0\r\n2,task2,3f8cec10ba2e4ebdf3e6dc0345c80cc3588f378c5fa4751e91f0bdb7518a3369,Co,Co,Co,top2,rot2,cell,0.25,-2.0,,c1eef8ffce22ea88b57140933a77789710acbcef93c0d4d716f48fb828832564,213f31a6f23591ca752c73a6958a078500ac5a2435a2813013fad7ed21d80295,3.0\r\n3,task3,b40ec9b49a22a603e1fad443fd9c6ce23fc2676fd677d5f4285e631c09c4805b,Ni,Ni,Ni,top3,rot3,cell,0.25,-3.0,,a05cb841f1343f4ac63f00827d7edd2f7f948bb8b418b73fdf9663b1b72fc3b8,213f31a6f23591ca752c73a6958a078500ac5a2435a2813013fad7ed21d80295,4.0\r\n4,task4,50f482557d780f1a354acbc42ed549de76108eb9ea18dc958ac7812b4d530d19,Cu,Cu,Cu,top4,rot4,cell,0.25,-4.0,,6a45ef2f3a814db71336560e09d852695eeb2857ba2e9d0f72969c3b1e94bd94,213f31a6f23591ca752c73a6958a078500ac5a2435a2813013fad7ed21d80295,4.999999999999999\r\n",
+    "sha256": "f5533ac4cd8287747fb83576d636b8d212bc1ffd96ec6be0631785dbe5be6ac7",
+    "ml_handoff": {
+      "labels": [
+        {
+          "sample_id": "1",
+          "source_sha256": "272f8edee8da6aa61f3e439bb367438c32b7541e79c680f36cf4a2de14850532",
+          "task_id": "task1",
+          "material_id": "Fe",
+          "parent_id": "Fe",
+          "rotation_group": "rot1",
+          "label": -1.0,
+          "reference": "isolated:213f31a6f23591ca752c73a6958a078500ac5a2435a2813013fad7ed21d80295",
+          "settings_hash": "d0fb24fcc0e242c35023fb39a176e61fac97578e168fb81791614e789a562182"
+        },
+        {
+          "sample_id": "2",
+          "source_sha256": "3f8cec10ba2e4ebdf3e6dc0345c80cc3588f378c5fa4751e91f0bdb7518a3369",
+          "task_id": "task2",
+          "material_id": "Co",
+          "parent_id": "Co",
+          "rotation_group": "rot2",
+          "label": -2.0,
+          "reference": "isolated:213f31a6f23591ca752c73a6958a078500ac5a2435a2813013fad7ed21d80295",
+          "settings_hash": "d0fb24fcc0e242c35023fb39a176e61fac97578e168fb81791614e789a562182"
+        },
+        {
+          "sample_id": "3",
+          "source_sha256": "b40ec9b49a22a603e1fad443fd9c6ce23fc2676fd677d5f4285e631c09c4805b",
+          "task_id": "task3",
+          "material_id": "Ni",
+          "parent_id": "Ni",
+          "rotation_group": "rot3",
+          "label": -3.0,
+          "reference": "isolated:213f31a6f23591ca752c73a6958a078500ac5a2435a2813013fad7ed21d80295",
+          "settings_hash": "d0fb24fcc0e242c35023fb39a176e61fac97578e168fb81791614e789a562182"
+        },
+        {
+          "sample_id": "4",
+          "source_sha256": "50f482557d780f1a354acbc42ed549de76108eb9ea18dc958ac7812b4d530d19",
+          "task_id": "task4",
+          "material_id": "Cu",
+          "parent_id": "Cu",
+          "rotation_group": "rot4",
+          "label": -4.0,
+          "reference": "isolated:213f31a6f23591ca752c73a6958a078500ac5a2435a2813013fad7ed21d80295",
+          "settings_hash": "d0fb24fcc0e242c35023fb39a176e61fac97578e168fb81791614e789a562182"
+        }
+      ],
+      "target": {
+        "name": "delta_e_ev",
+        "unit": "eV/cell",
+        "source": "vasp.final_energy.v1"
+      },
+      "training_ready": false,
+      "blockers": []
+    },
+    "scope": "Descriptive only. Equal-weight means within configuration, rotation, parent, material. Minimum 3 materials per estimate. Declared IDs and coverage; spin ground state, isolation and independence not verified.",
+    "observations": [
+      {
+        "sample_id": "1",
+        "source_sha256": "272f8edee8da6aa61f3e439bb367438c32b7541e79c680f36cf4a2de14850532",
+        "task_id": "task1",
+        "parent_id": "Fe",
+        "substrate_id": "Fe",
+        "site_label": "cell",
+        "atoms": [
+          2
+        ],
+        "species": [
+          "H"
+        ],
+        "parent_verified": false,
+        "ordered_elements": [
+          "H"
+        ],
+        "delta_e_ev": -1.0,
+        "reason": null,
+        "clean": {
+          "id": "Fe",
+          "path": "Fe.xml",
+          "source_sha256": "09ae95fd039b3a2cf34458ec5b76f47d1952f3bda10ba50f5853500119db92f0"
+        },
+        "isolated": {
+          "id": "H",
+          "path": "H.xml",
+          "source_sha256": "213f31a6f23591ca752c73a6958a078500ac5a2435a2813013fad7ed21d80295"
+        },
+        "material_id": "Fe",
+        "configuration_id": "top1",
+        "rotation_group": "rot1",
+        "coverage_ml": 0.25,
+        "terms_ev": [
+          -13.0,
+          -10.0,
+          -2.0
+        ]
+      },
+      {
+        "sample_id": "2",
+        "source_sha256": "3f8cec10ba2e4ebdf3e6dc0345c80cc3588f378c5fa4751e91f0bdb7518a3369",
+        "task_id": "task2",
+        "parent_id": "Co",
+        "substrate_id": "Co",
+        "site_label": "cell",
+        "atoms": [
+          2
+        ],
+        "species": [
+          "H"
+        ],
+        "parent_verified": false,
+        "ordered_elements": [
+          "H"
+        ],
+        "delta_e_ev": -2.0,
+        "reason": null,
+        "clean": {
+          "id": "Co",
+          "path": "Co.xml",
+          "source_sha256": "c1eef8ffce22ea88b57140933a77789710acbcef93c0d4d716f48fb828832564"
+        },
+        "isolated": {
+          "id": "H",
+          "path": "H.xml",
+          "source_sha256": "213f31a6f23591ca752c73a6958a078500ac5a2435a2813013fad7ed21d80295"
+        },
+        "material_id": "Co",
+        "configuration_id": "top2",
+        "rotation_group": "rot2",
+        "coverage_ml": 0.25,
+        "terms_ev": [
+          -14.0,
+          -10.0,
+          -2.0
+        ]
+      },
+      {
+        "sample_id": "3",
+        "source_sha256": "b40ec9b49a22a603e1fad443fd9c6ce23fc2676fd677d5f4285e631c09c4805b",
+        "task_id": "task3",
+        "parent_id": "Ni",
+        "substrate_id": "Ni",
+        "site_label": "cell",
+        "atoms": [
+          2
+        ],
+        "species": [
+          "H"
+        ],
+        "parent_verified": false,
+        "ordered_elements": [
+          "H"
+        ],
+        "delta_e_ev": -3.0,
+        "reason": null,
+        "clean": {
+          "id": "Ni",
+          "path": "Ni.xml",
+          "source_sha256": "a05cb841f1343f4ac63f00827d7edd2f7f948bb8b418b73fdf9663b1b72fc3b8"
+        },
+        "isolated": {
+          "id": "H",
+          "path": "H.xml",
+          "source_sha256": "213f31a6f23591ca752c73a6958a078500ac5a2435a2813013fad7ed21d80295"
+        },
+        "material_id": "Ni",
+        "configuration_id": "top3",
+        "rotation_group": "rot3",
+        "coverage_ml": 0.25,
+        "terms_ev": [
+          -15.0,
+          -10.0,
+          -2.0
+        ]
+      },
+      {
+        "sample_id": "4",
+        "source_sha256": "50f482557d780f1a354acbc42ed549de76108eb9ea18dc958ac7812b4d530d19",
+        "task_id": "task4",
+        "parent_id": "Cu",
+        "substrate_id": "Cu",
+        "site_label": "cell",
+        "atoms": [
+          2
+        ],
+        "species": [
+          "H"
+        ],
+        "parent_verified": false,
+        "ordered_elements": [
+          "H"
+        ],
+        "delta_e_ev": -4.0,
+        "reason": null,
+        "clean": {
+          "id": "Cu",
+          "path": "Cu.xml",
+          "source_sha256": "6a45ef2f3a814db71336560e09d852695eeb2857ba2e9d0f72969c3b1e94bd94"
+        },
+        "isolated": {
+          "id": "H",
+          "path": "H.xml",
+          "source_sha256": "213f31a6f23591ca752c73a6958a078500ac5a2435a2813013fad7ed21d80295"
+        },
+        "material_id": "Cu",
+        "configuration_id": "top4",
+        "rotation_group": "rot4",
+        "coverage_ml": 0.25,
+        "terms_ev": [
+          -16.0,
+          -10.0,
+          -2.0
+        ]
+      }
+    ],
+    "convention": "Vasprun.final_energy: adsorbed - clean - one isolated adsorbate (eV/cell)",
+    "scientifically_qualified": false
+  }
+}

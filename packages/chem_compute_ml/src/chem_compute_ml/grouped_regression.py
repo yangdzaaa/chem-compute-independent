@@ -47,6 +47,8 @@ class Sample(Candidate):
 
 
 class GroupedRegression(_Record):
+    select_k: int | None = Field(default=None, ge=1)
+    permutation_repeats: int = Field(default=0, ge=0, le=100)
     operation: Literal["grouped_regression_v1"]
     features: list[Column] = Field(min_length=1)
     target: Column
@@ -54,22 +56,22 @@ class GroupedRegression(_Record):
     candidates: list[Candidate] = Field(default_factory=list)
     seed: int = Field(ge=0, le=4294967295)
     folds: int | None = Field(default=None, ge=2)
-    leave_out_by: Literal["element", "material_class"] | None = None
+    leave_out_by: Literal["element", "material_class", "parent_id", "material_id"] | None = None
     trees: int = Field(default=64, ge=2, le=256)
     coverage: float | None = Field(default=None, gt=0, lt=1)
     verify_reload: bool = False
     export_model: bool = False
 
 
-def _roundtrip(model, features, samples):
+def _roundtrip(model, features, samples, selected):
     import numpy as np
     import skops.io as sio
 
     # Only load bytes created in this call. No external archive is accepted.
-    schema = [f.model_dump() for f in features]
+    schema = [features[i].model_dump() for i in selected]
     blob = sio.dumps(dict(model=model, features=schema))
     restored = sio.loads(blob, trusted=["sklearn.tree._tree.Tree"])
-    values = np.asarray([s.values for s in samples])
+    values = np.asarray([s.values for s in samples])[:, selected]
     if restored["features"] != schema or not np.array_equal(
         model.predict(values), restored["model"].predict(values)
     ):
@@ -186,12 +188,48 @@ def _cv_splits(batch, rows, groups):
         raise ValueError(
             f"folds={batch.folds} conflicts with {len(counts)} distinct training {batch.leave_out_by} categories"
         )
+    if batch.leave_out_by in ("parent_id", "material_id"):
+        if len(counts) < 3:
+            raise ValueError("insufficient independent groups for " + batch.leave_out_by)
+        return LeaveOneGroupOut().split(rows, groups=categories)
     for category, ids in counts.items():
         if len(ids) < 2:
             raise ValueError(
                 f"insufficient independent groups for {batch.leave_out_by}={category}: {len(ids)}; require 2"
             )
     return LeaveOneGroupOut().split(rows, groups=categories)
+
+
+def _permutation(model, x, y, groups, names, repeats, seed):
+    """Move entire held-out blocks. Never split or resize a parent family."""
+    import numpy as np
+
+    blocks = {}
+    for i, group in enumerate(groups):
+        blocks.setdefault(group, []).append(i)
+    sizes = {}
+    for block in blocks.values():
+        sizes.setdefault(len(block), []).append(block)
+    if any(len(bucket) < 2 for bucket in sizes.values()):
+        return {}
+    rng = np.random.default_rng(seed)
+
+    def loss(values):
+        errors = np.abs(model.predict(values) - y)
+        return np.mean([errors[b].mean() for b in blocks.values()])
+
+    base = loss(x)
+    deltas = np.zeros((repeats, len(names)))
+    for i in range(repeats):
+        order = np.arange(len(y))
+        for bucket in sizes.values():
+            shuffled = rng.permutation(bucket)
+            order[shuffled] = np.roll(shuffled, 1, axis=0)
+        for j in range(len(names)):
+            changed = x.copy()
+            changed[:, j] = x[order, j]
+            deltas[i, j] = loss(changed) - base
+    return dict(zip(names, deltas.mean(axis=0).tolist(), strict=True))
 
 
 def grouped_regression(raw, *, matrix_spec=None):
@@ -201,8 +239,13 @@ def grouped_regression(raw, *, matrix_spec=None):
 
     batch = GroupedRegression.model_validate(raw)
     names = [c.name for c in batch.features]
-    if len(set(names)) != len(names) or batch.target.name in names:
+    keys = {name.casefold() for name in names}
+    if len(keys) != len(names) or keys.intersection(
+        {batch.target.name.casefold(), "label", "target"}
+    ):
         raise ValueError("duplicate_feature_or_target_leakage")
+    if batch.select_k and batch.select_k > len(names):
+        raise ValueError("select_k_exceeds_feature_count")
     rows = batch.rows
     contexts = {(r.settings_hash, r.reference) for r in rows}
     if len(contexts) != 1 or any(bool(a) != bool(b) for a, b in contexts):
@@ -229,12 +272,26 @@ def grouped_regression(raw, *, matrix_spec=None):
     groups = components(rows)
     x = np.array([r.values for r in rows])
     y = np.array([r.label for r in rows])
+    if np.unique(y).size > 1 and np.any(np.all(x == y[:, None], axis=0)):
+        raise ValueError("label_copy_in_training_features")
     model = RandomForestRegressor(n_estimators=batch.trees, random_state=batch.seed, n_jobs=1)
+
+    def fit(train):
+        from sklearn.feature_selection import r_regression
+
+        selected = list(range(len(names)))
+        if batch.select_k:
+            if len(train) < 2 or not np.ptp(y[train]):
+                raise ValueError("insufficient_training_variation_for_selection")
+            scores = np.abs(r_regression(x[train], y[train]))
+            selected = np.argsort(-scores, kind="stable")[: batch.select_k].tolist()
+        model.fit(x[train][:, selected], y[train])
+        return selected
 
     def predict(train, samples):
         low, high = x[train].min(axis=0), x[train].max(axis=0)
         values = np.array([r.values for r in samples])
-        votes = np.array([tree.predict(values) for tree in model.estimators_])
+        votes = np.array([tree.predict(values[:, selected]) for tree in model.estimators_])
         return [
             dict(
                 sample_id=r.sample_id,
@@ -251,7 +308,7 @@ def grouped_regression(raw, *, matrix_spec=None):
     folds = []
     for fold, (train, test) in enumerate(_cv_splits(batch, rows, groups)):
         held = [rows[i] for i in test]
-        model.fit(x[train], y[train])
+        selected = fit(train)
         results = predict(train, held)
         median = float(np.median(y[train]))
         for r, i in zip(results, test, strict=True):
@@ -265,26 +322,46 @@ def grouped_regression(raw, *, matrix_spec=None):
                 species=rows[i].species,
                 baseline_prediction=median,
             )
-        summary = dict(fold=fold, **_metrics(results))
+        summary = dict(
+            fold=fold,
+            **_metrics(results),
+            selected_features=[names[j] for j in selected],
+            train_rows=len(train),
+            test_rows=len(test),
+            train_groups=len({groups[i] for i in train}),
+            test_groups=len({groups[i] for i in test}),
+            baseline=dict(
+                method="training_median",
+                value=median,
+                **_metrics([dict(r, prediction=median) for r in results]),
+            ),
+        )
+        if batch.permutation_repeats:
+            summary["delta_group_mae"] = _permutation(
+                model,
+                x[test][:, selected],
+                y[test],
+                [groups[i] for i in test],
+                summary["selected_features"],
+                batch.permutation_repeats,
+                [batch.seed, fold],
+            )
+        summary["support"] = (
+            "descriptive"
+            if min(summary["train_groups"], summary["test_groups"]) >= 2
+            else "insufficient_support"
+        )
         if batch.leave_out_by:
             category = getattr(held[0], batch.leave_out_by)
             for prediction in results:
                 prediction["held_out"] = category
-            baseline = _metrics([dict(r, prediction=median) for r in results])
-            summary.update(
-                held_out=category,
-                train_rows=len(train),
-                test_rows=len(test),
-                train_groups=len({groups[i] for i in train}),
-                test_groups=len({groups[i] for i in test}),
-                baseline=dict(method="training_median", value=median, **baseline),
-            )
+            summary["held_out"] = category
         folds.append(summary)
         predictions.extend(results)
     by_id = {r["sample_id"]: r for r in predictions}
     request = batch.model_dump(mode="json")
     if independent or batch.candidates or batch.verify_reload or batch.export_model:
-        model.fit(x, y)
+        selected = fit(np.arange(len(rows)))
     result = dict(
         request=request,
         request_sha256=hashlib.sha256(json.dumps(request, sort_keys=True).encode()).hexdigest(),
@@ -295,6 +372,8 @@ def grouped_regression(raw, *, matrix_spec=None):
         parameters=model.get_params(),
         split="GroupKFold on connected material_id or parent_id",
         folds=folds,
+        generalization_verified=False,
+        baseline=_metrics([dict(r, prediction=r["baseline_prediction"]) for r in predictions]),
         oof_strata=_strata(predictions),
         label_context=dict(settings_hash=rows[0].settings_hash, reference=rows[0].reference)
         if rows[0].reference
@@ -305,6 +384,38 @@ def grouped_regression(raw, *, matrix_spec=None):
         within_range_metrics=_metrics([r for r in predictions if not r["outside_features"]]),
         candidates=predict(np.arange(len(rows)), batch.candidates) if batch.candidates else [],
         interpretation="OOF metrics only. Candidates use all labels. Marginal feature ranges and tree spread are uncalibrated screening diagnostics.",
+    )
+    if independent or batch.candidates or batch.verify_reload or batch.export_model:
+        result["selected_features"] = [names[j] for j in selected]
+        result["training_bounds"] = [x.min(axis=0).tolist(), x.max(axis=0).tolist()]
+    if batch.permutation_repeats:
+        result["importance_method"] = (
+            "Held-out equal-size group swaps, equal group MAE, selected folds only. Fold SD is descriptive."
+        )
+        result["importance"] = []
+        for name in names:
+            vals = [f["delta_group_mae"][name] for f in folds if name in f["delta_group_mae"]]
+            report = dict(
+                feature=name,
+                folds_selected=sum(name in f["selected_features"] for f in folds),
+                folds_evaluated=len(vals),
+                status="insufficient_support",
+            )
+            if len(vals) >= 2:
+                report.update(
+                    status="descriptive",
+                    mean_delta_group_mae=float(np.mean(vals)),
+                    fold_sd=float(np.std(vals, ddof=1)),
+                    positive_folds=sum(v > 0 for v in vals),
+                )
+            result["importance"].append(report)
+    deltas = [f["mae"] - f["baseline"]["mae"] for f in folds]
+    result["fold_comparison"] = dict(
+        mean_mae_delta=float(np.mean(deltas)),
+        fold_sd=float(np.std(deltas, ddof=1)),
+        improved_folds=sum(d < 0 for d in deltas),
+        folds=len(folds),
+        scope="Equal fold weight. Negative model minus median MAE favors model. Overlapping training sets preclude independent uncertainty estimates.",
     )
     if independent:
         held = [(g, r) for g, r in zip(ids, batch.rows, strict=True) if r.split != "train"]
@@ -345,7 +456,9 @@ def grouped_regression(raw, *, matrix_spec=None):
         if not independent:
             result["split"] = "LeaveOneGroupOut by " + batch.leave_out_by
     if batch.verify_reload:
-        result["reload"] = _roundtrip(model, batch.features, batch.rows + batch.candidates)
+        result["reload"] = _roundtrip(
+            model, batch.features, batch.rows + batch.candidates, selected
+        )
     if batch.export_model:
         from chem_compute_ml.portable_forest import export
 

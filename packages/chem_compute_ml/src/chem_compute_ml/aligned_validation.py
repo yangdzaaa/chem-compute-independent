@@ -146,7 +146,19 @@ def plan_branches(plan):
                 else r.get("trajectory", {}).get("identity", "unknown"),
             )
     paired = dict(origins=origins, holdout_metals=held, runs=[])
-    return dict(paired=paired, paired_sha256=digest(paired), structures=structures, closed=False)
+    from collections import Counter
+
+    return dict(
+        paired=paired,
+        paired_sha256=digest(paired),
+        structures=structures,
+        closed=False,
+        status_counts={
+            arm: dict(Counter(r["status"] for r in structures if r["arm"] == arm)) for arm in "ABC"
+        },
+        endpoint_counts=dict(Counter(r["identity"] for r in structures if "identity" in r)),
+        generalization_verified=False,
+    )
 
 
 def _state(ml, dft):

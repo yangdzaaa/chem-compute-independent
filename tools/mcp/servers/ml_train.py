@@ -24,7 +24,7 @@ from chem_compute_ml.input_objects import (
     MlInputObjectPreviewRequest,
     prepare_ml_input_object_preview,
 )
-from chem_compute_ml.matrix_regression import MatrixRegression, convert
+from chem_compute_ml.matrix_regression import MatrixRegression, StudyRegression, convert
 from chem_compute_ml.portable_forest import PredictGrouped, predict
 from chem_compute_ml.prediction_evaluation import (
     MlPredictionEvaluationRequest,
@@ -140,6 +140,8 @@ def tools() -> list[ToolSpec]:
                 " For independent intervals set coverage and specify split=train/calibration/test,"
                 " rotation_group, element and species per row. verify_reload checks local skops roundtrip."
                 " matrix_regression_v1 accepts DOS feature_matrix and labels joined by sample_id and source_sha256."
+                " Supply adsorption_study alongside the electronic dataset to verify energy differences and infer target and labels from ml_handoff."
+                " Both regressions support leave_out_by=parent_id, material_id, element or material_class, optional select_k by training-fold absolute Pearson correlation and permutation_repeats (0-100) on equal-size held-out groups. Reload domain reports marginal training ranges only."
                 " Optional dataset accepts vasp.electronic.dataset.v1 alongside its feature_matrix and task-bound labels."
                 " Supply additional_batches of the same columns before splitting. For replay use matching datasets and feature_matrices."
                 " export_model returns a data-only JSON artifact. Use predict_grouped_v1 with artifact,"
@@ -285,7 +287,7 @@ def _evaluation_schema() -> JsonDict:
     schema = _artifact_scope_schema(_dataset_schema("request", MlPredictionEvaluationRequest))
     props = schema["properties"]
     variants = [props["request"]]
-    for model in (GroupedRegression, MatrixRegression, PredictGrouped):
+    for model in (GroupedRegression, MatrixRegression, StudyRegression, PredictGrouped):
         regression = _dataset_schema("request", model)
         schema["$defs"].update(regression["$defs"])
         variants.append(regression["properties"]["request"])

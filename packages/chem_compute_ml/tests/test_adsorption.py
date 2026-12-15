@@ -137,6 +137,12 @@ def test_scan_plateau_and_alternatives():
     assert result["plateau"]["status"] == "supported"
     assert result["local_minima"][0]["well_depth_eV"] == 2
     assert result["retain_alternatives"] == ["5"]
+    for r in rows:
+        r["force_metrics"]["normal"] = [0, 0, 1]
+        r["force_metrics"]["raw"]["torque_eV"] = [0, 0, 0.1 / np.deg2rad(20)]
+    alternative = evaluate_scan(rows, scan)["perturbations"][0]
+    assert alternative["delta_plus_trapezoid_work_eV"] == pytest.approx(0)
+    assert alternative["connectivity_changed"] is False
     rows[4]["force_metrics"]["raw"]["parallel"] = [1, 0, 0]
     assert evaluate_scan(rows, scan)["local_minima"][0]["well_depth_eV"] is None
     assert evaluate_scan(rows[:3], scan)["status"] == "incomplete_window"
@@ -301,6 +307,35 @@ def test_adaptive_scan_only_visits_unscored_interior_midpoints():
     assert len(rows) == 6
     assert len(set(payload["sampled_offsets"].values())) == 6
     assert min(r["energy_ev"] for r in rows) < 0.01
+
+
+def test_surface_refinement_preserves_rigid_geometry():
+    from chem_compute_ml.adsorption_scan import scan_positions
+    from chem_compute_ml.local_worker import _candidates
+
+    a = sample()
+    scan = dict(
+        offsets_A=[-1, 0, 1],
+        adaptive=True,
+        budget=8,
+        surface_steps=3,
+        perturbations=[dict(z_A=0, angle_deg=90), dict(z_A=0, lateral_A=[1, 0, 0])],
+    )
+    payload = dict(
+        adaptive_scan=scan,
+        rigid=dict(indices=[2, 3], normal=[0, 0, 1], masses=a.get_masses()[2:].tolist()),
+        candidates=[dict(positions=x) for x in scan_positions(a, policy, scan)],
+    )
+    rows = []
+    for c in _candidates(payload, rows):
+        x = np.array(c["positions"])
+        assert np.linalg.norm(x[2] - x[3]) == pytest.approx(1.2)
+        rows.append(dict(energy_ev=float(x[2, 0])))
+    assert len(rows) == 8
+    assert payload["refined"][0]["angle_deg"] == 45
+    assert payload["refined"][1]["lateral_A"] == [0.5, 0, 0]
+    with pytest.raises(ValueError, match="surface"):
+        scan_positions(a, policy, dict(scan, surface_steps=4))
 
 
 def test_fragment_clearance_and_fit_split():

@@ -379,7 +379,7 @@ def tools() -> list[ToolSpec]:
         if specification.name == "mlip_score_structure":
             specification.input_schema["properties"]["height_scan"] = {
                 "type":"object","required":["offsets_A","budget"],
-                "description":"Local rigid adsorption offsets along normal (increasing Å), budget <=128, optional adaptive=true, perturbations [{z_A,lateral_A,angle_deg}], plateau {points,spread_eV,max_force_eV_A}.",
+                "description":"Local rigid adsorption offsets along normal (increasing Å), total budget <=128, optional adaptive=true, perturbations [{z_A,lateral_A,angle_deg}], surface_steps reserves adaptive bisections from sampled heights to perturbations before height refinement, plateau {points,spread_eV,max_force_eV_A}.",
             }
     return specifications
 

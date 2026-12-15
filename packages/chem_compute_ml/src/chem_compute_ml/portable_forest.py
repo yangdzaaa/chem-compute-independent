@@ -35,12 +35,14 @@ def versions():
 
 
 def export(model, result, batch, spec):
+    names = [f.name for f in batch.features]
+    selected = [names.index(n) for n in result["selected_features"]]
     trees = []
     for estimator in model.estimators_:
         tree = estimator.tree_
         trees.append(
             [
-                [int(left), int(right), int(f), float(t), float(v)]
+                [int(left), int(right), selected[f] if f >= 0 else int(f), float(t), float(v)]
                 for left, right, f, t, v in zip(
                     tree.children_left,
                     tree.children_right,
@@ -55,6 +57,8 @@ def export(model, result, batch, spec):
         format="grouped_rf_json_v1",
         versions=versions(),
         preprocessing="ordered_float32",
+        selected_features=result["selected_features"],
+        training_bounds=result["training_bounds"],
         features=result["request"]["features"],
         target=result["request"]["target"],
         matrix_spec=spec,
@@ -96,7 +100,11 @@ def export(model, result, batch, spec):
         artifact_sha256=digest(artifact),
         export_check=[
             dict(sample_id=r.sample_id, prediction=float(v))
-            for r, v in zip(batch.rows, model.predict([r.values for r in batch.rows]), strict=True)
+            for r, v in zip(
+                batch.rows,
+                model.predict([[r.values[j] for j in selected] for r in batch.rows]),
+                strict=True,
+            )
         ],
     )
 
@@ -216,6 +224,23 @@ def predict(raw):
         calibration=calibration,
         independent_validation=False,
     )
+    if "training_bounds" in artifact:
+        low, high = artifact["training_bounds"]
+        result["domain"] = [
+            dict(
+                sample_id=k,
+                outside_features=[
+                    f["name"]
+                    for f, v, a, b in zip(features, row, low, high, strict=True)
+                    if not a <= v <= b
+                ],
+                seen_id=k in artifact["seen"]["sample_id"],
+            )
+            for k, row in zip(ids, values, strict=True)
+        ]
+        result["domain_scope"] = (
+            "Marginal training ranges only. No joint support or coverage guarantee."
+        )
     if request.screen:
         result.update(
             evaluate_screen(
