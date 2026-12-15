@@ -27,7 +27,8 @@ def plan(**options):
 
 
 def test_pipeline(tmp_path):
-    result = plan()["pipeline"]
+    checks = {"npt": {"Density": [990, 1010, 5, 4]}}
+    result = plan(equilibration=checks)["pipeline"]
     script = result["replicas"][0]["bash"]
     assert "-t r7_nvt.cpt" in script and "-t r7_npt.cpt" in script
     assert "gen-seed = 11" in result["replicas"][1]["bash"]
@@ -36,7 +37,9 @@ def test_pipeline(tmp_path):
       shift
       while (( $# )); do
         case "$1" in
-          -o) echo bin > "$2" ;;
+          -o) if [[ $cmd == energy ]]; then
+                printf '0 1000\\n1 1000\\n2 %s\\n3 %s\\n' "$density" "$density" > "$2"
+              else echo bin > "$2"; fi ;;
           -deffnm)
             echo gro > "$2.gro"
             echo cpt > "$2.cpt"
@@ -50,16 +53,31 @@ def test_pipeline(tmp_path):
       done
     }
     """
-    for force, step in ((101, 100), (99, 100), (98, 90)):
+    for force, step in ((101, 100), (99, 100), (98, 90), (97, 100)):
         work = tmp_path / str(force)
         work.mkdir()
         for name in ("input.gro", "system.top"):
             (work / name).write_text("fixture")
         status = subprocess.run(
-            ["bash", "-c", stub + f"force={force}\nstep={step}\n" + script], cwd=work
+            [
+                "bash",
+                "-c",
+                stub
+                + f"force={force}\nstep={step}\ndensity={1010 if force == 97 else 1000}\n"
+                + script,
+            ],
+            cwd=work,
         )
-        assert (status.returncode == 0) == (force < 100 and step == 100)
-        assert (work / "r7_production.xtc").exists() == (force < 100 and step == 100)
+        assert (status.returncode == 0) == (force == 99)
+        assert (work / "r7_production.xtc").exists() == (force == 99)
+        if force == 97:
+            resume = plan(resume="npt", equilibration=checks)["pipeline"]["replicas"][0]["bash"]
+            cmd = ["bash", "-c", stub + "force=97\nstep=100\ndensity=1000\n" + resume]
+            tpr = work / "r7_npt.tpr"
+            tpr.write_text("swapped")
+            assert subprocess.run(cmd, cwd=work).returncode != 0
+            tpr.write_text("bin\n")
+            assert subprocess.run(cmd, cwd=work).returncode == 0
 
 
 def test_resume(tmp_path):

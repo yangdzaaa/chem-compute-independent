@@ -58,12 +58,51 @@ def _settings(name, text):
     return kv
 
 
+def _checks(base, checks):
+    for term, bounds in checks.items():
+        if (
+            term not in ("Density", "Pressure", "Temperature")
+            or not isinstance(bounds, list)
+            or len(bounds) != 4
+        ):
+            raise ValueError(
+                "expected Temperature, Pressure or Density and [low, high, max_half_drift, tail_count]"
+            )
+        low, high, drift, count = bounds
+        if (
+            not all(type(v) in (float, int) and math.isfinite(v) for v in bounds)
+            or low >= high
+            or drift < 0
+            or type(count) is not int
+            or count < 4
+            or count % 2
+        ):
+            raise ValueError("invalid equilibrium bounds or even tail count required")
+        output = f"{base}.{term}.xvg"
+        yield f"printf '{term}\\n0\\n' | gmx energy -f {base}.edr -xvg none -o {output}"
+        yield (
+            f"tail -n {count} {output} | awk -v n={count} -v lo={low} -v hi={high} -v tol={drift} "
+            r"""'NF!=2 || $2 !~ /^[-+]?[0-9]+([.][0-9]*)?([Ee][-+]?[0-9]+)?$/ {bad=1}
+            {if (NR<=n/2) a+=$2; else b+=$2}
+            END {m=(a+b)/n; d=2*(a-b)/n; print "mean",m,"half drift",-d;
+            exit (bad || NR!=n || m<lo || m>hi || d>tol || d< -tol)}' """
+            + f"|| {{ echo {base}_{term}_UNSTABLE >&2; exit 70; }}"
+        )
+
+
 def stage_plan(options, coordinate, topology):
-    if not isinstance(options, dict) or set(options) - {"mdp", "resume", "seeds"}:
+    if not isinstance(options, dict) or set(options) - {"mdp", "resume", "seeds", "equilibration"}:
         raise ValueError("expected mdp, seeds and optional resume")
     mdp = options.get("mdp")
     seeds = options.get("seeds")
     resume = options.get("resume")
+    checks = options.get("equilibration", {})
+    if (
+        not isinstance(checks, dict)
+        or set(checks) - {"nvt", "npt"}
+        or not all(isinstance(v, dict) and v for v in checks.values())
+    ):
+        raise ValueError("equilibration requires nvt or npt metrics")
     if not isinstance(mdp, dict) or set(mdp) != set(STAGES):
         raise ValueError("supply em, nvt, npt, production MDP texts")
     if (
@@ -91,13 +130,15 @@ def stage_plan(options, coordinate, topology):
             if resume and i < STAGES.index(resume):
                 continue
             run = f"gmx mdrun -s {base}.tpr -deffnm {base}"
+            source = mdp[name].rstrip() + "\n"
+            if name == "nvt":
+                source += f"gen-seed = {seed}\n"
             if name == resume:
                 lines.extend([f"test -s {base}.{ext}" for ext in ("cpt", "tpr", "log")])
+                lines.append(f"sha256sum -c {base}.sha256")
+                lines.append(f"printf '%s' {shlex.quote(source)} | cmp - {base}.mdp")
                 run += f" -cpi {base}.cpt -append"
             else:
-                source = mdp[name].rstrip() + "\n"
-                if name == "nvt":
-                    source += f"gen-seed = {seed}\n"
                 state = f" -t {previous}.cpt" if i >= 2 else ""
                 if state:
                     lines.append(f"test -s {previous}.cpt")
@@ -108,6 +149,7 @@ def stage_plan(options, coordinate, topology):
                         f"if compgen -G '{base}.*' >/dev/null; then echo '{base}: output exists' >&2; exit 66; fi",
                         f"printf '%s' {shlex.quote(source)} > {base}.mdp",
                         f"gmx grompp -f {base}.mdp -c {gro} -r {gro} -p {topology}{state} -po {base}.processed.mdp -pp {base}.processed.top -o {base}.tpr",
+                        f"sha256sum {base}.tpr {base}.mdp {topology} > {base}.sha256",
                     ]
                 )
             lines.extend(
@@ -135,12 +177,14 @@ def stage_plan(options, coordinate, topology):
                     + base
                     + ".log || { echo INCOMPLETE_STAGE >&2; exit 69; }"
                 )
+                lines.extend(_checks(base, checks.get(name, {})))
             previous = base
         lines.append(f"test -s {previous}.xtc || test -s {previous}.trr")
         replicas.append(dict(seed=seed, bash="\n".join(lines) + "\n", production_prefix=previous))
     return dict(
         replicas=replicas,
         resume=resume,
+        equilibration_checks=checks,
         execution_performed=False,
         scientific_qualification_passed=False,
         review_required=[
