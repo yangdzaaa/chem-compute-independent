@@ -432,6 +432,31 @@ def test_water_final_stdio(tmp_path, route):
     assert result["details"]["final_water_oxygen_indices_1based"] == [1]
 
 
+def test_family_replay(tmp_path):
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+
+    test_batch_method_readback_isolates_mismatch(tmp_path)
+    def run(**extra):
+        p = start_mcp_server("vasp", env_overrides={"CHEM_COMPUTE_EVIDENCE_ROOT":str(tmp_path/"cache")})
+        try:
+            initialize_mcp(p)
+            return call_mcp_tool(p,"vasp_task_family_check", dict(
+                workdir=str(tmp_path), task_family="hse", series_directories=["2","1","3"], **extra))
+        finally:
+            p.kill()
+            p.wait()
+    baseline = run()
+    for hits in ([],["1"]):
+        data = run(workers=2, reuse_observations=True)
+        assert data.pop("reused_labels") == hits
+        assert data == baseline
+    path = tmp_path / "1/OUTCAR"
+    path.write_text(path.read_text().replace("HFSCREEN = 0.2","HFSCREEN = 0.4"))
+    result = run(reuse_observations=True)
+    assert not result["reused_labels"]
+    assert result["retry"] == ["2","1","3"]
+
+
 def test_output_recovery_stdio(tmp_path, route):
     write_minimal_vasp_input_set(tmp_path)
     (tmp_path / "INCAR").write_text("NSW=2\nIBRION=0\nPOTIM=1\nTEBEG=300\n")

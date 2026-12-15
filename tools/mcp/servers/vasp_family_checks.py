@@ -276,6 +276,52 @@ def _static_comparison(rows):
                 relative_mev_per_cell={k: (e-minimum)*1000 for k,e in energies.items()})
 
 
+def _family_cache(request):
+    import hashlib
+    import os
+
+    if not request.get("reuse_observations") or not os.getenv("CHEM_COMPUTE_EVIDENCE_ROOT"):
+        return None
+    if request.get("mode", "acceptance") != "acceptance" or request["task_family"] not in {
+        "hse", "dft_u", "explicit_water", "implicit_solvent", "electric_field", "soc_magnetism", "aimd",
+        "frequency", "ts_frequency", "phonon", "elastic_eos",
+    }:
+        return None
+    folder = Path(os.environ["CHEM_COMPUTE_EVIDENCE_ROOT"]).resolve() / "vasp-family-v1"
+    try:
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if folder.is_symlink():
+            return None
+        digest = hashlib.sha256()
+        for source in (Path(__file__), Path(__file__).with_name("vasp_output_routes.py"),
+                       Path(__file__).with_name("vasp_convergence.py")):
+            digest.update(source.read_bytes())
+        return folder, digest.hexdigest()
+    except OSError:
+        return None
+
+
+def _family_replay(request, directory, cache):
+    import hashlib
+    import os
+
+    from chem_compute_vasp.modeling.specialized import replay_observation
+
+    stamps, hashes = {}, {}
+    files = list(directory.iterdir())
+    for file in files:
+        if file.is_symlink() or not file.is_file():
+            return vasp_task_family_check(request), False
+        with file.open("rb") as stream:
+            stat = os.fstat(stream.fileno())
+            stamps[file.name] = stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+            hashes[file.name] = hashlib.file_digest(stream,"sha256").hexdigest()
+    result = replay_observation(directory, [request, hashes], cache, stamps, lambda: vasp_task_family_check(request))
+    if set(directory.iterdir()) != set(files):
+        raise ValueError("family_inputs_changed_during_review")
+    return result
+
+
 def vasp_task_family_check(arguments: JsonDict) -> JsonDict:
     from servers.vasp_campaign_paths import snapshot_remote_single_vasp_workdir
     from servers.vasp_values import is_remote_backend
@@ -295,8 +341,10 @@ def vasp_task_family_check(arguments: JsonDict) -> JsonDict:
 
         workers = shared.pop("workers", 1)
         labels = shared.pop("series_directories")
+        cache = _family_cache(shared)
 
         def evaluate(label):
+            hit = False
             try:
                 directory = (base / label).resolve()
                 if not directory.is_relative_to(base) or directory == base or not directory.is_dir():
@@ -307,21 +355,27 @@ def vasp_task_family_check(arguments: JsonDict) -> JsonDict:
                     for key in ("correction_terms_ev", "correction_evidence_refs"):
                         formation.pop(key, None)
                     request["formation"] = dict(formation, **scan["states"][label])
-                row = vasp_task_family_check(request)
+                if cache:
+                    row, hit = _family_replay(request, directory, cache)
+                else:
+                    row = vasp_task_family_check(request)
             except (OSError, KeyError, ValueError, TypeError, IndexError) as exc:
                 row = {"status": "needs_attention", "blockers": [str(exc)]}
-            return {"label": label, **row}
+            return {"label": label, **row}, hit
 
         if workers > 1:
             with ThreadPoolExecutor(max_workers=workers) as pool:
-                rows = list(pool.map(evaluate, labels))
+                evaluated = list(pool.map(evaluate, labels))
         else:
-            rows = list(map(evaluate, labels))
+            evaluated = list(map(evaluate, labels))
+        rows = [row for row,_ in evaluated]
         for row in rows:
             label = row["label"]
             (ready if row["status"] == "ok" else retry).append(label)
         batch = {"status": "needs_attention" if retry else "ok", "rows": rows, "ready": ready,
                  "retry": retry, "can_promote_to_success": False}
+        if shared.get("reuse_observations"):
+            batch["reused_labels"] = [row["label"] for row,hit in evaluated if hit]
         if scan and not retry and shared.get("mode", "acceptance") == "acceptance":
             try:
                 batch["charge_envelope"] = _charge_envelope(rows, scan, shared["formation"])

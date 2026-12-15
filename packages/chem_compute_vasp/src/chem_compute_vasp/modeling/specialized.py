@@ -372,7 +372,7 @@ def convergence_report(observations: list[dict[str, Any]], tolerance: float | di
             "scope": "static energy per atom only, no inference for surface or adsorption energies"}
 
 
-def _replay_point(directory, entry, digests, params, cache, stamps):
+def replay_observation(directory, identity_parts, cache, stamps, compute):
     import hashlib
     import json
     from tempfile import NamedTemporaryFile
@@ -384,11 +384,11 @@ def _replay_point(directory, entry, digests, params, cache, stamps):
                 raise ValueError("changed_during_point_review:" + name)
 
     if cache is None:
-        data = read_specialized_observation(str(directory), entry)
+        data = compute()
         verify_files()
         return data, False
     folder, version = cache
-    identity = json.dumps([version, entry, digests, params], sort_keys=True).encode()
+    identity = json.dumps([version, identity_parts], sort_keys=True).encode()
     key = hashlib.sha256(identity).hexdigest()
     target = folder / (key + ".json")
     try:
@@ -400,8 +400,10 @@ def _replay_point(directory, entry, digests, params, cache, stamps):
             return data, True
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         pass
-    data = read_specialized_observation(str(directory), entry)
+    data = compute()
     verify_files()
+    if data.get("status", "ok") != "ok":
+        return data, False
     temp = None
     try:
         body = json.dumps(data, allow_nan=False)
@@ -465,7 +467,10 @@ def inspect_convergence(root: Path, request: dict[str, Any], parameters: dict[st
                     stat = os.fstat(stream.fileno())
                     stamps[name] = stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
                     digests[name] = hashlib.file_digest(stream, "sha256").hexdigest()
-            observed, hit = _replay_point(directory, entry, digests, parameters, cache, stamps)
+            observed, hit = replay_observation(
+                directory, [entry, digests, parameters], cache, stamps,
+                lambda: read_specialized_observation(str(directory), entry),
+            )
             point.update(artifact_sha256=digests, energy_ev=observed["energy_ev"],
                          fixed_settings=observed["fixed_settings"])
             return point, observed, hit, None
