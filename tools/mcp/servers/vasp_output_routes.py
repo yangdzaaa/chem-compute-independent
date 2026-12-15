@@ -567,7 +567,7 @@ def parse_procar_summary(path: Path) -> JsonDict:
 
 def vasp_parse_aimd(arguments: JsonDict) -> JsonDict:
     workdir = Path(arguments["workdir"]).resolve()
-    result = parse_aimd_result(workdir)
+    result = parse_aimd_result(workdir, window=arguments.get("drift_window_steps"))
     if settings := arguments.get("slow_growth"):
         try:
             report = (workdir / settings.get("report", "REPORT")).resolve()
@@ -583,7 +583,39 @@ def vasp_parse_aimd(arguments: JsonDict) -> JsonDict:
     return result
 
 
-def parse_aimd_result(workdir: Path) -> JsonDict:
+def _drift_segments(steps: list[JsonDict], dt: float, window: int) -> list[JsonDict]:
+    from statistics import linear_regression
+
+    rows = []
+    start = 0
+    for end in range(1, len(steps) + 1):
+        if (end < len(steps) and end - start < window
+                and steps[end]["step"] == steps[end - 1]["step"] + 1):
+            continue
+        group = steps[start:end]
+        row = dict(first_record=start + 1, last_record=end, first_step=group[0]["step"],
+                   last_step=group[-1]["step"], sample_span_ps=(len(group) - 1) * dt,
+                   samples=len(group), blockers=[])
+        if len(group) < 2:
+            row["blockers"].append("insufficient_samples")
+        else:
+            times = [i * dt for i in range(len(group))]
+            for key, unit in (("temperature", "k"), ("energy", "ev")):
+                values = [step[key] for step in group]
+                if None in values:
+                    row["blockers"].append(key + "_missing")
+                    continue
+                slope, intercept = linear_regression(times, values)
+                residuals = [v - intercept - slope*t for t, v in zip(times, values, strict=True)]
+                row[f"{key}_slope_{unit}_ps"] = slope
+                row[f"{key}_rmse_{unit}"] = math.sqrt(sum(x*x for x in residuals) / len(group))
+                row[f"{key}_mean_{unit}"] = sum(values) / len(group)
+        rows.append(row)
+        start = end
+    return rows
+
+
+def parse_aimd_result(workdir: Path, *, window: int | None = None) -> JsonDict:
     from servers.vasp_family_checks import parse_incar
     from servers.vasp_incar_profiles import float_or_none
 
@@ -605,7 +637,20 @@ def parse_aimd_result(workdir: Path) -> JsonDict:
     trajectory_broken = broken or not stride or stride < 1 or xdat_steps != len(md_steps) // stride
     if trajectory_broken:
         blockers.append("incomplete_trajectory")
+    dt = float_or_none(incar.get("POTIM"))
+    segments = {}
+    continuous = "md_step_discontinuity" not in blockers
+    if window:
+        if dt is None or not 0 < dt < math.inf or incar.get("IBRION") != "0":
+            blockers.append("aimd_requires_ibrion_zero_and_positive_timestep")
+        else:
+            segments = dict(
+                timestep_fs=dt, segments=_drift_segments(md_steps, dt / 1000, window),
+                conditions={k: incar.get(k) for k in ("MDALGO", "SMASS", "TEBEG", "TEEND", "NBLOCK")},
+                scope="OSZICAR.E trend only; thermostat work and equilibration not verified",
+            )
     return {
+        **segments,
         "status": "partial" if blockers else "ok",
         "blockers": blockers,
         "ensemble_equilibration_verified": False,
@@ -615,14 +660,16 @@ def parse_aimd_result(workdir: Path) -> JsonDict:
         "oszicar_steps": len(md_steps),
         "temperature_first": temperatures[0] if temperatures else None,
         "temperature_last": temperatures[-1] if temperatures else None,
-        "temperature_drift": temperatures[-1] - temperatures[0] if len(temperatures) >= 2 else None,
+        "temperature_drift": temperatures[-1] - temperatures[0]
+        if continuous and len(temperatures) == len(md_steps) >= 2 else None,
         "temperature_trend": analyze_md_temperature(
             temperatures,
             tebeg=float_or_none(incar.get("TEBEG")),
         ),
         "energy_first": energies[0] if energies else None,
         "energy_last": energies[-1] if energies else None,
-        "energy_drift": energies[-1] - energies[0] if len(energies) >= 2 else None,
+        "energy_drift": energies[-1] - energies[0]
+        if continuous and len(energies) == len(md_steps) >= 2 else None,
         "trajectory_broken": trajectory_broken,
     }
 

@@ -238,6 +238,28 @@ def test_formation_pair_stdio(tmp_path, route):
     assert "defect_reference_settings_mismatch" in run()["blockers"]
 
 
+def test_md_segments_stdio(tmp_path, route):
+    write_minimal_vasp_input_set(tmp_path)
+    (tmp_path / "INCAR").write_text("IBRION=0;POTIM=2;NSW=6;TEBEG=300;SMASS=-3")
+    header = (tmp_path / "POSCAR").read_text().split("Cartesian")[0]
+    (tmp_path / "XDATCAR").write_text(header + "".join(
+        f"Direct configuration= {i}\n0 0 0\n" for i in range(1, 7)))
+    log = tmp_path / "OSZICAR"
+    def trajectory(offset):
+        return "".join(f"{i} T= {300+i} E= {offset+.002*i} F= -7\n" for i in range(1, 4))
+    log.write_text(trajectory(0) + trajectory(10))
+    def run():
+        return route("vasp_parse_aimd", tmp_path, drift_window_steps=3)
+    report = run()
+    assert report["energy_drift"] is None
+    for segment in report["segments"]:
+        assert segment["sample_span_ps"] == pytest.approx(.004)
+        assert segment["energy_slope_ev_ps"] == pytest.approx(1)
+        assert segment["temperature_slope_k_ps"] == pytest.approx(500)
+    log.write_text(trajectory(0).replace("E= 0.004", "E= ***"))
+    assert all("energy_slope_ev_ps" not in s for s in run()["segments"])
+
+
 def test_output_recovery_stdio(tmp_path, route):
     write_minimal_vasp_input_set(tmp_path)
     (tmp_path / "INCAR").write_text("NSW=2\nIBRION=0\nPOTIM=1\nTEBEG=300\n")

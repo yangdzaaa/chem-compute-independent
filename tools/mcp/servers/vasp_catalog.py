@@ -945,6 +945,10 @@ def output_tools(_handlers) -> list[ToolSpec]:
             input_schema=object_schema(
                 {
                     "workdir": {"type": "string"},
+                    "drift_window_steps": {
+                        "type": "integer", "minimum": 2,
+                        "description": "Fit disjoint OSZICAR windows in ps using INCAR POTIM in fs. Split at step resets and gaps.",
+                    },
                     "slow_growth": {
                         "type": "object",
                         "properties": {
