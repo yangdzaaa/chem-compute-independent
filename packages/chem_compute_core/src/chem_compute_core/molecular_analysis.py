@@ -215,11 +215,21 @@ def vibration_frames(document: dict[str, Any], *, mode_index: int, amplitude_ang
 
 
 def trajectory(document: dict[str, Any], *, coordinate: list[int] | None = None,
+    contact_groups: list[list[int]] | None = None, contact_cutoff_angstrom: float | None = None,
     reference_energy_ev: float | None = None) -> dict[str, Any]:
     from ase import Atoms
 
     data = document["data"]
     frames, energies = data.get("atomcoords", []), data.get("scfenergies", [])
+    if contact_groups is not None or contact_cutoff_angstrom is not None:
+        if (not finite(contact_cutoff_angstrom) or contact_cutoff_angstrom <= 0
+            or not contact_groups or len(contact_groups) != 2
+            or not all(isinstance(group, list) and group for group in contact_groups)):
+            raise ValueError("two_contact_groups_and_positive_cutoff_required")
+        indices = contact_groups[0] + contact_groups[1]
+        if (any(type(i) is not int or not 0 <= i < len(data["atomnos"]) for i in indices)
+            or len(set(indices)) != len(indices)):
+            raise ValueError("distinct_in_range_contact_indices_required")
     if coordinate is not None and (len(coordinate) not in {2, 3, 4} or len(set(coordinate)) != len(coordinate)):
         raise ValueError("coordinate_requires_two_three_or_four_distinct_atom_indices")
     aligned = len(frames) == len(energies)
@@ -244,6 +254,14 @@ def trajectory(document: dict[str, Any], *, coordinate: list[int] | None = None,
         rows.append({"frame_index": index, "coordinates": frame, "energy_ev": energy,
             "relative_energy_ev": energy - reference if energy is not None and reference is not None else None,
             "coordinate": measured, "source_frame": index})
+        if contact_groups:
+            from scipy.spatial import cKDTree
+
+            left, right = contact_groups
+            a, b = (cKDTree(atoms.positions[group]) for group in contact_groups)
+            pairs = a.sparse_distance_matrix(b, contact_cutoff_angstrom, output_type="dict")
+            rows[-1]["contacts"] = [{"atoms": [left[i], right[j]], "distance_angstrom": float(distance)}
+                                    for (i, j), distance in sorted(pairs.items())]
     return {"frames": rows, "atomnos": data.get("atomnos"), "analysis_id": document["analysis_id"],
         "energy_alignment": "one_to_one" if aligned else "unavailable; SCF/geometry counts differ",
         "reference_energy_ev": reference, "coordinate_atoms": coordinate,

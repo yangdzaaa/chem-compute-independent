@@ -33,6 +33,13 @@ ORCA 项目解析按输入核对 OptTS 优化收敛，联合频率任务要求�
 IRC 端点仍需复核。单坐标等距松弛扫描逐点检查编号、优化和能量，其他网格保留为未核验。
 NMR 和 TDDFT 分别检查屏蔽张量和激发能数量，缺失时查看 cclib 读取状态。
 
+`trajectory` 的 `parameters` 可传 `contact_groups=[[0,1],[2,3]]` 和
+`contact_cutoff_angstrom=3.5`，逐帧输出两组间阈值内的原子对及距离。几何接触
+只能用于筛选。ORCA 原文提供的自旋期望值和带打印阈值的 Mayer 键级见
+`tables.printed_electronic`。导出单个候选构型时使用 `export_data`、
+`format="xyz"` 和 `parameters={"frame_index":1}`（从 0 编号），可供 ORCA
+`xyzfile` 读取。省略帧号时导出所有帧。
+
 | 操作 | 语义 |
 |---|---|
 | orbitals | 分 restricted/alpha/beta 能级、占据和 HOMO/LUMO；轨道能隙不作光学带隙 |

@@ -370,6 +370,13 @@ class ProjectAnalysisService:
             data = document.get("data", document)
             stream = io.StringIO()
             frames = data.get("atomcoords", data.get("frames"))
+            parameters = request.get("parameters") or {}
+            if "frame_index" in parameters:
+                index = parameters["frame_index"]
+                if type(index) is not int or not frames or not 0 <= index < len(frames):
+                    raise ValueError("xyz_frame_index_out_of_range")
+                frames = [frames[index]]
+            frames = [frame["coordinates"] if isinstance(frame, dict) else frame for frame in frames]
             write(stream, [Atoms(numbers=data["atomnos"], positions=frame) for frame in frames], format="extxyz")
             return self._binary(request["output_path"], stream.getvalue().encode())
         if format == "cube":
