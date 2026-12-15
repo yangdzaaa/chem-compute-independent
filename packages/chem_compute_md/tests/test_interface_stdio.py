@@ -171,7 +171,14 @@ def test_router(tmp_path):
                 time_range_ps=[0, 3],
                 edges=[0, 0.3, 0.6],
                 trajectory_windows=[
-                    dict(path=paths[0], center=0.2, k=10),
+                    dict(
+                        path=paths[0],
+                        continuations=[paths[1]],
+                        step_interval=100,
+                        expected_last_step=500,
+                        center=0.2,
+                        k=10,
+                    ),
                     dict(path=paths[2], center=0.3, k=10),
                 ],
             )
@@ -186,6 +193,7 @@ def test_router(tmp_path):
                     assert "reused umbrella trajectory" in str(wham.structuredContent)
                 else:
                     assert wham.structuredContent["result"]["probability_mass"] == [1.0, 0.0]
+                    assert wham.structuredContent["result"]["sources"][0]["duplicates_removed"] == 2
             colvar = tmp_path / "COLVAR"
             colvar.write_text("#! FIELDS time d metad.rbias\n0 .5 1\n1 1.5 3\n")
             restart = tmp_path / "restart"

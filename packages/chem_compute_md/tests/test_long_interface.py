@@ -273,6 +273,24 @@ def test_window_pairs(series):
     assert result["sources"][0]["samples"] == 56
     assert sum(result["probability_mass"]) == pytest.approx(1)
     assert result["relative_ci95_kj_mol"][0] == [0, 0]
+    split = windows[0] | dict(
+        path=write("u1.xtc", range(36)), continuations=[write("u2.trr", range(32, 64))]
+    )
+    replay = profile(**(data | dict(trajectory_windows=[split, windows[1]])))
+    assert replay["sources"][0]["duplicates_removed"] == 4
+    assert replay["probability_mass"] == pytest.approx(result["probability_mass"])
+    with pytest.raises(ValueError, match="reused"):
+        profile(
+            **(
+                data
+                | dict(
+                    trajectory_windows=[
+                        split,
+                        windows[1] | dict(continuations=split["continuations"]),
+                    ]
+                )
+            )
+        )
     with pytest.raises(ValueError, match="reused"):
         profile(**(data | dict(trajectory_windows=[windows[0], windows[0]])))
 

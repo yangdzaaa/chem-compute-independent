@@ -100,14 +100,23 @@ def distance_windows(specs, topology, pair, time_range):
     rows = []
     seen = set()
     for spec in specs:
-        path = Path(spec["path"]).resolve()
-        with path.open("rb") as stream:
-            digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        if digest in seen:
-            raise ValueError("reused umbrella trajectory")
-        seen.add(digest)
+        paths = [Path(v).resolve() for v in [spec["path"], *spec.get("continuations", [])]]
+        hashes = []
+        for path in paths:
+            with path.open("rb") as stream:
+                part = hashlib.file_digest(stream, "sha256").hexdigest()
+            if part in seen:
+                raise ValueError("reused umbrella trajectory")
+            seen.add(part)
+            hashes.append(part)
+        digest = (
+            hashes[0] if len(hashes) == 1 else hashlib.sha256("".join(hashes).encode()).hexdigest()
+        )
         points = []
-        for xyz, t, _, box in blocks([path], natoms, 256, None, None, []):
+        history = []
+        for xyz, t, _, box in blocks(
+            paths, natoms, 256, spec.get("step_interval"), spec.get("expected_last_step"), history
+        ):
             keep = (t >= time_range[0]) & (t <= time_range[1])
             if not keep.any():
                 continue
@@ -129,6 +138,8 @@ def distance_windows(specs, topology, pair, time_range):
             dict(
                 **spec,
                 sha256=digest,
+                segment_sha256=hashes,
+                duplicates_removed=sum(row[1] for row in history),
                 samples=len(points),
                 time_range_ps=[points[0][0], points[-1][0]],
                 effective_samples=stats.get("effective_sample_count"),
