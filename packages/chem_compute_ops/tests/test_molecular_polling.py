@@ -47,6 +47,34 @@ def test_poll_40913(poll):
     assert b["progress"] == run(refresh=True)["progress"]
 
 
+def test_writer_during_verified_read(poll, monkeypatch):
+    import hashlib
+
+    from chem_compute_ops.molecular_polling import Parts
+
+    path, run, _ = poll
+    data = b"SCF Done: E(RHF) = -1.0\nNormal termination of Gaussian\n"
+    path.write_bytes(data)
+    spec = dict(parts=[dict(path=path.name, sha256=hashlib.sha256(data).hexdigest())])
+    original = Parts.read
+
+    def interleaved(self, n):
+        chunk = original(self, n)
+        if self.validate:
+            with path.open("ab") as writer:
+                writer.write(b"--Link1--\n")
+        return chunk
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Parts, "read", interleaved)
+        row = run(source=spec)
+        assert row["reason"] == "source_changed_during_analysis_read"
+        assert "energy_hartree" not in row
+    assert run(source=spec)["reason"] == "part_digest_mismatch"
+    path.write_bytes(data)
+    assert run(source=spec)["energy_hartree"] == -1
+
+
 @pytest.mark.parametrize(
     "engine,head,step,end,restart",
     [
