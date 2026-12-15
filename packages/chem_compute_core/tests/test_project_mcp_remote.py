@@ -1882,7 +1882,7 @@ def test_remote_slurm_queue_applies_user_filter_on_remote_command(
 
     assert payload["status"] == "no_jobs"
     assert payload["query"]["raw_match_count"] == 0
-    assert calls == ["squeue -u 'yangz' -h -o '%i|%P|%j|%u|%T|%M|%D|%R|%Z'"]
+    assert calls == ["squeue -u 'yangz' -h -o '%i|%P|%j|%u|%T|%M|%D|%R|%Z|%E'"]
 
 
 def test_remote_slurm_queue_rejects_invalid_user_before_transport(monkeypatch: Any) -> None:

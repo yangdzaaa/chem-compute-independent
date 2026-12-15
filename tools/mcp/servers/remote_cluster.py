@@ -88,7 +88,11 @@ def remote_slurm_queue(arguments: JsonDict) -> JsonDict:
         }
     states = {str(state).upper() for state in arguments.get("states") or []}
     user_filter = f"-u {quote_linux(user)} " if user else ""
-    command = f"squeue {user_filter}-h -o '%i|%P|%j|%u|%T|%M|%D|%R|%Z'"
+    expected = dict(arguments.get("expected_jobs") or {})
+    if any(not re.fullmatch(r"\d+(?:[_+]\d+)?", key) for key in expected):
+        return {"status": "BLOCK", "blockers": ["invalid_expected_job_id"], "jobs": []}
+    fields = "'%i|%P|%j|%u|%T|%M|%D|%R|%Z|%E'"
+    command = f"squeue {user_filter}-h -o {fields}"
     stdout, execution = remote_text_or_fixture(
         arguments,
         command,
@@ -98,6 +102,21 @@ def remote_slurm_queue(arguments: JsonDict) -> JsonDict:
     )
     raw_lines = [line for line in stdout.splitlines() if line.strip()]
     jobs, parse_failures = parse_squeue_rows_with_diagnostics(stdout)
+    rechecks = []
+    unseen = sorted(expected.keys() - {j["job_id"] for j in jobs})
+    if arguments.get("fixture_stdout") is None and execution.get("status") == "completed":
+        for offset in range(0, len(unseen), 128):
+            batch = unseen[offset:offset + 128]
+            extra, receipt = remote_text_or_fixture(
+                arguments, f"squeue {user_filter}--jobs={','.join(batch)} -h -o {fields}",
+                tool_id="squeue", side_effect_level="P3_remote_probe", preserve_stdout=True,
+            )
+            rechecks.append(receipt)
+            if receipt.get("status") != "completed":
+                break
+            added, errors = parse_squeue_rows_with_diagnostics(extra)
+            jobs.extend(j for j in added if j["job_id"] in batch)
+            parse_failures.extend(errors)
     raw_scheduler_stdout = arguments.get("scheduler_stdout")
     scheduler_jobs = (
         parse_squeue_rows(str(raw_scheduler_stdout))
@@ -134,6 +153,12 @@ def remote_slurm_queue(arguments: JsonDict) -> JsonDict:
         ]
     if states:
         jobs = [job for job in jobs if str(job.get("state", "")).upper() in states]
+    seen = {j["job_id"]: j["workdir"] for j in jobs}
+    missing = sorted(expected.keys() - seen.keys())
+    mismatched = sorted(key for key in expected.keys() & seen.keys() if expected[key] != seen[key])
+    incomplete = bool(missing or mismatched or len(seen) != len(jobs) or (
+        scheduler_match_count is not None and int(scheduler_match_count) != len(jobs)
+    ))
     execution_ok = execution.get("status") in {"fixture", "completed"}
     truncated = bool(execution.get("stdout_truncated"))
     if truncated:
@@ -142,6 +167,8 @@ def remote_slurm_queue(arguments: JsonDict) -> JsonDict:
         status = classify_queue_transport_status(execution)
     elif scheduler_match_count is not None and int(scheduler_match_count) > 0 and not jobs:
         status = "scheduler_mismatch"
+    elif incomplete:
+        status = "partial"
     elif raw_lines and parsed_job_count == 0:
         status = "parse_empty"
     elif parse_failures:
@@ -156,7 +183,10 @@ def remote_slurm_queue(arguments: JsonDict) -> JsonDict:
         status = "ok"
     return {
         "status": status,
-        "completeness": "partial" if truncated or parse_failures else (
+        "missing_job_ids": missing,
+        "workdir_mismatch_job_ids": mismatched,
+        "rechecks": rechecks,
+        "completeness": "partial" if truncated or parse_failures or incomplete else (
             "complete" if execution_ok and status != "scheduler_mismatch" else "unknown"
         ),
         "target": optional_string(arguments.get("target")) or REMOTE_DEFAULT_TARGET,
@@ -779,10 +809,16 @@ def parse_squeue_rows_with_diagnostics(stdout: str) -> tuple[list[JsonDict], lis
         if not line.strip():
             continue
         parts = line.split("|")
-        if len(parts) < len(keys):
+        if len(parts) not in {len(keys), len(keys) + 1} or not parts[0].strip():
             parse_failures.append(line)
             continue
         row = {key: parts[index].strip() for index, key in enumerate(keys)}
+        dependency = parts[9].strip() if len(parts) == 10 else None
+        row["dependency"] = dependency
+        row["dependency_status"] = (
+            "unknown" if dependency is None else
+            "none" if dependency.lower() in {"", "(null)", "none"} else "present"
+        )
         jobs.append(row)
     return jobs, parse_failures
 

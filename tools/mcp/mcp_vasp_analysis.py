@@ -281,6 +281,7 @@ def _analyze_remote_vasp_outputs(*, arguments, project_root, task_id, workdir, b
 
     collect_arguments: JsonDict = {
         "backend": normalized_backend,
+        **({"remote_root": arguments["remote_root"]} if arguments.get("remote_root") else {}),
         "target": optional_string(arguments.get("target")),
         "remote_workdir": remote_workdir,
         "local_dir": str(local_dir),
@@ -372,6 +373,7 @@ def _collect_and_parse_remote_vasp_outputs(*, arguments, project_root, task_id, 
                 "arguments": {
                     "target": optional_string(arguments.get("target")),
                     "remote_path": posixpath.join(remote_workdir, name),
+                    **({"remote_root": arguments["remote_root"]} if arguments.get("remote_root") else {}),
                     "local_path": str(local_dir / name),
                     "allowed_local_root": str(local_dir),
                 },

@@ -1,14 +1,72 @@
 """Remote command and transfer tool declarations with explicit host bindings."""
 from __future__ import annotations
 
+import posixpath
+from dataclasses import replace
 from typing import Any
 
 from chem_compute_core.monitor_snapshot import MonitorSnapshotReceipt
-from chem_mcp_shared import ToolSpec
+from chem_mcp_shared import ToolSpec, remote_project_root_for_target, remote_read_path_blocker
 from cluster_jobsub import JOBSUB_TOOL_PROPERTIES, remote_jobsub
 from mcp_schemas import gaussian_submit_resources_schema as gaussian_submit_resources_schema
 from mcp_schemas import object_schema as object_schema
 from servers.remote_monitor_snapshot import MONITOR_MAX_JOB_IDS, MONITOR_MAX_WORKDIRS
+
+ROOT_FIELDS = {
+    "remote_run_command": "workdir",
+    "remote_run_shell": "workdir",
+    "remote_run_with_modules": "workdir",
+    "remote_scheduler": "workdir",
+    "remote_checksum": "path",
+    "remote_transfer_get": "remote_path",
+    "remote_transfer_put": "remote_path",
+    "remote_collect_vasp_artifacts": "remote_workdir",
+    "remote_collect_gaussian_outputs": "remote_workdir",
+    "remote_jobsub": "workdir",
+    "remote_pack": "remote_workdir",
+}
+
+
+def scoped_remote_tool(spec: ToolSpec) -> ToolSpec:
+    field = ROOT_FIELDS.get(spec.name)
+    if not field:
+        return spec
+    properties = dict(spec.input_schema["properties"])
+    properties["remote_root"] = {
+        "type": "string", "minLength": 1,
+        "description": "Absolute authorized project directory within the configured target scope.",
+    }
+
+    def scoped(arguments):
+        if arguments.get("backend") == "local" or arguments.get("location") == "local":
+            return spec.handler(arguments)
+        configured, error = remote_project_root_for_target(arguments.get("target"))
+        explicit = arguments.get("remote_root")
+        root = explicit if explicit is not None else configured
+        path = arguments.get(field)
+        if root is None and error != "remote_project_roots_invalid":
+            # Lease-bound collectors and host-only probes resolve their own scope.
+            return spec.handler(arguments)
+        if not error and (
+            not isinstance(root, str) or not root.startswith("/") or root.startswith("//")
+            or posixpath.normpath(root) == "/" or root.strip() != root
+            or ".." in root.split("/") or "\x00" in root
+        ):
+            error = "invalid_remote_root"
+        if not error and configured:
+            error = remote_read_path_blocker(root, remote_root=configured)
+        if not error and path:
+            error = remote_read_path_blocker(path, remote_root=root)
+        if error:
+            return {
+                "status": "BLOCK", "failure_class": "remote_path_policy",
+                "blockers": [error], "field": field, "side_effects_executed": False,
+                "next_step": f"Pass target and authorized absolute remote_root containing {field}.",
+                "can_promote_to_success": False,
+            }
+        return spec.handler({**arguments, "remote_root": posixpath.normpath(root)})
+
+    return replace(spec, handler=scoped, input_schema={**spec.input_schema, "properties": properties})
 
 
 def remote_cluster_tools(_handlers: dict[str, Any]) -> list[ToolSpec]:
@@ -18,7 +76,7 @@ def remote_cluster_tools(_handlers: dict[str, Any]) -> list[ToolSpec]:
         *gaussian_execution_tools(_handlers),
         *engine_collection_tools(_handlers),
     ]
-    return _handlers['remote_cluster_backend_contract'](specs)
+    return _handlers['remote_cluster_backend_contract']([scoped_remote_tool(s) for s in specs])
 
 
 def cluster_and_command_tools(_handlers) -> list[ToolSpec]:
@@ -138,6 +196,10 @@ def scheduler_observation_tools(_handlers) -> list[ToolSpec]:
                     "fixture_stdout": {"type": "string"},
                     "scheduler_stdout": {"type": "string"},
                     "scheduler_match_count": {"type": "integer", "minimum": 0},
+                    "expected_jobs": {
+                        "type": "object", "additionalProperties": {"type": "string"},
+                        "description": "Job ID to exact workdir. Recheck missing IDs once in chunks.",
+                    },
                 },
             ),
             handler=_handlers['remote_cluster_tool_handler']("remote_slurm_queue"),
@@ -729,7 +791,7 @@ def engine_collection_tools(_handlers) -> list[ToolSpec]:
 
 
 def remote_transfer_tools(_handlers: dict[str, Any]) -> list[ToolSpec]:
-    return [
+    specs = [
         ToolSpec(
             name="remote_transfer_profile",
             description="Return available local transfer commands and the default remote target.",
@@ -976,3 +1038,4 @@ def remote_transfer_tools(_handlers: dict[str, Any]) -> list[ToolSpec]:
             handler=_handlers['remote_gaussian_hash_check'],
         ),
     ]
+    return [scoped_remote_tool(s) for s in specs]

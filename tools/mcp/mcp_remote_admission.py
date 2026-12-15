@@ -136,6 +136,7 @@ def admit_remote_mutation(
         blocked = {
             "status": "BLOCK",
             "failure_class": "remote_namespace_required",
+            "next_step": "Supply the authorized absolute remote_root and a workdir or remote path under it.",
             "blockers": sorted(set(namespace_blockers)),
             "action": action,
             "remote_paths": namespace_paths,
@@ -258,7 +259,20 @@ def remote_generic_probe_admission_block(
     *, workdir: str | None, argv: list[str], remote_root: str | None = None
 ) -> JsonDict | None:
     if not remote_generic_probe_argv_allowed(argv):
-        return remote_generic_probe_policy_denial()
+        denial = remote_generic_probe_policy_denial()
+        if argv:
+            route = {
+                "squeue": ("remote_slurm_queue", ["target", "user"]),
+                "sinfo": ("remote_node_status", ["target"]),
+                "tail": ("remote_tail_file", ["target", "remote_root", "path"]),
+                "sha256sum": ("remote_checksum", ["target", "remote_root", "location", "path"]),
+            }.get(argv[0])
+            if not route and argv[0] in {"scontrol", "sacct", "sstat"}:
+                route = ("remote_scheduler", ["target", "scheduler_command", "args"])
+            if route:
+                denial["recommended_tool"], denial["parameters"] = route
+                denial["server"] = "remote-transfer" if argv[0] == "sha256sum" else "remote-cluster"
+        return denial
     if workdir:
         path_blocker = remote_read_path_blocker(
             workdir,
