@@ -39,7 +39,7 @@ def capabilities(executable: str | None = None) -> dict[str, Any]:
         "multiwfn_executable_not_configured" if not executable else
         "multiwfn_executable_missing" if not path or not path.is_file() else
         "multiwfn_executable_not_executable")
-    return {"backend": "Multiwfn", "adapter_version": "ester-studio.multiwfn.v2.2.3",
+    return {"backend": "Multiwfn", "adapter_version": "ester-studio.multiwfn.v2.2.3", "result_schema": "molecular.native.v1",
         "configured": available, "executable": str(path.absolute()) if path else None,
         "path_candidate": candidate, "configuration_error": reason,
         "configuration_variable": "CHEM_COMPUTE_MULTIWFN_EXECUTABLE", "families": FAMILIES,
@@ -60,7 +60,10 @@ def backend_identity(executable: str | None = None) -> dict[str, Any]:
     path = Path(configured["executable"])
     with path.open("rb") as stream:
         configured["binary_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
-    settings = path.parent / "settings.ini"
+    settings = path.resolve().parent / "settings.ini"
+    directory = os.environ.get("Multiwfnpath")  # noqa: SIM112 - native case-sensitive name
+    if not settings.exists() and directory:
+        settings = Path(directory) / "settings.ini"
     configured["settings_sha256"] = hashlib.sha256(settings.read_bytes()).hexdigest() if settings.is_file() else None
     return configured
 
@@ -170,7 +173,8 @@ def run(request: dict[str, Any], *, workspace: Path, executable: str | None = No
         closed = getattr(importlib.import_module("chem_compute_core._ester." + module_name), name)(str(workspace))
         try:
             closed.handle({**opened, **request.get("companions", {}), "command": "open"})
-            result = closed.handle({"command": "run", "request": {**parameters, "stamp": stamp}})
+            payload = {**parameters, "stamp": stamp}
+            result = closed.handle({**(payload if family=="reactivity" else {"request": payload}), "command": "run"})
             result = _jsonable(result)
             retain_outputs()
         finally:
@@ -197,6 +201,7 @@ def run(request: dict[str, Any], *, workspace: Path, executable: str | None = No
             closed.close()
         closed = None
     return {"status": "analyzed", "analysis_id": analysis_id, "backend": configured,
+        "schema_version": "molecular.native.v1", "family":family, "source_sha256":source.get("sourceRevision"),
         "result": _jsonable(result), "native_artifact_paths": [str(path) for path in artifact_paths],
         "binary_sha256": binary_sha256, "settings_sha256": settings_sha256,
         "scientific_qualification_passed": False}

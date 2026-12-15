@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+from contextlib import contextmanager
 from pathlib import Path
 
 from chem_compute_core.molecular_analysis import identity
@@ -11,8 +12,76 @@ from .project_field_store import ProjectFieldStore
 
 
 def stamp(stream):
+    if isinstance(stream, Parts):
+        return stream.signature
     s = os.fstat(stream.fileno())
     return [s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns]
+
+
+class Parts:
+    """Ordered, separately sealed files. Never trust a digest until read and checked."""
+
+    def __init__(self, files, parts):
+        self.files = files
+        self.position = 0
+        self.rows = []
+        self.hash = hashlib.sha256()
+        size = 0
+        for part in parts:
+            with files.open_binary(part["path"]) as src:
+                stat = stamp(src)
+            if not stat[2]:
+                raise ValueError("empty_log_part")
+            self.rows.append([part["path"], part["sha256"], stat, size])
+            size += stat[2]
+        self.signature = ["parts", 1, size, self.rows]
+        self.validate = True
+
+    def tell(self):
+        return self.position
+
+    def seek(self, position):
+        self.position = position
+
+    def read(self, n):
+        data = bytearray()
+        end = self.position + n
+        for path, digest, stat, start in self.rows:
+            if self.position >= start + stat[2]:
+                continue
+            length = min(end, start + stat[2]) - self.position
+            with self.files.open_binary(path) as src:
+                src.seek(self.position - start)
+                block = src.read(length)
+                if len(block) != length or stamp(src) != stat:
+                    raise ValueError("source_changed_during_analysis_read")
+            self.position += length
+            data.extend(block)
+            if self.validate:
+                self.hash.update(block)
+                if self.position == start + stat[2]:
+                    if self.hash.hexdigest() != digest:
+                        raise ValueError("part_digest_mismatch")
+                    self.hash = hashlib.sha256()
+            if self.position == end:
+                break
+        return bytes(data)
+
+
+@contextmanager
+def opened(files, spec):
+    if "parts" in spec:
+        parts = spec["parts"]
+        if (
+            not parts
+            or spec["path"] != parts[0]["path"]
+            or len({p["path"] for p in parts}) != len(parts)
+        ):
+            raise ValueError("ordered_unique_parts_starting_at_path_required")
+        yield Parts(files, parts)
+    else:
+        with files.open_binary(spec["path"]) as stream:
+            yield stream
 
 
 def snapshot(files, cache, reader, version, spec, refresh):
@@ -33,7 +102,7 @@ def snapshot(files, cache, reader, version, spec, refresh):
             pass
         except (ValueError, KeyError, TypeError, RecursionError):
             mode = "damaged_cache"
-    with files.open_binary(path) as stream:
+    with opened(files, spec) as stream:
         before = stamp(stream)
         size = before[2]
         io = dict(read_bytes=0, parsed_bytes=0, final_review_bytes=0)
@@ -46,7 +115,15 @@ def snapshot(files, cache, reader, version, spec, refresh):
             state = {}
             previous = old.get("stamp")
             if previous:
-                if previous[:2] != before[:2]:
+                if isinstance(stream, Parts) and previous[:2] == before[:2]:
+                    if stream.rows[: len(previous[3])] == previous[3]:
+                        state = old["state"]
+                        stream.seek(previous[2])
+                        mode = "append"
+                        io["verified_prefix_bytes"] = previous[2]
+                    else:
+                        mode = "parts_changed"
+                elif previous[:2] != before[:2]:
                     mode = "replacement"
                 elif previous[2] > size:
                     mode = "truncated"
@@ -93,6 +170,11 @@ def snapshot(files, cache, reader, version, spec, refresh):
                 scientifically_qualified=False,
             )
             selected = spec.get("segment_index")
+            if isinstance(stream, Parts):
+                stream.validate = False
+                row.pop("sha256")
+                row["parts"] = spec["parts"]
+                row["manifest_sha256"] = identity(spec["parts"])
             try:
                 if selected is not None and (
                     type(selected) is not int or not 0 <= selected <= p["segment"]
@@ -102,6 +184,8 @@ def snapshot(files, cache, reader, version, spec, refresh):
                     raise ValueError("text_output_required")
                 stop = size
                 if selected is None or selected == p["segment"]:
+                    if p.get("scan_failure"):
+                        raise ValueError("optimization_or_scan_failed")
                     if pending.strip():
                         raise ValueError("partial_line_pending")
                     if p["termination"] != "normal":
@@ -127,7 +211,7 @@ def snapshot(files, cache, reader, version, spec, refresh):
                 row.update(result, status="available")
             except (ValueError, IndexError, OverflowError) as exc:
                 row["reason"] = str(exc)
-        with files.open_binary(path) as current:
+        with opened(files, spec) as current:
             if stamp(stream) != before or stamp(current) != before:
                 raise ValueError("source_changed_during_analysis_read")
     if mode != "unchanged":

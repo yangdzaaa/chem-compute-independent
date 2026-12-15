@@ -31,6 +31,166 @@ def molecular_sheets(book, document):
                     cell.number_format = "0.00000000"
         sheet.auto_filter.ref = sheet.dimensions
 
+    if document.get("schema_version") == "molecular.crosscheck.v1":
+        rows = document["rows"]
+        table(
+            "Sources",
+            ["case", "path", "sha256", "status", "reason", "parameters"],
+            ({**r, "parameters": document["parameters"]["sources"][r["case"]]} for r in rows),
+        )
+        table(
+            "Checks",
+            [
+                "case",
+                "family",
+                "status",
+                "reason",
+                "method",
+                "total_e",
+                "norms",
+                "grid_points",
+                "mapping",
+                "unit",
+                "analysis_id",
+                "artifacts",
+            ],
+            ({"case": r["case"], **c} for r in rows for c in r.get("checks", [])),
+        )
+        table(
+            "Charges",
+            ["case", "sourceIndex", "element", "value_e"],
+            (
+                {"case": r["case"], **a, "value_e": a["value"]}
+                for r in rows
+                for c in r.get("checks", [])
+                for a in c.get("atoms", [])
+            ),
+        )
+        return
+    if document.get("schema_version") == "molecular.spectra.v1":
+        rows = document["rows"]
+        table(
+            "Spectra",
+            [
+                "case",
+                "kind",
+                "status",
+                "reason",
+                "engine",
+                "path",
+                "sha256",
+                "segment",
+                "route",
+                "reader",
+                "x_unit",
+                "y_unit",
+                "fwhm_unit",
+                "normalization_divisor",
+                "parameters",
+                "request",
+                "omitted",
+                "processing_id",
+            ],
+            rows,
+        )
+        for title, key, cols in [
+            (
+                "Sticks",
+                "sticks",
+                [
+                    "index",
+                    "x",
+                    "weight",
+                    "mode_index",
+                    "frequency_cm1",
+                    "root",
+                    "energy_ev",
+                    "wavelength_nm",
+                    "symmetry",
+                    "configuration",
+                    "previous_candidate_root",
+                    "previous_case",
+                    "atom_index",
+                    "element",
+                    "shielding_ppm",
+                    "reference_ppm",
+                    "g_iso",
+                    "microwave_ghz",
+                    "model",
+                ],
+            ),
+            ("Curves", "points", ["x", "y"]),
+        ]:
+            table(
+                title,
+                ["case", *cols],
+                ({"case": r["case"], **v} for r in rows for v in r.get(key, [])),
+            )
+        return
+    if document.get("schema_version") == "molecular.native.v1":
+        data = document["result"]
+        table(
+            "Native",
+            [
+                "family",
+                "source_sha256",
+                "analysis_id",
+                "binary_sha256",
+                "settings_sha256",
+                "scientific_qualification_passed",
+            ],
+            [document],
+        )
+        table("Artifacts", ["path", "sha256", "bytes"], document.get("artifacts", []))
+        if document["family"] == "wavefunction" and "bonds" in data:
+            table(
+                "Bonds",
+                ["sourceIndex1", "sourceIndex2", "value", "unit", "method"],
+                ({**b, "unit": data["unit"], "method": data["method"]} for b in data["bonds"]),
+            )
+        elif document["family"] == "wavefunction" and "atoms" in data:
+            table(
+                "Charges",
+                ["sourceIndex", "element", "value", "unit", "method"],
+                ({**a, "unit": data["unit"], "method": data["method"]} for a in data["atoms"]),
+            )
+        elif document["family"] == "orbitals":
+            table(
+                "Orbitals",
+                ["id", "spin", "occupation", "energyHartree", "grid"],
+                ({**o["orbital"], "grid": o["grid"]} for o in data),
+            )
+        elif document["family"] == "reactivity":
+            table(
+                "Fukui",
+                ["sourceIndex", "element", "fPlus", "fMinus", "fZero", "dual"],
+                data["atoms"],
+            )
+            table(
+                "Approximation", ["approximation", "partition", "capabilities", "notices"], [data]
+            )
+        elif document["family"] == "surface":
+            table(
+                "Extrema",
+                [
+                    "function",
+                    "regionId",
+                    "type",
+                    "value",
+                    "valueUnit",
+                    "x",
+                    "y",
+                    "z",
+                    "coordinateUnit",
+                ],
+                (
+                    {**r, **dict(zip(("x", "y", "z"), r["position"], strict=True))}
+                    for r in data["extrema"]
+                ),
+            )
+        elif document["family"] == "interaction":
+            table("Fields", ["method", "quality", "fragments", "integrals"], [data])
+        return
     if "points" in document and "processing_id" in document:
         table("Spectrum", ["x", "y"], document["points"])
         table("Sticks", ["index", "x", "weight", "frequency_cm1", "energy_ev"], document["sticks"])
@@ -65,6 +225,7 @@ def molecular_sheets(book, document):
                 "reason",
                 "sha256",
                 "reader",
+                "manifest_sha256",
             ],
             document["rows"],
         )
@@ -81,6 +242,9 @@ def molecular_sheets(book, document):
                 "imaginary_count",
                 "scan_energy_count",
                 "scan_point",
+                "scan_failure",
+                "scan_expected",
+                "scan_completed_count",
                 "irc_forward_point",
                 "irc_reverse_point",
                 "irc_point",
@@ -182,6 +346,12 @@ def molecular_sheets(book, document):
             "ph",
             "reference_ph",
             "delta_delta_g_ev",
+            "reference_mode",
+            "reference",
+            "cycle_delta_g_ev",
+            "electrons",
+            "protons",
+            "analysis_ids",
             "reason",
         ],
         document["reactions"],
@@ -209,6 +379,11 @@ def molecular_sheets(book, document):
             "qh_shift_hartree",
             "bsse_hartree",
             "imaginary_cm1",
+            "energy_scope",
+            "layer_model",
+            "single_point",
+            "single_point_rmsd_angstrom",
+            "electronic_shift_hartree",
             "path",
             "segment_index",
             "sha256",

@@ -20,6 +20,7 @@ def poll(application):
             ProjectFileStore(root, evidence, durable_store=app.durable_store), readers=readers
         )
         spec = dict(path="run.log", engine=engine, level="SCF" if engine == "gaussian" else "FINAL")
+        spec.update(opts.pop("source", {}))
         if "segment_index" in opts:
             spec["segment_index"] = opts.pop("segment_index")
         req = dict(operation="output_summaries", parameters=dict(sources=[spec], **opts))
@@ -44,6 +45,34 @@ def test_poll_40913(poll):
     assert b["progress"]["frequency_count"] == 3
     assert b["energy_hartree"] == -1
     assert b["progress"] == run(refresh=True)["progress"]
+
+
+def test_writer_during_verified_read(poll, monkeypatch):
+    import hashlib
+
+    from chem_compute_ops.molecular_polling import Parts
+
+    path, run, _ = poll
+    data = b"SCF Done: E(RHF) = -1.0\nNormal termination of Gaussian\n"
+    path.write_bytes(data)
+    spec = dict(parts=[dict(path=path.name, sha256=hashlib.sha256(data).hexdigest())])
+    original = Parts.read
+
+    def interleaved(self, n):
+        chunk = original(self, n)
+        if self.validate:
+            with path.open("ab") as writer:
+                writer.write(b"--Link1--\n")
+        return chunk
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Parts, "read", interleaved)
+        row = run(source=spec)
+        assert row["reason"] == "source_changed_during_analysis_read"
+        assert "energy_hartree" not in row
+    assert run(source=spec)["reason"] == "part_digest_mismatch"
+    path.write_bytes(data)
+    assert run(source=spec)["energy_hartree"] == -1
 
 
 @pytest.mark.parametrize(
@@ -98,6 +127,32 @@ def test_verified_replay(poll, engine, head, step, end, restart):
     for item in (evidence / "molecular-summaries").rglob("*.json"):
         item.write_text('{"bad":1}')
     check("damaged_cache")
+
+
+def test_sealed_chunks(poll):
+    import hashlib
+
+    path, run, _ = poll
+    path.write_bytes(b"abc\n" * 250000 + b"SCF Done: E(RHF) = -")
+
+    def part(f):
+        return {"path": f.name, "sha256": hashlib.sha256(f.read_bytes()).hexdigest()}
+
+    parts = [part(path)]
+
+    def read(**kw):
+        return run(source=dict(parts=parts), **kw)
+
+    assert read()["io"]["read_bytes"] == path.stat().st_size
+    tail = path.with_name("tail")
+    tail.write_bytes(b"2.0\n")
+    parts.append(part(tail))
+    r = read()
+    assert r["io"]["read_bytes"] == 4
+    assert r["progress"] == read(refresh=True)["progress"]
+    with path.open("r+b") as f:
+        f.write(b"d")
+    assert read()["reason"] == "part_digest_mismatch"
 
 
 def test_sealed_review_reused(poll):

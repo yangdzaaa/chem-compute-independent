@@ -5,10 +5,11 @@ import re
 
 from ase.data import atomic_numbers
 
-from .results import printed_vibrations
+from .results import printed_vibrations, without_credits
 
 
 def endpoint_record(segment, role):
+    segment = without_credits(segment)
     if not re.search(r"\*+\s*ORCA TERMINATED NORMALLY\s*\*+", segment) or re.search(
         r"error termination|NOT CONVERGED|QMMM|QM/MM", segment, re.I
     ):
@@ -36,6 +37,13 @@ def endpoint_record(segment, role):
             raise ValueError(role + "_empty_cartesian_frame")
         frames.append((nums, xyz))
     record = {"frames": frames, "state": state}
+    if role == "single_point":
+        if not frames or "THE OPTIMIZATION HAS CONVERGED" in segment:
+            raise ValueError("independent_molecular_single_point_required")
+        return {
+            **record,
+            "route": " ".join(re.findall(r"(?m)^[ \t]*(?:\|\s*\d+>\s*)?!.*$", segment)),
+        }
     directions = {
         s.lower().replace("backward", "reverse")
         for s in re.findall(

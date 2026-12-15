@@ -66,6 +66,55 @@ def batch(root, engine):
 
 
 @pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_composite_barrier(application, engine):
+    app, _, root, evidence = application
+    reader = importlib.import_module("chem_compute_" + engine + ".scientific_reader")
+    service = ProjectAnalysisService(
+        ProjectFileStore(root, evidence, durable_store=app.durable_store),
+        readers={engine: (reader.VERSION, reader.read_scientific)},
+    )
+    args = batch(root, engine)
+    p = args["parameters"]
+    p["single_point_model"] = dict(
+        method="MP2", basis="def2-TZVP", environment="gas", max_rmsd_angstrom=0.0001
+    )
+    for species in p["species"].values():
+        for conf in species["conformers"]:
+            text = (
+                (root / conf["path"])
+                .read_text()
+                .replace("HF", "MP2")
+                .replace("def2-SVP", "def2-TZVP")
+            )
+            value = "-112.8" if conf["path"] == "ts.out" else "-112.7"
+            if engine == "gaussian":
+                text = (
+                    text.split("Optimization completed")[0]
+                    + f"EUMP2 = {value}\nNormal termination of Gaussian\n"
+                )
+            else:
+                text = (
+                    text.split("THE OPTIMIZATION")[0]
+                    + f"FINAL SINGLE POINT ENERGY {value}\n****ORCA TERMINATED NORMALLY****\n"
+                )
+            name = "sp-" + conf["path"]
+            (root / name).write_text(text)
+            conf["single_point"] = dict(path=name)
+    result = service.execute(args)["result"]
+    assert result["status"] == "complete", result["conformers"]
+    assert result["conformers"][-1]["electronic_shift_hartree"] == pytest.approx(-0.3)
+    ts = root / "sp-ts.out"
+    original = ts.read_text()
+    for bad in [
+        original.replace("MP2", "HF"),
+        original.replace("1.4", "1.8"),
+        original.replace("def2-TZVP", "def2-SVP"),
+    ]:
+        ts.write_text(bad)
+        assert service.execute(args)["result"]["reactions"][0]["status"] == "blocked"
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
 def test_molecular_batch(application, engine):
     app, _, root, evidence = application
     reader = importlib.import_module("chem_compute_" + engine + ".scientific_reader")
@@ -77,6 +126,39 @@ def test_molecular_batch(application, engine):
     result = service.execute(args)["result"]
     assert result["status"] == "complete", result["conformers"]
     assert result["parse_count"] == 6
+    if engine == "gaussian":
+        import copy
+
+        layered = copy.deepcopy(args)
+        model = "oniom(HF/def2-SVP:UFF)"
+        layered["parameters"].update(energy_scope="oniom", layer_model=model)
+        layers = """ONIOM: gridpoint 1 method: low system: model energy: -2.0
+ONIOM: gridpoint 2 method: high system: model energy: -3.0
+ONIOM: gridpoint 3 method: low system: real energy: -111.5
+ONIOM: extrapolated energy = -112.5
+"""
+        for f in root.glob("*.out"):
+            text = (
+                f.read_text()
+                .replace("HF/def2-SVP", model)
+                .replace("SCF Done:", layers + "SCF Done:")
+            )
+            if "Free Energies=" in text:
+                g = float(text.split("Free Energies=")[1].split()[0])
+                text = text.replace(
+                    "Temperature",
+                    f"Thermal correction to Gibbs Free Energy= {g + 112.5:.6f}\nTemperature",
+                )
+            (root / ("layer-" + f.name)).write_text(text)
+        for species in layered["parameters"]["species"].values():
+            for conf in species["conformers"]:
+                conf["path"] = "layer-" + conf["path"]
+                for s in conf.get("irc", {}).get("sources", {}).values():
+                    s["path"] = "layer-" + s["path"]
+        res = service.execute(layered)["result"]
+        assert res["status"] == "complete", res["conformers"]
+        layered["parameters"]["layer_model"] = "other"
+        assert service.execute(layered)["result"]["status"] != "complete"
     from openpyxl import load_workbook
 
     service.execute(
@@ -92,6 +174,7 @@ def test_molecular_batch(application, engine):
     assert book["Conformers"]["E3"].value == pytest.approx(0.75)
     assert book["Reactions"]["F2"].value == pytest.approx(-22.8184, abs=0.01)
     assert book["IRC"].max_row == 5
+    assert result["conformers"][0]["energy_scope"] == "molecular"
     assert result["conformers"][1]["weight"] == pytest.approx(0.75)
     reaction = result["reactions"][0]
     assert reaction["delta_g_kj_mol"] == pytest.approx(-22.8184, abs=0.01)
@@ -133,14 +216,15 @@ def test_model_and_frequency_failures(application, engine):
     assert result["reactions"][0]["status"] == "blocked"
 
 
-def test_solution_ensemble_reduction(application):
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_solution_ensemble_reduction(application, engine):
     app, _, root, evidence = application
-    reader = importlib.import_module("chem_compute_orca.scientific_reader")
+    reader = importlib.import_module("chem_compute_" + engine + ".scientific_reader")
     service = ProjectAnalysisService(
         ProjectFileStore(root, evidence, durable_store=app.durable_store),
-        readers={"orca": (reader.VERSION, reader.read_scientific)},
+        readers={engine: (reader.VERSION, reader.read_scientific)},
     )
-    args = batch(root, "orca")
+    args = batch(root, engine)
     p = args["parameters"]
     p["environment"] = "CPCM(water)"
     p["species"].pop("ts")
@@ -148,11 +232,17 @@ def test_solution_ensemble_reduction(application):
         spec = p["species"][name]
         spec["conformers"] = spec["conformers"][:1]
         filename = root / (name + ".out")
-        text = filename.read_text().replace("! HF", "! CPCM(water) HF")
+        text = (
+            filename.read_text()
+            .replace("! HF", "! CPCM(water) HF")
+            .replace("#p HF", "#p CPCM(water) HF")
+        )
         filename.write_text(text)
         reduced = name + "-reduced"
         (root / (reduced + ".out")).write_text(
-            text.replace("Charge .... 0", "Charge .... -1").replace("Mult .... 2", "Mult .... 1")
+            text.replace("Charge .... 0", "Charge .... -1")
+            .replace("Mult .... 2", "Mult .... 1")
+            .replace("Charge = 0 Multiplicity = 2", "Charge = -1 Multiplicity = 1")
         )
         p["species"][reduced] = {
             **spec,
@@ -178,6 +268,32 @@ def test_solution_ensemble_reduction(application):
     assert service.execute(args)["result"]["reactions"][0][
         "reduction_potential_v"
     ] == pytest.approx(0.3)
+    ref = dict(
+        label="synthetic",
+        source="analytic fixture",
+        electron_ev_at_zero_v=-4.2,
+        standard_state="1M",
+        temperature_k=298.15,
+        solvent=p["environment"],
+    )
+    p["reactions"].append(
+        dict(
+            label="absolute",
+            exchange=dict(
+                kind="reduction",
+                electrons=1,
+                protons=0,
+                initial="reactant",
+                final="reactant-reduced",
+                reference=ref,
+            ),
+        )
+    )
+    assert service.execute(args)["result"]["reactions"][1][
+        "reduction_potential_v"
+    ] == pytest.approx(-4.2)
+    ref["solvent"] = "other"
+    assert service.execute(args)["result"]["reactions"][1]["status"] == "blocked"
     p["target"] = "1atm"
     assert service.execute(args)["result"]["status"] == "blocked"
 

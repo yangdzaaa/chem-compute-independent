@@ -12,10 +12,10 @@ from chem_compute_core.molecular_analysis import scientific_json
 
 from chem_compute_gaussian.toolkit import parse_gaussian_text
 
-VERSION = "gaussian.scientific-reader.v6"
+VERSION = "gaussian.scientific-reader.v7"
 
 
-def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, irc_role=None, fragment_energy=False, summary_level=None, progress_state=None) -> dict[str, Any]:
+def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, irc_role=None, fragment_energy=False, summary_level=None, progress_state=None, spectral=False) -> dict[str, Any]:
     if progress_state is not None:
         from .log_progress import advance
 
@@ -41,10 +41,16 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
         source = {**parsed["log_scope"], "segment_index": selected,
             "segment_count": len(starts), "start_line": starts[selected] + 1, "end_line": end}
         parser = Gaussian
+    if spectral:
+        if parser is not Gaussian or not parsed["normal_termination"] or parsed["error_termination"]:
+            raise ValueError("complete_gaussian_log_required")
+        return segment, source, {}
     if summary_level is not None:
         if parser is not Gaussian or not parsed["normal_termination"] or parsed["error_termination"]:
             raise ValueError("complete_gaussian_output_required")
         family=parsed["family_evidence"]
+        if family.get("scan_summary") and any(not table["complete"] for table in family["scan_segments"]):
+            raise ValueError("incomplete_scan_summary")
         electronic=parsed["printed_electronic"]
         energies=electronic["correlated_total_hartree"]
         if family.get("counterpoise_detected"):

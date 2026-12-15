@@ -59,7 +59,7 @@ def tools() -> list[ToolSpec]:
                 "formats": {"type": "array", "items": {"type": "string", "enum": ["png", "pdf", "svg"]}},
                 "dpi": {"type": "integer", "minimum": 72, "maximum": 1200},
                 "format": {"type": "string", "enum": ["json", "xlsx", "xyz", "cube", "obj", "ply"]},
-                "family": {"type": "string", "enum": ["orbitals", "wavefunction", "surface", "grid", "interaction", "hirshfeld", "excitation", "reactivity"]},
+                "family": {"type": "string", "enum": ["orbitals", "wavefunction", "surface", "grid", "interaction", "hirshfeld", "excitation", "reactivity","crosscheck"]},
                 "native_operation": {"type": "string"}, "resources": {"type": "object"},
                 "source_descriptor": {"type": "object"}, "companions": {"type": "object"},
                 "analysis_parameters": {"type": "object"},

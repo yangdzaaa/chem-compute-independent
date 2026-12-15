@@ -90,6 +90,16 @@ def test_path(application, engine):
     result = service.execute(args)["result"]
     assert result["status"] == "matched" and result["assignment"]["forward"] == "product"
     assert not result["scientifically_qualified"]
+    joined = request(engine)
+    boundary = "--Link1--\n" if engine == "gaussian" else "JOB NUMBER 2\n"
+    (root / "both.out").write_text(
+        witness(engine, "forward") + boundary + witness(engine, "reverse")
+    )
+    for i, d in enumerate(("forward", "reverse")):
+        joined["parameters"]["sources"][d].update(path="both.out", segment_index=i)
+    assert service.execute(joined)["result"]["status"] == "matched"
+    joined["parameters"]["sources"]["reverse"]["segment_index"] = 0
+    assert service.execute(joined)["result"]["status"] == "blocked"
     for role, old, new in [
         ("forward", "1.85", "1.08"),
         ("forward", "2.8", "5.8"),

@@ -11,7 +11,7 @@ def endpoint_record(segment, role):
     ):
         raise ValueError(role + "_gaussian_termination_invalid")
     states = set(re.findall(r"Charge\s*=\s*(-?\d+)\s+Multiplicity\s*=\s*(\d+)", segment))
-    if len(states) != 1 or re.search(r"ONIOM:|Counterpoise:", segment, re.I):
+    if len(states) != 1 or re.search(r"Counterpoise:|Counterpoise corrected energy", segment, re.I):
         raise ValueError(role + "_ambiguous_state_or_layer")
     headers = list(re.finditer(r"(?im)^[ \t]*(?:Standard|Input) orientation:[ \t]*$", segment))
     frames = []
@@ -35,6 +35,20 @@ def endpoint_record(segment, role):
         frames.append((nums, xyz))
     record = {"frames": frames, "state": list(map(int, states.pop()))}
     evidence = extract_family_evidence(segment)
+    if role == "single_point":
+        if (
+            not frames
+            or evidence.get("counterpoise_detected")
+            or "oniom_gridpoints" in evidence
+            or re.search(r"ONIOM|Optimization completed", segment, re.I)
+        ):
+            raise ValueError("independent_molecular_single_point_required")
+        return {**record, "route": " ".join(re.findall(r"(?m)^\s*#.*$", segment))}
+    if re.search(r"ONIOM:|ONIOM\s*\(", segment, re.I):
+        models = set(re.findall(r"(?im)^\s*#.*?\b(oniom\([^()\n]+\))", segment))
+        if len(models) != 1 or not evidence.get("oniom_layers_complete"):
+            raise ValueError("oniom_model_or_layers_incomplete")
+        record.update(energy_scope="oniom", layer_model=models.pop())
     if role in ("forward", "reverse"):
         points = evidence[f"irc_{role}_point_numbers"]
         marks = list(re.finditer(r"(?i)Point Number\s+(\d+)\s+in\s+(?:FORWARD|REVERSE)", segment))
@@ -80,6 +94,13 @@ def endpoint_record(segment, role):
             freeenergy=one(r"Sum of electronic and thermal Free Energies\s*=\s*([-\d.D+E]+)"),
         )
         energies = re.findall(r"SCF Done:\s+E\([^)]+\)\s*=\s*([-\d.D+E]+)", segment)
+        if record.get("energy_scope") == "oniom":
+            total = evidence["oniom_extrapolated_energy_hartree"]
+            correction = one(r"Thermal correction to Gibbs Free Energy\s*=\s*([-\d.D+E]+)")
+            if abs(total + correction - record["freeenergy"]) > 2e-6:
+                raise ValueError("oniom_gibbs_reference_mismatch")
+            record["electronic"] = total
+            return record
         if not energies or re.search(r"EUMP2|CCSD\(|E\(CORR\)", segment, re.I):
             raise ValueError("gaussian_unambiguous_scf_reference_required")
         record["electronic"] = float(energies[-1].replace("D", "E"))

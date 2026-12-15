@@ -14,7 +14,7 @@ from scipy.special import logsumexp
 from .molecular_analysis import finite, identity
 from .molecular_fragments import Energy, analyze_fragments
 from .molecular_irc import _rmsd, assess_paths
-from .molecular_thermochemistry import EH, entropy_floor, relative_exchange
+from .molecular_thermochemistry import EH, entropy_floor, relative_exchange, reservoir_exchange
 
 KJ = EH * Avogadro / 1000
 ERRORS = (ValueError, TypeError, KeyError, IndexError, OSError, OverflowError)
@@ -176,9 +176,15 @@ def _reaction(row, reaction, species, ensembles, conformers):
 
 def _exchange(row, reaction, p, ensembles, conformers):
     args = dict(reaction["exchange"])
-    names = {k: args.pop(k) for k in ("initial", "final", "reference_initial", "reference_final")}
-    if p["environment"] == "gas" or p["target"] != "1M" or len(set(names.values())) != 4:
-        raise ValueError("four_distinct_solution_ensembles_at_1M_required")
+    absolute = "reference" in args
+    keys = (
+        ("initial", "final")
+        if absolute
+        else ("initial", "final", "reference_initial", "reference_final")
+    )
+    names = {k: args.pop(k) for k in keys}
+    if p["environment"] == "gas" or p["target"] != "1M" or len(set(names.values())) != len(keys):
+        raise ValueError("distinct_solution_ensembles_at_1M_required")
     docs = {}
     for role, name in names.items():
         spec = p["species"][name]
@@ -199,7 +205,20 @@ def _exchange(row, reaction, p, ensembles, conformers):
                 "freeenergy": ensembles[name]["g_hartree"],
             },
         }
-    values = relative_exchange(**docs, **args, solvent=p["environment"], standard_state=p["target"])
+    if absolute:
+        values = reservoir_exchange(
+            docs["initial"]["data"],
+            docs["final"]["data"],
+            **args,
+            solvent=p["environment"],
+            temperature_k=p["temperature_k"],
+        )
+        values["analysis_ids"] = [d["analysis_id"] for d in docs.values()]
+    else:
+        values = relative_exchange(
+            **docs, **args, solvent=p["environment"], standard_state=p["target"]
+        )
+        values["reference_mode"] = "relative"
     row.update(
         values,
         participants=names,
@@ -235,15 +254,38 @@ def reaction_batch(engine, version, p, source, reader):
             snapshots[path] = source(path)
         raw, digest = snapshots[path]
         segment = spec.get("segment_index")
-        kind = role if role in ("forward", "reverse", "counterpoise") else "stationary"
+        kind = (
+            role if role in ("forward", "reverse", "counterpoise", "single_point") else "stationary"
+        )
         key = (digest, segment, kind)
         if key not in cache:
             try:
                 if kind == "counterpoise":
                     rec = reader(path, raw, segment_index=segment, fragment_energy=True)
+                elif kind == "single_point":
+                    model = p["single_point_model"]
+                    if model["environment"] != p["environment"] or model["method"] in (
+                        "FINAL",
+                        "CP",
+                        "SCF",
+                        "ONIOM",
+                    ):
+                        raise ValueError("explicit_correlated_model_same_environment_required")
+                    rec = reader(path, raw, segment_index=segment, irc_role=kind)
+                    _route(rec["route"], model)
+                    rec["energy_hartree"] = reader(
+                        path, raw, segment_index=segment, summary_level=model["method"]
+                    )["energy_hartree"]
                 else:
                     rec = reader(path, raw, segment_index=segment, irc_role=kind)
                     _route(rec["route"], p)
+                    if rec.get("energy_scope", "molecular") != p.get("energy_scope", "molecular"):
+                        raise ValueError("incompatible_energy_scope")
+                    if rec.get("energy_scope") == "oniom" and (
+                        not p.get("layer_model")
+                        or p["layer_model"].lower() != rec["layer_model"].lower()
+                    ):
+                        raise ValueError("oniom_layer_model_mismatch")
                 cache[key] = rec
             except ERRORS as exc:
                 cache[key] = str(exc)
@@ -270,6 +312,11 @@ def reaction_batch(engine, version, p, source, reader):
                 if type(row["degeneracy"]) is not int or row["degeneracy"] < 1:
                     raise ValueError("positive_integer_degeneracy_required")
                 record = read(conf, "stationary")
+                row["energy_scope"] = record.get("energy_scope", "molecular")
+                if row["energy_scope"] == "oniom":
+                    row["layer_model"] = record["layer_model"]
+                    if "fragments" in conf or "counterpoise" in conf:
+                        raise ValueError("layer_and_cp_combination_unsupported")
                 row.update(
                     sha256=record["sha256"], segment_index=record["segment"]["segment_index"]
                 )
@@ -282,6 +329,31 @@ def reaction_batch(engine, version, p, source, reader):
                     read(conf["counterpoise"], "counterpoise") if "counterpoise" in conf else None
                 )
                 _read_energy(row, record, spec, conf, p, shift, engine, summary)
+                if "single_point_model" in p or "single_point" in conf:
+                    if "fragments" in conf or row["energy_scope"] != "molecular":
+                        raise ValueError("composite_requires_uncorrected_molecular_reference")
+                    point = read(conf["single_point"], "single_point")
+                    limit = p["single_point_model"]["max_rmsd_angstrom"]
+                    z, xyz = point["frames"][-1]
+                    if (
+                        z != spec["atomnos"]
+                        or point["state"] != record["state"]
+                        or not np.isfinite(xyz).all()
+                    ):
+                        raise ValueError("single_point_state_or_atoms_mismatch")
+                    distance = _rmsd(z, xyz, record["frames"][-1][1])
+                    if not finite(limit) or limit <= 0 or not finite(distance) or distance > limit:
+                        raise ValueError("single_point_geometry_mismatch")
+                    delta = point["energy_hartree"] - record["electronic"]
+                    row.update(
+                        single_point={
+                            k: point[k]
+                            for k in ("route", "path", "sha256", "segment", "energy_hartree")
+                        },
+                        single_point_rmsd_angstrom=distance,
+                        electronic_shift_hartree=delta,
+                    )
+                    row["g_hartree"] += delta
                 if spec["role"] == "ts":
                     path = assess_paths(conf["irc"], read)
                     row["irc"] = path

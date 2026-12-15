@@ -111,14 +111,28 @@ def spectrum(document: dict[str, Any], *, kind: str, fwhm: float,
     laser_wavelength_nm: float | None = None, temperature_k: float | None = None,
     activity_convention: str | None = None, activity_laser_wavelength_nm: float | None = None,
 ) -> dict[str, Any]:
-    if kind not in {"uv_vis", "raman"} or peak_shape not in {"gaussian", "lorentzian"}:
+    if kind not in {"uv_vis", "raman","ir","nmr","epr"} or peak_shape not in {"gaussian", "lorentzian"}:
         raise ValueError("unsupported_spectrum_kind_or_peak_shape")
     if not finite(fwhm) or fwhm <= 0 or not finite(scale_factor) or scale_factor <= 0:
         raise ValueError("positive_spectrum_width_and_scale_required")
     if type(samples) is not int or not 2 <= samples <= 100001:
         raise ValueError("spectrum_samples_out_of_range")
     data, sticks, omitted = document["data"], [], []
-    if kind == "uv_vis":
+    if kind in {"nmr","epr"}:
+        x_unit="ppm" if kind=="nmr" else "mT"
+        unit="sites/"+x_unit
+        if scale_factor!=1:
+            raise ValueError("magnetic_scaling_unsupported")
+        sticks=[dict(r,index=i,weight=1.0,center=r["x"]) for i,r in enumerate(data["magnetic_lines"])]
+    elif kind=="ir":
+        x_unit,unit="cm^-1","(km/mol)/(cm^-1)"
+        intensities=data.get("vibirs",[])
+        for i,v in enumerate(data.get("vibfreqs",[])):
+            if not finite(v) or v<=0 or i>=len(intensities) or not finite(intensities[i]) or intensities[i]<0:
+                omitted.append({"index":i,"reason":"nonpositive_frequency_or_missing_intensity"})
+                continue
+            sticks.append(dict(index=i,frequency_cm1=v,weight=intensities[i]))
+    elif kind == "uv_vis":
         if axis not in {"eV", "nm"}:
             raise ValueError("absorption_axis_requires_eV_or_nm")
         strengths = data.get("etoscs", [])
@@ -152,7 +166,7 @@ def spectrum(document: dict[str, Any], *, kind: str, fwhm: float,
         unit, x_unit = "relative Stokes intensity/(cm^-1)", "cm^-1"
     if not sticks:
         return {"status": "unavailable", "reason": "no_usable_spectral_data", "omitted": omitted}
-    centers = [row["energy_ev"] if kind == "uv_vis" else row["frequency_cm1"] * scale_factor for row in sticks]
+    centers = [row["center"] if kind in {"nmr","epr"} else row["energy_ev"] if kind == "uv_vis" else row["frequency_cm1"] * scale_factor for row in sticks]
     low, high = min(centers) - 5 * fwhm, max(centers) + 5 * fwhm
     if kind == "uv_vis":
         low = max(min(centers) / 10, low)
@@ -178,7 +192,7 @@ def spectrum(document: dict[str, Any], *, kind: str, fwhm: float,
         "activity_convention": activity_convention, "activity_laser_wavelength_nm": activity_laser_wavelength_nm}
     return {"status": "available", "points": [{"x": float(a), "y": float(b)} for a, b in zip(x, y, strict=True)],
         "sticks": sticks, "omitted": omitted, "x_unit": x_unit, "y_unit": "relative" if normalize else unit,
-        "fwhm_unit": "eV" if kind == "uv_vis" else "cm^-1", "normalization_divisor": divisor,
+        "fwhm_unit": "eV" if kind == "uv_vis" else x_unit, "normalization_divisor": divisor,
         "wavelength_view": "energy-domain ordinate evaluated at hc/lambda; no density Jacobian" if axis == "nm" else None,
         "parameters": parameters, "analysis_id":document["analysis_id"], "processing_id": identity([VERSION, document["analysis_id"], parameters])}
 
