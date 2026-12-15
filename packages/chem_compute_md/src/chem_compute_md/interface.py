@@ -415,61 +415,45 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
     if not paths or stride < 1:
         raise ValueError("require trajectories and positive stride")
     top = md.load_topology(str(topology))
-    joined = None
-    removed = total = 0
-    sources = []
-    for path in paths:
-        if Path(path).suffix.lower() not in {".xtc", ".trr"}:
-            raise ValueError("supply ordered XTC/TRR files")
-        # Read native row vectors and integrator step. Trajectory reconstructs
-        # a canonical cell from lengths and angles, losing arbitrary rotations.
-        with md.open(str(path), "r") as f:
-            count = len(f)
-            if not count:
-                raise ValueError("empty segment")
-            total += count * top.n_atoms
-            if total > 5000000:
-                raise ValueError("analysis exceeds 5 million atom positions")
-            xyz, times, steps, cells = f.read()[:4]
-        if len(times) != count or xyz.shape[1] != top.n_atoms or cells is None:
-            raise ValueError("incomplete frames, invalid periodic cell or atom count mismatch")
-        if np.any(np.diff(times) <= 0):
-            raise ValueError("time reset inside segment")
-        overlap = 0
-        if joined is not None:
-            start = int(np.searchsorted(joined[1], times[0]))
-            overlap = len(joined[1]) - start
-            if any(
-                not np.array_equal(joined[k][start:], v[:overlap])
-                for k, v in ((0, xyz), (1, times), (3, cells))
-            ):
-                raise ValueError("conflicting overlap")
-            if overlap == count:
-                raise ValueError("segment contributes no new frames")
-        removed += overlap
-        sources.append((count - overlap, overlap, str(path)))
-        part = [v[overlap:] for v in (xyz, times, steps, cells)]
-        joined = (
-            part
-            if joined is None
-            else [np.concatenate(pair) for pair in zip(joined, part, strict=True)]
-        )
-    xyz, times, steps, cells = joined
-    start = int(np.searchsorted(times, discard_ps))
-    result = analyze_frames(
-        times_ps=times[start:], boxes_nm=cells[start:], xyz_nm=xyz[start:], stride=stride, **options
+    from chem_compute_md.trajectory_stream import blocks
+
+    history = []
+    reader = blocks(
+        paths,
+        top.n_atoms,
+        options.pop("chunk_frames", 256),
+        options.pop("step_interval", None),
+        options.pop("expected_last_step", None),
+        history,
     )
+    parts = []
+    start = total = 0
+    for batch in reader:
+        skip = int(np.searchsorted(batch[1], discard_ps))
+        start += skip
+        if skip == len(batch[1]):
+            continue
+        total += (len(batch[1]) - skip) * top.n_atoms
+        if total > 5000000:
+            raise ValueError("use density summary for more than 5 million retained atom positions")
+        parts.append(tuple(v[skip:] for v in batch))
+    if not parts:
+        raise ValueError("no frames after discard")
+    xyz, times, steps, cells = [np.concatenate(v) for v in zip(*parts, strict=True)]
+    parts.clear()
+    removed = sum(row[1] for row in history)
+    result = analyze_frames(times_ps=times, boxes_nm=cells, xyz_nm=xyz, stride=stride, **options)
     for snapshot in result.get("snapshots", []):
         index = start + snapshot["frame"] * stride
         local = index
-        for length, overlap, path in sources:
+        for path, overlap, length, _, _ in history:
             if local < length:
                 snapshot.update(source_path=path, source_frame=local + overlap)
                 break
             local -= length
         snapshot.update(
             joined_frame=index,
-            step=int(steps[index]),
+            step=int(steps[index - start]),
             topology=str(topology),
             atom_serials=[a.serial for a in top.atoms],
             atom_names=[a.name for a in top.atoms],

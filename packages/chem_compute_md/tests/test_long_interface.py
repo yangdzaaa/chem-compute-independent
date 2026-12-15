@@ -1,0 +1,71 @@
+import numpy as np
+import pytest
+from chem_compute_md.interface import analyze_segments
+
+
+@pytest.fixture
+def series(tmp_path):
+    md = pytest.importorskip("mdtraj")
+    top = tmp_path / "top.gro"
+    top.write_text(
+        "system\n4\n    1ELE     AU    1   0.000   0.000   0.000\n    2MOL      C    2   0.100   0.100   0.100\n    2MOL      N    3   0.200   0.100   0.100\n    3SOL      O    4   0.200   0.500   0.500\n 2 2 2\n"
+    )
+
+    def write(name, idx, bad=False):
+        path = str(tmp_path / name)
+        ids = np.array(idx)
+        xyz = np.array(
+            [
+                [
+                    [0, 0, 0],
+                    [0.1 * i, 0, 0.2 if i % 4 else 0.55],
+                    [0.1 * i + 0.1, 0, 0.4],
+                    [1, 1, 1],
+                ]
+                for i in idx
+            ],
+            np.float32,
+        )
+        steps = ids * 20
+        if bad:
+            steps[-1] += 20
+        with md.open(path, "w") as stream:
+            stream.write(
+                xyz,
+                time=ids * 0.25,
+                step=steps.astype(np.int32),
+                box=np.tile(2 * np.eye(3), (len(ids), 1, 1)),
+            )
+        return path
+
+    args = dict(
+        topology=str(top),
+        surface=[0],
+        carbon=[1],
+        nitrogen=[2],
+        edges_nm=[0, 0.3, 0.6],
+        discard_ps=0,
+        stride=1,
+        block_frames=2,
+    )
+    return args, write
+
+
+def test_chunks(series):
+    args, write = series
+    full = write("whole.xtc", range(12))
+    left = write("left.xtc", range(8))
+    right = write("right.trr", range(5, 12))
+    a = analyze_segments([full], **args)
+    b = analyze_segments(
+        [left, right], chunk_frames=2, step_interval=20, expected_last_step=220, **args
+    )
+    for key in ("C", "N", "time_ps", "mobile_msd_nm2"):
+        assert a[key] == b[key]
+    assert b["duplicates_removed"] == 3
+    with pytest.raises(ValueError, match="step"):
+        analyze_segments([left], expected_last_step=220, **args)
+    with pytest.raises(ValueError, match="step"):
+        analyze_segments([write("bad.trr", range(12), True)], step_interval=20, **args)
+    with pytest.raises(ValueError, match="time"):
+        analyze_segments([left, write("gap.xtc", range(9, 13))], **args)
