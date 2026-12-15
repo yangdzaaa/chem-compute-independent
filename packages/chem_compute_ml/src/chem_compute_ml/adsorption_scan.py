@@ -61,6 +61,7 @@ def evaluate_scan(rows, scan):
         points.append(
             {
                 "offset_A": float(z[i]),
+                "candidate_id": row.get("candidate_id"),
                 "height_A": g["com_height_A"],
                 "energy_eV": float(energies[i]),
                 "normal_eV_A": float(force[i]),

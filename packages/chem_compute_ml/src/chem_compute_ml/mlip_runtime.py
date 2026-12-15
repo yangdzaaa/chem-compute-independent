@@ -287,6 +287,8 @@ def tools() -> list[ToolSpec]:
             input_schema=object_schema(
                 {
                     "result_rows": {"type": "array", "items": {"type": "object"}},
+                    "height_tolerance_A":{"type":"number","minimum":0},
+                    "force_floor_eV_A":{"type":"number","minimum":0},
                     "tie_tolerance_ev": {"type": "number", "minimum": 0, "maximum": 1},
                     "top_k": {"type": "integer", "minimum": 1, "maximum": 128},
                 },
@@ -305,6 +307,18 @@ def tools() -> list[ToolSpec]:
             "mlip_relax_short",
         }:
             specification.input_schema["properties"].update(LOCAL_FIELDS)
+        if specification.name in {"mlip_score_structure", "mlip_relax_short"}:
+            specification.input_schema["properties"].update({
+                "adsorption": {"type": "object", "required":["adsorbate_indices"], "description": "Local ASE zero-based adsorbate_indices, surface_indices, normal, layers, axis, site_A, ranges by sorted element pair (distance/radii sum), required_contacts, reference_coordinates, force limits."},
+                "threads": {"type":"integer","minimum":1},
+                "checkpoint": {"type":"boolean","description":"Reuse matching per-frame checkpoints under the local evidence root."},
+                "compact": {"type":"boolean","description":"Return digest and local evidence path instead of atomic records."},
+            })
+        if specification.name == "mlip_score_structure":
+            specification.input_schema["properties"]["height_scan"] = {
+                "type":"object","required":["offsets_A","budget"],
+                "description":"Local rigid adsorption offsets along normal (increasing Å), budget <=128, optional adaptive=true, perturbations [{z_A,lateral_A,angle_deg}], plateau {points,spread_eV,max_force_eV_A}.",
+            }
     return specifications
 
 
@@ -312,7 +326,7 @@ def mlip_runtime_profile(arguments: JsonDict) -> JsonDict:
     if arguments.get("execution_site") == "local":
         from chem_compute_ml.local_runtime import local_profile
 
-        return local_profile()
+        return local_profile(live_probe=arguments.get("live_probe",False))
     profile = {
         "status": "ok"
         if REMOTE_RUNTIME_ROOT
@@ -360,6 +374,8 @@ def mlip_score_structure(arguments: JsonDict) -> JsonDict:
         from chem_compute_ml.local_runtime import local_inference
 
         return local_inference(arguments)
+    if {"adsorption","threads","checkpoint","compact","height_scan"} & arguments.keys():
+        return {"status":"blocked","blockers":["local_options_require_execution_site_local"]}
     selection = mlip_select_model_weight(arguments)
     if selection["status"] != "ok":
         return selection
@@ -390,6 +406,8 @@ def mlip_relax_short(arguments: JsonDict) -> JsonDict:
         from chem_compute_ml.local_runtime import local_inference
 
         return local_inference(arguments, relax=True)
+    if {"adsorption","threads","checkpoint","compact"} & arguments.keys():
+        return {"status":"blocked","blockers":["local_options_require_execution_site_local"]}
     selection = mlip_select_model_weight(arguments)
     if selection["status"] != "ok":
         return selection

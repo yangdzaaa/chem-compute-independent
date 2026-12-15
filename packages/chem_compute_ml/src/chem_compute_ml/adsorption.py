@@ -207,6 +207,51 @@ def describe(a, p):
     }
 
 
+def compare_reference(reference, target, p, request):
+    """Map every reference atom explicitly before deriving contacts and stable-slab displacement."""
+    _, slab, _, _ = groups(target, p)
+    mapping = _group(request["target_indices"], len(target))
+    clean = bool(request.get("clean_slab"))
+    expected = slab if clean else list(range(len(target)))
+    if sorted(mapping) != expected or len(mapping) != len(reference):
+        raise ValueError("reference_atom_mapping_incomplete")
+    if not np.allclose(reference.cell, target.cell) or not np.array_equal(
+        reference.pbc, target.pbc
+    ):
+        raise ValueError("reference_cell_or_boundary_mismatch")
+    if not np.array_equal(reference.numbers, target.numbers[mapping]):
+        raise ValueError("reference_elements_mismatch")
+    mapped = target.copy()
+    mapped.positions[mapping] = reference.positions
+    if not clean:
+        contacts = describe(mapped, p)["contacts"]
+        p = {
+            **p,
+            "required_contacts": contacts
+            + [pair for pair in p.get("required_contacts", []) if pair not in contacts],
+        }
+    review = trajectory(mapped, target, p, [])
+    if clean:
+        # The clean reference contained no fragment. Never report inferred adsorbate changes.
+        return {
+            "reference_kind": "clean_slab",
+            "target_indices": mapping,
+            "initial": {
+                "substrate_edges": review["initial"]["substrate_edges"],
+                "layers": review["initial"]["layers"],
+            },
+            "final": review["final"],
+            "events": [{"changes": ["possible_reconstruction"]}]
+            if review["initial"]["substrate_edges"] != review["final"]["substrate_edges"]
+            else [],
+            "substrate_drift_A": review["substrate_drift_A"],
+            "substrate_rmsd_A": review["substrate_rmsd_A"],
+            "layer_rmsd_A": review["layer_rmsd_A"],
+            "retain_original_label": None,
+        }
+    return {**review, "reference_kind": "full", "target_indices": mapping}
+
+
 def equivalence(frames, p):
     """Surface-preserving space-group operations of each representative's slab."""
     import spglib

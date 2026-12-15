@@ -7,6 +7,7 @@ import json
 import math
 import os
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any, cast
 
@@ -31,9 +32,19 @@ LOCAL_FIELDS = {
 }
 
 
-def local_profile() -> dict[str, Any]:
+def local_profile(live_probe: bool = False) -> dict[str, Any]:
     try:
         catalog = read_catalog()
+        for recipe in catalog["models"].values():
+            recipe["weights_present"] = Path(recipe["weights_path"]).exists()
+            recipe["python_present"] = Path(recipe["python"]).is_file()
+            recipe["verification"] = "not_evaluated"
+            if live_probe:
+                try:
+                    verify_recipe(recipe)
+                    recipe["verification"] = "hash_verified"
+                except (ValueError, OSError) as exc:
+                    recipe["verification"] = str(exc)
         return {
             "status": "ok",
             "execution_site": "local",
@@ -65,7 +76,15 @@ def local_inference(arguments: dict[str, Any], *, relax: bool = False) -> dict[s
     """Keep inference in the model environment; only ASE structure IO is used here."""
     try:
         return _local_inference(arguments, relax=relax)
-    except (ValueError, KeyError, OSError, subprocess.TimeoutExpired) as exc:
+    except (
+        ValueError,
+        KeyError,
+        OSError,
+        TypeError,
+        IndexError,
+        ZeroDivisionError,
+        subprocess.TimeoutExpired,
+    ) as exc:
         return {
             "status": "failed",
             "failure_class": type(exc).__name__,
@@ -87,11 +106,36 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
     frames = read(source, index=":" if arguments.get("all_frames") else -1)
     if not isinstance(frames, list):
         frames = [frames]
+    policy = arguments.get("adsorption")
+    scan = arguments.get("height_scan")
+    if scan is not None:
+        from chem_compute_ml.adsorption_scan import scan_positions
+
+        if not policy or relax or arguments.get("all_frames"):
+            raise ValueError("scan_requires_adsorption_and_one_source_geometry")
+        positions = scan_positions(frames[0], policy, scan)
+        frames = [frames[0].copy() for _ in positions]
+        for atoms, pos in zip(frames, positions, strict=True):
+            atoms.positions[:] = pos
     if not 1 <= len(frames) <= 128 or any(not 1 <= len(atoms) <= 512 for atoms in frames):
         raise ValueError("local_inference_requires_1_to_128_frames_of_1_to_512_atoms")
     symbols, pbc = cast(Any, frames[0].get_chemical_symbols)(), frames[0].pbc.tolist()
+
+    def constraints(atoms):
+        return json.dumps(
+            [c.todict() for c in atoms.constraints], sort_keys=True, default=lambda x: x.tolist()
+        )
+
+    if any(constraints(a) != constraints(frames[0]) for a in frames):
+        raise ValueError("local_candidates_require_same_constraints")
+    if policy is not None:
+        from chem_compute_ml.adsorption import describe, equivalence, force_metrics, trajectory
+
+        describe(frames[0], policy)
+    env = local_science_environment(arguments.get("threads"))
     if any(
-        cast(Any, atoms.get_chemical_symbols)() != symbols or atoms.pbc.tolist() != pbc for atoms in frames
+        cast(Any, atoms.get_chemical_symbols)() != symbols or atoms.pbc.tolist() != pbc
+        for atoms in frames
     ):
         raise ValueError("local_candidates_require_same_composition_and_boundary")
     charge, multiplicity = arguments.get("charge"), arguments.get("multiplicity")
@@ -125,6 +169,7 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
         "structure": str(source),
         "input_sha256": source_hash,
         "frame_count": len(frames),
+        "requested_threads": int(env["CHEM_MLIP_THREADS"]),
         "charge": charge,
         "multiplicity": multiplicity,
         "external_field": arguments.get("external_field"),
@@ -135,17 +180,27 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
         },
         "publication_ready": False,
         "can_promote_to_success": False,
-        "source_mode": "preview", "backend": "local",
+        "source_mode": "preview",
+        "backend": "local",
         "execution_requested": not arguments.get("dry_run", True),
-        "execution_performed": False, "process_started": False,
-        "execution_completed": False, "output_parsed": False, "integrity_passed": False,
+        "execution_performed": False,
+        "process_started": False,
+        "execution_completed": False,
+        "output_parsed": False,
+        "integrity_passed": False,
     }
     if arguments.get("dry_run", True):
         return result
+    if policy and "symprec_A" in policy and len(frames) > 1:
+        result["initial_equivalence"] = equivalence(frames, policy)
     if not os.environ.get("CHEM_COMPUTE_EVIDENCE_ROOT"):
         raise ValueError("CHEM_COMPUTE_EVIDENCE_ROOT_required")
+    evidence = Path(os.environ["CHEM_COMPUTE_EVIDENCE_ROOT"]).expanduser().resolve()
     payload = {
         **recipe,
+        "adaptive_scan": scan if scan and scan.get("adaptive") else None,
+        "capture_trajectory": policy is not None and relax,
+        "threads": result["requested_threads"],
         "charge": charge,
         "multiplicity": multiplicity,
         "external_field": arguments.get("external_field", [0.0, 0.0, 0.0]),
@@ -157,19 +212,46 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
                 "candidate_id": f"frame-{index}",
                 "path": str(source),
                 "frame": index if arguments.get("all_frames") else -1,
+                **({"positions": positions[index]} if scan else {}),
             }
             for index in range(len(frames))
         ],
     }
+    if arguments.get("checkpoint"):
+        key = hashlib.sha256(
+            json.dumps(
+                [
+                    source_hash,
+                    payload,
+                    hashlib.sha256(
+                        Path(__file__).with_name("local_worker.py").read_bytes()
+                    ).hexdigest(),
+                ],
+                sort_keys=True,
+            ).encode()
+        ).hexdigest()
+        checkpoint = evidence / "mlip" / key
+        if not checkpoint.resolve().is_relative_to(evidence):
+            raise ValueError("checkpoint_outside_evidence_root")
+        checkpoint.mkdir(exist_ok=True, parents=True)
+        payload["checkpoint_dir"] = str(checkpoint)
+        result["checkpoint_dir"] = str(checkpoint)
     completed = run_local_process(
         [recipe["python"], "-I", str(Path(__file__).with_name("local_worker.py"))],
         input_text=json.dumps(payload, allow_nan=False),
         timeout=min(max(int(arguments.get("timeout_seconds", 600)), 1), 1800),
-        env=local_science_environment(),
+        env=env,
         cwd=root,
     )
-    result.update({"exit_code": completed.returncode, "stderr_tail": completed.stderr[-4000:],
-                   "source_mode": "real.local", "execution_performed": True, "process_started": True})
+    result.update(
+        {
+            "exit_code": completed.returncode,
+            "stderr_tail": completed.stderr[-4000:],
+            "source_mode": "real.local",
+            "execution_performed": True,
+            "process_started": True,
+        }
+    )
     try:
         computed = json.loads(completed.stdout)
     except ValueError as exc:
@@ -181,6 +263,14 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
     ):
         raise ValueError("local_inference_inputs_changed")
     rows = computed["records"]
+    if scan and scan.get("adaptive"):
+        offsets = {int(i): float(z) for i, z in computed["sampled_offsets"].items()}
+        if len(rows) > scan["budget"] or len(rows) != len(offsets) + len(
+            scan.get("perturbations", [])
+        ):
+            raise ValueError("adaptive_scan_count_mismatch")
+        result["frame_count"] = len(rows)
+        frames.extend(frames[0].copy() for _ in range(len(rows) - len(frames)))
     if len(rows) != len(frames) or [row["candidate_id"] for row in rows] != [
         f"frame-{i}" for i in range(len(frames))
     ]:
@@ -199,7 +289,34 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
         geometry = row["geometry"]
         if geometry["species"] != symbols or geometry["pbc"] != pbc:
             raise ValueError("local_worker_changed_composition_or_boundary")
-        cast(Any, atoms.set_positions)(geometry["positions_angstrom"])
+        initial = atoms.copy()
+        row["constraints_sha256"] = hashlib.sha256(constraints(atoms).encode()).hexdigest()
+        row["weight_ref"] = recipe["weight_ref"]
+        row["model"] = recipe["model_id"]
+        row["status"] = "ok"
+        cast(Any, atoms.set_positions)(geometry["positions_angstrom"], apply_constraint=False)
+        if policy is not None:
+            row["adsorption"] = describe(atoms, policy)
+            row["bonds"] = (
+                row["adsorption"]["bonds"]
+                if "bonds" not in row["adsorption"]["incomplete"]
+                else None
+            )
+            row["force_metrics"] = force_metrics(atoms, policy, forces)
+            if relax:
+                health = trajectory(initial, atoms, policy, row.pop("snapshots", []))
+                row["trajectory"] = health
+                row["dissociated"] = (
+                    any("dissociation" in event["changes"] for event in health["events"])
+                    if row["bonds"] is not None
+                    else None
+                )
+                row["source_candidate_id"] = row["candidate_id"]
+                if not health["retain_original_label"]:
+                    row["candidate_id"] += "-" + health["identity"]
+                    row["excluded_from_target"] = True
+                    atoms.info["identity"] = health["identity"]
+                atoms.info["candidate_id"] = row["candidate_id"]
         active_forces = np.array(forces, dtype=float)
         for constraint in atoms.constraints:
             constraint.adjust_forces(atoms, active_forces)
@@ -208,8 +325,32 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
         row["geometry_sha256"] = hashlib.sha256(
             json.dumps(geometry, sort_keys=True).encode()
         ).hexdigest()
-    for row in rows:
-        row["relative_energy_ev"] = row["energy_ev"] - min(energies)
+    eligible = [i for i, r in enumerate(rows) if not r.get("excluded_from_target")]
+    for i, row in enumerate(rows):
+        row["relative_energy_ev"] = (
+            row["energy_ev"] - min(energies[j] for j in eligible) if i in eligible else None
+        )
+    if scan:
+        from chem_compute_ml.adsorption_scan import evaluate_scan
+
+        scan_rows = rows
+        if scan.get("adaptive"):
+            order = sorted(offsets, key=offsets.get)
+            scan_rows = [rows[i] for i in order] + [
+                r for i, r in enumerate(rows) if i not in offsets
+            ]
+            scan = {**scan, "offsets_A": [offsets[i] for i in order]}
+        result["height_scan"] = evaluate_scan(scan_rows, scan)
+    if relax and "initial_equivalence" in result:
+        result["final_equivalence"] = equivalence(frames, policy)
+        if result["initial_equivalence"]["status"] == result["final_equivalence"]["status"] == "ok":
+            representatives = {group[0] for group in result["initial_equivalence"]["groups"]}
+            targets = [
+                group
+                for group in result["final_equivalence"]["groups"]
+                if representatives.intersection(group)
+            ]
+            result["initial_groups_merged_fraction"] = 1 - len(targets) / len(representatives)
     if output:
         # Exclusive creation protects existing user work, including a late-arriving output.
         with output.open("x", encoding="utf-8") as destination:
@@ -223,9 +364,44 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
             "package_version": computed["package_version"],
             "model_identity": identity,
             "runtime_resources": computed.get("runtime_resources"),
-            "ranking": sorted(range(len(rows)), key=lambda i: energies[i]),
-            "execution_completed": True, "output_parsed": True, "integrity_passed": True,
-            "files_written": output is not None,
+            "ranking": sorted(eligible, key=lambda i: energies[i]),
+            "model_load_seconds": computed.get("model_load_seconds"),
+            "reused_frames": sum(bool(row.get("reused")) for row in rows),
+            "execution_completed": True,
+            "output_parsed": True,
+            "integrity_passed": True,
+            "files_written": output is not None
+            or bool(arguments.get("checkpoint") and any(not row.get("reused") for row in rows)),
         }
     )
+    if arguments.get("compact"):
+        evidence.mkdir(exist_ok=True, parents=True)
+        data = json.dumps(rows, allow_nan=False).encode()
+        with tempfile.NamedTemporaryFile(
+            dir=evidence, prefix="mlip-", suffix=".json", delete=False
+        ) as stream:
+            stream.write(data)
+        result.update(
+            {
+                "details_path": stream.name,
+                "details_sha256": hashlib.sha256(data).hexdigest(),
+                "files_written": True,
+            }
+        )
+        result["records"] = [
+            {
+                k: v
+                for k, v in row.items()
+                if k
+                not in (
+                    "geometry",
+                    "forces_ev_per_angstrom",
+                    "fractional_coordinates",
+                    "force_metrics",
+                    "trajectory",
+                    "adsorption",
+                )
+            }
+            for row in rows
+        ]
     return result

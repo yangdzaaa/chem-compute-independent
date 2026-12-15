@@ -200,3 +200,36 @@ def test_hydroxylamine_and_proton_transfer():
     assert health["events"][0]["broken"] == [[1, 2]]
     b.positions[4] = [2.9, -1, 2]
     assert "possible_proton_transfer" in trajectory(a, b, p, [])["events"][0]["changes"]
+
+
+def test_mapped_multicontact_review():
+    from chem_compute_ml.adsorption import compare_reference
+
+    a = sample()
+    b = a.copy()
+    b.positions[3, 2] += 2
+    request = {"target_indices": [1, 0, 2, 3]}
+    p = {k: v for k, v in policy.items() if k != "required_contacts"}
+    result = compare_reference(a[[1, 0, 2, 3]], b, p, request)
+    assert result["final"]["lost_contacts"] == [[3, 1]]
+    assert compare_reference(a[:2], b, p, {"clean_slab": True, "target_indices": [0, 1]})[
+        "substrate_rmsd_A"
+    ] == pytest.approx(0)
+    with pytest.raises(ValueError, match="elements_mismatch"):
+        compare_reference(a, b, p, {"target_indices": [0, 1, 3, 2]})
+
+
+def test_adaptive_scan_only_visits_unscored_interior_midpoints():
+    from chem_compute_ml.local_worker import _candidates
+
+    payload = {
+        "adaptive_scan": {"offsets_A": [-1.0, 0.0, 1.0], "budget": 6},
+        "candidates": [{"positions": [[0, 0, z]]} for z in [-1.0, 0.0, 1.0]],
+    }
+    rows = []
+    for c in _candidates(payload, rows):
+        z = c["positions"][0][-1]
+        rows.append({"energy_ev": (z - 0.22) ** 2})
+    assert len(rows) == 6
+    assert len(set(payload["sampled_offsets"].values())) == 6
+    assert min(r["energy_ev"] for r in rows) < 0.01

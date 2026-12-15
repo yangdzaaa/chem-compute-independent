@@ -3,20 +3,27 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import importlib.metadata
 import json
 import os
 import sys
+import time
 import traceback
+from pathlib import Path
 from typing import Any, cast
 
 
 def _calculator(payload: Any) -> Any:
     torch = importlib.import_module("torch")
 
-    torch.set_num_threads(int(
-        payload.get("threads") or os.environ.get("CHEM_MLIP_THREADS") or os.environ.get("OMP_NUM_THREADS", "2")
-    ))
+    torch.set_num_threads(
+        int(
+            payload.get("threads")
+            or os.environ.get("CHEM_MLIP_THREADS")
+            or os.environ.get("OMP_NUM_THREADS", "2")
+        )
+    )
     model_id = payload["model_id"]
     weights_path = payload["weights_path"]
     device = payload["device"]
@@ -112,7 +119,9 @@ def _calculator(payload: Any) -> Any:
         distribution = "aimnet"
     elif model_id == "orb":
         pretrained = importlib.import_module("orb_models.forcefield.pretrained")
-        ORBCalculator = importlib.import_module("orb_models.forcefield.inference.calculator").ORBCalculator
+        ORBCalculator = importlib.import_module(
+            "orb_models.forcefield.inference.calculator"
+        ).ORBCalculator
 
         loader = {
             "orb_v3": pretrained.orb_v3_conservative_inf_omat,
@@ -168,15 +177,84 @@ def main() -> int:
         return 1
 
 
+def _candidates(payload: Any, records: list[Any]) -> Any:
+    """Use the loaded model for additional bisections near sampled energy minima."""
+    import numpy as np
+
+    candidates = list(payload["candidates"])
+    yield from candidates
+    scan = payload.get("adaptive_scan")
+    if not scan:
+        return
+    offsets = {i: float(z) for i, z in enumerate(scan["offsets_A"])}
+    while len(records) < scan["budget"]:
+        indices = sorted(offsets, key=offsets.get)
+        intervals = []
+        for i in range(1, len(indices) - 1):
+            a, b, c = indices[i - 1 : i + 2]
+            if records[b]["energy_ev"] < min(records[a]["energy_ev"], records[c]["energy_ev"]):
+                intervals.extend([(a, b), (b, c)])
+        if not intervals:
+            break
+        a, b = max(intervals, key=lambda pair: (
+            offsets[pair[1]] - offsets[pair[0]],
+            -sum(records[k]["energy_ev"] for k in pair),
+        ))
+        midpoint = (offsets[a] + offsets[b]) / 2
+        if not offsets[a] < midpoint < offsets[b]:
+            break
+        positions = np.mean([candidates[k]["positions"] for k in (a, b)], axis=0)
+        offsets[len(records)] = midpoint
+        candidates.append(
+            {
+                **candidates[0],
+                "positions": positions.tolist(),
+                "candidate_id": f"frame-{len(records)}",
+            }
+        )
+        yield candidates[-1]
+    payload["sampled_offsets"] = offsets
+
+
 def _run_payload(payload: Any) -> Any:
     from ase import Atoms
     from ase.constraints import FixAtoms
     from ase.io import read
     from ase.optimize import BFGS, FIRE
 
+    started = time.monotonic()
     calculator, package_version = _calculator(payload)
+    load_seconds = time.monotonic() - started
+    import numpy as np
+
+    frames = {}
     records = []
-    for candidate in payload["candidates"]:
+    for candidate in _candidates(payload, records):
+        started = time.monotonic()
+        cpu_start = time.process_time()
+        checkpoint = None
+        if payload.get("checkpoint_dir"):
+            key = hashlib.sha256(
+                json.dumps([package_version, candidate], sort_keys=True).encode()
+            ).hexdigest()
+            checkpoint = Path(payload["checkpoint_dir"]) / key
+            if checkpoint.exists():
+                envelope = json.loads(checkpoint.read_text())
+                data = envelope["record"]
+                if hashlib.sha256(data.encode()).hexdigest() != envelope["sha256"]:
+                    raise ValueError("checkpoint_digest_mismatch")
+                previous = json.loads(data)
+                records.append(
+                    {
+                        **previous,
+                        "reused": True,
+                        "original_wall_seconds": previous["wall_seconds"],
+                        "calculator_evaluations": 0,
+                        "wall_seconds": time.monotonic() - started,
+                        "cpu_seconds": time.process_time() - cpu_start,
+                    }
+                )
+                continue
         structure = candidate.get("structure")
         if structure is not None:
             atoms: Any = Atoms(
@@ -189,7 +267,16 @@ def _run_payload(payload: Any) -> Any:
             if fixed:
                 cast(Any, atoms.set_constraint)(cast(Any, FixAtoms)(indices=fixed))
         else:
-            atoms = read(candidate["path"], index=candidate.get("frame", -1))
+            path = candidate["path"]
+            if path not in frames:
+                frames[path] = (
+                    read(path, index=":")
+                    if candidate.get("frame", -1) != -1
+                    else [read(path, index=-1)]
+                )
+            atoms = frames[path][candidate.get("frame", -1)].copy()
+            if "positions" in candidate:
+                atoms.positions[:] = candidate["positions"]
         for key, value in (
             ("charge", payload.get("charge")),
             ("spin", payload.get("multiplicity")),
@@ -203,9 +290,30 @@ def _run_payload(payload: Any) -> Any:
         optimizer_id = payload["optimizer_id"]
         optimizer_converged = None
         optimizer_steps = None
+        snapshots = []
+        evaluations = 0
+        calculate = calculator.calculate
+
+        def counted(*args, calculate=calculate, **kwargs):
+            nonlocal evaluations
+            evaluations += 1
+            return calculate(*args, **kwargs)
+
+        calculator.calculate = counted
         if optimizer_id != "none":
             optimizer_type = {"BFGS": BFGS, "FIRE": FIRE}[optimizer_id]
             optimizer = optimizer_type(atoms, logfile=None)
+            if payload.get("capture_trajectory"):
+
+                def capture(snapshots=snapshots, atoms=atoms):
+                    snapshots.append(
+                        {
+                            "positions": atoms.positions.tolist(),
+                            "active_max": float(np.linalg.norm(atoms.get_forces(), axis=1).max()),
+                        }
+                    )
+
+                optimizer.attach(capture, interval=1)
             optimizer_converged = bool(
                 optimizer.run(
                     fmax=payload["fmax_ev_per_angstrom"],
@@ -215,7 +323,11 @@ def _run_payload(payload: Any) -> Any:
             optimizer_steps = int(getattr(optimizer, "nsteps", 0))
         energy = float(cast(Any, atoms.get_potential_energy)())
         forces = cast(Any, atoms.get_forces)(apply_constraint=False).tolist()
+        calculator.calculate = calculate
         record = {
+            "calculator_evaluations": evaluations,
+            "wall_seconds": time.monotonic() - started,
+            "cpu_seconds": time.process_time() - cpu_start,
             "candidate_id": candidate["candidate_id"],
             "energy_ev": energy,
             "forces_ev_per_angstrom": forces,
@@ -229,16 +341,30 @@ def _run_payload(payload: Any) -> Any:
         if optimizer_id != "none":
             record.update(
                 {
-                    "fractional_coordinates": cast(Any, atoms.get_scaled_positions)(wrap=False).tolist(),
+                    "fractional_coordinates": cast(Any, atoms.get_scaled_positions)(
+                        wrap=False
+                    ).tolist(),
                     "optimizer_converged": optimizer_converged,
                     "optimizer_steps": optimizer_steps,
                 }
             )
+        if snapshots:
+            record["snapshots"] = snapshots
+        if checkpoint:
+            data = json.dumps(record, allow_nan=False)
+            partial = checkpoint.with_suffix(f".{os.getpid()}.tmp")
+            with partial.open("x") as stream:
+                json.dump(
+                    {"record": data, "sha256": hashlib.sha256(data.encode()).hexdigest()}, stream
+                )
+            os.replace(partial, checkpoint)
         records.append(record)
     return {
         "status": "ok",
         "package_version": package_version,
+        "model_load_seconds": load_seconds,
         "runtime_resources": runtime_resources(),
+        "sampled_offsets": payload.get("sampled_offsets"),
         "records": records,
     }
 
@@ -247,9 +373,15 @@ def runtime_resources() -> dict[str, Any]:
     torch = importlib.import_module("torch")
     return {
         "torch_num_threads": torch.get_num_threads(),
-        "environment": {name: os.environ.get(name) for name in (
-            "OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "VECLIB_MAXIMUM_THREADS",
-        )},
+        "environment": {
+            name: os.environ.get(name)
+            for name in (
+                "OMP_NUM_THREADS",
+                "MKL_NUM_THREADS",
+                "OPENBLAS_NUM_THREADS",
+                "VECLIB_MAXIMUM_THREADS",
+            )
+        },
     }
 
 
