@@ -1,8 +1,22 @@
 """Invoke existing Gaussian log parsers and project measured results without changing scientific qualification."""
 from __future__ import annotations
 
+import hashlib
+import json
+import os
+import sys
+import tempfile
+import time
+from contextlib import ExitStack, suppress
+from functools import lru_cache
 from pathlib import Path
 
+from chem_compute_core.execution_mode import (
+    ExecutionMode,
+    active_execution_mode,
+    configured_execution_mode,
+    normalize_execution_mode,
+)
 from chem_mcp_shared import JsonDict
 from mcp_operation_values import optional_string as optional_string
 from mcp_project_context import (
@@ -10,10 +24,106 @@ from mcp_project_context import (
 )
 from mcp_project_context import _project_facade_result_payload as _project_facade_result_payload
 
+_CONTRACT = "chem.compute.gaussian.text-summary.v3"
+
+
+@lru_cache(maxsize=1)
+def _parser_version():
+    from mcp_identity import runtime_server_version
+
+    return [_CONTRACT, runtime_server_version(), sys.executable, sys.version]
+
+
+def _digest(value):
+    data = json.dumps(value, sort_keys=True, allow_nan=False, separators=(",", ":")).encode()
+    return hashlib.sha256(data).hexdigest()
+
+
+def _complete_parse(data, identity):
+    return (
+        isinstance(data, dict)
+        and data.get("normal_termination") is True
+        and data.get("error_termination") is False
+        and data.get("source_unchanged") is True
+        and data.get("truncated") is False
+        and data.get("source_sha256") == identity["sha256"]
+        and data.get("source_bytes") == data.get("consumed_bytes") == identity["bytes"]
+        and not data.get("route_history_truncated")
+        and not (data.get("log_scope") or {}).get("history_truncated")
+    )
+
+
+def _parse_text_snapshot(parse, path, identity, parameters, context):
+    """Keep one verified native parse per project task. Re-evaluate checks on each read."""
+    from chem_compute_ops._file_lock import project_file_lock
+
+    root = os.environ.get("CHEM_COMPUTE_EVIDENCE_ROOT")
+    mode = normalize_execution_mode(
+        context.get("execution_mode"), default=active_execution_mode() or configured_execution_mode()
+    )
+    if (
+        not root or not Path(root).is_absolute()
+        or not context.get("project_root") or not context.get("task_id")
+        or parameters["use_cclib"] is not False
+        or context.get("reuse_parsed", True) is not True or context.get("dry_run")
+        or mode == ExecutionMode.CONTROLLED or active_execution_mode() == ExecutionMode.CONTROLLED
+    ):
+        return parse(), False
+    directory = Path(root) / "gaussian-parses"
+    slot = directory / (_digest([context["project_root"], context["task_id"]]) + ".json")
+    with ExitStack() as stack:
+        try:
+            key = _digest([_parser_version(), slot.name, path.name, identity, parameters])
+            if directory.is_symlink() or slot.is_symlink() or (slot.exists() and not slot.is_file()):
+                raise ValueError("unsafe_parse_cache")
+            directory.mkdir(mode=0o700, exist_ok=True)
+            stack.enter_context(project_file_lock(slot))
+        except (OSError, TypeError, ValueError):
+            return parse(), False
+        try:
+            entry = json.loads(slot.read_text(encoding="utf-8"))
+            data = entry["parsed"]
+            if (entry["key"] == key and entry["digest"] == _digest([key, data])
+                    and _complete_parse(data, identity)):
+                if parameters.get("checks"):
+                    from servers.gaussian_toolkit_runtime import toolkit
+
+                    checks = {}
+                    for name in parameters["checks"]:
+                        gate = toolkit.gate_gaussian_result(
+                            name, {**parameters, "path": str(path), "parsed": data}
+                        )
+                        checks[name] = {
+                            k: gate[k] for k in ("status", "validation_scope", "warnings", "blockers")
+                        }
+                    data["checks"] = checks
+                result = {"status": "ok", "parsed": data}
+                return {"call_status": "ok", "result_status": "ok", "result": result}, True
+        except (OSError, TypeError, KeyError, ValueError, RecursionError):
+            pass
+        fresh = parse()
+        result = _project_facade_result_payload(fresh)
+        parsed = result.get("parsed")
+        if (not _project_facade_delegated_blocked(fresh) and result.get("status") == "ok"
+                and _complete_parse(parsed, identity)):
+            data = {k: v for k, v in parsed.items() if k not in {"source", "checks"}}
+            temporary = None
+            try:
+                payload = {"key": key, "parsed": data, "digest": _digest([key, data])}
+                with tempfile.NamedTemporaryFile(mode="w", dir=directory, delete=False) as handle:
+                    temporary = Path(handle.name)
+                    json.dump(payload, handle, allow_nan=False)
+                temporary.replace(slot)
+            except (OSError, TypeError, ValueError):
+                if temporary:
+                    with suppress(OSError):
+                        temporary.unlink(missing_ok=True)
+        return fresh, False
+
 
 def _project_facade_gaussian_parse_snapshot(
     path: Path, *, parser_tool: str, max_bytes: object = None, collection: JsonDict | None = None,
-    options: JsonDict | None = None, delegate,
+    options: JsonDict | None = None, delegate, execute_requested: bool = False,
 ) -> JsonDict:
     from output_identity import verified_output_snapshot
 
@@ -24,24 +134,36 @@ def _project_facade_gaussian_parse_snapshot(
     }
     try:
         with verified_output_snapshot([path], collection=collection) as snapshot:
-            delegated = delegate(
-                server="gaussian",
-                tool=parser_tool,
-                arguments={
-                    "path": str(snapshot.directory / path.name),
-                    "use_cclib": True,
-                    **requested,
-                    **({"max_bytes": max_bytes} if max_bytes is not None else {}),
-                },
-            )
+            parameters = {"use_cclib": True, **requested}
+            if max_bytes is not None:
+                parameters["max_bytes"] = max_bytes
+
+            def parse():
+                return delegate(
+                    server="gaussian", tool=parser_tool,
+                    arguments={"path": str(snapshot.directory / path.name), **parameters},
+                )
+
+            start = time.monotonic()
+            if execute_requested and parser_tool == "gaussian_parse_log_summary":
+                delegated, reused = _parse_text_snapshot(
+                    parse, path, snapshot.identity[path.name], parameters, options
+                )
+            else:
+                delegated, reused = parse(), False
+            elapsed = time.monotonic() - start
         if not _project_facade_delegated_blocked(delegated):
             parsed = _project_facade_result_payload(delegated).get("parsed", {})
+            if parsed and isinstance(parsed, dict):
+                parsed["source"] = str(path)
             cclib = parsed.get("cclib", {}) if isinstance(parsed, dict) else {}
             geometry_xyz = cclib.get("geometry_xyz") if isinstance(cclib, dict) else None
             delegated["output_binding"] = {
                 "output_identity": snapshot.identity,
                 "output_origin": snapshot.origin,
-                "parser_contract": "chem.compute.gaussian.text-summary.v3",
+                "parser_contract": _CONTRACT,
+                "parse_reused": reused,
+                "parse_seconds": elapsed,
                 "parser_parameters": {"max_bytes": max_bytes, **requested},
                 "structure_preview_unavailable": not bool(geometry_xyz),
                 "visualization_structures": [

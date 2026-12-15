@@ -177,6 +177,7 @@ def _analyze_local_gaussian_log(*, arguments, backend, delegate, execute_request
         )
     delegated = _project_facade_gaussian_parse_snapshot(
         log_path,
+        execute_requested=execute_requested,
         parser_tool=parser_tool,
         max_bytes=arguments.get("max_bytes"),
         options=arguments,
@@ -506,6 +507,7 @@ def _parse_collected_gaussian_log(*, arguments, project_root, task_id, workdir, 
     log_path = str(collection["artifacts"][0]["local_path"])
     parse_delegated = _project_facade_gaussian_parse_snapshot(
         Path(log_path),
+        execute_requested=execute_requested,
         parser_tool=parser_tool,
         max_bytes=arguments.get("max_bytes"),
         collection=collection,

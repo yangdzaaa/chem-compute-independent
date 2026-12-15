@@ -9,6 +9,109 @@ from _mcp_router_helpers import load_chem_mcp_server, load_mcp_module, router_st
 from chem_compute_core.execution_mode import execution_mode_scope
 
 
+def test_gaussian_project_rechecks_gates_on_verified_parse_reuse(tmp_path, monkeypatch):
+    server = load_chem_mcp_server()
+    toolkit = load_mcp_module("servers.gaussian_input_tools").toolkit
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    project = tmp_path / "project"
+    project.mkdir()
+    log = project / "sample.log"
+    original = " SCF Done: E(RHF) = -12.34 A.U. after 5 cycles\n Normal termination of Gaussian 16\n"
+    log.write_text(original)
+    reads, checks = [], []
+    scan, gate = toolkit.scan_text_log, toolkit.gate_gaussian_result
+
+    def read(*args, **kwargs):
+        reads.append(args[0])
+        return scan(*args, **kwargs)
+
+    def check(name, args):
+        checks.append(name)
+        return gate(name, args)
+
+    monkeypatch.setattr(toolkit, "scan_text_log", read)
+    monkeypatch.setattr(toolkit, "gate_gaussian_result", check)
+
+    def run(**overrides):
+        args = dict(
+            project_root=str(project), task_id="reuse", engine="gaussian", backend="local",
+            log_path=log.name, execute=True,
+            analyze_arguments=dict(use_cclib=False, checks=["minimum"]),
+        )
+        return server.chem_compute_project_analyze({**args, **overrides})
+
+    first = run()
+    assert first["status"] == "ok", first.get("blockers")
+    second = run()
+    assert not first["parse_reused"] and second["parse_reused"]
+    assert len(reads) == 1 and checks == ["minimum", "minimum"]
+    assert second["analysis_result"] == first["analysis_result"]
+    assert second["analysis_result"]["checks"]["minimum"]["status"] == "BLOCK"
+    assert not second["can_promote_to_success"]
+    cache, = (tmp_path / "gaussian-parses").glob("*.json")
+    assert "checks" not in cache.read_text() and "chem-output-parse-" not in cache.read_text()
+    cache.write_text(cache.read_text().replace("-12.34", "-99.99"))
+    assert not run()["parse_reused"]
+    assert not run(task_id="other")["parse_reused"]
+    assert not run(reuse_parsed=False)["parse_reused"]
+    assert not run(max_bytes=1024)["parse_reused"]
+    log.write_text(original.replace("-12.34", "-14.56"))
+    changed = run(max_bytes=1024)
+    assert not changed["parse_reused"]
+    assert changed["analysis_result"]["last_scf_energy_hartree"] == -14.56
+    log.write_text(" Error termination\n")
+    assert not run()["parse_reused"] and not run()["parse_reused"]
+    assert len(reads) == 8
+
+
+def test_gaussian_reuse_requires_verified_native_parse_outside_controlled_mode(tmp_path, monkeypatch):
+    parse = load_mcp_module("mcp_gaussian_parse")
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    log = tmp_path / "sample.log"
+    log.write_text(" Normal termination of Gaussian 16\n")
+    calls = []
+    data = dict(
+        source_unchanged=True, truncated=False, normal_termination=True, error_termination=False,
+        source_bytes=log.stat().st_size, consumed_bytes=log.stat().st_size,
+        source_sha256=hashlib.sha256(log.read_bytes()).hexdigest(),
+    )
+
+    def delegate(**kwargs):
+        calls.append(kwargs)
+        return {"call_status": "ok", "result": {"status": "ok", "parsed": dict(data)}}
+
+    def run(*, execute=True, **options):
+        return parse._project_facade_gaussian_parse_snapshot(
+            log, parser_tool="gaussian_parse_log_summary", delegate=delegate,
+            execute_requested=execute,
+            options={"project_root": str(tmp_path), "task_id": "task", "use_cclib": False, **options},
+        )["output_binding"]["parse_reused"]
+
+    data["truncated"] = True
+    assert not run() and not run()
+    data["truncated"] = False
+    data["consumed_bytes"] -= 1
+    assert not run() and not run()
+    data["consumed_bytes"] += 1
+    assert not run() and run()
+    assert not run(execute=False)
+    assert not run(dry_run=True)
+    assert not run(execution_mode="controlled")
+    with execution_mode_scope("controlled"):
+        assert not run()
+    assert not run(use_cclib=True) and not run(use_cclib=True)
+    assert run() and len(calls) == 11
+    monkeypatch.setattr(parse, "_parser_version", lambda: ["changed"])
+    assert not run() and run()
+    cache, = (tmp_path / "gaussian-parses").glob("*.json")
+    cache.write_text("{")
+    assert not run() and run()
+    cache.unlink()
+    cache.mkdir()
+    assert not run() and not run()
+    assert len(calls) == 15
+
+
 def test_one_gaussian_read_returns_requested_checks_and_total_frequency_count(
     tmp_path, monkeypatch
 ):
