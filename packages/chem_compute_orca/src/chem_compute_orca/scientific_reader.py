@@ -14,10 +14,14 @@ from chem_compute_orca.results import (
     printed_vibrations,
 )
 
-VERSION = "orca.scientific-reader.v5"
+VERSION = "orca.scientific-reader.v6"
 
 
-def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, irc_role=None, fragment_energy=False, summary_level=None) -> dict[str, Any]:
+def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, irc_role=None, fragment_energy=False, summary_level=None, progress_state=None) -> dict[str, Any]:
+    if progress_state is not None:
+        from .log_progress import advance
+
+        return advance(progress_state, raw)
     text = raw.decode("utf-8", errors="replace")
     if Path(path).suffix.lower() == ".hess":
         if fragment_energy or summary_level is not None:

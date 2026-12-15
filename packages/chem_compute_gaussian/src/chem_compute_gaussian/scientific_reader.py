@@ -12,10 +12,14 @@ from chem_compute_core.molecular_analysis import scientific_json
 
 from chem_compute_gaussian.toolkit import parse_gaussian_text
 
-VERSION = "gaussian.scientific-reader.v4"
+VERSION = "gaussian.scientific-reader.v5"
 
 
-def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, irc_role=None, fragment_energy=False,summary_level=None) -> dict[str, Any]:
+def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, irc_role=None, fragment_energy=False, summary_level=None, progress_state=None) -> dict[str, Any]:
+    if progress_state is not None:
+        from .log_progress import advance
+
+        return advance(progress_state, raw)
     text = raw.decode("utf-8", errors="replace")
     if Path(path).suffix.lower() in {".fchk", ".fch"}:
         parser, segment, source = FChk, text, {"segment_index": 0, "format": "fchk"}
