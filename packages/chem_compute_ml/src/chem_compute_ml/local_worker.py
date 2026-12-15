@@ -185,6 +185,48 @@ def main() -> int:
         return 1
 
 
+def _surface_points(payload, records, scan, candidates):
+    """Bisect each rigid path near its lowest sampled energy, round robin."""
+    from itertools import pairwise
+
+    import numpy as np
+    from scipy.spatial.transform import Rotation
+
+    rigid = payload["rigid"]
+    ids = rigid["indices"]
+    paths = scan["perturbations"]
+    offsets = scan["offsets_A"]
+    grids = [{0.0: offsets.index(p["z_A"]), 1.0: len(offsets) + j} for j, p in enumerate(paths)]
+    for step in range(scan["surface_steps"]):
+        j = step % len(paths)
+        p, grid = paths[j], grids[j]
+        knots = sorted(grid)
+
+        def energy(t, grid=grid):
+            return records[grid[t]]["energy_ev"]
+
+        best = min(knots, key=energy)
+        intervals = [(a, b) for a, b in pairwise(knots) if best in (a, b)]
+        a, b = max(intervals, key=lambda ab: (ab[1] - ab[0], -sum(map(energy, ab))))
+        t = (a + b) / 2
+        if not a < t < b:
+            break
+        base = candidates[grid[0.0]]
+        positions = np.array(base["positions"], float)
+        center = np.average(positions[ids], axis=0, weights=rigid["masses"])
+        angle = t * p.get("angle_deg", 0)
+        lateral = t * np.array(p.get("lateral_A", [0.0, 0.0, 0.0]))
+        rotation = Rotation.from_rotvec(angle * np.array(rigid["normal"]), degrees=True)
+        positions[ids] = rotation.apply(positions[ids] - center) + center + lateral
+        grid[t] = len(records)
+        payload["refined"].append(
+            dict(
+                z_A=p["z_A"], angle_deg=angle, lateral_A=lateral.tolist(), path_index=j, fraction=t
+            )
+        )
+        yield {**base, "candidate_id": f"frame-{len(records)}", "positions": positions.tolist()}
+
+
 def _candidates(payload: Any, records: list[Any]) -> Any:
     """Use the loaded model for additional bisections near sampled energy minima."""
     import numpy as np
@@ -195,6 +237,11 @@ def _candidates(payload: Any, records: list[Any]) -> Any:
     if not scan:
         return
     offsets = {i: float(z) for i, z in enumerate(scan["offsets_A"])}
+    payload["refined"] = []
+    if scan.get("surface_steps"):
+        for point in _surface_points(payload,records,scan,candidates):
+            candidates.append(point)
+            yield point
     while len(records) < scan["budget"]:
         indices = sorted(offsets, key=offsets.get)
         intervals = []
@@ -389,6 +436,7 @@ def _run_payload(payload: Any) -> Any:
         "model_loaded": calculator is not None,
         "runtime_resources": runtime_resources() if calculator is not None else {"torch_num_threads": None},
         "sampled_offsets": payload.get("sampled_offsets"),
+        "refined":payload.get("refined",[]),
         "records": records,
     }
 

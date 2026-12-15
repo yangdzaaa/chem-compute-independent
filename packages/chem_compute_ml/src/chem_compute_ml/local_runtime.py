@@ -313,12 +313,23 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
             for index in range(len(frames))
         ],
     }
+    if scan and scan.get("surface_steps"):
+        from chem_compute_ml.adsorption import groups
+
+        ids, _, _, normal = groups(frames[0], policy)
+        payload["rigid"] = dict(
+            indices=ids, normal=normal.tolist(), masses=frames[0].get_masses()[ids].tolist()
+        )
     if arguments.get("checkpoint"):
         key = hashlib.sha256(
             json.dumps(
                 [
                     source_hash,
-                    payload,
+                    {
+                        k: v
+                        for k, v in payload.items()
+                        if k not in ("candidates", "adaptive_scan", "rigid")
+                    },
                     hashlib.sha256(
                         Path(__file__).with_name("local_worker.py").read_bytes()
                     ).hexdigest(),
@@ -360,6 +371,10 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
         raise ValueError("local_inference_inputs_changed")
     rows = computed["records"]
     if scan and scan.get("adaptive"):
+        scan = {
+            **scan,
+            "perturbations": [*scan.get("perturbations", []), *computed.get("refined", [])],
+        }
         offsets = {int(i): float(z) for i, z in computed["sampled_offsets"].items()}
         if len(rows) > scan["budget"] or len(rows) != len(offsets) + len(
             scan.get("perturbations", [])
@@ -386,6 +401,8 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
         if geometry["species"] != symbols or geometry["pbc"] != pbc:
             raise ValueError("local_worker_changed_composition_or_boundary")
         initial = atoms.copy()
+        if scan and not relax:
+            initial.positions[:] = geometry["positions_angstrom"]
         row["constraints_sha256"] = hashlib.sha256(constraints(atoms).encode()).hexdigest()
         row["weight_ref"] = recipe["weight_ref"]
         row["model"] = recipe["model_id"]

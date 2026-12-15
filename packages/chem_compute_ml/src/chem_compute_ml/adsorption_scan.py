@@ -42,18 +42,41 @@ def scan_positions(a, p, scan):
         or len(z) + len(scan.get("perturbations", [])) > budget
     ):
         raise ValueError("invalid_scan_budget")
+    steps = scan.get("surface_steps", 0)
+    points = scan.get("perturbations", [])
+    if (
+        type(steps) is not int
+        or not 0 <= steps <= budget - len(z) - len(points)
+        or (
+            steps
+            and (
+                scan.get("adaptive") is not True
+                or not points
+                or any(
+                    p["z_A"] not in z or not (p.get("angle_deg") or np.any(p.get("lateral_A", 0)))
+                    for p in points
+                )
+            )
+        )
+    ):
+        raise ValueError("invalid_surface_refinement_budget_or_anchor")
     xyz = unwrap(a, ads)
     center = np.average(xyz, axis=0, weights=a.get_masses()[ads])
     samples = [{"z_A": float(s)} for s in z]
     result = []
     for item in samples + scan.get("perturbations", []):
+        if (
+            set(item) - {"z_A", "angle_deg", "lateral_A"}
+            or not np.isfinite([item["z_A"], item.get("angle_deg", 0)]).all()
+        ):
+            raise ValueError("invalid_scan_coordinate_or_unit")
         shifted = xyz + item["z_A"] * n
         if "angle_deg" in item:
             rotation = Rotation.from_rotvec(n * item["angle_deg"], degrees=True)
             shifted += rotation.apply(xyz - center) - (xyz - center)
         if "lateral_A" in item:
             delta = np.asarray(item["lateral_A"], float)
-            if delta.shape != (3,) or not np.isclose(delta @ n, 0):
+            if delta.shape != (3,) or not np.isfinite(delta).all() or not np.isclose(delta @ n, 0):
                 raise ValueError("lateral_A_must_be_tangential")
             shifted += delta
         positions = a.positions.copy()
@@ -192,13 +215,35 @@ def evaluate_scan(rows, scan):
         changed = not len(i) or any(
             g[key] != samples[i[0]]["adsorption"][key] for key in ("contacts", "bonds")
         )
+        work = None
+        if len(i) and "normal" in row["force_metrics"]:
+            direction = np.array(row["force_metrics"]["normal"])
+
+            def drive(sample, point=point, direction=direction):
+                raw = sample["force_metrics"]["raw"]
+                return np.dot(raw["parallel"], point.get("lateral_A", [0, 0, 0])) + np.dot(
+                    raw["torque_eV"], direction
+                ) * np.deg2rad(point.get("angle_deg", 0))
+
+            work = float(delta + 0.5 * (drive(samples[i[0]]) + drive(row)))
         perturbations.append(
             dict(
                 **point,
                 candidate_id=row.get("candidate_id"),
                 delta_eV=delta,
+                delta_plus_trapezoid_work_eV=work,
+                connectivity_changed=changed if len(i) else None,
+                normal_eV_A=row["force_metrics"]["raw"]["normal"],
+                torque_eV=row["force_metrics"]["raw"]["torque_eV"],
+                parallel_eV_A=row["force_metrics"]["raw"]["parallel"],
+                review_actions=row["force_metrics"].get("advice", []),
                 retain_for_review=bool(
-                    changed or delta is None or delta < 0 or g["short"] or g["incomplete"]
+                    changed
+                    or delta is None
+                    or delta < 0
+                    or g["short"]
+                    or g["incomplete"]
+                    or row["force_metrics"].get("advice")
                 ),
             )
         )
@@ -225,5 +270,5 @@ def evaluate_scan(rows, scan):
         "boundary_minimum": int(np.argmin(energies)) in (0, len(z) - 1),
         "remaining_budget": budget,
         "suggested_refinement_offsets_A": sorted(set(proposed))[:budget],
-        "scope": "rigid MLIP scan; check force residuals, contacts and lateral stability before DFT",
+        "scope": "Rigid MLIP proposals only. Work residual uses endpoint forces and torques along a straight translation and normal-axis rotation. Check finite steps and connectivity before DFT.",
     }
