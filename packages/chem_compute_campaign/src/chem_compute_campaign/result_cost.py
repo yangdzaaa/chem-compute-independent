@@ -139,6 +139,7 @@ def _decision(row):
         "QUEUED",
         "CONFIGURING",
         "PARSED",
+        "COLLECTED",
     }:
         return None
     if row.get("identity_retained") is False and row.get("intact_target") is True:
