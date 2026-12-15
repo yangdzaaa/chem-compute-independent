@@ -126,6 +126,23 @@ def test_all_arms(call):
     assert rows[1]["geometry"]["positions_angstrom"][1][2] == 1.9
 
 
+def test_attempt_history(call):
+    req = plan()
+    start = call(req)["abc"]["paired"]["origins"][0]["initial_hash"]
+    failed = dict(
+        pair_id="one", initial_hash=start, arm="B", system_id="b", attempt=1, state="FAILED"
+    )
+    retry = dict(failed, attempt=2, state="COMPLETED")
+    req["abc_plan"]["attempts"] = [retry, failed]
+    out = call(req)["abc"]
+    assert [r["attempt"] for r in out["tasks"]] == [1, 2]
+    assert digest(out["tasks"]) == out["tasks_sha256"]
+    assert out["pending"][1]["reason"] == "missing_label"
+    assert out["from_tasks"] and not out["closed"]
+    failed["state"] = "RUNNING"
+    assert call(req)["status"] == "blocked"
+
+
 def test_wrong_start(call):
     req = plan()
     req["abc_plan"]["origins"][0]["relaxed"][0]["initial_hash"] = "different"

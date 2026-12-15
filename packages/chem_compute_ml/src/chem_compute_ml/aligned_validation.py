@@ -148,10 +148,79 @@ def plan_branches(plan):
     paired = dict(origins=origins, holdout_metals=held, runs=[])
     from collections import Counter
 
+    attempts = []
+    history = defaultdict(list)
+    lookup = {o["pair_id"]: o for o in origins}
+    systems = {}
+    failed_states = {"FAILED", "CANCELLED", "CANCELED", "TIMEOUT", "OUT_OF_MEMORY"}
+    for event in plan.get("attempts", []):
+        pid, arm = event["pair_id"], event["arm"]
+        if (
+            pid not in lookup
+            or arm not in ("A", "B", "C")
+            or type(event["attempt"]) is not int
+            or event["attempt"] < 1
+        ):
+            raise ValueError("invalid_pair_attempt")
+        origin = lookup[pid]
+        if event.get("initial_hash") != origin["initial_hash"] or any(
+            event.get(k, v) != v for k, v in origin.items()
+        ):
+            raise ValueError("attempt_origin_mismatch")
+        system = event["system_id"]
+        if not system or systems.setdefault(system, (pid, arm)) != (pid, arm):
+            raise ValueError("conflicting_attempt_system")
+        state = event["state"].upper()
+        if event.get("preview") or any(
+            event.get(k) is not None and type(event[k]) is not bool
+            for k in ("accepted", "identity_retained", "intact_target")
+        ):
+            raise ValueError("invalid_attempt_observation")
+        if (
+            event.get("accepted") is not None
+            and state != "COMPLETED"
+            and state not in failed_states
+        ) or (
+            event.get("accepted") is True
+            and (
+                state in failed_states
+                or (event.get("identity_retained") is False and event.get("intact_target"))
+            )
+        ):
+            raise ValueError("contradictory_attempt_acceptance")
+        history[pid, arm].append(dict(origin, **event))
+    pending = []
+    for pid in lookup:
+        for arm in "ABC":
+            events = sorted(history[pid, arm], key=lambda e: e["attempt"])
+            for i, event in enumerate(events, 1):
+                if event["attempt"] != i or any(
+                    event.get(k) != events[0].get(k) for k in ("system_id", "hardware")
+                ):
+                    raise ValueError("unmatched_or_incomplete_attempt_history")
+                if (
+                    i < len(events)
+                    and event["state"].upper() not in failed_states
+                    and event.get("accepted") is not False
+                ):
+                    raise ValueError("retry_requires_resolved_failure")
+                attempts.append(event)
+            if not events:
+                pending.append(dict(pair_id=pid, arm=arm, reason="missing_attempt"))
+            elif (
+                events[-1]["state"].upper() not in failed_states
+                and type(events[-1].get("accepted")) is not bool
+            ):
+                pending.append(dict(pair_id=pid, arm=arm, reason="missing_label"))
+
     return dict(
         paired=paired,
         paired_sha256=digest(paired),
         structures=structures,
+        from_tasks=bool(attempts),
+        tasks=attempts,
+        tasks_sha256=digest(attempts),
+        pending=pending,
         closed=False,
         status_counts={
             arm: dict(Counter(r["status"] for r in structures if r["arm"] == arm)) for arm in "ABC"
