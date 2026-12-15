@@ -2,6 +2,30 @@ import pytest
 from chem_compute_core.molecular_analysis import HARTREE_EV, result_document, tables
 
 
+def test_absolute_solution_analytic_limits():
+    from chem_compute_core.molecular_thermochemistry import reservoir_exchange
+
+    ref = dict(
+        label="analytical",
+        source="zero energy test",
+        standard_state="1M",
+        solvent="water",
+        temperature_k=298.15,
+        proton_ev_at_ph_zero=0,
+        electron_ev_at_zero_v=0,
+    )
+    a = dict(atomnos=[8, 1], charge=0, freeenergy=0)
+    b = dict(atomnos=[8], charge=-1, freeenergy=0)
+    kw = dict(reference=ref, temperature_k=298.15, solvent="water")
+    assert reservoir_exchange(a, b, kind="pka", electrons=0, protons=-1, **kw)["pka"] == 0
+    c = dict(atomnos=[8], charge=0, freeenergy=0)
+    assert reservoir_exchange(c, a, kind="pcet", electrons=1, protons=1, ph=1, **kw)[
+        "reduction_potential_v"
+    ] == pytest.approx(-0.05915935, abs=1e-7)
+    with pytest.raises(ValueError):
+        reservoir_exchange(b, a, kind="pcet", electrons=1, protons=1, ph=1, **kw)
+
+
 def doc(h, charge, ev=0, **kwargs):
     return result_document(
         dict(

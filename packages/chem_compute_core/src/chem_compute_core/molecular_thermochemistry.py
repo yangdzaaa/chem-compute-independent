@@ -41,6 +41,70 @@ def entropy_floor(data, cutoff, confirmed):
     }
 
 
+def reservoir_exchange(
+    initial, final, *, kind, electrons, protons, reference, temperature_k, solvent, ph=None
+):
+    """Absolute solution cycle using supplied proton and zero-volt electron chemical potentials."""
+    if (
+        not isinstance(reference.get("source"), str)
+        or not reference["source"].strip()
+        or not isinstance(reference.get("label"), str)
+        or not reference["label"].strip()
+        or reference["standard_state"] != "1M"
+        or reference["solvent"] != solvent
+        or reference["temperature_k"] != temperature_k
+        or not finite(temperature_k)
+        or temperature_k <= 0
+    ):
+        raise ValueError("incompatible_absolute_reference")
+    if (
+        type(electrons) is not int
+        or type(protons) is not int
+        or not (
+            (kind == "pka" and protons == -1 and electrons == 0 and ph is None)
+            or (kind == "reduction" and electrons > 0 and protons == 0 and ph is None)
+            or (kind == "pcet" and electrons > 0 and protons > 0 and finite(ph))
+        )
+    ):
+        raise ValueError("invalid_absolute_exchange")
+    delta = Counter(final["atomnos"])
+    delta.subtract(initial["atomnos"])
+    if (
+        any(v for z, v in delta.items() if z != 1)
+        or delta[1] != protons
+        or final["charge"] - initial["charge"] != protons - electrons
+    ):
+        raise ValueError("exchange_atom_or_charge_imbalance")
+    mu_e = reference["electron_ev_at_zero_v"] if electrons else 0
+    mu_h = reference["proton_ev_at_ph_zero"] if protons else 0
+    if not all(finite(v) for v in (mu_e, mu_h, final["freeenergy"], initial["freeenergy"])):
+        raise ValueError("finite_chemical_potentials_required")
+    slope = Boltzmann * temperature_k * math.log(10) / electron_volt
+    dg = math.fsum(
+        [
+            (final["freeenergy"] - initial["freeenergy"]) * EH / electron_volt,
+            -electrons * mu_e,
+            -protons * mu_h,
+            protons * slope * (ph or 0),
+        ]
+    )
+    result = dict(
+        kind=kind,
+        ph=ph,
+        electrons=electrons,
+        protons=protons,
+        reference_label=reference["label"],
+        reference=reference,
+        cycle_delta_g_ev=dg,
+        reference_mode="absolute",
+    )
+    if kind == "pka":
+        result["pka"] = dg / slope
+    else:
+        result["reduction_potential_v"] = -dg / electrons
+    return result
+
+
 def relative_exchange(
     initial,
     *,

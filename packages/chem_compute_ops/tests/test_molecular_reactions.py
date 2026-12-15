@@ -167,14 +167,15 @@ def test_model_and_frequency_failures(application, engine):
     assert result["reactions"][0]["status"] == "blocked"
 
 
-def test_solution_ensemble_reduction(application):
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_solution_ensemble_reduction(application, engine):
     app, _, root, evidence = application
-    reader = importlib.import_module("chem_compute_orca.scientific_reader")
+    reader = importlib.import_module("chem_compute_" + engine + ".scientific_reader")
     service = ProjectAnalysisService(
         ProjectFileStore(root, evidence, durable_store=app.durable_store),
-        readers={"orca": (reader.VERSION, reader.read_scientific)},
+        readers={engine: (reader.VERSION, reader.read_scientific)},
     )
-    args = batch(root, "orca")
+    args = batch(root, engine)
     p = args["parameters"]
     p["environment"] = "CPCM(water)"
     p["species"].pop("ts")
@@ -182,11 +183,17 @@ def test_solution_ensemble_reduction(application):
         spec = p["species"][name]
         spec["conformers"] = spec["conformers"][:1]
         filename = root / (name + ".out")
-        text = filename.read_text().replace("! HF", "! CPCM(water) HF")
+        text = (
+            filename.read_text()
+            .replace("! HF", "! CPCM(water) HF")
+            .replace("#p HF", "#p CPCM(water) HF")
+        )
         filename.write_text(text)
         reduced = name + "-reduced"
         (root / (reduced + ".out")).write_text(
-            text.replace("Charge .... 0", "Charge .... -1").replace("Mult .... 2", "Mult .... 1")
+            text.replace("Charge .... 0", "Charge .... -1")
+            .replace("Mult .... 2", "Mult .... 1")
+            .replace("Charge = 0 Multiplicity = 2", "Charge = -1 Multiplicity = 1")
         )
         p["species"][reduced] = {
             **spec,
@@ -212,6 +219,32 @@ def test_solution_ensemble_reduction(application):
     assert service.execute(args)["result"]["reactions"][0][
         "reduction_potential_v"
     ] == pytest.approx(0.3)
+    ref = dict(
+        label="synthetic",
+        source="analytic fixture",
+        electron_ev_at_zero_v=-4.2,
+        standard_state="1M",
+        temperature_k=298.15,
+        solvent=p["environment"],
+    )
+    p["reactions"].append(
+        dict(
+            label="absolute",
+            exchange=dict(
+                kind="reduction",
+                electrons=1,
+                protons=0,
+                initial="reactant",
+                final="reactant-reduced",
+                reference=ref,
+            ),
+        )
+    )
+    assert service.execute(args)["result"]["reactions"][1][
+        "reduction_potential_v"
+    ] == pytest.approx(-4.2)
+    ref["solvent"] = "other"
+    assert service.execute(args)["result"]["reactions"][1]["status"] == "blocked"
     p["target"] = "1atm"
     assert service.execute(args)["result"]["status"] == "blocked"
 
