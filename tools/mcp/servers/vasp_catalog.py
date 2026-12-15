@@ -331,6 +331,11 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                     "mode": {"type": "string"},
                     "expected_frequency_modes": {"type": "integer", "minimum": 1},
                     "temperature_k": {"type": "number", "exclusiveMinimum": 0},
+                    "series_directories": {
+                        "type": "array", "minItems": 1, "maxItems": 128, "uniqueItems": True,
+                        "items": {"type": "string"},
+                        "description": "Independent local child directories under workdir. Returns ready and retry lists.",
+                    },
                     "axis_checks": {
                         "type": "object",
                         "description": "Other independent scans under workdir/<axis>/point-*. Each requires values and tolerance in the primary observable unit. Supply vacuum_angstrom for layers and matching relaxed_clean_references for paired scans.",
@@ -528,6 +533,16 @@ def neb_tools(_handlers) -> list[ToolSpec]:
                             "initial_outcar": {"type": "string"},
                             "transition_outcar": {"type": "string"},
                             "final_outcar": {"type": "string"},
+                            "endpoint_comparison": {
+                                "type": "object",
+                                "description": "Compare initial and final free_energy.path_endpoint records at identical coverage and reservoir conditions. Supply tolerance_ev per cell.",
+                                "properties": {
+                                    "initial": {"type": "object"}, "final": {"type": "object"},
+                                    "tolerance_ev": {"type": "number", "exclusiveMinimum": 0},
+                                },
+                                "required": ["initial", "final", "tolerance_ev"],
+                                "additionalProperties": False,
+                            },
                         },
                         "required": [
                             "temperature_k",
@@ -942,9 +957,10 @@ def output_tools(_handlers) -> list[ToolSpec]:
         ToolSpec(
             name="vasp_parse_elastic_eos",
             description="Parse elastic/EOS directory series for volume, energy, stress hints, and fitting input rows.",
-            input_schema=object_schema({"workdir": {"type": "string"}}, required=["workdir"]),
+            input_schema=object_schema({"workdir": {"type": "string"},
+                                        "fit": {"enum": ["p3", "birchmurnaghan", "vinet"]}}, required=["workdir"]),
             handler=lambda arguments: _handlers["parse_elastic_eos_result"](
-                Path(str(arguments["workdir"])).resolve()
+                Path(str(arguments["workdir"])).resolve(), fit=arguments.get("fit")
             ),
         ),
     ]

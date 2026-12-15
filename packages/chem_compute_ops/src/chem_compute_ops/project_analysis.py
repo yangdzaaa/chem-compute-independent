@@ -38,6 +38,23 @@ class ProjectAnalysisService:
         self._cancelled.set()
         return {"status": "cancellation_requested"}
 
+    def conformer_inputs(self,request,writers):
+        from chem_compute_core.molecular_candidates import candidates
+
+        raw,digest=self._source(request["source_path"])
+        params=request["parameters"]
+        engine=request["engine"]
+        suffix={"gaussian":"gjf","orca":"inp"}[engine]
+        rows=list(candidates(raw,params))
+        for row in rows:
+            if "duplicate_of" not in row:
+                text=writers[engine](row,params)
+                stem=request["output_stem"]+"-"+row["candidate_id"][:16]
+                row["artifact"]=self._binary(stem+"."+suffix,text.encode())
+                del row["coordinates"]
+        return {"status":"ok","result":{"engine":engine,"source_sha256":digest,
+                "source_path":request["source_path"],"candidates":rows,"scientifically_qualified":False}}
+
     def _load(self, path):
         with self.files.open_binary(path) as stream:
             return json.loads(stream.read())
@@ -449,6 +466,10 @@ class ProjectAnalysisService:
             book = openpyxl.Workbook()
             sheet = book.active
             sheet.title = "Scientific data"
+            if document.get("schema_version") == "molecular.reaction.v1":
+                from chem_compute_ops.molecular_export import reaction_sheets
+
+                reaction_sheets(book,document)
             sheet.append(["Quantity", "Value", "Unit", "Analysis reference"])
             for key, value in document.get("data", document).items():
                 text = json.dumps(value, ensure_ascii=False)

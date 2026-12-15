@@ -74,6 +74,7 @@ class OpenNetwork(Input):
     steps: list[Reaction] = Field(min_length=1, max_length=256)
     initial: dict[Name, Amount]
     time_s: Positive
+    sample_times_s: list[Amount] = Field(default_factory=list, max_length=1000)
     residual_tolerance_s_inv: Positive
 
 
@@ -267,6 +268,9 @@ def open_transient(data):
     if "md_analysis" in data or "local_activity" in data:
         return _profile_transient(data)
     net = OpenNetwork.model_validate(data)
+    times = net.sample_times_s
+    if times and (times != sorted(set(times)) or times[-1] > net.time_s):
+        raise ValueError("ordered_sample_times_within_horizon_required")
     weights, external, left, right, rates = _compile(net)
     x0 = np.array(list(net.initial.values()))
     capacity = np.array(list(net.pools.values()))
@@ -287,6 +291,7 @@ def open_transient(data):
             (0, net.time_s),
             np.concatenate((x0, np.zeros_like(fixed))),
             method="BDF",
+            dense_output=bool(times),
             rtol=1e-10,
             atol=1e-13,
         )
@@ -303,11 +308,38 @@ def open_transient(data):
     if not np.isfinite(change).all():
         raise ValueError("nonfinite_flux")
     residual = float(max(abs(change[: len(x)])))
+    history = []
+    for time in sorted(set([*times, net.time_s])) if times else []:
+        amounts = solution.sol(time)[: len(x0)]
+        if min(amounts) < -1e-10 or not np.allclose(
+            weights @ amounts, capacity, rtol=1e-8, atol=1e-11
+        ):
+            raise ValueError("invalid_interpolated_coverage")
+        amounts = np.maximum(amounts, 0.0)
+        derivative = stoich @ flux(amounts)
+        history.append(
+            dict(
+                time_s=time,
+                coverage=dict(zip(net.initial, amounts.tolist(), strict=True)),
+                residual_s_inv=float(max(abs(derivative[: len(x0)]))),
+                production_per_site_s=dict(
+                    zip(external, derivative[len(x0) :].tolist(), strict=True)
+                ),
+            )
+        )
     for rate, value in zip(rates, net_flux.tolist(), strict=True):
         rate["net_flux_per_site_s"] = value
     return {
         "type": "open_mass_action",
         "kind": "prediction",
+        "history": history,
+        "steady_window": (
+            "not_evaluated"
+            if len(history) < 2
+            else "within_tolerance"
+            if all(row["residual_s_inv"] <= net.residual_tolerance_s_inv for row in history[-2:])
+            else "unresolved"
+        ),
         "yield_per_site": dict(zip(external, solution.y[len(x0) :, -1].tolist(), strict=True)),
         "normalization": "per_reference_site",
         "solver": "SciPy BDF",

@@ -638,9 +638,48 @@ def vasp_neb_qualify_barrier(arguments: JsonDict) -> JsonDict:
     if corrections := arguments.get("harmonic_correction"):
         try:
             result["harmonic_barriers"] = _neb_harmonic_barriers(result, corrections)
+            if "endpoint_comparison" in corrections:
+                result["endpoint_comparison"] = _compare_endpoints(
+                    request, result, corrections["endpoint_comparison"]
+                )
         except (ImportError, OSError, ValueError, KeyError, TypeError) as exc:
             result["harmonic_barriers"] = {"status": "unavailable", "reason": str(exc)}
     return result
+
+
+def _compare_endpoints(request: VaspNebBarrierQualificationRequest, result: JsonDict,
+                       comparison: JsonDict) -> JsonDict:
+    """Check same-composition paths. CHE reference shifts must cancel between endpoints."""
+    harmonic = result["harmonic_barriers"]
+    initial, final = comparison["initial"], comparison["final"]
+    tolerance = comparison["tolerance_ev"]
+    blockers = []
+    try:
+        if not math.isfinite(tolerance) or tolerance <= 0:
+            raise ValueError("positive_endpoint_tolerance_required")
+        for field in ("conditions", "fixed_settings", "clean_reference", "reference_states"):
+            if not initial[field] or initial[field] != final[field]:
+                blockers.append("endpoint_mismatch:" + field)
+        for name, endpoint, index in (("initial", initial, 0), ("final", final, -1)):
+            image = request.observation.images[index]
+            if image.structure is None or image.structure.structure_representation_sha256 != endpoint["structure_representation_sha256"]:
+                blockers.append("endpoint_structure_mismatch:" + name)
+            if endpoint["frequency_sha256"] != harmonic["states"][name]["outcar_sha256"]:
+                blockers.append("endpoint_frequency_mismatch:" + name)
+            if endpoint["conditions"]["temperature_k"] != harmonic["temperature_k"]:
+                blockers.append("endpoint_temperature_mismatch:" + name)
+            if not math.isclose(endpoint["energy_ev"], result["absolute_energies_ev"][index], abs_tol=tolerance, rel_tol=0):
+                blockers.append("endpoint_energy_mismatch:" + name)
+        delta = final["adsorption_free_energy_ev_per_cell"] - initial["adsorption_free_energy_ev_per_cell"]
+        residual = harmonic["reaction_harmonic_free_energy_ev"] - delta
+        if not math.isfinite(residual) or abs(residual) > tolerance:
+            blockers.append("reaction_barriers_do_not_close")
+    except (KeyError, TypeError, IndexError, ValueError) as exc:
+        blockers.append("endpoint_evidence_invalid:" + str(exc))
+    if blockers:
+        return {"status": "blocked", "blockers": blockers}
+    return {"status": "review", "closure_error_ev": residual, "reaction_free_energy_ev": delta,
+            "binding": "caller_supplied_endpoint_records", "constant_potential_barrier": False}
 
 
 def prepare_neb_ts_frequency(

@@ -82,11 +82,14 @@ def periodic_plan(selected, settings, result, render):
     ):
         raise ValueError("rendered_geometry_mismatch")
     hashes = {k: files[k]["content_sha256"] for k in ("POSCAR", "INCAR", "KPOINTS")}
+    hashes["POTCAR"] = request["potcar_content_sha256"]
     plan = dict(kind="plan", particle_ids=ids, frame_ref=ref, render=rendered, input_sha256=hashes)
     if result is None:
         return plan
     if not isinstance(result, dict) or not isinstance(result.get("input_sha256"), dict):
         raise ValueError("result_input_hashes_required")
+    if result.get("frame_ref") != ref:
+        raise ValueError("result_frame_mismatch")
     for name, digest in hashes.items():
         if [v for k, v in result["input_sha256"].items() if PurePath(k).name == name] != [digest]:
             raise ValueError(f"input_binding_mismatch:{name}")
@@ -127,3 +130,91 @@ def periodic_plan(selected, settings, result, render):
         )
     plan["observation"] = dict(kind="observation", frame_ref=ref, **obs)
     return plan
+
+
+def bind_periodic_state(data, render, free_energy):
+    """Use the mapped static state once in the open network."""
+    from collections import Counter
+
+    from ase.formula import Formula
+
+    from .interface_handoff import select_snapshot
+
+    request = dict(data)
+    binding = request.pop("periodic_state")
+    selection = dict(binding["selection"])
+    settings = selection.pop("vasp")
+    if selection.get("target") != "dft" or "md_analysis" in selection:
+        raise ValueError("static_selection_from_same_md_required")
+    md = request["md_analysis"]
+    selected = select_snapshot(dict(selection, md_analysis=md))
+    plan = periodic_plan(selected, settings, binding["assessment"], render)
+    obs = plan["observation"]
+    name = binding["species"]
+    species = dict(request["species"][name])
+    state = dict(binding["state"])
+    ids = binding["adsorbate_ids"]
+    atoms = dict(zip(md["particle_ids"], md["symbols"], strict=True))
+    if (
+        not ids
+        or not set(ids).isdisjoint(md["particle_ids"][i] for i in md["surface"])
+        or len(set(ids)) != len(ids)
+        or not set(ids) <= atoms.keys()
+        or Counter(atoms[i] for i in ids) != Formula(species["formula"], strict=True).count()
+        or state["net_formula"] != species["formula"]
+        or not species["sites"]
+        or state["state_id"] != name
+        or state["imaginary_modes"] != 0
+        or any(
+            state[k] != species[k]
+            for k in (
+                "sites",
+                "unit",
+                "method_profile",
+                "reference_state",
+                "charge",
+                "temperature_k",
+            )
+        )
+        or state["temperature_k"] != md["temperature_k"]
+        or any(state[k] != obs[k] for k in ("method_profile", "method_version"))
+        or "g_ev" in species
+        or "delta_static_ev" in state
+        or "delta_g_ev" in state
+    ):
+        raise ValueError("periodic_species_or_reference_mismatch")
+    evidence = state["evidence"]
+    if (
+        not isinstance(evidence, list)
+        or not evidence
+        or not binding["reference_evidence"]
+        or not obs["outcar_sha256"]
+        or not isinstance(state.get("trajectory"), dict)
+    ):
+        raise ValueError("static_reference_and_thermal_evidence_required")
+    state.update(
+        delta_static_ev=obs["energy_sigma0_ev"] - binding["reference_static_ev"],
+        evidence=[*evidence, binding["reference_evidence"], obs["frame_ref"], obs["outcar_sha256"]],
+    )
+    receipt = free_energy(
+        dict(
+            states=[state],
+            method_profile=state["method_profile"],
+            temperature_k=state["temperature_k"],
+            reference_stoichiometry={name: binding["reference_stoichiometry"]},
+        )
+    )
+    if receipt["state_checks"][name] != {
+        "identity": "graph_preserved",
+        "element_balance": "balanced",
+    }:
+        raise ValueError("periodic_state_checks_incomplete")
+    species["g_ev"] = receipt["rows"][0]["delta_g_ev"]
+    request["species"] = {**request["species"], name: species}
+    return request, dict(
+        observation=obs,
+        free_energy=receipt,
+        adsorbate_ids=ids,
+        selected_frame=selected["md_source"]["selected_frame"],
+        input_sha256=plan["input_sha256"],
+    )

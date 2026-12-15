@@ -13,6 +13,8 @@ from ase.data import atomic_numbers
 from ase.io import write
 from pydantic import BaseModel, ConfigDict, Field
 
+from .external_observation import OutputFile, fragment_hash, observe
+
 Vector = Annotated[list[float], Field(min_length=3, max_length=3)]
 
 
@@ -77,7 +79,10 @@ class InterfaceSample(BaseModel):
     target: Literal["dft", "aimd"]
     pbc: list[bool] = Field(min_length=3, max_length=3)
     frames: list[Frame] = Field(min_length=2)
-    exports: list[Literal["cp2k", "qe", "xtb", "crest", "plumed", "pyscf"]] = Field(
+    output_files: dict[Literal["cp2k", "qe", "lammps", "plumed", "pyscf"], OutputFile] = Field(
+        default_factory=dict
+    )
+    exports: list[Literal["cp2k", "qe", "xtb", "crest", "plumed", "pyscf", "lammps"]] = Field(
         default_factory=list
     )
     charge: int | None = None
@@ -92,6 +97,10 @@ def _fragments(sample, atoms, index):
     xyz = StringIO()
     write(xyz, atoms, format="xyz")
     coords = "\n".join(xyz.getvalue().splitlines()[2:])
+    if "lammps" in sample.exports:
+        data = StringIO()
+        write(data, atoms, format="lammps-data", atom_style="atomic", units="metal", masses=True)
+        files["lammps"] = data.getvalue()
     if "cp2k" in sample.exports:
         vectors = "\n".join(f"{k} {v}" for k, v in zip("ABC", cell, strict=True))
         files["cp2k"] = (
@@ -138,6 +147,49 @@ def _fragments(sample, atoms, index):
     return files
 
 
+def _shell(md, frame, center, radius):
+    if (
+        type(radius) not in (float, int)
+        or not np.isfinite(radius)
+        or radius <= 0
+        or not hasattr(frame, "whole_xyz_nm")
+    ):
+        raise ValueError("positive_radius_and_whole_coordinates_required")
+    atoms = Atoms(
+        md.symbols, positions=np.asarray(frame.whole_xyz_nm) * 10, cell=frame.cell() * 10, pbc=True
+    )
+    origin = md.particle_ids.index(center)
+    keep = set(md.surface)
+    seen = set(keep)
+    for group in md.result.molecules:
+        ids = group.atom_indices
+        if (
+            seen.intersection(ids)
+            or len(set(ids)) != len(ids)
+            or min(ids) < 0
+            or max(ids) >= len(atoms)
+        ):
+            raise ValueError("invalid_molecule_membership")
+        seen.update(ids)
+        vectors = atoms.get_distances(origin, ids, mic=True, vector=True)
+        distances = np.linalg.norm(vectors, axis=1)
+        closest = int(distances.argmin())
+        if distances[closest] <= radius:
+            shift = atoms.positions[origin] + vectors[closest] - atoms.positions[ids[closest]]
+            atoms.positions[ids] += shift
+            keep.update(ids)
+    if len(seen) != len(atoms):
+        raise ValueError("complete_solvent_partition_required")
+    output = StringIO()
+    write(output, atoms[sorted(keep)], format="vasp", sort=False)
+    return dict(
+        poscar=output.getvalue(),
+        particle_ids=[md.particle_ids[j] for j in sorted(keep)],
+        radius_angstrom=radius,
+        geometry_only=True,
+    )
+
+
 def select_snapshot(data):
     if isinstance(data, dict) and "md_analysis" in data:
         from .md_profile import checked_runs, snapshot_input
@@ -153,6 +205,20 @@ def select_snapshot(data):
         md = runs[i]
         selected = _render(*samples[i], mode)
         frame = md.result.snapshots[md.result.time_ps.index(selected["time_ps"])]
+        selected["unique_geometry_count"] = len(
+            {
+                hashlib.sha256(np.round(np.vstack([f.cell(), f.xyz_nm]), 9).tobytes()).digest()
+                for run in runs
+                for f in run.result.snapshots
+            }
+        )
+        if "shell_radius_angstrom" in data:
+            groups = [m.atom_indices for m in md.result.molecules]
+            if not groups or any(
+                [m.atom_indices for m in run.result.molecules] != groups for run in runs
+            ):
+                raise ValueError("common_molecule_partition_required")
+            selected["shell"] = _shell(md, frame, selected["center"], data["shell_radius_angstrom"])
         source["selected_frame"] = frame.model_dump(exclude={"xyz_nm", "whole_xyz_nm"})
         if len(runs) > 1:
             source["selected_replica_index"] = i
@@ -250,6 +316,7 @@ def _render(sample, index, counts, joint, representatives, mode=None):
     output = StringIO()
     write(output, atoms, format="vasp", sort=False)
     files = _fragments(sample, atoms, index)
+    digests = {k: fragment_hash(v) for k, v in files.items()}
     return {
         **sample.model_dump(exclude={"frames", "single_points"}),
         "single_points": {name: r.parse(name, files) for name, r in sample.single_points.items()},
@@ -267,6 +334,8 @@ def _render(sample, index, counts, joint, representatives, mode=None):
         else "first_frame_of_most_frequent_count",
         "geometry_only": True,
         "fragments": files,
+        "fragment_sha256": digests,
+        "observations": observe(sample.output_files, digests, len(sample.neighbors)),
         "poscar": output.getvalue(),
         "poscar_unit": "angstrom",
         "requires": [

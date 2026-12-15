@@ -164,6 +164,14 @@ def test_integration_failure(competition, monkeypatch):
     assert result["status"] == "BLOCK" and "integration_failed" in result["caveats"][0]
 
 
+def test_steady_window(competition):
+    out = run(dict(competition, sample_times_s=[0.0, 10.0, 19.0]))
+    assert out["steady_window"] == "within_tolerance"
+    assert out["history"][0]["coverage"] == competition["initial"]
+    assert out["history"][-1]["coverage"] == pytest.approx(out["coverage"])
+    assert run(dict(competition, sample_times_s=[0.0]))["steady_window"] == "unresolved"
+
+
 @pytest.mark.parametrize(
     "change", [dict(activity=1.0), dict(pressure_bar=-1), dict(standard_pressure_bar=0)]
 )

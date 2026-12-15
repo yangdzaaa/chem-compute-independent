@@ -1,0 +1,147 @@
+"""Unimolecular IRC-verified paths from molecular.reaction.v1."""
+
+import math
+
+import numpy as np
+from scipy.constants import Avogadro, Boltzmann, R, atm, elementary_charge, physical_constants
+from scipy.linalg import expm
+from scipy.special import logsumexp
+
+from .kinetic_handoff import eyring_pair
+
+EH = physical_constants["Hartree energy"][0]
+
+
+def molecular_transient(data):
+    report = data["molecular"]
+    c = report["conditions"]
+    t = c["temperature_k"]
+    if (
+        set(data) != {"initial", "time_s", "molecular"}
+        or report["schema_version"] != "molecular.reaction.v1"
+        or report["status"] != "complete"
+        or not report["analysis_id"]
+        or not report["reactions"]
+        or not math.isfinite(t)
+        or t <= 0
+        or not math.isfinite(data["time_s"])
+        or data["time_s"] <= 0
+        or {c["target"], c["reference"]} - {"1atm", "1M"}
+    ):
+        raise ValueError("complete_molecular_analysis_required")
+    rt = Boltzmann * t / EH
+    shift = rt * math.log(R * t * 1000 / atm) * ((c["target"] == "1M") - (c["reference"] == "1M"))
+    initial = data["initial"]
+    idx = {k: i for i, k in enumerate(initial)}
+    if not all(0 <= v <= 1 for v in initial.values()) or abs(sum(initial.values()) - 1) > 1e-10:
+        raise ValueError("invalid_molecular_fractions")
+    energies = {}
+    sources = {}
+    seen = set()
+    for name, entry in report["ensembles"].items():
+        rows = [r for r in report["conformers"] if r["species"] == name]
+        if (
+            not rows
+            or entry["status"] != "complete"
+            or not len(rows) == entry["requested"] == entry["used"]
+        ):
+            raise ValueError("incomplete_ensemble")
+        terms = []
+        for row in rows:
+            key = (row["sha256"], row["segment_index"])
+            if key in seen or row["status"] != "used" or row["degeneracy"] < 1:
+                raise ValueError("invalid_conformer_source")
+            seen.add(key)
+            g = row["printed_g_hartree"]
+            if (
+                not math.isclose(row["standard_shift_hartree"], shift, abs_tol=1e-10)
+                or not math.isclose(
+                    g,
+                    row["electronic_hartree"] + row["thermal_correction_hartree"],
+                    rel_tol=0,
+                    abs_tol=1e-9,
+                )
+                or not math.isclose(
+                    row["g_hartree"],
+                    g + shift + row["qh_shift_hartree"] + row["bsse_hartree"],
+                    rel_tol=0,
+                    abs_tol=1e-9,
+                )
+            ):
+                raise ValueError("inconsistent_thermal_components")
+            terms.append(math.log(row["degeneracy"]) - row["g_hartree"] / rt)
+        energies[name] = float(-rt * logsumexp(terms))
+        if not math.isclose(energies[name], entry["g_hartree"], rel_tol=0, abs_tol=1e-9):
+            raise ValueError("inconsistent_ensemble_energy")
+        sources[name] = rows
+    generator = np.zeros((len(idx), len(idx)))
+    rates = []
+    saddles = set()
+    for r in report["reactions"]:
+        if (
+            r["status"] != "complete"
+            or list(r["reactants"].values()) != [1]
+            or list(r["products"].values()) != [1]
+        ):
+            raise ValueError("complete_unimolecular_step_required")
+        a, b, ts = next(iter(r["reactants"])), next(iter(r["products"])), r["ts"]
+        if (
+            a == b
+            or ts in saddles
+            or ts in idx
+            or len({x["state"][0] for n in (a, b, ts) for x in sources[n]}) != 1
+        ):
+            raise ValueError("invalid_molecular_step")
+        saddles.add(ts)
+        for row in sources[ts]:
+            if len(row["imaginary_cm1"]) != 1 or row["irc"]["status"] != "matched":
+                raise ValueError("unverified_saddle")
+            for side, key in (("reactant", a), ("product", b)):
+                end = row["irc"]["records"][side]
+                if not any(
+                    not x["imaginary_cm1"]
+                    and x["sha256"] == end["sha256"]
+                    and x["segment_index"] == end["segment"]["segment_index"]
+                    for x in sources[key]
+                ):
+                    raise ValueError("irc_endpoint_mismatch")
+        fwd, rev = [(energies[ts] - energies[n]) * EH / elementary_charge for n in (a, b)]
+        for field, value in (
+            ("forward_barrier", fwd),
+            ("reverse_barrier", rev),
+            ("delta_g", fwd - rev),
+        ):
+            if not math.isclose(
+                r[field + "_kj_mol"], value * elementary_charge * Avogadro / 1000, abs_tol=1e-6
+            ):
+                raise ValueError("inconsistent_reaction_energy")
+        forward, reverse = eyring_pair(Boltzmann * t, fwd, rev)
+        i, j = idx[a], idx[b]
+        generator[[i, j], i] += [-forward, forward]
+        generator[[i, j], j] += [reverse, -reverse]
+        rates.append(
+            dict(
+                reactant=a,
+                product=b,
+                ts=ts,
+                forward_barrier_ev=fwd,
+                reverse_barrier_ev=rev,
+                forward_s_inv=forward,
+                reverse_s_inv=reverse,
+                reaction_ev=fwd - rev,
+            )
+        )
+    if set(idx) != {r[k] for r in rates for k in ("reactant", "product")}:
+        raise ValueError("molecular_species_mismatch")
+    x = expm(generator * data["time_s"]) @ np.array(list(initial.values()))
+    if not np.isfinite(x).all() or min(x) < -1e-12 or abs(sum(x) - 1) > 1e-8:
+        raise ValueError("molecular_balance_failure")
+    return dict(
+        kind="prediction",
+        analysis_id=report["analysis_id"],
+        conditions=c,
+        rates=rates,
+        time_s=data["time_s"],
+        fractions=dict(zip(idx, x.tolist(), strict=True)),
+        residual_s_inv=float(max(abs(generator @ x))),
+    )

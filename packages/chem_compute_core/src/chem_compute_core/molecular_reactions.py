@@ -14,7 +14,7 @@ from scipy.special import logsumexp
 from .molecular_analysis import finite, identity
 from .molecular_fragments import Energy, analyze_fragments
 from .molecular_irc import _rmsd, assess_paths
-from .molecular_thermochemistry import EH, entropy_floor
+from .molecular_thermochemistry import EH, entropy_floor, relative_exchange
 
 KJ = EH * Avogadro / 1000
 ERRORS = (ValueError, TypeError, KeyError, IndexError, OSError, OverflowError)
@@ -174,6 +174,41 @@ def _reaction(row, reaction, species, ensembles, conformers):
     )
 
 
+def _exchange(row, reaction, p, ensembles, conformers):
+    args = dict(reaction["exchange"])
+    names = {k: args.pop(k) for k in ("initial", "final", "reference_initial", "reference_final")}
+    if p["environment"] == "gas" or p["target"] != "1M" or len(set(names.values())) != 4:
+        raise ValueError("four_distinct_solution_ensembles_at_1M_required")
+    docs = {}
+    for role, name in names.items():
+        spec = p["species"][name]
+        if spec["role"] != "minimum" or not ensembles[name]["used"]:
+            raise ValueError("exchange_minimum_missing:" + name)
+        ids = [
+            (c["sha256"], c["segment_index"], c["degeneracy"], c["g_hartree"])
+            for c in conformers
+            if c["species"] == name and c["status"] == "used"
+        ]
+        docs[role] = {
+            "analysis_id": identity(ids),
+            "units": {"freeenergy": "hartree"},
+            "data": {
+                "temperature": p["temperature_k"],
+                "atomnos": spec["atomnos"],
+                "charge": spec["charge"],
+                "freeenergy": ensembles[name]["g_hartree"],
+            },
+        }
+    values = relative_exchange(**docs, **args, solvent=p["environment"], standard_state=p["target"])
+    row.update(
+        values,
+        participants=names,
+        status="complete"
+        if all(ensembles[k]["status"] == "complete" for k in names.values())
+        else "partial",
+    )
+
+
 def reaction_batch(engine, version, p, source, reader):
     temperature = p["temperature_k"]
     if (
@@ -282,7 +317,10 @@ def reaction_batch(engine, version, p, source, reader):
     for reaction in p["reactions"]:
         row = {"label": reaction["label"], "status": "blocked"}
         try:
-            _reaction(row, reaction, species, ensembles, conformers)
+            if "exchange" in reaction:
+                _exchange(row, reaction, p, ensembles, conformers)
+            else:
+                _reaction(row, reaction, species, ensembles, conformers)
         except ERRORS as exc:
             row["reason"] = str(exc)
         reactions.append(row)

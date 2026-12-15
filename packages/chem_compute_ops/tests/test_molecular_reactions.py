@@ -77,6 +77,21 @@ def test_molecular_batch(application, engine):
     result = service.execute(args)["result"]
     assert result["status"] == "complete", result["conformers"]
     assert result["parse_count"] == 6
+    from openpyxl import load_workbook
+
+    service.execute(
+        {
+            "operation": "export_data",
+            "document": result,
+            "format": "xlsx",
+            "output_path": "check.xlsx",
+        }
+    )
+    book = load_workbook(root / "check.xlsx")
+    assert book.active.title == "Reactions"
+    assert book["Conformers"]["E3"].value == pytest.approx(0.75)
+    assert book["Reactions"]["F2"].value == pytest.approx(-22.8184, abs=0.01)
+    assert book["IRC"].max_row == 5
     assert result["conformers"][1]["weight"] == pytest.approx(0.75)
     reaction = result["reactions"][0]
     assert reaction["delta_g_kj_mol"] == pytest.approx(-22.8184, abs=0.01)
@@ -116,3 +131,117 @@ def test_model_and_frequency_failures(application, engine):
     assert result["conformers"][2]["reason"] == "duplicate_conformer_use_degeneracy"
     assert result["conformers"][-1]["reason"] == "stationary_point_modes_invalid"
     assert result["reactions"][0]["status"] == "blocked"
+
+
+def test_solution_ensemble_reduction(application):
+    app, _, root, evidence = application
+    reader = importlib.import_module("chem_compute_orca.scientific_reader")
+    service = ProjectAnalysisService(
+        ProjectFileStore(root, evidence, durable_store=app.durable_store),
+        readers={"orca": (reader.VERSION, reader.read_scientific)},
+    )
+    args = batch(root, "orca")
+    p = args["parameters"]
+    p["environment"] = "CPCM(water)"
+    p["species"].pop("ts")
+    for name in ("reactant", "product"):
+        spec = p["species"][name]
+        spec["conformers"] = spec["conformers"][:1]
+        filename = root / (name + ".out")
+        text = filename.read_text().replace("! HF", "! CPCM(water) HF")
+        filename.write_text(text)
+        reduced = name + "-reduced"
+        (root / (reduced + ".out")).write_text(
+            text.replace("Charge .... 0", "Charge .... -1").replace("Mult .... 2", "Mult .... 1")
+        )
+        p["species"][reduced] = {
+            **spec,
+            "charge": -1,
+            "multiplicity": 1,
+            "conformers": [{"path": reduced + ".out", "degeneracy": 1}],
+        }
+    p["reactions"] = [
+        dict(
+            label="redox",
+            exchange=dict(
+                kind="reduction",
+                initial="reactant",
+                final="reactant-reduced",
+                reference_initial="product",
+                reference_final="product-reduced",
+                reference_label="synthetic",
+                reference_value=0.3,
+                electrons=1,
+            ),
+        )
+    ]
+    assert service.execute(args)["result"]["reactions"][0][
+        "reduction_potential_v"
+    ] == pytest.approx(0.3)
+    p["target"] = "1atm"
+    assert service.execute(args)["result"]["status"] == "blocked"
+
+
+def fragment_example():
+    z = [6, 8, 1]
+    xyz = [[0, 0, 0], [2.8, 0, 0], [1.85, 0, 0]]
+
+    def record(ids, energy, name, ghosts=()):
+        return dict(
+            source=name,
+            method="HF",
+            basis="def2-SVP",
+            environment="gas",
+            charge=0,
+            multiplicity=2 if 2 in ids else 1,
+            energy=energy,
+            unit="hartree",
+            atom_indices=ids,
+            atomnos=[z[i] for i in ids],
+            xyz_angstrom=[xyz[i] for i in ids],
+            ghost_indices=list(ghosts),
+        )
+
+    fragments = []
+    for label, ids, others, e in [("CO", [0, 1], [2], -111.98), ("H", [2], [0, 1], -0.5)]:
+        fragments.append(
+            dict(
+                label=label,
+                frozen=record(ids, e, label),
+                ghost=record(ids, e - 0.001, label + "-ghost", others),
+                relaxed={
+                    **record(ids, e - 0.003 if label == "CO" else e, label + "-opt"),
+                    "optimized": True,
+                },
+            )
+        )
+    return dict(
+        complex_energy_kind="uncorrected_electronic",
+        complex=record([0, 1, 2], -112.5, "product"),
+        fragments=fragments,
+    )
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_reaction_cp_once(application, engine):
+    app, _, root, evidence = application
+    reader = importlib.import_module("chem_compute_" + engine + ".scientific_reader")
+    service = ProjectAnalysisService(
+        ProjectFileStore(root, evidence, durable_store=app.durable_store),
+        readers={engine: (reader.VERSION, reader.read_scientific)},
+    )
+    args = batch(root, engine)
+    product = args["parameters"]["species"]["product"]["conformers"][0]
+    product["fragments"] = fragment_example()
+    if engine == "gaussian":
+        (root / "cp.log").write_text(
+            "Counterpoise corrected energy = -112.498\nBSSE energy = 0.002\nsum of fragments = -112.48\nNormal termination of Gaussian\n"
+        )
+        product["counterpoise"] = {"path": "cp.log"}
+    result = service.execute(args)["result"]
+    row = result["conformers"][2]
+    assert row["fragments"]["binding_cp"]["hartree"] == pytest.approx(-0.015)
+    assert row["g_hartree"] == pytest.approx(-112.47 + 0.002 + row["standard_shift_hartree"])
+    assert result["reactions"][0]["delta_g_kj_mol"] == pytest.approx(-17.5674, abs=0.01)
+    product["fragments"]["complex"]["energy"] = -112.498
+    assert service.execute(args)["result"]["status"] == "blocked"

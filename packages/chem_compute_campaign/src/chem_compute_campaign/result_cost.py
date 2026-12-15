@@ -359,6 +359,55 @@ def _repair_summary(records, closed):
     }
 
 
+def _workflow_cost(spec, rows, reuse):
+    stages = spec["stages"]
+    currency = spec["currency"]
+    if not stages or len(stages) != len(set(stages)) or not currency:
+        raise ValueError("unique_workflow_stages_and_currency_required")
+    attempts = defaultdict(list)
+    for row in rows:
+        attempts[row["system_id"]].append(row)
+    history = {
+        r["demand_id"]: r for r in reuse
+        if all(r.get(k) is True for k in ("verified", "eligible", "replaced")) and r.get("result_id")
+    }
+    missing, reused, billed, ends = [], [], [], []
+    retries = 0
+    for key in stages:
+        group = sorted(attempts[key], key=lambda r: r["attempt"])
+        if group:
+            retries += len(group) - 1
+            billed.extend(group)
+            if (any(r["attempt"] != i for i, r in enumerate(group, 1))
+                    or any(_decision(r) is None for r in group)):
+                missing.append(key)
+                continue
+        if key in history:
+            if any(_decision(r) is True for r in group):
+                raise ValueError("ambiguous_reuse_and_accepted_execution")
+            reused.append(key)
+            billed.append(history[key])
+            final = history[key]
+        elif group and _decision(group[-1]) is True:
+            final = group[-1]
+        else:
+            missing.append(key)
+            continue
+        ends.append(final.get("accepted_s"))
+    starts = [r.get("prepared_s") for r in billed]
+    elapsed = None
+    if not missing and None not in starts + ends:
+        if not all(isfinite(v) for v in starts + ends) or max(ends) < max(starts):
+            raise ValueError("invalid_workflow_times")
+        elapsed = max(ends) - min(starts)
+    if any(r.get("currency") != currency for r in billed if r.get("fee") is not None):
+        raise ValueError("workflow_currency_mismatch")
+    fees = _stats(billed, "fee")
+    return dict(id=spec["id"], incomplete=missing, reused=reused, retries=retries,
+                elapsed_s=elapsed, currency=currency, observed_fees=fees,
+                total_fee=None if missing or fees["unknown"] else fees["sum"])
+
+
 def evaluate_efficiency(tasks, options):
     rows = _unique(
         [observed_attempt(t) for t in tasks if not t.get("preview")], ("system_id", "attempt")
@@ -427,6 +476,9 @@ def evaluate_efficiency(tasks, options):
         buckets[(r.get("phase", "unknown"), "retry" if r["attempt"] > 1 else "initial")].append(r)
     return {
         "version": "observed-cost.v1",
+        **({"workflows": [_workflow_cost(w, rows, reuse)
+                          for w in _unique(options["workflows"], ("id",))]}
+           if "workflows" in options else {}),
         **summarize(rows, closed),
         "by": strata,
         "resource_breakdown": [

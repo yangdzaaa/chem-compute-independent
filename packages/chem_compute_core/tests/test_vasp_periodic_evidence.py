@@ -8,6 +8,41 @@ def check(root, family, **options):
     )
 
 
+def test_equation_of_state_and_charged_defect_stdio(tmp_path):
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+
+    for v in range(8, 13):
+        d = tmp_path / f"vol-{v}"
+        write_minimal_vasp_input_set(d)
+        (d / "OUTCAR").write_text(
+            "Iteration 1( 1)\naborting loop because EDIFF is reached\n"
+            f"volume of cell : {v}\nfree energy TOTEN = {-5 + .05 * (v - 10)**2} eV\n"
+            "General timing and accounting informations\n"
+        )
+    process = start_mcp_server("vasp")
+    try:
+        initialize_mcp(process)
+        def fit():
+            return call_mcp_tool(process, "vasp_parse_elastic_eos", {"workdir": str(tmp_path), "fit": "p3"})
+        result = fit()
+        assert result["fit"]["volume_angstrom3"] == pytest.approx(10)
+        assert result["fit"]["bulk_modulus_gpa"] == pytest.approx(160.21766)
+        (tmp_path / "vol-9" / "OUTCAR").write_text("incomplete")
+        assert fit()["retry_labels"] == ["vol-9"]
+        defect = call_mcp_tool(process, "vasp_modeling_defect_formation_energy", dict(
+            request_id="test", defect_candidate_ref="vacancy", defect_total_energy_ev=-7,
+            pristine_total_energy_ev=-10, atom_count_deltas={"Cu": -1},
+            chemical_potentials_ev={"Cu": -2}, chemical_potential_set_ref="bulk",
+            reference_state_refs=["Cu"], charge_state=1, fermi_level_ev=.5,
+            valence_band_max_ev=.1, correction_terms_ev=[.2], correction_evidence_refs=["fnv:1"],
+        ))
+        assert defect["formation_energy_ev"] == pytest.approx(1.8)
+        assert defect["components_ev"]["charge"] == pytest.approx(.6)
+    finally:
+        process.kill()
+        process.wait()
+
+
 @pytest.mark.parametrize(("family", "tags"), [
     ("cell_relax", "ISIF=3; IBRION=2; NSW=50"),
     ("dimer", "IBRION=44; NSW=40"),
@@ -120,9 +155,29 @@ def test_charge_interpolation_requires_completed_bracketing_runs(tmp_path):
     report = vasp_charge_post_check(args)
     assert report["target"]["estimated_charge_e"] == pytest.approx(0.25)
     assert report["target"]["constant_potential_verified"] is False
+    with (tmp_path / "1").open("a") as handle:
+        handle.write(" LSOL = T\n EFIELD = 0.1\n")
+    assert vasp_charge_post_check(args)["status"] == "BLOCK"
+    path = tmp_path / "1"
+    path.write_text(path.read_text().split(" LSOL")[0])
     series["target_potential_v"] = 2
     assert vasp_charge_post_check(args)["status"] == "BLOCK"
     series["target_potential_v"] = 0
     path = tmp_path / "1"
     path.write_text(path.read_text().split("General timing")[0])
     assert vasp_charge_post_check(args)["status"] == "BLOCK"
+
+
+def test_batch_method_readback_isolates_mismatch(tmp_path):
+    for index in (1, 2):
+        root = tmp_path / str(index)
+        write_minimal_vasp_input_set(root)
+        (root / "INCAR").write_text("ENCUT=400\nEDIFF=1E-5\nLHFCALC=T\nHFSCREEN=0.2\n")
+        (root / "OUTCAR").write_text(
+            f"LHFCALC = T\nHFSCREEN = {index * .2}\nIteration 1( 1)\naborting loop because EDIFF is reached\n"
+            "free energy TOTEN = -1 eV\nGeneral timing and accounting informations\n"
+        )
+    data = check(tmp_path, "hse", series_directories=["1", "2", "3"])
+    assert data["ready"] == ["1"]
+    assert data["retry"] == ["2", "3"]
+    assert "effective_setting_mismatch:HFSCREEN" in data["rows"][1]["blockers"]

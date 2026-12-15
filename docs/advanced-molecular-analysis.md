@@ -69,6 +69,36 @@ NMR 和 TDDFT 分别检查屏蔽张量和激发能数量，缺失时查看 cclib
 的片段和，已有 ghost 能量时只作交叉核对。ORCA 仅核对独立复合物单点总能，
 ghost 项须显式给出。组分身份为调用者声明，能量均为电子能。
 
+### 构象与反应自由能
+
+在 `visualization_molecular_analysis` 指定 `operation="reaction_free_energies"`，
+每批选择一个 `engine`。将以下内容放入 `parameters`。
+
+- `method`、`basis`、`environment` 和 `temperature_k` 必填。环境写 `gas`
+  或输出回显中的完整溶剂关键词（如 `CPCM(water)`）。`reference` 和 `target`
+  分别指定原始 G 与目标标准态，可用 `1atm`、`1M`。仅支持打印压力为 1 atm
+  的单个热化学块。只有确认原始值已经作浓度换算时才把 reference 设为 1M。
+- `species` 以物种名为键。每个物种提供 `atomnos`、`charge`、`multiplicity`、
+  `role`（minimum 或 ts）和 `conformers`。每个构象需有项目相对 `path` 与
+  正整数 `degeneracy`，可选 `segment_index`。用简并度表达重复构象。同一输出段
+  需含优化收敛、完整频率、电子能和 G。Gaussian 使用 SCF 与热自由能总和，
+  ORCA 使用 FINAL SINGLE POINT ENERGY 和 Final Gibbs free energy。
+- 每个 TS 构象还需提供 `irc`，内容同上文 irc_endpoints 的 parameters。
+  TS 要有一个虚频，双向起点与 TS 对齐，两个极小值需与反应两侧所用的构象
+  文件摘要及段号一致。需另行复核虚频振动方向及方法细节。
+- 可选的 `qh_cutoff_cm1` 和 `rrho_confirmed=true` 仅作用于正频率。
+  在构象内填 `fragments` 时使用上文 fragment_energies 的参数格式。
+  Gaussian 可加 `counterpoise={"path":"cp.log"}`；ORCA 需显式 ghost 项。
+  仅给原始 G 加一次 BSSE。形变能单列用于解释结合能，避免再次计入 G。
+- `reactions` 为数组，每项如
+  `{"label":"R1","reactants":{"A":1},"products":{"B":1},"ts":"TS1"}`。
+  可省略 ts 来单算反应自由能。活化自由能以 IRC 核实的两侧极小值为参照。
+
+按简并度加权计算构象配分和，输出逐项权重及系综 G。缺失或失败的构象保留原因，
+`partial` 仅表示可用子集估算。缺少 TS 证据时保留可算的反应自由能，势垒留空。
+使用 `export_data`、`format="xlsx"` 并传入返回的 result 作为 document，
+可导出反应、系综、构象、条件、路径和片段数据。所有反应与势垒数值以 kJ/mol 计。
+
 | 操作 | 语义 |
 |---|---|
 | orbitals | 分 restricted/alpha/beta 能级、占据和 HOMO/LUMO；轨道能隙不作光学带隙 |

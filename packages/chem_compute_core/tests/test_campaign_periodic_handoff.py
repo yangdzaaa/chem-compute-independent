@@ -52,6 +52,7 @@ def rendered(data):
 
 def assessment(v):
     return dict(
+        frame_ref=v["frame_ref"],
         status="accepted",
         stage="static",
         blockers=[],
@@ -73,18 +74,130 @@ def test_static(multi):
     assert plan(data)["status"] == "BLOCK"
 
 
-def test_aimd(multi):
+def linked(md, v):
+    from test_md_profile_handoff import coupled
+
+    net = coupled(md)
+
+    def rename(key):
+        return key.replace("CO", "C").replace("NH3", "N")
+
+    for key in ("species", "initial"):
+        net[key] = {rename(k): v for k, v in net[key].items()}
+    for step in net["steps"]:
+        for side in ("reactants", "products"):
+            step[side] = {rename(k): v for k, v in step[side].items()}
+    net["local_activity"].update(markers={"C": "C", "N": "N"}, products=["Cout", "Nout"])
+    for symbol in ("C", "N"):
+        for suffix in ("", "*", "out"):
+            net["species"][symbol + suffix]["formula"] = symbol
+    del net["species"]["C*"]["g_ev"]
+    options = request(md)
+    del options["md_analysis"]
+    net["periodic_state"] = dict(
+        selection=options,
+        assessment=assessment(v),
+        species="C*",
+        adsorbate_ids=[md["particle_ids"][1]],
+        reference_static_ev=-11.0,
+        reference_evidence="support.out",
+        state=dict(
+            state_id="C*",
+            method_profile="test",
+            method_version="1",
+            unit="eV",
+            temperature_k=300.0,
+            net_formula="C",
+            charge=0,
+            sites={"M": 1},
+            reference_state="solution-1M",
+            imaginary_modes=0,
+            delta_frequency_ev=0.01,
+            delta_reference_ev=0.0,
+            evidence=["freq.out", "reference.out"],
+            trajectory=dict(
+                identity="graph_preserved",
+                retain_original_label=True,
+                initial={"bonds": []},
+                final={"bonds": []},
+            ),
+        ),
+        reference_stoichiometry={"C": -1},
+    )
+    return net
+
+
+def test_energy_mapping(multi):
+    data = linked(multi, rendered(request(multi)))
+    result = plan(data, "microkinetics")
+    assert result["status"] == "ok", result
+    out = result["required_followups"][0]
+    assert out["species"]["C*"]["g_ev"] == 0.01
+    assert out["rates"][0]["reaction_ev"] == 0.01
+    assert out["periodic_state"]["free_energy"]["rows"][0]["delta_static_ev"] == 0
+    for field, value in (
+        ("unit", "Ha"),
+        ("reference_state", "gas"),
+        ("sites", {"X": 1}),
+        ("temperature_k", 310),
+    ):
+        state = data["periodic_state"]["state"]
+        old = state[field]
+        state[field] = value
+        assert plan(data, "microkinetics")["status"] == "BLOCK"
+        state[field] = old
+    data["periodic_state"]["adsorbate_ids"] = [37]
+    assert plan(data, "microkinetics")["status"] == "BLOCK"
+
+
+def test_aimd(multi, tmp_path):
+    from test_daily_vasp_render_mcp import call
+
     data = request(multi, "aimd")
     v = rendered(data)
+    (tmp_path / "OSZICAR").write_text("1 T= 300. E= -11.0\n2 T= 304. E= -10.9\n")
+    (tmp_path / "XDATCAR").write_text("Direct configuration= 1\nDirect configuration= 2\n")
+    (tmp_path / "INCAR").write_text("TEBEG = 300\n")
+    parsed = call("vasp_parse_aimd", {"workdir": str(tmp_path)}, "assist")
+    assert parsed["status"] == "ok", parsed
     data["vasp_result"] = dict(
-        status="ok",
-        trajectory_broken=False,
-        oszicar_steps=2,
-        xdatcar_steps=2,
-        temperature_last=304.0,
-        input_sha256=v["input_sha256"],
-        workdir="/run",
+        parsed["result"], input_sha256=v["input_sha256"], frame_ref=v["frame_ref"]
     )
     assert rendered(data)["observation"]["temperature_last_k"] == 304.0
     data["vasp_result"]["trajectory_broken"] = True
     assert plan(data)["status"] == "BLOCK"
+
+
+def test_full_source_router(multi):
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+
+    p = start_mcp_server("compute")
+    try:
+        initialize_mcp(p)
+
+        def submit(data, family, i):
+            return call_mcp_tool(
+                p,
+                "chem_compute_campaign_plan_followups",
+                {
+                    "task": {
+                        "task_id": "test",
+                        "task_family": family,
+                        "gate_status": "PASS",
+                        "handoff": data,
+                    }
+                },
+                i,
+            )
+
+        v = submit(request(multi), "md_interface", 1)["required_followups"][0]["vasp"]
+        net = linked(multi, v)
+        net["sensitivity_ev"] = {"tsC": 0.001}
+        out = submit(net, "microkinetics", 2)["required_followups"][0]
+        assert out["uncertainty"]["yield_sem"]["Cout"] > 0
+        assert out["periodic_state"]["observation"]["frame_ref"] == v["frame_ref"]
+        net["periodic_state"]["assessment"]["frame_ref"] = "other"
+        assert submit(net, "microkinetics", 3)["status"] == "BLOCK"
+    finally:
+        p.kill()
+        p.wait()

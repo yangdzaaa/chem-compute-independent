@@ -361,7 +361,8 @@ def inspect_convergence(root: Path, request: dict[str, Any], parameters: dict[st
                     digests[name] = hashlib.file_digest(stream, "sha256").hexdigest()
             observed = read_specialized_observation(str(directory), entry)
             observations.append(observed)
-            point.update(artifact_sha256=digests, energy_ev=observed["energy_ev"])
+            point.update(artifact_sha256=digests, energy_ev=observed["energy_ev"],
+                         fixed_settings=observed["fixed_settings"])
         except (OSError, ValueError, KeyError, TypeError, IndexError, ParseError) as exc:
             blockers.append(f"{key}:{exc}")
     report = {}
@@ -476,6 +477,32 @@ def _adsorption_free_energy(root: Path, result: dict[str, Any], spec: dict[str, 
         output.update(relaxed_ev_per_molecule=relaxed, deformation_free_energy_ev=cost,
                       closure_error_ev=(relaxed - frozen) * n - cost)
     output["selected_ev_per_molecule"] = output[report["clean_reference"] + "_ev_per_molecule"]
+    from chem_compute_vasp.neb_observation import parse_neb_structure_fingerprint
+
+    points = {p["role"]: p for p in result["points"] if p["value"] == report["recommended_value"]}
+    covered = points["scan"]
+    clean_role = "clean" if report["clean_reference"] == "frozen" else "relaxed_clean"
+    fingerprint = parse_neb_structure_fingerprint(
+        (root / covered["key"] / "POSCAR").read_text(), source_file="POSCAR"
+    )
+    if fingerprint is None:
+        raise ValueError("endpoint_structure_missing")
+    output["path_endpoint"] = {
+        "structure_representation_sha256": fingerprint.structure_representation_sha256,
+        "frequency_sha256": states["scan"]["outcar_sha256"],
+        "energy_ev": covered["energy_ev"],
+        "adsorption_free_energy_ev_per_cell": output["selected_ev_per_molecule"] * n,
+        "conditions": {key: output[key] for key in (
+            "temperature_k", "che", "reference_ref", "reference_adjustment_ev_per_molecule",
+            "molecules_per_cell", "adsorbates_per_angstrom2",
+        )},
+        "fixed_settings": covered["fixed_settings"], "clean_reference": clean_role,
+        "reference_states": {
+            role: {"poscar_sha256": points[role]["artifact_sha256"]["POSCAR"],
+                   "energy_ev": points[role]["energy_ev"], "correction_ev": corrections[role]}
+            for role in (clean_role, "reference")
+        },
+    }
     return output
 
 

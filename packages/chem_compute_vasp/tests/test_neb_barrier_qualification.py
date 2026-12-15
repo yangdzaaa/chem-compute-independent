@@ -393,6 +393,49 @@ def test_neb_barrier_qualification_source_mcp_protocol(
     assert result["scientific_success"] is False
 
 
+def test_neb_thermal_endpoint_closure_stdio(tmp_path, monkeypatch):
+    import hashlib
+
+    root = Path(__file__).resolve().parents[3]
+    monkeypatch.syspath_prepend(str(root / "packages" / "chem_compute_core" / "tests"))
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+
+    binding = {"tolerance_ev": 1e-5}
+    correction = {"expected_mode_count": 2, "temperature_k": 300, "endpoint_comparison": binding}
+    req = _request()
+    for state, image in zip(("initial", "transition", "final"), req.observation.images, strict=True):
+        path = tmp_path / state
+        label = "f/i" if state == "transition" else "f"
+        path.write_text("Iteration 1( 1)\naborting loop because EDIFF is reached\n"
+                        f"1 {label} = 2 THz 66.7 cm-1 8.3 meV\n2 f = 3 THz 100 cm-1 12.4 meV\n"
+                        "General timing and accounting informations\n")
+        correction[state + "_outcar"] = str(path)
+        if state != "transition":
+            binding[state] = dict(
+                structure_representation_sha256=image.structure.structure_representation_sha256,
+                frequency_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+                energy_ev=image.final_energy_ev, adsorption_free_energy_ev_per_cell=image.final_energy_ev + 9,
+                conditions={"temperature_k": 300}, fixed_settings={"ENCUT": 500},
+                clean_reference="relaxed_clean", reference_states={"clean": "same"},
+            )
+    args = {"request": req.model_dump(mode="json"), "harmonic_correction": correction}
+    process = start_mcp_server("vasp")
+    try:
+        initialize_mcp(process)
+        def run():
+            return call_mcp_tool(process, "vasp_neb_qualify_barrier", args)
+        report = run()
+        assert report["endpoint_comparison"]["closure_error_ev"] == pytest.approx(0)
+        assert report["endpoint_comparison"]["reaction_free_energy_ev"] == pytest.approx(.2)
+        binding["final"]["adsorption_free_energy_ev_per_cell"] += .2
+        assert "reaction_barriers_do_not_close" in run()["endpoint_comparison"]["blockers"]
+        (tmp_path / "transition").write_text((tmp_path / "initial").read_text())
+        assert run()["harmonic_barriers"]["status"] == "unavailable"
+    finally:
+        process.kill()
+        process.wait()
+
+
 def test_neb_barrier_installed_acceptance_reissues_drift_evidence(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -63,6 +63,7 @@ def fixed_charge_work_function_series(
     )
     rows = []
     windows = locpot_windows or {}
+    series_context = None
     for start, stop in windows.values():
         if not 0 <= start < stop <= 1:
             raise ValueError("invalid_locpot_fractional_window")
@@ -74,12 +75,24 @@ def fixed_charge_work_function_series(
         if not math.isfinite(charge):
             raise ValueError("finite_charge_required")
         fermi = upper = lower = None
+        context = {}
         with path.open(encoding="utf-8", errors="replace") as stream:
             for line in stream:
+                for key, raw in re.findall(
+                    r"\b(ENCUT|ISPIN|LSOL|EB_K|EFIELD|IDIPOL|LDIPOL|ISOL|LAMBDA_D_K|IVDW|NKPTS|NIONS|GGA|LHFCALC|HFSCREEN)\s*=\s*([^\s;]+)", line
+                ):
+                    try:
+                        context[key] = float(raw)
+                    except ValueError:
+                        context[key] = raw.strip(".").upper()
                 if match := fermi_record.search(line):
                     fermi = float(match[1])
                 if match := vacuum_record.search(line):
                     upper, lower = float(match[1]), float(match[2])
+        if series_context is None:
+            series_context = context
+        elif context != series_context:
+            raise ValueError("charge_series_inconsistent_settings:" + str(path))
         vacuum_source = "OUTCAR"
         if (upper is None or lower is None) and locpot is not None:
             from pymatgen.io.vasp.outputs import Locpot
@@ -131,6 +144,7 @@ def fixed_charge_work_function_series(
         **target,
         "status": "review", "method": "const_pot.fixed_charge_work_function_series.v1",
         "vacuum_side": vacuum_side, "reference_energy_ev": reference_ev, "points": rows,
+        "observed_settings": series_context, "charge_binding": "caller_supplied",
         "locpot_fractional_c_windows": windows,
         "fit": {
             "slope_e_per_v": float(slope), "intercept_e": float(intercept),

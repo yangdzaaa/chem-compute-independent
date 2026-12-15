@@ -151,3 +151,17 @@ def test_yield_sensitivity(multi):
     assert out["uncertainty"]["yield_sem"]["COout"] > 0
     assert out["sensitivity"]["tsC"]["yield_per_site_per_ev"]["COout"] < 0
     assert abs(sum(out["sensitivity"]["tsC"]["selectivity_per_ev"].values())) < 1e-9
+
+
+def test_solvent_shell(multi):
+    for r in multi["result"]["replicas"]:
+        r["molecules"] = [{"atom_indices": [1, 2]}]
+    data = dict(
+        md_analysis=multi, center=91, cutoff_angstrom=2.0, target="dft", shell_radius_angstrom=1.01
+    )
+    result = plan(data)["required_followups"][0]
+    assert result["shell"]["particle_ids"] == [91, 2, 37]
+    assert result["unique_geometry_count"] == 4
+    assert result["md_source"]["replicas"][0]["correlation"]["C"][0]["effective_frames"] is None
+    multi["result"]["replicas"][1]["molecules"] = []
+    assert plan(data)["status"] == "BLOCK"
