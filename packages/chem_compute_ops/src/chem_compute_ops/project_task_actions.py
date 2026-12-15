@@ -34,7 +34,9 @@ from chem_compute_ops.project_task_store import (
     read_task_authority_page,
     read_task_authority_scope,
     read_task_record,
+    recorded_result_card,
     save_task_event,
+    selected_latest_tasks,
     task_directory,
     task_recovery_card,
 )
@@ -157,6 +159,25 @@ class _ProjectTaskActions:
         ]
 
     def listing(self, arguments: dict[str, Any]) -> Any:
+        results = arguments.get("view") == "results"
+        if "task_ids" in arguments:
+            if not results or not arguments["task_ids"] or any(
+                k in arguments for k in ("task_id", "record_ref", "limit", "cursor")
+            ):
+                return self.blocked("task_ids_require_results_without_other_selectors")
+            selected = []
+            missing = []
+            records = selected_latest_tasks(arguments)
+            for task_id, record in zip(arguments["task_ids"], records, strict=True):
+                if not record or (arguments.get("engine") and
+                        (record.get("context") or {}).get("engine") != arguments["engine"]):
+                    missing.append(task_id)
+                else:
+                    selected.append(recorded_result_card(record))
+            return {"status":"partial" if missing else "ok", "tasks":selected,
+                    "total":len(selected), "missing_task_ids":missing, "history_is_authorization":False}
+        if results and arguments.get("record_ref") and not arguments["record_ref"].startswith("chem-task://"):
+            return self.blocked("task_reference_required")
         if arguments.get("view") in {"layout", "organize"}:
             inventory, organize_project = task_integrations().layout_operations()
 
@@ -192,7 +213,10 @@ class _ProjectTaskActions:
             project = str(Path(configured_authorization_context(arguments)["project_root"]).resolve())
             task_id, _ = parse_task_record_ref(arguments["record_ref"], project)
             arguments = {**arguments, "task_id": task_id}
-        summary = arguments.get("view", "summary") == "summary"
+        def project_record(record):
+            if results:
+                return recorded_result_card(record)
+            return task_recovery_card(record) if arguments.get("view", "summary") == "summary" else record
         if arguments.get("task_id"):
             record = (
                 read_task_record(arguments["record_ref"], arguments)
@@ -236,7 +260,7 @@ class _ProjectTaskActions:
                 "status": "ok",
                 "task_id": record["task_id"],
                 "task_record_ref": task_record_ref(record, current=True),
-                "task": record if arguments.get("view") == "full" else task_recovery_card(record),
+                "task": project_record(record),
                 **({"related_records": related_documents(arguments)}
                    if arguments.get("view") == "full" else {}),
                 "history_is_authorization": False,
@@ -258,7 +282,7 @@ class _ProjectTaskActions:
             if page["total"] or arguments.get("cursor"):
                 return {
                     "status": "ok",
-                    "tasks": [task_recovery_card(record) if summary else record for record in records],
+                    "tasks": [project_record(record) for record in records],
                     **page,
                     "history_is_authorization": False,
                 }
@@ -276,7 +300,7 @@ class _ProjectTaskActions:
         records.sort(key=lambda r: r["recorded_at_ns"], reverse=True)
         return {
             "status": "ok",
-            "tasks": [task_recovery_card(record) if summary else record for record in records[:limit]],
+            "tasks": [project_record(record) for record in records[:limit]],
             "total": len(records),
             "has_more": len(records) > limit,
             "next_cursor": None,

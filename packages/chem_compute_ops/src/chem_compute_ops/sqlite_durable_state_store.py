@@ -186,11 +186,17 @@ class SqliteDurableStateStore:
     def read_scope_recent_page(
         self, scope: str, *, entity_prefix: str, payload_equals: dict[str, str] | None = None,
         before: tuple[str, str] | None = None, limit: int = 100,
+        entity_ids: list[str] | None = None,
     ) -> tuple[list[DurableStateRecord], int]:
         """Filter current state in SQL before reading a recent, bounded keyset page."""
         _validate_recent_page(scope, entity_prefix, payload_equals, before, limit)
         conditions = ["scope = ?", "substr(entity_id, 1, length(?)) = ?"]
         parameters: list[object] = [scope, entity_prefix, entity_prefix]
+        if entity_ids is not None:
+            if not 1 <= len(entity_ids) <= 100:
+                raise ValueError("invalid entity selection size")
+            conditions.append("entity_id in (" + ",".join("?" for _ in entity_ids) + ")")
+            parameters.extend(entity_ids)
         for field, value in (payload_equals or {}).items():
             conditions.append("json_extract(payload_json, ?) = ?")
             parameters.extend(["$." + field, value])

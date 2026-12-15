@@ -415,6 +415,167 @@ def _task_next_call(record: JsonDict, action: str, *, stop_after: str | None) ->
     return None
 
 
+def _bound_analysis(record: JsonDict) -> JsonDict | None:
+    """Exclude prior attempts, partial observations and invalidated analyses."""
+    result = (record.get("operation_results") or {}).get("analyze")
+    if (
+        not isinstance(result, dict)
+        or not record.get("analysis_id")
+        or not record.get("output_identity")
+    ):
+        return None
+    if (
+        result.get("status") not in {"ok", "completed"}
+        or not isinstance(result.get("analysis_result"), dict)
+        or not result["analysis_result"]
+        or result.get("task_id") != record.get("task_id")
+        or not record.get("parser_contract")
+        or result.get("parser_contract") != record["parser_contract"]
+        or result.get("output_origin") != record.get("output_origin")
+        or safe_file_identity(result.get("output_identity")) != record["output_identity"]
+        or result.get("parser_parameters", {}) != record.get("parser_parameters", {})
+        or safe_file_identity(result.get("analysis_input_identity"))
+        != record.get("analysis_input_identity", {})
+        or result.get("analysis_id", record["analysis_id"]) != record["analysis_id"]
+    ):
+        return None
+    return result
+
+
+def analysis_metrics(receipt: JsonDict) -> JsonDict:
+    """Keep units and distinguish total, active and molecular quantities."""
+    data = receipt.get("analysis_result") or {}
+    fields = (
+        "energy_ev",
+        "max_force_ev_per_ang",
+        "failure_class",
+        "analysis_kind",
+        "normal_termination",
+        "error_termination",
+        "last_scf_energy_hartree",
+        "frequency_count",
+        "imaginary_frequency_count",
+        "parser_status",
+    )
+    metrics = {k: data[k] for k in fields if data.get(k) is not None}
+    convergence = data.get("convergence")
+    if isinstance(convergence, dict):
+        metrics["convergence"] = {
+            k: convergence[k] for k in ("mode", "status", "thresholds") if k in convergence
+        }
+    for key in ("diagnostic_summary", "thermochemistry"):
+        if isinstance(data.get(key), dict):
+            metrics[key] = {k: v for k, v in data[key].items() if isinstance(v, (str, int, float))}
+    if isinstance(data.get("checks"), dict):
+        metrics["checks"] = {
+            k: v.get("status", "unknown") for k, v in data["checks"].items() if isinstance(v, dict)
+        }
+    sampling = data.get("sampling_diagnostics")
+    if isinstance(sampling, dict):
+        series = sampling.get("series") or []
+        metrics["sampling_diagnostics"] = {
+            **{
+                k: sampling[k]
+                for k in (
+                    "status",
+                    "reason",
+                    "sample_count",
+                    "time_axis_label",
+                    "value_axis_label",
+                    "profile_id",
+                    "qualification",
+                    "limitations",
+                )
+                if k in sampling
+            },
+            "series_count": len(series),
+            "series": [
+                {
+                    k: item[k]
+                    for k in (
+                        "label",
+                        "status",
+                        "reason",
+                        "mean",
+                        "sample_sd",
+                        "effective_sample_count",
+                        "correlated_sem",
+                    )
+                    if k in item
+                }
+                for item in series[:12]
+            ],
+        }
+    fit = data.get("msd_fit_diagnostics")
+    if isinstance(fit, dict):
+        metrics["msd_fit_diagnostics"] = {
+            k: fit[k]
+            for k in (
+                "status",
+                "reason",
+                "sample_count",
+                "fit_count",
+                "actual_fit_window",
+                "slope",
+                "slope_unit",
+                "r_squared",
+                "candidate_diffusion_cm2_s",
+                "log_log_exponent",
+                "limitations",
+                "profile_id",
+                "qualification",
+            )
+            if k in fit
+        }
+    return metrics
+
+
+def recorded_result_card(record: JsonDict) -> JsonDict:
+    """Stored evidence only. A newer file on disk requires a fresh analysis."""
+    from chem_compute_ops.task_record_storage import task_record_ref
+
+    card = task_recovery_card(record)
+    analysis = _bound_analysis(record)
+    assessment = record.get("assessment")
+    accepted = bool(
+        _assessment_matches_record(record, assessment)
+        and assessment.get("status") == "accepted"
+        and assessment.get("scientific_qualification_passed") is True
+        and assessment.get("calculation_id")
+        and assessment.get("output_identity")
+    )
+    result = {
+        "task_id": record["task_id"],
+        "engine": (record.get("context") or {}).get("engine"),
+        "task_record_ref": task_record_ref(record),
+        "recorded_at_ns": record.get("recorded_at_ns"),
+        "job_ids": card["job_ids"],
+        "stage": card["stage"],
+        "next_action": card["next_action"],
+        "last_action": record.get("action"),
+        "last_status": record.get("status"),
+        "blockers": record.get("blockers") or [],
+        "output_origin": record.get("output_origin"),
+        "analysis_status": "recorded" if analysis else "unavailable",
+        "assessment_status": "accepted" if accepted else "not_evaluated",
+        "source_rechecked": False,
+        "can_promote_to_success": False,
+    }
+    if record.get("action") == "assess" and not accepted:
+        result["assessment_status"] = (
+            record.get("status")
+            if record.get("status") in {"rejected", "blocked", "review", "failed"}
+            else "unknown"
+        )
+    if analysis:
+        result.update(
+            analysis_id=record["analysis_id"],
+            metrics=analysis_metrics(analysis),
+            scientific_warnings=analysis.get("scientific_warnings") or [],
+        )
+    return result
+
+
 def task_recovery_card(record: JsonDict) -> JsonDict:
     """Project a short, read-only continuation from an existing task event."""
     stage = _canonical_task_stage(record.get("lifecycle_stage") or _observed_task_stage(record, {}))
@@ -429,6 +590,10 @@ def task_recovery_card(record: JsonDict) -> JsonDict:
         "scientifically_qualified": "done",
     }.get(stage, "review")
     if next_action in {"collect", "analyze"} and _has_collected_gaussian_analysis(record):
+        next_action = "review"
+    if stage == "planned" and record.get("output_origin") == "local_import" and _bound_analysis(record):
+        # Presentation only. An imported log says nothing about a live scheduler job.
+        stage = "analyzed"
         next_action = "review"
     stop_after = intent.get("stop_after")
     if (
@@ -994,13 +1159,42 @@ def task_directory(arguments: JsonDict, *, task_id: str | None = None) -> tuple[
     return path, Path(context["project_root"])
 
 
+def selected_latest_tasks(arguments: JsonDict) -> list[JsonDict | None]:
+    """Read only the requested current records and preserve the caller's order."""
+    tasks = arguments["task_ids"]
+    if not isinstance(tasks, list) or not 1 <= len(tasks) <= 100:
+        raise ValueError("task_ids_invalid")
+    locations = [task_directory(arguments, task_id=task) for task in tasks]
+    prefix = _task_authority_key({**arguments, "task_id": "page"}).entity_id.rsplit(":", 1)[0] + ":"
+    payloads = {}
+    if _task_authority_available(arguments):
+        rows, _ = _task_authority_store(arguments, read_only=True).read_scope_recent_page(
+            TASK_AUTHORITY_SCOPE,
+            entity_prefix=prefix,
+            entity_ids=[prefix + task for task in tasks],
+            limit=len(tasks),
+        )
+        payloads = {row.key.entity_id: dict(row.payload) for row in rows}
+    return [
+        _latest_from_payload(
+            {**arguments, "task_id": task}, directory, project, payloads.get(prefix + task)
+        )
+        for task, (directory, project) in zip(tasks, locations, strict=True)
+    ]
+
+
 def latest_task(arguments: JsonDict) -> JsonDict | None:
     directory, project = task_directory(arguments)
     authority = (
         read_task_authority(arguments) if _task_authority_available(arguments) else None
     )
-    if authority:
-        payload = authority["payload"]
+    return _latest_from_payload(arguments, directory, project, authority["payload"] if authority else None)
+
+
+def _latest_from_payload(
+    arguments: JsonDict, directory: Path, project: Path, payload: JsonDict | None
+) -> JsonDict | None:
+    if payload is not None:
         full_record = payload.get("record")
         if isinstance(full_record, dict):
             if full_record.get("project_root") != str(project):

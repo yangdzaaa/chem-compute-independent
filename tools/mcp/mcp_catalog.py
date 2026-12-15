@@ -802,7 +802,8 @@ def project_action_tools(_handlers, native_output_definitions, native_output_sch
             description=(
                 "Run one bounded MD energy/MSD/RDF analysis with cluster GROMACS, parse a Gaussian "
                 "log, or inspect collected VASP outputs/DOS from the project/cluster, then return "
-                "non-promoting observations plus scientific warnings."
+                "non-promoting observations plus scientific warnings. For a batch, replace task_id "
+                "with local_outputs mapping task IDs to project-local files or directories."
             ),
             input_schema=object_schema(
                 {
@@ -810,6 +811,12 @@ def project_action_tools(_handlers, native_output_definitions, native_output_sch
                     "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 7200},
                     "project_root": {"type": "string", "minLength": 1},
                     "task_id": {"type": "string", "minLength": 1},
+                    "local_outputs": {
+                        "type": "object", "minProperties": 1, "maxProperties": 100,
+                        "propertyNames": {"pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"},
+                        "additionalProperties": {"type": "string", "minLength": 1},
+                        "description": "One engine per batch. VASP directories or Gaussian logs inside project_root. Preview by default. execute=true parses and records each independently. Use view=results via project_tasks to read the saved results.",
+                    },
                     "engine": {"type": "string", "enum": ["md", "gaussian", "orca", "vasp"]},
                     "receipt_detail": {"type": "string", "enum": ["summary", "full"]},
                     **{key: {"type": "string", "minLength": 1, "maxLength": 128}
@@ -854,7 +861,10 @@ def project_action_tools(_handlers, native_output_definitions, native_output_sch
                     "lease_id": {"type": "string"},
                     "logical_task_id": {"type": "string"},
                     "resources": {"type": "object"},
-                    "analyze_arguments": {"type": "object"},
+                    "analyze_arguments": {
+                        "type": "object",
+                        "description": "Gaussian log options include checks (e.g. minimum and thermochemistry) and use_cclib=false for a text-only parse.",
+                    },
                     "authorization_ticket_path": {"type": "string"},
                     "require_authenticated_source": {"type": "boolean"},
                     "execute": {"type": "boolean"},
@@ -864,7 +874,6 @@ def project_action_tools(_handlers, native_output_definitions, native_output_sch
                         "default": ExecutionMode.ASSIST.value,
                     },
                 },
-                required=["task_id"],
             ),
             handler=_handlers['chem_compute_project_analyze'],
             output_schema=project_facade_output_schema(),

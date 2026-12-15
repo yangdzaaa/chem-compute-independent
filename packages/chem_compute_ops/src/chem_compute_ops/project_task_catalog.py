@@ -30,13 +30,16 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
         *_store.task_integrations().engine_tools(executor, facade=facade),
         ToolSpec(
             "chem_compute_project_tasks",
-            "Resume an existing calculation by reading its task card. Use `next_call` when present for reconciliation, status, collection or VASP assessment. Also lists recent tasks and restores tasks after Codex compaction.",
+            "Resume an existing calculation by reading its task card. Use next_call when present. Use view=results to read saved metrics and assessment separately for a task, task_ids or a project page without re-parsing files.",
             object_schema(
                 {
                     "project_root": {"type": "string"},
                     "task_id": {"type": "string", "minLength": 1},
                     "record_ref": {"type": "string"},
-                    "view": {"type": "string", "enum": ["summary", "full", "history", "compact", "annotate", "export", "layout", "organize"]},
+                    "view": {"type": "string", "enum": ["summary", "results", "full", "history", "compact", "annotate", "export", "layout", "organize"]},
+                    "task_ids": {"type":"array", "minItems":1, "maxItems":100, "uniqueItems":True,
+                                 "items":{"type":"string","minLength":1},
+                                 "description":"Ordered subset for view=results. Missing records remain explicit."},
                     "execute": {"type": "boolean", "default": False},
                     "layout_moves": {"type": "array", "items": {"type": "object", "properties": {
                         "source": {"type": "string"}, "destination": {"type": "string"},
