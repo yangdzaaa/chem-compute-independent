@@ -528,6 +528,16 @@ def neb_tools(_handlers) -> list[ToolSpec]:
                             "initial_outcar": {"type": "string"},
                             "transition_outcar": {"type": "string"},
                             "final_outcar": {"type": "string"},
+                            "endpoint_comparison": {
+                                "type": "object",
+                                "description": "Compare initial and final free_energy.path_endpoint records at identical coverage and reservoir conditions. Supply tolerance_ev per cell.",
+                                "properties": {
+                                    "initial": {"type": "object"}, "final": {"type": "object"},
+                                    "tolerance_ev": {"type": "number", "exclusiveMinimum": 0},
+                                },
+                                "required": ["initial", "final", "tolerance_ev"],
+                                "additionalProperties": False,
+                            },
                         },
                         "required": [
                             "temperature_k",
