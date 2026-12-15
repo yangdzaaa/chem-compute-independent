@@ -9,6 +9,7 @@ from pydantic import Field
 from scipy.constants import Boltzmann
 from scipy.integrate import solve_ivp
 
+from .joint_exposure import Exposure, propagate
 from .kinetic_handoff import Input, Name, eyring_pair
 
 Positive = Annotated[float, Field(gt=0)]
@@ -139,6 +140,7 @@ def _compile(net):
 
 
 class LocalActivity(Input):
+    exposure: Exposure | None = None
     model: Literal["ideal_dilute"]
     standard_mol_L: Positive
     max_mol_L: Positive
@@ -184,7 +186,7 @@ def _profile_transient(data):
         samples = [
             np.asarray(getattr(run.result, label).block_means_mol_L)[:, bins[0]] for run in runs
         ]
-        if any(row.max() > cfg.max_mol_L for row in samples):
+        if not cfg.exposure and any(row.max() > cfg.max_mol_L for row in samples):
             raise ValueError("outside_declared_dilute_range")
         columns.append([row.mean() for row in samples] if multi else samples[0])
     blocks = np.column_stack(columns)
@@ -192,6 +194,11 @@ def _profile_transient(data):
         net.species[k].sites for k in cfg.products
     ):
         raise ValueError("expected_distinct_external_products")
+
+    if cfg.exposure:
+        if "sensitivity_ev" in data or net.sample_times_s:
+            raise ValueError("use_exposure_windows_without_static_sensitivity")
+        return propagate(runs, source, cfg, net, open_transient)
 
     def evaluate(mean, ts=None, shift=0.0):
         request = net.model_dump()
@@ -264,15 +271,17 @@ def _profile_transient(data):
     return result
 
 
-def open_transient(data):
+def open_transient(data, *, integrate_flux=False):
     if any(isinstance(s, dict) and "neb" in s for s in data.get("steps", [])):
         from .periodic_handoff import bind_neb
 
         request, evidence = bind_neb(data)
         result = open_transient(request)
-        for rate in result["rates"]:
+        for rate in result.get("rates", []):
             if rate["ts"] in evidence:
                 rate["neb_evidence"] = evidence[rate["ts"]]
+        if "strata" in result:
+            result["neb_evidence"] = evidence
         return result
     if "md_analysis" in data or "local_activity" in data:
         return _profile_transient(data)
@@ -295,10 +304,17 @@ def open_transient(data):
         return kf * np.prod(activities**left, axis=1) - kr * np.prod(activities**right, axis=1)
 
     with np.errstate(over="raise", invalid="raise"):
+
+        def rhs(t, y):
+            f = flux(y[: len(x0)])
+            return np.concatenate((stoich @ f, f)) if integrate_flux else stoich @ f
+
         solution = solve_ivp(
-            lambda t, y: stoich @ flux(y[: len(x0)]),
+            rhs,
             (0, net.time_s),
-            np.concatenate((x0, np.zeros_like(fixed))),
+            np.concatenate(
+                (x0, np.zeros_like(fixed), np.zeros(len(rates) if integrate_flux else 0))
+            ),
             method="BDF",
             dense_output=bool(times),
             rtol=1e-10,
@@ -349,7 +365,10 @@ def open_transient(data):
             if all(row["residual_s_inv"] <= net.residual_tolerance_s_inv for row in history[-2:])
             else "unresolved"
         ),
-        "yield_per_site": dict(zip(external, solution.y[len(x0) :, -1].tolist(), strict=True)),
+        "yield_per_site": dict(
+            zip(external, solution.y[len(x0) : len(x0) + len(fixed), -1].tolist(), strict=True)
+        ),
+        **({"extent": solution.y[-len(rates) :, -1].tolist()} if integrate_flux else {}),
         "normalization": "per_reference_site",
         "solver": "SciPy BDF",
         "time_s": net.time_s,

@@ -310,6 +310,8 @@ def evaluate_pairs(plan, tasks=()):
             )
     return {
         "version": "paired-dft.v1",
+        "comparison_basis": "observational_matched_pairs",
+        "causal_savings": None,
         "closed": plan.get("closed", True),
         "units": dict(
             first_force="eV/angstrom",

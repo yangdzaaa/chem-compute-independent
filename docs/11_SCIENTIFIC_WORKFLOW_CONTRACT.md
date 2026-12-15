@@ -35,6 +35,15 @@ See the executable [request examples](../packages/chem_compute_core/tests/test_c
   the entire batch. Requested details are returned even for unchanged rows.
   The process keeps 16 snapshots of up to 2048 items. An unavailable baseline
   returns all rows. A null token means the batch exceeded the snapshot limit.
+  For cross-process replay add stable `project_id`, `source_ref` and `batch_ref`
+  to the initial full request with `changes_only=true`. Subsequent processes
+  must share the same private `CHEM_COMPUTE_EVIDENCE_ROOT`. Keep those fields
+  and send `since_token` plus `changes` (complete new or replacement tasks,
+  or an empty list) and optional `removed_ids` in place of `items`. Missing,
+  incompatible or altered snapshots require full input. Each token identifies
+  an immutable versioned snapshot including inputs and details. Concurrent
+  edits produce separate snapshots. Failed items and external file references
+  are checked again. Rotate the source reference when upstream context changes.
 * For matched costs use `chem_compute_campaign_evidence_matrix` once. Set
   `paired` to the ML `aligned` object including its export digest and add
   `from_tasks=true` alongside the digest. Supply `tasks` with matching origin
@@ -44,6 +53,16 @@ See the executable [request examples](../packages/chem_compute_core/tests/test_c
   IDs) and currency. A null upper bound leaves the final cost or duration
   unknown. The lower bound counts observed charges or elapsed span.
   See [receipt and replay examples](../packages/chem_compute_core/tests/test_bridge_replay.py).
+  Include the preparation response's `lineage` on a final-geometry retry.
+  The parent must be the preceding attempt of that system. The retry cost
+  already contributes to total spend. Geometry readback gives no estimate
+  of saved electronic iterations or avoided cost.
+* For historical receipts pass `efficiency.history` with the manifest's
+  `inputs` list, `receipts` and `snapshot` as decoded TSV rows. Use `detail_ids`
+  for selected job IDs and `allocations` for verified final accounting rows.
+  The metal, facet and species come from paths such as `Cu_FCC111/01_NO3`.
+  Snapshot states describe the archive only. Missing CPU hours stay unknown.
+  Paired differences describe observations and do not establish causal savings.
 
 * For `md_interface`, give trajectory and topology references (`source`, `topology`),
   `length_unit` (nm or angstrom), three PBC flags in `pbc`, `center` and `neighbors`
@@ -114,6 +133,22 @@ See the executable [request examples](../packages/chem_compute_core/tests/test_c
   per marker. These screening thresholds do not establish independence.
   Selectivity is a molar share of listed nonnegative net product fluxes
   at the requested time. Uncertainties cover sampling only.
+* For [time-resolved local exposure](../packages/chem_compute_core/tests/test_joint_exposure.py)
+  add `local_activity.exposure` with surface `site_particle_ids`, `radius_nm`,
+  `boundaries_ps`, `interpolation=left_hold` and `sampling_ref`. Use complete
+  snapshots, the explicit ideal-dilute `solution-1M` standard, and a horizon
+  equal to the observed span in seconds. Boundaries must occur in every run.
+  Each particle anchors a periodic cylinder with the selected normal bin
+  relative to that atom. Sites are separate conditional predictions.
+  Concentrations from the same frame drive the next interval. Coverages
+  continue across windows. Window fluxes are integrated extents divided
+  by duration. Selectivity uses the ratio of mean net product yields.
+  Unit-activity reaction times and correlation diagnostics cannot establish
+  steady state or resolve dynamics faster than sampling.
+  For correlated replicas supply `groups` partitioning the seeds, with
+  `independent_groups_ref` only when supported. Omit the replica independence
+  assertion in this mode. Each group has equal weight. Standard errors
+  require three independent groups and two occupied groups per marker.
 * For [multiple trajectories](../packages/chem_compute_core/tests/test_md_replica_handoff.py)
   pass the complete MD result with replicas and ensemble. Supply
   `replica_paths` in run order when snapshots omit source paths.

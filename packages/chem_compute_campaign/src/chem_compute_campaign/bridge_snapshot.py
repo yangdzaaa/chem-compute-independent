@@ -1,0 +1,110 @@
+"""Immutable local replay snapshots. No shared mutable 'latest' pointer."""
+
+import hashlib
+import json
+import os
+import re
+import tempfile
+from pathlib import Path
+
+
+def _encode(value):
+    return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+
+
+def _digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+class Snapshot:
+    def __init__(self, task):
+        root = Path(os.environ.get("CHEM_COMPUTE_EVIDENCE_ROOT", ""))
+        if not root.is_absolute():
+            raise ValueError("absolute_evidence_root_required")
+        self.path = root.resolve() / "bridge-snapshots"
+        self.path.mkdir(mode=0o700, exist_ok=True, parents=True)
+        if self.path.is_symlink() or self.path.stat().st_mode & 0o077:
+            raise ValueError("private_snapshot_directory_required")
+        refs = [task[k] for k in ("project_id", "source_ref", "batch_ref")]
+        if not all(isinstance(v, str) and v.strip() for v in refs):
+            raise ValueError("project_source_and_batch_required")
+        self.scope = ["bridge.v1", *refs]
+        self.previous = None
+        token = task.get("since_token")
+        if token and re.fullmatch("[0-9a-f]{64}", token):
+            path = self.path / (token + ".json")
+            if path.is_file() and not path.is_symlink():
+                raw = path.read_bytes()
+                if _digest(raw) == token:
+                    data = json.loads(raw)
+                    if data.get("scope") == self.scope:
+                        self.previous = data["records"]
+        self.records = {}
+
+    def items(self, task):
+        if "items" in task:
+            if "changes" in task or "removed_ids" in task:
+                raise ValueError("choose_full_or_delta_inputs")
+            return task["items"]
+        if self.previous is None:
+            raise ValueError("baseline_unavailable_resend_full_items")
+        changes = task["changes"]
+        removed = task.get("removed_ids", [])
+        if not isinstance(changes, list) or not isinstance(removed, list):
+            raise ValueError("changes_and_removed_ids_must_be_lists")
+        updates = {item["task_id"]: item for item in changes}
+        if (
+            len(updates) != len(changes)
+            or len(set(removed)) != len(removed)
+            or set(removed) & updates.keys()
+            or not set(removed) <= self.previous.keys()
+        ):
+            raise ValueError("ambiguous_changes_or_unknown_removal")
+        items = {k: v["item"] for k, v in self.previous.items() if k not in removed}
+        items.update(updates)
+        return list(items.values())
+
+    def evaluate(self, item, invoke, refresh):
+        old = (self.previous or {}).get(item["task_id"])
+        if (
+            old
+            and not refresh
+            and old["result"]["status"] == "ok"
+            and _encode(item) == _encode(old["item"])
+        ):
+            return old["result"], True
+        return invoke({"task": item}), False
+
+    def finish(self, rows, since):
+        raw = _encode(dict(scope=self.scope, records=self.records))
+        token = _digest(raw)
+        if token != since or self.previous is None:
+            with tempfile.NamedTemporaryFile(dir=self.path, delete=False) as stream:
+                temp = Path(stream.name)
+                try:
+                    stream.write(raw)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                    stream.close()
+                    os.replace(temp, self.path / (token + ".json"))
+                finally:
+                    temp.unlink(missing_ok=True)
+        removed = []
+        if self.previous is not None:
+            removed = sorted(self.previous.keys() - self.records.keys())
+            rows = [
+                row
+                for row in rows
+                if self.records[row["task_id"]] != self.previous.get(row["task_id"])
+            ]
+        return dict(
+            rows=rows,
+            removed_ids=removed,
+            total=len(self.records),
+            snapshot_token=token,
+            baseline="matched"
+            if self.previous is not None
+            else "unavailable"
+            if since
+            else "initial",
+        )
