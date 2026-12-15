@@ -106,7 +106,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     from chem_compute_md.online import growing_blocks, observe, report
 
     vectors = options.pop("_vectors")
-    bins = options.pop("_bins")
+    validate_bins = options.pop("_bins")
     target = options.pop("expected_last_step", None)
     if set(options) - {
         "surface",
@@ -187,7 +187,9 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         ):
             raise ValueError("invalid trajectory or cell")
         z, e, area, *_ = project(coords, cell, list(range(len(surface))), edges)
-        observe(stats, options, xyz[take], cell, edges, project, vectors, bins)
+        observe(
+            stats, options, xyz[take].astype(float), cell, edges, project, vectors, validate_bins
+        )
         # Sum inverse-area weights, not raw counts, for fluctuating cells.
         mobile = z[:, len(surface) :]
         bins = np.searchsorted(e, mobile, side="right") - 1

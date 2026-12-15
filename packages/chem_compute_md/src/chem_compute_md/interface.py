@@ -284,21 +284,49 @@ def analyze_frames(
         result["orientation_cos_normal"] = [
             float(s / c) if c else None for s, c in zip(sums, counts, strict=True)
         ]
+        block_cos = []
+        cos = np.einsum("faj,fj->fa", v, normal) / norms
+        for i in range(0, n, block_frames):
+            sl = slice(i, i + block_frames)
+            count = np.histogram(z[sl, a], edges)[0]
+            weighted = np.histogram(z[sl, a], edges, weights=cos[sl])[0]
+            block_cos.append(
+                np.divide(weighted, count, out=np.full(len(count), np.nan), where=count > 0)
+            )
+        sem = np.std(block_cos, axis=0, ddof=1) / np.sqrt(len(block_cos))
+        result["orientation_block_sem"] = [float(v) if np.isfinite(v) else None for v in sem]
         if np.allclose(normal, [0, 0, 1]):
             result["orientation_cos_z"] = result["orientation_cos_normal"]
     if rdf_edges_nm is not None:
         r = _bins(rdf_edges_nm, 0.5 / np.linalg.norm(np.linalg.inv(box), axis=1).max())
         if r[0] != 0:
             raise ValueError("RDF must start at zero")
-        hist = np.zeros(len(r) - 1)
-        for frame, cell in zip(x, box, strict=True):
+        histograms = np.zeros((n // block_frames, len(r) - 1))
+        for i, (frame, cell) in enumerate(zip(x, box, strict=True)):
             for atom in carbon:
                 distances = np.linalg.norm(_vectors(frame[nitrogen] - frame[atom], cell), axis=1)
-                hist += np.histogram(distances, r)[0]
+                histograms[i // block_frames] += np.histogram(distances, r)[0]
+        hist = histograms.sum(axis=0)
+        denom = (
+            4
+            * np.pi
+            / 3
+            * np.diff(r**3)
+            * len(carbon)
+            * len(nitrogen)
+            * (1 / volume).reshape(-1, block_frames).sum(axis=1)[:, None]
+        )
+        coordination = histograms.cumsum(axis=1) / (block_frames * len(carbon))
         ideal = 4 * np.pi / 3 * np.diff(r**3) * len(carbon) * len(nitrogen) * np.sum(1 / volume)
         result["CN"] = dict(
             edges_nm=r.tolist(),
             rdf=(hist / ideal).tolist(),
+            rdf_block_sem=(
+                (histograms / denom).std(axis=0, ddof=1) / np.sqrt(len(histograms))
+            ).tolist(),
+            coordination_block_sem=(
+                coordination.std(axis=0, ddof=1) / np.sqrt(len(histograms))
+            ).tolist(),
             coordination=(hist.cumsum() / (n * len(carbon))).tolist(),
             normalization="all pairs, full cell ideal gas, no slab/exclusion correction",
         )
