@@ -337,6 +337,32 @@ def test_charge_envelope_stdio(tmp_path, route):
     assert "duplicate_charge_state" in run()["blockers"]
 
 
+@pytest.mark.parametrize(("family", "tags"), [
+    ("dft_u", "LDAU=T\nLDAUL=2\nLDAUU=4\nLDAUJ=0"),
+    ("hse", "LHFCALC=T\nHFSCREEN=.2\nAEXX=.25"),
+    ("implicit_solvent", "LSOL=T\nEB_K=78.4\nLDIPOL=T\nIDIPOL=3"),
+    ("electric_field", "EFIELD=.1\nLDIPOL=T\nIDIPOL=3"),
+])
+def test_method_compare_stdio(tmp_path, route, family, tags):
+    tags = "ENCUT=400\nEDIFF=1E-5\n" + tags
+    for i in range(2):
+        path = tmp_path / str(i)
+        write_minimal_vasp_input_set(path)
+        (path / "INCAR").write_text(tags + f"\nISPIN=2\nMAGMOM={1-i*2}\n")
+        (path / "OUTCAR").write_text(tags + "\nISPIN=2\nNELECT=1\nIteration 1( 1)\n"
+            f"aborting loop because EDIFF is reached\nfree energy TOTEN = {-5 + i*.01} eV\n"
+            "General timing and accounting informations\n")
+    def run():
+        return route("vasp_task_family_check", tmp_path, task_family=family,
+                     series_directories=["0","1"], compare_static=True)
+    result = run()
+    assert "comparison" in result, [r["blockers"] for r in result["rows"]]
+    assert result["comparison"]["relative_mev_per_cell"]["1"] == pytest.approx(10)
+    out = path / "OUTCAR"
+    out.write_text(out.read_text().replace(tags.splitlines()[-1], tags.splitlines()[-1].split("=")[0]+"=9"))
+    assert run()["retry"] == ["1"]
+
+
 def test_output_recovery_stdio(tmp_path, route):
     write_minimal_vasp_input_set(tmp_path)
     (tmp_path / "INCAR").write_text("NSW=2\nIBRION=0\nPOTIM=1\nTEBEG=300\n")

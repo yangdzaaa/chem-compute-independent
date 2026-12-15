@@ -338,6 +338,10 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                         },
                         "required": ["min_overlap", "force_limit_ev_ang"],
                     },
+                    "compare_static": {
+                        "type": "boolean",
+                        "description": "Review static series at identical geometry and settings except MAGMOM seeds. Require matching electron counts and method echoes.",
+                    },
                     "charge_scan": {
                         "type": "object", "additionalProperties": False,
                         "description": "Defect batch. Shared formation references, per-directory charge_state and optional correction_terms_ev/correction_evidence_refs. Chemical bounds [minimum,maximum] per species.",

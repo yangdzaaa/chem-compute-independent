@@ -205,6 +205,46 @@ def _charge_envelope(rows, scan, refs):
                 bounds_scope="independent_intervals_no_phase_diagram", correction_verified=False)
 
 
+def _static_comparison(rows):
+    import hashlib
+
+    from servers.vasp_output_routes import truthy
+
+    reference = None
+    energies = {}
+    for row in rows:
+        root = Path(row["workdir"])
+        tags = parse_incar(root / "INCAR")
+        details = row["details"]
+        observed = details.get("effective_settings", {})
+        if int(tags.get("NSW", "0")) != 0 or "EFERMI_REF" in tags:
+            raise ValueError("fixed_charge_static_runs_required")
+        if "EFIELD" in tags and not truthy(tags.get("LDIPOL")):
+            raise ValueError("field_requires_dipole_correction_for_comparison")
+        seed = tags.pop("MAGMOM", None)
+        tags.pop("SYSTEM", None)
+        hashes = [hashlib.sha256((root / name).read_bytes()).hexdigest()
+                  for name in ("POSCAR", "KPOINTS", "POTCAR")]
+        signature = tags, hashes, observed
+        if reference is not None and signature != reference:
+            raise ValueError("static_settings_or_geometry_mismatch:" + row["label"])
+        reference = signature
+        if row["mode"] == "preflight":
+            continue
+        if (not math.isfinite(float(observed.get("NELECT", "nan"))) or details.get("energy_ev") is None
+                or any(w.startswith("settings_not_echoed:") for w in row["warnings"])):
+            raise ValueError("static_readback_incomplete:" + row["label"])
+        details["magmom_seed"] = seed
+        energies[row["label"]] = details["energy_ev"]
+    if len(rows) < 2:
+        raise ValueError("two_static_runs_required")
+    if not energies:
+        return dict(status="preflight")
+    minimum = min(energies.values())
+    return dict(status="review", energy_kind="TOTEN", final_spin_identity_verified=False,
+                relative_mev_per_cell={k: (e-minimum)*1000 for k,e in energies.items()})
+
+
 def vasp_task_family_check(arguments: JsonDict) -> JsonDict:
     from servers.vasp_campaign_paths import snapshot_remote_single_vasp_workdir
     from servers.vasp_values import is_remote_backend
@@ -215,6 +255,7 @@ def vasp_task_family_check(arguments: JsonDict) -> JsonDict:
         base = Path(arguments["workdir"]).resolve()
         shared = dict(arguments)
         scan = shared.pop("charge_scan", None)
+        compare = shared.pop("compare_static", False)
         if scan and (shared["task_family"] != "defect" or "formation" not in shared
                      or set(scan["states"]) != set(shared["series_directories"])):
             raise ValueError("charge_scan_requires_matching_defect_formation_series")
@@ -241,6 +282,11 @@ def vasp_task_family_check(arguments: JsonDict) -> JsonDict:
             try:
                 batch["charge_envelope"] = _charge_envelope(rows, scan, shared["formation"])
             except (KeyError, ValueError, TypeError) as exc:
+                batch.update(status="needs_attention", blockers=[str(exc)])
+        if compare and not retry:
+            try:
+                batch["comparison"] = _static_comparison(rows)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
                 batch.update(status="needs_attention", blockers=[str(exc)])
         return batch
     if arguments["task_family"] == "convergence":
@@ -998,15 +1044,31 @@ SPECIAL_METHODS = {
 
 def _compare_method_settings(path: Path, incar: dict[str, str], result: JsonDict) -> None:
     keys = {"ENCUT", "ISPIN", "LSORBIT", "LNONCOLLINEAR", "LDAU", "LDAUTYPE",
-            "LHFCALC", "HFSCREEN", "AEXX", "LSOL", "EFIELD", "EFERMI_REF", "ISIF", "IBRION", "NELECT"}
+            "LHFCALC", "HFSCREEN", "AEXX", "LSOL", "EFIELD", "EFERMI_REF", "ISIF", "IBRION", "NELECT",
+            "LDIPOL", "IDIPOL", "EB_K", "ISOL", "LAMBDA_D_K", "TAU"}
+    arrays = {"LDAUL", "LDAUU", "LDAUJ", "DIPOL", "SAXIS"}
     observed = {}
     with path.open(errors="replace") as handle:
         for line in handle:
+            if re.match(r"\s*vasp\.\d", line):
+                observed.clear()
             if "=" in line:
+                if m := re.match(r"\s*(LDAUL|LDAUU|LDAUJ|DIPOL|SAXIS)\s*=\s*([^;!#]+)", line):
+                    observed[m[1]] = m[2].strip()
                 for key, raw in re.findall(r"\b([A-Z][A-Z0-9_]*)\s*=\s*([^\s;]+)", line):
                     if key in keys:
                         observed[key] = raw
     result["details"]["effective_settings"] = observed
+    for key in arrays.intersection(incar, observed):
+        try:
+            left = list(map(float, incar[key].split()))
+            right = list(map(float, observed[key].split()))
+            if len(left) != len(right) or not all(
+                math.isclose(a, b, abs_tol=1e-6) for a, b in zip(left, right, strict=True)
+            ):
+                result["blockers"].append("effective_setting_mismatch:" + key)
+        except ValueError:
+            result["warnings"].append("settings_not_echoed:" + key)
     for key in keys.intersection(incar, observed):
         requested, actual = incar[key], observed[key]
         try:
@@ -1017,7 +1079,7 @@ def _compare_method_settings(path: Path, incar: dict[str, str], result: JsonDict
             matches = flags.get(left, left) == flags.get(right, right)
         if not matches:
             result["blockers"].append("effective_setting_mismatch:" + key)
-    missing = sorted(keys.intersection(incar) - set(observed))
+    missing = sorted((keys | arrays).intersection(incar) - set(observed))
     if missing:
         result["warnings"].append("settings_not_echoed:" + ",".join(missing))
 
