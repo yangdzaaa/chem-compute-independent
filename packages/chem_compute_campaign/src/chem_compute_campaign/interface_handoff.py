@@ -141,8 +141,12 @@ def select_snapshot(data):
     if isinstance(data, dict) and "md_analysis" in data:
         from .md_profile import snapshot_input
 
-        args, source = snapshot_input(data)
-        return {**select_snapshot(args), "md_source": source}
+        args, md = snapshot_input(data)
+        selected = select_snapshot(args)
+        frame = md.result.snapshots[md.result.time_ps.index(selected["time_ps"])]
+        source = md.provenance()
+        source["selected_frame"] = frame.model_dump(exclude={"xyz_nm", "whole_xyz_nm"})
+        return {**selected, "md_source": source}
     sample = InterfaceSample.model_validate(data)
     first = sample.frames[0]
     ids = first.particle_ids

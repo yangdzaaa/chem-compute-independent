@@ -63,11 +63,18 @@ See the executable [request examples](../packages/chem_compute_core/tests/test_c
   Supply paths, topology, sampling reference, temperature, ordered symbols and
   unique particle IDs plus the original zero-based surface, carbon and nitrogen
   indices. Equal time spacing and complete equal blocks are required. Request
-  every retained snapshot for representative selection. Density-only inputs
+  every retained snapshot for representative selection. For matrix snapshots
+  the row vectors in `cell_nm` define the instantaneous area and normal
+  (a cross b), with height equal to volume divided by area. Use the checked
+  periodic images in `whole_xyz_nm` for export. The selected frame retains
+  topology and segment metadata under `md_source.selected_frame`. Map
+  particle IDs in topology order. Atom serials are separate identifiers.
+  Older length-only snapshots assume a Cartesian orthorhombic cell.
+  Density-only inputs
   lack an independent coordinate check. Do not combine replicas as frames.
   For open kinetics supply `local_activity` explicitly. The ideal dilute model
   assumes one selected marker per molecule of the mapped reservoir, within
-  one exact +z bin in nm. Declare the identity evidence, reference state,
+  one exact surface-normal bin in nm. Declare the identity evidence, reference state,
   concentration standard, applicability and maximum block concentration.
   The output uses the mean profile. Paired delete-one-block errors require
   an independence reference, at least three blocks and two occupied blocks

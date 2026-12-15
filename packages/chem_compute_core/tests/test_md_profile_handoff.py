@@ -78,6 +78,119 @@ def test_bad_profile(profile, field):
     assert snapshot(profile)["status"] == "BLOCK"
 
 
+@pytest.fixture
+def tilted(profile):
+    from copy import deepcopy
+
+    r = profile["result"]
+    areas = np.array([16.0, 20.0] * 4)
+    r.update(
+        normals=[[0.0, -1.0, 0.0]] * 8,
+        area_nm2=areas.tolist(),
+        height_nm=[4.0] * 8,
+        bin_volumes_nm3=(areas[:, None] * np.diff(r["edges_nm"])).tolist(),
+        seed=42,
+    )
+    for label, index in [("C", 1), ("N", 2)]:
+        y = np.array(
+            [np.histogram([f["xyz_nm"][index][2]], r["edges_nm"])[0] for f in r["snapshots"]]
+        )
+        b = (y / (areas[:, None] * 0.25 * 0.602214076)).reshape(4, 2, 2).mean(1)
+        r[label].update(
+            mol_L=b.mean(0).tolist(),
+            number_nm3=(b.mean(0) * 0.602214076).tolist(),
+            block_means_mol_L=b.tolist(),
+            block_sem_mol_L=(b.std(0, ddof=1) / 2).tolist(),
+        )
+    for i, f in enumerate(r["snapshots"]):
+        cell = [[4.0, 0.0, 0.0], [0.4, 0.0, areas[i] / 4], [0.1, -4.0, 0.0]]
+        whole = [[0.0, -z, 0.0] for _, _, z in f["xyz_nm"]]
+        wrapped = deepcopy(whole)
+        wrapped[2][0] += 4.0
+        f.update(
+            frame=i,
+            xyz_nm=wrapped,
+            whole_xyz_nm=whole,
+            cell_nm=cell,
+            box_nm=np.linalg.norm(cell, axis=1).tolist(),
+            normal=[0.0, -1.0, 0.0],
+            atom_indices=[0, 1, 2],
+            nm_to_angstrom=10,
+            edges_nm=r["edges_nm"].copy(),
+            concentration_block_sem_mol_L={k: r[k]["block_sem_mol_L"].copy() for k in ("C", "N")},
+            concentration_replica_sem_mol_L={"C": [0.0, 0.0], "N": [0.0, 0.0]},
+            source_path="test.xtc",
+            source_frame=2 * i + 1,
+            joined_frame=2 * i + 1,
+            step=200 * i + 100,
+            topology="test.pdb",
+            atom_names=["PT", "C", "N"],
+            atom_serials=[91, 2, 37],
+            seed=42,
+        )
+    return profile
+
+
+def test_tilted(tilted):
+    from io import StringIO
+
+    from ase.io import read
+
+    result = snapshot(tilted)
+    assert result["status"] == "ok", result
+    entry = result["required_followups"][0]
+    selected = entry["md_source"]["selected_frame"]
+    assert selected["step"] == 100 and selected["atom_serials"] == [91, 2, 37]
+    atoms = read(StringIO(entry["poscar"]), format="vasp")
+    np.testing.assert_allclose(atoms.cell.array, [[40, 0, 0], [4, 0, 40], [1, -40, 0]])
+    assert atoms.positions[2, 0] == pytest.approx(0.0)
+    out = plan(coupled(tilted), "microkinetics")["required_followups"][0]
+    assert out["uncertainty"]["production_sem"]["COout"] > 0
+    assert out["reservoir_activities"]["CO"] == pytest.approx(tilted["result"]["C"]["mol_L"][0])
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "normal",
+        "cell_nm",
+        "atom_indices",
+        "frame",
+        "atom_serials",
+        "atom_names",
+        "source_path",
+        "whole_xyz_nm",
+        "edges_nm",
+        "nm_to_angstrom",
+        "area_nm2",
+        "block_sem",
+    ],
+)
+def test_tilted_mismatch(tilted, field):
+    r = tilted["result"]
+    f = r["snapshots"][2]
+    if field == "area_nm2":
+        r[field][2] += 1
+    elif field == "block_sem":
+        f["concentration_block_sem_mol_L"]["C"][0] += 0.1
+    elif field == "whole_xyz_nm":
+        f[field][0][0] += 0.1
+    elif field == "cell_nm":
+        del f[field]
+    else:
+        f[field] = dict(
+            normal=[0, 0, 1],
+            atom_indices=[1, 0, 2],
+            frame=3,
+            atom_names=["Pt", "N", "C"],
+            atom_serials=[91, 37, 2],
+            source_path="other.xtc",
+            edges_nm=[0, 0.3, 0.5],
+            nm_to_angstrom=1,
+        )[field]
+    assert snapshot(tilted)["status"] == "BLOCK"
+
+
 def coupled(profile):
     from test_open_kinetics import competition
 

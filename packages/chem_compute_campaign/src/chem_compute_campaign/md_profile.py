@@ -19,6 +19,35 @@ class Snapshot(Input):
     box_nm: Vector
     xyz_nm: list[Vector]
 
+    def cell(self):
+        return np.diag(self.box_nm)
+
+
+class CellSnapshot(Snapshot):
+    frame: int
+    cell_nm: list[Vector] = Field(min_length=3, max_length=3)
+    whole_xyz_nm: list[Vector]
+    normal: Vector
+    atom_indices: Indices
+    nm_to_angstrom: Literal[10]
+    edges_nm: list[float]
+    concentration_block_sem_mol_L: dict[str, list[float]]
+    concentration_replica_sem_mol_L: dict[str, list[float]] | None = None
+
+    def cell(self):
+        return np.array(self.cell_nm)
+
+
+class SegmentSnapshot(CellSnapshot):
+    source_path: Name
+    source_frame: int = Field(ge=0)
+    joined_frame: int = Field(ge=0)
+    step: int
+    topology: Name
+    atom_serials: list[int | None]
+    atom_names: list[Name]
+    seed: int | None
+
 
 class Profile(Input):
     model_config = ConfigDict(extra="ignore")
@@ -35,7 +64,12 @@ class Result(Input):
     time_ps: list[float]
     edges_nm: list[float] = Field(min_length=2)
     blocks: int = Field(ge=2)
-    snapshots: list[Snapshot] = Field(default_factory=list)
+    snapshots: list[SegmentSnapshot | CellSnapshot | Snapshot] = Field(default_factory=list)
+    seed: int | None = None
+    normals: list[Vector] | None = None
+    area_nm2: list[float] | None = None
+    height_nm: list[float] | None = None
+    bin_volumes_nm3: list[list[float]] | None = None
     C: Profile
     N: Profile
     readiness: dict = Field(default_factory=dict)
@@ -103,16 +137,99 @@ class Analysis(Input):
             self._verify_frames(edges)
         return self
 
+    def _verify_metadata(self, f, i, cell, normal):
+        r = self.result
+        first = r.snapshots[0]
+        if (
+            f.frame != i
+            or f.atom_indices != list(range(len(self.symbols)))
+            or f.edges_nm != r.edges_nm
+            or not np.allclose(f.normal, normal, rtol=1e-8, atol=1e-10)
+            or f.concentration_block_sem_mol_L
+            != {k: getattr(r, k).block_sem_mol_L for k in ("C", "N")}
+        ):
+            raise ValueError("inconsistent_frame_metadata")
+        replica = f.concentration_replica_sem_mol_L
+        if replica != first.concentration_replica_sem_mol_L or (
+            replica is not None
+            and (
+                set(replica) != {"C", "N"}
+                or any(len(v) != len(r.edges_nm) - 1 or min(v) < 0 for v in replica.values())
+            )
+        ):
+            raise ValueError("inconsistent_replica_sem")
+        if len(f.whole_xyz_nm) != len(f.xyz_nm):
+            raise ValueError("incomplete_whole_coordinates")
+        shift = (np.array(f.whole_xyz_nm) - f.xyz_nm) @ np.linalg.inv(cell)
+        if not np.allclose(shift, np.rint(shift), rtol=0, atol=1e-6):
+            raise ValueError("whole_coordinates_not_periodic_images")
+        if isinstance(f, SegmentSnapshot):
+            if (
+                f.topology != self.topology
+                or f.source_path not in self.paths
+                or f.seed != r.seed
+                or len(f.atom_names) != len(self.symbols)
+                or len(f.atom_serials) != len(self.symbols)
+                or f.atom_names != first.atom_names
+                or f.atom_serials != first.atom_serials
+            ):
+                raise ValueError("inconsistent_source_or_atom_order")
+            if i:
+                prev = r.snapshots[i - 1]
+                stride = f.joined_frame - prev.joined_frame
+                if (
+                    stride <= 0
+                    or stride != r.snapshots[1].joined_frame - first.joined_frame
+                    or self.paths.index(f.source_path) < self.paths.index(prev.source_path)
+                    or (
+                        f.source_path == prev.source_path
+                        and f.source_frame - prev.source_frame != stride
+                    )
+                ):
+                    raise ValueError("inconsistent_source_frames")
+
     def _verify_frames(self, edges):
         r = self.result
         if [s.time_ps for s in r.snapshots] != r.time_ps:
             raise ValueError("complete_ordered_extract_required")
+        if len({type(s) for s in r.snapshots}) != 1:
+            raise ValueError("mixed_snapshot_formats")
+        cells = np.array([s.cell() for s in r.snapshots])
+        vectors = np.cross(cells[:, 0], cells[:, 1])
+        areas = np.linalg.norm(vectors, axis=1)
+        volumes = np.linalg.det(cells)
+        if not np.all(np.isfinite(volumes) & (volumes > 0) & (areas > 0)):
+            raise ValueError("invalid_right_handed_cell")
+        normals = vectors / areas[:, None]
+        heights = volumes / areas
+        bins = areas[:, None] * np.diff(edges)
+        for actual, expected in (
+            (r.normals, normals),
+            (r.area_nm2, areas),
+            (r.height_nm, heights),
+            (r.bin_volumes_nm3, bins),
+        ):
+            if actual is not None and (
+                not isinstance(r.snapshots[0], CellSnapshot)
+                or np.shape(actual) != expected.shape
+                or not np.allclose(actual, expected, rtol=1e-8, atol=1e-12)
+            ):
+                raise ValueError("inconsistent_cell_observables")
         densities = []
-        for f in r.snapshots:
-            a, b, h = f.box_nm
-            if min(f.box_nm) <= 0 or abs(edges).max() > h / 2 or len(f.xyz_nm) != len(self.symbols):
+        for i, f in enumerate(r.snapshots):
+            h = heights[i]
+            if (
+                min(f.box_nm) <= 0
+                or abs(edges).max() > h / 2
+                or len(f.xyz_nm) != len(self.symbols)
+                or not np.allclose(
+                    np.linalg.norm(cells[i], axis=1), f.box_nm, rtol=1e-8, atol=1e-12
+                )
+            ):
                 raise ValueError("snapshot_cell_or_topology_mismatch")
-            z = np.array(f.xyz_nm)[:, 2]
+            if isinstance(f, CellSnapshot):
+                self._verify_metadata(f, i, cells[i], normals[i])
+            z = np.einsum("aj,j->a", f.xyz_nm, normals[i])
             z -= z[self.surface[0]]
             plane = z[self.surface] - h * np.rint(z[self.surface] / h)
             if np.ptp(plane) >= h / 2:
@@ -120,10 +237,7 @@ class Analysis(Input):
             z -= plane.mean()
             z -= h * np.rint(z / h)
             densities.append(
-                [
-                    np.histogram(z[idx], edges)[0] / (a * b * np.diff(edges))
-                    for idx in (self.carbon, self.nitrogen)
-                ]
+                [np.histogram(z[idx], edges)[0] / bins[i] for idx in (self.carbon, self.nitrogen)]
             )
         blocks = np.array(densities).reshape(r.blocks, -1, 2, len(edges) - 1).mean(1) / 0.602214076
         for i, p in enumerate((r.C, r.N)):
@@ -155,8 +269,8 @@ def snapshot_input(data):
     frames = [
         dict(
             time_ps=f.time_ps,
-            positions=f.xyz_nm,
-            cell=np.diag(f.box_nm).tolist(),
+            positions=f.whole_xyz_nm if isinstance(f, CellSnapshot) else f.xyz_nm,
+            cell=f.cell().tolist(),
             particle_ids=md.particle_ids,
             symbols=md.symbols,
         )
@@ -174,4 +288,4 @@ def snapshot_input(data):
     )
     if args.keys() & derived.keys():
         raise ValueError("ambiguous_snapshot_override")
-    return args | derived, md.provenance()
+    return args | derived, md
