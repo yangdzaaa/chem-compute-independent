@@ -40,9 +40,12 @@ def vasp_acceptance_check(arguments: JsonDict) -> JsonDict:
             ),
             prefix="chem_compute_vasp_acceptance_",
         )
-        if snapshot.get("status") != "ok" or not snapshot.get("local_workdir"):
+        from servers.vasp_remote_audit import incomplete_snapshot
+
+        if incomplete_snapshot(snapshot, outputs=True) or not snapshot.get("local_workdir"):
             return {
-                "status": "rejected",
+                "status": "needs_attention",
+                "scientific_qualification_status": "not_evaluated",
                 "backend": "remote",
                 "target": target,
                 "workdir": source_workdir,
@@ -169,7 +172,9 @@ def vasp_task_family_check(arguments: JsonDict) -> JsonDict:
             ),
             prefix="chem_compute_vasp_family_",
         )
-        if snapshot.get("status") != "ok" or not snapshot.get("local_workdir"):
+        from servers.vasp_remote_audit import incomplete_snapshot
+
+        if incomplete_snapshot(snapshot, outputs=arguments.get("mode")!="prepare") or not snapshot.get("local_workdir"):
             family = str(arguments["task_family"]).strip().lower().replace("-", "_")
             mode = optional_string(arguments.get("mode")) or "acceptance"
             return {

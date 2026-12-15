@@ -71,6 +71,35 @@ Slugify = Callable[[str], str]
 LocalAudit = Callable[[JsonDict], JsonDict]
 
 
+def incomplete_snapshot(snapshot: JsonDict, *, outputs: bool = False) -> bool:
+    required = {"INCAR", "KPOINTS", "POSCAR", "POTCAR"}
+    if outputs:
+        required.update({"OSZICAR", "OUTCAR", "CONTCAR", "vasp.err"})
+    return snapshot.get("status") != "ok" or any(
+        row["name"] in required
+        and row.get("read_status") in {"unknown", "timeout", "partial", "permission_denied", "present"}
+        for row in snapshot.get("files", [])
+    )
+
+
+def snapshot_gap(snapshot: JsonDict, source: str, target: str | None) -> JsonDict:
+    files = snapshot.get("files", [])
+    return {
+        "status": "BLOCK",
+        "backend": "remote",
+        "workdir": source,
+        "source_workdir": source,
+        "target": target,
+        "scientific_qualification_status": "not_evaluated",
+        "blockers": ["remote_snapshot_incomplete"],
+        "confirmed_missing": [row["name"] for row in files if row.get("exists") is False],
+        "problems": [],
+        "findings": [],
+        "remote": {"status": snapshot.get("status"), "target": target, "source_workdir": source,
+                   "files": files, "execution": snapshot.get("execution", {})},
+    }
+
+
 def run_remote_compute_task_audit(
     arguments: JsonDict,
     *,
@@ -98,6 +127,12 @@ def run_remote_compute_task_audit(
             collect_dependencies=collect_dependencies,
             remote_root=optional_string(arguments.get("remote_root")),
         )
+        monitoring = (
+            arguments.get("stage") == "running"
+            or str(arguments.get("scheduler_state")).upper() in {"RUNNING", "PENDING"}
+        )
+        if incomplete_snapshot(snapshot, outputs=not monitoring and arguments.get("stage") not in {"prepare", "preflight"}):
+            return snapshot_gap(snapshot, source_workdir, target)
         local_arguments = dict(arguments)
         local_arguments["backend"] = "local"
         local_arguments["workdir"] = str(snapshot["local_workdir"])
@@ -114,6 +149,10 @@ def run_remote_compute_task_audit(
             local_arguments["metadata_path"] = Path(str(local_arguments["metadata_path"])).name
         rewrite_remote_dependency_paths(local_arguments, snapshot)
         result = local_audit(local_arguments)
+        if monitoring and incomplete_snapshot(snapshot, outputs=True):
+            result["scientific_qualification_status"] = "not_evaluated"
+            if result["status"] == "PASS":
+                result["status"] = "REVIEW"
         result["backend"] = "remote"
         result["source_workdir"] = source_workdir
         result["snapshot_workdir"] = str(snapshot["local_workdir"])
@@ -263,7 +302,7 @@ def snapshot_remote_vasp_workdir(
         "source_workdir": source_workdir,
         "local_workdir": local_workdir,
         "local_campaign_root": local_campaign_root,
-        "files": snapshot_file_manifest(local_workdir, execution.get("file_metadata", {})),
+        "files": snapshot_file_manifest(local_workdir, execution.get("file_metadata", {}), execution),
         "execution": execution,
     }
     if isinstance(execution.get("transport_receipt"), dict):
@@ -690,14 +729,31 @@ def build_remote_vasp_snapshot_script(source_workdir: str, max_file_bytes: int) 
     )
 
 
-def snapshot_file_manifest(workdir: Path, file_metadata: JsonDict | None = None) -> list[JsonDict]:
+def snapshot_file_manifest(workdir: Path, file_metadata: JsonDict | None = None,
+                           execution: JsonDict | None = None) -> list[JsonDict]:
     file_metadata = file_metadata or {}
+    execution = execution or {}
     files: list[JsonDict] = []
     for name in REMOTE_VASP_AUDIT_FILES:
         path = workdir / name
         raw_metadata = file_metadata.get(name)
         metadata: JsonDict = raw_metadata if isinstance(raw_metadata, dict) else {}
-        exists = path.exists() or bool(metadata.get("exists"))
+        exists = True if path.is_file() else metadata.get("exists")
+        reason = str(metadata.get("reason") or execution.get("failure_class") or execution.get("status")).lower()
+        if path.is_file():
+            state = "complete" if metadata.get("size",path.stat().st_size)==path.stat().st_size else "partial"
+        elif exists is False:
+            state = "missing"
+        elif name == "POTCAR" and (workdir / "POTCAR.symbols").is_file() and exists:
+            state = "proxy"
+        elif (workdir / f"{name}.tail").is_file() or metadata.get("tail"):
+            state = "partial"
+        elif "permission" in reason:
+            state = "permission_denied"
+        elif "timeout" in reason or "timed_out" in reason:
+            state = "timeout"
+        else:
+            state = "present" if exists else "unknown"
         files.append(
             {
                 "name": name,
@@ -705,7 +761,9 @@ def snapshot_file_manifest(workdir: Path, file_metadata: JsonDict | None = None)
                 "size": path.stat().st_size
                 if path.exists() and path.is_file()
                 else metadata.get("size"),
-                "fetched": path.exists() if exists else False,
+                "fetched": state == "complete",
+                "read_status": state,
+                "proxy_name": "POTCAR.symbols" if state == "proxy" else None,
                 "remote_reason": metadata.get("reason"),
                 "sha256": metadata.get("sha256"),
                 "summary": metadata.get("summary"),

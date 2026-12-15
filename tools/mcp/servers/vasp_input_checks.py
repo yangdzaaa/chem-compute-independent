@@ -14,6 +14,7 @@ from chem_compute_vasp.text_output import parse_poscar_summary
 from chem_mcp_shared import JsonDict, normalize_remote_target, optional_string
 
 from servers.vasp_incar_profiles import DEFAULT_BAND_LINE_PATH
+from servers.vasp_remote_audit import incomplete_snapshot, snapshot_gap
 
 
 def vasp_validate_input_set(arguments: JsonDict) -> JsonDict:
@@ -38,6 +39,8 @@ def vasp_validate_input_set(arguments: JsonDict) -> JsonDict:
             prefix="chem_compute_vasp_validate_",
             remote_root=optional_string(arguments.get("remote_root")),
         )
+        if incomplete_snapshot(snapshot):
+            return snapshot_gap(snapshot, source_workdir, target)
         local_arguments = dict(arguments)
         local_arguments["backend"] = "local"
         local_arguments["workdir"] = str(snapshot["local_workdir"])
@@ -337,6 +340,8 @@ def vasp_potcar_verify_order(arguments: JsonDict) -> JsonDict:
             prefix="chem_compute_vasp_potcar_",
             remote_root=optional_string(arguments.get("remote_root")),
         )
+        if incomplete_snapshot(snapshot):
+            return snapshot_gap(snapshot, source_workdir, target)
         local_arguments = dict(arguments)
         local_arguments["backend"] = "local"
         local_arguments["poscar_path"] = str(snapshot["local_workdir"] / path_name(source_poscar))

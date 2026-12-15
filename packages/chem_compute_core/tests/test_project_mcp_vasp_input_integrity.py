@@ -44,6 +44,37 @@ def _write_two_species_inputs(workdir: Path) -> tuple[Path, Path]:
     return poscar, potcar
 
 
+def test_snapshot_failure_is_not_a_scientific_result(tmp_path, monkeypatch):
+    vasp = import_vasp_server()
+    from chem_compute_core.runtime_support import decode_remote_snapshot_stdout
+    from servers import vasp_remote_audit as audit
+
+    meta = decode_remote_snapshot_stdout(
+        "__CHEM_FILE_UNAVAILABLE__|INCAR|missing\n"
+        "__CHEM_FILE_UNAVAILABLE__|POSCAR|permission_denied\n", tmp_path
+    )
+    (tmp_path / "OUTCAR.tail").write_text("partial")
+    (tmp_path / "POTCAR.symbols").write_text("TITEL = synthetic")
+    meta["POTCAR"] = {"exists": True, "reason": "metadata_only"}
+    meta["OUTCAR"] = {"exists": True, "reason": "oversized"}
+    execution = {"status":"failed","failure_class":"remote_timeout"}
+    rows = audit.snapshot_file_manifest(tmp_path, meta, execution)
+    files = {r["name"]:r for r in rows}
+    assert files["POSCAR"]["read_status"] == "permission_denied"
+    assert files["KPOINTS"]["exists"] is None
+    assert files["KPOINTS"]["read_status"] == "timeout"
+    assert files["OUTCAR"]["read_status"] == "partial"
+    assert files["POTCAR"]["read_status"] == "proxy"
+    assert not files["POTCAR"]["fetched"]
+    monkeypatch.setattr(audit, "snapshot_remote_vasp_workdir",
+                        lambda **_: {"status":"failed","files":rows,"execution":execution})
+    for tool in (vasp.vasp_compute_task_audit, vasp.vasp_validate_input_set):
+        result = tool({"workdir":"/test/case","backend":"remote","target":"default"})
+        assert result["confirmed_missing"] == ["INCAR"]
+        assert result["scientific_qualification_status"] == "not_evaluated"
+        assert not result["problems"]
+
+
 def _verify_compiled_summary(
     vasp: Any, compiled: dict[str, Any], workdir: Path, *, task_family: str = "neb"
 ) -> dict[str, Any]:

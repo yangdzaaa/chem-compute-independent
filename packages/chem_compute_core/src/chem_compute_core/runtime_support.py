@@ -1312,7 +1312,11 @@ def build_remote_file_snapshot_script(
             'emit_probe observed "$resolved_workdir" ""',
             'cd -- "$resolved_workdir"',
             f"for f in {files}; do",
-            '  if [ -f "$f" ]; then',
+            '  if [ ! -x . ] || { [ -e "$f" ] && [ ! -r "$f" ]; }; then',
+            '    echo "__CHEM_FILE_UNAVAILABLE__|$f|permission_denied"',
+            '  elif [ ! -e "$f" ] && [ ! -L "$f" ]; then',
+            '    echo "__CHEM_FILE_UNAVAILABLE__|$f|missing"',
+            '  elif [ -f "$f" ]; then',
             '    size=$(stat -c %s -- "$f" 2>/dev/null || wc -c < "$f")',
             '    sha256=$(sha256sum -- "$f" | cut -d " " -f 1)',
             '    normalized_name=$(printf "%s" "$f" | tr "[:lower:]" "[:upper:]")',
@@ -1380,6 +1384,24 @@ def decode_remote_snapshot_stdout(
     metadata: JsonDict = {}
     bodies: dict[str, bytes] = {}
     for line in stdout.splitlines():
+        if line.startswith("__CHEM_FILE_UNAVAILABLE__|"):
+            parts = line.split("|")
+            if (
+                len(parts) != 3
+                or not is_safe_remote_snapshot_basename(parts[1])
+                or parts[1] in metadata
+                or parts[2] not in {"missing", "permission_denied"}
+                or current_name is not None
+                or summary_name is not None
+            ):
+                raise RemoteSnapshotDecodeError("remote_snapshot_meta_invalid")
+            metadata[parts[1]] = {
+                "exists": False if parts[2] == "missing" else None,
+                "fetched": False,
+                "reason": parts[2],
+                "size": None,
+            }
+            continue
         if line.startswith("__CHEM_POTCAR_META__|"):
             parts = line.split("|", 2)
             potcar_metadata = metadata.get("POTCAR")

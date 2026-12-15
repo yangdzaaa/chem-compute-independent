@@ -51,7 +51,7 @@ def vasp_task_readiness_audit(arguments: JsonDict) -> JsonDict:
         prefix="chem_compute_vasp_readiness_",
         remote_root=optional_string(arguments.get("remote_root")),
     )
-    if snapshot.get("status") != "ok":
+    if vasp_remote_audit.incomplete_snapshot(snapshot):
         return {
             "status": "BLOCK",
             "risk_level": "BLOCK",
