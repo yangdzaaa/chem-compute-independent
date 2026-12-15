@@ -30,8 +30,13 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             "reaction_profile_missing_nodes",
-            "Find missing reaction-profile nodes.",
-            profile_schema(),
+            "Prioritize shared references across hypotheses. A complete node list cannot assign mechanism.",
+            profile_schema({
+                "hypotheses": {"type": "array", "items": {"type": "object",
+                    "description": "name, required_labels, controls, missing_evidence"}},
+                "reference_requirements": {"type": "object",
+                    "description": "Expected method, charge, multiplicity, energy_kind and geometry_hash by label. Include temperature_k for thermal data."},
+            }),
             reaction_profile_missing_nodes,
         ),
         ToolSpec(
@@ -63,6 +68,13 @@ def reaction_profile_from_gaussian_gates(arguments: JsonDict) -> JsonDict:
 
 
 def reaction_profile_energy_table(arguments: JsonDict) -> JsonDict:
+    raw = arguments.get("nodes") or []
+    mixed = [field for field in ("energy_kind", "method", "temperature_k")
+             if any(field in n for n in raw) and
+             (any(n.get(field) is None for n in raw) or len({str(n[field]) for n in raw}) > 1)]
+    if mixed:
+        return boundary({"blockers": ["incomparable_reference_data"], "fields": mixed, "table": []},
+                        status="BLOCK", side_effect_level="P0_readonly")
     nodes = normalize_nodes(arguments.get("nodes") or [])
     if not nodes:
         return boundary(
@@ -94,11 +106,40 @@ def reaction_profile_energy_table(arguments: JsonDict) -> JsonDict:
 
 
 def reaction_profile_missing_nodes(arguments: JsonDict) -> JsonDict:
-    labels = {str(node.get("label")) for node in arguments.get("nodes") or []}
+    nodes = arguments.get("nodes") or []
+    labels = {str(node.get("label")) for node in nodes}
     required = [str(label) for label in arguments.get("required_labels") or []]
-    missing = [label for label in required if label not in labels]
+    requirements = arguments.get("reference_requirements") or {}
+    conflicts = {}
+    for label, expected in requirements.items():
+        required.append(label)
+        matches = [node for node in nodes if node.get("label") == label]
+        fields = {"method", "charge", "multiplicity", "energy_kind", "geometry_hash", *expected}
+        if expected.get("energy_kind") != "electronic":
+            fields.add("temperature_k")
+        if len(matches) != 1:
+            conflicts[label] = ["ambiguous" if matches else "absent"]
+        else:
+            mismatch = sorted(key for key in fields if expected.get(key) in (None, "")
+                              or matches[0].get(key) != expected[key])
+            if mismatch:
+                conflicts[label] = mismatch
+    labels.difference_update(conflicts)
+    hypotheses = []
+    coverage = {}
+    for hypothesis in arguments.get("hypotheses", []):
+        needed = list(dict.fromkeys(hypothesis["required_labels"]))
+        required.extend(needed)
+        gaps = [label for label in needed if label not in labels]
+        for label in gaps:
+            coverage.setdefault(label, []).append(hypothesis["name"])
+        hypotheses.append({**hypothesis, "missing": gaps, "mechanism": "not_evaluated"})
+    missing = [label for label in dict.fromkeys(required) if label not in labels]
+    missing.sort(key=lambda label: -len(coverage.get(label, [])))
     return boundary(
-        {"missing": missing},
+        {"missing": missing, "hypotheses": hypotheses, "affected_hypotheses": coverage,
+         "reference_conflicts": conflicts, "mechanism": "not_evaluated",
+         "review": ["barriers", "solvation", "experimental_controls"]},
         status="PASS" if not missing else "BLOCK",
         side_effect_level="P0_readonly",
     )

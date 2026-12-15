@@ -35,6 +35,7 @@ def parse_md_artifacts(
     *,
     include_plot_data: bool = False,
     include_sampling_diagnostics: bool = False,
+    energy_column: str | None = None,
     msd_fit_parameters: MsdFitParameters | None = None,
 ) -> ParsedResult:
     files = []
@@ -155,6 +156,18 @@ def parse_md_artifacts(
                 ],
             }
         if include_sampling_diagnostics and path.suffix.lower() == ".xvg":
+            if energy_column is not None:
+                indices = [i + 1 for i, label in legends.items() if label == energy_column]
+                if len(indices) != 1 or indices[0] >= summary["column_count"]:
+                    raise ValueError("energy_table_column_missing")
+                if sampling_state["exceeded"]:
+                    raise ValueError("raw_statistics_limit_exceeded")
+                data = [row[indices[0]] for row in raw_rows]
+                summary["energy_table"] = {
+                    "value_count": len(data), "min": min(data), "max": max(data),
+                    "mean": math.fsum(data) / len(data), "last": data[-1],
+                    "time_window": [raw_rows[0][0], raw_rows[-1][0]],
+                }
             summary["sampling_diagnostics"] = sampling_diagnostics(
                 raw_rows,
                 sample_count=summary["row_count"],

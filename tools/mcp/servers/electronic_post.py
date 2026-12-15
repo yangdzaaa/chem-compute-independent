@@ -49,6 +49,11 @@ def tools() -> list[ToolSpec]:
                     "tool_id": {"type": "string"},
                     "args": {"type": "array", "items": {"type": "string"}},
                     "stdin_text": {"type": "string"},
+                    "mulliken_fragments": {
+                        "type": "object", "description": "Multiwfn spin populations by 1-based atom IDs",
+                        "additionalProperties": {"type": "array", "minItems": 1, "uniqueItems": True,
+                                                 "items": {"type": "integer", "minimum": 1}},
+                    },
                     "workdir": {"type": "string"},
                     "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 600},
                     "expected_outputs": {"type": "array", "items": {"type": "string"}},
@@ -241,7 +246,7 @@ def electronic_run_tool(arguments: JsonDict) -> JsonDict:
     if key == "procar.py":
         command = [PYPROCAR_PYTHON, allowed[key], *args]
         env_id = "pyprocar"
-    return run_process(
+    result = run_process(
         command=command,
         workdir=arguments.get("workdir"),
         timeout_seconds=int(arguments.get("timeout_seconds") or 120),
@@ -252,6 +257,42 @@ def electronic_run_tool(arguments: JsonDict) -> JsonDict:
         stdin_text=arguments.get("stdin_text"),
         qualification_boundary="electronic post-processing command result only",
     )
+    if key.lower() == "multiwfn" and "mulliken_fragments" in arguments:
+        result["spin_population"] = {"status": "insufficient_evidence"}
+        if result.get("status") == "completed" and arguments.get("stdin_text", "").split()[:3] == ["7", "5", "1"]:
+            result["spin_population"] = mulliken_spin(result.get("stdout", ""), arguments["mulliken_fragments"])
+    return result
+
+
+def mulliken_spin(stdout: str, fragments: JsonDict) -> JsonDict:
+    """Parse only the integrated atom table, never the shell or orbital populations."""
+    header = re.split(r"Atom\s+Alpha pop\.\s+Beta pop\.\s+Spin pop\.\s+Atomic charge", stdout)
+    count = re.search(r"Atoms:\s*(\d+)", stdout)
+    insufficient = {"status": "insufficient_evidence"}
+    if len(header) != 2 or not count:
+        return insufficient
+    table, _, tail = header[1].partition("Total net charge:")
+    total = re.search(r"Total spin electrons:\s*([-+\d.]+)", tail)
+    rows = re.findall(
+        r"(?m)^\s*(\d+)\(([A-Za-z]+) *\)\s+[-+\d.]+\s+[-+\d.]+\s+([-+\d.]+)\s+[-+\d.]+\s*$",
+        table,
+    )
+    if not total or [int(row[0]) for row in rows] != list(range(1, int(count[1]) + 1)):
+        return insufficient
+    spins = {int(i): float(value) for i, _, value in rows}
+    # Multiwfn prints five decimals for individual populations and eight for the total.
+    if abs(math.fsum(spins.values()) - float(total[1])) > len(rows) * 0.000005 + 0.000000005:
+        return insufficient
+    if any(not ids or len(set(ids)) != len(ids) or not set(ids) <= spins.keys() for ids in fragments.values()):
+        return {"status": "invalid_fragment"}
+    return {
+        "status": "parsed", "method": "Mulliken alpha minus beta (electrons)",
+        "total": float(total[1]), "atoms": [
+            {"index": int(i), "element": element, "spin": spins[int(i)]} for i, element, _ in rows
+        ],
+        "fragments": {key: math.fsum(spins[i] for i in ids) for key, ids in fragments.items()},
+        "scientific_qualification": "not_evaluated",
+    }
 
 
 def bader_run_and_parse(arguments: JsonDict) -> JsonDict:

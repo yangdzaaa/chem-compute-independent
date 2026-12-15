@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import math
 import re
@@ -158,6 +159,26 @@ def md_analysis_energy_table(arguments: JsonDict) -> JsonDict:
         return md_analysis_blocked_payload(readiness)
     path = Path(str(arguments["path"])).resolve()
     column = str(arguments["column"])
+    if path.suffix.lower() == ".xvg":
+        from chem_compute_core.contracts import ArtifactBundle, ArtifactReceipt
+        from chem_compute_md.local_output import parse_md_artifacts
+
+        with path.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        artifact = ArtifactReceipt(
+            artifact_id="xvg.energy", uri=str(path), sha256=digest,
+            byte_size=path.stat().st_size, media_type="text/plain", role="analysis",
+        )
+        parsed = parse_md_artifacts(
+            ArtifactBundle(run_id="run.xvg", artifacts=[artifact]),
+            include_sampling_diagnostics=True, energy_column=column,
+        ).data["files"][0]
+        return md_boundary_payload({
+            **parsed["energy_table"], "status": "ok", "path": str(path), "column": column,
+            "row_count": parsed["row_count"], "readiness": readiness, "units_validated": False,
+            "sampling_diagnostics": parsed["sampling_diagnostics"],
+            "warnings": ["Descriptive statistics only; units and sampling are unverified."],
+        })
     delimiter = arguments.get("delimiter")
     rows = read_rows(path, str(delimiter) if delimiter else None, required_column=column)
     values = []
