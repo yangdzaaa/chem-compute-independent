@@ -82,7 +82,7 @@ def tools() -> list[ToolSpec]:
                     "nitrogen": indices,
                     "alignment": indices,
                     "extract": indices,
-                    "molecules":{"type":"array","description":"Disjoint connected bond graphs. Provide masses in ascending atom index order for whole-molecule COM trajectories.","items":object_schema({"bonds":{"type":"array","minItems":1,"items":{**indices,"minItems":2,"maxItems":2}},"masses_da":{"type":"array","items":{"type":"number","exclusiveMinimum":0}}},required=["bonds","masses_da"])},
+                    "molecules":{"type":"array","description":"Disjoint connected bond graphs or atom_index for monatomic ions. Provide masses in ascending atom index order for whole-molecule COM trajectories.","items":object_schema({"atom_index":{"type":"integer","minimum":0},"bonds":{"type":"array","minItems":1,"items":{**indices,"minItems":2,"maxItems":2}},"masses_da":{"type":"array","items":{"type":"number","exclusiveMinimum":0}}},required=["masses_da"])},
                     "orientation": {
                         "type": "array",
                         "items": {**indices, "minItems": 2, "maxItems": 2},

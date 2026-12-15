@@ -102,7 +102,12 @@ def _molecules(specs, x, cell, unfolded, stride):
     results = []
     for spec in specs:
         graph = nx.Graph()
-        graph.add_edges_from(spec["bonds"])
+        if ("atom_index" in spec) == ("bonds" in spec):
+            raise ValueError("provide bonds or one monatomic atom_index")
+        if "atom_index" in spec:
+            graph.add_node(spec["atom_index"])
+        else:
+            graph.add_edges_from(spec["bonds"])
         ids = sorted(graph)
         masses = np.asarray(spec["masses_da"], float)
         if (

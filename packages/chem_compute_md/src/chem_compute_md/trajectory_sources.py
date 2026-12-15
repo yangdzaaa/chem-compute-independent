@@ -126,6 +126,8 @@ def native_frames(path, topology, spec, discard, stride, seed, options, analyze)
 
         x, cells = [], []
         with DCDReader(str(path)) as reader:
+            if len(reader) * top.n_atoms > 5_000_000:
+                raise ValueError("DCD exceeds 5 million atom positions")
             for frame in reader:
                 if frame.triclinic_dimensions is None or frame.n_atoms != top.n_atoms:
                     raise ValueError("periodic DCD with matching topology required")
@@ -136,9 +138,13 @@ def native_frames(path, topology, spec, discard, stride, seed, options, analyze)
         types = spec.get("type_symbols")
         identity = None
         with open(path) as stream:
+            frames = 0
             for line in stream:
                 if not line.startswith("ITEM: ATOMS"):
                     continue
+                frames += 1
+                if frames * top.n_atoms > 5_000_000:
+                    raise ValueError("dump exceeds 5 million atom positions")
                 cols = line.split()[2:]
                 if "id" not in cols or ("element" not in cols and not ("type" in cols and types)):
                     raise ValueError("LAMMPS requires atom IDs and element or type_symbols")

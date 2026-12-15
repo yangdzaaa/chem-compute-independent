@@ -51,6 +51,20 @@ def series(tmp_path):
     return args, write
 
 
+def test_closed_segment_replaced(series):
+    import os
+    from pathlib import Path
+
+    args, write = series
+    paths = [write("first.trr", range(6)), write("second.trr", range(6, 12))]
+    state = analyze_segments(paths, detail="density", **args)["resume_state"]
+    old = Path(paths[0]).stat()
+    os.replace(write("replace.trr", range(1, 7)), paths[0])
+    os.utime(paths[0], ns=(old.st_atime_ns, old.st_mtime_ns))
+    with pytest.raises(ValueError, match="closed segments"):
+        analyze_segments(paths, detail="density", resume_state=state, **args)
+
+
 def test_irregular_join(series):
     args, write = series
     paths = [write("a.trr", [0, 1, 3, 4]), write("b.xtc", [3, 4, 6, 7, 9, 10])]

@@ -164,7 +164,14 @@ def _rolling(paths, atoms, chunk, interval, target, state, cursor, history):
 def _identity(path):
     p = Path(path).resolve()
     stat = p.stat()
-    return [str(p), stat.st_size, str(stat.st_mtime_ns)]
+    return [
+        str(p),
+        stat.st_size,
+        str(stat.st_mtime_ns),
+        str(stat.st_ctime_ns),
+        str(stat.st_dev),
+        str(stat.st_ino),
+    ]
 
 
 def density(paths, topology, atoms, discard, stride, seed, state, options, project):

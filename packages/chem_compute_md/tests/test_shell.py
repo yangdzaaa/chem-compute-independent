@@ -20,6 +20,16 @@ def opts():
     )
 
 
+def test_shell_with_ion():
+    args = opts()
+    for frame in args["xyz_nm"]:
+        frame.append([0, 0, 1.91])
+    args["molecules"].append(dict(atom_index=3, masses_da=[23]))
+    shell = analyze_frames(**args)["shell"]
+    assert shell["representative"]["atom_indices"] == [0, 1, 2, 3]
+    assert shell["coordination"] == [1, 2, 2, 1, 2, 2, 2, 1]
+
+
 def test_shell():
     result = analyze_frames(**opts())
     shell = result["shell"]
