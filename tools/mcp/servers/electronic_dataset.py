@@ -490,7 +490,7 @@ def material_dataset(root, batch, config, *, cache=None):
     if "study" in config:
         from chem_compute_vasp.electronic_adsorption import study
 
-        analysis = study(root, config, base, metadata, audit, rows, units)
+        analysis = study(root, config, base, metadata, audit, rows, units, blockers)
         summary["study"] = analysis["summary"]
         extra["adsorption_study"] = analysis
         if analysis["summary"]["blockers"] and status == "ok":

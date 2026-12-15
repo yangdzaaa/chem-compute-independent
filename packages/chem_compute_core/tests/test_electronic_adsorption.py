@@ -58,7 +58,7 @@ def xml(symbols, energy, density):
     <structure name="finalpos">{structure}</structure></modeling>"""
 
 
-def inputs(root):
+def inputs(root, element="H"):
     def source(key, symbols, energy, density=1):
         path = root / (key + ".xml")
         path.write_text(xml(symbols, energy, density))
@@ -68,14 +68,16 @@ def inputs(root):
 
     samples = []
     files = {}
-    gas = source("H", ["H"], -2)
+    gas = source(element, [element], -2)
     for n, metal in enumerate(["Fe", "Co", "Ni", "Cu"], 1):
         key = str(n)
         pos = root / (key + ".pos")
-        pos.write_text(f"test\n1\n4 0 0\n0 4 0\n0 0 4\n{metal} H\n1 1\nDirect\n0 0 0\n.5 .5 .5\n")
+        pos.write_text(
+            f"test\n1\n4 0 0\n0 4 0\n0 0 4\n{metal} {element}\n1 1\nDirect\n0 0 0\n.5 .5 .5\n"
+        )
         samples.append(
             dict(
-                **source(key, [metal, "H"], -12 - n, n),
+                **source(key, [metal, element], -12 - n, n),
                 task_id="task" + key,
                 evidence={"structure": {"path": pos.name}},
             )
@@ -83,7 +85,7 @@ def inputs(root):
         files[key] = dict(
             directory=".",
             adsorption=dict(
-                parent_id=metal, substrate_id=metal, site_label="cell", atoms=[2], species=["H"]
+                parent_id=metal, substrate_id=metal, site_label="cell", atoms=[2], species=[element]
             ),
             energy=dict(
                 clean=source(metal, [metal], -10),
@@ -112,8 +114,9 @@ def inputs(root):
     )
 
 
-def test_references(tmp_path):
-    args = inputs(tmp_path)
+@pytest.mark.parametrize("element", list("CHON"))
+def test_references(tmp_path, element):
+    args = inputs(tmp_path, element)
     render = load_mcp_module("servers.electronic_post").sumo_band_dos_render
     data = render(args)
     assert data["dataset"]["csv"], (data.get("errors"), data["dataset_summary"])
@@ -129,3 +132,65 @@ def test_references(tmp_path):
     assert "clean_composition" in bad["observations"][0]["reason"]
     assert "source_hash_mismatch" in bad["observations"][2]["reason"]
     assert bad["observations"][1]["delta_e_ev"] == pytest.approx(-2)
+
+
+def test_handoff(tmp_path):
+    args = inputs(tmp_path)
+    render = load_mcp_module("servers.electronic_post").sumo_band_dos_render
+    result = render(args)["adsorption_study"]
+    analysis = result["associations"][0]
+    assert analysis["pearson"] == pytest.approx(-1)
+    assert analysis["spearman"] == pytest.approx(-1)
+    assert analysis["slope"] == pytest.approx(-1)
+    assert len(analysis["leave_one_material_out"]) == 4
+    assert len(result["ml_handoff"]["labels"]) == 4
+    args["dataset"]["files"]["2"]["energy"]["coverage_ml"] = 0.5
+    mixed = render(args)["adsorption_study"]
+    assert not mixed["ml_handoff"]["labels"]
+    assert len(mixed["associations"]) == 2
+    assert mixed["associations"][1]["reason"] == "insufficient_materials"
+    args["dataset"]["files"]["2"]["energy"]["rotation_group"] = "rot1"
+    assert "rotation_group_conflict" in render(args)["adsorption_study"]["summary"]["blockers"]
+
+
+def test_replicates_and_leverage():
+    from chem_compute_vasp.electronic_adsorption import association, estimate
+
+    def point(name, x, y):
+        return (
+            dict(
+                sample_id=name,
+                material_id=name,
+                parent_id=name,
+                configuration_id=name,
+                rotation_group=name,
+                delta_e_ev=y,
+            ),
+            dict(x=x),
+        )
+
+    data = [point("a", 1, 1), point("b", 2, 2), point("c", 3, 3), point("d", 4, -10)]
+    fit = association(data, "x", "eV")
+    assert fit["sensitivity"] == "direction_unstable"
+    assert fit["leave_one_material_out"][-1]["pearson"] == pytest.approx(1)
+    assert fit["spearman"] == pytest.approx(-0.2)
+    repeated = association([*data, *([data[0]] * 5)], "x", "eV")
+    assert repeated["pearson"] == fit["pearson"]
+    assert repeated["observations"] == 9 and repeated["materials"] == 4
+    assert repeated["repeat_observations"] == 5
+    assert estimate([(1, 2), (1, 3), (1, 4)])["reason"] == "constant_or_unresolved_feature"
+    assert estimate([(1, 2), (2, 2), (3, 2)])["reason"] == "constant_or_unresolved_energy"
+    assert estimate([(1, 2), (2, 3), (3, float("nan"))])["reason"] == "nonfinite_input"
+
+
+def test_method_and_energy_mismatch(tmp_path):
+    args = inputs(tmp_path)
+    render = load_mcp_module("servers.electronic_post").sumo_band_dos_render
+    sample = args["dos_batch"]["samples"][0]
+    path = tmp_path / sample["path"]
+    path.write_text(path.read_text().replace(">450<", ">550<"))
+    sample["source_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    result = render(args)["adsorption_study"]
+    assert not result["associations"]
+    assert "method_incompatible" in result["summary"]["blockers"]
+    assert "method_mismatch:ENCUT" in result["observations"][0]["reason"]

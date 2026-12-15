@@ -1,7 +1,12 @@
 """Electronic adsorption energies from three local VASP runs per observation."""
 
+import csv
+import hashlib
+import io
+import json
 import math
-from collections import Counter
+from collections import Counter, defaultdict
+from statistics import fmean
 
 from chem_compute_vasp.electronic_compatibility import method_evidence
 
@@ -15,7 +20,7 @@ def energy_fields(run):
         electrons=finite(run.parameters.get("NELECT")),
         corrections={
             k: run.parameters.get(k, run.incar.get(k))
-            for k in ("LDIPOL", "IDIPOL", "LSOL", "EB_K", "EFIELD", "NELECT_EXTRA")
+            for k in ("LDIPOL", "IDIPOL", "LSOL", "EB_K", "EFIELD")
         },
     )
 
@@ -86,7 +91,114 @@ def difference(ads, clean, gas, meta):
     return math.fsum([ads["total_ev"], -clean["total_ev"], -gas["total_ev"]])
 
 
-def study(root, config, base, metadata, audit, rows, units):
+def estimate(points):
+    import numpy as np
+    from scipy.stats import rankdata
+
+    if len(points) < 3:
+        return {"reason": "insufficient_materials"}
+    x, y = np.asarray(points, float).T
+    if not np.isfinite(x).all() or not np.isfinite(y).all():
+        return {"reason": "nonfinite_input"}
+    for name, values in (("feature", x), ("energy", y)):
+        if np.ptp(values) <= 1e-12 * max(1, float(np.max(np.abs(values)))):
+            return {"reason": "constant_or_unresolved_" + name}
+    # Scale before centering to avoid overflow in the covariance.
+    sx, sy = np.max(np.abs(x)), np.max(np.abs(y))
+    x, y = x / sx, y / sy
+    slope = float(np.polyfit(x - x.mean(), y - y.mean(), 1)[0])
+    intercept = float((y.mean() - slope * x.mean()) * sy)
+    slope = float(slope * sy / sx)
+    if not math.isfinite(slope) or not math.isfinite(intercept):
+        return {"reason": "numerical_range_exceeded"}
+    return dict(
+        pearson=float(np.corrcoef(x, y)[0, 1]),
+        spearman=float(np.corrcoef(rankdata(x), rankdata(y))[0, 1]),
+        slope=slope,
+        intercept_ev=intercept,
+    )
+
+
+def association(group, feature, unit):
+    pairs = defaultdict(list)
+    excluded = []
+    for obs, row in group:
+        value = row.get(feature)
+        if value is None or not math.isfinite(value):
+            excluded.append(obs["sample_id"])
+            continue
+        key = tuple(
+            obs[k] for k in ("material_id", "parent_id", "rotation_group", "configuration_id")
+        )
+        pairs[key].append((value, obs["delta_e_ev"]))
+    repeats = {
+        k[-1]: dict(
+            n=len(values),
+            energy_span_ev=max(y for _, y in values) - min(y for _, y in values),
+            feature_span=max(x for x, _ in values) - min(x for x, _ in values),
+        )
+        for k, values in pairs.items()
+        if len(values) > 1
+    }
+    counts = {}
+    for name in ("configurations", "rotations", "parents", "materials"):
+        counts[name] = len(pairs)
+        means = {
+            k: (fmean(x), fmean(y))
+            for k, values in pairs.items()
+            for x, y in [zip(*values, strict=True)]
+        }
+        pairs = defaultdict(list)
+        for key, point in means.items():
+            pairs[key[:-1]].append(point)
+    result = estimate(list(means.values()))
+    loo = []
+    if "reason" not in result:
+        for key in means:
+            fit = estimate([p for k, p in means.items() if k != key])
+            loo.append(dict(material_id=key[0], **fit))
+        result["sensitivity"] = (
+            "not_estimable"
+            if any("reason" in r for r in loo)
+            else "direction_unstable"
+            if any(r["pearson"] * result["pearson"] <= 0 for r in loo)
+            else "direction_retained"
+        )
+    return dict(
+        feature=feature,
+        unit=unit,
+        slope_unit=f"(eV/cell)/({unit})",
+        repeat_observations=len(group) - len(excluded) - counts["configurations"],
+        repeats=repeats,
+        observations=len(group) - len(excluded),
+        excluded=excluded,
+        **counts,
+        **result,
+        material_means={k[0]: v for k, v in means.items()},
+        leave_one_material_out=loo,
+    )
+
+
+def identities(observations):
+    owners = defaultdict(set)
+    for obs in observations:
+        if obs["reason"]:
+            continue
+        material = obs["material_id"]
+        parent = obs["parent_id"]
+        clean = obs["clean"]["source_sha256"].lower()
+        for field in ("parent_id", "substrate_id", "rotation_group", "configuration_id"):
+            owners[field, obs[field]].add(
+                (material, parent, clean) if field != "substrate_id" else material
+            )
+        owners["clean_source", clean].add((material, parent))
+        owners["configuration_rotation", obs["configuration_id"]].add(obs["rotation_group"])
+        for role in ("clean", "isolated"):
+            owners["reference_id", obs[role]["id"]].add(obs[role]["source_sha256"].lower())
+    return sorted({field + "_conflict" for (field, _), values in owners.items() if len(values) > 1})
+
+
+def study(root, config, base, metadata, audit, rows, units, dataset_blockers):
     sources = {s["id"]: s for s in base["sources"]}
     observations = []
     cache = {}
@@ -106,6 +218,22 @@ def study(root, config, base, metadata, audit, rows, units):
             if not spec or "species" not in meta:
                 raise ValueError("missing_energy_or_adsorption_metadata")
             obs.update(spec)
+            if not math.isfinite(spec["coverage_ml"]) or spec["coverage_ml"] <= 0:
+                raise ValueError("invalid_coverage")
+            for field in (
+                "parent_id",
+                "substrate_id",
+                "configuration_id",
+                "material_id",
+                "rotation_group",
+                "site_label",
+            ):
+                if (
+                    not obs[field].strip()
+                    or obs[field].strip() != obs[field]
+                    or obs[field].lower() in {"unknown", "n/a", "?"}
+                ):
+                    raise ValueError("invalid_" + field)
             if key not in sources:
                 raise ValueError("missing_adsorbed_xml")
             if "adsorption" in audit[key]["issues"]:
@@ -123,8 +251,129 @@ def study(root, config, base, metadata, audit, rows, units):
         except Exception as exc:
             obs["reason"] = str(exc)[:200]
             blockers.append(key + ":" + obs["reason"])
+    conflicts = identities(observations)
+    blockers.extend(conflicts)
+    groups = defaultdict(list)
+    matrix = base["feature_matrix"]
+    if not matrix["method_compatibility_verified"]:
+        blockers.append("method_" + base["compatibility"]["status"])
+    elif not conflicts:
+        for obs, row in zip(observations, rows, strict=True):
+            if obs["reason"]:
+                continue
+            key = (
+                obs["isolated"]["source_sha256"].lower(),
+                obs["site_label"],
+                obs["coverage_ml"],
+                json.dumps(sources[obs["sample_id"]]["corrections"], sort_keys=True),
+            )
+            groups[key].append((obs, row))
+    if len(groups) > 1:
+        blockers.append("mixed_reference_site_coverage_or_corrections")
+    associations = []
+    for (ref, site, coverage, corrections), group in groups.items():
+        for feature in config["study"]["features"]:
+            if feature not in units:
+                blockers.append("unknown_feature:" + feature)
+                continue
+            fit = association(group, feature, units[feature])
+            fit["stratum"] = dict(
+                isolated_sha256=ref,
+                site=site,
+                coverage_ml=coverage,
+                corrections=json.loads(corrections),
+            )
+            fit["samples"] = [o["sample_id"] for o, _ in group]
+            associations.append(fit)
+            if "reason" in fit:
+                blockers.append(feature + ":" + fit["reason"])
+    labels = []
+    ml_blockers = blockers + dataset_blockers
+    if any(a["repeat_observations"] for a in associations):
+        ml_blockers.append("aggregate_replicates_before_training")
+    if not ml_blockers and groups:
+        settings = hashlib.sha256(
+            json.dumps(
+                [matrix["provenance"][0]["method"], next(iter(groups))], sort_keys=True
+            ).encode()
+        ).hexdigest()
+        for obs in observations:
+            labels.append(
+                dict(
+                    **{
+                        k: obs[k]
+                        for k in (
+                            "sample_id",
+                            "source_sha256",
+                            "task_id",
+                            "material_id",
+                            "parent_id",
+                            "rotation_group",
+                        )
+                    },
+                    label=obs["delta_e_ev"],
+                    reference="isolated:" + obs["isolated"]["source_sha256"].lower(),
+                    settings_hash=settings,
+                )
+            )
+    output = io.StringIO(newline="")
+    writer = csv.writer(output)
+    fields = [
+        "sample_id",
+        "task_id",
+        "source_sha256",
+        "material_id",
+        "substrate_id",
+        "parent_id",
+        "configuration_id",
+        "rotation_group",
+        "site_label",
+        "coverage_ml",
+        "delta_e_ev",
+        "reason",
+    ]
+    features = [name for name in config["study"]["features"] if name in units]
+    writer.writerow(
+        [
+            *fields,
+            "clean_sha256",
+            "isolated_sha256",
+            "adsorbed_ev",
+            "clean_ev",
+            "isolated_ev",
+            *features,
+        ]
+    )
+    for obs, row in zip(observations, rows, strict=True):
+        writer.writerow(
+            [
+                *(obs.get(k) for k in fields),
+                *(obs.get(r, {}).get("source_sha256") for r in ("clean", "isolated")),
+                *obs.get("terms_ev", [None] * 3),
+                *(row.get(k) for k in features),
+            ]
+        )
+    content = output.getvalue()
     return dict(
-        summary=dict(blockers=blockers),
+        summary=dict(
+            blockers=sorted(set(blockers)),
+            observations=len(observations),
+            valid_energies=sum(not o["reason"] for o in observations),
+            strata=len(groups),
+            labels=len(labels),
+            ml_blockers=sorted(set(ml_blockers)),
+        ),
+        associations=associations,
+        observations_csv=content,
+        feature_units={name: units[name] for name in features},
+        sha256=hashlib.sha256(content.encode()).hexdigest(),
+        ml_handoff=dict(
+            labels=labels,
+            target=dict(name="delta_e_ev", unit="eV/cell", source="vasp.final_energy.v1"),
+            training_ready=False,
+            blockers=sorted(set(ml_blockers)),
+        ),
+        scope="Descriptive only. Equal-weight means within configuration, rotation, parent, material. Minimum 3 materials per estimate. Declared IDs and coverage; spin ground state, isolation and independence not verified.",
         observations=observations,
         convention="Vasprun.final_energy: adsorbed - clean - one isolated adsorbate (eV/cell)",
         scientifically_qualified=False,
