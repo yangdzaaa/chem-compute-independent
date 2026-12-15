@@ -114,6 +114,9 @@ class ProjectAnalysisService:
 
             return self._finish(request, summaries(self,request))
         if operation == "reaction_free_energies":
+            if "cases" in request["parameters"]:
+                from chem_compute_core.molecular_cycles import evaluate
+                return self._finish(request,evaluate(request["parameters"],self._source,self.readers))
             from chem_compute_core.molecular_reactions import reaction_batch
 
             engine = request["engine"]
@@ -479,7 +482,7 @@ class ProjectAnalysisService:
             book = openpyxl.Workbook()
             sheet = book.active
             sheet.title = "Scientific data"
-            if document.get("schema_version") in ("molecular.crosscheck.v1","molecular.spectra.v1","molecular.native.v1","molecular.reaction.v1","molecular.summary.v1") or "channels" in document or "excited_states" in document or ("points" in document and "processing_id" in document):
+            if document.get("schema_version") in ("molecular.cycles.v1","molecular.crosscheck.v1","molecular.spectra.v1","molecular.native.v1","molecular.reaction.v1","molecular.summary.v1") or "channels" in document or "excited_states" in document or ("points" in document and "processing_id" in document):
                 from chem_compute_ops.molecular_export import molecular_sheets
 
                 molecular_sheets(book,document)
