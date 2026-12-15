@@ -58,6 +58,22 @@ See the executable [request examples](../packages/chem_compute_core/tests/test_c
   derivative. Check multiple times and initial states before claiming steady
   state. External transport, lateral interactions and site correlations
   require separate models.
+* The [MD coupling example](../packages/chem_compute_core/tests/test_md_profile_handoff.py)
+  takes a single `md_analysis_interface` receipt in `handoff.md_analysis.result`.
+  Supply paths, topology, sampling reference, temperature, ordered symbols and
+  unique particle IDs plus the original zero-based surface, carbon and nitrogen
+  indices. Equal time spacing and complete equal blocks are required. Request
+  every retained snapshot for representative selection. Density-only inputs
+  lack an independent coordinate check. Do not combine replicas as frames.
+  For open kinetics supply `local_activity` explicitly. The ideal dilute model
+  assumes one selected marker per molecule of the mapped reservoir, within
+  one exact +z bin in nm. Declare the identity evidence, reference state,
+  concentration standard, applicability and maximum block concentration.
+  The output uses the mean profile. Paired delete-one-block errors require
+  an independence reference, at least three blocks and two occupied blocks
+  per marker. These screening thresholds do not establish independence.
+  Selectivity is a molar share of listed nonnegative net product fluxes
+  at the requested time. Uncertainties cover sampling only.
 
 ## Method profiles
 

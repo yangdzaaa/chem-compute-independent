@@ -39,6 +39,7 @@ class Result(Input):
     C: Profile
     N: Profile
     readiness: dict = Field(default_factory=dict)
+    blockers: list = Field(default_factory=list)
 
 
 class Analysis(Input):
@@ -71,7 +72,8 @@ class Analysis(Input):
         t = np.array(r.time_ps)
         edges = np.array(r.edges_nm)
         if (
-            r.readiness.get("blockers")
+            r.blockers
+            or r.readiness.get("blockers")
             or len(t) != r.frames
             or r.frames % r.blocks
             or np.any(np.diff(t) <= 0)
@@ -112,10 +114,10 @@ class Analysis(Input):
                 raise ValueError("snapshot_cell_or_topology_mismatch")
             z = np.array(f.xyz_nm)[:, 2]
             z -= z[self.surface[0]]
-            z -= h * np.rint(z / h)
-            if np.ptp(z[self.surface]) >= h / 2:
+            plane = z[self.surface] - h * np.rint(z[self.surface] / h)
+            if np.ptp(plane) >= h / 2:
                 raise ValueError("noncompact_surface")
-            z -= z[self.surface].mean()
+            z -= plane.mean()
             z -= h * np.rint(z / h)
             densities.append(
                 [
