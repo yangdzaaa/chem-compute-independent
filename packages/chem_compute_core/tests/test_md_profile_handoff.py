@@ -61,6 +61,58 @@ def test_md_receipt(profile):
     assert out["md_source"]["sampling_ref"] == "sample1"
 
 
+def test_xtc_to_snapshot_and_kinetics(tmp_path, profile):
+    from io import StringIO
+
+    from _mcp_router_helpers import load_chem_mcp_server
+    from ase.io import read
+
+    md = pytest.importorskip("mdtraj")
+    top = tmp_path / "test.pdb"
+    xtc = tmp_path / "test.xtc"
+    topology = md.Topology()
+    residue = topology.add_residue("MOL", topology.add_chain())
+    for symbol, serial in zip(profile["symbols"], profile["particle_ids"], strict=True):
+        topology.add_atom(symbol, md.element.get_by_symbol(symbol), residue, serial=serial)
+    frames = profile["result"]["snapshots"]
+    xyz = np.array([f["xyz_nm"] for f in frames], dtype=np.float32)
+    md.Trajectory(xyz[:1], topology).save_pdb(str(top))
+    cell = np.array([[4, 0, 0], [0.4, 4, 0], [0.15, 0, 4]], dtype=np.float32)
+    with md.open(str(xtc), "w") as stream:
+        stream.write(
+            xyz,
+            time=np.arange(8, dtype=np.float32),
+            step=np.arange(8, dtype=np.int32) * 100,
+            box=np.repeat(cell[None], 8, axis=0),
+        )
+    profile.update(paths=[str(xtc)], topology=str(top))
+    args = {k: profile[k] for k in ("paths", "topology", "surface", "carbon", "nitrogen")}
+    args.update(
+        edges_nm=profile["result"]["edges_nm"],
+        discard_ps=0,
+        stride=1,
+        block_frames=2,
+        extract=list(range(8)),
+    )
+    response = load_chem_mcp_server().chem_compute_call_tool(
+        dict(server="md-analysis", tool="md_analysis_interface", arguments=args)
+    )
+    assert response["result_status"] == "ok", response
+    profile["result"] = response["result"]
+    result = snapshot(profile)
+    assert result["status"] == "ok", result
+    entry = result["required_followups"][0]
+    assert entry["particle_ids"] == [91, 2, 37]
+    assert entry["joint_counts"][0]["frames"] == 5
+    atoms = read(StringIO(entry["poscar"]), format="vasp")
+    np.testing.assert_allclose(atoms.cell.array, cell * 10)
+    out = plan(coupled(profile), "microkinetics")["required_followups"][0]
+    assert out["pool_totals"] == pytest.approx({"M": 1})
+    assert out["selectivity"]["COout"] == pytest.approx(6 / 13)
+    profile["result"]["snapshots"][0]["normal"] = [0, 1, 0]
+    assert snapshot(profile)["status"] == "BLOCK"
+
+
 @pytest.mark.parametrize(
     "field",
     ["time_ps", "edges_nm", "symbols", "particle_ids", "snapshots", "mol_L", "block_sem_mol_L"],

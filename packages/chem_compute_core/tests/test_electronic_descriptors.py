@@ -3,7 +3,58 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from _mcp_router_helpers import load_mcp_module
+from _mcp_router_helpers import load_chem_mcp_server, load_mcp_module
+
+
+def _check_ml_handoff(tmp_path, matrix, blocked):
+    router = load_chem_mcp_server()
+
+    def invoke(features, **request):
+        return router.chem_compute_call_tool(
+            dict(
+                server="ml-train",
+                tool="ml_train_evaluate_predictions",
+                arguments=dict(
+                    project_root=str(tmp_path),
+                    request=dict(feature_matrix=features, **request),
+                ),
+                execution_mode="assist",
+            )
+        )
+
+    training = dict(
+        operation="matrix_regression_v1",
+        labels=[
+            dict(
+                sample_id=row["id"],
+                source_sha256=row["source_sha256"],
+                material_id=row["id"],
+                parent_id=row["id"],
+                rotation_group=row["id"],
+                label=float(row["id"]),
+            )
+            for row in reversed(matrix["provenance"])
+        ],
+        target=dict(name="gap", source="synthetic:v1", unit="eV"),
+        seed=7,
+        trees=5,
+        folds=2,
+        export_model=True,
+    )
+    trained = invoke(matrix, **training)
+    assert trained["result_status"] == "ok", trained
+    receipt = trained["result"]["receipt"]
+    prediction = dict(
+        operation="predict_grouped_v1",
+        artifact=receipt["artifact"],
+        expected_sha256=receipt["artifact_sha256"],
+    )
+    replay = invoke(matrix, **prediction)
+    assert replay["result"]["receipt"]["predictions"] == receipt["export_check"]
+    for request in (training, prediction):
+        rejected = invoke(blocked, **request)
+        assert rejected["result_status"] != "ok"
+        assert "receipt" not in rejected["result"]
 
 
 def test_mixed_materials(tmp_path, monkeypatch):
@@ -38,7 +89,7 @@ def test_mixed_materials(tmp_path, monkeypatch):
             pdos=[{Orbital.s: channels} if i == n else {} for i in (1, 2)],
         )
     monkeypatch.setattr(dos, "_load_vasprun", runs.__getitem__)
-    module = load_mcp_module("servers.electronic_post")
+    router = load_chem_mcp_server()
     options = dict(
         samples=samples,
         selections=[dict(site="metal", orbital="s", mapped=True)],
@@ -48,9 +99,16 @@ def test_mixed_materials(tmp_path, monkeypatch):
     )
 
     def analyze():
-        return module.sumo_band_dos_render(
-            dict(workdir=str(tmp_path), parse_only=True, dos_batch=options)
+        response = router.chem_compute_call_tool(
+            dict(
+                server="electronic-post",
+                tool="sumo_band_dos_render",
+                arguments=dict(workdir=str(tmp_path), parse_only=True, dos_batch=options),
+                execution_mode="assist",
+            )
         )
+        assert "feature_matrix" in response["result"], response
+        return response["result"]
 
     result = analyze()
     assert result["status"] == "ok"
@@ -116,7 +174,9 @@ def test_mixed_materials(tmp_path, monkeypatch):
     assert _numeric(records[0][headers[3]]) == 2
     assert export["feature_units"][headers[4]] == "eV"
     second.converged_electronic = False
-    assert analyze()["feature_matrix"]["ml_export"]["csv"] is None
+    blocked = analyze()["feature_matrix"]
+    assert blocked["ml_export"]["csv"] is None
+    _check_ml_handoff(tmp_path, good["feature_matrix"], blocked)
     second.converged_electronic = True
     for key, bad in [("ENMAX", 500), ("GGA", "PS"), ("LORBIT", 10), ("SIGMA", 0.05)]:
         old = second.parameters[key]
