@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import base64
 import contextvars
 import json
 import posixpath
 import re
 import time
+import zlib
 from datetime import UTC, datetime
+from functools import lru_cache
 from typing import Any
 
 from chem_compute_core.monitor_snapshot import (
@@ -295,6 +298,7 @@ def _monitor_request_batches(
     include_parser_files: bool,
     include_structure_files: bool = False,
     include_convergence_evidence: bool = False,
+    adaptive_sampling: bool = False,
 ) -> list[tuple[list[str], list[str]]]:
     """Pack monitor inputs into command-size-bounded remote batches."""
     items = [("job_id", value) for value in job_ids] + [("workdir", value) for value in workdirs]
@@ -306,19 +310,14 @@ def _monitor_request_batches(
     batch_workdirs: list[str] = []
 
     def command_size(candidate_job_ids: list[str], candidate_workdirs: list[str]) -> int:
-        return (
-            len(
-                build_remote_vasp_monitor_snapshot_script(
-                    candidate_job_ids,
-                    candidate_workdirs,
-                    lines,
-                    include_parser_files=include_parser_files,
-                    include_structure_files=include_structure_files,
-                    include_convergence_evidence=include_convergence_evidence,
-                )
-            )
-            + 128
+        script = build_remote_vasp_monitor_snapshot_script(
+            candidate_job_ids, candidate_workdirs, lines,
+            include_parser_files=include_parser_files,
+            include_structure_files=include_structure_files,
+            include_convergence_evidence=include_convergence_evidence,
+            adaptive_sampling=adaptive_sampling,
         )
+        return len(quote_linux(script).encode("utf-8")) + 128
 
     for kind, value in items:
         candidate_job_ids = [*batch_job_ids]
@@ -482,6 +481,7 @@ def _remote_vasp_monitor_snapshot(arguments: JsonDict) -> JsonDict:
             include_parser_files=include_parser_files,
             include_structure_files=include_structure_files,
             include_convergence_evidence=include_convergence_evidence,
+            adaptive_sampling=arguments.get("_adaptive_sampling") is True,
         )):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -883,6 +883,16 @@ def _project_monitor_snapshot(*, cluster, target, observed_at, frames, execution
     return result
 
 
+@lru_cache(maxsize=1)
+def _convergence_reader() -> str:
+    """Compress only the fixed parser. Workdir arguments stay separate and quoted."""
+    from chem_compute_vasp.monitor_convergence import remote_convergence_program
+
+    payload = base64.b64encode(zlib.compress(remote_convergence_program().encode())).decode("ascii")
+    unpack = "import base64,sys,zlib;sys.stdout.buffer.write(zlib.decompress(base64.b64decode(sys.argv[1])))"
+    return f"python3 -c {quote_linux(unpack)} {payload} | python3 -"
+
+
 def build_remote_vasp_monitor_snapshot_script(
     job_ids: list[str],
     workdirs: list[str],
@@ -997,12 +1007,10 @@ def build_remote_vasp_monitor_snapshot_script(
             commands.append(_guarded_root_parser_file_frames_script(workdir))
             commands.append(_guarded_image_parser_file_frames_script(workdir))
         if include_convergence_evidence:
-            from chem_compute_vasp.monitor_convergence import remote_convergence_program
-
             command = "\n".join([
                 *_guarded_workdir_prefix(workdir),
                 "if command -v python3 >/dev/null 2>&1; then",
-                f"  python3 -c {quote_linux(remote_convergence_program())} {quote_linux(workdir)}",
+                f"  {_convergence_reader()} {quote_linux(workdir)}",
                 "else",
                 "  printf '%s\\n' " + quote_linux(json.dumps({
                     "schema": "chem.compute.vasp.monitor-convergence.v1", "workdir": workdir,

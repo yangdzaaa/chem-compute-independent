@@ -447,7 +447,7 @@ def test_convergence_transport_batches_remain_bounded():
     assert [path for _, paths in batches for path in paths] == workdirs
     for jobs, paths in batches:
         command = remote.build_remote_vasp_monitor_snapshot_script(jobs, paths, 32, include_convergence_evidence=True)
-        assert len(command) + 128 <= remote.MONITOR_REMOTE_COMMAND_MAX_CHARS
+        assert len(remote.quote_linux(command).encode("utf-8")) + 128 <= remote.MONITOR_REMOTE_COMMAND_MAX_CHARS
 
 
 def test_concurrent_updates_merge_and_keep_handled_events(monitor_context, monkeypatch, queue_calls):
