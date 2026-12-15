@@ -1,0 +1,319 @@
+"""Observed attempt costs, with explicit open cohorts and independent labels."""
+
+from collections import Counter, defaultdict
+from math import isfinite
+from statistics import mean
+
+DIMENSIONS = (
+    "metal",
+    "facet",
+    "adsorbate",
+    "anchor",
+    "site",
+    "model_version",
+    "generator",
+    "dft_settings_hash",
+    "environment",
+)
+COSTS = (
+    "dft_core_hours",
+    "mlip_cpu_hours",
+    "gpu_hours",
+    "queue_s",
+    "model_load_s",
+    "transfer_s",
+    "checksum_s",
+    "parse_s",
+    "mcp_s",
+    "human_s",
+    "transfer_bytes",
+    "repeated_bytes",
+    "transfer_retries",
+)
+PROVENANCE = (
+    "initial_hash",
+    "model_version",
+    "dft_settings_hash",
+    "job_id",
+    "artifact_hash",
+    "accepted",
+)
+
+
+def _rate(n, d):
+    return n / d if d else None
+
+
+def _outcomes(values):
+    known = [v for v in values if type(v) is bool]
+    yes = sum(known)
+    n = len(values)
+    pending = n - len(known)
+    return {
+        "n": n,
+        "yes": yes,
+        "pending": pending,
+        "known_rate": _rate(yes, len(known)),
+        "final_rate": None if pending else _rate(yes, n),
+        "bounds": [_rate(yes, n), _rate(yes + pending, n)],
+    }
+
+
+def _unique(rows, fields):
+    unique = {}
+    for row in rows:
+        key = tuple(row[f] for f in fields)
+        if any(k is None or k == "" for k in key):
+            raise ValueError("missing_record_identity")
+        if unique.setdefault(key, row) != row:
+            raise ValueError(f"conflicting_receipts: {key}")
+    return list(unique.values())
+
+
+def _stats(rows, key):
+    values = [r[key] for r in rows if r.get(key) is not None]
+    if any(type(v) not in (float, int) or not isfinite(v) or v < 0 for v in values):
+        raise ValueError(f"invalid_cost_or_count: {key}")
+    return {
+        "n": len(values),
+        "unknown": len(rows) - len(values),
+        "sum": sum(values) if values else None,
+        "mean": mean(values) if values else None,
+    }
+
+
+def _anomalies(events):
+    groups = defaultdict(list)
+    for e in _unique(events, ("event_id", "kind")):
+        groups[e["kind"]].append(e)
+    result = {}
+    for kind, group in groups.items():
+        labels = Counter(
+            (e["prediction"], e["review"])
+            for e in group
+            if type(e.get("prediction")) is bool and type(e.get("review")) is bool
+        )
+        tp, tn, fp, fn = (
+            labels[key] for key in ((True, True), (False, False), (True, False), (False, True))
+        )
+        result[kind] = dict(
+            tp=tp,
+            tn=tn,
+            fp=fp,
+            fn=fn,
+            unknown=len(group) - sum(labels.values()),
+            accuracy=_rate(tp + tn, sum(labels.values())),
+            fpr=_rate(fp, fp + tn),
+            fnr=_rate(fn, fn + tp),
+        )
+    return result
+
+
+def _timeline(intervals):
+    ordered = sorted((i["start_s"], i["end_s"]) for i in intervals)
+    if not ordered:
+        return None
+    edge = ordered[0][0]
+    union = 0
+    for a, b in ordered:
+        if b < a or not isfinite(a) or not isfinite(b):
+            raise ValueError("invalid_time_window")
+        union += max(0, b - max(a, edge))
+        edge = max(edge, b)
+    return {
+        "elapsed_s": edge - ordered[0][0],
+        "busy_union_s": union,
+        "cumulative_s": sum(b - a for a, b in ordered),
+    }
+
+
+def _decision(row):
+    state = str(row.get("state") or "unknown").upper()
+    if state in {
+        "PENDING",
+        "RUNNING",
+        "UNKNOWN",
+        "UNCOLLECTED",
+        "AWAITING_REVIEW",
+        "SUBMITTED",
+        "QUEUED",
+        "CONFIGURING",
+        "PARSED",
+    }:
+        return None
+    if row.get("identity_retained") is False and row.get("intact_target") is True:
+        return False
+    if state in {"FAILED", "CANCELLED", "CANCELED", "TIMEOUT", "OUT_OF_MEMORY"}:
+        return False
+    return row.get("accepted") if type(row.get("accepted")) is bool else None
+
+
+def summarize(rows, closed):
+    first = [r for r in rows if r["attempt"] == 1 and r.get("submitted") is True]
+    outcomes = _outcomes([_decision(r) for r in first])
+    received = _outcomes([r.get("scheduler_accepted") for r in first])
+    if not closed:
+        outcomes["final_rate"] = received["final_rate"] = None
+    passed = [r for r in rows if _decision(r) is True]
+    results = {r["result_id"] for r in passed if r.get("result_id")}
+    pending = [r for r in rows if _decision(r) is None]
+    costs = {k: _stats(rows, k) for k in COSTS}
+    total = costs["dft_core_hours"]
+    complete = (
+        closed and not pending and len(passed) == sum(bool(r.get("result_id")) for r in passed)
+    )
+    core = total["sum"] if complete and not total["unknown"] else None
+    discarded = [r for r in rows if r.get("invalid_cost") is True]
+    traced = {
+        r["result_id"]
+        for r in passed
+        if r.get("result_id") and all(r.get(k) not in (None, "") for k in PROVENANCE)
+    }
+    submitted = [r for r in rows if r.get("submitted") is True]
+    finished = [r for r in rows if r.get("result_id") and _decision(r) is not None]
+    per_result = {}
+    for r in finished:
+        if r.get("prepared_s") is not None and r.get("accepted_s") is not None and _decision(r):
+            elapsed = r["accepted_s"] - r["prepared_s"]
+            if elapsed < 0:
+                raise ValueError("invalid_result_time")
+            per_result[r["result_id"]] = min(elapsed, per_result.get(r["result_id"], elapsed))
+    return {
+        "attempts": len(rows),
+        "systems": len({r["system_id"] for r in rows}),
+        "states": dict(Counter(r.get("state") or "unknown" for r in rows)),
+        "first_scheduler_acceptance": received,
+        "first_scientific_acceptance": outcomes,
+        "pending_outcomes": len(pending),
+        "unique_valid": len(results),
+        "traceability": {
+            "complete": len(traced),
+            "total": len(results),
+            "rate": _rate(len(traced), len(results)),
+        },
+        "costs": costs,
+        "pending_costs": {k: _stats(pending, k) for k in COSTS},
+        "dft_core_hours_per_valid": _rate(core, len(results)) if core is not None else None,
+        "invalid_core_fraction": _rate(sum(r["dft_core_hours"] for r in discarded), core)
+        if core and all(type(r.get("invalid_cost")) is bool for r in rows)
+        else None,
+        "delivery_s_per_valid": mean(per_result.values())
+        if per_result and len(per_result) == len(results)
+        else None,
+        "observations": {
+            key: _stats(rows, key)
+            for key in (
+                "queue_count",
+                "open_wait_s",
+                "ionic_steps",
+                "scf_iterations",
+                "human_interventions",
+            )
+        },
+        "duplicate_submission": _outcomes([r.get("duplicate") for r in submitted]),
+        "intervention_reasons": dict(
+            Counter(reason for r in rows for reason in r.get("intervention_reasons", []))
+        ),
+    }
+
+
+def evaluate_efficiency(tasks, options):
+    rows = _unique([dict(t) for t in tasks if not t.get("preview")], ("system_id", "attempt"))
+    for row in rows:
+        for resource, key in (
+            ("allocated_cpus", "dft_core_hours"),
+            ("allocated_gpus", "gpu_hours"),
+        ):
+            if row.get(resource) is None or row.get("elapsed_s") is None:
+                continue
+            if row[resource] < 0 or row["elapsed_s"] < 0:
+                raise ValueError("negative_resource_consumption")
+            if resource == "allocated_cpus":
+                if row.get("engine") == "mlip":
+                    key = "mlip_cpu_hours"
+                elif row.get("engine") not in {"vasp", "dft"}:
+                    continue
+            actual = row[resource] * row["elapsed_s"] / 3600
+            if row.get(key) is None:
+                row[key] = actual
+        if "queue_episodes" in row:
+            episodes = _unique(row["queue_episodes"], ("episode_id",))
+            row["queue_count"] = len(episodes)
+            waits, ongoing = [], []
+            for event in episodes:
+                end = event.get("started_s")
+                stop = event["observed_s"] if end is None else end
+                if stop < event["queued_s"]:
+                    raise ValueError("queue_time_reversed")
+                (ongoing if end is None else waits).append(stop - event["queued_s"])
+            row["queue_s"] = sum(waits) if waits or not episodes else None
+            row["open_wait_s"] = sum(ongoing) if ongoing else None
+    if any(type(r["attempt"]) is not int or r["attempt"] < 1 for r in rows):
+        raise ValueError("invalid_attempt_number")
+    closed = options.get("closed") is True
+    strata = {}
+    for field in options.get("group_by", DIMENSIONS):
+        if field not in (*DIMENSIONS, "phase", "arm"):
+            raise ValueError("unknown_stratification")
+        groups = defaultdict(list)
+        for r in rows:
+            groups[str(r.get(field) or "unknown")].append(r)
+        strata[field] = {
+            k: {
+                "attempts": len(g),
+                "states": dict(Counter(t.get("state", "unknown") for t in g)),
+                "accepted": _outcomes([_decision(t) for t in g]),
+                "dft_core_hours": _stats(g, "dft_core_hours"),
+            }
+            for k, g in groups.items()
+        }
+    repairs = _unique(options.get("repairs", []), ("fault_id",))
+    reuse = _unique(options.get("reuse", []), ("demand_id",))
+    evaluated = [r for r in repairs if r.get("followup_complete") is True]
+    queue = defaultdict(list)
+    for r in rows:
+        queue[r["system_id"]].append(r)
+    queue_totals = [
+        {
+            k: sum(r[k] for r in g) if all(r.get(k) is not None for r in g) else None
+            for k in ("queue_count", "queue_s")
+        }
+        for g in queue.values()
+    ]
+    buckets = defaultdict(list)
+    for r in rows:
+        buckets[(r.get("phase", "unknown"), "retry" if r["attempt"] > 1 else "initial")].append(r)
+    return {
+        "version": "observed-cost.v1",
+        **summarize(rows, closed),
+        "by": strata,
+        "resource_breakdown": [
+            {"phase": phase, "kind": kind, "costs": {k: _stats(g, k) for k in COSTS}}
+            for (phase, kind), g in buckets.items()
+        ],
+        "queue_per_system": {k: _stats(queue_totals, k) for k in ("queue_count", "queue_s")},
+        "queue_history": [
+            {"system_id": r["system_id"], "attempt": r["attempt"], "episodes": r["queue_episodes"]}
+            for r in rows
+            if "queue_episodes" in r
+        ],
+        "timeline": _timeline(options.get("intervals", [])),
+        "diagnostics": _anomalies(options.get("events", [])),
+        "repairs": {
+            "pending": len(repairs) - len(evaluated),
+            "scientific_success": _outcomes([r.get("accepted") for r in evaluated]),
+            "same_failure": _outcomes([r.get("recurred") for r in evaluated]),
+            "core_hours": _stats(repairs, "core_hours"),
+        },
+        "reuse": _outcomes(
+            [
+                r.get("replaced")
+                if r.get("verified") is True
+                else False
+                if r.get("verified") is False
+                else None
+                for r in reuse
+                if r.get("eligible") is True
+            ]
+        ),
+    }

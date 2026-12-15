@@ -385,6 +385,23 @@ VASP 的 MPI 配置必须匹配集群。Intel MPI 可能需要显式 `mpi_librar
 
 VASP 可显式设置 `resources.mem`，例如 `2G`，检查值会实际写入调度脚本；项目范围声明内存上限时必须提供该请求。Gaussian 始终要求显式内存，并与输入中的 `%mem` 一致。
 
+### 既有批次的接管与观察
+
+先用 `remote_slurm_queue` 带上 `target`、`user`、`workdir_prefix`。有回执时把作业号到绝对目录的映射放入 `expected_jobs`。查看 `completeness`、`missing_job_ids` 和 `workdir_mismatch_job_ids`。缺项查原作业详情和历史，不推定终态。`dependency_status` 区分 unknown、none、present。路径工具沿用同一 `remote_root`，显式目录应在目标配置范围内。
+
+`chem_compute_project_batch` 按 tasks 原顺序处理。已有任务用 `submission_mode=adopt`，每项携带 task_id、job_id、remote_workdir 和 input_hashes。新任务独立提交用 independent。先预览，执行时每页最多 100 条，下一次传相同清单和 `offset=progress.next_offset`。调度已发送但回执或写入未确定时先调用 project_reconcile 核对原作业。监控进程退出只说明观测中断。
+
+### 吸附筛选与配对验证
+
+先查 `mlip_runtime_profile(execution_site="local", live_probe=true)`。在 structure_adsorption_preflight、mlip_score_structure 或 mlip_relax_short 传 `adsorption`，使用零基 adsorbate_indices、surface_indices、由底到顶的 layers 和朝外 normal。ranges 用按字母排序的元素对，pair_ranges 用升序原子号对，分别给出归一化距离范围。阈值及适用物种须来自该课题参考态。required_contacts 每对先写吸附原子，再写基底原子。保留断键、换锚和重构分支的前后结构。高度扫描的 offsets_A 是相对输入位置的位移。边界极小、无接触或无远端平台时查看原始曲线和缺证据项。
+
+`chem_compute_campaign_evidence_matrix` 支持三个可选对象，可独立传入。未提供标签时省略该项，不补零。
+
+* `validation.frames` 每帧给 candidate_id、ml、dft、atom_map（按 DFT 索引列出对应 ML 索引）、geometry_tolerance_angstrom、near_zero_ev_per_angstrom、normal 和 groups。两侧采用 MLIP records 的 geometry（species、cell_angstrom、positions_angstrom、pbc）、forces_ev_per_angstrom，另附相同基准 force_basis（raw 或 active）和 N×3 active_mask。打印精度与近零界限由调用方声明。终态用 endpoint=true 和稳定基底 stable_substrate 索引，另传 height_angstrom、bond_length_angstrom、site、dissociated；DFT 独立标签标注 independent_label=true。只有 ml.dft_settings_hash 与 dft.settings_hash 一致时比较 ml.dft_single_point_ev 和 dft.energy_ev。校准传 validation.calibration 的 group、edges、holdout_metals，并给帧补充 parent_id、metal、adsorbate、model_version、force_spread。按预先定义的离散度分箱报告独立样本误差。
+* `validation.screens` 按 composition、model_version、dft_settings_hash 分组。每组预设 k、degeneracy_ev、validity_rule 和 candidates。每项给 candidate_id、kept、valid、ml_ev、dft_ev。未复核的淘汰项必须留在全集，省略 valid。完整验证按有效项第 k 低能量加容差圈定目标。抽样只支持 sampling=stratified_srswor，按 kept 和 stratum 分层，层内简单随机不放回，提供实际 inclusion_probability。按逆概率比值及线性化标准误估计误淘汰，抽样不外推最低能集合。[分层比估计公式](https://math.montana.edu/jobo/st446/documents/ho8.pdf)
+* `paired` 先提交 origins 和独立留出金属 holdout_metals，每个母体及旋转体共用 parent_id。可用 per_stratum 和 seed 从金属×晶面×物种分层抽取。每个 pair_id 在 A 直接计算、B 仅扫描、C 预优化三臂重复携带 initial_hash、parent_id、metal、facet、adsorbate、dft_settings_hash、acceptance_rule、environment。保留失败、缺项和终态标签。将实际结果放入 runs，arm 取 A/B/C，指标用 first_force、scf_iterations、ionic_steps、dft_core_hours、wall_s、human_interventions、accepted、identity_retained、top_k_recall、false_elimination_rate。按母体平均配对差给出 t 区间。预注册 limits 的 min_recall、max_false_elimination、max_acceptance_loss、max_identity_loss。仅留出组证据完整时给出进一步测试建议。此入口不提交计算。
+* `efficiency` 使用顶层 tasks 的 system_id 与 attempt 去重。首投填 submitted、scheduler_accepted，科学结局填 accepted 和唯一 result_id。closed=true 仅用于闭合观察窗。engine=vasp/dft/mlip 时可由 allocated_cpus、allocated_gpus、elapsed_s 计算用量，或直接给 dft_core_hours、mlip_cpu_hours、gpu_hours。按研究定义标注 invalid_cost。queue_episodes 带 episode_id、queued_s 和 started_s 或 observed_s。时间戳同源，耗时单位秒。intervals 给 start_s、end_s。events 给 event_id、kind、prediction、review。repairs 按 fault_id 汇总多次修复并给 followup_complete、accepted、recurred、core_hours。reuse 按 demand_id 标明 eligible、verified、replaced。未知不计入已确定分母。
+
 ## ORCA
 
 项目入口使用 `engine="orca"`。已有输入先用 `chem_compute_project_prepare` 检查，再按[日常调用](#日常调用)提交和跟踪。

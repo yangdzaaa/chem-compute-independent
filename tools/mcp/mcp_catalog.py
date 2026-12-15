@@ -1277,8 +1277,13 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="chem_compute_campaign_evidence_matrix",
-            description="Build a conclusion/evidence matrix from task gates and evidence records.",
-            input_schema=object_schema({"tasks": {"type": "array", "items": {"type": "object"}}}),
+            description="Inspect task gates, observed costs, same-frame MLIP vs DFT errors and paired A/B/C outcomes.",
+            input_schema=object_schema({
+                "tasks": {"type": "array", "items": {"type": "object"}},
+                "efficiency": {"type": "object", "description": "Attempts keyed by system_id and attempt in tasks. Options: closed, group_by, events, repairs, reuse, intervals."},
+                "validation": {"type": "object", "description": "frames: candidate_id, ml, dft, zero-based atom_map, geometry_tolerance_angstrom, normal, near_zero_ev_per_angstrom, groups. screens: composition, model_version, dft_settings_hash, k, degeneracy_ev, validity_rule, candidates."},
+                "paired": {"type": "object", "description": "origins, holdout_metals, optional per_stratum and seed, matched runs A/B/C, limits. See MCP_DAILY_USE."},
+            }),
             handler=_handlers['chem_compute_campaign_evidence_matrix'],
         ),
         ToolSpec(

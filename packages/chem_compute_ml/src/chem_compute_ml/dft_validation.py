@@ -1,0 +1,305 @@
+"""Explicitly mapped MLIP/DFT checks. Distances in Å, energies in eV, forces in eV/Å."""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from math import isfinite, sqrt
+from statistics import variance
+
+import numpy as np
+from ase.geometry import find_mic
+from scipy.stats import spearmanr
+
+
+def _array(value, shape):
+    data = np.asarray(value, dtype=float)
+    if data.shape != shape or not np.isfinite(data).all():
+        raise ValueError("invalid_shape_or_nonfinite")
+    return data
+
+
+def _indices(ids, n):
+    if (
+        not ids
+        or len(ids) != len(set(ids))
+        or any(type(i) is not int or not 0 <= i < n for i in ids)
+    ):
+        raise ValueError("invalid_atom_indices")
+    return np.array(ids)
+
+
+def compare_frame(row):
+    """atom_map[i] is the zero-based ML atom matching DFT atom i."""
+    ml, dft = row["ml"], row["dft"]
+    mg, dg = ml["geometry"], dft["geometry"]
+    n = len(dg["species"])
+    order = _indices(row["atom_map"], n)
+    tol = float(row["geometry_tolerance_angstrom"])
+    if tol < 0 or not isfinite(tol):
+        raise ValueError("invalid_position_tolerance")
+    cell = _array(dg["cell_angstrom"], (3, 3))
+    pbc = dg["pbc"]
+    if (
+        len(order) != n
+        or len(mg["species"]) != n
+        or [mg["species"][i] for i in order] != dg["species"]
+        or len(pbc) != 3
+        or pbc != mg["pbc"]
+        or not np.allclose(cell, _array(mg["cell_angstrom"], (3, 3)), rtol=0, atol=tol)
+    ):
+        raise ValueError("atom_or_cell_mismatch")
+    delta = _array(mg["positions_angstrom"], (n, 3))[order] - _array(
+        dg["positions_angstrom"], (n, 3)
+    )
+    if row.get("endpoint"):
+        stable = _indices(row["stable_substrate"], n)
+        shifts = find_mic(delta[stable], cell, pbc)[0]
+        delta -= shifts.mean(axis=0)
+    dist = find_mic(delta, cell, pbc)[1]
+    groups = {"all": np.arange(n)}
+    for key, ids in row.get("groups", {}).items():
+        if key == "all":
+            raise ValueError("reserved_group_name")
+        groups[key] = _indices(ids, n)
+    result = {
+        "atom_map": row["atom_map"],
+        "candidate_id": row["candidate_id"],
+        "max_distance_angstrom": float(dist.max()),
+    }
+    if row.get("endpoint"):
+        result["rmsd_angstrom"] = {
+            k: float(np.sqrt(np.mean(dist[g] ** 2))) for k, g in groups.items()
+        }
+        for key in ("height_angstrom", "bond_length_angstrom"):
+            result[key + "_error"] = (
+                ml[key] - dft[key] if None not in (ml.get(key), dft.get(key)) else None
+            )
+        for key in ("site", "dissociated"):
+            result[key + "_correct"] = (
+                ml[key] == dft[key]
+                if dft.get("independent_label") is True and None not in (ml.get(key), dft.get(key))
+                else None
+            )
+        result["dft_relaxation_drop_ev"] = None
+        if (
+            dft.get("settings_hash")
+            and dft["settings_hash"] == ml.get("dft_settings_hash")
+            and ml.get("dft_single_point_ev") is not None
+            and dft.get("energy_ev") is not None
+        ):
+            result["dft_relaxation_drop_ev"] = ml["dft_single_point_ev"] - dft["energy_ev"]
+        return result
+    if dist.max() > tol:
+        raise ValueError("geometry_mismatch")
+    masks = [_array(frame["active_mask"], (n, 3)) for frame in (ml, dft)]
+    if (
+        not np.isin(masks[0], [0, 1]).all()
+        or not np.array_equal(masks[0][order], masks[1])
+        or ml["force_basis"] != dft["force_basis"]
+        or ml["force_basis"] not in ("raw", "active")
+    ):
+        raise ValueError("force_basis_or_constraint_mismatch")
+    threshold = float(row["near_zero_ev_per_angstrom"])
+    normal = _array(row["normal"], (3,))
+    if not isfinite(threshold) or threshold < 0 or np.linalg.norm(normal) == 0:
+        raise ValueError("invalid_normal_or_zero_tolerance")
+    normal = normal / np.linalg.norm(normal)
+    a, b = [_array(f["forces_ev_per_angstrom"], (n, 3)) for f in (ml, dft)]
+    result["force_basis"] = ml["force_basis"]
+    result["groups"] = {}
+    for key, indices in groups.items():
+        x, y = a[order[indices]], b[indices]
+        err = x - y
+        u, v = np.linalg.norm(x, axis=1), np.linalg.norm(y, axis=1)
+        valid = (u > threshold) & (v > threshold)
+        dots = (x * y).sum(axis=1)
+        cos = np.clip(dots[valid] / (u[valid] * v[valid]), -1, 1)
+        fx, fy = x @ normal, y @ normal
+        usable = (abs(fx) > threshold) & (abs(fy) > threshold)
+        result["groups"][key] = {
+            "ml_net_normal": float(fx.sum()),
+            "dft_net_normal": float(fy.sum()),
+            "n": len(indices),
+            "component_mae": float(abs(err).mean()),
+            "component_rmse": float(np.sqrt(np.mean(err**2))),
+            "max_vector_error": float(np.linalg.norm(err, axis=1).max()),
+            "mean_cosine": float(cos.mean()) if cos.size else None,
+            "near_zero_count": int((~valid).sum()),
+            "normal_sign_n": int(usable.sum()),
+            "normal_sign_accuracy": float(np.mean((fx[usable] * fy[usable]) > 0))
+            if usable.any()
+            else None,
+            "net_normal_sign_correct": bool(fx.sum() * fy.sum() > 0)
+            if min(abs(fx.sum()), abs(fy.sum())) > threshold
+            else None,
+        }
+    return result
+
+
+def screening(data):
+    """Finite-population combined ratio, linearized variance under stratified SRSWOR."""
+    rows = data["candidates"]
+    k, tol = data["k"], data["degeneracy_ev"]
+    if (
+        not data["validity_rule"]
+        or not data["composition"]
+        or not data["dft_settings_hash"]
+        or not data["model_version"]
+        or type(k) is not int
+        or not 1 <= k <= len(rows)
+        or tol < 0
+        or not isfinite(tol)
+        or len({r["candidate_id"] for r in rows}) != len(rows)
+    ):
+        raise ValueError("invalid_screening_design")
+    strata = defaultdict(list)
+    for r in rows:
+        if (
+            type(r["kept"]) is not bool
+            or not r["candidate_id"]
+            or any(
+                r.get(f, data[f]) != data[f]
+                for f in ("composition", "dft_settings_hash", "model_version")
+            )
+        ):
+            raise ValueError("incomparable_screening_rows")
+        strata[(r["kept"], r.get("stratum"))].append(r)
+    valid = [r for r in rows if r.get("valid") is True]
+    complete = all(type(r.get("valid")) is bool for r in rows)
+    result = {
+        "validated": sum(type(r.get("valid")) is bool for r in rows),
+        "total": len(rows),
+        "validity_rule": data["validity_rule"],
+        "k": k,
+        "degeneracy_ev": tol,
+        "false_elimination_rate": None,
+        "top_k_recall": None,
+        "spearman": None,
+        "status": "insufficient_evidence",
+        "standard_error": None,
+    }
+    if complete and valid:
+        result.update(
+            status="census", false_elimination_rate=sum(not r["kept"] for r in valid) / len(valid)
+        )
+        if all(r.get("dft_ev") is not None and isfinite(r["dft_ev"]) for r in valid):
+            if len(valid) >= k:
+                bound = sorted(r["dft_ev"] for r in valid)[k - 1] + tol
+                target = [r for r in valid if r["dft_ev"] <= bound]
+                result.update(
+                    target_ids=[r["candidate_id"] for r in target],
+                    top_k_recall=sum(r["kept"] for r in target) / len(target),
+                )
+            if all(r.get("ml_ev") is not None and isfinite(r["ml_ev"]) for r in valid):
+                x, y = [r["ml_ev"] for r in valid], [r["dft_ev"] for r in valid]
+                if len(set(x)) > 1 and len(set(y)) > 1:
+                    result["spearman"] = float(spearmanr(x, y).statistic)
+    elif not complete and data.get("sampling") == "stratified_srswor":
+        totals = []
+        for (kept, _), group in strata.items():
+            sample = [r for r in group if type(r.get("valid")) is bool]
+            n, N = len(sample), len(group)
+            if n == 0 or (
+                n < N
+                and (n < 2 or any(abs(r["inclusion_probability"] - n / N) > 1e-10 for r in sample))
+            ):
+                return result
+            totals.append((int(not kept), N, [int(r["valid"]) for r in sample]))
+        denom = sum(N * sum(x) / len(x) for _, N, x in totals)
+        if denom:
+            ratio = sum(d * N * sum(x) / len(x) for d, N, x in totals) / denom
+            var = (
+                sum(
+                    N * N * (1 - len(x) / N) * (d - ratio) ** 2 * variance(x) / len(x)
+                    for d, N, x in totals
+                    if len(x) < N
+                )
+                / denom**2
+            )
+            result.update(
+                status="stratified_estimate",
+                false_elimination_rate=ratio,
+                standard_error=sqrt(var) if var > 0 else None,
+                uncertainty_method="linearization; zero estimated variance unresolved",
+            )
+    return result
+
+
+def _calibration(rows, frames, plan):
+    """Empirical error by predeclared disagreement bin, using held-out metals only."""
+    if not plan:
+        return {"status": "not_evaluated"}
+    edges = np.asarray(plan["edges"], dtype=float)
+    if edges.ndim != 1 or not np.isfinite(edges).all() or (np.diff(edges) <= 0).any():
+        raise ValueError("invalid_calibration_bins")
+    held = set(plan["holdout_metals"])
+    splits = {}
+    bins = defaultdict(lambda: defaultdict(list))
+    for row, result in zip(rows, frames, strict=True):
+        if "force_spread" not in row:
+            continue
+        test = row["metal"] in held
+        parent = row["parent_id"]
+        if splits.setdefault(parent, test) != test:
+            raise ValueError("calibration_parent_leakage")
+        if not test or not row["dft"].get("independent_label") or "groups" not in result:
+            continue
+        spread = row["force_spread"]
+        if not isfinite(spread) or spread < 0:
+            raise ValueError("invalid_force_spread")
+        key = (
+            row["model_version"],
+            row["metal"],
+            row["adsorbate"],
+            int(np.searchsorted(edges, spread, side="right")),
+        )
+        bins[key][parent].append(result["groups"][plan["group"]]["component_rmse"])
+    records = []
+    for (model, metal, ads, index), parents in bins.items():
+        errors = [float(np.mean(v)) for v in parents.values()]
+        records.append(
+            dict(
+                model_version=model,
+                metal=metal,
+                adsorbate=ads,
+                bin=index,
+                parents=len(errors),
+                mean_rmse=float(np.mean(errors)),
+            )
+        )
+    return {
+        "status": "descriptive" if records else "insufficient_evidence",
+        "edges": edges.tolist(),
+        "records": records,
+        "reliability_probability": None,
+    }
+
+
+def validate_predictions(data):
+    frames = []
+    for row in data.get("frames", []):
+        try:
+            frames.append({"status": "compared", **compare_frame(row)})
+        except (KeyError, ValueError, IndexError, TypeError) as exc:
+            frames.append(
+                {
+                    "candidate_id": row.get("candidate_id"),
+                    "status": "not_evaluated",
+                    "reason": str(exc),
+                }
+            )
+    accuracy = {}
+    for key in ("site_correct", "dissociated_correct"):
+        labels = [r[key] for r in frames if r.get(key) is not None]
+        accuracy[key] = {
+            "n": len(labels),
+            "accuracy": sum(labels) / len(labels) if labels else None,
+        }
+    return {
+        "version": "mlip.dft.v1",
+        "frames": frames,
+        "independent_endpoints": accuracy,
+        "calibration": _calibration(data.get("frames", []), frames, data.get("calibration")),
+        "force_unit": "eV/angstrom",
+        "screens": [screening(s) for s in data.get("screens", [])],
+    }

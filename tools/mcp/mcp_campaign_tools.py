@@ -448,7 +448,23 @@ def chem_compute_campaign_evidence_matrix(arguments: JsonDict) -> JsonDict:
                 "evidence": task.get("evidence") or [],
             }
         )
-    return {"status": "ok", "rows": rows, "can_promote_to_success": False}
+    result = {"status": "ok", "rows": rows, "can_promote_to_success": False}
+    try:
+        if "efficiency" in arguments:
+            from chem_compute_campaign.result_cost import evaluate_efficiency
+
+            result["efficiency"] = evaluate_efficiency(arguments.get("tasks", []), arguments["efficiency"])
+        if "paired" in arguments:
+            from chem_compute_campaign.paired_screening import evaluate_pairs
+
+            result["paired"] = evaluate_pairs(arguments["paired"])
+        if "validation" in arguments:
+            from chem_compute_ml.dft_validation import validate_predictions
+
+            result["validation"] = validate_predictions(arguments["validation"])
+    except (KeyError, ValueError, TypeError) as exc:
+        result.update(status="BLOCK", blockers=["invalid_evaluation_input"], reason=str(exc))
+    return result
 
 
 def chem_compute_campaign_hash_manifest(arguments: JsonDict) -> JsonDict:
