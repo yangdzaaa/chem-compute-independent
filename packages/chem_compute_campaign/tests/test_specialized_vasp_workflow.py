@@ -84,7 +84,10 @@ def xml_for(entry, *, final_damage=None):
     elif final_damage == "partial":
         last = last[:-10]
     return ('<modeling><generator><i name="version" type="string">6.test</i></generator>'
-            '<incar/><parameters><i name="NSW" type="int">0</i><i name="IBRION" type="int">-1</i>'
+            '<incar/><kpoints><generation param="Gamma"><v name="divisions" type="int">1 1 1</v>'
+            '<v name="usershift">0 0 0</v></generation><varray name="kpointlist"><v>0 0 0</v></varray>'
+            '<varray name="weights"><v>1</v></varray></kpoints>'
+            '<parameters><i name="NSW" type="int">0</i><i name="IBRION" type="int">-1</i>'
             '<i name="NELM" type="int">60</i></parameters>'
             f'<atominfo><array name="atoms"><set>{atoms}</set></array></atominfo>'
             + structure("initialpos") + step + last + structure("finalpos") + '</modeling>')
@@ -113,6 +116,8 @@ def test_scan_geometry_and_oscillating_energy(tmp_path, axis, values, size):
     rows = [dict(item, forces=[[0, 0, 0]], energy_ev=e)
             for item, e in zip(series, [-1, -1.0001, -1.1], strict=True)]
     assert convergence_report(rows, 0.001)["status"] == "extend_series"
+    rows[1]["fixed_settings"] = {"ISPIN": 2}
+    assert convergence_report(rows, 0.001)["status"] == "incomparable_settings"
     with pytest.raises(ValueError, match="increase"):
         build_specialized_series("convergence", dict(request, values=values[::-1]), inputs["analysis_parameters"])
 

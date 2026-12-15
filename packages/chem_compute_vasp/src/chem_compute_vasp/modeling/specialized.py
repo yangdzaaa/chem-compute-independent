@@ -93,6 +93,9 @@ def point_input(entry: dict[str, Any]) -> dict[str, Any]:
 def convergence_report(observations: list[dict[str, Any]], tolerance: float,
                        series: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """Require two refinements and bound the entire remaining energy range."""
+    if any(row.get("fixed_settings") != observations[0].get("fixed_settings") for row in observations):
+        return {"status": "incomparable_settings", "recommended_value": None,
+                "fixed_settings": [row.get("fixed_settings") for row in observations]}
     energies = [item["energy_ev"] / len(item["forces"]) for item in observations]
     spans = [max(energies[i:]) - min(energies[i:]) for i in range(len(energies))]
     values = [item["metadata"]["value"] for item in observations]
@@ -145,7 +148,7 @@ def inspect_convergence(root: Path, request: dict[str, Any], parameters: dict[st
     if not blockers and not preflight:
         report = convergence_report(observations, parameters["tolerance_ev_per_atom"], series)
         if report["status"] != "plateau":
-            blockers.append("extend_series")
+            blockers.append(report["status"])
     return {"task_family": "convergence", "workdir": str(root), "points": points,
             "details": report, "status": "needs_attention" if blockers else "ok",
             "blockers": blockers, "scientific_qualification_status": "not_evaluated",
@@ -304,9 +307,9 @@ def read_specialized_observation(directory: str, entry: dict[str, Any]) -> dict[
     metadata = entry["metadata"]
     if metadata.get("axis") == "encut" and run.parameters.get("ENCUT") != metadata["value"]:
         raise ValueError("convergence_actual_encut_mismatch")
-    if metadata.get("axis") == "kpoints" and (
-        run.kpoints is None or list(run.kpoints.kpts[0]) != metadata["value"]
-    ):
+    if "axis" in metadata and not getattr(run, "kpoints", None):
+        raise ValueError("convergence_actual_mesh_missing")
+    if metadata.get("axis") == "kpoints" and list(run.kpoints.kpts[0]) != metadata["value"]:
         raise ValueError("convergence_actual_mesh_mismatch")
     contcar = Poscar.from_file(root / "CONTCAR", check_for_potcar=False).structure
     for structure in (poscar, contcar, run.initial_structure, last.get("structure"), run.final_structure):
@@ -326,7 +329,22 @@ def read_specialized_observation(directory: str, entry: dict[str, Any]) -> dict[
         raise ValueError("specialized_final_stress_missing_or_invalid")
     if energy is None or not np.isfinite(energy):
         raise ValueError("specialized_final_sigma0_energy_missing_or_invalid")
-    return {"key": entry["key"], "structure_sha256": expected.content_sha256,
+    evidence = {}
+    if "axis" in metadata:
+        fixed = {key: run.parameters.get(key) for key in (
+            "ENCUT", "PREC", "ISMEAR", "SIGMA", "EDIFF", "ISPIN", "GGA", "METAGGA",
+            "LHFCALC", "HFSCREEN", "LSOL", "LDAU", "LDAUL", "LDAUU", "LDAUJ", "IVDW",
+        )}
+        fixed["potcar"] = list(run.potcar_symbols or [])
+        if metadata["axis"] == "encut":
+            fixed.pop("ENCUT")
+        if run.kpoints is not None:
+            fixed["scheme"] = str(run.kpoints.style)
+            fixed["shift"] = list(run.kpoints.kpts_shift)
+            if metadata["axis"] != "kpoints":
+                fixed["mesh"] = list(run.kpoints.kpts[0])
+        evidence["fixed_settings"] = fixed
+    return {**evidence, "key": entry["key"], "structure_sha256": expected.content_sha256,
             "metadata": entry["metadata"], "final_step_index": len(run.ionic_steps) - 1,
             "forces": forces.tolist(), "force_unit": "eV/angstrom",
             "stress": (-0.1 * stress).tolist(), "stress_unit": "GPa",
