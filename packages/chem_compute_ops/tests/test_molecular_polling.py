@@ -20,6 +20,7 @@ def poll(application):
             ProjectFileStore(root, evidence, durable_store=app.durable_store), readers=readers
         )
         spec = dict(path="run.log", engine=engine, level="SCF" if engine == "gaussian" else "FINAL")
+        spec.update(opts.pop("source", {}))
         if "segment_index" in opts:
             spec["segment_index"] = opts.pop("segment_index")
         req = dict(operation="output_summaries", parameters=dict(sources=[spec], **opts))
@@ -98,6 +99,32 @@ def test_verified_replay(poll, engine, head, step, end, restart):
     for item in (evidence / "molecular-summaries").rglob("*.json"):
         item.write_text('{"bad":1}')
     check("damaged_cache")
+
+
+def test_sealed_chunks(poll):
+    import hashlib
+
+    path, run, _ = poll
+    path.write_bytes(b"abc\n" * 250000 + b"SCF Done: E(RHF) = -")
+
+    def part(f):
+        return {"path": f.name, "sha256": hashlib.sha256(f.read_bytes()).hexdigest()}
+
+    parts = [part(path)]
+
+    def read(**kw):
+        return run(source=dict(parts=parts), **kw)
+
+    assert read()["io"]["read_bytes"] == path.stat().st_size
+    tail = path.with_name("tail")
+    tail.write_bytes(b"2.0\n")
+    parts.append(part(tail))
+    r = read()
+    assert r["io"]["read_bytes"] == 4
+    assert r["progress"] == read(refresh=True)["progress"]
+    with path.open("r+b") as f:
+        f.write(b"d")
+    assert read()["reason"] == "part_digest_mismatch"
 
 
 def test_sealed_review_reused(poll):
