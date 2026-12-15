@@ -31,6 +31,65 @@ def molecular_sheets(book, document):
                     cell.number_format = "0.00000000"
         sheet.auto_filter.ref = sheet.dimensions
 
+    if document.get("schema_version") == "molecular.spectra.v1":
+        rows = document["rows"]
+        table(
+            "Spectra",
+            [
+                "case",
+                "kind",
+                "status",
+                "reason",
+                "engine",
+                "path",
+                "sha256",
+                "segment",
+                "route",
+                "reader",
+                "x_unit",
+                "y_unit",
+                "fwhm_unit",
+                "normalization_divisor",
+                "parameters",
+                "request",
+                "omitted",
+                "processing_id",
+            ],
+            rows,
+        )
+        for title, key, cols in [
+            (
+                "Sticks",
+                "sticks",
+                [
+                    "index",
+                    "x",
+                    "weight",
+                    "mode_index",
+                    "frequency_cm1",
+                    "root",
+                    "energy_ev",
+                    "wavelength_nm",
+                    "symmetry",
+                    "configuration",
+                    "previous_candidate_root",
+                    "atom_index",
+                    "element",
+                    "shielding_ppm",
+                    "reference_ppm",
+                    "g_iso",
+                    "microwave_ghz",
+                    "model",
+                ],
+            ),
+            ("Curves", "points", ["x", "y"]),
+        ]:
+            table(
+                title,
+                ["case", *cols],
+                ({"case": r["case"], **v} for r in rows for v in r.get(key, [])),
+            )
+        return
     if document.get("schema_version") == "molecular.native.v1":
         data = document["result"]
         table(

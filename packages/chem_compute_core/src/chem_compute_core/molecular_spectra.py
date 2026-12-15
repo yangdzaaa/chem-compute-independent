@@ -1,0 +1,251 @@
+"""Source-bound printed spectra. Track configurations only as candidate assignments."""
+
+import re
+
+from scipy.constants import h, physical_constants
+
+from .molecular_analysis import EV_NM, WAVENUMBER_EV, finite, identity, result_document, spectrum
+
+N = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[EeDd][+-]?\d+)?"
+
+
+def num(s):
+    value = float(s.replace("D", "E").replace("d", "e"))
+    if not finite(value):
+        raise ValueError("nonfinite_spectral_quantity")
+    return value
+
+
+def magnetic(text, s, gaussian):
+    if s["kind"] == "epr":
+        freq = s["microwave_ghz"]
+        matches = re.findall(rf"(?im)^\s*(?:g_iso\s*=|g\(tot\)[^\n]*?\biso\s*=)\s*({N})", text)
+        if len(matches) != 1 or not finite(freq) or freq <= 0 or num(matches[0]) <= 0:
+            raise ValueError("single_printed_g_iso_and_positive_microwave_ghz_required")
+        g = num(matches[0])
+        return [
+            dict(
+                g_iso=g,
+                microwave_ghz=freq,
+                x=h * freq * 1e12 / (physical_constants["Bohr magneton"][0] * g),
+                model="isotropic resonance without hyperfine",
+            )
+        ]
+    if (
+        not s["reference_name"].strip()
+        or not finite(s["reference_ppm"])
+        or any(s["reference_" + k].casefold() != s[k].casefold() for k in ("method", "basis"))
+    ):
+        raise ValueError("incompatible_nmr_reference")
+    if gaussian:
+        records = re.findall(rf"(?m)^\s*(\d+)\s+([A-Z][a-z]?)\s+Isotropic\s*=\s*({N})", text)
+    else:
+        summary = re.split(r"CHEMICAL SHIELDING SUMMARY\s*\(ppm\)", text, flags=re.I)
+        if len(summary) != 2:
+            raise ValueError("single_orca_shielding_summary_required")
+        records = re.findall(
+            rf"(?m)^[ \t]*(\d+)\s+([A-Z][a-z]?)\s+({N})\s+{N}[ \t]*$",
+            summary[1].strip().split("\n\n")[0],
+        )
+    lines = [
+        dict(
+            element=el,
+            atom_index=int(i) - int(gaussian),
+            shielding_ppm=num(v),
+            reference_ppm=s["reference_ppm"],
+            x=s["reference_ppm"] - num(v),
+        )
+        for i, el, v in records
+        if el == s["element"]
+    ]
+    if not lines or len({r["atom_index"] for r in lines}) != len(lines):
+        raise ValueError("missing_or_repeated_shielding_sites")
+    return lines
+
+
+def transitions(text, gaussian):
+    rows = []
+    if gaussian:
+        pattern = rf"(?m)^\s*Excited State\s+(\d+):\s+(\S+)\s+({N})\s+eV\s+({N})\s+nm\s+f=\s*({N})"
+        for hit in re.finditer(pattern, text):
+            root, sym, e, nm, f = hit.groups()
+            configs = []
+            for line in text[hit.end() :].splitlines()[1:]:
+                m = re.match(rf"\s*(\d+[AB]?)\s*->\s*(\d+[AB]?)\s+({N})", line)
+                if not m:
+                    break
+                configs.append((abs(num(m[3])), m[1] + "->" + m[2]))
+            configs.sort(reverse=True)
+            dominant = (
+                configs[0][1]
+                if configs and (len(configs) == 1 or configs[0][0] > configs[1][0])
+                else None
+            )
+            rows.append(
+                dict(
+                    root=int(root),
+                    symmetry=sym,
+                    configuration=dominant,
+                    energy_ev=num(e),
+                    wavelength_nm=num(nm),
+                    f=num(f),
+                )
+            )
+    else:
+        parts = text.split("ABSORPTION SPECTRUM VIA TRANSITION ELECTRIC DIPOLE MOMENTS")
+        if len(parts) != 2:
+            raise ValueError("single_electric_dipole_table_required")
+        block = parts[1].strip().split("\n\n")[0]
+        if "fosc" not in block or "nm" not in block or "cm-1" not in block:
+            raise ValueError("unverified_absorption_columns")
+        for line in block.splitlines():
+            m = re.match(rf"\s*(\d+)\s+({N})\s+({N})\s+({N})\s", line)
+            if m:
+                rows.append(
+                    dict(
+                        root=int(m[1]),
+                        energy_ev=num(m[2]) * WAVENUMBER_EV,
+                        wavelength_nm=num(m[3]),
+                        f=num(m[4]),
+                    )
+                )
+                continue
+            m = re.match(rf"\s*\S+\s*->\s*(\d+)(\S+)\s+({N})\s+({N})\s+({N})\s+({N})\s", line)
+            if m and "eV" in block and abs(num(m[3]) - num(m[4]) * WAVENUMBER_EV) < 0.002:
+                rows.append(
+                    dict(
+                        root=int(m[1]),
+                        symmetry=m[2],
+                        energy_ev=num(m[3]),
+                        wavelength_nm=num(m[5]),
+                        f=num(m[6]),
+                    )
+                )
+    if len({r["root"] for r in rows}) != len(rows) or any(
+        r["energy_ev"] <= 0 or abs(EV_NM / r["energy_ev"] - r["wavelength_nm"]) > 0.6 for r in rows
+    ):
+        raise ValueError("ambiguous_roots_or_inconsistent_wavelength")
+    return rows
+
+
+def vibrational(text, printed, kind, gaussian):
+    key = "vibirs" if kind == "ir" else "vibramans"
+    if gaussian:
+        freqs, values = [], []
+        for group in re.split(r"(?m)^[ \t]*Frequencies\s+--[ \t]*", text)[1:]:
+            fs = list(map(num, group.splitlines()[0].split()))
+            label = r"IR Inten" if kind == "ir" else r"Raman Activ"
+            line = re.search(rf"(?m)^[ \t]*{label}\s+--[ \t]*(.+)$", group)
+            vals = list(map(num, line[1].split())) if line else []
+            if len(vals) != len(fs):
+                raise ValueError("incomplete_mode_intensities")
+            freqs.extend(fs)
+            values.extend(vals)
+        return {"vibfreqs": freqs, key: values}
+    if kind == "ir":
+        return printed
+    block = text.rsplit("RAMAN SPECTRUM", 1)[-1].strip().split("\n\n")[0]
+    if "Activity" not in block or "cm" not in block:
+        raise ValueError("raman_activity_columns_missing")
+    modes = {r["mode_index"]: r["frequency_cm1"] for r in printed["modes"]}
+    ids = []
+    values = []
+    for i, v, a in re.findall(rf"(?m)^\s*(\d+):\s*({N})\s+({N})", block):
+        if int(i) in ids or abs(modes[int(i)] - num(v)) > 0.1:
+            raise ValueError("raman_mode_mismatch")
+        ids.append(int(i))
+        values.append(num(a))
+    return {"mode_indices": ids, "vibfreqs": [modes[i] for i in ids], key: values}
+
+
+def batch(p, source, readers):
+    cache = {}
+    rows = []
+    tracks = {}
+    for i, s in enumerate(p["sources"]):
+        row = dict(case=i, status="blocked", request=s)
+        rows.append(row)
+        try:
+            engine, path, kind = s["engine"], s["path"], s["kind"]
+            key = engine, path, s.get("segment_index")
+            if key not in cache:
+                version, reader = readers[engine]
+                raw, digest = source(path)
+                cache[key] = (
+                    *reader(path, raw, segment_index=key[2], spectral=True),
+                    digest,
+                    version,
+                )
+            text, segment, printed, digest, version = cache[key]
+            gaussian = engine == "gaussian"
+            route = " ".join(
+                re.findall(
+                    r"(?m)^[ \t]*#.*$" if gaussian else r"(?m)^[ \t]*(?:\|\s*\d+>\s*)?!.*$", text
+                )
+            )
+            row.update(
+                path=path,
+                sha256=digest,
+                engine=engine,
+                reader=version,
+                segment=segment["segment_index"],
+                route=route,
+                kind=kind,
+            )
+            for field in ("method", "basis"):
+                if not s[field].strip() or not re.search(
+                    r"(?<![\w+-])" + re.escape(s[field]) + r"(?![\w+-])", route, re.I
+                ):
+                    raise ValueError("method_or_basis_not_confirmed")
+            if kind in ("epr", "nmr"):
+                data = dict(magnetic_lines=magnetic(text, s, gaussian))
+            elif kind == "uv_vis":
+                roots = transitions(text, gaussian)
+                data = dict(
+                    etenergies=[r["energy_ev"] / WAVENUMBER_EV for r in roots],
+                    etoscs=[r["f"] for r in roots],
+                    roots=roots,
+                )
+            elif kind in ("ir", "raman"):
+                data = vibrational(text, printed, kind, gaussian)
+            else:
+                raise ValueError("unsupported_spectrum")
+            doc = result_document(data, engine=engine, source={**row, "status": "parsed"})
+            result = spectrum(doc, kind=kind, fwhm=s["fwhm"], **s.get("options", {}))
+            if result["status"] != "available":
+                raise ValueError(result["reason"])
+            for stick in result["sticks"]:
+                j = stick["index"]
+                if "mode_indices" in data:
+                    stick["mode_index"] = data["mode_indices"][j]
+                if kind == "uv_vis":
+                    stick.update(roots[j])
+                    config = stick.get("configuration")
+                    if config and s.get("series"):
+                        k = (
+                            engine,
+                            s["method"],
+                            s["basis"],
+                            s["series"],
+                            stick["symmetry"],
+                            config,
+                        )
+                        if (
+                            sum(
+                                r.get("configuration") == config
+                                and r.get("symmetry") == stick["symmetry"]
+                                for r in roots
+                            )
+                            == 1
+                        ):
+                            stick["previous_candidate_root"] = tracks.get(k)
+                            tracks[k] = stick["root"]
+            row.update(result)
+        except (ValueError, TypeError, IndexError, KeyError, OSError, OverflowError) as exc:
+            row["reason"] = str(exc)
+    return dict(
+        schema_version="molecular.spectra.v1",
+        rows=rows,
+        scientifically_qualified=False,
+        analysis_id=identity(rows),
+    )

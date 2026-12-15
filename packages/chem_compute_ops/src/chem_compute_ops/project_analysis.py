@@ -106,6 +106,9 @@ class ProjectAnalysisService:
                 "scene_schema": MolecularScene.model_json_schema(),
                 "fragment_energies_schema": Components.model_json_schema(),
                 "source_index_base": 0, "frontend_framework_required": False}
+        if operation=="spectra_batch":
+            from chem_compute_core.molecular_spectra import batch
+            return self._finish(request,batch(request["parameters"],self._source,self.readers))
         if operation == "output_summaries":
             from chem_compute_ops.molecular_summaries import summaries
 
@@ -257,7 +260,7 @@ class ProjectAnalysisService:
             animation = molecular.vibration_frames(document, **parameters)
             result = MolecularScene(scene_id=document["analysis_id"] + ".mode." + str(parameters["mode_index"]),
                 atomnos=animation["atomnos"], frames=animation["frames"], source={**animation, "frames": None}).model_dump(mode="json")
-        elif operation in {"uv_vis", "raman"}:
+        elif operation in {"uv_vis", "raman","ir"}:
             result = molecular.spectrum(document, kind=operation, **parameters)
             if request.get("plot_path") and result["status"] == "available":
                 plot = ScientificPlot(figure_id=result["processing_id"], title=operation,
@@ -267,7 +270,7 @@ class ProjectAnalysisService:
                         points=[PlotPoint(**point) for point in result["points"]], x_unit=result["x_unit"], y_unit=result["y_unit"],
                         source=PlotSource(engine=document["engine"], analysis_id=document["analysis_id"], parser_contract=molecular.VERSION),
                         sticks=[PlotPoint(x=point["x"], y=point["weight"], point_id=str(point["index"])) for point in result["sticks"]],
-                        stick_unit="f" if operation == "uv_vis" else "relative Stokes intensity")])
+                        stick_unit={"uv_vis":"f","ir":"km/mol","raman":"relative Stokes intensity"}[operation])])
                 result["plot"] = ProjectPlotService(self.files).save(request["plot_path"], plot, base_sha256=request.get("plot_base_sha256"))
         elif operation == "orbitals":
             result = molecular.frontier_orbitals(document)
@@ -473,7 +476,7 @@ class ProjectAnalysisService:
             book = openpyxl.Workbook()
             sheet = book.active
             sheet.title = "Scientific data"
-            if document.get("schema_version") in ("molecular.native.v1","molecular.reaction.v1","molecular.summary.v1") or "channels" in document or "excited_states" in document or ("points" in document and "processing_id" in document):
+            if document.get("schema_version") in ("molecular.spectra.v1","molecular.native.v1","molecular.reaction.v1","molecular.summary.v1") or "channels" in document or "excited_states" in document or ("points" in document and "processing_id" in document):
                 from chem_compute_ops.molecular_export import molecular_sheets
 
                 molecular_sheets(book,document)

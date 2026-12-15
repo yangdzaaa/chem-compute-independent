@@ -18,7 +18,7 @@ from chem_compute_orca.results import (
 VERSION = "orca.scientific-reader.v8"
 
 
-def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, irc_role=None, fragment_energy=False, summary_level=None, progress_state=None) -> dict[str, Any]:
+def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, irc_role=None, fragment_energy=False, summary_level=None, progress_state=None, spectral=False) -> dict[str, Any]:
     if progress_state is not None:
         from .log_progress import advance
 
@@ -39,6 +39,10 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
         segment = text[start:end]
         source = {"segment_index": segment_index, "segment_count": len(boundaries) - 1,
             "start_line": text.count("\n", 0, start) + 1, "end_line": text.count("\n", 0, end)}
+    if spectral:
+        if "ORCA TERMINATED NORMALLY" not in segment or re.search(r"error termination|SCF NOT CONVERGED",segment,re.I):
+            raise ValueError("complete_orca_output_required")
+        return segment, source, printed_vibrations(segment)
     if summary_level is not None:
         from .results import single_point_reference
 

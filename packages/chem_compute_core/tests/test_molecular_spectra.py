@@ -1,0 +1,92 @@
+import pytest
+from chem_compute_core.molecular_analysis import spectrum
+
+
+def test_ir():
+    doc = dict(analysis_id="case", data=dict(vibfreqs=[-1, 1000], vibirs=[99, 3]))
+    s = spectrum(doc, kind="ir", fwhm=10, scale_factor=0.95)
+    assert s["sticks"][0]["x"] == 950
+    assert s["sticks"][0]["weight"] == 3
+    assert len(s["omitted"]) == 1
+
+
+GAUSS = """#p B3LYP/def2-SVP TD
+ Excited State   2: Singlet-A  3.0000 eV  413.28 nm  f=0.1234
+  4 -> 5 0.700
+ Excited State   3: Singlet-A  4.0000 eV  309.96 nm  f=0.001
+  3 -> 5 0.650
+ 1 H Isotropic = 25.2 Anisotropy = 1.0
+ g tensor [g = g_e + g_RMC + g_DC + g_OZ/SOC]:
+ g_e= 2.002319
+ g_iso= 2.0030
+ Normal termination of Gaussian
+"""
+
+ORCA = """Program Version 6.1
+ | 1> ! B3LYP def2-SVP
+ ELECTRONIC G-MATRIX
+ g(tot)  2.001 2.002 2.003 iso= 2.002
+ CHEMICAL SHIELDING SUMMARY (ppm)
+ Nucleus Element Isotropic Anisotropy
+ 0 H 25.2 1.0
+ ****ORCA TERMINATED NORMALLY****
+"""
+
+
+@pytest.mark.parametrize("engine,text", [("gaussian", GAUSS), ("orca", ORCA)])
+def test_magnetic(engine, text):
+    import importlib
+
+    from chem_compute_core.molecular_spectra import batch
+
+    m = importlib.import_module("chem_compute_" + engine + ".scientific_reader")
+
+    def read(path):
+        return text.encode(), "hash"
+
+    spec = dict(path="x.log", engine=engine, method="B3LYP", basis="def2-SVP", fwhm=0.1)
+    refs = dict(
+        element="H",
+        reference_ppm=31,
+        reference_name="TMS",
+        reference_method="B3LYP",
+        reference_basis="def2-SVP",
+    )
+    args = dict(
+        sources=[
+            dict(spec, kind="nmr", **refs),
+            dict(spec, kind="epr", microwave_ghz=9.5),
+            dict(spec, kind="nmr", **{**refs, "reference_method": "HF"}),
+        ]
+    )
+    a, b, c = batch(args, read, {engine: (m.VERSION, m.read_scientific)})["rows"]
+    assert a["sticks"][0]["x"] == pytest.approx(5.8)
+    assert 337 < b["sticks"][0]["x"] < 341
+    assert c["status"] == "blocked"
+
+
+def test_tracking():
+    from chem_compute_core.molecular_spectra import batch
+    from chem_compute_gaussian.scientific_reader import VERSION, read_scientific
+
+    s = dict(
+        path="one",
+        kind="uv_vis",
+        method="B3LYP",
+        basis="def2-SVP",
+        series="test",
+        engine="gaussian",
+        fwhm=0.2,
+    )
+
+    def read(path):
+        return (GAUSS if path == "one" else GAUSS.replace("State   2", "State   1")).encode(), path
+
+    rows = batch(
+        dict(sources=[s, dict(s, path="two"), dict(s, basis="bad")]),
+        read,
+        {"gaussian": (VERSION, read_scientific)},
+    )["rows"]
+    assert rows[1]["sticks"][0]["root"] == 1
+    assert rows[1]["sticks"][0]["previous_candidate_root"] == 2
+    assert rows[2]["status"] == "blocked"
