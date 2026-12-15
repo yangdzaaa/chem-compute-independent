@@ -11,6 +11,7 @@ import json
 import re
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal, cast
+from urllib.parse import quote, unquote
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -1065,6 +1066,23 @@ def _optional_id(value: str | None) -> str | None:
 
 
 def _require_ref(value: str) -> str:
+    # Path.as_uri() escapes UTF-8 filenames. Only a local absolute file URI
+    # may exceed the token limit, up to 4096 bytes with percent expansion.
+    if isinstance(value, str) and value.startswith("file:///") and not _REF_RE.fullmatch(value):
+        if len(value) > len("file://") + 3 * 4096:
+            raise ValueError("local file reference too long")
+        encoded = value[len("file://"):]
+        path = unquote(encoded, errors="strict")
+        if (
+            len(path.encode()) > 4096
+            or path.startswith("//")
+            or "\\" in path
+            or not path.isprintable()
+            or ".." in path.split("/")
+            or encoded not in (quote(path), quote(path, safe="/:"))
+        ):
+            raise ValueError("invalid local file reference")
+        return value
     if not isinstance(value, str) or not _REF_RE.fullmatch(value.strip()):
         raise ValueError("reference must be a non-empty stable token")
     if any(part == ".." for part in re.split(r"[:/]", value)):

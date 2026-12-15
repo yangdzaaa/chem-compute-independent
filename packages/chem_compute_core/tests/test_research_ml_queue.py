@@ -9,8 +9,8 @@ from chem_compute_campaign.ml_compute_workflow import _STAGES, RECIPE_ID
 def test_ml_preview_and_failure_recovery_never_replay_or_release_successors(
     tmp_path, monkeypatch, terminal
 ):
-    project = tmp_path / "project"
-    project.mkdir()
+    project = tmp_path / ("project-" + "x" * 90) / "吸附候选 01"
+    project.mkdir(parents=True)
     monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(project))
     monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "evidence"))
     calls = []
@@ -55,7 +55,7 @@ def test_ml_preview_and_failure_recovery_never_replay_or_release_successors(
     assert not (tmp_path / "evidence" / "worker-runs").exists()
 
     first = server.chem_compute_research_orchestrate({**args, "execute": True})
-    assert first["status"] == "waiting"
+    assert first["status"] == "waiting", first["blockers"]
     continuation = {
         "project_root": str(project),
         "plan_id": first["plan_id"],

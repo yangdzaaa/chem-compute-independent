@@ -226,6 +226,17 @@ def test_waiting_receipt_can_resume_only_with_matching_identity_and_token() -> N
         )
 
 
+def test_local_output_uris_preserve_encoded_names_without_relaxing_other_refs(tmp_path):
+    output = _output().model_dump()
+    uri = (tmp_path / ("项目 " * 25) / "freeze.json").as_uri()
+    assert len(uri) > 256
+    assert OutputRef(**{**output, "ref_id": uri}).ref_id == uri
+    for bad in ("token" * 60, "file:///safe/%2e%2e/x", "file:///safe/%00", "file:///bad%XX",
+                "file:///x%2Fy", "file:///x%5Cy", "file://other/" + "a"*280):
+        with pytest.raises(ValueError):
+            OutputRef(**{**output, "ref_id": bad})
+
+
 def test_unknown_state_refs_and_late_attempt_updates_fail_closed() -> None:
     with pytest.raises(ValueError, match="unknown workflow state"):
         stage_receipt_from_payload(
