@@ -172,12 +172,82 @@ def _daily_vasp_submission_receipt(submission: JsonDict) -> JsonDict:
     return receipt
 
 
+def _full_project_receipt(payload: JsonDict) -> JsonDict:
+    """Retain one original snapshot and reference its queue from the scheduler projection."""
+    result = dict(payload)
+    if payload.get("action") != "status" or payload.get("engine") != "vasp":
+        return result
+    details = payload.get("details") or {}
+    snapshot = (details.get("monitor_snapshot") or {}).get("result") or {}
+    scheduler = details.get("scheduler") or {}
+    observed = scheduler.get("result") or {}
+    if "queue" in snapshot and observed.get("queue") == snapshot["queue"]:
+        projection = {k: v for k, v in observed.items() if k != "queue"}
+        projection["queue_ref"] = "details.monitor_snapshot.result.queue"
+        result["details"] = {**details, "scheduler": {**scheduler, "result": projection}}
+    return result
+
+
 def _daily_project_receipt(payload: JsonDict) -> JsonDict:
     if payload.get("contract_version") != PROJECT_FACADE_CONTRACT_VERSION or payload.get(
         "execution_mode"
     ) not in {"assist", "reproducible"}:
         return dict(payload)
     status = payload.get("status")
+    if (
+        payload.get("action") == "status"
+        and payload.get("job_summary")
+        and not payload.get("intermediate_observation_status")
+    ):
+        receipt = {
+            k: payload[k]
+            for k in (
+                "contract_version",
+                "action",
+                "status",
+                "run_id",
+                "execution_mode",
+                "execution_allowed",
+                "execute_requested",
+                "can_promote_to_success",
+                "task_id",
+                "engine",
+                "job_id",
+                "observed_at",
+                "scheduler_terminal_confirmed",
+                "job_summary",
+                "quality_status",
+                "blockers",
+                "warnings",
+                "scientific_warnings",
+                "next_call",
+                "task_record_ref",
+                "recording_error",
+                "persistence_status",
+                "retry_permitted",
+                "launch_evidence",
+            )
+            if k in payload
+        }
+        diagnosis = (payload.get("details") or {}).get("failure_diagnosis")
+        if diagnosis:
+            receipt["failure_diagnosis"] = {
+                k: diagnosis[k]
+                for k in (
+                    "reason",
+                    "failure_domain",
+                    "startup",
+                    "recommendation",
+                    "next_action",
+                    "status",
+                    "observations",
+                    "log_observation",
+                    "root_cause_confirmed",
+                    "retry_performed",
+                )
+                if k in diagnosis
+            }
+        return receipt
     if payload.get("action") == "submit":
         reused = payload.get("submission_reused") is True
         if payload.get("job_id") and (status in {"submitted", "already_running"} or reused):
@@ -221,18 +291,19 @@ def _daily_project_receipt(payload: JsonDict) -> JsonDict:
 def mcp_success_call_result(
     payload: JsonDict, *, full_receipt: bool = False
 ) -> mcp_types.CallToolResult:
-    structured_content = dict(payload) if full_receipt else _daily_project_receipt(payload)
-    if not full_receipt and payload.get("contract_version") == "chem.mcp.invocation.v1":
+    project_receipt = _full_project_receipt if full_receipt else _daily_project_receipt
+    structured_content = project_receipt(payload)
+    if payload.get("contract_version") == "chem.mcp.invocation.v1":
         result = payload.get("result")
         if isinstance(result, dict):
-            structured_content["result"] = _daily_project_receipt(result)
+            structured_content["result"] = project_receipt(result)
     if (
         not full_receipt
         and structured_content.get("contract_version") == PROJECT_FACADE_CONTRACT_VERSION
         and payload.get("engine") == "vasp"
         and payload.get("execution_mode") == "assist"
     ):
-        details = payload.get("details") or {}
+        details = structured_content.get("details") or {}
         if payload.get("action") == "submit" and isinstance(details.get("submission"), dict):
             structured_content["details"] = {
                 **details, "submission": _daily_vasp_submission_receipt(details["submission"]),
@@ -356,7 +427,7 @@ def _project_collect_parse_receipt(payload: JsonDict) -> JsonDict:
             "contract_version", "action", "status", "engine", "task_id", "execution_mode",
             "run_id", "execute_requested", "execution_allowed", "execution_performed",
             "parse_requested", "scientific_warnings", "can_promote_to_success",
-            "output_collected", "output_parsed",
+            "output_collected", "output_parsed", "parse_reused", "parse_seconds",
         )
         if key in payload
     }
@@ -374,7 +445,8 @@ def _project_collect_parse_receipt(payload: JsonDict) -> JsonDict:
             for key in (
                 "status", "parser_status", "energy_ev", "max_force_ev_per_ang",
                 "normal_termination", "error_termination", "last_scf_energy_hartree",
-                "imaginary_frequency_count", "failure_class",
+                "imaginary_frequency_count", "failure_class", "suggested_next_action",
+                "diagnostic_summary", "parse_reused", "parse_seconds",
             )
             if key in analysis
         }

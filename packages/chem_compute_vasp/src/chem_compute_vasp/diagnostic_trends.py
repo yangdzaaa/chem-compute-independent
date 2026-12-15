@@ -8,9 +8,93 @@ site-specific executable layout.
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Sequence
 from statistics import median
 from typing import Any
+
+
+def bounded_progress_trends(item: dict[str, Any]) -> dict[str, Any]:
+    """Describe the most recent contiguous OSZICAR / OUTCAR tail, never a final gate."""
+    from chem_compute_vasp.fixture_replay import (
+        IONIC_SUMMARY_PATTERN,
+        NUMBER_PATTERN,
+        SCF_STEP_PATTERN,
+    )
+    from chem_compute_vasp.force_metrics import parse_force_metrics
+
+    oszicar = item.get("recent_oszicar_ionic") or item.get("oszicar_tail") or ""
+    outcar = item.get("outcar_tail") or ""
+    steps: list[dict[str, Any]] = []
+    for match in IONIC_SUMMARY_PATTERN.finditer(oszicar):
+        index, energy = float(match[1]), float(match[2])
+        if not index.is_integer() or not math.isfinite(energy):
+            steps.clear()
+            continue
+        if steps and index != steps[-1]["step"] + 1:
+            steps.clear()
+        steps.append({"step": int(index), "free_energy": energy})
+    result: dict[str, Any] = {}
+    scf = list(SCF_STEP_PATTERN.finditer(item.get("oszicar_tail") or ""))
+    if scf and math.isfinite(float(scf[-1][3])):
+        result.update(last_scf_solver=scf[-1][1], last_scf_energy_ev=float(scf[-1][3]))
+    if steps:
+        result.update(
+            ionic_steps=steps[-1]["step"],
+            energy_ev=steps[-1]["free_energy"],
+            energy_source="OSZICAR.F",
+            recent_free_energies_ev=[s["free_energy"] for s in steps[-5:]],
+        )
+    iterations = re.findall(
+        r"\bIteration\s+(\d+)\(\s*(\d+)\s*\)", item.get("latest_outcar_iteration") or outcar
+    )
+    if iterations:
+        current, electronic = map(int, iterations[-1])
+        result.update(outcar_ionic_step=current, outcar_electronic_step=electronic)
+        if not steps:
+            result["ionic_steps"] = max(0, current - 1)
+            result["ionic_steps_source"] = "lower_bound_from_outcar_iteration"
+    nelm = re.search(r"\bNELM\s*=\s*(\d+)", item.get("outcar_nelm") or outcar)
+    if nelm:
+        result["nelm"] = int(nelm[1])
+    forces = parse_force_metrics(outcar)
+    history = forces["force_history"]
+    if history:
+        result["raw_max_force_ev_per_ang"] = history[-1]["max_force_ev_per_ang"]
+    # The optimizer's reported norm can exclude frozen atoms. Never splice it
+    # into the raw TOTAL-FORCE series or project constraints from an unknown mask.
+    summaries = re.findall(
+        rf"(?im)^\s*FORCES:\s+max atom,\s*RMS\s+({NUMBER_PATTERN})\s+{NUMBER_PATTERN}\s*$",
+        item.get("recent_outcar_forces") or outcar,
+    )
+    if summaries and all(math.isfinite(float(v)) for v in summaries):
+        history = [
+            {"step": i, "max_force_ev_per_ang": float(v)} for i, v in enumerate(summaries, 1)
+        ]
+        forces = {"force_history": history}
+        result.update(
+            max_force_ev_per_ang=float(summaries[-1]), force_source="outcar_optimizer_summary"
+        )
+    elif forces["max_force_ev_per_ang"] is not None:
+        result.update(
+            max_force_ev_per_ang=forces["max_force_ev_per_ang"],
+            force_source="last_complete_total_force"
+            if forces["complete_force_blocks"]
+            else "outcar_force_summary",
+        )
+    trends = summarize_output_trends(forces, {"ionic_steps": steps})
+    if len(history) >= 2:
+        result["recent_max_forces_ev_per_ang"] = [
+            row["max_force_ev_per_ang"] for row in history[-5:]
+        ]
+        result["force_trend"] = {
+            k: v
+            for k, v in trends["force_trend"].items()
+            if k in {"label", "window_steps", "theil_sen_slope_ev_per_ang_per_step"}
+        }
+    if trends["energy_trend"]:
+        result["energy_trend"] = trends["energy_trend"]
+    return result
 
 
 def analyze_md_temperature(

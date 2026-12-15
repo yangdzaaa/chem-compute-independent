@@ -42,6 +42,10 @@ from servers.authorization import project_authorization_call
 
 def chem_compute_project_status(arguments: JsonDict) -> JsonDict:
     """Observe a project task, recording the observation by default."""
+    if any(k in arguments for k in ("expected_jobs", "task_ids", "monitor_id", "status_scope")):
+        from project_status_overview import project_status_overview
+
+        return project_status_overview(arguments)
     return _tracked_project_status({"execute": True, **arguments})
 
 
@@ -159,10 +163,22 @@ def _tracked_project_status(arguments: JsonDict) -> JsonDict:
             extra=extra,
         )
     remote_workdir = optional_string(arguments.get("remote_workdir"))
+    job_ids = [str(item) for item in arguments.get("job_ids") or []]
+    mode = normalize_execution_mode(
+        arguments.get("execution_mode"),
+        default=active_execution_mode() or configured_execution_mode(),
+    )
+    default_progress = (
+        len(job_ids) == 1
+        and bool(remote_workdir)
+        and backend == "remote"
+        and mode in {ExecutionMode.ASSIST, ExecutionMode.REPRODUCIBLE}
+    )
     status_arguments: JsonDict = {
         "engine": engine,
         "target": optional_string(arguments.get("target")),
-        "job_ids": [str(item) for item in arguments.get("job_ids") or []],
+        "job_ids": job_ids,
+        "status_only": bool(job_ids),
         "workdir": str(workdir),
         "workdirs": [remote_workdir] if remote_workdir else [],
         "remote_workdir": remote_workdir,
@@ -171,7 +187,7 @@ def _tracked_project_status(arguments: JsonDict) -> JsonDict:
         "timeout_seconds": arguments.get("timeout_seconds"),
         "backend": backend,
         "include_scheduler": arguments.get("include_scheduler", True),
-        "include_progress": arguments.get("include_progress") is True,
+        "include_progress": arguments.get("include_progress", default_progress) is True,
         "include_failure_diagnosis": arguments.get("include_progress") is True,
         "execute": observe,
     }
@@ -181,6 +197,9 @@ def _tracked_project_status(arguments: JsonDict) -> JsonDict:
     status_extra: JsonDict = {"status_executed": observe}
     observation = delegated.get("scheduler_observation")
     if observe and isinstance(observation, dict):
+        if delegated.get("job_summary"):
+            status_extra["job_summary"] = delegated["job_summary"]
+            status_extra["next_step"] = delegated["job_summary"]["next_step"]
         if engine == "vasp":
             from quantum_failure_diagnosis import vasp_launch_evidence
 
