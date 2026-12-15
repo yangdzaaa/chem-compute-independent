@@ -217,6 +217,21 @@ def sample_rows(root, sample, options, *, verified=None):
                 "near_fermi_states": near,
                 "missing": missing,
             }
+            if options.get("grid_check"):
+                idx = np.unique(np.r_[np.arange(0, len(x), 2), len(x) - 1])
+                coarse = moments(x[idx], y[idx], options["window_ev"])
+                row["grid_check"] = dict(
+                    points=len(x),
+                    coarse_points=len(idx),
+                    independent_convergence_verified=False,
+                    delta=[
+                        float(a - b)
+                        if a is not None and b is not None and len(idx) < len(x)
+                        else None
+                        for a, b in zip((area, center, width), coarse, strict=True)
+                    ],
+                    metrics=["states", "center_ev", "width_ev"],
+                )
             if options.get("occupied"):
                 lo, hi = options["window_ev"]
                 row["occupied_states"] = moments(x, y, [lo, 0])[0] if lo < 0 <= hi else None
@@ -538,6 +553,8 @@ def dos_batch(root: Path, options: dict, *, reuse=None, cache=None) -> dict[str,
                 )
                 recipe = {k: options[k] for k in ("window_ev", "near_fermi_ev", "selections")}
                 recipe["occupied"] = options.get("occupied", False)
+                if options.get("grid_check"):
+                    recipe["grid_check"] = True
                 if options.get("energy"):
                     recipe["energy"] = True
                 cache_activity.dos_hit = False

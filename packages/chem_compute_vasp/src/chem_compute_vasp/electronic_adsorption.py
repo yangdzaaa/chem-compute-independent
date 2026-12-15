@@ -203,6 +203,49 @@ def identities(observations):
     return sorted({field + "_conflict" for (field, _), values in owners.items() if len(values) > 1})
 
 
+def metal_fit(fit, group, tolerance):
+    from itertools import combinations, permutations
+
+    import numpy as np
+
+    materials = {o["material_id"]: o["element"] for o, _ in group}
+    by_element = defaultdict(list)
+    for material, point in fit["material_means"].items():
+        by_element[materials[material]].append(point)
+    means = {
+        el: [fmean(v) for v in zip(*pts, strict=True)] for el, pts in sorted(by_element.items())
+    }
+    result = estimate(list(means.values()))
+    result.update(means=means, metals=len(means), near_degenerate_ev=tolerance)
+    if tolerance is not None:
+        result["near_degenerate"] = [
+            [a, b] for a, b in combinations(means, 2) if abs(means[a][1] - means[b][1]) <= tolerance
+        ]
+    if "reason" in result:
+        return result
+    result["leave_one_out"] = {
+        el: estimate([p for k, p in means.items() if k != el]) for el in means
+    }
+    x, y = np.array(list(means.values())).T
+    x = x - x.mean()
+    y = y - y.mean()
+    x /= np.linalg.norm(x)
+    y /= np.linalg.norm(y)
+    observed = abs(x @ y)
+    exact = len(y) <= 7
+    rng = np.random.default_rng(0)
+    draws = permutations(y) if exact else (rng.permutation(y) for _ in range(9999))
+    extreme = sum(abs(x @ p) >= observed - 1e-12 for p in draws)
+    n = math.factorial(len(y)) if exact else 9999
+    result.update(
+        permutation_p=float((extreme + int(not exact)) / (n + int(not exact))),
+        permutations=n,
+        exact=exact,
+        seed=None if exact else 0,
+    )
+    return result
+
+
 def study(root, config, base, metadata, audit, rows, units, dataset_blockers):
     sources = {s["id"]: s for s in base["sources"]}
     observations = []
@@ -249,6 +292,18 @@ def study(root, config, base, metadata, audit, rows, units, dataset_blockers):
             ):
                 raise ValueError("adsorbed_structure_unchecked")
             ads = sources[key]
+            if "metal_site" in config["study"]:
+                from pymatgen.core import Element
+
+                symbols = {
+                    s
+                    for site in audit[key]["resolved_sites"]
+                    if site["site"] == config["study"]["metal_site"]
+                    for s in site["species"]
+                }
+                if len(symbols) != 1 or not Element(next(iter(symbols))).is_metal:
+                    raise ValueError("unique_metal_site_required")
+                obs["element"] = symbols.pop()
             clean = reference(root, spec["clean"], cache, config.get("incremental", False))
             gas = reference(root, spec["isolated"], cache, config.get("incremental", False))
             obs["terms_ev"] = [r["total_ev"] for r in (ads, clean, gas)]
@@ -257,6 +312,15 @@ def study(root, config, base, metadata, audit, rows, units, dataset_blockers):
             obs["reason"] = str(exc)[:200]
             blockers.append(key + ":" + obs["reason"])
     conflicts = identities(observations)
+    metal_site = config["study"].get("metal_site")
+    if metal_site:
+        owners = {}
+        for o in observations:
+            if (
+                not o["reason"]
+                and owners.setdefault(o["material_id"], o["element"]) != o["element"]
+            ):
+                conflicts.append("material_spans_metals")
     blockers.extend(conflicts)
     groups = defaultdict(list)
     matrix = base["feature_matrix"]
@@ -276,12 +340,32 @@ def study(root, config, base, metadata, audit, rows, units, dataset_blockers):
     if len(groups) > 1:
         blockers.append("mixed_reference_site_coverage_or_corrections")
     associations = []
+    collinearity = []
     for (ref, site, coverage, corrections), group in groups.items():
+        previous = {}
         for feature in config["study"]["features"]:
             if feature not in units:
                 blockers.append("unknown_feature:" + feature)
                 continue
             fit = association(group, feature, units[feature])
+            if metal_site:
+                metal = metal_fit(fit, group, config["study"].get("near_degenerate_ev"))
+                fit["by_metal"] = metal
+                if "reason" in metal:
+                    blockers.append(feature + ":metal:" + metal["reason"])
+                for name, other in previous.items():
+                    shared = sorted(set(other) & set(metal["means"]))
+                    cross = estimate([(other[k][0], metal["means"][k][0]) for k in shared])
+                    collinearity.append(
+                        dict(
+                            features=[name, feature],
+                            metals=shared,
+                            pearson=cross.get("pearson"),
+                            reason=cross.get("reason"),
+                            samples=[o["sample_id"] for o, _ in group],
+                        )
+                    )
+                previous[feature] = metal["means"]
             fit["stratum"] = dict(
                 isolated_sha256=ref,
                 site=site,
@@ -294,6 +378,17 @@ def study(root, config, base, metadata, audit, rows, units, dataset_blockers):
                 blockers.append(feature + ":" + fit["reason"])
     labels = []
     ml_blockers = blockers + dataset_blockers
+    vectors = set()
+    for src, values in zip(matrix["provenance"], matrix["values"], strict=True):
+        identity = (tuple(values), tuple(tuple(s["species"]) for s in src["resolved_sites"]))
+        if identity in vectors:
+            ml_blockers.append("duplicate_feature_vector:" + src["id"])
+        vectors.add(identity)
+    eligibility = {}
+    if metal_site:
+        for element in sorted({o["element"] for o in observations if not o["reason"]}):
+            members = [o for o in observations if not o["reason"] and o["element"] == element]
+            eligibility[element] = len({o["material_id"] for o in members})
     if any(a["repeat_observations"] for a in associations):
         ml_blockers.append("aggregate_replicates_before_training")
     if not ml_blockers and groups:
@@ -317,6 +412,7 @@ def study(root, config, base, metadata, audit, rows, units, dataset_blockers):
                         )
                     },
                     label=obs["delta_e_ev"],
+                    **({"element": obs["element"]} if metal_site else {}),
                     reference="isolated:" + obs["isolated"]["source_sha256"].lower(),
                     settings_hash=settings,
                 )
@@ -337,6 +433,8 @@ def study(root, config, base, metadata, audit, rows, units, dataset_blockers):
         "delta_e_ev",
         "reason",
     ]
+    if metal_site:
+        fields.append("element")
     features = [name for name in config["study"]["features"] if name in units]
     writer.writerow(
         [
@@ -369,10 +467,14 @@ def study(root, config, base, metadata, audit, rows, units, dataset_blockers):
             ml_blockers=sorted(set(ml_blockers)),
         ),
         associations=associations,
+        collinearity=collinearity,
         observations_csv=content,
         feature_units={name: units[name] for name in features},
         sha256=hashlib.sha256(content.encode()).hexdigest(),
         ml_handoff=dict(
+            independent_material_counts=eligibility,
+            insufficient_for_element_cv=[e for e, count in eligibility.items() if count < 2],
+            **({"leave_out_by": "element"} if metal_site else {}),
             labels=labels,
             target=dict(name="delta_e_ev", unit="eV/cell", source="vasp.final_energy.v1"),
             training_ready=False,

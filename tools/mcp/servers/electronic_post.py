@@ -112,6 +112,10 @@ def dos_schema():
                 "description": "Reuse verified observations under CHEM_COMPUTE_EVIDENCE_ROOT.",
             },
             "curves": {"type": "boolean"},
+            "grid_check": {
+                "type": "boolean",
+                "description": "Compare full and half-resolution DOS integrals; this only tests sensitivity to grid thinning.",
+            },
             "matrix_spin": {
                 "type": "string",
                 "enum": ["resolved", "combined"],
@@ -153,6 +157,11 @@ def analysis_schema():
         kpath={
             "type": "string",
             "description": "Optional reciprocal line-mode KPOINTS text to verify against XML.",
+        },
+        degeneracy_ev={
+            "type": "number",
+            "minimum": 0,
+            "description": "Group states at the same k-point by maximum energy spread and sum scalar projection weights.",
         },
         projection=object_schema(
             {"atom": {"type": "integer", "minimum": 1}, "orbital": {"type": "string"}},
@@ -226,6 +235,35 @@ def dataset_schema():
                 "additionalProperties": {"type": "string", "pattern": "^[a-fA-F0-9]{64}$"},
             },
             "bond_label": {"type": "string"},
+            "pair": object_schema(
+                {
+                    "directory": identity,
+                    "facet": identity,
+                    "site": identity,
+                    "clean_to_adsorbed": {
+                        "type": "array",
+                        "items": {"type": "integer", "minimum": 1},
+                        "uniqueItems": True,
+                        "minItems": 1,
+                    },
+                    "max_shift_angstrom": {"type": "number", "minimum": 0},
+                    "charge_tolerance_e": {"type": "number", "minimum": 0},
+                    "valence_e": {"type": "array", "items": {"type": "number"}},
+                    "bond_label": identity,
+                    "sha256": {
+                        "type": "object",
+                        "additionalProperties": {"type": "string", "pattern": "^[a-fA-F0-9]{64}$"},
+                    },
+                },
+                [
+                    "directory",
+                    "facet",
+                    "site",
+                    "clean_to_adsorbed",
+                    "max_shift_angstrom",
+                    "charge_tolerance_e",
+                ],
+            ),
             "band_projection": object_schema(
                 {"atom": {"type": "integer", "minimum": 1}, "orbital": identity},
                 ["atom", "orbital"],
@@ -293,6 +331,8 @@ def dataset_schema():
             },
             "study": object_schema(
                 {
+                    "metal_site": identity,
+                    "near_degenerate_ev": {"type": "number", "minimum": 0},
                     "features": {
                         "type": "array",
                         "items": identity,
@@ -300,7 +340,7 @@ def dataset_schema():
                         "minItems": 1,
                         "maxItems": 32,
                         "description": "Dataset column names for descriptive associations with electronic adsorption energy per cell. Use detail=true for evidence and exports.",
-                    }
+                    },
                 },
                 ["features"],
             ),

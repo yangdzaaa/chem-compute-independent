@@ -293,6 +293,33 @@ def scf_reference(run, ref):
     return float(parent.efermi)
 
 
+def degenerate_states(channel, tolerance):
+    if not math.isfinite(tolerance) or tolerance < 0:
+        raise ValueError("invalid_degeneracy_tolerance")
+    groups = []
+    for k, energies in enumerate(channel["energy_ev"]):
+        order = sorted(range(len(energies)), key=energies.__getitem__)
+        start = 0
+        while start < len(order):
+            end = start + 1
+            while end < len(order) and energies[order[end]] - energies[order[start]] <= tolerance:
+                end += 1
+            if end - start > 1:
+                bands = order[start:end]
+                groups.append(
+                    dict(
+                        k_1based=k + 1,
+                        bands_1based=[i + 1 for i in bands],
+                        range_ev=[energies[bands[0]], energies[bands[-1]]],
+                        projection_sum=math.fsum(channel["projection"][k][i] for i in bands)
+                        if "projection" in channel
+                        else None,
+                    )
+                )
+            start = end
+    return groups
+
+
 def bands(path, item):
     import numpy as np
 
@@ -347,6 +374,16 @@ def bands(path, item):
         if not np.allclose(kp - expected, np.rint(kp - expected), atol=1e-6, rtol=0):
             raise ValueError("path_coordinates_mismatch")
         result["path_verified"] = True
+        lengths = np.linalg.norm(
+            np.diff(
+                run.final_structure.lattice.reciprocal_lattice.get_cartesian_coords(expected),
+                axis=0,
+            ),
+            axis=1,
+        )
+        lengths[path_spec.num_kpts - 1 :: path_spec.num_kpts] = 0
+        result["path_distance_inverse_angstrom"] = np.r_[0, np.cumsum(lengths)].tolist()
+        result["segment_starts_1based"] = list(range(1, len(kp) + 1, path_spec.num_kpts))
     if len(kp) * count * spin_count > 250000:
         raise ValueError("band_table_limit")
     result.update(
@@ -398,6 +435,9 @@ def bands(path, item):
                 [weights[len(tables), i + 1, j + 1] for j in range(count)] for i in range(len(kp))
             ]
         channel.update(energy_ev=(data[:, :, 0] - ef).tolist(), occupation=data[:, :, 1].tolist())
+        if "degeneracy_ev" in item:
+            channel["degenerate"] = degenerate_states(channel, item["degeneracy_ev"])
+            channel["degenerate_groups"] = len(channel["degenerate"])
         result["channels"][label] = channel
     result["edges"] = (
         edges(np.concatenate(tables, axis=1), kp, ef)
@@ -458,7 +498,7 @@ def batch(root, options, *, cache=None):
                 return parsed(path, item["source_sha256"], recipe, stamps)
 
             raw = (
-                cache.get(["analysis.v2", item["source_sha256"], recipe], compute)
+                cache.get(["analysis.v3", item["source_sha256"], recipe], compute)
                 if cache
                 else compute()
             )
@@ -467,10 +507,11 @@ def batch(root, options, *, cache=None):
             data = json.loads(raw)
             if not options.get("detail"):
                 for channel in data.get("channels", {}).values():
-                    for name in ("energy_ev", "occupation", "projection"):
+                    for name in ("energy_ev", "occupation", "projection", "degenerate"):
                         channel.pop(name, None)
                 data.pop("kpoints_fractional", None)
                 data.pop("weights", None)
+                data.pop("path_distance_inverse_angstrom", None)
                 for field in (
                     "quasiparticles",
                     "photon_ev",
@@ -482,10 +523,28 @@ def batch(root, options, *, cache=None):
                     "eigenvalues_ev",
                 ):
                     data.pop(field, None)
+            if item.get("kind", "bands") == "bands":
+                actions = []
+                if data.get("reference_warning"):
+                    actions.append("supply_matching_static_scf")
+                if data.get("projection_error"):
+                    actions.append("check_atom_and_orbital_or_recompute_projected_bands")
+                if data["edges"]["type"] == "unknown" and not data.get("reference_warning"):
+                    actions.append("check_sampling_occupations_and_convergence")
+                data["recovery"] = actions
             records.append({**item, **data})
         except Exception as exc:
             errors.append(
-                {"id": key, "reason": str(exc)[:160], "source_sha256": item["source_sha256"]}
+                {
+                    "id": key,
+                    "reason": str(exc)[:160],
+                    "source_sha256": item["source_sha256"],
+                    "recovery": "check_reciprocal_path"
+                    if "path_" in str(exc)
+                    else "check_response_or_recompute_dielectric"
+                    if "dielectric" in str(exc)
+                    else "verify_source_and_recipe",
+                }
             )
     return {
         "status": "blocked"
