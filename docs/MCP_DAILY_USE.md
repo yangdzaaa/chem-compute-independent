@@ -422,6 +422,12 @@ VASP 可显式设置 `resources.mem`，例如 `2G`，检查值会实际写入调
 
 批次默认实时读。先看 `counts`、`pending_reasons`、`dependency_counts`、`issues` 和异常明细。默认折叠无变化的排队项，`receipt_detail="full"` 展开。翻页用原参数加 `page_token` 和 `offset=next_offset`。配置仓库外 `CHEM_COMPUTE_EVIDENCE_ROOT` 后可用 `max_age_seconds=60` 接受一分钟内的完整观测，或用 `changes_only=true` 实时比较同一组作业，上次观测为空时先给出基线。核对 `source` 和时间戳。状态未知时核对原作业详情和历史，不推定终态。
 
+已有提交回执时，把项目内 TSV 传给 `manifest_path`，同时指定 `status_scope="project"`，避免反复发送上千组作业号与路径。下一轮带 `changes_only=true` 和上一轮的 `since_token=<page_token>`。翻当前页仍用 `page_token`。基线过期或目标改变时重新取基线。快速检查可设置 `timeout_seconds`，允许查看历史上下文时再显式给出 `stale_if_error_seconds`。标记 `source=stale` 或 `refresh_in_progress` 时尚无新的完整观测，不能据此补交或取消作业。
+
+监控本地持续增长的 OUTCAR 或 OSZICAR 时，在对应的 `vasp_parse_outcar_summary` 或 `vasp_parse_oszicar` 上设 `incremental=true`。同进程按完整行续读，保留最近 12 步，追加时抽样核对旧内容。换进程后重新扫描。正式验收用完整解析。回收上述两个文件或 vasprun.xml 时，`remote_transfer_get` 可用 `incremental=true`，将旧快照作为 `previous_local_path`，新路径保留同名文件。核对 `resume_offset`、`bytes_received`、`source_change` 和 `snapshot_current`。校验仍需读取完整数据，超时后沿用原目标恢复，目录忙时等待已有传输。
+
+独立本地解析可在 `chem_compute_call_tool` 的 `batch` 或 `chem_compute_project_analyze` 的 `local_outputs` 同级设置 `max_workers`，范围 1–8，默认 1。已存档的 MCP 分析默认返回指标和限制，按 `details_call` 取原结果。设 `receipt_detail="full"` 查看完整细节。配置仓库外证据目录后，具名工具定义可跨会话复用，`refresh=true` 强制刷新。VASP 和 Gaussian 原生文本解析按文件摘要、任务和版本复用。Gaussian 仅在 `analyze_arguments.use_cclib=false` 且正常结束、无截断时复用。需要 cclib 的任务保留原设置。核对 `parse_reused`，可用 `reuse_parsed=false` 重新解析。
+
 需要原始队列时用 `remote_slurm_queue` 带上 `target`、`own_jobs_only=true` 和 `workdir_prefix`。有回执时把作业号到绝对目录的映射放入 `expected_jobs`。查看 `completeness`、`missing_job_ids` 和 `workdir_mismatch_job_ids`。`dependency_status` 区分 unknown、none、present。路径工具沿用同一 `remote_root`，显式目录应在目标配置范围内。
 
 `chem_compute_project_batch` 按 tasks 原顺序处理。已有任务用 `submission_mode=adopt`，每项携带 task_id、job_id、remote_workdir 和 input_hashes。新任务独立提交用 independent。先预览，执行时每页最多 100 条，下一次传相同清单和 `offset=progress.next_offset`。调度已发送但回执或写入未确定时先调用 project_reconcile 核对原作业。监控进程退出只说明观测中断。

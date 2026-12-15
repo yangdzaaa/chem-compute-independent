@@ -21,6 +21,8 @@ Keep the MCP `task_id` and `task_record_ref`; query existing receipts through `c
 
 ## Core Rule
 
+For repeated analyses of the same verified log, native text parsing (`analyze_arguments.use_cclib=false`) can reuse complete normal-termination observations across sessions. Checks are reevaluated. Keep cclib enabled when required by the question. Confirm `parse_reused` or set `reuse_parsed=false` to force a fresh parse.
+
 Use `gaussian_parse_log_summary` with `checks=["minimum","thermochemistry"]` for a combined frequency and thermochemistry review. Read each check separately. Pass the same fields in `analyze_arguments` for project log analysis. Set `use_cclib=false` only when the native summary is sufficient.
 
 Use `chem_compute_project_*` or the applicable domain tool first for every Gaussian operation. Discover the live `gaussian` and `remote-cluster` schemas with `chem_compute_list_tools` and invoke domain tools through `chem_compute_call_tool`. Follow the same-operation SSH fallback rule in `chem-real-compute-orchestration` when the applicable call cannot complete the task.
