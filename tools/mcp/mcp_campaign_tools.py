@@ -343,7 +343,7 @@ def chem_compute_campaign_plan_followups(arguments: JsonDict) -> JsonDict:
 
                 followups.append(kinetic_transient(task["handoff"]))
                 caveats.append("closed_network_transient_only_no_steady_state_or_tof_claim")
-        except (ValueError, TypeError, KeyError, ArithmeticError, IndexError, AttributeError) as exc:
+        except (ValueError, TypeError, KeyError, ArithmeticError, IndexError, AttributeError, OSError) as exc:
             return {
                 "status": "BLOCK", "gate_status": "BLOCK", "task_id": task.get("task_id"),
                 "required_followups": [], "caveats": [str(exc)], "can_promote_to_success": False,

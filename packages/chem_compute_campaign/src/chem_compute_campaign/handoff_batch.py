@@ -10,7 +10,7 @@ _snapshots = OrderedDict()
 _lock = Lock()
 
 
-def _evaluate(item, invoke, refresh):
+def _evaluate(item, invoke, refresh, snapshot):
     family = item.get("task_family")
     if family not in {"periodic_review", "md_interface", "microkinetics"}:
         raise ValueError("unsupported_batch_family")
@@ -18,6 +18,8 @@ def _evaluate(item, invoke, refresh):
     key = hashlib.sha256(payload.encode()).hexdigest()
     # Re-read file evidence and rerender mode-sensitive inputs on every invocation.
     cacheable = not any(k in payload for k in ('"output_files"', '"vasp"', '"periodic_state"'))
+    if snapshot is not None:
+        return snapshot.evaluate(item, invoke, refresh or not cacheable)
     if cacheable and not refresh:
         with _lock:
             if key in _cache:
@@ -50,17 +52,33 @@ def _delta(rows, current, since):
         removed = sorted(previous.keys() - current.keys())
         rows = [r for r in rows if previous.get(r["task_id"]) != current[r["task_id"]]]
     return dict(
-        rows=rows, total=len(current), removed_ids=removed, snapshot_token=token,
+        rows=rows,
+        total=len(current),
+        removed_ids=removed,
+        snapshot_token=token,
         baseline="matched" if previous is not None else "unavailable" if since else "initial",
     )
 
 
 def replay(task, invoke):
-    items = task["items"]
+    from .bridge_snapshot import Snapshot
+
+    snapshot = None
+    if "batch_ref" in task:
+        if task.get("changes_only") is not True:
+            raise ValueError("persistent_batch_requires_changes_only")
+        snapshot = Snapshot(task)
+    elif "changes" in task or "removed_ids" in task:
+        raise ValueError("delta_inputs_require_batch_ref")
+    items = snapshot.items(task) if snapshot else task["items"]
     ids = [item["task_id"] for item in items]
     requested = set(task.get("detail_ids", []))
-    if (not ids or not all(isinstance(k, str) and k for k in ids)
-            or len(ids) != len(set(ids)) or not requested.issubset(ids)):
+    if (
+        (not ids and not snapshot)
+        or not all(isinstance(k, str) and k for k in ids)
+        or len(ids) != len(set(ids))
+        or not requested.issubset(ids)
+    ):
         raise ValueError("unique_batch_ids_and_known_details_required")
     since = task.get("since_token")
     changes_only = task.get("changes_only", False)
@@ -75,7 +93,7 @@ def replay(task, invoke):
     for item in items:
         identifier = item["task_id"]
         try:
-            result, hit = _evaluate(item, invoke, task.get("refresh", False))
+            result, hit = _evaluate(item, invoke, task.get("refresh", False), snapshot)
             hits += int(hit)
         except (
             ValueError,
@@ -84,6 +102,7 @@ def replay(task, invoke):
             ArithmeticError,
             IndexError,
             AttributeError,
+            OSError,
         ) as exc:
             result = dict(status="BLOCK", caveats=[str(exc)], required_followups=[])
         row = dict(task_id=identifier, status=result["status"])
@@ -109,7 +128,9 @@ def replay(task, invoke):
             failures += 1
             row["reason"] = str(result["caveats"][0])[:240]
         rows.append(row)
-        if changes_only:
+        if snapshot:
+            snapshot.records[identifier] = dict(item=item, result=result)
+        elif changes_only:
             # Include detail-only changes even when the summary is unchanged.
             current[identifier] = hashlib.sha256(
                 json.dumps([item, result], sort_keys=True, ensure_ascii=False).encode()
@@ -118,7 +139,13 @@ def replay(task, invoke):
             details[identifier] = result
     return dict(
         status="ok" if not failures else "partial" if failures < len(rows) else "BLOCK",
-        **(_delta(rows, current, since) if changes_only else {"rows": rows}),
+        **(
+            snapshot.finish(rows, since)
+            if snapshot
+            else _delta(rows, current, since)
+            if changes_only
+            else {"rows": rows}
+        ),
         failed=failures,
         recomputed=len(rows) - hits,
         reused=hits,
