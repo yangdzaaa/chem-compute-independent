@@ -305,6 +305,7 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
                 {
                     **adsorption_policy_schema_properties(),
                     "adsorption": {"type": "object", "description": "Optional ASE metrics. Zero-based surface_indices, normal, layers, axis, site_A, ranges by sorted element pair (distance/radii sum), required_contacts, reference_coordinates."},
+                    "reference": {"type":"object","description":"Reference POSCAR/CONTCAR path and target_indices (zero-based target atom for each reference atom), optional clean_slab=true."},
                     "structure_path": {"type": "string"},
                     "potcar_path": {"type": "string"},
                     "adsorbate_indices": {"type": "array", "items": {"type": "integer"}},
@@ -337,6 +338,8 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
                 {
                     **adsorption_policy_schema_properties(),
                     "adsorption": {"type": "object", "description": "Optional ASE metrics with same adsorption policy as single preflight."},
+                    "reference": {"type":"object","description":"Shared reference path and target_indices (zero-based), optional clean_slab=true."},
+                    "parent_review": {"type":"object","description":"Read-only parent evidence {parents:[{task_id,numerically_accepted,identity_valid,identity_review}],cases:[{task_id,parent_task_id}]}. Use empty structure_paths and adsorbate_indices to classify children only."},
                     "structure_paths": {"type": "array", "items": {"type": "string"}},
                     "potcar_path": {"type": "string"},
                     "adsorbate_indices": {"type": "array", "items": {"type": "integer"}},

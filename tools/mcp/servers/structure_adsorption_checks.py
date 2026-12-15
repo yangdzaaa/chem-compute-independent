@@ -237,18 +237,32 @@ def structure_adsorption_preflight(arguments: JsonDict) -> JsonDict:
         from chem_compute_ml.adsorption import describe
 
         try:
-            detail = describe(read(StringIO(geometry.decode()), format="vasp"), {
-                **arguments["adsorption"], "adsorbate_indices": adsorbate_indices,
-            })
+            atoms = read(StringIO(geometry.decode()), format="vasp")
+            policy = {**arguments["adsorption"], "adsorbate_indices": adsorbate_indices}
+            if "reference" in arguments:
+                from chem_compute_ml.adsorption import compare_reference
+
+                reference = arguments["reference"]
+                comparison = compare_reference(
+                    read(reference["path"], format="vasp"), atoms, policy, reference
+                )
+                result["reference_comparison"] = comparison
+                policy = comparison["final"]["policy"]
+                if comparison["events"] or comparison["retain_original_label"] is False:
+                    result["review_reasons"].append("reference_identity_review")
+            detail = describe(atoms, policy)
             result["adsorption"] = detail
             for key in ("lost_contacts", "unexpected_contacts", "short", "unknown_pairs"):
                 if detail[key]:
                     result["review_reasons"].append("adsorption_" + key)
             if result["review_reasons"] and result["status"] == "ok":
                 result["status"] = "review"
-        except (ValueError, IndexError, KeyError, TypeError, ZeroDivisionError) as exc:
+        except (ValueError, IndexError, KeyError, TypeError, ZeroDivisionError, OSError) as exc:
             result["problems"].append("adsorption_metrics_invalid:" + str(exc))
             result["status"] = "invalid"
+    elif "reference" in arguments:
+        result["problems"].append("reference_requires_adsorption_policy_and_groups")
+        result["status"] = "invalid"
     centering_policy = arguments.get("xy_centering_policy", "boundary_only")
     if centering_policy not in {"off", "boundary_only", "always"}:
         result["problems"].append("xy_centering_policy_invalid")
@@ -287,8 +301,42 @@ def structure_adsorption_preflight(arguments: JsonDict) -> JsonDict:
     return result
 
 
+def _review_children(review: JsonDict) -> JsonDict:
+    parents = {row["task_id"]:row for row in review["parents"]}
+    if len(parents)!=len(review["parents"]):
+        raise ValueError("duplicate_parent")
+    ready, hold, seen = [], [], set(parents)
+    for child in review["cases"]:
+        key = child["task_id"]
+        if not key or key in seen:
+            raise ValueError("duplicate_or_parent_child_id")
+        seen.add(key)
+        parent = parents.get(child["parent_task_id"], {})
+        reason = (parent.get("identity_review") or child.get("parent_identity_review")
+                  or parent.get("reconstruction"))
+        if parent.get("identity_valid") is False:
+            reason = "parent_identity_changed"
+        if not reason and not (parent.get("identity_valid") is True or parent.get("donor_radius_ratios")):
+            reason = "parent_identity_unconfirmed"
+        if parent.get("numerically_accepted") is not True or reason:
+            hold.append({"task_id":key,"parent_task_id":child["parent_task_id"],
+                         "reason":reason or "parent_acceptance_unconfirmed"})
+        else:
+            ready.append(key)
+    return {"eligible_for_child_checks":ready, "review_children":hold,
+            "parent_count":len(parents),"can_promote_to_success":False}
+
+
 def structure_adsorption_batch_preflight(arguments: JsonDict) -> JsonDict:
     results = []
+    extra = {}
+    if "parent_review" in arguments:
+        try:
+            extra["parent_review"] = _review_children(arguments["parent_review"])
+        except (KeyError, ValueError, TypeError) as exc:
+            return {"status":"invalid","problems":[str(exc)]}
+        if not arguments["structure_paths"]:
+            return {"status":"review" if extra["parent_review"]["review_children"] else "ok", **extra}
     for raw_path in arguments["structure_paths"]:
         item_args = dict(arguments)
         item_args["structure_path"] = str(raw_path)
@@ -296,7 +344,6 @@ def structure_adsorption_batch_preflight(arguments: JsonDict) -> JsonDict:
         results.append(structure_adsorption_preflight(item_args))
     consistency_summary = adsorption_batch_consistency_summary(results)
     policy=arguments.get("adsorption",{})
-    extra={}
     if "symprec_A" in policy and results and all("adsorption" in r for r in results):
         from ase.io import read
         from chem_compute_ml.adsorption import equivalence

@@ -1620,6 +1620,28 @@ def test_jarvis_invalid_record_id_is_blocked_without_network(monkeypatch: Any) -
     assert calls == []
 
 
+def test_parent_review_only_classifies_children():
+    parents = [{"task_id":str(i),"numerically_accepted":True,"identity_valid":i<211}
+               for i in range(227)]
+    cases = [{"task_id":f"child-{i}-{j}","parent_task_id":str(i)}
+             for i in range(227) for j in range(5)]
+    process = start_mcp_server("structure")
+    try:
+        initialize_mcp(process)
+        args = {"structure_paths":[],"adsorbate_indices":[],
+                "parent_review":{"parents":parents,"cases":cases}}
+        result = call_mcp_tool(process,"structure_adsorption_batch_preflight",args)
+        split = result["parent_review"]
+        assert len(split["eligible_for_child_checks"])==1055
+        assert len(split["review_children"])==80
+        assert all(r["task_id"].startswith("child-") for r in split["review_children"])
+        cases[0]["task_id"]=parents[0]["task_id"]
+        assert call_mcp_tool(process,"structure_adsorption_batch_preflight",args,2)["status"]=="invalid"
+    finally:
+        process.terminate()
+        process.wait()
+
+
 def test_velocity_tail_is_geometry_only_for_adsorption_metrics(tmp_path: Path) -> None:
     poscar = tmp_path / "POSCAR"
     data = "Cu O\n1\n8 0 0\n0 8 0\n0 0 24\nCu O\n2 1\nCartesian\n0 0 0\n2 0 0\n1 0 1.8\n\n" + "0 0 0\n" * 3
