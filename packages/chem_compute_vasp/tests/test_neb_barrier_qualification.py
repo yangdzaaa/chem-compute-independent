@@ -427,6 +427,9 @@ def test_neb_thermal_endpoint_closure_stdio(tmp_path, monkeypatch):
         report = run()
         assert report["endpoint_comparison"]["closure_error_ev"] == pytest.approx(0)
         assert report["endpoint_comparison"]["reaction_free_energy_ev"] == pytest.approx(.2)
+        rates = report["endpoint_comparison"]["tst"]
+        assert rates["forward_s_inv"] / rates["reverse_s_inv"] == pytest.approx(
+            __import__("math").exp(-.2 / (8.617333262145e-5 * 300)))
         from chem_compute_core.scientific_plot import ScientificPlot
         from chem_compute_core.scientific_plot_render import render_plot
 

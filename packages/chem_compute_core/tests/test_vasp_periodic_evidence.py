@@ -186,6 +186,11 @@ def test_mesh_thermal_stdio(tmp_path, route):
     assert zero["helmholtz_ev"] == pytest.approx(3 * 0.0041356677, rel=1e-5)
     assert hot["helmholtz_ev"] < zero["helmholtz_ev"]
     assert hot["internal_energy_ev"] == pytest.approx(hot["helmholtz_ev"] + 300 * hot["entropy_ev_k"])
+    thermal = route("vasp_parse_phonon", tmp_path, mesh_temperatures_k=[0,300],
+                    interpolate_k=[150,400])["mesh_review"]
+    mid, outside = thermal["interpolation"]
+    assert mid["helmholtz_ev"] == pytest.approx((zero["helmholtz_ev"]+hot["helmholtz_ev"])/2)
+    assert outside["status"] == "outside_range"
     path.write_text(sample.replace("frequency: 3", "frequency: -3"))
     assert run()["blockers"] == ["imaginary_modes_on_mesh"]
     path.write_text(sample.replace("weight: 2", "weight: 1"))

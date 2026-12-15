@@ -1004,6 +1004,11 @@ def output_tools(_handlers) -> list[ToolSpec]:
                     "temperature_k": {"type": "number", "exclusiveMinimum": 0},
                     "expected_mode_count": {"type": "integer", "minimum": 1},
                     "transition_state": {"type": "boolean"},
+                    "interpolate_k": {
+                        "type": "array", "minItems": 1, "maxItems": 128, "uniqueItems": True,
+                        "items": {"type": "number", "minimum": 0},
+                        "description": "Interpolate Helmholtz energies inside mesh_temperatures_k and report error against direct evaluation.",
+                    },
                     "mesh_temperatures_k": {
                         "type": "array", "minItems": 1, "maxItems": 128, "uniqueItems": True,
                         "items": {"type": "number", "minimum": 0},

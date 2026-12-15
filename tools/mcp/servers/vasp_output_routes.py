@@ -718,7 +718,7 @@ def parse_oszicar_md(path: Path) -> list[JsonDict]:
     return steps
 
 
-def _mesh_thermal(path: Path, temperatures: list[float]) -> JsonDict:
+def _mesh_thermal(path: Path, temperatures: list[float], targets: list[float]) -> JsonDict:
     import numpy as np
     import yaml
     from phonopy.phonon.thermal_properties import mode_cv, mode_F, mode_S, mode_ZPE
@@ -776,7 +776,21 @@ def _mesh_thermal(path: Path, temperatures: list[float]) -> JsonDict:
             raise ValueError("thermal_terms_outside_numeric_range")
         rows.append(dict(temperature_k=t, helmholtz_ev=free, entropy_ev_k=entropy,
                          internal_energy_ev=internal, heat_capacity_ev_k=cv))
-    return dict(result, status="review", blockers=[], zero_point_energy_ev=zpe, thermal_rows=rows)
+    series = sorted(rows, key=lambda r: r["temperature_k"])
+    axis = [r["temperature_k"] for r in series]
+    free_values = [r["helmholtz_ev"] for r in series]
+    interpolation = []
+    for t in targets:
+        item = dict(temperature_k=t, status="outside_range")
+        if axis[0] <= t <= axis[-1]:
+            value = float(np.interp(t, axis, free_values))
+            direct = float(factors @ mode_F(t, energies)) if t else zpe
+            if not math.isfinite(direct):
+                raise ValueError("interpolation_check_outside_numeric_range")
+            item.update(status="linear", helmholtz_ev=value, direct_ev=direct, error_ev=value-direct)
+        interpolation.append(item)
+    return dict(result, status="review", blockers=[], zero_point_energy_ev=zpe, thermal_rows=rows,
+                interpolation=interpolation)
 
 
 def vasp_parse_phonon(arguments: JsonDict) -> JsonDict:
@@ -786,7 +800,7 @@ def vasp_parse_phonon(arguments: JsonDict) -> JsonDict:
     result = parse_phonon_result(workdir)
     if temperatures := arguments.get("mesh_temperatures_k"):
         try:
-            result["mesh_review"] = _mesh_thermal(workdir / "mesh.yaml", temperatures)
+            result["mesh_review"] = _mesh_thermal(workdir / "mesh.yaml", temperatures, arguments.get("interpolate_k", []))
         except (ImportError, OSError, KeyError, TypeError, ValueError, ArithmeticError) as exc:
             result["mesh_review"] = {"status": "unavailable", "blockers": [str(exc)]}
         if result["mesh_review"]["blockers"]:
