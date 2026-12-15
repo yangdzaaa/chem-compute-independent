@@ -85,16 +85,55 @@ def test_router(tmp_path):
             }
             density.update(detail="density", chunk_frames=1, step_interval=100)
 
-            async def stream(args):
+            async def stream(args, expected="ok"):
                 answer = await session.call_tool(
                     "chem_compute_call_tool",
                     dict(server="md-analysis", tool="md_analysis_interface", arguments=args),
                 )
-                assert answer.structuredContent["status"] == "ok", str(answer.structuredContent)[
-                    :900
-                ]
+                assert answer.structuredContent["status"] == expected, str(
+                    answer.structuredContent
+                )[:900]
                 return answer.structuredContent["result"]
 
+            thermo = dict(
+                time_ps=[1, 2, 3, 4, 5],
+                temperature_k=[300] * 5,
+                pressure_bar=[1] * 5,
+                temperature_limits=[290, 310, 5],
+                pressure_limits=[0, 2, 1],
+            )
+            layered = await stream(
+                request
+                | dict(
+                    stride=1,
+                    extract=list(range(5)),
+                    layer_rdf_edges_nm=[0, 0.35, 0.5],
+                    orientation=[[1, 2]],
+                    shell=dict(center=0, radius_nm=0.65),
+                    thermo=thermo,
+                    replicas=[dict(seed=34, paths=paths[2:], thermo=thermo)],
+                )
+            )
+            assert layered["layer_CN"]["coordination"]["mean"] == [[1, 1]]
+            assert layered["orientation_cos_normal"]["replica_sem"] == [0]
+            ticks = await stream(request | dict(stride=1, sampling_tick_ps=0.5, max_interval_ps=1))
+            assert ticks["replicas"][0]["hydrogen_bonds"][0]["dynamics"]["occupied_origins"] == [
+                4,
+                0,
+                4,
+                0,
+            ]
+            for run in layered["replicas"]:
+                assert run["shell"]["representative"]["atom_indices"] == [0, 1, 2]
+            partial = await stream(
+                expected="partial",
+                args=request
+                | dict(
+                    isolate_failures=True,
+                    replicas=[dict(seed=34, paths=[str(tmp_path / "absent.xtc")])],
+                ),
+            )
+            assert partial["failed_replicas"][0]["seed"] == 34 and "ensemble" not in partial
             initial = await stream(density | {"paths": paths[:1]})
             resumed = await stream(
                 density | {"resume_state": initial["resume_state"], "expected_last_step": 500}
@@ -136,7 +175,7 @@ def test_router(tmp_path):
                 else:
                     assert wham.structuredContent["result"]["probability_mass"] == [1.0, 0.0]
             colvar = tmp_path / "COLVAR"
-            colvar.write_text("#! FIELDS time d metad.rbias\n0 .5 1\n1 1.5 3\n")
+            colvar.write_text("#! FIELDS time d metad.rbias\n0 .5 1\n1 1.5 3\n2 .5 1\n3 1.5 3\n")
             bias = await session.call_tool(
                 "chem_compute_call_tool",
                 dict(
@@ -144,6 +183,8 @@ def test_router(tmp_path):
                     tool="md_analysis_bias",
                     arguments=dict(
                         edges=[0, 1, 2],
+                        blocks=2,
+                        reference_bin=0,
                         temperature_k=300,
                         colvar=dict(
                             path=str(colvar),
@@ -157,6 +198,9 @@ def test_router(tmp_path):
                 ),
             )
             assert bias.structuredContent["result"]["pmf_kj_mol"] == pytest.approx([2, 0])
+            assert bias.structuredContent["result"]["relative_ci95_kj_mol"][1] == pytest.approx(
+                [-2, -2]
+            )
             return schema.structuredContent, response.structuredContent
 
     schema, reply = asyncio.run(invoke())

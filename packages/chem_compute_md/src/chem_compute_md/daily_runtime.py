@@ -298,7 +298,7 @@ def md_system_preflight(arguments: JsonDict) -> JsonDict:
             if "packmol" in parameters:
                 details["packing"] = packing(parameters["packmol"], refs["coordinate_ref"])
             if parameters.get("openmm_check"):
-                details["openmm"] = topology_check(refs["coordinate_ref"], refs["topology_ref"])
+                details["openmm"] = topology_check(refs["coordinate_ref"], refs["topology_ref"],parameters.get("packmol"))
         except (ImportError, OSError, ValueError, TypeError, KeyError, IndexError, RuntimeError) as exc:
             blockers.append("md_solution_check_failed")
             details["solution_diagnostic"] = str(exc)

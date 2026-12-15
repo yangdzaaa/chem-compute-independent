@@ -90,7 +90,7 @@ def packing(spec, coordinate):
     )
 
 
-def topology_check(coordinate, topology):
+def topology_check(coordinate, topology, recipe=None):
     from openmm import NonbondedForce, unit
     from openmm.app import GromacsGroFile, GromacsTopFile
 
@@ -111,6 +111,36 @@ def topology_check(coordinate, topology):
     forces = [f for f in system.getForces() if isinstance(f, NonbondedForce)]
     if len(forces) != 1 or system.getNumParticles() != len(gro.positions):
         raise ValueError("unsupported nonbonded model or particle count mismatch")
+    # Use OpenMM's resolved molecule list so included topologies and defines
+    # follow the same preprocessor as the force-field parameters.
+    counts = {}
+    charges = {}
+    offset = 0
+    for name, count in top._molecules:
+        size = len(top._moleculeTypes[name].atoms)
+        if count <= 0 or not size:
+            raise ValueError("invalid molecule count or size")
+        counts[name] = counts.get(name, 0) + count
+        charges[name] = sum(
+            forces[0].getParticleParameters(i)[0].value_in_unit(unit.elementary_charge)
+            for i in range(offset, offset + size)
+        )
+        offset += size * count
+    if offset != system.getNumParticles():
+        raise ValueError("molecule sizes do not cover system particles")
+    if recipe:
+        plan = packing(recipe, coordinate)
+        if list(plan["counts"].items()) != list(top._molecules):
+            raise ValueError("Packmol and topology molecule order or counts differ")
+        for row in recipe["components"]:
+            if not math.isclose(charges[row["name"]], row["charge_e"], abs_tol=1e-4):
+                raise ValueError(f"charge mismatch for {row['name']}")
+        for axis, vec in enumerate(vectors):
+            if any(
+                not math.isclose(v, recipe["box_nm"][axis] if axis == j else 0.0, abs_tol=1e-5)
+                for j, v in enumerate(vec.value_in_unit(unit.nanometer))
+            ):
+                raise ValueError("Packmol and GRO cells differ")
     for i in range(system.getNumParticles()):
         _, sigma, epsilon = forces[0].getParticleParameters(i)
         if any(
@@ -129,6 +159,8 @@ def topology_check(coordinate, topology):
         raise ValueError(f"check net charge {charge} e")
     return dict(
         particles=system.getNumParticles(),
+        molecule_counts=counts,
+        molecule_charges_e=charges,
         net_charge_e=charge,
         forces=[type(f).__name__ for f in system.getForces()],
         energy_evaluated=False,

@@ -102,7 +102,12 @@ def _molecules(specs, x, cell, unfolded, stride):
     results = []
     for spec in specs:
         graph = nx.Graph()
-        graph.add_edges_from(spec["bonds"])
+        if ("atom_index" in spec) == ("bonds" in spec):
+            raise ValueError("provide bonds or one monatomic atom_index")
+        if "atom_index" in spec:
+            graph.add_node(spec["atom_index"])
+        else:
+            graph.add_edges_from(spec["bonds"])
         ids = sorted(graph)
         masses = np.asarray(spec["masses_da"], float)
         if (
@@ -152,6 +157,7 @@ def analyze_frames(
     block_frames,
     orientation=None,
     rdf_edges_nm=None,
+    layer_rdf_edges_nm=None,
     alignment=None,
     hbonds=None,
     extract=None,
@@ -160,6 +166,10 @@ def analyze_frames(
     molecules=None,
     transport_fit_ps=None,
     sampling_diagnostics=False,
+    shell=None,
+    thermo=None,
+    sampling_tick_ps=None,
+    max_interval_ps=None,
 ):
     t, box, x = [np.asarray(a, float) for a in (times_ps, boxes_nm, xyz_nm)]
     n = len(t)
@@ -179,7 +189,30 @@ def analyze_frames(
         raise ValueError("invalid trajectory shapes, values or cell")
     if stride < 1 or n < 2:
         raise ValueError("require positive stride and multiple frames")
-    if np.any(np.diff(t) <= 0) or not np.allclose(
+    tick = sampling_tick_ps
+    if tick is not None or max_interval_ps is not None:
+        if (
+            not tick
+            or not max_interval_ps
+            or not np.isfinite([tick, max_interval_ps]).all()
+            or not 0 < tick <= max_interval_ps
+            or stride != 1
+            or max_lag_frames is not None
+            or sampling_diagnostics
+        ):
+            raise ValueError(
+                "irregular sampling needs positive tick and gap bound, stride=1, no frame lags or uniform diagnostics"
+            )
+        tol = max(1e-7, 2 * float(np.spacing(np.float32(abs(t).max()))))
+        ticks = np.rint((t - t[0]) / tick)
+        if (
+            tol >= tick / 2
+            or np.any(np.diff(ticks) <= 0)
+            or np.any(np.diff(t) > max_interval_ps + tol)
+            or not np.allclose(t - t[0], ticks * tick, rtol=0, atol=tol)
+        ):
+            raise ValueError("time outside declared tick grid or gap bound")
+    elif np.any(np.diff(t) <= 0) or not np.allclose(
         t - t[0],
         np.arange(n) * (t[-1] - t[0]) / (n - 1),
         rtol=0,
@@ -187,6 +220,10 @@ def analyze_frames(
     ):
         raise ValueError("require uniformly increasing frame times")
     fixed = np.array_equal(box, np.broadcast_to(box[0], box.shape))
+    if thermo:
+        from chem_compute_md.solvent_shell import equilibrium
+
+        balance = equilibrium(thermo, t)
     disp, unfolded = _unwrap(x, box)
     if transport_fit_ps is not None:
         raw_t, raw_x, raw_box, raw_disp = t, x, box, disp
@@ -198,7 +235,7 @@ def analyze_frames(
     if hlag is not None:
         if (
             type(hlag) is not int
-            or not 1 <= hlag < n
+            or not 1 <= hlag <= (ticks[-1] if tick else n - 1)
             or n * len(hbonds["triples"]) * (hlag + 1) > 100_000_000
         ):
             raise ValueError(
@@ -247,6 +284,18 @@ def analyze_frames(
             "Unwrapping assumes sub-half-box displacements. Check drift and sampling before diffusion fits",
         ],
     )
+    if tick:
+        result["sampling_tick_ps"] = tick
+        result["limitations"].append(
+            "Frame summaries weight observations equally. time_mean_mol_L integrates left-held samples. Lag pairs require observed endpoints; continuity between samples is unknown."
+        )
+        for label, ids in (("C", carbon), ("N", nitrogen)):
+            counts = np.array([np.histogram(row, edges)[0] for row in z[:-1, ids]])
+            result[label]["time_mean_mol_L"] = np.average(
+                counts / (area[:-1, None] * np.diff(edges) * 0.602214076),
+                axis=0,
+                weights=np.diff(t),
+            ).tolist()
     if transport_fit_ps is not None:
         from chem_compute_md.region_transport import transport
 
@@ -262,6 +311,7 @@ def analyze_frames(
             {"C": carbon, "N": nitrogen},
             transport_fit_ps,
             block_frames * stride,
+            tick,
         )
     if fixed:
         result["mobile_msd_nm2"] = (disp[:, mobile] ** 2).sum(axis=2).mean(axis=1).tolist()
@@ -316,6 +366,14 @@ def analyze_frames(
         result["orientation_block_sem"] = [float(v) if np.isfinite(v) else None for v in sem]
         if np.allclose(normal, [0, 0, 1]):
             result["orientation_cos_z"] = result["orientation_cos_normal"]
+    if layer_rdf_edges_nm is not None:
+        from chem_compute_md.layer_pairs import layers
+
+        limit = (area / np.linalg.norm(box[:, :2], axis=2).max(axis=1)).min() / 2
+        r = _bins(layer_rdf_edges_nm, limit)
+        result["layer_CN"] = layers(
+            x, box, z, edges, area, normal, carbon, nitrogen, r, block_frames
+        )
     if rdf_edges_nm is not None:
         r = _bins(rdf_edges_nm, 0.5 / np.linalg.norm(np.linalg.inv(box), axis=1).max())
         if r[0] != 0:
@@ -375,8 +433,8 @@ def analyze_frames(
             from chem_compute_md.hbond_dynamics import dynamics
 
             result["hydrogen_dynamics"] = dict(
-                lag_ps=(ht[: hlag + 1] - ht[0]).tolist(),
-                saved_frame_interval_ps=float((ht[-1] - ht[0]) / (len(ht) - 1)),
+                lag_ps=(np.arange(hlag + 1) * tick if tick else ht[: hlag + 1] - ht[0]).tolist(),
+                saved_frame_interval_ps=None if tick else float((ht[-1] - ht[0]) / (len(ht) - 1)),
                 frames=len(ht),
                 definition="All post-discard saved frames before stride. Conditional on an occupied origin with observed endpoint. Continuous requires all intervening frames; intermittent permits rebindings. Residence uses first occupied to first absent time for complete events only. Censored events excluded; short events may be unresolved.",
             )
@@ -395,7 +453,7 @@ def analyze_frames(
             edge = tuple(sorted((donor, acceptor)))
             details = {}
             if hlag is not None:
-                details["dynamics"] = dynamics(present, ht, hlag)
+                details["dynamics"] = dynamics(present, ht, hlag, tick)
                 present = present[::stride]
             contacts[edge] = contacts.get(edge, False) | present
             occupancy_blocks = present.reshape(-1, block_frames).mean(axis=1)
@@ -423,6 +481,29 @@ def analyze_frames(
             edges_per_frame=edge_counts,
             definition="Undirected donor-acceptor atom graph over supplied triples; excludes isolated atoms",
         )
+    if thermo:
+        result["equilibration"] = balance
+    if shell:
+        from chem_compute_md.solvent_shell import shell_summary
+
+        if stride != 1:
+            raise ValueError("shell residence requires stride=1 to preserve continuous events")
+        result["shell"] = shell_summary(
+            shell,
+            x,
+            box,
+            t,
+            continuous,
+            molecular,
+            surface,
+            carbon,
+            nitrogen,
+            _vectors,
+            not thermo or balance["within_limits"],
+            block_frames,
+        )
+        if extract is None and n * x.shape[1] <= 50000:
+            extract = list(range(n))
     if extract:
         if any(not 0 <= i < n for i in extract) or len(extract) * x.shape[1] > 50000:
             raise ValueError("invalid frame index or extract exceeds 50000 atom positions")
@@ -450,8 +531,11 @@ def analyze_frames(
 def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=None, **options):
     import mdtraj as md
 
+    isolate = options.pop("isolate_failures", False)
     if replicas:
-        groups = [dict(paths=paths, seed=seed), *replicas]
+        groups = [dict(paths=paths, seed=seed, thermo=options.pop("thermo", None)), *replicas]
+        if any(g.get("thermo") for g in groups) and not all(g.get("thermo") for g in groups):
+            raise ValueError("provide a separate thermodynamic trace for each seed")
         seeds = [g["seed"] for g in groups]
         if any(type(s) is not int or s <= 0 for s in seeds) or len(set(seeds)) != len(groups):
             raise ValueError("declare distinct positive seeds for independent replicas")
@@ -459,18 +543,33 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         if len(set(files)) != len(files):
             raise ValueError("trajectory reused between replicas")
         states = options.pop("resume_state", {}) or {}
-        runs = [
-            analyze_segments(
-                g["paths"],
-                topology,
-                discard_ps,
-                stride,
-                seed=g["seed"],
-                resume_state=states.get(str(g["seed"])),
-                **options,
+        runs = []
+        failures = []
+        for g in groups:
+            try:
+                run = analyze_segments(
+                    g["paths"],
+                    topology,
+                    discard_ps,
+                    stride,
+                    seed=g["seed"],
+                    resume_state=states.get(str(g["seed"])),
+                    **(options | ({"thermo": g["thermo"]} if g.get("thermo") else {})),
+                )
+            except (OSError, ValueError, EOFError, RuntimeError) as error:
+                if not isolate:
+                    raise
+                failures.append(dict(seed=g["seed"], error=str(error)))
+            else:
+                runs.append(run)
+        if failures:
+            return dict(
+                status="partial" if runs else "failed",
+                replicas=runs,
+                failed_replicas=failures,
+                blockers=["incomplete_replicas"],
+                scientific_qualification_passed=False,
             )
-            for g in groups
-        ]
         ensemble = {}
         for label in ("C", "N"):
             means = np.array([r[label]["mol_L"] for r in runs])
@@ -484,6 +583,21 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                     key: value["replica_sem_mol_L"] for key, value in ensemble.items()
                 }
         extra = {}
+        from chem_compute_md.layer_pairs import combine as combine_values
+
+        if "layer_CN" in runs[0]:
+            extra["layer_CN"] = {
+                key: combine_values([run["layer_CN"][key] for run in runs])
+                for key in ("rdf", "coordination")
+            }
+        if "orientation_cos_normal" in runs[0]:
+            extra["orientation_cos_normal"] = combine_values(
+                [run["orientation_cos_normal"] for run in runs]
+            )
+        if "shell" in runs[0]:
+            from chem_compute_md.solvent_shell import combine_shells
+
+            extra["shell"] = combine_shells(runs)
         if "precision" in runs[0]:
             extra["precision"] = {}
             for label in ("C", "N"):
@@ -572,6 +686,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         options.pop("step_interval", None),
         options.pop("expected_last_step", None),
         history,
+        max_interval_ps=options.get("max_interval_ps"),
     )
     parts = []
     start = total = 0

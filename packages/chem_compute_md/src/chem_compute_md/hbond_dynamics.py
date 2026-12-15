@@ -3,7 +3,19 @@
 import numpy as np
 
 
-def dynamics(mask, times, limit):
+def observed_pairs(mask, times, tick, limit):
+    """Only exact lag endpoints. All saved observations in between must survive."""
+    ticks = np.rint((times - times[0]) / tick).astype(np.int64)
+    absent = np.cumsum(~mask, axis=0)
+    for lag in range(limit + 1):
+        end = np.searchsorted(ticks, ticks + lag)
+        start = np.flatnonzero(end < len(times))
+        start = start[ticks[end[start]] == ticks[start] + lag]
+        stop = end[start]
+        yield start, stop, mask[start] & (absent[start] == absent[stop])
+
+
+def dynamics(mask, times, limit, tick=None):
     transitions = np.diff(mask.astype(np.int8), prepend=0, append=0)
     starts = np.flatnonzero(transitions == 1)
     ends = np.flatnonzero(transitions == -1)
@@ -13,7 +25,13 @@ def dynamics(mask, times, limit):
     survival = []
     intermittent = []
     alive = mask
-    for lag in range(limit + 1):
+    if tick is not None:
+        for start, end, survived in observed_pairs(mask, times, tick, limit):
+            count = int(mask[start].sum())
+            origins.append(count)
+            survival.append(int(survived.sum()) / count if count else None)
+            intermittent.append(int((mask[start] & mask[end]).sum()) / count if count else None)
+    for lag in range(limit + 1 if tick is None else 0):
         source = mask[: len(mask) - lag]
         if lag:
             alive = alive[:-1] & mask[lag:]
