@@ -272,6 +272,11 @@ def _profile_transient(data):
 
 
 def open_transient(data, *, integrate_flux=False):
+    if "molecular_thermal" in data:
+        from .molecular_kinetics import bind_thermal
+
+        request, evidence = bind_thermal(data)
+        return dict(open_transient(request), molecular_thermal=evidence)
     if "che" in data:
         from .kinetic_conditions import condition
 

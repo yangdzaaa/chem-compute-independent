@@ -117,3 +117,34 @@ def test_distinct(competition):
     )
     r = check(competition)["steady_review"]
     assert r["status"] == "distinct_stationary_candidates" and not r["uniqueness_proven"]
+
+
+def thermal(data):
+    from test_campaign_molecular_kinetics import model
+
+    report = model()["molecular"]
+    for r in report["conformers"]:
+        r["electronic_hartree"] -= 0.001
+        r["thermal_correction_hartree"] = 0.001
+    for row in [*data["species"].values(), *data["steps"]]:
+        row["reference_state"] = "gas-1atm"
+    data["species"]["A"] = data["species"].pop("CO")
+    del data["species"]["A"]["g_ev"]
+    data["steps"][0]["reactants"] = {"*": 1, "A": 1}
+    data["molecular_thermal"] = dict(
+        report=report,
+        species="A",
+        sha256="0" * 64,
+        method_profile="test",
+        formula="CO",
+        alignment_ref="aligned-fixture",
+        aligned_electronic_ev=0.0,
+    )
+    return data
+
+
+def test_thermal(competition):
+    data = thermal(competition)
+    assert check(data)["species"]["A"]["g_ev"] == pytest.approx(0.027211386)
+    data["molecular_thermal"]["report"]["conditions"]["temperature_k"] = 310.0
+    assert plan(data, "microkinetics")["status"] == "BLOCK"

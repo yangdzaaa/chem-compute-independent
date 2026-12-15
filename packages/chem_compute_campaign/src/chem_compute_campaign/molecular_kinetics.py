@@ -12,7 +12,59 @@ from .kinetic_handoff import eyring_pair
 EH = physical_constants["Hartree energy"][0]
 
 
-def molecular_transient(data):
+def bind_thermal(data):
+    """Transfer a verified conformer correction to an explicitly aligned electronic zero."""
+    request = dict(data)
+    binding = request.pop("molecular_thermal")
+    receipt = binding["report"]
+    conditions = receipt["conditions"]
+    name = binding["species"]
+    row = request["species"][name]
+    targets = [r for r in receipt["conformers"] if r["species"] == name]
+    if (
+        len(targets) != 1
+        or targets[0]["imaginary_cm1"]
+        or targets[0]["degeneracy"] != 1
+        or row["sites"]
+        or "g_ev" in row
+        or row["charge"] != targets[0]["state"][0]
+        or row["temperature_k"] != conditions["temperature_k"]
+        or row["reference_state"] != {"1atm": "gas-1atm", "1M": "solution-1M"}[conditions["target"]]
+        or binding["formula"] != row["formula"]
+        or binding["method_profile"] != row["method_profile"]
+        or binding["sha256"] != targets[0]["sha256"]
+        or not binding["alignment_ref"]
+    ):
+        raise ValueError("molecular_reference_or_species_mismatch")
+    names = sorted(
+        {k for r in receipt["reactions"] for side in ("reactants", "products") for k in r[side]}
+    )
+    if name not in names:
+        raise ValueError("molecular_species_not_in_reaction")
+    molecular_transient(
+        dict(molecular=receipt, initial={k: float(k == name) for k in names}, time_s=0.0),
+        validate_only=True,
+    )
+    correction = (
+        (receipt["ensembles"][name]["g_hartree"] - targets[0]["electronic_hartree"])
+        * EH
+        / elementary_charge
+    )
+    request["species"] = {
+        **request["species"],
+        name: dict(row, g_ev=binding["aligned_electronic_ev"] + correction),
+    }
+    return request, dict(
+        species=name,
+        analysis_id=receipt["analysis_id"],
+        conditions=conditions,
+        correction_ev=correction,
+        alignment_ref=binding["alignment_ref"],
+        sha256=binding["sha256"],
+    )
+
+
+def molecular_transient(data, *, validate_only=False):
     report = data["molecular"]
     c = report["conditions"]
     t = c["temperature_k"]
@@ -25,7 +77,7 @@ def molecular_transient(data):
         or not math.isfinite(t)
         or t <= 0
         or not math.isfinite(data["time_s"])
-        or data["time_s"] <= 0
+        or (not validate_only and data["time_s"] <= 0)
         or {c["target"], c["reference"]} - {"1atm", "1M"}
     ):
         raise ValueError("complete_molecular_analysis_required")
@@ -133,6 +185,8 @@ def molecular_transient(data):
         )
     if set(idx) != {r[k] for r in rates for k in ("reactant", "product")}:
         raise ValueError("molecular_species_mismatch")
+    if validate_only:
+        return
     x = expm(generator * data["time_s"]) @ np.array(list(initial.values()))
     if not np.isfinite(x).all() or min(x) < -1e-12 or abs(sum(x) - 1) > 1e-8:
         raise ValueError("molecular_balance_failure")
