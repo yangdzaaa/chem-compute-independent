@@ -32,6 +32,10 @@ def _profile(z, edges, area, block):
         number_nm3=density.mean(axis=0).tolist(),
         mol_L=blocks.mean(axis=0).tolist(),
         block_sem_mol_L=(blocks.std(axis=0, ddof=1) / np.sqrt(len(blocks))).tolist(),
+        block_means_mol_L=blocks.tolist(),
+        half_drift_mol_L=(
+            blocks[-(len(blocks) // 2) :].mean(axis=0) - blocks[: len(blocks) // 2].mean(axis=0)
+        ).tolist(),
         continuous_survival=(alive / alive[0]).tolist() if alive[0] else None,
     )
 
@@ -51,6 +55,8 @@ def analyze_frames(
     alignment=None,
     hbonds=None,
     extract=None,
+    max_lag_frames=None,
+    stride=1,
 ):
     t, box, x = [np.asarray(a, float) for a in (times_ps, boxes_nm, xyz_nm)]
     n = len(t)
@@ -64,10 +70,22 @@ def analyze_frames(
         or np.any(box <= 0)
     ):
         raise ValueError("invalid trajectory shapes, values or cell")
+    if stride < 1 or n < 2:
+        raise ValueError("require positive stride and multiple frames")
+    if np.any(np.diff(t) <= 0) or not np.allclose(
+        t - t[0],
+        np.arange(n) * (t[-1] - t[0]) / (n - 1),
+        rtol=0,
+        atol=max(1e-7, 2 * float(np.spacing(np.float32(abs(t).max())))),
+    ):
+        raise ValueError("require uniformly increasing frame times")
+    fixed = np.allclose(box, box[0], rtol=1e-6)
+    steps = _mic(np.diff(x, axis=0), box[1:, None, :])
+    disp = np.concatenate([np.zeros_like(x[:1]), steps.cumsum(axis=0)])[::stride]
+    t, box, x = t[::stride], box[::stride], x[::stride]
+    n = len(t)
     if block_frames < 1 or n < 2 * block_frames or n % block_frames:
         raise ValueError("need at least two complete equal blocks")
-    if np.any(np.diff(t) <= 0) or not np.allclose(np.diff(t), t[1] - t[0], rtol=1e-4):
-        raise ValueError("require uniformly increasing frame times")
 
     def indices(ids):
         if (
@@ -99,16 +117,36 @@ def analyze_frames(
         scientific_qualification_passed=False,
         limitations=[
             "Atomic molarity relative to one planar layer, positive normal +z",
-            "SEM assumes independent blocks. Survival and laboratory MSD use first origin only",
+            "Block SEM assumes independent blocks. continuous_survival and mobile_msd_nm2 use first origin",
             "Unwrapping assumes sub-half-box displacements. Check drift and sampling before diffusion fits",
         ],
     )
-    steps = _mic(np.diff(x, axis=0), box[1:, None, :])
-    disp = np.concatenate([np.zeros_like(x[:1]), steps.cumsum(axis=0)])
-    if np.allclose(box, box[0], rtol=1e-6):
+    if fixed:
         result["mobile_msd_nm2"] = (disp[:, mobile] ** 2).sum(axis=2).mean(axis=1).tolist()
     else:
         result["limitations"].append("Variable box: MSD omitted")
+    if max_lag_frames is not None:
+        if not 1 <= max_lag_frames < n or n * len(mobile) * max_lag_frames > 100_000_000:
+            raise ValueError("invalid lag or excessive origin count")
+        result["origin_lags_ps"] = result["lag_ps"][: max_lag_frames + 1]
+        for label, ids in (("C", carbon), ("N", nitrogen)):
+            inside = (z[:, ids] >= edges[0]) & (z[:, ids] <= edges[-1])
+            alive = inside.copy()
+            survival = []
+            origins = []
+            msd = []
+            xy = disp[:, ids, :2]
+            for lag in range(max_lag_frames + 1):
+                if lag:
+                    alive = alive[:-1] & inside[lag:]
+                count = int(inside[: n - lag].sum())
+                origins.append(count)
+                survival.append(float(alive.sum() / count) if count else None)
+                if fixed:
+                    msd.append(float(((xy[lag:] - xy[: n - lag]) ** 2).sum(axis=2).mean()))
+            result[label].update(survival_all_origins=survival, occupied_origins=origins)
+            if fixed:
+                result[label]["lateral_msd_nm2"] = msd
     if orientation:
         a, b = zip(*(indices(pair) for pair in orientation), strict=True)
         v = _mic(x[:, b] - x[:, a], box[:, None])
@@ -185,9 +223,35 @@ def analyze_frames(
     return result
 
 
-def analyze_segments(paths, topology, discard_ps, stride, **options):
+def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=None, **options):
     import mdtraj as md
 
+    if replicas:
+        groups = [dict(paths=paths, seed=seed), *replicas]
+        seeds = [g["seed"] for g in groups]
+        if any(type(s) is not int or s <= 0 for s in seeds) or len(set(seeds)) != len(groups):
+            raise ValueError("declare distinct positive seeds for independent replicas")
+        files = [Path(p).resolve() for g in groups for p in g["paths"]]
+        if len(set(files)) != len(files):
+            raise ValueError("trajectory reused between replicas")
+        runs = [
+            analyze_segments(g["paths"], topology, discard_ps, stride, seed=g["seed"], **options)
+            for g in groups
+        ]
+        ensemble = {}
+        for label in ("C", "N"):
+            means = np.array([r[label]["mol_L"] for r in runs])
+            ensemble[label] = dict(
+                mol_L=means.mean(axis=0).tolist(),
+                replica_sem_mol_L=(means.std(axis=0, ddof=1) / np.sqrt(len(runs))).tolist(),
+            )
+        return dict(
+            replicas=runs,
+            ensemble=ensemble,
+            edges_nm=runs[0]["edges_nm"],
+            weighting="equal per replica; independent seeds declared, independence not verified",
+            scientific_qualification_passed=False,
+        )
     chunks = []
     removed = 0
     total = 0
@@ -196,31 +260,46 @@ def analyze_segments(paths, topology, discard_ps, stride, **options):
     for path in paths:
         if Path(path).suffix.lower() not in {".xtc", ".trr"}:
             raise ValueError("supply ordered XTC/TRR files")
+        parts = []
         for chunk in md.iterload(str(path), top=str(topology), chunk=100):
             if chunk.unitcell_angles is None or not np.allclose(
                 chunk.unitcell_angles, 90, atol=1e-4
             ):
                 raise ValueError("orthorhombic periodic boxes required")
-            if chunks and chunk.time[0] == chunks[-1].time[-1]:
-                prev = chunks[-1]
-                if not np.array_equal(chunk.xyz[0], prev.xyz[-1]) or not np.array_equal(
-                    chunk.unitcell_lengths[0], prev.unitcell_lengths[-1]
-                ):
-                    raise ValueError("conflicting overlap")
-                chunk = chunk[1:]
-                removed += 1
             if chunk.n_frames:
                 total += chunk.n_frames * chunk.n_atoms
                 if total > 5000000:
                     raise ValueError("analysis exceeds 5 million atom positions")
-                chunks.append(chunk)
+                parts.append(chunk)
+        if not parts:
+            raise ValueError("empty segment")
+        segment = md.join(parts)
+        if np.any(np.diff(segment.time) <= 0):
+            raise ValueError("time reset inside segment")
+        if chunks and segment.time[0] <= chunks[-1].time[-1]:
+            prev = md.join(chunks)
+            start = np.searchsorted(prev.time, segment.time[0])
+            overlap = len(prev.time) - start
+            if any(
+                not np.array_equal(getattr(prev, k)[start:], getattr(segment, k)[:overlap])
+                for k in ("time", "xyz", "unitcell_lengths")
+            ):
+                raise ValueError("conflicting overlap")
+            if overlap == segment.n_frames:
+                raise ValueError("segment contributes no new frames")
+            removed += int(overlap)
+            segment = segment[overlap:]
+        chunks.append(segment)
     if not chunks:
         raise ValueError("no frames")
     tr = md.join(chunks)
     if np.any(np.diff(tr.time) <= 0):
         raise ValueError("time reset or overlapping segments")
-    tr = tr[tr.time >= discard_ps][::stride]
+    tr = tr[tr.time >= discard_ps]
     return dict(
         duplicates_removed=removed,
-        **analyze_frames(times_ps=tr.time, boxes_nm=tr.unitcell_lengths, xyz_nm=tr.xyz, **options),
+        seed=seed,
+        **analyze_frames(
+            times_ps=tr.time, boxes_nm=tr.unitcell_lengths, xyz_nm=tr.xyz, stride=stride, **options
+        ),
     )

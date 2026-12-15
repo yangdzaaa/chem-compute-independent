@@ -47,6 +47,9 @@ def tools() -> list[ToolSpec]:
             input_schema=object_schema(
                 {
                     "paths": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+                    "seed": {"type":"integer","minimum":1,"description":"First replica seed, required with replicas."},
+                    "replicas": {"type":"array","maxItems":63,"description":"Additional independent repeats with common topology and selections. Each paths array contains consecutive segments only.","items":object_schema({"paths":{"type":"array","items":{"type":"string"},"minItems":1},"seed":{"type":"integer","minimum":1}},required=["paths","seed"])},
+                    "max_lag_frames":{"type":"integer","minimum":1,"description":"All-origin continuous survival within the edges and lateral MSD of all selected atoms, lag measured after subsampling."},
                     "topology": {"type": "string"},
                     "discard_ps": {"type": "number"},
                     "stride": {"type": "integer", "minimum": 1},

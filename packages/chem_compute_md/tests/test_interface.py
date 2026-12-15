@@ -85,3 +85,27 @@ def test_segments(tmp_path):
     assert result["frames"] == 4
     assert result["duplicates_removed"] == 1
     assert result["mobile_msd_nm2"][-1] == pytest.approx(0.09, abs=1e-5)
+    traj[:3].save(paths[0])
+    common = dict(topology=str(tmp_path / "top.gro"), discard_ps=0, stride=1, **data)
+    assert analyze_segments(paths, **common)["duplicates_removed"] == 2
+    with pytest.raises(ValueError, match="reused"):
+        analyze_segments(paths, replicas=[dict(paths=paths, seed=2)], seed=1, **common)
+    second = str(tmp_path / "second.xtc")
+    traj.xyz[:, 1, 2] = 0.28
+    traj.save(second)
+    result = analyze_segments(paths, replicas=[dict(paths=[second], seed=2)], seed=1, **common)
+    expected = 0.5 / 1.2 / 0.602214076
+    assert result["ensemble"]["C"]["mol_L"] == pytest.approx([expected, expected])
+    assert result["ensemble"]["C"]["replica_sem_mol_L"] == pytest.approx([expected, expected])
+    with pytest.raises(ValueError, match="conflicting"):
+        analyze_segments([paths[0], second], **common)
+
+
+def test_multiple_origins():
+    data = frames()
+    data["xyz_nm"][-1][1][0] = 0.3
+    data["xyz_nm"][1][1][2] = 0.8
+    result = analyze_frames(**data, max_lag_frames=2)
+    assert result["C"]["survival_all_origins"] == pytest.approx([1, 0.5, 0])
+    assert result["C"]["lateral_msd_nm2"] == pytest.approx([0, 0.11 / 3, 0.1])
+    assert result["C"]["block_sem_mol_L"][0] == pytest.approx(0.25 / 1.2 / 0.602214076)
