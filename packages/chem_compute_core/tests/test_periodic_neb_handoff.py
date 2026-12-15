@@ -7,19 +7,29 @@ def network(report):
     data = competition.__wrapped__()
     for s in [*data["species"].values(), *data["steps"]]:
         s["method_profile"] = report["method_profile"]["profile_id"]
-    for name in ("CO", "CO*"):
-        data["species"][name]["formula"] = "H"
-    data["species"]["H2site"] = dict(data["species"]["CO*"], g_ev=0.2)
-    data["initial"]["H2site"] = 0.0
-    step = dict(data["steps"][0], reactants={"CO*": 1}, products={"H2site": 1}, ts="diffusion")
+    for old, name in (("CO", "H"), ("CO*", "H_top")):
+        data["species"][name] = dict(data["species"].pop(old), formula="H")
+    data["initial"]["H_top"] = data["initial"].pop("CO*")
+    data["steps"][0].update(
+        reactants={"H": 1, "*": 1}, products={"H_top": 1}, ts="tsH", connectivity_evidence="tsH.irc"
+    )
+    data["species"]["H_bridge"] = dict(data["species"]["H_top"], g_ev=0.2)
+    data["initial"]["H_bridge"] = 0.0
+    step = dict(
+        data["steps"][0],
+        reactants={"H_top": 1},
+        products={"H_bridge": 1},
+        ts="diffusion",
+        connectivity_evidence=report["qualification_id"],
+    )
     del step["forward_barrier_ev"]
     step["neb"] = dict(
         report=report,
         method_version="1",
         reference_state="fixture-1bar",
         tolerance_ev=1e-5,
-        initial="CO*",
-        final="H2site",
+        initial="H_top",
+        final="H_bridge",
     )
     data["steps"].append(step)
     return data
@@ -94,7 +104,7 @@ def test_bad_neb(key):
     elif key == "blocked":
         r["endpoint_comparison"]["status"] = "blocked"
     elif key == "closure":
-        data["species"]["H2site"]["g_ev"] = 0.3
+        data["species"]["H_bridge"]["g_ev"] = 0.3
     elif key == "reference":
         data["steps"][-1]["neb"]["reference_state"] = "other"
     elif key == "temperature":

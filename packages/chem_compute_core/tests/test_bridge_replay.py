@@ -83,3 +83,57 @@ def test_unfinished(state, expected):
         )
     )
     assert out["paired"]["comparisons"][0]["arm_summary"]["A"]["acceptance"]["bounds"] == expected
+
+
+def test_batch_incremental():
+    from test_periodic_neb_handoff import network, receipt
+
+    fn = load_mcp_module("mcp_campaign_tools").chem_compute_campaign_plan_followups
+    items = [
+        dict(
+            task_id=f"task{i}",
+            task_family="microkinetics",
+            gate_status="PASS",
+            handoff=network(receipt()),
+        )
+        for i in range(4)
+    ]
+
+    def batch():
+        return fn(
+            {"task": {"task_family": "bridge_batch", "items": items, "detail_ids": ["task1"]}}
+        )
+
+    items[1]["handoff"]["initial"]["*"] = 2
+    assert batch()["status"] == "partial"
+    items[1]["handoff"]["initial"]["*"] = 1.0
+    result = batch()
+    assert result["status"] == "ok" and result["recomputed"] == 1
+    assert result["details"]["task1"] == fn({"task": items[1]})
+    assert batch()["recomputed"] == 0
+
+
+def test_source_observations():
+    from test_campaign_handoffs import kinetics, plan
+
+    summary = dict(completed=True, error_markers=[], source_sha256="f" * 64, energy_sigma0_ev=-1.2)
+    assert not plan(summary, "periodic_review")["required_followups"][0][
+        "scientific_qualification_passed"
+    ]
+    assessment = dict(
+        stage="static",
+        status="accepted",
+        summary=summary,
+        electronic=dict(last_cycle_converged=True, energy_sigma0_ev=-1.2),
+        input_sha256={"POSCAR": "a" * 64},
+    )
+    assert (
+        plan(assessment, "periodic_review")["required_followups"][0]["input_sha256"]
+        == assessment["input_sha256"]
+    )
+    summary["source_unchanged"] = False
+    assert plan(assessment, "periodic_review")["status"] == "BLOCK"
+    free = kinetics.__wrapped__()["free_energy"]
+    assert plan(free, "periodic_review")["status"] == "ok"
+    free["rows"][0]["delta_frequency_ev"] = 0.2
+    assert plan(free, "periodic_review")["status"] == "BLOCK"

@@ -245,6 +245,8 @@ def bind_neb(data):
         a, b = binding["initial"], binding["final"]
         if (
             "forward_barrier_ev" in row
+            or not data["species"][a]["sites"]
+            or data["species"][a]["sites"] != data["species"][b]["sites"]
             or row["reactants"] != {a: 1}
             or row["products"] != {b: 1}
             or binding["reference_state"] != row["reference_state"]
@@ -319,3 +321,86 @@ def bind_neb(data):
             closure_error_ev=comparison["closure_error_ev"],
         )
     return dict(data, steps=steps), evidence
+
+
+def review_periodic(data):
+    """Preserve the source qualification ceiling for existing static observations."""
+    if data.get("blockers"):
+        raise ValueError("source_blocked:" + str(data["blockers"]))
+    if "energy_kind" in data:
+        if (
+            data["energy_kind"] != "e_0_energy"
+            or data["energy_unit"] != "eV"
+            or not data["artifact_sha256"]
+            or not math.isfinite(data["energy_ev"])
+        ):
+            raise ValueError("invalid_static_point")
+        return dict(
+            kind="observation",
+            energy_sigma0_ev=data["energy_ev"],
+            artifact_sha256=data["artifact_sha256"],
+            scientific_qualification_passed=False,
+        )
+    if "rows" in data:
+        if (
+            data["status"] != "ok"
+            or data["unit"] != "eV"
+            or not data["rows"]
+            or not data["method_profile"]
+            or not 0 < data["temperature_k"] < math.inf
+        ):
+            raise ValueError("invalid_free_energy_receipt")
+        values = {}
+        for row in data["rows"]:
+            name = row["state_id"]
+            if (
+                name in values
+                or not name
+                or not row["reference_state"]
+                or not math.isfinite(row["delta_g_ev"])
+                or not row["evidence"]
+                or any(data[k] != row[k] for k in ("temperature_k", "unit", "method_profile"))
+                or data["state_checks"][name]
+                != {"identity": "graph_preserved", "element_balance": "balanced"}
+                or not row["reference_stoichiometry"]
+                or not math.isclose(
+                    row["delta_g_ev"],
+                    sum(
+                        row[k]
+                        for k in ("delta_static_ev", "delta_frequency_ev", "delta_reference_ev")
+                    ),
+                    rel_tol=0,
+                    abs_tol=1e-9,
+                )
+            ):
+                raise ValueError("free_energy_evidence_mismatch")
+            values[name] = row
+        return dict(kind="observation", states=values, scientific_qualification_passed=False)
+    summary = data.get("summary", data)
+    if (
+        summary["completed"] is not True
+        or summary["error_markers"]
+        or not summary["source_sha256"]
+        or not math.isfinite(summary["energy_sigma0_ev"])
+        or summary.get("source_unchanged") is False
+    ):
+        raise ValueError("incomplete_static_output")
+    if "summary" in data and (
+        data["stage"] != "static"
+        or data["status"] != "accepted"
+        or data["electronic"]["last_cycle_converged"] is not True
+        or data["electronic"]["energy_sigma0_ev"] != summary["energy_sigma0_ev"]
+    ):
+        raise ValueError("unverified_static_assessment")
+    return dict(
+        kind="observation",
+        energy_sigma0_ev=summary["energy_sigma0_ev"],
+        outcar_sha256=summary["source_sha256"],
+        source_status=data.get("status"),
+        qualification_ceiling=data.get("qualification_ceiling"),
+        input_sha256=data.get("input_sha256"),
+        method_version=data.get("method_version"),
+        method_profile=data.get("method_profile"),
+        scientific_qualification_passed="summary" in data
+        and data.get("scientific_qualification_passed") is True,
+    )
