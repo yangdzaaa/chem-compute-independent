@@ -65,6 +65,22 @@ def test_reordered_equivalent_sites():
         pair.mapping(ads, clean, [2], dict(clean_to_adsorbed=[1, 3], max_shift_angstrom=0.1))
 
 
+def test_metal(tmp_path):
+    args = joined_inputs(tmp_path)
+    args["dataset"]["study"].update(metal_site="metal", near_degenerate_ev=1.01)
+    args["dataset"]["study"]["features"].append("dos.cell.total.unpolarized.near_fermi_states")
+    study = load_mcp_module("servers.electronic_post").sumo_band_dos_render(args)[
+        "adsorption_study"
+    ]
+    fit = study["associations"][0]["by_metal"]
+    assert fit["permutation_p"] == pytest.approx(2 / 24)
+    assert len(fit["leave_one_out"]) == 4
+    assert len(fit["near_degenerate"]) == 3
+    assert study["collinearity"][0]["pearson"] == pytest.approx(1)
+    assert study["ml_handoff"]["labels"][0]["element"] == "Fe"
+    assert study["ml_handoff"]["leave_out_by"] == "element"
+
+
 def test_pair(tmp_path):
     args = paired_inputs(tmp_path)
     render = load_mcp_module("servers.electronic_post").sumo_band_dos_render

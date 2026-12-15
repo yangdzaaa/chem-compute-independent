@@ -322,6 +322,8 @@ def dataset_schema():
             },
             "study": object_schema(
                 {
+                    "metal_site": identity,
+                    "near_degenerate_ev": {"type": "number", "minimum": 0},
                     "features": {
                         "type": "array",
                         "items": identity,
@@ -329,7 +331,7 @@ def dataset_schema():
                         "minItems": 1,
                         "maxItems": 32,
                         "description": "Dataset column names for descriptive associations with electronic adsorption energy per cell. Use detail=true for evidence and exports.",
-                    }
+                    },
                 },
                 ["features"],
             ),
