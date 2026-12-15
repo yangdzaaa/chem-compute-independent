@@ -1,6 +1,7 @@
 """Unimolecular IRC-verified paths from molecular.reaction.v1."""
 
 import math
+from collections import Counter
 
 import numpy as np
 from scipy.constants import Avogadro, Boltzmann, R, atm, elementary_charge, physical_constants
@@ -20,11 +21,76 @@ def _receipt(report):
     return report
 
 
+def _cycle(report, case):
+    matches = [run for run in report["runs"] if run["id"] == case]
+    if len(matches) != 1 or not report["analysis_id"] or matches[0]["status"] != "complete":
+        raise ValueError("one_complete_molecular_case_required")
+    run = matches[0]
+    energies = {}
+    kinetic = []
+    for row in run["reactions"]:
+        label = row["label"]
+        coeff = Counter(row["products"])
+        coeff.subtract(row["reactants"])
+        if (
+            row["status"] != "complete"
+            or not label
+            or label in energies
+            or dict(coeff) != row["stoichiometry"]
+            or any(
+                type(v) is not int or v <= 0
+                for side in ("reactants", "products")
+                for v in row[side].values()
+            )
+        ):
+            raise ValueError("invalid_cycle_stoichiometry")
+        value = (
+            math.fsum(v * run["ensembles"][k]["g_hartree"] for k, v in coeff.items())
+            * EH
+            * Avogadro
+            / 1000
+        )
+        if not all(
+            math.isclose(value, row[k], abs_tol=1e-6, rel_tol=0)
+            for k in ("cycle_energy_kj_mol", "delta_g_kj_mol")
+        ):
+            raise ValueError("cycle_energy_mismatch")
+        energies[label] = (coeff, value)
+        if row.get("ts"):
+            kinetic.append(row)
+    covered = set()
+    for closure in run["closures"]:
+        terms = closure["terms"]
+        total = Counter()
+        if len(terms) < 2 or any(type(w) is not int or not w for w in terms.values()):
+            raise ValueError("signed_cycle_terms_required")
+        for label, w in terms.items():
+            total.update({k: v * w for k, v in energies[label][0].items()})
+        residual = math.fsum(energies[k][1] * v for k, v in terms.items())
+        if (
+            any(total.values())
+            or abs(residual) > 1e-6
+            or not math.isclose(residual, closure["residual_kj_mol"], rel_tol=0, abs_tol=1e-6)
+        ):
+            raise ValueError("nonclosing_thermochemical_cycle")
+        covered.update(terms)
+    if not kinetic or any(r["label"] not in covered for r in run["reactions"] if not r.get("ts")):
+        raise ValueError("missing_barrier_or_closure")
+    return dict(run, reactions=kinetic), dict(
+        case_id=case,
+        analysis_id=report["analysis_id"],
+        closures=run["closures"],
+        kinetic_channels=[r["label"] for r in kinetic],
+    )
+
+
 def bind_thermal(data):
     """Transfer a verified conformer correction to an explicitly aligned electronic zero."""
     request = dict(data)
     binding = request.pop("molecular_thermal")
     receipt = _receipt(binding["report"])
+    if receipt["schema_version"] == "molecular.cycles.v1":
+        receipt, _ = _cycle(receipt, binding["case_id"])
     conditions = receipt["conditions"]
     name = binding["species"]
     row = request["species"][name]
@@ -74,6 +140,10 @@ def bind_thermal(data):
 
 def molecular_transient(data, *, validate_only=False):
     report = _receipt(data["molecular"])
+    if report["schema_version"] == "molecular.cycles.v1":
+        request = dict(data)
+        request["molecular"], audit = _cycle(report, request.pop("case_id"))
+        return dict(molecular_transient(request), cycle=audit)
     c = report["conditions"]
     t = c["temperature_k"]
     if (

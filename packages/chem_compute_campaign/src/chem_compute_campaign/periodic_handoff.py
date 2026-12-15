@@ -326,9 +326,29 @@ def bind_neb(data):
         ):
             raise ValueError("network_neb_free_energy_mismatch")
         row["forward_barrier_ev"] = barriers[0]
+        tst = comparison.get("tst")
+        if tst is not None:
+            from scipy.constants import Boltzmann, Planck, elementary_charge
+
+            if (
+                tst["status"] != "review"
+                or tst["scope"] != "unimolecular_harmonic"
+                or tst["transmission_coefficient"] != 1.0
+            ):
+                raise ValueError("unverified_neb_tst")
+            kt = Boltzmann * row["temperature_k"]
+            for side, barrier in zip(("forward", "reverse"), barriers, strict=True):
+                log_rate = math.log(kt / Planck) - barrier * elementary_charge / kt
+                if not math.isclose(
+                    log_rate, tst[side + "_log_s_inv"], rel_tol=0, abs_tol=1e-9
+                ) or not math.isclose(
+                    math.exp(log_rate), tst[side + "_s_inv"], rel_tol=1e-9, abs_tol=0
+                ):
+                    raise ValueError("inconsistent_neb_tst_direction_or_thermal_shift")
         evidence[row["ts"]] = dict(
             status="review",
             qualification_id=r["qualification_id"],
+            upstream_tst=tst,
             forward=h["forward"],
             reverse=h["reverse"],
             constant_potential_barrier=False,
