@@ -3,6 +3,7 @@
 import hashlib
 import re
 from collections import Counter
+from fractions import Fraction
 from io import StringIO
 from typing import Annotated, Literal
 
@@ -139,14 +140,45 @@ def _fragments(sample, atoms, index):
 
 def select_snapshot(data):
     if isinstance(data, dict) and "md_analysis" in data:
-        from .md_profile import snapshot_input
+        from .md_profile import checked_runs, snapshot_input
 
-        args, md = snapshot_input(data)
-        selected = select_snapshot(args)
+        runs, source = checked_runs(data["md_analysis"])
+        samples = [_scan(snapshot_input(data, md)) for md in runs]
+        probabilities = Counter()
+        for _, _, counts, joint, _ in samples:
+            for key, n in joint.items():
+                probabilities[key] += Fraction(n, counts.total() * len(runs))
+        mode = probabilities.most_common(1)[0][0]
+        i = next(i for i, s in enumerate(samples) if mode in s[-1])
+        md = runs[i]
+        selected = _render(*samples[i], mode)
         frame = md.result.snapshots[md.result.time_ps.index(selected["time_ps"])]
-        source = md.provenance()
         source["selected_frame"] = frame.model_dump(exclude={"xyz_nm", "whole_xyz_nm"})
+        if len(runs) > 1:
+            source["selected_replica_index"] = i
+            if not source["independent_replicas_ref"]:
+                source["selected_frame"].pop("concentration_replica_sem_mol_L", None)
+            selected["selection"] = "first_frame_of_equal_replica_modal_composition"
+            selected["joint_probabilities"] = []
+            for key, p in probabilities.items():
+                values = [joint[key] / counts.total() for _, _, counts, joint, _ in samples]
+                row = dict(
+                    counts=dict(zip(("C", "N"), key, strict=True)),
+                    probability=float(p),
+                    per_replica=values,
+                )
+                if source["independent_replicas_ref"]:
+                    row["replica_sem"] = float(np.std(values, ddof=1) / np.sqrt(len(values)))
+                selected["joint_probabilities"].append(row)
+            selected["selected_replica_joint_counts"] = selected.pop("joint_counts")
+            selected["selected_replica_coordination_histogram"] = selected.pop(
+                "coordination_histogram"
+            )
         return {**selected, "md_source": source}
+    return _render(*_scan(data))
+
+
+def _scan(data):
     sample = InterfaceSample.model_validate(data)
     first = sample.frames[0]
     ids = first.particle_ids
@@ -207,7 +239,13 @@ def select_snapshot(data):
         representatives.setdefault(key, (frame.time_ps, atoms, contacts))
     if counts.total() < 2:
         raise ValueError("insufficient_post_equilibration_frames")
-    mode = (joint or counts).most_common(1)[0][0]
+    return sample, index, counts, joint, representatives
+
+
+def _render(sample, index, counts, joint, representatives, mode=None):
+    elements = sample.resolve_elements
+    if mode is None:
+        mode = (joint or counts).most_common(1)[0][0]
     time, atoms, contacts = representatives[mode]
     output = StringIO()
     write(output, atoms, format="vasp", sort=False)
@@ -217,7 +255,7 @@ def select_snapshot(data):
         "single_points": {name: r.parse(name, files) for name, r in sample.single_points.items()},
         "type": sample.target,
         "time_ps": time,
-        "particle_ids": ids,
+        "particle_ids": sample.frames[0].particle_ids,
         "contact_ids": contacts,
         "coordination_histogram": {str(k): v for k, v in counts.items()},
         "joint_counts": [

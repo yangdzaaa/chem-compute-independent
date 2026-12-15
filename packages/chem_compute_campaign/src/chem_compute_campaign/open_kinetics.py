@@ -151,9 +151,11 @@ class LocalActivity(Input):
 
 
 def _profile_transient(data):
-    from .md_profile import Analysis
+    from .md_profile import checked_runs
 
-    md = Analysis.model_validate(data["md_analysis"]).checked()
+    runs, source = checked_runs(data["md_analysis"])
+    md = runs[0]
+    multi = len(runs) > 1
     cfg = LocalActivity.model_validate(data["local_activity"])
     raw = {k: v for k, v in data.items() if k not in {"md_analysis", "local_activity"}}
     net = OpenNetwork.model_validate(raw)
@@ -174,10 +176,13 @@ def _profile_transient(data):
             or Formula(s.formula, strict=True).count().get(label) != 1
         ):
             raise ValueError(f"incompatible_marker_or_standard:{key}")
-        columns.append(np.asarray(getattr(r, label).block_means_mol_L)[:, bins[0]])
+        samples = [
+            np.asarray(getattr(run.result, label).block_means_mol_L)[:, bins[0]] for run in runs
+        ]
+        if any(row.max() > cfg.max_mol_L for row in samples):
+            raise ValueError("outside_declared_dilute_range")
+        columns.append([row.mean() for row in samples] if multi else samples[0])
     blocks = np.column_stack(columns)
-    if blocks.max() > cfg.max_mol_L:
-        raise ValueError("outside_declared_dilute_range")
     if set(cfg.products) & set(cfg.markers.values()) or any(
         net.species[k].sites for k in cfg.products
     ):
@@ -199,25 +204,28 @@ def _profile_transient(data):
 
     result = evaluate(blocks.mean(axis=0))
     result.update(
-        md_source=md.provenance(),
+        md_source=source,
         local_activity=cfg.model_dump(),
         selectivity_basis="molar_net_production_of_listed_products",
     )
-    info = {"status": "insufficient_evidence", "blocks": r.blocks}
+    n = len(blocks)
+    unit = "replica" if multi else "block"
+    independent = source["independent_replicas_ref"] if multi else cfg.independent_blocks_ref
+    info = {"status": "insufficient_evidence", unit + "s": n}
     result["uncertainty"] = info
-    if not cfg.independent_blocks_ref or r.blocks < 3 or np.any((blocks > 0).sum(axis=0) < 2):
-        info["reason"] = "need_independence_reference_three_blocks_two_occupied_per_marker"
+    if not independent or n < 3 or np.any((blocks > 0).sum(axis=0) < 2):
+        info["reason"] = f"need_independence_reference_three_{unit}s_two_occupied_per_marker"
         return result
-    estimates = [evaluate((blocks.sum(0) - row) / (r.blocks - 1)) for row in blocks]
+    estimates = [evaluate((blocks.sum(0) - row) / (n - 1)) for row in blocks]
 
     def sem(field):
         return {
-            k: float(np.std([x[field][k] for x in estimates]) * np.sqrt(r.blocks - 1))
+            k: float(np.std([x[field][k] for x in estimates]) * np.sqrt(n - 1))
             for k in cfg.products
         }
 
     info.update(
-        status="paired_delete_one_block",
+        status=f"paired_delete_one_{unit}",
         production_sem=sem("reservoir_production_per_site_s"),
         all_residuals_within_tolerance=all(
             x["residual_within_tolerance"] for x in [result, *estimates]
