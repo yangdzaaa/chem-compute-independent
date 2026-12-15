@@ -288,8 +288,11 @@ def _run_payload(payload: Any) -> Any:
         cpu_start = time.process_time()
         checkpoint = None
         if payload.get("checkpoint_dir"):
+            identity = candidate
+            if candidate.get("frame_sha256"):
+                identity = {"frame_sha256": candidate["frame_sha256"]}
             key = hashlib.sha256(
-                json.dumps([package_version, candidate], sort_keys=True).encode()
+                json.dumps([package_version, identity], sort_keys=True).encode()
             ).hexdigest()
             checkpoint = Path(payload["checkpoint_dir"]) / key
             if checkpoint.exists():
@@ -301,6 +304,7 @@ def _run_payload(payload: Any) -> Any:
                 records.append(
                     {
                         **previous,
+                        "candidate_id": candidate["candidate_id"],
                         "reused": True,
                         "original_wall_seconds": previous["wall_seconds"],
                         "calculator_evaluations": 0,
@@ -338,6 +342,11 @@ def _run_payload(payload: Any) -> Any:
                     else [read(path, index=-1)]
                 )
             atoms = frames[path][candidate.get("frame", -1)].copy()
+            if candidate.get("frame_sha256"):
+                from ase.io.jsonio import encode
+
+                if hashlib.sha256(encode(atoms).encode()).hexdigest() != candidate["frame_sha256"]:
+                    raise ValueError("source_frame_changed")
             if "positions" in candidate:
                 atoms.positions[:] = candidate["positions"]
         for key, value in (

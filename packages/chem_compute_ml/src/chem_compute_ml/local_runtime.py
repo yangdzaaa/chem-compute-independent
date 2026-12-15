@@ -321,10 +321,15 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
             indices=ids, normal=normal.tolist(), masses=frames[0].get_masses()[ids].tolist()
         )
     if arguments.get("checkpoint"):
+        if arguments.get("all_frames"):
+            from ase.io.jsonio import encode
+
+            for candidate, frame in zip(payload["candidates"], frames, strict=True):
+                candidate["frame_sha256"] = hashlib.sha256(encode(frame).encode()).hexdigest()
         key = hashlib.sha256(
             json.dumps(
                 [
-                    source_hash,
+                    "ase_frames_v1" if arguments.get("all_frames") else source_hash,
                     {
                         k: v
                         for k, v in payload.items()
