@@ -12,11 +12,19 @@ from .kinetic_handoff import eyring_pair
 EH = physical_constants["Hartree energy"][0]
 
 
+def _receipt(report):
+    if "result" in report:
+        if report.get("status") != "ok" or report.get("blockers"):
+            raise ValueError("molecular_analysis_blocked")
+        return report["result"]
+    return report
+
+
 def bind_thermal(data):
     """Transfer a verified conformer correction to an explicitly aligned electronic zero."""
     request = dict(data)
     binding = request.pop("molecular_thermal")
-    receipt = binding["report"]
+    receipt = _receipt(binding["report"])
     conditions = receipt["conditions"]
     name = binding["species"]
     row = request["species"][name]
@@ -65,7 +73,7 @@ def bind_thermal(data):
 
 
 def molecular_transient(data, *, validate_only=False):
-    report = data["molecular"]
+    report = _receipt(data["molecular"])
     c = report["conditions"]
     t = c["temperature_k"]
     if (
