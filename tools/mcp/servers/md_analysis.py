@@ -36,6 +36,8 @@ def tools() -> list[ToolSpec]:
             description="1D nonperiodic PMF from equilibrated samples. Supply ordered harmonic umbrella windows (k in kJ/mol/CV²) for binned WHAM or Metadynamics with rbias=V-c(t) in kJ/mol. Use consistent CV units.",
             input_schema=object_schema({
                 **refs,"edges":edges,"temperature_k":{"type":"number","exclusiveMinimum":0},
+                "blocks":{"type":"integer","minimum":2,"maximum":32,"description":"Equal contiguous blocks per series. SEM assumes independent blocks."},
+                "reference_bin":{"type":"integer","minimum":0,"description":"Required with blocks. Estimate SEM of each PMF difference to this zero-based bin."},
                 "windows":{"type":"array","items":object_schema({"center":{"type":"number"},"k":{"type":"number"},"samples":samples},required=["center","k","samples"])},
                 "metadynamics":object_schema({"samples":samples,"rbias_kj_mol":samples},required=["samples","rbias_kj_mol"]),
             },required=["edges","temperature_k"]),

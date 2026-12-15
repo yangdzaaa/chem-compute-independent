@@ -21,3 +21,22 @@ def test_meta():
     )
     assert result["pmf_kj_mol"] == [pytest.approx(2), 0, None]
     assert 1 < result["weight_ess"] < 2
+
+
+def test_pmf_uncertainty_uses_common_reference():
+    result = profile(
+        edges=[0, 1, 2, 3],
+        temperature_k=300,
+        blocks=2,
+        reference_bin=0,
+        metadynamics=dict(samples=[0.5, 1.5, 0.5, 1.5], rbias_kj_mol=[1, 3, 3, 1]),
+    )
+    assert result["relative_sem_kj_mol"] == [0, pytest.approx(2), None]
+    with pytest.raises(ValueError, match="reference"):
+        profile(
+            edges=[0, 1, 2],
+            temperature_k=300,
+            blocks=2,
+            reference_bin=0,
+            metadynamics=dict(samples=[0.5, 1.5], rbias_kj_mol=[1, 3]),
+        )

@@ -45,7 +45,7 @@ def _wham(windows, e, rt):
     raise ValueError("WHAM did not converge within 5000 iterations")
 
 
-def profile(edges, temperature_k, windows=None, metadynamics=None):
+def profile(edges, temperature_k, windows=None, metadynamics=None, blocks=None, reference_bin=None):
     e = np.asarray(edges, float)
     if (
         e.ndim != 1
@@ -73,6 +73,41 @@ def profile(edges, temperature_k, windows=None, metadynamics=None):
         )
     f = -rt * (logp - np.log(np.diff(e)))
     f -= np.min(f)
+    if blocks is not None or reference_bin is not None:
+        if (
+            type(blocks) is not int
+            or not 2 <= blocks <= 32
+            or type(reference_bin) is not int
+            or not 0 <= reference_bin < len(f)
+        ):
+            raise ValueError("provide 2-32 blocks and a common zero-based reference bin")
+
+        def part(row, i):
+            size, rem = divmod(len(row["samples"]), blocks)
+            if not size or rem:
+                raise ValueError("require complete equal blocks for each series")
+            return {
+                k: v[i * size : (i + 1) * size] if k in ("samples", "rbias_kj_mol") else v
+                for k, v in row.items()
+            }
+
+        estimates = []
+        for i in range(blocks):
+            options = (
+                dict(windows=[part(w, i) for w in windows])
+                if windows is not None
+                else dict(metadynamics=part(metadynamics, i))
+            )
+            pmf = np.asarray(profile(edges, temperature_k, **options)["pmf_kj_mol"], float)
+            if not np.isfinite(pmf[reference_bin]):
+                raise ValueError("reference bin missing from a block")
+            estimates.append(pmf - pmf[reference_bin])
+        sem = np.std(estimates, axis=0, ddof=1) / np.sqrt(blocks)
+        details.update(
+            blocks=blocks,
+            reference_bin=reference_bin,
+            relative_sem_kj_mol=[float(v) if np.isfinite(v) else None for v in sem],
+        )
     return dict(
         **details,
         edges=e.tolist(),

@@ -199,6 +199,9 @@ def analyze_frames(
             rmsf_nm=np.sqrt(fitted.var(axis=0).sum(axis=1)).tolist(),
         )
     if hbonds:
+        import networkx as nx
+
+        contacts = {}
         result["hydrogen_bonds"] = []
         for donor, h, acceptor in map(indices, hbonds["triples"]):
             dh = _mic(x[:, donor] - x[:, h], box)
@@ -211,9 +214,23 @@ def analyze_frames(
                 np.linalg.norm(_mic(x[:, donor] - x[:, acceptor], box), axis=1)
                 <= hbonds["max_da_nm"]
             )
+            edge = tuple(sorted((donor, acceptor)))
+            contacts[edge] = contacts.get(edge, False) | present
             result["hydrogen_bonds"].append(
                 dict(donor=donor, hydrogen=h, acceptor=acceptor, occupancy=float(present.mean()))
             )
+        largest = []
+        edge_counts = []
+        for i in range(n):
+            graph = nx.Graph()
+            graph.add_edges_from(edge for edge, mask in contacts.items() if mask[i])
+            largest.append(max(map(len, nx.connected_components(graph)), default=0))
+            edge_counts.append(graph.number_of_edges())
+        result["hydrogen_network"] = dict(
+            largest_component=largest,
+            edges_per_frame=edge_counts,
+            definition="Undirected donor-acceptor atom graph over supplied triples; excludes isolated atoms",
+        )
     if extract:
         if any(not 0 <= i < n for i in extract) or len(extract) * x.shape[1] > 50000:
             raise ValueError("invalid frame index or extract exceeds 50000 atom positions")

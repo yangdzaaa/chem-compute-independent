@@ -43,6 +43,7 @@ def test_alignment_snapshots_and_network():
     )
     assert max(result["aligned"]["rmsf_nm"]) < 1e-10
     assert result["hydrogen_bonds"][0]["occupancy"] == 1
+    assert result["hydrogen_network"]["largest_component"] == [2] * 4
     assert result["snapshots"][0]["time_ps"] == 2
 
 
