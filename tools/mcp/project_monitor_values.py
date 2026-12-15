@@ -117,15 +117,20 @@ def _json_bytes(value: object) -> bytes:
     return (json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
 
 
+def _worker_interrupted(state: JsonDict) -> bool:
+    error = str(state.get("error") or "")
+    return error == "worker_exited_without_terminal_receipt" or error.startswith("worker_crash:")
+
+
 def _recoverable_monitor(state: JsonDict) -> bool:
     return state.get("status") in RECOVERY_ACTIVE_STATES or (
-        state.get("status") == "failed" and state.get("error") == "worker_exited_without_terminal_receipt"
+        state.get("status") == "failed" and _worker_interrupted(state)
     )
 
 
 def _recovering_status(state: JsonDict) -> str:
     status = str(state.pop("interrupted_monitor_status", None) or state["status"])
-    if state.get("error") == "worker_exited_without_terminal_receipt":
+    if _worker_interrupted(state):
         state.pop("error")
         state.pop("calculation_status", None)
     return status if status in {"delivery_pending", "stop_requested"} else "starting"

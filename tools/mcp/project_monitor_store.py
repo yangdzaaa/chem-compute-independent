@@ -172,6 +172,17 @@ def _append_event(
         existing = _load_events(directory, limit=10000)
         dedupe_key = event["dedupe_key"]
         previous = next((item for item in existing if item.get("dedupe_key") == dedupe_key), None)
+        details = event.get("details") or {}
+        # After a disconnect, accounting can confirm the same terminal job
+        # without scontrol's allocation timestamp. Reuse its notification and
+        # immutable snapshot, while retaining distinct known restart epochs.
+        if (not previous and event.get("event_type") == "terminal"
+                and details.get("detail_source") == "sacct" and not details.get("allocation_epoch")):
+            previous = next((
+                item for item in reversed(existing) if item.get("event_type") == "terminal"
+                and all((item.get("details") or {}).get(key) == details.get(key)
+                        for key in ("job_id", "scheduler_state"))
+            ), None)
         notification = event.pop("notification", None)
         previous_notification = (previous or {}).get("notification") or {}
         if previous:

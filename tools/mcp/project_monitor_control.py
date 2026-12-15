@@ -29,7 +29,13 @@ from project_monitor_store import (
     _stored_json,
     _suppressed_event_count,
 )
-from project_monitor_values import _json_bytes, _recoverable_monitor, _recovering_status, _utc_now
+from project_monitor_values import (
+    _json_bytes,
+    _parse_utc_timestamp,
+    _recoverable_monitor,
+    _recovering_status,
+    _utc_now,
+)
 
 
 def _update_monitor(directory: Path, arguments: JsonDict) -> JsonDict:
@@ -161,11 +167,26 @@ def background_monitor_control(arguments: JsonDict) -> JsonDict:
             return {"status": "recovered", "monitor_id": monitor_id, "pid": pid, "can_promote_to_success": False}
     if action == "status":
         _refresh_notification_delivery(directory, state)
+        heartbeat = _stored_json(directory / "heartbeat.json") or {}
+        process = _stored_json(directory / "process.json") or {}
+        stamp = _parse_utc_timestamp(heartbeat.get("heartbeat_at"))
+        evidence = {"status": "unknown"}
+        if (stamp and heartbeat.get("monitor_id") == monitor_id and process.get("pid")
+                and heartbeat.get("pid") == process["pid"]):
+            # Use the worker's poll interval and snapshot timeout as the
+            # observation window. An overdue heartbeat is not proof of exit.
+            age = (datetime.now(UTC) - stamp).total_seconds()
+            poll = int(state["settings"]["poll_seconds"])
+            window = poll + min(300, max(30, poll))
+            evidence = {"status": "overdue" if age > window else "recent" if age >= 0 else "unknown",
+                        "age_seconds": age, "expected_within_seconds": window,
+                        "heartbeat_at": heartbeat["heartbeat_at"], "pid": heartbeat["pid"]}
         state["suppressed_event_count"] = _suppressed_event_count(directory)
         state["effective_notification_profile"] = state["settings"].get("effective_notification_profile", "legacy")
         return {
             "status": "ok",
             "monitor": state,
+            "worker_heartbeat": evidence,
             "recent_events": _load_events(directory, limit=10),
             "recent_wakeups": _load_wakeup_receipts(directory)[-10:],
             "latest_snapshot_ref": "chem-monitor://" + monitor_id + "/latest",

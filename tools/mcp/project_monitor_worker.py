@@ -295,7 +295,8 @@ def run_worker(directory: Path) -> None:
                 "handled": False,
             }
             _append_event(directory, event, latest_snapshot)
-            state.update(status="failed", error=error, last_event_id=event["event_id"], updated_at=_utc_now())
+            state.update(interrupted_monitor_status=state["status"], calculation_status="unknown",
+                         status="failed", error=error, last_event_id=event["event_id"], updated_at=_utc_now())
             wakeup = _dispatch_pending_wakeups(directory, state)
             if wakeup is not None:
                 state["last_wakeup"] = wakeup

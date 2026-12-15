@@ -1424,6 +1424,88 @@ def test_slurm_terminal_cache_clears_on_missing_lookup_and_requeue_epoch(
     assert terminal_events[-1]["details"]["scheduler_state"] == "COMPLETED"
 
 
+def test_monitor_overdue_heartbeat_is_not_worker_or_engine_exit(monitor_context, monkeypatch):
+    import project_monitor_process
+
+    project, evidence = monitor_context
+    directory = evidence / "background-monitors" / "monitor.test"
+    directory.mkdir(parents=True)
+    state = monitor_state()
+    background._atomic_json(directory / "state.json", state)
+    background._atomic_json(directory / "process.json", {"pid": 4242})
+    background._atomic_json(directory / "heartbeat.json", {
+        "pid": 4242, "monitor_id": "monitor.test",
+        "heartbeat_at": (datetime.now(UTC) - timedelta(minutes=5)).isoformat(),
+    })
+    monkeypatch.setattr(project_monitor_process, "_worker_is_alive", lambda _: True)
+    result = background.background_monitor_control({
+        "project_root": str(project), "action": "status", "monitor_id": "monitor.test",
+    })
+    assert result["worker_heartbeat"]["status"] == "overdue"
+    assert result["monitor"]["status"] == "monitoring"
+    assert not result["recent_events"]
+
+
+def test_worker_exception_receipt_can_resume_same_monitor(monitor_context, monkeypatch):
+    import project_monitor_control
+    import project_monitor_worker
+
+    project, evidence = monitor_context
+    directory = evidence / "background-monitors" / "monitor.test"
+    directory.mkdir(parents=True)
+    state = {**monitor_state(), "source_sha256": project_monitor_worker._source_fingerprint()}
+    background._atomic_json(directory / "state.json", state)
+
+    def crash(*args):
+        raise RuntimeError("injected worker exception")
+
+    monkeypatch.setattr(project_monitor_worker, "monitor_tick", crash)
+    with pytest.raises(RuntimeError, match="injected worker exception"):
+        project_monitor_worker.run_worker(directory)
+    failed = background._read_state(directory)
+    assert failed["error"] == "worker_crash:RuntimeError"
+    assert failed["calculation_status"] == "unknown"
+    monkeypatch.setattr(project_monitor_control, "_worker_is_alive", lambda _: False)
+    monkeypatch.setattr(project_monitor_control, "_spawn_worker", lambda _: 12345)
+    result = background.background_monitor_control({
+        "project_root": str(project), "action": "recover", "monitor_id": "monitor.test",
+    })
+    assert result["status"] == "recovered"
+    restored = background._read_state(directory)
+    assert restored["settings"] == state["settings"]
+    assert restored["status"] == "starting" and "error" not in restored
+
+
+def test_terminal_accounting_replay_after_disconnect_does_not_renotify(monitor_context):
+    project, evidence = monitor_context
+    directory = evidence / "background-monitors" / "monitor.test"
+    directory.mkdir(parents=True)
+    state = monitor_state()
+    state["settings"]["job_ids"].append("41545")
+    first = snapshot(job_state="COMPLETED")
+    first["jobs"]["lookup_by_job"]["41544"].update(StartTime="2026-10-01T01:00:00", detail_source="scontrol")
+    background.monitor_tick(directory, state, lambda _: first)
+    background._atomic_json(directory / "state.json", state)
+    event = next(item for item in background._load_events(directory) if item["event_type"] == "terminal")
+    background.background_monitor_control({
+        "action": "acknowledge", "project_root": str(project),
+        "monitor_id": "monitor.test", "event_ids": [event["event_id"]],
+    })
+
+    def disconnected(_):
+        raise ConnectionError
+
+    background.monitor_tick(directory, state, disconnected)
+    assert state["terminal_jobs"] == {}
+    accounting = snapshot(job_state="COMPLETED")
+    accounting["jobs"]["lookup_by_job"]["41544"]["detail_source"] = "sacct"
+    background.monitor_tick(directory, state, lambda _: accounting)
+    events = [item for item in background._load_events(directory) if item["event_type"] == "terminal"]
+    assert len(events) == 1 and events[0]["handled"]
+    assert state["terminal_jobs"] == {"41544": "COMPLETED"}
+    assert state["status"] != "completed"
+
+
 def test_multiple_jobs_must_all_be_terminal_before_monitor_completes(tmp_path: Path):
     directory = tmp_path / "monitor"
     directory.mkdir()

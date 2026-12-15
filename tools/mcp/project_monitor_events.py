@@ -292,6 +292,7 @@ def _scheduler_events(state, snapshot, summary, queue, status, add):
             if (
                 isinstance(record, dict)
                 and record.get("detail_source") == "sacct"
+                and not (record.get("allocation_epoch") or record.get("StartTime"))
                 and (state.get("terminal_jobs") or {}).get(job_id) == scheduler_state
             ):
                 continue
@@ -311,6 +312,7 @@ def _scheduler_events(state, snapshot, summary, queue, status, add):
                 {
                     "job_id": job_id,
                     "scheduler_state": scheduler_state,
+                    "detail_source": record.get("detail_source"),
                     "allocation_epoch": (record.get("allocation_epoch") or record.get("StartTime")) if isinstance(record, dict) else None,
                     "exit_code": record.get("ExitCode") if isinstance(record, dict) else None,
                     "scientific_success": False,
