@@ -126,6 +126,8 @@ def test_molecular_batch(application, engine):
     result = service.execute(args)["result"]
     assert result["status"] == "complete", result["conformers"]
     assert result["parse_count"] == 6
+    assert result["ensembles"]["reactant"]["relative_partition"] == pytest.approx(4)
+    assert result["ensembles"]["reactant"]["missing_weight_upper"] == 0
     if engine == "gaussian":
         import copy
 
@@ -268,6 +270,12 @@ def test_solution_ensemble_reduction(application, engine):
     assert service.execute(args)["result"]["reactions"][0][
         "reduction_potential_v"
     ] == pytest.approx(0.3)
+    reduced = p["species"]["reactant-reduced"]
+    reduced["conformers"].append({"path": "missing.out", "degeneracy": 2, "lower_bound_kj_mol": 0})
+    result = service.execute(args)["result"]
+    assert result["ensembles"]["reactant-reduced"]["missing_weight_upper"] == pytest.approx(2 / 3)
+    assert result["reactions"][0]["status"] == "partial"
+    reduced["conformers"].pop()
     ref = dict(
         label="synthetic",
         source="analytic fixture",

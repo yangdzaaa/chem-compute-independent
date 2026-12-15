@@ -358,7 +358,17 @@ def molecular_sheets(book, document):
     )
     table(
         "Ensembles",
-        ["species", "status", "used", "requested", "g_hartree"],
+        [
+            "species",
+            "status",
+            "used",
+            "requested",
+            "g_hartree",
+            "minimum_hartree",
+            "relative_partition",
+            "missing_weight_upper",
+            "free_energy_bias_upper_kj_mol",
+        ],
         ({"species": key, **row} for key, row in document["ensembles"].items()),
     )
     rows = document["conformers"]
@@ -379,6 +389,10 @@ def molecular_sheets(book, document):
             "qh_shift_hartree",
             "bsse_hartree",
             "imaginary_cm1",
+            "lower_bound_kj_mol",
+            "smiles",
+            "atom_map",
+            "optimized_id",
             "energy_scope",
             "layer_model",
             "single_point",
