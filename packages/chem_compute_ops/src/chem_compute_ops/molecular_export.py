@@ -65,6 +65,7 @@ def molecular_sheets(book, document):
                 "reason",
                 "sha256",
                 "reader",
+                "manifest_sha256",
             ],
             document["rows"],
         )
@@ -81,6 +82,9 @@ def molecular_sheets(book, document):
                 "imaginary_count",
                 "scan_energy_count",
                 "scan_point",
+                "scan_failure",
+                "scan_expected",
+                "scan_completed_count",
                 "irc_forward_point",
                 "irc_reverse_point",
                 "irc_point",

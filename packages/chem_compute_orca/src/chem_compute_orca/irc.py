@@ -5,10 +5,11 @@ import re
 
 from ase.data import atomic_numbers
 
-from .results import printed_vibrations
+from .results import printed_vibrations, without_credits
 
 
 def endpoint_record(segment, role):
+    segment = without_credits(segment)
     if not re.search(r"\*+\s*ORCA TERMINATED NORMALLY\s*\*+", segment) or re.search(
         r"error termination|NOT CONVERGED|QMMM|QM/MM", segment, re.I
     ):

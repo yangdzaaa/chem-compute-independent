@@ -184,6 +184,8 @@ def snapshot(files, cache, reader, version, spec, refresh):
                     raise ValueError("text_output_required")
                 stop = size
                 if selected is None or selected == p["segment"]:
+                    if p.get("scan_failure"):
+                        raise ValueError("optimization_or_scan_failed")
                     if pending.strip():
                         raise ValueError("partial_line_pending")
                     if p["termination"] != "normal":

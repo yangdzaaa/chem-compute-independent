@@ -43,6 +43,8 @@ def advance(state, raw):
         geometry.consume(line)
         lower = line.strip().lower()
         scan._scan_line(lower)
+        if lower.startswith(("optimization stopped","number of steps exceeded")):
+            p["scan_failure"] = line.strip()[:180]
         if "SCF Done:" in line:
             if p["termination"] == "normal":
                 p.update(termination="error", reason="ambiguous_restart_after_termination")
@@ -79,6 +81,8 @@ def advance(state, raw):
         correlated_total_hartree=electronic.energies,
         scan_energy_count=scan.result()["scan_energy_count"],
         scan_point=scan._point,
+        scan_expected=scan._expected,
+        scan_completed_count=len(scan._completed),
     )
     state.update(
         offset=offset,

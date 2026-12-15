@@ -134,8 +134,11 @@ class ProjectAnalysisService:
             engine = request["engine"]
             version, reader = self.readers[engine]
 
+            snapshots = {}
             def read(spec, role):
-                raw, digest = self._source(spec["path"])
+                if spec["path"] not in snapshots:
+                    snapshots[spec["path"]] = self._source(spec["path"])
+                raw, digest = snapshots[spec["path"]]
                 record = reader(spec["path"], raw, segment_index=spec.get("segment_index"), irc_role=role)
                 return {**record, "path": spec["path"], "sha256": digest, "reader": version}
 
