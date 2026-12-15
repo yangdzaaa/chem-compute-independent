@@ -69,6 +69,8 @@ class DescriptorMatrix(_Record):
 
 
 class MatrixRegression(_Record):
+    select_k: int | None = Field(default=None, ge=1)
+    permutation_repeats: int = Field(default=0, ge=0, le=100)
     additional_batches: list[dict] = Field(default_factory=list)
     dataset: dict | None = None
     export_model: bool = False
@@ -79,7 +81,7 @@ class MatrixRegression(_Record):
     seed: int
     trees: int = 64
     folds: int | None = None
-    leave_out_by: Literal["element", "material_class"] | None = None
+    leave_out_by: Literal["element", "material_class", "parent_id"] | None = None
     coverage: float | None = None
 
 
