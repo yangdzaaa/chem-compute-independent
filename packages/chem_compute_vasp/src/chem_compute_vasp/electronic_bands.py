@@ -144,6 +144,13 @@ def preview(run, request):
         "target": target,
         "blockers": limits,
         "requires_matching_chgcar": target == "bands",
+        "required_artifacts": ["POSCAR", "INCAR", "KPOINTS"]
+        + (["CHGCAR"] if target == "bands" else []),
+        "parent_parameters": {
+            k: params.get(k)
+            for k in ("ISPIN", "LSORBIT", "LNONCOLLINEAR", "NELECT", "ENMAX", "LDAU", "LMAXMIX")
+        },
+        "write_policy": "preview_only_existing_directory_unchanged",
         "inputs": None
         if limits
         else {
