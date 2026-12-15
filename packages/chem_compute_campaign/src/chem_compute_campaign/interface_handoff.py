@@ -1,5 +1,7 @@
 """Select a complete periodic snapshot from an equilibrated interface sample."""
 
+import hashlib
+import re
 from collections import Counter
 from io import StringIO
 from typing import Annotated, Literal
@@ -22,6 +24,43 @@ class Frame(BaseModel):
     cell: list[Vector] = Field(min_length=3, max_length=3)
 
 
+class SinglePoint(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    input_sha256: str
+    exit_code: int
+    stdout: str
+    stderr: str
+
+    def parse(self, name, files):
+        if self.exit_code or name not in files:
+            raise ValueError(f"failed_or_unrequested_single_point:{name}")
+        fragment = files[name]
+        digest = hashlib.sha256(fragment["xyz"].encode()).hexdigest()
+        command = " ".join([name, "input.xyz", *fragment["args"], "--sp"])
+        if (
+            digest != self.input_sha256
+            or len(re.findall(r"(?:^|[/ ])" + re.escape(command) + r"[ \t]*$", self.stdout, re.M))
+            != 1
+        ):
+            raise ValueError(f"single_point_input_mismatch:{name}")
+        if name == "xtb":
+            complete = (
+                "normal termination of xtb" in self.stderr
+                and "convergence criteria satisfied after" in self.stdout
+            )
+        else:
+            complete = self.stdout.rstrip().endswith("CREST terminated normally.")
+        energies = re.findall(r"^[ \t|]*TOTAL ENERGY[ \t]+(\S+)[ \t]+Eh[ \t|]*$", self.stdout, re.M)
+        if not complete or len(energies) != 1 or not np.isfinite(float(energies[0])):
+            raise ValueError(f"incomplete_or_ambiguous_single_point:{name}")
+        return {
+            "input_sha256": digest,
+            "energy_eh": float(energies[0]),
+            "stdout_sha256": hashlib.sha256(self.stdout.encode()).hexdigest(),
+            "scientific_qualification": False,
+        }
+
+
 class InterfaceSample(BaseModel):
     model_config = ConfigDict(
         strict=True, extra="forbid", allow_inf_nan=False, str_strip_whitespace=True
@@ -42,6 +81,7 @@ class InterfaceSample(BaseModel):
     )
     charge: int | None = None
     spin: int | None = Field(default=None, ge=0)
+    single_points: dict[Literal["xtb", "crest"], SinglePoint] = Field(default_factory=dict)
 
 
 def _fragments(sample, atoms, index):
@@ -162,8 +202,10 @@ def select_snapshot(data):
     time, atoms, contacts = representatives[mode]
     output = StringIO()
     write(output, atoms, format="vasp", sort=False)
+    files = _fragments(sample, atoms, index)
     return {
-        **sample.model_dump(exclude={"frames"}),
+        **sample.model_dump(exclude={"frames", "single_points"}),
+        "single_points": {name: r.parse(name, files) for name, r in sample.single_points.items()},
         "type": sample.target,
         "time_ps": time,
         "particle_ids": ids,
@@ -177,7 +219,7 @@ def select_snapshot(data):
         if joint
         else "first_frame_of_most_frequent_count",
         "geometry_only": True,
-        "fragments": _fragments(sample, atoms, index),
+        "fragments": files,
         "poscar": output.getvalue(),
         "poscar_unit": "angstrom",
         "requires": [

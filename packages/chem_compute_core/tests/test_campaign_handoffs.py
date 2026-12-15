@@ -230,6 +230,29 @@ def test_molecular_exports(interface):
     assert plan(dict(data, spin=1))["status"] == "BLOCK"
 
 
+def test_native_receipt(interface):
+    import hashlib
+
+    data = dict(interface, exports=["xtb"], charge=0, spin=0, target="dft", pbc=[False] * 3)
+    blob = plan(data)["required_followups"][0]["fragments"]["xtb"]["xyz"]
+    receipt = dict(
+        input_sha256=hashlib.sha256(blob.encode()).hexdigest(),
+        exit_code=0,
+        stdout="program call : xtb input.xyz --chrg 0 --uhf 0 --sp\n*** convergence criteria satisfied after 3 iterations ***\n| TOTAL ENERGY -1.0 Eh |",
+        stderr="normal termination of xtb",
+    )
+    data["single_points"] = {"xtb": receipt}
+    assert plan(data)["required_followups"][0]["single_points"]["xtb"]["energy_eh"] == -1.0
+    for change in [
+        dict(stderr=""),
+        dict(input_sha256="0" * 64),
+        dict(exit_code=1),
+        dict(stdout=receipt["stdout"] * 2),
+        dict(stdout=receipt["stdout"].replace("uhf 0", "uhf 2")),
+    ]:
+        assert plan(dict(data, single_points={"xtb": dict(receipt, **change)}))["status"] == "BLOCK"
+
+
 def test_bad_connectivity(kinetics):
     kinetics["steps"][0]["verified_endpoints"] = ["B", "C"]
     assert plan(kinetics, "microkinetics")["status"] == "BLOCK"

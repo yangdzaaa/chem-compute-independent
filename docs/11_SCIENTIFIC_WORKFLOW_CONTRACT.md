@@ -25,6 +25,11 @@ See the executable [request examples](../packages/chem_compute_core/tests/test_c
   Optional `exports` include cp2k SUBSYS, qe geometry cards (ibrav=0), plumed
   distances, or isolated xtb, crest and pyscf inputs with explicit `charge` and
   `spin` (2S). Supply all method settings separately.
+  For local single points use the exported XYZ as `input.xyz`, followed by
+  the returned args and `--sp`. Pass `single_points` keyed by xtb or crest
+  with input_sha256, exit_code, stdout and stderr. The parser checks the
+  supplied digest against the selected geometry and reports total energy in
+  Hartree. This does not establish thermochemistry or conformer convergence.
 * For `microkinetics`, pass a `chem_compute_project_free_energy` result as
   `free_energy`. Include trajectory and balance checks, evidence references,
   `site`, `charge`, `reference_state` and `imaginary_modes` in the upstream states.
