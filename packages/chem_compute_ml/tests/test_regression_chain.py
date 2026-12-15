@@ -232,6 +232,9 @@ def test_screen_chain(call):
         assert screen["independent_groups"] == 3
     req["compact"] = True
     summary = call(req)["receipt"]
+    assert summary["input_links_sha256"] == result["input_links_sha256"]
+    assert "input_links" not in summary and "domain" not in summary
+    assert summary["domain_summary"]["outside_count"] == 6
     assert summary["screens"] == result["screens"] and "predictions" not in summary
     for field, value in [
         ("parent_id", "s0"),

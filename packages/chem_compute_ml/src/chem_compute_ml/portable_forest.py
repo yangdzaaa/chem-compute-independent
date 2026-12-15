@@ -289,6 +289,7 @@ def predict(raw):
             )
             for s, v in zip(provenance, values, strict=True)
         ]
+        result["input_links_sha256"] = digest(result["input_links"])
     if request.grid_rows:
         result["grid_sensitivity"] = [
             dict(
@@ -347,6 +348,14 @@ def predict(raw):
         )
     if request.compact:
         result.update(count=len(predictions), prediction_sha256=digest(predictions))
+        result.pop("input_links", None)
+        if "domain" in result:
+            domain = result.pop("domain")
+            result["domain_summary"] = dict(
+                outside_count=sum(bool(item["outside_features"]) for item in domain),
+                seen_count=sum(item["seen_id"] for item in domain),
+                sha256=digest(domain),
+            )
         if request.screen:
             result.pop("predictions")
     return result
