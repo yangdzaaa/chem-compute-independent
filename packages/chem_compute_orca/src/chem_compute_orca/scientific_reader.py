@@ -14,7 +14,7 @@ from chem_compute_orca.results import (
     printed_vibrations,
 )
 
-VERSION = "orca.scientific-reader.v4"
+VERSION = "orca.scientific-reader.v5"
 
 
 def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, irc_role=None, fragment_energy=False, summary_level=None) -> dict[str, Any]:
@@ -43,7 +43,9 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
         if summary_level!="FINAL" and summary_level not in route.upper().split():
             raise ValueError("orca_method_not_confirmed")
         energy=single_point_reference(segment)["complex_energy_hartree"]
-        return {"energy_hartree":energy,"segment":source["segment_index"],"route":route,"printed_electronic":printed_electronic(segment)}
+        tags = set(re.findall(r"(?m)^[ \t]*(?:\|[ \t]*\d+>[ \t]*)?#[ \t]*([a-f0-9]{64})[ \t\r]*$", segment))
+        return {"echoed_candidate_id": tags.pop() if len(tags) == 1 else None,
+                "energy_hartree":energy,"segment":source["segment_index"],"route":route,"printed_electronic":printed_electronic(segment)}
     if fragment_energy:
         from .results import single_point_reference
 

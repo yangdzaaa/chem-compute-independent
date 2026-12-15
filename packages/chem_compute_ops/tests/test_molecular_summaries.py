@@ -61,3 +61,11 @@ def test_batch_cache_failure_and_replacement(application):
     assert rows()[0]["status"] == "blocked"
     path.write_text(LOG.replace("-1.075", "-1.080"))
     assert rows()[0]["energy_hartree"] == -1.08
+    tag = "a" * 64
+    req["parameters"]["sources"] = [dict(s, candidate_id=tag) for s in (a, b)]
+    assert all(r["status"] == "blocked" for r in rows())
+    path.write_text(tag + "\n" + LOG)
+    (root / "b.out").write_text(OUT.replace("FINAL", f" | 2> # {tag}\nFINAL"))
+    assert all(r["status"] == "available" for r in rows())
+    req["parameters"]["sources"][0]["candidate_id"] = "b" * 64
+    assert rows()[0]["status"] == "blocked"

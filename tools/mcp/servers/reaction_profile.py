@@ -349,6 +349,10 @@ def normalize_nodes(raw_nodes: list[object]) -> list[JsonDict]:
                 source = "counterpoise_corrected"
             if energy is None or raw.get("scientific_gate_status") == "BLOCK":
                 source = "unresolved"
+        elif totals := (parsed.get("printed_electronic") or {}).get("correlated_total_hartree"):
+            level = raw.get("level")
+            energy = totals.get(level)
+            source = level if energy is not None else "unresolved"
         elif energy is None:
             energy = raw.get("energy_hartree")
         nodes.append(

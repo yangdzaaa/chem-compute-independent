@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import logging
+import re
 from pathlib import Path
 from typing import Any
 
@@ -11,7 +12,7 @@ from chem_compute_core.molecular_analysis import scientific_json
 
 from chem_compute_gaussian.toolkit import parse_gaussian_text
 
-VERSION = "gaussian.scientific-reader.v3"
+VERSION = "gaussian.scientific-reader.v4"
 
 
 def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, irc_role=None, fragment_energy=False,summary_level=None) -> dict[str, Any]:
@@ -50,7 +51,9 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
             energies={**energies,"SCF":parsed.get("last_scf_energy_hartree")}
         if energies.get(summary_level) is None:
             raise ValueError("requested_gaussian_total_unavailable")
-        return {"energy_hartree":energies[summary_level],"segment":selected,"printed_electronic":electronic,
+        tags = set(re.findall(r"(?m)^[ \t]*([a-f0-9]{64})[ \t\r]*$", segment))
+        return {"echoed_candidate_id": tags.pop() if len(tags) == 1 else None,
+                "energy_hartree":energies[summary_level],"segment":selected,"printed_electronic":electronic,
                 "optimization_converged":parsed["optimization_completed"],"imaginary_count":parsed["imaginary_frequency_count"]}
     if fragment_energy:
         if parser is not Gaussian or not parsed["normal_termination"] or parsed["error_termination"]:

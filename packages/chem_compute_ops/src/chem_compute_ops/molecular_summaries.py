@@ -41,6 +41,10 @@ def summaries(service, request):
                     path, raw, segment_index=spec.get("segment_index"), summary_level=spec["level"]
                 )
                 ProjectFieldStore._write_cache(target, result)
+            if "candidate_id" in spec and (
+                not spec["candidate_id"] or spec["candidate_id"] != result.get("echoed_candidate_id")
+            ):
+                raise ValueError("candidate_title_missing_or_mismatched")
             row.update(result, parser_reused=reused, status="available")
         except (OSError, KeyError, ValueError, TypeError, IndexError, OverflowError) as exc:
             row.update(status="blocked", reason=str(exc))
