@@ -50,7 +50,7 @@ def dos_schema():
             },
             "orbital": {
                 "type": "string",
-                "description": "total, s/p/d/f or pymatgen orbital name such as px, dz2, dx2",
+                "description": "total, ldos (all available on-site projectors), s/p/d/f or pymatgen orbital name such as px, dz2, dx2",
             },
         },
         ["site", "orbital"],
@@ -67,6 +67,10 @@ def dos_schema():
             },
             "near_fermi_ev": {"type": "number", "exclusiveMinimum": 0},
             "curves": {"type": "boolean"},
+            "feature_matrix": {
+                "type": "boolean",
+                "description": "Export ordered sample-by-feature JSON with nulls and explicit column identities.",
+            },
         },
         ["samples", "selections", "window_ev", "near_fermi_ev"],
     )
@@ -512,8 +516,11 @@ def sumo_band_dos_render(arguments: JsonDict) -> JsonDict:
         from chem_compute_vasp.electronic_descriptors import dos_batch
 
         if not arguments.get("parse_only"):
-            return {"status":"blocked","reason":"parse_only_required"}
-        return dos_batch(workdir,arguments["dos_batch"])
+            return {"status": "blocked", "reason": "parse_only_required"}
+        try:
+            return dos_batch(workdir, arguments["dos_batch"])
+        except ValueError as exc:
+            return {"status": "blocked", "reason": str(exc)}
     run_result = None
     if not bool(arguments.get("parse_only")):
         run_result = electronic_run_tool(

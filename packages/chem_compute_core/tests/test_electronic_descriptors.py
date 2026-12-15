@@ -59,6 +59,19 @@ def test_descriptor_batch(tmp_path, monkeypatch):
     assert rows[4]["states"] == pytest.approx(4)
     assert rows[-1]["center_ev"] is None
     assert rows[-1]["missing"]
+    batch = args["dos_batch"]
+    batch.update(curves=True, feature_matrix=True)
+    batch["selections"].append({"site": "metal", "atoms": [1], "orbital": "ldos"})
+    result = spec.handler(args)
+    assert result["rows"][-1]["density_states_per_ev"] == [15] * 3
+    matrix = result["feature_matrix"]
+    assert matrix["samples"] == ["A", "B"]
+    assert all(v is None for v in matrix["values"][1])
+    assert matrix["values"][0][0] == pytest.approx(10)
+    batch["window_ev"] = [-2, 1]
+    assert "window_outside_grid" in spec.handler(args)["rows"][0]["missing"]
+    batch["window_ev"] = [2, 1]
+    assert spec.handler(args)["status"] == "blocked"
 
 
 def observe(tmp_path, name, content, **options):

@@ -65,7 +65,8 @@ def projected(run, selection, spin):
         channels = [
             v
             for k, v in run.pdos[i - 1].items()
-            if k.name == orbital
+            if orbital == "ldos"
+            or k.name == orbital
             or getattr(getattr(k, "orbital_type", None), "name", None) == orbital
         ]
         if not channels or any(spin not in v for v in channels):
@@ -305,6 +306,26 @@ def observation(root, options, *, bands):
     return {"status": "ok", "scientifically_qualified": False, **options, **result}
 
 
+def feature_matrix(samples, rows, selections):
+    """Keep missing samples and spin channels aligned without imputation."""
+    metrics = ("states", "center_ev", "width_ev", "near_fermi_states")
+    lookup = {(r["id"], r["site"], r["orbital"], r["spin"]): r for r in rows}
+    spins = [s for s in ("unpolarized", "up", "down", "sum") if any(r["spin"] == s for r in rows)]
+    columns = [
+        (sel["site"], sel["orbital"], s, m) for sel in selections for s in spins for m in metrics
+    ]
+    return {
+        "samples": [item["id"] for item in samples],
+        "columns": [dict(site=a, orbital=b, spin=c, metric=d) for a, b, c, d in columns],
+        "values": [
+            [lookup.get((item["id"], a, b, c), {}).get(d) for a, b, c, d in columns]
+            for item in samples
+        ],
+        "imputed": False,
+        "method_compatibility_verified": False,
+    }
+
+
 def dos_batch(root: Path, options: dict) -> dict[str, Any]:
     lo, hi = options["window_ev"]
     radius = options["near_fermi_ev"]
@@ -329,7 +350,7 @@ def dos_batch(root: Path, options: dict) -> dict[str, Any]:
         sources.append(info)
         rows.extend(records)
     partial = errors or any(r["missing"] for r in rows)
-    return {
+    result = {
         "schema_version": "vasp.dos.descriptors.v1",
         "status": "blocked" if not any(r["spin"] for r in rows) else "partial" if partial else "ok",
         "reference": "E-E_F per sample",
@@ -342,3 +363,6 @@ def dos_batch(root: Path, options: dict) -> dict[str, Any]:
         "errors": errors,
         "scientifically_qualified": False,
     }
+    if options.get("feature_matrix"):
+        result["feature_matrix"] = feature_matrix(samples, rows, options["selections"])
+    return result
