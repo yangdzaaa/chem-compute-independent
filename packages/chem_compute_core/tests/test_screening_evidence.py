@@ -158,6 +158,32 @@ def test_cost_censoring_and_retry():
     assert result["first_scientific_acceptance"]["final_rate"] == 0
 
 
+def test_evidence_matrix_ingests_matched_receipts_without_assuming_acceptance():
+    health = dict(complete_steps=1, latest_frame_confirmed=True, segments=[
+        dict(total_scf_iterations=8, frames=[dict(ionic_iteration=1, scf_converged=True,
+                                                 active_max_force_ev_per_ang=0.7)])
+    ])
+    analysis = dict(task_id="relax", engine="vasp", status="ok", output_parsed=True,
+                    output_identity={"OUTCAR": {"sha256": "a" * 64}}, parse_seconds=1.2,
+                    analysis_result=dict(trajectory_health=health, outcar_summary=dict(completed=True)))
+    scheduler = dict(JobId="11", WorkDir="/run/a", AllocCPUS="16", ElapsedRaw="900",
+                     JobState="COMPLETED", steps=[dict(ElapsedRaw="900")])
+    task = dict(system_id="ads", attempt=1, task_id="relax", job_id=11, remote_workdir="/run/a",
+                analysis_receipt=analysis, scheduler_receipt=scheduler)
+    out = evaluate_efficiency([task], {"closed": True})
+    assert out["costs"]["dft_core_hours"]["sum"] == 4
+    assert out["costs"]["parse_s"]["sum"] == 1.2
+    assert out["observations"]["scf_iterations"]["mean"] == 8
+    assert out["observations"]["first_force"]["mean"] == .7
+    assert out["pending_outcomes"] == 1 and out["unique_valid"] == 0
+    health["latest_frame_confirmed"] = False
+    assert evaluate_efficiency([task], {})["observations"]["ionic_steps"]["sum"] is None
+    for change in (dict(job_id=12), dict(remote_workdir="/run/b"), dict(task_id="other"),
+                   dict(artifact_hash="b"*64), dict(dft_core_hours=1)):
+        with pytest.raises(ValueError, match="receipt"):
+            evaluate_efficiency([dict(task, **change)], {})
+
+
 def test_paired_holdout_and_failure():
     a = dict(
         pair_id="x",
@@ -202,7 +228,22 @@ def test_paired_holdout_and_failure():
     assert evaluate_pairs(plan)["comparisons"][1]["decision"] == "insufficient_evidence"
     for run in plan["runs"]:
         run.update(accepted=True)
+    assert evaluate_pairs(plan)["comparisons"][1]["decision"] == "insufficient_evidence"
+    for run in plan["runs"]:
+        run.update(result_id=run["pair_id"])
     assert evaluate_pairs(plan)["comparisons"][1]["decision"] == "prioritize_preoptimization_test"
+    for run in plan["runs"]:
+        run["result_id"] = run["pair_id"] if run["arm"] == "A" else "duplicate"
+        if run["arm"] == "C":
+            run["dft_core_hours"] = 4
+    comparison = evaluate_pairs(plan)["comparisons"][1]
+    assert comparison["arm_summary"]["C"]["dft_core_hours_per_unique_valid"] == 8
+    assert comparison["arm_summary"]["A"]["dft_core_hours_per_unique_valid"] == 5
+    assert comparison["decision"] == "retain_direct_control"
+    plan["runs"][-1].pop("accepted")
+    treatment = evaluate_pairs(plan)["comparisons"][1]["arm_summary"]["C"]
+    assert treatment["acceptance"]["pending"] == 1
+    assert treatment["dft_core_hours_per_unique_valid"] is None
 
 
 def test_open_window_does_not_finalize_small_strata_or_repair_followup():

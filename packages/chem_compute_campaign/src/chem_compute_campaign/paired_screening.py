@@ -5,6 +5,8 @@ from math import isfinite
 from random import Random
 from statistics import mean
 
+from .result_cost import _outcomes, _stats, observed_attempt
+
 MATCH = (
     "initial_hash",
     "parent_id",
@@ -59,6 +61,23 @@ def _paired_delta(pairs, field):
     }
 
 
+def _arm_summary(rows):
+    accepted = _outcomes([r.get("accepted") for r in rows], True)
+    identity = _outcomes([r.get("identity_retained") for r in rows], True)
+    costs = _stats(rows, "dft_core_hours")
+    results = [r.get("result_id") for r in rows if r.get("accepted") is True]
+    unique = len(set(results)) if all(results) else None
+    return {
+        "acceptance": accepted,
+        "identity_retained": identity,
+        "unique_valid": unique,
+        "dft_core_hours": costs,
+        "dft_core_hours_per_unique_valid": costs["sum"] / unique
+        if unique and not accepted["pending"] and not costs["unknown"]
+        else None,
+    }
+
+
 def evaluate_pairs(plan):
     if any(not 0 <= v <= 1 for v in plan.get("limits", {}).values()):
         raise ValueError("invalid_reliability_limits")
@@ -90,6 +109,7 @@ def evaluate_pairs(plan):
         selected = {i: selected[i] for i in ids}
     runs = {}
     for run in plan.get("runs", []):
+        run = observed_attempt(run)
         pid, arm = run["pair_id"], run["arm"]
         if arm not in ("A", "B", "C") or pid not in selected or (pid, arm) in runs:
             raise ValueError("unknown_or_duplicate_pair_arm")
@@ -98,10 +118,31 @@ def evaluate_pairs(plan):
             raise ValueError("unmatched_pair")
         if (
             str(run.get("state", "")).lower()
-            in {"pending", "running", "unknown", "queued", "uncollected"}
+            in {
+                "pending",
+                "running",
+                "unknown",
+                "queued",
+                "uncollected",
+                "submitted",
+                "parsed",
+                "awaiting_review",
+                "configuring",
+            }
             and run.get("accepted") is not None
         ):
             raise ValueError("unresolved_pair_outcome")
+        if run.get("accepted") is True and str(run.get("state", "")).upper() in {
+            "FAILED",
+            "CANCELLED",
+            "CANCELED",
+            "TIMEOUT",
+            "OUT_OF_MEMORY",
+        }:
+            raise ValueError("failed_pair_outcome")
+        for field in ("accepted", "identity_retained"):
+            if run.get(field) is not None and type(run[field]) is not bool:
+                raise ValueError("expected_boolean_outcome")
         for field in ("top_k_recall", "false_elimination_rate"):
             if run.get(field) is not None and not 0 <= run[field] <= 1:
                 raise ValueError("invalid_screening_fraction")
@@ -112,6 +153,7 @@ def evaluate_pairs(plan):
         groups[r["split"], None, None, None].append(pid)
     comparisons = []
     for (split, metal, facet, ads), ids in groups.items():
+        summaries = {arm: _arm_summary([runs.get((i, arm), {}) for i in ids]) for arm in "ABC"}
         for arm in ("B", "C"):
             pairs = [
                 (runs[i, "A"], runs[i, arm]) for i in ids if (i, "A") in runs and (i, arm) in runs
@@ -119,6 +161,8 @@ def evaluate_pairs(plan):
             metrics = {k: _paired_delta(pairs, k) for k in METRICS}
             limits = plan.get("limits", {})
             decision = "insufficient_evidence"
+            direct_cost = summaries["A"]["dft_core_hours_per_unique_valid"]
+            arm_cost = summaries[arm]["dft_core_hours_per_unique_valid"]
             if (
                 split == "test"
                 and all(
@@ -156,9 +200,15 @@ def evaluate_pairs(plan):
                     metrics["identity_retained"]["parent_mean_t95"][0]
                     >= -limits["max_identity_loss"]
                 )
-                if not safe:
+                if not safe or (
+                    arm_cost is not None and direct_cost is not None and arm_cost >= direct_cost
+                ):
                     decision = "retain_direct_control"
-                elif metrics["dft_core_hours"]["parent_mean_t95"][1] < 0:
+                elif (
+                    arm_cost is not None
+                    and direct_cost is not None
+                    and metrics["dft_core_hours"]["parent_mean_t95"][1] < 0
+                ):
                     decision = (
                         "prioritize_height_test"
                         if arm == "B"
@@ -172,6 +222,7 @@ def evaluate_pairs(plan):
                     adsorbate=ads,
                     arm=arm,
                     expected=len(ids),
+                    arm_summary={key: summaries[key] for key in ("A", arm)},
                     metrics=metrics,
                     decision=decision,
                 )

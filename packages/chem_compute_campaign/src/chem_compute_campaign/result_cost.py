@@ -1,7 +1,7 @@
 """Observed attempt costs, with explicit open cohorts and independent labels."""
 
 from collections import Counter, defaultdict
-from math import isfinite
+from math import isclose, isfinite
 from statistics import mean
 
 DIMENSIONS = (
@@ -148,6 +148,101 @@ def _decision(row):
     return row.get("accepted") if type(row.get("accepted")) is bool else None
 
 
+def observed_attempt(task):
+    """Join explicit project and allocation receipts, never scheduler steps or inferred labels."""
+    row = dict(task)
+
+    def bind(key, value):
+        if value is None:
+            return
+        old = row.get(key)
+        if (
+            old is not None
+            and old != value
+            and not (
+                type(old) in (float, int) and type(value) in (float, int) and isclose(old, value)
+            )
+        ):
+            raise ValueError(f"receipt_conflict:{key}")
+        row[key] = value
+
+    if "analysis_receipt" in row:
+        receipt = row.pop("analysis_receipt")
+        if (
+            not isinstance(receipt, dict)
+            or receipt.get("status") != "ok"
+            or receipt.get("output_parsed") is not True
+            or receipt.get("engine") != "vasp"
+            or not row.get("task_id")
+            or receipt.get("task_id") != row["task_id"]
+        ):
+            raise ValueError("analysis_receipt_mismatch")
+        bind("engine", "vasp")
+        bind("artifact_hash", receipt["output_identity"]["OUTCAR"]["sha256"])
+        bind("analysis_id", receipt.get("analysis_id"))
+        bind("parse_s", receipt.get("parse_seconds"))
+        collection = receipt.get("vasp_collection") or {}
+        collection = collection.get("result", collection)
+        if collection.get("remote_workdir"):
+            bind("remote_workdir", collection["remote_workdir"])
+        transfers = collection.get("transfer_summary") or {}
+        bind("transfer_s", transfers.get("transfer_seconds"))
+        bind("transfer_bytes", transfers.get("transferred_bytes"))
+        bind("checksum_s", transfers.get("checksum_seconds"))
+        analysis = receipt["analysis_result"]
+        health = analysis.get("trajectory_health") or {}
+        segments = health.get("segments", [])
+        frames = [f for segment in segments for f in segment["frames"]]
+        if (
+            frames
+            and frames[0].get("ionic_iteration") == 1
+            and frames[0].get("scf_converged") is True
+        ):
+            bind("first_force", frames[0].get("active_max_force_ev_per_ang"))
+        if (
+            frames
+            and len(frames) == health.get("complete_steps")
+            and health.get("latest_frame_confirmed") is True
+            and analysis.get("outcar_summary", {}).get("completed") is True
+        ):
+            bind("ionic_steps", len(frames))
+            totals = [s.get("total_scf_iterations") for s in segments]
+            if None not in totals:
+                bind("scf_iterations", sum(totals))
+    if "scheduler_receipt" in row:
+        job = row.pop("scheduler_receipt")
+        if (
+            not isinstance(job, dict)
+            or job.get("record_scope") == "step"
+            or not row.get("job_id")
+            or str(job.get("JobId")) != str(row["job_id"])
+            or not row.get("remote_workdir")
+            or job.get("WorkDir") != row["remote_workdir"]
+        ):
+            raise ValueError("scheduler_receipt_mismatch")
+        state = (str(job.get("JobState") or "").strip().upper() or "UNKNOWN").split()[0]
+        bind("scheduler_state", state)
+        if (state != "COMPLETED" and row.get("accepted") is True) or (
+            state in {"PENDING", "RUNNING", "UNKNOWN", "CONFIGURING"}
+            and row.get("accepted") is not None
+        ):
+            raise ValueError("receipt_outcome_conflict")
+        if not row.get("state"):
+            row["state"] = state
+        if state in {"COMPLETED", "FAILED", "CANCELLED", "TIMEOUT", "OUT_OF_MEMORY", "RUNNING"}:
+            for source, target in (("AllocCPUS", "allocated_cpus"), ("ElapsedRaw", "elapsed_s")):
+                value = str(job.get(source))
+                if value.isdecimal() and (source != "AllocCPUS" or int(value) > 0):
+                    bind(target, int(value))
+    if (
+        row.get("engine") in {"vasp", "dft"}
+        and row.get("allocated_cpus") is not None
+        and row.get("elapsed_s") is not None
+    ):
+        bind("dft_core_hours", row["allocated_cpus"] * row["elapsed_s"] / 3600)
+    return row
+
+
 def summarize(rows, closed):
     first = [r for r in rows if r["attempt"] == 1 and r.get("submitted") is True]
     outcomes = _outcomes([_decision(r) for r in first], closed)
@@ -203,6 +298,7 @@ def summarize(rows, closed):
             for key in (
                 "queue_count",
                 "open_wait_s",
+                "first_force",
                 "ionic_steps",
                 "scf_iterations",
                 "human_interventions",
@@ -216,7 +312,9 @@ def summarize(rows, closed):
 
 
 def evaluate_efficiency(tasks, options):
-    rows = _unique([dict(t) for t in tasks if not t.get("preview")], ("system_id", "attempt"))
+    rows = _unique(
+        [observed_attempt(t) for t in tasks if not t.get("preview")], ("system_id", "attempt")
+    )
     for row in rows:
         for resource, key in (
             ("allocated_cpus", "dft_core_hours"),
