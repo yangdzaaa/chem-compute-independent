@@ -44,7 +44,7 @@ def _rate(n, d):
     return n / d if d else None
 
 
-def _outcomes(values):
+def _outcomes(values, closed):
     known = [v for v in values if type(v) is bool]
     yes = sum(known)
     n = len(values)
@@ -54,7 +54,7 @@ def _outcomes(values):
         "yes": yes,
         "pending": pending,
         "known_rate": _rate(yes, len(known)),
-        "final_rate": None if pending else _rate(yes, n),
+        "final_rate": _rate(yes, n) if closed and not pending else None,
         "bounds": [_rate(yes, n), _rate(yes + pending, n)],
     }
 
@@ -150,10 +150,8 @@ def _decision(row):
 
 def summarize(rows, closed):
     first = [r for r in rows if r["attempt"] == 1 and r.get("submitted") is True]
-    outcomes = _outcomes([_decision(r) for r in first])
-    received = _outcomes([r.get("scheduler_accepted") for r in first])
-    if not closed:
-        outcomes["final_rate"] = received["final_rate"] = None
+    outcomes = _outcomes([_decision(r) for r in first], closed)
+    received = _outcomes([r.get("scheduler_accepted") for r in first], closed)
     passed = [r for r in rows if _decision(r) is True]
     results = {r["result_id"] for r in passed if r.get("result_id")}
     pending = [r for r in rows if _decision(r) is None]
@@ -210,7 +208,7 @@ def summarize(rows, closed):
                 "human_interventions",
             )
         },
-        "duplicate_submission": _outcomes([r.get("duplicate") for r in submitted]),
+        "duplicate_submission": _outcomes([r.get("duplicate") for r in submitted], closed),
         "intervention_reasons": dict(
             Counter(reason for r in rows for reason in r.get("intervention_reasons", []))
         ),
@@ -262,14 +260,14 @@ def evaluate_efficiency(tasks, options):
             k: {
                 "attempts": len(g),
                 "states": dict(Counter(t.get("state", "unknown") for t in g)),
-                "accepted": _outcomes([_decision(t) for t in g]),
+                "accepted": _outcomes([_decision(t) for t in g], closed),
                 "dft_core_hours": _stats(g, "dft_core_hours"),
             }
             for k, g in groups.items()
         }
     repairs = _unique(options.get("repairs", []), ("fault_id",))
     reuse = _unique(options.get("reuse", []), ("demand_id",))
-    evaluated = [r for r in repairs if r.get("followup_complete") is True]
+    evaluated = [r if r.get("followup_complete") is True else {} for r in repairs]
     queue = defaultdict(list)
     for r in rows:
         queue[r["system_id"]].append(r)
@@ -300,9 +298,9 @@ def evaluate_efficiency(tasks, options):
         "timeline": _timeline(options.get("intervals", [])),
         "diagnostics": _anomalies(options.get("events", [])),
         "repairs": {
-            "pending": len(repairs) - len(evaluated),
-            "scientific_success": _outcomes([r.get("accepted") for r in evaluated]),
-            "same_failure": _outcomes([r.get("recurred") for r in evaluated]),
+            "pending": evaluated.count({}),
+            "scientific_success": _outcomes([r.get("accepted") for r in evaluated], closed),
+            "same_failure": _outcomes([r.get("recurred") for r in evaluated], closed),
             "core_hours": _stats(repairs, "core_hours"),
         },
         "reuse": _outcomes(
@@ -314,6 +312,7 @@ def evaluate_efficiency(tasks, options):
                 else None
                 for r in reuse
                 if r.get("eligible") is True
-            ]
+            ],
+            closed,
         ),
     }

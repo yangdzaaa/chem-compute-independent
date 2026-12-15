@@ -131,6 +131,9 @@ def evaluate_pairs(plan):
                     )
                 )
                 and len(pairs) == len(ids)
+                # Spending less on two entirely unsuccessful arms proves no gain.
+                and any(a.get("accepted") is True for a, _ in pairs)
+                and any(b.get("accepted") is True for _, b in pairs)
                 and all(
                     metrics[k]["pairs"] == len(ids) and metrics[k]["parent_mean_t95"] is not None
                     for k in (

@@ -187,3 +187,34 @@ def test_paired_holdout_and_failure():
         {"paired": config, "validation": {}, "efficiency": {}}
     )
     assert result["paired"] == out and result["can_promote_to_success"] is False
+
+    origins = [a, dict(a, pair_id="y", parent_id="q", initial_hash="other")]
+    plan = dict(
+        origins=origins,
+        holdout_metals=["Cu"],
+        limits=dict(min_recall=1, max_false_elimination=0, max_acceptance_loss=0, max_identity_loss=0),
+        runs=[
+            dict(origin, arm=arm, accepted=False, identity_retained=True, top_k_recall=1,
+                 false_elimination_rate=0, dft_core_hours=cost)
+            for origin in origins for arm, cost in [("A", 5), ("C", 2)]
+        ],
+    )
+    assert evaluate_pairs(plan)["comparisons"][1]["decision"] == "insufficient_evidence"
+    for run in plan["runs"]:
+        run.update(accepted=True)
+    assert evaluate_pairs(plan)["comparisons"][1]["decision"] == "prioritize_preoptimization_test"
+
+
+def test_open_window_does_not_finalize_small_strata_or_repair_followup():
+    row = dict(system_id="a", attempt=1, state="done", accepted=True, submitted=True,
+               duplicate=False, metal="Cu", result_id="r")
+    options = dict(repairs=[dict(fault_id="a", followup_complete=True, accepted=True),
+                            dict(fault_id="b", followup_complete=False)])
+    result = evaluate_efficiency([row], options)
+    assert result["by"]["metal"]["Cu"]["accepted"]["final_rate"] is None
+    assert result["duplicate_submission"]["final_rate"] is None
+    result = evaluate_efficiency([row], dict(options, closed=True))
+    assert result["by"]["metal"]["Cu"]["accepted"]["final_rate"] == 1
+    repair = result["repairs"]["scientific_success"]
+    assert repair["known_rate"] == 1 and repair["final_rate"] is None
+    assert repair["bounds"] == [0.5, 1]
