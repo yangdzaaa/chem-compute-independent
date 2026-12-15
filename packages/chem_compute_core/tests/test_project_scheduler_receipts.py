@@ -2,6 +2,8 @@ import csv
 import hashlib
 import json
 import os
+import subprocess
+import sys
 from pathlib import Path, PurePosixPath
 
 import pytest
@@ -119,6 +121,71 @@ def test_batch_stops_on_accepted_but_unsaved_submission(project):
     assert result["progress"]["processed"] == 1
     assert result["progress"]["next_offset"] == 0
     assert result["tasks"][0]["submission"]["job_id"] == "123"
+
+
+def test_process_exit_during_nested_batch_reconciles_then_resumes(project, tmp_path):
+    from chem_compute_ops.project_task_store import latest_task, project_task_call
+
+    _, args, _ = project
+    rows = []
+    for key in ("Cu", "Ag", "Sn"):
+        local = Path(args["project_root"]) / "03_计算" / "cases" / key / "01_NO3"
+        local.mkdir(parents=True)
+        (local / "INCAR").write_text("NSW = 30\n")
+        rows.append({"task_id": key, "remote_workdir": args["remote_root"] + "/" + key + "/01_NO3",
+                     "local_bundle_dir": str(local)})
+    request = {**args, "execute": True, "tasks": rows, "failure_policy": "stop", "background_monitor": False}
+    repo = Path(__file__).resolve().parents[3]
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join([
+        str(repo / "tools/mcp"), *(str(src) for src in sorted((repo / "packages").glob("*/src"))),
+        env.get("PYTHONPATH", ""),
+    ])
+    child = subprocess.run([sys.executable, "-c", """
+import json, os, sys
+from chem_compute_ops.project_task_store import project_task_call
+from project_vasp import _ProjectVaspActions
+
+@project_task_call
+def mock_submit(values):
+    key = values["task_id"]
+    print("dispatched", key, flush=True)
+    if key == "Ag":
+        os._exit(73)
+    return {"status": "submitted", "job_id": "101"}
+
+handler = _ProjectVaspActions(None, facade={"prepare": lambda _: {"status": "prepared"}, "submit": mock_submit})
+print(handler.batch(json.load(sys.stdin)))
+"""], input=json.dumps(request), cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30)
+    assert child.returncode == 73, (child.stdout, child.stderr)
+    assert child.stdout.splitlines() == ["dispatched Cu", "dispatched Ag"]
+    assert latest_task({**args, "task_id": "Cu"})["job_ids"] == ["101"]
+    assert latest_task({**args, "task_id": "Ag"})["submission_uncertain"]
+    assert latest_task({**args, "task_id": "Sn"}) is None
+    calls = []
+
+    @project_task_call
+    def mock_submit(values):
+        calls.append(values["task_id"])
+        return {"status": "submitted", "job_id": "103"}
+
+    batch = tool("batch", None, facade={"prepare": lambda _: {"status": "prepared"}, "submit": mock_submit})
+    blocked = batch(request)
+    assert blocked["progress"]["reconcile_task_ids"] == ["Ag"], blocked
+    assert blocked["progress"]["reused_task_ids"] == ["Cu"]
+    assert calls == []
+    path = rows[1]["remote_workdir"]
+    receipt = tool("reconcile", lambda **kw: {
+        "status": "completed", "stdout": f"WORKDIR={path}\nLOCK_JOB=102\n102|{path}\n"
+    })({"project_root": args["project_root"], "task_id": "Ag", "execute": True})
+    assert receipt["job_ids"] == ["102"]
+    resumed = batch(request)
+    assert resumed["status"] == "completed", resumed
+    assert resumed["progress"]["reused_task_ids"] == ["Cu", "Ag"]
+    assert calls == ["Sn"]
+    (Path(rows[1]["local_bundle_dir"]) / "INCAR").write_text("NSW = 99\n")
+    assert batch(request)["status"] == "blocked"
+    assert calls == ["Sn"]
 
 
 def test_nested_bundle_only_for_existing_inputs(project):

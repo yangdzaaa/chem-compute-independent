@@ -237,7 +237,9 @@ def _submission_values(record: Any, previous: Any, arguments: dict[str, Any], re
         record["prepared_local_bundle_dir"] = bundle
     elif previous.get("prepared_local_bundle_dir"):
         record["prepared_local_bundle_dir"] = previous["prepared_local_bundle_dir"]
-    if action == "submit":
+    # A worker may vanish after scheduler dispatch, before the final submit
+    # event. Preserve the reviewed request for exact reuse after reconciliation.
+    if action in {"submit_intent", "submit"}:
         request_identity = tasks._submission_prepare_request_identity(arguments, record)
         if request_identity:
             record["submission_prepare_request_sha256"] = request_identity
