@@ -93,6 +93,12 @@ def test_scan_curvature_contact_and_budget():
     assert result["local_minima"][0]["curvature_eV_A2"] == pytest.approx(4)
     assert result["local_minima"][0]["candidate_for_review"]
     assert result["local_minima"][0]["well_depth_eV"] is None
+    assert result["repulsive_side_onset_offsets_A"] is None
+    rows[1]["force_metrics"]["raw"]["parallel"] = [1, 0, 0]
+    review = evaluate_scan(rows, {**scan, "repulsion_eV_A": 0.2, "lateral_limit_eV_A": 0.5})
+    assert review["repulsive_side_onset_offsets_A"] == pytest.approx([-0.05])
+    assert not review["local_minima"][0]["candidate_for_review"]
+    rows[1]["force_metrics"]["raw"]["parallel"] = [0] * 3
     assert len(result["suggested_refinement_offsets_A"]) == 1
     assert max(abs(p["force_plus_gradient_eV_A"]) for p in result["points"]) < 1e-8
     rows[1]["adsorption"]["contacts"] = []
@@ -264,3 +270,49 @@ def test_adaptive_scan_only_visits_unscored_interior_midpoints():
     assert len(rows) == 6
     assert len(set(payload["sampled_offsets"].values())) == 6
     assert min(r["energy_ev"] for r in rows) < 0.01
+
+
+def test_fragment_clearance_and_fit_split():
+    from chem_compute_ml.adsorption import fit_recheck
+
+    a = sample()
+    p = {**policy, "fragments": [[2], [3]], "symprec_A": 1e-6}
+    result = describe(a, p)
+    assert result["coverage_per_A2"] == pytest.approx(2 / 36)
+    assert result["fragment_clearance"]["between_min_A"] == pytest.approx(1.2)
+    assert result["image_min_A"] == pytest.approx(6)
+    x = a.positions[2:]
+    candidates = [
+        {
+            "candidate_id": str(i),
+            "rigid_A": x + i * a.cell[0],
+            "fitted_A": x + i * np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 0.1]]),
+        }
+        for i in range(2)
+    ]
+    split = fit_recheck(a, p, candidates)
+    assert split["retain_split_groups"] == [["0", "1"]]
+    assert split["post_fit_duplicates"] == 0
+
+
+def test_coadsorption_expansion_checks_coverage_and_budget():
+    from chem_compute_ml.adsorption_packing import search_cell
+
+    slab = Atoms("Cu2", positions=[[0, 0, 0], [1, 0, 0]], cell=[2, 4, 10], pbc=True)
+    fragments = [Atoms("OH", positions=[[0, 0, 0], [0, 0, 1]])] * 2
+    policy = {
+        "site_depth_A": 0.1,
+        "budget": 12,
+        "seed": 343,
+        "axes": [[0, 1], [0, 1]],
+        "heights_A": [2, 2],
+        "tilt_deg": 0,
+        "minimum_A": {"fragment": 0.8, "image": 2.1, "surface": 1.9, "vacuum": 3},
+    }
+    primary, none = search_cell(slab, fragments, policy)
+    assert primary["failure_counts"]["image"] == 12 and none is None
+    assert primary["sample_budget_exhausted"] and not primary["accepted"]
+    expanded, fit = search_cell(slab.repeat((2, 1, 1)), fragments, policy)
+    assert expanded["accepted"] and len(fit) == 8
+    assert expanded["coverage_per_A2"] == primary["coverage_per_A2"] / 2
+    assert expanded["best"]["image"] == pytest.approx(4)

@@ -1642,6 +1642,50 @@ def test_parent_review_only_classifies_children():
         process.wait()
 
 
+def test_periodic_complex_checks_each_cell_and_preserves_fragment_indices(tmp_path):
+    from ase import Atoms
+    from ase.io import read, write
+
+    slab = tmp_path / "POSCAR"
+    molecule = tmp_path / "OH.xyz"
+    target = tmp_path / "geometry.vasp"
+    write(
+        slab,
+        Atoms("CuO", positions=[[0, 0, 0], [1, 0, 0]], cell=[2, 4, 10], pbc=True),
+        format="vasp",
+    )
+    write(molecule, Atoms("OH", positions=[[0, 0, 0], [0, 0, 1]]))
+    args = {
+        "fragment_paths": [str(molecule)] * 2,
+        "output_path": str(target),
+        "periodic_search": {
+            "slab_path": str(slab),
+            "site_depth_A": 0.1,
+            "budget": 12,
+            "seed": 343,
+            "axes": [[0, 1], [0, 1]],
+            "heights_A": [2, 2],
+            "tilt_deg": 0,
+            "repeat": [2, 1, 1],
+            "minimum_A": {"fragment": 0.8, "image": 2.1, "surface": 1.9, "vacuum": 3},
+        },
+    }
+    process = start_mcp_server(
+        "structure", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path)}
+    )
+    try:
+        initialize_mcp(process)
+        result = call_mcp_tool(process, "structure_build_reaction_complex", args)
+        assert result["status"] == "ok" and result["primary"]["accepted"] == 0, result
+        assert result["expanded"]["accepted"] > 0 and result["reference_recalculation_required"]
+        output = read(target, format="vasp")
+        assert all(output[ids].get_chemical_symbols() == ["O", "H"] for ids in result["fragments"])
+        assert output[result["slab_indices"]].get_chemical_symbols() == ["Cu", "O"] * 2
+    finally:
+        process.terminate()
+        process.wait()
+
+
 def test_velocity_tail_is_geometry_only_for_adsorption_metrics(tmp_path: Path) -> None:
     poscar = tmp_path / "POSCAR"
     data = "Cu O\n1\n8 0 0\n0 8 0\n0 0 24\nCu O\n2 1\nCartesian\n0 0 0\n2 0 0\n1 0 1.8\n\n" + "0 0 0\n" * 3

@@ -69,6 +69,28 @@ def _image(a, ads, xyz):
     return float(np.min(d[s.any(axis=1)], initial=bound))
 
 
+def fragment_clearance(a, ads, fragments):
+    """Keep whole-molecule self images separate from contacts between different fragments."""
+    groups = [_group(g, len(a)) for g in fragments]
+    if sorted(i for g in groups for i in g) != sorted(ads):
+        raise ValueError("fragments_must_partition_adsorbate_indices")
+    images = [_image(a, ids, unwrap(a, ids)) for ids in groups]
+    pairs = []
+    for i, j in combinations(range(len(groups)), 2):
+        left, right = groups[i], groups[j]
+        delta = a.positions[left, None] - a.positions[right]
+        _, distances = find_mic(delta.reshape(-1, 3), a.cell, pbc=[True, True, False])
+        row, col = divmod(int(np.argmin(distances)), len(right))
+        pairs.append(
+            {"fragments": [i, j], "atoms": [left[row], right[col]], "mic_A": float(distances.min())}
+        )
+    return {
+        "self_image_A": images,
+        "between": pairs,
+        "between_min_A": min((p["mic_A"] for p in pairs), default=None),
+    }
+
+
 def describe(a, p):
     ads, slab, top, n = groups(a, p)
     xyz = unwrap(a, ads)
@@ -172,6 +194,11 @@ def describe(a, p):
     for i, j in bonds:
         graph[ads.index(i), ads.index(j)] = 1
     area = float(np.linalg.norm(np.cross(*a.cell[:2])))
+    fragments = p.get("fragments", [ads])
+    clearance = fragment_clearance(a, ads, fragments)
+    count = p.get("molecule_count", len(fragments))
+    if type(count) is not int or count < 1 or ("fragments" in p and count != len(fragments)):
+        raise ValueError("inconsistent_molecule_count")
     return {
         "policy": p,
         "radius_source": f"ASE {ase.__version__} covalent_radii (Cordero et al.)",
@@ -180,8 +207,10 @@ def describe(a, p):
         "anchor_heights_A": {str(i): float(xyz[ads.index(i)] @ n - height) for i in anchors},
         "nearest": nearest,
         "min_distance_A": min(x["distance_A"] for x in nearest),
-        "image_min_A": _image(a, ads, xyz),
-        "coverage_per_A2": p.get("molecule_count", 1) / area,
+        "image_min_A": min(clearance["self_image_A"]),
+        "fragment_clearance": clearance,
+        "area_A2": area,
+        "coverage_per_A2": count / area,
         "contacts": contacts,
         "contact_metrics": [edge(*pair) for pair in contacts],
         "anchors": anchors,
@@ -274,7 +303,10 @@ def equivalence(frames, p):
         fractional = a.get_scaled_positions(wrap=False)
         types = a.numbers.copy()
         types[ads] += len(covalent_radii)
-        sym = spglib.get_symmetry((a.cell.array, fractional[slab], types[slab]), symprec=tolerance)
+        sym = spglib.get_symmetry(
+            (a.cell.array, fractional[slab], types[slab]),
+            symprec=p.get("slab_symprec_A", tolerance),
+        )
         if not sym:
             return {"status": "not_evaluated", "reason": "slab_symmetry_unknown"}
         for rotation, shift in zip(sym["rotations"], sym["translations"], strict=True):
@@ -289,7 +321,9 @@ def equivalence(frames, p):
                 if not (np.array_equal(a.numbers, b.numbers) and np.allclose(a.cell, b.cell)):
                     continue
                 _, d = get_distances(positions, b.positions, a.cell, a.pbc)
-                edges = csr_matrix((d <= tolerance) & (types[:, None] == types))
+                limits = np.full(len(a), tolerance, dtype=float)
+                limits[slab] = p.get("slab_symprec_A", tolerance)
+                edges = csr_matrix((d <= limits[:, None]) & (types[:, None] == types))
                 if (maximum_bipartite_matching(edges) >= 0).all():
                     pending.remove(j)
                     members.append(j)
@@ -299,6 +333,38 @@ def equivalence(frames, p):
         "symprec_A": tolerance,
         "groups": groups_of_frames,
         "duplicate_fraction": 1 - len(groups_of_frames) / len(frames),
+    }
+
+
+def fit_recheck(template, p, samples):
+    """Audit rigid and fitted coordinates against exactly the same surface and atom order."""
+    ads, _, _, _ = groups(template, p)
+    ids = [row["candidate_id"] for row in samples]
+    if not ids or len(ids) != len(set(ids)):
+        raise ValueError("fit_recheck_requires_unique_candidates")
+    stages = {}
+    for key in ("rigid_A", "fitted_A"):
+        frames = []
+        for row in samples:
+            positions = np.asarray(row[key], dtype=float)
+            if positions.shape != (len(ads), 3) or not np.isfinite(positions).all():
+                raise ValueError("fit_coordinates_must_match_ordered_adsorbate_indices")
+            frame = template.copy()
+            frame.positions[ads] = positions
+            frames.append(frame)
+        result = equivalence(frames, p)
+        if result["status"] != "ok":
+            return result
+        stages[key] = [[ids[i] for i in g] for g in result["groups"]]
+    membership = {key: i for i, g in enumerate(stages["fitted_A"]) for key in g}
+    splits = [g for g in stages["rigid_A"] if len({membership[k] for k in g}) > 1]
+    return {
+        "status": "ok",
+        "rigid_groups": stages["rigid_A"],
+        "fitted_groups": stages["fitted_A"],
+        "retain_split_groups": splits,
+        "post_fit_duplicates": len(ids) - len(stages["fitted_A"]),
+        "scope": "geometry on a shared substrate, no energy or basin inference",
     }
 
 

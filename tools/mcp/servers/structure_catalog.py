@@ -304,7 +304,7 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
             input_schema=object_schema(
                 {
                     **adsorption_policy_schema_properties(),
-                    "adsorption": {"type": "object", "description": "Optional ASE metrics. Zero-based surface_indices, normal, layers, axis, site_A, ranges by sorted element pair (distance/radii sum), required_contacts, reference_coordinates."},
+                    "adsorption": {"type": "object", "description": "Optional ASE metrics. Zero-based surface_indices, normal, layers, axis, site_A, ranges by sorted element pair (distance/radii sum), required_contacts, reference_coordinates. Use fragments (disjoint ordered index arrays covering all adsorbate atoms) for separate molecule-image and cross-molecule distances."},
                     "reference": {"type":"object","description":"Reference POSCAR/CONTCAR path and target_indices (zero-based target atom for each reference atom), optional clean_slab=true."},
                     "structure_path": {"type": "string"},
                     "potcar_path": {"type": "string"},
@@ -337,7 +337,8 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
             input_schema=object_schema(
                 {
                     **adsorption_policy_schema_properties(),
-                    "adsorption": {"type": "object", "description": "Optional ASE metrics with same adsorption policy as single preflight."},
+                    "adsorption": {"type": "object", "description": "Optional ASE metrics with same adsorption policy as single preflight. fragments partitions adsorbate_indices by molecule. symprec_A requests geometric equivalence with an optional separate slab_symprec_A."},
+                    "fit_recheck":{"type":"array","minItems":1,"items":{"type":"object"},"description":"For one template and adsorption.symprec_A, supply candidate_id, rigid_A and fitted_A as ordered adsorbate Cartesian arrays for each candidate. Never infer endpoint equivalence from rigid seeds."},
                     "reference": {"type":"object","description":"Shared reference path and target_indices (zero-based), optional clean_slab=true."},
                     "parent_review": {"type":"object","description":"Read-only parent evidence {parents:[{task_id,numerically_accepted,identity_valid,identity_review}],cases:[{task_id,parent_task_id}]}. Use empty structure_paths and adsorbate_indices to classify children only."},
                     "structure_paths": {"type": "array", "items": {"type": "string"}},
@@ -756,11 +757,12 @@ def molecule_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="structure_build_reaction_complex",
-            description="Build a simple two-fragment reaction complex by translating fragments.",
+            description="Build a translated complex, or use periodic_search for a two-fragment rigid search and optional lateral expansion. The periodic route writes a new VASP geometry only if a sampled pose passes.",
             input_schema=object_schema(
                 {
                     "fragment_paths": {"type": "array", "items": {"type": "string"}},
                     "separation": {"type": "number"},
+                    "periodic_search":{"type":"object","description":"slab_path (VASP), site_depth_A, axes [[anchor,tip],[anchor,tip]] (zero-based), heights_A, tilt_deg, seed, budget per cell, minimum_A {fragment,image,surface,vacuum}, optional jitter_A, jitter_start and repeat [nx,ny,1]."},
                     "output_path": {"type": "string"},
                 },
                 required=["fragment_paths", "output_path"],

@@ -148,6 +148,11 @@ def structure_build_reaction_complex(arguments: JsonDict) -> JsonDict:
             status="BLOCK",
             side_effect_level="P0_readonly",
         )
+    if "periodic_search" in arguments:
+        try:
+            return _periodic_complex(arguments, fragments)
+        except (KeyError, ValueError, TypeError, OSError, IndexError) as exc:
+            return structure_boundary({"blockers":[str(exc)]},status="BLOCK",side_effect_level="P0_readonly")
     separation = float(arguments.get("separation") or 3.0)
     output_path = Path(str(arguments["output_path"])).absolute()
     combined = []
@@ -163,6 +168,65 @@ def structure_build_reaction_complex(arguments: JsonDict) -> JsonDict:
             "output_path": str(output_path),
             "atom_count": len(combined),
             "fragment_count": len(fragments),
+        },
+        status="ok",
+        side_effect_level="P2_local_file_write",
+    )
+
+
+def _periodic_complex(arguments: JsonDict, fragments: list[Path]) -> JsonDict:
+    from io import StringIO
+
+    from ase.io import read, write
+    from chem_compute_ml.adsorption_packing import search_cell
+
+    if "separation" in arguments:
+        raise ValueError("periodic_search_uses_explicit_heights_instead_of_separation")
+    policy = arguments["periodic_search"]
+    slab = read(policy["slab_path"], format="vasp")
+    molecules = [read(path) for path in fragments]
+    repeat = policy.get("repeat", [1, 1, 1])
+    if len(repeat) != 3 or repeat[2] != 1 or any(type(n) is not int or n < 1 for n in repeat):
+        raise ValueError("lateral_positive_repeat_required")
+    report, candidate = search_cell(slab, molecules, policy)
+    result = {"primary": report, "policy": policy, "reference_recalculation_required": False}
+    if repeat != [1, 1, 1]:
+        slab = slab.repeat(repeat)
+        expanded, candidate = search_cell(slab, molecules, policy)
+        result.update(
+            expanded=expanded,
+            reference_recalculation_required=True,
+            reference_scope="recompute clean reference and check k mesh for the expanded cell",
+        )
+    if candidate is None:
+        return structure_boundary(
+            {**result, "blockers": ["no_sampled_pose_passed"]},
+            status="BLOCK",
+            side_effect_level="P0_readonly",
+        )
+    # One contiguous POSCAR block per element, even for an oxide sharing
+    # oxygen with both fragments. Map every role through the same permutation.
+    symbols = candidate.get_chemical_symbols()
+    order = [i for element in dict.fromkeys(symbols) for i, s in enumerate(symbols) if s == element]
+    inverse = {source: dest for dest, source in enumerate(order)}
+    candidate = candidate[order]
+    result["slab_indices"] = [inverse[i] for i in range(len(slab))]
+    split = len(slab) + len(molecules[0])
+    result["fragments"] = [
+        [inverse[i] for i in group]
+        for group in (range(len(slab), split), range(split, len(candidate)))
+    ]
+    output = Path(arguments["output_path"]).absolute()
+    buffer = StringIO()
+    write(buffer, candidate, format="vasp", direct=True, sort=False)
+    write_new_text(output, buffer.getvalue())
+    return structure_boundary(
+        {
+            **result,
+            "output_path": str(output),
+            "atom_count": len(candidate),
+            "output_format": "vasp",
+            "fragment_count": 2,
         },
         status="ok",
         side_effect_level="P2_local_file_write",

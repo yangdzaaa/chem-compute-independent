@@ -252,6 +252,14 @@ def structure_adsorption_preflight(arguments: JsonDict) -> JsonDict:
                     result["review_reasons"].append("reference_identity_review")
             detail = describe(atoms, policy)
             result["adsorption"] = detail
+            result["same_atom_lateral_repeat_A"] = lateral_distance
+            result["min_lateral_image_distance"] = detail["image_min_A"]
+            if detail["image_min_A"] < min_lateral and "adsorbate_periodic_image_too_close" not in problems:
+                if "min_lateral_image_distance" in arguments:
+                    problems.append("adsorbate_periodic_image_too_close")
+                    result["status"]="invalid"
+                else:
+                    result["review_reasons"].append("review_fragment_image_against_project_clearance")
             for key in ("lost_contacts", "unexpected_contacts", "short", "unknown_pairs"):
                 if detail[key]:
                     result["review_reasons"].append("adsorption_" + key)
@@ -344,6 +352,17 @@ def structure_adsorption_batch_preflight(arguments: JsonDict) -> JsonDict:
         results.append(structure_adsorption_preflight(item_args))
     consistency_summary = adsorption_batch_consistency_summary(results)
     policy=arguments.get("adsorption",{})
+    if "fit_recheck" in arguments:
+        from ase.io import read
+        from chem_compute_ml.adsorption import fit_recheck
+        try:
+            if len(results)!=1 or "adsorption" not in results[0]:
+                raise ValueError("fit_recheck_requires_one_parsed_adsorption_template")
+            extra["fit_recheck"]=fit_recheck(
+                read(results[0]["structure_path"],format="vasp"),
+                {**policy,"adsorbate_indices":results[0]["adsorbate_indices"]},arguments["fit_recheck"])
+        except (ValueError,KeyError,TypeError,OSError) as exc:
+            return {"status":"invalid","problems":[str(exc)]}
     if "symprec_A" in policy and results and all("adsorption" in r for r in results):
         from ase.io import read
         from chem_compute_ml.adsorption import equivalence

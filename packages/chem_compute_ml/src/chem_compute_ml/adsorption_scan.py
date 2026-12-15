@@ -19,6 +19,23 @@ def scan_positions(a, p, scan):
     ):
         raise ValueError("require_3_to_128_strictly_increasing_offsets_A")
     budget = scan["budget"]
+    for name in (
+        "derivative_tolerance_eV_A",
+        "lateral_limit_eV_A",
+        "torque_limit_eV",
+        "repulsion_eV_A",
+    ):
+        if name in scan and not 0 <= scan[name] < np.inf:
+            raise ValueError("invalid_scan_limit:" + name)
+    if "plateau" in scan:
+        platform = scan["plateau"]
+        if (
+            type(platform["points"]) is not int
+            or not 2 <= platform["points"] < len(z)
+            or not 0 <= platform["spread_eV"] < np.inf
+            or not 0 <= platform["max_force_eV_A"] < np.inf
+        ):
+            raise ValueError("invalid_plateau_contract")
     if (
         type(budget) is not int
         or not len(z) <= budget <= 128
@@ -79,8 +96,22 @@ def evaluate_scan(rows, scan):
             and curvature[i - 1] > 0
         ):
             bracket = bool(force[i - 1] > 0 > force[i + 1])
+            values = {
+                "derivative_tolerance_eV_A": abs(float(force[i] + gradient[i])),
+                "lateral_limit_eV_A": float(np.linalg.norm(raw["parallel"])),
+                "torque_limit_eV": float(np.linalg.norm(raw["torque_eV"])),
+            }
+            limits = {
+                name: {
+                    "observed": value,
+                    "caller_limit": scan.get(name),
+                    "within_limit": value <= scan[name] if name in scan else None,
+                }
+                for name, value in values.items()
+            }
             valid = bool(
                 bracket
+                and all(r["within_limit"] is not False for r in limits.values())
                 and g["contacts"]
                 and not {"bonds", "contacts"}.intersection(g["incomplete"])
                 and not g["short"]
@@ -93,6 +124,8 @@ def evaluate_scan(rows, scan):
                     "height_A": g["com_height_A"],
                     "curvature_eV_A2": float(curvature[i - 1]),
                     "force_bracket": bracket,
+                    "checks": limits,
+                    "needs_dft": True,
                     "candidate_for_review": valid,
                     "well_depth_eV": None,
                 }
@@ -126,16 +159,22 @@ def evaluate_scan(rows, scan):
         perturbations.append(
             {**point, "delta_eV": float(row["energy_ev"] - energies[i[0]]) if len(i) else None}
         )
-    zeroes = []
-    for i in range(len(z) - 1):
-        if force[i] > 0 >= force[i + 1]:
-            zeroes.append(float(z[i] + (z[i + 1] - z[i]) * force[i] / (force[i] - force[i + 1])))
+
+    def crossings(level):
+        return [
+            float(z[i] + (z[i + 1] - z[i]) * (force[i] - level) / (force[i] - force[i + 1]))
+            for i in range(len(z) - 1)
+            if force[i] > level >= force[i + 1]
+        ]
+
+    repulsion = scan.get("repulsion_eV_A")
     return {
         "points": points,
         "local_minima": minima,
         "minima_count": len(minima),
-        "zero_crossings_A": zeroes,
-        "repulsive_side_onset_offsets_A": zeroes,
+        "zero_crossings_A": crossings(0),
+        "repulsion_threshold_eV_A": repulsion,
+        "repulsive_side_onset_offsets_A": crossings(repulsion) if repulsion is not None else None,
         "perturbations": perturbations,
         "boundary_minimum": int(np.argmin(energies)) in (0, len(z) - 1),
         "remaining_budget": budget,
