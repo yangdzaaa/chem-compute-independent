@@ -192,6 +192,25 @@ def test_mesh_thermal_stdio(tmp_path, route):
     assert "thermal_rows" not in run()
 
 
+def test_elastic_tensor_stdio(tmp_path, route):
+    out = tmp_path / "OUTCAR"
+    axes = ["XX", "YY", "ZZ", "XY", "YZ", "ZX"]
+    header = ("Iteration 1( 1)\naborting loop because EDIFF is reached\n"
+              " TOTAL ELASTIC MODULI (kBar)\n Direction XX YY ZZ XY YZ ZX\n -------\n")
+    rows = "".join(axis + " " + " ".join(str(v if i == j else 0) for j in range(6)) + "\n"
+                   for i, (axis, v) in enumerate(zip(axes, [1500,1500,1500,400,500,600], strict=True)))
+    end = "General timing and accounting informations\n"
+    def run():
+        return route("vasp_parse_elastic_eos", tmp_path)["rows"][0]["elastic_tensor"]
+    out.write_text(header + rows + end)
+    assert run()["stiffness_gpa"][3][3] == 50
+    assert run()["bulk_voigt_gpa"] == pytest.approx(50)
+    out.write_text(header + rows.replace(" 400", " -400") + end)
+    assert run()["blockers"] == ["non_positive_stiffness"]
+    out.write_text(header + rows + header + rows[:30] + end)
+    assert "stiffness_gpa" not in run()
+
+
 def test_output_recovery_stdio(tmp_path, route):
     write_minimal_vasp_input_set(tmp_path)
     (tmp_path / "INCAR").write_text("NSW=2\nIBRION=0\nPOTIM=1\nTEBEG=300\n")

@@ -828,6 +828,49 @@ def parse_phonopy_frequencies(path: Path) -> list[float]:
     return frequencies
 
 
+def _elastic_tensor(text: str, summary: JsonDict) -> JsonDict | None:
+    import numpy as np
+
+    blocks = re.split(r"(?im)^\s*TOTAL\s+ELASTIC\s+MODULI\s*", text)
+    if len(blocks) == 1:
+        return None
+    try:
+        if (not summary["completed"] or summary["truncated"] or summary["error_markers"]
+                or not summary["electronic_cycles"]["all_cycles_converged"]
+                or not re.search(r"general timing and accounting informations|voluntary context switches",
+                                 blocks[-1], re.I)):
+            raise ValueError("elastic_execution_incomplete")
+        lines = [line.split() for line in blocks[-1].splitlines()[:12] if line.strip().strip("-")]
+        if lines[0][0].lower() != "(kbar)":
+            raise ValueError("elastic_unit_requires_kbar")
+        order = ["XX", "YY", "ZZ", "YZ", "ZX", "XY"]
+        labels = lines[1][1:]
+        rows = lines[2:8]
+        if sorted(labels) != sorted(order) or [r[0] for r in rows] != labels:
+            raise ValueError("incomplete_elastic_tensor")
+        matrix = np.asarray([r[1:] for r in rows], dtype=float) / 10
+        if matrix.shape != (6, 6) or not np.isfinite(matrix).all():
+            raise ValueError("invalid_elastic_components")
+        index = [labels.index(k) for k in order]
+        matrix = matrix[np.ix_(index, index)]
+        asymmetry = float(np.abs(matrix - matrix.T).max())
+        result = dict(voigt_order=order, stiffness_gpa=matrix.tolist(), source_unit="kBar",
+                      max_asymmetry_gpa=asymmetry, scope="zero_external_stress_linear_elasticity")
+        if asymmetry > 1e-8:
+            return dict(result, status="blocked", blockers=["asymmetric_stiffness"])
+        eig = np.linalg.eigvalsh(matrix)
+        result["eigenvalues_gpa"] = eig.tolist()
+        if eig[0] <= 0:
+            return dict(result, status="blocked", blockers=["non_positive_stiffness"])
+        from pymatgen.core.elasticity.elastic import ElasticTensor
+
+        tensor = ElasticTensor.from_voigt(matrix)
+        return dict(result, status="review", blockers=[], bulk_voigt_gpa=float(tensor.k_voigt),
+                    shear_voigt_gpa=float(tensor.g_voigt))
+    except (IndexError, ValueError, ImportError, np.linalg.LinAlgError) as exc:
+        return {"status": "unavailable", "blockers": [str(exc)]}
+
+
 def parse_elastic_eos_result(workdir: Path, *, fit: str | None = None) -> JsonDict:
     from chem_compute_vasp.text_output import stream_outcar_summary
 
@@ -858,6 +901,8 @@ def parse_elastic_eos_result(workdir: Path, *, fit: str | None = None) -> JsonDi
         row = rows[-1]
         row["outcar_sha256"] = summary["source_sha256"]
         row["stress_review"] = "unavailable"
+        if tensor := _elastic_tensor(final_cycle, summary):
+            row["elastic_tensor"] = tensor
         if (row["stress_kb"] and summary["completed"] and not summary["truncated"]
                 and re.search(r"general timing and accounting informations|voluntary context switches", final_cycle, re.I)
                 and not summary["error_markers"] and summary["electronic_cycles"]["all_cycles_converged"]):
@@ -905,6 +950,7 @@ def parse_elastic_eos_result(workdir: Path, *, fit: str | None = None) -> JsonDi
         "workdir": str(workdir),
         "row_count": len(rows),
         "stress_retry_labels": [r["label"] for r in rows if r["stress_review"] != "review"],
+        "tensor_review_labels": [r["label"] for r in rows if r.get("elastic_tensor", {}).get("blockers")],
         "fit_input": [
             {"label": row["label"], "volume": row["volume"], "energy": row["energy"]}
             for row in rows
