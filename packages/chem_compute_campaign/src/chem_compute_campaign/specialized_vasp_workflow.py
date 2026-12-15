@@ -150,7 +150,9 @@ def _entry_context(invocation: Any, series: Any) -> Any:
     incar = execution.get("incar_overrides", {})
     if entry["metadata"].get("axis") == "encut":
         execution["incar_overrides"] = {**incar, "ENCUT": entry["metadata"]["value"]}
-    if entry["metadata"].get("axis") == "kpoints":
+    if "reference_kpoints" in entry["metadata"]:
+        execution["kpoints"] = entry["metadata"]["reference_kpoints"]
+    elif entry["metadata"].get("axis") == "kpoints":
         execution["kpoints"] = entry["metadata"]["value"]
     if any(incar.get(name) != value for name, value in {"NSW": 0, "IBRION": -1, "ISIF": 2}.items()):
         raise ValueError("specialized_v1_requires_explicit_NSW0_IBRIONminus1_ISIF2")
@@ -235,7 +237,7 @@ def _advance(invocation: Any, invoke_tool: Any) -> Any:
         results = []
         parameters = invocation.arguments["analysis_parameters"]
         if kind == "convergence":
-            results.append(convergence_report(observations, parameters["tolerance_ev_per_atom"], series))
+            results.append(convergence_report(observations, parameters, series))
             calls = []
         else:
             calls = specialized_analysis_calls(kind, invocation.arguments["modeling_request"], parameters, observations)

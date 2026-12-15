@@ -122,6 +122,41 @@ def test_scan_geometry_and_oscillating_energy(tmp_path, axis, values, size):
         build_specialized_series("convergence", dict(request, values=values[::-1]), inputs["analysis_parameters"])
 
 
+@pytest.mark.parametrize("observable", ["surface_energy", "adsorption_energy"])
+def test_surface_observables(tmp_path, observable):
+    from chem_compute_vasp.modeling.specialized import convergence_report
+
+    inputs = inputs_for(tmp_path, "convergence")
+    request = inputs["modeling_request"]
+    reference = LocalStructureSnapshot.from_payload(
+        structure_id="si-ref", species=["Si"], lattice_angstrom=(np.eye(3) * 6).tolist(),
+        fractional_coordinates=[[0, 0, 0]],
+    ).model_dump(mode="json")
+    parameters = dict(policy="static-specialized-series.v1", observable=observable,
+                      reference_structure=reference, reference_kpoints=[1, 1, 1])
+    if observable == "surface_energy":
+        parameters.update(surface_faces="asymmetric_average", tolerance_ev_per_angstrom2=0.001)
+    else:
+        parameters.update(adsorbate_indices_1based=[2], tolerance_ev_per_adsorbate=0.02)
+    entries = build_specialized_series("convergence", request, parameters)
+    rows = []
+    for entry in entries:
+        meta = entry["metadata"]
+        energy = {"scan": -10, "clean": -6, "reference": -5.5}[meta["role"]]
+        rows.append(dict(entry, energy_ev=energy, fixed_settings={"ENCUT": meta["value"]}))
+    report = convergence_report(rows, parameters, entries)
+    expected = 1 / (2 * 5.43**2) if observable == "surface_energy" else 1.5
+    assert report["observable_values"] == pytest.approx([expected] * 3)
+    assert report["recommended_value"] == 400
+    rows[-1]["energy_ev"] += 1
+    assert convergence_report(rows, parameters, entries)["status"] == "extend_series"
+    rows[-1]["fixed_settings"]["ENCUT"] = 610
+    assert convergence_report(rows, parameters, entries)["status"] == "incomparable_settings"
+    if observable == "surface_energy":
+        with pytest.raises(ValueError, match="faces"):
+            build_specialized_series("convergence", request, dict(parameters, surface_faces="single"))
+
+
 def write_outputs(directory, entry, damage=None):
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "POSCAR").write_text(entry["poscar"])

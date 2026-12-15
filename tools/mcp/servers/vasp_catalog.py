@@ -337,7 +337,7 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                     },
                     "analysis_parameters": {
                         "type": "object",
-                        "description": "Convergence requires policy=static-specialized-series.v1 and tolerance_ev_per_atom.",
+                        "description": "Use policy=static-specialized-series.v1 and tolerance_ev_per_atom. For a surface observable replace that tolerance and supply reference_structure and reference_kpoints. surface_energy requires bulk reference, surface_faces=symmetric or asymmetric_average and tolerance_ev_per_angstrom2. adsorption_energy requires molecular reference, adsorbate_indices_1based and tolerance_ev_per_adsorbate. Clean slab uses frozen coordinates.",
                     },
                     "remote_root": {"type": "string"},
                     "remote_fixture_mode": {"type": "string"},
