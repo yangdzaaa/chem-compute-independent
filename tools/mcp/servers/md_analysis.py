@@ -45,7 +45,7 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="md_analysis_interface",
-            description="Read ordered local XTC/TRR segments with MDTraj. Orthorhombic box, one surface layer, +z normal. Zero-based indices. Atomic C/N density, SEM, survival, MSD and optional all-pair RDF, directed orientation, compact-group fit and D-H-A occupancy. discard_ps is absolute start time.",
+            description="Read ordered local XTC/TRR segments with MDTraj. Right-handed triclinic or changing cell, one surface layer, normal a cross b. Zero-based indices and frames. Atomic C/N density, SEM, survival, laboratory and nonaffine MSD, optional RDF, orientation, fit and H bonds. discard_ps is absolute start time.",
             input_schema=object_schema(
                 {
                     "paths": {"type": "array", "items": {"type": "string"}, "minItems": 1},
@@ -61,6 +61,7 @@ def tools() -> list[ToolSpec]:
                     "nitrogen": indices,
                     "alignment": indices,
                     "extract": indices,
+                    "molecules":{"type":"array","description":"Disjoint connected bond graphs. Provide masses in ascending atom index order for whole-molecule COM trajectories.","items":object_schema({"bonds":{"type":"array","minItems":1,"items":{**indices,"minItems":2,"maxItems":2}},"masses_da":{"type":"array","items":{"type":"number","exclusiveMinimum":0}}},required=["bonds","masses_da"])},
                     "orientation": {
                         "type": "array",
                         "items": {**indices, "minItems": 2, "maxItems": 2},

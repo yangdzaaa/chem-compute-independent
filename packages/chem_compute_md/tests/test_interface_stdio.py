@@ -1,0 +1,99 @@
+"""Invoke the source router, including overlap removal and replica handoff."""
+
+import asyncio
+import os
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+
+def test_router(tmp_path):
+    md = pytest.importorskip("mdtraj")
+    from mcp.client.stdio import stdio_client
+
+    from mcp import ClientSession, StdioServerParameters
+
+    root = Path(__file__).resolve().parents[3]
+    top = tmp_path / "top.gro"
+    top.write_text(
+        "sample\n3\n    1ELE     AU    1   0.000   0.000   0.000\n    2MOL      C    2   0.100   0.100   0.100\n    2MOL      N    3   0.200   0.100   0.100\n 2 2 2\n"
+    )
+    t = np.arange(6, dtype=np.float32)
+    xyz = np.array(
+        [
+            [[0, 0, 0], [(1.9 + 0.1 * i) % 2, -0.2, 0], [(0.1 + 0.1 * i) % 2, -0.2, 0]]
+            for i in range(6)
+        ],
+        dtype=np.float32,
+    )
+    cells = np.array(
+        [[[2, 0, 0], [0.4, 0, 2], [0.1, -2 - 0.1 * i, 0]] for i in range(6)], dtype=np.float32
+    )
+    paths = []
+    for i, s in enumerate([slice(0, 4), slice(2, 6), slice(0, 6)]):
+        ext = "trr" if i == 2 else "xtc"
+        paths.append(str(tmp_path / f"run{i}.{ext}"))
+        with md.open(paths[-1], "w") as f:
+            f.write(
+                xyz[s] + (0.02 if i == 2 else 0),
+                time=t[s],
+                step=(t[s] * 100).astype(np.int32),
+                box=cells[s],
+            )
+    request = dict(
+        paths=paths[:2],
+        seed=23,
+        replicas=[dict(seed=34, paths=paths[2:])],
+        topology=str(top),
+        surface=[0],
+        carbon=[1],
+        nitrogen=[2],
+        discard_ps=1,
+        stride=2,
+        block_frames=1,
+        edges_nm=[0, 0.5],
+        extract=[0, 1, 2],
+        molecules=[dict(bonds=[[1, 2]], masses_da=[12, 14])],
+    )
+
+    async def invoke():
+        server = StdioServerParameters(
+            command=sys.executable,
+            args=[str(root / "tools/mcp/chem_mcp_server.py")],
+            env={
+                "PYTHONPATH": os.pathsep.join(str(p) for p in (root / "packages").glob("*/src")),
+                "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path),
+            },
+        )
+        async with stdio_client(server) as streams, ClientSession(*streams) as session:
+            await session.initialize()
+            schema = await session.call_tool(
+                "chem_compute_list_tools",
+                dict(server="md-analysis", detail="full", tool="md_analysis_interface"),
+            )
+            response = await session.call_tool(
+                "chem_compute_call_tool",
+                dict(server="md-analysis", tool="md_analysis_interface", arguments=request),
+            )
+            return schema.structuredContent, response.structuredContent
+
+    schema, reply = asyncio.run(invoke())
+    assert schema["tool_count"] == 1
+    assert reply["status"] == "ok", str(reply)[:1600]
+    result = reply["result"]
+    assert result["ensemble"]["C"]["replica_sem_mol_L"] == [0]
+    first = result["replicas"][0]
+    assert first["duplicates_removed"] == 2
+    assert first["C"]["mol_L"] == pytest.approx([0.5 / 0.602214076])
+    initial, snap, resumed = first["snapshots"]
+    assert resumed["source_frame"] == 3 and resumed["source_path"] == paths[1]
+    assert resumed["joined_frame"] == 5 and resumed["step"] == 500
+    assert initial["concentration_replica_sem_mol_L"]["C"] == [0]
+    assert snap["source_frame"] == 3 and snap["step"] == 300
+    assert snap["atom_indices"] == [0, 1, 2]
+    assert snap["cell_nm"][2] == pytest.approx([0.1, -2.3, 0])
+    assert snap["whole_xyz_nm"][2][0] - snap["whole_xyz_nm"][1][0] == pytest.approx(0.2)
+    assert snap["nm_to_angstrom"] == 10
+    assert first["molecules"][0]["lab_msd_nm2"] == pytest.approx([0, 0.04, 0.16], abs=1e-6)

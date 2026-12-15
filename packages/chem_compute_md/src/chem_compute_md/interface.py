@@ -60,6 +60,52 @@ def _profile(z, edges, area, block):
     )
 
 
+def _molecules(specs, x, cell, unfolded, stride):
+    import networkx as nx
+
+    whole = unfolded.copy()
+    used = set()
+    results = []
+    for spec in specs:
+        graph = nx.Graph()
+        graph.add_edges_from(spec["bonds"])
+        ids = sorted(graph)
+        masses = np.asarray(spec["masses_da"], float)
+        if (
+            not ids
+            or ids[0] < 0
+            or ids[-1] >= x.shape[1]
+            or used.intersection(ids)
+            or not nx.is_connected(graph)
+            or nx.number_of_selfloops(graph)
+            or masses.shape != (len(ids),)
+            or not np.isfinite(masses).all()
+            or np.any(masses <= 0)
+        ):
+            raise ValueError(
+                "require disjoint connected molecules with positive masses in sorted index order"
+            )
+        used.update(ids)
+        for a, b in nx.bfs_edges(graph, ids[0]):
+            whole[:, b] = whole[:, a] + _vectors(x[:, b] - x[:, a], cell)
+        for a, b in graph.edges:
+            if not np.allclose(
+                whole[:, b] - whole[:, a], _vectors(x[:, b] - x[:, a], cell), atol=1e-6
+            ):
+                raise ValueError("inconsistent periodic bond cycle")
+        com = np.average(whole[:, ids], axis=1, weights=masses)
+        disp, lab = _unwrap(com[:, None], cell)
+        results.append(
+            dict(
+                atom_indices=ids,
+                com_nm=lab[::stride, 0].tolist(),
+                nonaffine_msd_nm2=(disp[::stride, 0] ** 2).sum(axis=1).tolist(),
+                lab_msd_nm2=((lab[::stride, 0] - lab[0, 0]) ** 2).sum(axis=1).tolist(),
+            )
+        )
+    return results, whole[::stride]
+
+
 def analyze_frames(
     *,
     times_ps,
@@ -77,6 +123,7 @@ def analyze_frames(
     extract=None,
     max_lag_frames=None,
     stride=1,
+    molecules=None,
 ):
     t, box, x = [np.asarray(a, float) for a in (times_ps, boxes_nm, xyz_nm)]
     n = len(t)
@@ -105,6 +152,9 @@ def analyze_frames(
         raise ValueError("require uniformly increasing frame times")
     fixed = np.array_equal(box, np.broadcast_to(box[0], box.shape))
     disp, unfolded = _unwrap(x, box)
+    molecular, continuous = (
+        _molecules(molecules, x, box, unfolded, stride) if molecules else ([], unfolded[::stride])
+    )
     disp, unfolded = disp[::stride], unfolded[::stride]
     t, box, x = t[::stride], box[::stride], x[::stride]
     n = len(t)
@@ -136,6 +186,7 @@ def analyze_frames(
     z = _mic(projected - anchor - plane.mean(axis=1, keepdims=True), period)
     result = dict(
         frames=n,
+        molecules=molecular,
         normals=normal.tolist(),
         area_nm2=area.tolist(),
         height_nm=period.ravel().tolist(),
@@ -269,7 +320,22 @@ def analyze_frames(
         if any(not 0 <= i < n for i in extract) or len(extract) * x.shape[1] > 50000:
             raise ValueError("invalid frame index or extract exceeds 50000 atom positions")
         result["snapshots"] = [
-            dict(time_ps=float(t[i]), xyz_nm=x[i].tolist(), box_nm=box[i].tolist()) for i in extract
+            dict(
+                frame=i,
+                time_ps=float(t[i]),
+                xyz_nm=x[i].tolist(),
+                cell_nm=box[i].tolist(),
+                box_nm=np.linalg.norm(box[i], axis=1).tolist(),
+                whole_xyz_nm=continuous[i].tolist(),
+                normal=normal[i].tolist(),
+                atom_indices=list(range(x.shape[1])),
+                nm_to_angstrom=10,
+                concentration_block_sem_mol_L={
+                    label: result[label]["block_sem_mol_L"] for label in ("C", "N")
+                },
+                edges_nm=edges.tolist(),
+            )
+            for i in extract
         ]
     return result
 
@@ -296,6 +362,11 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                 mol_L=means.mean(axis=0).tolist(),
                 replica_sem_mol_L=(means.std(axis=0, ddof=1) / np.sqrt(len(runs))).tolist(),
             )
+        for run in runs:
+            for frame in run.get("snapshots", []):
+                frame["concentration_replica_sem_mol_L"] = {
+                    key: value["replica_sem_mol_L"] for key, value in ensemble.items()
+                }
         return dict(
             replicas=runs,
             ensemble=ensemble,
@@ -303,52 +374,67 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             weighting="equal per replica; independent seeds declared, independence not verified",
             scientific_qualification_passed=False,
         )
-    chunks = []
-    removed = 0
-    total = 0
     if not paths or stride < 1:
         raise ValueError("require trajectories and positive stride")
+    top = md.load_topology(str(topology))
+    joined = None
+    removed = total = 0
+    sources = []
     for path in paths:
         if Path(path).suffix.lower() not in {".xtc", ".trr"}:
             raise ValueError("supply ordered XTC/TRR files")
-        parts = []
-        for chunk in md.iterload(str(path), top=str(topology), chunk=100):
-            if chunk.unitcell_vectors is None:
-                raise ValueError("periodic boxes required")
-            if chunk.n_frames:
-                total += chunk.n_frames * chunk.n_atoms
-                if total > 5000000:
-                    raise ValueError("analysis exceeds 5 million atom positions")
-                parts.append(chunk)
-        if not parts:
-            raise ValueError("empty segment")
-        segment = md.join(parts)
-        if np.any(np.diff(segment.time) <= 0):
+        # Read native row vectors and integrator step. Trajectory reconstructs
+        # a canonical cell from lengths and angles, losing arbitrary rotations.
+        with md.open(str(path), "r") as f:
+            count = len(f)
+            if not count:
+                raise ValueError("empty segment")
+            total += count * top.n_atoms
+            if total > 5000000:
+                raise ValueError("analysis exceeds 5 million atom positions")
+            xyz, times, steps, cells = f.read()[:4]
+        if len(times) != count or xyz.shape[1] != top.n_atoms or cells is None:
+            raise ValueError("incomplete frames, invalid periodic cell or atom count mismatch")
+        if np.any(np.diff(times) <= 0):
             raise ValueError("time reset inside segment")
-        if chunks and segment.time[0] <= chunks[-1].time[-1]:
-            prev = md.join(chunks)
-            start = np.searchsorted(prev.time, segment.time[0])
-            overlap = len(prev.time) - start
+        overlap = 0
+        if joined is not None:
+            start = int(np.searchsorted(joined[1], times[0]))
+            overlap = len(joined[1]) - start
             if any(
-                not np.array_equal(getattr(prev, k)[start:], getattr(segment, k)[:overlap])
-                for k in ("time", "xyz", "unitcell_vectors")
+                not np.array_equal(joined[k][start:], v[:overlap])
+                for k, v in ((0, xyz), (1, times), (3, cells))
             ):
                 raise ValueError("conflicting overlap")
-            if overlap == segment.n_frames:
+            if overlap == count:
                 raise ValueError("segment contributes no new frames")
-            removed += int(overlap)
-            segment = segment[overlap:]
-        chunks.append(segment)
-    if not chunks:
-        raise ValueError("no frames")
-    tr = md.join(chunks)
-    if np.any(np.diff(tr.time) <= 0):
-        raise ValueError("time reset or overlapping segments")
-    tr = tr[tr.time >= discard_ps]
-    return dict(
-        duplicates_removed=removed,
-        seed=seed,
-        **analyze_frames(
-            times_ps=tr.time, boxes_nm=tr.unitcell_vectors, xyz_nm=tr.xyz, stride=stride, **options
-        ),
+        removed += overlap
+        sources.append((count - overlap, overlap, str(path)))
+        part = [v[overlap:] for v in (xyz, times, steps, cells)]
+        joined = (
+            part
+            if joined is None
+            else [np.concatenate(pair) for pair in zip(joined, part, strict=True)]
+        )
+    xyz, times, steps, cells = joined
+    start = int(np.searchsorted(times, discard_ps))
+    result = analyze_frames(
+        times_ps=times[start:], boxes_nm=cells[start:], xyz_nm=xyz[start:], stride=stride, **options
     )
+    for snapshot in result.get("snapshots", []):
+        index = start + snapshot["frame"] * stride
+        local = index
+        for length, overlap, path in sources:
+            if local < length:
+                snapshot.update(source_path=path, source_frame=local + overlap)
+                break
+            local -= length
+        snapshot.update(
+            joined_frame=index,
+            step=int(steps[index]),
+            topology=str(topology),
+            atom_serials=[a.serial for a in top.atoms],
+            atom_names=[a.name for a in top.atoms],
+            seed=seed,
+        )
+    return dict(duplicates_removed=removed, seed=seed, **result)
