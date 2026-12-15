@@ -4,6 +4,37 @@
 
 Scientific workflows may be redesigned systemically. This document defines how redesign is governed so that scientific choices remain explicit, testable, and reviewable.
 
+## Local campaign handoffs
+
+Call `chem_compute_campaign_plan_followups` with `task.task_id`, a passing
+`task.gate.status` without warnings, `task.task_family` and `task.handoff`.
+Read `required_followups[0]` on success or `caveats` on BLOCK. This operation
+uses inline data only. Source references are caller supplied and no jobs run.
+See the executable [request examples](../packages/chem_compute_core/tests/test_campaign_handoffs.py).
+
+* For `md_interface`, give trajectory and topology references (`source`, `topology`),
+  `length_unit` (nm or angstrom), three PBC flags in `pbc`, `center` and `neighbors`
+  as particle IDs, `cutoff_angstrom`, `equilibrated_after_ps` and `target` (dft or aimd).
+  Each of the `frames` carries `time_ps`, ordered `particle_ids`, `symbols`, Cartesian
+  `positions` and row-vector `cell`. Each retained frame has equal weight. The earliest
+  frame with the modal minimum-image neighbor count supplies the POSCAR. Ties favor
+  the first observed count. Check the cell and boundary conditions before use.
+  Optional `exports` include cp2k SUBSYS, qe geometry cards (ibrav=0), plumed
+  distances, or isolated xtb, crest and pyscf inputs with explicit `charge` and
+  `spin` (2S). Supply all method settings separately.
+* For `microkinetics`, pass a `chem_compute_project_free_energy` result as
+  `free_energy`. Include trajectory and balance checks, evidence references,
+  `site`, `charge`, `reference_state` and `imaginary_modes` in the upstream states.
+  Use a common composition and reference for every minimum and saddle.
+  Set `initial` to the normalized coverage mapping, `time_s` to elapsed seconds,
+  and each entry in `steps` to reactant, product and ts state IDs with
+  `verified_endpoints` and `connectivity_evidence`. The closed unimolecular
+  model uses Eyring rates with unit transmission. Optional `observations`
+  accept a CatMAP coverage_map at a unique descriptor or Cantera coverages at
+  the same time and initial conditions. Provide species order, source and
+  matching conditions. Residuals use the local generator. No steady-state
+  or turnover claim follows from a finite-time endpoint.
+
 ## Method profiles
 
 A method profile is a versioned scientific configuration. It must include:

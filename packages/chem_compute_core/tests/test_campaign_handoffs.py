@@ -153,6 +153,34 @@ def test_bad_ts(kinetics, change):
     assert plan(kinetics, "microkinetics")["status"] == "BLOCK"
 
 
+def test_source_router(interface, kinetics):
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+
+    process = start_mcp_server("compute")
+    try:
+        initialize_mcp(process)
+        for i, (family, data) in enumerate(
+            [("md_interface", interface), ("microkinetics", kinetics)], 1
+        ):
+            out = call_mcp_tool(
+                process,
+                "chem_compute_campaign_plan_followups",
+                {
+                    "task": {
+                        "task_id": "run1",
+                        "task_family": family,
+                        "gate_status": "PASS",
+                        "handoff": data,
+                    }
+                },
+                i,
+            )
+            assert out["required_followups"] == plan(data, family)["required_followups"]
+    finally:
+        process.kill()
+        process.wait()
+
+
 def test_periodic_fragments(interface):
     entry = plan(dict(interface, exports=["cp2k", "qe", "plumed"]))["required_followups"][0]
     files = entry["fragments"]

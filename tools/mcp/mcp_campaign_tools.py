@@ -284,10 +284,12 @@ def chem_compute_campaign_plan_followups(arguments: JsonDict) -> JsonDict:
     status = str(gate.get("status") or task.get("gate_status") or "PENDING").upper()
     followups: list[JsonDict] = []
     caveats: list[str] = []
-    if family in {"md_interface", "microkinetics"} and "handoff" in task:
+    if family in {"md_interface", "microkinetics"}:
         try:
             if status != "PASS" or gate.get("warnings") or not task.get("task_id"):
                 raise ValueError("passing_source_task_required")
+            if not task.get("handoff"):
+                raise ValueError("handoff_required")
             if family == "md_interface":
                 from chem_compute_campaign.interface_handoff import select_snapshot
 
