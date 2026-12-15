@@ -13,7 +13,7 @@ import tempfile
 import time
 import uuid
 from collections import Counter
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -22,6 +22,7 @@ from chem_compute_core.execution_mode import (
     configured_execution_mode,
     normalize_execution_mode,
 )
+from chem_compute_ops._file_lock import project_file_lock
 from chem_compute_ops.project_task_store import read_task_authority_page
 from chem_mcp_shared import (
     normalize_remote_target,
@@ -197,20 +198,26 @@ def _live(args, target, root, paths):
             return {}
         started = time.monotonic()
         reads += 1
-        response = lifecycle_delegate_tool(
-            server="remote-cluster",
-            tool=tool,
-            arguments=dict(
-                target=target,
-                execution_mode=args["execution_mode"],
-                timeout_seconds=min(300, remaining),
-                **kw,
-            ),
-        )
+        try:
+            response = lifecycle_delegate_tool(
+                server="remote-cluster",
+                tool=tool,
+                arguments=dict(
+                    target=target,
+                    execution_mode=args["execution_mode"],
+                    timeout_seconds=min(300, remaining),
+                    **kw,
+                ),
+            )
+        except (TimeoutError, ConnectionError) as exc:
+            issues.append(tool + ("_timeout" if isinstance(exc, TimeoutError) else "_remote_unreachable"))
+            return {}
+        finally:
+            timings[tool] += round(time.monotonic() - started, 3)
         result = response.get("result") or {}
-        timings[tool] += round(time.monotonic() - started, 3)
         if not result or result.get("status") in (
             "failed",
+            "timeout",
             "BLOCK",
             "blocked",
             "error",
@@ -221,6 +228,12 @@ def _live(args, target, root, paths):
                 (response.get("error") or {}).get("code")
                 or tool + "_" + str(result.get("status") or "unavailable")
             )
+            if result.get("status") == "failed" and (
+                result.get("deadline_exceeded")
+                or result.get("failure_class") == "timeout"
+                or (result.get("execution") or {}).get("failure_class") == "timeout"
+            ):
+                issues.append("timed_out")
             return {}
         if result.get("status") == "partial":
             issues.append(tool + "_partial")
@@ -347,28 +360,24 @@ def _read_saved(slot):
         try:
             entry = json.loads(slot.read_bytes())
             if entry["sha256"] == _hash([slot.name, entry["result"]]):
-                return entry["result"]
+                return dict(entry["result"], page_token=entry["sha256"])
         except (OSError, ValueError, TypeError, KeyError):
             pass
     return None
 
 
 def _write_saved(slot, result):
-    from chem_compute_ops._file_lock import project_file_lock
-
-    slot.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with project_file_lock(slot):
-        current = _read_saved(slot)
-        if current and current["observed_at"] >= result["observed_at"]:
-            return
-        entry = {"result": result, "sha256": _hash([slot.name, result])}
-        with tempfile.NamedTemporaryFile(dir=slot.parent, delete=False) as handle:
-            path = Path(handle.name)
-            handle.write(_json_bytes(entry))
-        try:
-            os.replace(path, slot)
-        finally:
-            path.unlink(missing_ok=True)
+    # Caller holds the scope lock. Reuse the integrity digest as the scope-bound page token.
+    digest = _hash([slot.name, result])
+    entry = _json_bytes({"result": result, "sha256": digest})
+    with tempfile.NamedTemporaryFile(dir=slot.parent, delete=False) as handle:
+        path = Path(handle.name)
+        handle.write(entry)
+    try:
+        os.replace(path, slot)
+    finally:
+        path.unlink(missing_ok=True)
+    return digest
 
 
 def _changed_fields(row):
@@ -416,11 +425,30 @@ def _batch(args, target, root, paths, names):
             ]
         )
         slot = directory / (key + ".json")
+    busy = False
+    with ExitStack() as locks:
+        if slot and not args.get("page_token"):
+            try:
+                directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+                locks.enter_context(project_file_lock(slot, blocking=False))
+            except BlockingIOError:
+                busy = True
+            except OSError:
+                # Read-only installations can still query the cluster without persistence.
+                slot = None
+        return _observe(args, target, root, paths, names, slot, busy)
+
+
+def _observe(args, target, root, paths, names, slot, busy):
     previous = _read_saved(slot)
     age = _age(previous["observed_at"]) if previous else None
+    since = args.get("since_token")
+    current_token = previous.get("page_token") if previous else None
     if args.get("page_token"):
-        if not previous or _hash(previous) != args["page_token"]:
+        if not previous or current_token != args["page_token"]:
             raise ValueError("overview_changed_restart_pagination")
+        if since and since != previous.get("previous_token"):
+            raise ValueError("overview_baseline_changed")
         return dict(
             previous,
             source="cached",
@@ -429,25 +457,49 @@ def _batch(args, target, root, paths, names):
             query_seconds={},
             page_token=args["page_token"],
         )
-    if (
-        previous
-        and args.get("max_age_seconds", 0) > 0
-        and age is not None
-        and 0 <= age <= args.get("max_age_seconds", 0)
-        and not previous["issues"]
-        and not args.get("changes_only")
+    if since and since != current_token:
+        raise ValueError("overview_baseline_changed")
+    complete = (
+        previous and age is not None and age >= 0 and not previous["issues"]
         and all(r["status"] != "unknown" for r in previous["jobs"])
+    )
+    if (
+        complete
+        and args.get("max_age_seconds", 0) > 0
+        and age <= args["max_age_seconds"]
+        and (since or not args.get("changes_only"))
     ):
-        return dict(
-            previous,
-            source="cached",
-            age_seconds=age,
-            reads=0,
-            query_seconds={},
-            page_token=_hash(previous),
+        result = dict(previous, source="cached", age_seconds=age, reads=0, query_seconds={})
+        if since:
+            result.update(changes={}, previous_observed_at=previous["observed_at"],
+                          previous_token=since, unchanged=True)
+        return result
+    if busy:
+        result = dict(
+            source="refresh_in_progress", target=target, observed_at=None, age_seconds=None,
+            issues=["refresh_in_progress"], reads=0, query_seconds={},
+            jobs=[_unknown(j, p, "refresh_in_progress") for j, p in paths.items()],
         )
-    with snapshot_connection_scope(target) if len(paths) > 32 else nullcontext():
-        result = _live(args, target, root, paths)
+    else:
+        with snapshot_connection_scope(target) if len(paths) > 32 else nullcontext():
+            result = _live(args, target, root, paths)
+    stale_limit = args.get("stale_if_error_seconds", 0)
+    transport_gap = any(
+        issue in {"timed_out", "timeout", "remote_unreachable", "overview_deadline_exceeded"}
+        or issue.endswith(("_remote_unreachable", "_timeout"))
+        for issue in result["issues"]
+    )
+    if complete and stale_limit > 0 and (busy or transport_gap):
+        age = _age(previous["observed_at"])
+        if 0 <= age <= stale_limit and all(r["status"] == "unknown" for r in result["jobs"]):
+            return dict(
+                previous, source="stale", freshness="historical", age_seconds=age,
+                issues=result["issues"], reads=result["reads"], query_seconds=result["query_seconds"],
+                refresh_attempted_at=result["observed_at"], changes={}, changes_unavailable=True,
+                previous_observed_at=None, previous_token=None,
+            )
+    if busy:
+        return result
     old = {r["job_id"]: r for r in previous["jobs"]} if previous else {}
     changes = Counter()
     for row in result["jobs"]:
@@ -468,7 +520,8 @@ def _batch(args, target, root, paths, names):
                 changes["updated"] += 1
                 row["updated"] = True
     result.update(
-        changes=dict(changes), previous_observed_at=previous["observed_at"] if previous else None
+        changes=dict(changes), previous_observed_at=previous["observed_at"] if previous else None,
+        previous_token=current_token,
     )
     if any(
         r["status"] == "running" and r.get("progress_status") == "unavailable"
@@ -486,8 +539,7 @@ def _batch(args, target, root, paths, names):
             result["last_complete"] = previous["last_complete"]
     if slot:
         try:
-            _write_saved(slot, result)
-            result["page_token"] = _hash(result)
+            result["page_token"] = _write_saved(slot, result)
         except (ValueError, OSError):
             result["issues"].append("overview_cache_unavailable")
     return result
@@ -527,12 +579,14 @@ def project_status_overview(args):
             or args.get("include_scheduler") is False
             or ("task_ids" in args and not args["task_ids"])
             or ("status_scope" in args and args["status_scope"] != "project")
+            or (args.get("since_token") and not args.get("changes_only"))
             or (
                 "monitor_id" in args
                 and (
                     args.get("changes_only")
                     or args.get("page_token")
                     or args.get("max_age_seconds")
+                    or args.get("stale_if_error_seconds")
                 )
             )
             or (args.get("require_authenticated_source") is True)
@@ -566,7 +620,9 @@ def project_status_overview(args):
             return 2 if r["status"] == "running" else 3 if r["status"] != "pending" else 4
 
         changed = args.get("changes_only") and result.get("previous_observed_at")
-        shown = [
+        shown = [] if result.get("unchanged") or (
+            args.get("changes_only") and result.get("changes_unavailable")
+        ) else [
             r
             for r in rows
             if (
@@ -598,7 +654,7 @@ def project_status_overview(args):
             jobs=shown[start:end],
             selected_count=len(shown),
             next_offset=end if end < len(shown) else None,
-            execution_performed=result["source"] == "live",
+            execution_performed=result["source"] == "live" or bool(result.get("reads")),
             pending_reasons=dict(
                 Counter(r.get("reason") or "unknown" for r in rows if r["status"] == "pending")
             ),

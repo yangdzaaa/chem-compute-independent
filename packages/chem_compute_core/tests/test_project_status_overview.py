@@ -306,3 +306,139 @@ def test_failed_followup_keeps_queue_evidence(overview, monkeypatch):
     result = mod.project_status_overview(args)
     assert result["counts"] == {"running": 33} and result["progress_unavailable"] == 33
     assert result["reads"] == 2 and result["status"] == "partial"
+
+
+def _pending(count=33):
+    return dict(
+        status="ok", completeness="complete",
+        jobs=[dict(job_id=str(i), workdir=f"/calc/{i}", state="PENDING", reason="Resources")
+              for i in range(count)],
+    )
+
+
+def test_token_check_and_delta_pagination_are_bound_to_observation(overview, monkeypatch):
+    mod, args = overview
+    queue = _pending(1079)
+    args.update(expected_jobs={str(i): str(i) for i in range(1079)}, include_progress=False)
+    calls = []
+
+    def fetch(**kw):
+        calls.append(kw["arguments"])
+        return dict(result=queue)
+
+    monkeypatch.setattr(mod, "lifecycle_delegate_tool", fetch)
+    first = mod.project_status_overview(args)
+    delta = dict(args, changes_only=True, since_token=first["page_token"], limit=1)
+    unchanged = mod.project_status_overview(dict(delta, max_age_seconds=90))
+    assert unchanged["source"] == "cached" and unchanged["jobs"] == []
+    assert unchanged["reads"] == 0 and unchanged["changes"] == {}
+    for i in (16, 100):
+        queue["jobs"][i].update(state="RUNNING", reason="node")
+    second = mod.project_status_overview(delta)
+    assert second["changes"] == {"pending->running": 2}
+    assert second["jobs"][0]["job_id"] == "16"
+    page = mod.project_status_overview(dict(delta, page_token=second["page_token"], offset=1))
+    assert page["jobs"][0]["job_id"] == "100"
+    cached = mod.project_status_overview(
+        dict(delta, max_age_seconds=90, since_token=second["page_token"])
+    )
+    assert cached["jobs"] == [] and cached["changes"] == {}
+    assert mod.project_status_overview(delta)["status"] == "blocked"
+    assert mod.project_status_overview(dict(delta, target="elsewhere"))["status"] == "blocked"
+    assert len(calls) == 2
+
+
+def test_timeout_fallback_is_dated_opt_in_and_does_not_overwrite_baseline(overview, monkeypatch):
+    mod, args = overview
+    args.update(expected_jobs={str(i): str(i) for i in range(33)}, timeout_seconds=2)
+    replies = iter([_pending(), dict(status="remote_unreachable"), dict(status="remote_unreachable"),
+                    dict(status="permission_denied")])
+
+    def fetch(**kw):
+        assert 0 < kw["arguments"]["timeout_seconds"] <= 2
+        return dict(result=next(replies))
+
+    monkeypatch.setattr(mod, "lifecycle_delegate_tool", fetch)
+    baseline = mod.project_status_overview(args)
+    for _ in range(2):
+        fallback = mod.project_status_overview(dict(args, stale_if_error_seconds=60))
+        assert fallback["status"] == "partial" and fallback["source"] == "stale"
+        assert fallback["observed_at"] == baseline["observed_at"]
+        assert fallback["age_seconds"] >= 0 and fallback["freshness"] == "historical"
+        assert fallback["counts"] == {"pending": 33} and fallback["reads"] == 1
+        assert "remote_slurm_queue_remote_unreachable" in fallback["issues"]
+        assert not fallback["can_promote_to_success"] and fallback["execution_performed"]
+    denied = mod.project_status_overview(dict(args, stale_if_error_seconds=60))
+    assert denied["counts"] == {"unknown": 33}
+    assert denied["source"] != "stale"
+
+
+@pytest.mark.parametrize("exception", [TimeoutError, ConnectionResetError])
+def test_interrupted_status_refresh_does_not_drop_baseline(overview, monkeypatch, exception):
+    mod, args = overview
+    args.update(expected_jobs={str(i): str(i) for i in range(33)})
+    monkeypatch.setattr(mod, "lifecycle_delegate_tool", lambda **kw: dict(result=_pending()))
+    first = mod.project_status_overview(args)
+
+    def interrupt(**kw):
+        raise exception
+
+    monkeypatch.setattr(mod, "lifecycle_delegate_tool", interrupt)
+    result = mod.project_status_overview(dict(
+        args, changes_only=True, since_token=first["page_token"], stale_if_error_seconds=90
+    ))
+    assert result["source"] == "stale" and result["status"] == "partial"
+    assert result["changes_unavailable"] and not result["jobs"]
+    assert result["page_token"] == first["page_token"] and result["reads"] == 1
+
+
+def test_single_snapshot_timeout_respects_stale_deadline(overview, monkeypatch):
+    mod, args = overview
+    args.update(expected_jobs={"1": "1"}, stale_if_error_seconds=60)
+    replies = iter([dict(status="ok"), dict(status="failed", deadline_exceeded=True),
+                    dict(status="failed", deadline_exceeded=True)])
+    monkeypatch.setattr(mod, "lifecycle_delegate_tool", lambda **kw: dict(result=next(replies)))
+    monkeypatch.setattr(mod, "_summary", lambda snapshot, job, path: dict(
+        job_id=job, workdir=path, status="pending", identity="matched"
+    ))
+    assert mod.project_status_overview(args)["status"] == "ok"
+    assert mod.project_status_overview(args)["source"] == "stale"
+    monkeypatch.setattr(mod, "_age", lambda stamp: 61.0)
+    expired = mod.project_status_overview(args)
+    assert expired["source"] == "live" and expired["counts"] == {"unknown": 1}
+    assert expired["status"] == "partial" and expired["reads"] == 1
+
+
+def test_concurrent_refresh_is_nonblocking_and_scoped(overview, monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    mod, args = overview
+    args.update(expected_jobs={str(i): str(i) for i in range(33)})
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+
+    def fetch(**kw):
+        calls.append(kw["arguments"]["target"])
+        if len(calls) == 2:
+            entered.set()
+            assert release.wait(5)
+        return dict(result=_pending())
+
+    monkeypatch.setattr(mod, "lifecycle_delegate_tool", fetch)
+    mod.project_status_overview(args)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        live = pool.submit(mod.project_status_overview, args)
+        try:
+            assert entered.wait(3)
+            cached = mod.project_status_overview(dict(args, stale_if_error_seconds=60))
+            assert cached["source"] == "stale" and cached["reads"] == 0
+            assert "refresh_in_progress" in cached["issues"]
+            waiting = mod.project_status_overview(args)
+            assert waiting["status"] == "partial" and waiting["counts"] == {"unknown": 33}
+            assert waiting["reads"] == 0 and "refresh_in_progress" in waiting["issues"]
+            assert mod.project_status_overview(dict(args, target="different"))["source"] == "live"
+            assert len(calls) == 3
+        finally:
+            release.set()
+        assert live.result()["status"] == "ok"

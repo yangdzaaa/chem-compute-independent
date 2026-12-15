@@ -16,14 +16,16 @@ _LOCKS_GUARD = threading.Lock()
 
 
 @contextmanager
-def project_file_lock(path: Path) -> Iterator[None]:
+def project_file_lock(path: Path, *, blocking: bool = True) -> Iterator[None]:
     lock_path = path.with_name(path.name + ".lock")
     if lock_path.is_symlink():
         raise ValueError("projection_lock_symlink")
     key = str(lock_path)
     with _LOCKS_GUARD:
         lock = _LOCKS.setdefault(key, threading.RLock())
-    with lock:
+    if not lock.acquire(blocking=blocking):
+        raise BlockingIOError("projection_lock_busy")
+    try:
         flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
         try:
             fd = os.open(lock_path, flags, 0o600)
@@ -35,14 +37,16 @@ def project_file_lock(path: Path) -> Iterator[None]:
             os.close(fd)
             raise ValueError("projection_lock_not_regular")
         with os.fdopen(fd, "r+b") as handle:
-            _lock_file(handle)
+            _lock_file(handle, blocking)
             try:
                 yield
             finally:
                 _unlock_file(handle)
+    finally:
+        lock.release()
 
 
-def _lock_file(handle: Any) -> None:
+def _lock_file(handle: Any, blocking: bool) -> None:
     if sys.platform == "win32":
         import msvcrt
 
@@ -51,11 +55,16 @@ def _lock_file(handle: Any) -> None:
             handle.write(b"0")
             handle.flush()
         handle.seek(0)
-        msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+        try:
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK, 1)
+        except PermissionError as exc:
+            if blocking:
+                raise
+            raise BlockingIOError("projection_lock_busy") from exc
         return
     import fcntl
 
-    fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
 
 
 def _unlock_file(handle: Any) -> None:
