@@ -126,6 +126,10 @@ def native_frames(path, topology, spec, discard, stride, seed, options, analyze)
 
         x, cells = [], []
         with DCDReader(str(path)) as reader:
+            if spec.get("check_header") and not np.isclose(
+                reader.dt, dt * step, rtol=1e-5, atol=1e-10
+            ):
+                raise ValueError("DCD frame spacing differs from declared time grid")
             if len(reader) * top.n_atoms > 5_000_000:
                 raise ValueError("DCD exceeds 5 million atom positions")
             for frame in reader:

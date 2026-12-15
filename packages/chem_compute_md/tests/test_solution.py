@@ -20,10 +20,11 @@ def check(**extras):
 
 
 @pytest.mark.skipif(not shutil.which("packmol"), reason="Packmol unavailable")
-def test_native_packmol(tmp_path, monkeypatch):
+@pytest.mark.parametrize("seed", [34, 57])
+def test_native_packmol(tmp_path, monkeypatch, seed):
     spec = dict(
         box_nm=[2, 2, 2],
-        seed=34,
+        seed=seed,
         tolerance_angstrom=2,
         components=[dict(name="AR", count=3, charge_e=0)],
     )
@@ -61,16 +62,16 @@ def test_native_packmol(tmp_path, monkeypatch):
         nonbondedMethod=app.CutoffPeriodic, nonbondedCutoff=0.8 * unit.nanometer
     )
     barostat = mm.MonteCarloBarostat(1, 300, 0)
-    barostat.setRandomNumberSeed(34)
+    barostat.setRandomNumberSeed(seed)
     system.addForce(barostat)
     integrator = mm.LangevinMiddleIntegrator(300, 1, 0.001)
-    integrator.setRandomNumberSeed(34)
+    integrator.setRandomNumberSeed(seed)
     sim = app.Simulation(
         top.topology, system, integrator, mm.Platform.getPlatformByName("Reference")
     )
     sim.context.setPositions(gro.positions)
     sim.minimizeEnergy(maxIterations=100)
-    sim.context.setVelocitiesToTemperature(300, 34)
+    sim.context.setVelocitiesToTemperature(300, seed)
     sim.step(10)
     barostat.setFrequency(2)
     sim.context.reinitialize(preserveState=True)
@@ -79,8 +80,11 @@ def test_native_packmol(tmp_path, monkeypatch):
     barostat.setFrequency(0)
     sim.context.reinitialize(preserveState=True)
     sim.saveCheckpoint("production.chk")
+    original = sim.context.getState(positions=True).getPositions(asNumpy=True)
     sim.step(2)
     sim.loadCheckpoint("production.chk")
+    assert np.array_equal(original, sim.context.getState(positions=True).getPositions(asNumpy=True))
+    assert sim.context.getTime().value_in_unit(unit.picosecond) == pytest.approx(0.020)
     assert sim.currentStep == 20
     xyz = []
     times = []
@@ -116,7 +120,7 @@ def test_native_packmol(tmp_path, monkeypatch):
         "input.gro",
         0,
         1,
-        native=dict(engine="openmm", dt=0.001, step_interval=2, first_step=22),
+        native=dict(engine="openmm", dt=0.001, step_interval=2, first_step=22, check_header=True),
         surface=[0],
         carbon=[1],
         nitrogen=[2],
@@ -125,6 +129,22 @@ def test_native_packmol(tmp_path, monkeypatch):
         max_lag_frames=2,
     )
     assert native["time_ps"] == pytest.approx(stats["time_ps"])
+    assert result["openmm"]["system_sha256"] == check(openmm_check=True)["openmm"]["system_sha256"]
+    with pytest.raises(ValueError, match="DCD"):
+        analyze_segments(
+            ["production.dcd"],
+            "input.gro",
+            0,
+            1,
+            native=dict(
+                engine="openmm", dt=0.01, step_interval=2, first_step=22, check_header=True
+            ),
+            surface=[0],
+            carbon=[1],
+            nitrogen=[2],
+            edges_nm=[-0.9, 0, 0.9],
+            block_frames=2,
+        )
     assert native["mobile_msd_nm2"] == pytest.approx(stats["mobile_msd_nm2"], abs=1e-7)
 
 

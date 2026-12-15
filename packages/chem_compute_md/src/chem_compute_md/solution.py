@@ -91,7 +91,9 @@ def packing(spec, coordinate):
 
 
 def topology_check(coordinate, topology, recipe=None):
-    from openmm import NonbondedForce, unit
+    import hashlib
+
+    from openmm import NonbondedForce, XmlSerializer, unit
     from openmm.app import GromacsGroFile, GromacsTopFile
 
     gro = GromacsGroFile(coordinate)
@@ -159,6 +161,8 @@ def topology_check(coordinate, topology, recipe=None):
         raise ValueError(f"check net charge {charge} e")
     return dict(
         particles=system.getNumParticles(),
+        system_sha256=hashlib.sha256(XmlSerializer.serialize(system).encode()).hexdigest(),
+        fingerprint_scope="Resolved preflight System XML only, excludes integrator and checkpoint",
         molecule_counts=counts,
         molecule_charges_e=charges,
         net_charge_e=charge,

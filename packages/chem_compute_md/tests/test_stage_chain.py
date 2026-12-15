@@ -26,6 +26,15 @@ def plan(**options):
     )
 
 
+def test_independent_resume():
+    pipeline = plan(resume={"7": "production", "11": "npt"})["pipeline"]
+    first, second = pipeline["replicas"]
+    assert "-cpi r7_production.cpt" in first["bash"]
+    assert "-cpi r11_npt.cpt" in second["bash"]
+    assert "r7_nvt.mdp" in first["bash"]
+    assert plan(resume={"999": "npt"})["status"] == "BLOCK"
+
+
 def test_pipeline(tmp_path):
     checks = {"npt": {"Density": [990, 1010, 5, 4]}}
     result = plan(equilibration=checks)["pipeline"]
@@ -43,20 +52,21 @@ def test_pipeline(tmp_path):
           -o) if [[ $cmd == energy ]]; then
                 printf '0 1000\\n1 1000\\n2 %s\\n3 %s\\n' "$density" "$density" > "$2"
               else echo bin > "$2"; fi ;;
+          -pp) echo resolved > "$2" ;;
           -deffnm)
             echo gro > "$2.gro"
             echo cpt > "$2.cpt"
             echo 'Finished mdrun' > "$2.log"
             echo "Maximum force = $force" >> "$2.log"
             echo 'Step Time' >> "$2.log"
-            echo "$step 0.2" >> "$2.log"
+            echo "$step ${time_ps:-0.2}" >> "$2.log"
             echo traj > "$2.xtc" ;;
         esac
         shift
       done
     }
     """
-    for force, step in ((101, 100), (99, 100), (98, 90), (97, 100)):
+    for force, step in ((101, 100), (99, 100), (98, 90), (97, 100), (96, 100)):
         work = tmp_path / str(force)
         work.mkdir()
         for name in ("input.gro", "system.top"):
@@ -66,6 +76,7 @@ def test_pipeline(tmp_path):
                 "bash",
                 "-c",
                 stub
+                + f"time_ps={0.4 if force == 96 else 0.2}\n"
                 + f"force={force}\nstep={step}\ndensity={1010 if force == 97 else 1000}\n"
                 + script,
             ],
