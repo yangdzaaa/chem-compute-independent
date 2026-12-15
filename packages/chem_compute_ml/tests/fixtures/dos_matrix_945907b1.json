@@ -1,0 +1,263 @@
+{
+  "samples": [
+    "1",
+    "2"
+  ],
+  "columns": [
+    {
+      "site": "metal",
+      "orbital": "s",
+      "spin": "combined",
+      "metric": "states",
+      "unit": "states"
+    },
+    {
+      "site": "metal",
+      "orbital": "s",
+      "spin": "combined",
+      "metric": "center_ev",
+      "unit": "eV"
+    },
+    {
+      "site": "metal",
+      "orbital": "s",
+      "spin": "combined",
+      "metric": "width_ev",
+      "unit": "eV"
+    },
+    {
+      "site": "metal",
+      "orbital": "s",
+      "spin": "combined",
+      "metric": "near_fermi_states",
+      "unit": "states"
+    }
+  ],
+  "provenance": [
+    {
+      "id": "1",
+      "path": "1.xml",
+      "source_sha256": "6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b",
+      "task_id": "task-1",
+      "site_atoms": {
+        "metal": [
+          1
+        ]
+      },
+      "resolved_sites": [
+        {
+          "site": "metal",
+          "orbital": "s",
+          "atoms": [
+            1
+          ],
+          "species": [
+            "Fe"
+          ]
+        }
+      ],
+      "matrix_channel": "unpolarized",
+      "task_id_verified": false,
+      "version": "6.2.1",
+      "method": {
+        "ISPIN": 1,
+        "LSORBIT": false,
+        "LNONCOLLINEAR": false,
+        "LORBIT": 11,
+        "GGA": "PE",
+        "LMETAGGA": false,
+        "LHFCALC": false,
+        "LDAU": false,
+        "LUSE_VDW": false,
+        "PREC": "A",
+        "LASPH": false,
+        "NEDOS": 3,
+        "ICHARG": 2,
+        "EDIFF": 1e-05,
+        "ISMEAR": 1,
+        "SIGMA": 0.2,
+        "ENCUT": 450,
+        "IVDW": 11,
+        "kpoints": [
+          "Gamma",
+          [
+            2,
+            2,
+            1
+          ],
+          [
+            0,
+            0,
+            0
+          ]
+        ],
+        "vasp_version": "6.2.1",
+        "potential_family": "PAW_PBE",
+        "METAGGA": null
+      },
+      "electronic_converged": true,
+      "ionic_converged": true,
+      "fermi_ev": 5.0,
+      "source_verified": true,
+      "source_error": null
+    },
+    {
+      "id": "2",
+      "path": "2.xml",
+      "source_sha256": "d4735e3a265e16eee03f59718b9b5d03019c07d8b6c51f90da3a666eec13ab35",
+      "task_id": "task-2",
+      "site_atoms": {
+        "metal": [
+          2
+        ]
+      },
+      "resolved_sites": [
+        {
+          "site": "metal",
+          "orbital": "s",
+          "atoms": [
+            2
+          ],
+          "species": [
+            "Ni"
+          ]
+        }
+      ],
+      "matrix_channel": "unpolarized",
+      "task_id_verified": false,
+      "version": "6.2.1",
+      "method": {
+        "ISPIN": 1,
+        "LSORBIT": false,
+        "LNONCOLLINEAR": false,
+        "LORBIT": 11,
+        "GGA": "PE",
+        "LMETAGGA": false,
+        "LHFCALC": false,
+        "LDAU": false,
+        "LUSE_VDW": false,
+        "PREC": "A",
+        "LASPH": false,
+        "NEDOS": 3,
+        "ICHARG": 2,
+        "EDIFF": 1e-05,
+        "ISMEAR": 1,
+        "SIGMA": 0.2,
+        "ENCUT": 450,
+        "IVDW": 11,
+        "kpoints": [
+          "Gamma",
+          [
+            2,
+            2,
+            1
+          ],
+          [
+            0,
+            0,
+            0
+          ]
+        ],
+        "vasp_version": "6.2.1",
+        "potential_family": "PAW_PBE",
+        "METAGGA": null
+      },
+      "electronic_converged": true,
+      "ionic_converged": true,
+      "fermi_ev": -2.0,
+      "source_verified": true,
+      "source_error": null
+    }
+  ],
+  "missing_reasons": [
+    [
+      null,
+      null,
+      null,
+      null
+    ],
+    [
+      null,
+      null,
+      null,
+      null
+    ]
+  ],
+  "values": [
+    [
+      2.0,
+      0.0,
+      0.5773502691896257,
+      0.5
+    ],
+    [
+      2.0,
+      0.0,
+      0.5773502691896257,
+      0.5
+    ]
+  ],
+  "imputed": false,
+  "method_compatibility_verified": true,
+  "reference": "E-E_F per sample",
+  "normalization": "cell or sum of selected atoms",
+  "width": "weighted standard deviation",
+  "window_ev": [
+    -1,
+    1
+  ],
+  "near_fermi_ev": [
+    -0.25,
+    0.25
+  ],
+  "selections": [
+    {
+      "site": "metal",
+      "orbital": "s",
+      "mapped": true
+    }
+  ],
+  "compatibility": {
+    "policy": "vasp.xml.dos.strict.v1",
+    "status": "compatible",
+    "issues": {},
+    "mismatches": {},
+    "reference": "E-E_F per sample",
+    "task_identity_verified": false,
+    "potential_bytes_verified": false,
+    "scope": "XML settings, automatic mesh, potential titles, atom counts and DOS Fermi alignment"
+  },
+  "training_ready": false,
+  "ml_export": {
+    "status": "features_only",
+    "training_ready": false,
+    "blockers": [],
+    "feature_columns": [
+      "dos.metal.s.combined.states",
+      "dos.metal.s.combined.center_ev",
+      "dos.metal.s.combined.width_ev",
+      "dos.metal.s.combined.near_fermi_states"
+    ],
+    "feature_units": {
+      "dos.metal.s.combined.states": "states",
+      "dos.metal.s.combined.center_ev": "eV",
+      "dos.metal.s.combined.width_ev": "eV",
+      "dos.metal.s.combined.near_fermi_states": "states"
+    },
+    "excluded_columns": [
+      "sample_id",
+      "task_id",
+      "source_sha256"
+    ],
+    "recipe_sha256": "b72f455e0272b7ffe54a45a1e1425d54b93d7407928b07e2179bd08f6ca6db37",
+    "csv": "sample_id,task_id,source_sha256,dos.metal.s.combined.states,dos.metal.s.combined.center_ev,dos.metal.s.combined.width_ev,dos.metal.s.combined.near_fermi_states\r\n1,task-1,6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b,2.0,0.0,0.5773502691896257,0.5\r\n2,task-2,d4735e3a265e16eee03f59718b9b5d03019c07d8b6c51f90da3a666eec13ab35,2.0,0.0,0.5773502691896257,0.5\r\n",
+    "sha256": "b1057d08e4cb6a86735a5e7b6095bd036784316ca6bac3b6cf3fa3eaa663a20e",
+    "required_before_training": [
+      "task_identity_check",
+      "target_column_and_units",
+      "group_columns",
+      "split_column",
+      "leakage_review"
+    ]
+  }
+}

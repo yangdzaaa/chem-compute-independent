@@ -79,12 +79,34 @@ def route(tmp_path, monkeypatch, request):
     )
 
 
-def test_portable(tmp_path, monkeypatch):
+def electronic_case():
+    """Actual feature_matrix emitted by 945907b1 test_mixed_materials, synthetic Fe/Ni DOS."""
+    import json
+
+    matrix = json.loads((Path(__file__).parent / "fixtures/dos_matrix_945907b1.json").read_text())
+    data = case()
+    data["feature_matrix"] = matrix
+    data["labels"] = [
+        dict(
+            sample_id=r["id"],
+            source_sha256=r["source_sha256"],
+            material_id=r["id"],
+            parent_id=r["id"],
+            rotation_group=r["id"],
+            label=float(r["id"]),
+        )
+        for r in matrix["provenance"]
+    ]
+    return data
+
+
+@pytest.mark.parametrize("factory", [case, electronic_case])
+def test_portable(tmp_path, monkeypatch, factory):
     import json
     import subprocess
     import sys
 
-    data = dict(case(), export_model=True)
+    data = dict(factory(), export_model=True)
     receipt = route(tmp_path, monkeypatch, data)["result"]["receipt"]
     request = dict(
         operation="predict_grouped_v1",
@@ -111,6 +133,9 @@ print(json.dumps(response["result"]))
     )
     assert not loaded["training_executed"]
     assert loaded["receipt"]["predictions"] == receipt["export_check"]
+    if factory is electronic_case:
+        assert receipt["matrix"]["method_compatibility_verified"]
+        assert not receipt["matrix"]["task_identity_verified"]
     request["feature_matrix"]["window_ev"] = [-2, 2]
     assert route(tmp_path, monkeypatch, request)["result_status"] != "ok"
     request["feature_matrix"]["window_ev"] = [-1, 1]
@@ -120,6 +145,41 @@ print(json.dumps(response["result"]))
 
     request["expected_sha256"] = digest(request["artifact"])
     assert "dependency" in route(tmp_path, monkeypatch, request)["result"]["message"]
+
+
+def test_upstream_evidence_required_on_both_routes(tmp_path, monkeypatch):
+    data = dict(electronic_case(), export_model=True)
+    receipt = route(tmp_path, monkeypatch, data)["result"]["receipt"]
+    assert receipt["matrix"]["duplicate_feature_values"]
+    for change in [
+        lambda m: m["ml_export"].update(status="blocked"),
+        lambda m: m["ml_export"].update(blockers=["incomplete_features"]),
+        lambda m: m["ml_export"].update(sha256="a" * 64),
+        lambda m: m["compatibility"].update(issues={"1": ["parameter_conflict"]}),
+        lambda m: m["compatibility"].update(status="unknown"),
+        lambda m: m["provenance"][0].update(task_id="task-2"),
+        lambda m: m["provenance"][0].update(ionic_converged=None),
+        lambda m: m["provenance"][1].update(electronic_converged=False),
+        lambda m: m["provenance"][1]["method"].update(ENCUT=500),
+        lambda m: [s["method"].pop("kpoints") for s in m["provenance"]],
+        lambda m: m["values"][0].__setitem__(0, 9),
+        lambda m: m.pop("ml_export"),
+        lambda m: m.update(unknown_export=True),
+    ]:
+        data = electronic_case()
+        change(data["feature_matrix"])
+        for request in (
+            data,
+            dict(
+                operation="predict_grouped_v1",
+                feature_matrix=data["feature_matrix"],
+                artifact=receipt["artifact"],
+                expected_sha256=receipt["artifact_sha256"],
+            ),
+        ):
+            response = route(tmp_path, monkeypatch, request)
+            assert response.get("result_status") != "ok"
+            assert not (response.get("result") or {}).get("training_executed")
 
 
 def test_alignment(tmp_path, monkeypatch):
