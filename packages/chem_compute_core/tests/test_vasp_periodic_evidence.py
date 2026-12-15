@@ -258,6 +258,11 @@ def test_md_segments_stdio(tmp_path, route):
         return route("vasp_parse_aimd", tmp_path, drift_window_steps=3)
     report = run()
     assert report["energy_drift"] is None
+    outcar = tmp_path / "OUTCAR"
+    outcar.write_text("".join(f"temperature T= {300+i} K\n" for i in [1,2,3,1,2,3]))
+    assert run()["temperature_crosscheck"]["max_difference_k"] == 0
+    outcar.write_text(outcar.read_text().replace("301","305"))
+    assert "temperature_source_conflict" in run()["blockers"]
     for segment in report["segments"]:
         assert segment["sample_span_ps"] == pytest.approx(.004)
         assert segment["magnetization_mean_mu_b"] == pytest.approx(2)

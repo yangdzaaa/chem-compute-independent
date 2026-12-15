@@ -652,6 +652,19 @@ def parse_aimd_result(workdir: Path, *, window: int | None = None) -> JsonDict:
                 conditions={k: incar.get(k) for k in ("MDALGO", "SMASS", "TEBEG", "TEEND", "NBLOCK")},
                 scope="OSZICAR.E trend only; thermostat work and equilibration not verified",
             )
+            if (workdir / "OUTCAR").is_file():
+                from chem_compute_vasp.text_output import stream_outcar_summary
+
+                history = stream_outcar_summary(workdir / "OUTCAR")["aimd_temperature_history"]
+                cross = dict(status="unavailable", observations=len(history), tolerance_k=0.1)
+                if history and len(history) == len(temperatures) == len(md_steps):
+                    delta = max(abs(r["temperature_k"] - t) for r,t in zip(history, temperatures, strict=True))
+                    cross.update(max_difference_k=delta, status="consistent" if delta <= 0.1 else "conflict")
+                    if delta > 0.1:
+                        blockers.append("temperature_source_conflict")
+                elif history:
+                    blockers.append("temperature_history_length_mismatch")
+                segments["temperature_crosscheck"] = cross
     return {
         **segments,
         "status": "partial" if blockers else "ok",
