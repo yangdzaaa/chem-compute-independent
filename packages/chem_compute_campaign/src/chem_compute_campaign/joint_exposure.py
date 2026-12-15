@@ -108,6 +108,10 @@ def propagate(runs, source, cfg, net, solve):
     independent = (
         exp.independent_groups_ref if exp.groups else source.get("independent_replicas_ref")
     )
+    if exp.groups and source.get("independent_replicas_ref"):
+        raise ValueError("declare_independence_at_group_level_only")
+    if not exp.groups and exp.independent_groups_ref:
+        raise ValueError("explicit_group_membership_required")
     if len(set(exp.site_particle_ids)) != len(exp.site_particle_ids):
         raise ValueError("duplicate_site")
     strata = []
@@ -164,6 +168,7 @@ def propagate(runs, source, cfg, net, solve):
                     site_particle_id=sid,
                     seed=r.seed,
                     frame_spacing_s=float(dt.mean()),
+                    max_frame_spacing_s=float(dt.max()),
                     correlation=diag,
                 )
             )
@@ -187,7 +192,7 @@ def propagate(runs, source, cfg, net, solve):
         rate["unit_activity_forward_time_s"] = 1 / rate["forward_s_inv"]
         rate["horizon_over_forward_time"] = net.time_s * rate["forward_s_inv"]
         rate["max_frame_spacing_over_forward_time"] = (
-            max(c["frame_spacing_s"] for c in clocks) * rate["forward_s_inv"]
+            max(c["max_frame_spacing_s"] for c in clocks) * rate["forward_s_inv"]
         )
         rate["max_effective_spacing_over_forward_time"] = {
             label: max(

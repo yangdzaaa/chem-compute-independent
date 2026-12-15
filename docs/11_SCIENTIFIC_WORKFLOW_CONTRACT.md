@@ -133,6 +133,22 @@ See the executable [request examples](../packages/chem_compute_core/tests/test_c
   per marker. These screening thresholds do not establish independence.
   Selectivity is a molar share of listed nonnegative net product fluxes
   at the requested time. Uncertainties cover sampling only.
+* For [time-resolved local exposure](../packages/chem_compute_core/tests/test_joint_exposure.py)
+  add `local_activity.exposure` with surface `site_particle_ids`, `radius_nm`,
+  `boundaries_ps`, `interpolation=left_hold` and `sampling_ref`. Use complete
+  snapshots, the explicit ideal-dilute `solution-1M` standard, and a horizon
+  equal to the observed span in seconds. Boundaries must occur in every run.
+  Each particle anchors a periodic cylinder with the selected normal bin
+  relative to that atom. Sites are separate conditional predictions.
+  Concentrations from the same frame drive the next interval. Coverages
+  continue across windows. Window fluxes are integrated extents divided
+  by duration. Selectivity uses the ratio of mean net product yields.
+  Unit-activity reaction times and correlation diagnostics cannot establish
+  steady state or resolve dynamics faster than sampling.
+  For correlated replicas supply `groups` partitioning the seeds, with
+  `independent_groups_ref` only when supported. Omit the replica independence
+  assertion in this mode. Each group has equal weight. Standard errors
+  require three independent groups and two occupied groups per marker.
 * For [multiple trajectories](../packages/chem_compute_core/tests/test_md_replica_handoff.py)
   pass the complete MD result with replicas and ensemble. Supply
   `replica_paths` in run order when snapshots omit source paths.
