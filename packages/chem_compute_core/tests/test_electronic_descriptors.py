@@ -116,3 +116,39 @@ def test_charge_fields(tmp_path):
         tmp_path, "DDEC6_even_tempered_net_atomic_charges.xyz", "1\ncomment\nH 0 0 0 -0.2\n"
     )
     assert ddec["atoms"][0]["net_charge_e"] == -0.2
+
+
+@pytest.mark.parametrize("kind", ["cohp", "coop"])
+def test_bond_curve(tmp_path, kind):
+    module = load_mcp_module("servers.electronic_post")
+    (tmp_path / "lobsterout").write_text(
+        "not finished\nTotal spilling: 1.3 %\nTotal spilling: 2.0 %\n"
+    )
+    (tmp_path / (kind.upper() + "CAR.lobster")).write_text(
+        "title\n2 1 2 -1 0 4\naverage\nNo.1:Fe1->O2(2.0)\n-1 0 0 -2 -1\n0 0 0 -1 -3\n"
+    )
+    (tmp_path / ("I" + kind.upper() + "LIST.lobster")).write_text(
+        "label atom1 atom2 distance translation value\n1 Fe1 O2 2.0 0 1 0 -3\n"
+    )
+    summary = module.lobster_run_and_parse(
+        {"workdir": str(tmp_path), "parse_only": True, kind + "_label": "1"}
+    )["summary"]
+    assert not summary["finished"]
+    curve = summary[kind]
+    assert curve["status"] == "parsed", curve
+    channel = curve["channels"]["up"]
+    assert channel["integrated_raw"] == [-1, -3]
+    assert channel["bonding"][0] == (2 if kind == "cohp" else 0)
+    assert curve["list_record"]["translation"] == [0, 1, 0]
+
+
+def test_bader_population(tmp_path):
+    module = load_mcp_module("servers.electronic_post")
+    path = tmp_path / "ACF.dat"
+    path.write_text("1 0 0 0 7.5 1 1\nVACUUM CHARGE: 0.5\n")
+    assert module.parse_bader_acf(path)["vacuum_e"] == 0.5
+    path.write_text("2 0 0 0 7.5 1 1\n")
+    assert (
+        module.bader_run_and_parse({"workdir": str(tmp_path), "parse_only": True})["status"]
+        == "partial"
+    )
