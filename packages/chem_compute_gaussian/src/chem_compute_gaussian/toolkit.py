@@ -176,6 +176,16 @@ def render_gaussian_input(kind: str, arguments: JsonDict) -> RenderedInput:
         header.append(f"%nprocshared={int(nproc)}")
 
     sections = [str(section).strip() for section in arguments.get("sections") or []]
+    if kind in {"qst2","qst3"}:
+        from .qst import mapped_sections
+        blocks=mapped_sections(kind,coordinates,sections,arguments.get("atom_maps"),charge,multiplicity,route)
+        lines=[*header,route,""]
+        for name,block in zip([title,"Product","Transition state guess"],blocks,strict=False):
+            lines.extend([name,"",f"{charge} {multiplicity}",block,""])
+        for key in ("basis_block","ecp_block"):
+            if arguments.get(key):
+                lines.extend([str(arguments[key]).strip(),""])
+        return RenderedInput(text="\n".join(lines)+"\n",route=route,title=title)
     if sections:
         body = "\n--Link1--\n".join(section + "\n" for section in sections)
         return RenderedInput(
