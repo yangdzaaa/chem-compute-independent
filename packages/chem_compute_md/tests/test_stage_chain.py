@@ -80,6 +80,10 @@ def test_pipeline(tmp_path):
             tpr.write_text("swapped")
             assert subprocess.run(cmd, cwd=work).returncode != 0
             tpr.write_text("bin\n")
+            cpt = work / "r7_npt.cpt"
+            cpt.write_text("swapped")
+            assert subprocess.run(cmd, cwd=work).returncode != 0
+            cpt.write_text("cpt\n")
             assert subprocess.run(cmd, cwd=work).returncode == 0
 
 
