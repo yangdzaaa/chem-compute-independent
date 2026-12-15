@@ -158,6 +158,7 @@ def analyze_frames(
     orientation=None,
     rdf_edges_nm=None,
     layer_rdf_edges_nm=None,
+    layer_geometry="lateral",
     alignment=None,
     hbonds=None,
     extract=None,
@@ -366,13 +367,17 @@ def analyze_frames(
         result["orientation_block_sem"] = [float(v) if np.isfinite(v) else None for v in sem]
         if np.allclose(normal, [0, 0, 1]):
             result["orientation_cos_z"] = result["orientation_cos_normal"]
+    if layer_geometry not in ("lateral", "slab") or (
+        layer_geometry == "slab" and layer_rdf_edges_nm is None
+    ):
+        raise ValueError("supply layer_rdf_edges_nm and lateral or slab geometry")
     if layer_rdf_edges_nm is not None:
         from chem_compute_md.layer_pairs import layers
 
         limit = (area / np.linalg.norm(box[:, :2], axis=2).max(axis=1)).min() / 2
         r = _bins(layer_rdf_edges_nm, limit)
         result["layer_CN"] = layers(
-            x, box, z, edges, area, normal, carbon, nitrogen, r, block_frames
+            x, box, z, edges, area, normal, carbon, nitrogen, r, block_frames, layer_geometry
         )
     if rdf_edges_nm is not None:
         r = _bins(rdf_edges_nm, 0.5 / np.linalg.norm(np.linalg.inv(box), axis=1).max())
@@ -585,11 +590,12 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         extra = {}
         from chem_compute_md.layer_pairs import combine as combine_values
 
-        if "layer_CN" in runs[0]:
-            extra["layer_CN"] = {
-                key: combine_values([run["layer_CN"][key] for run in runs])
-                for key in ("rdf", "coordination")
-            }
+        for field in ("layer_CN", "CN"):
+            if field in runs[0]:
+                extra[field] = {
+                    key: combine_values([run[field][key] for run in runs])
+                    for key in ("rdf", "coordination")
+                }
         if "orientation_cos_normal" in runs[0]:
             extra["orientation_cos_normal"] = combine_values(
                 [run["orientation_cos_normal"] for run in runs]

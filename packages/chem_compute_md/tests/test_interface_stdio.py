@@ -108,6 +108,9 @@ def test_router(tmp_path):
                     stride=1,
                     extract=list(range(5)),
                     layer_rdf_edges_nm=[0, 0.35, 0.5],
+                    layer_geometry="slab",
+                    rdf_edges_nm=[0, 0.35, 0.5],
+                    alignment=[0, 1, 2],
                     orientation=[[1, 2]],
                     shell=dict(center=0, radius_nm=0.65),
                     thermo=thermo,
@@ -115,6 +118,8 @@ def test_router(tmp_path):
                 )
             )
             assert layered["layer_CN"]["coordination"]["mean"] == [[1, 1]]
+            assert layered["CN"]["coordination"]["mean"] == [1, 1]
+            assert len(layered["replicas"][0]["aligned"]["rmsf_nm"]) == 3
             assert layered["orientation_cos_normal"]["replica_sem"] == [0]
             ticks = await stream(request | dict(stride=1, sampling_tick_ps=0.5, max_interval_ps=1))
             assert ticks["replicas"][0]["hydrogen_bonds"][0]["dynamics"]["occupied_origins"] == [
