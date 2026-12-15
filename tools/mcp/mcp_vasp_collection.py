@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import posixpath
 import re
+import time
 from pathlib import Path
 
 from chem_compute_core.collection_source_attestation import RemoteCollectionObservationV1
@@ -263,6 +264,7 @@ def _project_facade_collect_vasp_read_only_outputs(*, arguments: JsonDict, proje
     artifacts: list[JsonDict] = []
     blockers: list[str] = []
     transfer_results: list[JsonDict] = []
+    started = time.monotonic()
 
     for name in expected_artifacts:
         remote_path = posixpath.join(remote_workdir, name)
@@ -294,8 +296,20 @@ def _project_facade_collect_vasp_read_only_outputs(*, arguments: JsonDict, proje
                 blockers.append(str(exc))
             continue
 
+        resume = {}
+        if name == "vasprun.xml":
+            before = checksum_tool({"location": "remote", "remote_root": remote_root,
+                                    "target": target, "path": resolved_remote_path,
+                                    "algorithm": "sha256", "timeout_seconds": timeout_seconds})
+            digest = str(before.get("stdout") or "").split()
+            if before.get("status") not in {"completed", "ok"} or not digest or not re.fullmatch(r"[a-f0-9]{64}", digest[0]):
+                blockers.append(f"vasp_artifact_hash_read_failed:{name}")
+                continue
+            resume["_resume_xml_sha256"] = digest[0]
+        transfer_start = time.monotonic()
         transfer = download(
             {
+                **resume,
                 "target": target,
                 "remote_root": remote_root,
                 "remote_path": resolved_remote_path,
@@ -315,12 +329,18 @@ def _project_facade_collect_vasp_read_only_outputs(*, arguments: JsonDict, proje
             }
         )
         transfer_results.append(transfer)
+        transfer["name"] = name
+        transfer.setdefault("transfer_seconds", time.monotonic() - transfer_start)
         transfer_status = str(transfer.get("status") or "").lower()
+        if transfer_status == "in_progress":
+            blockers.append(f"vasp_artifact_transfer_in_progress:{name}")
+            continue
         if transfer_status == "timeout":
             blockers.append(f"vasp_artifact_transfer_timeout:{name}")
             continue
         if transfer_status not in {"completed", "ok"} or not local_path.is_file():
             blockers.append(f"vasp_artifact_transfer_failed:{name}")
+            blockers.extend(transfer.get("blockers") or [])
             continue
 
         checksum = checksum_tool(
@@ -374,7 +394,7 @@ def _project_facade_collect_vasp_read_only_outputs(*, arguments: JsonDict, proje
                 "local_sha256": readback_sha256,
                 "remote_sha256": remote_sha256,
                 "size": byte_size,
-                "transfer_status": transfer_status,
+                "transfer_status": transfer.get("transfer_status", transfer_status),
             }
         )
 
@@ -393,7 +413,9 @@ def _project_facade_collect_vasp_read_only_outputs(*, arguments: JsonDict, proje
             "transfers": transfer_results,
             "collection_strategy": "per_file_remote_transfer",
             "remote_archive_strategy": None,
-            "transfer_summary": _project_collection_transfer_summary(artifacts),
+            "transfer_summary": {**_project_collection_transfer_summary(artifacts),
+                                 "elapsed_seconds": time.monotonic() - started,
+                                 "transfer_seconds": sum(t["transfer_seconds"] for t in transfer_results)},
         },
         "side_effects_executed": bool(transfer_results),
         "mutating_side_effects_executed": False,

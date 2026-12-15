@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
+import os
 import posixpath
+import re
 import shutil
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 from chem_mcp_shared import (
@@ -112,6 +116,91 @@ def _local_vasp_structure_path(path: Path) -> Path:
     if path.name in {"POSCAR", "CONTCAR"}:
         return path.with_name(f"{path.name}.vasp")
     return path
+
+
+def _resume_xml(*, target, remote_path, destination, digest, timeout, process_executor, max_bytes):
+    """Serialize transfers to this destination and never resume across source revisions."""
+    from chem_compute_ops._file_lock import project_file_lock
+    from mcp_collection_files import _project_facade_readback_file_facts
+
+    if not re.fullmatch(r"[a-f0-9]{64}", digest) or destination.name != "vasprun.xml":
+        raise ValueError("invalid_xml_download_identity")
+    key = hashlib.sha256(f"{target}\0{remote_path}\0{digest}".encode()).hexdigest()
+    directory = destination.parent / f".chem-xml-{key}"
+    staged = directory / destination.name
+    # A detached transport can outlive a caller. Growing bytes are evidence to
+    # wait, never proof of completeness. The lock also serializes quiet periods.
+    if not directory.is_symlink() and not staged.is_symlink() and staged.is_file():
+        prior = staged.stat().st_size
+        time.sleep(0.1)
+        if staged.is_file() and (current := staged.stat().st_size) > prior:
+            return {"status": "in_progress", "bytes_present": current, "source_sha256": digest,
+                    "staging_path": str(staged), "artifacts": [], "next_action": "wait"}
+    with project_file_lock(destination.parent / ".chem-xml-transfer"):
+        if destination.is_symlink():
+            raise ValueError("download_symlink_forbidden")
+        if destination.exists():
+            size, actual = _project_facade_readback_file_facts(destination)
+            if digest != actual:
+                return {"status": "blocked", "blockers": ["local_destination_exists"]}
+            return {"status": "completed", "transfer_status": "reused", "bytes_received": 0,
+                    "artifacts": [{"path": str(destination), "size": size, "exists": True}]}
+        changed = any(path.parent != directory for path in destination.parent.glob(".chem-xml-*/vasprun.xml"))
+        directory.mkdir(mode=0o700, exist_ok=True)
+        if directory.is_symlink() or staged.is_symlink() or (
+            staged.exists() and (not staged.is_file() or staged.stat().st_nlink != 1)
+        ):
+            raise ValueError("unsafe_download_checkpoint")
+        offset, existing = _project_facade_readback_file_facts(staged) if staged.exists() else (0, None)
+        if max_bytes is not None and offset > max_bytes:
+            raise ValueError("download_file_too_large")
+        command = [local_command_path("scp"), "-C", f"{target}:{remote_path}", str(staged)]
+        stdin = None
+        if offset and existing != digest:
+            command = [local_command_path("sftp"), "-C", "-b", "-", target]
+            stdin = f"reget {sftp_batch_path(remote_path)} {sftp_batch_path(str(staged))}\n"
+        started = time.monotonic()
+        try:
+            result = {"status": "completed"} if existing == digest else process_executor(
+                command=command, workdir=str(PROJECT_ROOT), timeout_seconds=timeout,
+                expected_outputs=[str(staged)], tool_id="sftp" if stdin else "scp",
+                env_id="remote-transfer", side_effect_level="P3_transfer_or_remote",
+                stdin_text=stdin, qualification_boundary="Transfer only. Requires source checksum verification.",
+            )
+        except (subprocess.TimeoutExpired, TimeoutError, ConnectionError) as exc:
+            result = {"status": "timeout" if not isinstance(exc, ConnectionError) else "interrupted",
+                      "timeout_seconds": timeout, "error": type(exc).__name__}
+        elapsed = time.monotonic() - started
+        if staged.is_symlink():
+            raise ValueError("download_symlink_forbidden")
+        size = staged.stat().st_size if staged.is_file() else None
+        result.update(artifacts=[], resume_offset=offset, bytes_present=size, transfer_seconds=elapsed,
+                      bytes_received=size - offset if size is not None and size >= offset else None,
+                      source_sha256=digest, other_source_partial=changed, staging_path=str(staged),
+                      can_promote_to_success=False)
+        if result.get("status") != "completed":
+            return result
+        if size is None or (max_bytes is not None and size > max_bytes):
+            return {**result, "status": "blocked", "blockers": ["invalid_download_size"]}
+        started = time.monotonic()
+        size, actual = _project_facade_readback_file_facts(staged)
+        result["checksum_seconds"] = time.monotonic() - started
+        if actual != digest:
+            # The staged bytes are not a valid prefix for a future reget.
+            staged.rename(directory / ("rejected-" + str(time.time_ns())))
+            return {**result, "status": "blocked", "blockers": ["download_digest_changed"]}
+        try:
+            os.link(staged, destination)
+        except FileExistsError:
+            return {**result, "status": "blocked", "blockers": ["local_destination_exists"]}
+        except OSError:
+            # Volumes without hard-link support still require exclusive publication.
+            _copy_new_download_file(str(staged), str(destination))
+        staged.unlink()
+        if not any(directory.iterdir()):
+            directory.rmdir()
+        return {**result, "local_path": str(destination), "staging_path": None,
+                "artifacts": [{"path": str(destination), "size": size, "exists": True}]}
 
 
 def remote_transfer_get(arguments: JsonDict, *, process_executor, remote_executor) -> JsonDict:
@@ -237,6 +326,10 @@ def remote_transfer_get(arguments: JsonDict, *, process_executor, remote_executo
         raise ValueError(f"unsupported transfer get method: {method}")
     if bool(arguments.get("create_parents")):
         local_parent.mkdir(parents=True, exist_ok=True)
+    if arguments.get("_resume_xml_sha256"):
+        return _resume_xml(target=target, remote_path=remote_path, destination=local_path_object,
+                           digest=arguments["_resume_xml_sha256"], timeout=timeout_seconds,
+                           max_bytes=arguments.get("max_bytes"), process_executor=process_executor)
     staging_root = Path(tempfile.mkdtemp(prefix=".chem-download-", dir=local_parent))
     staged_path = staging_root / local_path_object.name
     local_path = str(staged_path)
