@@ -195,6 +195,10 @@ def select_snapshot(data):
         from .md_profile import checked_runs, snapshot_input
 
         runs, source = checked_runs(data["md_analysis"])
+        if "shell_seed" in data:
+            from .shell_handoff import select_shell
+
+            return select_shell(data,runs,source)
         samples = [_scan(snapshot_input(data, md)) for md in runs]
         probabilities = Counter()
         for _, _, counts, joint, _ in samples:
