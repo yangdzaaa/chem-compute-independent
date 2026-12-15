@@ -8,7 +8,15 @@ import math
 from functools import lru_cache
 from urllib.parse import quote, unquote
 
-from chem_compute_vasp.electronic_descriptors import dos_batch, field_observation
+from chem_compute_vasp.electronic_descriptors import (
+    cache_activity,
+    digest_at,
+    dos_batch,
+    field_observation,
+    file_stamp,
+    ordered_map,
+    unchanged,
+)
 
 FILES = {
     "coop": ["COOPCAR.lobster", "ICOOPLIST.lobster", "lobsterout"],
@@ -22,15 +30,17 @@ FILES = {
 }
 
 
-def hashes(directory, names):
+def hashes(directory, names, incremental):
     result = {}
+    stamps = []
     for name in names:
         path = directory / name
         if path.is_symlink() or not path.is_file() or not 0 < path.stat().st_size <= 256_000_000:
             raise ValueError("file_missing_or_oversized")
-        with path.open("rb") as stream:
-            result[name] = hashlib.file_digest(stream, "sha256").hexdigest()
-    return result
+        stamp = file_stamp(path)
+        stamps.append((path, stamp))
+        result[name] = (digest_at if incremental else digest_at.__wrapped__)(path, stamp)
+    return result, tuple(stamps)
 
 
 def match_positions(source, coords):
@@ -304,7 +314,8 @@ def site_grid(path, src, sites, component, tolerance=None):
 
 
 @lru_cache(maxsize=160)
-def component_result(directory, component, digests, context):
+def component_result(directory, component, digests, context, stamps):
+    cache_activity.component_hit = False
     src, sites, spec = json.loads(context)
     path = directory / FILES[component][0]
     details = {}
@@ -322,8 +333,7 @@ def component_result(directory, component, digests, context):
         values = site_properties(component, path, src, spec, sites)
         if component == "bader":
             details["declared_valence_e"] = spec.get("valence_e")
-    if hashes(directory, FILES[component]) != dict(digests):
-        raise ValueError("file_changed")
+    unchanged(stamps)
     return json.dumps([values, details], allow_nan=False)
 
 
@@ -363,6 +373,8 @@ def material_dataset(root, batch, config, *, cache=None):
             **batch,
             "feature_matrix": True,
             "occupied": "occupied" in config["components"],
+            "workers": config.get("workers", 1),
+            "incremental": config.get("incremental", False),
             "energy": "study" in config,
         },
         reuse=reused,
@@ -427,12 +439,14 @@ def material_dataset(root, batch, config, *, cache=None):
                     )
     audit = {}
     hits = 0
-    for prov, raw in zip(matrix["provenance"], matrix["values"], strict=True):
+
+    def enrich(pair):
+        prov, raw = pair
+        hits = 0
         key = prov["id"]
         spec = config["files"].get(key, {})
         row = dict(zip(export["feature_columns"], raw, strict=True))
-        rows.append(row)
-        record = audit[key] = {
+        record = {
             "issues": {},
             "hashes": {},
             "directory": spec.get("directory"),
@@ -455,7 +469,7 @@ def material_dataset(root, batch, config, *, cache=None):
                 break
         projected = None
         ads = spec.get("adsorption", {})
-        meta = metadata[key] = {"task_id": prov.get("task_id"), **ads, "parent_verified": False}
+        meta = {"task_id": prov.get("task_id"), **ads, "parent_verified": False}
         if ads:
             ids = ads["atoms"]
             symbols = sources.get(key, {}).get("symbols", [])
@@ -474,7 +488,13 @@ def material_dataset(root, batch, config, *, cache=None):
                     if "band_projection" in spec:
                         item["projection"] = spec["band_projection"]
                     result = band_batch(
-                        root, {"samples": [item], "detail": "projection" in item}, cache=cache
+                        root,
+                        {
+                            "samples": [item],
+                            "detail": "projection" in item,
+                            "incremental": config.get("incremental", False),
+                        },
+                        cache=cache,
                     )
                     if not result["records"]:
                         raise ValueError("bands_unavailable")
@@ -508,7 +528,7 @@ def material_dataset(root, batch, config, *, cache=None):
                 if not directory.is_relative_to(root):
                     raise ValueError("outside_workdir")
                 names = FILES[component]
-                before = hashes(directory, names)
+                before, stamps = hashes(directory, names, config.get("incremental", False))
                 record["hashes"].update(before)
                 if any(spec.get("sha256", {}).get(n, v).lower() != v for n, v in before.items()):
                     raise ValueError("digest_mismatch")
@@ -551,19 +571,27 @@ def material_dataset(root, batch, config, *, cache=None):
                     ],
                     sort_keys=True,
                 )
-                prior = component_result.cache_info().hits
+                cache_activity.component_hit = False
 
                 def compute(
-                    directory=directory, component=component, before=before, context=context
+                    directory=directory,
+                    component=component,
+                    before=before,
+                    context=context,
+                    stamps=stamps,
                 ):
-                    return component_result(directory, component, tuple(before.items()), context)
+                    cache_activity.component_hit = True
+                    return component_result(
+                        directory, component, tuple(before.items()), context, stamps
+                    )
 
                 values, extra = json.loads(
                     cache.get(["companion.v2", component, before, context], compute)
                     if cache
                     else compute()
                 )
-                hits += int(component_result.cache_info().hits > prior)
+                unchanged(stamps)
+                hits += int(cache_activity.component_hit)
                 record.update(extra)
                 if any(v is None for v in values.values()):
                     record["issues"][component] = (
@@ -589,6 +617,16 @@ def material_dataset(root, batch, config, *, cache=None):
                     record["aligned_bands"] = aligned
             except ValueError as exc:
                 record["issues"]["alignment"] = str(exc)
+        return key, row, record, meta, hits
+
+    pairs = zip(matrix["provenance"], matrix["values"], strict=True)
+    for key, row, record, meta, reused_components in ordered_map(
+        enrich, pairs, config.get("workers", 1)
+    ):
+        rows.append(row)
+        audit[key] = record
+        metadata[key] = meta
+        hits += reused_components
     blockers = list(export["blockers"])
     for key, record in audit.items():
         if record["issues"]:

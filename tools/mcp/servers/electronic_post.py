@@ -305,6 +305,11 @@ def dataset_schema():
                 ["features"],
             ),
             "max_range_ev": {"type": "number", "minimum": 0},
+            "workers": {"type": "integer", "minimum": 1, "maximum": 4},
+            "incremental": {
+                "type": "boolean",
+                "description": "Reuse same-process local file checks by device, inode, size, mtime and ctime. Disable to rehash all inputs.",
+            },
             "bond_window_ev": {
                 "type": "array",
                 "minItems": 2,

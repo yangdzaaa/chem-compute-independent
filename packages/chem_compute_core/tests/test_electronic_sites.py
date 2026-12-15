@@ -34,6 +34,39 @@ def test_integrals(tmp_path, kind):
         d.bond(tmp_path, src, spec, {"metal": [1]}, kind)
 
 
+def test_incremental(tmp_path, monkeypatch):
+    import os
+    from pathlib import Path
+
+    from test_electronic_adsorption import inputs
+
+    args = inputs(tmp_path)
+    args["dataset"].pop("study")
+    args["dataset"].update(workers=3, incremental=True)
+    render = load_mcp_module("servers.electronic_post").sumo_band_dos_render
+    before = render(args)
+    reads = []
+    original = Path.open
+
+    def spy(path, *a, **kwargs):
+        if tmp_path in path.parents:
+            reads.append(path.name)
+        return original(path, *a, **kwargs)
+
+    monkeypatch.setattr(Path, "open", spy)
+    assert before["dataset"] == render(args)["dataset"]
+    assert not reads
+    path = tmp_path / "1.xml"
+    stat = path.stat()
+    path.write_bytes(path.read_bytes().replace(b">450<", b">451<"))
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    reads.clear()
+    after = render(args)
+    assert reads == ["1.xml"]
+    assert after["errors"][0]["reason"] == "source_hash_mismatch"
+    assert after["dataset"]["rows"][1:] == before["dataset"]["rows"][1:]
+
+
 def test_alignment():
     d = load_mcp_module("servers.electronic_dataset")
     bands = dict(

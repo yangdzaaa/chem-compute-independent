@@ -6,6 +6,7 @@ import io
 import json
 import math
 from collections import Counter, defaultdict
+from functools import lru_cache
 from statistics import fmean
 
 from chem_compute_vasp.electronic_compatibility import method_evidence
@@ -25,28 +26,32 @@ def energy_fields(run):
     )
 
 
-def reference(root, spec, cache):
+@lru_cache(maxsize=128)
+def reference_data(verified, digest):
     from chem_compute_vasp.electronic_bands import read_band_run
+    from chem_compute_vasp.electronic_descriptors import unchanged
+
+    run = read_band_run(verified[0])
+    unchanged([verified])
+    return dict(
+        **energy_fields(run),
+        **method_evidence(run),
+        symbols=run.atomic_symbols,
+        lattice_angstrom=run.final_structure.lattice.matrix.tolist(),
+        electronic_converged=bool(run.converged_electronic),
+        ionic_converged=bool(run.converged_ionic),
+    )
+
+
+def reference(root, spec, cache, incremental):
     from chem_compute_vasp.electronic_descriptors import unchanged, verified_file
 
     key = (spec["path"], spec["source_sha256"].lower())
     if key not in cache:
-        verified = verified_file(root, spec, 512_000_000)
+        verified = verified_file(root, spec, 512_000_000, incremental=incremental)
         if verified[0].suffix.lower() != ".xml":
             raise ValueError("reference_xml_required")
-        run = read_band_run(verified[0])
-        unchanged([verified])
-        cache[key] = (
-            verified,
-            dict(
-                **energy_fields(run),
-                **method_evidence(run),
-                symbols=run.atomic_symbols,
-                lattice_angstrom=run.final_structure.lattice.matrix.tolist(),
-                electronic_converged=bool(run.converged_electronic),
-                ionic_converged=bool(run.converged_ionic),
-            ),
-        )
+        cache[key] = verified, reference_data(verified, key[1])
     stamp, record = cache[key]
     unchanged([stamp])
     return record
@@ -244,8 +249,8 @@ def study(root, config, base, metadata, audit, rows, units, dataset_blockers):
             ):
                 raise ValueError("adsorbed_structure_unchecked")
             ads = sources[key]
-            clean = reference(root, spec["clean"], cache)
-            gas = reference(root, spec["isolated"], cache)
+            clean = reference(root, spec["clean"], cache, config.get("incremental", False))
+            gas = reference(root, spec["isolated"], cache, config.get("incremental", False))
             obs["terms_ev"] = [r["total_ev"] for r in (ads, clean, gas)]
             obs["delta_e_ev"] = difference(ads, clean, gas, meta)
         except Exception as exc:
