@@ -432,6 +432,10 @@ def test_soc_axis_comparison_stdio(tmp_path, route):
         return route("vasp_soc_magnetism_check", tmp_path, anisotropy_directories=["z", "x"])
 
     assert compare()["rows"][1]["relative_mev_per_cell"] == pytest.approx(2)
+    original = (path / "OUTCAR").read_text()
+    (path / "OUTCAR").write_text("NELECT = 2\n" + original)
+    assert compare()["retry_labels"] == ["x"]
+    (path / "OUTCAR").write_text(original)
     (path / "OUTCAR").write_text((path / "OUTCAR").read_text().replace("1 0 0", "0 0 1"))
     assert compare()["retry_labels"] == ["x"]
 
