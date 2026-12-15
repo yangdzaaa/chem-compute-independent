@@ -192,6 +192,18 @@ def test_mesh_thermal_stdio(tmp_path, route):
     mid, outside = thermal["interpolation"]
     assert mid["helmholtz_ev"] == pytest.approx((zero["helmholtz_ev"]+hot["helmholtz_ev"])/2)
     assert outside["status"] == "outside_range"
+    limited = route("vasp_parse_phonon", tmp_path, mesh_temperatures_k=[0,300,600],
+                    interpolate_k=[150,450], phase_boundaries_k=[200], max_interpolation_error_ev=1e-10)
+    trapped, inaccurate = limited["mesh_review"]["interpolation"]
+    assert trapped["status"] == "crosses_phase_boundary"
+    assert "helmholtz_ev" not in trapped
+    assert inaccurate["status"] == "interpolation_error_exceeded"
+    assert limited["status"] == "partial"
+    path.write_text("frequency_unit: meV\n"+sample)
+    assert run()["blockers"] == ["mesh_requires_thz"]
+    path.write_text(sample.replace("frequency: 3", "frequency: 0.01"))
+    soft = route("vasp_parse_phonon", tmp_path, mesh_temperatures_k=[300], soft_mode_threshold_thz=.02)
+    assert soft["mesh_review"]["blockers"] == ["soft_modes_require_anharmonic_review"]
     path.write_text(sample.replace("frequency: 3", "frequency: -3"))
     assert run()["blockers"] == ["imaginary_modes_on_mesh"]
     path.write_text(path.read_text().replace("frequency: -3", "frequency: -3, eigenvector: [[[0,1],[0,0],[0,0]]]"))

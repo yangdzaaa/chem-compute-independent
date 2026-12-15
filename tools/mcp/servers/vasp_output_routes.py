@@ -736,7 +736,7 @@ def parse_oszicar_md(path: Path) -> list[JsonDict]:
     return steps
 
 
-def _mesh_thermal(path: Path, temperatures: list[float], targets: list[float]) -> JsonDict:
+def _mesh_thermal(path: Path, temperatures: list[float], options: JsonDict) -> JsonDict:
     import numpy as np
     import yaml
     from phonopy.phonon.thermal_properties import mode_cv, mode_F, mode_S, mode_ZPE
@@ -747,6 +747,8 @@ def _mesh_thermal(path: Path, temperatures: list[float], targets: list[float]) -
         mesh = yaml.safe_load(raw)
     except yaml.YAMLError as exc:
         raise ValueError("invalid_mesh_yaml") from exc
+    if not isinstance(mesh, dict) or mesh.get("frequency_unit", "THz") != "THz":
+        raise ValueError("mesh_requires_thz")
     points, grid, atoms = mesh["phonon"], mesh["mesh"], mesh["natom"]
     if (len(grid) != 3 or any(type(n) is not int or n < 1 for n in grid)
             or len(points) != mesh["nqpoint"] or type(atoms) is not int or atoms < 1):
@@ -793,6 +795,11 @@ def _mesh_thermal(path: Path, temperatures: list[float], targets: list[float]) -
         result["imaginary_projections"] = projections
         return dict(result, status="blocked", blockers=["imaginary_modes_on_mesh"])
     positive = frequencies > 0
+    threshold = options.get("soft_mode_threshold_thz", 0)
+    result.update(frequency_unit="THz", soft_mode_threshold_thz=threshold,
+                  energy_unit="eV/primitive_cell", phase_stability_verified=False)
+    if np.any(positive & (frequencies <= threshold)):
+        return dict(result, status="blocked", blockers=["soft_modes_require_anharmonic_review"])
     energies = frequencies[positive] * get_physical_units().THzToEv
     if not energies.size:
         raise ValueError("no_positive_modes")
@@ -815,16 +822,31 @@ def _mesh_thermal(path: Path, temperatures: list[float], targets: list[float]) -
     axis = [r["temperature_k"] for r in series]
     free_values = [r["helmholtz_ev"] for r in series]
     interpolation = []
-    for t in targets:
+    blockers = []
+    for t in options.get("interpolate_k", []):
         item = dict(temperature_k=t, status="outside_range")
         if axis[0] <= t <= axis[-1]:
+            lo = max(v for v in axis if v <= t)
+            hi = min(v for v in axis if v >= t)
+            item["bracket_k"] = [lo,hi]
+            if any(lo <= x <= hi for x in options.get("phase_boundaries_k", [])):
+                item["status"] = "crosses_phase_boundary"
+                blockers.append(item["status"])
+                interpolation.append(item)
+                continue
             value = float(np.interp(t, axis, free_values))
             direct = float(factors @ mode_F(t, energies)) if t else zpe
             if not math.isfinite(direct):
                 raise ValueError("interpolation_check_outside_numeric_range")
             item.update(status="linear", helmholtz_ev=value, direct_ev=direct, error_ev=value-direct)
+            if abs(value-direct) > options.get("max_interpolation_error_ev", math.inf):
+                item["status"] = "interpolation_error_exceeded"
+                item.pop("helmholtz_ev")
+                blockers.append(item["status"])
+        else:
+            blockers.append(item["status"])
         interpolation.append(item)
-    return dict(result, status="review", blockers=[], zero_point_energy_ev=zpe, thermal_rows=rows,
+    return dict(result, status="partial" if blockers else "review", blockers=blockers, zero_point_energy_ev=zpe, thermal_rows=rows,
                 interpolation=interpolation)
 
 
@@ -835,7 +857,7 @@ def vasp_parse_phonon(arguments: JsonDict) -> JsonDict:
     result = parse_phonon_result(workdir)
     if temperatures := arguments.get("mesh_temperatures_k"):
         try:
-            result["mesh_review"] = _mesh_thermal(workdir / "mesh.yaml", temperatures, arguments.get("interpolate_k", []))
+            result["mesh_review"] = _mesh_thermal(workdir / "mesh.yaml", temperatures, arguments)
         except (ImportError, OSError, KeyError, TypeError, ValueError, ArithmeticError) as exc:
             result["mesh_review"] = {"status": "unavailable", "blockers": [str(exc)]}
         if result["mesh_review"]["blockers"]:

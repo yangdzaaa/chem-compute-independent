@@ -1024,6 +1024,9 @@ def output_tools(_handlers) -> list[ToolSpec]:
                     "temperature_k": {"type": "number", "exclusiveMinimum": 0},
                     "expected_mode_count": {"type": "integer", "minimum": 1},
                     "transition_state": {"type": "boolean"},
+                    "phase_boundaries_k": {"type":"array", "items":{"type":"number","minimum":0}},
+                    "soft_mode_threshold_thz": {"type":"number","minimum":0},
+                    "max_interpolation_error_ev": {"type":"number","minimum":0},
                     "interpolate_k": {
                         "type": "array", "minItems": 1, "maxItems": 128, "uniqueItems": True,
                         "items": {"type": "number", "minimum": 0},
