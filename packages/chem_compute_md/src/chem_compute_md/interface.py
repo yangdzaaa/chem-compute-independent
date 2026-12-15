@@ -13,6 +13,9 @@ def _vectors(d, cell):
     from ase.geometry import find_mic
 
     if cell.ndim == 3:
+        if len(d) == len(cell) and not np.any(cell[:, ~np.eye(3, dtype=bool)]):
+            lengths = cell.diagonal(axis1=1, axis2=2)
+            return _mic(d, lengths.reshape((len(d),) + (1,) * (d.ndim - 2) + (3,)))
         return np.stack([_vectors(v, c) for v, c in zip(d, cell, strict=True)])
     if np.array_equal(cell, np.diag(cell.diagonal())):
         return _mic(d, cell.diagonal())
@@ -408,11 +411,12 @@ def analyze_frames(
         r = _bins(rdf_edges_nm, 0.5 / np.linalg.norm(np.linalg.inv(box), axis=1).max())
         if r[0] != 0:
             raise ValueError("RDF must start at zero")
+        from chem_compute_md.online import pair_counts
+
         histograms = np.zeros((n // block_frames, len(r) - 1))
-        for i, (frame, cell) in enumerate(zip(x, box, strict=True)):
-            for atom in carbon:
-                distances = np.linalg.norm(_vectors(frame[nitrogen] - frame[atom], cell), axis=1)
-                histograms[i // block_frames] += np.histogram(distances, r)[0]
+        for k in range(len(histograms)):
+            sl = slice(k * block_frames, (k + 1) * block_frames)
+            histograms[k] = pair_counts(x[sl], box[sl], carbon, nitrogen, r, _vectors)
         hist = histograms.sum(axis=0)
         denom = (
             4
