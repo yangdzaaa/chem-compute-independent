@@ -107,6 +107,9 @@ class ProjectAnalysisService:
             parsed = result.get("analysis_result") or (result.get("result") or {}).get("parsed") or {}
             cclib = parsed.get("cclib") or {}
             data = cclib.get("data", cclib)
+            family = parsed.get("family_evidence") or {}
+            if family.get("counterpoise_detected") or "oniom_gridpoints" in family or parsed.get("energy_scope")=="qmmm":
+                data = {**data, "energy_scope":"fragment_or_layer"}
             if parsed.get("printed_electronic"):
                 data = {**data, "printed_electronic": parsed["printed_electronic"]}
             if not data.get("atomcoords"):

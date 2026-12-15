@@ -82,6 +82,8 @@ def relative_exchange(
     values = []
     for doc in docs:
         d = doc["data"]
+        if d.get("energy_scope") in ("qmmm", "fragment_or_layer"):
+            raise ValueError("exchange_requires_unambiguous_molecular_energy")
         if (
             not finite(t)
             or t <= 0

@@ -95,7 +95,9 @@ class FamilyEvidenceScanner:
         self._tensor: set[str] | None = None
         self._tensor_invalid = False
         self._incomplete_tensors = 0
-        self._layers: dict[int, float] = {}
+        self._layers: dict[int, dict[str, Any]] = {}
+        self._layer_error = False
+        self._extrapolated = None
         self._irc_points: dict[str, set[int]] = {"forward": set(), "reverse": set()}
         self._irc_pending: set[str] = set()
         self._cp_energy: float | None = None
@@ -122,16 +124,29 @@ class FamilyEvidenceScanner:
                 point = re.search(r"oniom:\s*gridpoint\s+(\d+)", lower)
                 if point:
                     index = int(point[1])
-                    if index == 1:
-                        self._layers.clear()
+                    self._extrapolated = None
+                    self.evidence["oniom_gridpoints"] = []
+                    roles = re.search(r"method:\s*(\w+)\s+system:\s*(\w+)", lower)
                     energy = _last_value(line, rf"energy:\s*({NUMBER})")
-                    if energy is not None:
-                        self._layers[index] = energy
+                    if energy is None or not roles or index in self._layers:
+                        self._layer_error = True
+                    else:
+                        self._layers[index] = {
+                            "index": index,
+                            "method": roles[1],
+                            "system": roles[2],
+                            "energy_hartree": energy,
+                        }
                 elif "extrapolated energy" in lower:
-                    self.evidence["oniom_gridpoints"] = [
-                        {"index": i, "energy_hartree": e} for i, e in self._layers.items()
-                    ]
+                    self._extrapolated = _last_value(line, rf"extrapolated energy\s*=\s*({NUMBER})")
+                    self.evidence["oniom_gridpoints"] = list(self._layers.values())
+                    self.evidence["oniom_grid_error"] = self._layer_error
                     self._layers.clear()
+                    self._layer_error = False
+            if "counterpoise:" in lower or "counterpoise corrected energy" in lower:
+                self.evidence["counterpoise_detected"] = True
+                if "doing" in lower:
+                    self._cp_energy = self._bsse = self._fragment_sum = None
             if "counterpoise corrected energy" in lower:
                 self._cp_energy = _last_value(line, rf"corrected energy\s*=\s*({NUMBER})")
                 self._bsse = self._fragment_sum = None
@@ -260,6 +275,25 @@ class FamilyEvidenceScanner:
             self._consume_lines(self._tail)
             self._tail = ""
         result = dict(self.evidence)
+        result["oniom_extrapolated_energy_hartree"] = self._extrapolated
+        if "oniom_gridpoints" in result:
+            rows = result["oniom_gridpoints"]
+            roles = {(r["method"], r["system"]) for r in rows}
+            two = {("low", "real"), ("low", "model"), ("high", "model")}
+            three = {
+                ("low", "real"),
+                ("low", "intermediate"),
+                ("medium", "intermediate"),
+                ("medium", "model"),
+                ("high", "model"),
+            }
+            result["oniom_layers_complete"] = bool(
+                not result.get("oniom_grid_error")
+                and len(roles) == len(rows)
+                and roles in (two, three)
+                and sorted(r["index"] for r in rows) == list(range(1, len(rows) + 1))
+                and self._extrapolated is not None
+            )
         for direction, points in self._irc_points.items():
             result[f"irc_{direction}_points"] = len(points)
             result[f"irc_{direction}_point_numbers"] = sorted(points)
@@ -366,9 +400,8 @@ def family_blockers(kind: str, parsed: dict[str, Any], arguments: dict[str, Any]
         ):
             blockers.append("counterpoise_corrected_energy_or_bsse_missing")
     elif kind == "oniom":
-        if (
-            evidence.get("oniom_extrapolated_energy_hartree") is None
-            or len(evidence.get("oniom_gridpoints", [])) < 3
+        if evidence.get("oniom_extrapolated_energy_hartree") is None or not evidence.get(
+            "oniom_layers_complete"
         ):
             blockers.append("oniom_layer_or_extrapolated_energy_missing")
     elif kind == "open_shell":

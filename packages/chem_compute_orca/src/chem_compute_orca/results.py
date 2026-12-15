@@ -289,6 +289,7 @@ def parse_output(path: Path, *, use_cclib: bool = True, raw: bytes | None = None
         "scan_points": scan_points,
         "irc_converged": bool(re.search(r"(?im)^\s*\**\s*IRC (?:HAS )?CONVERGED\b", segment)),
         "last_scf_energy_hartree": float(energy[-1]) if energy else None,
+        "energy_scope": "qmmm" if re.search(r"\bQM/?MM\b",segment,re.I) else "molecular",
         "vibrations": vibrations,
         "printed_electronic": printed_electronic(segment),
         "ir_spectrum": spectrum,

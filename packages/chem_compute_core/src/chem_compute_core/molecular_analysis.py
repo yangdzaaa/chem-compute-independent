@@ -221,6 +221,8 @@ def trajectory(document: dict[str, Any], *, coordinate: list[int] | None = None,
 
     data = document["data"]
     frames, energies = data.get("atomcoords", []), data.get("scfenergies", [])
+    if data.get("energy_scope") in ("qmmm","fragment_or_layer"):
+        energies = []
     if contact_groups is not None or contact_cutoff_angstrom is not None:
         if (not finite(contact_cutoff_angstrom) or contact_cutoff_angstrom <= 0
             or not contact_groups or len(contact_groups) != 2
@@ -276,6 +278,8 @@ def tables(document: dict[str, Any], *, qh_cutoff_cm1: float | None = None,
 
     data = document["data"]
     electronic_ev = (data.get("scfenergies") or [None])[-1]
+    if data.get("energy_scope") in ("qmmm","fragment_or_layer"):
+        electronic_ev = None
     thermal = {key: data[key] for key in ("enthalpy", "freeenergy", "entropy", "zpve", "temperature", "pressure") if key in data}
     if electronic_ev is not None:
         from cclib.parser.utils import convertor
@@ -307,6 +311,7 @@ def tables(document: dict[str, Any], *, qh_cutoff_cm1: float | None = None,
             raise ValueError("nmr_isotropic_shieldings_required")
     return {"analysis_id": document["analysis_id"], "units": document["units"],
         "chemical_shifts": shifts,
+        "energy_scope": data.get("energy_scope","molecular"),
         "printed_electronic": data.get("printed_electronic", {}),
         "electronic_energies_ev": {key: data[key] for key in ("scfenergies", "ccenergies", "mpenergies") if key in data},
         "scan": {key: data[key] for key in ("scannames", "scanparm", "scanenergies", "scancoords") if key in data},

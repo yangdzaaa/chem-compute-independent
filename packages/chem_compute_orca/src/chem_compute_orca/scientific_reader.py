@@ -14,7 +14,7 @@ from chem_compute_orca.results import (
     printed_vibrations,
 )
 
-VERSION = "orca.scientific-reader.v3"
+VERSION = "orca.scientific-reader.v4"
 
 
 def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, irc_role=None) -> dict[str, Any]:
@@ -40,6 +40,8 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
     if read["status"] != "ok":
         raise ValueError("orca_scientific_data_unavailable:" + str(read.get("reason")))
     data = read["data"]
+    if re.search(r"\bQM/?MM\b",segment,re.I):
+        data["energy_scope"] = "qmmm"
     data["printed_electronic"] = printed_electronic(segment)
     # Printed IR mode identities override no other scientific quantity.
     vibrations = printed_vibrations(segment)
