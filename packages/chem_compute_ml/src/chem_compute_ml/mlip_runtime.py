@@ -377,6 +377,7 @@ def tools() -> list[ToolSpec]:
                 "compact": {"type":"boolean","description":"Local compact receipts include details_path and details_sha256. With adsorption, read records[].adsorption_summary for geometry, raw and active forces, advice and relaxation identity changes."},
             })
         if specification.name == "mlip_score_structure":
+            specification.input_schema["properties"]["max_new_frames"]={"type":"integer","minimum":0,"maximum":128,"description":"Local checkpoint only. Maximum fresh frames per weight per call. Resume partial batches before ranking."}
             specification.input_schema["properties"]["height_scan"] = {
                 "type":"object","required":["offsets_A","budget"],
                 "description":"Local rigid adsorption offsets along normal (increasing Å), total budget <=128, optional adaptive=true, perturbations [{z_A,lateral_A,angle_deg}], surface_steps reserves adaptive bisections from sampled heights to perturbations before height refinement, plateau {points,spread_eV,max_force_eV_A}.",
@@ -444,7 +445,7 @@ def mlip_score_structure(arguments: JsonDict) -> JsonDict:
         from chem_compute_ml.local_runtime import local_inference
 
         return local_inference(arguments)
-    if {"adsorption","threads","checkpoint","compact","height_scan"} & arguments.keys():
+    if {"adsorption","threads","checkpoint","compact","height_scan","max_new_frames"} & arguments.keys():
         return {"status":"blocked","blockers":["local_options_require_execution_site_local"]}
     selection = mlip_select_model_weight(arguments)
     if selection["status"] != "ok":

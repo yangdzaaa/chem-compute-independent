@@ -264,6 +264,13 @@ def test_relax_compact_keeps_initial_final_and_skips_loading_on_reuse(local_mode
     reordered = local_inference(multi)
     assert reordered["reused_frames"] == 2
     assert reordered["records"][0]["energy_ev"] == changed["records"][1]["energy_ev"]
+    other.positions[1, 2] += 0.3
+    write(source, [atoms, other])
+    partial = local_inference(dict(multi, max_new_frames=0))
+    assert partial["status"] == "partial" and partial["reused_frames"] == 1
+    assert not partial["model_loaded"] and "ranking" not in partial
+    resumed = local_inference(dict(multi, max_new_frames=1))
+    assert resumed["status"] == "ok" and resumed["reused_frames"] == 1
 
 
 def test_checkpoint_partial_hit_and_package_change(local_models, monkeypatch):
