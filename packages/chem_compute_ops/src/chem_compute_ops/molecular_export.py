@@ -141,7 +141,25 @@ def molecular_sheets(book, document):
             [document],
         )
         table("Artifacts", ["path", "sha256", "bytes"], document.get("artifacts", []))
-        if document["family"] == "reactivity":
+        if document["family"] == "wavefunction" and "bonds" in data:
+            table(
+                "Bonds",
+                ["sourceIndex1", "sourceIndex2", "value", "unit", "method"],
+                ({**b, "unit": data["unit"], "method": data["method"]} for b in data["bonds"]),
+            )
+        elif document["family"] == "wavefunction" and "atoms" in data:
+            table(
+                "Charges",
+                ["sourceIndex", "element", "value", "unit", "method"],
+                ({**a, "unit": data["unit"], "method": data["method"]} for a in data["atoms"]),
+            )
+        elif document["family"] == "orbitals":
+            table(
+                "Orbitals",
+                ["id", "spin", "occupation", "energyHartree", "grid"],
+                ({**o["orbital"], "grid": o["grid"]} for o in data),
+            )
+        elif document["family"] == "reactivity":
             table(
                 "Fukui",
                 ["sourceIndex", "element", "fPlus", "fMinus", "fZero", "dual"],
