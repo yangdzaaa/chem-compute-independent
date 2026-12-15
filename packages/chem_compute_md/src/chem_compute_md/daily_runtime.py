@@ -145,7 +145,8 @@ def tools() -> list[ToolSpec]:
                     "trajectory_ref": {"type": "string"},
                     "parameters": {"type": "object", "properties": {
                         "openmm_check":{"type":"boolean","description":"Read local GRO/TOP paths and construct a neutral OpenMM system without running dynamics."},
-                        "packmol":{"type":"object","description":"Neutral mixture. Supply box_nm [x,y,z], seed, tolerance_angstrom and components with name, charge_e and either count or target_mol_L (nearest integer, ties up). Uses name.pdb in topology order."},
+                        "packmol":{"type":"object","description":"Neutral mixture. Supply box_nm [x,y,z], seed, tolerance_angstrom and components with name, charge_e and count or target_mol_L (ties up). Optional z_nm slab [lo,hi] sets target volume. fixed=true preserves one electrode PDB. Uses name.pdb in topology order."},
+                        "cutoff_nm":{"type":"number","exclusiveMinimum":0,"description":"Check against half the shortest GRO cell height via OpenMM."},
                         "gromacs_pipeline": {"type":"object","description":"Render Bash for local .gro and .top basenames in an isolated directory. Supply mdp texts keyed em/nvt/npt/production, distinct integer seeds (NVT gen-vel=yes without gen-seed), optional resume=nvt/npt/production or mapping from seed strings to individual stages (omitted seeds start fresh) using original TPR/CPT and generated sha256 file. Optional equilibration maps nvt/npt to Temperature (K), Pressure (bar) or Density (kg/m3) with [min_mean, max_mean, max_abs_half_drift, even_tail_count]."}
                     }},
                     "resources": {"type": "object"},
@@ -291,14 +292,14 @@ def md_system_preflight(arguments: JsonDict) -> JsonDict:
     blockers = ["md_system_readiness_refs_missing"] if missing else []
     details = {}
     parameters = arguments.get("parameters") or {}
-    if not missing and ("packmol" in parameters or parameters.get("openmm_check")):
+    if not missing and ("packmol" in parameters or parameters.get("openmm_check") or "cutoff_nm" in parameters):
         from chem_compute_md.solution import packing, topology_check
 
         try:
             if "packmol" in parameters:
                 details["packing"] = packing(parameters["packmol"], refs["coordinate_ref"])
-            if parameters.get("openmm_check"):
-                details["openmm"] = topology_check(refs["coordinate_ref"], refs["topology_ref"],parameters.get("packmol"))
+            if parameters.get("openmm_check") or "cutoff_nm" in parameters:
+                details["openmm"] = topology_check(refs["coordinate_ref"], refs["topology_ref"],parameters.get("packmol"),parameters.get("cutoff_nm"))
         except (ImportError, OSError, ValueError, TypeError, KeyError, IndexError, RuntimeError) as exc:
             blockers.append("md_solution_check_failed")
             details["solution_diagnostic"] = str(exc)

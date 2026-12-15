@@ -165,6 +165,39 @@ def test_target_and_ionic_strength():
     assert check(packmol=spec)["status"] == "BLOCK"
 
 
+@pytest.mark.skipif(not shutil.which("packmol"), reason="Packmol unavailable")
+def test_electrode_layers(tmp_path):
+    spec = dict(
+        box_nm=[2, 2, 4],
+        seed=71,
+        tolerance_angstrom=2,
+        components=[
+            dict(name="AU", count=1, charge_e=0, fixed=True),
+            dict(name="NA", target_mol_L=0.4, charge_e=1, z_nm=[0.4, 1.4]),
+            dict(name="CL", target_mol_L=0.4, charge_e=-1, z_nm=[2.6, 3.6]),
+        ],
+    )
+    plan = check(packmol=spec)["packing"]
+    assert plan["counts"] == {"AU": 1, "NA": 1, "CL": 1}
+    assert plan["region_mol_L"]["NA"] == pytest.approx(1 / 4 / 0.602214076)
+    for name in plan["counts"]:
+        (tmp_path / f"{name}.pdb").write_text(
+            f"HETATM    1 {name}   ION A   1      10.000  10.000  20.000  1.00  0.00          {name}\nEND\n"
+        )
+    deck = tmp_path / "packmol.inp"
+    deck.write_text(plan["input"])
+    with deck.open() as source:
+        subprocess.run(["packmol"], stdin=source, cwd=tmp_path, timeout=15, check=True)
+    z = [
+        float(line[46:54]) / 10
+        for line in (tmp_path / "packed.pdb").read_text().splitlines()
+        if line.startswith(("ATOM", "HETATM"))
+    ]
+    assert z[0] == 2 and 0.4 <= z[1] <= 1.4 and 2.6 <= z[2] <= 3.6
+    spec["components"][1]["z_nm"] = [1, 1.05]
+    assert check(packmol=spec)["status"] == "BLOCK"
+
+
 def test_packing():
     spec = dict(
         box_nm=[2, 2, 3],
@@ -209,5 +242,11 @@ def test_forcefield(tmp_path, monkeypatch):
     result = check(openmm_check=True)
     assert result["openmm"]["particles"] == 2
     assert result["openmm"]["net_charge_e"] == 0
+    gro = tmp_path / "input.gro"
+    gro.write_text(gro.read_text().replace(" 2 2 2", " 2 2 2 0 0 .9 0 0 0"))
+    assert check(openmm_check=True, cutoff_nm=0.95)["status"] == "BLOCK"
+    resolved = check(openmm_check=True, cutoff_nm=0.8)["openmm"]
+    assert resolved["atom_blocks"][0]["force_field_types"] == ["AR"]
+    assert resolved["volume_nm3"] == pytest.approx(8)
     top.write_text(top.read_text().replace("ARG 2", "ARG 1"))
     assert check(openmm_check=True)["status"] == "BLOCK"

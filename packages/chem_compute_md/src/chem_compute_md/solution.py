@@ -22,7 +22,7 @@ def packing(spec, coordinate):
         or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*\.gro", coordinate)
     ):
         raise ValueError("require positive seed, components and GRO basename")
-    bounds = " ".join(f"{v:g}" for v in [tol / 2] * 3 + [10 * d - tol / 2 for d in box])
+    local = {}
     lines = [f"tolerance {tol:g}", f"seed {seed}", "filetype pdb", "output packed.pdb"]
     names = set()
     molecules = ["[ molecules ]"]
@@ -33,11 +33,29 @@ def packing(spec, coordinate):
     strength = 0.0
     for row in spec["components"]:
         name, count, q = row["name"], row.get("count"), row["charge_e"]
+        fixed = row.get("fixed", False)
+        if type(fixed) is not bool or (fixed and (count != 1 or "z_nm" in row)):
+            raise ValueError(f"{name}: fixed component requires count=1 and absolute PDB positions")
+        lo, hi = row.get("z_nm", [0, box[2]])
+        if not 0 <= lo < hi <= box[2] or (hi - lo) * 10 <= tol:
+            raise ValueError(f"{name}: invalid or too narrow z_nm slab")
+        region = box[0] * box[1] * (hi - lo)
+        bounds = " ".join(
+            f"{v:g}"
+            for v in [
+                tol / 2,
+                tol / 2,
+                lo * 10 + tol / 2,
+                box[0] * 10 - tol / 2,
+                box[1] * 10 - tol / 2,
+                hi * 10 - tol / 2,
+            ]
+        )
         if "target_mol_L" in row:
             target = row["target_mol_L"]
             if count is not None or not math.isfinite(target) or target <= 0:
                 raise ValueError("specify count or positive target_mol_L")
-            count = math.floor(target * math.prod(box) * 0.602214076 + 0.5)
+            count = math.floor(target * region * 0.602214076 + 0.5)
             if not count:
                 raise ValueError(f"{name} rounds to zero molecules; enlarge box")
         if (
@@ -54,7 +72,7 @@ def packing(spec, coordinate):
             [
                 f"structure {name}.pdb",
                 f"  number {count}",
-                f"  inside box {bounds}",
+                "  fixed 0 0 0 0 0 0" if fixed else f"  inside box {bounds}",
                 "end structure",
             ]
         )
@@ -62,9 +80,11 @@ def packing(spec, coordinate):
         charge += q * count
         molarity[name] = count / math.prod(box) / 0.602214076
         counts[name] = count
-        strength += 0.5 * molarity[name] * q * q
+        if not fixed:
+            local[name] = count / region / 0.602214076
+            strength += 0.5 * molarity[name] * q * q
         if "target_mol_L" in row:
-            deviations[name] = molarity[name] - row["target_mol_L"]
+            deviations[name] = local[name] - row["target_mol_L"]
     if abs(charge) > 1e-6:
         raise ValueError(f"non-neutral mixture: {charge:g} e")
     return dict(
@@ -72,6 +92,8 @@ def packing(spec, coordinate):
         command="packmol < packmol.inp",
         molecules="\n".join(molecules) + "\n",
         nominal_mol_L=molarity,
+        region_mol_L=local,
+        normalization="Nominal and mobile ionic strength use total box volume. Regional targets use geometric slabs before contact margins.",
         counts=counts,
         rounding_error_mol_L=deviations,
         ionic_strength_mol_L=strength,
@@ -90,9 +112,10 @@ def packing(spec, coordinate):
     )
 
 
-def topology_check(coordinate, topology, recipe=None):
+def topology_check(coordinate, topology, recipe=None, cutoff_nm=None):
     import hashlib
 
+    import numpy as np
     from openmm import NonbondedForce, XmlSerializer, unit
     from openmm.app import GromacsGroFile, GromacsTopFile
 
@@ -103,6 +126,14 @@ def topology_check(coordinate, topology, recipe=None):
     ):
         raise ValueError("missing positive periodic cell")
     top = GromacsTopFile(topology, periodicBoxVectors=vectors)
+    cell = np.array([v.value_in_unit(unit.nanometer) for v in vectors])
+    if not np.isfinite(cell).all() or np.linalg.det(cell) <= 0:
+        raise ValueError("nonfinite or singular GRO cell")
+    limit = 0.5 / np.linalg.norm(np.linalg.inv(cell), axis=0).max()
+    if cutoff_nm is not None and not 0 < cutoff_nm <= limit:
+        raise ValueError(
+            f"cutoff_nm exceeds half minimum cell height {limit:g} nm or is nonpositive"
+        )
     if [a.name for a in top.topology.atoms()] != gro.atomNames:
         raise ValueError("coordinate and topology atom count or names differ")
     system = top.createSystem(rigidWater=False)
@@ -118,11 +149,22 @@ def topology_check(coordinate, topology, recipe=None):
     counts = {}
     charges = {}
     offset = 0
+    blocks = []
     for name, count in top._molecules:
         size = len(top._moleculeTypes[name].atoms)
         if count <= 0 or not size:
             raise ValueError("invalid molecule count or size")
         counts[name] = counts.get(name, 0) + count
+        blocks.append(
+            dict(
+                name=name,
+                count=count,
+                start_index=offset,
+                stop_exclusive=offset + size * count,
+                atoms_per_molecule=size,
+                force_field_types=[a[1] for a in top._moleculeTypes[name].atoms],
+            )
+        )
         charges[name] = sum(
             forces[0].getParticleParameters(i)[0].value_in_unit(unit.elementary_charge)
             for i in range(offset, offset + size)
@@ -159,7 +201,18 @@ def topology_check(coordinate, topology, recipe=None):
     )
     if not math.isfinite(charge) or abs(charge) > 1e-4:
         raise ValueError(f"check net charge {charge} e")
+    for i in range(system.getNumConstraints()):
+        a, b, d = system.getConstraintParameters(i)
+        length = d.value_in_unit(unit.nanometer)
+        if a == b or not math.isfinite(length) or length <= 0:
+            raise ValueError(f"invalid constraint {i} between {a} and {b}")
     return dict(
+        atom_blocks=blocks,
+        volume_nm3=float(np.linalg.det(cell)),
+        cell_nm=cell.tolist(),
+        max_cutoff_nm=float(limit),
+        constraints=system.getNumConstraints(),
+        cutoff_nm=cutoff_nm,
         particles=system.getNumParticles(),
         system_sha256=hashlib.sha256(XmlSerializer.serialize(system).encode()).hexdigest(),
         fingerprint_scope="Resolved preflight System XML only, excludes integrator and checkpoint",
