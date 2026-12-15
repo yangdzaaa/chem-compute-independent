@@ -121,3 +121,41 @@ def test_independent_regression(tmp_path, monkeypatch):
     assert again["candidates"] == receipt["candidates"]
     data["rows"][-1]["rotation_group"] = "0"
     assert "leakage" in run()["result"]["message"]
+
+
+def test_element_holdout_with_external_splits(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(
+        str(Path(__file__).resolve().parents[2] / "chem_compute_core/tests")
+    )
+    from _mcp_router_helpers import load_chem_mcp_server
+
+    data = batch()
+    data.update(leave_out_by="element", folds=2, coverage=0.75, trees=4)
+    for i, row in enumerate(data["rows"]):
+        row.update(
+            material_id=str(i),
+            parent_id=str(i),
+            rotation_group=str(i),
+            source_sha256=f"{i:064x}",
+            element=["Cu", "Cu", "Ag", "Ag", "Ni", "Ni", "Ni", "Fe", "Fe", "Fe"][i],
+            species="bulk",
+            split="train" if i < 4 else "calibration" if i < 7 else "test",
+        )
+
+    def run():
+        return load_chem_mcp_server().chem_compute_call_tool(
+            dict(
+                server="ml-train",
+                tool="ml_train_evaluate_predictions",
+                execution_mode="assist",
+                arguments=dict(project_root=str(tmp_path), request=data),
+            )
+        )["result"]
+
+    receipt = run()["receipt"]
+    assert [f["held_out"] for f in receipt["folds"]] == ["Ag", "Cu"]
+    assert receipt["metrics"]["count"] == 4 and receipt["test_metrics"]["count"] == 3
+    data["rows"][-1]["element"] = "Cu"
+    assert "element=Cu split leakage" in run()["message"]
+    data["rows"][-1]["source_sha256"] = data["rows"][0]["source_sha256"]
+    assert "duplicate_source" in run()["message"]

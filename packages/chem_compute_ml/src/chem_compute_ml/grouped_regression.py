@@ -32,6 +32,8 @@ class Candidate(_Record):
 
 
 class Sample(Candidate):
+    source_sha256: str | None = Field(default=None, pattern="^[a-fA-F0-9]{64}$")
+    material_class: str | None = None
     material_id: str
     parent_id: str
     label: float
@@ -48,7 +50,8 @@ class GroupedRegression(_Record):
     rows: list[Sample] = Field(min_length=2)
     candidates: list[Candidate] = Field(default_factory=list)
     seed: int = Field(ge=0, le=4294967295)
-    folds: int = Field(ge=2, le=10)
+    folds: int | None = Field(default=None, ge=2)
+    leave_out_by: Literal["element", "material_class"] | None = None
     trees: int = Field(default=64, ge=2, le=256)
     coverage: float | None = Field(default=None, gt=0, lt=1)
     verify_reload: bool = False
@@ -89,11 +92,76 @@ def _metrics(rows):
     )
 
 
+def _check_groups(rows, field):
+    sources = {}
+    owners = {}
+    partitions = {}
+    for row in rows:
+        if row.source_sha256:
+            source = row.source_sha256.lower()
+            if source in sources:
+                raise ValueError(f"duplicate_source: {sources[source]} and {row.sample_id}")
+            sources[source] = row.sample_id
+        if not field:
+            continue
+        category = getattr(row, field)
+        if (
+            not category
+            or category.lower() in {"unknown", "?", "n/a", "none"}
+            or not row.rotation_group
+            or not row.source_sha256
+        ):
+            raise ValueError(f"{row.sample_id}: require {field}, rotation_group and source_sha256")
+        if field == "element":
+            from ase.data import atomic_numbers
+
+            if not atomic_numbers.get(category):
+                raise ValueError(f"{row.sample_id}: invalid element {category}")
+        for key in ("material_id", "parent_id", "rotation_group"):
+            value = getattr(row, key)
+            previous = owners.setdefault((key, value), row)
+            if getattr(previous, field) != category:
+                raise ValueError(
+                    f"{key}={value} spans {field} categories: {previous.sample_id}={getattr(previous, field)}, {row.sample_id}={category}"
+                )
+        previous = partitions.setdefault(category, row)
+        if previous.split != row.split:
+            raise ValueError(
+                f"{field}={category} split leakage: {previous.sample_id}={previous.split}, {row.sample_id}={row.split}"
+            )
+
+
+def _cv_splits(batch, rows, groups):
+    from sklearn.model_selection import GroupKFold, LeaveOneGroupOut
+
+    if not batch.leave_out_by:
+        if batch.folds is None or batch.folds > 10:
+            raise ValueError("group_k_fold_requires_2_to_10_folds")
+        if len(set(groups)) < batch.folds:
+            raise ValueError("insufficient_independent_material_parent_groups")
+        return GroupKFold(batch.folds).split(rows, groups=groups)
+    categories = [getattr(row, batch.leave_out_by) for row in rows]
+    counts = {}
+    for category, group in zip(categories, groups, strict=True):
+        counts.setdefault(category, set()).add(group)
+    if len(counts) < 2:
+        raise ValueError(f"insufficient_{batch.leave_out_by}_categories: {list(counts)}")
+    if batch.folds is not None and batch.folds != len(counts):
+        raise ValueError(
+            f"folds={batch.folds} conflicts with {len(counts)} distinct training {batch.leave_out_by} categories"
+        )
+    for category, ids in counts.items():
+        if len(ids) < 2:
+            raise ValueError(
+                f"insufficient independent groups for {batch.leave_out_by}={category}: {len(ids)}; require 2"
+            )
+    return LeaveOneGroupOut().split(rows, groups=categories)
+
+
 def grouped_regression(raw, *, matrix_spec=None):
     import numpy as np
     import sklearn
     from sklearn.ensemble import RandomForestRegressor
-    from sklearn.model_selection import GroupKFold
 
     batch = GroupedRegression.model_validate(raw)
     names = [c.name for c in batch.features]
@@ -105,6 +173,7 @@ def grouped_regression(raw, *, matrix_spec=None):
         if row.sample_id in seen or len(row.values) != len(names):
             raise ValueError(f"duplicate_sample_or_wrong_feature_count: {row.sample_id}")
         seen.add(row.sample_id)
+    _check_groups(rows, batch.leave_out_by)
     ids = components(rows)
     independent = batch.coverage is not None
     if independent:
@@ -116,8 +185,6 @@ def grouped_regression(raw, *, matrix_spec=None):
     elif any(r.split for r in rows):
         raise ValueError("explicit_splits_require_coverage")
     groups = components(rows)
-    if len(set(groups)) < batch.folds:
-        raise ValueError("insufficient_independent_material_parent_groups")
     x = np.array([r.values for r in rows])
     y = np.array([r.label for r in rows])
     model = RandomForestRegressor(n_estimators=batch.trees, random_state=batch.seed, n_jobs=1)
@@ -140,7 +207,7 @@ def grouped_regression(raw, *, matrix_spec=None):
 
     predictions = []
     folds = []
-    for fold, (train, test) in enumerate(GroupKFold(batch.folds).split(x, y, groups)):
+    for fold, (train, test) in enumerate(_cv_splits(batch, rows, groups)):
         held = [rows[i] for i in test]
         model.fit(x[train], y[train])
         results = predict(train, held)
@@ -152,7 +219,22 @@ def grouped_regression(raw, *, matrix_spec=None):
                 material_id=rows[i].material_id,
                 parent_id=rows[i].parent_id,
             )
-        folds.append(dict(fold=fold, **_metrics(results)))
+        summary = dict(fold=fold, **_metrics(results))
+        if batch.leave_out_by:
+            category = getattr(held[0], batch.leave_out_by)
+            for prediction in results:
+                prediction["held_out"] = category
+            median = float(np.median(y[train]))
+            baseline = _metrics([dict(r, prediction=median) for r in results])
+            summary.update(
+                held_out=category,
+                train_rows=len(train),
+                test_rows=len(test),
+                train_groups=len({groups[i] for i in train}),
+                test_groups=len({groups[i] for i in test}),
+                baseline=dict(method="training_median", value=median, **baseline),
+            )
+        folds.append(summary)
         predictions.extend(results)
     by_id = {r["sample_id"]: r for r in predictions}
     request = batch.model_dump(mode="json")
@@ -201,6 +283,16 @@ def grouped_regression(raw, *, matrix_spec=None):
             split="Explicit train/calibration/test with material, parent and rotation isolation",
             interpretation="OOF metrics on training only. Final forest fits train only. Group maximum absolute residual intervals. Tree spread is uncalibrated.",
         )
+    if batch.leave_out_by:
+        result.update(
+            cv_method="LeaveOneGroupOut",
+            leave_out_by=batch.leave_out_by,
+            macro_mae=float(np.mean([fold["mae"] for fold in folds])),
+            macro_baseline_mae=float(np.mean([fold["baseline"]["mae"] for fold in folds])),
+            extrapolation_scope="Internal leave-category-out CV only. Counts use connected material, parent and rotation groups. Errors within folds are row-weighted.",
+        )
+        if not independent:
+            result["split"] = "LeaveOneGroupOut by " + batch.leave_out_by
     if batch.verify_reload:
         result["reload"] = _roundtrip(model, batch.features, batch.rows + batch.candidates)
     if batch.export_model:

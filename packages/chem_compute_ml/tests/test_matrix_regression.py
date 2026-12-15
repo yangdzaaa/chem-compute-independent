@@ -188,6 +188,40 @@ def test_alignment(tmp_path, monkeypatch):
     assert [r["label"] for r in result["result"]["receipt"]["predictions"]] == list(range(0, 12, 2))
 
 
+@pytest.mark.parametrize("field", ["element", "material_class"])
+def test_leave_out(tmp_path, monkeypatch, field):
+    data = case()
+    data.pop("folds")
+    data["leave_out_by"] = field
+    for row in data["labels"]:
+        row[field] = ["Ag", "Cu", "Ni"][int(row["sample_id"]) // 2]
+    response = route(tmp_path, monkeypatch, data)
+    assert response["result_status"] == "ok", response
+    receipt = response["result"]["receipt"]
+    assert [f["held_out"] for f in receipt["folds"]] == ["Ag", "Cu", "Ni"]
+    fold = receipt["folds"][0]
+    assert (fold["train_groups"], fold["test_groups"]) == (4, 2)
+    assert fold["baseline"]["value"] == 7
+    assert fold["baseline"]["mae"] == 6
+    assert fold["baseline"]["rmse"] == pytest.approx(37**0.5)
+    assert all(p["held_out"] == "Ag" for p in receipt["predictions"][:2])
+    data["labels"][0]["rotation_group"] = data["labels"][1]["rotation_group"]
+    blocked = route(tmp_path, monkeypatch, data)["result"]
+    assert "insufficient" in blocked["message"] and "Ni" in blocked["message"]
+    assert "receipt" not in blocked
+
+
+@pytest.mark.parametrize("field", ["parent_id", "rotation_group", "material_id"])
+def test_leave_out_conflict(tmp_path, monkeypatch, field):
+    data = case()
+    data.update(leave_out_by="element", folds=2)
+    for row in data["labels"]:
+        row["element"] = "Cu" if int(row["sample_id"]) < 3 else "Ag"
+    data["labels"][0][field] = data["labels"][-1][field]
+    result = route(tmp_path, monkeypatch, data)["result"]
+    assert all(word in result["message"] for word in [field, "Ag", "Cu", "5", "0"])
+
+
 @pytest.mark.parametrize(
     "problem",
     ["source", "missing", "order", "method", "unit", "label", "duplicate", "reference", "leak"],
