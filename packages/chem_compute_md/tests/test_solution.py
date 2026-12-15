@@ -90,9 +90,15 @@ def test_native_packmol(tmp_path, monkeypatch, seed):
     times = []
     cells = []
     sim.reporters.append(app.DCDReporter("production.dcd", 2, enforcePeriodicBox=True))
+    temperature, pressure, energy = [], [], []
     for _ in range(6):
         sim.step(2)
         state = sim.context.getState(positions=True, energy=True)
+        temperature.append(
+            float(2 * state.getKineticEnergy() / (6 * unit.MOLAR_GAS_CONSTANT_R * unit.kelvin))
+        )
+        pressure.append(barostat.computeCurrentPressure(sim.context).value_in_unit(unit.bar))
+        energy.append(state.getPotentialEnergy().value_in_unit(unit.kilojoule_per_mole))
         assert np.isfinite(state.getPotentialEnergy().value_in_unit(unit.kilojoule_per_mole))
         xyz.append(state.getPositions(asNumpy=True).value_in_unit(unit.nanometer))
         times.append(state.getTime().value_in_unit(unit.picosecond))
@@ -115,12 +121,23 @@ def test_native_packmol(tmp_path, monkeypatch, seed):
     )
     assert stats["frames"] == 6 and stats["lag_ps"][-1] == pytest.approx(0.01)
     sim.reporters.clear()
+    traces = dict(
+        time_ps=times,
+        temperature_k=temperature,
+        pressure_bar=pressure,
+        potential_kj_mol=energy,
+        temperature_limits=[0, 5000, 5000],
+        pressure_limits=[-1e6, 1e6, 1e6],
+        potential_limits=[-1e6, 1e6, 1e6],
+    )
     native = analyze_segments(
         ["production.dcd"],
         "input.gro",
         0,
         1,
         native=dict(engine="openmm", dt=0.001, step_interval=2, first_step=22, check_header=True),
+        expected_last_step=32,
+        thermo=traces,
         surface=[0],
         carbon=[1],
         nitrogen=[2],
@@ -129,6 +146,24 @@ def test_native_packmol(tmp_path, monkeypatch, seed):
         max_lag_frames=2,
     )
     assert native["time_ps"] == pytest.approx(stats["time_ps"])
+    assert native["equilibration"]["potential_kj_mol"]["mean"] == pytest.approx(np.mean(energy))
+    assert not native["equilibration"]["sufficient_samples"]
+    truncated = tmp_path / "truncated.dcd"
+    truncated.write_bytes((tmp_path / "production.dcd").read_bytes()[:-8])
+    with pytest.raises((ValueError, OSError), match=r"step|DCD|frame"):
+        analyze_segments(
+            [str(truncated)],
+            "input.gro",
+            0,
+            1,
+            expected_last_step=32,
+            native=dict(engine="openmm", dt=0.001, step_interval=2, first_step=22),
+            surface=[0],
+            carbon=[1],
+            nitrogen=[2],
+            edges_nm=[-0.9, 0, 0.9],
+            block_frames=2,
+        )
     assert result["openmm"]["system_sha256"] == check(openmm_check=True)["openmm"]["system_sha256"]
     with pytest.raises(ValueError, match="DCD"):
         analyze_segments(

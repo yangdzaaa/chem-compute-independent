@@ -222,6 +222,11 @@ def native_frames(path, topology, spec, discard, stride, seed, options, analyze)
             cells.append(frame.cell.array * 0.1)
     else:
         raise ValueError("unknown engine")
+    target = options.pop("expected_last_step", None)
+    if not x or (target is not None and first + (len(x) - 1) * step != target):
+        raise ValueError("missing native frames or unexpected final step")
+    if options.pop("step_interval", step) != step:
+        raise ValueError("inconsistent native step interval")
     time = (first + step * np.arange(len(x))) * dt
     start = int(np.searchsorted(time, discard))
     result = analyze(

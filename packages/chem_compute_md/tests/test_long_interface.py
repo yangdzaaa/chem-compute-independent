@@ -270,6 +270,15 @@ def test_engine_units(series, tmp_path):
         analyze_segments([str(dump)], native=native, **args)
 
 
+def test_linked_replica(series, tmp_path):
+    args, write = series
+    path = write("rep.xtc", range(8))
+    alias = tmp_path / "linked.xtc"
+    alias.hardlink_to(path)
+    with pytest.raises(ValueError, match="reused"):
+        analyze_segments([path], seed=11, replicas=[dict(paths=[str(alias)], seed=12)], **args)
+
+
 def test_corrupt_and_partial(series, tmp_path):
     args, write = series
     path = write("a.xtc", range(8))

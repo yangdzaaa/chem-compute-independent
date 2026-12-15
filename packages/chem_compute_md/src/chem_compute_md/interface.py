@@ -545,7 +545,12 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         if any(type(s) is not int or s <= 0 for s in seeds) or len(set(seeds)) != len(groups):
             raise ValueError("declare distinct positive seeds for independent replicas")
         files = [Path(p).resolve() for g in groups for p in g["paths"]]
-        if len(set(files)) != len(files):
+        identities = {
+            (s.st_dev, s.st_ino) for path in files if path.is_file() for s in (path.stat(),)
+        }
+        if len(set(files)) != len(files) or len(identities) != sum(
+            path.is_file() for path in files
+        ):
             raise ValueError("trajectory reused between replicas")
         states = options.pop("resume_state", {}) or {}
         runs = []
