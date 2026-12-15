@@ -1007,6 +1007,12 @@ def test_status_marks_exited_running_worker_failed(monitor_context, monkeypatch)
     assert result["monitor"]["status"] == "failed"
     assert result["monitor"]["error"] == "worker_exited_without_terminal_receipt"
     assert result["recent_events"][0]["event_type"] == "worker_failed"
+    assert result["monitor"]["calculation_status"] == "unknown"
+    monkeypatch.setattr(__import__("project_monitor_registration"), "_spawn_worker", lambda directory: 4243)
+    assert background.recover_background_monitors(evidence_root)["restarted"] == 1
+    restored = background._read_state(directory)
+    assert restored["status"] == "starting" and "error" not in restored
+    assert restored["settings"] == result["monitor"]["settings"]
 
 
 def test_startup_recovery_restarts_dead_active_worker(monitor_context, monkeypatch):

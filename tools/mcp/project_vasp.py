@@ -643,8 +643,14 @@ class _ProjectVaspActions:
             raise ValueError("complete_vasp_input_hashes_required")
         if existing:
             context = existing.get("context") or {}
+            recorded = existing.get("input_identity") or {}
+            # The scheduler may have accepted an earlier attempt while the
+            # project still has only the prepared bundle / submit intent.
+            binding_job = not existing.get("job_ids") and input_hashes and all(
+                recorded.get(name, {}).get("sha256") for name in ("INCAR", "KPOINTS", "POSCAR")
+            )
             if (
-                existing.get("job_ids") != [str(arguments.get("job_id"))]
+                (not binding_job and existing.get("job_ids") != [str(arguments.get("job_id"))])
                 or any(context.get(key) != arguments.get(key) for key in ("target", "remote_workdir", "remote_root"))
                 or context.get("engine") != engine
                 or (context.get("scheduler_workdir") or context.get("remote_workdir"))
@@ -652,14 +658,13 @@ class _ProjectVaspActions:
                 or context.get("backend") != "remote"
             ):
                 raise ValueError("task_record_already_exists")
-            recorded = existing.get("input_identity") or {}
             if input_hashes and recorded:
                 conflicts = [name for name, digest in input_hashes.items()
-                             if recorded.get(name, {}).get("sha256") != digest]
+                             if recorded.get(name, {}).get("sha256") not in (None, digest)]
                 if conflicts:
                     return {"status": "blocked", "blockers": ["adoption_input_identity_conflict"],
                             "input_identity_mismatches": conflicts}
-            if not input_hashes or recorded:
+            if not binding_job and (not input_hashes or all(recorded.get(name, {}).get("sha256") for name in input_hashes)):
                 return {"status": "already_adopted", "job_id": existing["job_ids"][0],
                         "task_id": arguments["task_id"], "event_id": existing["event_id"],
                         "input_identity_bound": bool(recorded), "reused": True,
@@ -674,6 +679,11 @@ class _ProjectVaspActions:
         if result["status"] != "verified":
             return result
         result["status"] = "adopted"
+        if existing:
+            result["submission_uncertain"] = False
+            for name, identity in result.get("input_identity", {}).items():
+                if recorded.get(name, {}).get("sha256") == identity["sha256"]:
+                    result["input_identity"][name] = {**recorded[name], **identity}
         recorded_context = {
             key: value for key, value in arguments.items()
             if key not in {"project_lease_path", "lease_id", "array_task_index"}
@@ -1088,6 +1098,8 @@ class _ProjectVaspActions:
             paths.add(task["remote_workdir"])
         outcomes = []
         page = tasks[offset:offset + limit]
+        reconcile, incomplete, reused = [], [], []
+        failures = {"blocked", "block", "failed", "error", "uncertain", "unknown", ""}
         for task in page:
             values = {
                 **arguments,
@@ -1104,13 +1116,17 @@ class _ProjectVaspActions:
                 if mode == "adopt":
                     receipt = self.adopt(values)
                     outcome.update(status=receipt["status"], adoption=receipt)
+                    if receipt.get("reused"):
+                        reused.append(task["task_id"])
+                    if receipt["status"].lower() in failures:
+                        incomplete.append(task["task_id"])
                     if receipt["status"] == "blocked" and failure_policy == "stop":
                         break
                     continue
                 _, record = hydrate_task(values)
                 if record and record.get("submission_uncertain"):
                     outcome.update(
-                        status="blocked", blockers=["submission_uncertain_reconcile_required"],
+                        status="blocked", blockers=["submission_uncertain_reconcile_required"], next_action="reconcile",
                     )
                 elif record and record.get("job_ids"):
                     # Keep the facade's identity/configuration checks on retry;
@@ -1127,19 +1143,25 @@ class _ProjectVaspActions:
                         outcome["status"] = outcome["submission"].get("status", "unknown")
             except (OSError, TypeError, ValueError) as exc:
                 outcome.update(status="blocked", blockers=[str(exc) or "batch_item_failed"])
-            if outcome.get("status", "").lower() in {"blocked", "block", "failed", "error", "uncertain", "unknown"} and failure_policy == "stop":
-                break
-        ok = len(outcomes) == len(page) and all(
-            ("submission" in row or "adoption" in row)
-            and row["status"].lower()
-            not in {"blocked", "block", "failed", "error", "uncertain", "unknown", ""}
-            for row in outcomes
-        )
+            reply = outcome.get("submission") or outcome
+            if reply.get("submission_reused"):
+                reused.append(task["task_id"])
+            if (reply.get("persistence_status") == "failed" or reply.get("next_action") == "reconcile"
+                    or reply.get("submission_uncertain") or outcome["status"].lower() in {"unknown", "uncertain"}):
+                outcome["next_action"] = "reconcile"
+                reconcile.append(task["task_id"])
+            if outcome.get("next_action") or outcome["status"].lower() in failures:
+                incomplete.append(task["task_id"])
+                if failure_policy == "stop":
+                    break
+        ok = len(outcomes) == len(page) and not incomplete
         end = offset + len(outcomes)
         stopped = not ok and failure_policy == "stop"
         return {
             "status": "blocked" if stopped else "partial" if not ok or end < len(tasks) else "completed",
             "progress": {"offset": offset, "processed": len(outcomes), "total": len(tasks),
+                         "scope": "current_page", "reconcile_task_ids": reconcile,
+                         "incomplete_task_ids": incomplete, "reused_task_ids": reused,
                          "next_offset": end - 1 if stopped else end if end < len(tasks) else None},
             "tasks": outcomes,
             "failure_policy": failure_policy,

@@ -25,7 +25,7 @@ from project_monitor_store import (
     _stored_json,
     _suppressed_event_count,
 )
-from project_monitor_values import RECOVERY_ACTIVE_STATES, _json_bytes, _recovering_status, _utc_now
+from project_monitor_values import _json_bytes, _recoverable_monitor, _recovering_status, _utc_now
 
 
 def _update_monitor(directory: Path, arguments: JsonDict) -> JsonDict:
@@ -114,7 +114,7 @@ def background_monitor_control(arguments: JsonDict) -> JsonDict:
     if action != "recover":
         state = _refresh_worker_state(directory, state)
     if action == "recover":
-        if state.get("status") not in RECOVERY_ACTIVE_STATES:
+        if not _recoverable_monitor(state):
             return {
                 "status": "not_recoverable",
                 "monitor_id": monitor_id,
@@ -124,7 +124,7 @@ def background_monitor_control(arguments: JsonDict) -> JsonDict:
         with _file_lock(directory / "recovery.lock"):
             alive = _worker_is_alive(directory)
             state = _read_state(directory)
-            if state.get("status") not in RECOVERY_ACTIVE_STATES:
+            if not _recoverable_monitor(state):
                 return {
                     "status": "not_recoverable",
                     "monitor_id": monitor_id,

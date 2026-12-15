@@ -86,6 +86,32 @@ def _reserve_action(arguments: dict[str, Any], job_id: str, action: str) -> Path
     return reservation
 
 
+def _retain_action_receipt(reservation: Path, result: dict[str, Any]) -> None:
+    """Keep only the exact scheduler outcome for repair, never raw logs or authorization."""
+    from chem_compute_ops.project_layout import replace_text
+
+    receipt = {k: result[k] for k in ("job_id", "run_id", "status", "settings",
+                                      "scheduler_request_sent", "scheduler_accepted") if k in result}
+    try:
+        replace_text(reservation, json.dumps(receipt, sort_keys=True))
+    except OSError:
+        result.setdefault("warnings", []).append("scheduler_recovery_receipt_not_saved")
+
+
+def _recovery_receipt(path: Path, job: str, action: str) -> dict[str, Any] | None:
+    if path.is_symlink() or not path.is_file():
+        return None
+    try:
+        with path.open(encoding="utf-8") as stream:
+            receipt = json.loads(stream.read(2048))
+    except (OSError, ValueError):
+        return None
+    if (not isinstance(receipt, dict) or receipt.get("job_id") != job
+            or not re.fullmatch(action + r"\.[0-9a-f]{32}", str(receipt.get("run_id")))):
+        return None
+    return receipt
+
+
 class _ProjectTaskActions:
     def __init__(self, executor: Any) -> None:
         self.executor = executor
@@ -364,11 +390,19 @@ class _ProjectTaskActions:
             ]
         )
         indexed_jobs = [str(job) for job in record.get("job_ids", [])]
+        directory, _ = task_directory(arguments)
         historical_job = record.get("historical_job") or {}
         accounting_fields = "JobID%64,State,ExitCode"
         if historical_job:
             accounting_fields += ",User,WorkDir"
         if indexed_jobs and all(re.fullmatch(r"\d+(?:_\d+)?", job) for job in indexed_jobs):
+            for job in indexed_jobs:
+                if (directory / f"adjust_queue-{job}.reservation").is_file():
+                    command += (
+                        f"\nscontrol show job {job} -o | "
+                        "awk '{for(i=1;i<=NF;i++) if ($i ~ /^(Priority|Nice|Partition)=/) "
+                        f'print "SETTING|{job}|" $i}}\' || true'
+                    )
             command += "\n" + "\n".join(
                 [
                     f"if accounting=$(sacct -n -P -j {','.join(indexed_jobs)} --format={accounting_fields}); then",
@@ -396,6 +430,7 @@ class _ProjectTaskActions:
         )
         matches = []
         accounting = {}
+        observed_settings = {}
         queue_rows = []
         actual = None
         for line in str(execution.get("stdout") or "").splitlines():
@@ -407,6 +442,12 @@ class _ProjectTaskActions:
                     array_index is None or candidate.endswith("_" + str(array_index))
                 ):
                     indexed_jobs.append(candidate)
+            elif line.startswith("SETTING|"):
+                fields = line.split("|", 2)
+                if len(fields) == 3 and fields[1] in indexed_jobs:
+                    key, _, value = fields[2].partition("=")
+                    if key in {"Priority", "Nice", "Partition"} and value:
+                        observed_settings.setdefault(fields[1], {})[key] = value
             elif line.startswith("ACCOUNT|"):
                 fields = line.split("|")
                 if len(fields) >= 4 and fields[1] in indexed_jobs:
@@ -434,13 +475,16 @@ class _ProjectTaskActions:
             if not indexed_jobs and array_index is None and scheduler_workdir != workdir:
                 continue
             matches.append(job)
+        if not indexed_jobs and len(set(matches)) > 1:
+            return {**self.blocked("scheduler_reconciliation_ambiguous_jobs"),
+                    "matching_active_job_ids": matches, "submission_uncertain": True}
         result = {
             "status": "observed",
             "execution": execution,
             "job_ids": indexed_jobs or matches,
             "matching_active_job_ids": matches,
             "accounting": accounting,
-            "scheduler_terminal_confirmed": bool(indexed_jobs)
+            "scheduler_terminal_confirmed": bool(indexed_jobs) and not matches
             and all(
                 accounting.get(job, {}).get("state", "").split(" ", 1)[0]
                 in {
@@ -460,13 +504,34 @@ class _ProjectTaskActions:
             "submission_uncertain": not bool(matches or indexed_jobs),
         }
         if matches or accounting or (indexed_jobs and not record.get("job_ids")):
+            repaired = {}
+            for job in set(matches) | set(accounting):
+                if not re.fullmatch(r"\d+(?:_\d+)?", job):
+                    continue
+                for action in ("cancel", "adjust_queue"):
+                    marker = directory / f"{action}-{job}.reservation"
+                    if receipt := _recovery_receipt(marker, job, action):
+                        if action == "adjust_queue":
+                            settings = receipt.get("settings")
+                            if not isinstance(settings, dict) or not settings:
+                                continue
+                            observed = observed_settings.get(job, {}) if job in matches else {}
+                            receipt["observed_settings"] = observed
+                            receipt["settings_confirmed"] = (
+                                all(str(value) == observed[key] for key, value in settings.items())
+                                if settings.keys() <= observed.keys() else None
+                            )
+                        repaired[f"{action}:{job}"] = receipt
+            if repaired:
+                result["scheduler_action_receipts"] = repaired
             _record_outcome(arguments, "reconcile", record, result)
             if result["persistence_status"] == "saved":
-                directory, _ = task_directory(arguments)
-                for job in set(matches) | set(accounting):
-                    if re.fullmatch(r"\d+(?:_\d+)?", job):
+                for key, receipt in repaired.items():
+                    if key.startswith("adjust_queue:") and (
+                        receipt.get("settings_confirmed") is not None or result["scheduler_terminal_confirmed"]
+                    ):
                         try:
-                            (directory / f"adjust_queue-{job}.reservation").unlink(missing_ok=True)
+                            (directory / f"adjust_queue-{receipt['job_id']}.reservation").unlink(missing_ok=True)
                         except OSError:
                             result.setdefault("warnings", []).append("adjustment_reservation_release_failed")
         return result
@@ -549,6 +614,9 @@ class _ProjectTaskActions:
                 "remote_command": command,
                 "side_effects_executed": False,
             }
+        directory, _ = task_directory(arguments)
+        if (directory / f"cancel-{requested}.reservation").exists():
+            return self._pending_action(requested)
         with project_authorization_scope(arguments.get("project_root")):
             remote_paths = list(dict.fromkeys([workdir, scheduler_workdir]))
             run_id = "cancel." + uuid.uuid4().hex
@@ -660,6 +728,8 @@ class _ProjectTaskActions:
             _record_outcome(arguments, "cancel", record, result)
             if skipped:
                 reservation.unlink(missing_ok=True)
+            elif result["persistence_status"] == "failed":
+                _retain_action_receipt(reservation, result)
             return result
 
     def adjust_queue(self, arguments: dict[str, Any]) -> Any:
@@ -746,6 +816,9 @@ class _ProjectTaskActions:
             "job_id": job_id,
             "run_id": "adjust_queue." + uuid.uuid4().hex,
         }
+        directory, _ = task_directory(arguments)
+        if (directory / f"adjust_queue-{job_id}.reservation").exists():
+            return self._pending_action(job_id)
         with project_authorization_scope(arguments.get("project_root")):
             started = record_project_execution({**operation, "event": "started"})
             if started.get("status") != "ok":
@@ -786,6 +859,8 @@ class _ProjectTaskActions:
         _record_outcome(arguments, "adjust_queue", record, result)
         if updated and result["persistence_status"] == "saved":
             reservation.unlink(missing_ok=True)
+        else:
+            _retain_action_receipt(reservation, result)
         return result
 
     def recover(self, arguments: dict[str, Any]) -> Any:

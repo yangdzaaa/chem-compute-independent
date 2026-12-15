@@ -117,8 +117,17 @@ def _json_bytes(value: object) -> bytes:
     return (json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
 
 
+def _recoverable_monitor(state: JsonDict) -> bool:
+    return state.get("status") in RECOVERY_ACTIVE_STATES or (
+        state.get("status") == "failed" and state.get("error") == "worker_exited_without_terminal_receipt"
+    )
+
+
 def _recovering_status(state: JsonDict) -> str:
-    status = str(state["status"])
+    status = str(state.pop("interrupted_monitor_status", None) or state["status"])
+    if state.get("error") == "worker_exited_without_terminal_receipt":
+        state.pop("error")
+        state.pop("calculation_status", None)
     return status if status in {"delivery_pending", "stop_requested"} else "starting"
 
 

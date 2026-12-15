@@ -25,8 +25,8 @@ from project_monitor_values import (
     _SDK_MONITOR_THREAD,
     MONITOR_RESUME_VERSION,
     MONITOR_SCHEMA,
-    RECOVERY_ACTIVE_STATES,
     _json_bytes,
+    _recoverable_monitor,
     _recovering_status,
     _utc_now,
     current_sdk_monitor_thread,
@@ -85,7 +85,7 @@ def recover_background_monitors(evidence_root: str | Path | None = None) -> Json
                 errors.append(f"{directory.name}:{type(exc).__name__}")
                 continue
             scanned += 1
-            if state.get("status") not in RECOVERY_ACTIVE_STATES:
+            if not _recoverable_monitor(state):
                 continue
             # Serialize recovery with an explicit operator-triggered recover
             # action and with another MCP process performing startup scanning.
@@ -104,7 +104,7 @@ def recover_background_monitors(evidence_root: str | Path | None = None) -> Json
                 except (ValueError, OSError) as exc:
                     errors.append(f"{directory.name}:{type(exc).__name__}")
                     continue
-                if state.get("status") not in RECOVERY_ACTIVE_STATES:
+                if not _recoverable_monitor(state):
                     continue
                 try:
                     state.update(

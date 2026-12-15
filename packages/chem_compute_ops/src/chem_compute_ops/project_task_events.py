@@ -283,7 +283,7 @@ def _observation_values(record: Any, previous: Any, result: dict[str, Any], *, a
         record["ssh_fallback_execution"] = deepcopy(result["ssh_fallback_execution"])
     elif same_calculation and previous.get("ssh_fallback_execution"):
         record["ssh_fallback_execution"] = previous["ssh_fallback_execution"]
-    historical_job = result.get("job_identity") if action == "adopt" else None
+    historical_job = result.get("job_identity") if action in {"adopt", "reconcile"} else None
     if historical_job is None and same_calculation:
         historical_job = previous.get("historical_job")
     if historical_job is not None:
@@ -418,6 +418,13 @@ def _history_values(record: Any, previous: Any, arguments: dict[str, Any], resul
         }
     tasks._record_input_revision(record, previous, arguments.get("input_revision_reason"))
     meaningful = meaningful_task_change(previous, record, result)
+    if action == "reconcile" and result.get("scheduler_action_receipts"):
+        # These are past attempts. A repeat observation must not create another attempt.
+        history = record.setdefault("operation_results", {})
+        for key, receipt in result["scheduler_action_receipts"].items():
+            if history.get(key) != receipt:
+                history[key] = deepcopy(receipt)
+                meaningful = True
     if action in {"status", "reconcile"}:
         record["last_queried_at_ns"] = time.time_ns()
         fields = {"status", "scheduler", "scheduler_states", "scheduler_resources", "job_ids",

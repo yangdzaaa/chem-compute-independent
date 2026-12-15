@@ -47,6 +47,79 @@ def test_cancel_after_send_cannot_replay_on_write_failure(project, monkeypatch, 
     assert tool("cancel", executor)(request)["retry_permitted"] is False
     assert len(calls) == 1
 
+    def reconcile(**kw):
+        assert kw["tool_id"] == "squeue"
+        return {"status": "completed", "stdout": (
+            f"WORKDIR={args['remote_workdir']}\nACCOUNT|123|CANCELLED|0:15\n"
+        )}
+
+    from chem_compute_ops.project_task_store import latest_task
+
+    recovered = tool("reconcile", reconcile)(request)
+    assert recovered["scheduler_terminal_confirmed"] is True
+    assert recovered["persistence_status"] == "saved"
+    record = latest_task(request)
+    assert record["operation_results"]["cancel:123"]["run_id"] == result["run_id"]
+    assert record["lifecycle_stage"] == "cancelled"
+    assert tool("reconcile", reconcile)(request)["persistence_status"] == "saved"
+    assert latest_task(request)["event_id"] == record["event_id"]
+    assert tool("cancel", executor)(request)["scheduler_request_sent"] is False
+    assert len(calls) == 1
+
+
+def test_adjustment_after_authority_write_failure(project, monkeypatch):
+    from chem_compute_ops import project_task_actions as actions
+
+    _, args, _ = project
+    args = seed(args)
+    calls = []
+
+    def record(event):
+        if event["event"] == "started":
+            return {"status": "ok", "authorization": {"lease_path": "fixture"}, "lease_id": "fixture"}
+        raise OSError("database unavailable")
+
+    def executor(**kwargs):
+        if kwargs["tool_id"] == "scontrol":
+            calls.append(kwargs)
+            return {"status": "completed"}
+        assert "scontrol show job" in kwargs["remote_command"]
+        return {"status": "completed", "stdout": (
+            f"WORKDIR={args['remote_workdir']}\n123|{args['remote_workdir']}\n"
+            "SETTING|123|Partition=free\n"
+        )}
+
+    monkeypatch.setattr(actions, "record_project_execution", record)
+    request = {"project_root": args["project_root"], "task_id": args["task_id"],
+               "execute": True, "partition": "free"}
+    update = tool("adjust_queue", executor)
+    first = update(request)
+    assert first["persistence_status"] == "failed" and first["scheduler_accepted"]
+    assert update(request)["retry_permitted"] is False
+    assert len(calls) == 1
+    del request["partition"]
+    result = tool("reconcile", executor)(request)
+    receipt = result["scheduler_action_receipts"]["adjust_queue:123"]
+    assert receipt["run_id"] == first["run_id"]
+    assert receipt["settings_confirmed"] is True
+    assert result["persistence_status"] == "saved"
+
+
+def test_batch_stops_on_accepted_but_unsaved_submission(project):
+    _, args, _ = project
+    result = tool("batch", None, facade={
+        "prepare": lambda _: {"status": "prepared"},
+        "submit": lambda _: {"status": "submitted", "job_id": "123", "scheduler_accepted": True,
+                             "persistence_status": "failed"},
+    })({**args, "failure_policy": "stop", "tasks": [
+        {"task_id": key, "remote_workdir": args["remote_root"] + "/" + key} for key in ["Cu", "Ag"]
+    ]})
+    assert result["status"] == "blocked"
+    assert result["progress"]["reconcile_task_ids"] == ["Cu"]
+    assert result["progress"]["processed"] == 1
+    assert result["progress"]["next_offset"] == 0
+    assert result["tasks"][0]["submission"]["job_id"] == "123"
+
 
 def test_nested_bundle_only_for_existing_inputs(project):
     from chem_compute_ops.project_layout import bind_project_paths
@@ -110,7 +183,22 @@ def test_submit_receipt_survives_final_database_failure(project, monkeypatch):
         first = sample_submit({**args, "execute": True})
     assert first["scheduler_accepted"] is True and first["job_id"] == "123"
     assert first["persistence_status"] == "failed"
+    from mcp_results import _daily_project_receipt
+
+    compact = _daily_project_receipt({**first, "task_id": args["task_id"], "action": "submit",
+                                      "contract_version": "chem.mcp.project-facade.v1", "execution_mode": "assist"})
+    assert compact["next_action"] == "reconcile" and compact["job_id"] == "123"
     assert sample_submit({**args, "execute": True})["next_action"] == "reconcile"
+
+    def reconcile(**kw):
+        assert kw["tool_id"] == "squeue"
+        return {"status": "completed", "stdout": (
+            f"WORKDIR={args['remote_workdir']}\nLOCK_JOB=123\n123|{args['remote_workdir']}\n"
+        )}
+
+    assert tool("reconcile", reconcile)({**args, "execute": True})["persistence_status"] == "saved"
+    assert project_task_store.latest_task(args)["job_ids"] == ["123"]
+    assert sample_submit({**args, "execute": True})["submission_reused"] is True
     assert len(calls) == 1
 
 
@@ -153,6 +241,23 @@ def test_repeated_adoption(project):
              "input_hashes": {k: "b" * 64 for k in ("INCAR", "POSCAR", "KPOINTS", "POTCAR")}}
             for i in range(8)]
     _adopt_twice(args, rows)
+
+
+def test_adoption_reconciles_prepared_task_with_partial_input_identity(project):
+    from chem_compute_ops.project_task_store import latest_task, save_task_event
+
+    _, args, _ = project
+    hashes = {name: "b" * 64 for name in ("INCAR", "POSCAR", "KPOINTS", "POTCAR")}
+    save_task_event(args, action="submit_intent", result={
+        "status": "started", "submission_uncertain": True,
+        "input_identity": {k: {"sha256": v} for k, v in hashes.items() if k != "POTCAR"},
+    })
+    _adopt_twice(args, [{"task_id": args["task_id"], "job_id": "123",
+                         "remote_workdir": args["remote_workdir"], "input_hashes": hashes}])
+    record = latest_task(args)
+    assert record["job_ids"] == ["123"] and not record["submission_uncertain"]
+    assert record["historical_job"]["owner"] == "fixture"
+    assert record["input_identity"]["POTCAR"]["content_redacted"]
 
 
 @pytest.mark.skipif(not os.getenv("CHEM_RECEIPT_REPLAY"), reason="optional historical receipt files")

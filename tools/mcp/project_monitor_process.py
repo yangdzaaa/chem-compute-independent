@@ -177,6 +177,8 @@ def _refresh_worker_state(directory: Path, state: JsonDict) -> JsonDict:
     else:
         _append_event(directory, event)
     state.update(
+        interrupted_monitor_status=state["status"],
+        calculation_status="unknown",
         status="failed",
         error=error,
         last_event_id=event["event_id"],
