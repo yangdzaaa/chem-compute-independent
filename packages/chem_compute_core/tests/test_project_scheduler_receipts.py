@@ -159,7 +159,32 @@ def test_submit_timeout_retains_reservation(project):
     assert len(calls) == 1
 
 
-def test_submit_receipt_survives_final_database_failure(project, monkeypatch):
+def test_submit_intent_database_failure_does_not_reserve_unsent_job(project, monkeypatch):
+    from chem_compute_ops.project_task_tracking import project_task_call
+
+    from chem_compute_ops import project_task_store
+
+    _, args, _ = project
+    calls = []
+
+    @project_task_call
+    def sample_submit(request):
+        calls.append(request)
+        return {"status": "submitted", "job_id": "123", "scheduler_accepted": True}
+
+    def broken(*a, **kw):
+        raise OSError("database unavailable before dispatch")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(project_task_store, "save_task_event", broken)
+        result = sample_submit({**args, "execute": True})
+        assert result["execution_performed"] is False and not calls
+    assert sample_submit({**args, "execute": True})["job_id"] == "123"
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("probe", ["active", "accounting"])
+def test_submit_receipt_survives_final_database_failure(project, monkeypatch, probe):
     from chem_compute_ops.project_task_tracking import project_task_call
 
     from chem_compute_ops import project_task_store
@@ -192,12 +217,25 @@ def test_submit_receipt_survives_final_database_failure(project, monkeypatch):
 
     def reconcile(**kw):
         assert kw["tool_id"] == "squeue"
+        if probe == "accounting":
+            assert "sacct -n -P -j 123" in kw["remote_command"]
+            return {"status": "completed", "stdout": (
+                f"WORKDIR={args['remote_workdir']}\nOWNER=fixture\n"
+                f"ACCOUNT|123|COMPLETED|0:0|fixture|{args['remote_workdir']}\n"
+            )}
         return {"status": "completed", "stdout": (
             f"WORKDIR={args['remote_workdir']}\nLOCK_JOB=123\n123|{args['remote_workdir']}\n"
         )}
 
+    if probe == "accounting":
+        def different_owner(**kwargs):
+            return {"status": "completed", "stdout": reconcile(**kwargs)["stdout"].replace("|fixture|", "|other|")}
+
+        assert tool("reconcile", different_owner)({**args, "execute": True})["submission_uncertain"]
+        assert not project_task_store.latest_task(args)["job_ids"]
     assert tool("reconcile", reconcile)({**args, "execute": True})["persistence_status"] == "saved"
     assert project_task_store.latest_task(args)["job_ids"] == ["123"]
+    assert project_task_store.latest_task(args)["scheduler_terminal_confirmed"] == (probe == "accounting")
     assert sample_submit({**args, "execute": True})["submission_reused"] is True
     assert len(calls) == 1
 

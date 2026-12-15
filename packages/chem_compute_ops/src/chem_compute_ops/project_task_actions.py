@@ -391,9 +391,18 @@ class _ProjectTaskActions:
         )
         indexed_jobs = [str(job) for job in record.get("job_ids", [])]
         directory, _ = task_directory(arguments)
+        hint = owner = None
+        reservation = directory / "submit-reservation"
+        if not indexed_jobs and not reservation.is_symlink() and reservation.is_file():
+            with reservation.open(encoding="utf-8") as stream:
+                found = re.fullmatch(r"JOB_ID=(\d+(?:_\d+)?)\n", stream.read(128))
+            if found:
+                hint = found[1]
+                indexed_jobs.append(hint)
+                command += '\nprintf "OWNER=%s\\n" "$(id -un)"'
         historical_job = record.get("historical_job") or {}
         accounting_fields = "JobID%64,State,ExitCode"
-        if historical_job:
+        if historical_job or hint:
             accounting_fields += ",User,WorkDir"
         if indexed_jobs and all(re.fullmatch(r"\d+(?:_\d+)?", job) for job in indexed_jobs):
             for job in indexed_jobs:
@@ -436,6 +445,10 @@ class _ProjectTaskActions:
         for line in str(execution.get("stdout") or "").splitlines():
             if line.startswith("WORKDIR="):
                 actual = line.removeprefix("WORKDIR=")
+            elif line.startswith("OWNER="):
+                owner = line.removeprefix("OWNER=")
+            elif hint and line.startswith("LOCK_JOB=") and line.removeprefix("LOCK_JOB=") != hint:
+                return {**self.blocked("scheduler_reconciliation_job_conflict"), "submission_uncertain": True}
             elif line.startswith("LOCK_JOB=") and not indexed_jobs:
                 candidate = line.removeprefix("LOCK_JOB=")
                 if re.fullmatch(r"\d+(?:_\d+)?", candidate) and (
@@ -451,6 +464,8 @@ class _ProjectTaskActions:
             elif line.startswith("ACCOUNT|"):
                 fields = line.split("|")
                 if len(fields) >= 4 and fields[1] in indexed_jobs:
+                    if hint and (not owner or fields[4:6] != [owner, scheduler_workdir]):
+                        continue
                     if historical_job and fields[4:6] != [historical_job["owner"], scheduler_workdir]:
                         continue
                     accounting[fields[1]] = {"state": fields[2], "exit_code": fields[3]}
@@ -478,6 +493,9 @@ class _ProjectTaskActions:
         if not indexed_jobs and len(set(matches)) > 1:
             return {**self.blocked("scheduler_reconciliation_ambiguous_jobs"),
                     "matching_active_job_ids": matches, "submission_uncertain": True}
+        if hint and not (matches or accounting):
+            return {**self.blocked("scheduler_reconciliation_identity_unconfirmed"), "job_id": hint,
+                    "submission_uncertain": True, "next_action": "reconcile"}
         result = {
             "status": "observed",
             "execution": execution,

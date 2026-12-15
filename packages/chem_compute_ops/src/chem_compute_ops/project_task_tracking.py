@@ -295,11 +295,11 @@ def _reserve_submission(hydrated: Any, record: Any, mode: Any) -> Any:
             result={"status": "started", "submission_uncertain": True},
             expected_record=record or {},
         )
-    except ValueError as exc:
-        if str(exc) == "task_context_changed_during_operation":
-            reservation.unlink(missing_ok=True)
-            return _finish(action, hydrated, _early_failure(action, arguments, execute, exc))
-        raise
+    except (ValueError, OSError) as exc:
+        # The remote handler has not been invoked. A local intent write failure
+        # must not leave a permanent ambiguous submission behind.
+        reservation.unlink(missing_ok=True)
+        return _finish(action, hydrated, _early_failure(action, arguments, execute, exc))
     return reservation
 
 
@@ -392,6 +392,15 @@ def _commit_execution_result(action: Any, hydrated: Any, result: dict[str, Any],
         )
         if failed or outcome["submission_uncertain"]:
             result.update(next_action="reconcile", retry_permitted=False)
+        if failed and reservation and re.fullmatch(r"\d+(?:_\d+)?", str(result.get("job_id"))):
+            # The queue entry and remote lock can both disappear before the
+            # database recovers. Retain an accounting lookup hint, never proof.
+            from chem_compute_ops.project_layout import replace_text
+
+            try:
+                replace_text(reservation, f"JOB_ID={result['job_id']}\n")
+            except OSError:
+                result.setdefault("warnings", []).append("submit_recovery_receipt_not_saved")
     return result
 
 
