@@ -25,6 +25,52 @@ PYPROCAR_PYTHON = str(B_DRIVE_PYPROCAR_PYTHON)
 PYPROCAR_SCRIPTS = B_DRIVE_PYPROCAR_SCRIPTS
 
 
+def source_schema():
+    return object_schema(
+        {
+            "id": {"type": "string", "minLength": 1},
+            "path": {"type": "string"},
+            "source_sha256": {"type": "string", "pattern": "^[0-9a-fA-F]{64}$"},
+        },
+        ["id", "path", "source_sha256"],
+    )
+
+
+def dos_schema():
+    selection = object_schema(
+        {
+            "site": {"type": "string", "minLength": 1},
+            "element": {"type": "string"},
+            "atoms": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": True,
+                "items": {"type": "integer", "minimum": 1},
+            },
+            "orbital": {
+                "type": "string",
+                "description": "total, s/p/d/f or pymatgen orbital name such as px, dz2, dx2",
+            },
+        },
+        ["site", "orbital"],
+    )
+    return object_schema(
+        {
+            "samples": {"type": "array", "minItems": 1, "maxItems": 32, "items": source_schema()},
+            "selections": {"type": "array", "minItems": 1, "maxItems": 32, "items": selection},
+            "window_ev": {
+                "type": "array",
+                "minItems": 2,
+                "maxItems": 2,
+                "items": {"type": "number"},
+            },
+            "near_fermi_ev": {"type": "number", "exclusiveMinimum": 0},
+            "curves": {"type": "boolean"},
+        },
+        ["samples", "selections", "window_ev", "near_fermi_ev"],
+    )
+
+
 def tools() -> list[ToolSpec]:
     return [
         ToolSpec(
@@ -50,9 +96,14 @@ def tools() -> list[ToolSpec]:
                     "args": {"type": "array", "items": {"type": "string"}},
                     "stdin_text": {"type": "string"},
                     "mulliken_fragments": {
-                        "type": "object", "description": "Multiwfn spin populations by 1-based atom IDs",
-                        "additionalProperties": {"type": "array", "minItems": 1, "uniqueItems": True,
-                                                 "items": {"type": "integer", "minimum": 1}},
+                        "type": "object",
+                        "description": "Multiwfn spin populations by 1-based atom IDs",
+                        "additionalProperties": {
+                            "type": "array",
+                            "minItems": 1,
+                            "uniqueItems": True,
+                            "items": {"type": "integer", "minimum": 1},
+                        },
                     },
                     "workdir": {"type": "string"},
                     "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 600},
@@ -121,9 +172,10 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="sumo_band_dos_render",
-            description="Run or plan/parse sumo band/DOS rendering inputs and lightweight artifacts.",
+            description="Plan sumo rendering or use parse_only with dos_batch for vasprun.xml DOS, site PDOS and band moments. One-based atoms, E-E_F windows, symmetric near_fermi_ev radius.",
             input_schema=object_schema(
                 {
+                    "dos_batch": dos_schema(),
                     "workdir": {"type": "string"},
                     "parse_only": {"type": "boolean"},
                     "timeout_seconds": {"type": "integer"},
@@ -405,6 +457,12 @@ def phonopy_run_and_parse(arguments: JsonDict) -> JsonDict:
 
 def sumo_band_dos_render(arguments: JsonDict) -> JsonDict:
     workdir = Path(str(arguments["workdir"])).resolve()
+    if "dos_batch" in arguments:
+        from chem_compute_vasp.electronic_descriptors import dos_batch
+
+        if not arguments.get("parse_only"):
+            return {"status":"blocked","reason":"parse_only_required"}
+        return dos_batch(workdir,arguments["dos_batch"])
     run_result = None
     if not bool(arguments.get("parse_only")):
         run_result = electronic_run_tool(
