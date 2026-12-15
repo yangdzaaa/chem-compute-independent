@@ -210,6 +210,7 @@ def test_mixed_materials(tmp_path, monkeypatch):
     assert list(headers[3:]) == export["feature_columns"]
     assert records[1]["sample_id"] == "2"
     assert _numeric(records[0][headers[3]]) == 2
+    check_dataset(tmp_path, module, options)
     assert export["feature_units"][headers[4]] == "eV"
     second.converged_electronic = False
     assert analyze()["feature_matrix"]["ml_export"]["csv"] is None
@@ -230,6 +231,60 @@ def test_mixed_materials(tmp_path, monkeypatch):
     assert analyze()["compatibility"]["status"] == "unknown"
     del samples[1]["site_atoms"]
     assert analyze()["feature_matrix"]["missing_reasons"][1][-1] == "site_map_missing"
+
+
+def check_dataset(tmp_path, module, options):
+    from chem_compute_ml.dataset_ops import _read_csv_rows
+    from chem_compute_ml.training_manifest import _numeric
+
+    config = {
+        "components": ["locpot", "bader", "ddec"],
+        "windows": {"lower": [0, 0.25], "upper": [0.75, 1]},
+        "max_range_ev": 0.05,
+        "files": {},
+    }
+    for item, first, second in zip(options["samples"], ["Fe", "O"], ["O", "Ni"], strict=True):
+        sub = tmp_path / item["id"]
+        sub.mkdir()
+        pos = f"test\n1\n4 0 0\n0 4 0\n0 0 4\n{first} {second}\n1 1\nDirect\n0 0 0\n.5 .5 .5\n"
+        (sub / "CONTCAR").write_text(pos)
+        (sub / "LOCPOT").write_text(pos + "\n1 1 8\n8 8 4 4 3 3 9 9\n")
+        (sub / "ACF.dat").write_text("1 0 0 0 6.5 0 0\n2 2 2 2 7.5 0 0\n")
+        (sub / "DDEC6_even_tempered_net_atomic_charges.xyz").write_text(
+            f"2\ncomment\n{first} 0 0 0 -0.2\n{second} 2 2 2 0.2\n"
+        )
+        config["files"][item["id"]] = {"directory": item["id"], "valence_e": [7, 7]}
+    batch = {
+        **options,
+        "samples": [
+            dict(i, evidence={"structure": {"path": i["id"] + "/CONTCAR"}})
+            for i in options["samples"]
+        ],
+    }
+
+    def analyze():
+        return module.sumo_band_dos_render(
+            dict(workdir=str(tmp_path), parse_only=True, dos_batch=batch, dataset=config)
+        )
+
+    summary = analyze()
+    assert "dataset_summary" in summary
+    assert "rows" not in summary
+    config["detail"] = True
+    full = analyze()
+    assert full["dataset_summary"]["reused_dos"] == 2
+    dataset = full["dataset"]
+    assert dataset["rows"][0]["work_function.upper"] == 4
+    assert dataset["rows"][1]["metal.bader_net"] == -0.5
+    assert dataset["rows"][1]["metal.ddec_net"] == 0.2
+    rows, _ = _read_csv_rows(dataset["csv"].encode())
+    assert _numeric(rows[0]["metal.bader_net"]) == 0.5
+    (tmp_path / "1" / "ACF.dat").write_text("1 2 2 2 6.5 0 0\n2 0 0 0 7.5 0 0\n")
+    partial = analyze()
+    assert partial["status"] == "partial"
+    assert partial["dataset"]["csv"] is None
+    assert partial["dataset"]["rows"][1]["metal.bader_net"] == -0.5
+    assert partial["dataset"]["rows"][0]["metal.bader_net"] is None
 
 
 def test_descriptor_batch(tmp_path, monkeypatch):

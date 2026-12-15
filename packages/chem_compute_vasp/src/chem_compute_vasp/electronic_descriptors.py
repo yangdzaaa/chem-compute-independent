@@ -1,7 +1,9 @@
 """Local, source-bound VASP observations. No implicit cross-run alignment."""
 
 import hashlib
+import json
 import math
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -453,7 +455,14 @@ def ml_export(matrix):
     }
 
 
-def dos_batch(root: Path, options: dict) -> dict[str, Any]:
+@lru_cache(maxsize=32)
+def cached_rows(root, sample_json, recipe_json):
+    return json.dumps(
+        sample_rows(root, json.loads(sample_json), json.loads(recipe_json)), allow_nan=False
+    )
+
+
+def dos_batch(root: Path, options: dict, *, reuse=None) -> dict[str, Any]:
     lo, hi = options["window_ev"]
     radius = options["near_fermi_ev"]
     attachments = {s["id"]: s["evidence"] for s in options["samples"] if "evidence" in s}
@@ -470,7 +479,19 @@ def dos_batch(root: Path, options: dict) -> dict[str, Any]:
     points = 0
     for sample in samples:
         try:
-            info, records = sample_rows(root, sample, options)
+            if reuse is None or options.get("curves"):
+                info, records = sample_rows(root, sample, options)
+            else:
+                checked_path(root, sample)
+                recipe = {k: options[k] for k in ("window_ev", "near_fermi_ev", "selections")}
+                before = cached_rows.cache_info().hits
+                info, records = json.loads(
+                    cached_rows(
+                        root, json.dumps(sample, sort_keys=True), json.dumps(recipe, sort_keys=True)
+                    )
+                )
+                if cached_rows.cache_info().hits > before:
+                    reuse.append(sample["id"])
         except Exception as exc:
             errors.append({**sample, "reason": str(exc)[:300], "type": type(exc).__name__})
             continue
