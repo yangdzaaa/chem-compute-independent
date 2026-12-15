@@ -57,6 +57,102 @@ def _check_ml_handoff(tmp_path, matrix, blocked):
         assert "receipt" not in rejected["result"]
 
 
+def test_local_evidence(tmp_path, monkeypatch):
+    import json
+
+    from pymatgen.core import Lattice, Structure
+    from pymatgen.electronic_structure.core import Orbital, Spin
+
+    from chem_compute_vasp import dos
+
+    structure = Structure(Lattice.cubic(4), ["Ag", "O"], [[0, 0, 0], [0.5, 0.5, 0.5]])
+    channels = {Spin.up: [1, 1, 1]}
+    run = SimpleNamespace(
+        parameters={"ISPIN": 1},
+        final_structure=structure,
+        atomic_symbols=["Ag", "O"],
+        efermi=0,
+        tdos=SimpleNamespace(energies=[-1, 0, 1], densities=channels),
+        pdos=[{Orbital.s: channels}] * 2,
+    )
+    monkeypatch.setattr(dos, "_load_vasprun", lambda _: run)
+
+    def local(name, content):
+        (tmp_path / name).write_text(content)
+        return dict(path=name, sha256=hashlib.sha256(content.encode()).hexdigest())
+
+    digest = local("vasprun.xml", "xml")["sha256"]
+    sample = dict(
+        id="a", task_id="t", path="vasprun.xml", source_sha256=digest, site_atoms={"top": [1]}
+    )
+    args = dict(
+        workdir=str(tmp_path),
+        parse_only=True,
+        dos_batch=dict(
+            samples=[sample],
+            selections=[dict(site="top", mapped=True, orbital="s")],
+            window_ev=[-1, 1],
+            near_fermi_ev=0.1,
+            feature_matrix=True,
+        ),
+    )
+    parse = load_mcp_module("servers.electronic_post").sumo_band_dos_render
+    baseline = parse(args)
+    pos = "Ag O\n1\n4 0 0\n0 4 0\n0 0 4\nAg O\n1 1\nDirect\n1 0 0\n.5 .5 .5\n"
+    evidence = {"structure": local("CONTCAR", pos), "potcar_sha256": "f" * 64}
+    sample["evidence"] = evidence
+    result = parse(args)
+    assert result["feature_matrix"] == baseline["feature_matrix"]
+    report = result["source_checks"]["a"]
+    assert report["structure"]["status"] == "matched"
+    assert report["structure"]["site_atoms"] == {"top": [1]}
+    assert not report["task_identity_verified"]
+    assert report["potcar"]["status"] == "declared_only"
+    for changed in (
+        pos.replace("Ag O", "O Ag"),
+        pos.replace("1 0 0", "0.1 0 0"),
+        pos.replace("4 0 0", "5 0 0"),
+    ):
+        evidence["structure"] = local("CONTCAR", changed)
+        assert parse(args)["source_checks"]["a"]["structure"]["status"] == "conflict"
+    evidence["structure"] = local("CONTCAR", pos)
+    receipt = dict(
+        artifact_receipt_id="r",
+        uri=str(tmp_path / "vasprun.xml"),
+        sha256=digest,
+        byte_size=3,
+        media_type="application/xml",
+        artifact_role="output",
+        producer_ref="p",
+        metadata={"task_id": "t"},
+    )
+    evidence["receipt"] = local("task.json", json.dumps(receipt))
+    report = parse(args)["source_checks"]["a"]
+    assert report["receipt"]["status"] == "matched"
+    assert not report["task_identity_verified"]
+    receipt["metadata"]["site_atoms"] = {"top": [2]}
+    evidence["receipt"] = local("task.json", json.dumps(receipt))
+    assert parse(args)["source_checks"]["a"]["receipt"]["reason"] == "receipt_site_mapping_mismatch"
+    receipt["metadata"]["site_atoms"] = {"top": [1]}
+    receipt["metadata"]["potcar_sha256"] = "a" * 64
+    evidence["receipt"] = local("task.json", json.dumps(receipt))
+    assert parse(args)["source_checks"]["a"]["receipt"]["reason"] == "potcar_digest_claim_mismatch"
+    del receipt["metadata"]["potcar_sha256"]
+    receipt["metadata"]["task_id"] = "other"
+    evidence["receipt"] = local("task.json", json.dumps(receipt))
+    assert parse(args)["source_checks"]["a"]["receipt"]["status"] == "conflict"
+    evidence["receipt"]["sha256"] = "0" * 64
+    assert parse(args)["source_checks"]["a"]["receipt"]["reason"] == "digest_mismatch"
+    from test_collected_artifact_identity import _attempt, _identity
+
+    attempt = _attempt(collected_artifacts=(_identity(sha256=digest, byte_size=3),))
+    sample["task_id"] = attempt.task_ref.ref_id
+    evidence["receipt"] = local("attempt.json", attempt.model_dump_json())
+    assert parse(args)["source_checks"]["a"]["receipt"]["status"] == "matched"
+    sample["site_atoms"]["top"] = [3]
+    assert parse(args)["source_checks"]["a"]["structure"]["reason"] == "unresolved_site"
+
+
 def test_mixed_materials(tmp_path, monkeypatch):
     from pymatgen.core import Lattice, Structure
     from pymatgen.electronic_structure.core import Orbital, Spin
@@ -172,6 +268,7 @@ def test_mixed_materials(tmp_path, monkeypatch):
     assert list(headers[3:]) == export["feature_columns"]
     assert records[1]["sample_id"] == "2"
     assert _numeric(records[0][headers[3]]) == 2
+    check_dataset(tmp_path, load_mcp_module("servers.electronic_post"), options)
     assert export["feature_units"][headers[4]] == "eV"
     second.converged_electronic = False
     blocked = analyze()["feature_matrix"]
@@ -194,6 +291,69 @@ def test_mixed_materials(tmp_path, monkeypatch):
     assert analyze()["compatibility"]["status"] == "unknown"
     del samples[1]["site_atoms"]
     assert analyze()["feature_matrix"]["missing_reasons"][1][-1] == "site_map_missing"
+
+
+def check_dataset(tmp_path, module, options):
+    from chem_compute_ml.dataset_ops import _read_csv_rows
+    from chem_compute_ml.training_manifest import _numeric
+
+    config = {
+        "components": ["locpot", "bader", "ddec"],
+        "windows": {"lower": [0, 0.25], "upper": [0.75, 1]},
+        "max_range_ev": 0.05,
+        "files": {},
+    }
+    for item, first, second in zip(options["samples"], ["Fe", "O"], ["O", "Ni"], strict=True):
+        sub = tmp_path / item["id"]
+        sub.mkdir()
+        pos = f"test\n1\n4 0 0\n0 4 0\n0 0 4\n{first} {second}\n1 1\nDirect\n0 0 0\n.5 .5 .5\n"
+        (sub / "CONTCAR").write_text(pos)
+        (sub / "LOCPOT").write_text(pos + "\n1 1 8\n8 8 4 4 3 3 9 9\n")
+        (sub / "ACF.dat").write_text("1 0 0 0 6.5 0 0\n2 2 2 2 7.5 0 0\n")
+        (sub / "DDEC6_even_tempered_net_atomic_charges.xyz").write_text(
+            f"2\ncomment\n{first} 0 0 0 -0.2\n{second} 2 2 2 0.2\n"
+        )
+        config["files"][item["id"]] = {"directory": item["id"], "valence_e": [7, 7]}
+    batch = {
+        **options,
+        "samples": [
+            dict(i, evidence={"structure": {"path": i["id"] + "/CONTCAR"}})
+            for i in options["samples"]
+        ],
+    }
+
+    def analyze():
+        return module.sumo_band_dos_render(
+            dict(workdir=str(tmp_path), parse_only=True, dos_batch=batch, dataset=config)
+        )
+
+    summary = analyze()
+    assert "dataset_summary" in summary
+    assert "rows" not in summary
+    config["detail"] = True
+    full = analyze()
+    assert full["dataset_summary"]["reused_dos"] == 2
+    assert full["dataset_summary"]["reused_components"] == 6
+    dataset = full["dataset"]
+    assert dataset["rows"][0]["work_function.upper"] == 4
+    assert dataset["rows"][1]["metal.bader_net"] == -0.5
+    assert dataset["rows"][1]["metal.ddec_net"] == 0.2
+    rows, _ = _read_csv_rows(dataset["csv"].encode())
+    assert _numeric(rows[0]["metal.bader_net"]) == 0.5
+    (tmp_path / "1" / "ACF.dat").write_text("1 2 2 2 6.5 0 0\n2 0 0 0 7.5 0 0\n")
+    partial = analyze()
+    assert partial["status"] == "partial"
+    assert partial["dataset"]["csv"] is None
+    assert partial["dataset"]["rows"][1]["metal.bader_net"] == -0.5
+    assert partial["dataset"]["rows"][0]["metal.bader_net"] is None
+    index = dataset["feature_columns"].index("metal.bader_net")
+    assert partial["dataset"]["missing_reasons"][0][index] == "ordered_positions_mismatch"
+    assert len(partial["dataset"]["missing_reasons"][0]) == len(dataset["feature_columns"])
+    assert partial["dataset_summary"]["reused_components"] == 5
+    config["max_range_ev"] = 0.1
+    assert analyze()["dataset_summary"]["reused_components"] == 3
+    config["files"]["2"]["sha256"] = {"LOCPOT": "0" * 64}
+    assert analyze()["dataset_summary"]["issues"]["2"]["locpot"] == "digest_mismatch"
 
 
 def test_descriptor_batch(tmp_path, monkeypatch):
@@ -343,6 +503,46 @@ def test_bond_curve(tmp_path, kind):
     assert channel["integrated_raw"] == [-1, -3]
     assert channel["bonding"][0] == (2 if kind == "cohp" else 0)
     assert curve["list_record"]["translation"] == [0, 1, 0]
+    if kind == "cohp":
+        dataset = load_mcp_module("servers.electronic_dataset")
+        (tmp_path / "lobsterout").write_text("finished successfully\nTotal spilling: 1.3 %\n")
+        source = dict(
+            symbols=["Fe", "O"],
+            lattice_angstrom=[[4, 0, 0], [0, 4, 0], [0, 0, 4]],
+            fractional=[[0, 0.5, 0], [0, 0, 0]],
+            method={"ISPIN": 1},
+        )
+        values, _ = dataset.bond(tmp_path, source, {"bond_label": "1"}, {"metal": [1]})
+        assert values == {"cohp_at_ef.unpolarized": -1, "icohp.unpolarized": -3}
+        source["method"]["ISPIN"] = 2
+        with pytest.raises(ValueError, match="bond_spin"):
+            dataset.bond(tmp_path, source, {"bond_label": "1"}, {"metal": [1]})
+
+
+def test_magnetic_site_sign(tmp_path, monkeypatch):
+    from pymatgen.io.vasp import outputs
+
+    dataset = load_mcp_module("servers.electronic_dataset")
+    source = dict(
+        symbols=["Fe", "O"],
+        lattice_angstrom=[[4, 0, 0], [0, 4, 0], [0, 0, 4]],
+        fractional=[[0, 0.5, 0], [0, 0, 0]],
+        method={"ISPIN": 2},
+        fermi_ev=4,
+    )
+    path = tmp_path / "OUTCAR"
+    path.write_text("magnetization (x)\nPOSITION TOTAL-FORCE\n------\n0 2 0\n0 0 0\n")
+    monkeypatch.setattr(
+        outputs,
+        "Outcar",
+        lambda _: SimpleNamespace(efermi=4, magnetization=[{"tot": -2}, {"tot": 1}]),
+    )
+    assert dataset.site_properties("moments", path, source, {}, {"metal": [1]}) == {
+        "metal.moment": -2
+    }
+    source["fermi_ev"] = 5
+    with pytest.raises(ValueError, match="fermi_mismatch"):
+        dataset.moments(path, source)
 
 
 def test_bader_population(tmp_path):

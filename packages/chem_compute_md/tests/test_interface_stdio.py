@@ -80,6 +80,28 @@ def test_router(tmp_path):
                 "chem_compute_call_tool",
                 dict(server="md-analysis", tool="md_analysis_interface", arguments=request),
             )
+            density = {
+                k: v for k, v in request.items() if k not in ("hbonds", "extract", "molecules")
+            }
+            density.update(detail="density", chunk_frames=1, step_interval=100)
+
+            async def stream(args):
+                answer = await session.call_tool(
+                    "chem_compute_call_tool",
+                    dict(server="md-analysis", tool="md_analysis_interface", arguments=args),
+                )
+                assert answer.structuredContent["status"] == "ok", str(answer.structuredContent)[
+                    :900
+                ]
+                return answer.structuredContent["result"]
+
+            initial = await stream(density | {"paths": paths[:1]})
+            resumed = await stream(
+                density | {"resume_state": initial["resume_state"], "expected_last_step": 500}
+            )
+            assert resumed["replicas"][0]["new_frames"] == 1
+            assert resumed["replicas"][1]["new_frames"] == 0
+            assert resumed["ensemble"] == response.structuredContent["result"]["ensemble"]
             return schema.structuredContent, response.structuredContent
 
     schema, reply = asyncio.run(invoke())

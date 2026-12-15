@@ -39,7 +39,27 @@ def source_schema():
 
 def dos_schema():
     sample = source_schema()
+    digest = {"type": "string", "pattern": "^[a-fA-F0-9]{64}$"}
+    attachment = object_schema(
+        {"path": {"type": "string", "minLength": 1}, "sha256": digest}, ["path"]
+    )
     sample["properties"].update(
+        evidence=object_schema(
+            {
+                "structure": {
+                    **attachment,
+                    "description": "Ordered POSCAR or CONTCAR matching XML final geometry.",
+                },
+                "receipt": {
+                    **attachment,
+                    "description": "Local ExecutionAttemptRecord or ArtifactReceiptModel JSON with metadata.task_id.",
+                },
+                "potcar_sha256": {
+                    **digest,
+                    "description": "Declared digest only. No POTCAR content.",
+                },
+            }
+        ),
         task_id={
             "type": "string",
             "minLength": 1,
@@ -99,6 +119,45 @@ def dos_schema():
             },
         },
         ["samples", "selections", "window_ev", "near_fermi_ev"],
+    )
+
+
+def dataset_schema():
+    window = {
+        "type": "array",
+        "items": {"type": "number", "minimum": 0, "maximum": 1},
+        "minItems": 2,
+        "maxItems": 2,
+    }
+    files = object_schema(
+        {
+            "directory": {"type": "string"},
+            "valence_e": {"type": "array", "items": {"type": "number"}},
+            "sha256": {
+                "type": "object",
+                "additionalProperties": {"type": "string", "pattern": "^[a-fA-F0-9]{64}$"},
+            },
+            "bond_label": {"type": "string"},
+        },
+        ["directory"],
+    )
+    return object_schema(
+        {
+            "components": {
+                "type": "array",
+                "uniqueItems": True,
+                "items": {"type": "string", "enum": ["locpot", "bader", "ddec", "moments", "cohp"]},
+            },
+            "windows": object_schema({"lower": window, "upper": window}, ["lower", "upper"]),
+            "max_range_ev": {"type": "number", "minimum": 0},
+            "detail": {"type": "boolean"},
+            "files": {
+                "type": "object",
+                "description": "Sample ID to companion directory under workdir. Optional SHA256 by basename, Bader valences in atom order and LOBSTER bond label.",
+                "additionalProperties": files,
+            },
+        },
+        ["components", "files"],
     )
 
 
@@ -221,9 +280,10 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="sumo_band_dos_render",
-            description="Plan sumo rendering or use parse_only with dos_batch for vasprun.xml DOS, site PDOS and band moments. One-based atoms, E-E_F windows, symmetric near_fermi_ev radius.",
+            description="Use parse_only with dos_batch for XML PDOS and moments. One-based atoms, E-E_F windows and symmetric near_fermi_ev radius. Optional dataset joins per-sample files. Supply lower/upper fractional c windows and max_range_ev for LOCPOT, evidence.structure for CSV and detail=true for full data.",
             input_schema=object_schema(
                 {
+                    "dataset":dataset_schema(),
                     "dos_batch": dos_schema(),
                     "workdir": {"type": "string"},
                     "parse_only": {"type": "boolean"},
@@ -538,12 +598,18 @@ def phonopy_run_and_parse(arguments: JsonDict) -> JsonDict:
 
 def sumo_band_dos_render(arguments: JsonDict) -> JsonDict:
     workdir = Path(str(arguments["workdir"])).resolve()
+    if "dataset" in arguments and "dos_batch" not in arguments:
+        return {"status": "blocked", "reason": "dos_batch_required"}
     if "dos_batch" in arguments:
         from chem_compute_vasp.electronic_descriptors import dos_batch
 
         if not arguments.get("parse_only"):
             return {"status": "blocked", "reason": "parse_only_required"}
         try:
+            if "dataset" in arguments:
+                from servers.electronic_dataset import material_dataset
+
+                return material_dataset(workdir, arguments["dos_batch"], arguments["dataset"])
             return dos_batch(workdir, arguments["dos_batch"])
         except ValueError as exc:
             return {"status": "blocked", "reason": str(exc)}

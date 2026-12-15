@@ -54,6 +54,21 @@ NMR 和 TDDFT 分别检查屏蔽张量和激发能数量，缺失时查看 cclib
 构象异构和立体异构需另行复核。`result.status=matched` 仅表示上述检查通过。
 核查映射、模式及势能面后再用于机理解释。单份路径门检保留点号诊断，无法单独验收端点。
 
+`fragment_energies` 使用 `capabilities` 返回的 `fragment_energies_schema`。
+指定 `complex_energy_kind="uncorrected_electronic"`，`complex` 填未校正总能。
+`fragments` 为至少两个带唯一 label 的片段。每个片段的 `frozen` 为复合物构型下
+自身基组的单体，`ghost` 在其余原子位置借用基函数，`relaxed` 为独立优化的单体。
+每个能量项给出唯一来源、方法、基组、环境、电荷、多重度、能量和单位。实原子
+`atom_indices` 为复合物零基编号，`atomnos` 和 `xyz_angstrom` 按同一顺序排列，
+固定构型使用同一坐标系。`ghost_indices` 必须是其余全部原子的编号。
+
+相互作用能等于复合物能量减各冻结单体能量之和。CP 校正量为各冻结单体自身基组
+能量减 ghost 基组能量的总和。形变能为冻结单体与弛豫单体的能量差之和，结合能
+为相互作用能加形变能。缺少全部弛豫单体时仅返回相互作用能。
+可选 `source_path` 指向 Gaussian CP 输出，按摘要核对校正总能、BSSE 和已打印
+的片段和，已有 ghost 能量时只作交叉核对。ORCA 仅核对独立复合物单点总能，
+ghost 项须显式给出。组分身份为调用者声明，能量均为电子能。
+
 | 操作 | 语义 |
 |---|---|
 | orbitals | 分 restricted/alpha/beta 能级、占据和 HOMO/LUMO；轨道能隙不作光学带隙 |

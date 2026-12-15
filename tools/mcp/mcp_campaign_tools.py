@@ -293,7 +293,18 @@ def chem_compute_campaign_plan_followups(arguments: JsonDict) -> JsonDict:
             if family == "md_interface":
                 from chem_compute_campaign.interface_handoff import select_snapshot
 
-                followups.append(select_snapshot(task["handoff"]))
+                data = dict(task["handoff"])
+                settings = data.pop("vasp", None)
+                observation = data.pop("vasp_result", None)
+                selected = select_snapshot(data)
+                if settings is not None or observation is not None:
+                    from chem_compute_campaign.periodic_handoff import periodic_plan
+                    from servers.vasp_modeling_tools import vasp_input_render_daily
+
+                    selected["vasp"] = periodic_plan(
+                        selected, settings, observation, vasp_input_render_daily
+                    )
+                followups.append(selected)
                 caveats.append("sample_mode_only_not_sampling_convergence")
             elif isinstance(task["handoff"], dict) and task["handoff"].get("model") == "open":
                 from chem_compute_campaign.open_kinetics import open_transient

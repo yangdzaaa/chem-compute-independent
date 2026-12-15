@@ -331,13 +331,32 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                     "mode": {"type": "string"},
                     "expected_frequency_modes": {"type": "integer", "minimum": 1},
                     "temperature_k": {"type": "number", "exclusiveMinimum": 0},
+                    "axis_checks": {
+                        "type": "object",
+                        "description": "Other independent scans under workdir/<axis>/point-*. Each requires values and tolerance in the primary observable unit. Supply vacuum_angstrom for layers and matching relaxed_clean_references for paired scans.",
+                    },
+                    "free_energy": {
+                        "type": "object",
+                        "description": "Adsorption replay at selected point. Each states role needs structure_sha256 and expected_mode_count for its vib/OUTCAR. Supply temperature_k, reference_ref, reference_adjustment_ev_per_molecule and che (convention, potential_v, potential_reference_v, ph, ph_reference, electrons_consumed and protons_consumed per molecule).",
+                    },
                     "modeling_request": {
                         "type": "object",
                         "description": "For task_family=convergence, supply source_structure, increasing values and axis encut, kpoints, vacuum, layers (repeat unit without vacuum, add vacuum_angstrom), or supercell. Preflight previews bundles. Acceptance reads point-000 onward under workdir.",
                     },
                     "analysis_parameters": {
                         "type": "object",
-                        "description": "Use policy=static-specialized-series.v1 and tolerance_ev_per_atom. For a surface observable replace that tolerance and supply reference_structure and reference_kpoints. surface_energy requires bulk reference, surface_faces=symmetric or asymmetric_average and tolerance_ev_per_angstrom2. adsorption_energy requires molecular reference, adsorbate_indices_1based and tolerance_ev_per_adsorbate. Clean slab uses frozen coordinates.",
+                        "description": (
+                            "Use policy=static-specialized-series.v1 and tolerance_ev_per_atom. For a surface "
+                            "observable replace that tolerance and supply reference_structure and reference_kpoints. "
+                            "surface_energy requires bulk reference, surface_faces=symmetric or asymmetric_average "
+                            "and tolerance_ev_per_angstrom2. adsorption_energy requires molecular reference, "
+                            "adsorbate_indices_1based and tolerance_ev_per_adsorbate. Optional adsorbed_faces "
+                            "(1 or 2) sets the area for molecule density. clean_reference defaults to frozen. "
+                            "To compare both, supply relaxed_force_threshold_ev_per_ang and relaxed_clean_references "
+                            "in scan order, each with structure, relaxation_ref and indices_in_clean_order_1based "
+                            "(relaxed indices in generated clean POSCAR order). Set clean_reference=relaxed "
+                            "to select by relaxed values. Static energies are recomputed for all geometries."
+                        ),
                     },
                     "remote_root": {"type": "string"},
                     "remote_fixture_mode": {"type": "string"},

@@ -60,4 +60,25 @@ def endpoint_record(segment, role):
         if opt < 0 or directions:
             raise ValueError(role + "_stationary_point_missing")
         record["frequencies_cm1"] = printed_vibrations(segment[opt:])["vibfreqs"]
+    record["route"] = " ".join(re.findall(r"(?m)^[ \t]*(?:\|\s*\d+>\s*)?!.*$", segment))
+    if role == "stationary":
+
+        def one(pattern):
+            matches = re.findall(pattern, segment, re.I)
+            if len(matches) != 1:
+                raise ValueError("orca_single_thermal_block_required")
+            return float(matches[0].replace("D", "E"))
+
+        record.update(
+            temperature=one(r"Temperature\s+\.+\s*([\d.]+)\s+K\b"),
+            pressure=one(r"Pressure\s+\.+\s*([\d.]+)\s+atm\b"),
+            freeenergy=one(r"Final Gibbs free energy\s+\.+\s*([-\d.D+E]+)\s+Eh\b"),
+        )
+        energies = re.findall(r"FINAL SINGLE POINT ENERGY\s+([-\d.D+E]+)", segment)
+        if not energies:
+            raise ValueError("orca_final_energy_missing")
+        record["electronic"] = float(energies[-1].replace("D", "E"))
+        record["quasi_rrho_printed"] = bool(
+            re.search(r"quasi[- ]?rrho\s*(?:\.+|:)\s*(?:true|yes|on)", segment, re.I)
+        )
     return record

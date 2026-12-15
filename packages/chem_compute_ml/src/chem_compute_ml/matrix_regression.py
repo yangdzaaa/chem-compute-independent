@@ -13,6 +13,9 @@ from chem_compute_ml.grouped_regression import Column, _Record
 
 
 class MatrixLabel(_Record):
+    reference: str | None = None
+    settings_hash: str | None = None
+    task_id: str | None = None
     material_class: str | None = None
     sample_id: str
     source_sha256: str = Field(pattern="^[a-fA-F0-9]{64}$")
@@ -339,6 +342,8 @@ def convert(raw):
     rows = []
     for key, src, values in zip(matrix.samples, matrix.provenance, matrix.values, strict=True):
         label = labels[key]
+        if label.task_id is not None and label.task_id != src.get("task_id"):
+            raise ValueError(f"label_task_mismatch:{key}")
         if label.source_sha256.lower() != src["source_sha256"].lower():
             raise ValueError(f"label_source_mismatch:{key}")
         rows.append(dict(**label.model_dump(), values=values))

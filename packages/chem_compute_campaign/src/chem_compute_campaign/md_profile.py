@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from pathlib import Path
 from typing import Annotated, Literal
 
 import numpy as np
@@ -259,8 +260,117 @@ class Analysis(Input):
         }
 
 
-def snapshot_input(data):
-    md = Analysis.model_validate(data["md_analysis"]).checked()
+def checked_runs(data):
+    """Keep the common topology and independent trajectory origins separate."""
+    if (
+        not isinstance(data, dict)
+        or not isinstance(data.get("result"), dict)
+        or "replicas" not in data["result"]
+    ):
+        md = Analysis.model_validate(data).checked()
+        return [md], md.provenance()
+    common = dict(data)
+    result = common.pop("result")
+    runs = result["replicas"]
+    if (
+        result.get("status") != "ok"
+        or result.get("blockers")
+        or not isinstance(result.get("readiness", {}), dict)
+        or result.get("readiness", {}).get("blockers")
+        or not isinstance(runs, list)
+        or not 2 <= len(runs) <= 64
+        or result.get("weighting")
+        != "equal per replica; independent seeds declared, independence not verified"
+    ):
+        raise ValueError("invalid_replica_result")
+    ref = common.pop("independent_replicas_ref", None)
+    if ref is not None and (not isinstance(ref, str) or not ref.strip()):
+        raise ValueError("invalid_replica_evidence")
+    groups = common.pop("replica_paths", None)
+    paths = common.pop("paths", None)
+    if groups is not None and (not isinstance(groups, list) or len(groups) != len(runs)):
+        raise ValueError("replica_paths_mismatch")
+    checked = []
+    seeds = set()
+    seen = set()
+    identities = set()
+    traces = set()
+    for i, raw in enumerate(runs):
+        if (
+            not isinstance(raw, dict)
+            or raw.get("status", "ok") != "ok"
+            or raw.get("edges_nm") != result["edges_nm"]
+        ):
+            raise ValueError("incompatible_replica_profile")
+        if any(key in raw and raw[key] != value for key, value in common.items()):
+            raise ValueError("heterogeneous_replica_context")
+        r = Result.model_validate({"status": "ok", **raw})
+        if not r.seed or r.seed < 1 or r.seed in seeds:
+            raise ValueError("distinct_positive_replica_seeds_required")
+        seeds.add(r.seed)
+        if any(not isinstance(f, SegmentSnapshot) for f in r.snapshots):
+            raise ValueError("replica_snapshot_source_required")
+        files = (
+            groups[i]
+            if groups is not None
+            else list(dict.fromkeys(f.source_path for f in r.snapshots))
+        )
+        md = Analysis(**common, paths=files, result=r).checked()
+        for path in md.paths:
+            try:
+                canonical = Path(path).resolve()
+            except (OSError, RuntimeError) as exc:
+                raise ValueError("unresolvable_replica_path") from exc
+            if canonical in seen:
+                raise ValueError("reused_replica_trajectory")
+            seen.add(canonical)
+        if r.snapshots:
+            first = r.snapshots[0]
+            identities.add((tuple(first.atom_names), tuple(first.atom_serials)))
+            digest = hashlib.sha256(
+                json.dumps([(f.xyz_nm, f.cell_nm) for f in r.snapshots]).encode()
+            ).digest()
+            if digest in traces:
+                raise ValueError("duplicate_replica_coordinates")
+            traces.add(digest)
+        checked.append(md)
+    if len(identities) > 1 or (
+        paths is not None and paths not in (checked[0].paths, [p for m in checked for p in m.paths])
+    ):
+        raise ValueError("inconsistent_replica_identity_or_paths")
+    ensemble = {}
+    for label in ("C", "N"):
+        values = np.asarray([getattr(m.result, label).mol_L for m in checked])
+        mean = values.mean(axis=0)
+        sem = values.std(axis=0, ddof=1) / np.sqrt(len(checked))
+        supplied = result["ensemble"][label]
+        for key, expected in (("mol_L", mean), ("replica_sem_mol_L", sem)):
+            if np.shape(supplied[key]) != expected.shape or not np.allclose(
+                supplied[key], expected, rtol=1e-8, atol=1e-12
+            ):
+                raise ValueError("inconsistent_replica_statistics")
+        for m in checked:
+            if m.result.snapshots:
+                reported = m.result.snapshots[0].concentration_replica_sem_mol_L
+                if reported is not None and not np.allclose(
+                    reported[label], sem, rtol=1e-8, atol=1e-12
+                ):
+                    raise ValueError("inconsistent_snapshot_replica_sem")
+        ensemble[label] = {"mol_L": mean.tolist()}
+        if ref:
+            ensemble[label]["replica_sem_mol_L"] = sem.tolist()
+    return checked, {
+        "weighting": "equal_per_replica",
+        "independent_replicas_ref": ref,
+        "uncertainty": "conditional_on_declared_independence"
+        if ref
+        else "independence_not_established",
+        "ensemble": ensemble,
+        "replicas": [dict(m.provenance(), seed=m.result.seed) for m in checked],
+    }
+
+
+def snapshot_input(data, md):
     if not md.result.snapshots or data.get("center") not in [
         md.particle_ids[i] for i in md.surface
     ]:
@@ -288,4 +398,4 @@ def snapshot_input(data):
     )
     if args.keys() & derived.keys():
         raise ValueError("ambiguous_snapshot_override")
-    return args | derived, md
+    return args | derived

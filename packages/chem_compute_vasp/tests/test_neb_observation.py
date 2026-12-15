@@ -136,6 +136,15 @@ def _request(
     )
 
 
+def test_restart_does_not_inherit_old_force_or_accuracy():
+    for suffix in ("vasp.6.4.3\n", "Iteration 8( 1)\n"):
+        result = parse_vasp_neb_observation(_request(outcar=_file("01", "OUTCAR", OUTCAR + suffix)))
+        image = result.images[0]
+        assert image.required_accuracy != "reached"
+        assert image.max_force_ev_per_ang is None
+        assert result.status == "partial"
+
+
 def test_neb_observation_keeps_snapshot_fatal_global_and_downgrades_image_attribution() -> None:
     result = parse_vasp_neb_observation(_request(snapshot_runtime_fatal_markers=("mpi_abort",)))
 

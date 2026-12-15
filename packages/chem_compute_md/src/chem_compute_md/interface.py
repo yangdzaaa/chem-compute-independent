@@ -42,6 +42,22 @@ def _bins(edges, limit):
     return e
 
 
+def _projection(x, box, surface, edges_nm):
+    area_vector = np.cross(box[:, 0], box[:, 1])
+    area = np.linalg.norm(area_vector, axis=1)
+    normal = area_vector / area[:, None]
+    volume = np.linalg.det(box)
+    period = (volume / area)[:, None]
+    edges = _bins(edges_nm, period.min() / 2)
+    projected = np.einsum("faj,fj->fa", x, normal)
+    anchor = projected[:, surface[:1]]
+    plane = _mic(projected[:, surface] - anchor, period)
+    if np.any(np.ptp(plane, axis=1) >= period[:, 0] / 2):
+        raise ValueError("select one compact surface layer")
+    z = _mic(projected - anchor - plane.mean(axis=1, keepdims=True), period)
+    return z, edges, area, normal, period, volume
+
+
 def _profile(z, edges, area, block):
     counts = np.array([np.histogram(row, edges)[0] for row in z])
     density = counts / (area[:, None] * np.diff(edges))
@@ -124,6 +140,7 @@ def analyze_frames(
     max_lag_frames=None,
     stride=1,
     molecules=None,
+    transport_fit_ps=None,
 ):
     t, box, x = [np.asarray(a, float) for a in (times_ps, boxes_nm, xyz_nm)]
     n = len(t)
@@ -152,6 +169,8 @@ def analyze_frames(
         raise ValueError("require uniformly increasing frame times")
     fixed = np.array_equal(box, np.broadcast_to(box[0], box.shape))
     disp, unfolded = _unwrap(x, box)
+    if transport_fit_ps is not None:
+        raw_t, raw_x, raw_box, raw_disp = t, x, box, disp
     molecular, continuous = (
         _molecules(molecules, x, box, unfolded, stride) if molecules else ([], unfolded[::stride])
     )
@@ -183,18 +202,7 @@ def analyze_frames(
 
     mobile = indices(indices(carbon) + indices(nitrogen))
     indices(indices(surface) + mobile)
-    area_vector = np.cross(box[:, 0], box[:, 1])
-    area = np.linalg.norm(area_vector, axis=1)
-    normal = area_vector / area[:, None]
-    volume = np.linalg.det(box)
-    period = (volume / area)[:, None]
-    edges = _bins(edges_nm, period.min() / 2)
-    projected = np.einsum("faj,fj->fa", x, normal)
-    anchor = projected[:, surface[:1]]
-    plane = _mic(projected[:, surface] - anchor, period)
-    if np.any(np.ptp(plane, axis=1) >= period[:, 0] / 2):
-        raise ValueError("select one compact surface layer")
-    z = _mic(projected - anchor - plane.mean(axis=1, keepdims=True), period)
+    z, edges, area, normal, period, volume = _projection(x, box, surface, edges_nm)
     result = dict(
         frames=n,
         molecules=molecular,
@@ -220,6 +228,22 @@ def analyze_frames(
             "Unwrapping assumes sub-half-box displacements. Check drift and sampling before diffusion fits",
         ],
     )
+    if transport_fit_ps is not None:
+        from chem_compute_md.region_transport import transport
+
+        rz, _, _, rn, _, _ = _projection(raw_x, raw_box, surface, edges_nm)
+        if len(raw_t) % (block_frames * stride):
+            raise ValueError("transport requires complete pre-stride blocks")
+        result["transport"] = transport(
+            rz,
+            edges,
+            raw_t,
+            raw_disp,
+            rn,
+            {"C": carbon, "N": nitrogen},
+            transport_fit_ps,
+            block_frames * stride,
+        )
     if fixed:
         result["mobile_msd_nm2"] = (disp[:, mobile] ** 2).sum(axis=2).mean(axis=1).tolist()
     else:
@@ -327,6 +351,10 @@ def analyze_frames(
                 details["dynamics"] = dynamics(present, ht, hlag)
                 present = present[::stride]
             contacts[edge] = contacts.get(edge, False) | present
+            occupancy_blocks = present.reshape(-1, block_frames).mean(axis=1)
+            details["occupancy_block_sem"] = float(
+                occupancy_blocks.std(ddof=1) / np.sqrt(len(occupancy_blocks))
+            )
             result["hydrogen_bonds"].append(
                 dict(
                     donor=donor,
@@ -383,8 +411,17 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         files = [Path(p).resolve() for g in groups for p in g["paths"]]
         if len(set(files)) != len(files):
             raise ValueError("trajectory reused between replicas")
+        states = options.pop("resume_state", {}) or {}
         runs = [
-            analyze_segments(g["paths"], topology, discard_ps, stride, seed=g["seed"], **options)
+            analyze_segments(
+                g["paths"],
+                topology,
+                discard_ps,
+                stride,
+                seed=g["seed"],
+                resume_state=states.get(str(g["seed"])),
+                **options,
+            )
             for g in groups
         ]
         ensemble = {}
@@ -400,6 +437,25 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                     key: value["replica_sem_mol_L"] for key, value in ensemble.items()
                 }
         extra = {}
+        if "precision" in runs[0]:
+            extra["precision"] = {}
+            for label in ("C", "N"):
+                flags = [r["precision"][label]["within_limits"] for r in runs]
+                extra["precision"][label] = {
+                    "within_limits": (
+                        np.all(flags, axis=0)
+                        & (
+                            np.array(ensemble[label]["replica_sem_mol_L"])
+                            <= options["precision"]["max_sem_mol_L"]
+                        )
+                    ).tolist()
+                }
+        if "transport" in runs[0]:
+            from chem_compute_md.region_transport import ensemble as combine_transport
+
+            extra["transport"] = combine_transport(runs)
+        if "resume_state" in runs[0]:
+            extra["resume_state"] = {str(r["seed"]): r.pop("resume_state") for r in runs}
         if "hydrogen_dynamics" in runs[0]:
             from chem_compute_md.hbond_dynamics import combine
 
@@ -415,61 +471,67 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
     if not paths or stride < 1:
         raise ValueError("require trajectories and positive stride")
     top = md.load_topology(str(topology))
-    joined = None
-    removed = total = 0
-    sources = []
-    for path in paths:
-        if Path(path).suffix.lower() not in {".xtc", ".trr"}:
-            raise ValueError("supply ordered XTC/TRR files")
-        # Read native row vectors and integrator step. Trajectory reconstructs
-        # a canonical cell from lengths and angles, losing arbitrary rotations.
-        with md.open(str(path), "r") as f:
-            count = len(f)
-            if not count:
-                raise ValueError("empty segment")
-            total += count * top.n_atoms
-            if total > 5000000:
-                raise ValueError("analysis exceeds 5 million atom positions")
-            xyz, times, steps, cells = f.read()[:4]
-        if len(times) != count or xyz.shape[1] != top.n_atoms or cells is None:
-            raise ValueError("incomplete frames, invalid periodic cell or atom count mismatch")
-        if np.any(np.diff(times) <= 0):
-            raise ValueError("time reset inside segment")
-        overlap = 0
-        if joined is not None:
-            start = int(np.searchsorted(joined[1], times[0]))
-            overlap = len(joined[1]) - start
-            if any(
-                not np.array_equal(joined[k][start:], v[:overlap])
-                for k, v in ((0, xyz), (1, times), (3, cells))
-            ):
-                raise ValueError("conflicting overlap")
-            if overlap == count:
-                raise ValueError("segment contributes no new frames")
-        removed += overlap
-        sources.append((count - overlap, overlap, str(path)))
-        part = [v[overlap:] for v in (xyz, times, steps, cells)]
-        joined = (
-            part
-            if joined is None
-            else [np.concatenate(pair) for pair in zip(joined, part, strict=True)]
+    from chem_compute_md.trajectory_stream import blocks
+
+    detail = options.pop("detail", "full")
+    state = options.pop("resume_state", None)
+    if detail == "density":
+        from chem_compute_md.trajectory_stream import density
+
+        return density(
+            paths, topology, top.n_atoms, discard_ps, stride, seed, state, options, _projection
         )
-    xyz, times, steps, cells = joined
-    start = int(np.searchsorted(times, discard_ps))
-    result = analyze_frames(
-        times_ps=times[start:], boxes_nm=cells[start:], xyz_nm=xyz[start:], stride=stride, **options
+    if state:
+        raise ValueError("resume_state requires density detail")
+    history = []
+    reader = blocks(
+        paths,
+        top.n_atoms,
+        options.pop("chunk_frames", 256),
+        options.pop("step_interval", None),
+        options.pop("expected_last_step", None),
+        history,
     )
+    parts = []
+    start = total = 0
+    for batch in reader:
+        skip = int(np.searchsorted(batch[1], discard_ps))
+        start += skip
+        if skip == len(batch[1]):
+            continue
+        total += (len(batch[1]) - skip) * top.n_atoms
+        if total > 5000000:
+            raise ValueError("use density summary for more than 5 million retained atom positions")
+        parts.append(tuple(v[skip:] for v in batch))
+    if not parts:
+        raise ValueError("no frames after discard")
+    xyz, times, steps, cells = [np.concatenate(v) for v in zip(*parts, strict=True)]
+    parts.clear()
+    removed = sum(row[1] for row in history)
+    precision = options.pop("precision", None)
+    result = analyze_frames(times_ps=times, boxes_nm=cells, xyz_nm=xyz, stride=stride, **options)
+    if precision:
+        result["precision"] = {}
+        for label in ("C", "N"):
+            row = result[label]
+            ok = (
+                (result["blocks"] >= precision["min_blocks"])
+                & (np.array(row["block_sem_mol_L"]) <= precision["max_sem_mol_L"])
+                & (np.abs(row["half_drift_mol_L"]) <= precision["max_half_drift_mol_L"])
+                & (np.array(row["mol_L"]) > 0)
+            )
+            result["precision"][label] = {"within_limits": ok.tolist(), "limits": precision}
     for snapshot in result.get("snapshots", []):
         index = start + snapshot["frame"] * stride
         local = index
-        for length, overlap, path in sources:
+        for path, overlap, length, _, _ in history:
             if local < length:
                 snapshot.update(source_path=path, source_frame=local + overlap)
                 break
             local -= length
         snapshot.update(
             joined_frame=index,
-            step=int(steps[index]),
+            step=int(steps[index - start]),
             topology=str(topology),
             atom_serials=[a.serial for a in top.atoms],
             atom_names=[a.name for a in top.atoms],

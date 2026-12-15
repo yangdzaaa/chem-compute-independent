@@ -17,9 +17,11 @@ from chem_compute_orca.results import (
 VERSION = "orca.scientific-reader.v4"
 
 
-def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, irc_role=None) -> dict[str, Any]:
+def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, irc_role=None, fragment_energy=False) -> dict[str, Any]:
     text = raw.decode("utf-8", errors="replace")
     if Path(path).suffix.lower() == ".hess":
+        if fragment_energy:
+            raise ValueError("orca_single_point_output_required")
         return {"data": parse_hess(text), "source": {"segment_index": 0, "format": "hess"}, "parser_version": VERSION}
     segment, source = current_segment(text)
     if segment_index is not None:
@@ -32,6 +34,10 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
         segment = text[start:end]
         source = {"segment_index": segment_index, "segment_count": len(boundaries) - 1,
             "start_line": text.count("\n", 0, start) + 1, "end_line": text.count("\n", 0, end)}
+    if fragment_energy:
+        from .results import single_point_reference
+
+        return {**single_point_reference(segment), "segment_index":source["segment_index"]}
     if irc_role:
         from .irc import endpoint_record
 

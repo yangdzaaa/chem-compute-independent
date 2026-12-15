@@ -1,0 +1,91 @@
+"""Descriptive lateral transport conditioned on continuous slab membership."""
+
+import numpy as np
+
+from chem_compute_md.hbond_dynamics import _summary
+from chem_compute_md.msd_fit import MsdFitParameters, fit_msd
+
+
+def _region(mask, t, disp, normal, params, lags):
+    changes = np.diff(mask.astype(np.int8), axis=0, prepend=0, append=0)
+    ids, starts = np.where(changes.T == 1)
+    _, ends = np.where(changes.T == -1)
+    complete = (starts > 0) & (ends < len(t))
+    durations = t[ends[complete]] - t[starts[complete]]
+    alive = mask
+    msd = []
+    counts = []
+    for lag in range(len(lags)):
+        if lag:
+            alive = alive[:-1] & mask[lag:]
+        row, col = np.where(alive)
+        counts.append(len(row))
+        delta = disp[row + lag, col] - disp[row, col]
+        msd.append(
+            float((np.cross(delta, normal[row]) ** 2).sum(axis=1).mean()) if len(row) else None
+        )
+    fit = fit_msd(lags, msd, params) if None not in msd else {"reason": "no_continuous_origins"}
+    return dict(
+        events=len(ids),
+        complete_events=len(durations),
+        left_censored=int(mask[0].sum()),
+        right_censored=int(mask[-1].sum()),
+        mean_complete_residence_ps=float(durations.mean()) if len(durations) else None,
+        surviving_origins=counts,
+        lateral_msd_nm2=msd,
+        candidate_diffusion_cm2_s=fit.get("candidate_diffusion_cm2_s"),
+        status=fit.get("reason") or fit.get("status"),
+        log_log_exponent=fit.get("log_log_exponent"),
+    )
+
+
+def transport(z, edges, t, disp, normal, selections, window, block):
+    params = MsdFitParameters(
+        dimensions=2, time_unit="ps", msd_unit="nm^2", fit_start=window[0], fit_end=window[1]
+    )
+    dt = (t[-1] - t[0]) / (len(t) - 1)
+    limit = int(np.floor(params.fit_end / dt + 1e-6))
+    if limit >= block or limit < 2 or len(edges) * limit * z.size > 200000000:
+        raise ValueError("require 3+ lags within each block and bounded region count")
+    lags = (dt * np.arange(limit + 1)).tolist()
+    # Fit the actual sample grid when the requested endpoints fall between samples.
+    selected = [v for v in lags if window[0] - dt * 1e-6 <= v <= window[1] + dt * 1e-6]
+    if len(selected) < 3:
+        raise ValueError("need at least three fit points")
+    params = params.model_copy(update=dict(fit_start=selected[0], fit_end=selected[-1]))
+    result = dict(
+        lag_ps=lags,
+        fit_ps=[selected[0], selected[-1]],
+        limitations="Independent-block SEM. Block boundaries censor events. Survivor-conditioned 2D slopes can be biased by exits, drift and non-diffusive motion.",
+    )
+    for label, ids in selections.items():
+        result[label] = []
+        positions = disp[:, ids]
+        bins = np.searchsorted(edges, z[:, ids], side="right") - 1
+        bins[z[:, ids] == edges[-1]] = len(edges) - 2
+        for i in range(len(edges) - 1):
+            mask = bins == i
+            stats = _region(mask, t, positions, normal, params, lags)
+            parts = []
+            for start in range(0, len(t), block):
+                s = slice(start, start + block)
+                parts.append(_region(mask[s], t[s], positions[s], normal[s], params, lags))
+            stats["blocks"] = aggregate(parts)
+            result[label].append(stats)
+    return result
+
+
+def aggregate(parts):
+    return {
+        key: _summary([row[key] for row in parts])
+        for key in ("candidate_diffusion_cm2_s", "mean_complete_residence_ps")
+    }
+
+
+def ensemble(runs):
+    if any(not np.allclose(runs[0]["transport"]["fit_ps"], r["transport"]["fit_ps"]) for r in runs):
+        return dict(status="incompatible_fit_windows")
+    return {
+        k: [aggregate(rows) for rows in zip(*(r["transport"][k] for r in runs), strict=True)]
+        for k in ("C", "N")
+    }

@@ -1,12 +1,15 @@
 """Local, source-bound VASP observations. No implicit cross-run alignment."""
 
 import hashlib
+import json
 import math
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 from chem_compute_vasp import dos
 from chem_compute_vasp.electronic_compatibility import compare_methods, method_evidence
+from chem_compute_vasp.electronic_sources import check_sources
 
 
 def checked_path(root: Path, sample: dict, limit: int = 128_000_000) -> Path:
@@ -452,10 +455,18 @@ def ml_export(matrix):
     }
 
 
-def dos_batch(root: Path, options: dict) -> dict[str, Any]:
+@lru_cache(maxsize=32)
+def cached_rows(root, sample_json, recipe_json):
+    return json.dumps(
+        sample_rows(root, json.loads(sample_json), json.loads(recipe_json)), allow_nan=False
+    )
+
+
+def dos_batch(root: Path, options: dict, *, reuse=None) -> dict[str, Any]:
     lo, hi = options["window_ev"]
     radius = options["near_fermi_ev"]
-    samples = options["samples"]
+    attachments = {s["id"]: s["evidence"] for s in options["samples"] if "evidence" in s}
+    samples = [{k: v for k, v in s.items() if k != "evidence"} for s in options["samples"]]
     if any(sel.get("mapped") and "atoms" in sel for sel in options["selections"]):
         raise ValueError("ambiguous_atom_mapping")
     if not all(map(math.isfinite, (lo, hi, radius))) or lo >= hi or radius <= 0:
@@ -468,7 +479,19 @@ def dos_batch(root: Path, options: dict) -> dict[str, Any]:
     points = 0
     for sample in samples:
         try:
-            info, records = sample_rows(root, sample, options)
+            if reuse is None or options.get("curves"):
+                info, records = sample_rows(root, sample, options)
+            else:
+                checked_path(root, sample)
+                recipe = {k: options[k] for k in ("window_ev", "near_fermi_ev", "selections")}
+                before = cached_rows.cache_info().hits
+                info, records = json.loads(
+                    cached_rows(
+                        root, json.dumps(sample, sort_keys=True), json.dumps(recipe, sort_keys=True)
+                    )
+                )
+                if cached_rows.cache_info().hits > before:
+                    reuse.append(sample["id"])
         except Exception as exc:
             errors.append({**sample, "reason": str(exc)[:300], "type": type(exc).__name__})
             continue
@@ -492,6 +515,15 @@ def dos_batch(root: Path, options: dict) -> dict[str, Any]:
         "scientifically_qualified": False,
     }
     result["compatibility"] = compare_methods(samples, sources, errors, rows)
+    if attachments:
+        by_id = {s["id"]: s for s in sources}
+        checks = {
+            key: check_sources(root, by_id.get(key), [r for r in rows if r["id"] == key], ref)
+            for key, ref in attachments.items()
+        }
+        result["source_checks"] = checks
+        if any(c["status"] != "matched" for c in checks.values()) and result["status"] == "ok":
+            result["status"] = "partial"
     if options.get("feature_matrix"):
         matrix = feature_matrix(
             samples,
@@ -512,5 +544,9 @@ def dos_batch(root: Path, options: dict) -> dict[str, Any]:
         matrix["method_compatibility_verified"] = result["compatibility"]["status"] == "compatible"
         matrix["training_ready"] = False
         matrix["ml_export"] = ml_export(matrix)
+        if any(c["status"] != "matched" for c in result.get("source_checks", {}).values()):
+            export = matrix["ml_export"]
+            export.update(status="blocked", csv=None, sha256=None)
+            export["blockers"].append("source_check_failed")
         result["feature_matrix"] = matrix
     return result

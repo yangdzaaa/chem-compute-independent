@@ -1,0 +1,116 @@
+import numpy as np
+import pytest
+from chem_compute_md.interface import analyze_segments
+
+
+@pytest.fixture
+def series(tmp_path):
+    md = pytest.importorskip("mdtraj")
+    top = tmp_path / "top.gro"
+    top.write_text(
+        "system\n4\n    1ELE     AU    1   0.000   0.000   0.000\n    2MOL      C    2   0.100   0.100   0.100\n    2MOL      N    3   0.200   0.100   0.100\n    3SOL      O    4   0.200   0.500   0.500\n 2 2 2\n"
+    )
+
+    def write(name, idx, bad=False):
+        path = str(tmp_path / name)
+        ids = np.array(idx)
+        xyz = np.array(
+            [
+                [
+                    [0, 0, 0],
+                    [0.1 * i, 0, 0.2 if i % 4 else 0.55],
+                    [0.1 * i + 0.1, 0, 0.4],
+                    [1, 1, 1],
+                ]
+                for i in idx
+            ],
+            np.float32,
+        )
+        steps = ids * 20
+        if bad:
+            steps[-1] += 20
+        with md.open(path, "w") as stream:
+            stream.write(
+                xyz,
+                time=ids * 0.25,
+                step=steps.astype(np.int32),
+                box=np.tile(2 * np.eye(3), (len(ids), 1, 1)),
+            )
+        return path
+
+    args = dict(
+        topology=str(top),
+        surface=[0],
+        carbon=[1],
+        nitrogen=[2],
+        edges_nm=[0, 0.3, 0.6],
+        discard_ps=0,
+        stride=1,
+        block_frames=2,
+    )
+    return args, write
+
+
+def test_stream_resume(series):
+    args, write = series
+    full = write("whole.trr", range(12))
+    left = write("left.xtc", range(7))
+    right = write("right.trr", range(5, 12))
+    opts = dict(**args, detail="density", chunk_frames=2, step_interval=20)
+    a = analyze_segments([full], **args)
+    first = analyze_segments([left], **opts)
+    assert first["pending_frames"] == 1 and "time_ps" not in first
+    resumed = analyze_segments([left, right], resume_state=first["resume_state"], **opts)
+    assert resumed["new_frames"] == 5
+    check = analyze_segments(
+        [full], **args, precision=dict(min_blocks=4, max_sem_mol_L=0.001, max_half_drift_mol_L=0.01)
+    )
+    assert check["precision"]["C"]["within_limits"] == [False, False]
+    for k in ["C", "N"]:
+        for field in ["mol_L", "block_sem_mol_L"]:
+            assert resumed[k][field] == pytest.approx(a[k][field])
+    with pytest.raises(ValueError, match="state"):
+        analyze_segments(
+            [left, right], resume_state=first["resume_state"], **(opts | dict(stride=2))
+        )
+
+
+def test_residence_diffusion(series):
+    args, write = series
+    first = write("one.xtc", range(24))
+    second = write("two.trr", range(24))
+    result = analyze_segments(
+        [first],
+        seed=1,
+        replicas=[dict(seed=2, paths=[second])],
+        transport_fit_ps=[0, 0.5],
+        hbonds=dict(triples=[[0, 1, 2]], min_angle_deg=0, max_da_nm=0.8),
+        **(args | dict(block_frames=8)),
+    )
+    c = result["replicas"][0]["transport"]["C"][0]
+    assert c["complete_events"] == 5
+    assert c["mean_complete_residence_ps"] == 0.75
+    assert c["lateral_msd_nm2"] == pytest.approx([0, 0.01, 0.04], abs=1e-6)
+    assert c["candidate_diffusion_cm2_s"] == pytest.approx(0.02e-2, rel=1e-5)
+    assert result["transport"]["C"][0]["candidate_diffusion_cm2_s"]["sem"] < 1e-10
+    assert "occupancy_block_sem" in result["replicas"][0]["hydrogen_bonds"][0]
+
+
+def test_chunks(series):
+    args, write = series
+    full = write("whole.xtc", range(12))
+    left = write("left.xtc", range(8))
+    right = write("right.trr", range(5, 12))
+    a = analyze_segments([full], **args)
+    b = analyze_segments(
+        [left, right], chunk_frames=2, step_interval=20, expected_last_step=220, **args
+    )
+    for key in ("C", "N", "time_ps", "mobile_msd_nm2"):
+        assert a[key] == b[key]
+    assert b["duplicates_removed"] == 3
+    with pytest.raises(ValueError, match="step"):
+        analyze_segments([left], expected_last_step=220, **args)
+    with pytest.raises(ValueError, match="step"):
+        analyze_segments([write("bad.trr", range(12), True)], step_interval=20, **args)
+    with pytest.raises(ValueError, match="time"):
+        analyze_segments([left, write("gap.xtc", range(9, 13))], **args)

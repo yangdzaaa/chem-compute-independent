@@ -75,6 +75,8 @@ def harmonic_frequency_correction(energies: list[float], temperature: float) -> 
     thermo = HarmonicThermo(vib_energies=energies, potentialenergy=0, ignore_imag_modes=False)
     return {
         "zero_point_energy_ev": float(thermo.get_ZPE_correction()),
+        "vibrational_entropy_ev_per_k": float(thermo.get_entropy(temperature, verbose=False)),
+        "vibrational_internal_energy_ev": float(thermo.get_internal_energy(temperature, verbose=False)),
         "frequency_correction_ev": float(thermo.get_helmholtz_energy(temperature, verbose=False)),
     }
 

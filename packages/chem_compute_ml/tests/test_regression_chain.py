@@ -1,0 +1,210 @@
+"""Extend the actual 945907b1 synthetic fixture into independent candidate families."""
+
+import csv
+import hashlib
+import io
+import json
+from copy import deepcopy
+from pathlib import Path
+
+import pytest
+
+
+def matrix(start, count, offset=0):
+    m = json.loads((Path(__file__).parent / "fixtures/dos_matrix_945907b1.json").read_text())
+    src = m["provenance"][0]
+    m.update(provenance=[], samples=[], values=[], missing_reasons=[])
+    output = io.StringIO(newline="")
+    writer = csv.writer(output)
+    export = m["ml_export"]
+    writer.writerow(export["excluded_columns"] + export["feature_columns"])
+    for i in range(start, start + count):
+        k = f"s{i}"
+        sha = hashlib.sha256(k.encode()).hexdigest()
+        m["samples"].append(k)
+        m["values"].append([float(i + 1 - offset), 0.0, 1.0, 0.5])
+        m["missing_reasons"].append([None] * 4)
+        m["provenance"].append(
+            dict(deepcopy(src), id=k, source_sha256=sha, task_id="job" + k, path=k + ".xml")
+        )
+        writer.writerow([k, "job" + k, sha, *m["values"][-1]])
+    export.update(
+        csv=output.getvalue(), sha256=hashlib.sha256(output.getvalue().encode()).hexdigest()
+    )
+    return m
+
+
+def training():
+    m = matrix(0, 9)
+    labels = []
+    for i, src in enumerate(m["provenance"]):
+        k = src["id"]
+        labels.append(
+            dict(
+                sample_id=k,
+                source_sha256=src["source_sha256"],
+                task_id=src["task_id"],
+                material_id=k,
+                parent_id=k,
+                rotation_group=k,
+                element=["Fe", "Fe", "Ni", "Ni", "Ag", "Ag", "Ag", "Cu", "Cu"][i],
+                species="O",
+                split="train" if i < 4 else "calibration" if i < 7 else "test",
+                label=float(i),
+                settings_hash="pbe-450",
+                reference="clean+O",
+            )
+        )
+    return dict(
+        operation="matrix_regression_v1",
+        feature_matrix=m,
+        labels=labels,
+        target=dict(name="delta_E", unit="eV", source="dft"),
+        coverage=0.75,
+        leave_out_by="element",
+        export_model=True,
+        seed=7,
+        trees=8,
+    )
+
+
+@pytest.fixture
+def call(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(
+        str(Path(__file__).resolve().parents[2] / "chem_compute_core/tests")
+    )
+    from _mcp_router_helpers import load_chem_mcp_server
+
+    def invoke(req):
+        response = load_chem_mcp_server().chem_compute_call_tool(
+            dict(
+                server="ml-train",
+                tool="ml_train_evaluate_predictions",
+                arguments=dict(project_root=str(tmp_path), request=req),
+                execution_mode="assist",
+            )
+        )
+        assert response.get("result"), response
+        return response["result"]
+
+    return invoke
+
+
+def test_calibrated_artifact(call):
+    receipt = call(training())["receipt"]
+    s = receipt["test_strata"][0]
+    assert (s["element"], s["independent_groups"], s["baseline"]["mae"]) == ("Cu", 2, 6)
+    assert receipt["artifact"]["calibration"]["radius"] == receipt["calibration"]["radius"]
+    assert receipt["artifact"]["label_context"]["reference"] == "clean+O"
+    assert len(receipt["oof_strata"]) == 2
+    replay = call(
+        dict(
+            operation="predict_grouped_v1",
+            artifact=receipt["artifact"],
+            expected_sha256=receipt["artifact_sha256"],
+            feature_matrix=matrix(10, 2),
+        )
+    )["receipt"]
+    assert replay["predictions"][0]["upper"] == pytest.approx(
+        replay["predictions"][0]["prediction"] + receipt["calibration"]["radius"]
+    )
+
+
+@pytest.mark.parametrize("field", ["reference", "settings_hash", "task_id"])
+def test_binding(call, field):
+    req = training()
+    req["labels"][1][field] = "other"
+    assert call(req)["status"] == "BLOCK"
+
+
+def screening_request(call):
+    receipt = call(training())["receipt"]
+    m = matrix(10, 6)
+    rows = []
+    for i, src in enumerate(m["provenance"]):
+        key = src["id"]
+        rows.append(
+            dict(
+                sample_id=key,
+                source_sha256=src["source_sha256"],
+                task_id=src["task_id"],
+                comparison_group=str(i // 3),
+                composition="FeO",
+                element="Fe",
+                species="O",
+                parent_id=key,
+                material_id=key,
+                rotation_group=key,
+                reference="clean+O",
+                settings_hash="pbe-450",
+                valid=True,
+                dft_ev=[0, 0.005, 0.1][i % 3],
+                converged=True,
+            )
+        )
+    return dict(
+        operation="predict_grouped_v1",
+        artifact=receipt["artifact"],
+        expected_sha256=receipt["artifact_sha256"],
+        feature_matrix=m,
+        screen=dict(rows=rows, k=1, degeneracy_ev=0.01, validity_rule="intact"),
+    )
+
+
+def test_screen_chain(call):
+    req = screening_request(call)
+    result = call(req)["receipt"]
+    assert len(result["screens"]) == 2
+    assert result["observed_strata"][0]["mean_width"] == pytest.approx(
+        2 * result["calibration"]["radius"]
+    )
+    req.pop("feature_matrix")
+    req["feature_matrices"] = [matrix(10, 3), matrix(13, 3)]
+    assert call(req)["receipt"]["predictions"] == result["predictions"]
+    duplicate = deepcopy(req)
+    duplicate["feature_matrices"][1] = matrix(10, 3)
+    assert call(duplicate)["status"] == "BLOCK"
+    blocked = deepcopy(req)
+    blocked["feature_matrices"][1]["ml_export"]["status"] = "blocked"
+    assert call(blocked)["status"] == "BLOCK"
+    for screen in result["screens"]:
+        assert len(screen["target_ids"]) == 2
+        assert screen["top_k_recall"] == 1
+        assert screen["false_elimination_rate"] == 0
+        assert screen["independent_groups"] == 3
+    req["compact"] = True
+    summary = call(req)["receipt"]
+    assert summary["screens"] == result["screens"] and "predictions" not in summary
+    for field, value in [
+        ("parent_id", "s0"),
+        ("task_id", "job99"),
+        ("reference", "other"),
+        ("settings_hash", "other"),
+        ("converged", False),
+    ]:
+        bad = deepcopy(req)
+        bad["screen"]["rows"][0][field] = value
+        assert call(bad)["status"] == "BLOCK"
+
+
+def test_sampled_chain(call):
+    req = screening_request(call)
+    req["feature_matrix"] = matrix(10, 6, 10)
+    plan = req["screen"]
+    plan["draw"] = dict(seed=3, rejected_per_stratum=2)
+    for row in plan["rows"]:
+        row.update(comparison_group="same", valid=None, dft_ev=None)
+    pending = call(req)["receipt"]["screens"][0]
+    assert pending["false_elimination_rate"] is None
+    assert len(pending["draw"]) == 2
+    kept = pending["kept_ids"]
+    for row in plan["rows"]:
+        if row["sample_id"] in kept:
+            row["valid"] = True
+    assert "kept_only_no_rejected_validation" in call(req)["receipt"]["screens"][0]["limitations"]
+    for i, item in enumerate(pending["draw"]):
+        next(r for r in plan["rows"] if r["sample_id"] == item["candidate_id"])["valid"] = bool(i)
+    result = call(req)["receipt"]["screens"][0]
+    missed = (6 - len(kept)) / 2
+    assert result["false_elimination_rate"] == pytest.approx(missed / (len(kept) + missed))
+    assert result["standard_error"] > 0 and result["top_k_recall"] is None
