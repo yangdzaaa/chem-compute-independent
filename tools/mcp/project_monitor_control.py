@@ -13,7 +13,11 @@ from monitor_notifications import NOTIFICATION_FIELDS
 from project_monitor_config import _monitor_directory, _validated_start
 from project_monitor_delivery import _refresh_notification_delivery
 from project_monitor_process import _refresh_worker_state, _spawn_worker, _worker_is_alive
-from project_monitor_registration import _start, recover_background_monitors
+from project_monitor_registration import (
+    _recovery_binding_error,
+    _start,
+    recover_background_monitors,
+)
 from project_monitor_store import (
     _append_registry_event,
     _atomic_json,
@@ -138,6 +142,9 @@ def background_monitor_control(arguments: JsonDict) -> JsonDict:
                     "monitor_status": state.get("status"),
                     "can_promote_to_success": False,
                 }
+            if reason := _recovery_binding_error(state):
+                return {"status": "blocked", "monitor_id": monitor_id, "reason": reason,
+                        "can_promote_to_success": False}
             try:
                 state.update(
                     status=_recovering_status(state),

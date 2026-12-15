@@ -478,8 +478,18 @@ def task_recovery_card(record: JsonDict) -> JsonDict:
     if preparation.get("lease_id"):
         scope["lease_id"] = preparation["lease_id"]
     next_call = _task_next_call(record, next_action, stop_after=stop_after)
+    monitor = _safe_background_monitor(record.get("background_monitor")) or {}
+    recovery = {}
+    if (next_action == "monitor" and monitor.get("monitor_id") and record.get("project_root")
+            and record.get("job_ids") and not record.get("scheduler_terminal_confirmed")):
+        recovery["monitor_recovery"] = {
+            "tool": "chem_compute_background_monitor",
+            "arguments": {"action": "recover", "project_root": record["project_root"],
+                          "monitor_id": monitor["monitor_id"]},
+        }
     return {
         "task_id": record.get("task_id"),
+        **recovery,
         **research_references(record),
         "stage": stage,
         "next_action": next_action,

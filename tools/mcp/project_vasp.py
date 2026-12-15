@@ -688,15 +688,21 @@ class _ProjectVaspActions:
             key: value for key, value in arguments.items()
             if key not in {"project_lease_path", "lease_id", "array_task_index"}
         }
-        result["task_record_ref"] = save_task_event(
-            {
-                **recorded_context, "engine": engine, "backend": "remote",
-                "scheduler_workdir": result["job_identity"]["scheduler_workdir"],
-            },
-            action="reconcile" if existing else "adopt",
-            result=result,
-            **({"expected_event_id": existing["event_id"]} if existing else {}),
-        )
+        try:
+            result["task_record_ref"] = save_task_event(
+                {
+                    **recorded_context, "engine": engine, "backend": "remote",
+                    "scheduler_workdir": result["job_identity"]["scheduler_workdir"],
+                },
+                action="reconcile" if existing else "adopt",
+                result=result,
+                **({"expected_event_id": existing["event_id"]} if existing else {}),
+            )
+        except (ValueError, OSError) as exc:
+            return {**result, "status": "blocked", "persistence_status": "failed",
+                    "blockers": [str(exc)], "next_action": "adopt", "job_identity_verified": True,
+                    "submission_attempted": False, "retry_submission_permitted": False}
+        result["persistence_status"] = "saved"
         if existing:
             result["input_identity_bound"] = True
         return result

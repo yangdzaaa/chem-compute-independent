@@ -34,6 +34,38 @@ from project_monitor_values import (
 from servers.authorization import EVIDENCE_ROOT_ENV
 
 
+def _recovery_binding_error(state: JsonDict) -> str | None:
+    """Recheck the current task binding before resuming a submission monitor."""
+    from chem_compute_ops.project_task_store import latest_task, read_task_record
+
+    settings = state.get("settings") or {}
+    refs = settings.get("task_refs") or ([settings["task_ref"]] if settings.get("task_ref") else [])
+    if not settings.get("submission_followup") or not refs:
+        return None
+    root = state.get("project_root")
+    if not root:
+        return "monitor_project_root_required"
+    jobs, paths = set(), set()
+    for ref in refs:
+        try:
+            args = {"project_root": root}
+            bound = read_task_record(ref, args)
+            record = latest_task({**args, "task_id": bound["task_id"]})
+        except (KeyError, OSError, ValueError):
+            return "monitor_task_identity_unavailable"
+        if not record or record.get("submission_uncertain"):
+            return "monitor_task_identity_unavailable"
+        context = record.get("context") or {}
+        if (record.get("job_ids") != bound.get("job_ids") or context.get("target") != settings.get("target")
+                or (settings.get("remote_root") and context.get("remote_root") != settings["remote_root"])):
+            return "monitor_task_identity_mismatch"
+        jobs.update(record.get("job_ids") or [])
+        paths.add(context.get("remote_workdir"))
+    if jobs != set(settings.get("job_ids") or []) or (settings.get("workdirs") and set(settings["workdirs"]) != paths):
+        return "monitor_task_identity_mismatch"
+    return None
+
+
 def recover_background_monitors(evidence_root: str | Path | None = None) -> JsonDict:
     """Scan persisted monitor states and restart active workers after MCP restart."""
     if evidence_root is None:
@@ -105,6 +137,9 @@ def recover_background_monitors(evidence_root: str | Path | None = None) -> Json
                     errors.append(f"{directory.name}:{type(exc).__name__}")
                     continue
                 if not _recoverable_monitor(state):
+                    continue
+                if reason := _recovery_binding_error(state):
+                    errors.append(f"{directory.name}:{reason}")
                     continue
                 try:
                     state.update(

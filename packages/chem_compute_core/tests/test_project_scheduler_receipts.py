@@ -234,6 +234,62 @@ def _adopt_twice(args, rows):
     assert batch({**request, "limit": 1})["tasks"][0]["status"] == "blocked"
 
 
+def test_adoption_write_failure_preserves_verified_job(project, monkeypatch):
+    import project_vasp
+
+    _, args, _ = project
+    request = {**args, "job_id": "123", "execute": True}
+    path = args["remote_workdir"]
+
+    def executor(**kwargs):
+        assert kwargs["tool_id"] == "squeue"
+        return {"status": "completed", "stdout": (
+            f"OWNER=me\nWORKDIR={path}\nSCHEDULER_WORKDIR={path}\nSOURCE=squeue\n123|me|{path}|PENDING\n"
+        )}
+
+    def broken(*args, **kwargs):
+        raise ValueError("durable state write integrity failure")
+
+    adopt = tool("adopt", executor)
+    with monkeypatch.context() as patch:
+        patch.setattr(project_vasp, "save_task_event", broken)
+        failed = adopt(request)
+    assert failed["status"] == "blocked" and failed["job_id"] == "123"
+    assert failed["persistence_status"] == "failed" and failed["scheduler_state"] == "PENDING"
+    assert adopt(request)["status"] == "adopted"
+    assert adopt(request)["status"] == "already_adopted"
+
+
+def test_monitor_recovery_checks_bound_task_identity(project, monkeypatch):
+    import project_background as background
+    import project_monitor_control as control
+    from chem_compute_ops.project_task_store import latest_task, save_task_event, task_recovery_card
+
+    _, args, _ = project
+    args = seed(args)
+    ref = save_task_event(args, action="monitor_registered", result={
+        "status": "submitted", "job_id": "123",
+        "background_monitor": {"status": "registered", "monitor_id": "monitor.recover"},
+    })
+    card = task_recovery_card(latest_task(args))
+    request = card["monitor_recovery"]["arguments"]
+    assert request == {"action": "recover", "project_root": args["project_root"], "monitor_id": "monitor.recover"}
+    directory = control._monitor_directory(request, request["monitor_id"])
+    directory.mkdir(parents=True)
+    state = {"schema_version": background.MONITOR_SCHEMA, "monitor_id": request["monitor_id"],
+             "status": "monitoring", "project_root": args["project_root"],
+             "settings": {"job_ids": ["222"], "task_refs": [ref], "submission_followup": True,
+                          "target": args["target"], "workdirs": [args["remote_workdir"]],
+                          "remote_root": args["remote_root"]}}
+    background._atomic_json(directory / "state.json", state)
+    monkeypatch.setattr(control, "_worker_is_alive", lambda _: False)
+    monkeypatch.setattr(control, "_spawn_worker", lambda _: 4243)
+    assert control.background_monitor_control(request)["reason"] == "monitor_task_identity_mismatch"
+    state["settings"]["job_ids"] = ["123"]
+    background._atomic_json(directory / "state.json", state)
+    assert control.background_monitor_control(request)["status"] == "recovered"
+
+
 def test_repeated_adoption(project):
     _, args, _ = project
     rows = [{"task_id": f"case_{i}", "job_id": str(i + 1),
@@ -258,6 +314,40 @@ def test_adoption_reconciles_prepared_task_with_partial_input_identity(project):
     assert record["job_ids"] == ["123"] and not record["submission_uncertain"]
     assert record["historical_job"]["owner"] == "fixture"
     assert record["input_identity"]["POTCAR"]["content_redacted"]
+
+
+@pytest.mark.skipif(not os.getenv("CHEM_JOBSUB_EVENTS"), reason="optional native jobsub receipts")
+def test_historical_jobsub_receipts(project):
+    _, args, _ = project
+    base = Path(os.environ["CHEM_JOBSUB_BENCHMARK"])
+    with Path(os.environ["CHEM_JOBSUB_EVENTS"]).open() as stream:
+        completed = [row for row in map(json.loads, stream)
+                     if row["action"] == "jobsub_submit" and row["event"] == "completed"]
+    cases = json.loads((base / "dft_input_selection.json").read_text())["cases"]
+    observed = json.loads((base / "progress_readonly_20261208.json").read_text())["rows"]
+    jobs = {row["task_path"]: row for row in completed}
+    checks = {row["job_id"]: row for row in observed}
+    assert len(completed) == len(jobs) == len(checks) == len(cases) == 8
+    rows = []
+    root = base.parents[1].resolve() / "03_计算"
+    for case in cases:
+        record = jobs[case["remote_workdir"]]
+        observation = checks[record["job_id"]]
+        assert record["status"] == "submitted" and observation["workdir"] == record["task_path"]
+        assert observation["label"] == case["label"]
+        directory = Path(case["local_bundle_dir"])
+        hashes = case["input_hashes"]
+        for name in ("INCAR", "KPOINTS", "POSCAR", "POTCAR"):
+            path = directory / name
+            assert path.resolve().is_relative_to(root)
+            with path.open("rb") as stream:
+                assert hashlib.file_digest(stream, "sha256").hexdigest() == hashes[name]
+            if name in observation["files"]:
+                assert observation["files"][name]["sha256"] == hashes[name]
+        rows.append({"task_id": case["task_id"], "target": record["target"], "job_id": record["job_id"],
+                     "remote_workdir": record["task_path"], "input_hashes": hashes})
+    remote_root = str(PurePosixPath(rows[0]["remote_workdir"]).parents[1])
+    _adopt_twice({**args, "remote_root": remote_root}, rows)
 
 
 @pytest.mark.skipif(not os.getenv("CHEM_RECEIPT_REPLAY"), reason="optional historical receipt files")
