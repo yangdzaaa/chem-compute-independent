@@ -142,6 +142,10 @@ def tools() -> list[ToolSpec]:
                 " matrix_regression_v1 accepts DOS feature_matrix and labels joined by sample_id and source_sha256."
                 " export_model returns a data-only JSON artifact. Use predict_grouped_v1 with artifact,"
                 " independently retained expected_sha256 and matching feature_matrix or features and candidates."
+                " For energy screening supply task_id, settings_hash and reference per training label."
+                " Reuse the artifact with feature_matrices and screen.rows matching each new candidate."
+                " Lower eV is better within each comparison_group. Optional screen.draw samples rejects."
+                " compact=true omits individual predictions in screening summaries."
             ),
             input_schema=_evaluation_schema(),
             handler=ml_train_evaluate_predictions,

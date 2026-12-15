@@ -102,8 +102,16 @@ def _strata(records):
     reports = []
     for (element, species), items in bins.items():
         count = len({r["group"] for r in items})
+        interval_stats = {}
+        if all("lower" in r and "upper" in r for r in items):
+            interval_stats = dict(
+                empirical_coverage=sum(r["lower"] <= r["label"] <= r["upper"] for r in items)
+                / len(items),
+                mean_width=sum(r["upper"] - r["lower"] for r in items) / len(items),
+            )
         reports.append(
             dict(
+                **interval_stats,
                 element=element,
                 species=species,
                 independent_groups=count,

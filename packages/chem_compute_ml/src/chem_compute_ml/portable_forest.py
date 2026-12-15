@@ -1,15 +1,20 @@
 """Data-only forest snapshots. No pickle, dynamic classes or native tree restoration."""
 
 import platform
+from statistics import median
 from typing import Literal
 
 from pydantic import Field
 
 from chem_compute_ml.grouped_regression import Candidate, Column, _Record
 from chem_compute_ml.matrix_regression import DescriptorMatrix, digest, unpack
+from chem_compute_ml.regression_screen import Screen, evaluate_screen
 
 
 class PredictGrouped(_Record):
+    feature_matrices: list[DescriptorMatrix] | None = Field(default=None, min_length=1)
+    screen: Screen | None = None
+    compact: bool = False
     operation: Literal["predict_grouped_v1"]
     artifact: dict
     expected_sha256: str = Field(pattern="^[0-9a-f]{64}$")
@@ -52,13 +57,25 @@ def export(model, result, batch, spec):
         target=result["request"]["target"],
         matrix_spec=spec,
         label_context=result["label_context"],
+        training_median=median(r.label for r in batch.rows if r.split in (None, "train")),
+        identity_bound=bool(
+            spec
+            and spec.get("compatibility_policy")
+            and all(r.task_id and r.source_sha256 and r.rotation_group for r in batch.rows)
+        ),
         calibration={
             k: v
             for k, v in result.get("calibration", {}).items()
             if k in ("status", "nominal", "radius", "calibration_groups")
         },
         seen={
-            field: sorted({getattr(r, field) for r in batch.rows if getattr(r, field)})
+            field: sorted(
+                {
+                    getattr(r, field).lower() if field == "source_sha256" else getattr(r, field)
+                    for r in batch.rows
+                    if getattr(r, field)
+                }
+            )
             for field in (
                 "sample_id",
                 "source_sha256",
@@ -96,12 +113,25 @@ def predict(raw):
         raise ValueError("unknown_forest_format")
     if artifact.get("versions") != versions():
         raise ValueError("dependency_version_mismatch")
-    if request.feature_matrix is not None:
+    provenance = []
+    if request.feature_matrix is not None or request.feature_matrices:
         if request.features is not None or request.candidates is not None:
             raise ValueError("ambiguous_prediction_input")
-        matrix = request.feature_matrix
-        features, spec = unpack(matrix)
-        ids, values = matrix.samples, matrix.values
+        if request.feature_matrix and request.feature_matrices:
+            raise ValueError("ambiguous_matrix_batch")
+        ids, values = [], []
+        for matrix in request.feature_matrices or [request.feature_matrix]:
+            features, spec = unpack(matrix)
+            if artifact["features"] != features or artifact["matrix_spec"] != spec:
+                raise ValueError("preprocessing_mismatch")
+            ids.extend(matrix.samples)
+            values.extend(matrix.values)
+            provenance.extend(matrix.provenance)
+        tasks = [s["task_id"] for s in provenance if s.get("task_id")]
+        if len({s["source_sha256"].lower() for s in provenance}) != len(ids) or len(tasks) != len(
+            set(tasks)
+        ):
+            raise ValueError("duplicate_source_or_task_across_batches")
     else:
         if not request.features or not request.candidates:
             raise ValueError("missing_prediction_inputs")
@@ -165,7 +195,7 @@ def predict(raw):
             prediction.update(
                 lower=prediction["prediction"] - radius, upper=prediction["prediction"] + radius
             )
-    return dict(
+    result = dict(
         target=Column.model_validate(artifact["target"]).model_dump(),
         artifact_sha256=request.expected_sha256,
         origin_authenticated=False,
@@ -173,3 +203,16 @@ def predict(raw):
         calibration=calibration,
         independent_validation=False,
     )
+    if request.screen:
+        result.update(
+            evaluate_screen(
+                request,
+                predictions,
+                provenance,
+            )
+        )
+    if request.compact:
+        result.update(count=len(predictions), prediction_sha256=digest(predictions))
+        if request.screen:
+            result.pop("predictions")
+    return result

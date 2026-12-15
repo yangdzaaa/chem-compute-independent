@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 
-def matrix(start, count):
+def matrix(start, count, offset=0):
     m = json.loads((Path(__file__).parent / "fixtures/dos_matrix_945907b1.json").read_text())
     src = m["provenance"][0]
     m.update(provenance=[], samples=[], values=[], missing_reasons=[])
@@ -22,7 +22,7 @@ def matrix(start, count):
         k = f"s{i}"
         sha = hashlib.sha256(k.encode()).hexdigest()
         m["samples"].append(k)
-        m["values"].append([float(i + 1), 0.0, 1.0, 0.5])
+        m["values"].append([float(i + 1 - offset), 0.0, 1.0, 0.5])
         m["missing_reasons"].append([None] * 4)
         m["provenance"].append(
             dict(deepcopy(src), id=k, source_sha256=sha, task_id="job" + k, path=k + ".xml")
@@ -115,3 +115,96 @@ def test_binding(call, field):
     req = training()
     req["labels"][1][field] = "other"
     assert call(req)["status"] == "BLOCK"
+
+
+def screening_request(call):
+    receipt = call(training())["receipt"]
+    m = matrix(10, 6)
+    rows = []
+    for i, src in enumerate(m["provenance"]):
+        key = src["id"]
+        rows.append(
+            dict(
+                sample_id=key,
+                source_sha256=src["source_sha256"],
+                task_id=src["task_id"],
+                comparison_group=str(i // 3),
+                composition="FeO",
+                element="Fe",
+                species="O",
+                parent_id=key,
+                material_id=key,
+                rotation_group=key,
+                reference="clean+O",
+                settings_hash="pbe-450",
+                valid=True,
+                dft_ev=[0, 0.005, 0.1][i % 3],
+                converged=True,
+            )
+        )
+    return dict(
+        operation="predict_grouped_v1",
+        artifact=receipt["artifact"],
+        expected_sha256=receipt["artifact_sha256"],
+        feature_matrix=m,
+        screen=dict(rows=rows, k=1, degeneracy_ev=0.01, validity_rule="intact"),
+    )
+
+
+def test_screen_chain(call):
+    req = screening_request(call)
+    result = call(req)["receipt"]
+    assert len(result["screens"]) == 2
+    assert result["observed_strata"][0]["mean_width"] == pytest.approx(
+        2 * result["calibration"]["radius"]
+    )
+    req.pop("feature_matrix")
+    req["feature_matrices"] = [matrix(10, 3), matrix(13, 3)]
+    assert call(req)["receipt"]["predictions"] == result["predictions"]
+    duplicate = deepcopy(req)
+    duplicate["feature_matrices"][1] = matrix(10, 3)
+    assert call(duplicate)["status"] == "BLOCK"
+    blocked = deepcopy(req)
+    blocked["feature_matrices"][1]["ml_export"]["status"] = "blocked"
+    assert call(blocked)["status"] == "BLOCK"
+    for screen in result["screens"]:
+        assert len(screen["target_ids"]) == 2
+        assert screen["top_k_recall"] == 1
+        assert screen["false_elimination_rate"] == 0
+        assert screen["independent_groups"] == 3
+    req["compact"] = True
+    summary = call(req)["receipt"]
+    assert summary["screens"] == result["screens"] and "predictions" not in summary
+    for field, value in [
+        ("parent_id", "s0"),
+        ("task_id", "job99"),
+        ("reference", "other"),
+        ("settings_hash", "other"),
+        ("converged", False),
+    ]:
+        bad = deepcopy(req)
+        bad["screen"]["rows"][0][field] = value
+        assert call(bad)["status"] == "BLOCK"
+
+
+def test_sampled_chain(call):
+    req = screening_request(call)
+    req["feature_matrix"] = matrix(10, 6, 10)
+    plan = req["screen"]
+    plan["draw"] = dict(seed=3, rejected_per_stratum=2)
+    for row in plan["rows"]:
+        row.update(comparison_group="same", valid=None, dft_ev=None)
+    pending = call(req)["receipt"]["screens"][0]
+    assert pending["false_elimination_rate"] is None
+    assert len(pending["draw"]) == 2
+    kept = pending["kept_ids"]
+    for row in plan["rows"]:
+        if row["sample_id"] in kept:
+            row["valid"] = True
+    assert "kept_only_no_rejected_validation" in call(req)["receipt"]["screens"][0]["limitations"]
+    for i, item in enumerate(pending["draw"]):
+        next(r for r in plan["rows"] if r["sample_id"] == item["candidate_id"])["valid"] = bool(i)
+    result = call(req)["receipt"]["screens"][0]
+    missed = (6 - len(kept)) / 2
+    assert result["false_elimination_rate"] == pytest.approx(missed / (len(kept) + missed))
+    assert result["standard_error"] > 0 and result["top_k_recall"] is None
