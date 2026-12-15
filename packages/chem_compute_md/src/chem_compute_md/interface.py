@@ -156,6 +156,7 @@ def analyze_frames(
     edges_nm,
     block_frames,
     orientation=None,
+    species=None,
     rdf_edges_nm=None,
     layer_rdf_edges_nm=None,
     layer_geometry="lateral",
@@ -343,6 +344,30 @@ def analyze_frames(
                 )
             result[label].update(survival_all_origins=survival, occupied_origins=origins)
             result[label]["lateral_msd_nm2"] = msd
+    if species:
+        from chem_compute_md.double_layer import observables
+
+        if stride != 1:
+            raise ValueError("species residence requires stride=1")
+        result.update(
+            observables(
+                species,
+                x,
+                box,
+                t,
+                z,
+                edges,
+                area,
+                normal,
+                carbon,
+                nitrogen,
+                block_frames,
+                sampling_diagnostics,
+                indices,
+                _vectors,
+                _profile,
+            )
+        )
     if orientation:
         a, b = zip(*(indices(pair) for pair in orientation), strict=True)
         v = _vectors(x[:, b] - x[:, a], box)
@@ -598,6 +623,11 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                 }
         extra = {}
         from chem_compute_md.layer_pairs import combine as combine_values
+
+        if "species" in runs[0]:
+            from chem_compute_md.double_layer import ensemble as combine_species
+
+            extra.update(combine_species(runs))
 
         for field in ("layer_CN", "CN"):
             if field in runs[0]:

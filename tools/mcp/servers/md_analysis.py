@@ -81,6 +81,7 @@ def tools() -> list[ToolSpec]:
                     "block_frames": {"type": "integer", "minimum": 1},
                     "surface": indices,
                     "carbon": indices,
+                    "species":{"type":"array","minItems":1,"description":"Full, stride 1. One site per ion or molecule. Optional paired tips give oxygen to H midpoint direction. Also report simultaneous C and N presence per layer.","items":object_schema({"name":{"type":"string"},"sites":indices,"tips":{"type":"array","items":{**indices,"minItems":2,"maxItems":2}}},required=["name","sites"])},
                     "nitrogen": indices,
                     "alignment": indices,
                     "extract": indices,
@@ -249,6 +250,9 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
         for molecule in run.get("molecules",[]):
             for key in ("com_nm","lab_msd_nm2","nonaffine_msd_nm2"):
                 molecule.pop(key,None)
+        for species in run.get("species",[]):
+            for key in ("continuous_survival","block_means_mol_L"):
+                species["profile"].pop(key,None)
         for section,keys in (("aligned",["rmsd_nm"]),("shell",["coordination","joint_counts"]),
                              ("hydrogen_network",["edges_per_frame","largest_component"])):
             for key in keys:

@@ -109,6 +109,7 @@ def test_router(tmp_path):
                     extract=list(range(5)),
                     layer_rdf_edges_nm=[0, 0.35, 0.5],
                     layer_geometry="slab",
+                    species=[dict(name="tracer", sites=[1])],
                     rdf_edges_nm=[0, 0.35, 0.5],
                     alignment=[0, 1, 2],
                     orientation=[[1, 2]],
@@ -118,6 +119,8 @@ def test_router(tmp_path):
                 )
             )
             assert layered["layer_CN"]["coordination"]["mean"] == [[1, 1]]
+            assert layered["joint_exposure"]["mean"] == [1]
+            assert layered["species"][0]["mol_L"]["mean"] == layered["ensemble"]["C"]["mol_L"]
             assert layered["CN"]["coordination"]["mean"] == [1, 1]
             assert len(layered["replicas"][0]["aligned"]["rmsf_nm"]) == 3
             assert layered["orientation_cos_normal"]["replica_sem"] == [0]
