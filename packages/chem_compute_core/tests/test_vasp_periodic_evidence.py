@@ -260,6 +260,52 @@ def test_md_segments_stdio(tmp_path, route):
     assert all("energy_slope_ev_ps" not in s for s in run()["segments"])
 
 
+def test_saddle_path_stdio(tmp_path, route):
+    write_minimal_vasp_input_set(tmp_path)
+    (tmp_path / "INCAR").write_text("IMAGES=1\nIBRION=3\nLCLIMB=T\n")
+    start = "Iteration 1( 1)\naborting loop because EDIFF is reached\n"
+    end = "General timing and accounting informations\n"
+    for name, x, e in [("00", 9.8, -5), ("01", 0, -4), ("02", .2, -4.8)]:
+        d = tmp_path / name
+        write_minimal_vasp_input_set(d)
+        pos = (d / "POSCAR").read_text().replace("Cartesian\n0 0 0", f"Cartesian\n{x} 0 0")
+        for file in ("POSCAR", "CONTCAR"):
+            (d / file).write_text(pos)
+        (d / "OUTCAR").write_text(start + "POSITION TOTAL-FORCE (eV/Angst)\n----------\n"
+            + f"{x} 0 0 0.01 0 0\ntotal drift: 0 0 0\nfree energy TOTEN = {e} eV\n"
+            + "reached required accuracy\n" + end)
+    vib = tmp_path / "01/vib"
+    write_minimal_vasp_input_set(vib)
+    (vib / "INCAR").write_text("IBRION=5\n")
+    mode = start + "1 f/i= 2 THz 66.7 cm-1 8.3 meV\n X Y Z dx dy dz\n0 0 0 -1 0 0\n" + end
+    (vib / "OUTCAR").write_text(mode)
+    def run():
+        return route("vasp_task_family_check", tmp_path, task_family="ci_neb", expected_frequency_modes=1,
+                     saddle_review=dict(min_overlap=.9, force_limit_ev_ang=.03))["details"]["saddle"]
+    result = run()
+    assert result["absolute_overlap"] == pytest.approx(1)
+    assert result["reverse_ev"] == pytest.approx(.8)
+    (tmp_path / "00").rename(tmp_path / "initial")
+    (tmp_path / "02").rename(tmp_path / "final")
+    for name in ("CONTCAR", "OUTCAR", "vib"):
+        (tmp_path / "01" / name).rename(tmp_path / name)
+    (tmp_path / "INCAR").write_text("IBRION=44\nNSW=20\n")
+    dimer = route("vasp_task_family_check", tmp_path, task_family="dimer", expected_frequency_modes=1,
+                  saddle_review=dict(min_overlap=.9, force_limit_ev_ang=.03))
+    assert dimer["details"]["saddle"]["absolute_overlap"] == pytest.approx(1)
+    for name in ("CONTCAR", "OUTCAR", "vib"):
+        (tmp_path / name).rename(tmp_path / "01" / name)
+    (tmp_path / "initial").rename(tmp_path / "00")
+    (tmp_path / "final").rename(tmp_path / "02")
+    (tmp_path / "INCAR").write_text("IMAGES=1\nIBRION=3\nLCLIMB=T\n")
+    (vib / "OUTCAR").write_text(mode.replace("-1 0 0", "0 1 0"))
+    assert "mode_not_aligned" in run()["blockers"]
+    (vib / "OUTCAR").write_text(mode.split(" X Y")[0])
+    assert "frequency_output_incomplete" in run()["blockers"]
+    (tmp_path / "02/OUTCAR").unlink()
+    assert "missing_outcar:02" in run()["blockers"]
+
+
 def test_output_recovery_stdio(tmp_path, route):
     write_minimal_vasp_input_set(tmp_path)
     (tmp_path / "INCAR").write_text("NSW=2\nIBRION=0\nPOTIM=1\nTEBEG=300\n")

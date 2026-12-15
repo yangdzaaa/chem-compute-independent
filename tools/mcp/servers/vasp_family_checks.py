@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+from itertools import pairwise
 from pathlib import Path
 
 from chem_compute_vasp.daily_inputs import check_relax as check_relax
@@ -300,6 +301,15 @@ def vasp_family_result(
         result = TASK_FAMILY_CHECKS[family](workdir, incar, files, diagnosis, mode)
     if requested in {"ci_neb", "cineb"} and incar.get("LCLIMB", "").strip(".").upper() not in {"T", "TRUE"}:
         result["blockers"].append("ci_neb_requires_lclimb")
+    if options and "saddle_review" in options and family in {"neb", "dimer"}:
+        saddle = {"status": "blocked", "blockers": [], "images": [], "can_promote_to_success": False}
+        result["details"]["saddle"] = saddle
+        try:
+            _review_saddle(workdir, family, incar, mode, options, saddle)
+        except (ValueError, OSError, IndexError, KeyError, TypeError, RuntimeError, StopIteration) as exc:
+            saddle["blockers"].append(str(exc) or "incomplete_saddle_evidence")
+            saddle["recovery"] = "Restore the identified image or rerun matching vib at the final saddle geometry."
+        result["blockers"].extend(saddle["blockers"])
     if mode != "preflight" and family in {
         "hybrid", "soc_magnetism", "defect", "phonon", "aimd", "elastic_eos"
     }:
@@ -404,6 +414,116 @@ def parse_incar(path: Path) -> dict[str, str]:
 
 def parse_incar_text(text: str) -> dict[str, str]:
     return incar_values(text)
+
+
+def _review_saddle(root, family, tags, mode, options, report):
+    import numpy as np
+    from ase.geometry import find_mic
+    from ase.io.vasp import read_vasp
+
+    from servers.vasp_campaign_snapshot import read_campaign_outcar_tail
+
+    config = options["saddle_review"]
+    if family == "neb":
+        directories = sorted((p for p in root.iterdir() if p.is_dir() and p.name.isdecimal()),
+                             key=lambda p: int(p.name))
+        if [int(p.name) for p in directories] != list(range(int(tags["IMAGES"]) + 2)):
+            raise ValueError("missing_or_duplicate_image")
+    else:
+        directories = [root / "initial", root, root / "final"]
+    geometries = []
+    energies = []
+    for i, directory in enumerate(directories):
+        label = directory.name
+        internal = 0 < i < len(directories) - 1
+        filename = "CONTCAR" if internal and mode != "preflight" else "POSCAR"
+        if not (directory / filename).is_file():
+            raise ValueError("missing_" + filename.lower() + ":" + label)
+        atoms = read_vasp(directory / filename)
+        if geometries and (not np.array_equal(atoms.numbers, geometries[0].numbers)
+                           or not np.allclose(atoms.cell, geometries[0].cell, atol=1e-6, rtol=0)):
+            raise ValueError("cell_or_index_mapping_mismatch:" + label)
+        geometries.append(atoms)
+        row = dict(image=label, geometry=filename)
+        report["images"].append(row)
+        if mode == "preflight":
+            continue
+        for key in ("KPOINTS", "POTCAR"):
+            local = directory / key
+            if local.exists() and local.read_bytes() != (root / key).read_bytes():
+                raise ValueError("path_reference_mismatch:" + label)
+        out = directory / "OUTCAR"
+        if not out.is_file():
+            raise ValueError("missing_outcar:" + label)
+        summary = stream_outcar_summary(out)
+        tail = read_campaign_outcar_tail(out, 2_000_000)
+        cycle = re.split(r"(?im)^\s*vasp\.\d|Iteration\s+\d+\(\s*1\)", tail)[-1]
+        if not re.search(r"general timing and accounting informations|voluntary context switches", cycle, re.I):
+            raise ValueError("truncated_outcar:" + label)
+        if (not summary["electronic_cycles"]["all_cycles_converged"] or summary["error_markers"]
+                or summary["total_energy_ev"] is None or "TOTEN" not in cycle
+                or (internal and "reached required accuracy" not in cycle.lower())):
+            raise ValueError("image_convergence_unverified:" + label)
+        energies.append(summary["total_energy_ev"])
+        row.update(energy_ev=energies[-1], outcar_sha256=summary["source_sha256"],
+                   max_force_ev_ang=summary["max_force_ev_per_ang"])
+    steps = [find_mic(b.positions - a.positions, a.cell)[0]
+             for a, b in pairwise(geometries)]
+    report.update(step_norms_ang=[float(np.linalg.norm(s)) for s in steps],
+                  mapping="same_species_order_minimum_image", energy_reference="initial_TOTEN_eV")
+    if not all(0 < n < math.inf for n in report["step_norms_ang"]):
+        raise ValueError("zero_or_invalid_path_step")
+    if mode == "preflight":
+        report["status"] = "geometry_review"
+        return
+    peak = int(np.argmax(energies))
+    if peak in (0, len(energies)-1) or energies.count(energies[peak]) != 1:
+        raise ValueError("unique_internal_saddle_required")
+    report.update(transition_image=directories[peak].name, forward_ev=energies[peak]-energies[0],
+                  reverse_ev=energies[peak]-energies[-1], reaction_ev=energies[-1]-energies[0])
+    force = report["images"][peak]["max_force_ev_ang"]
+    if force is None or force > config["force_limit_ev_ang"]:
+        raise ValueError("saddle_force_unverified_or_excessive")
+    vib = directories[peak] / "vib"
+    if not (vib / "OUTCAR").is_file():
+        raise ValueError("missing_frequency_outcar")
+    if parse_incar(vib / "INCAR").get("IBRION") not in {"5", "6", "7", "8"}:
+        raise ValueError("saddle_frequency_method_missing")
+    freq = stream_outcar_summary(vib / "OUTCAR")
+    if not freq["completed"] or freq["error_markers"] or not freq["electronic_cycles"]["all_cycles_converged"]:
+        raise ValueError("frequency_output_incomplete")
+    if (freq["frequency_imaginary_mode_count"] != 1
+            or freq["frequency_mode_count"] != options.get("expected_frequency_modes")):
+        raise ValueError("single_imaginary_and_complete_modes_required")
+    ts = geometries[peak]
+    v = read_vasp(vib / "POSCAR")
+    if (not np.array_equal(v.numbers, ts.numbers) or not np.allclose(v.cell, ts.cell, atol=1e-6, rtol=0)
+            or np.max(find_mic(v.positions-ts.positions, ts.cell)[1]) > 1e-5
+            or any((vib / name).read_bytes() != (root / name).read_bytes() for name in ("KPOINTS", "POTCAR"))):
+        raise ValueError("saddle_frequency_reference_mismatch")
+    with (vib / "OUTCAR").open(errors="replace") as lines:
+        for line in lines:
+            if re.search(r"\bf/i\s*=", line):
+                if next(lines).split()[-3:] != ["dx", "dy", "dz"]:
+                    raise ValueError("mode_vector_header_missing")
+                values = np.array([next(lines).split() for _ in ts], dtype=float)
+                break
+        else:
+            raise ValueError("mode_vector_missing")
+    if (values.shape != (len(ts), 6) or not np.isfinite(values).all()
+            or np.max(find_mic(values[:, :3]-ts.positions, ts.cell)[1]) > 1e-4):
+        raise ValueError("mode_coordinates_mismatch")
+    tangent = steps[peak-1] + steps[peak]
+    vector = values[:, 3:]
+    norm = np.linalg.norm(vector) * np.linalg.norm(tangent)
+    if not 0 < norm < math.inf:
+        raise ValueError("undefined_tangent_or_mode")
+    overlap = float(abs(np.sum(vector*tangent))/norm)
+    report.update(absolute_overlap=overlap, projection="cartesian_central_secant",
+                  frequency_sha256=freq["source_sha256"], thresholds=config)
+    if overlap < config["min_overlap"]:
+        raise ValueError("mode_not_aligned")
+    report["status"] = "review"
 
 
 def check_neb(

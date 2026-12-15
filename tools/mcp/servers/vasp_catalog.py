@@ -329,6 +329,15 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                     "workdir": {"type": "string"},
                     "task_family": {"type": "string"},
                     "mode": {"type": "string"},
+                    "saddle_review": {
+                        "type": "object", "additionalProperties": False,
+                        "description": "Indexed Cartesian path and vib/OUTCAR at the saddle. Dimer uses initial/ and final/ endpoints. Same atom order required.",
+                        "properties": {
+                            "min_overlap": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
+                            "force_limit_ev_ang": {"type": "number", "exclusiveMinimum": 0},
+                        },
+                        "required": ["min_overlap", "force_limit_ev_ang"],
+                    },
                     "formation": {
                         "type": "object", "additionalProperties": False,
                         "description": "Static defect and pristine subdirectory, same cell and settings. E_F relative to VBM. Corrections in eV.",
