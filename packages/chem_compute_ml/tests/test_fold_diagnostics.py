@@ -69,12 +69,13 @@ def test_label_copy_and_small_groups():
     assert not r["generalization_verified"]
 
 
-def test_parent_holdout():
+@pytest.mark.parametrize("field", ["parent_id", "material_id"])
+def test_parent_holdout(field):
     import hashlib
 
     d = data()
     d.pop("folds")
-    d["leave_out_by"] = "parent_id"
+    d["leave_out_by"] = field
     for row in d["rows"]:
         row.update(
             rotation_group=row["parent_id"],
@@ -82,6 +83,7 @@ def test_parent_holdout():
         )
     r = grouped_regression(d)
     assert len(r["folds"]) == 12
+    assert r["fold_comparison"]["folds"] == 12
     assert all(f["support"] == "insufficient_support" for f in r["folds"])
     d["rows"][2]["rotation_group"] = "0"
     with pytest.raises(ValueError, match="rotation_group"):

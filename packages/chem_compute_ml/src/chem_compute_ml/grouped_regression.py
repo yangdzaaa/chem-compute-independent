@@ -56,7 +56,7 @@ class GroupedRegression(_Record):
     candidates: list[Candidate] = Field(default_factory=list)
     seed: int = Field(ge=0, le=4294967295)
     folds: int | None = Field(default=None, ge=2)
-    leave_out_by: Literal["element", "material_class", "parent_id"] | None = None
+    leave_out_by: Literal["element", "material_class", "parent_id", "material_id"] | None = None
     trees: int = Field(default=64, ge=2, le=256)
     coverage: float | None = Field(default=None, gt=0, lt=1)
     verify_reload: bool = False
@@ -188,9 +188,9 @@ def _cv_splits(batch, rows, groups):
         raise ValueError(
             f"folds={batch.folds} conflicts with {len(counts)} distinct training {batch.leave_out_by} categories"
         )
-    if batch.leave_out_by == "parent_id":
+    if batch.leave_out_by in ("parent_id", "material_id"):
         if len(counts) < 3:
-            raise ValueError("insufficient independent parents for leave-one-parent-out")
+            raise ValueError("insufficient independent groups for " + batch.leave_out_by)
         return LeaveOneGroupOut().split(rows, groups=categories)
     for category, ids in counts.items():
         if len(ids) < 2:
@@ -281,6 +281,8 @@ def grouped_regression(raw, *, matrix_spec=None):
 
         selected = list(range(len(names)))
         if batch.select_k:
+            if len(train) < 2 or not np.ptp(y[train]):
+                raise ValueError("insufficient_training_variation_for_selection")
             scores = np.abs(r_regression(x[train], y[train]))
             selected = np.argsort(-scores, kind="stable")[: batch.select_k].tolist()
         model.fit(x[train][:, selected], y[train])
@@ -407,6 +409,14 @@ def grouped_regression(raw, *, matrix_spec=None):
                     positive_folds=sum(v > 0 for v in vals),
                 )
             result["importance"].append(report)
+    deltas = [f["mae"] - f["baseline"]["mae"] for f in folds]
+    result["fold_comparison"] = dict(
+        mean_mae_delta=float(np.mean(deltas)),
+        fold_sd=float(np.std(deltas, ddof=1)),
+        improved_folds=sum(d < 0 for d in deltas),
+        folds=len(folds),
+        scope="Equal fold weight. Negative model minus median MAE favors model. Overlapping training sets preclude independent uncertainty estimates.",
+    )
     if independent:
         held = [(g, r) for g, r in zip(ids, batch.rows, strict=True) if r.split != "train"]
         predictions = predict(np.arange(len(rows)), [r for _, r in held])

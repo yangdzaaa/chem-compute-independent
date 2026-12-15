@@ -193,6 +193,9 @@ def test_adsorption_study(tmp_path, monkeypatch):
     assert receipt["matrix"]["study_scope"]["parent_verified"] is False
     assert receipt["metrics"]["mae"] == receipt["baseline"]["mae"] == 1
     study = data["adsorption_study"]
+    study["summary"]["ml_blockers"] = ["missing_evidence"]
+    assert "blocked_or_invalid" in route(tmp_path, monkeypatch, data)["result"]["message"]
+    study["summary"]["ml_blockers"] = []
     study["observations"][0]["terms_ev"][0] += 1
     assert "adsorption_evidence_mismatch" in route(tmp_path, monkeypatch, data)["result"]["message"]
     study["ml_handoff"]["blockers"].append("mixed_reference")
@@ -226,6 +229,12 @@ def test_electronic_dataset(tmp_path, monkeypatch):
     for req in (data, replay):
         assert "unmapped_basin" in run(req)["message"]
     dataset["missing_reasons"][0][6] = None
+    units = dataset["feature_units"]
+    col = dataset["feature_columns"][0]
+    old = units[col]
+    units[col] = "wrong"
+    assert "unit_mismatch" in run(data)["message"]
+    units[col] = old
     dataset["sample_metadata"]["1"]["parent_id"] = "different"
     assert "parent" in run(data)["message"]
 

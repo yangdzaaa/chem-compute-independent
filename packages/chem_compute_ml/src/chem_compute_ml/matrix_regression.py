@@ -81,7 +81,7 @@ class MatrixRegression(_Record):
     seed: int
     trees: int = 64
     folds: int | None = None
-    leave_out_by: Literal["element", "material_class", "parent_id"] | None = None
+    leave_out_by: Literal["element", "material_class", "parent_id", "material_id"] | None = None
     coverage: float | None = None
 
 
@@ -360,6 +360,43 @@ def electronic_features(matrix, data):
     cols = data["feature_columns"]
     units = data["feature_units"]
     dos = matrix.ml_export["feature_columns"]
+    if any(
+        data["feature_source"].get(c) != "dos"
+        or units.get(c) != matrix.ml_export["feature_units"][c]
+        for c in dos
+    ):
+        raise ValueError("dataset_dos_source_or_unit_mismatch")
+    if any(
+        data["feature_source"].get(c)
+        not in {
+            "bands",
+            "occupied",
+            "locpot",
+            "bader",
+            "ddec",
+            "moments",
+            "elf",
+            "chgdiff",
+            "coop",
+            "cohp",
+        }
+        or c.casefold()
+        in {
+            "label",
+            "target",
+            "delta_e_ev",
+            "energy_ev",
+            "terms_ev",
+            "total_ev",
+            "task_id",
+            "sample_id",
+            "parent_id",
+            "material_id",
+            "rotation_group",
+        }
+        for c in cols[len(dos) :]
+    ):
+        raise ValueError("undeclared_or_leaking_descriptor")
     if len(set(cols)) != len(cols) or set(cols) != set(units) or cols[: len(dos)] != dos:
         raise ValueError("dataset_columns_mismatch")
     for k, reasons in zip(matrix.samples, data["missing_reasons"], strict=True):
@@ -437,6 +474,9 @@ def _study_request(raw):
     content = study["observations_csv"]
     if (
         study["summary"]["blockers"]
+        or study["summary"].get("ml_blockers")
+        or study.get("convention")
+        != "Vasprun.final_energy: adsorbed - clean - one isolated adsorbate (eV/cell)"
         or handoff["blockers"]
         or not study["associations"]
         or hashlib.sha256(content.encode()).hexdigest() != study["sha256"]
@@ -465,6 +505,7 @@ def _study_request(raw):
     )
     labels = {r["sample_id"]: r for r in request.setdefault("labels", handoff["labels"])}
     cleaned = {}
+    references = {}
     for line, obs, label in zip(
         csv.DictReader(io.StringIO(content)), study["observations"], handoff["labels"], strict=True
     ):
@@ -472,8 +513,19 @@ def _study_request(raw):
         supplied = labels[key]
         ads, clean, gas = obs["terms_ev"]
         sha = obs["clean"]["source_sha256"]
+        metadata = request["dataset"]["sample_metadata"][key] if request.get("dataset") else {}
         if (
             obs["reason"]
+            or any(
+                metadata[k] != obs.get(k)
+                for k in ("parent_id", "species", "site_label", "substrate_id", "task_id")
+                if k in metadata
+            )
+            or references.setdefault(sha, clean) != clean
+            or references.setdefault(ref, gas) != gas
+            or len({sha.lower(), ref, obs["source_sha256"].lower()}) != 3
+            or line["configuration_id"] != obs["configuration_id"]
+            or line["substrate_id"] != obs["substrate_id"]
             or line["reason"]
             or obs["coverage_ml"] != stratum["coverage_ml"]
             or float(line["coverage_ml"]) != obs["coverage_ml"]
@@ -514,6 +566,8 @@ def convert(raw):
         base = {k: v for k, v in raw.items() if k != "additional_batches"}
         batch, info = convert(base)
         info["batch_hashes"] = [info["matrix_sha256"]]
+        if "study_scope" in info:
+            info["study_batches"] = [info.pop("study_scope")]
         for extra in raw["additional_batches"]:
             if (
                 not isinstance(extra, dict)
@@ -529,6 +583,8 @@ def convert(raw):
                 raise ValueError("incompatible_matrix_batch")
             batch["rows"].extend(next_batch["rows"])
             info["batch_hashes"].append(next_info["matrix_sha256"])
+            if "study_scope" in next_info:
+                info["study_batches"].append(next_info["study_scope"])
             info["trainable_samples"].extend(next_info["trainable_samples"])
             info["provenance"].extend(next_info["provenance"])
         info["matrix_sha256"] = digest(info["batch_hashes"])
