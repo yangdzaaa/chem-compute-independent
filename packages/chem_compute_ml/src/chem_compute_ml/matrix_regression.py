@@ -85,6 +85,12 @@ class MatrixRegression(_Record):
     coverage: float | None = None
 
 
+class StudyRegression(MatrixRegression):
+    adsorption_study: dict
+    labels: list[MatrixLabel] | None = None
+    target: Column | None = None
+
+
 def digest(data):
     return hashlib.sha256(json.dumps(data, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
@@ -422,6 +428,87 @@ def electronic_features(matrix, data):
     )
 
 
+def _study_request(raw):
+    from math import fsum, isclose
+
+    request = dict(raw)
+    study = request.pop("adsorption_study")
+    handoff = study["ml_handoff"]
+    content = study["observations_csv"]
+    if (
+        study["summary"]["blockers"]
+        or handoff["blockers"]
+        or not study["associations"]
+        or hashlib.sha256(content.encode()).hexdigest() != study["sha256"]
+    ):
+        raise ValueError("blocked_or_invalid_adsorption_study")
+    target = request.setdefault("target", handoff["target"])
+    if target != handoff["target"] or target != dict(
+        name="delta_e_ev", unit="eV/cell", source="vasp.final_energy.v1"
+    ):
+        raise ValueError("adsorption_target_mismatch")
+    stratum = study["associations"][0]["stratum"]
+    if any(a["stratum"] != stratum for a in study["associations"]):
+        raise ValueError("mixed_adsorption_strata")
+    ref = stratum["isolated_sha256"]
+    method = request["feature_matrix"]["provenance"][0]["method"]
+    settings = digest(
+        [
+            method,
+            [
+                ref,
+                stratum["site"],
+                stratum["coverage_ml"],
+                json.dumps(stratum["corrections"], sort_keys=True),
+            ],
+        ]
+    )
+    labels = {r["sample_id"]: r for r in request.setdefault("labels", handoff["labels"])}
+    cleaned = {}
+    for line, obs, label in zip(
+        csv.DictReader(io.StringIO(content)), study["observations"], handoff["labels"], strict=True
+    ):
+        key = obs["sample_id"]
+        supplied = labels[key]
+        ads, clean, gas = obs["terms_ev"]
+        sha = obs["clean"]["source_sha256"]
+        if (
+            obs["reason"]
+            or line["reason"]
+            or obs["coverage_ml"] != stratum["coverage_ml"]
+            or float(line["coverage_ml"]) != obs["coverage_ml"]
+            or obs["site_label"] != stratum["site"]
+            or line["site_label"] != obs["site_label"]
+            or obs["isolated"]["source_sha256"].lower() != ref
+            or line["isolated_sha256"].lower() != ref
+            or label["reference"] != "isolated:" + ref
+            or label["settings_hash"] != settings
+            or line["clean_sha256"] != sha
+            or cleaned.setdefault(sha.lower(), obs["parent_id"]) != obs["parent_id"]
+            or any(
+                obs[k] != label[k] or line[k] != obs[k]
+                for k in (
+                    "sample_id",
+                    "task_id",
+                    "source_sha256",
+                    "material_id",
+                    "parent_id",
+                    "rotation_group",
+                )
+            )
+            or any(supplied[k] != v for k, v in label.items())
+            or not isclose(fsum([ads, -clean, -gas]), label["label"], abs_tol=1e-9, rel_tol=0)
+            or float(line["delta_e_ev"]) != obs["delta_e_ev"]
+            or obs["delta_e_ev"] != label["label"]
+        ):
+            raise ValueError("adsorption_evidence_mismatch:" + key)
+    if len(labels) != len(handoff["labels"]) or set(labels) != {
+        o["sample_id"] for o in study["observations"]
+    }:
+        raise ValueError("adsorption_sample_mismatch")
+    return request
+
+
 def convert(raw):
     if raw.get("additional_batches"):
         base = {k: v for k, v in raw.items() if k != "additional_batches"}
@@ -430,11 +517,14 @@ def convert(raw):
         for extra in raw["additional_batches"]:
             if (
                 not isinstance(extra, dict)
-                or not {"feature_matrix", "labels"} <= extra.keys()
-                or extra.keys() - {"feature_matrix", "labels", "dataset"}
+                or "feature_matrix" not in extra
+                or ("adsorption_study" in extra) != ("adsorption_study" in base)
+                or not ("labels" in extra or "adsorption_study" in extra)
+                or extra.keys() - {"feature_matrix", "labels", "dataset", "adsorption_study"}
             ):
                 raise ValueError("invalid_matrix_batch")
-            next_batch, next_info = convert({**base, "dataset": None, **extra})
+            options = {k: v for k, v in base.items() if k not in ("labels", "dataset")}
+            next_batch, next_info = convert({**options, **extra})
             if info["spec"] != next_info["spec"]:
                 raise ValueError("incompatible_matrix_batch")
             batch["rows"].extend(next_batch["rows"])
@@ -447,6 +537,15 @@ def convert(raw):
         )
         info["duplicate_feature_values"] = len({tuple(r["values"]) for r in batch["rows"]}) != len(
             batch["rows"]
+        )
+        return batch, info
+    if "adsorption_study" in raw:
+        study = raw["adsorption_study"]
+        batch, info = convert(_study_request(raw))
+        info["study_scope"] = dict(
+            sha256=study["sha256"],
+            parent_verified=all(o.get("parent_verified") is True for o in study["observations"]),
+            scientifically_qualified=False,
         )
         return batch, info
     request = MatrixRegression.model_validate(raw)

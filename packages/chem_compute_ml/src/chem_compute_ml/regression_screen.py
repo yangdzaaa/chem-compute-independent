@@ -52,7 +52,11 @@ def evaluate_screen(request, predictions, provenance):
     artifact = request.artifact
     if (
         not artifact.get("label_context")
-        or artifact["target"]["unit"] != "eV"
+        or (
+            artifact["target"]["unit"] != "eV"
+            and artifact["target"]
+            != dict(name="delta_e_ev", unit="eV/cell", source="vasp.final_energy.v1")
+        )
         or not artifact.get("identity_bound")
         or not provenance
     ):

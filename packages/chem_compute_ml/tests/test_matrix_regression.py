@@ -182,6 +182,23 @@ def test_upstream_evidence_required_on_both_routes(tmp_path, monkeypatch):
             assert not (response.get("result") or {}).get("training_executed")
 
 
+def test_adsorption_study(tmp_path, monkeypatch):
+    import json
+
+    data = json.loads((Path(__file__).parent / "fixtures/adsorption_24924209.json").read_text())
+    data.update(
+        operation="matrix_regression_v1", seed=7, trees=6, folds=2, select_k=2, export_model=True
+    )
+    receipt = route(tmp_path, monkeypatch, data)["result"]["receipt"]
+    assert receipt["matrix"]["study_scope"]["parent_verified"] is False
+    assert receipt["metrics"]["mae"] == receipt["baseline"]["mae"] == 1
+    study = data["adsorption_study"]
+    study["observations"][0]["terms_ev"][0] += 1
+    assert "adsorption_evidence_mismatch" in route(tmp_path, monkeypatch, data)["result"]["message"]
+    study["ml_handoff"]["blockers"].append("mixed_reference")
+    assert "blocked_or_invalid" in route(tmp_path, monkeypatch, data)["result"]["message"]
+
+
 def test_electronic_dataset(tmp_path, monkeypatch):
     import json
 
