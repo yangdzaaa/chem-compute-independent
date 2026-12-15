@@ -271,6 +271,30 @@ def vasp_family_result(
         result = TASK_FAMILY_CHECKS[family](workdir, incar, files, diagnosis, mode)
     if requested in {"ci_neb", "cineb"} and incar.get("LCLIMB", "").strip(".").upper() not in {"T", "TRUE"}:
         result["blockers"].append("ci_neb_requires_lclimb")
+    if mode != "preflight" and family in {
+        "hybrid", "soc_magnetism", "defect", "phonon", "aimd", "elastic_eos"
+    }:
+        out = workdir / "OUTCAR"
+        summary = stream_outcar_summary(out) if out.is_file() else {}
+        details = result["details"]
+        details["electronic_cycles"] = summary.get("electronic_cycles")
+        details["energy_ev"] = summary.get("total_energy_ev")
+        if not summary.get("completed") or summary.get("error_markers") or summary.get("nelm_reached"):
+            result["blockers"].append("execution_evidence_incomplete")
+        elif not summary["electronic_cycles"]["all_cycles_converged"]:
+            result["blockers"].append("electronic_cycles_unverified")
+        if family == "aimd":
+            from servers.vasp_output_routes import parse_aimd_result
+
+            trajectory = parse_aimd_result(workdir)
+            details["trajectory"] = trajectory
+            if trajectory["oszicar_steps"] != int_or_none(incar.get("NSW")) or trajectory["temperature_last"] is None:
+                result["blockers"].append("aimd_energy_or_temperature_steps_incomplete")
+        if family == "phonon" and incar.get("IBRION") in {"5", "6", "7", "8"}:
+            details["mode_count"] = summary.get("frequency_mode_count", 0)
+            details["imaginary_count"] = summary.get("frequency_imaginary_mode_count", 0)
+            if not details["mode_count"]:
+                result["blockers"].append("phonon_modes_missing")
     effective_profile = normalize_profile(profile or family)
     require_runbook_profile = False
     profile_summary = (
@@ -734,6 +758,10 @@ def method_evidence(
     if not summary.get("completed") or summary.get("error_markers") or summary.get("nelm_reached"):
         blockers.append("method_outcar_incomplete_or_failed")
         return result
+    if family not in {"gw", "bse", "wannier90", "optics"}:
+        details["electronic_cycles"] = summary["electronic_cycles"]
+        if not summary["electronic_cycles"]["all_cycles_converged"]:
+            blockers.append("electronic_cycles_unverified")
     if family in {"cell_relax", "dimer"}:
         if not summary.get("reached_required_accuracy") or "CONTCAR" not in files or not files["CONTCAR"].stat().st_size:
             blockers.append("optimization_accuracy_or_final_structure_missing")

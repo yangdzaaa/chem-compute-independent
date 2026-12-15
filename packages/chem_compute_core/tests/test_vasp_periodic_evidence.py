@@ -33,6 +33,7 @@ def test_ts_handoff(tmp_path):
     write_minimal_vasp_input_set(tmp_path)
     (tmp_path / "INCAR").write_text("ENCUT=400\nEDIFF=1E-5\nIBRION=5\nNSW=1\n")
     (tmp_path / "OUTCAR").write_text(
+        "Iteration 1( 1)\naborting loop because EDIFF is reached\n"
         "1 f/i= 2 THz 66.7 cm-1 8.3 meV\n2 f = 3 THz 100 cm-1 12.4 meV\n"
         "General timing and accounting informations for this job:\n"
     )
@@ -42,6 +43,26 @@ def test_ts_handoff(tmp_path):
     assert result["details"]["thermochemistry"]["excluded_imaginary_mode_indices"] == [1]
     assert "unexpected_imaginary_mode_count" in check(tmp_path, "frequency", **options)["blockers"]
     assert check(tmp_path, "ts_frequency", expected_frequency_modes=1)["blockers"]
+    out = tmp_path / "OUTCAR"
+    out.write_text(out.read_text().replace("EDIFF is reached", "unknown reason"))
+    assert "electronic_cycles_unverified" in check(tmp_path, "ts_frequency", **options)["blockers"]
+
+
+@pytest.mark.parametrize("family", ["soc_magnetism", "phonon", "hybrid", "defect", "elastic_eos", "aimd"])
+def test_empty_artifacts_do_not_prove_execution(tmp_path, family):
+    write_minimal_vasp_input_set(tmp_path)
+    for name in ("OUTCAR", "vasprun.xml", "OSZICAR"):
+        (tmp_path / name).touch()
+    assert "execution_evidence_incomplete" in check(tmp_path, family)["blockers"]
+
+
+def test_explicit_water_candidate(tmp_path):
+    write_minimal_vasp_input_set(tmp_path)
+    assert "no_water_geometry_candidates" in check(tmp_path, "explicit_water", mode="preflight")["blockers"]
+    poscar = tmp_path / "POSCAR"
+    poscar.write_text(poscar.read_text().replace("H\n1\n", "O H\n1 2\n") + "\n0.96 0 0\n0 0.96 0\n")
+    water = check(tmp_path, "explicit_water", mode="preflight")
+    assert water["details"]["water_candidate_oxygen_indices_1based"] == [1]
 
 
 def test_ci_neb_and_aimd(tmp_path):

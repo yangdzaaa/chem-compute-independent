@@ -237,6 +237,7 @@ def outcar_collector(
     loop_counts = {"LOOP": 0, "LOOP+": 0}
     loop_totals = {"LOOP": 0.0, "LOOP+": 0.0}
     frequency_modes: dict[int, float] = {}
+    cycles = ElectronicCycleTracker()
     tail = ""
     temperatures = 0
     mask = None
@@ -267,6 +268,7 @@ def outcar_collector(
         if summary["version_line"] is None:
             summary["version_line"] = first_matching_line(text, "vasp.")
         for line in text.splitlines():
+            cycles.consume_line(line)
             forces.consume_line(line)
             if relaxation is not None:
                 relaxation.consume_line(line, forces)
@@ -360,6 +362,7 @@ def outcar_collector(
         frequencies = [frequency_modes[index] for index in sorted(frequency_modes)]
         imaginary = [value for value in frequencies if value < 0]
         summary["frequency_mode_count"] = len(frequencies)
+        summary["electronic_cycles"] = cycles.result()
         summary["frequency_imaginary_mode_count"] = len(imaginary)
         summary["frequency_imaginary_modes_cm1"] = imaginary[:20]
         return summary
