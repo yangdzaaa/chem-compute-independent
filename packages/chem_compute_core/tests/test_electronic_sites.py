@@ -2,6 +2,38 @@ import pytest
 from _mcp_router_helpers import load_mcp_module
 
 
+@pytest.mark.parametrize("kind", ["cohp", "coop"])
+def test_integrals(tmp_path, kind):
+    d = load_mcp_module("servers.electronic_dataset")
+    (tmp_path / "lobsterout").write_text(
+        "finished successfully\nTotal spilling: 1 %\nTotal spilling: 2 %\n"
+    )
+    (tmp_path / (kind.upper() + "CAR.lobster")).write_text(
+        "title\n2 2 3 -1 1 4\naverage\nNo.1:Fe1->O2(2.0)\n-1 0 0 -2 0 0 0 2 0\n0 0 0 0 -1 0 0 2 2\n1 0 0 2 0 0 0 2 4\n"
+    )
+    (tmp_path / ("I" + kind.upper() + "LIST.lobster")).write_text(
+        "label atom1 atom2 distance translation value\n1 Fe1 O2 2.0 0 0 0 -1\nlabel atom1 atom2 distance translation value\n1 Fe1 O2 2.0 0 0 0 2\n"
+    )
+    src = dict(
+        symbols=["Fe", "O"],
+        fractional=[[0, 0, 0], [0, 0, 0.5]],
+        lattice_angstrom=[[4, 0, 0], [0, 4, 0], [0, 0, 4]],
+        method={"ISPIN": 2},
+        fermi_ev=4,
+    )
+    spec = dict(
+        bond_label="1", bond_window_ev=[-1, 1], max_spilling_percent=3, integral_tolerance=0.01
+    )
+    values, info = d.bond(tmp_path, src, spec, {"metal": [1]}, kind)
+    assert info["integrals"]["up"]["bonding"] == 1
+    assert info["integrals"]["down"]["raw"] == 4
+    assert info["integrals"]["down"]["bonding"] == (4 if kind == "coop" else 0)
+    assert values[kind + "_window.up"] == 0
+    spec["max_spilling_percent"] = 1
+    with pytest.raises(ValueError, match="projection_insufficient"):
+        d.bond(tmp_path, src, spec, {"metal": [1]}, kind)
+
+
 def test_alignment():
     d = load_mcp_module("servers.electronic_dataset")
     bands = dict(

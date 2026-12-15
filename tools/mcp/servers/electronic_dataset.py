@@ -6,7 +6,7 @@ import io
 import json
 import math
 from functools import lru_cache
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 from chem_compute_vasp.electronic_descriptors import dos_batch, field_observation
 
@@ -158,6 +158,36 @@ def moments(path, source):
     return values
 
 
+def integrate_bond(energy, channel, window, kind):
+    import numpy as np
+    from scipy.integrate import trapezoid
+
+    lo, hi = window
+    grid = np.asarray(energy)
+    if not grid[0] <= lo < hi <= grid[-1]:
+        raise ValueError("bond_window_outside_grid")
+    knots = np.r_[lo, grid[(grid > lo) & (grid < hi)], hi]
+    raw = np.interp(knots, grid, channel["raw"])
+    # Split linear segments at sign changes before integrating their positive parts.
+    idx = np.flatnonzero(raw[:-1] * raw[1:] < 0)
+    zeros = knots[idx] - raw[idx] * np.diff(knots)[idx] / np.diff(raw)[idx]
+    x = np.sort(np.r_[knots, zeros])
+    y = np.interp(x, knots, raw)
+    signed = -y if kind == "cohp" else y
+    integral = float(trapezoid(y, x))
+    delta = float(np.diff(np.interp(window, grid, channel["integrated_raw"]))[0])
+    return dict(
+        raw=integral,
+        bonding=float(trapezoid(np.maximum(signed, 0), x)),
+        antibonding=float(trapezoid(np.minimum(signed, 0), x)),
+        cumulative_delta=delta,
+        residual=integral - delta,
+        list_residual=float(
+            np.interp(0, grid, channel["integrated_raw"]) - channel["list_value_raw"]
+        ),
+    )
+
+
 def bond(directory, source, spec, sites, kind="cohp"):
     import re
 
@@ -169,8 +199,15 @@ def bond(directory, source, spec, sites, kind="cohp"):
     quality = parse_lobster_output(directory / "lobsterout")
     if not quality["finished"] or not quality["spilling_by_occurrence_percent"]:
         raise ValueError("lobster_quality_missing")
+    spilling = quality["spilling_by_occurrence_percent"]
+    if any(v < 0 or not math.isfinite(v) for v in spilling):
+        raise ValueError("invalid_projection_spilling")
+    if "max_spilling_percent" in spec and max(spilling) > spec["max_spilling_percent"]:
+        raise ValueError("projection_insufficient")
     label = spec["bond_label"]
     result = parse_lobster_cohp(directory, label, kind)
+    if "fermi_ev" in source and abs(result["fermi_ev"] - source["fermi_ev"]) > 1e-3:
+        raise ValueError("lobster_fermi_mismatch")
     if result["spin_polarized"] != (source["method"]["ISPIN"] == 2):
         raise ValueError("bond_spin_mismatch")
     record = result["list_record"]
@@ -199,10 +236,21 @@ def bond(directory, source, spec, sites, kind="cohp"):
     if not energies[0] <= 0 <= energies[-1] or not (np.diff(energies) > 0).all():
         raise ValueError("lobster_relative_grid_required")
     values = {}
+    integrals = {}
     for channel, data in result["channels"].items():
         spin = channel if result["spin_polarized"] else "unpolarized"
         values["i" + kind + "." + spin] = data["list_value_raw"]
         values[kind + "_at_ef." + spin] = float(np.interp(0, energies, data["raw"]))
+        if "bond_window_ev" in spec:
+            check = integrate_bond(energies, data, spec["bond_window_ev"], kind)
+            integrals[spin] = check
+            if (
+                "integral_tolerance" in spec
+                and max(abs(check["residual"]), abs(check["list_residual"]))
+                > spec["integral_tolerance"]
+            ):
+                raise ValueError("integral_mismatch:" + spin)
+            values[kind + "_window." + spin] = check["raw"]
     return values, {
         "label": label,
         "sites": matched,
@@ -211,6 +259,11 @@ def bond(directory, source, spec, sites, kind="cohp"):
         "translation": record["translation"],
         "spilling_percent": quality["spilling_by_occurrence_percent"],
         "reference": "LOBSTER Fermi",
+        "fermi_ev": result["fermi_ev"],
+        "integrals": integrals,
+        "orbital_pairs": result["orbital_pairs"],
+        "window_ev": spec.get("bond_window_ev"),
+        "bonding_convention": result["convention"],
         "sign": "raw",
     }
 
@@ -363,6 +416,15 @@ def material_dataset(root, batch, config, *, cache=None):
                 register("cohp_at_ef." + spin, "cohp", "eV/eV")
                 register("icohp." + spin, "cohp", "eV")
     rows = []
+    if "integral_tolerance" in config and "bond_window_ev" not in config:
+        raise ValueError("bond_window_required")
+    if "bond_window_ev" in config:
+        for kind in ("cohp", "coop"):
+            for spin in ("up", "down", "unpolarized"):
+                if "i" + kind + "." + spin in units:
+                    register(
+                        kind + "_window." + spin, kind, "eV" if kind == "cohp" else "dimensionless"
+                    )
     audit = {}
     hits = 0
     for prov, raw in zip(matrix["provenance"], matrix["values"], strict=True):
@@ -459,6 +521,18 @@ def material_dataset(root, batch, config, *, cache=None):
                 }.get(component, ())
                 params = config if component in ("locpot", "chgdiff") else spec
                 subset = {k: params[k] for k in inputs if k in params}
+                if component in ("cohp", "coop"):
+                    subset.update(
+                        {
+                            k: config[k]
+                            for k in (
+                                "bond_window_ev",
+                                "max_spilling_percent",
+                                "integral_tolerance",
+                            )
+                            if k in config
+                        }
+                    )
                 context = json.dumps(
                     [
                         {
@@ -595,12 +669,30 @@ def material_dataset(root, batch, config, *, cache=None):
             "source",
             "source_sha256",
             "issues",
+            "resolved_sites",
+            "atom_indices_1based",
+            "orbital",
+            "spin",
+            "translation",
+            "xml_sha256",
+            "companion_hashes",
+            "fermi_ev",
         ]
     )
     for key, row, reasons in zip(matrix["samples"], rows, missing, strict=True):
         meta = metadata[key]
         for name, reason in zip(units, reasons, strict=True):
             component = feature_source[name]
+            sites = audit[key]["resolved_sites"]
+            parts = name.split(".")
+            bond_data = audit[key].get(component, {}) if component in ("cohp", "coop") else {}
+            dos_column = component in ("dos", "occupied")
+            site = unquote(parts[1] if dos_column else parts[0])
+            orbital = parts[2] if dos_column else ""
+            resolved = [
+                r for r in sites if r["site"] == site and (not orbital or r["orbital"] == orbital)
+            ]
+            indices = bond_data.get("indices", sorted({i for r in resolved for i in r["atoms"]}))
             source_hash = (
                 audit[key]["source_sha256"]
                 if component in ("dos", "bands", "occupied")
@@ -622,6 +714,17 @@ def material_dataset(root, batch, config, *, cache=None):
                     component,
                     source_hash,
                     json.dumps(audit[key]["issues"]),
+                    json.dumps(bond_data.get("sites", sorted({r["site"] for r in resolved}))),
+                    json.dumps(indices),
+                    orbital,
+                    parts[3] if dos_column else parts[-1] if bond_data else "",
+                    json.dumps(bond_data.get("translation")),
+                    audit[key]["source_sha256"],
+                    json.dumps(
+                        {f: audit[key]["hashes"].get(f) for f in FILES.get(component, ())},
+                        sort_keys=True,
+                    ),
+                    audit[key]["fermi_ev"],
                 ]
             )
     dataset = {
@@ -653,6 +756,9 @@ def material_dataset(root, batch, config, *, cache=None):
             "work_function": "scalar vacuum minus XML Fermi, fractional c windows",
             "icohp": "raw, negative bonding",
             "icoop": "raw, positive bonding",
+            "bond_window_ev": config.get("bond_window_ev"),
+            "max_spilling_percent": config.get("max_spilling_percent"),
+            "integral_tolerance": config.get("integral_tolerance"),
             "occupied": "integral from window lower bound to E_F, zero-temperature step approximation",
             "surface": config.get("surface"),
             "neutrality_tolerance_e": config.get("neutrality_tolerance_e"),
