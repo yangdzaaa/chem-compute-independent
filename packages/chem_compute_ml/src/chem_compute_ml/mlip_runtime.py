@@ -307,10 +307,28 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="mlip_compare_model_agreement",
-            description="Compare per-model relative energies, tie-aware ranks, consensus ranks and Top-K unions. Each result row must carry comparison_group identifying a shared substrate/composition/intermediate comparison.",
+            description="Compare within-model relative energies and tie-aware ranks for equal-composition comparison_group sets including polymorphs. Optional result_rows supported_elements checks declared coverage. For DFT supply model_ref (including head), geometry.species, ordered geometry_sha256 and constraints_sha256 on model rows; optional raw forces_ev_per_angstrom with force_basis=raw on both sides.",
             input_schema=object_schema(
                 {
                     "result_rows": {"type": "array", "items": {"type": "object"}},
+                    "dft_rows": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "type": "object",
+                            "required": [
+                                "comparison_group",
+                                "candidate_id",
+                                "geometry_sha256",
+                                "constraints_sha256",
+                                "energy_ev",
+                                "settings_hash",
+                                "converged",
+                                "status",
+                            ],
+                        },
+                        "description": "One converged=true, status=ok or executed DFT energy per candidate. Use a common settings_hash in each group. Caller-supplied references only.",
+                    },
                     "height_tolerance_A": {"type": "number", "minimum": 0},
                     "force_floor_eV_A": {"type": "number", "minimum": 0},
                     "tie_tolerance_ev": {"type": "number", "minimum": 0, "maximum": 1},
