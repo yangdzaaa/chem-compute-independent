@@ -80,9 +80,54 @@ def test_fixed_density_needs_matching_scf(monkeypatch, tmp_path):
     assert bands.bands(path, {})["edges"]["type"] == "unknown"
     item = {"scf": {"path": str(tmp_path / "scf.xml")}}
     assert bands.bands(path, item)["edges"]["gap_ev"] == 2
+    _verify_scf_cache(tmp_path, scf)
     scf.parameters["ENMAX"] = 500
     with pytest.raises(ValueError, match="scf_method"):
         bands.bands(path, item)
+
+
+def _verify_scf_cache(tmp_path, scf):
+    import hashlib
+    import os
+
+    from _mcp_router_helpers import load_chem_mcp_server
+
+    def source(name, content):
+        (tmp_path / name).write_bytes(content)
+        return dict(id=name, path=name, source_sha256=hashlib.sha256(content).hexdigest())
+
+    sample = source("bands.xml", b"bands")
+    sample["scf"] = source("scf.xml", b"2.0")
+    router = load_chem_mcp_server()
+
+    def query():
+        response = router.chem_compute_call_tool(
+            dict(
+                server="electronic-post",
+                tool="sumo_band_dos_render",
+                arguments=dict(
+                    workdir=str(tmp_path), parse_only=True, analysis_batch=dict(samples=[sample])
+                ),
+                execution_mode="assist",
+            )
+        )
+        return response["result"]
+
+    cold = query()
+    assert cold["records"][0]["fermi_ev"] == 2
+    warm = query()
+    assert warm["reused"] == 1 and warm["records"] == cold["records"]
+    # Only the SCF reference changes, with identical file size and mtime.
+    path = tmp_path / "scf.xml"
+    original = path.stat()
+    refreshed = source("scf.xml", b"1.5")
+    os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+    scf.efermi = 1.5
+    stale = query()
+    assert not stale["records"] and stale["errors"][0]["reason"] == "source_hash_mismatch"
+    sample["scf"] = refreshed
+    fresh = query()
+    assert fresh["reused"] == 0 and fresh["records"][0]["fermi_ev"] == 1.5
 
 
 def test_spectroscopy_batch(tmp_path):
