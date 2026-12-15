@@ -26,7 +26,65 @@ MAIN_PYTHON = str(B_DRIVE_MAIN_PYTHON)
 
 
 def tools() -> list[ToolSpec]:
+    indices = {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 1}
+    edges = {"type": "array", "items": {"type": "number"}, "minItems": 2}
     return [
+        ToolSpec(
+            name="md_analysis_interface",
+            description="Read ordered local XTC/TRR segments with MDTraj. Orthorhombic box, one surface layer, +z normal. Zero-based indices. Atomic C/N density, SEM, survival, MSD and optional all-pair RDF, directed orientation, compact-group fit and D-H-A occupancy. discard_ps is absolute start time.",
+            input_schema=object_schema(
+                {
+                    "paths": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+                    "topology": {"type": "string"},
+                    "discard_ps": {"type": "number"},
+                    "stride": {"type": "integer", "minimum": 1},
+                    "block_frames": {"type": "integer", "minimum": 1},
+                    "surface": indices,
+                    "carbon": indices,
+                    "nitrogen": indices,
+                    "alignment": indices,
+                    "extract": indices,
+                    "orientation": {
+                        "type": "array",
+                        "items": {**indices, "minItems": 2, "maxItems": 2},
+                    },
+                    "edges_nm": edges,
+                    "rdf_edges_nm": edges,
+                    "hbonds": object_schema(
+                        {
+                            "triples": {
+                                "type": "array",
+                                "items": {**indices, "minItems": 3, "maxItems": 3},
+                            },
+                            "max_da_nm": {"type": "number", "exclusiveMinimum": 0},
+                            "min_angle_deg": {"type": "number", "minimum": 0, "maximum": 180},
+                        },
+                        required=["triples", "max_da_nm", "min_angle_deg"],
+                    ),
+                    **{
+                        k: {"type": "string"}
+                        for k in (
+                            "topology_ref",
+                            "force_field_ref",
+                            "method_profile_ref",
+                            "sampling_ref",
+                        )
+                    },
+                },
+                required=[
+                    "paths",
+                    "topology",
+                    "discard_ps",
+                    "stride",
+                    "block_frames",
+                    "surface",
+                    "carbon",
+                    "nitrogen",
+                    "edges_nm",
+                ],
+            ),
+            handler=md_analysis_interface,
+        ),
         ToolSpec(
             name="md_analysis_profile",
             description="Return available MD analysis libraries and fallback lightweight analyzers.",
@@ -105,6 +163,16 @@ def tools() -> list[ToolSpec]:
             handler=md_analysis_diffusion_from_msd,
         ),
     ]
+
+
+def md_analysis_interface(arguments: JsonDict) -> JsonDict:
+    readiness = md_analysis_readiness_gate(arguments)
+    if readiness["blockers"]:
+        return md_analysis_blocked_payload(readiness)
+    from chem_compute_md.interface import analyze_segments
+
+    result = analyze_segments(**{k: v for k, v in arguments.items() if not k.endswith("_ref")})
+    return md_boundary_payload({"status": "ok", "readiness": readiness, **result})
 
 
 def md_analysis_profile(_arguments: JsonDict) -> JsonDict:

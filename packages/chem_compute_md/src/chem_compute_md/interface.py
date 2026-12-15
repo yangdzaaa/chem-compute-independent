@@ -1,0 +1,226 @@
+"""Planar electrode observables for orthorhombic cells, nm and ps."""
+
+from pathlib import Path
+
+import numpy as np
+
+
+def _mic(d, box):
+    return d - box * np.rint(d / box)
+
+
+def _bins(edges, limit):
+    e = np.asarray(edges, float)
+    if (
+        e.ndim != 1
+        or len(e) < 2
+        or not np.isfinite(e).all()
+        or np.any(np.diff(e) <= 0)
+        or np.abs(e).max() > limit
+    ):
+        raise ValueError("require increasing finite edges within half the shortest periodic length")
+    return e
+
+
+def _profile(z, edges, area, block):
+    counts = np.array([np.histogram(row, edges)[0] for row in z])
+    density = counts / (area[:, None] * np.diff(edges))
+    blocks = density.reshape(-1, block, len(edges) - 1).mean(axis=1) / 0.602214076
+    inside = (z >= edges[0]) & (z <= edges[-1])
+    alive = np.logical_and.accumulate(inside, axis=0).sum(axis=1)
+    return dict(
+        number_nm3=density.mean(axis=0).tolist(),
+        mol_L=blocks.mean(axis=0).tolist(),
+        block_sem_mol_L=(blocks.std(axis=0, ddof=1) / np.sqrt(len(blocks))).tolist(),
+        continuous_survival=(alive / alive[0]).tolist() if alive[0] else None,
+    )
+
+
+def analyze_frames(
+    *,
+    times_ps,
+    boxes_nm,
+    xyz_nm,
+    surface,
+    carbon,
+    nitrogen,
+    edges_nm,
+    block_frames,
+    orientation=None,
+    rdf_edges_nm=None,
+    alignment=None,
+    hbonds=None,
+    extract=None,
+):
+    t, box, x = [np.asarray(a, float) for a in (times_ps, boxes_nm, xyz_nm)]
+    n = len(t)
+    if (
+        t.shape != (n,)
+        or x.ndim != 3
+        or x.shape[0] != n
+        or x.shape[2] != 3
+        or box.shape != (n, 3)
+        or not all(np.isfinite(a).all() for a in (x, t, box))
+        or np.any(box <= 0)
+    ):
+        raise ValueError("invalid trajectory shapes, values or cell")
+    if block_frames < 1 or n < 2 * block_frames or n % block_frames:
+        raise ValueError("need at least two complete equal blocks")
+    if np.any(np.diff(t) <= 0) or not np.allclose(np.diff(t), t[1] - t[0], rtol=1e-4):
+        raise ValueError("require uniformly increasing frame times")
+
+    def indices(ids):
+        if (
+            not ids
+            or any(type(i) is not int or not 0 <= i < x.shape[1] for i in ids)
+            or len(set(ids)) != len(ids)
+        ):
+            raise ValueError("expected unique zero-based atom indices")
+        return ids
+
+    mobile = indices(indices(carbon) + indices(nitrogen))
+    indices(indices(surface) + mobile)
+    edges = _bins(edges_nm, box[:, 2].min() / 2)
+    period = box[:, 2, None]
+    anchor = x[:, surface[:1], 2]
+    plane = _mic(x[:, surface, 2] - anchor, period)
+    if np.any(np.ptp(plane, axis=1) >= period[:, 0] / 2):
+        raise ValueError("select one compact surface layer")
+    z = _mic(x[:, :, 2] - anchor - plane.mean(axis=1, keepdims=True), period)
+    area = box[:, 0] * box[:, 1]
+    result = dict(
+        frames=n,
+        time_ps=t.tolist(),
+        lag_ps=(t - t[0]).tolist(),
+        edges_nm=edges.tolist(),
+        blocks=n // block_frames,
+        C=_profile(z[:, carbon], edges, area, block_frames),
+        N=_profile(z[:, nitrogen], edges, area, block_frames),
+        scientific_qualification_passed=False,
+        limitations=[
+            "Atomic molarity relative to one planar layer, positive normal +z",
+            "SEM assumes independent blocks. Survival and laboratory MSD use first origin only",
+            "Unwrapping assumes sub-half-box displacements. Check drift and sampling before diffusion fits",
+        ],
+    )
+    steps = _mic(np.diff(x, axis=0), box[1:, None, :])
+    disp = np.concatenate([np.zeros_like(x[:1]), steps.cumsum(axis=0)])
+    if np.allclose(box, box[0], rtol=1e-6):
+        result["mobile_msd_nm2"] = (disp[:, mobile] ** 2).sum(axis=2).mean(axis=1).tolist()
+    else:
+        result["limitations"].append("Variable box: MSD omitted")
+    if orientation:
+        a, b = zip(*(indices(pair) for pair in orientation), strict=True)
+        v = _mic(x[:, b] - x[:, a], box[:, None])
+        norms = np.linalg.norm(v, axis=2)
+        if np.any(norms == 0):
+            raise ValueError("zero orientation vector")
+        counts = np.histogram(z[:, a], edges)[0]
+        sums = np.histogram(z[:, a], edges, weights=v[:, :, 2] / norms)[0]
+        result["orientation_cos_z"] = [
+            float(s / c) if c else None for s, c in zip(sums, counts, strict=True)
+        ]
+    if rdf_edges_nm is not None:
+        r = _bins(rdf_edges_nm, box.min() / 2)
+        if r[0] != 0:
+            raise ValueError("RDF must start at zero")
+        hist = np.zeros(len(r) - 1)
+        for frame, cell in zip(x, box, strict=True):
+            for atom in carbon:
+                distances = np.linalg.norm(_mic(frame[nitrogen] - frame[atom], cell), axis=1)
+                hist += np.histogram(distances, r)[0]
+        ideal = (
+            4
+            * np.pi
+            / 3
+            * np.diff(r**3)
+            * len(carbon)
+            * len(nitrogen)
+            * np.sum(1 / box.prod(axis=1))
+        )
+        result["CN"] = dict(
+            edges_nm=r.tolist(),
+            rdf=(hist / ideal).tolist(),
+            coordination=(hist.cumsum() / (n * len(carbon))).tolist(),
+            normalization="all pairs, full cell ideal gas, no slab/exclusion correction",
+        )
+    if alignment:
+        from scipy.spatial.transform import Rotation
+
+        ids = indices(alignment)
+        whole = _mic(x[:1, ids] - x[0, ids[0]], box[0]) + disp[:, ids]
+        centered = whole - whole.mean(axis=1, keepdims=True)
+        if np.any(np.linalg.matrix_rank(centered) < 2):
+            raise ValueError("alignment needs noncollinear atoms")
+        fitted = np.array(
+            [Rotation.align_vectors(centered[0], row)[0].apply(row) for row in centered]
+        )
+        result["aligned"] = dict(
+            indices=ids,
+            rmsd_nm=np.sqrt(((fitted - fitted[0]) ** 2).sum(axis=2).mean(axis=1)).tolist(),
+            rmsf_nm=np.sqrt(fitted.var(axis=0).sum(axis=1)).tolist(),
+        )
+    if hbonds:
+        result["hydrogen_bonds"] = []
+        for donor, h, acceptor in map(indices, hbonds["triples"]):
+            dh = _mic(x[:, donor] - x[:, h], box)
+            ah = _mic(x[:, acceptor] - x[:, h], box)
+            scale = np.linalg.norm(dh, axis=1) * np.linalg.norm(ah, axis=1)
+            if np.any(scale == 0):
+                raise ValueError("zero bond length")
+            cosine = (dh * ah).sum(axis=1) / scale
+            present = (cosine <= np.cos(np.deg2rad(hbonds["min_angle_deg"]))) & (
+                np.linalg.norm(_mic(x[:, donor] - x[:, acceptor], box), axis=1)
+                <= hbonds["max_da_nm"]
+            )
+            result["hydrogen_bonds"].append(
+                dict(donor=donor, hydrogen=h, acceptor=acceptor, occupancy=float(present.mean()))
+            )
+    if extract:
+        if any(not 0 <= i < n for i in extract) or len(extract) * x.shape[1] > 50000:
+            raise ValueError("invalid frame index or extract exceeds 50000 atom positions")
+        result["snapshots"] = [
+            dict(time_ps=float(t[i]), xyz_nm=x[i].tolist(), box_nm=box[i].tolist()) for i in extract
+        ]
+    return result
+
+
+def analyze_segments(paths, topology, discard_ps, stride, **options):
+    import mdtraj as md
+
+    chunks = []
+    removed = 0
+    total = 0
+    if not paths or stride < 1:
+        raise ValueError("require trajectories and positive stride")
+    for path in paths:
+        if Path(path).suffix.lower() not in {".xtc", ".trr"}:
+            raise ValueError("supply ordered XTC/TRR files")
+        for chunk in md.iterload(str(path), top=str(topology), chunk=100):
+            if chunk.unitcell_angles is None or not np.allclose(
+                chunk.unitcell_angles, 90, atol=1e-4
+            ):
+                raise ValueError("orthorhombic periodic boxes required")
+            if chunks and chunk.time[0] == chunks[-1].time[-1]:
+                prev = chunks[-1]
+                if not np.array_equal(chunk.xyz[0], prev.xyz[-1]) or not np.array_equal(
+                    chunk.unitcell_lengths[0], prev.unitcell_lengths[-1]
+                ):
+                    raise ValueError("conflicting overlap")
+                chunk = chunk[1:]
+                removed += 1
+            if chunk.n_frames:
+                total += chunk.n_frames * chunk.n_atoms
+                if total > 5000000:
+                    raise ValueError("analysis exceeds 5 million atom positions")
+                chunks.append(chunk)
+    if not chunks:
+        raise ValueError("no frames")
+    tr = md.join(chunks)
+    if np.any(np.diff(tr.time) <= 0):
+        raise ValueError("time reset or overlapping segments")
+    tr = tr[tr.time >= discard_ps][::stride]
+    return dict(
+        duplicates_removed=removed,
+        **analyze_frames(times_ps=tr.time, boxes_nm=tr.unitcell_lengths, xyz_nm=tr.xyz, **options),
+    )
