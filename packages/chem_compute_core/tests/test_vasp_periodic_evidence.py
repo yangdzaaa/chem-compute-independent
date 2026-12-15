@@ -181,3 +181,22 @@ def test_batch_method_readback_isolates_mismatch(tmp_path):
     assert data["ready"] == ["1"]
     assert data["retry"] == ["2", "3"]
     assert "effective_setting_mismatch:HFSCREEN" in data["rows"][1]["blockers"]
+
+
+def test_dimer_followup_binds_geometry_and_modes(tmp_path):
+    write_minimal_vasp_input_set(tmp_path)
+    (tmp_path / "INCAR").write_text("ENCUT=400\nEDIFF=1E-5\nIBRION=44\nNSW=20\n")
+    pos = (tmp_path / "POSCAR").read_text()
+    (tmp_path / "CONTCAR").write_text(pos)
+    scf = "Iteration 1( 1)\naborting loop because EDIFF is reached\n"
+    end = "General timing and accounting informations\n"
+    (tmp_path / "OUTCAR").write_text(scf + "reached required accuracy\n" + end)
+    options = dict(expected_frequency_modes=2, temperature_k=300)
+    assert "dimer_ts_frequency_missing" in check(tmp_path, "dimer", **options)["blockers"]
+    vib = tmp_path / "vib"
+    write_minimal_vasp_input_set(vib)
+    (vib / "INCAR").write_text("ENCUT=400\nEDIFF=1E-5\nIBRION=5\nNSW=1\n")
+    (vib / "OUTCAR").write_text(scf + "1 f/i= 2 THz 66.7 cm-1 8.3 meV\n2 f = 3 THz 100 cm-1 12.4 meV\n" + end)
+    assert check(tmp_path, "dimer", **options)["status"] == "ok"
+    (vib / "POSCAR").write_text(pos.replace("0 0 0", "1 0 0"))
+    assert "dimer_ts_geometry_mismatch" in check(tmp_path, "dimer", **options)["blockers"]

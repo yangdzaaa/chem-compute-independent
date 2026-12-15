@@ -329,7 +329,8 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                     "workdir": {"type": "string"},
                     "task_family": {"type": "string"},
                     "mode": {"type": "string"},
-                    "expected_frequency_modes": {"type": "integer", "minimum": 1},
+                    "expected_frequency_modes": {"type": "integer", "minimum": 1,
+                        "description": "For dimer, check vib/ against CONTCAR and require one imaginary mode."},
                     "temperature_k": {"type": "number", "exclusiveMinimum": 0},
                     "series_directories": {
                         "type": "array", "minItems": 1, "maxItems": 128, "uniqueItems": True,

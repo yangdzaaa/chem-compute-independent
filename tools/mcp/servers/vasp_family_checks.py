@@ -828,6 +828,25 @@ def method_evidence(
     if family in {"cell_relax", "dimer"}:
         if not summary.get("reached_required_accuracy") or "CONTCAR" not in files or not files["CONTCAR"].stat().st_size:
             blockers.append("optimization_accuracy_or_final_structure_missing")
+        elif family == "dimer" and "expected_frequency_modes" in options:
+            from chem_compute_vasp.neb_observation import parse_neb_structure_fingerprint
+
+            vib = out.parent / "vib"
+            if not all((vib / name).is_file() for name in ("OUTCAR", "POSCAR", "INCAR")):
+                blockers.append("dimer_ts_frequency_missing")
+                details["next_step"] = "Run a frequency check in vib with the optimized CONTCAR."
+            else:
+                final = parse_neb_structure_fingerprint(files["CONTCAR"].read_text(), source_file="POSCAR")
+                initial = parse_neb_structure_fingerprint((vib / "POSCAR").read_text(), source_file="POSCAR")
+                if final is None or final != initial:
+                    blockers.append("dimer_ts_geometry_mismatch")
+                elif any(not (vib / key).is_file() or key not in files or
+                         (vib / key).read_bytes() != files[key].read_bytes() for key in ("POTCAR", "KPOINTS")):
+                    blockers.append("dimer_ts_reference_inputs_mismatch")
+                else:
+                    followup = vasp_family_result(vib, "ts_frequency", "acceptance", options=options)
+                    details["ts_frequency"] = followup["details"]
+                    blockers.extend(followup["blockers"])
     elif family in {"frequency", "ts_frequency"}:
         expected = options.get("expected_frequency_modes")
         details.update(mode_count=summary["frequency_mode_count"], imaginary_count=summary["frequency_imaginary_mode_count"])
