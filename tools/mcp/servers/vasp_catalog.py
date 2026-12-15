@@ -255,6 +255,10 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                     "task_type": {"type": "string"},
                     "incar_text": {"type": "string", "maxLength": 1000000},
                     "oszicar": {"type": "string"},
+                    "include_force_reference": {
+                        "type": "boolean", "default": False,
+                        "description": "Return raw first-step forces only for a verified species order and converged first SCF.",
+                    },
                     "adsorbate_indices_1based": {
                         "type": "array",
                         "items": {"type": "integer", "minimum": 1},

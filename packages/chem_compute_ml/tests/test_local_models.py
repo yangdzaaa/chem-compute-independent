@@ -150,6 +150,8 @@ def test_local_relaxation_binds_geometry_state_and_protects_output(local_models,
         "steps": 3,
     }
     result = local_inference(request, relax=True)
+    assert result["records"][0]["force_basis"] == "raw"
+    assert result["records"][0]["active_mask"] == [[True] * 3] * 3
     assert result["status"] == "ok"
     assert result["records"][0]["optimizer_converged"] is False
     assert read(output).positions[1, 0] == pytest.approx(0.76)

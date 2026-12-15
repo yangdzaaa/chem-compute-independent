@@ -96,6 +96,7 @@ def local_inference(arguments: dict[str, Any], *, relax: bool = False) -> dict[s
 
 def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any]:
     import numpy as np
+    from ase.constraints import FixAtoms, FixScaled
     from ase.io import read, write
 
     source = Path(arguments["structure"]).expanduser().resolve(strict=True)
@@ -318,8 +319,17 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
                     atoms.info["identity"] = health["identity"]
                 atoms.info["candidate_id"] = row["candidate_id"]
         active_forces = np.array(forces, dtype=float)
+        row["force_basis"] = "raw"
+        mask = np.ones((len(atoms), 3), dtype=bool)
         for constraint in atoms.constraints:
             constraint.adjust_forces(atoms, active_forces)
+            if isinstance(constraint, FixAtoms):
+                mask[constraint.get_indices()] = False
+            elif isinstance(constraint, FixScaled):
+                mask[constraint.get_indices()] &= ~constraint.mask
+        # VASP flags use direct coordinates. Other ASE constraints need an explicit mapping.
+        if all(isinstance(c, (FixAtoms, FixScaled)) for c in atoms.constraints):
+            row["active_mask"] = mask.tolist()
         row["active_force_max_ev_per_angstrom"] = float(np.linalg.norm(active_forces, axis=1).max())
         row["force_max_scope"] = "all_atoms_raw"
         row["geometry_sha256"] = hashlib.sha256(
@@ -395,6 +405,7 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
                 if k
                 not in (
                     "geometry",
+                    "active_mask",
                     "forces_ev_per_angstrom",
                     "fractional_coordinates",
                     "force_metrics",

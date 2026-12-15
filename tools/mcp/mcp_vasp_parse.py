@@ -160,7 +160,7 @@ def _project_facade_vasp_parse_local_outputs(arguments: JsonDict, *, project_roo
                     **{
                         key: arguments[key]
                         for key in ("analysis_kind", "task_family", "dos_projection", "dos_elements",
-                                    "adsorbate_indices_1based", "surface_normal")
+                                    "adsorbate_indices_1based", "surface_normal", "include_force_reference")
                         if key in arguments
                     },
                     **(
@@ -342,7 +342,7 @@ def _project_facade_vasp_parse_snapshot(arguments: JsonDict, *, project_root: Pa
     diagnosis, reused = _diagnose_snapshot(
         delegate, {
             "workdir": str(output_dir),
-            **{k: arguments[k] for k in ("adsorbate_indices_1based", "surface_normal") if k in arguments},
+            **{k: arguments[k] for k in ("adsorbate_indices_1based", "surface_normal", "include_force_reference") if k in arguments},
             **({"incar_text": saved_incar} if saved_incar else {}),
             **(
                 {"task_type": arguments["task_family"]}

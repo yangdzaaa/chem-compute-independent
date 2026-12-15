@@ -33,6 +33,10 @@ from servers.authorization import execution_source_schema
 
 def _vasp_parse_options():
     return {
+        "include_force_reference": {
+            "type": "boolean", "default": False,
+            "description": "Include first SCF-converged ionic step 1 raw forces with OUTCAR geometry and POSCAR mask, or null if unavailable.",
+        },
         "adsorbate_indices_1based": {
             "type": "array", "items": {"type": "integer", "minimum": 1},
             "minItems": 1, "uniqueItems": True,

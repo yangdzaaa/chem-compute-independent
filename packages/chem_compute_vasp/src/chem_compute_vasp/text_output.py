@@ -314,7 +314,7 @@ def stream_outcar_summary(
     summary.update(scan_text_log(path, consume, buffer_bytes=buffer_bytes, contents=contents))
     summary.update(forces.result())
     if health is not None:
-        summary["trajectory_health"] = health.result(forces,structure.parent)
+        summary["trajectory_health"] = health.result(forces, structure.parent, structure)
     if relaxation is not None and capture_relaxation_step:
         summary["force_history_scope"] = "last_complete_block"
         summary["final_ionic_step"] = relaxation.result(forces)

@@ -45,6 +45,32 @@ def test_electronic_and_ionic_evidence_are_bound_to_complete_frames(tmp_path):
     assert segment["first_windows"]["10"] is None
 
 
+@pytest.mark.parametrize("converged,element", [(True, "Cu"), (False, "Cu"), (True, "Ag")])
+def test_force_reference_never_substitutes_a_later_step(tmp_path, converged, element):
+    (tmp_path / "POSCAR").write_text(
+        "CuH\n1\n5 0 0\n0 5 0\n0 0 5\nCu H\n1 1\nSelective dynamics\nDirect\n0 0 0 F F F\n0 0 .2 T T T\n"
+    )
+    path = tmp_path / "OUTCAR"
+    path.write_text(
+        f"VRHFIN ={element}: d\n VRHFIN =H: s\n ions per type = 1 1\n"
+        "direct lattice vectors     reciprocal lattice vectors\n"
+        "5 0 0 .2 0 0\n0 5 0 0 .2 0\n0 0 5 0 0 .2\n"
+        + frame(1, -1.25, converged)
+        + frame(2, 0.02)
+    )
+    assert "first_force_reference" not in stream_outcar_summary(path, health_options={})["trajectory_health"]
+    h = stream_outcar_summary(path, 128, health_options={"include_force_reference": True})["trajectory_health"]
+    ref = h["first_force_reference"]
+    if not converged or element != "Cu":
+        assert ref is None
+        return
+    assert ref["geometry"]["species"] == ["Cu", "H"]
+    assert ref["force_basis"] == "raw"
+    assert ref["forces_ev_per_angstrom"][1][2] == -1.25
+    assert ref["forces_ev_per_angstrom"][0][0] == 9
+    assert not any(ref["active_mask"][0])
+
+
 def test_restarts_and_oscillation(tmp_path):
     path = tmp_path / "OUTCAR"
     path.write_text(

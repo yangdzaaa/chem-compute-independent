@@ -119,6 +119,11 @@ class IonicHealth:
         self.last_step = 0
         self.last_converged_geometry = None
         self.capture_geometry = options.get("capture_restart_frame") is True
+        self.capture_reference = options.get("include_force_reference") is True
+        self.elements = []
+        self.counts = []
+        self.force_headers = 0
+        self.reference = None
         self.bound = None
         self._reset()
 
@@ -142,6 +147,14 @@ class IonicHealth:
         self._reset()
 
     def consume(self, line: str, forces: ForceMetrics, cell, iteration, energy, sample):
+        if self.capture_reference and not self.last_step:
+            if "VRHFIN" in line and (symbol := re.search(r"VRHFIN\s*=\s*([A-Z][a-z]?)\s*:", line)):
+                self.elements.append(symbol[1])
+            if "ions per type" in line:
+                counts = line.partition("=")[2].split()
+                self.counts = [int(x) for x in counts if x.isdecimal()]
+            if "TOTAL-FORCE" in line.upper():
+                self.force_headers += 1
         if match := _RANKS.search(line):
             self.execution["mpi_ranks"] = int(match[1])
         if match := _BAND.search(line):
@@ -219,6 +232,22 @@ class IonicHealth:
             max_displacement_ang=None,
         )
         if forces.last_positions:
+            if (
+                self.capture_reference and self.force_headers == forces.steps == self.ionic == 1
+                and self.converged is True and cell and forces.mask
+                and len(self.elements) == len(self.counts) and sum(self.counts) == len(forces.last)
+            ):
+                self.reference = {
+                    "geometry": {
+                        "cell_angstrom": cell,
+                        "positions_angstrom": forces.last_positions,
+                        "species": [el for el, n in zip(self.elements, self.counts, strict=True) for _ in range(n)],
+                        "pbc": [True] * 3,
+                    },
+                    "active_mask": forces.mask,
+                    "force_basis": "raw",
+                    "forces_ev_per_angstrom": forces.last,
+                }
             if self.capture_geometry and self.converged and cell and forces.mask:
                 self.last_converged_geometry = {
                     "step": forces.steps,
@@ -325,16 +354,28 @@ class IonicHealth:
             )
         return result
 
-    def result(self, forces, directory):
+    def result(self, forces, directory, structure=None):
         latest = bool(forces.latest_complete and self.bound is not None)
         last = self.bound if latest else None
         threshold = _number(self.params.get("EDIFFG"))
         force = last.get("active_max_force_ev_per_ang") if last else None
         self._finish()
+        grid = self.verify_grid(directory / "KPOINTS")
+        reference = None
+        if self.reference and grid["status"] != "mismatch":
+            from ase.io import read
+
+            try:
+                atoms = read(structure or directory / "POSCAR", format="vasp")
+                if atoms.get_chemical_symbols() == self.reference["geometry"]["species"]:
+                    reference = self.reference
+            except (OSError, ValueError, IndexError, KeyError, RuntimeError, StopIteration):
+                pass
         return {
             "schema_version": "vasp.ionic-health.v1",
             "execution": self.execution,
-            "kpoints": self.verify_grid(directory / "KPOINTS"),
+            "kpoints": grid,
+            **({"first_force_reference": reference} if self.capture_reference else {}),
             "complete_steps": forces.steps,
             "latest_frame_confirmed": latest,
             "endpoint_scf_converged": last.get("scf_converged") if last else None,
