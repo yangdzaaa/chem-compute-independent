@@ -106,7 +106,9 @@ Molden/FCHK，再通过项目文件服务保存；未配置不会尝试猜测程
 `native_operation`、parameters 与 source_descriptor 遵循上游相应 session 的数值请求。
 输入/伴随文件使用项目相对路径，后端在本次独占快照目录执行，产物再通过文件服务写回项目。
 参数、源内容、可执行文件和 settings 均进入身份。未配置时明确返回
-`multiwfn_executable_not_configured`。
+`multiwfn_executable_not_configured`。可用 `capabilities.multiwfn.path_candidate`
+查看 PATH 命中的候选入口。只有显式配置的路径或命令名用于执行。配置失效时分别返回
+`multiwfn_executable_missing` 或 `multiwfn_executable_not_executable`。
 
 17 个上游数值模块的固定来源、hash 和修改范围在 `chem_compute_core/_ester/SOURCE.json`，
 许可随包保留；这是非官方接入。协议替身证明封装和产物交接，不是原生科学数值验收。
