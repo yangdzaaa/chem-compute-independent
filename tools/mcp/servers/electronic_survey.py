@@ -6,6 +6,58 @@ from collections import defaultdict
 from chem_compute_vasp.electronic_descriptors import moments
 
 
+def grid_names(spec):
+    parts = spec["density_parts"]
+    names = ["CHGCAR", *(p["file"] for p in parts)]
+    if len(set(names)) != len(names) or any(
+        "/" in n or "\\" in n or n.startswith(".") or n.upper().startswith("POTCAR") for n in names
+    ):
+        raise ValueError("invalid_fragment_names")
+    return names
+
+
+def subtract_fragments(combined, parts, directory, policy):
+    import numpy as np
+    from pymatgen.io.vasp.outputs import Chgcar
+    from scipy.signal import resample
+
+    indices = [i for p in parts for i in p["atoms"]]
+    if sorted(indices) != list(range(1, len(combined.structure) + 1)):
+        raise ValueError("fragment_partition_mismatch")
+    lattice = combined.structure.lattice
+    data = combined.data["total"].copy()
+    info = []
+    for spec in parts:
+        part = Chgcar.from_file(str(directory / spec["file"]))
+        if not np.allclose(lattice.matrix, part.structure.lattice.matrix, rtol=0, atol=1e-5):
+            raise ValueError("fragment_lattice_mismatch")
+        for idx, site in zip(spec["atoms"], part.structure, strict=True):
+            target = combined.structure[idx - 1]
+            if target.species != site.species:
+                raise ValueError("fragment_species_mismatch")
+            distance = lattice.get_distance_and_image(target.frac_coords, site.frac_coords)[0]
+            if not math.isfinite(distance) or distance > 1e-4:
+                raise ValueError("fragment_position_mismatch")
+        grid = part.data["total"]
+        before = float(grid.mean())
+        shape = grid.shape
+        if shape != data.shape:
+            if policy != "periodic_fourier":
+                raise ValueError("grid_shape_mismatch")
+            # Downsample first so no intermediate is larger than both endpoint grids.
+            for axis in sorted(range(3), key=lambda i: data.shape[i] / shape[i]):
+                if grid.shape[axis] != data.shape[axis]:
+                    grid = resample(grid, data.shape[axis], axis=axis)
+        after = float(grid.mean())
+        if not math.isclose(before, after, rel_tol=1e-10, abs_tol=1e-9):
+            raise ValueError("resampling_charge_mismatch")
+        data -= grid
+        info.append(
+            dict(**spec, grid=list(shape), integral_e=before, interpolation_error_e=after - before)
+        )
+    return data, info
+
+
 def local_pattern(state, values, threshold):
     if values is None or threshold is None:
         return "unverified", None
@@ -48,7 +100,10 @@ def survey_windows(root, config, batch, base, sources, audit, files):
         directory = (root / spec.get("directory", ".")).resolve()
         if directory.is_relative_to(root):
             for component in config["components"]:
-                for name in files.get(component, ()):
+                names = files.get(component, ())
+                if component == "chgdiff" and "density_parts" in spec:
+                    names = grid_names(spec)
+                for name in names:
                     path = directory / name
                     if not path.is_file():
                         missing.append(str(path.relative_to(root)))

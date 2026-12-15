@@ -18,6 +18,78 @@ def survey(root):
     return args
 
 
+def density_inputs(root):
+    args = survey(root)
+    args["dataset"].update(
+        local_potential=True, grid_policy="periodic_fourier", charge_tolerance_e=0.05
+    )
+    for key, spec in args["dataset"]["files"].items():
+        directory = root / key
+        metal = spec["energy"]["material_id"]
+        pos = (root / (key + ".pos")).read_text()
+        spec["density_parts"] = [dict(file="slab", atoms=[1]), dict(file="hydrogen", atoms=[2])]
+        (directory / "CHGCAR").write_text(pos + "\n2 2 2\n10 8 10 8 10 8 10 8\n")
+        header = "test\n1\n4 0 0\n0 4 0\n0 0 4\n"
+        (directory / "slab").write_text(header + metal + "\n1\nDirect\n1 0 0\n\n1 1 1\n8\n")
+        (directory / "hydrogen").write_text(
+            header + "H\n1\nDirect\n.5 .5 .5\n\n2 2 2\n1 1 1 1 1 1 1 1\n"
+        )
+        (directory / "ACF.dat").write_text("1 0 0 0 7.5 0 0\n2 2 2 2 1.5 0 0\nVACUUM CHARGE: 0\n")
+    return args
+
+
+def test_periodic_fourier(tmp_path):
+    import numpy as np
+    from pymatgen.core import Structure
+    from pymatgen.io.vasp.outputs import Chgcar
+
+    s = load_mcp_module("servers.electronic_survey")
+    cell = [[3, 0, 0], [0.8, 4, 0], [0.9, -0.2, 5]]
+    coords = [[0.1, 0.5, 0.2], [0.2, 0.7, 0.5], [0.4, 0.4, 0.7]]
+
+    def wave(shape):
+        x, y, z = np.indices(shape) / np.reshape(shape, (3, 1, 1, 1))
+        return np.sin(2 * np.pi * (x + y)) + np.cos(2 * np.pi * z)
+
+    shape = (6, 7, 8)
+    target = Structure(cell, ["Fe", "C", "O"], coords)
+    combined = Chgcar(target, {"total": np.ones(shape) * 12 + wave(shape)})
+    parts = []
+    for i, (symbol, charge) in enumerate(zip(["Fe", "C", "O"], [8, 2, 2], strict=True)):
+        grid = (5, 4, 5)
+        data = np.ones(grid) * charge
+        if i == 0:
+            data += wave(grid)
+        ref = Structure(cell, [symbol], [np.add(coords[i], [1, -1, 1])])
+        Chgcar(ref, {"total": data}).write_file(tmp_path / symbol)
+        parts.append(dict(file=symbol, atoms=[i + 1]))
+    diff, info = s.subtract_fragments(combined, parts, tmp_path, "periodic_fourier")
+    assert np.max(abs(diff)) < 1e-8
+    assert len(info) == 3
+    parts[2]["atoms"] = [1]
+    with pytest.raises(ValueError, match="partition"):
+        s.subtract_fragments(combined, parts, tmp_path, "periodic_fourier")
+
+
+def test_fragments(tmp_path):
+    args = density_inputs(tmp_path)
+    render = load_mcp_module("servers.electronic_post").sumo_band_dos_render
+    result = render(args)
+    data = result["dataset"]
+    assert data["rows"][0]["metal.chgdiff"] == pytest.approx(1 / 64)
+    assert data["sources"]["1"]["chgdiff"]["accumulation_e"] == pytest.approx(0.5)
+    assert data["rows"][0]["metal.potential_minus_ef"] == 3
+    assert data["csv"]
+    args["dataset"]["grid_policy"] = "exact"
+    assert render(args)["dataset"]["sources"]["1"]["issues"]["chgdiff"] == "grid_shape_mismatch"
+    args["dataset"]["grid_policy"] = "periodic_fourier"
+    path = tmp_path / "2" / "slab"
+    path.write_text(path.read_text().replace("1 0 0", ".9 0 0"))
+    assert (
+        render(args)["dataset"]["sources"]["2"]["issues"]["chgdiff"] == "fragment_position_mismatch"
+    )
+
+
 def test_zero_and_recovery(tmp_path):
     args = survey(tmp_path)
     render = load_mcp_module("servers.electronic_post").sumo_band_dos_render

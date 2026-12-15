@@ -54,7 +54,7 @@ def match_positions(source, coords):
             raise ValueError("ordered_positions_mismatch")
 
 
-def slab(path, source, options):
+def slab(path, source, options, sites=None):
     import numpy as np
     from pymatgen.io.vasp.outputs import Locpot
 
@@ -113,6 +113,17 @@ def slab(path, source, options):
         values["work_function." + side] = (
             vacuum - source["fermi_ev"] if span <= options["max_range_ev"] else None
         )
+    if options.get("local_potential"):
+        from scipy.ndimage import map_coordinates
+
+        data = grid.data["total"]
+        local = map_coordinates(
+            data, (np.asarray(source["fractional"]) * data.shape).T, order=1, mode="grid-wrap"
+        )
+        for site, ids in (sites or {}).items():
+            values[site + ".potential_minus_ef"] = float(
+                local[np.asarray(ids) - 1].mean() - source["fermi_ev"]
+            )
     return values, details
 
 
@@ -288,7 +299,7 @@ def bond(directory, source, spec, sites, kind="cohp"):
     }
 
 
-def site_grid(path, src, sites, component, tolerance=None):
+def site_grid(path, src, sites, component, tolerance=None, spec=None):
     import numpy as np
     from pymatgen.io.vasp.outputs import Chgcar, Elfcar
     from scipy.ndimage import map_coordinates
@@ -304,11 +315,24 @@ def site_grid(path, src, sites, component, tolerance=None):
     if component == "elf" and set(obj.data) != {"total"}:
         raise ValueError("scalar_elf_required")
     data = obj.data["total"]
+    fragments = []
+    if spec and "density_parts" in spec:
+        from servers.electronic_survey import subtract_fragments
+
+        data, fragments = subtract_fragments(
+            obj, spec["density_parts"], path.parent, spec.get("grid_policy", "exact")
+        )
     if not np.isfinite(data).all():
         raise ValueError("nonfinite_grid")
     meta = {"grid": list(data.shape), "sampling": "periodic trilinear site mean"}
     if component == "chgdiff":
-        meta.update(integral_e=float(data.mean()), derivation_verified=False)
+        meta.update(
+            integral_e=float(data.mean()),
+            derivation_verified=False,
+            fragments=fragments,
+            accumulation_e=float(np.maximum(data, 0).mean()),
+            depletion_e=float(np.minimum(data, 0).mean()),
+        )
         meta["neutrality_tolerance_e"] = tolerance
         meta["neutral"] = None if tolerance is None else abs(meta["integral_e"]) <= tolerance
         if meta["neutral"] is False:
@@ -327,15 +351,15 @@ def site_grid(path, src, sites, component, tolerance=None):
 def component_result(directory, component, digests, context, stamps):
     cache_activity.component_hit = False
     src, sites, spec = json.loads(context)
-    path = directory / FILES[component][0]
+    path = directory / digests[0][0]
     details = {}
     if component == "locpot":
-        values, details["platforms"] = slab(path, src, spec)
+        values, details["platforms"] = slab(path, src, spec, sites)
     elif component in ("cohp", "coop"):
         values, details[component] = bond(directory, src, spec, sites, component)
     elif component in ("elf", "chgdiff"):
         values, details[component] = site_grid(
-            path, src, sites, component, spec.get("neutrality_tolerance_e")
+            path, src, sites, component, spec.get("neutrality_tolerance_e"), spec
         )
     else:
         if not sites:
@@ -386,7 +410,7 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
             "occupied": "occupied" in config["components"],
             "workers": config.get("workers", 1),
             "incremental": config.get("incremental", False),
-            "energy": "study" in config or pairing or clean_run,
+            "energy": "study" in config or pairing or clean_run or "charge_tolerance_e" in config,
             "survey": bool(config.get("dos_windows")) and not clean_run,
         },
         reuse=reused,
@@ -429,6 +453,8 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
             register(prefix + "elf", "elf", "dimensionless")
         if "chgdiff" in components:
             register(prefix + "chgdiff", "chgdiff", "e/angstrom^3")
+        if "locpot" in components and config.get("local_potential"):
+            register(prefix + "potential_minus_ef", "locpot", "eV")
     if "coop" in components:
         for spin in ("up", "down", "unpolarized"):
             if any(spin in s["spin_channels"] for s in sources.values()):
@@ -540,19 +566,26 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                 if not directory.is_relative_to(root):
                     raise ValueError("outside_workdir")
                 names = FILES[component]
+                if component == "chgdiff" and "density_parts" in spec:
+                    from servers.electronic_survey import grid_names
+
+                    names = grid_names(spec)
+                    record["density_files"] = names
                 before, stamps = hashes(directory, names, config.get("incremental", False))
                 record["hashes"].update(before)
                 if any(spec.get("sha256", {}).get(n, v).lower() != v for n, v in before.items()):
                     raise ValueError("digest_mismatch")
                 inputs = {
-                    "locpot": ("windows", "max_range_ev", "surface"),
-                    "chgdiff": ("neutrality_tolerance_e",),
+                    "locpot": ("windows", "max_range_ev", "surface", "local_potential"),
+                    "chgdiff": ("neutrality_tolerance_e", "grid_policy"),
                     "bader": ("valence_e",),
                     "cohp": ("bond_label",),
                     "coop": ("bond_label",),
                 }.get(component, ())
                 params = config if component in ("locpot", "chgdiff") else spec
                 subset = {k: params[k] for k in inputs if k in params}
+                if component == "chgdiff" and "density_parts" in spec:
+                    subset["density_parts"] = spec["density_parts"]
                 if component in ("cohp", "coop"):
                     subset.update(
                         {
@@ -598,13 +631,23 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                     )
 
                 values, extra = json.loads(
-                    cache.get(["companion.v4", component, before, context], compute)
+                    cache.get(["companion.v5", component, before, context], compute)
                     if cache
                     else compute()
                 )
                 unchanged(stamps)
                 hits += int(cache_activity.component_hit)
                 record.update(extra)
+                if component in ("bader", "ddec") and "charge_tolerance_e" in config:
+                    if component == "bader":
+                        if src.get("electrons") is None or "bader_total_e" not in extra:
+                            raise ValueError("incomplete_electron_accounting")
+                        residual = extra["bader_total_e"] - src["electrons"]
+                    else:
+                        residual = extra["ddec_sum_e"]
+                    record[component + "_residual_e"] = residual
+                    if abs(residual) > config["charge_tolerance_e"]:
+                        raise ValueError("charge_partition_residual_exceeded")
                 if any(v is None for v in values.values()):
                     record["issues"][component] = (
                         "charge_residual_exceeds_tolerance"
@@ -780,7 +823,11 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
             source_hash = (
                 audit[key]["source_sha256"]
                 if component in ("dos", "bands", "occupied")
-                else audit[key]["hashes"].get(FILES[component][0])
+                else audit[key]["hashes"].get(
+                    "CHGCAR"
+                    if component == "chgdiff" and "density_files" in audit[key]
+                    else FILES[component][0]
+                )
             )
             writer.writerow(
                 [
@@ -805,7 +852,14 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                     json.dumps(bond_data.get("translation")),
                     audit[key]["source_sha256"],
                     json.dumps(
-                        {f: audit[key]["hashes"].get(f) for f in FILES.get(component, ())},
+                        {
+                            f: audit[key]["hashes"].get(f)
+                            for f in (
+                                audit[key].get("density_files", FILES["chgdiff"])
+                                if component == "chgdiff"
+                                else FILES.get(component, ())
+                            )
+                        },
                         sort_keys=True,
                     ),
                     audit[key]["fermi_ev"],
@@ -845,6 +899,8 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
             "integral_tolerance": config.get("integral_tolerance"),
             "occupied": "integral from window lower bound to E_F, zero-temperature step approximation",
             "surface": config.get("surface"),
+            "grid_policy": config.get("grid_policy", "exact"),
+            "charge_tolerance_e": config.get("charge_tolerance_e"),
             "moment_threshold_mu_b": config.get("moment_threshold_mu_b"),
             "neutrality_tolerance_e": config.get("neutrality_tolerance_e"),
         },

@@ -235,6 +235,9 @@ def dataset_schema():
                 "additionalProperties": {"type": "string", "pattern": "^[a-fA-F0-9]{64}$"},
             },
             "bond_label": {"type": "string"},
+            "density_parts":{"type":"array","minItems":2,"maxItems":16,"items":object_schema({
+                "file":{"type":"string","pattern":"^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$"},
+                "atoms":{"type":"array","uniqueItems":True,"minItems":1,"items":{"type":"integer","minimum":1}}},["file","atoms"]),"description":"Subtract mapped frozen CHGCAR fragments from CHGCAR in this directory. Atoms are one-based in the combined structure."},
             "context": object_schema(
                 {"material_id": identity, "facet": identity, "magnetic_state": identity},
                 ["material_id", "facet", "magnetic_state"],
@@ -370,6 +373,16 @@ def dataset_schema():
                 ["features"],
             ),
             "max_range_ev": {"type": "number", "minimum": 0},
+            "grid_policy": {"type": "string", "enum": ["exact", "periodic_fourier"]},
+            "local_potential": {
+                "type": "boolean",
+                "description": "Include trilinear mean LOCPOT minus XML Fermi at each projected site.",
+            },
+            "charge_tolerance_e": {
+                "type": "number",
+                "minimum": 0,
+                "description": "Check Bader basin plus vacuum versus NELECT, and DDEC sum for neutral cells.",
+            },
             "moment_threshold_mu_b": {
                 "type": "number",
                 "minimum": 0,
