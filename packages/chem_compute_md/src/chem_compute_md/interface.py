@@ -762,7 +762,8 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                 & (np.array(row["mol_L"]) > 0)
             )
             result["precision"][label] = {"within_limits": ok.tolist(), "limits": precision}
-    for snapshot in result.get("snapshots", []):
+    crop = result.get("shell", {}).get("representative")
+    for snapshot in [*result.get("snapshots", []), *([crop] if crop else [])]:
         index = start + snapshot["frame"] * stride
         local = index
         for path, overlap, length, _, _ in history:
@@ -774,8 +775,8 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             joined_frame=index,
             step=int(steps[index - start]),
             topology=str(topology),
-            atom_serials=[a.serial for a in top.atoms],
-            atom_names=[a.name for a in top.atoms],
+            atom_serials=[top.atom(i).serial for i in snapshot["atom_indices"]],
+            atom_names=[top.atom(i).name for i in snapshot["atom_indices"]],
             seed=seed,
         )
     return dict(duplicates_removed=removed, seed=seed, **result)

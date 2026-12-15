@@ -155,3 +155,9 @@ def test_native_solution(tmp_path, monkeypatch, pairs):
         expected = np.mean(count / (box[:, 0, 0] * box[:, 1, 1] * 0.85 * 0.602214076))
         assert sum(run["species"][0]["profile"]["mol_L"]) == pytest.approx(expected)
         assert run["shell"]["representative"]["atom_indices"] == [0, 1, 2]
+        crop = run["shell"]["representative"]
+        assert crop["atom_names"] == ["AU", "C", "N"]
+        assert crop["source_path"] == path
+        assert crop["step"] == 18 + 2 * crop["frame"]
+        assert crop["molecule_map"] == [dict(source_molecule=0, crop_indices=[1, 2])]
+        assert crop["atom_serials"] == [1, 2, 3]

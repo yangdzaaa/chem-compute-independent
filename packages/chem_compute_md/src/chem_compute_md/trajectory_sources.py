@@ -232,20 +232,23 @@ def native_frames(path, topology, spec, discard, stride, seed, options, analyze)
     result = analyze(
         times_ps=time[start:], boxes_nm=cells[start:], xyz_nm=x[start:], stride=stride, **options
     )
-    for snap in result.get("snapshots", []):
+    crop = result.get("shell", {}).get("representative")
+    for snap in [*result.get("snapshots", []), *([crop] if crop else [])]:
         i = start + snap["frame"] * stride
         snap.update(
             source_frame=i,
             joined_frame=i,
             source_path=str(path),
             topology=str(topology),
-            atom_names=[a.name for a in top.atoms],
-            atom_serials=[a.serial for a in top.atoms],
+            atom_names=[top.atom(j).name for j in snap["atom_indices"]],
+            atom_serials=[top.atom(j).serial for j in snap["atom_indices"]],
             step=first + i * step,
             seed=seed,
         )
     if engine.startswith("lammps"):
         result["lammps_ids"] = identity
+        if crop:
+            crop["lammps_ids"] = [identity[j] for j in crop["atom_indices"]]
     return dict(seed=seed, duplicates_removed=0, declared_time_grid=spec, **result)
 
 
@@ -276,15 +279,16 @@ def aimd_frames(path, spec, discard, stride, seed, options, analyze):
     result = analyze(
         times_ps=times[start:], xyz_nm=xyz[start:], boxes_nm=cells[start:], stride=stride, **options
     )
-    for snap in result.get("snapshots", []):
+    crop = result.get("shell", {}).get("representative")
+    for snap in [*result.get("snapshots", []), *([crop] if crop else [])]:
         i = start + snap["frame"] * stride
         snap.update(
             source_frame=i,
             joined_frame=i,
             source_path=str(path),
             topology=str(path),
-            atom_names=symbols,
-            atom_serials=[None] * len(symbols),
+            atom_names=[symbols[j] for j in snap["atom_indices"]],
+            atom_serials=[None] * len(snap["atom_indices"]),
             step=first + i * step,
             seed=seed,
         )

@@ -133,7 +133,15 @@ def shell_summary(
             pos[g] += pos[center] + offsets[nearest] - pos[g[nearest]]
             keep.extend(g)
         keep.sort()
+        lookup = {atom: i for i, atom in enumerate(keep)}
         selected = dict(
+            molecule_map=[
+                dict(source_molecule=i, crop_indices=[lookup[atom] for atom in group])
+                for i, group in enumerate(ids)
+                if active[chosen, i]
+            ],
+            surface_indices=[lookup[atom] for atom in surface],
+            nm_to_angstrom=10,
             frame=chosen,
             time_ps=float(time[chosen]),
             atom_indices=keep,
