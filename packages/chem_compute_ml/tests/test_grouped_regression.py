@@ -77,3 +77,47 @@ def test_invalid_batch(bad):
         data["features"][0]["name"] = "bulk_modulus"
     with pytest.raises(ValueError):
         grouped_regression(data)
+
+
+def test_independent_regression(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(
+        str(Path(__file__).resolve().parents[2] / "chem_compute_core/tests")
+    )
+    from _mcp_router_helpers import load_chem_mcp_server
+
+    data = batch()
+    data.update(coverage=0.75, verify_reload=True, trees=8)
+    for i, row in enumerate(data["rows"]):
+        row.update(
+            material_id=str(i),
+            parent_id=str(i),
+            rotation_group=str(i),
+            species="bulk",
+            element="Ag" if i >= 8 else "Cu",
+            split="train" if i < 5 else "calibration" if i < 8 else "test",
+        )
+
+    def run():
+        return load_chem_mcp_server().chem_compute_call_tool(
+            dict(
+                server="ml-train",
+                tool="ml_train_evaluate_predictions",
+                execution_mode="assist",
+                arguments=dict(project_root=str(tmp_path), request=data),
+            )
+        )
+
+    result = run()
+    assert result["result_status"] == "ok", result
+    receipt = result["result"]["receipt"]
+    assert receipt["reload"]["identical_predictions"]
+    assert receipt["metrics"]["count"] == 5
+    assert receipt["test_metrics"]["count"] == 2
+    assert receipt["calibration"]["strata"][0]["unseen_element"]
+    assert receipt["candidates"][0]["prediction"] <= 14
+    data["rows"][-1]["label"] = 1000
+    again = run()["result"]["receipt"]
+    assert again["calibration"]["radius"] == receipt["calibration"]["radius"]
+    assert again["candidates"] == receipt["candidates"]
+    data["rows"][-1]["rotation_group"] = "0"
+    assert "leakage" in run()["result"]["message"]

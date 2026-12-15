@@ -7,6 +7,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from chem_compute_ml.split_calibration import components, intervals
+
 
 class _Record(BaseModel):
     model_config = ConfigDict(
@@ -33,6 +35,10 @@ class Sample(Candidate):
     material_id: str
     parent_id: str
     label: float
+    rotation_group: str | None = None
+    split: Literal["train", "calibration", "test"] | None = None
+    element: str | None = None
+    species: str | None = None
 
 
 class GroupedRegression(_Record):
@@ -44,18 +50,30 @@ class GroupedRegression(_Record):
     seed: int = Field(ge=0, le=4294967295)
     folds: int = Field(ge=2, le=10)
     trees: int = Field(default=64, ge=2, le=256)
+    coverage: float | None = Field(default=None, gt=0, lt=1)
+    verify_reload: bool = False
 
 
-def _components(rows):
-    from scipy.cluster.hierarchy import DisjointSet
+def _roundtrip(model, features, samples):
+    import numpy as np
+    import skops.io as sio
 
-    # A shared parent OR material joins records, including transitive overlaps.
-    groups = DisjointSet(range(len(rows)))
-    first = {}
-    for i, row in enumerate(rows):
-        for key in (("material", row.material_id), ("parent", row.parent_id)):
-            groups.merge(i, first.setdefault(key, i))
-    return [groups[i] for i in range(len(rows))]
+    # Only load bytes created in this call. No external archive is accepted.
+    schema = [f.model_dump() for f in features]
+    blob = sio.dumps(dict(model=model, features=schema))
+    restored = sio.loads(blob, trusted=["sklearn.tree._tree.Tree"])
+    values = np.asarray([s.values for s in samples])
+    if restored["features"] != schema or not np.array_equal(
+        model.predict(values), restored["model"].predict(values)
+    ):
+        raise ValueError("grouped_regression_reload_drift")
+    return dict(
+        identical_predictions=True,
+        checked_rows=len(samples),
+        format="skops",
+        preprocessing="identity in declared order and units",
+        persisted=False,
+    )
 
 
 def _metrics(rows):
@@ -86,7 +104,17 @@ def grouped_regression(raw):
         if row.sample_id in seen or len(row.values) != len(names):
             raise ValueError(f"duplicate_sample_or_wrong_feature_count: {row.sample_id}")
         seen.add(row.sample_id)
-    groups = _components(rows)
+    ids = components(rows)
+    independent = batch.coverage is not None
+    if independent:
+        if {r.split for r in rows} != {"train", "calibration", "test"} or any(
+            not (r.rotation_group and r.element and r.species) for r in rows
+        ):
+            raise ValueError("independent_split_requires_three_sets_rotation_element_species")
+        rows = [r for r in rows if r.split == "train"]
+    elif any(r.split for r in rows):
+        raise ValueError("explicit_splits_require_coverage")
+    groups = components(rows)
     if len(set(groups)) < batch.folds:
         raise ValueError("insufficient_independent_material_parent_groups")
     x = np.array([r.values for r in rows])
@@ -94,7 +122,6 @@ def grouped_regression(raw):
     model = RandomForestRegressor(n_estimators=batch.trees, random_state=batch.seed, n_jobs=1)
 
     def predict(train, samples):
-        model.fit(x[train], y[train])
         low, high = x[train].min(axis=0), x[train].max(axis=0)
         values = np.array([r.values for r in samples])
         votes = np.array([tree.predict(values) for tree in model.estimators_])
@@ -114,6 +141,7 @@ def grouped_regression(raw):
     folds = []
     for fold, (train, test) in enumerate(GroupKFold(batch.folds).split(x, y, groups)):
         held = [rows[i] for i in test]
+        model.fit(x[train], y[train])
         results = predict(train, held)
         for r, i in zip(results, test, strict=True):
             r.update(
@@ -127,6 +155,8 @@ def grouped_regression(raw):
         predictions.extend(results)
     by_id = {r["sample_id"]: r for r in predictions}
     request = batch.model_dump(mode="json")
+    if independent or batch.candidates or batch.verify_reload:
+        model.fit(x, y)
     result = dict(
         request=request,
         request_sha256=hashlib.sha256(json.dumps(request, sort_keys=True).encode()).hexdigest(),
@@ -144,5 +174,33 @@ def grouped_regression(raw):
         candidates=predict(np.arange(len(rows)), batch.candidates) if batch.candidates else [],
         interpretation="OOF metrics only. Candidates use all labels. Marginal feature ranges and tree spread are uncalibrated screening diagnostics.",
     )
+    if independent:
+        held = [(g, r) for g, r in zip(ids, batch.rows, strict=True) if r.split != "train"]
+        predictions = predict(np.arange(len(rows)), [r for _, r in held])
+        for (group, row), pred in zip(held, predictions, strict=True):
+            pred.update(
+                group=group,
+                split=row.split,
+                element=row.element,
+                species=row.species,
+                label=row.label,
+            )
+        calibration = intervals(
+            [dict(split="train", element=r.element) for r in rows] + predictions, batch.coverage
+        )
+        if "radius" in calibration:
+            for candidate in result["candidates"]:
+                candidate.update(
+                    lower=candidate["prediction"] - calibration["radius"],
+                    upper=candidate["prediction"] + calibration["radius"],
+                )
+        result.update(
+            calibration=calibration,
+            test_metrics=_metrics([r for r in predictions if r["split"] == "test"]),
+            split="Explicit train/calibration/test with material, parent and rotation isolation",
+            interpretation="OOF metrics on training only. Final forest fits train only. Group maximum absolute residual intervals. Tree spread is uncalibrated.",
+        )
+    if batch.verify_reload:
+        result["reload"] = _roundtrip(model, batch.features, batch.rows + batch.candidates)
     json.dumps(result, allow_nan=False)
     return result

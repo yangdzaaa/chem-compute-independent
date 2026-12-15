@@ -132,6 +132,8 @@ def tools() -> list[ToolSpec]:
                 " Alternatively request.operation=grouped_regression_v1 fits a local in-memory "
                 "random forest on inline values in features order. Supply source and unit per "
                 "column, global material and parent IDs. Returns grouped CV and candidate predictions."
+                " For independent intervals set coverage and specify split=train/calibration/test,"
+                " rotation_group, element and species per row. verify_reload checks local skops roundtrip."
             ),
             input_schema=_evaluation_schema(),
             handler=ml_train_evaluate_predictions,
