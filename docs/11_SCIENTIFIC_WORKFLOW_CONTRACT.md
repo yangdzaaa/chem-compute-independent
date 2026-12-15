@@ -104,6 +104,29 @@ See the executable [request examples](../packages/chem_compute_core/tests/test_c
   `sensitivity_ev` maps transition-state IDs to central difference half
   steps. Both barriers change together at fixed reaction free energy.
   Check sensitivity to step size before interpreting a derivative.
+* Use full MD detail for structural transfer. A growing density summary
+  lacks the original frames and paired block values. `shell_radius_angstrom`
+  exports a separate POSCAR containing the surface and each complete molecule
+  with any atom inside the cutoff. Supply a full molecule partition. The
+  periodic calculation uses the original full frame. Unique frame counts
+  compare coordinates and cell rounded to nine decimals in nm, preserving
+  repeated visits for statistics. The positive-lag autocorrelation estimate
+  is diagnostic. Constant and short traces have no effective sample estimate.
+* In open networks `sample_times_s` adds dense BDF output. The last two
+  sampled residuals define the window check. Verify basin and time sensitivity
+  separately. For a closed unimolecular calculation provide `molecular`
+  (a complete molecular.reaction.v1 receipt), `initial` fractions and `time_s`.
+  The bridge checks the upstream standard-state shifts, ensemble energies,
+  IRC endpoints and both kJ/mol barriers before applying Eyring kinetics.
+* For [local text outputs](../packages/chem_compute_core/tests/test_external_handoff.py)
+  give `output_files` keyed by export name. Include absolute file path,
+  SHA-256, fragment digest and exit code. Only single energy summaries,
+  a single metal-unit LAMMPS thermo section, or the generated PLUMED
+  distance series are supported. No observation becomes a Gibbs correction.
+* In `chem_compute_campaign_evidence_matrix`, optional `efficiency.workflows`
+  lists IDs, currencies and ordered stage system IDs. Include explicit
+  attempt fees and times. Verified replacements use the stage as demand ID.
+  Incomplete workflows retain observed partial costs without a final total.
 
 ## Method profiles
 
