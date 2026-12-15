@@ -50,8 +50,11 @@ def test_native_packmol(tmp_path, monkeypatch):
         ARGON_TOP.split("[ molecules ]")[0].replace("ARG 1\n[ atoms ]", "AR 1\n[ atoms ]")
         + check(packmol=spec)["packing"]["molecules"]
     )
-    result = check(openmm_check=True)
+    result = check(openmm_check=True, packmol=spec)
     assert result["status"] == "PASS", result.get("solution_diagnostic")
+    assert result["openmm"]["molecule_counts"] == {"AR": 3}
+    mismatch = spec | {"components": [dict(name="AR", count=2, charge_e=0)]}
+    assert check(openmm_check=True, packmol=mismatch)["status"] == "BLOCK"
     gro = app.GromacsGroFile("input.gro")
     top = app.GromacsTopFile("system.top", periodicBoxVectors=gro.getPeriodicBoxVectors())
     system = top.createSystem(
