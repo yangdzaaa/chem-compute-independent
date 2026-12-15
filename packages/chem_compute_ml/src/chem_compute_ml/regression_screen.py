@@ -107,7 +107,9 @@ def evaluate_screen(request, predictions, provenance):
         grouped[row.comparison_group].append((row, group, pred))
     reports = []
     for name, items in sorted(grouped.items()):
-        if len({r.composition for r, _, _ in items}) != 1 or plan.k > len(items):
+        if len({(r.composition, r.element, r.species) for r, _, _ in items}) != 1 or plan.k > len(
+            items
+        ):
             raise ValueError(f"incomparable_screen_group:{name}")
         bound = sorted(p["prediction"] for _, _, p in items)[plan.k - 1] + plan.degeneracy_ev
         candidates = []
@@ -146,6 +148,8 @@ def evaluate_screen(request, predictions, provenance):
                 report,
                 comparison_group=name,
                 independent_groups=len({g for _, g, _ in items}),
+                validated_groups=len({g for r, g, _ in items if r.valid is not None}),
+                unresolved_ids=[r.sample_id for r, _, _ in items if r.converged is False],
                 kept_ids=sorted(c["candidate_id"] for c in candidates if c["kept"]),
                 cutoff_ev=bound,
             )

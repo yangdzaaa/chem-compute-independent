@@ -120,6 +120,8 @@ def test_all_arms(call):
     assert [r["arm"] for r in rows[:5]] == list("ABBBC")
     assert len({r["initial_hash"] for r in rows}) == 1
     assert rows[4]["identity"] == "dissociated"
+    assert out["endpoint_counts"] == {"dissociated": 1}
+    assert out["status_counts"]["C"] == {"proposal": 1, "failed": 1}
     assert rows[-1]["status"] == "failed"
     assert rows[1]["geometry"]["positions_angstrom"][1][2] == 1.9
 
@@ -247,10 +249,14 @@ def test_compact_and_sampled(call):
     for row in args["aligned_frames"][1:]:
         row["dft"].pop("valid")
     pending = call(args)["aligned"]["screening"][0]
+    assert "missing_planned_validation" in pending["limitations"]
     for i, item in enumerate(pending["draw"]):
         assert item["inclusion_probability"] == 0.4
         args["aligned_frames"][int(item["candidate_id"])]["dft"]["valid"] = bool(i)
     audit = call(args)["aligned"]["screening"][0]
+    assert next(s for s in audit["strata"] if not s["kept"])["valid_fraction_se"] == pytest.approx(
+        (0.6 * 0.5 / 2) ** 0.5
+    )
     assert audit["standard_error"] > 0 and audit["top_k_recall"] is None
 
 

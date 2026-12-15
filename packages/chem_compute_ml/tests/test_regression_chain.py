@@ -168,6 +168,9 @@ def test_screen_chain(call):
     req = screening_request(call)
     result = call(req)["receipt"]
     assert len(result["screens"]) == 2
+    mixed = deepcopy(req)
+    mixed["screen"]["rows"][0]["species"] = "other"
+    assert call(mixed)["status"] == "BLOCK"
     assert result["observed_strata"][0]["mean_width"] == pytest.approx(
         2 * result["calibration"]["radius"]
     )
@@ -221,3 +224,5 @@ def test_sampled_chain(call):
     missed = (6 - len(kept)) / 2
     assert result["false_elimination_rate"] == pytest.approx(missed / (len(kept) + missed))
     assert result["standard_error"] > 0 and result["top_k_recall"] is None
+    assert result["validated_groups"] == len(kept) + 2
+    assert not result["generalization_verified"]

@@ -248,6 +248,8 @@ def screening(data):
         "status": "insufficient_evidence",
         "standard_error": None,
         "limitations": [],
+        "generalization_verified": False,
+        "unvalidated_ids": [r["candidate_id"] for r in rows if type(r.get("valid")) is not bool],
     }
     if not complete:
         result["limitations"].append("partial_references_top_k_unavailable")
@@ -294,6 +296,7 @@ def screening(data):
                 for r in group
             ]
         if not complete and not ready:
+            result["limitations"].append("missing_planned_validation")
             return result
     if complete and valid:
         result.update(
@@ -305,6 +308,7 @@ def screening(data):
                 target = [r for r in valid if r["dft_ev"] <= bound]
                 result.update(
                     target_ids=[r["candidate_id"] for r in target],
+                    missed_ids=[r["candidate_id"] for r in target if not r["kept"]],
                     top_k_recall=sum(r["kept"] for r in target) / len(target),
                 )
             if all(r.get("ml_ev") is not None and isfinite(r["ml_ev"]) for r in valid):
@@ -331,6 +335,8 @@ def screening(data):
             ):
                 result["limitations"].append("insufficient_stratum_or_invalid_probability")
                 return result
+            outcomes = [int(r["valid"]) for r in sample]
+            se = sqrt((1 - n / N) * variance(outcomes) / n) if n < N else 0.0
             result["strata"].append(
                 dict(
                     kept=kept,
@@ -339,9 +345,11 @@ def screening(data):
                     sampled=n,
                     weight=N / n,
                     estimated_valid=N * sum(r["valid"] for r in sample) / n,
+                    valid_fraction_se=se if n == N or se > 0 else None,
+                    uncertainty="census" if n == N else "estimated" if se > 0 else "unresolved",
                 )
             )
-            totals.append((int(not kept), N, [int(r["valid"]) for r in sample]))
+            totals.append((int(not kept), N, outcomes))
         denom = sum(N * sum(x) / len(x) for _, N, x in totals)
         if denom:
             ratio = sum(d * N * sum(x) / len(x) for d, N, x in totals) / denom
