@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from chem_compute_vasp import dos
+from chem_compute_vasp.electronic_compatibility import compare_methods, method_evidence
 
 
 def checked_path(root: Path, sample: dict, limit: int = 128_000_000) -> Path:
@@ -108,20 +109,7 @@ def sample_rows(root, sample, options):
         "version": getattr(run, "vasp_version", None),
         "electronic_converged": getattr(run, "converged_electronic", None),
         "ionic_converged": getattr(run, "converged_ionic", None),
-        "method": {
-            k: params.get(k)
-            for k in (
-                "ISPIN",
-                "LORBIT",
-                "ISMEAR",
-                "SIGMA",
-                "ENCUT",
-                "GGA",
-                "METAGGA",
-                "LDAU",
-                "LHFCALC",
-            )
-        },
+        **method_evidence(run),
         "symbols": run.atomic_symbols,
         "fractional": run.final_structure.frac_coords.tolist(),
         "lattice_angstrom": run.final_structure.lattice.matrix.tolist(),
@@ -432,6 +420,7 @@ def dos_batch(root: Path, options: dict) -> dict[str, Any]:
         "errors": errors,
         "scientifically_qualified": False,
     }
+    result["compatibility"] = compare_methods(samples, sources, errors, rows)
     if options.get("feature_matrix"):
         matrix = feature_matrix(
             samples,
@@ -448,5 +437,8 @@ def dos_batch(root: Path, options: dict) -> dict[str, Any]:
             }
         )
         matrix["selections"] = options["selections"]
+        matrix["compatibility"] = result["compatibility"]
+        matrix["method_compatibility_verified"] = result["compatibility"]["status"] == "compatible"
+        matrix["training_ready"] = False
         result["feature_matrix"] = matrix
     return result

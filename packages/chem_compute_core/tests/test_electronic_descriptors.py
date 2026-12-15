@@ -69,6 +69,52 @@ def test_mixed_materials(tmp_path, monkeypatch):
     assert combined["provenance"][1]["resolved_sites"][0]["species"] == ["Ni"]
     assert combined["provenance"][0]["matrix_channel"] == "unpolarized"
     assert combined["provenance"][1]["matrix_channel"] == "sum"
+    assert "ISPIN" in result["compatibility"]["mismatches"]
+    assert not matrix["method_compatibility_verified"]
+    for r in runs.values():
+        r.parameters.update(
+            ENMAX=450,
+            GGA="Pe",
+            LORBIT=11,
+            ISMEAR=1,
+            SIGMA=0.2,
+            LDAU=False,
+            LHFCALC=False,
+            LMETAGGA=False,
+            LSORBIT=False,
+            LNONCOLLINEAR=False,
+            LASPH=False,
+            LUSE_VDW=False,
+            NEDOS=3,
+            ICHARG=2,
+            PREC="A",
+            EDIFF=1e-5,
+        )
+        r.incar = {"IVDW": 11}
+        r.vasp_version = "6.2.1"
+        r.potcar_symbols = [f"PAW_PBE {s} 2005" for s in r.atomic_symbols]
+        r.kpoints = SimpleNamespace(style="Gamma", kpts=[(2, 2, 1)], kpts_shift=(0, 0, 0))
+        r.converged_electronic = r.converged_ionic = True
+        r.tdos.efermi = r.efermi
+    second = list(runs.values())[1]
+    second.parameters["ISPIN"] = 1
+    del second.tdos.densities[Spin.down]
+    good = analyze()
+    assert good["feature_matrix"]["method_compatibility_verified"]
+    assert good["sources"][0]["method"]["ENCUT"] == 450
+    for key, bad in [("ENMAX", 500), ("GGA", "PS"), ("LORBIT", 10), ("SIGMA", 0.05)]:
+        old = second.parameters[key]
+        second.parameters[key] = bad
+        assert analyze()["compatibility"]["status"] == "incompatible"
+        second.parameters[key] = old
+    second.tdos.efermi += 1
+    assert "fermi_reference_conflict" in analyze()["compatibility"]["issues"]["2"]
+    second.tdos.efermi -= 1
+    samples[1]["task_id"] = "task-1"
+    assert "task_id_conflict" in analyze()["compatibility"]["issues"]["1"]
+    samples[1]["task_id"] = "task-2"
+    del second.parameters["SIGMA"]
+    assert analyze()["compatibility"]["status"] == "unknown"
     del samples[1]["site_atoms"]
     assert analyze()["feature_matrix"]["missing_reasons"][1][-1] == "site_map_missing"
 
