@@ -65,9 +65,13 @@ def _read_convergence(workdir: str, patterns: list[Any]) -> dict[str, Any]:
                 if len(raw) > 1_048_576 or time.monotonic() - started > 20:
                     raise ValueError("convergence_scan_limit_reached")
                 digest.update(raw)
+                # Numeric band tables dominate long OUTCARs. Keep every byte in the hash
+                # and feed numeric rows and separators inside force blocks to ForceMetrics.
+                if forces.rows is None and not raw.strip(b" \t\r\n0123456789.+-EeDd"):
+                    continue
                 line = raw.decode("utf-8", errors="replace")
                 cycles.consume_line(line)
-                forces.consume(line)
+                forces.consume_line(line)
                 # Monitoring needs the final force block, not an unbounded history.
                 forces.history[:] = forces.history[-1:]
                 accuracy |= "reached required accuracy" in line

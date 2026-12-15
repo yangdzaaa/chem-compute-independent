@@ -42,6 +42,28 @@ def test_monitor_batches_share_deadline_and_keep_completed_evidence(monkeypatch)
     assert "squeue -u" not in calls[1]["remote_command"]
 
 
+def test_terminal_outcar_scan_can_use_its_own_budget_within_deadline(monkeypatch):
+    monitor = importlib.import_module("servers.remote_monitor_snapshot")
+    cluster = importlib.import_module("servers.remote_cluster")
+    calls = []
+    monkeypatch.setattr(monitor.time, "monotonic", lambda: 0.)
+
+    def run(**kwargs):
+        calls.append(kwargs)
+        return {"status": "completed", "stdout": monitor_snapshot_frame(source="queue", payload="")}
+
+    monkeypatch.setattr(cluster, "run_remote_snapshot_process", run)
+    for total in (100, 9):
+        cluster.remote_vasp_monitor_snapshot({
+            "target": "default", "remote_root": "/test", "workdirs": ["/test/run"],
+            "include_convergence_evidence": True, "timeout_seconds": total,
+        })
+    for call, seconds in zip(calls, [25, 9], strict=True):
+        assert 'if [ "$source" = convergence ]' in call["remote_command"]
+        assert f"timeout --kill-after=1s {seconds}.000s" in call["remote_command"]
+        assert "timeout --kill-after=1s 5.000s" in call["remote_command"]
+
+
 def test_monitor_script_bounds_sources_and_reads_structures_before_accounting():
     monitor = importlib.import_module("servers.remote_monitor_snapshot")
     script = monitor.build_remote_vasp_monitor_snapshot_script(

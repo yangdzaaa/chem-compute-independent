@@ -58,6 +58,19 @@ def test_remote_stdlib_scanner_reuses_active_force_and_electronic_parsers(tmp_pa
     assert {p.name for p in tmp_path.iterdir()} == {"INCAR", "POSCAR", "CONTCAR", "OUTCAR"}
 
 
+def test_numeric_tables_preserve_hash_force_blocks_and_errors(tmp_path):
+    import hashlib
+
+    write_run(tmp_path)
+    payload = ("   0.3  -1.0E+02  3.4  3 4 5\n" * 2000 + "ERROR EDDDAV\n" + OUTCAR).encode()
+    (tmp_path / "OUTCAR").write_bytes(payload)
+    data = _read_convergence(str(tmp_path), [("edddav", "ERROR EDDDAV", 0)])
+    assert data["outcar_sha256"] == hashlib.sha256(payload).hexdigest()
+    assert data["forces"]["active_max_force_ev_per_ang"] == 0.01
+    assert data["error_markers"] == ["edddav"]
+    assert data["electronic"]["cycles"] == 1
+
+
 def test_remote_scanner_supports_cluster_python36_syntax_and_stdlib(tmp_path):
     write_run(tmp_path)
     program = remote_convergence_program()

@@ -502,6 +502,7 @@ def _remote_vasp_monitor_snapshot(arguments: JsonDict) -> JsonDict:
                         include_shared_sources=batch_index == 0,
                         adaptive_sampling=arguments.get("_adaptive_sampling") is True,
                         source_timeout_seconds=min(5, remaining),
+                        convergence_timeout_seconds=min(25, remaining),
                     )
                 ),
                 timeout_seconds=remaining,
@@ -904,6 +905,7 @@ def build_remote_vasp_monitor_snapshot_script(
     include_shared_sources: bool = True,
     adaptive_sampling: bool = False,
     source_timeout_seconds: float = 5,
+    convergence_timeout_seconds: float = 25,
 ) -> str:
     from servers import remote_cluster as cluster
 
@@ -1042,7 +1044,13 @@ def build_remote_vasp_monitor_snapshot_script(
             '  if [ "$source" = sacct ] && [ "$accounting_unavailable" -eq 1 ]; then',
             "    payload=; rc=1",
             '  elif command -v timeout >/dev/null 2>&1; then',
-            f'    payload=$(timeout --kill-after=1s {source_timeout_seconds:.3f}s "$@" 2>&1); rc=$?',
+            # Finished OUTCARs have a 20 s scan limit plus interpreter/metadata startup.
+            # Keep the shorter limit for scheduler probes and ordinary tails.
+            '    if [ "$source" = convergence ]; then',
+            f'      payload=$(timeout --kill-after=1s {convergence_timeout_seconds:.3f}s "$@" 2>&1); rc=$?',
+            '    else',
+            f'      payload=$(timeout --kill-after=1s {source_timeout_seconds:.3f}s "$@" 2>&1); rc=$?',
+            '    fi',
             '  else payload=$("$@" 2>&1); rc=$?; fi',
             "  completed=$(date -u +%Y-%m-%dT%H:%M:%SZ)",
             '  if [ "$source" = sacct ] && { [ "$accounting_unavailable" -eq 1 ] || '
