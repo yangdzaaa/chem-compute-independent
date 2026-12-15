@@ -30,6 +30,8 @@ def tools() -> list[ToolSpec]:
     edges = {"type": "array", "items": {"type": "number"}, "minItems": 2}
     refs={k:{"type":"string"} for k in ("topology_ref","force_field_ref","method_profile_ref","sampling_ref")}
     samples={**edges,"minItems":1}
+    limits={**edges,"minItems":3,"maxItems":3,"description":"Mean minimum, mean maximum, max absolute half-window drift"}
+    thermo=object_schema({"time_ps":edges,"temperature_k":edges,"pressure_bar":edges,"temperature_limits":limits,"pressure_limits":limits},required=["time_ps","temperature_k","pressure_bar","temperature_limits","pressure_limits"])
     return [
         ToolSpec(
             name="md_analysis_bias",
@@ -55,7 +57,9 @@ def tools() -> list[ToolSpec]:
                 {
                     "paths": {"type": "array", "items": {"type": "string"}, "minItems": 1},
                     "seed": {"type":"integer","minimum":1,"description":"First replica seed, required with replicas."},
-                    "replicas": {"type":"array","maxItems":63,"description":"Additional independent repeats with common topology and selections. Each paths array contains consecutive segments only.","items":object_schema({"paths":{"type":"array","items":{"type":"string"},"minItems":1},"seed":{"type":"integer","minimum":1}},required=["paths","seed"])},
+                    "thermo":thermo,
+                    "shell":object_schema({"center":{"type":"integer","minimum":0,"description":"Surface atom index. Requires complete molecules, stride=1. Any atom within radius includes the whole molecule."},"radius_nm":{"type":"number","exclusiveMinimum":0}},required=["center","radius_nm"]),
+                    "replicas": {"type":"array","maxItems":63,"description":"Additional independent repeats with common topology and selections. Each paths array contains consecutive segments only.","items":object_schema({"paths":{"type":"array","items":{"type":"string"},"minItems":1},"seed":{"type":"integer","minimum":1},"thermo":thermo},required=["paths","seed"])},
                     "max_lag_frames":{"type":"integer","minimum":1,"description":"All-origin continuous survival within the edges and lateral MSD of all selected atoms, lag measured after subsampling."},
                     "topology": {"type": "string"},
                     "discard_ps": {"type": "number"},

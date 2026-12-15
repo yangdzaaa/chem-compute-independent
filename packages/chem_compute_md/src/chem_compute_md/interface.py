@@ -160,6 +160,8 @@ def analyze_frames(
     molecules=None,
     transport_fit_ps=None,
     sampling_diagnostics=False,
+    shell=None,
+    thermo=None,
 ):
     t, box, x = [np.asarray(a, float) for a in (times_ps, boxes_nm, xyz_nm)]
     n = len(t)
@@ -187,6 +189,10 @@ def analyze_frames(
     ):
         raise ValueError("require uniformly increasing frame times")
     fixed = np.array_equal(box, np.broadcast_to(box[0], box.shape))
+    if thermo:
+        from chem_compute_md.solvent_shell import equilibrium
+
+        balance = equilibrium(thermo, t)
     disp, unfolded = _unwrap(x, box)
     if transport_fit_ps is not None:
         raw_t, raw_x, raw_box, raw_disp = t, x, box, disp
@@ -423,6 +429,29 @@ def analyze_frames(
             edges_per_frame=edge_counts,
             definition="Undirected donor-acceptor atom graph over supplied triples; excludes isolated atoms",
         )
+    if thermo:
+        result["equilibration"] = balance
+    if shell:
+        from chem_compute_md.solvent_shell import shell_summary
+
+        if stride != 1:
+            raise ValueError("shell residence requires stride=1 to preserve continuous events")
+        result["shell"] = shell_summary(
+            shell,
+            x,
+            box,
+            t,
+            continuous,
+            molecular,
+            surface,
+            carbon,
+            nitrogen,
+            _vectors,
+            not thermo or balance["within_limits"],
+            block_frames,
+        )
+        if extract is None and n * x.shape[1] <= 50000:
+            extract = list(range(n))
     if extract:
         if any(not 0 <= i < n for i in extract) or len(extract) * x.shape[1] > 50000:
             raise ValueError("invalid frame index or extract exceeds 50000 atom positions")
@@ -451,7 +480,9 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
     import mdtraj as md
 
     if replicas:
-        groups = [dict(paths=paths, seed=seed), *replicas]
+        groups = [dict(paths=paths, seed=seed, thermo=options.pop("thermo", None)), *replicas]
+        if any(g.get("thermo") for g in groups) and not all(g.get("thermo") for g in groups):
+            raise ValueError("provide a separate thermodynamic trace for each seed")
         seeds = [g["seed"] for g in groups]
         if any(type(s) is not int or s <= 0 for s in seeds) or len(set(seeds)) != len(groups):
             raise ValueError("declare distinct positive seeds for independent replicas")
@@ -467,7 +498,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                 stride,
                 seed=g["seed"],
                 resume_state=states.get(str(g["seed"])),
-                **options,
+                **(options | ({"thermo": g["thermo"]} if g.get("thermo") else {})),
             )
             for g in groups
         ]
@@ -484,6 +515,10 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                     key: value["replica_sem_mol_L"] for key, value in ensemble.items()
                 }
         extra = {}
+        if "shell" in runs[0]:
+            from chem_compute_md.solvent_shell import combine_shells
+
+            extra["shell"] = combine_shells(runs)
         if "precision" in runs[0]:
             extra["precision"] = {}
             for label in ("C", "N"):

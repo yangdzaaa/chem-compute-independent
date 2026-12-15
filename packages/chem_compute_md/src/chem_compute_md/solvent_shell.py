@@ -1,0 +1,148 @@
+"""Per-replica whole-molecule coordination around an interfacial atom."""
+
+from collections import Counter
+
+import numpy as np
+
+from chem_compute_md.hbond_dynamics import dynamics
+
+
+def combine_shells(runs):
+    def summary(data):
+        return dict(
+            mean=float(np.mean(data)), replica_sem=float(np.std(data, ddof=1) / np.sqrt(len(data)))
+        )
+
+    probabilities = []
+    for run in runs:
+        shell = run["shell"]
+        probabilities.append(
+            {
+                (s["coordination"], s["carbon"], s["nitrogen"]): s["probability"]
+                for s in shell["states"]
+            }
+        )
+        if shell["representative"]:
+            shell["representative"]["seed"] = run["seed"]
+    return dict(
+        coordination=summary([run["shell"]["mean_coordination"] for run in runs]),
+        states=[
+            dict(
+                coordination=k[0],
+                carbon=k[1],
+                nitrogen=k[2],
+                **summary([p.get(k, 0.0) for p in probabilities]),
+            )
+            for k in sorted(set().union(*probabilities))
+        ],
+        all_within_limits=all(r["equilibration"]["within_limits"] for r in runs)
+        if "equilibration" in runs[0]
+        else None,
+    )
+
+
+def equilibrium(spec, time):
+    grid = np.asarray(spec["time_ps"], float)
+    if len(time) < 4 or grid.shape != time.shape or not np.allclose(grid, time, rtol=0, atol=1e-6):
+        raise ValueError(
+            "thermodynamic time grid must match all retained raw frames (minimum four)"
+        )
+    result = {"within_limits": True}
+    half = len(time) // 2
+    for key, limits in (
+        ("temperature_k", "temperature_limits"),
+        ("pressure_bar", "pressure_limits"),
+    ):
+        v = np.asarray(spec[key], float)
+        lo, hi, tol = spec[limits]
+        if (
+            v.shape != time.shape
+            or not np.isfinite(v).all()
+            or not np.isfinite([lo, hi, tol]).all()
+            or lo > hi
+            or tol < 0
+            or (key == "temperature_k" and np.any(v <= 0))
+        ):
+            raise ValueError("invalid thermodynamic trace or limits")
+        drift = float(v[-half:].mean() - v[:half].mean())
+        ok = bool(lo <= v.mean() <= hi and abs(drift) <= tol)
+        result[key] = dict(
+            mean=float(v.mean()), half_drift=drift, within_limits=ok, limits=[lo, hi, tol]
+        )
+        result["within_limits"] &= ok
+    return result
+
+
+def shell_summary(
+    spec, x, cell, time, whole, groups, surface, carbon, nitrogen, vectors, eligible, block
+):
+    center = spec["center"]
+    radius = spec["radius_nm"]
+    if (
+        center not in surface
+        or not 0 < radius <= 0.5 / np.linalg.norm(np.linalg.inv(cell), axis=1).max()
+    ):
+        raise ValueError(
+            "shell center must be a surface atom and radius within half the minimum cell height"
+        )
+    ids = [group["atom_indices"] for group in groups]
+    if sorted(surface + [i for g in ids for i in g]) != list(range(x.shape[1])):
+        raise ValueError("complete nonoverlapping solvent partition required")
+    masks = []
+    residence = []
+    for g in ids:
+        d = vectors(x[:, g] - x[:, [center]], cell)
+        present = np.min(np.linalg.norm(d, axis=2), axis=1) <= radius
+        masks.append(present)
+        events = dynamics(present, time, 0)
+        residence.append(
+            dict(atom_indices=g, **{k: v for k, v in events.items() if not isinstance(v, list)})
+        )
+    active = np.stack(masks, axis=1)
+    changes = np.diff(active.astype(int), axis=0)
+    counts = active.sum(axis=1)
+    composition = np.array([[len(set(g) & set(carbon)), len(set(g) & set(nitrogen))] for g in ids])
+    joint = active @ composition
+    states = [tuple(row) for row in np.column_stack([counts, joint]).tolist()]
+    frequencies = Counter(states)
+    mode = frequencies.most_common(1)[0][0]
+    chosen = min(
+        (i for i, v in enumerate(states) if v == mode), key=lambda i: abs(i - (len(time) - 1) / 2)
+    )
+    selected = None
+    if eligible:
+        pos = whole[chosen].copy()
+        keep = list(surface)
+        for g, in_shell in zip(ids, active[chosen], strict=True):
+            if not in_shell:
+                continue
+            offsets = vectors(pos[g] - pos[center], cell[chosen])
+            nearest = int(np.linalg.norm(offsets, axis=1).argmin())
+            pos[g] += pos[center] + offsets[nearest] - pos[g[nearest]]
+            keep.extend(g)
+        keep.sort()
+        selected = dict(
+            frame=chosen,
+            time_ps=float(time[chosen]),
+            atom_indices=keep,
+            xyz_nm=pos[keep].tolist(),
+            cell_nm=cell[chosen].tolist(),
+        )
+    block_means = counts.reshape(-1, block).mean(axis=1)
+    return dict(
+        center=center,
+        radius_nm=radius,
+        coordination=counts.tolist(),
+        joint_counts=joint.tolist(),
+        definition="Whole molecules with any atom in radius. Counts are [C,N] in those molecules. Modal (coordination,C,N) per replica; ties use earliest state then closest to midpoint.",
+        states=[
+            dict(coordination=k[0], carbon=k[1], nitrogen=k[2], probability=v / len(time))
+            for k, v in frequencies.items()
+        ],
+        mean_coordination=float(counts.mean()),
+        coordination_block_sem=float(block_means.std(ddof=1) / np.sqrt(len(block_means))),
+        entries=int((changes == 1).sum()),
+        exits=int((changes == -1).sum()),
+        residence=residence,
+        representative=selected,
+    )
