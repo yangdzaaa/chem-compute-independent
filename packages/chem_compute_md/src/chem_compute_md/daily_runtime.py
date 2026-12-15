@@ -132,7 +132,7 @@ def tools() -> list[ToolSpec]:
             name="md_system_preflight",
             description=(
                 "Check whether MD system/topology/force-field/backend references are declared. "
-                "Does not validate referenced files or system runnability; not required before GROMACS submit."
+                "Optionally plan packing, check local GRO/TOP with OpenMM or render a GROMACS chain."
             ),
             input_schema=object_schema(
                 {
@@ -144,6 +144,8 @@ def tools() -> list[ToolSpec]:
                     "backend_profile_ref": {"type": "string"},
                     "trajectory_ref": {"type": "string"},
                     "parameters": {"type": "object", "properties": {
+                        "openmm_check":{"type":"boolean","description":"Read local GRO/TOP paths and construct a neutral OpenMM system without running dynamics."},
+                        "packmol":{"type":"object","description":"Neutral mixture. Supply box_nm [x,y,z], seed, tolerance_angstrom and components [{name,count,charge_e}]. Uses name.pdb in topology order."},
                         "gromacs_pipeline": {"type":"object","description":"Render Bash for local .gro and .top basenames in an isolated directory. Supply mdp texts keyed em/nvt/npt/production, distinct integer seeds (NVT gen-vel=yes without gen-seed), optional resume=nvt/npt/production using original TPR/CPT."}
                     }},
                     "resources": {"type": "object"},
@@ -289,6 +291,17 @@ def md_system_preflight(arguments: JsonDict) -> JsonDict:
     blockers = ["md_system_readiness_refs_missing"] if missing else []
     details = {}
     parameters = arguments.get("parameters") or {}
+    if not missing and ("packmol" in parameters or parameters.get("openmm_check")):
+        from chem_compute_md.solution import packing, topology_check
+
+        try:
+            if "packmol" in parameters:
+                details["packing"] = packing(parameters["packmol"], refs["coordinate_ref"])
+            if parameters.get("openmm_check"):
+                details["openmm"] = topology_check(refs["coordinate_ref"], refs["topology_ref"])
+        except (ImportError, OSError, ValueError, TypeError, KeyError, IndexError, RuntimeError) as exc:
+            blockers.append("md_solution_check_failed")
+            details["solution_diagnostic"] = str(exc)
     if not missing and "gromacs_pipeline" in parameters:
         from chem_compute_md.stage_chain import stage_plan
 
@@ -318,7 +331,7 @@ def md_system_preflight(arguments: JsonDict) -> JsonDict:
                 ),
             },
             "qualification_boundary": (
-                "Checks reference presence only; does not read referenced files, verify a runnable system, "
+                "Only explicit openmm_check reads local inputs. Does not verify a runnable system, "
                 "run MD, validate force-field science, or release claim evidence"
             ),
         },
