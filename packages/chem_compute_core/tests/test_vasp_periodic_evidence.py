@@ -211,6 +211,33 @@ def test_elastic_tensor_stdio(tmp_path, route):
     assert "stiffness_gpa" not in run()
 
 
+def test_formation_pair_stdio(tmp_path, route):
+    for path, n, energy in [(tmp_path, 2, -7), (tmp_path / "bulk", 3, -10)]:
+        write_minimal_vasp_input_set(path)
+        (path / "POSCAR").write_text("H\n1\n5 0 0\n0 5 0\n0 0 5\nH\n" + str(n)
+                                   + "\nDirect\n" + "".join(f"{i / n} 0 0\n" for i in range(n)))
+        (path / "POTCAR").write_text("TITEL = PAW_PBE H 01Jan2000\nVRHFIN =H: s1\nZVAL = 1.0\nEnd of Dataset\n")
+        (path / "OUTCAR").write_text(
+            f"NELECT = {1 if n == 2 else 3}\nIteration 1( 1)\naborting loop because EDIFF is reached\n"
+            f"free energy TOTEN = {energy} eV\nGeneral timing and accounting informations\n")
+    (tmp_path / "INCAR").write_text("ENCUT=400;EDIFF=1E-5;NELECT=1")
+    (tmp_path / "defect.json").write_text("{}")
+    refs = dict(pristine_directory="bulk", chemical_potentials_ev={"H": -2},
+                chemical_potential_set_ref="gas", reference_state_refs=["H2"], charge_state=1,
+                fermi_level_ev=.5, valence_band_max_ev=.1, correction_terms_ev=[.2],
+                correction_evidence_refs=["fnv:1"])
+    def run():
+        return route("vasp_task_family_check", tmp_path, task_family="defect", formation=refs)
+    report = run()
+    assert not report["blockers"]
+    assert report["details"]["formation"]["formation_energy_ev"] == pytest.approx(1.8)
+    refs["charge_state"] = 0
+    assert "charge_state_nelect_mismatch" in run()["blockers"]
+    refs["charge_state"] = 1
+    (path / "KPOINTS").write_text("Gamma\n0\nGamma\n2 2 2\n0 0 0\n")
+    assert "defect_reference_settings_mismatch" in run()["blockers"]
+
+
 def test_output_recovery_stdio(tmp_path, route):
     write_minimal_vasp_input_set(tmp_path)
     (tmp_path / "INCAR").write_text("NSW=2\nIBRION=0\nPOTIM=1\nTEBEG=300\n")

@@ -366,6 +366,14 @@ def vasp_family_result(
     if mode != "preflight" and profile_summary and profile_summary["status"] != "ok":
         common_blockers.append("method_profile_invalid")
     blockers = [*common_blockers, *result["blockers"]]
+    if not blockers and options and "formation" in options:
+        if family != "defect" or mode != "acceptance":
+            blockers.append("formation_requires_defect_acceptance")
+        else:
+            try:
+                result["details"]["formation"] = _formation_pair(workdir, options["formation"])
+            except (OSError, ValueError, TypeError, KeyError, IndexError, ImportError) as exc:
+                blockers.append(str(exc))
     status = "ok" if not blockers else "needs_attention"
     return {
         "status": status,
@@ -603,6 +611,77 @@ def check_charge_post(
             "lvtot": incar.get("LVTOT"),
         },
     }
+
+
+def _formation_pair(root: Path, params: JsonDict) -> JsonDict:
+    from collections import Counter
+
+    import numpy as np
+    from ase.io.vasp import read_vasp
+    from chem_compute_vasp.daily_inputs import parse_potcar_metadata_bytes
+    from chem_compute_vasp.modeling.formation_energy import (
+        DefectFormationEnergyRequest,
+        calculate_defect_formation_energy,
+    )
+
+    args = dict(params)
+    pristine = (root / args.pop("pristine_directory")).resolve()
+    if not pristine.is_relative_to(root) or pristine == root:
+        raise ValueError("distinct_pristine_child_required")
+    if not args["chemical_potential_set_ref"].strip():
+        raise ValueError("chemical_potential_reference_missing")
+    potcar = (root / "POTCAR").read_bytes()
+    symbols = parse_potcar_metadata_bytes(potcar)["symbols"]
+    zvals = re.findall(rb"\bZVAL\s*=\s*(\S+)", potcar)
+    if len(set(symbols)) != len(symbols) or len(symbols) != len(zvals):
+        raise ValueError("missing_or_ambiguous_zval")
+    valence = dict(zip(symbols, map(float, zvals), strict=True))
+    sources, counts = {}, []
+    settings = cell = None
+    for role, path, charge in (("defect", root, args["charge_state"]), ("pristine", pristine, 0)):
+        tags = parse_incar(path / "INCAR")
+        nelect = tags.pop("NELECT", None)
+        tags.pop("SYSTEM", None)
+        signature = tags, (path / "KPOINTS").read_bytes()
+        if (not tags or int(tags.get("NSW", "0")) != 0 or (path / "POTCAR").read_bytes() != potcar
+                or (settings is not None and settings != signature)):
+            raise ValueError("defect_reference_settings_mismatch")
+        settings = signature
+        atoms = read_vasp(path / "POSCAR")
+        if cell is not None and not np.allclose(cell, atoms.cell, rtol=0, atol=1e-7):
+            raise ValueError("defect_reference_cell_mismatch")
+        cell = atoms.cell
+        composition = Counter(atoms.get_chemical_symbols())
+        if list(composition) != symbols:
+            raise ValueError("defect_species_order_mismatch")
+        counts.append(composition)
+        expected = sum(valence[s] * n for s, n in composition.items()) - charge
+        out = path / "OUTCAR"
+        summary = stream_outcar_summary(out)
+        if (not summary["completed"] or summary["truncated"] or summary["error_markers"]
+                or not summary["electronic_cycles"]["all_cycles_converged"]
+                or summary["total_energy_ev"] is None):
+            raise ValueError(role + "_static_energy_incomplete")
+        review = {"details": {}, "blockers": [], "warnings": []}
+        _compare_method_settings(out, tags, review)
+        actual = float(review["details"]["effective_settings"].get("NELECT", "nan"))
+        if review["blockers"]:
+            raise ValueError(role + "_effective_settings_mismatch")
+        if (not math.isclose(expected, actual, rel_tol=0, abs_tol=1e-6)
+                or (nelect is not None and not math.isclose(float(nelect), actual, abs_tol=1e-6))):
+            raise ValueError("charge_state_nelect_mismatch")
+        sources[role] = dict(outcar_sha256=summary["source_sha256"], nelect=actual,
+                             toten_ev=summary["total_energy_ev"], warnings=review["warnings"])
+    counts[0].subtract(counts[1])
+    deltas = {k: n for k, n in counts[0].items() if n or k in args["chemical_potentials_ev"]}
+    request = DefectFormationEnergyRequest(
+        request_id="static-defect-pair", defect_candidate_ref=str(root), atom_count_deltas=deltas,
+        defect_total_energy_ev=sources["defect"]["toten_ev"],
+        pristine_total_energy_ev=sources["pristine"]["toten_ev"], **args,
+    )
+    report = calculate_defect_formation_energy(request).model_dump(mode="json")
+    return dict(report, sources=sources, atom_count_deltas=deltas, reference_inputs=args,
+                correction_verified=False, normalization="per_defect_supercell")
 
 
 def check_defect(
