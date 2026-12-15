@@ -10,7 +10,7 @@ from chem_compute_core.runtime_support import JsonDict
 from chem_compute_ml.mlip_model_selection import EVIDENCE_BOUNDARY
 
 
-def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
+def _invalid_ranking_option(arguments: JsonDict) -> str | None:
     tie_tolerance = arguments.get("tie_tolerance_ev", 1e-6)
     top_k = arguments.get("top_k", 5)
     if (
@@ -19,17 +19,25 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
         or not math.isfinite(tie_tolerance)
         or not 0 <= tie_tolerance <= 1
     ):
-        return {
-            "status": "blocked",
-            "blockers": ["tie_tolerance_ev_must_be_between_0_and_1"],
-            "comparison_groups": [],
-        }
+        return "tie_tolerance_ev_must_be_between_0_and_1"
     if isinstance(top_k, bool) or not isinstance(top_k, int) or not 1 <= top_k <= 128:
-        return {
-            "status": "blocked",
-            "blockers": ["top_k_must_be_between_1_and_128"],
-            "comparison_groups": [],
-        }
+        return "top_k_must_be_between_1_and_128"
+    floor = arguments.get("force_floor_eV_A", 0)
+    if (
+        isinstance(floor, bool)
+        or not isinstance(floor, int | float)
+        or not math.isfinite(floor)
+        or floor < 0
+    ):
+        return "invalid_force_floor_eV_A"
+    return None
+
+
+def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
+    if issue := _invalid_ranking_option(arguments):
+        return {"status": "blocked", "blockers": [issue], "comparison_groups": []}
+    tie_tolerance = arguments.get("tie_tolerance_ev", 1e-6)
+    top_k = arguments.get("top_k", 5)
     rows = [dict(row) for row in arguments.get("result_rows") or []]
     grouped: dict[str, dict[str, dict[str, JsonDict]]] = {}
     unassigned_rows: list[JsonDict] = []
@@ -306,7 +314,13 @@ def _agreement(rows, arguments):
     f = np.array([r["forces_ev_per_angstrom"] for r in rows], dtype=float)
     if f.ndim != 3 or f.shape[2] != 3 or not np.isfinite(f).all():
         raise ValueError("expected_aligned_finite_atomic_vectors")
-    data.update(force_comparison="raw", force_std_eV_A=f.std(axis=0, ddof=1).tolist())
+    std = f.std(axis=0, ddof=1)
+    data.update(
+        force_comparison="raw",
+        force_std_eV_A=std.tolist(),
+        max_force_std_eV_A=float(np.linalg.norm(std, axis=1).max()),
+        std_definition="sample standard deviation by component; max over atom vector norms",
+    )
     # Individual directions can agree while cancellation reverses the net force.
     surface = [r.get("adsorption") or {} for r in rows]
     normals = [s.get("normal") for s in surface]
@@ -341,10 +355,14 @@ def _agreement(rows, arguments):
         norms = np.linalg.norm(f[[i, j]], axis=2)
         valid = (norms > floor).all(axis=0)
         dots = np.sum(f[i, valid] * f[j, valid], axis=1)
+        opposing = int((dots < 0).sum())
+        if opposing:
+            data["advice"] = "retain_alternatives_for_dft"
         pairs.append(
             {
                 "models": [rows[i]["model"], rows[j]["model"]],
                 "excluded": int((~valid).sum()),
+                "opposing_atoms": opposing,
                 "mean_cosine": float(np.mean(dots / norms[:, valid].prod(axis=0)))
                 if valid.any()
                 else None,
@@ -352,6 +370,79 @@ def _agreement(rows, arguments):
         )
     data["direction"] = pairs
     return data
+
+
+def joint_score_agreement(models: list[JsonDict], arguments: JsonDict) -> JsonDict:
+    """Compare only identical ordered geometries, preserving independent weight identities."""
+    scores = [model for model in models if model["status"] == "ok"]
+    ids = list(dict.fromkeys(r["candidate_id"] for m in scores for r in m["records"]))
+    report: JsonDict = {
+        "status": "not_evaluated" if arguments.get("dry_run", True) else "insufficient_evidence",
+        "retain_candidate_ids": ids,
+        "advice": "retain_all_pending_independent_validation",
+        "physical_agreement": [],
+        "comparisons": [],
+        "force_floor_eV_A": arguments.get("force_floor_eV_A", 0),
+        "calibrated_accuracy": "insufficient_evidence",
+        "independent_validation": "chem_compute_campaign_evidence_matrix(validation=...)",
+    }
+    if len(scores) < 2:
+        return report
+    if len({m["input_sha256"] for m in scores}) != 1:
+        return {**report, "blockers": ["joint_input_changed_between_models"]}
+    # A model-specific adaptive scan may visit different heights at the same frame index.
+    # Do not combine ranks from differing grids or compare those frames' forces.
+    common = []
+    unmatched = []
+    for i, candidate in enumerate(ids):
+        rows = [
+            {
+                **model["records"][i],
+                "model": model["weight_ref"],
+                "comparison_group": model["input_sha256"],
+            }
+            for model in scores
+            if i < len(model["records"])
+        ]
+        keys = {(r["candidate_id"], r["geometry_sha256"], r["constraints_sha256"]) for r in rows}
+        if len(rows) != len(scores) or len(keys) != 1:
+            unmatched.append(candidate)
+        else:
+            common.append(rows)
+    if not common:
+        return {**report, "unmatched_candidate_ids": unmatched}
+    if len(common) > 1 and not unmatched:
+        report.update(
+            mlip_compare_model_agreement(
+                {
+                    **arguments,
+                    "result_rows": [row for candidate in common for row in candidate],
+                }
+            )
+        )
+        report["top_k_union"] = sorted(
+            {
+                candidate
+                for comparison in report["comparisons"]
+                for weight in comparison["model_comparisons"].values()
+                for candidate in weight["top_k_candidate_ids_including_boundary_ties"]
+            }
+        )
+    else:
+        report.update(
+            status="partial" if unmatched else "ok",
+            unmatched_candidate_ids=unmatched,
+            physical_agreement=[
+                {"candidate_id": rows[0]["candidate_id"], **_agreement(rows, arguments)}
+                for rows in common
+            ],
+        )
+    if len(scores) != len(models):
+        report["status"] = "partial"
+    if arguments.get("compact"):
+        for item in report["physical_agreement"]:
+            item.pop("force_std_eV_A", None)
+    return report
 
 
 def _tie_aware_ranks(values: dict[str, float], tolerance: float) -> dict[str, JsonDict]:

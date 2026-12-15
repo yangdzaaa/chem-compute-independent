@@ -174,3 +174,147 @@ def test_preview_checks_state_and_never_starts_worker(local_models, monkeypatch)
     assert local_inference(request)["status"] == "preview"
     request["multiplicity"] = 1
     assert "parity" in local_inference(request)["blockers"][0]
+
+
+def test_joint_score_is_local_explicit_and_preview_by_default(local_models, monkeypatch):
+    import chem_compute_ml.local_runtime as runtime
+    from ase import Atoms
+    from ase.io import write
+    from chem_compute_ml.mlip_runtime import mlip_score_structure, tools
+
+    schema = next(t.input_schema for t in tools() if t.name == "mlip_score_structure")
+    assert schema["properties"]["weight_refs"]["uniqueItems"]
+    source = local_models / "Cu.extxyz"
+    write(source, Atoms("Cu", cell=[5, 5, 5], pbc=True))
+    refs = ["chgnet-0.3.0", "chgnet-r2scan"]
+    monkeypatch.setattr(runtime, "run_local_process", lambda *a, **kw: pytest.fail("started model"))
+    request = {"structure": str(source), "weight_refs": refs, "execution_site": "local"}
+    for override in [
+        {"execution_site": "remote"},
+        {"model": "chgnet"},
+        {"weight_ref": refs[0]},
+        {"weight_refs": [refs[0]] * 2},
+        {"weight_refs": ["", refs[0]]},
+        {"weight_refs": [refs[0]]},
+        {"force_floor_eV_A": -1},
+    ]:
+        assert mlip_score_structure({**request, **override})["status"] == "blocked"
+    result = mlip_score_structure(request)
+    assert result["status"] == "preview" and not result["execution_performed"]
+    assert [m["weight_ref"] for m in result["models"]] == refs
+    assert result["agreement"]["status"] == "not_evaluated"
+
+
+def test_joint_score_preserves_failures_and_compares_per_weight(local_models, monkeypatch):
+    import chem_compute_ml.local_runtime as runtime
+    from ase import Atoms
+    from ase.io import write
+    from chem_compute_ml.mlip_runtime import mlip_score_structure
+
+    source = local_models / "Cu.extxyz"
+    frames = [Atoms("Cu", positions=[[0, 0, z]], cell=[5, 5, 5], pbc=True) for z in (1, 2)]
+    write(source, frames)
+    refs = ["chgnet-0.3.0", "missing", "mace/matpes-pbe", "chgnet-r2scan"]
+    calls = []
+
+    def worker(command, **kwargs):
+        payload = json.loads(kwargs["input_text"])
+        calls.append(payload)
+        index = refs.index(payload["weight_ref"])
+        if index == 2:
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        sign = -1 if index else 1
+        rows = [
+            {
+                "candidate_id": f"frame-{i}",
+                "energy_ev": index * 1000 + sign * i,
+                "forces_ev_per_angstrom": [[0, 0, sign * (1 if i else 0.00001)]],
+                "geometry": {
+                    "species": ["Cu"],
+                    "positions_angstrom": frame.positions.tolist(),
+                    "cell_angstrom": frame.cell.tolist(),
+                    "pbc": frame.pbc.tolist(),
+                },
+            }
+            for i, frame in enumerate(frames)
+        ]
+        return subprocess.CompletedProcess(
+            command, 0, json.dumps({"status": "ok", "records": rows, "package_version": "test"}), ""
+        )
+
+    monkeypatch.setattr(runtime, "run_local_process", worker)
+    request = {
+        "execution_site": "local",
+        "structure": str(source),
+        "weight_refs": refs,
+        "checkpoint": True,
+        "threads": 1,
+        "all_frames": True,
+        "compact": True,
+        "dry_run": False,
+        "force_floor_eV_A": 1e-4,
+        "top_k": 1,
+    }
+    result = mlip_score_structure(request)
+    assert result["status"] == "partial" and result["execution_performed"]
+    assert [c["weight_ref"] for c in calls] == [refs[0], refs[2], refs[3]]
+    assert all(c["threads"] == 1 for c in calls)
+    assert len({c["checkpoint_dir"] for c in calls}) == 3
+    models = result["models"]
+    assert [m["status"] for m in models] == ["ok", "failed", "failed", "ok"]
+    assert "not_installed" in models[1]["blockers"][0]
+    assert models[2]["failure_class"] == "TimeoutExpired"
+    assert all("forces_ev_per_angstrom" not in row for row in models[0]["records"])
+    assert runtime.Path(models[0]["details_path"]).exists()
+    agreement = result["agreement"]
+    assert agreement["comparisons"][0]["pairwise_spearman"][0]["rho"] == pytest.approx(-1)
+    assert agreement["retain_candidate_ids"] == ["frame-0", "frame-1"]
+    zero, opposite = agreement["physical_agreement"]
+    assert zero["direction"][0]["excluded"] == 1
+    assert "force_std_eV_A" not in opposite
+    assert opposite["max_force_std_eV_A"] == pytest.approx(2**0.5)
+    assert opposite["direction"][0]["opposing_atoms"] == 1
+    assert opposite["advice"] == "retain_alternatives_for_dft"
+
+    scores = mlip_score_structure({**request, "weight_refs": [refs[0], refs[-1]]})
+    assert scores["status"] == "ok" and scores["output_collected"] and scores["output_parsed"]
+    assert scores["integrity_passed"] and not scores["publication_ready"]
+    assert scores["input_hash"] == hashlib.sha256(source.read_bytes()).hexdigest()
+    assert scores["agreement"]["top_k_union"] == ["frame-0", "frame-1"]
+    insufficient = mlip_score_structure({**request, "weight_refs": refs[:2]})
+    assert insufficient["status"] == "partial"
+    assert insufficient["agreement"]["status"] == "insufficient_evidence"
+    assert not insufficient["agreement"]["physical_agreement"]
+
+
+def test_joint_score_only_matches_identical_geometry_and_input():
+    from chem_compute_ml.mlip_comparison import joint_score_agreement
+
+    models = [
+        {
+            "weight_ref": ref,
+            "status": "ok",
+            "input_sha256": "source",
+            "records": [
+                {
+                    "candidate_id": f"frame-{i}",
+                    "geometry_sha256": "shared" if i == 0 else ref,
+                    "constraints_sha256": "fixed",
+                    "forces_ev_per_angstrom": [[1, 0, 0]],
+                }
+                for i in range(2)
+            ],
+        }
+        for ref in ("a", "b")
+    ]
+    options = {"dry_run": False}
+    result = joint_score_agreement(models, options)
+    assert result["status"] == "partial" and result["unmatched_candidate_ids"] == ["frame-1"]
+    assert result["comparisons"] == []
+    assert [r["candidate_id"] for r in result["physical_agreement"]] == ["frame-0"]
+    models[1]["records"][0]["constraints_sha256"] = "free"
+    assert not joint_score_agreement(models, options)["physical_agreement"]
+    models[1]["input_sha256"] = "replacement"
+    assert joint_score_agreement(models, options)["blockers"] == [
+        "joint_input_changed_between_models"
+    ]

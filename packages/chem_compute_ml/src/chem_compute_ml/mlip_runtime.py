@@ -128,13 +128,37 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="mlip_score_structure",
-            description="Run CPU MLIP scoring on the configured target, or in an isolated installed environment with execution_site=local. Local all_frames scores and ranks conformers with one model load.",
+            description="Run CPU MLIP scoring on the configured target or execution_site=local. Local all_frames ranks conformers with one load per model. Use local weight_refs for sequential same-geometry force comparison and within-weight rankings. Preview unless dry_run=false locally.",
             input_schema=object_schema(
                 {
                     "structure": {"type": "string"},
                     "target": {"type": "string"},
                     "model": {"type": "string"},
                     "weight_ref": {"type": "string"},
+                    "weight_refs": {
+                        "type": "array",
+                        "items": {"type": "string", "minLength": 1},
+                        "minItems": 2,
+                        "uniqueItems": True,
+                        "description": "Local only. Exact installed weights in execution order, mutually exclusive with model and weight_ref. timeout_seconds and threads apply per model. Use checkpoint=true for resumable scoring.",
+                    },
+                    "force_floor_eV_A": {
+                        "type": "number",
+                        "minimum": 0,
+                        "description": "With weight_refs, exclude force magnitudes at or below this value from directional comparison. Default excludes only exact zeros.",
+                    },
+                    "top_k": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 128,
+                        "description": "With weight_refs, retain each weight's top k including boundary ties (default 5).",
+                    },
+                    "tie_tolerance_ev": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": 1,
+                        "description": "With weight_refs, within-weight energy tie tolerance in eV (default 1e-6).",
+                    },
                     "task": {"type": "string"},
                     "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 1200},
                     "dry_run": {"type": "boolean"},
@@ -287,8 +311,8 @@ def tools() -> list[ToolSpec]:
             input_schema=object_schema(
                 {
                     "result_rows": {"type": "array", "items": {"type": "object"}},
-                    "height_tolerance_A":{"type":"number","minimum":0},
-                    "force_floor_eV_A":{"type":"number","minimum":0},
+                    "height_tolerance_A": {"type": "number", "minimum": 0},
+                    "force_floor_eV_A": {"type": "number", "minimum": 0},
                     "tie_tolerance_ev": {"type": "number", "minimum": 0, "maximum": 1},
                     "top_k": {"type": "integer", "minimum": 1, "maximum": 128},
                 },
@@ -370,6 +394,14 @@ def mlip_runtime_profile(arguments: JsonDict) -> JsonDict:
 
 
 def mlip_score_structure(arguments: JsonDict) -> JsonDict:
+    if "weight_refs" in arguments:
+        if arguments.get("execution_site") != "local":
+            return {"status": "blocked", "blockers": ["weight_refs_require_execution_site_local"]}
+        from chem_compute_ml.local_runtime import local_score_many
+
+        return local_score_many(arguments)
+    if {"force_floor_eV_A", "top_k", "tie_tolerance_ev"} & arguments.keys():
+        return {"status": "blocked", "blockers": ["comparison_options_require_weight_refs"]}
     if arguments.get("execution_site") == "local":
         from chem_compute_ml.local_runtime import local_inference
 

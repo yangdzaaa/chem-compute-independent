@@ -91,7 +91,101 @@ def local_inference(arguments: dict[str, Any], *, relax: bool = False) -> dict[s
             "blockers": [str(exc)],
             "execution_site": "local",
             "publication_ready": False,
+            **(
+                {
+                    "process_started": True,
+                    "execution_performed": True,
+                    "source_mode": "real.local",
+                    "execution_completed": False,
+                }
+                if isinstance(exc, subprocess.TimeoutExpired)
+                else {}
+            ),
         }
+
+
+def local_score_many(arguments: dict[str, Any]) -> dict[str, Any]:
+    """Run each exact checkpoint in its own local worker, in the requested order."""
+    from chem_compute_ml.mlip_comparison import _invalid_ranking_option, joint_score_agreement
+
+    refs = arguments["weight_refs"]
+    if (
+        not isinstance(refs, list)
+        or len(refs) < 2
+        or not all(isinstance(ref, str) and ref.strip() for ref in refs)
+        or len(set(refs)) != len(refs)
+        or {"model", "weight_ref", "model_id"} & arguments.keys()
+    ):
+        return {"status": "blocked", "blockers": ["specify_only_distinct_local_weight_refs"]}
+    if issue := _invalid_ranking_option(arguments):
+        return {"status": "blocked", "blockers": [issue]}
+    preview = arguments.get("dry_run", True)
+    expected = "preview" if preview else "ok"
+    options = {
+        k: v
+        for k, v in arguments.items()
+        if k
+        not in {
+            "weight_refs",
+            "compact",
+            "force_floor_eV_A",
+            "top_k",
+            "tie_tolerance_ev",
+        }
+    }
+    models = []
+    for ref in refs:
+        try:
+            item = local_inference({**options, "weight_ref": ref})
+        except Exception as exc:
+            # Preserve prior scores if a model-specific adapter fails outside normal worker errors.
+            item = {"status": "failed", "failure_class": type(exc).__name__, "blockers": [str(exc)]}
+        models.append({**item, "weight_ref": ref})
+    agreement = joint_score_agreement(models, arguments)
+    if arguments.get("compact"):
+        for model in models:
+            if model["status"] == "ok":
+                try:
+                    _compact_records(
+                        model, Path(os.environ["CHEM_COMPUTE_EVIDENCE_ROOT"]).expanduser().resolve()
+                    )
+                except (OSError, ValueError) as exc:
+                    # Preserve parsed scores if saving the optional detail file failed.
+                    model["compact_error"] = str(exc)
+    failures = [m["weight_ref"] for m in models if m["status"] != expected]
+    started = any(m.get("process_started") for m in models)
+    complete = not failures and not preview
+    partial = (
+        failures
+        or any("compact_error" in m for m in models)
+        or (complete and agreement["status"] != "ok")
+    )
+    inputs = {m["input_sha256"] for m in models if m.get("input_sha256")}
+    outputs = [[m["weight_ref"], m["output_hash"]] for m in models if m.get("output_hash")]
+    return {
+        "status": "failed" if len(failures) == len(refs) else "partial" if partial else expected,
+        "execution_site": "local",
+        "backend": "local",
+        "source_mode": "real.local" if started else "preview" if preview else "unknown",
+        "execution_requested": not preview,
+        "process_started": started,
+        "execution_performed": any(m.get("execution_performed") for m in models),
+        "execution_completed": complete,
+        "output_collected": complete,
+        "output_parsed": complete,
+        "integrity_passed": complete and agreement["status"] == "ok",
+        "input_hash": next(iter(inputs)) if len(inputs) == 1 else None,
+        "output_hash": hashlib.sha256(json.dumps(outputs).encode()).hexdigest()
+        if outputs
+        else None,
+        "output_hash_basis": "sha256 of ordered JSON pairs [weight_ref, worker_stdout_sha256]",
+        "files_written": any(m.get("files_written") for m in models),
+        "models": models,
+        "failed_weight_refs": failures,
+        "agreement": agreement,
+        "publication_ready": False,
+        "can_promote_to_success": False,
+    }
 
 
 def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any]:
@@ -169,6 +263,7 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
         "selection": recipe,
         "structure": str(source),
         "input_sha256": source_hash,
+        "input_hash": source_hash,
         "frame_count": len(frames),
         "requested_threads": int(env["CHEM_MLIP_THREADS"]),
         "charge": charge,
@@ -378,41 +473,48 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
             "model_load_seconds": computed.get("model_load_seconds"),
             "reused_frames": sum(bool(row.get("reused")) for row in rows),
             "execution_completed": True,
+            "output_collected": True,
             "output_parsed": True,
+            "output_hash": hashlib.sha256(completed.stdout.encode()).hexdigest(),
             "integrity_passed": True,
             "files_written": output is not None
             or bool(arguments.get("checkpoint") and any(not row.get("reused") for row in rows)),
         }
     )
     if arguments.get("compact"):
-        evidence.mkdir(exist_ok=True, parents=True)
-        data = json.dumps(rows, allow_nan=False).encode()
-        with tempfile.NamedTemporaryFile(
-            dir=evidence, prefix="mlip-", suffix=".json", delete=False
-        ) as stream:
-            stream.write(data)
-        result.update(
-            {
-                "details_path": stream.name,
-                "details_sha256": hashlib.sha256(data).hexdigest(),
-                "files_written": True,
-            }
-        )
-        result["records"] = [
-            {
-                k: v
-                for k, v in row.items()
-                if k
-                not in (
-                    "geometry",
-                    "active_mask",
-                    "forces_ev_per_angstrom",
-                    "fractional_coordinates",
-                    "force_metrics",
-                    "trajectory",
-                    "adsorption",
-                )
-            }
-            for row in rows
-        ]
+        _compact_records(result, evidence)
     return result
+
+
+def _compact_records(result: dict[str, Any], evidence: Path) -> None:
+    rows = result["records"]
+    evidence.mkdir(exist_ok=True, parents=True)
+    data = json.dumps(rows, allow_nan=False).encode()
+    with tempfile.NamedTemporaryFile(
+        dir=evidence, prefix="mlip-", suffix=".json", delete=False
+    ) as stream:
+        stream.write(data)
+    result.update(
+        {
+            "details_path": stream.name,
+            "details_sha256": hashlib.sha256(data).hexdigest(),
+            "files_written": True,
+        }
+    )
+    result["records"] = [
+        {
+            k: v
+            for k, v in row.items()
+            if k
+            not in (
+                "geometry",
+                "active_mask",
+                "forces_ev_per_angstrom",
+                "fractional_coordinates",
+                "force_metrics",
+                "trajectory",
+                "adsorption",
+            )
+        }
+        for row in rows
+    ]
