@@ -46,6 +46,35 @@ def write_point(directory, point, energy, encut=None):
     )
 
 
+def test_excess_surface(tmp_path):
+    source = snapshot(["Cu","O","O"], [[0,0,0],[.5,.5,.1],[.25,.25,.2]])
+    bulk = snapshot(["Cu","O"], [[0,0,0],[.5,.5,.1]])
+    params = dict(policy="static-specialized-series.v1", reference_kpoints=[1,1,1],
+                  reference_structure=bulk, observable="surface_energy",
+                  surface_faces="asymmetric_average", tolerance_ev_per_angstrom2=.001,
+                  reservoirs=dict(anchor="Cu", reference_ref="O2", chemical_potentials_ev={"O":-2},
+                                  bounds_ev={"O":[-3,-1]}, in_plane_matrix=[[1,0],[0,1]]))
+    args = dict(workdir=str(tmp_path), task_family="convergence", analysis_parameters=params,
+                modeling_request=dict(axis="encut", values=[400,500,600], source_structure=source))
+    process = start_mcp_server("vasp")
+    try:
+        initialize_mcp(process)
+        def call(mode):
+            return call_mcp_tool(process, "vasp_task_family_check", dict(args, mode=mode))
+        plan = call("preflight")
+        assert plan["status"] == "ok", plan
+        for point in plan["points"]:
+            write_point(tmp_path / point["key"], point, -7 if point["role"] == "scan" else -6)
+        row = call("acceptance")["details"]["components"][0]
+        assert row["frozen_value"] == pytest.approx(.025)
+        assert row["reservoir_range"] == pytest.approx([0,.05])
+        params["reservoirs"]["in_plane_matrix"][0][0] = 2
+        assert "surface_reference_strain_mismatch" in call("preflight")["blockers"]
+    finally:
+        process.kill()
+        process.wait()
+
+
 @pytest.mark.parametrize("count", [0, 1, 2])
 def test_clean_reference_closure(tmp_path, count):
     base = [[0, 0, 0], [.5, .5, .2]]
