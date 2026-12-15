@@ -333,7 +333,8 @@ class ProjectAnalysisService:
             if cached.is_file():
                 saved = json.loads(cached.read_text())
                 if all(self.files.get(item["path"], content=False).get("hash") == item["sha256"] for item in saved.get("artifacts", [])):
-                    return {**saved, "analysis_reused": True}
+                    response = self._finish(request, {**saved, "analysis_reused": True})
+                    return {**response, "analysis_reused": True}
             outcome = multiwfn_backend.run({**request, "operation": request.get("native_operation", "run"),
                 "source": source_descriptor, "companions": companions, "parameters": parameters,
                 "_backend_identity": backend}, workspace=work / "native")

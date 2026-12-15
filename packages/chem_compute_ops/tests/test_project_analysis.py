@@ -97,9 +97,13 @@ def test_native_analysis_reuses_content_and_backend_identity(application, monkey
         return {"status": "analyzed", "analysis_id": "analysis.mock", "result": {"value": 1}}
     monkeypatch.setattr(multiwfn_backend, "run", run)
     request = {"operation": "multiwfn", "source_path": "source.fchk", "family": "wavefunction", "parameters": {"method": "mulliken"}}
-    service.execute(request)
+    first = service.execute(request)
     repeated = service.execute(request)
     assert len(calls) == 1 and repeated["analysis_reused"]
+    assert first["status"] == repeated["status"] == "ok"
+    assert repeated["result"] == {**first["result"], "analysis_reused": True}
+    service.execute({**request, "output_path": "reused.json"})
+    assert json.loads((root / "reused.json").read_text()) == repeated["result"]
     backend["binary_sha256"] = "changed"
     service.execute(request)
     assert len(calls) == 2

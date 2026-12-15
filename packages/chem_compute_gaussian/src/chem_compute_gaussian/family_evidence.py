@@ -25,8 +25,6 @@ def _extract_chunk_evidence(text: str) -> dict[str, Any]:
     tensor_components = re.findall(rf"\b(?:XX|YX|ZX|XY|YY|ZY|XZ|YZ|ZZ)\s*=\s*({NUMBER})", text)
     multiplicity = re.findall(r"Multiplicity\s*=\s*(\d+)", text, re.I)
     return {
-        "irc_forward_points": len(re.findall(r"Point Number\s+\d+\s+in\s+FORWARD", text, re.I)),
-        "irc_reverse_points": len(re.findall(r"Point Number\s+\d+\s+in\s+REVERSE", text, re.I)),
         "irc_completion_count": len(re.findall(r"reaction path calculation complete", lower)),
         "excited_state_count": len(excited),
         "invalid_excited_state_count": sum(
@@ -98,6 +96,8 @@ class FamilyEvidenceScanner:
         self._tensor_invalid = False
         self._incomplete_tensors = 0
         self._layers: dict[int, float] = {}
+        self._irc_points: dict[str, set[int]] = {"forward": set(), "reverse": set()}
+        self._irc_pending: set[str] = set()
         self._cp_energy: float | None = None
         self._bsse: float | None = None
         self._fragment_sum: float | None = None
@@ -111,6 +111,13 @@ class FamilyEvidenceScanner:
         part = _extract_chunk_evidence(text)
         for line in text.splitlines():
             lower = line.lower()
+            if "point number" in lower:
+                match = re.search(r"point number\s+(\d+)\s+in\s+(forward|reverse)\b", lower)
+                if match:
+                    self._irc_points[match[2]].add(int(match[1]))
+                    self._irc_pending.add(match[2])
+            if "reaction path calculation complete" in lower:
+                self._irc_pending.clear()
             if "oniom:" in lower:
                 point = re.search(r"oniom:\s*gridpoint\s+(\d+)", lower)
                 if point:
@@ -253,6 +260,10 @@ class FamilyEvidenceScanner:
             self._consume_lines(self._tail)
             self._tail = ""
         result = dict(self.evidence)
+        for direction, points in self._irc_points.items():
+            result[f"irc_{direction}_points"] = len(points)
+            result[f"irc_{direction}_point_numbers"] = sorted(points)
+        result["irc_unfinished_directions"] = sorted(self._irc_pending)
         result["counterpoise_corrected_energy_hartree"] = self._cp_energy
         result["bsse_energy_hartree"] = self._bsse
         if self._cp_energy is not None and self._fragment_sum is not None:
@@ -307,6 +318,8 @@ def family_blockers(kind: str, parsed: dict[str, Any], arguments: dict[str, Any]
         for direction in directions:
             if evidence.get(f"irc_{direction}_points", 0) < 2:
                 blockers.append(f"irc_{direction}_path_points_missing")
+            if direction in evidence.get("irc_unfinished_directions", []):
+                blockers.append(f"irc_{direction}_completion_missing")
         if evidence.get("irc_completion_count", 0) < 1:
             blockers.append("irc_path_completion_missing")
     elif kind == "scan":

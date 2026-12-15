@@ -30,6 +30,23 @@ def test_specialized_gate_requires_actual_family_data(kind, tmp_path):
     )
 
 
+def test_irc_distinct_points_and_completion_after_last_requested_direction():
+    forward, reverse = EVIDENCE["irc"].split("Reaction path calculation complete.", 1)
+    repeated = forward.replace("Number 2", "Number 1") + "Reaction path calculation complete."
+    assert (
+        gate_gaussian_result("irc", {"log_text": repeated + END, "irc_directions": ["forward"]})[
+            "status"
+        ]
+        == "BLOCK"
+    )
+    partial = forward + "Reaction path calculation complete." + reverse.split("Reaction")[0] + END
+    assert gate_gaussian_result("irc", {"log_text": partial})["status"] == "BLOCK"
+    assert (
+        gate_gaussian_result("irc", {"log_text": partial, "irc_directions": ["forward"]})["status"]
+        == "PASS"
+    )
+
+
 def test_repeated_oniom_gridpoint_does_not_supply_missing_layers():
     log = (EVIDENCE["oniom"].splitlines()[0] + "\n") * 3 + "ONIOM: extrapolated energy = -6.0"
     assert gate_gaussian_result("oniom", {"log_text": log + END})["status"] == "BLOCK"
