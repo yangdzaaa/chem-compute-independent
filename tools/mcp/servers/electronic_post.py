@@ -226,6 +226,10 @@ def dataset_schema():
                 "additionalProperties": {"type": "string", "pattern": "^[a-fA-F0-9]{64}$"},
             },
             "bond_label": {"type": "string"},
+            "band_projection": object_schema(
+                {"atom": {"type": "integer", "minimum": 1}, "orbital": identity},
+                ["atom", "orbital"],
+            ),
             "energy": {
                 **energy,
                 "description": "For dataset.study, provide hash-bound clean slab and one isolated CHON adsorbate vasprun.xml relative to workdir. Use the dos_batch XML for the adsorbed cell. IDs and monolayer coverage are declared.",
@@ -274,6 +278,19 @@ def dataset_schema():
                 },
             },
             "windows": object_schema({"lower": window, "upper": window}, ["lower", "upper"]),
+            "surface": object_schema(
+                {
+                    "origin_c": {"type": "number", "minimum": 0, "maximum": 1},
+                    "axis_sign": {"type": "integer", "enum": [-1, 1]},
+                    "clearance_angstrom": {"type": "number", "exclusiveMinimum": 0},
+                },
+                ["origin_c", "axis_sign", "clearance_angstrom"],
+            ),
+            "neutrality_tolerance_e": {
+                "type": "number",
+                "minimum": 0,
+                "description": "Reject CHGDIFF values above the absolute integrated charge residual in electrons.",
+            },
             "study": object_schema(
                 {
                     "features": {
@@ -288,6 +305,24 @@ def dataset_schema():
                 ["features"],
             ),
             "max_range_ev": {"type": "number", "minimum": 0},
+            "workers": {"type": "integer", "minimum": 1, "maximum": 4},
+            "incremental": {
+                "type": "boolean",
+                "description": "Reuse same-process local file checks by device, inode, size, mtime and ctime. Disable to rehash all inputs.",
+            },
+            "bond_window_ev": {
+                "type": "array",
+                "minItems": 2,
+                "maxItems": 2,
+                "items": {"type": "number"},
+                "description": "Integrate both spin channels separately relative to LOBSTER Fermi.",
+            },
+            "integral_tolerance": {
+                "type": "number",
+                "minimum": 0,
+                "description": "Absolute tolerance on cumulative and list comparisons in raw integrated units.",
+            },
+            "max_spilling_percent": {"type": "number", "minimum": 0},
             "detail": {"type": "boolean"},
             "files": {
                 "type": "object",
@@ -996,6 +1031,7 @@ def parse_bader_acf(path: Path) -> JsonDict:
     if not path.exists():
         return {"exists": False, "path": str(path), "atom_count": 0, "total_charge": None}
     charges = []
+    xyz = []
     raw = path.read_bytes()
     vacuum = None
     for line in raw.decode("utf-8", errors="replace").splitlines():
@@ -1015,10 +1051,12 @@ def parse_bader_acf(path: Path) -> JsonDict:
                     "reason": "invalid_acf_row",
                 }
             charges.append(values[4])
+            xyz.append(values[1:4])
     return {
         "source_sha256": hashlib.sha256(raw).hexdigest(),
         "vacuum_e": vacuum,
         "basin_electrons": charges,
+        "xyz_angstrom": xyz,
         "exists": True,
         "path": str(path),
         "atom_count": len(charges),
@@ -1114,9 +1152,21 @@ def parse_lobster_cohp(workdir: Path, label: str, kind="cohp") -> JsonDict:
     if not path.is_relative_to(workdir) or not path.is_file() or path.stat().st_size > 32_000_000:
         raise ValueError("bounded_cohpcar_required_under_workdir")
     source = Cohpcar(filename=str(path), are_coops=kind == "coop")
+    if not math.isfinite(source.efermi):
+        raise ValueError("invalid_lobster_fermi")
+    with path.open() as stream:
+        next(stream)
+        count = int(next(stream).split()[0]) - 1
+        next(stream)
+        headers = [next(stream) for _ in range(count)]
+    orbital_count = sum("[" in h for h in headers)
+    if orbital_count != sum(len(v) for v in (source.orb_res_cohp or {}).values()):
+        raise ValueError("duplicate_or_unsupported_orbital_projection")
     energies = source.energies.tolist()
     if not 0 < len(energies) <= 10_000 or not all(map(math.isfinite, energies)):
         raise ValueError("cohp_energy_grid_invalid")
+    if label not in source.cohp_data or source.cohp_data[label].get("COHP") is None:
+        raise ValueError("bond_not_projected")
     bond = source.cohp_data[label]
     data = bond["COHP"]
     sites = [int(i) + 1 for i in bond.get("sites", [])]
@@ -1129,11 +1179,18 @@ def parse_lobster_cohp(workdir: Path, label: str, kind="cohp") -> JsonDict:
         and companion.stat().st_size <= 32_000_000
     ):
         entry = Icohplist(filename=str(companion), are_coops=kind == "coop").icohplist[label]
-        fields = next(
+        entries = [
             line.split()
             for line in companion.read_text().splitlines()
-            if line.split() and line.split()[0] == label
-        )
+            if line.split() and line.split()[0] == label and "_" not in line.split()[1]
+        ]
+        if not entries or len(entries) != (
+            2 if source.is_spin_polarized and len(entries[0]) != 9 else 1
+        ):
+            raise ValueError("ambiguous_periodic_bond")
+        fields = entries[0]
+        if len(entries) > 1 and entries[1][1:7] != fields[1:7]:
+            raise ValueError("spin_image_mismatch")
         if (
             [int(re.search(r"\d+$", a)[0]) for a in fields[1:3]] != sites
             or abs(entry["length"] - bond["length"]) > 0.001
@@ -1167,6 +1224,8 @@ def parse_lobster_cohp(workdir: Path, label: str, kind="cohp") -> JsonDict:
         "label": label,
         "energy_ev": energies,
         "energy_reference": "as_stored",
+        "fermi_ev": float(source.efermi),
+        "orbital_pairs": sorted((source.orb_res_cohp or {}).get(label, {})),
         "convention": "minus_cohp" if kind == "cohp" else "coop",
         "channels": channels,
         "sites_1based": sites,

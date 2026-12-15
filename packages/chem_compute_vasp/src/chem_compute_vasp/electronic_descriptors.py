@@ -5,6 +5,7 @@ import json
 import math
 from functools import lru_cache
 from pathlib import Path
+from threading import local
 from typing import Any
 
 from chem_compute_vasp import dos
@@ -27,16 +28,34 @@ def checked_path(root: Path, sample: dict, limit: int = 128_000_000) -> Path:
     return verified_file(root, sample, limit)[0]
 
 
-def verified_file(root, sample, limit=128_000_000):
+@lru_cache(maxsize=4096)
+def digest_at(path, stamp):
+    with path.open("rb") as stream:
+        result = hashlib.file_digest(stream, "sha256").hexdigest()
+    unchanged([(path, stamp)])
+    return result
+
+
+def ordered_map(func, items, workers):
+    if workers == 1:
+        yield from map(func, items)
+    else:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=min(workers, 4)) as pool:
+            yield from pool.map(func, items)
+
+
+def verified_file(root, sample, limit=128_000_000, *, incremental=False):
     path = (root / sample["path"]).resolve()
     if not path.is_relative_to(root) or not path.is_file():
         raise ValueError("missing_or_oversized_local_file")
     stamp = file_stamp(path)
     if not 0 < stamp[2] <= limit:
         raise ValueError("missing_or_oversized_local_file")
-    with path.open("rb") as stream:
-        if hashlib.file_digest(stream, "sha256").hexdigest() != sample["source_sha256"].lower():
-            raise ValueError("source_hash_mismatch")
+    reader = digest_at if incremental else digest_at.__wrapped__
+    if reader(path, stamp) != sample["source_sha256"].lower():
+        raise ValueError("source_hash_mismatch")
     unchanged([(path, stamp)])
     return path, stamp
 
@@ -481,8 +500,12 @@ def ml_export(matrix):
     }
 
 
+cache_activity = local()
+
+
 @lru_cache(maxsize=32)
 def cached_rows(root, sample_json, recipe_json, verified):
+    cache_activity.dos_hit = False
     return json.dumps(
         sample_rows(root, json.loads(sample_json), json.loads(recipe_json), verified=verified),
         allow_nan=False,
@@ -504,19 +527,23 @@ def dos_batch(root: Path, options: dict, *, reuse=None, cache=None) -> dict[str,
             raise ValueError("duplicate_or_empty_selection")
     rows, sources, errors = [], [], []
     points = 0
-    for sample in samples:
+
+    def load_one(sample):
         try:
             if (reuse is None and not cache) or options.get("curves"):
                 info, records = sample_rows(root, sample, options)
             else:
-                verified = verified_file(root, sample)
+                verified = verified_file(
+                    root, sample, incremental=options.get("incremental", False)
+                )
                 recipe = {k: options[k] for k in ("window_ev", "near_fermi_ev", "selections")}
                 recipe["occupied"] = options.get("occupied", False)
                 if options.get("energy"):
                     recipe["energy"] = True
-                before = cached_rows.cache_info().hits
+                cache_activity.dos_hit = False
 
                 def compute(sample=sample, recipe=recipe, verified=verified):
+                    cache_activity.dos_hit = True
                     return cached_rows(
                         root,
                         json.dumps(sample, sort_keys=True),
@@ -528,10 +555,15 @@ def dos_batch(root: Path, options: dict, *, reuse=None, cache=None) -> dict[str,
                     cache.get(["dos", sample, recipe], compute) if cache else compute()
                 )
                 unchanged([verified])
-                if reuse is not None and cached_rows.cache_info().hits > before:
+                if reuse is not None and cache_activity.dos_hit:
                     reuse.append(sample["id"])
+            return info, records, None
         except Exception as exc:
-            errors.append({**sample, "reason": str(exc)[:300], "type": type(exc).__name__})
+            return None, None, {**sample, "reason": str(exc)[:300], "type": type(exc).__name__}
+
+    for info, records, error in ordered_map(load_one, samples, options.get("workers", 1)):
+        if error:
+            errors.append(error)
             continue
         points += sum(len(r.get("density_states_per_ev", ())) for r in records)
         if points > 100000:
@@ -556,7 +588,13 @@ def dos_batch(root: Path, options: dict, *, reuse=None, cache=None) -> dict[str,
     if attachments:
         by_id = {s["id"]: s for s in sources}
         checks = {
-            key: check_sources(root, by_id.get(key), [r for r in rows if r["id"] == key], ref)
+            key: check_sources(
+                root,
+                by_id.get(key),
+                [r for r in rows if r["id"] == key],
+                ref,
+                incremental=options.get("incremental", False),
+            )
             for key, ref in attachments.items()
         }
         result["source_checks"] = checks

@@ -438,7 +438,11 @@ def batch(root, options, *, cache=None):
             raise ValueError("duplicate_sample")
         ids.add(key)
         try:
-            stamps = (verified_file(root, item, 512_000_000),)
+            stamps = (
+                verified_file(
+                    root, item, 512_000_000, incremental=options.get("incremental", False)
+                ),
+            )
             path = stamps[0][0]
             if "scf" in item:
                 stamps += (verified_file(root, item["scf"], 512_000_000),)

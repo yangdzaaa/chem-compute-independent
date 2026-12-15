@@ -2,6 +2,7 @@
 
 import hashlib
 import math
+from functools import lru_cache
 
 from chem_compute_core.local_engine_files import local_reference_path
 
@@ -93,7 +94,18 @@ def receipt_check(raw, source, path, evidence, rows):
     return {"status": "matched", "kind": kind, "task_id_consistent": True}
 
 
-def check_sources(root, source, rows, evidence):
+@lru_cache(maxsize=128)
+def attachment_bytes(path, stamp):
+    from chem_compute_vasp.electronic_descriptors import unchanged
+
+    raw = path.read_bytes()
+    unchanged([(path, stamp)])
+    return raw
+
+
+def check_sources(root, source, rows, evidence, *, incremental=False):
+    from chem_compute_vasp.electronic_descriptors import file_stamp
+
     report = {"task_identity_verified": False, "source_sha256_verified": source is not None}
     if source is None:
         return {**report, "status": "unknown", "reason": "source_unavailable"}
@@ -112,7 +124,11 @@ def check_sources(root, source, rows, evidence):
             ):
                 report[key] = {"status": "unknown", "reason": "invalid_local_attachment"}
                 continue
-            raw = local.read_bytes()
+            raw = (
+                attachment_bytes(local, file_stamp(local))
+                if incremental and local.stat().st_size <= 256000
+                else local.read_bytes()
+            )
             digest = hashlib.sha256(raw).hexdigest()
             if "sha256" in ref and digest != ref["sha256"].lower():
                 report[key] = {"status": "conflict", "reason": "digest_mismatch"}
