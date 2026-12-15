@@ -18,7 +18,9 @@ def _evaluate(item, invoke, refresh, snapshot):
     payload = json.dumps(item, allow_nan=False, ensure_ascii=False)
     key = hashlib.sha256(payload.encode()).hexdigest()
     # Re-read file evidence and rerender mode-sensitive inputs on every invocation.
-    cacheable = not any(k in payload for k in ('"output_files"', '"vasp"', '"periodic_state"'))
+    cacheable = not any(
+        k in payload for k in ('"output_files"', '"vasp"', '"periodic_state"', '"stream_request"')
+    )
     if snapshot is not None:
         return snapshot.evaluate(item, invoke, refresh or not cacheable)
     if cacheable and not refresh:

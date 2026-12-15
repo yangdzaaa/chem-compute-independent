@@ -163,10 +163,20 @@ class LocalActivity(Input):
 def _profile_transient(data):
     from .md_profile import checked_runs
 
-    runs, source = checked_runs(data["md_analysis"])
-    md = runs[0]
-    multi = len(runs) > 1
     cfg = LocalActivity.model_validate(data["local_activity"])
+    analysis = data["md_analysis"]
+    streamed = "stream_request" in analysis
+    if streamed:
+        from .stream_density import stream_density
+
+        values, source = stream_density(analysis, cfg)
+        temperature = analysis["temperature_k"]
+        multi = len(values) > 1
+    else:
+        runs, source = checked_runs(analysis)
+        md = runs[0]
+        temperature = md.temperature_k
+        multi = len(runs) > 1
     raw = {
         k: v
         for k, v in data.items()
@@ -175,21 +185,24 @@ def _profile_transient(data):
     net = OpenNetwork.model_validate(raw)
     if len(set(cfg.markers.values())) != 2 or len(set(cfg.products)) != len(cfg.products):
         raise ValueError("duplicate_marker_or_product")
-    r = md.result
-    bins = [i for i in range(len(r.edges_nm) - 1) if r.edges_nm[i : i + 2] == cfg.bin_nm]
+    edges = analysis["result"]["edges_nm"]
+    bins = [i for i in range(len(edges) - 1) if edges[i : i + 2] == cfg.bin_nm]
     if len(bins) != 1:
         raise ValueError("select_one_exact_md_bin_nm")
     columns = []
     for label, key in cfg.markers.items():
         s = net.species[key]
         if (
-            s.temperature_k != md.temperature_k
+            s.temperature_k != temperature
             or s.reference_state != cfg.reference_state
             or s.sites
             or any(v is not None for v in (s.activity, s.pressure_bar, s.standard_pressure_bar))
             or Formula(s.formula, strict=True).count().get(label) != 1
         ):
             raise ValueError(f"incompatible_marker_or_standard:{key}")
+        if streamed:
+            columns.append(values[:, ("C", "N").index(label)])
+            continue
         samples = [
             np.asarray(getattr(run.result, label).block_means_mol_L)[:, bins[0]] for run in runs
         ]
@@ -250,7 +263,7 @@ def _profile_transient(data):
         selectivity_basis="molar_net_production_of_listed_products",
     )
     n = len(blocks)
-    unit = "replica" if multi else "block"
+    unit = "replica" if multi or streamed else "block"
     independent = source["independent_replicas_ref"] if multi else cfg.independent_blocks_ref
     info = {"status": "insufficient_evidence", unit + "s": n}
     result["uncertainty"] = info
