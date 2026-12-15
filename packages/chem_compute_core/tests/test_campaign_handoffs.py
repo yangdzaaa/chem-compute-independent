@@ -183,3 +183,30 @@ def test_molecular_exports(interface):
 def test_bad_connectivity(kinetics):
     kinetics["steps"][0]["verified_endpoints"] = ["B", "C"]
     assert plan(kinetics, "microkinetics")["status"] == "BLOCK"
+
+
+def test_external_coverages(kinetics):
+    common = dict(
+        source="external",
+        temperature_k=300,
+        reference_state="gas-1bar",
+        method_profile="test",
+        site="top",
+        species_names=["B", "A"],
+    )
+    cantera = dict(
+        common, engine="cantera", time_s=1, coverages=[0.2, 0.8], initial=kinetics["initial"]
+    )
+    catmap = dict(
+        common, engine="catmap", descriptor=[1.0, 2.0], coverage_map=[[[1.0, 2.0], [0.3, 0.7]]]
+    )
+    kinetics["observations"] = [cantera, catmap]
+    result = plan(kinetics, "microkinetics")["required_followups"][0]
+    a, b = result["observations"]
+    assert a["coverage"]["B"] == 0.2
+    assert a["max_abs_difference"] == pytest.approx(abs(result["coverage"]["B"] - 0.2))
+    assert "max_abs_difference" not in b and b["residual_s_inv"] > 0
+    catmap["coverage_map"] *= 2
+    assert plan(kinetics, "microkinetics")["status"] == "BLOCK"
+    kinetics["observations"] = [dict(cantera, time_s=2)]
+    assert plan(kinetics, "microkinetics")["status"] == "BLOCK"

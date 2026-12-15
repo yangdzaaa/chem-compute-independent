@@ -57,7 +57,30 @@ class Step(Input):
     connectivity_evidence: Name
 
 
+class Observation(Input):
+    source: Name
+    temperature_k: float
+    reference_state: Name
+    method_profile: Name
+    site: Name
+    species_names: list[Name]
+
+
+class CatMap(Observation):
+    engine: Literal["catmap"]
+    descriptor: list[float] = Field(min_length=1)
+    coverage_map: list[Annotated[list[list[float]], Field(min_length=2, max_length=2)]]
+
+
+class Cantera(Observation):
+    engine: Literal["cantera"]
+    time_s: float
+    coverages: list[float]
+    initial: dict[Name, float]
+
+
 class Network(Input):
+    observations: list[CatMap | Cantera] = Field(default_factory=list)
     free_energy: Energy
     steps: list[Step] = Field(min_length=1)
     initial: dict[Name, Annotated[float, Field(ge=0, le=1)]] = Field(max_length=128)
@@ -119,6 +142,41 @@ def _checked_states(network):
     return states, reference
 
 
+def _compare(obs, network, coverage, generator):
+    energy = network.free_energy
+    if (
+        obs.temperature_k != energy.temperature_k
+        or obs.method_profile != energy.method_profile
+        or obs.reference_state != energy.rows[0].reference_state
+        or obs.site != energy.rows[0].site
+        or len(obs.species_names) != len(coverage)
+        or set(obs.species_names) != coverage.keys()
+    ):
+        raise ValueError("incompatible_coverage_context")
+    result = obs.model_dump(exclude={"coverage_map", "coverages"})
+    if isinstance(obs, CatMap):
+        matches = [values for point, values in obs.coverage_map if point == obs.descriptor]
+        if len(matches) != 1:
+            raise ValueError("unique_descriptor_required")
+        values = matches[0]
+    else:
+        if obs.time_s != network.time_s or obs.initial != network.initial:
+            raise ValueError("transient_context_mismatch")
+        values = obs.coverages
+    if not values or min(values) < 0 or max(values) > 1 or abs(sum(values) - 1) > 1e-8:
+        raise ValueError("invalid_observed_site_balance")
+    mapped = dict(zip(obs.species_names, values, strict=True))
+    if isinstance(obs, Cantera):
+        result["max_abs_difference"] = max(
+            abs(mapped[key] - value) for key, value in coverage.items()
+        )
+    result["coverage"] = mapped
+    result["residual_s_inv"] = float(
+        max(abs(generator @ np.array([mapped[key] for key in coverage])))
+    )
+    return result
+
+
 def kinetic_transient(data):
     network = Network.model_validate(data)
     states, reference = _checked_states(network)
@@ -173,5 +231,8 @@ def kinetic_transient(data):
         "initial": network.initial,
         "time_s": network.time_s,
         "coverage": coverage,
+        "observations": [
+            _compare(obs, network, coverage, generator) for obs in network.observations
+        ],
         "residual_s_inv": float(max(abs(generator @ theta))),
     }
