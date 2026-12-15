@@ -143,6 +143,8 @@ def site_properties(component, path, source, spec, sites, details=None):
             ]
     else:
         arrays = {"moment": moments(path, source)}
+        if details is not None:
+            details["moments_mu_b"] = arrays["moment"]
     return {
         f"{site}.{feature}": sum(array[i - 1] for i in ids)
         for site, ids in sites.items()
@@ -159,7 +161,11 @@ def moments(path, source):
     if source["method"]["ISPIN"] != 2 or re.search(r"magnetization \([yz]\)", text):
         raise ValueError("collinear_spin_required")
     run = Outcar(path)
-    if run.efermi is None or abs(run.efermi - source["fermi_ev"]) > 1e-3:
+    if (
+        run.efermi is None
+        or not math.isfinite(run.efermi)
+        or abs(run.efermi - source["fermi_ev"]) > 1e-3
+    ):
         raise ValueError("fermi_mismatch")
     if "POSITION" not in text or "magnetization (x)" not in text:
         raise ValueError("final_frame_required")
@@ -167,7 +173,7 @@ def moments(path, source):
     coords = [list(map(float, line.split()[:3])) for line in block[2 : 2 + len(source["symbols"])]]
     match_positions(source, coords)
     values = [float(r["tot"]) for r in run.magnetization]
-    if len(values) != len(coords):
+    if len(values) != len(coords) or not all(map(math.isfinite, values)):
         raise ValueError("incomplete_moment_table")
     return values
 
@@ -381,6 +387,7 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
             "workers": config.get("workers", 1),
             "incremental": config.get("incremental", False),
             "energy": "study" in config or pairing or clean_run,
+            "survey": bool(config.get("dos_windows")) and not clean_run,
         },
         reuse=reused,
         cache=cache,
@@ -591,7 +598,7 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                     )
 
                 values, extra = json.loads(
-                    cache.get(["companion.v3", component, before, context], compute)
+                    cache.get(["companion.v4", component, before, context], compute)
                     if cache
                     else compute()
                 )
@@ -633,6 +640,18 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
         metadata[key] = meta
         hits += reused_components
     blockers = list(export["blockers"])
+    survey = None
+    if not clean_run and (
+        "dos_windows" in config or any("context" in f for f in config["files"].values())
+    ):
+        from servers.electronic_survey import survey_windows
+
+        survey = survey_windows(root, config, batch, base, sources, audit, FILES)
+        blockers.extend(survey["blockers"])
+        if survey["context_conflict"]:
+            for m in [matrix, *(g["feature_matrix"] for g in base.get("comparable_subsets", []))]:
+                m["ml_export"].update(csv=None, sha256=None, status="blocked")
+                m["ml_export"]["blockers"].append("incompatible_sample_context")
     for key, record in audit.items():
         if record["issues"]:
             blockers.append(f"{key}:component_failure")
@@ -684,6 +703,9 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
         "csv_available": bool(content),
     }
     extra = {}
+    if survey is not None:
+        summary["survey"] = survey["summary"]
+        extra["survey"] = survey
     if pairing:
         from servers.electronic_pairs import compare
 
@@ -823,6 +845,7 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
             "integral_tolerance": config.get("integral_tolerance"),
             "occupied": "integral from window lower bound to E_F, zero-temperature step approximation",
             "surface": config.get("surface"),
+            "moment_threshold_mu_b": config.get("moment_threshold_mu_b"),
             "neutrality_tolerance_e": config.get("neutrality_tolerance_e"),
         },
     }

@@ -235,7 +235,7 @@ def sample_rows(root, sample, options, *, verified=None):
             if options.get("occupied"):
                 lo, hi = options["window_ev"]
                 row["occupied_states"] = moments(x, y, [lo, 0])[0] if lo < 0 <= hi else None
-            if options.get("curves"):
+            if options.get("curves") or options.get("survey"):
                 info["energy_ev"] = x.tolist()
                 row["density_states_per_ev"] = y.tolist()
             rows.append(row)
@@ -553,6 +553,8 @@ def dos_batch(root: Path, options: dict, *, reuse=None, cache=None) -> dict[str,
                 )
                 recipe = {k: options[k] for k in ("window_ev", "near_fermi_ev", "selections")}
                 recipe["occupied"] = options.get("occupied", False)
+                if options.get("survey"):
+                    recipe["survey"] = True
                 if options.get("grid_check"):
                     recipe["grid_check"] = True
                 if options.get("energy"):
@@ -583,7 +585,7 @@ def dos_batch(root: Path, options: dict, *, reuse=None, cache=None) -> dict[str,
             errors.append(error)
             continue
         points += sum(len(r.get("density_states_per_ev", ())) for r in records)
-        if points > 100000:
+        if points > 100000 and options.get("curves"):
             raise ValueError("curve_limit_reduce_batch_or_disable_curves")
         sources.append(info)
         rows.extend(records)

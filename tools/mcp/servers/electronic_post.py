@@ -235,6 +235,10 @@ def dataset_schema():
                 "additionalProperties": {"type": "string", "pattern": "^[a-fA-F0-9]{64}$"},
             },
             "bond_label": {"type": "string"},
+            "context": object_schema(
+                {"material_id": identity, "facet": identity, "magnetic_state": identity},
+                ["material_id", "facet", "magnetic_state"],
+            ),
             "pair": object_schema(
                 {
                     "directory": identity,
@@ -316,6 +320,27 @@ def dataset_schema():
                 },
             },
             "windows": object_schema({"lower": window, "upper": window}, ["lower", "upper"]),
+            "dos_windows": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 12,
+                "uniqueItems": True,
+                "items": object_schema(
+                    {
+                        "reference": {
+                            "type": "string",
+                            "enum": ["fermi", "vacuum_lower", "vacuum_upper"],
+                        },
+                        "window_ev": {
+                            "type": "array",
+                            "items": {"type": "number"},
+                            "minItems": 2,
+                            "maxItems": 2,
+                        },
+                    },
+                    ["reference", "window_ev"],
+                ),
+            },
             "surface": object_schema(
                 {
                     "origin_c": {"type": "number", "minimum": 0, "maximum": 1},
@@ -345,6 +370,11 @@ def dataset_schema():
                 ["features"],
             ),
             "max_range_ev": {"type": "number", "minimum": 0},
+            "moment_threshold_mu_b": {
+                "type": "number",
+                "minimum": 0,
+                "description": "Minimum absolute local moment to count as ordered in the collinear site pattern.",
+            },
             "workers": {"type": "integer", "minimum": 1, "maximum": 4},
             "incremental": {
                 "type": "boolean",
