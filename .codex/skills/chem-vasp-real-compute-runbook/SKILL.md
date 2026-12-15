@@ -9,6 +9,8 @@ Use the database task reference returned by MCP for continuation and audit. Quer
 
 ## Core Rule
 
+For a single input check call `vasp_validate_input_set` with `compact=true` and the planned `expected_kpoints` including mesh, centering and shift. Read `input_settings` for INCAR, geometry constraints, observed mesh and POTCAR evidence. The remote check requests only four inputs and uses a POTCAR symbol proxy. Verify actual running parameters separately in OUTCAR.
+
 Use `chem_compute_project_*` or the applicable domain tool first for every VASP operation, including read-only probes. For an unfamiliar domain tool, inspect its live schema through `chem_compute_list_tools` and invoke it through `chem_compute_call_tool`. Refresh discovery on schema errors or profile changes. Follow the same-operation SSH fallback rule in `chem-real-compute-orchestration` when the applicable call cannot complete the task.
 
 Chem Compute MCP is actively improving. Confirm an apparent missing or incomplete capability against live discovery, then continue through the authorized direct route for ordinary work when it can complete the same operation. Record the exact MCP gap and direct-route outcome as described in `chem-real-compute-orchestration`; keep it separate from scientific qualification. `controlled` gates still apply.

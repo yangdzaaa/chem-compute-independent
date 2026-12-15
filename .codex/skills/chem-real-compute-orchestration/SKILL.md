@@ -7,6 +7,8 @@ description: Use when coordinating Chem Compute real execution across MCP tools,
 
 ## Core Rule
 
+For several local outputs from one engine, call `chem_compute_project_analyze` with `project_root`, `engine`, and `local_outputs` mapping 1–100 task IDs to VASP directories or Gaussian logs. Preview first when needed, then use `execute=true`. Inspect `recorded_count`, per-task `analysis_recorded` and `retry_task_ids`. For cross-engine comparisons use `chem_compute_project_tasks` with `view=results` and `task_ids`. It reads saved analyses only. Check `missing_task_ids`, `assessment_status` and `source_rechecked` before interpreting the results.
+
 Use Chem Compute MCP first for every calculation operation, including reads and developer validation. Call the applicable project or domain tool for the exact target and task. Inspect the live schema and correct request mistakes before treating a failure as a tool gap.
 
 For recurring status checks, use `chem_compute_project_status` once before making extra probes. Read `job_summary` for a bound VASP or Gaussian task. For VASP use `task_ids`, `status_scope="project"` (optionally with a TSV `manifest_path`), `expected_jobs`, or `monitor_id` with the project root. Monitor snapshots are historical. Report observation age, heartbeat, coverage, pending reasons, numerical progress and unknowns separately. Request `changes_only=true` on subsequent live batch reads, or set `max_age_seconds` only if a cached observation is acceptable. Fetch several live schemas on one server with `chem_compute_list_tools(server=..., tools=[...])`.

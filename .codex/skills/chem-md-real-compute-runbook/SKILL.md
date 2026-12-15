@@ -11,6 +11,8 @@ Use `chem_compute_project_*` or the applicable domain tool first for every MD op
 
 ## Ordinary Work: assist and reproducible
 
+For multiple saved MD analyses use `chem_compute_project_tasks` with `view=results` and `task_ids`. Review available sampling and MSD fit diagnostics, units and limitations. A stored candidate diffusion coefficient requires separate scientific review. Reanalyze changed trajectories before comparing them.
+
 Chem Compute MCP is actively improving. Confirm an apparent missing or incomplete capability against live discovery, then use the authorized direct route for ordinary work if it can complete the same operation. Record the exact MCP gap and direct-route outcome as described in `chem-real-compute-orchestration`; keep it separate from MD statistical qualification. `controlled` gates still apply.
 
 For MCP-managed project files, follow the shared layout: local run files in `03_计算/<readable_name>_NN`, remote run files in `calculations/<english_name>_NN`, and analysis outputs in the matching analysis area, all within three directory levels. Retries reuse the bound path; a new continuation is a sibling run. Do not add engine/task-ID/collected/date/UUID wrapper folders or overwrite collected outputs.

@@ -300,6 +300,10 @@ Codex 可启动随程序提供的只读科研工作台，结果到达即更新�
 | 收回结果 | `chem_compute_project_collect` + `execute=true` | 收回声明的产物，检查路径、覆盖和哈希 |
 | 收回并解析 | `chem_compute_project_collect` + `execute=true, parse=true` | 在一次调用内回收 VASP 产物或单个 Gaussian 日志，再解析已校验的本地文件 |
 | 解释结果 | `chem_compute_project_analyze` | 解析结果并返回观察、科学警告和下一步 |
+| 批量解析本地结果 | `chem_compute_project_analyze` | 指定 `project_root` 和单个 `engine`，用 `local_outputs` 将 1–100 个任务 ID 映射到 VASP 输出目录或 Gaussian 日志路径。默认预览，执行时加 `execute=true`。按 `recorded_count` 核对记录数，修复缺失文件后只重试 `retry_task_ids` 里的任务 |
+| 对照已保存的分析 | `chem_compute_project_tasks` | 使用 `view="results"`，指定 `task_ids` 或分页查询。查看 `metrics`、`scientific_warnings`、`assessment_status` 和缺失任务。此操作不重新读取源文件，输出变化后须重新解析 |
+
+输入和输出检查可以少走几步。VASP 验输入时传 `compact=true` 和计划的 `expected_kpoints`，从 `input_settings` 同时核对网格、约束、INCAR 和赝势证据。Gaussian 的项目日志解析可传 `analyze_arguments={"checks":["minimum","thermochemistry"]}`，分别查看两项结论。MLIP 本地评分使用 `checkpoint=true` 复用匹配结果，指定 `adsorption` 和 `compact=true` 可直接查看 `records[].adsorption_summary`，原子明细见 `details_path`。
 
 VASP 常规新任务提交示例，所有路径和软件名均由实际环境确定：
 
