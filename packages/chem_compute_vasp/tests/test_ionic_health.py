@@ -70,3 +70,31 @@ def test_grid_and_shift_observed_in_outcar(tmp_path):
         (tmp_path / "KPOINTS").write_text(f"mesh\n0\nGamma\n{mesh}\n{shift}\n")
         result = stream_outcar_summary(path, health_options={})["trajectory_health"]
         assert result["kpoints"]["status"] == status
+
+
+def test_fixed_geometry_spin_seeds_and_mixed_control(tmp_path):
+    from chem_compute_vasp.magnetic_seeds import compare_spin_seeds, element_table_magmom
+
+    assert len(element_table_magmom(["Cr"], [64])["moments_mu_b"]) == 64
+    dirs = [tmp_path / "a", tmp_path / "b"]
+    for i, d in enumerate(dirs):
+        d.mkdir()
+        (d / "INCAR").write_text(f"ISPIN = 2\nNSW = 0\nMAGMOM = {i} -1\n")
+        (d / "KPOINTS").write_text("mesh\n0\nGamma\n1 1 1\n0 0 0\n")
+        (d / "POTCAR").write_text("synthetic")
+        (d / "POSCAR").write_text(
+            "Ni H\n1\n5 0 0\n0 5 0\n0 0 5\nNi H\n1 1\nCartesian\n0 0 0\n0 0 1\n"
+        )
+        (d / "OUTCAR").write_text(
+            "Iteration 1( 1)\nnumber of electron 2 magnetization 0.0\n"
+            "aborting loop because EDIFF is reached\nmagnetization (x)\n1 0.5\n2 -0.5\n---\n"
+            "TOTAL-FORCE\n---\n0 0 0 0 0 0\n0 0 1 0 0 0\n---\n"
+            f"energy(sigma->0) = {-2 + i * 0.001}\nGeneral timing and accounting informations\n"
+        )
+    result = compare_spin_seeds(dirs, [2], 0.002)
+    assert result["status"] == "compared", result
+    assert result["runs"][0]["cell_moment_mu_b"] == 0
+    assert result["runs"][0]["fragment_moment_mu_b"] == -0.5
+    assert result["runs"][1]["near_degenerate"]
+    (dirs[1] / "INCAR").write_text("ISPIN=2\nMAGMOM=1 -1\nALGO=Normal\n")
+    assert compare_spin_seeds(dirs, [2], 0.002)["status"] == "not_evaluated"

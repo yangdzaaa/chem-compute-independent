@@ -260,6 +260,10 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                         "items": {"type": "integer", "minimum": 1},
                         "uniqueItems": True,
                     },
+                    "poscar": {
+                        "type": "string",
+                        "description": "Explicit original POSCAR for atom ordering and constraints when collected outputs are stored separately.",
+                    },
                     "surface_normal": {
                         "type": "array",
                         "items": {"type": "number"},
@@ -549,7 +553,35 @@ def family_gate_tools(_handlers) -> list[ToolSpec]:
             name="vasp_soc_magnetism_check",
             description="Check magnetic settings and optionally read final collinear moments in POSCAR order.",
             input_schema=object_schema(
-                {"workdir": {"type": "string"}, "include_site_moments": {"type": "boolean"}},
+                {
+                    "workdir": {"type": "string"},
+                    "include_site_moments": {"type": "boolean"},
+                    "spin_comparison": {
+                        "type": "object",
+                        "description": "Compare static collinear MAGMOM seeds at fixed geometry, retaining every solution.",
+                        "properties": {
+                            "other_workdirs": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "minItems": 1,
+                                "uniqueItems": True,
+                            },
+                            "fragment_indices_1based": {
+                                "type": "array",
+                                "items": {"type": "integer", "minimum": 1},
+                                "minItems": 1,
+                                "uniqueItems": True,
+                            },
+                            "near_degeneracy_ev": {"type": "number", "minimum": 0},
+                        },
+                        "required": [
+                            "other_workdirs",
+                            "fragment_indices_1based",
+                            "near_degeneracy_ev",
+                        ],
+                        "additionalProperties": False,
+                    },
+                },
                 required=["workdir"],
             ),
             handler=_handlers["vasp_soc_magnetism_check"],
@@ -1261,6 +1293,10 @@ def execution_tools(_handlers) -> list[ToolSpec]:
                     "task_family": {"type": "string"},
                     "target_workdir": {"type": "string"},
                     "remote_root": {"type": "string"},
+                    "inspect_electronic_checkpoints": {
+                        "type": "boolean",
+                        "description": "Recheck remote checkpoint headers, hashes and dimensions using the observed snapshot path. No checkpoint content is transferred.",
+                    },
                     "remote_fixture_mode": {"type": "string"},
                     "remote_max_file_bytes": {"type": "integer"},
                 },

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import math
 from collections import deque
 from collections.abc import Sequence
@@ -32,7 +33,113 @@ def element_table_magmom(symbols: Sequence[str], counts: Sequence[int]) -> dict[
     recommended = " ".join(
         f"{count}*{moments[symbol]}" for symbol, count in zip(symbols, counts, strict=True)
     )
-    return {"status": "candidate", "recommended": recommended, "spin_mode": "collinear", **source}
+    return {
+        "status": "candidate",
+        "recommended": recommended,
+        "spin_mode": "collinear",
+        "moments_mu_b": [
+            float(moments[symbol])
+            for symbol, count in zip(symbols, counts, strict=True)
+            for _ in range(count)
+        ],
+        **source,
+    }
+
+
+def compare_spin_seeds(
+    workdirs: Sequence[Path], indices: Sequence[int], tolerance_ev: float
+) -> dict[str, Any]:
+    """Compare fixed-geometry collinear spin starts. Keep all solutions and failures."""
+    from pymatgen.io.vasp.inputs import Incar
+
+    from chem_compute_vasp.daily_science import _check_relaxation_geometry
+    from chem_compute_vasp.text_output import stream_outcar_summary
+
+    if not math.isfinite(tolerance_ev) or tolerance_ev < 0 or len(set(workdirs)) != len(workdirs):
+        raise ValueError("unique_spin_runs_and_nonnegative_tolerance_required")
+    rows = []
+    fingerprints = []
+    blocked = []
+    for directory in workdirs:
+        entry: dict[str, Any] = {
+            "workdir": str(directory),
+            "delta_energy_ev": None,
+            "near_degenerate": None,
+        }
+        rows.append(entry)
+        try:
+            settings = Incar.from_file(directory / "INCAR")
+            entry["seed_mu_b"] = settings.pop("MAGMOM", None)
+            settings.pop("SYSTEM", None)
+            if (
+                settings.get("ISPIN") != 2
+                or settings.get("LSORBIT")
+                or settings.get("LNONCOLLINEAR")
+                or settings.get("NSW", 0) != 0
+                or not entry["seed_mu_b"]
+            ):
+                raise ValueError("explicit_collinear_static_seed_required")
+            poscar = (directory / "POSCAR").read_text()
+            summary = stream_outcar_summary(
+                directory / "OUTCAR",
+                capture_relaxation_step=True,
+                health_options={"adsorbate_indices_1based": list(indices)},
+            )
+            health = summary["trajectory_health"]
+            if (
+                not summary["completed"]
+                or not summary["source_unchanged"]
+                or summary["error_markers"]
+                or not health["endpoint_scf_converged"]
+                or health["complete_steps"] != 1
+            ):
+                raise ValueError("completed_static_scf_required")
+            frame = health["segments"][0]["frames"][0]
+            entry.update(
+                cell_moment_mu_b=frame["cell_magnetization_mu_b"],
+                fragment_moment_mu_b=frame.get("adsorbate_projected_moment_mu_b"),
+                sites_mu_b=frame.get("adsorbate_site_moments_mu_b"),
+                energy_sigma0_ev=summary.get("energy_sigma0_ev"),
+            )
+            step = summary["final_ionic_step"]
+            if len(entry["seed_mu_b"]) != summary["force_row_count"] or _check_relaxation_geometry(
+                step, poscar, poscar, allow_cell_change=False
+            ):
+                raise ValueError("static_geometry_or_seed_length_mismatch")
+            if (
+                entry["sites_mu_b"] is None
+                or entry["energy_sigma0_ev"] is None
+                or entry["cell_moment_mu_b"] is None
+            ):
+                raise ValueError("spin_or_energy_evidence_missing")
+            if health["kpoints"]["status"] == "mismatch":
+                raise ValueError("kpoints_mismatch")
+            hashes = {}
+            for name in ("POSCAR", "KPOINTS", "POTCAR"):
+                with (directory / name).open("rb") as source:
+                    hashes[name] = hashlib.file_digest(source, "sha256").hexdigest()
+            entry["input_sha256"] = hashes
+            fingerprints.append((hashes, settings))
+        except (OSError, ValueError, TypeError, IndexError, KeyError, RuntimeError) as exc:
+            entry["reason"] = str(exc)
+            blocked.append("spin_seed_evidence_incomplete")
+    if any(f != fingerprints[0] for f in fingerprints[1:]):
+        blocked.append("geometry_potentials_grid_or_incar_differ")
+    if len(rows) < 2 or len({str(item.get("seed_mu_b")) for item in rows}) < 2:
+        blocked.append("distinct_seeds_required")
+    if not blocked:
+        minimum = min(row["energy_sigma0_ev"] for row in rows)
+        for row in rows:
+            row["delta_energy_ev"] = row["energy_sigma0_ev"] - minimum
+            row["near_degenerate"] = row["delta_energy_ev"] <= tolerance_ev
+    return {
+        "status": "not_evaluated" if blocked else "compared",
+        "blockers": sorted(set(blocked)),
+        "scope": "static collinear runs, identical POSCAR/KPOINTS/POTCAR and settings except SYSTEM and MAGMOM",
+        "near_degeneracy_ev": tolerance_ev,
+        "indices_1based": list(indices),
+        "runs": rows,
+    }
 
 
 def magnetic_candidate(name: str, values: list[float]) -> dict[str, Any]:

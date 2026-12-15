@@ -20,6 +20,62 @@ from servers import vasp_remote_audit
 from servers.vasp_remote_audit import remote_path_name, safe_snapshot_dir_name
 
 
+def probe_snapshot_checkpoints(snapshot: JsonDict, target: str, workdir: str) -> JsonDict:
+    """Only probe the directory resolved and admitted by this completed snapshot."""
+    import json
+
+    from chem_compute_vasp import checkpoint_probe
+
+    receipt = snapshot.get("transport_receipt") or {}
+    if receipt.get("execution_location") != "remote_target" or receipt.get("target") != target:
+        return {}
+    directory = next(
+        (
+            row.get("resolved_path")
+            for row in receipt.get("observations", [])
+            if row.get("requested_path") == workdir and row.get("path_domain") == "remote_posix"
+        ),
+        None,
+    )
+    if not directory:
+        return {}
+    probe = Path(checkpoint_probe.__file__).read_text()
+    results = {}
+    for row in snapshot["files"]:
+        name = row["name"]
+        if name not in {"WAVECAR", "CHGCAR"} or not row.get("sha256") or not row.get("size"):
+            continue
+        cmd = (
+            "cd -- "
+            + quote_linux(directory)
+            + ' && test "$(pwd -P)" = '
+            + quote_linux(directory)
+            + " && test ! -L OUTCAR && python3 -c "
+            + quote_linux(probe)
+            + " . "
+            + name
+        )
+        observed = run_remote_process(
+            target=target,
+            remote_command=cmd,
+            timeout_seconds=120,
+            tool_id="checkpoint_integrity",
+            side_effect_level="P3_remote_probe",
+        )
+        if observed.get("status") != "completed":
+            results[name] = {"failure": observed.get("failure_class") or "checkpoint_probe_failed"}
+            continue
+        try:
+            data = json.loads(observed["stdout"])[name]
+            if data["sha256"] != row["sha256"] or data["bytes"] != row["size"]:
+                results[name] = {"failure": "checkpoint_changed_since_snapshot"}
+            else:
+                results[name] = data
+        except (ValueError, TypeError, KeyError):
+            results[name] = {"failure": "invalid_checkpoint_probe_response"}
+    return results
+
+
 def vasp_restart_plan(arguments: JsonDict) -> JsonDict:
     from servers.vasp_campaign_paths import snapshot_remote_single_vasp_workdir
     from servers.vasp_values import is_remote_backend, resolve_vasp_backend
@@ -36,15 +92,33 @@ def vasp_restart_plan(arguments: JsonDict) -> JsonDict:
             prefix="chem_compute_vasp_restart_",
             remote_root=optional_string(arguments.get("remote_root")),
         )
-        if vasp_remote_audit.incomplete_snapshot(snapshot, outputs=True):
+        if vasp_remote_audit.incomplete_snapshot(snapshot):
             return vasp_remote_audit.snapshot_gap(snapshot, raw_workdir, target)
+        checks = (
+            probe_snapshot_checkpoints(snapshot, target, raw_workdir)
+            if arguments.get("inspect_electronic_checkpoints")
+            else {}
+        )
+        if vasp_remote_audit.incomplete_snapshot(snapshot, outputs=True):
+            # A tail is useful for monitoring but cannot establish safe restart.
+            result = vasp_remote_audit.snapshot_gap(snapshot, raw_workdir, target)
+            if checks:
+                local = Path(snapshot["local_workdir"])
+                result["electronic_checkpoints"] = inspect_checkpoints(
+                    local,
+                    {name: local / name for name in checks},
+                    valid_contcar(local),
+                    {name: {"checkpoint": data} for name, data in checks.items()},
+                )
+            return result
         result = vasp_restart_plan(
             {
                 **arguments,
                 "backend": "local",
                 "workdir": str(snapshot["local_workdir"]),
                 "remote_file_metadata": {
-                    str(item["name"]): item for item in snapshot.get("files", [])
+                    str(item["name"]): {**item, "checkpoint": checks.get(item["name"])}
+                    for item in snapshot.get("files", [])
                 },
             }
         )
@@ -615,7 +689,12 @@ def valid_contcar(workdir: Path) -> bool:
         return False
 
 
-def inspect_checkpoints(workdir: Path, files: dict[str, Path], geometry_valid: bool) -> JsonDict:
+def inspect_checkpoints(
+    workdir: Path,
+    files: dict[str, Path],
+    geometry_valid: bool,
+    remote_metadata: object | None = None,
+) -> JsonDict:
     import struct
 
     from chem_compute_vasp.checkpoint_probe import inspect_directory
@@ -623,11 +702,19 @@ def inspect_checkpoints(workdir: Path, files: dict[str, Path], geometry_valid: b
 
     results = {}
     for name, mode in (("WAVECAR", "wavefunction"), ("CHGCAR", "charge")):
-        if name not in files or not files[name].is_file():
+        remote = (
+            (remote_metadata.get(name) or {}).get("checkpoint")
+            if isinstance(remote_metadata, dict)
+            else None
+        )
+        if remote and remote.get("failure"):
+            results[name] = {"status": "not_evaluated", "reason": remote["failure"]}
+            continue
+        if name not in files or not (files[name].is_file() or remote):
             results[name] = {"status": "not_evaluated"}
             continue
         try:
-            details = inspect_directory(str(workdir), [name])
+            details = {name: remote} if remote else inspect_directory(str(workdir), [name])
             if not geometry_valid:
                 results[name] = {"status": "not_evaluated", "reason": "contcar_unverified"}
                 continue
@@ -716,7 +803,7 @@ def vasp_recovery_advice(workdir: Path, *, remote_file_metadata: object | None =
     restart_eligible = (
         geometry_valid and not restart_blocking_markers and "disk_full" not in markers
     )
-    checkpoints = inspect_checkpoints(workdir, files, geometry_valid)
+    checkpoints = inspect_checkpoints(workdir, files, geometry_valid, remote_file_metadata)
     observed_mode = restart_mode
     restart_mode = (
         classify_restart_mode(

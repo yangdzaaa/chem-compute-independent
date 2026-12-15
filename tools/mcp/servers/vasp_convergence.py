@@ -52,6 +52,7 @@ def vasp_parse_outcar_summary(arguments: JsonDict) -> JsonDict:
                 path,
                 int(arguments.get("max_bytes") or 2_000_000),
                 health_options=arguments.get("_health_options"),
+                poscar_path=arguments.get("_poscar_path"),
             ),
         },
         raw_path=raw_path,
@@ -122,7 +123,12 @@ def vasp_diagnose_convergence(arguments: JsonDict) -> JsonDict:
     oszicar = vasp_parse_oszicar({"path": str(oszicar_path)}) if oszicar_path.exists() else None
     outcar = (
         vasp_parse_outcar_summary(
-            {"path": str(outcar_path), "max_bytes": 2_000_000, "_health_options": arguments}
+            {
+                "path": str(outcar_path),
+                "max_bytes": 2_000_000,
+                "_health_options": arguments,
+                "_poscar_path": Path(arguments["poscar"]) if arguments.get("poscar") else None,
+            }
         )
         if outcar_path.exists()
         else None

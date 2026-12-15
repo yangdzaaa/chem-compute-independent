@@ -2279,19 +2279,75 @@ def test_vasp_task_readiness_audit_band_requires_line_mode_kpoints(tmp_path: Pat
         process.kill()
 
 
-def test_disk_full_recovery_does_not_offer_damaged_checkpoint(tmp_path,monkeypatch):
+def test_remote_checkpoint_probe_binds_digest_and_target(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "tools" / "mcp"))
+    from servers import vasp_recovery as recovery
+
+    observed = {
+        "CHGCAR": {
+            "sha256": "a" * 64,
+            "bytes": 10,
+            "cell": [10, 0, 0, 0, 10, 0, 0, 0, 15],
+            "symbols": ["H"],
+            "atom_counts": [1],
+            "density_grids": 1,
+        }
+    }
+    calls = []
+
+    def run(**kwargs):
+        calls.append(kwargs)
+        return {"status": "completed", "stdout": json.dumps(observed)}
+
+    monkeypatch.setattr(recovery, "run_remote_process", run)
+    snapshot = {
+        "transport_receipt": {
+            "execution_location": "remote_target",
+            "target": "test",
+            "observations": [
+                {
+                    "requested_path": "/root/work",
+                    "resolved_path": "/root/work",
+                    "path_domain": "remote_posix",
+                }
+            ],
+        },
+        "files": [{"name": "CHGCAR", "sha256": "a" * 64, "size": 10}],
+    }
+    assert not recovery.probe_snapshot_checkpoints(snapshot, "other", "/root/work")
+    assert not calls
+    assert recovery.probe_snapshot_checkpoints(snapshot, "test", "/root/work") == observed
+    write_minimal_vasp_input_set(tmp_path)
+    (tmp_path / "CONTCAR").write_bytes((tmp_path / "POSCAR").read_bytes())
+    status = recovery.inspect_checkpoints(
+        tmp_path,
+        {"CHGCAR": tmp_path / "CHGCAR"},
+        True,
+        {"CHGCAR": {"checkpoint": observed["CHGCAR"]}},
+    )
+    assert status["CHGCAR"]["status"] == "header_checks_passed"
+    snapshot["files"][0]["sha256"] = "b" * 64
+    assert (
+        recovery.probe_snapshot_checkpoints(snapshot, "test", "/root/work")["CHGCAR"]["failure"]
+        == "checkpoint_changed_since_snapshot"
+    )
+
+
+def test_disk_full_recovery_does_not_offer_damaged_checkpoint(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT / "tools" / "mcp"))
     from servers.vasp_recovery import vasp_recovery_advice
 
     write_minimal_vasp_input_set(tmp_path)
-    (tmp_path/"vasp.err").write_text("No space left on device\n")
-    (tmp_path/"CONTCAR").write_text("truncated\n")
-    (tmp_path/"WAVECAR").write_bytes(b"short")
-    result=vasp_recovery_advice(tmp_path)
-    assert result["failure_class"]=="disk_full"
+    (tmp_path / "vasp.err").write_text("No space left on device\n")
+    (tmp_path / "CONTCAR").write_text("truncated\n")
+    (tmp_path / "WAVECAR").write_bytes(b"short")
+    result = vasp_recovery_advice(tmp_path)
+    assert result["failure_class"] == "disk_full"
     assert not result["restart_eligible"]
-    assert result["recovery_evidence"]["geometry_for_review"]=="POSCAR"
-    assert result["recovery_evidence"]["electronic_checkpoints"]["WAVECAR"]["status"]=="do_not_reuse"
+    assert result["recovery_evidence"]["geometry_for_review"] == "POSCAR"
+    assert (
+        result["recovery_evidence"]["electronic_checkpoints"]["WAVECAR"]["status"] == "do_not_reuse"
+    )
 
 
 def test_vasp_recovery_advice_classifies_restart_artifacts_after_walltime(tmp_path: Path) -> None:
