@@ -282,7 +282,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         if not len(t[take]):
             continue
         cell = box[take].astype(float)
-        coords = xyz[take][:, ids].astype(float)
+        coords = xyz[take][:, ids].astype(float, copy=False)
         if (
             not np.isfinite(coords).all()
             or not np.isfinite(cell).all()
@@ -290,9 +290,17 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         ):
             raise ValueError("invalid trajectory or cell")
         z, e, area, *_ = project(coords, cell, list(range(len(surface))), edges)
-        observe(
-            stats, options, xyz[take].astype(float), cell, edges, project, vectors, validate_bins
-        )
+        if options.get("orientation") or "rdf_edges_nm" in options:
+            observe(
+                stats,
+                options,
+                xyz[take].astype(float, copy=False),
+                cell,
+                edges,
+                project,
+                vectors,
+                validate_bins,
+            )
         # Sum inverse-area weights, not raw counts, for fluctuating cells.
         mobile = z[:, len(surface) :]
         bins = np.searchsorted(e, mobile, side="right") - 1

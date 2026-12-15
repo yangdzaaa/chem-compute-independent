@@ -162,6 +162,51 @@ def test_growth(series, tmp_path, suffix):
         analyze_segments([str(path)], resume_state=a["resume_state"], **opts)
 
 
+@pytest.mark.parametrize("ext", ["xtc", "trr"])
+def test_new_process_resume(series, tmp_path, ext):
+    import json
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    args, write = series
+    path = Path(write("live." + ext, range(512)))
+    data = path.read_bytes()
+    path.write_bytes(data[: len(data) // 2 + 15])
+    options = dict(**args, paths=[str(path)], growing=True, detail="density", chunk_frames=17)
+    root = Path(__file__).resolve().parents[3]
+    env = dict(
+        os.environ,
+        PYTHONPATH=os.pathsep.join(
+            [str(root / "tools/mcp"), *map(str, (root / "packages").glob("*/src"))]
+        ),
+        CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path),
+    )
+
+    def invoke(payload):
+        script = "import json,sys; from servers.md_analysis import md_analysis_interface; print(json.dumps(md_analysis_interface(json.load(sys.stdin)),allow_nan=False))"
+        return json.loads(
+            subprocess.check_output(
+                [sys.executable, "-c", script],
+                input=json.dumps(payload),
+                text=True,
+                env=env,
+                cwd=tmp_path,
+            )
+        )
+
+    start = invoke(options)
+    assert start["pending_bytes"] == 15
+    with path.open("ab") as out:
+        out.write(data[path.stat().st_size :])
+    second = invoke(options | dict(resume_state=start["resume_state"]))
+    assert second["new_frames"] == 256
+    assert second["C"]["mol_L"] == pytest.approx(
+        analyze_segments([str(path)], **args)["C"]["mol_L"]
+    )
+
+
 def test_correlated_trace(series):
     args, write = series
     data = analyze_segments([write("trace.trr", range(128))], sampling_diagnostics=True, **args)
