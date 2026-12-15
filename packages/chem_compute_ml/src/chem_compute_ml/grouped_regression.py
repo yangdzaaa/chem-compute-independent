@@ -52,6 +52,7 @@ class GroupedRegression(_Record):
     trees: int = Field(default=64, ge=2, le=256)
     coverage: float | None = Field(default=None, gt=0, lt=1)
     verify_reload: bool = False
+    export_model: bool = False
 
 
 def _roundtrip(model, features, samples):
@@ -88,7 +89,7 @@ def _metrics(rows):
     )
 
 
-def grouped_regression(raw):
+def grouped_regression(raw, *, matrix_spec=None):
     import numpy as np
     import sklearn
     from sklearn.ensemble import RandomForestRegressor
@@ -155,7 +156,7 @@ def grouped_regression(raw):
         predictions.extend(results)
     by_id = {r["sample_id"]: r for r in predictions}
     request = batch.model_dump(mode="json")
-    if independent or batch.candidates or batch.verify_reload:
+    if independent or batch.candidates or batch.verify_reload or batch.export_model:
         model.fit(x, y)
     result = dict(
         request=request,
@@ -202,5 +203,9 @@ def grouped_regression(raw):
         )
     if batch.verify_reload:
         result["reload"] = _roundtrip(model, batch.features, batch.rows + batch.candidates)
+    if batch.export_model:
+        from chem_compute_ml.portable_forest import export
+
+        export(model, result, batch, matrix_spec)
     json.dumps(result, allow_nan=False)
     return result

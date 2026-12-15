@@ -79,6 +79,49 @@ def route(tmp_path, monkeypatch, request):
     )
 
 
+def test_portable(tmp_path, monkeypatch):
+    import json
+    import subprocess
+    import sys
+
+    data = dict(case(), export_model=True)
+    receipt = route(tmp_path, monkeypatch, data)["result"]["receipt"]
+    request = dict(
+        operation="predict_grouped_v1",
+        artifact=receipt["artifact"],
+        expected_sha256=receipt["artifact_sha256"],
+        feature_matrix=data["feature_matrix"],
+    )
+    path = tmp_path / "replay.json"
+    path.write_text(json.dumps(request))
+    code = """
+import json,sys
+from pathlib import Path
+sys.path.insert(0,str(Path.cwd()/"packages/chem_compute_core/tests"))
+from _mcp_router_helpers import load_chem_mcp_server
+path=Path(sys.argv[1])
+response=load_chem_mcp_server().chem_compute_call_tool(dict(server="ml-train",tool="ml_train_evaluate_predictions",
+    arguments=dict(project_root=str(path.parent),request=json.loads(path.read_text())),execution_mode="assist"))
+print(json.dumps(response["result"]))
+"""
+    loaded = json.loads(
+        subprocess.check_output(
+            [sys.executable, "-c", code, str(path)], cwd=Path(__file__).resolve().parents[3]
+        )
+    )
+    assert not loaded["training_executed"]
+    assert loaded["receipt"]["predictions"] == receipt["export_check"]
+    request["feature_matrix"]["window_ev"] = [-2, 2]
+    assert route(tmp_path, monkeypatch, request)["result_status"] != "ok"
+    request["feature_matrix"]["window_ev"] = [-1, 1]
+    request["artifact"]["versions"]["numpy"] = "0"
+    assert route(tmp_path, monkeypatch, request)["result_status"] != "ok"
+    from chem_compute_ml.matrix_regression import digest
+
+    request["expected_sha256"] = digest(request["artifact"])
+    assert "dependency" in route(tmp_path, monkeypatch, request)["result"]["message"]
+
+
 def test_alignment(tmp_path, monkeypatch):
     result = route(tmp_path, monkeypatch, case())
     assert result["result_status"] == "ok", result

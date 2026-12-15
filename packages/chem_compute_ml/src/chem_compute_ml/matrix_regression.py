@@ -38,6 +38,7 @@ class DescriptorMatrix(_Record):
 
 
 class MatrixRegression(_Record):
+    export_model: bool = False
     operation: Literal["matrix_regression_v1"]
     feature_matrix: DescriptorMatrix
     labels: list[MatrixLabel]
