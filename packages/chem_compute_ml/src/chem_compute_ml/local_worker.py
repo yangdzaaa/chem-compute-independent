@@ -14,6 +14,22 @@ from pathlib import Path
 from typing import Any, cast
 
 
+def _package_version(model_id: str) -> str:
+    distribution = {
+        "sevennet": "sevenn",
+        "chgnet": "chgnet",
+        "mattersim": "mattersim",
+        "mace": "mace-torch",
+        "matgl": "matgl",
+        "aimnet2": "aimnet",
+        "orb": "orb-models",
+        "upet": "upet",
+    }.get(model_id)
+    if distribution is None:
+        raise ValueError("local_mlip_model_not_supported")
+    return importlib.metadata.version(distribution)
+
+
 def _calculator(payload: Any) -> Any:
     torch = importlib.import_module("torch")
 
@@ -42,7 +58,6 @@ def _calculator(payload: Any) -> Any:
             device=device,
             modal=payload["model_modal"],
         )
-        distribution = "sevenn"
     elif model_id == "chgnet":
         CHGNet = importlib.import_module("chgnet.model").CHGNet
         CHGNetCalculator = importlib.import_module("chgnet.model.dynamics").CHGNetCalculator
@@ -52,7 +67,6 @@ def _calculator(payload: Any) -> Any:
             compatibility = {"version": version, "mlp_out_bias": version == "0.2.0"}
         model = CHGNet.from_file(weights_path, **compatibility).to(device)
         calculator = CHGNetCalculator(model=model, use_device=device)
-        distribution = "chgnet"
     elif model_id == "mattersim":
         MatterSimCalculator = importlib.import_module("mattersim.forcefield").MatterSimCalculator
         M3Gnet = importlib.import_module("mattersim.forcefield.potential").M3Gnet
@@ -77,7 +91,6 @@ def _calculator(payload: Any) -> Any:
             compute_stress=False,
             device=device,
         )
-        distribution = "mattersim"
     elif model_id == "mace":
         calculators = importlib.import_module("mace.calculators")
 
@@ -94,7 +107,6 @@ def _calculator(payload: Any) -> Any:
                 "polar": calculators.mace_polar,
             }[variant]
             calculator = loader(model=weights_path, **kwargs)
-        distribution = "mace-torch"
     elif model_id == "matgl":
         matgl = importlib.import_module("matgl")
         PESCalculator = importlib.import_module("matgl.ext.ase").PESCalculator
@@ -103,7 +115,6 @@ def _calculator(payload: Any) -> Any:
         if hasattr(potential, "to"):
             potential = potential.to(device)
         calculator = PESCalculator(potential=potential, stress=False)
-        distribution = "matgl"
     elif model_id == "aimnet2":
         AIMNet2ASE = importlib.import_module("aimnet.calculators").AIMNet2ASE
         AIMNet2Calculator = importlib.import_module("aimnet.calculators").AIMNet2Calculator
@@ -116,7 +127,6 @@ def _calculator(payload: Any) -> Any:
             cuda_graph=False,
         )
         calculator = AIMNet2ASE(base, charge=payload["charge"], mult=payload["multiplicity"])
-        distribution = "aimnet"
     elif model_id == "orb":
         pretrained = importlib.import_module("orb_models.forcefield.pretrained")
         ORBCalculator = importlib.import_module(
@@ -139,7 +149,6 @@ def _calculator(payload: Any) -> Any:
             device=device,
             edge_method="knn_scipy",
         )
-        distribution = "orb-models"
     elif model_id == "upet":
         UPETCalculator = importlib.import_module("upet.ase").UPETCalculator
 
@@ -149,10 +158,9 @@ def _calculator(payload: Any) -> Any:
             dtype=getattr(torch, dtype),
             non_conservative=False,
         )
-        distribution = "upet"
     else:
         raise ValueError("local_mlip_model_not_supported")
-    return calculator, importlib.metadata.version(distribution)
+    return calculator, _package_version(model_id)
 
 
 def main() -> int:
@@ -217,16 +225,15 @@ def _candidates(payload: Any, records: list[Any]) -> Any:
 
 
 def _run_payload(payload: Any) -> Any:
+    import numpy as np
     from ase import Atoms
     from ase.constraints import FixAtoms
     from ase.io import read
     from ase.optimize import BFGS, FIRE
 
-    started = time.monotonic()
-    calculator, package_version = _calculator(payload)
-    load_seconds = time.monotonic() - started
-    import numpy as np
-
+    calculator = None
+    load_seconds = 0.0
+    package_version = _package_version(payload["model_id"]) if payload.get("checkpoint_dir") else None
     frames = {}
     records = []
     for candidate in _candidates(payload, records):
@@ -255,6 +262,15 @@ def _run_payload(payload: Any) -> Any:
                     }
                 )
                 continue
+        if calculator is None:
+            load_start = time.monotonic()
+            calculator, loaded_version = _calculator(payload)
+            if package_version is not None and package_version != loaded_version:
+                raise ValueError("local_mlip_package_version_changed")
+            package_version = loaded_version
+            load_seconds = time.monotonic() - load_start
+            started = time.monotonic()
+            cpu_start = time.process_time()
         structure = candidate.get("structure")
         if structure is not None:
             atoms: Any = Atoms(
@@ -306,12 +322,19 @@ def _run_payload(payload: Any) -> Any:
             if payload.get("capture_trajectory"):
 
                 def capture(snapshots=snapshots, atoms=atoms):
+                    active = atoms.get_forces()
                     snapshots.append(
                         {
                             "positions": atoms.positions.tolist(),
-                            "active_max": float(np.linalg.norm(atoms.get_forces(), axis=1).max()),
+                            "active_max": float(np.linalg.norm(active, axis=1).max()),
                         }
                     )
+                    # ASE applies constraints to a copy, leaving the raw vector
+                    # in the calculator. Never request a separate initial score.
+                    if len(snapshots) == 1:
+                        raw = getattr(atoms.calc, "results", {}).get("forces")
+                        if raw is not None:
+                            snapshots[0]["raw_forces"] = np.asarray(raw).tolist()
 
                 optimizer.attach(capture, interval=1)
             optimizer_converged = bool(
@@ -363,7 +386,8 @@ def _run_payload(payload: Any) -> Any:
         "status": "ok",
         "package_version": package_version,
         "model_load_seconds": load_seconds,
-        "runtime_resources": runtime_resources(),
+        "model_loaded": calculator is not None,
+        "runtime_resources": runtime_resources() if calculator is not None else {"torch_num_threads": None},
         "sampled_offsets": payload.get("sampled_offsets"),
         "records": records,
     }

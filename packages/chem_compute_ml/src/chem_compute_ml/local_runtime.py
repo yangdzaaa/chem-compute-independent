@@ -400,7 +400,13 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
             )
             row["force_metrics"] = force_metrics(atoms, policy, forces)
             if relax:
-                health = trajectory(initial, atoms, policy, row.pop("snapshots", []))
+                snapshots = row.pop("snapshots", [])
+                first = snapshots[0] if snapshots else {}
+                if first.get("raw_forces") is not None and np.array_equal(
+                    first["positions"], initial.positions
+                ):
+                    row["initial_force_metrics"] = force_metrics(initial, policy, first["raw_forces"])
+                health = trajectory(initial, atoms, policy, snapshots)
                 row["trajectory"] = health
                 row["dissociated"] = (
                     any("dissociation" in event["changes"] for event in health["events"])
@@ -471,6 +477,7 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
             "runtime_resources": computed.get("runtime_resources"),
             "ranking": sorted(eligible, key=lambda i: energies[i]),
             "model_load_seconds": computed.get("model_load_seconds"),
+            "model_loaded": computed.get("model_loaded"),
             "reused_frames": sum(bool(row.get("reused")) for row in rows),
             "execution_completed": True,
             "output_collected": True,
@@ -484,6 +491,63 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
     if arguments.get("compact"):
         _compact_records(result, evidence)
     return result
+
+
+def _adsorption_summary(row):
+    """Keep actionable comparisons in compact receipts, leaving atom arrays on disk."""
+
+    def endpoint(geometry, metrics):
+        values = {
+            key: geometry[key]
+            for key in (
+                "com_height_A",
+                "min_distance_A",
+                "coordination",
+                "denticity",
+                "site_offset_A",
+                "tilt_deg",
+                "incomplete",
+            )
+        }
+        if metrics is None:
+            return {**values, "force_status": "unavailable"}
+        for basis in ("raw", "active"):
+            part = metrics[basis]
+            values[basis] = {
+                "normal": part["normal"],
+                "parallel": part["parallel"],
+                "torque_eV": part["torque_eV"],
+                "internal_max": part["internal_max"],
+                "adsorbate_max": part["adsorbate"]["max"],
+                "slab_max": part["slab"]["max"],
+            }
+        return {**values, "force_unit": metrics["force_unit"], "advice": metrics["advice"]}
+
+    current = endpoint(row["adsorption"], row["force_metrics"])
+    health = row.get("trajectory")
+    if health is None:
+        return {"initial": current}
+    return {
+        "initial": endpoint(health["initial"], row.get("initial_force_metrics")),
+        "final": current,
+        "trajectory": {
+            **{
+                key: health[key]
+                for key in (
+                    "identity",
+                    "retain_original_label",
+                    "needs_dft",
+                    "height_change_A",
+                    "force_drop_fraction",
+                    "site_migration_A",
+                    "orientation_change_deg",
+                    "substrate_rmsd_A",
+                    "adsorbate_rmsd_A",
+                )
+            },
+            "changes": sorted({c for event in health["events"] for c in event["changes"]}),
+        },
+    }
 
 
 def _compact_records(result: dict[str, Any], evidence: Path) -> None:
@@ -512,9 +576,13 @@ def _compact_records(result: dict[str, Any], evidence: Path) -> None:
                 "forces_ev_per_angstrom",
                 "fractional_coordinates",
                 "force_metrics",
+                "initial_force_metrics",
                 "trajectory",
                 "adsorption",
             )
         }
         for row in rows
     ]
+    for short, row in zip(result["records"], rows, strict=True):
+        if "adsorption" in row:
+            short["adsorption_summary"] = _adsorption_summary(row)

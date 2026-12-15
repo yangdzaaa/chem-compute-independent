@@ -336,7 +336,7 @@ def tools() -> list[ToolSpec]:
                 "adsorption": {"type": "object", "required":["adsorbate_indices"], "description": "Local ASE zero-based adsorbate_indices, surface_indices, normal, layers, axis, site_A, ranges by sorted element pair (distance/radii sum), required_contacts, reference_coordinates, force limits."},
                 "threads": {"type":"integer","minimum":1},
                 "checkpoint": {"type":"boolean","description":"Reuse matching per-frame checkpoints under the local evidence root."},
-                "compact": {"type":"boolean","description":"Return digest and local evidence path instead of atomic records."},
+                "compact": {"type":"boolean","description":"Local compact receipts include details_path and details_sha256. With adsorption, read records[].adsorption_summary for geometry, raw and active forces, advice and relaxation identity changes."},
             })
         if specification.name == "mlip_score_structure":
             specification.input_schema["properties"]["height_scan"] = {

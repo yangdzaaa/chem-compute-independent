@@ -176,6 +176,119 @@ def test_preview_checks_state_and_never_starts_worker(local_models, monkeypatch)
     assert "parity" in local_inference(request)["blockers"][0]
 
 
+def test_relax_compact_keeps_initial_final_and_skips_loading_on_reuse(local_models, monkeypatch):
+    import chem_compute_ml.local_runtime as runtime
+    from ase import Atoms
+    from ase.calculators.emt import EMT
+    from ase.constraints import FixAtoms
+    from ase.io import write
+
+    from chem_compute_ml import local_worker
+
+    source = local_models / "Cu2.extxyz"
+    atoms = Atoms("Cu2", positions=[[0, 0, 0], [0, 0, 2]], cell=[8, 8, 12], pbc=True)
+    atoms.set_constraint(FixAtoms([0]))
+    write(source, atoms)
+    atoms.calc = EMT()
+    normal = atoms.get_forces()[1, 2]
+    loads = []
+
+    def calculator(payload):
+        loads.append(payload["weight_ref"])
+        return EMT(), "fixture"
+
+    def worker(command, **kwargs):
+        result = local_worker._run_payload(json.loads(kwargs["input_text"]))
+        return subprocess.CompletedProcess(command, 0, json.dumps(result), "")
+
+    monkeypatch.setattr(local_worker, "_calculator", calculator)
+    monkeypatch.setattr(local_worker.importlib.metadata, "version", lambda _: "fixture")
+    monkeypatch.setattr(local_worker, "runtime_resources", lambda: {"torch_num_threads": 1})
+    monkeypatch.setattr(runtime, "run_local_process", worker)
+    request = {
+        "structure": str(source),
+        "weight_ref": "chgnet-0.3.0",
+        "steps": 2,
+        "compact": True,
+        "checkpoint": True,
+        "dry_run": False,
+        "adsorption": {
+            "adsorbate_indices": [1],
+            "ranges": {"Cu-Cu": [0.5, 1.3]},
+            "limits": {"normal": 0.1},
+        },
+    }
+
+    def run(name):
+        result = local_inference({**request, "output": str(local_models / name)}, relax=True)
+        assert result["status"] == "ok", result
+        return result
+
+    first = run("relax.extxyz")
+    repeat = run("reused.extxyz")
+    assert loads == ["chgnet-0.3.0"]
+    assert first["model_loaded"] and not repeat["model_loaded"]
+    assert repeat["runtime_resources"]["torch_num_threads"] is None
+    assert repeat["model_load_seconds"] == 0 and repeat["reused_frames"] == 1
+    assert repeat["records"][0]["calculator_evaluations"] == 0
+    row = first["records"][0]
+    assert "initial_force_metrics" not in row and "forces_ev_per_angstrom" not in row
+    summary = row["adsorption_summary"]
+    assert summary == repeat["records"][0]["adsorption_summary"]
+    assert summary["initial"]["raw"]["normal"] == pytest.approx(normal)
+    assert summary["initial"]["active"]["slab_max"] == 0
+    assert summary["initial"]["advice"][0]["action"] == "increase_height"
+    assert summary["final"]["com_height_A"] > summary["initial"]["com_height_A"]
+    assert summary["trajectory"]["identity"] == "graph_preserved"
+    assert summary["trajectory"]["force_drop_fraction"] > 0
+    detail = runtime.Path(first["details_path"]).read_bytes()
+    assert hashlib.sha256(detail).hexdigest() == first["details_sha256"]
+    assert json.loads(detail)[0]["initial_force_metrics"]["raw"]["forces"][1][2] == pytest.approx(normal)
+
+    # A standalone score of this input must agree with the optimizer's first frame.
+    scored = local_inference(request)
+    assert scored["records"][0]["adsorption_summary"] == {"initial": summary["initial"]}
+
+
+def test_checkpoint_partial_hit_and_package_change(local_models, monkeypatch):
+    from ase import Atoms
+    from ase.calculators.emt import EMT
+    from ase.io import write
+
+    from chem_compute_ml import local_worker
+
+    source = local_models / "batch.extxyz"
+    write(source, [Atoms("Cu2", positions=[[0, 0, 0], [0, 0, z]]) for z in (2, 3, 4)])
+    loads = []
+    version = "test-v1"
+
+    def calculator(payload):
+        loads.append(payload["model_id"])
+        return EMT(), version
+
+    monkeypatch.setattr(local_worker, "_calculator", calculator)
+    monkeypatch.setattr(local_worker, "_package_version", lambda _: version)
+    monkeypatch.setattr(local_worker, "runtime_resources", lambda: {"torch_num_threads": 1})
+    payload = {
+        "model_id": "chgnet",
+        "optimizer_id": "none",
+        "checkpoint_dir": str(local_models),
+        "candidates": [
+            {"candidate_id": f"frame-{i}", "frame": i, "path": str(source)} for i in range(3)
+        ],
+    }
+    local_worker._run_payload({**payload, "candidates": payload["candidates"][:1]})
+    mixed = local_worker._run_payload(payload)
+    assert len(loads) == 2
+    assert [row.get("reused", False) for row in mixed["records"]] == [True, False, False]
+    version = "test-v2"
+    updated = local_worker._run_payload(payload)
+    assert len(loads) == 3
+    assert all(row["calculator_evaluations"] > 0 for row in updated["records"])
+    assert not local_worker._run_payload(payload)["model_loaded"]
+    assert len(loads) == 3
+
+
 def test_joint_score_is_local_explicit_and_preview_by_default(local_models, monkeypatch):
     import chem_compute_ml.local_runtime as runtime
     from ase import Atoms
