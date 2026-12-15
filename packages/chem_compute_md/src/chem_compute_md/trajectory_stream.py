@@ -91,6 +91,62 @@ def blocks(paths, atoms, chunk_frames, step_interval, expected_last_step, histor
         raise ValueError("trajectory final step differs from requested step")
 
 
+def _rolling(paths, atoms, chunk, interval, target, state, cursor, history):
+    import mdtraj as md
+
+    from chem_compute_md.online import growing_blocks
+
+    prior = state
+    dt = state.get("interval")
+    previous = state.get("cursor", {}).get("time")
+    last = state.get("last_step")
+    begin = max(0, len(history) - 1)
+    for i in range(begin, len(paths)):
+        path = str(paths[i])
+        offset = count = 0
+        first = None
+        if i < len(history):
+            _, offset, count, first, _ = history.pop()
+            skip = 0
+        else:
+            skip = 0
+            if history:
+                with md.open(path, "r") as stream:
+                    start = _read(stream, 1, atoms)[1][0]
+                    if start <= previous:
+                        stream.seek(0)
+                        skip = _overlap(md, history, stream, start, atoms, chunk, interval)
+                        offset = skip
+            prior = {"interval": dt, "last_step": last}
+        cursor.clear()
+        for batch in growing_blocks(path, atoms, chunk, interval, None, prior, cursor, skip):
+            times = batch[1]
+            if first is None:
+                first = float(times[0])
+            if previous is not None:
+                if dt is None:
+                    dt = float(times[0]) - previous
+                if dt <= 0 or not np.isclose(
+                    times[0] - previous,
+                    dt,
+                    atol=max(1e-7, 2 * float(np.spacing(np.float32(abs(times[0]))))),
+                ):
+                    raise ValueError("time gap in growing segments")
+                if interval and batch[2][0] - last != interval:
+                    raise ValueError("step gap in growing segments")
+            if dt is None and len(times) > 1:
+                dt = float(times[1] - times[0])
+            last = int(batch[2][-1])
+            previous = float(times[-1])
+            count += len(times)
+            yield batch
+        if not count or (cursor["pending_bytes"] and i < len(paths) - 1):
+            raise ValueError("empty segment or incomplete nonterminal frame")
+        history.append((path, offset, count, first, previous))
+    if target is not None and (last != target or cursor["pending_bytes"]):
+        raise ValueError("incomplete production or pending tail")
+
+
 def _identity(path):
     p = Path(path).resolve()
     stat = p.stat()
@@ -103,7 +159,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     import json
 
     chunk = options.pop("chunk_frames", 256)
-    from chem_compute_md.online import growing_blocks, observe, report
+    from chem_compute_md.online import observe, report
 
     vectors = options.pop("_vectors")
     validate_bins = options.pop("_bins")
@@ -135,8 +191,16 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     state = state or {}
     done = len(state.get("files", []))
     growing = options.get("growing", False)
-    if growing and (len(paths) != 1 or (state and files[0][0] != state["files"][0][0])):
-        raise ValueError("growing requires one consistent source per replica")
+    if (
+        growing
+        and done
+        and (
+            done > len(files)
+            or files[: done - 1] != state["files"][:-1]
+            or files[done - 1][0] != state["files"][-1][0]
+        )
+    ):
+        raise ValueError("resume state differs from prior sources")
     if state and (
         state.get("config") != config or (not growing and files[:done] != state["files"])
     ):
@@ -160,7 +224,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     if growing:
         total = state.get("total", 0)
     reader = (
-        growing_blocks(paths[0], atoms, chunk, options.get("step_interval"), target, state, cursor)
+        _rolling(paths, atoms, chunk, options.get("step_interval"), target, state, cursor, history)
         if growing
         else blocks(
             paths[done:], atoms, chunk, options.get("step_interval"), target, history, state

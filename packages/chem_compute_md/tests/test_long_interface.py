@@ -128,6 +128,87 @@ def test_correlated_trace(series):
     assert data["N"]["sampling"]["series"][0]["reason"] == "constant_series"
 
 
+def test_rolling(series):
+    args, write = series
+    a, b = write("a.xtc", range(8)), write("b.trr", range(6, 16))
+    c, d = write("c.trr", range(8)), write("d.xtc", range(6, 16))
+    opts = args | dict(detail="density", growing=True, seed=17, step_interval=20)
+    start = analyze_segments([a], replicas=[dict(seed=19, paths=[c])], **opts)
+    config = opts | dict(replicas=[dict(seed=19, paths=[c, d])])
+    resumed = analyze_segments([a, b], resume_state=start["resume_state"], **config)
+    rebuilt = analyze_segments([a, b], **config)
+    assert resumed["ensemble"] == rebuilt["ensemble"]
+    assert resumed["replicas"][1]["duplicates_removed"] == 2
+    assert resumed["replicas"][0]["new_frames"] == 8
+    assert (
+        analyze_segments([a, b], resume_state=resumed["resume_state"], **config)["replicas"][0][
+            "new_frames"
+        ]
+        == 0
+    )
+
+
+def test_window_pairs(series):
+    from chem_compute_md.bias import profile
+
+    args, write = series
+    windows = [
+        dict(path=write(name, range(64)), center=center, k=10)
+        for name, center in [("a.xtc", 0.1), ("b.trr", 0.3)]
+    ]
+    data = dict(
+        trajectory_windows=windows,
+        topology=args["topology"],
+        distance_pair=[1, 2],
+        time_range_ps=[2, 15.75],
+        min_overlap=0.5,
+        temperature_k=300,
+        edges=[0, 0.2, 0.4],
+        blocks=2,
+        reference_bin=0,
+    )
+    result = profile(**data)
+    assert result["sources"][0]["samples"] == 56
+    assert sum(result["probability_mass"]) == pytest.approx(1)
+    assert result["relative_ci95_kj_mol"][0] == [0, 0]
+    with pytest.raises(ValueError, match="reused"):
+        profile(**(data | dict(trajectory_windows=[windows[0], windows[0]])))
+
+
+def test_engine_units(series, tmp_path):
+    import mdtraj as md
+
+    args, write = series
+    path = write("test.xtc", range(8))
+    tr = md.load(path, top=args["topology"])
+    dcd = str(tmp_path / "openmm.dcd")
+    tr.save(dcd)
+    dump = tmp_path / "dump"
+    with dump.open("w") as out:
+        for i, positions in enumerate(tr.xyz):
+            out.write(
+                f"ITEM: TIMESTEP\n{i * 20}\nITEM: NUMBER OF ATOMS\n4\nITEM: BOX BOUNDS pp pp pp\n0 20\n0 20\n0 20\nITEM: ATOMS id element x y z\n"
+            )
+            for j in reversed(range(4)):
+                out.write(
+                    f"{j + 1} {['Au', 'C', 'N', 'O'][j]} "
+                    + " ".join(map(str, 10 * positions[j]))
+                    + "\n"
+                )
+    reference = analyze_segments([path], **args)
+    for source, engine, dt in [
+        (dcd, "openmm", 0.0125),
+        (str(dump), "lammps_real", 12.5),
+        (str(dump), "lammps_metal", 0.0125),
+    ]:
+        obs = analyze_segments(
+            [source], native=dict(engine=engine, dt=dt, first_step=0, step_interval=20), **args
+        )
+        assert obs["time_ps"] == reference["time_ps"]
+        assert obs["mobile_msd_nm2"] == pytest.approx(reference["mobile_msd_nm2"], abs=1e-6)
+        assert obs["C"]["mol_L"] == pytest.approx(reference["C"]["mol_L"])
+
+
 def test_chunks(series):
     args, write = series
     full = write("whole.xtc", range(12))

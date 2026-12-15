@@ -111,6 +111,30 @@ def test_router(tmp_path):
             )
             assert online["pending_bytes"] == 0
             assert online["CN"]["coordination"] == [1, 1]
+            rolling = await stream(density | dict(growing=True))
+            assert rolling["ensemble"] == resumed["ensemble"]
+            paired = dict(
+                temperature_k=300,
+                topology=str(top),
+                distance_pair=[1, 2],
+                time_range_ps=[0, 3],
+                edges=[0, 0.3, 0.6],
+                trajectory_windows=[
+                    dict(path=paths[0], center=0.2, k=10),
+                    dict(path=paths[2], center=0.3, k=10),
+                ],
+            )
+            for duplicate in [False, True]:
+                if duplicate:
+                    paired["trajectory_windows"][1]["path"] = paths[0]
+                wham = await session.call_tool(
+                    "chem_compute_call_tool",
+                    dict(server="md-analysis", tool="md_analysis_bias", arguments=paired),
+                )
+                if duplicate:
+                    assert "reused umbrella trajectory" in str(wham.structuredContent)
+                else:
+                    assert wham.structuredContent["result"]["probability_mass"] == [1.0, 0.0]
             colvar = tmp_path / "COLVAR"
             colvar.write_text("#! FIELDS time d metad.rbias\n0 .5 1\n1 1.5 3\n")
             bias = await session.call_tool(

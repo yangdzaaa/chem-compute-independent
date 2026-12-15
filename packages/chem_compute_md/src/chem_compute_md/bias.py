@@ -53,13 +53,40 @@ def profile(
     blocks=None,
     reference_bin=None,
     colvar=None,
+    trajectory_windows=None,
+    topology=None,
+    distance_pair=None,
+    time_range_ps=None,
+    min_overlap=0.0,
 ):
+    if trajectory_windows is not None:
+        from chem_compute_md.trajectory_sources import distance_windows
+
+        if any(v is not None for v in (colvar, windows, metadynamics)):
+            raise ValueError("supply exactly one data source")
+        rows, sources = distance_windows(trajectory_windows, topology, distance_pair, time_range_ps)
+        return dict(
+            sources=sources,
+            cv_unit="nm",
+            distance_pair=distance_pair,
+            topology=topology,
+            **profile(
+                edges,
+                temperature_k,
+                windows=rows,
+                blocks=blocks,
+                reference_bin=reference_bin,
+                min_overlap=min_overlap,
+            ),
+        )
+    if time_range_ps is not None and colvar is None:
+        raise ValueError("time selection requires a timestamped source")
     if colvar is not None:
         from chem_compute_md.trajectory_sources import colvar_data
 
         if windows is not None or metadynamics is not None:
             raise ValueError("supply exactly one data source")
-        values, source = colvar_data(colvar)
+        values, source = colvar_data(colvar, time_range_ps)
         return dict(
             source=source,
             **profile(
@@ -83,6 +110,8 @@ def profile(
         raise ValueError("require positive K and exactly one bias method")
     if windows is not None:
         logp, details = _wham(windows, e, rt)
+        if min(details["neighbor_overlap"]) < min_overlap:
+            raise ValueError("neighbor overlap below requested threshold")
     else:
         x = _samples(metadynamics, e)
         logw = np.asarray(metadynamics["rbias_kj_mol"], float) / rt
@@ -126,16 +155,28 @@ def profile(
             if not np.isfinite(pmf[reference_bin]):
                 raise ValueError("reference bin missing from a block")
             estimates.append(pmf - pmf[reference_bin])
+        from scipy.stats import t
+
         sem = np.std(estimates, axis=0, ddof=1) / np.sqrt(blocks)
+        width = sem * t.ppf(0.975, blocks - 1)
+        delta = np.mean(estimates, axis=0)
         details.update(
             blocks=blocks,
             reference_bin=reference_bin,
             relative_sem_kj_mol=[float(v) if np.isfinite(v) else None for v in sem],
+            relative_ci95_kj_mol=[
+                [float(d - w), float(d + w)] if np.isfinite(w) else None
+                for d, w in zip(delta, width, strict=True)
+            ],
+            interval_method="Student t for independent equal contiguous block differences from reference_bin",
         )
     return dict(
         **details,
         edges=e.tolist(),
         pmf_kj_mol=[float(y) if np.isfinite(y) else None for y in f],
+        temperature_k=temperature_k,
+        probability_mass=np.exp(logp).tolist(),
+        normalization="Unit probability on supplied bins; PMF of probability density per CV unit, minimum shifted to zero",
         scientific_qualification_passed=False,
         limitations="No autocorrelation correction, periodic wrapping, Jacobian correction or convergence assessment",
     )

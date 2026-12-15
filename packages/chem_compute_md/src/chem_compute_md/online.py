@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 
 
-def growing_blocks(path, atoms, chunk, interval, target, state, cursor):
+def growing_blocks(path, atoms, chunk, interval, target, state, cursor, overlap=0):
     from MDAnalysis.lib.formats.libmdaxdr import TRRFile, XTCFile
 
     p = Path(path)
@@ -36,6 +36,9 @@ def growing_blocks(path, atoms, chunk, interval, target, state, cursor):
             if stream.n_atoms != atoms:
                 raise ValueError("atom count mismatch")
             stream._bytes_seek(pos)
+            for _ in range(overlap):
+                stream.read()
+                pos = stream._bytes_tell()
             frames = []
             while pos < limit:
                 try:

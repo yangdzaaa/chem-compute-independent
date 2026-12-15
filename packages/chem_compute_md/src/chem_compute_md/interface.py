@@ -517,6 +517,25 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         )
     if not paths or stride < 1:
         raise ValueError("require trajectories and positive stride")
+    if "native" in options:
+        from chem_compute_md.trajectory_sources import native_frames
+
+        if (
+            len(paths) != 1
+            or options.pop("detail", "full") != "full"
+            or options.pop("resume_state", None)
+        ):
+            raise ValueError("one full native file per replica required")
+        return native_frames(
+            paths[0],
+            topology,
+            options.pop("native"),
+            discard_ps,
+            stride,
+            seed,
+            options,
+            analyze_frames,
+        )
     if "aimd" in options:
         from chem_compute_md.trajectory_sources import aimd_frames
 
