@@ -89,6 +89,7 @@ class FamilyEvidenceScanner:
         self._segments: list[dict[str, Any]] = []
         self._table: dict[str, Any] | None = None
         self._columns: list[int] = []
+        self._coordinate_rows: list[dict[str, Any]] = []
         self._point: int | None = None
         self._expected: int | None = None
         self._completed: set[int] = set()
@@ -146,6 +147,7 @@ class FamilyEvidenceScanner:
             }
             self._segments.append(self._table)
             self._columns = []
+            self._coordinate_rows = []
             self._point = self._expected = None
             self._convergence = self._completed
             self._completed = set()
@@ -159,8 +161,24 @@ class FamilyEvidenceScanner:
         coordinates = None
         if table["format"] == "optimized":
             if re.fullmatch(r"\d+(?:\s+\d+)*", line):
+                if self._columns:
+                    table["invalid_row"] = True
                 self._columns = list(map(int, line.split()))
+                self._coordinate_rows = []
                 table["malformed"] = True
+                return
+            if self._coordinate_rows and (coord := re.fullmatch(r"([a-z]+\d+)\s+(.+)", line)):
+                name = coord[1].upper()
+                values = finite_numbers(coord[2])
+                if (
+                    len(values) != len(self._coordinate_rows)
+                    or re.sub(NUMBER, "", coord[2]).strip()
+                    or name in self._coordinate_rows[0]["coordinates"]
+                ):
+                    table["invalid_row"] = True
+                    return
+                for row, number in zip(self._coordinate_rows, values, strict=True):
+                    row["coordinates"][name] = number
                 return
             if not re.match(r"^eigenvalues\s+--", line) or not self._columns:
                 return
@@ -195,6 +213,9 @@ class FamilyEvidenceScanner:
             }
             if coordinates is not None:
                 point["coordinates"] = coordinates
+            else:
+                point["coordinates"] = {}
+                self._coordinate_rows.append(point)
             table["points"].append(point)
 
     def _finish_tensor(self) -> None:
@@ -213,10 +234,17 @@ class FamilyEvidenceScanner:
             expected = table["expected_count"] or len(rows)
             table["complete"] = (
                 bool(rows)
+                and table is not self._table
                 and not table["malformed"]
                 and not table.get("invalid_row")
                 and len(rows) == expected
                 and all(row["point"] == i for i, row in enumerate(rows, 1))
+                and (
+                    table["format"] != "optimized"
+                    or all(
+                        row["coordinates"].keys() == rows[0]["coordinates"].keys() for row in rows
+                    )
+                )
             )
             energies.extend(row["energy_hartree"] for row in rows)
         result.update(

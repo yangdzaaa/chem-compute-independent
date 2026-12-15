@@ -95,6 +95,7 @@ def test_scan_columns_offset_convergence_and_multiple_segments(tmp_path):
     for start in (1, 6, 11):
         points = list(range(start, min(start + 5, 14)))
         lines += [" ".join(map(str, points)), " Eigenvalues --" + "  -0.56020" * len(points)]
+        lines.append("R1" + " 2.45678" * len(points))
     lines += [
         "Alpha occ. eigenvalues -- -1 -2",
         "Summary of the potential surface scan:",
@@ -111,11 +112,21 @@ def test_scan_columns_offset_convergence_and_multiple_segments(tmp_path):
     assert len(first["points"]) == 13
     assert first["points"][-1] == {
         "point": 13,
+        "coordinates": {"R1": 2.45678},
         "raw_hartree": -0.56020,
         "energy_hartree": pytest.approx(-8221.56020),
         "converged": True,
     }
     assert second["points"][0]["coordinates"] == [1.0]
     assert gate_gaussian_result("scan", {"parsed": parsed})["status"] == "PASS"
-    for broken in ("\n".join(lines[1:]), "\n".join(lines[:19])):
+    for broken in ("\n".join(lines[1:]), "\n".join(lines[:21]), "\n".join(lines[:22])):
         assert gate_gaussian_result("scan", {"log_text": broken + END})["status"] == "BLOCK"
+
+
+def test_eof_in_open_scan_segment_is_not_complete():
+    from chem_compute_gaussian.family_evidence import FamilyEvidenceScanner
+
+    scanner = FamilyEvidenceScanner()
+    for char in EVIDENCE["scan"]:
+        scanner.consume(char)
+    assert not scanner.result()["scan_segments"][0]["complete"]
