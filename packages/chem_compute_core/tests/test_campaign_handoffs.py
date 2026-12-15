@@ -72,6 +72,28 @@ def test_no_gate_or_wrong_unit(interface):
     assert plan({})["status"] == "BLOCK"
 
 
+def test_joint_cn(interface):
+    interface.update(neighbors=[7, 11], resolve_elements=["C", "N"])
+    for f in interface["frames"]:
+        f.update(
+            symbols=["Pt", "C", "N"],
+            particle_ids=[9, 7, 11],
+            positions=[
+                [0, 0, 0],
+                [0.1 if f["time_ps"] == 1 else 0.4, 0, 0],
+                [0, 0.4 if f["time_ps"] == 1 else 0.9, 0],
+            ],
+        )
+    out = plan(interface)["required_followups"][0]
+    assert out["time_ps"] == 2 and out["contact_ids"] == [11]
+    assert out["coordination_histogram"] == {"1": 3}
+    assert out["joint_counts"] == [
+        {"counts": {"C": 1, "N": 0}, "frames": 1},
+        {"counts": {"C": 0, "N": 1}, "frames": 2},
+    ]
+    assert plan(dict(interface, resolve_elements=["C"]))["status"] == "BLOCK"
+
+
 @pytest.fixture
 def kinetics():
     action = load_mcp_module("project_vasp")._ProjectVaspActions(None)

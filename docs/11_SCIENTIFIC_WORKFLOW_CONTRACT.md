@@ -19,6 +19,9 @@ See the executable [request examples](../packages/chem_compute_core/tests/test_c
   `positions` and row-vector `cell`. Each retained frame has equal weight. The earliest
   frame with the modal minimum-image neighbor count supplies the POSCAR. Ties favor
   the first observed count. Check the cell and boundary conditions before use.
+  Set `resolve_elements` to e.g. `["C","N"]` for a matching neighbor selection
+  to choose by joint composition. These are per-frame atom contact counts.
+  Molecular concentrations and reservoir activities require independent evidence.
   Optional `exports` include cp2k SUBSYS, qe geometry cards (ibrav=0), plumed
   distances, or isolated xtb, crest and pyscf inputs with explicit `charge` and
   `spin` (2S). Supply all method settings separately.

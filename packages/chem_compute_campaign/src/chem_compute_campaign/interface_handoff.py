@@ -31,6 +31,7 @@ class InterfaceSample(BaseModel):
     length_unit: Literal["angstrom", "nm"]
     center: int
     neighbors: list[int] = Field(min_length=1)
+    resolve_elements: list[str] = Field(default_factory=list)
     cutoff_angstrom: float = Field(gt=0)
     equilibrated_after_ps: float
     target: Literal["dft", "aimd"]
@@ -108,6 +109,13 @@ def select_snapshot(data):
         raise ValueError("invalid_element_mapping")
     scale = 10.0 if sample.length_unit == "nm" else 1.0
     counts = Counter()
+    elements = sample.resolve_elements
+    if elements and (
+        len(set(elements)) != len(elements)
+        or set(elements) != {first.symbols[index[i]] for i in sample.neighbors}
+    ):
+        raise ValueError("elements_must_match_neighbor_selection")
+    joint = Counter()
     representatives = {}
     previous = -np.inf
     for frame in sample.frames:
@@ -142,10 +150,15 @@ def select_snapshot(data):
             if d <= sample.cutoff_angstrom
         ]
         counts[len(contacts)] += 1
-        representatives.setdefault(len(contacts), (frame.time_ps, atoms, contacts))
+        key = len(contacts)
+        if elements:
+            by_element = Counter(first.symbols[index[i]] for i in contacts)
+            key = tuple(by_element[e] for e in elements)
+            joint[key] += 1
+        representatives.setdefault(key, (frame.time_ps, atoms, contacts))
     if counts.total() < 2:
         raise ValueError("insufficient_post_equilibration_frames")
-    mode = counts.most_common(1)[0][0]
+    mode = (joint or counts).most_common(1)[0][0]
     time, atoms, contacts = representatives[mode]
     output = StringIO()
     write(output, atoms, format="vasp", sort=False)
@@ -156,7 +169,13 @@ def select_snapshot(data):
         "particle_ids": ids,
         "contact_ids": contacts,
         "coordination_histogram": {str(k): v for k, v in counts.items()},
-        "selection": "first_frame_of_most_frequent_count",
+        "joint_counts": [
+            {"counts": dict(zip(elements, key, strict=True)), "frames": n}
+            for key, n in joint.items()
+        ],
+        "selection": "first_frame_of_modal_composition"
+        if joint
+        else "first_frame_of_most_frequent_count",
         "geometry_only": True,
         "fragments": _fragments(sample, atoms, index),
         "poscar": output.getvalue(),
