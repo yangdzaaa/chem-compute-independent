@@ -323,6 +323,8 @@ def tools() -> list[ToolSpec]:
                     "aligned_frames":{"type":"array","minItems":1,"items":{"type":"object"},
                         "description":"Set result_rows=[] for mapped batches. Each row needs comparison_group, candidate_id, ml with weight_ref, dft with settings_hash and converged, atom_map (DFT to ML zero-based), geometry_tolerance_angstrom, normal, near_zero_ev_per_angstrom and optional groups. Both frames need charge, magnetic_state, geometry (species, cell_angstrom, positions_angstrom, pbc), active_mask, force_basis=raw, forces_ev_per_angstrom and energy_ev. For endpoint=true give stable_substrate indices."},
                     "calibration": _calibration_schema(),
+                    "pair_plan":{"type":"object","required":["arms","validity_rule","holdout_metals"],
+                        "description":"For aligned_frames map arms B (scan) and/or C (preoptimization) to exact weight_ref. Include pair_id, initial_hash (sha256), parent_id, metal, facet, adsorbate, acceptance_rule and environment on each frame. Supply dft.valid for full screening census. Add direct DFT and measured outcomes downstream."},
                     "screens": {
                         "type": "array", "minItems": 1, "items": {"type": "object"},
                         "description": "Use result_rows=[] for standalone audits. Supply composition, model_version, dft_settings_hash, validity_rule, k, degeneracy_ev, candidates with candidate_id, kept, valid (null if unknown), optional dft_ev. For sampling=stratified_srswor include stratum and inclusion_probability or draw={seed,rejected_per_stratum}.",

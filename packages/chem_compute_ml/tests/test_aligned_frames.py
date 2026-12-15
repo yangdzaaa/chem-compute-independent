@@ -90,6 +90,62 @@ def test_alignment(call):
     assert result["comparisons"][0]["dft_check"]["models"]["m2"]["top_k_recall"] == 0
 
 
+def paired_case():
+    args = batch()
+    args["pair_plan"] = dict(
+        holdout_metals=["Cu"], validity_rule="intact", arms={"B": "m1", "C": "m2"}
+    )
+    for row in args["aligned_frames"]:
+        row.update(
+            pair_id=row["candidate_id"],
+            initial_hash=str(row["candidate_id"]) * 64,
+            environment="cpu",
+            acceptance_rule="relaxed",
+        )
+    return args
+
+
+def test_paired_export(call):
+    from _mcp_router_helpers import load_mcp_module
+
+    args = paired_case()
+    result = call(args)
+    plan = result["aligned"]["paired"]
+    assert len(plan["origins"]) == 3 and len(plan["runs"]) == 6
+    assert all(len(r["evidence_sha256"]) == 64 and "accepted" not in r for r in plan["runs"])
+    assert plan["runs"][0]["false_elimination_rate"] == pytest.approx(2 / 3)
+    matrix = load_mcp_module("mcp_campaign_tools").chem_compute_campaign_evidence_matrix(
+        {"paired": plan, "validation": {}, "efficiency": {}}
+    )
+    assert len(matrix["paired"]["missing"]) == 3
+    args["aligned_frames"][0]["ml"]["magnetic_state"] = "uncontrolled"
+    assert not call(args)["aligned"]["paired"]["runs"]
+
+
+def test_endpoint_is_not_force_or_acceptance(call):
+    args = batch()
+    row = args["aligned_frames"][0]
+    row.update(endpoint=True, stable_substrate=[0])
+    row["dft"].update(independent_label=True, site="bridge", dissociated=False)
+    row["ml"].update(site="top", dissociated=True)
+    result = call(dict(result_rows=[], aligned_frames=[row]))["aligned"]["frames"][0]
+    assert result["status"] == "endpoint_only"
+    assert not result["dissociated_correct"] and not result["site_correct"]
+    assert "groups" not in result
+
+
+def test_partial_references_and_missing_arm(call):
+    args = paired_case()
+    for row in args["aligned_frames"]:
+        if row["candidate_id"] == "1":
+            row["dft"].pop("valid")
+    audit = call(args)["aligned"]["screening"][0]
+    assert audit["top_k_recall"] is None and audit["false_elimination_rate"] is None
+    args["pair_plan"]["arms"]["C"] = "absent"
+    result = call(args)
+    assert result["status"] == "partial" and "paired" not in result["aligned"]
+
+
 @pytest.mark.parametrize(
     "key", ["order", "mask", "charge", "spin", "cell", "position", "mixed", "missing"]
 )
