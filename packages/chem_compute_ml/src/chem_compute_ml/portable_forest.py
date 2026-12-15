@@ -7,11 +7,13 @@ from typing import Literal
 from pydantic import Field
 
 from chem_compute_ml.grouped_regression import Candidate, Column, _Record
-from chem_compute_ml.matrix_regression import DescriptorMatrix, digest, unpack
+from chem_compute_ml.matrix_regression import DescriptorMatrix, digest, electronic_features
 from chem_compute_ml.regression_screen import Screen, evaluate_screen
 
 
 class PredictGrouped(_Record):
+    dataset: dict | None = None
+    datasets: list[dict] | None = None
     feature_matrices: list[DescriptorMatrix] | None = Field(default=None, min_length=1)
     screen: Screen | None = None
     compact: bool = False
@@ -120,12 +122,18 @@ def predict(raw):
         if request.feature_matrix and request.feature_matrices:
             raise ValueError("ambiguous_matrix_batch")
         ids, values = [], []
-        for matrix in request.feature_matrices or [request.feature_matrix]:
-            features, spec = unpack(matrix)
+        matrices = request.feature_matrices or [request.feature_matrix]
+        if request.datasets is not None and request.dataset is not None:
+            raise ValueError("ambiguous_dataset_batch")
+        datasets = (
+            request.datasets if request.datasets is not None else [request.dataset] * len(matrices)
+        )
+        for matrix, data in zip(matrices, datasets, strict=True):
+            features, spec, vectors = electronic_features(matrix, data)
             if artifact["features"] != features or artifact["matrix_spec"] != spec:
                 raise ValueError("preprocessing_mismatch")
             ids.extend(matrix.samples)
-            values.extend(matrix.values)
+            values.extend(vectors)
             provenance.extend(matrix.provenance)
         tasks = [s["task_id"] for s in provenance if s.get("task_id")]
         if len({s["source_sha256"].lower() for s in provenance}) != len(ids) or len(tasks) != len(
@@ -133,7 +141,12 @@ def predict(raw):
         ):
             raise ValueError("duplicate_source_or_task_across_batches")
     else:
-        if not request.features or not request.candidates:
+        if (
+            request.dataset is not None
+            or request.datasets is not None
+            or not request.features
+            or not request.candidates
+        ):
             raise ValueError("missing_prediction_inputs")
         features = [f.model_dump() for f in request.features]
         spec = None

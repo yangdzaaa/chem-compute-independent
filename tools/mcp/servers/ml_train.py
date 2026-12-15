@@ -140,6 +140,8 @@ def tools() -> list[ToolSpec]:
                 " For independent intervals set coverage and specify split=train/calibration/test,"
                 " rotation_group, element and species per row. verify_reload checks local skops roundtrip."
                 " matrix_regression_v1 accepts DOS feature_matrix and labels joined by sample_id and source_sha256."
+                " Optional dataset accepts vasp.electronic.dataset.v1 alongside its feature_matrix and task-bound labels."
+                " Supply additional_batches of the same columns before splitting. For replay use matching datasets and feature_matrices."
                 " export_model returns a data-only JSON artifact. Use predict_grouped_v1 with artifact,"
                 " independently retained expected_sha256 and matching feature_matrix or features and candidates."
                 " For energy screening supply task_id, settings_hash and reference per training label."
