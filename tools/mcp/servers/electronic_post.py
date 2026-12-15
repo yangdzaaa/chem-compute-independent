@@ -129,9 +129,26 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="critic2_run_and_parse",
-            description="Run or parse critic2 output for critical-point summaries.",
+            description="Run critic2 or use parse_only observation for DDEC6_even_tempered_net_atomic_charges.xyz, CHGDIFF, ELFCAR or LOCPOT. Supply Fermi level and half-open fractional c vacuum window for work function.",
             input_schema=object_schema(
                 {
+                    "observation": object_schema(
+                        {
+                            "source": source_schema(),
+                            "fermi_ev": {"type": "number"},
+                            "component": {
+                                "type": "string",
+                                "enum": ["total", "spin_up", "spin_down"],
+                            },
+                            "vacuum_fraction": {
+                                "type": "array",
+                                "items": {"type": "number"},
+                                "minItems": 2,
+                                "maxItems": 2,
+                            },
+                        },
+                        ["source"],
+                    ),
                     "workdir": {"type": "string"},
                     "parse_only": {"type": "boolean"},
                     "timeout_seconds": {"type": "integer"},
@@ -186,9 +203,18 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="pyprocar_band_dos_render",
-            description="Run or plan/parse pyprocar band/DOS rendering inputs and PROCAR summary.",
+            description="Plan pyprocar rendering or use parse_only observation for collinear PROCAR bands, one-based atom and exact orbital header.",
             input_schema=object_schema(
                 {
+                    "observation": object_schema(
+                        {
+                            "source": source_schema(),
+                            "atom": {"type": "integer", "minimum": 1},
+                            "orbital": {"type": "string"},
+                            "fermi_ev": {"type": "number"},
+                        },
+                        ["source", "atom", "orbital", "fermi_ev"],
+                    ),
                     "workdir": {"type": "string"},
                     "parse_only": {"type": "boolean"},
                     "timeout_seconds": {"type": "integer"},
@@ -385,6 +411,8 @@ def bader_run_and_parse(arguments: JsonDict) -> JsonDict:
 
 def critic2_run_and_parse(arguments: JsonDict) -> JsonDict:
     workdir = Path(str(arguments["workdir"])).resolve()
+    if "observation" in arguments:
+        return local_observation(arguments,workdir,bands=False)
     run_result = None
     if not bool(arguments.get("parse_only")):
         run_result = electronic_run_tool(
@@ -487,8 +515,18 @@ def sumo_band_dos_render(arguments: JsonDict) -> JsonDict:
     }
 
 
+def local_observation(arguments, workdir, *, bands):
+    from chem_compute_vasp.electronic_descriptors import observation
+
+    if not arguments.get("parse_only"):
+        return {"status": "blocked", "reason": "parse_only_required"}
+    return observation(workdir, arguments["observation"], bands=bands)
+
+
 def pyprocar_band_dos_render(arguments: JsonDict) -> JsonDict:
     workdir = Path(str(arguments["workdir"])).resolve()
+    if "observation" in arguments:
+        return local_observation(arguments, workdir, bands=True)
     run_result = None
     if not bool(arguments.get("parse_only")):
         run_result = electronic_run_tool(

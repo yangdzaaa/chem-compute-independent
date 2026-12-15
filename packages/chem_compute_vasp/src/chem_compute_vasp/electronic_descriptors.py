@@ -124,6 +124,7 @@ def sample_rows(root, sample, options):
         "lattice_angstrom": run.final_structure.lattice.matrix.tolist(),
         "grid_ev": [float(x[0]), float(x[-1]), len(x)],
     }
+
     rows = []
     radius = options["near_fermi_ev"]
     for selection in options["selections"]:
@@ -179,6 +180,129 @@ def sample_rows(root, sample, options):
                 row["density_states_per_ev"] = y.tolist()
             rows.append(row)
     return info, rows
+
+
+def projected_bands(path, options):
+    from pymatgen.io.vasp.outputs import Procar
+
+    if path.name != "PROCAR":
+        raise ValueError("PROCAR_required")
+    run = Procar(path)
+    if run.is_soc or run.nkpoints * run.nbands > 50000 or not 1 <= options["atom"] <= run.nions:
+        raise ValueError("bounded_collinear_procar_and_valid_atom_required")
+    counts = []
+    totals = bands = ions = 0
+    with path.open() as handle:
+        for line in handle:
+            if "# of k-points:" in line:
+                counts.append(line.split())
+            elif line.strip().startswith("band "):
+                bands += 1
+            elif line.strip().startswith("tot "):
+                totals += 1
+            elif line.strip() and line.split()[0].isdigit():
+                ions += 1
+    if (
+        bands != run.nkpoints * run.nbands * len(run.data)
+        or totals != bands
+        or ions != bands * run.nions
+    ):
+        raise ValueError("incomplete_or_phase_resolved_procar")
+    if len(counts) != len(run.data) or any(
+        (int(c[3]), int(c[7]), int(c[11])) != (run.nkpoints, run.nbands, run.nions) for c in counts
+    ):
+        raise ValueError("incomplete_or_deduplicated_procar")
+    idx = run.orbitals.index(options["orbital"])
+    channels = {}
+    for spin, weights in run.data.items():
+        key = ("up" if int(spin) == 1 else "down") if len(run.data) == 2 else "unpolarized"
+        channels[key] = {
+            "energy_ev": (run.eigenvalues[spin] - options["fermi_ev"]).tolist(),
+            "occupation": run.occupancies[spin].tolist(),
+            "weight": weights[:, :, options["atom"] - 1, idx].tolist(),
+        }
+    return {
+        "channels": channels,
+        "kpoints_fractional": run.kpoints.tolist(),
+        "k_weights": run.weights.tolist(),
+        "reference": "E minus supplied Fermi level",
+        "axes": ["kpoint", "band"],
+    }
+
+
+def field_observation(path, options):
+    import numpy as np
+    from pymatgen.io.vasp.outputs import Chgcar, Elfcar, Locpot
+
+    if path.name == "DDEC6_even_tempered_net_atomic_charges.xyz":
+        lines = path.read_text().splitlines()
+        n = int(lines[0])
+        atoms = []
+        for i, line in enumerate(lines[2 : 2 + n], 1):
+            symbol, x, y, z, q = line.split()
+            atoms.append(
+                {
+                    "index": i,
+                    "symbol": symbol,
+                    "xyz_angstrom": list(map(float, (x, y, z))),
+                    "net_charge_e": float(q),
+                }
+            )
+        if n < 1 or len(atoms) != n:
+            raise ValueError("incomplete_ddec")
+        return {"atoms": atoms, "total_net_charge_e": sum(a["net_charge_e"] for a in atoms)}
+    readers = {"LOCPOT": Locpot, "CHGDIFF": Chgcar, "ELFCAR": Elfcar}
+    if path.name not in readers:
+        raise ValueError("unsupported_field")
+    field = readers[path.name].from_file(str(path))
+    component = options.get("component", "total")
+    if component not in field.data or (path.name == "LOCPOT" and len(field.data) > 2):
+        raise ValueError(f"component_unavailable:{list(field.data)}")
+    data = field.data[component]
+    if not np.isfinite(data).all():
+        raise ValueError("nonfinite_grid")
+    frac = np.arange(data.shape[2]) / data.shape[2]
+    profile = data.mean(axis=(0, 1))
+    result = {
+        "shape": list(data.shape),
+        "component": component,
+        "fractional_c": frac.tolist(),
+        "lattice_angstrom": field.structure.lattice.matrix.tolist(),
+        "unit": "dimensionless",
+    }
+    if path.name == "CHGDIFF":
+        result.update(integral_e=float(data.mean()), unit="e/angstrom^3", derivation_verified=False)
+        profile = profile / field.structure.volume
+    if path.name == "LOCPOT":
+        result.update(unit="eV")
+        if "vacuum_fraction" in options or "fermi_ev" in options:
+            lo, hi = options["vacuum_fraction"]
+            points = profile[(frac >= lo) & (frac < hi)]
+            if not 0 <= lo < hi <= 1 or len(points) < 2 or len(field.data) != 1:
+                raise ValueError("scalar_vacuum_window_requires_two_planes")
+            vacuum = float(points.mean())
+            result.update(
+                vacuum_ev=vacuum,
+                window_range_ev=float(np.ptp(points)),
+                work_function_ev=vacuum - options["fermi_ev"],
+                plateau_verified=False,
+            )
+    result["planar_average"] = profile.tolist()
+    return result
+
+
+def observation(root, options, *, bands):
+    import json
+
+    sample = options["source"]
+    try:
+        path = checked_path(root, sample)
+        result = (projected_bands if bands else field_observation)(path, options)
+        checked_path(root, sample)
+        json.dumps(result, allow_nan=False)
+    except Exception as exc:
+        return {"status": "blocked", "source": sample, "reason": str(exc)[:300]}
+    return {"status": "ok", "scientifically_qualified": False, **options, **result}
 
 
 def dos_batch(root: Path, options: dict) -> dict[str, Any]:

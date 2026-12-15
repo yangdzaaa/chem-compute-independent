@@ -59,3 +59,60 @@ def test_descriptor_batch(tmp_path, monkeypatch):
     assert rows[4]["states"] == pytest.approx(4)
     assert rows[-1]["center_ev"] is None
     assert rows[-1]["missing"]
+
+
+def observe(tmp_path, name, content, **options):
+    (tmp_path / name).write_text(content)
+    module = load_mcp_module("servers.electronic_post")
+    tool = module.pyprocar_band_dos_render if name == "PROCAR" else module.critic2_run_and_parse
+    return tool(
+        {
+            "workdir": str(tmp_path),
+            "parse_only": True,
+            "observation": {
+                "source": {
+                    "path": name,
+                    "id": "A",
+                    "source_sha256": hashlib.sha256(content.encode()).hexdigest(),
+                },
+                **options,
+            },
+        }
+    )
+
+
+def test_projections(tmp_path):
+    procar = """PROCAR lm decomposed
+ # of k-points:  1         # of bands:  1         # of ions:    1
+
+ k-point    1 :    0.00000000 0.00000000 0.00000000     weight = 1.00000000
+
+band   1 # energy  2.500000 # occ.  1.000000
+
+ ion      s     p     d   tot
+   1  0.100 0.200 0.600 0.900
+tot  0.100 0.200 0.600 0.900
+"""
+    result = observe(tmp_path, "PROCAR", procar, atom=1, orbital="d", fermi_ev=2.0)
+    assert result["status"] == "ok", result
+    assert result["channels"]["unpolarized"]["weight"] == [[0.6]]
+    assert result["channels"]["unpolarized"]["energy_ev"] == [[0.5]]
+
+
+def test_charge_fields(tmp_path):
+    grid = "test\n1\n2 0 0\n0 2 0\n0 0 4\nH\n1\nDirect\n0 0 0\n\n1 1 4\n"
+    potential = observe(
+        tmp_path, "LOCPOT", grid + "1 2 6 6\n", fermi_ev=2.0, vacuum_fraction=[0.5, 1.0]
+    )
+    assert potential["work_function_ev"] == 4
+    assert observe(tmp_path, "CHGDIFF", grid + "-1 0 0 1\n")["integral_e"] == 0
+    assert observe(tmp_path, "ELFCAR", grid + "0 .1 .2 .3\n")["planar_average"] == [
+        0,
+        0.1,
+        0.2,
+        0.3,
+    ]
+    ddec = observe(
+        tmp_path, "DDEC6_even_tempered_net_atomic_charges.xyz", "1\ncomment\nH 0 0 0 -0.2\n"
+    )
+    assert ddec["atoms"][0]["net_charge_e"] == -0.2
