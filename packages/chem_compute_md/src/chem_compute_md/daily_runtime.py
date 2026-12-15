@@ -143,7 +143,9 @@ def tools() -> list[ToolSpec]:
                     "box_ref": {"type": "string"},
                     "backend_profile_ref": {"type": "string"},
                     "trajectory_ref": {"type": "string"},
-                    "parameters": {"type": "object"},
+                    "parameters": {"type": "object", "properties": {
+                        "gromacs_pipeline": {"type":"object","description":"Render Bash for local .gro and .top basenames in an isolated directory. Supply mdp texts keyed em/nvt/npt/production, distinct integer seeds (NVT gen-vel=yes without gen-seed), optional resume=nvt/npt/production using original TPR/CPT."}
+                    }},
                     "resources": {"type": "object"},
                     "task_id": {"type": "string"},
                 }
@@ -285,12 +287,23 @@ def md_system_preflight(arguments: JsonDict) -> JsonDict:
     refs = {field: optional_string(arguments.get(field)) for field in required_refs}
     missing = [field for field, value in refs.items() if not value]
     blockers = ["md_system_readiness_refs_missing"] if missing else []
+    details = {}
+    parameters = arguments.get("parameters") or {}
+    if not missing and "gromacs_pipeline" in parameters:
+        from chem_compute_md.stage_chain import stage_plan
+
+        try:
+            details["pipeline"] = stage_plan(parameters["gromacs_pipeline"], refs["coordinate_ref"], refs["topology_ref"])
+        except ValueError as exc:
+            blockers.append("invalid_gromacs_pipeline")
+            details["diagnostic"] = str(exc)
     trajectory_ref = optional_string(arguments.get("trajectory_ref"))
     trajectory_blockers = [] if trajectory_ref else ["trajectory_not_produced"]
     return md_engine_boundary_payload(
         {
             "status": "PASS" if not blockers else "BLOCK",
-            "references_declared": not blockers,
+            "references_declared": not missing,
+            **details,
             "references_validated": False,
             "runnable_system_verified": False,
             **refs,
