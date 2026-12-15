@@ -1,0 +1,51 @@
+import pytest
+from _mcp_router_helpers import load_mcp_module
+
+
+def test_alignment():
+    d = load_mcp_module("servers.electronic_dataset")
+    bands = dict(
+        fermi_ev=-1,
+        channels={"up": dict(energy_ev=[[-2, 3]], projection=[[0.2, 0.1]])},
+        projection={"atom": 1},
+        kpoints_fractional=[[0, 0, 0]],
+    )
+    platforms = {
+        side: dict(surface_checked=True, vacuum_ev=vac, fermi_ev=-1)
+        for side, vac in zip(["lower", "upper"], [3, 4], strict=True)
+    }
+    aligned = d.aligned_bands(bands, platforms)
+    assert aligned["relative_to_vacuum_ev"] == {
+        "lower": {"up": [[-6, -1]]},
+        "upper": {"up": [[-7, -2]]},
+    }
+    bands["fermi_ev"] = 1
+    with pytest.raises(ValueError, match="fermi_mismatch"):
+        d.aligned_bands(bands, platforms)
+
+
+def test_surface(tmp_path):
+    d = load_mcp_module("servers.electronic_dataset")
+    src = dict(
+        lattice_angstrom=[[4, 0, 0], [0, 4, 0], [1, 0, 10]],
+        symbols=["Fe"],
+        fractional=[[0, 0, 0.75]],
+        fermi_ev=4,
+    )
+    header = "test\n1\n4 0 0\n0 4 0\n1 0 10\nFe\n1\nDirect\n0 0 .75\n\n1 1 8\n"
+    path = tmp_path / "LOCPOT"
+    path.write_text(header + "9 9 8 8 3 3 3 3\n")
+    config = dict(
+        windows=dict(lower=[0, 0.25], upper=[0.75, 1]),
+        max_range_ev=0.01,
+        surface=dict(origin_c=0.25, axis_sign=1, clearance_angstrom=1),
+    )
+    values, meta = d.slab(path, src, config)
+    assert values["work_function.lower"] == 4
+    assert meta["upper"]["normal"] == [0, 0, 1]
+    config["surface"]["origin_c"] = 0
+    with pytest.raises(ValueError, match="surface"):
+        d.slab(path, src, config)
+    path.write_text(header + "1 1 1 1 1 1 1 1\n")
+    values, details = d.site_grid(path, src, {"a": [1]}, "chgdiff", 0.01)
+    assert details["integral_e"] == 1 and values["a.chgdiff"] is None

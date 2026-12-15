@@ -65,7 +65,20 @@ def slab(path, source, options):
     if not 0 <= a < b <= c < d <= 1:
         raise ValueError("ordered_disjoint_windows_required")
     profile = grid.data["total"].mean(axis=(0, 1))
-    x = np.arange(len(profile)) / len(profile)
+    surface = options.get("surface", {})
+    origin = surface.get("origin_c", 0)
+    sign = surface.get("axis_sign", 1)
+    lattice = grid.structure.lattice.matrix
+    normal = np.cross(*lattice[:2])
+    normal /= np.linalg.norm(normal)
+    if normal @ lattice[2] < 0:
+        normal = -normal
+    height = float(normal @ lattice[2])
+    x = ((np.arange(len(profile)) / len(profile) - origin) * sign) % 1
+    ions = ((grid.structure.frac_coords[:, 2] - origin) * sign) % 1
+    clearance = min(float(ions.min()) - b, c - float(ions.max())) * height
+    if surface and clearance < surface["clearance_angstrom"] - 1e-8:
+        raise ValueError("surface_windows_overlap_or_too_close")
     values = {}
     details = {}
     for side, (lo, hi) in windows.items():
@@ -75,6 +88,13 @@ def slab(path, source, options):
         span = float(np.ptp(points))
         vacuum = float(points.mean())
         details[side] = {
+            "normal": (normal * sign * (1 if side == "upper" else -1)).tolist(),
+            "origin_c": origin,
+            "axis_sign": sign,
+            "surface_checked": bool(surface),
+            "minimum_clearance_angstrom": clearance,
+            "normal_height_angstrom": height,
+            "fermi_ev": source["fermi_ev"],
             "window": [lo, hi],
             "planes": len(points),
             "span_ev": span,
@@ -99,16 +119,11 @@ def site_properties(component, path, source, spec, sites):
         data = parse_bader_acf(path)
         if data["atom_count"] != len(source["symbols"]):
             raise ValueError("atom_count_mismatch")
-        match_positions(
-            source,
-            [
-                list(map(float, line.split()[1:4]))
-                for line in path.read_text().splitlines()
-                if line.split() and line.split()[0].isdigit()
-            ],
-        )
+        match_positions(source, data["xyz_angstrom"])
         arrays = {"bader_basin": data["basin_electrons"]}
         if "valence_e" in spec:
+            if any(v <= 0 or not math.isfinite(v) for v in spec["valence_e"]):
+                raise ValueError("invalid_valence")
             arrays["bader_net"] = [
                 v - q for v, q in zip(spec["valence_e"], data["basin_electrons"], strict=True)
             ]
@@ -200,7 +215,7 @@ def bond(directory, source, spec, sites, kind="cohp"):
     }
 
 
-def site_grid(path, src, sites, component):
+def site_grid(path, src, sites, component, tolerance=None):
     import numpy as np
     from pymatgen.io.vasp.outputs import Chgcar, Elfcar
     from scipy.ndimage import map_coordinates
@@ -221,6 +236,10 @@ def site_grid(path, src, sites, component):
     meta = {"grid": list(data.shape), "sampling": "periodic trilinear site mean"}
     if component == "chgdiff":
         meta.update(integral_e=float(data.mean()), derivation_verified=False)
+        meta["neutrality_tolerance_e"] = tolerance
+        meta["neutral"] = None if tolerance is None else abs(meta["integral_e"]) <= tolerance
+        if meta["neutral"] is False:
+            return {site + ".chgdiff": None for site in sites}, meta
         data = data / obj.structure.volume
     samples = map_coordinates(
         data, (np.asarray(src["fractional"]) * data.shape).T, order=1, mode="grid-wrap"
@@ -241,7 +260,9 @@ def component_result(directory, component, digests, context):
     elif component in ("cohp", "coop"):
         values, details[component] = bond(directory, src, spec, sites, component)
     elif component in ("elf", "chgdiff"):
-        values, details[component] = site_grid(path, src, sites, component)
+        values, details[component] = site_grid(
+            path, src, sites, component, spec.get("neutrality_tolerance_e")
+        )
     else:
         if not sites:
             raise ValueError("site_selection_required")
@@ -251,6 +272,34 @@ def component_result(directory, component, digests, context):
     if hashes(directory, FILES[component]) != dict(digests):
         raise ValueError("file_changed")
     return json.dumps([values, details], allow_nan=False)
+
+
+def aligned_bands(bands, platforms):
+    """Shift the same projected states to both measured vacuum references."""
+    if bands.get("reference_warning") or bands.get("projection_error"):
+        raise ValueError(bands.get("reference_warning") or bands["projection_error"])
+    if (
+        not bands.get("channels")
+        or any(not p["surface_checked"] for p in platforms.values())
+        or len(platforms) != 2
+    ):
+        raise ValueError("checked_surface_and_bands_required")
+    alignment = {}
+    for side, p in platforms.items():
+        if not math.isclose(p["fermi_ev"], bands["fermi_ev"], abs_tol=1e-6, rel_tol=0):
+            raise ValueError("band_fermi_mismatch")
+        phi = p["vacuum_ev"] - bands["fermi_ev"]
+        alignment[side] = {
+            s: [[e - phi for e in row] for row in ch["energy_ev"]]
+            for s, ch in bands["channels"].items()
+        }
+    return dict(
+        reference="E-E_F",
+        channels=bands["channels"],
+        projection=bands["projection"],
+        kpoints_fractional=bands["kpoints_fractional"],
+        relative_to_vacuum_ev=alignment,
+    )
 
 
 def material_dataset(root, batch, config, *, cache=None):
@@ -336,6 +385,13 @@ def material_dataset(root, batch, config, *, cache=None):
             for r in prov["resolved_sites"]
             if r["atoms"]
         }
+        for r in prov["resolved_sites"]:
+            name = quote(r["site"], safe="").replace(".", "%2E")
+            if r["atoms"] and sites[name] != r["atoms"]:
+                record["issues"]["mapping"] = "ambiguous_site_atoms"
+                sites = {}
+                break
+        projected = None
         ads = spec.get("adsorption", {})
         meta = metadata[key] = {"task_id": prov.get("task_id"), **ads, "parent_verified": False}
         if ads:
@@ -353,10 +409,16 @@ def material_dataset(root, batch, config, *, cache=None):
                     from chem_compute_vasp.electronic_bands import batch as band_batch
 
                     item = {k: prov[k] for k in ("id", "path", "source_sha256")}
-                    result = band_batch(root, {"samples": [item]}, cache=cache)
+                    if "band_projection" in spec:
+                        item["projection"] = spec["band_projection"]
+                    result = band_batch(
+                        root, {"samples": [item], "detail": "projection" in item}, cache=cache
+                    )
                     if not result["records"]:
                         raise ValueError("bands_unavailable")
                     edges = result["records"][0]["edges"]
+                    if "projection" in item:
+                        projected = result["records"][0]
                     record["sampled_edges"] = edges
                     if edges["gap_ev"] is None:
                         raise ValueError(edges["reason"])
@@ -389,12 +451,13 @@ def material_dataset(root, batch, config, *, cache=None):
                 if any(spec.get("sha256", {}).get(n, v).lower() != v for n, v in before.items()):
                     raise ValueError("digest_mismatch")
                 inputs = {
-                    "locpot": ("windows", "max_range_ev"),
+                    "locpot": ("windows", "max_range_ev", "surface"),
+                    "chgdiff": ("neutrality_tolerance_e",),
                     "bader": ("valence_e",),
                     "cohp": ("bond_label",),
                     "coop": ("bond_label",),
                 }.get(component, ())
-                params = config if component == "locpot" else spec
+                params = config if component in ("locpot", "chgdiff") else spec
                 subset = {k: params[k] for k in inputs if k in params}
                 context = json.dumps(
                     [
@@ -422,19 +485,36 @@ def material_dataset(root, batch, config, *, cache=None):
                     return component_result(directory, component, tuple(before.items()), context)
 
                 values, extra = json.loads(
-                    cache.get(["companion", component, before, context], compute)
+                    cache.get(["companion.v2", component, before, context], compute)
                     if cache
                     else compute()
                 )
                 hits += int(component_result.cache_info().hits > prior)
                 record.update(extra)
                 if any(v is None for v in values.values()):
-                    record["issues"][component] = "nonflat_vacuum_window"
+                    record["issues"][component] = (
+                        "charge_residual_exceeds_tolerance"
+                        if component == "chgdiff"
+                        else "nonflat_vacuum_window"
+                    )
                 row.update(values)
             except Exception as exc:
                 record["issues"][component] = (
                     str(exc)[:120] if isinstance(exc, ValueError) else type(exc).__name__
                 )
+        if projected is not None:
+            try:
+                if "locpot" in record["issues"]:
+                    raise ValueError("invalid_vacuum")
+                if sites and not any(
+                    spec["band_projection"]["atom"] in ids for ids in sites.values()
+                ):
+                    raise ValueError("projection_outside_site")
+                aligned = aligned_bands(projected, record.get("platforms", {}))
+                if config.get("detail"):
+                    record["aligned_bands"] = aligned
+            except ValueError as exc:
+                record["issues"]["alignment"] = str(exc)
     blockers = list(export["blockers"])
     for key, record in audit.items():
         if record["issues"]:
@@ -574,6 +654,8 @@ def material_dataset(root, batch, config, *, cache=None):
             "icohp": "raw, negative bonding",
             "icoop": "raw, positive bonding",
             "occupied": "integral from window lower bound to E_F, zero-temperature step approximation",
+            "surface": config.get("surface"),
+            "neutrality_tolerance_e": config.get("neutrality_tolerance_e"),
         },
     }
     json.dumps(dataset, allow_nan=False)

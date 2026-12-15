@@ -226,6 +226,10 @@ def dataset_schema():
                 "additionalProperties": {"type": "string", "pattern": "^[a-fA-F0-9]{64}$"},
             },
             "bond_label": {"type": "string"},
+            "band_projection": object_schema(
+                {"atom": {"type": "integer", "minimum": 1}, "orbital": identity},
+                ["atom", "orbital"],
+            ),
             "energy": {
                 **energy,
                 "description": "For dataset.study, provide hash-bound clean slab and one isolated CHON adsorbate vasprun.xml relative to workdir. Use the dos_batch XML for the adsorbed cell. IDs and monolayer coverage are declared.",
@@ -274,6 +278,19 @@ def dataset_schema():
                 },
             },
             "windows": object_schema({"lower": window, "upper": window}, ["lower", "upper"]),
+            "surface": object_schema(
+                {
+                    "origin_c": {"type": "number", "minimum": 0, "maximum": 1},
+                    "axis_sign": {"type": "integer", "enum": [-1, 1]},
+                    "clearance_angstrom": {"type": "number", "exclusiveMinimum": 0},
+                },
+                ["origin_c", "axis_sign", "clearance_angstrom"],
+            ),
+            "neutrality_tolerance_e": {
+                "type": "number",
+                "minimum": 0,
+                "description": "Reject CHGDIFF values above the absolute integrated charge residual in electrons.",
+            },
             "study": object_schema(
                 {
                     "features": {
@@ -996,6 +1013,7 @@ def parse_bader_acf(path: Path) -> JsonDict:
     if not path.exists():
         return {"exists": False, "path": str(path), "atom_count": 0, "total_charge": None}
     charges = []
+    xyz = []
     raw = path.read_bytes()
     vacuum = None
     for line in raw.decode("utf-8", errors="replace").splitlines():
@@ -1015,10 +1033,12 @@ def parse_bader_acf(path: Path) -> JsonDict:
                     "reason": "invalid_acf_row",
                 }
             charges.append(values[4])
+            xyz.append(values[1:4])
     return {
         "source_sha256": hashlib.sha256(raw).hexdigest(),
         "vacuum_e": vacuum,
         "basin_electrons": charges,
+        "xyz_angstrom": xyz,
         "exists": True,
         "path": str(path),
         "atom_count": len(charges),
