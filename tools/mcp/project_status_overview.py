@@ -13,6 +13,7 @@ import tempfile
 import time
 import uuid
 from collections import Counter
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -26,6 +27,7 @@ from chem_mcp_shared import (
     normalize_remote_target,
     remote_project_root_for_target,
     remote_read_path_blocker,
+    snapshot_connection_scope,
 )
 from mcp_identity import runtime_server_version
 from mcp_lifecycle_status import daily_job_summary as _summary
@@ -207,8 +209,18 @@ def _live(args, target, root, paths):
         )
         result = response.get("result") or {}
         timings[tool] += round(time.monotonic() - started, 3)
-        if not result or result.get("status") in ("failed", "BLOCK", "blocked", "error"):
-            issues.append((response.get("error") or {}).get("code") or tool + "_unavailable")
+        if not result or result.get("status") in (
+            "failed",
+            "BLOCK",
+            "blocked",
+            "error",
+            "remote_unreachable",
+            "permission_denied",
+        ):
+            issues.append(
+                (response.get("error") or {}).get("code")
+                or tool + "_" + str(result.get("status") or "unavailable")
+            )
             return {}
         if result.get("status") == "partial":
             issues.append(tool + "_partial")
@@ -417,7 +429,8 @@ def _batch(args, target, root, paths, names):
             query_seconds={},
             page_token=_hash(previous),
         )
-    result = _live(args, target, root, paths)
+    with snapshot_connection_scope(target) if len(paths) > 32 else nullcontext():
+        result = _live(args, target, root, paths)
     old = {r["job_id"]: r for r in previous["jobs"]} if previous else {}
     changes = Counter()
     for row in result["jobs"]:
@@ -426,7 +439,12 @@ def _batch(args, target, root, paths, names):
             row["task_id"] = names[job]
         if job in old:
             before = old[job]
-            if before["status"] != row["status"]:
+            if before["status"] != row["status"] and "unknown" in (before["status"], row["status"]):
+                changes[
+                    "observation_lost" if row["status"] == "unknown" else "observation_restored"
+                ] += 1
+                row["updated"] = True
+            elif before["status"] != row["status"]:
                 changes[before["status"] + "->" + row["status"]] += 1
                 row["previous_status"] = before["status"]
             elif _changed_fields(row) != _changed_fields(before):
@@ -440,6 +458,15 @@ def _batch(args, target, root, paths, names):
         for r in result["jobs"]
     ):
         result["issues"].append("running_progress_unavailable")
+    if previous and (result["issues"] or any(r["status"] == "unknown" for r in result["jobs"])):
+        # Historical counts are context only. Never fill holes in current evidence.
+        if not previous["issues"] and all(r["status"] != "unknown" for r in previous["jobs"]):
+            result["last_complete"] = dict(
+                observed_at=previous["observed_at"],
+                counts=dict(Counter(r["status"] for r in previous["jobs"])),
+            )
+        elif previous.get("last_complete"):
+            result["last_complete"] = previous["last_complete"]
     if slot:
         try:
             _write_saved(slot, result)

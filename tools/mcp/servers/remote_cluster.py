@@ -715,8 +715,12 @@ def remote_text_or_fixture(
         tool_id=tool_id,
         side_effect_level=side_effect_level,
     )
+    deadline = monotonic() + call["timeout_seconds"]
     result = runner(**call)
     retry = tool_id in {"sinfo", "squeue"} and is_transient_ssh_disconnect(result)
+    if retry and preserve_stdout:
+        call["timeout_seconds"] = deadline - monotonic()
+        retry = call["timeout_seconds"] > 0
     if retry:
         result = runner(**call)
     receipt = compact_process_result(result)

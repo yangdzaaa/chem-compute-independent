@@ -32,6 +32,52 @@ def test_only_queue_and_monitor_enable_transport_compression(tool, monkeypatch):
     assert result["failure_class"] == "launch_error"
 
 
+@pytest.mark.skipif(os.name != "posix", reason="OpenSSH Unix control socket")
+def test_overview_shares_ssh_only_between_own_probes(monkeypatch):
+    from chem_compute_core import runtime_support as runtime
+
+    commands = []
+
+    def observe(argv, **kw):
+        commands.append(argv)
+        raise OSError("local test")
+
+    def probe(tool):
+        runtime.run_remote_snapshot_process(
+            target="default", remote_command="ignored", timeout_seconds=1,
+            tool_id=tool, side_effect_level="P3_remote_probe",
+        )
+
+    monkeypatch.setattr(runtime.subprocess, "Popen", observe)
+    with runtime.snapshot_connection_scope(runtime.normalize_remote_target("default")):
+        probe("squeue")
+        probe("remote-vasp-monitor-snapshot")
+        probe("unrelated")
+    probe("squeue")
+    slots = [cmd[cmd.index("-S")+1] for cmd in commands[:2]]
+    assert slots[0] == slots[1]
+    assert not Path(slots[0]).parent.exists()
+    assert all("-S" not in cmd for cmd in commands[2:])
+
+
+def test_queue_disconnect_cannot_restart_timeout(monkeypatch):
+    cluster = importlib.import_module("servers.remote_cluster")
+    clock = [0]
+    budgets = []
+
+    def read(**kwargs):
+        budgets.append(kwargs["timeout_seconds"])
+        clock[0] += 4
+        return dict(status="failed", exit_code=255, stderr="Connection closed by peer port 22")
+
+    monkeypatch.setattr(cluster, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(cluster, "run_remote_snapshot_process", read)
+    for budget in (3, 9):
+        cluster.remote_text_or_fixture({"target":"default","timeout_seconds":budget}, "squeue",
+            tool_id="squeue", side_effect_level="P3_remote_probe", preserve_stdout=True)
+    assert budgets == [3, 9, 5]
+
+
 @pytest.mark.parametrize("evicted", [False, True])
 def test_status_only_batches_exact_jobs_and_keeps_progress(tmp_path, monkeypatch, evicted):
     import shlex

@@ -11,10 +11,12 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Callable
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack, contextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1093,6 +1095,38 @@ def fetch_remote_file_snapshot(
     )
 
 
+_snapshot_socket: ContextVar[tuple[str, str] | None] = ContextVar("snapshot_socket", default=None)
+
+
+@contextmanager
+def snapshot_connection_scope(target: str):
+    """Reuse only this overview's own SSH connection, never a preexisting socket."""
+    if os.name != "posix":
+        yield
+        return
+    try:
+        # Keep the path short enough for the Unix socket and OpenSSH staging suffix.
+        directory = tempfile.TemporaryDirectory(dir="/tmp", prefix="chem-", ignore_cleanup_errors=True)
+    except OSError:
+        yield
+        return
+    with directory as folder:
+        socket = Path(folder) / "control"
+        token = _snapshot_socket.set((target, str(socket)))
+        try:
+            yield
+        finally:
+            _snapshot_socket.reset(token)
+            # ControlPersist also closes the private master if cleanup is interrupted.
+            if socket.is_socket():
+                with suppress(OSError, subprocess.TimeoutExpired):
+                    subprocess.run(
+                        [local_command_path("ssh"), "-S", str(socket), "-O", "exit", target],
+                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL, timeout=1, check=False,
+                    )
+
+
 def run_remote_snapshot_process(
     *,
     target: str | None,
@@ -1111,8 +1145,13 @@ def run_remote_snapshot_process(
     # successful scheduler query into a timeout.
     # Slurm tables and repeated output tails compress well on slow links.
     # Limit checks still apply to the decoded stream from the SSH client.
-    compress = ["-C"] if tool_id in {"squeue", "remote-vasp-monitor-snapshot"} else []
-    command = [local_command_path("ssh"), "-x", "-T", *compress, ssh_target, remote_command]
+    options = []
+    if tool_id in {"squeue", "remote-vasp-monitor-snapshot"}:
+        options.append("-C")
+        scope = _snapshot_socket.get()
+        if scope and scope[0] == ssh_target:
+            options.extend(["-oControlMaster=auto", "-oControlPersist=5s", "-S", scope[1]])
+    command = [local_command_path("ssh"), "-x", "-T", *options, ssh_target, remote_command]
     started = time.time()
     deadline = time.monotonic() + timeout_seconds
 

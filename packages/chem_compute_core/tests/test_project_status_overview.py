@@ -116,6 +116,35 @@ def test_unavailable_queue_does_not_trigger_mass_directory_queries(overview, mon
     assert "timed_out" in result["issues"]
 
 
+def test_lost_transport_keeps_dated_baseline_separate_from_live_state(overview, monkeypatch):
+    mod, args = overview
+    args.update(expected_jobs={str(i): str(i) for i in range(33)})
+    replies = iter(
+        [
+            dict(
+                status="ok",
+                completeness="complete",
+                jobs=[
+                    dict(job_id=str(i), workdir=f"/calc/{i}", state="PENDING") for i in range(33)
+                ],
+            ),
+            dict(status="remote_unreachable"),
+            dict(status="remote_unreachable"),
+        ]
+    )
+    monkeypatch.setattr(mod, "lifecycle_delegate_tool", lambda **kw: dict(result=next(replies)))
+    original = mod.project_status_overview(args)
+    for _ in range(2):
+        later = mod.project_status_overview(dict(args, changes_only=True))
+        assert later["counts"] == {"unknown": 33}
+        assert later["last_complete"] == {
+            "observed_at": original["observed_at"],
+            "counts": {"pending": 33},
+        }
+        assert not any("->" in k for k in later["changes"])
+        assert "remote_slurm_queue_remote_unreachable" in later["issues"]
+
+
 def test_bad_or_mismatched_binding_and_preview(overview, monkeypatch):
     mod, args = overview
     calls = []
