@@ -29,6 +29,34 @@ def _graph(numbers, xyz, scale):
     return np.column_stack(pairs)[mask].tolist()
 
 
+def check_spin(record, tolerance):
+    target = (record["state"][1] ** 2 - 1) / 4
+    value = record.get("s2")
+    if tolerance is not None and (
+        not finite(tolerance)
+        or tolerance < 0
+        or not finite(value)
+        or abs(value - target) > tolerance
+    ):
+        raise ValueError("spin_missing_or_outside_tolerance")
+    return dict(expected=target, observed=value, tolerance=tolerance)
+
+
+def stereo_sign(numbers, record, center):
+    if type(center) is not int or not 0 <= center < len(numbers):
+        raise ValueError("invalid_stereo_center")
+    neighbors = sorted(j if i == center else i for i, j in record["bonds"] if center in (i, j))
+    if len(neighbors) != 4 or len({numbers[j] for j in neighbors}) != 4:
+        raise ValueError("four_distinct_ligand_elements_required")
+    coords = np.asarray(record["last_angstrom"], dtype=float)
+    directions = coords[neighbors] - coords[center]
+    directions /= np.linalg.norm(directions, axis=1)[:, None]
+    volume = float(np.linalg.det(directions[:3] - directions[3]))
+    if not finite(volume) or abs(volume) < 1e-4:
+        raise ValueError("ambiguous_stereo_geometry")
+    return 1 if volume > 0 else -1
+
+
 def assess_paths(parameters, read):
     result = {"status": "blocked", "scientifically_qualified": False, "records": {}, "blockers": []}
     try:
@@ -75,6 +103,7 @@ def _match(params, read, result):
         data = read(spec, role)
         if data["state"] != state:
             raise ValueError(role + "_state_mismatch")
+        data["spin_check"] = check_spin(data, params.get("spin_tolerance"))
         frames = data.pop("frames")
         if not frames or (role in ROLES[:2] and len(frames) < 2):
             raise ValueError(role + "_frames_missing")
@@ -124,7 +153,15 @@ def _match(params, read, result):
         connectivity("reverse"),
         node_match=nx.algorithms.isomorphism.categorical_node_match("z", None),
     ):
-        raise ValueError("same_or_indistinguishable_endpoints")
+        if (
+            "stereo_center" not in params
+            or records["forward"]["bonds"] != records["reverse"]["bonds"]
+        ):
+            raise ValueError("same_or_indistinguishable_endpoints")
+        for rec in records.values():
+            rec["stereo_sign"] = stereo_sign(numbers, rec, params["stereo_center"])
+        if records["forward"]["stereo_sign"] == records["reverse"]["stereo_sign"]:
+            raise ValueError("same_endpoint_stereochemistry")
     assignment = {}
     for direction in ROLES[:2]:
         path = records[direction]
@@ -133,7 +170,11 @@ def _match(params, read, result):
         }
         path["rmsd_angstrom"] = distances
         matches = [
-            r for r, d in distances.items() if d <= limit and path["bonds"] == records[r]["bonds"]
+            r
+            for r, d in distances.items()
+            if d <= limit
+            and path["bonds"] == records[r]["bonds"]
+            and path.get("stereo_sign") == records[r].get("stereo_sign")
         ]
         if len(matches) != 1:
             raise ValueError(direction + "_endpoint_not_unique")

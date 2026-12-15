@@ -424,6 +424,7 @@ def molecular_sheets(book, document):
             "qh_shift_hartree",
             "bsse_hartree",
             "imaginary_cm1",
+            "spin_check",
             "lower_bound_kj_mol",
             "smiles",
             "atom_map",

@@ -76,7 +76,8 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
     if irc_role:
         from .irc import endpoint_record
 
-        return {**endpoint_record(segment, irc_role), "segment": source}
+        return {**endpoint_record(segment, irc_role), "segment": source,
+                "s2": (parsed.get("spin_diagnostics") or {}).get("s2_after")}
     data = parser(io.StringIO(segment), loglevel=logging.CRITICAL).parse()
     if data is None:
         raise ValueError("gaussian_scientific_data_unavailable")

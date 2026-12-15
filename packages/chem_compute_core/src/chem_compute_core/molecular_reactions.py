@@ -13,7 +13,7 @@ from scipy.special import logsumexp
 
 from .molecular_analysis import finite, identity
 from .molecular_fragments import Energy, analyze_fragments
-from .molecular_irc import _rmsd, assess_paths
+from .molecular_irc import _rmsd, assess_paths, check_spin
 from .molecular_thermochemistry import EH, entropy_floor, relative_exchange, reservoir_exchange
 
 KJ = EH * Avogadro / 1000
@@ -332,6 +332,7 @@ def reaction_batch(engine, version, p, source, reader):
                 if type(row["degeneracy"]) is not int or row["degeneracy"] < 1:
                     raise ValueError("positive_integer_degeneracy_required")
                 record = read(conf, "stationary")
+                row["spin_check"] = check_spin(record, p.get("spin_tolerance"))
                 if "smiles" in spec:
                     from ase.data import chemical_symbols
 
