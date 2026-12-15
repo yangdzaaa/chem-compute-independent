@@ -423,6 +423,14 @@ def test_joint_score_preserves_failures_and_compares_per_weight(local_models, mo
     assert not insufficient["agreement"]["physical_agreement"]
 
 
+def test_pending_weights_are_resumable(monkeypatch):
+    import chem_compute_ml.local_runtime as runtime
+    monkeypatch.setattr(runtime,"local_inference",lambda args:dict(status="partial",new_frames=0))
+    out=runtime.local_score_many(dict(weight_refs=["a","b"],dry_run=False,max_new_frames=0))
+    assert out["pending_weight_refs"]==["a","b"] and not out["failed_weight_refs"]
+    assert out["status"]=="partial" and not out["execution_completed"]
+
+
 def test_joint_score_only_matches_identical_geometry_and_input():
     from chem_compute_ml.mlip_comparison import joint_score_agreement
 

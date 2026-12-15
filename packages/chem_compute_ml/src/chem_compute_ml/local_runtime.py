@@ -152,11 +152,13 @@ def local_score_many(arguments: dict[str, Any]) -> dict[str, Any]:
                 except (OSError, ValueError) as exc:
                     # Preserve parsed scores if saving the optional detail file failed.
                     model["compact_error"] = str(exc)
-    failures = [m["weight_ref"] for m in models if m["status"] != expected]
+    pending = [m["weight_ref"] for m in models if m["status"] == "partial"]
+    failures = [m["weight_ref"] for m in models if m["status"] not in (expected, "partial")]
     started = any(m.get("process_started") for m in models)
-    complete = not failures and not preview
+    complete = not failures and not pending and not preview
     partial = (
         failures
+        or pending
         or any("compact_error" in m for m in models)
         or (complete and agreement["status"] != "ok")
     )
@@ -182,6 +184,7 @@ def local_score_many(arguments: dict[str, Any]) -> dict[str, Any]:
         "files_written": any(m.get("files_written") for m in models),
         "models": models,
         "failed_weight_refs": failures,
+        "pending_weight_refs": pending,
         "agreement": agreement,
         "publication_ready": False,
         "can_promote_to_success": False,
@@ -375,6 +378,10 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
         computed = json.loads(completed.stdout)
     except ValueError as exc:
         raise ValueError("local_worker_invalid_json:" + completed.stderr[-1000:]) from exc
+    if source_hash != hashlib.sha256(source.read_bytes()).hexdigest() or identity != verify_recipe(
+        recipe
+    ):
+        raise ValueError("local_inference_inputs_changed")
     if computed.get("status") == "budget_exhausted" and not completed.returncode:
         return {
             **result,
@@ -386,10 +393,6 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
         }
     if completed.returncode or computed.get("status") != "ok":
         return {**result, "status": "failed", "worker_error": computed}
-    if source_hash != hashlib.sha256(source.read_bytes()).hexdigest() or identity != verify_recipe(
-        recipe
-    ):
-        raise ValueError("local_inference_inputs_changed")
     rows = computed["records"]
     if scan and scan.get("adaptive"):
         scan = {
