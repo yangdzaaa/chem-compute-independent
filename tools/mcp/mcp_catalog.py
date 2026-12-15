@@ -1303,7 +1303,7 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
             input_schema=object_schema({
                 "tasks": {"type": "array", "items": {"type": "object"}},
                 "efficiency": {"type": "object", "description": "Attempts keyed by system_id and attempt in tasks. Optional analysis_receipt with matching task_id, scheduler_receipt with matching job_id and remote_workdir. Options: closed, group_by, events, repairs, reuse, intervals."},
-                "validation": {"type": "object", "description": "frames: candidate_id, ml, dft, zero-based atom_map, geometry_tolerance_angstrom, normal, near_zero_ev_per_angstrom, groups. screens: composition, model_version, dft_settings_hash, k, degeneracy_ev, validity_rule, candidates."},
+                "validation": {"type": "object", "description": "frames: candidate_id, ml, dft, zero-based atom_map, geometry_tolerance_angstrom, normal, near_zero_ev_per_angstrom, groups. calibration: edges, holdout_metals, group, optional rule_id, max_component_rmse and min_parents. screens: composition, model_version, dft_settings_hash, k, degeneracy_ev, validity_rule, candidates. For stratified_srswor sampling, optional draw: seed, rejected_per_stratum."},
                 "paired": {"type": "object", "description": "origins, holdout_metals, optional per_stratum and seed, matched runs A/B/C, limits. Runs accept project analysis_receipt and scheduler_receipt as in efficiency. Supply result_id for accepted runs to compare cost per unique result. See MCP_DAILY_USE."},
             }),
             handler=_handlers['chem_compute_campaign_evidence_matrix'],

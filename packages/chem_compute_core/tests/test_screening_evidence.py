@@ -78,6 +78,20 @@ def test_selection_bias_and_ties():
     estimate = screening(dict(config, sampling="stratified_srswor"))
     assert estimate["false_elimination_rate"] == pytest.approx(1.5 / 3.5)
     assert estimate["standard_error"] > 0 and estimate["top_k_recall"] is None
+    for r in rows[2:]:
+        r.pop("valid", None)
+        r.pop("inclusion_probability", None)
+        r["stratum"] = "bridge"
+    design = dict(config, sampling="stratified_srswor", draw=dict(seed=41, rejected_per_stratum=2))
+    draw = screening(design)["draw"]
+    assert draw == screening(dict(design, candidates=rows[::-1]))["draw"]
+    assert len(draw) == 2 and {x["inclusion_probability"] for x in draw} == {2/3}
+    for i, item in enumerate(draw):
+        rows[int(item["candidate_id"])]["valid"] = bool(i)
+    assert screening(design)["false_elimination_rate"] == pytest.approx(1.5 / 3.5)
+    next(r for r in rows if "valid" not in r)["valid"] = True
+    rows[int(draw[0]["candidate_id"])].pop("valid")
+    assert screening(design)["status"] == "insufficient_evidence"
 
 
 def test_held_out_error_and_queue_history():
@@ -97,6 +111,14 @@ def test_held_out_error_and_queue_history():
     assert report["records"][0]["mean_rmse"] == 0.125
     with pytest.raises(ValueError, match="leakage"):
         validation._calibration([r, dict(r, metal="Au")], [frame, frame], config)
+    with pytest.raises(ValueError, match="leakage"):
+        validation._calibration([r, dict(parent_id="1", metal="Au")], [frame, frame], config)
+    rule = dict(config, max_component_rmse=0.1, min_parents=2, rule_id="Ag-O-test")
+    assert validation._calibration([r, r], [frame, frame], rule)["records"][0]["advice"] is None
+    other = dict(r, parent_id="2")
+    grouped = validation._calibration([r, other], [frame, frame], rule)["records"][0]
+    assert grouped["advice"]["action"] == "reduce_group_weight_and_retain_alternatives"
+    assert grouped["advice"]["rule_id"] == "Ag-O-test"
     task = dict(
         system_id="a",
         attempt=1,

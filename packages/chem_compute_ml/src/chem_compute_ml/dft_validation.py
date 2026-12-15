@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from math import isfinite, sqrt
+from random import Random
 from statistics import variance
 
 import numpy as np
@@ -178,6 +179,44 @@ def screening(data):
         "status": "insufficient_evidence",
         "standard_error": None,
     }
+    if "draw" in data:
+        plan = data["draw"]
+        size = plan["rejected_per_stratum"]
+        if (
+            data.get("sampling") != "stratified_srswor"
+            or type(plan["seed"]) is not int
+            or type(size) is not int
+            or size < 2
+        ):
+            raise ValueError("invalid_rejected_sample_design")
+        rng = Random(plan["seed"])
+        result["draw"] = []
+        ready = True
+        for (kept, stratum), group in sorted(strata.items(), key=lambda item: repr(item[0])):
+            if kept:
+                ready &= all(type(r.get("valid")) is bool for r in group)
+                continue
+            n = min(size, len(group))
+            sample = rng.sample(sorted(group, key=lambda r: repr(r["candidate_id"])), n)
+            probability = n / len(group)
+            result["draw"].extend(
+                dict(
+                    candidate_id=r["candidate_id"],
+                    stratum=stratum,
+                    inclusion_probability=probability,
+                )
+                for r in sample
+            )
+            ready &= all(type(r.get("valid")) is bool for r in sample)
+            for r in sample:
+                if r.get("inclusion_probability", probability) != probability:
+                    raise ValueError("draw_probability_mismatch")
+            strata[kept, stratum] = [
+                dict(r, inclusion_probability=probability) if r in sample else dict(r, valid=None)
+                for r in group
+            ]
+        if not complete and not ready:
+            return result
     if complete and valid:
         result.update(
             status="census", false_elimination_rate=sum(not r["kept"] for r in valid) / len(valid)
@@ -201,7 +240,14 @@ def screening(data):
             n, N = len(sample), len(group)
             if n == 0 or (
                 n < N
-                and (n < 2 or any(abs(r["inclusion_probability"] - n / N) > 1e-10 for r in sample))
+                and (
+                    n < 2
+                    or any(
+                        not isfinite(r["inclusion_probability"])
+                        or abs(r["inclusion_probability"] - n / N) > 1e-10
+                        for r in sample
+                    )
+                )
             ):
                 return result
             totals.append((int(not kept), N, [int(r["valid"]) for r in sample]))
@@ -233,16 +279,31 @@ def _calibration(rows, frames, plan):
     if edges.ndim != 1 or not np.isfinite(edges).all() or (np.diff(edges) <= 0).any():
         raise ValueError("invalid_calibration_bins")
     held = set(plan["holdout_metals"])
+    limit = plan.get("max_component_rmse")
+    minimum = plan.get("min_parents")
+    if limit is not None and (
+        not isfinite(limit)
+        or limit < 0
+        or type(minimum) is not int
+        or minimum < 2
+        or not plan.get("rule_id")
+    ):
+        raise ValueError("invalid_group_error_rule")
     splits = {}
     bins = defaultdict(lambda: defaultdict(list))
     for row, result in zip(rows, frames, strict=True):
-        if "force_spread" not in row:
-            continue
         test = row["metal"] in held
         parent = row["parent_id"]
+        if not parent or not row["metal"]:
+            raise ValueError("missing_calibration_split_identity")
         if splits.setdefault(parent, test) != test:
             raise ValueError("calibration_parent_leakage")
-        if not test or not row["dft"].get("independent_label") or "groups" not in result:
+        if (
+            "force_spread" not in row
+            or not test
+            or "groups" not in result
+            or row["dft"].get("independent_label") is not True
+        ):
             continue
         spread = row["force_spread"]
         if not isfinite(spread) or spread < 0:
@@ -250,18 +311,33 @@ def _calibration(rows, frames, plan):
         key = (
             row["model_version"],
             row["metal"],
+            row.get("facet"),
             row["adsorbate"],
             int(np.searchsorted(edges, spread, side="right")),
         )
         bins[key][parent].append(result["groups"][plan["group"]]["component_rmse"])
     records = []
-    for (model, metal, ads, index), parents in bins.items():
+    for (model, metal, facet, ads, index), parents in bins.items():
         errors = [float(np.mean(v)) for v in parents.values()]
+        advice = None
+        if limit is not None and len(errors) >= minimum and min(errors) > limit:
+            advice = dict(
+                action="reduce_group_weight_and_retain_alternatives",
+                rule_id=plan["rule_id"],
+                min_parents=minimum,
+                max_component_rmse=limit,
+                basis="Every independent held-out parent mean exceeds the declared limit in this bin.",
+                further_dft_validation=True,
+            )
         records.append(
             dict(
                 model_version=model,
                 metal=metal,
+                facet=facet,
                 adsorbate=ads,
+                group=plan["group"],
+                advice=advice,
+                parent_rmse_range=[min(errors), max(errors)],
                 bin=index,
                 parents=len(errors),
                 mean_rmse=float(np.mean(errors)),
