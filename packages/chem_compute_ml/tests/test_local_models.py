@@ -38,7 +38,7 @@ def local_models(tmp_path, monkeypatch):
                 "installation_receipt": "fixture",
                 "model_heads": [["omat_pbe", "omol"]] if name == "mace/mh-1" else [],
                 "artifact_metadata": {
-                    "implemented_species": [1, 6, 7, 8, 46],
+                    "implemented_species": [1, 6, 7, 8, 46] if family=="aimnet" else [1, 3, 6, 7, 8, 14, 29, 46, 78],
                     "supports_charged_systems": name != "aimnet2-rxn-0",
                 },
             }

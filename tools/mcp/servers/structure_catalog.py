@@ -304,6 +304,7 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
             input_schema=object_schema(
                 {
                     **adsorption_policy_schema_properties(),
+                    "adsorption": {"type": "object", "description": "Optional ASE metrics. Zero-based surface_indices, normal, layers, axis, site_A, ranges by sorted element pair (distance/radii sum), required_contacts, reference_coordinates."},
                     "structure_path": {"type": "string"},
                     "potcar_path": {"type": "string"},
                     "adsorbate_indices": {"type": "array", "items": {"type": "integer"}},
@@ -335,6 +336,7 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
             input_schema=object_schema(
                 {
                     **adsorption_policy_schema_properties(),
+                    "adsorption": {"type": "object", "description": "Optional ASE metrics with same adsorption policy as single preflight."},
                     "structure_paths": {"type": "array", "items": {"type": "string"}},
                     "potcar_path": {"type": "string"},
                     "adsorbate_indices": {"type": "array", "items": {"type": "integer"}},

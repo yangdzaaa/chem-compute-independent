@@ -1,0 +1,202 @@
+import json
+
+import numpy as np
+import pytest
+from ase import Atoms
+from ase.constraints import FixAtoms, FixCartesian
+from chem_compute_ml.adsorption import describe, force_metrics, trajectory
+
+
+def sample():
+    atoms = Atoms(
+        "Cu2NO",
+        positions=[[0, 0, 0], [4.8, 0, 0], [0, 0, 2], [4.8, 0, 2]],
+        cell=[[6, 0, 0], [2, 6, 0], [0, 0, 12]],
+        pbc=True,
+    )
+    atoms.set_constraint([FixAtoms([0]), FixCartesian(1, mask=(True, False, False))])
+    return atoms
+
+
+policy = {
+    "adsorbate_indices": [2, 3],
+    "layers": [[0, 1]],
+    "ranges": {"Cu-N": [0.8, 1.1], "Cu-O": [0.8, 1.1], "N-O": [0.7, 1.2]},
+    "required_contacts": [[2, 0], [3, 1]],
+    "axis": [2, 3],
+}
+
+
+def test_multidentate_periodic_contacts():
+    a = sample()
+    ref = describe(a, policy)
+    assert ref["denticity"] == 2
+    assert ref["image_min_A"] == pytest.approx(4.8)
+    assert ref["tilt_deg"] == pytest.approx(90)
+    a.positions[3] += a.cell[1]
+    assert describe(a, policy)["contacts"] == ref["contacts"]
+    a.positions[3, 2] += 2
+    assert describe(a, policy)["lost_contacts"] == [[3, 1]]
+
+
+@pytest.mark.parametrize(
+    "forces", [[[0, 0, 1], [0, 0, -1]], [[1, 0, 0], [-1, 0, 0]], [[0, 0, 0], [0, 0, 0]]]
+)
+def test_periodic_rigid_decomposition(forces):
+    a = sample()
+    f = np.array([[1, 1, 1], [1, 1, 1], *forces], float)
+    m = force_metrics(a, policy, f)
+    assert m["active"]["forces"][:2] == [[0, 0, 0], [0, 1, 1]]
+    raw = m["raw"]
+    assert raw["torque_eV"][1] == pytest.approx(-1.2 * forces[0][2])
+    assert raw["residual_force"] < 1e-12 and raw["residual_torque"] < 1e-12
+    assert raw["reconstruction_max"] < 1e-12
+    assert raw["internal_max"] == pytest.approx(abs(forces[0][0]))
+    json.dumps(m, allow_nan=False)
+
+
+def test_translation_and_single():
+    a = sample()
+    for ids in [[2], [2, 3]]:
+        m = force_metrics(a, {"adsorbate_indices": ids}, a.get_masses()[:, None] * np.ones((4, 3)))
+        assert m["raw"]["internal_max"] < 1e-12
+
+
+def test_identity():
+    a = sample()
+    b = a.copy()
+    b.positions[3, 2] += 2
+    result = trajectory(a, b, policy, [])
+    assert "dissociation" in result["events"][-1]["changes"]
+    assert not result["retain_original_label"]
+
+
+def test_scan_curvature_contact_and_budget():
+    from chem_compute_ml.adsorption_scan import evaluate_scan, scan_positions
+
+    a = sample()
+    scan = {"offsets_A": [-0.1, 0, 0.1], "budget": 4}
+    rows = []
+    for pos, z in zip(scan_positions(a, policy, scan), scan["offsets_A"], strict=True):
+        b = a.copy()
+        b.positions[:] = pos
+        rows.append(
+            {
+                "energy_ev": 2 * z * z,
+                "force_metrics": {
+                    "raw": {"normal": -4 * z, "parallel": [0] * 3, "torque_eV": [0] * 3}
+                },
+                "adsorption": describe(b, policy),
+            }
+        )
+    result = evaluate_scan(rows, scan)
+    assert result["local_minima"][0]["curvature_eV_A2"] == pytest.approx(4)
+    assert result["local_minima"][0]["candidate_for_review"]
+    assert result["local_minima"][0]["well_depth_eV"] is None
+    assert len(result["suggested_refinement_offsets_A"]) == 1
+    assert max(abs(p["force_plus_gradient_eV_A"]) for p in result["points"]) < 1e-8
+    rows[1]["adsorption"]["contacts"] = []
+    assert not evaluate_scan(rows, scan)["local_minima"][0]["candidate_for_review"]
+    rows[0]["energy_ev"] = -1
+    assert evaluate_scan(rows, scan)["minima_count"] == 0
+    for r in rows:
+        r["energy_ev"] = 0
+        r["force_metrics"]["raw"]["normal"] = 0
+    assert evaluate_scan(rows, scan)["minima_count"] == 0
+
+
+def test_model_disagreement():
+    from chem_compute_ml.mlip_comparison import mlip_compare_model_agreement
+
+    rows = [
+        dict(
+            comparison_group="Cu",
+            model=m,
+            candidate_id=str(i),
+            height_A=h,
+            status="ok",
+            geometry_sha256="same",
+            constraints_sha256="same",
+            energy_ev=i * h,
+            forces_ev_per_angstrom=[[0, 0, 0], [0, h, 0]],
+            site="top" if m != "C" else "far",
+        )
+        for m, h in zip("ABC", [2.35, 2.42, 3.65], strict=True)
+        for i in range(2)
+    ]
+    result = mlip_compare_model_agreement({"result_rows": rows, "height_tolerance_A": 0.2})
+    d = result["physical_agreement"][0]
+    assert d["advice"] == "retain_alternatives_for_dft"
+    assert d["height_span_A"] == pytest.approx(1.3)
+    assert d["direction"][0]["excluded"] == 1
+    rows[0]["geometry_sha256"] = "different"
+    assert (
+        "direction"
+        not in mlip_compare_model_agreement({"result_rows": rows})["physical_agreement"][0]
+    )
+
+
+def test_incompatible_material(monkeypatch):
+    from chem_compute_ml import local_catalog
+
+    monkeypatch.setattr(
+        local_catalog,
+        "read_catalog",
+        lambda: {
+            "models": {
+                "w": {
+                    "variant": "generic",
+                    "model_id": "chgnet",
+                    "metadata": {"implemented_species": [1]},
+                }
+            }
+        },
+    )
+    with pytest.raises(ValueError, match="elements_not_supported"):
+        local_catalog.select_local_model({"weight_ref": "w"}, symbols=["Pd"], pbc=[True] * 3)
+    with pytest.raises(ValueError, match="charge_spin"):
+        local_catalog.select_local_model(
+            {"weight_ref": "w", "multiplicity": 3}, symbols=["H"], pbc=[True] * 3
+        )
+
+
+def test_reconstruction_and_drift():
+    a = sample()
+    b = a.copy()
+    b.positions[:] += np.array([1.0, 0.0, 0.0])
+    p = {**policy, "ranges": {**policy["ranges"], "Cu-Cu": [0.4, 0.55]}}
+    assert not trajectory(a, b, p, [])["events"]
+    b.positions[1, 1] += 2
+    assert "possible_reconstruction" in trajectory(a, b, p, [])["events"][0]["changes"]
+
+
+def test_periodic_symmetry_does_not_merge_changed_endpoint():
+    from chem_compute_ml.adsorption import equivalence
+
+    a = sample()
+    b = a.copy()
+    b.positions[-1] += a.cell[0]
+    c = a.copy()
+    c.positions[-1, 2] += 1
+    report = equivalence([a, b, c], {**policy, "symprec_A": 1e-4})
+    assert report["groups"] == [[0, 1], [2]]
+
+
+def test_hydroxylamine_and_proton_transfer():
+    a = Atoms(
+        "CuNOHHH",
+        positions=[[0, 0, 0], [0, 0, 2], [1.4, 0, 2], [-0.8, 0, 2], [0, -1, 2], [1.4, 1, 2]],
+        cell=[10, 10, 12],
+        pbc=True,
+    )
+    p = {
+        "adsorbate_indices": [1, 2, 3, 4, 5],
+        "ranges": {"N-O": [0.7, 1.25], "H-N": [0.7, 1.2], "H-O": [0.7, 1.2], "H-H": [0.7, 1.25]},
+    }
+    b = a.copy()
+    b.positions[[2, 5], 0] += 1.5
+    health = trajectory(a, b, p, [])
+    assert health["identity"] == "changed"
+    assert health["events"][0]["broken"] == [[1, 2]]
+    b.positions[4] = [2.9, -1, 2]
+    assert "possible_proton_transfer" in trajectory(a, b, p, [])["events"][0]["changes"]

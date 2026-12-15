@@ -70,7 +70,9 @@ def read_catalog() -> dict[str, Any]:
     }
 
 
-def select_local_model(arguments: dict[str, Any], *, symbols: Any=None, pbc: Any=None) -> dict[str, Any]:
+def select_local_model(
+    arguments: dict[str, Any], *, symbols: Any = None, pbc: Any = None
+) -> dict[str, Any]:
     catalog = read_catalog()
     reference = arguments.get("weight_ref")
     model = arguments.get("model") or arguments.get("model_id")
@@ -194,6 +196,29 @@ def select_local_model(arguments: dict[str, Any], *, symbols: Any=None, pbc: Any
         raise ValueError("material_model_not_selected_for_molecule")
     if kind == "material" and (recipe["variant"] in {"off", "omol", "polar", "orbmol"}):
         raise ValueError("selected_molecular_model_periodic_route_not_qualified")
+    if kind == "material" and (
+        charge not in (None, 0)
+        or multiplicity is not None
+        or any(arguments.get("external_field") or [])
+    ):
+        raise ValueError("periodic_worker_cannot_condition_on_charge_spin_or_field")
+    species = recipe.get("metadata", {}).get("implemented_species")
+    if symbols and species:
+        from ase.data import atomic_numbers
+
+        if not {atomic_numbers[s] for s in symbols} <= set(species):
+            raise ValueError("local_model_elements_not_supported")
+    recipe["applicability"] = {
+        "requested_elements": sorted(set(symbols or [])),
+        "element_coverage": "supported" if symbols and species else "unverified",
+        "boundary": kind,
+        "training_scope": recipe.get("metadata", {}).get("training_scope"),
+        "surface_adsorption": "unverified" if kind == "material" else "not_evaluated",
+        "explicit_spin_control": "unsupported" if kind == "material" else "unverified",
+        "charged_periodic_cell": "unsupported",
+        "ood": "insufficient_evidence",
+        "calibrated_accuracy": "insufficient_evidence",
+    }
     if kind == "molecule" and (charge is None or multiplicity is None):
         raise ValueError("molecule_charge_and_multiplicity_required")
     if recipe["variant"] == "off" and (charge != 0 or multiplicity != 1):
@@ -245,7 +270,9 @@ def configuration_from_handoff(path: Path) -> dict[str, Any]:
                 "python_environment": environment,
                 "dtype": "float32",
                 "model_modal": "mpa" if family == "sevennet" else None,
-                "chgnet_model_version": reference.removeprefix("chgnet-") if family == "chgnet" else None,
+                "chgnet_model_version": reference.removeprefix("chgnet-")
+                if family == "chgnet"
+                else None,
                 "available_heads": [],
             }
         )

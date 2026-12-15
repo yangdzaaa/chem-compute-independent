@@ -1620,6 +1620,27 @@ def test_jarvis_invalid_record_id_is_blocked_without_network(monkeypatch: Any) -
     assert calls == []
 
 
+def test_velocity_tail_is_geometry_only_for_adsorption_metrics(tmp_path: Path) -> None:
+    poscar = tmp_path / "POSCAR"
+    data = "Cu O\n1\n8 0 0\n0 8 0\n0 0 24\nCu O\n2 1\nCartesian\n0 0 0\n2 0 0\n1 0 1.8\n\n" + "0 0 0\n" * 3
+    poscar.write_text(data)
+    process = start_mcp_server("structure")
+    try:
+        initialize_mcp(process)
+        args = {"structure_path": str(poscar),"adsorbate_indices":[2],"slab_indices":[0,1],
+                "adsorption":{"ranges":{"Cu-O":[0.7,1.3],"Cu-Cu":[0.7,1.2]}}}
+        result = call_mcp_tool(process,"structure_adsorption_preflight",args)
+        assert "ionic_velocities_excluded_from_geometry_only" in result["review_reasons"]
+        assert result["adsorption"]["contacts"] == [[2,0],[2,1]]
+        assert result["adsorption"]["denticity"] == 1
+        assert poscar.read_text()==data
+        poscar.write_text(data+"bad tail\n")
+        assert call_mcp_tool(process,"structure_adsorption_preflight",args,2)["status"]=="invalid"
+    finally:
+        process.terminate()
+        process.wait()
+
+
 def test_structure_adsorption_preflight_checks_height_lateral_and_potcar(tmp_path: Path) -> None:
     poscar = tmp_path / "POSCAR"
     potcar = tmp_path / "POTCAR"

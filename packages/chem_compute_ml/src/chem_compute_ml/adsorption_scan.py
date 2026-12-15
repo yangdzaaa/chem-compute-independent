@@ -1,0 +1,143 @@
+"""Finite-budget rigid perturbations on a single, caller-specified adsorption branch."""
+
+from __future__ import annotations
+
+import numpy as np
+from scipy.spatial.transform import Rotation
+
+from chem_compute_ml.adsorption import groups, unwrap
+
+
+def scan_positions(a, p, scan):
+    ads, _, _, n = groups(a, p)
+    z = np.array(scan["offsets_A"], float)
+    if (
+        z.ndim != 1
+        or not 3 <= len(z) <= 128
+        or not np.all(np.diff(z) > 0)
+        or not np.isfinite(z).all()
+    ):
+        raise ValueError("require_3_to_128_strictly_increasing_offsets_A")
+    budget = scan["budget"]
+    if (
+        type(budget) is not int
+        or not len(z) <= budget <= 128
+        or len(z) + len(scan.get("perturbations", [])) > budget
+    ):
+        raise ValueError("invalid_scan_budget")
+    xyz = unwrap(a, ads)
+    center = np.average(xyz, axis=0, weights=a.get_masses()[ads])
+    samples = [{"z_A": float(s)} for s in z]
+    result = []
+    for item in samples + scan.get("perturbations", []):
+        shifted = xyz + item["z_A"] * n
+        if "angle_deg" in item:
+            rotation = Rotation.from_rotvec(n * item["angle_deg"], degrees=True)
+            shifted += rotation.apply(xyz - center) - (xyz - center)
+        if "lateral_A" in item:
+            delta = np.asarray(item["lateral_A"], float)
+            if delta.shape != (3,) or not np.isclose(delta @ n, 0):
+                raise ValueError("lateral_A_must_be_tangential")
+            shifted += delta
+        positions = a.positions.copy()
+        positions[ads] = shifted
+        result.append(positions.tolist())
+    return result
+
+
+def evaluate_scan(rows, scan):
+    z = np.array(scan["offsets_A"], float)
+    samples = rows[: len(z)]
+    energies = np.array([r["energy_ev"] for r in samples])
+    force = np.array([r["force_metrics"]["raw"]["normal"] for r in samples])
+    gradient = np.gradient(energies, z, edge_order=2)
+    curvature = 2 * np.diff(np.diff(energies) / np.diff(z)) / (z[2:] - z[:-2])
+    minima = []
+    proposed = []
+    points = []
+    for i, row in enumerate(samples):
+        g = row["adsorption"]
+        raw = row["force_metrics"]["raw"]
+        points.append(
+            {
+                "offset_A": float(z[i]),
+                "height_A": g["com_height_A"],
+                "energy_eV": float(energies[i]),
+                "normal_eV_A": float(force[i]),
+                "force_plus_gradient_eV_A": float(force[i] + gradient[i]),
+                "parallel_eV_A": raw["parallel"],
+                "torque_eV": raw["torque_eV"],
+                "min_distance_A": g["min_distance_A"],
+                "contacts": g["contacts"],
+                "bonds": g["bonds"],
+            }
+        )
+        if (
+            0 < i < len(z) - 1
+            and energies[i] < min(energies[i - 1], energies[i + 1])
+            and curvature[i - 1] > 0
+        ):
+            bracket = bool(force[i - 1] > 0 > force[i + 1])
+            valid = bool(
+                bracket
+                and g["contacts"]
+                and not {"bonds", "contacts"}.intersection(g["incomplete"])
+                and not g["short"]
+                and not g["lost_contacts"]
+                and g["bonds"] == samples[0]["adsorption"]["bonds"]
+            )
+            minima.append(
+                {
+                    "index": i,
+                    "height_A": g["com_height_A"],
+                    "curvature_eV_A2": float(curvature[i - 1]),
+                    "force_bracket": bracket,
+                    "candidate_for_review": valid,
+                    "well_depth_eV": None,
+                }
+            )
+            proposed.extend([(z[i - 1] + z[i]) / 2, (z[i] + z[i + 1]) / 2])
+    if "plateau" in scan:
+        policy = scan["plateau"]
+        k = policy["points"]
+        if not 2 <= k < len(z):
+            raise ValueError("invalid_platform_size")
+        if (
+            np.ptp(energies[-k:]) <= policy["spread_eV"]
+            and max(abs(force[-k:])) <= policy["max_force_eV_A"]
+            and all(
+                r["adsorption"]["coordination"] == 0 and not r["adsorption"]["short"]
+                for r in samples[-k:]
+            )
+        ):
+            for item in minima:
+                i = item["index"]
+                if (
+                    i < len(z) - k
+                    and item["candidate_for_review"]
+                    and energies[i] < min(energies[-k:])
+                ):
+                    item["well_depth_eV"] = float(energies[-k:].mean() - energies[i])
+    budget = scan["budget"] - len(rows)
+    perturbations = []
+    for point, row in zip(scan.get("perturbations", []), rows[len(z) :], strict=True):
+        i = np.where(z == point["z_A"])[0]
+        perturbations.append(
+            {**point, "delta_eV": float(row["energy_ev"] - energies[i[0]]) if len(i) else None}
+        )
+    zeroes = []
+    for i in range(len(z) - 1):
+        if force[i] > 0 >= force[i + 1]:
+            zeroes.append(float(z[i] + (z[i + 1] - z[i]) * force[i] / (force[i] - force[i + 1])))
+    return {
+        "points": points,
+        "local_minima": minima,
+        "minima_count": len(minima),
+        "zero_crossings_A": zeroes,
+        "repulsive_side_onset_offsets_A": zeroes,
+        "perturbations": perturbations,
+        "boundary_minimum": int(np.argmin(energies)) in (0, len(z) - 1),
+        "remaining_budget": budget,
+        "suggested_refinement_offsets_A": sorted(set(proposed))[:budget],
+        "scope": "rigid MLIP scan; check force residuals, contacts and lateral stability before DFT",
+    }

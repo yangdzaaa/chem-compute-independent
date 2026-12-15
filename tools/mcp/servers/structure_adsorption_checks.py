@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import re
 import tempfile
+from io import StringIO
 from pathlib import Path
 
 from chem_compute_core.file_output import write_new_bytes
@@ -26,7 +27,12 @@ from servers.structure_geometry import (
     selective_dynamics_summary,
     slab_vacuum_thickness,
 )
-from servers.structure_poscar import _parse_poscar_bytes, parse_poscar, parse_potcar_symbols
+from servers.structure_poscar import (
+    _parse_poscar_bytes,
+    parse_poscar,
+    parse_potcar_symbols,
+    strip_poscar_velocity_block,
+)
 from servers.structure_selective import (
     audit_selective_dynamics_policy,
     normalize_selective_dynamics_policy,
@@ -38,7 +44,8 @@ def structure_adsorption_preflight(arguments: JsonDict) -> JsonDict:
     source = None
     try:
         source = structure_path.read_bytes()
-        structure = _parse_poscar_bytes(source)
+        geometry = strip_poscar_velocity_block(source) if "adsorption" in arguments else source
+        structure = _parse_poscar_bytes(source,allow_velocity_block=geometry!=source)
     except (OSError, ValueError) as exc:
         return {
             "status": "invalid",
@@ -89,6 +96,8 @@ def structure_adsorption_preflight(arguments: JsonDict) -> JsonDict:
     problems: list[str] = []
     warnings: list[str] = []
     review_reasons: list[str] = []
+    if geometry != source:
+        review_reasons.append("ionic_velocities_excluded_from_geometry_only")
     if len(adsorbate_indices) != len(set(adsorbate_indices)):
         problems.append("adsorbate_indices_duplicate")
     if len(slab_indices) != len(set(slab_indices)):
@@ -223,6 +232,23 @@ def structure_adsorption_preflight(arguments: JsonDict) -> JsonDict:
         "warnings": warnings,
         "review_reasons": list(dict.fromkeys(review_reasons)),
     }
+    if "adsorption" in arguments and groups_available and not unassigned_indices:
+        from ase.io import read
+        from chem_compute_ml.adsorption import describe
+
+        try:
+            detail = describe(read(StringIO(geometry.decode()), format="vasp"), {
+                **arguments["adsorption"], "adsorbate_indices": adsorbate_indices,
+            })
+            result["adsorption"] = detail
+            for key in ("lost_contacts", "unexpected_contacts", "short", "unknown_pairs"):
+                if detail[key]:
+                    result["review_reasons"].append("adsorption_" + key)
+            if result["review_reasons"] and result["status"] == "ok":
+                result["status"] = "review"
+        except (ValueError, IndexError, KeyError, TypeError, ZeroDivisionError) as exc:
+            result["problems"].append("adsorption_metrics_invalid:" + str(exc))
+            result["status"] = "invalid"
     centering_policy = arguments.get("xy_centering_policy", "boundary_only")
     if centering_policy not in {"off", "boundary_only", "always"}:
         result["problems"].append("xy_centering_policy_invalid")
@@ -269,7 +295,17 @@ def structure_adsorption_batch_preflight(arguments: JsonDict) -> JsonDict:
         item_args.pop("structure_paths", None)
         results.append(structure_adsorption_preflight(item_args))
     consistency_summary = adsorption_batch_consistency_summary(results)
+    policy=arguments.get("adsorption",{})
+    extra={}
+    if "symprec_A" in policy and results and all("adsorption" in r for r in results):
+        from ase.io import read
+        from chem_compute_ml.adsorption import equivalence
+        extra["equivalence"]=equivalence(
+            [read(r["structure_path"],format="vasp") for r in results],
+            {**policy,"adsorbate_indices":results[0]["adsorbate_indices"]},
+        )
     return {
+        **extra,
         "status": (
             "invalid"
             if any(result["status"] == "invalid" for result in results)

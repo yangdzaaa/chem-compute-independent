@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from itertools import combinations
 
 from chem_compute_core.runtime_support import JsonDict
 
@@ -94,13 +95,41 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
                 conflicted_results.add(result_key)
             continue
         candidate_rows[model] = {
+            "source": row,
             "energy_ev": float(energy),
             "weight_ref": row.get("model_ref") or row.get("weight_ref"),
         }
 
     comparisons: list[JsonDict] = []
+    diagnostics = []
     for group, candidates in sorted(grouped.items()):
         models = sorted({model for result in candidates.values() for model in result})
+        if any(
+            len({str(row[model]["weight_ref"]) for row in candidates.values() if model in row}) > 1
+            for model in models
+        ):
+            issues.append(
+                {"comparison_group": group, "reason": "mixed_weight_versions_for_one_model"}
+            )
+            continue
+        compositions = {
+            tuple(sorted(item["source"]["geometry"]["species"]))
+            for row in candidates.values()
+            for item in row.values()
+            if item["source"].get("geometry", {}).get("species")
+        }
+        if len(compositions) > 1:
+            issues.append({"comparison_group": group, "reason": "mixed_composition"})
+            continue
+        for candidate, results in candidates.items():
+            if len(results) > 1:
+                diagnostics.append(
+                    {
+                        "comparison_group": group,
+                        "candidate_id": candidate,
+                        **_agreement([item["source"] for item in results.values()], arguments),
+                    }
+                )
         if len(candidates) < 2:
             issues.append({"comparison_group": group, "reason": "fewer_than_two_candidates"})
             continue
@@ -178,6 +207,7 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
             {
                 "comparison_group": group,
                 "candidate_count": len(candidate_ids),
+                "pairwise_spearman": _spearman(model_results),
                 "expected_models": models,
                 "model_comparisons": {
                     model: {
@@ -203,6 +233,8 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
         else "blocked",
         "comparison_group_count": len(comparisons),
         "comparisons": comparisons,
+        "physical_agreement": diagnostics,
+        "independent_validation": "chem_compute_campaign_evidence_matrix(validation=...)",
         "unassigned_rows": unassigned_rows,
         "issues": issues,
         "ranking_basis": "per-model relative energies within explicit comparison_group; absolute cross-model energy offsets are never compared",
@@ -211,6 +243,83 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
         "evidence_boundary": EVIDENCE_BOUNDARY,
         "can_promote_to_success": False,
     }
+
+
+def _spearman(results):
+    import numpy as np
+    from scipy.stats import spearmanr
+
+    pairs = []
+    for a, b in combinations(results, 2):
+        ids = sorted(results[a].keys() & results[b].keys())
+        x, y = ([results[model][i]["rank"] for i in ids] for model in [a, b])
+        pairs.append(
+            {
+                "models": [a, b],
+                "count": len(ids),
+                "rho": float(spearmanr(x, y).statistic)
+                if len(ids) > 1 and np.ptp(x) and np.ptp(y)
+                else None,
+            }
+        )
+    return pairs
+
+
+def _agreement(rows, arguments):
+    import numpy as np
+
+    heights = [r.get("height_A", r.get("adsorption", {}).get("com_height_A")) for r in rows]
+    span = float(np.ptp(heights)) if None not in heights else None
+
+    def consistent(key):
+        values = [r.get(key) for r in rows]
+        return all(v == values[0] for v in values) if None not in values else None
+
+    flags = {k: consistent(k) for k in ("endpoint", "dissociated", "bonds", "site")}
+    threshold = arguments.get("height_tolerance_A")
+    if threshold is not None and span is not None:
+        flags["height"] = span <= threshold
+    if False in flags.values():
+        advice = "retain_alternatives_for_dft"
+    elif all(flags.values()) and "height" in flags:
+        advice = "prioritize_for_independent_dft_review"
+    else:
+        advice = "insufficient_evidence_keep_alternatives"
+    data = {
+        "models": [r["model"] for r in rows],
+        "height_span_A": span,
+        "agreement": flags,
+        "advice": advice,
+        "ood": "unknown",
+        "calibrated_accuracy": "insufficient_evidence",
+        "force_comparison": "requires_same_ordered_geometry_and_constraints",
+    }
+    if not (
+        consistent("geometry_sha256")
+        and consistent("constraints_sha256")
+        and all(r.get("forces_ev_per_angstrom") for r in rows)
+    ):
+        return data
+    f = np.array([r["forces_ev_per_angstrom"] for r in rows], dtype=float)
+    if f.ndim != 3 or f.shape[2] != 3 or not np.isfinite(f).all():
+        raise ValueError("expected_aligned_finite_atomic_vectors")
+    data.update(force_comparison="raw", force_std_eV_A=f.std(axis=0, ddof=1).tolist())
+    pairs = []
+    for i, j in combinations(range(len(rows)), 2):
+        norms = np.linalg.norm(f[[i, j]], axis=2)
+        valid = (norms > arguments.get("force_floor_eV_A", 0)).all(axis=0)
+        dots = np.sum(f[i, valid] * f[j, valid], axis=1)
+        pairs.append(
+            {
+                "models": [rows[i]["model"], rows[j]["model"]],
+                "excluded": int((~valid).sum()),
+                "mean_cosine": float(np.mean(dots / norms[:, valid].prod(axis=0)))
+                if valid.any()
+                else None,
+            }
+        )
+    data["direction"] = pairs
+    return data
 
 
 def _tie_aware_ranks(values: dict[str, float], tolerance: float) -> dict[str, JsonDict]:

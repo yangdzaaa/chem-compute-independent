@@ -1,0 +1,446 @@
+"""Adsorption evidence v1. ASE indices, Å, eV. All chemical cutoffs are caller policy."""
+
+from __future__ import annotations
+
+from itertools import combinations
+
+import ase
+import numpy as np
+from ase.data import covalent_radii
+from ase.geometry import find_mic
+from ase.neighborlist import neighbor_list
+from scipy.sparse.csgraph import breadth_first_order, connected_components, minimum_spanning_tree
+
+
+def _unit(v):
+    v = np.asarray(v, float)
+    if v.shape != (3,) or not np.isfinite(v).all() or not np.linalg.norm(v):
+        raise ValueError("nonzero_direction_required")
+    return v / np.linalg.norm(v)
+
+
+def _group(ids, n):
+    if (
+        not ids
+        or any(type(i) is not int or not 0 <= i < n for i in ids)
+        or len(set(ids)) != len(ids)
+    ):
+        raise ValueError("expected_unique_zero_based_indices")
+    return list(ids)
+
+
+def groups(a, p):
+    ads = _group(p["adsorbate_indices"], len(a))
+    slab = sorted(set(range(len(a))) - set(ads))
+    if not slab:
+        raise ValueError("slab_required")
+    layers = p.get("layers", [])
+    if layers and (sorted(i for layer in layers for i in _group(layer, len(a))) != slab):
+        raise ValueError("layers_must_partition_slab")
+    top = _group(p.get("surface_indices", layers[-1] if layers else slab), len(a))
+    if not set(top) <= set(slab):
+        raise ValueError("surface_indices_outside_slab")
+    return ads, slab, top, _unit(p.get("normal", np.cross(*a.cell[:2])))
+
+
+def unwrap(a, ads):
+    """Connect nearest images along a spanning tree rather than wrapping to the COM."""
+    xyz = a.positions[ads].copy()
+    if len(ads) > 1:
+        vectors = a[ads].get_all_distances(mic=True, vector=True)
+        distances = np.linalg.norm(vectors, axis=-1)
+        if not np.all(distances[np.triu_indices(len(ads), 1)]):
+            raise ValueError("coincident_adsorbate_atoms")
+        tree = minimum_spanning_tree(distances)
+        order, parents = breadth_first_order(tree, 0, directed=False)
+        for i in order[1:]:
+            xyz[i] = xyz[parents[i]] + vectors[parents[i], i]
+    return xyz
+
+
+def _image(a, ads, xyz):
+    b = a[ads]
+    b.set_constraint()
+    b.positions[:] = xyz
+    b.pbc = [True, True, False]
+    # An image of the same atom supplies an upper bound, including for skew slabs.
+    bound = min(np.linalg.norm(b.cell[:2], axis=1))
+    d, s = neighbor_list("dS", b, bound)
+    return float(np.min(d[s.any(axis=1)], initial=bound))
+
+
+def describe(a, p):
+    ads, slab, top, n = groups(a, p)
+    xyz = unwrap(a, ads)
+    com = np.average(xyz, axis=0, weights=a.get_masses()[ads])
+    height = float(max(a.positions[top] @ n))
+    radii = covalent_radii[a.numbers]
+    symbols = a.get_chemical_symbols()
+    distances = a.get_all_distances(mic=True)
+    ranges = p.get("ranges", {})
+    contacts, bonds, substrate = [], [], []
+    nearest = []
+
+    def edge(i, j):
+        d = float(distances[i, j])
+        ratio = d / float(radii[i] + radii[j])
+        pair = "-".join(sorted([symbols[i], symbols[j]]))
+        bounds = p.get("pair_ranges", {}).get(f"{min(i, j)}-{max(i, j)}", ranges.get(pair))
+        if bounds is not None:
+            low, high = bounds
+            if not 0 <= low < high:
+                raise ValueError("invalid_normalized_pair_range")
+        return {
+            "atoms": [i, j],
+            "distance_A": d,
+            "ratio": ratio,
+            "pair": pair,
+            "state": "unknown"
+            if bounds is None
+            else "short"
+            if ratio < low
+            else "far"
+            if ratio > high
+            else "contact",
+        }
+
+    short = []
+    unknown = set()
+    missing = set()
+    for ids, destination in [
+        (((i, j) for i in ads for j in slab), contacts),
+        (combinations(sorted(ads), 2), bonds),
+        (combinations(slab, 2), substrate),
+    ]:
+        for i, j in ids:
+            e = edge(i, j)
+            if e["state"] == "contact":
+                destination.append([i, j])
+            elif e["state"] == "short":
+                short.append(e)
+            elif e["state"] == "unknown":
+                unknown.add(e["pair"])
+                missing.add(
+                    "contacts"
+                    if destination is contacts
+                    else "bonds"
+                    if destination is bonds
+                    else "substrate"
+                )
+    for i in ads:
+        nearest.append(edge(i, min(slab, key=lambda j: distances[i, j])))
+    required = p.get("required_contacts", [])
+    if any(i not in ads or j not in slab for i, j in required):
+        raise ValueError("contacts_require_adsorbate_then_slab")
+    lost = [pair for pair in required if edge(*pair)["state"] in ("short", "far")]
+    anchors = sorted({i for i, j in contacts})
+    offset = None
+    if "site_A" in p:
+        origin = np.mean(xyz[[ads.index(i) for i in anchors]], axis=0) if anchors else com
+        delta = find_mic(origin - np.asarray(p["site_A"]), a.cell, pbc=[True, True, False])[0]
+        offset = float(np.linalg.norm(delta - (delta @ n) * n))
+    axis = p.get("axis")
+    direction = _unit(xyz[ads.index(axis[1])] - xyz[ads.index(axis[0])]) if axis else None
+    layers = []
+    for ids in p.get("layers", []):
+        heights = a.positions[ids] @ n
+        mean = float(np.mean(heights))
+        layers.append(
+            {
+                "indices": ids,
+                "mean_A": mean,
+                "corrugation_A": float(np.ptp(heights)),
+                "spacing_A": mean - layers[-1]["mean_A"] if layers else None,
+            }
+        )
+    internal = []
+    for item in p.get("reference_coordinates", []):
+        ids = _group(item["atoms"], len(a))
+        value = float(
+            {2: a.get_distance, 3: a.get_angle, 4: a.get_dihedral}[len(ids)](*ids, mic=True)
+        )
+        diff = value - item["value"]
+        internal.append(
+            {
+                "atoms": ids,
+                "value": value,
+                "delta": (diff + 180) % 360 - 180 if len(ids) == 4 else diff,
+                "unit": "A" if len(ids) == 2 else "deg",
+            }
+        )
+    graph = np.zeros((len(ads), len(ads)))
+    for i, j in bonds:
+        graph[ads.index(i), ads.index(j)] = 1
+    area = float(np.linalg.norm(np.cross(*a.cell[:2])))
+    return {
+        "policy": p,
+        "radius_source": f"ASE {ase.__version__} covalent_radii (Cordero et al.)",
+        "normal": n.tolist(),
+        "com_height_A": float(com @ n - height),
+        "anchor_heights_A": {str(i): float(xyz[ads.index(i)] @ n - height) for i in anchors},
+        "nearest": nearest,
+        "min_distance_A": min(x["distance_A"] for x in nearest),
+        "image_min_A": _image(a, ads, xyz),
+        "coverage_per_A2": p.get("molecule_count", 1) / area,
+        "contacts": contacts,
+        "contact_metrics": [edge(*pair) for pair in contacts],
+        "anchors": anchors,
+        "coordination": len(contacts) if "contacts" not in missing else None,
+        "denticity": len(anchors) if "contacts" not in missing else None,
+        "incomplete": sorted(missing),
+        "lost_contacts": lost,
+        "unexpected_contacts": [pair for pair in contacts if required and pair not in required],
+        "unknown_pairs": sorted(unknown),
+        "short": short,
+        "bonds": bonds,
+        "substrate_edges": substrate,
+        "components": int(connected_components(graph, directed=False, return_labels=False))
+        if "bonds" not in missing
+        else None,
+        "site_offset_A": offset,
+        "axis": direction.tolist() if axis is not None else None,
+        "tilt_deg": float(np.degrees(np.arccos(np.clip(direction @ n, -1, 1)))) if axis else None,
+        "constraints": [c.todict()["name"] for c in a.constraints],
+        "free_dof": a.get_number_of_degrees_of_freedom(),
+        "layers": layers,
+        "internal_coordinates": internal,
+    }
+
+
+def equivalence(frames, p):
+    """Surface-preserving space-group operations of each representative's slab."""
+    import spglib
+    from ase.geometry import get_distances
+    from scipy.sparse import csr_matrix
+    from scipy.sparse.csgraph import maximum_bipartite_matching
+
+    tolerance = p["symprec_A"]
+    if not 0 < tolerance < np.inf:
+        raise ValueError("positive_symprec_A_required")
+    groups_of_frames = []
+    pending = set(range(len(frames)))
+    while pending:
+        i = min(pending)
+        pending.remove(i)
+        members = [i]
+        groups_of_frames.append(members)
+        a = frames[i]
+        ads, slab, _, n = groups(a, p)
+        fractional = a.get_scaled_positions(wrap=False)
+        types = a.numbers.copy()
+        types[ads] += len(covalent_radii)
+        sym = spglib.get_symmetry((a.cell.array, fractional[slab], types[slab]), symprec=tolerance)
+        if not sym:
+            return {"status": "not_evaluated", "reason": "slab_symmetry_unknown"}
+        for rotation, shift in zip(sym["rotations"], sym["translations"], strict=True):
+            if not pending:
+                break
+            transform = np.linalg.solve(a.cell.array, rotation.T @ a.cell.array)
+            if not np.allclose(n @ transform, n):
+                continue
+            positions = (fractional @ rotation.T + shift) @ a.cell.array
+            for j in sorted(pending):
+                b = frames[j]
+                if not (np.array_equal(a.numbers, b.numbers) and np.allclose(a.cell, b.cell)):
+                    continue
+                _, d = get_distances(positions, b.positions, a.cell, a.pbc)
+                edges = csr_matrix((d <= tolerance) & (types[:, None] == types))
+                if (maximum_bipartite_matching(edges) >= 0).all():
+                    pending.remove(j)
+                    members.append(j)
+    return {
+        "status": "ok",
+        "scope": "geometry only; no filtering",
+        "symprec_A": tolerance,
+        "groups": groups_of_frames,
+        "duplicate_fraction": 1 - len(groups_of_frames) / len(frames),
+    }
+
+
+def _stats(f, ids):
+    norms = np.linalg.norm(f[ids], axis=1)
+    return {
+        "max": float(norms.max()),
+        "atom": ids[int(norms.argmax())],
+        "mean": float(norms.mean()),
+        "rms": float(np.sqrt(np.mean(norms**2))),
+        "std": float(norms.std()),
+    }
+
+
+def force_metrics(a, p, forces):
+    ads, slab, top, n = groups(a, p)
+    m = a.get_masses()[ads, None]
+    xyz = unwrap(a, ads)
+    rho = xyz - np.sum(m * xyz, axis=0) / m.sum()
+    inertia = (m * rho).T @ rho
+    inertia = np.eye(3) * np.trace(inertia) - inertia
+    raw = np.asarray(forces, float)
+    if raw.shape != (len(a), 3) or not np.isfinite(raw).all():
+        raise ValueError("invalid_atomic_forces")
+    active = raw.copy()
+    for constraint in a.constraints:
+        constraint.adjust_forces(a, active)
+
+    def split(f):
+        net = f[ads].sum(axis=0)
+        torque = np.cross(rho, f[ads]).sum(axis=0)
+        alpha = np.linalg.pinv(inertia, hermitian=True) @ torque
+        translation = m * net / m.sum()
+        rotation = m * np.cross(alpha, rho)
+        internal = f[ads] - translation - rotation
+        tangent = net - (net @ n) * n
+        return {
+            "forces": f.tolist(),
+            "all": _stats(f, list(range(len(a)))),
+            "adsorbate": _stats(f, ads),
+            "slab": _stats(f, slab),
+            "surface": _stats(f, top),
+            "layers": [_stats(f, ids) for ids in p.get("layers", [])],
+            "net": net.tolist(),
+            "normal": float(net @ n),
+            "parallel": tangent.tolist(),
+            "torque_eV": torque.tolist(),
+            "internal": internal.tolist(),
+            "translation": translation.tolist(),
+            "rotation": rotation.tolist(),
+            "internal_max": float(np.linalg.norm(internal, axis=1).max()),
+            "residual_force": float(np.linalg.norm(internal.sum(axis=0))),
+            "residual_torque": float(np.linalg.norm(np.cross(rho, internal).sum(axis=0))),
+            "reconstruction_max": float(abs(internal + rotation + translation - f[ads]).max()),
+        }
+
+    r = split(raw)
+    actions = []
+    for k, value, action in [
+        ("normal", r["normal"], "increase_height" if r["normal"] > 0 else "scan_before_lowering"),
+        ("parallel", float(np.linalg.norm(r["parallel"])), "search_neighbor_sites"),
+        ("torque_eV", float(np.linalg.norm(r["torque_eV"])), "resample_orientation"),
+        ("internal", r["internal_max"], "review_conformer_and_bonds"),
+        ("slab", r["slab"]["max"], "check_clean_slab_layers_and_constraints"),
+    ]:
+        limit = p.get("limits", {}).get(k)
+        if limit is not None and abs(value) > limit:
+            actions.append(
+                {
+                    "quantity": k,
+                    "observed": value,
+                    "caller_limit": limit,
+                    "action": action,
+                    "needs_dft": True,
+                }
+            )
+    return {
+        "force_unit": "eV/A",
+        "normal": n.tolist(),
+        "raw": r,
+        "active": split(active),
+        "advice": actions,
+    }
+
+
+def trajectory(initial, final, p, snapshots):
+    if initial.get_chemical_symbols() != final.get_chemical_symbols() or not np.allclose(
+        initial.cell, final.cell
+    ):
+        raise ValueError("trajectory_requires_same_atom_mapping_and_cell")
+    ads, slab, _, n = groups(initial, p)
+    ref = describe(initial, p)
+    previous = ref
+    prev = initial.positions
+    events = []
+    step_max = []
+    path = 0.0
+    displacement = np.zeros_like(prev)
+    fmax = []
+    changed = False
+    samples = snapshots or [{"positions": final.positions}]
+    for step, sample in enumerate(samples):
+        a = initial.copy()
+        a.positions[:] = sample["positions"]
+        vectors, lengths = find_mic(a.positions - prev, a.cell, a.pbc)
+        displacement += vectors
+        step_max.append(float(lengths.max()))
+        path += float(np.linalg.norm(vectors))
+        current = describe(a, p)
+        if "active_max" in sample:
+            fmax.append(sample["active_max"])
+        changes = []
+        broken = [e for e in previous["bonds"] if e not in current["bonds"]]
+        formed = [e for e in current["bonds"] if e not in previous["bonds"]]
+        if broken or formed:
+            changed = True
+            if any(
+                a[i].symbol == "H" for pair in broken for i in pair if any(i in e for e in formed)
+            ):
+                changes.append("possible_proton_transfer")
+            changes.append(
+                "dissociation"
+                if current["components"] is not None
+                and current["components"] > previous["components"]
+                else "connectivity_change"
+            )
+        if current["substrate_edges"] != previous["substrate_edges"]:
+            changes.append("possible_reconstruction")
+        if previous["contacts"] and not current["contacts"]:
+            changes.append("contact_loss_check_desorption")
+        elif previous["anchors"] != current["anchors"]:
+            changes.append("anchor_switch")
+        elif previous["contacts"] != current["contacts"]:
+            changes.append("site_migration")
+        if current["short"]:
+            changes.append("possible_collapse")
+        if changes:
+            events.append(
+                {
+                    "frame": step if snapshots else None,
+                    "changes": changes,
+                    "broken": broken,
+                    "formed": formed,
+                    "before": previous["contacts"],
+                    "after": current["contacts"],
+                }
+            )
+        previous = current
+        prev = a.positions
+    stable = _group(p.get("stable_indices", slab), len(a))
+    if not set(stable) <= set(slab):
+        raise ValueError("stable_indices_must_be_in_slab")
+    drift = displacement[stable].mean(axis=0)
+    aligned = displacement - drift
+    shift = np.average(aligned[ads], axis=0, weights=a.get_masses()[ads])
+
+    def rmsd(ids):
+        return float(np.sqrt(np.mean(np.sum(aligned[ids] ** 2, axis=1))))
+
+    return {
+        "initial": ref,
+        "final": previous,
+        "events": events,
+        "retain_original_label": not (
+            changed or "bonds" in previous["incomplete"] or previous["short"]
+        ),
+        "identity": "changed"
+        if changed
+        else "unknown"
+        if "bonds" in previous["incomplete"] or previous["short"]
+        else "graph_preserved",
+        "substrate_drift_A": drift.tolist(),
+        "substrate_rmsd_A": rmsd(slab),
+        "layer_rmsd_A": [rmsd(ids) for ids in p.get("layers", [])],
+        "adsorbate_rmsd_A": rmsd(ads),
+        "site_migration_A": float(np.linalg.norm(shift - (shift @ n) * n)),
+        "height_change_A": previous["com_height_A"] - ref["com_height_A"],
+        "orientation_change_deg": float(
+            np.degrees(np.arccos(np.clip(np.dot(ref["axis"], previous["axis"]), -1, 1)))
+        )
+        if ref["axis"]
+        else None,
+        "step_max_A": step_max if snapshots else None,
+        "configuration_path_A": path if snapshots else None,
+        "active_force_max_eV_A": fmax,
+        "force_drop_fraction": 1 - fmax[-1] / fmax[0]
+        if fmax and fmax[0] > p.get("force_floor", 0)
+        else None,
+        "needs_dft": True,
+    }
