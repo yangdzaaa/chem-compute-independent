@@ -103,6 +103,10 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     import json
 
     chunk = options.pop("chunk_frames", 256)
+    from chem_compute_md.online import growing_blocks, observe, report
+
+    vectors = options.pop("_vectors")
+    bins = options.pop("_bins")
     target = options.pop("expected_last_step", None)
     if set(options) - {
         "surface",
@@ -111,6 +115,9 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         "edges_nm",
         "block_frames",
         "step_interval",
+        "growing",
+        "orientation",
+        "rdf_edges_nm",
     }:
         raise ValueError("density detail accepts selections and sampling only")
     surface, c, n = [options[key] for key in ("surface", "carbon", "nitrogen")]
@@ -127,10 +134,15 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     files = [_identity(p) for p in paths]
     state = state or {}
     done = len(state.get("files", []))
-    if state and (state.get("config") != config or files[:done] != state["files"]):
+    growing = options.get("growing", False)
+    if growing and (len(paths) != 1 or (state and files[0][0] != state["files"][0][0])):
+        raise ValueError("growing requires one consistent source per replica")
+    if state and (
+        state.get("config") != config or (not growing and files[:done] != state["files"])
+    ):
         raise ValueError("resume state does not match closed segments or settings")
     history = [(str(paths[i]), *row) for i, row in enumerate(state.get("segments", []))]
-    if len(history) != done:
+    if not growing and len(history) != done:
         raise ValueError("invalid state segment count")
     shape = (2, len(edges) - 1)
     mean, m2, pending = [
@@ -143,9 +155,18 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     first = state.get("first_time")
     dt = state.get("interval")
     total = sum(row[2] for row in history)
-    for xyz, t, s, box in blocks(
-        paths[done:], atoms, chunk, options.get("step_interval"), target, history, state
-    ):
+    cursor = {}
+    stats = dict(state.get("observables", {}))
+    if growing:
+        total = state.get("total", 0)
+    reader = (
+        growing_blocks(paths[0], atoms, chunk, options.get("step_interval"), target, state, cursor)
+        if growing
+        else blocks(
+            paths[done:], atoms, chunk, options.get("step_interval"), target, history, state
+        )
+    )
+    for xyz, t, s, box in reader:
         last = int(s[-1])
         if first is None:
             first = float(t[0])
@@ -166,6 +187,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         ):
             raise ValueError("invalid trajectory or cell")
         z, e, area, *_ = project(coords, cell, list(range(len(surface))), edges)
+        observe(stats, options, xyz[take], cell, edges, project, vectors, bins)
         # Sum inverse-area weights, not raw counts, for fluctuating cells.
         mobile = z[:, len(surface) :]
         bins = np.searchsorted(e, mobile, side="right") - 1
@@ -193,6 +215,9 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     if not count:
         raise ValueError("at least one complete density block required")
     summary = dict(
+        cursor=cursor,
+        total=total,
+        observables=stats,
         config=config,
         files=files,
         segments=[row[1:] for row in history],
@@ -215,7 +240,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         duplicates_removed=sum(r[1] for r in history),
         resume_state=summary,
         scientific_qualification_passed=False,
-        limitations="Only complete blocks contribute. SEM assumes independent blocks. Resume requires unchanged closed segments.",
+        limitations="Concentrations use complete blocks. RDF and orientation include pending frames. SEM assumes independent blocks.",
     )
     for i, key in enumerate(("C", "N")):
         result[key] = dict(
@@ -223,4 +248,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
             number_nm3=(mean[i] * 0.602214076).tolist(),
             block_sem_mol_L=np.sqrt(m2[i] / (count * (count - 1))).tolist() if count > 1 else None,
         )
+    if growing:
+        result["pending_bytes"] = cursor["pending_bytes"]
+    report(stats, options, result)
     return result

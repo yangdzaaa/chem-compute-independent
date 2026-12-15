@@ -476,11 +476,14 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
     detail = options.pop("detail", "full")
     state = options.pop("resume_state", None)
     if detail == "density":
+        options.update(_vectors=_vectors, _bins=_bins)
         from chem_compute_md.trajectory_stream import density
 
         return density(
             paths, topology, top.n_atoms, discard_ps, stride, seed, state, options, _projection
         )
+    if options.pop("growing", False):
+        raise ValueError("growing requires density detail")
     if state:
         raise ValueError("resume_state requires density detail")
     history = []

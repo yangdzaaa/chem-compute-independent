@@ -55,6 +55,7 @@ def tools() -> list[ToolSpec]:
                     "topology": {"type": "string"},
                     "discard_ps": {"type": "number"},
                     "stride": {"type": "integer", "minimum": 1},
+                    "growing":{"type":"boolean","description":"For density, resume a single growing XTC/TRR per replica with SHA-256 prefix verification. Optional orientation and rdf_edges_nm."},
                     "precision":object_schema({"min_blocks":{"type":"integer","minimum":2},"max_sem_mol_L":{"type":"number","minimum":0},"max_half_drift_mol_L":{"type":"number","minimum":0}},required=["min_blocks","max_sem_mol_L","max_half_drift_mol_L"]),
                     "transport_fit_ps":{**edges,"maxItems":2,"description":"Start/end lag ps for per-bin continuous residence and survivor-conditioned lateral diffusion. Uses saved frames before stride and complete blocks."},
                     "detail":{"type":"string","enum":["full","density"],"description":"Default full. Density streams only C/N profiles with complete-block SEM, pending counts and resume_state."},
