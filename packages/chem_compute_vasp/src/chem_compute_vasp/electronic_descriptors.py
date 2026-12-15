@@ -12,14 +12,33 @@ from chem_compute_vasp.electronic_compatibility import compare_methods, method_e
 from chem_compute_vasp.electronic_sources import check_sources
 
 
+def file_stamp(path):
+    st = path.stat()
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def unchanged(stamps):
+    for path, stamp in stamps:
+        if file_stamp(path) != stamp:
+            raise ValueError("source_changed_during_read")
+
+
 def checked_path(root: Path, sample: dict, limit: int = 128_000_000) -> Path:
+    return verified_file(root, sample, limit)[0]
+
+
+def verified_file(root, sample, limit=128_000_000):
     path = (root / sample["path"]).resolve()
-    if not path.is_relative_to(root) or not path.is_file() or not 0 < path.stat().st_size <= limit:
+    if not path.is_relative_to(root) or not path.is_file():
+        raise ValueError("missing_or_oversized_local_file")
+    stamp = file_stamp(path)
+    if not 0 < stamp[2] <= limit:
         raise ValueError("missing_or_oversized_local_file")
     with path.open("rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != sample["source_sha256"].lower():
             raise ValueError("source_hash_mismatch")
-    return path
+    unchanged([(path, stamp)])
+    return path, stamp
 
 
 def moments(x, y, window):
@@ -85,14 +104,14 @@ def projected(run, selection, spin):
     return ids, np.sum(values, axis=0, dtype=float)
 
 
-def sample_rows(root, sample, options):
+def sample_rows(root, sample, options, *, verified=None):
     import numpy as np
 
-    path = checked_path(root, sample)
+    path, stamp = verified or verified_file(root, sample)
     if path.suffix.lower() != ".xml":
         raise ValueError("vasprun_xml_required")
     run = dos._load_vasprun(path)
-    checked_path(root, sample)
+    unchanged([(path, stamp)])
     params = run.parameters
     if params.get("LSORBIT") or params.get("LNONCOLLINEAR"):
         raise ValueError("noncollinear_not_supported")
@@ -119,6 +138,10 @@ def sample_rows(root, sample, options):
         "grid_ev": [float(x[0]), float(x[-1]), len(x)],
     }
 
+    if options.get("energy"):
+        from chem_compute_vasp.electronic_adsorption import energy_fields
+
+        info.update(energy_fields(run))
     rows = []
     radius = options["near_fermi_ev"]
     for selection in options["selections"]:
@@ -459,9 +482,10 @@ def ml_export(matrix):
 
 
 @lru_cache(maxsize=32)
-def cached_rows(root, sample_json, recipe_json):
+def cached_rows(root, sample_json, recipe_json, verified):
     return json.dumps(
-        sample_rows(root, json.loads(sample_json), json.loads(recipe_json)), allow_nan=False
+        sample_rows(root, json.loads(sample_json), json.loads(recipe_json), verified=verified),
+        allow_nan=False,
     )
 
 
@@ -485,19 +509,25 @@ def dos_batch(root: Path, options: dict, *, reuse=None, cache=None) -> dict[str,
             if (reuse is None and not cache) or options.get("curves"):
                 info, records = sample_rows(root, sample, options)
             else:
-                checked_path(root, sample)
+                verified = verified_file(root, sample)
                 recipe = {k: options[k] for k in ("window_ev", "near_fermi_ev", "selections")}
                 recipe["occupied"] = options.get("occupied", False)
+                if options.get("energy"):
+                    recipe["energy"] = True
                 before = cached_rows.cache_info().hits
 
-                def compute(sample=sample, recipe=recipe):
+                def compute(sample=sample, recipe=recipe, verified=verified):
                     return cached_rows(
-                        root, json.dumps(sample, sort_keys=True), json.dumps(recipe, sort_keys=True)
+                        root,
+                        json.dumps(sample, sort_keys=True),
+                        json.dumps(recipe, sort_keys=True),
+                        verified,
                     )
 
                 info, records = json.loads(
                     cache.get(["dos", sample, recipe], compute) if cache else compute()
                 )
+                unchanged([verified])
                 if reuse is not None and cached_rows.cache_info().hits > before:
                     reuse.append(sample["id"])
         except Exception as exc:
@@ -532,29 +562,128 @@ def dos_batch(root: Path, options: dict, *, reuse=None, cache=None) -> dict[str,
         result["source_checks"] = checks
         if any(c["status"] != "matched" for c in checks.values()) and result["status"] == "ok":
             result["status"] = "partial"
+    combined = options.get("matrix_spin") == "combined"
     if options.get("feature_matrix"):
-        matrix = feature_matrix(
+        result["feature_matrix"] = _matrix(
+            result,
             samples,
             rows,
             options["selections"],
             sources,
             errors,
-            options.get("matrix_spin") == "combined",
+            combined,
+            result["compatibility"],
         )
-        matrix.update(
-            {
-                k: result[k]
-                for k in ("reference", "normalization", "width", "window_ev", "near_fermi_ev")
-            }
-        )
-        matrix["selections"] = options["selections"]
-        matrix["compatibility"] = result["compatibility"]
-        matrix["method_compatibility_verified"] = result["compatibility"]["status"] == "compatible"
-        matrix["training_ready"] = False
-        matrix["ml_export"] = ml_export(matrix)
-        if any(c["status"] != "matched" for c in result.get("source_checks", {}).values()):
-            export = matrix["ml_export"]
-            export.update(status="blocked", csv=None, sha256=None)
-            export["blockers"].append("source_check_failed")
-        result["feature_matrix"] = matrix
+    if options.get("comparable_subsets"):
+        result["comparable_subsets"] = _subsets(result, samples, options["selections"], combined)
     return result
+
+
+def _matrix(result, samples, rows, selections, sources, errors, combined, compatibility):
+    matrix = feature_matrix(
+        samples,
+        rows,
+        selections,
+        sources,
+        errors,
+        combined,
+    )
+    matrix.update(
+        {
+            k: result[k]
+            for k in ("reference", "normalization", "width", "window_ev", "near_fermi_ev")
+        }
+    )
+    matrix["selections"] = selections
+    matrix["compatibility"] = compatibility
+    matrix["method_compatibility_verified"] = compatibility["status"] == "compatible"
+    matrix["training_ready"] = False
+    matrix["ml_export"] = ml_export(matrix)
+    if any(
+        c["status"] != "matched"
+        for key, c in result.get("source_checks", {}).items()
+        if key in matrix["samples"]
+    ):
+        export = matrix["ml_export"]
+        export.update(status="blocked", csv=None, sha256=None)
+        export["blockers"].append("source_check_failed")
+    return matrix
+
+
+def _subsets(result, samples, selections, combined):
+    """Partition before export. Never erase batch-wide task or source conflicts."""
+    groups = []
+    sources = {s["id"]: s for s in result["sources"]}
+    for sample in sorted(samples, key=lambda s: s["id"]):
+        key = sample["id"]
+        if key not in sources:
+            continue  # retained in top-level errors
+        src = sources[key]
+        rows = [r for r in result["rows"] if r["id"] == key]
+        missing = [
+            {k: r[k] for k in ("id", "site", "orbital", "spin", "missing")}
+            for r in rows
+            if r["missing"]
+        ]
+        usable = [
+            s
+            for s in selections
+            if not any(r["site"] == s["site"] and r["orbital"] == s["orbital"] for r in missing)
+        ]
+        if not usable:
+            usable = selections
+        keep = [
+            r
+            for r in rows
+            if any(r["site"] == s["site"] and r["orbital"] == s["orbital"] for s in usable)
+        ]
+        issues = [
+            v
+            for v in result["compatibility"]["issues"].get(key, [])
+            if v != "projection_unavailable"
+        ]
+        if result.get("source_checks", {}).get(key, {}).get("status", "matched") != "matched":
+            issues.append("source_check_failed")
+        if not (src["electronic_converged"] and src["ionic_converged"]):
+            issues.append("convergence_unconfirmed")
+        for group in groups:
+            if issues or group["issues"] or usable != group["selections"]:
+                continue
+            check = compare_methods(
+                group["samples"] + [sample], group["sources"] + [src], [], group["rows"] + keep
+            )
+            if check["status"] == "compatible":
+                break
+        else:
+            group = dict(
+                samples=[], sources=[], rows=[], excluded=[], issues=issues, selections=usable
+            )
+            groups.append(group)
+        group["samples"].append(sample)
+        group["sources"].append(src)
+        group["rows"].extend(keep)
+        group["excluded"].extend(missing)
+    output = []
+    for g in groups:
+        check = compare_methods(g["samples"], g["sources"], [], g["rows"])
+        matrix = _matrix(
+            result, g["samples"], g["rows"], g["selections"], g["sources"], [], combined, check
+        )
+        binding = dict(
+            provenance=matrix["provenance"],
+            potentials=[s["potential_titles"] for s in g["sources"]],
+            recipe=matrix["ml_export"]["recipe_sha256"],
+            csv=matrix["ml_export"]["sha256"],
+        )
+        digest = hashlib.sha256(
+            json.dumps(binding, sort_keys=True, allow_nan=False).encode()
+        ).hexdigest()
+        output.append(
+            dict(
+                binding_sha256=digest,
+                feature_matrix=matrix,
+                excluded=g["excluded"],
+                issues=g["issues"],
+            )
+        )
+    return output

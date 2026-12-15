@@ -4,8 +4,9 @@ import json
 import math
 from functools import lru_cache
 from xml.etree import ElementTree as ET
+from xml.sax.saxutils import escape, quoteattr
 
-from chem_compute_vasp.electronic_descriptors import checked_path
+from chem_compute_vasp.electronic_descriptors import unchanged, verified_file
 
 
 def unknown(reason):
@@ -58,40 +59,102 @@ def edges(table, kpoints, fermi):
     }
 
 
-def projection(path, atom, orbital, nions):
-    """Keep only the requested ion and orbital while traversing projected bands."""
-    stack = []
-    selected = {}
-    active = False
-    for event, node in ET.iterparse(path, events=("start", "end")):
-        if event == "start":
-            stack.append(node)
-            if node.tag == "projected":
-                active = True
-                fields = []
-                selected = {}
-            continue
-        if active and node.tag == "field" and stack[-3].tag == "projected":
-            fields.append(node.text.strip())
-        if active and node.tag == "set" and node.get("comment", "").startswith("band"):
-            spin, kpoint, band = [
-                int(x.get("comment").split()[-1].replace("spin", "")) for x in stack[-3:]
-            ]
-            rows = node.findall("r")
-            if not 1 <= atom <= nions or len(rows) != nions or fields.count(orbital) != 1:
-                raise ValueError("missing_projection_or_atom")
-            values = rows[atom - 1].text.split()
-            if len(values) != len(fields) or (spin, kpoint, band) in selected:
-                raise ValueError("invalid_projection_table")
-            selected[spin, kpoint, band] = float(values[fields.index(orbital)])
-        if node.tag == "projected":
-            active = False
-        if len(stack) < 2 or not (
-            active and node.tag == "r" and stack[-2].get("comment", "").startswith("band")
+class BandStream:
+    """Feed pymatgen bounded XML chunks, collecting a selected projection in the same pass."""
+
+    def __init__(self, stream, request):
+        self.stream = stream
+        self.parser = ET.XMLParser(target=self)
+        self.parts = []
+        self.skip = None
+        self.request = request
+        self.selected = {}
+        self.counts = set()
+        self.error = None
+
+    def read(self, size):
+        while self.parser and not self.parts:
+            block = self.stream.read(size)
+            if block:
+                self.parser.feed(block)
+            else:
+                self.parser.close()
+                self.parser = None
+        data = "".join(self.parts).encode()
+        self.parts.clear()
+        return data
+
+    def start(self, tag, attrs):
+        if self.skip is None and tag in ("partial", "projected", "dielectricfunction"):
+            self.skip = tag
+            if tag == "projected" and self.request:
+                self.selected = {}
+                self.counts = set()
+                self.error = None
+                self.fields = []
+                self.stack = []
+        if self.skip is None:
+            self.parts.append(
+                "<" + tag + "".join(f" {k}={quoteattr(v)}" for k, v in attrs.items()) + ">"
+            )
+        elif self.skip == "projected" and self.request:
+            comment = attrs.get("comment", "")
+            if comment.startswith("band"):
+                self.ions = 0
+                self.values = []
+            if tag == "r" and self.stack[-1][1].startswith("band"):
+                self.ions += 1
+            self.stack.append((tag, comment))
+            self.text = []
+
+    def data(self, text):
+        if self.skip is None:
+            self.parts.append(escape(text))
+        elif (
+            self.skip == "projected"
+            and self.request
+            and (
+                self.stack[-1][0] == "field"
+                or (self.stack[-1][0] == "r" and getattr(self, "ions", 0) == self.request["atom"])
+            )
         ):
-            node.clear()
-        stack.pop()
-    return selected
+            self.text.append(text)
+
+    def end(self, tag):
+        if self.skip is None:
+            self.parts.append(f"</{tag}>")
+        elif self.skip == "projected" and self.request:
+            if not self.error:
+                try:
+                    self.collect(tag)
+                except (ValueError, IndexError) as exc:
+                    self.error = str(exc)
+                    self.selected.clear()
+            self.stack.pop()
+        if tag == self.skip:
+            self.skip = None
+
+    def collect(self, tag):
+        if tag == "field" and self.stack[-3][0] == "projected":
+            self.fields.append("".join(self.text).strip())
+        elif tag == "r" and self.stack[-2][1].startswith("band") and self.text:
+            self.values = "".join(self.text).split()
+        elif tag == "set" and self.stack[-1][1].startswith("band"):
+            key = tuple(int(c.split()[-1].replace("spin", "")) for _, c in self.stack[-3:])
+            orbital = self.request["orbital"]
+            if self.fields.count(orbital) != 1 or not self.values:
+                raise ValueError("missing_projection_or_atom")
+            if (
+                len(self.values) != len(self.fields)
+                or key in self.selected
+                or len(self.selected) >= 1000000
+            ):
+                raise ValueError("invalid_projection_table")
+            self.counts.add(self.ions)
+            value = float(self.values[self.fields.index(orbital)])
+            if not math.isfinite(value):
+                raise ValueError("invalid_projection_table")
+            self.selected[key] = value
 
 
 def preview(run, request):
@@ -164,30 +227,17 @@ def preview(run, request):
     }
 
 
-def read_band_run(path):
-    """Avoid retaining every ion projection in the general Vasprun XML tree."""
-    from io import BytesIO
-
+def read_band_run(path, request=None):
     from pymatgen.io.vasp.outputs import Vasprun
 
     class BandRun(Vasprun):
         def _parse(self, stream, **kwargs):
-            # Preserve the primary eigenvalue table, calculation metadata and DOS Fermi
-            # level. Projection weights are selected separately from the original file.
-            parser = ET.iterparse(stream, events=("start", "end"))
-            skip = None
-            for event, elem in parser:
-                if event == "start" and elem.tag in ("projected", "partial") and skip is None:
-                    skip = elem
-                elif event == "end" and skip is not None:
-                    elem.clear()
-                    if elem is skip:
-                        skip = None
-            for parent in parser.root.iter():
-                for child in list(parent):
-                    if child.tag in ("projected", "partial"):
-                        parent.remove(child)
-            return super()._parse(BytesIO(ET.tostring(parser.root, encoding="utf-8")), **kwargs)
+            filtered = BandStream(stream, request)
+            super()._parse(filtered, **kwargs)
+            self.weights = filtered.selected
+            self.projection_error = filtered.error
+            if filtered.counts and filtered.counts != {len(self.atomic_symbols)}:
+                self.projection_error = "missing_projection_or_atom"
 
     return BandRun(path, parse_potcar_file=False, parse_projected_eigen=False, parse_dos=True)
 
@@ -246,7 +296,7 @@ def scf_reference(run, ref):
 def bands(path, item):
     import numpy as np
 
-    run = read_band_run(path)
+    run = read_band_run(path, item["projection"]) if item.get("projection") else read_band_run(path)
     params = run.parameters
     spinor = bool(params.get("LSORBIT") or params.get("LNONCOLLINEAR"))
     spin_count = 1 if spinor else params.get("ISPIN")
@@ -306,7 +356,18 @@ def bands(path, item):
     weights = {}
     if request:
         try:
-            weights = projection(path, request["atom"], request["orbital"], len(run.atomic_symbols))
+            if run.projection_error:
+                raise ValueError(run.projection_error)
+            weights = run.weights
+            if any(
+                not (
+                    1 <= s <= (4 if spinor else spin_count)
+                    and 1 <= k <= len(kp)
+                    and 1 <= b <= count
+                )
+                for s, k, b in weights
+            ):
+                raise ValueError("invalid_projection_index")
             if len(weights) != count * len(kp) * spin_count * (4 if spinor else 1):
                 raise ValueError("incomplete_projection")
             result["projection"] = {
@@ -346,18 +407,24 @@ def bands(path, item):
     if "reference_warning" in result:
         for entry in [result, *result["channels"].values()]:
             entry["edges"] = unknown(result["reference_warning"])
+    elif spin_count == 2:
+        kinds = {v["edges"]["type"] for v in result["channels"].values()}
+        if "metal" in kinds and kinds.intersection({"direct", "indirect"}):
+            result["spin_character"] = "sampled_half_metal"
     return result
 
 
 @lru_cache(maxsize=8)
-def parsed(path, digest, recipe):
+def parsed(path, digest, recipe, stamps):
     from chem_compute_vasp.electronic_spectra import gw, optics, wannier
 
     item = json.loads(recipe)
     reader = {"bands": bands, "optics": optics, "gw": gw, "wannier_eig": wannier}[
         item.get("kind", "bands")
     ]
-    return json.dumps(reader(path, item), allow_nan=False, separators=(",", ":"))
+    data = reader(path, item)
+    unchanged(stamps)
+    return json.dumps(data, allow_nan=False, separators=(",", ":"))
 
 
 def batch(root, options, *, cache=None):
@@ -371,9 +438,11 @@ def batch(root, options, *, cache=None):
             raise ValueError("duplicate_sample")
         ids.add(key)
         try:
-            path = checked_path(root, item, 512_000_000)
+            stamps = (verified_file(root, item, 512_000_000),)
+            path = stamps[0][0]
             if "scf" in item:
-                parent = checked_path(root, item["scf"], 512_000_000)
+                stamps += (verified_file(root, item["scf"], 512_000_000),)
+                parent = stamps[1][0]
                 item = {**item, "scf": {**item["scf"], "path": str(parent)}}
             before = parsed.cache_info().hits
             recipe = json.dumps(
@@ -381,21 +450,15 @@ def batch(root, options, *, cache=None):
                 sort_keys=True,
             )
 
-            def compute(path=path, item=item, recipe=recipe):
-                raw = parsed(path, item["source_sha256"], recipe)
-                checked_path(root, item, 512_000_000)
-                if "scf" in item:
-                    checked_path(root, item["scf"], 512_000_000)
-                return raw
+            def compute(path=path, item=item, recipe=recipe, stamps=stamps):
+                return parsed(path, item["source_sha256"], recipe, stamps)
 
             raw = (
-                cache.get(["analysis", item["source_sha256"], recipe], compute)
+                cache.get(["analysis.v2", item["source_sha256"], recipe], compute)
                 if cache
                 else compute()
             )
-            checked_path(root, item, 512_000_000)
-            if "scf" in item:
-                checked_path(root, item["scf"], 512_000_000)
+            unchanged(stamps)
             hits += int(parsed.cache_info().hits > before)
             data = json.loads(raw)
             if not options.get("detail"):
