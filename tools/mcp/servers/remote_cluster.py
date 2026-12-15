@@ -88,6 +88,10 @@ def remote_slurm_queue(arguments: JsonDict) -> JsonDict:
         }
     states = {str(state).upper() for state in arguments.get("states") or []}
     user_filter = f"-u {quote_linux(user)} " if user else ""
+    if arguments.get("own_jobs_only") is True:
+        if user:
+            return {"status":"BLOCK","blockers":["conflicting_queue_user_filters"],"jobs":[]}
+        user_filter = '-u "$(id -un)" '
     expected = dict(arguments.get("expected_jobs") or {})
     if any(not re.fullmatch(r"\d+(?:[_+]\d+)?", key) for key in expected):
         return {"status": "BLOCK", "blockers": ["invalid_expected_job_id"], "jobs": []}
@@ -1301,22 +1305,43 @@ def local_vasp_progress(workdir: Path, *, lines: int) -> JsonDict:
     )
 
 
+_STATUS_ITERATIONS = r"""
+if [ "$f" = OUTCAR ]; then
+  head -c 65536 -- "$resolved_file" | awk '/NELM[[:space:]]*=[[:space:]]*[0-9]+/{print "__CHEM_NELM__|" substr($0,1,256);exit}'
+  tail -c 1048576 -- "$resolved_file" | awk '
+    /^[[:space:]]*LOOP:[[:space:]]+cpu time/ {loop=substr($0,1,256)}
+    /Iteration[[:space:]]+[0-9]+\([[:space:]]*[0-9]+[[:space:]]*\)/ {iteration=substr($0,1,256)}
+    /FORCES:[[:space:]]*max atom/ {forces[n++%20]=substr($0,1,256)}
+    END {
+      if(loop) print "__CHEM_LATEST_LOOP__|" loop
+      if(iteration) print "__CHEM_LATEST_ITERATION__|" iteration
+      for(i=n>20?n-20:0;i<n;i++) print "__CHEM_FORCE_SUMMARY__|" forces[i%20]
+    }'
+elif [ "$f" = OSZICAR ]; then
+  tail -c 65536 -- "$resolved_file" | awk '
+    /^[[:space:]]*[0-9]+[[:space:]]+F[[:space:]]*=/ {energy[n++%20]=substr($0,1,256)}
+    END {for(i=n>20?n-20:0;i<n;i++) print "__CHEM_IONIC_SUMMARY__|" energy[i%20]}'
+fi
+"""
+
+
 def build_remote_vasp_progress_script(
     workdirs: list[str],
     lines: int,
     *,
     remote_root: str = REMOTE_PROJECT_ROOT,
     include_loop_timing: bool = False,
+    exact_path_argument: bool = False,
 ) -> str:
     script_lines = [
         "set -u",
-        'hex_path() { printf "%s" "$1" | od -An -tx1 | tr -d " \\n"; }',
+        'hex_path() { printf "%s" "$1" | od -An -v -tx1 | tr -d " \\n"; }',
         f"resolved_root=$(readlink -f -- {quote_linux(remote_root)}) || exit 64",
     ]
-    for workdir in workdirs:
+    for workdir in ([""] if exact_path_argument else workdirs):
         script_lines.extend(
             [
-                f"requested={quote_linux(workdir)}",
+                'for requested in "$@"; do' if exact_path_argument else f"requested={quote_linux(workdir)}",
                 'requested_hex=$(hex_path "$requested")',
                 'if [ -e "$requested" ] || [ -L "$requested" ]; then',
                 '  if ! resolved_workdir=$(readlink -f -- "$requested"); then',
@@ -1341,6 +1366,10 @@ def build_remote_vasp_progress_script(
                 "  continue",
                 "fi",
                 'probe_workdir="$resolved_workdir"',
+            ]
+        )
+        if not exact_path_argument:
+            script_lines.extend([
                 'has_progress_file=0',
                 f"for f in {' '.join(VASP_PROGRESS_FILENAMES)}; do",
                 '  if [ -f "$probe_workdir/$f" ]; then has_progress_file=1; break; fi',
@@ -1365,6 +1394,9 @@ def build_remote_vasp_progress_script(
                 '    has_progress_file=1',
                 '  fi',
                 'fi',
+            ])
+        script_lines.extend(
+            [
                 'if [ "${candidate_count:-0}" -le 1 ]; then',
                 '  resolved_workdir="$probe_workdir"',
                 '  resolved_hex=$(hex_path "$resolved_workdir")',
@@ -1382,7 +1414,11 @@ def build_remote_vasp_progress_script(
                 '      "$resolved_root"|"$resolved_root"/*) ;;',
                 "      *) printf '__CHEM_FILE_META__|%s|failed|||remote_path_root_escape\\n' \"$f\"; continue ;;",
                 "    esac",
-                '    read -r size mtime <<< "$(stat -c \'%s %Y\' -- "$resolved_file")"',
+                '    if [ ! -r "$resolved_file" ] || ! meta=$(stat -c \'%s %Y\' -- "$resolved_file"); then',
+                "      printf '__CHEM_FILE_META__|%s|failed|||remote_file_unreadable\\n' \"$f\"",
+                "      continue",
+                "    fi",
+                '    read -r size mtime <<< "$meta"',
                 '    file_hex=$(hex_path "$resolved_file")',
                 '    printf \'__CHEM_FILE_META__|%s|observed|%s|%s||%s\\n\' "$f" "$size" "$file_hex" "$mtime"',
                 "  else",
@@ -1403,6 +1439,7 @@ def build_remote_vasp_progress_script(
                 f'    tail -n {lines} -- "$resolved_file" | tail -c {VASP_PROGRESS_TAIL_MAX_BYTES}',
                 "    printf '\\n__CHEM_ENDTAIL__\\n'",
                 *(
+                    [_STATUS_ITERATIONS] if exact_path_argument else
                     [
                         '    if [ "$f" = OUTCAR ]; then',
                         '      tail -c 1048576 -- "$resolved_file" | grep -E "^[[:space:]]*LOOP:[[:space:]]+cpu time" | tail -n 1 | cut -c 1-256 | sed "s/^/__CHEM_LATEST_LOOP__|/"',
@@ -1418,6 +1455,8 @@ def build_remote_vasp_progress_script(
                 'fi',
             ]
         )
+    if exact_path_argument:
+        script_lines.append("done")
     return "\n".join(script_lines)
 
 
@@ -1557,6 +1596,10 @@ def parse_remote_vasp_progress(stdout: str) -> list[JsonDict]:
             continue
         if line.startswith("__CHEM_NELM__|"):
             current["outcar_nelm"] = line.split("|", 1)[1][:256]
+            continue
+        if line.startswith(("__CHEM_FORCE_SUMMARY__|", "__CHEM_IONIC_SUMMARY__|")):
+            key = "recent_outcar_forces" if line.startswith("__CHEM_FORCE") else "recent_oszicar_ionic"
+            current[key] = "\n".join([*current.get(key, "").splitlines()[-19:], line.split("|", 1)[1][:256]])
             continue
         if line.startswith("__CHEM_FILE__|"):
             _, path, size = line.split("|", 2)

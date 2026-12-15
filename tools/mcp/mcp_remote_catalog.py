@@ -201,6 +201,8 @@ def scheduler_observation_tools(_handlers) -> list[ToolSpec]:
                         "type": "object", "additionalProperties": {"type": "string"},
                         "description": "Job ID to exact workdir. Recheck missing IDs once in chunks.",
                     },
+                    "own_jobs_only": {"type": "boolean", "default": False,
+                        "description": "Scope squeue to the effective remote user without guessing the account from the target alias."},
                 },
             ),
             handler=_handlers['remote_cluster_tool_handler']("remote_slurm_queue"),
@@ -314,6 +316,10 @@ def scheduler_observation_tools(_handlers) -> list[ToolSpec]:
                     "fixture_stdout": {"type": "string"},
                     "remote_root": {"type": "string"},
                     "queue_workdir_prefix": {"type": "string"},
+                    "status_only": {
+                        "type": "boolean", "default": False,
+                        "description": "Limit the queue to explicit job_ids. Read compact progress from exact workdirs, skipping pending-only directories, topology, images and duplicate log probes. Incompatible with parser, structure or convergence file requests.",
+                    },
                     "include_parser_files": {"type": "boolean", "default": False},
                     "include_structure_files": {"type": "boolean", "default": False},
                     "include_convergence_evidence": {
