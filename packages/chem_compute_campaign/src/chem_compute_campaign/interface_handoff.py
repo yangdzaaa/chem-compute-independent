@@ -138,6 +138,11 @@ def _fragments(sample, atoms, index):
 
 
 def select_snapshot(data):
+    if isinstance(data, dict) and "md_analysis" in data:
+        from .md_profile import snapshot_input
+
+        args, source = snapshot_input(data)
+        return {**select_snapshot(args), "md_source": source}
     sample = InterfaceSample.model_validate(data)
     first = sample.frames[0]
     ids = first.particle_ids
