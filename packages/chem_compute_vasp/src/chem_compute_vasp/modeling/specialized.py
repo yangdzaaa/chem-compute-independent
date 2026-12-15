@@ -413,7 +413,7 @@ def inspect_periodic_workflow(root: Path, request: dict[str, Any], parameters: d
         try:
             if missing:
                 raise ValueError("complete_requested_scans_first")
-            result["free_energy"] = _adsorption_free_energy(root, result, thermal)
+            result["free_energy"] = _surface_free_energy(root, result, thermal)
         except (OSError, KeyError, TypeError, ValueError, IndexError) as exc:
             missing.append("free_energy")
             result["blockers"].append("free_energy:" + str(exc))
@@ -422,7 +422,7 @@ def inspect_periodic_workflow(root: Path, request: dict[str, Any], parameters: d
     return result
 
 
-def _adsorption_free_energy(root: Path, result: dict[str, Any], spec: dict[str, Any]) -> dict[str, Any]:
+def _surface_free_energy(root: Path, result: dict[str, Any], spec: dict[str, Any]) -> dict[str, Any]:
     from chem_compute_core.electrochemistry import (
         ElectrochemicalReservoirConvention,
         electrochemical_reservoir_corrections,
@@ -431,20 +431,13 @@ def _adsorption_free_energy(root: Path, result: dict[str, Any], spec: dict[str, 
     from chem_compute_vasp.daily_science import outcar_harmonic_thermochemistry
 
     report = result["details"]
-    if report.get("observable") != "adsorption_energy":
-        raise ValueError("requires_adsorption_energy_scan")
+    if report.get("observable") not in {"surface_energy", "adsorption_energy"}:
+        raise ValueError("requires_surface_or_adsorption_energy_scan")
     i = report["values"].index(report["recommended_value"])
     component = report["components"][i]
-    n = component["molecules_per_cell"]
     temperature = spec["temperature_k"]
-    adjustment = spec["reference_adjustment_ev_per_molecule"]
-    if not isinstance(spec["reference_ref"], str) or not spec["reference_ref"].strip() or not np.isfinite(adjustment):
+    if not isinstance(spec["reference_ref"], str) or not spec["reference_ref"].strip():
         raise ValueError("explicit_standard_state_reference_required")
-    che = dict(spec["che"])
-    convention = ElectrochemicalReservoirConvention.model_validate(che.pop("convention"))
-    electron, proton = electrochemical_reservoir_corrections(
-        convention=convention, temperature_k=temperature, **che
-    )
     states = {}
     corrections = {}
     for point in result["points"]:
@@ -461,6 +454,34 @@ def _adsorption_free_energy(root: Path, result: dict[str, Any], spec: dict[str, 
             path, temperature=temperature, expected_mode_count=binding["expected_mode_count"]
         )
         corrections[role] = states[role]["frequency_correction_ev"]
+    if report["observable"] == "surface_energy":
+        if "che" in spec or "reference_adjustment_ev_per_molecule" in spec:
+            raise ValueError("bulk_reference_requires_cell_normalization")
+        adjustment = spec["reference_adjustment_ev_per_bulk_cell"]
+        if not np.isfinite(adjustment):
+            raise ValueError("nonfinite_bulk_reference")
+        bulk = component["reference_coefficient"] * (corrections["reference"] + adjustment)
+        area = component["denominator"]
+        surface = {"states": states, "temperature_k": temperature, "reference_ref": spec["reference_ref"],
+                   "reference_adjustment_ev_per_bulk_cell": adjustment, "exposed_area_angstrom2": area,
+                   "surface_faces": report["surface_faces"], "scope": "fixed_geometry_harmonic_surface_mean",
+                   "frozen_ev_per_angstrom2": component["frozen_value"] + (corrections["scan"] - bulk) / area}
+        if "relaxed_clean" in corrections:
+            surface["relaxed_ev_per_angstrom2"] = component["relaxed_value"] + (
+                corrections["relaxed_clean"] - bulk) / area
+            surface["deformation_free_energy_ev"] = (
+                component["deformation_ev"] + corrections["scan"] - corrections["relaxed_clean"])
+        surface["selected_ev_per_angstrom2"] = surface[report["clean_reference"] + "_ev_per_angstrom2"]
+        return surface
+    n = component["molecules_per_cell"]
+    adjustment = spec["reference_adjustment_ev_per_molecule"]
+    if not np.isfinite(adjustment):
+        raise ValueError("nonfinite_molecular_reference")
+    che = dict(spec["che"])
+    convention = ElectrochemicalReservoirConvention.model_validate(che.pop("convention"))
+    electron, proton = electrochemical_reservoir_corrections(
+        convention=convention, temperature_k=temperature, **che
+    )
     molecular = corrections["reference"] + adjustment
     common = -molecular + electron + proton
     frozen = component["frozen_value"] + (corrections["scan"] - corrections["clean"]) / n + common

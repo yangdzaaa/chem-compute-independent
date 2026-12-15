@@ -40,10 +40,13 @@ def test_cross_stage_retry_and_reuse():
 
     assert chain()["elapsed_s"] is None
     assert chain()["total_fee"] is None
+    assert chain()["fee_bounds"] == [3, None]
+    assert chain()["elapsed_s_bounds"] == [8, None]
     rows[-1].update(state="DONE", accepted=True, accepted_s=15, fee=3)
     rows.append(dict(rows[-1]))
     out = chain()
     assert out["elapsed_s"] == 14 and out["total_fee"] == 6
+    assert out["fee_bounds"] == [6, 6] and out["elapsed_s_bounds"] == [14, 14]
     assert out["retries"] == 1 and out["reused"] == ["rates"]
     options["reuse"][0]["verified"] = False
     assert chain()["incomplete"] == ["rates"]

@@ -120,7 +120,7 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
         ),
         ToolSpec(
             "chem_compute_project_recover",
-            "Recover hash-verified original inputs or collected final geometry into a new task; never submits or overwrites.",
+            "Recover inputs into a new task. VASP final_geometry accepts incar_overrides for relaxation and returns changes, hashes and checks. Never submits or overwrites.",
             object_schema(
                 {
                     **common,
@@ -134,10 +134,20 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
                         "type": "string",
                         "enum": ["wavefunction", "charge", "wavefunction_and_charge"],
                     },
+                    "incar_overrides": {
+                        "type": "object",
+                        "description": "VASP final_geometry relaxation only. Omitted tags are inherited. Supply parameter_reasons for changed tags.",
+                        "properties": {
+                            "IBRION": {"type": "integer", "enum": [1, 2, 3]},
+                            "NSW": {"type": "integer", "minimum": 1},
+                        },
+                        "additionalProperties": False,
+                        "minProperties": 1,
+                    },
                     "parameter_reasons": {
                         "type": "object",
                         "additionalProperties": {"type": "string"},
-                        "description": "Explicit reasons for selected INCAR settings in electronic recovery.",
+                        "description": "Reasons by INCAR tag for geometry or electronic recovery.",
                     },
                     "vasp_version": {"type": "string"},
                 },

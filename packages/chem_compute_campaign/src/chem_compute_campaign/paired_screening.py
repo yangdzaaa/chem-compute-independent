@@ -1,11 +1,13 @@
 """A=direct DFT, B=height search, C=MLIP relax. No execution side effects."""
 
+import hashlib
+import json
 from collections import defaultdict
 from math import isfinite
 from random import Random
 from statistics import mean
 
-from .result_cost import _outcomes, _stats, observed_attempt
+from .result_cost import _decision, _outcomes, _stats, _unique, observed_attempt
 
 MATCH = (
     "initial_hash",
@@ -61,10 +63,12 @@ def _paired_delta(pairs, field):
     }
 
 
-def _arm_summary(rows):
-    accepted = _outcomes([r.get("accepted") for r in rows], True)
-    identity = _outcomes([r.get("identity_retained") for r in rows], True)
+def _arm_summary(rows, closed):
+    accepted = _outcomes([r.get("accepted") for r in rows], closed)
+    identity = _outcomes([r.get("identity_retained") for r in rows], closed)
     costs = _stats(rows, "dft_core_hours")
+    observed = _stats([r for r in rows if r.get("dft_core_hours") is None], "observed_core_hours")
+    minimum = (costs["sum"] or 0) + (observed["sum"] or 0)
     results = [r.get("result_id") for r in rows if r.get("accepted") is True]
     unique = len(set(results)) if all(results) else None
     return {
@@ -72,13 +76,72 @@ def _arm_summary(rows):
         "identity_retained": identity,
         "unique_valid": unique,
         "dft_core_hours": costs,
+        "dft_core_hours_bounds": [
+            minimum,
+            minimum if closed and not costs["unknown"] and not accepted["pending"] else None,
+        ],
         "dft_core_hours_per_unique_valid": costs["sum"] / unique
-        if unique and not accepted["pending"] and not costs["unknown"]
+        if closed and unique and not accepted["pending"] and not costs["unknown"]
         else None,
     }
 
 
-def evaluate_pairs(plan):
+def _join_tasks(plan, tasks):
+    groups = defaultdict(list)
+    metadata = {}
+    for run in plan.get("runs", []):
+        key = run["pair_id"], run["arm"]
+        if key in metadata:
+            raise ValueError("duplicate_screen_observation")
+        metadata[key] = run
+    attempts = _unique(
+        [observed_attempt(r) for r in tasks if not r.get("preview") and r.get("pair_id")],
+        ("system_id", "attempt"),
+    )
+    for row in attempts:
+        groups[row["pair_id"], row["arm"]].append(row)
+    merged = []
+    for key, group in groups.items():
+        group.sort(key=lambda t: t["attempt"])
+        last = group[-1]
+        for i, row in enumerate(group, 1):
+            if (
+                row["attempt"] != i
+                or any(row.get(k) != last.get(k) for k in (*MATCH, "hardware", "system_id"))
+                or (row is not last and _decision(row) is None)
+            ):
+                raise ValueError("unmatched_or_incomplete_attempt_history")
+        screen = metadata.pop(key, {})
+        if any(k in last and last[k] != v for k, v in screen.items()):
+            raise ValueError("conflicting_screen_and_task")
+        result = {**screen, **last, "accepted": _decision(last), "attempt_count": len(group)}
+        for field in (
+            "dft_core_hours",
+            "wall_s",
+            "scf_iterations",
+            "ionic_steps",
+            "human_interventions",
+        ):
+            values = _stats(group, field)
+            result[field] = None if values["unknown"] else values["sum"]
+            if field == "dft_core_hours" and (values["unknown"] or result["accepted"] is None):
+                result["observed_core_hours"] = values["sum"]
+                result.pop(field)
+        merged.append(result)
+    return merged + list(metadata.values())
+
+
+def evaluate_pairs(plan, tasks=()):
+    if "paired" in plan:
+        exported = plan["paired"]
+        digest = hashlib.sha256(
+            json.dumps(exported, sort_keys=True, allow_nan=False).encode()
+        ).hexdigest()
+        if digest != plan["paired_sha256"]:
+            raise ValueError("paired_export_hash_mismatch")
+        plan = {**exported, **{k: plan[k] for k in ("from_tasks", "limits", "closed") if k in plan}}
+    if plan.get("from_tasks"):
+        plan = dict(plan, runs=_join_tasks(plan, tasks), closed=plan.get("closed") is True)
     if any(not 0 <= v <= 1 for v in plan.get("limits", {}).values()):
         raise ValueError("invalid_reliability_limits")
     held = set(plan["holdout_metals"])
@@ -108,14 +171,19 @@ def evaluate_pairs(plan):
         ]
         selected = {i: selected[i] for i in ids}
     runs = {}
+    hardware = {}
     for run in plan.get("runs", []):
-        run = observed_attempt(run)
+        run = dict(run) if plan.get("from_tasks") else observed_attempt(run)
         pid, arm = run["pair_id"], run["arm"]
         if arm not in ("A", "B", "C") or pid not in selected or (pid, arm) in runs:
             raise ValueError("unknown_or_duplicate_pair_arm")
         origin = selected[pid]
         if any(run.get(k) != origin[k] for k in MATCH):
             raise ValueError("unmatched_pair")
+        if run.get("state") or run.get("dft_core_hours") is not None:
+            hw = run.get("hardware")
+            if hardware.setdefault(pid, origin.get("hardware", hw)) != hw:
+                raise ValueError("unmatched_hardware")
         if (
             str(run.get("state", "")).lower()
             in {
@@ -126,6 +194,7 @@ def evaluate_pairs(plan):
                 "uncollected",
                 "submitted",
                 "parsed",
+                "collected",
                 "awaiting_review",
                 "configuring",
             }
@@ -146,6 +215,10 @@ def evaluate_pairs(plan):
         for field in ("top_k_recall", "false_elimination_rate"):
             if run.get(field) is not None and not 0 <= run[field] <= 1:
                 raise ValueError("invalid_screening_fraction")
+        if run.get("state"):
+            run["accepted"] = _decision(run)
+            if run["accepted"] is None and "dft_core_hours" in run:
+                run["observed_core_hours"] = run.pop("dft_core_hours")
         runs[pid, arm] = run
     groups = defaultdict(list)
     for pid, r in selected.items():
@@ -153,7 +226,10 @@ def evaluate_pairs(plan):
         groups[r["split"], None, None, None].append(pid)
     comparisons = []
     for (split, metal, facet, ads), ids in groups.items():
-        summaries = {arm: _arm_summary([runs.get((i, arm), {}) for i in ids]) for arm in "ABC"}
+        summaries = {
+            arm: _arm_summary([runs.get((i, arm), {}) for i in ids], plan.get("closed", True))
+            for arm in "ABC"
+        }
         for arm in ("B", "C"):
             pairs = [
                 (runs[i, "A"], runs[i, arm]) for i in ids if (i, "A") in runs and (i, arm) in runs
@@ -165,6 +241,7 @@ def evaluate_pairs(plan):
             arm_cost = summaries[arm]["dft_core_hours_per_unique_valid"]
             if (
                 split == "test"
+                and plan.get("closed", True)
                 and all(
                     k in limits
                     for k in (
@@ -175,6 +252,10 @@ def evaluate_pairs(plan):
                     )
                 )
                 and len(pairs) == len(ids)
+                and (
+                    not plan.get("from_tasks")
+                    or all(a.get("hardware") and b.get("hardware") for a, b in pairs)
+                )
                 # Spending less on two entirely unsuccessful arms proves no gain.
                 and any(a.get("accepted") is True for a, _ in pairs)
                 and any(b.get("accepted") is True for _, b in pairs)
@@ -229,6 +310,19 @@ def evaluate_pairs(plan):
             )
     return {
         "version": "paired-dft.v1",
+        "closed": plan.get("closed", True),
+        "units": dict(
+            first_force="eV/angstrom",
+            wall_s="s",
+            dft_core_hours="CPU h",
+            scf_iterations="count",
+            ionic_steps="count",
+            human_interventions="count",
+            accepted="fraction",
+            identity_retained="fraction",
+            top_k_recall="fraction",
+            false_elimination_rate="fraction",
+        ),
         "arms": {"A": "direct", "B": "height", "C": "preoptimization"},
         "design": list(selected.values()),
         "comparisons": comparisons,

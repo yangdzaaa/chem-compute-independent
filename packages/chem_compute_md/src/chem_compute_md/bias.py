@@ -45,7 +45,31 @@ def _wham(windows, e, rt):
     raise ValueError("WHAM did not converge within 5000 iterations")
 
 
-def profile(edges, temperature_k, windows=None, metadynamics=None, blocks=None, reference_bin=None):
+def profile(
+    edges,
+    temperature_k,
+    windows=None,
+    metadynamics=None,
+    blocks=None,
+    reference_bin=None,
+    colvar=None,
+):
+    if colvar is not None:
+        from chem_compute_md.trajectory_sources import colvar_data
+
+        if windows is not None or metadynamics is not None:
+            raise ValueError("supply exactly one data source")
+        values, source = colvar_data(colvar)
+        return dict(
+            source=source,
+            **profile(
+                edges,
+                temperature_k,
+                metadynamics=values,
+                blocks=blocks,
+                reference_bin=reference_bin,
+            ),
+        )
     e = np.asarray(edges, float)
     if (
         e.ndim != 1

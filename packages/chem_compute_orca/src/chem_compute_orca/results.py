@@ -40,8 +40,17 @@ def current_segment(text: str) -> tuple[str, dict[str, Any]]:
     }
 
 
+def without_credits(segment: str) -> str:
+    """ORCA contributor lists mention QM/MM and other unrelated methods."""
+    return re.sub(
+        r"(?ms)^[ \t]*With contributions from \(in alphabetic order\):.*?(?=^[ \t]*INPUT FILE[ \t]*\r?$)",
+        "", segment, count=1,
+    )
+
+
 def single_point_reference(segment: str) -> dict[str, Any]:
     """Independent complex energy only. Never infer a CP sequence from line order."""
+    segment = without_credits(segment)
     energies = re.findall(rf"^\s*FINAL SINGLE POINT ENERGY\s+({NUMBER})\s*$", segment, re.M)
     if (
         len(energies) != 1
@@ -304,7 +313,7 @@ def parse_output(path: Path, *, use_cclib: bool = True, raw: bytes | None = None
         "scan_points": scan_points,
         "irc_converged": bool(re.search(r"(?im)^\s*\**\s*IRC (?:HAS )?CONVERGED\b", segment)),
         "last_scf_energy_hartree": float(energy[-1]) if energy else None,
-        "energy_scope": "qmmm" if re.search(r"\bQM/?MM\b", segment, re.I) else "molecular",
+        "energy_scope": "qmmm" if re.search(r"\bQM/?MM\b", without_credits(segment), re.I) else "molecular",
         "vibrations": vibrations,
         "printed_electronic": printed_electronic(segment),
         "ir_spectrum": spectrum,

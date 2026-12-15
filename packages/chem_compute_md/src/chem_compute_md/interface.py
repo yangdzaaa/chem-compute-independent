@@ -58,13 +58,31 @@ def _projection(x, box, surface, edges_nm):
     return z, edges, area, normal, period, volume
 
 
-def _profile(z, edges, area, block):
+def _profile(z, edges, area, block, times=None):
     counts = np.array([np.histogram(row, edges)[0] for row in z])
     density = counts / (area[:, None] * np.diff(edges))
     blocks = density.reshape(-1, block, len(edges) - 1).mean(axis=1) / 0.602214076
     inside = (z >= edges[0]) & (z <= edges[-1])
     alive = np.logical_and.accumulate(inside, axis=0).sum(axis=1)
+    extra = {}
+    if times is not None:
+        import hashlib
+
+        from chem_compute_md.sampling_diagnostics import sampling_diagnostics
+
+        series = np.column_stack((times, density / 0.602214076))
+        diag = sampling_diagnostics(
+            series.tolist(),
+            sample_count=len(times),
+            source_sha256=hashlib.sha256(series.astype("<f8").tobytes()).hexdigest(),
+            metadata={"xaxis": "Time (ps)", "yaxis": "Concentration (mol/L)"},
+            legends={i: f"bin_{i}" for i in range(len(edges) - 1)},
+        )
+        diag["profile_id"] = "md.interface.concentration.v1"
+        diag["digest_scope"] = "derived time and molarity matrix, little-endian float64"
+        extra["sampling"] = diag
     return dict(
+        **extra,
         number_nm3=density.mean(axis=0).tolist(),
         mol_L=blocks.mean(axis=0).tolist(),
         block_sem_mol_L=(blocks.std(axis=0, ddof=1) / np.sqrt(len(blocks))).tolist(),
@@ -141,6 +159,7 @@ def analyze_frames(
     stride=1,
     molecules=None,
     transport_fit_ps=None,
+    sampling_diagnostics=False,
 ):
     t, box, x = [np.asarray(a, float) for a in (times_ps, boxes_nm, xyz_nm)]
     n = len(t)
@@ -219,8 +238,8 @@ def analyze_frames(
         lag_ps=(t - t[0]).tolist(),
         edges_nm=edges.tolist(),
         blocks=n // block_frames,
-        C=_profile(z[:, carbon], edges, area, block_frames),
-        N=_profile(z[:, nitrogen], edges, area, block_frames),
+        C=_profile(z[:, carbon], edges, area, block_frames, t if sampling_diagnostics else None),
+        N=_profile(z[:, nitrogen], edges, area, block_frames, t if sampling_diagnostics else None),
         scientific_qualification_passed=False,
         limitations=[
             "Atomic molarity along a cross b. Laboratory MSD includes cell motion; nonaffine MSD integrates minimum-image increments after mapping the preceding frame into the current cell. Assumes continuous lattice basis.",
@@ -284,21 +303,49 @@ def analyze_frames(
         result["orientation_cos_normal"] = [
             float(s / c) if c else None for s, c in zip(sums, counts, strict=True)
         ]
+        block_cos = []
+        cos = np.einsum("faj,fj->fa", v, normal) / norms
+        for i in range(0, n, block_frames):
+            sl = slice(i, i + block_frames)
+            count = np.histogram(z[sl, a], edges)[0]
+            weighted = np.histogram(z[sl, a], edges, weights=cos[sl])[0]
+            block_cos.append(
+                np.divide(weighted, count, out=np.full(len(count), np.nan), where=count > 0)
+            )
+        sem = np.std(block_cos, axis=0, ddof=1) / np.sqrt(len(block_cos))
+        result["orientation_block_sem"] = [float(v) if np.isfinite(v) else None for v in sem]
         if np.allclose(normal, [0, 0, 1]):
             result["orientation_cos_z"] = result["orientation_cos_normal"]
     if rdf_edges_nm is not None:
         r = _bins(rdf_edges_nm, 0.5 / np.linalg.norm(np.linalg.inv(box), axis=1).max())
         if r[0] != 0:
             raise ValueError("RDF must start at zero")
-        hist = np.zeros(len(r) - 1)
-        for frame, cell in zip(x, box, strict=True):
+        histograms = np.zeros((n // block_frames, len(r) - 1))
+        for i, (frame, cell) in enumerate(zip(x, box, strict=True)):
             for atom in carbon:
                 distances = np.linalg.norm(_vectors(frame[nitrogen] - frame[atom], cell), axis=1)
-                hist += np.histogram(distances, r)[0]
+                histograms[i // block_frames] += np.histogram(distances, r)[0]
+        hist = histograms.sum(axis=0)
+        denom = (
+            4
+            * np.pi
+            / 3
+            * np.diff(r**3)
+            * len(carbon)
+            * len(nitrogen)
+            * (1 / volume).reshape(-1, block_frames).sum(axis=1)[:, None]
+        )
+        coordination = histograms.cumsum(axis=1) / (block_frames * len(carbon))
         ideal = 4 * np.pi / 3 * np.diff(r**3) * len(carbon) * len(nitrogen) * np.sum(1 / volume)
         result["CN"] = dict(
             edges_nm=r.tolist(),
             rdf=(hist / ideal).tolist(),
+            rdf_block_sem=(
+                (histograms / denom).std(axis=0, ddof=1) / np.sqrt(len(histograms))
+            ).tolist(),
+            coordination_block_sem=(
+                coordination.std(axis=0, ddof=1) / np.sqrt(len(histograms))
+            ).tolist(),
             coordination=(hist.cumsum() / (n * len(carbon))).tolist(),
             normalization="all pairs, full cell ideal gas, no slab/exclusion correction",
         )
@@ -470,6 +517,18 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         )
     if not paths or stride < 1:
         raise ValueError("require trajectories and positive stride")
+    if "aimd" in options:
+        from chem_compute_md.trajectory_sources import aimd_frames
+
+        if (
+            len(paths) != 1
+            or options.pop("detail", "full") != "full"
+            or options.pop("resume_state", None)
+        ):
+            raise ValueError("one full AIMD file per replica required")
+        return aimd_frames(
+            paths[0], options.pop("aimd"), discard_ps, stride, seed, options, analyze_frames
+        )
     top = md.load_topology(str(topology))
     from chem_compute_md.trajectory_stream import blocks
 

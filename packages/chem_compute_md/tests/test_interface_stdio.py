@@ -102,6 +102,37 @@ def test_router(tmp_path):
             assert resumed["replicas"][0]["new_frames"] == 1
             assert resumed["replicas"][1]["new_frames"] == 0
             assert resumed["ensemble"] == response.structuredContent["result"]["ensemble"]
+            single = {k: v for k, v in density.items() if k != "replicas"}
+            online = await stream(
+                single
+                | dict(
+                    paths=paths[2:], growing=True, rdf_edges_nm=[0, 0.3, 0.5], orientation=[[1, 2]]
+                )
+            )
+            assert online["pending_bytes"] == 0
+            assert online["CN"]["coordination"] == [1, 1]
+            colvar = tmp_path / "COLVAR"
+            colvar.write_text("#! FIELDS time d metad.rbias\n0 .5 1\n1 1.5 3\n")
+            bias = await session.call_tool(
+                "chem_compute_call_tool",
+                dict(
+                    server="md-analysis",
+                    tool="md_analysis_bias",
+                    arguments=dict(
+                        edges=[0, 1, 2],
+                        temperature_k=300,
+                        colvar=dict(
+                            path=str(colvar),
+                            cv="d",
+                            cv_unit="nm",
+                            time_unit="ps",
+                            energy_unit="kJ/mol",
+                            bias="metad.rbias",
+                        ),
+                    ),
+                ),
+            )
+            assert bias.structuredContent["result"]["pmf_kj_mol"] == pytest.approx([2, 0])
             return schema.structuredContent, response.structuredContent
 
     schema, reply = asyncio.run(invoke())

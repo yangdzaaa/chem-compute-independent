@@ -956,7 +956,23 @@ Codex 将已准备输入作为 `materials` 列表交给同一入口。例如根�
 
 提交结果不明确时使用 `chem_compute_project_reconcile` 只读核查队列和提交锁，不要盲目重投。`chem_compute_project_cancel` 只取消记录中的本人作业，要求有效的 cancel 范围，并在远端核对用户和完整工作目录；返回 cancel_requested 后仍需读状态确认终态。旧的 submit-only 许可不会自动扩大范围。
 
-`chem_compute_project_recover` 用原始哈希核对输入，在新的任务目录创建恢复副本；需要新任务名和新的远端目录。它不自动上传或提交，不改变科学参数或资源。缺少原始文件或文件改变时阻断，应先取回原始输入；不能用输出文件或未经核查的检查点替代。
+`chem_compute_project_recover` 默认按原始哈希恢复输入。VASP 末态续算可以在同一次调用中从已回收或同集群的 `CONTCAR` 创建新任务，并显式调整弛豫参数。父任务和资源保持不变，恢复不提交作业。
+
+下面的值仅演示一次明确指定参数的调用。实际使用时换成自己的项目路径、任务 ID、参数和理由。
+
+```json
+{
+  "project_root": "/path/to/project",
+  "task_id": "relax_01",
+  "new_task_id": "relax_02",
+  "recovery_mode": "final_geometry",
+  "incar_overrides": {"IBRION": 2, "NSW": 90},
+  "parameter_reasons": {"IBRION": "本轮选用共轭梯度", "NSW": "本轮预算为最多 90 个离子步"},
+  "execute": true
+}
+```
+
+可仅修改一个标签。启用覆盖时，结果须显式包含 `IBRION` 1、2 或 3 和正整数 `NSW`。省略整个 `incar_overrides` 即沿用原设置。远端执行需父作业已确认终止。预览使用 `execute=false`，远端预览只规划路径和请求参数。执行后在 `recovery_report` 查看参数前后值、理由、父输入、末态和子输入的 SHA-256 及回读状态。后续可从子任务的 `lineage.recovery_report` 取回。输入已准备不代表计算已启动或收敛。
 
 
 ### 已有轨迹的归一化 RDF

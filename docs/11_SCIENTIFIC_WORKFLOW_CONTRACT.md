@@ -9,8 +9,35 @@ Scientific workflows may be redesigned systemically. This document defines how r
 Call `chem_compute_campaign_plan_followups` with `task.task_id`, a passing
 `task.gate.status` without warnings, `task.task_family` and `task.handoff`.
 Read `required_followups[0]` on success or `caveats` on BLOCK. This operation
-uses inline data only. Source references are caller supplied and no jobs run.
+can also read expressly supplied local output files. Source references are caller supplied and no jobs run.
 See the executable [request examples](../packages/chem_compute_core/tests/test_campaign_handoffs.py).
+
+* Use `periodic_review` with an OUTCAR summary, static assessment, static family
+  response or project free-energy receipt as the handoff. Preserve the outer
+  decision. A historical sigma-zero energy alone cannot establish a free energy
+  or bind a frame. For closed kinetics pass the original free-energy response
+  directly to `task.handoff.free_energy` with `task.task_family=microkinetics`.
+* For an open surface step replace `forward_barrier_ev` with `neb` containing the
+  full `vasp_neb_qualify_barrier` report under `report`, endpoint names `initial`
+  and `final`, `method_version`, `reference_state` and `tolerance_ev`. Only a
+  reviewed harmonic barrier between two equally occupied surface states is
+  eligible. The caller supplies the standard state. The prediction carries
+  electronic and thermal terms separately and has no constant-potential claim.
+* For multiple requests use `task.task_family=bridge_batch` and `task.items`
+  containing the complete tasks with unique IDs and individual gates.
+  Read `rows`, then resend the items with `task.detail_ids` for selected details.
+  Correct failed inputs and repeat. Only small successful inline results are
+  cached in the same server process (2048 entries, 32 KiB each).
+  Set `task.refresh=true` for full recomputation.
+* For matched costs use `chem_compute_campaign_evidence_matrix` once. Set
+  `paired` to the ML `aligned` object including its export digest and add
+  `from_tasks=true` alongside the digest. Supply `tasks` with matching origin
+  fields, arm, hardware, system ID, attempt, task record and scheduler receipt.
+  Include analysis receipts when available. Set `efficiency.closed=true` only
+  for a complete window. In `efficiency.workflows` supply id, stages (system
+  IDs) and currency. A null upper bound leaves the final cost or duration
+  unknown. The lower bound counts observed charges or elapsed span.
+  See [receipt and replay examples](../packages/chem_compute_core/tests/test_bridge_replay.py).
 
 * For `md_interface`, give trajectory and topology references (`source`, `topology`),
   `length_unit` (nm or angstrom), three PBC flags in `pbc`, `center` and `neighbors`

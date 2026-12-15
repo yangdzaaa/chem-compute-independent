@@ -329,7 +329,8 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                     "workdir": {"type": "string"},
                     "task_family": {"type": "string"},
                     "mode": {"type": "string"},
-                    "expected_frequency_modes": {"type": "integer", "minimum": 1},
+                    "expected_frequency_modes": {"type": "integer", "minimum": 1,
+                        "description": "For dimer, check vib/ against CONTCAR and require one imaginary mode."},
                     "temperature_k": {"type": "number", "exclusiveMinimum": 0},
                     "series_directories": {
                         "type": "array", "minItems": 1, "maxItems": 128, "uniqueItems": True,
@@ -342,7 +343,7 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                     },
                     "free_energy": {
                         "type": "object",
-                        "description": "Adsorption replay at selected point. Each states role needs structure_sha256 and expected_mode_count for its vib/OUTCAR. Supply temperature_k, reference_ref, reference_adjustment_ev_per_molecule and che (convention, potential_v, potential_reference_v, ph, ph_reference, electrons_consumed and protons_consumed per molecule).",
+                        "description": "Selected point replay. Each states role needs structure_sha256 and expected_mode_count for vib/OUTCAR. Supply temperature_k and reference_ref. For surfaces add reference_adjustment_ev_per_bulk_cell. For adsorption add reference_adjustment_ev_per_molecule and che (convention, potential_v, potential_reference_v, ph, ph_reference, electrons_consumed and protons_consumed per molecule).",
                     },
                     "modeling_request": {
                         "type": "object",

@@ -37,21 +37,50 @@ def _identity(contents: Any) -> Any:
             for name, raw in contents.items()}
 
 
-def _verified(path: Any, expected: Any, *, code: Any) -> Any:
+def geometry_recovery_report(arguments, parent_hashes, source_hash, identity, changes, *, readback):
+    reasons = arguments.get("parameter_reasons") or {}
+    return {
+        "parent_task_id": arguments["task_id"],
+        "source_contcar_sha256": source_hash,
+        "parent_sha256": parent_hashes,
+        "child_sha256": {name: entry["sha256"] for name, entry in identity.items()},
+        "incar_changes": {
+            key: {**change, "reason": reasons.get(key)} for key, change in changes.items()
+        },
+        "geometry_checked": True,
+        "readback_verified": readback,
+        "submission_performed": False,
+    }
+
+
+def _stamp(path: Path) -> tuple[int, ...]:
+    if any(parent.is_symlink() for parent in path.parents):
+        raise ValueError("output_symlink_forbidden")
+    stat = path.lstat()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def _verified(path: Path, expected: Any, stamps: dict, *, code: str) -> bytes:
+    before = _stamp(path)
     raw = _read(path)
-    if hashlib.sha256(raw).hexdigest() != expected.get("sha256") or (
+    if _stamp(path) != before or hashlib.sha256(raw).hexdigest() != expected.get("sha256") or (
         expected.get("bytes") is not None and len(raw) != expected["bytes"]
     ):
         raise ValueError(code)
+    stamps[path] = (before, code)
     return raw
 
 
-def _unchanged_parent(source: Any, parent: Any, input_identity: Any, output_name: Any, output_identity: Any) -> None:
+def _unchanged_parent(source: Any, parent: Any, input_identity: Any, output_name: Any, output_identity: Any, stamps: dict) -> None:
     current = latest_task(source) or {}
     if (_calculation_id(current) != _calculation_id(parent)
         or current.get("input_identity") != input_identity
         or current.get("output_identity", {}).get(output_name) != output_identity):
         raise ValueError("recovery_parent_identity_changed")
+    # Only reuse the bytes verified during this invocation. A new call always hashes again.
+    for path, (before, code) in stamps.items():
+        if _stamp(path) != before:
+            raise ValueError(code)
 
 
 def recover_final_geometry(runtime: Any, arguments: dict[str, Any], source: Any, record: Any, engine: Any) -> Any:
@@ -98,13 +127,14 @@ def recover_final_geometry(runtime: Any, arguments: dict[str, Any], source: Any,
     scratch_root.mkdir(exist_ok=True)
     with project_file_lock(project_files_lock(source)):
         originals = {}
+        stamps = {}
         for name, expected in original_identity.items():
             if Path(name).name != name:
                 raise ValueError("native_recovery_input_basename_required")
-            originals[name] = _verified(parent / name, expected, code="recovery_original_input_identity_changed")
+            originals[name] = _verified(parent / name, expected, stamps, code="recovery_original_input_identity_changed")
         if sum(map(len, originals.values())) > 256_000_000:
             raise ValueError("recovery_input_copy_budget_exceeded")
-        output = _verified(parent / output_name, output_identity, code="recovery_output_identity_changed")
+        output = _verified(parent / output_name, output_identity, stamps, code="recovery_output_identity_changed")
         with tempfile.TemporaryDirectory(prefix="geometry-", dir=scratch_root) as temporary:
             selected = Path(temporary) / output_name
             write_new_bytes(selected, output)
@@ -116,6 +146,10 @@ def recover_final_geometry(runtime: Any, arguments: dict[str, Any], source: Any,
                          input_paths=[str(child / item) for item in contents])
         if engine.engine_id == "vasp":
             next_args["source_directory"] = str(child)
+        changes = {}
+        if "incar_overrides" in arguments:
+            contents, changes = engine.adjust_recovery_inputs(contents, arguments)
+            next_args["task_family"] = "relax"
         checks = engine.check(contents, next_args)
         if checks.get("blockers"):
             return {**checks, "status": "blocked", "can_submit": False, "task_id": new_id}
@@ -126,13 +160,21 @@ def recover_final_geometry(runtime: Any, arguments: dict[str, Any], source: Any,
             "parent_input_identity": original_identity,
             "source_artifact": {"name": output_name, "relative_path": str((parent / output_name).relative_to(project)),
                                 **output_identity}, "child_input_identity": identity}
-        _unchanged_parent(source, record, original_identity, output_name, output_identity)
-        for item, expected in original_identity.items():
-            _verified(parent / item, expected, code="recovery_original_input_identity_changed")
-        _verified(parent / output_name, output_identity, code="recovery_output_identity_changed")
+        report = None
+        if engine.engine_id == "vasp":
+            report = geometry_recovery_report(
+                arguments, {k: v["sha256"] for k, v in original_identity.items()},
+                output_identity["sha256"], identity, changes, readback=False,
+            )
+            report["verified_parent_inputs"] = sorted(original_identity)
+            report["task_family_check"] = checks.get("task_family_check")
+            report["configuration_blockers"] = checks.get("configuration_blockers", [])
+            lineage["recovery_report"] = report
+        _unchanged_parent(source, record, original_identity, output_name, output_identity, stamps)
         if arguments.get("execute") is not True:
             return {"status": "planned", "task_id": new_id, "new_workdir": str(child),
                     "new_remote_workdir": remote, "input_identity": identity, "lineage": lineage,
+                    **({"recovery_report": report} if report else {}),
                     "can_submit": False, "submission_performed": False}
         child.parent.mkdir(parents=True, exist_ok=True)
         if child.exists():
@@ -158,13 +200,13 @@ def recover_final_geometry(runtime: Any, arguments: dict[str, Any], source: Any,
     prepared = runtime.prepare(next_args, {item: child / item for item in contents}, engine.check)
     if prepared.get("status") != "prepared":
         return {**prepared, "task_id": new_id, "lineage": lineage}
+    if report:
+        report["readback_verified"] = True
+        prepared["recovery_report"] = report
     prepared["lineage"] = lineage
     prepared["preparation_plan"]["lineage"] = lineage
     with project_file_lock(project_files_lock(source)):
-        _unchanged_parent(source, record, original_identity, output_name, output_identity)
-        for item, expected in original_identity.items():
-            _verified(parent / item, expected, code="recovery_original_input_identity_changed")
-        _verified(parent / output_name, output_identity, code="recovery_output_identity_changed")
+        _unchanged_parent(source, record, original_identity, output_name, output_identity, stamps)
         reference = save_task_event(next_args, action="prepare", result=prepared, expected_record={})
     saved = read_task_record(reference, next_args)
     result = {**prepared, "task_id": new_id, "calculation_id": _calculation_id(saved),

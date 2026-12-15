@@ -1,0 +1,149 @@
+"""Verified append replay. File changes require a full prefix hash, not a sample."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+
+from chem_compute_core.molecular_analysis import identity
+
+from .project_field_store import ProjectFieldStore
+
+
+def stamp(stream):
+    s = os.fstat(stream.fileno())
+    return [s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns]
+
+
+def snapshot(files, cache, reader, version, spec, refresh):
+    path = spec["path"]
+    key = identity(
+        [version, path, spec["engine"], spec["level"], spec.get("segment_index"), "poll.v2"]
+    )
+    target = cache / (key + ".json")
+    old = {}
+    mode = "refresh" if refresh else "cold"
+    if not refresh:
+        try:
+            entry = json.loads(target.read_bytes())
+            if entry["key"] != key or identity(entry["payload"]) != entry["checksum"]:
+                raise ValueError("checksum")
+            old = entry["payload"]
+        except FileNotFoundError:
+            pass
+        except (ValueError, KeyError, TypeError, RecursionError):
+            mode = "damaged_cache"
+    with files.open_binary(path) as stream:
+        before = stamp(stream)
+        size = before[2]
+        io = dict(read_bytes=0, parsed_bytes=0, final_review_bytes=0)
+        if before == old.get("stamp"):
+            state = old["state"]
+            row = old["row"]
+            mode = "unchanged"
+        else:
+            h = hashlib.sha256()
+            state = {}
+            previous = old.get("stamp")
+            if previous:
+                if previous[:2] != before[:2]:
+                    mode = "replacement"
+                elif previous[2] > size:
+                    mode = "truncated"
+                else:
+                    remaining = previous[2]
+                    while remaining:
+                        block = stream.read(min(remaining, 1024 * 1024))
+                        if not block:
+                            raise ValueError("source_changed_during_analysis_read")
+                        h.update(block)
+                        remaining -= len(block)
+                        io["read_bytes"] += len(block)
+                    if h.hexdigest() == old["row"]["sha256"]:
+                        state = old["state"]
+                        mode = "append"
+                    else:
+                        mode = "prefix_changed"
+                        h = hashlib.sha256()
+                        stream.seek(0)
+            pending = bytes.fromhex(state.pop("partial", ""))
+            while stream.tell() < size:
+                block = stream.read(min(size - stream.tell(), 262144))
+                if not block:
+                    raise ValueError("source_changed_during_analysis_read")
+                h.update(block)
+                io["read_bytes"] += len(block)
+                data = pending + block
+                cut = data.rfind(b"\n") + 1
+                pending = data[cut:]
+                if len(pending) > 4194304:
+                    raise ValueError("oversized_unterminated_line")
+                if cut:
+                    state = reader(path, data[:cut], progress_state=state)
+                    io["parsed_bytes"] += cut
+            state["partial"] = pending.hex()
+            p = state.get("progress", {"termination": "pending", "segment": 0})
+            row = dict(
+                sha256=h.hexdigest(),
+                bytes=size,
+                reader=version,
+                progress=p,
+                status="blocked",
+                partial_bytes=len(pending),
+                scientifically_qualified=False,
+            )
+            selected = spec.get("segment_index")
+            try:
+                if selected is not None and (
+                    type(selected) is not int or not 0 <= selected <= p["segment"]
+                ):
+                    raise ValueError("segment_index_out_of_range")
+                if Path(path).suffix.lower() in {".hess", ".fchk", ".fch"}:
+                    raise ValueError("text_output_required")
+                stop = size
+                if selected is None or selected == p["segment"]:
+                    if pending.strip():
+                        raise ValueError("partial_line_pending")
+                    if p["termination"] != "normal":
+                        raise ValueError(p.get("reason", "normal_termination_pending"))
+                    stream.seek(state.get("start", 0))
+                    selected = None
+                else:
+                    row["progress_scope"] = "latest_segment_only"
+                    starts = state["starts"]
+                    stream.seek(starts[selected])
+                    stop = starts[selected + 1]
+                window = [stream.tell(), stop]
+                if state.get("review_window") == window:
+                    result = state["review"]
+                    io["review_reused"] = True
+                else:
+                    raw = stream.read(stop - stream.tell())
+                    io["read_bytes"] += len(raw)
+                    io["final_review_bytes"] = len(raw)
+                    result = reader(path, raw, summary_level=spec["level"])
+                    result["segment"] = p["segment"] if selected is None else selected
+                    state.update(review_window=window, review=result)
+                row.update(result, status="available")
+            except (ValueError, IndexError, OverflowError) as exc:
+                row["reason"] = str(exc)
+        with files.open_binary(path) as current:
+            if stamp(stream) != before or stamp(current) != before:
+                raise ValueError("source_changed_during_analysis_read")
+    if mode != "unchanged":
+        payload = dict(stamp=before, state=state, row=row)
+        ProjectFieldStore._write_cache(
+            target, dict(key=key, payload=payload, checksum=identity(payload))
+        )
+    prior = old.get("row", {}).get("progress", {})
+    p = row["progress"]
+    delta = {}
+    if mode in ("append", "unchanged") and prior.get("segment") == p["segment"]:
+        for field in ("energy_count", "frequency_count", "scan_energy_count"):
+            if field in p:
+                delta[field] = p[field] - prior.get(field, 0)
+        if prior.get("energy_trend_hartree") and p.get("energy_trend_hartree"):
+            delta["energy_hartree"] = (
+                p["energy_trend_hartree"][-1] - prior["energy_trend_hartree"][-1]
+            )
+    return dict(row, io=dict(io, mode=mode), delta=delta, parser_reused=mode == "unchanged")

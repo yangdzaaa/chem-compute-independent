@@ -1,11 +1,10 @@
 """Concurrent independent output snapshots. Changed bytes always invalidate a summary."""
 
-import json
 from concurrent.futures import ThreadPoolExecutor
 
 from chem_compute_core.molecular_analysis import identity
 
-from chem_compute_ops.project_field_store import ProjectFieldStore
+from chem_compute_ops.molecular_polling import snapshot
 
 
 def summaries(service, request):
@@ -27,25 +26,21 @@ def summaries(service, request):
                 for key in ("path", "level", "engine", "segment_index", "candidate_id")
                 if key in spec
             }
-            engine, path = spec["engine"], spec["path"]
+            engine = spec["engine"]
             version, reader = service.readers[engine]
-            raw, digest = service._source(path)
-            row.update(sha256=digest, bytes=len(raw), reader=version)
-            key = identity([version, engine, digest, spec.get("segment_index"), spec["level"]])
-            target = cache / (key + ".json")
-            reused = target.exists()
-            if reused:
-                result = json.loads(target.read_text())
-            else:
-                result = reader(
-                    path, raw, segment_index=spec.get("segment_index"), summary_level=spec["level"]
+            result = snapshot(service.files, cache, reader, version, spec, p.get("refresh", False))
+            if (
+                result["status"] == "available"
+                and "candidate_id" in spec
+                and (
+                    not spec["candidate_id"]
+                    or spec["candidate_id"] != result.get("echoed_candidate_id")
                 )
-                ProjectFieldStore._write_cache(target, result)
-            if "candidate_id" in spec and (
-                not spec["candidate_id"] or spec["candidate_id"] != result.get("echoed_candidate_id")
             ):
                 raise ValueError("candidate_title_missing_or_mismatched")
-            row.update(result, parser_reused=reused, status="available")
+            if p.get("detail") == "compact":
+                result.pop("printed_electronic", None)
+            row.update(result)
         except (OSError, KeyError, ValueError, TypeError, IndexError, OverflowError) as exc:
             row.update(status="blocked", reason=str(exc))
         return row
@@ -59,7 +54,10 @@ def summaries(service, request):
         "rows": rows,
         "unique_count": len(unique),
         "analysis_id": identity(
-            [{k: v for k, v in row.items() if k != "parser_reused"} for row in rows]
+            [
+                {k: v for k, v in row.items() if k not in ("parser_reused", "io", "delta")}
+                for row in rows
+            ]
         ),
         "scientifically_qualified": False,
     }

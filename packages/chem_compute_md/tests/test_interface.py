@@ -25,6 +25,8 @@ def test_boundary():
     assert result["C"]["block_sem_mol_L"] == [0, 0]
     assert result["orientation_cos_z"] == [1, None]
     assert result["CN"]["coordination"] == [1, 1]
+    assert result["CN"]["coordination_block_sem"] == [0, 0]
+    assert result["orientation_block_sem"] == [0, None]
     assert result["CN"]["rdf"][0] == pytest.approx(8 / (4 * np.pi * 0.25**3 / 3))
     assert result["mobile_msd_nm2"] == pytest.approx([0, 0.01, 0.04, 0.09])
     assert result["C"]["continuous_survival"] == [1] * 4

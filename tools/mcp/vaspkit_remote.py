@@ -12,7 +12,13 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from chem_compute_vasp.daily_science import _read_single_vasp, compare_geometry_text, incar_values
+from chem_compute_vasp.daily_science import (
+    _read_single_vasp,
+    adjust_relaxation_incar,
+    compare_geometry_text,
+    incar_values,
+    relaxation_overrides,
+)
 from chem_compute_vasp.force_metrics import poscar_mask_text
 from chem_compute_vasp.structure_tail import is_ionic_velocity_block
 from chem_compute_vasp.vaspkit_runtime import (
@@ -271,12 +277,16 @@ def recovery_script(source, arguments, record, *, old, new):
         "family": family,
         "mapping": mapping,
         "parent_hashes": input_hashes,
+        "contcar_hash": ((record.get("output_identity") or {}).get("CONTCAR") or {})
+        .get("sha256", "").removeprefix("sha256:"),
+        "incar_overrides": relaxation_overrides(arguments),
     }
     helpers = remote_python_functions(
         _read_single_vasp,
         poscar_mask_text,
         compare_geometry_text,
         incar_values,
+        adjust_relaxation_incar,
         structure.invert_3x3,
         structure.cart_to_frac,
         structure.frac_to_cart,
@@ -445,9 +455,17 @@ def recover_on_cluster(config):
             if potcar_path.exists() or potcar_path.is_symlink() else None
         )
         parent_data = dict(contents, POSCAR=original, POTCAR=potcar)
+        hashes = {name: hashlib.sha256(data).hexdigest()
+                  for name, data in parent_data.items() if data is not None}
+        source_hash = hashlib.sha256(geometry).hexdigest()
+        if config.get("contcar_hash") and source_hash != config["contcar_hash"]:
+            raise ValueError("remote_recovery_parent_output_changed:CONTCAR")
         for name, digest in config["parent_hashes"].items():
-            if not parent_data[name] or hashlib.sha256(parent_data[name]).hexdigest() != digest:
+            if hashes.get(name) != digest:
                 raise ValueError("remote_recovery_parent_input_changed:" + name)
+        contents["INCAR"], changes = adjust_relaxation_incar(
+            contents["INCAR"], config.get("incar_overrides", {})
+        )
         settings = incar_values(contents["INCAR"].decode("utf-8"))
         if settings.get("ISTART", "0") != "0" or settings.get("ICHARG", "2") != "2":
             raise ValueError("geometry_restart_requires_explicit_fresh_electronic_start")
@@ -480,7 +498,8 @@ def recover_on_cluster(config):
         return {
             "status": "prepared", "readback_verified": True,
             "geometry": check, "input_identity": identity,
-            "source_contcar_sha256": hashlib.sha256(geometry).hexdigest(),
+            "source_contcar_sha256": source_hash,
+            "parent_sha256": hashes, "incar_changes": changes,
             "selective_dynamics_policy": constraint, "potcar": potential,
         }
     except ImportError:
