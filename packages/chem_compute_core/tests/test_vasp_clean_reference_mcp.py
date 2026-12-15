@@ -88,7 +88,10 @@ def test_clean_reference_closure(tmp_path, count):
         del params["clean_reference"]
         assert call("acceptance")["details"]["observable_values"] == pytest.approx([row["frozen_value"]] * 3)
         params["clean_reference"] = "relaxed"
-        if count:
+        if count == 0:
+            args["free_energy"] = dict(temperature_k=300, reference_ref="fixture:bulk",
+                                       reference_adjustment_ev_per_bulk_cell=.01, states={})
+        else:
             args["free_energy"] = dict(
                 temperature_k=300, reference_ref="fixture:standard", reference_adjustment_ev_per_molecule=0.0,
                 che=dict(potential_v=.4, potential_reference_v=.1, ph=7, ph_reference=0,
@@ -96,22 +99,23 @@ def test_clean_reference_closure(tmp_path, count):
                          convention=dict(potential_scale="RHE", potential_reference_scale="RHE")),
                 states={},
             )
-            for point in plan["points"]:
-                if point["value"] != 400:
-                    continue
-                path = tmp_path / point["key"] / "vib"
-                path.mkdir()
-                (path / "OUTCAR").write_text(
-                    "Iteration 1( 1)\naborting loop because EDIFF is reached\n"
-                    "1 f = 3 THz 100 cm-1 12.4 meV\nGeneral timing and accounting informations\n"
-                )
-                args["free_energy"]["states"][point["role"]] = dict(
-                    structure_sha256=point["structure_sha256"], expected_mode_count=1
-                )
-            corrected = call("acceptance")
-            assert corrected["status"] == "ok", corrected
-            thermal = corrected["free_energy"]
-            f = thermal["states"]["reference"]["frequency_correction_ev"]
+        for point in plan["points"]:
+            if point["value"] != 400:
+                continue
+            path = tmp_path / point["key"] / "vib"
+            path.mkdir()
+            (path / "OUTCAR").write_text(
+                "Iteration 1( 1)\naborting loop because EDIFF is reached\n"
+                "1 f = 3 THz 100 cm-1 12.4 meV\nGeneral timing and accounting informations\n"
+            )
+            args["free_energy"]["states"][point["role"]] = dict(
+                structure_sha256=point["structure_sha256"], expected_mode_count=1
+            )
+        corrected = call("acceptance")
+        assert corrected["status"] == "ok", corrected
+        thermal = corrected["free_energy"]
+        f = thermal["states"]["reference"]["frequency_correction_ev"]
+        if count:
             assert thermal["relaxed_ev_per_molecule"] == pytest.approx(-1 + .4 / count - f + .3)
             assert thermal["deformation_free_energy_ev"] == pytest.approx(.4)
             assert thermal["closure_error_ev"] == pytest.approx(0)
@@ -119,7 +123,9 @@ def test_clean_reference_closure(tmp_path, count):
             failed = call("acceptance")
             assert failed["status"] == "needs_attention"
             assert "free_energy" not in failed
-            del args["free_energy"]
+        else:
+            assert thermal["selected_ev_per_angstrom2"] == pytest.approx(.04 - (f + .02) / 40)
+        del args["free_energy"]
         args["axis_checks"] = {"vacuum": {"values": [12, 15, 18], "tolerance": .0001}}
         missing = call("acceptance")
         assert missing["status"] == "needs_attention"
