@@ -13,6 +13,7 @@ from chem_compute_ml.grouped_regression import Column, _Record
 
 
 class MatrixLabel(_Record):
+    material_class: str | None = None
     sample_id: str
     source_sha256: str = Field(pattern="^[a-fA-F0-9]{64}$")
     label: float
@@ -72,7 +73,8 @@ class MatrixRegression(_Record):
     target: Column
     seed: int
     trees: int = 64
-    folds: int
+    folds: int | None = None
+    leave_out_by: Literal["element", "material_class"] | None = None
     coverage: float | None = None
 
 
@@ -339,7 +341,7 @@ def convert(raw):
         label = labels[key]
         if label.source_sha256.lower() != src["source_sha256"].lower():
             raise ValueError(f"label_source_mismatch:{key}")
-        rows.append(dict(**label.model_dump(exclude={"source_sha256"}), values=values))
+        rows.append(dict(**label.model_dump(), values=values))
     return dict(
         request.model_dump(exclude={"feature_matrix", "labels", "operation"}),
         operation="grouped_regression_v1",

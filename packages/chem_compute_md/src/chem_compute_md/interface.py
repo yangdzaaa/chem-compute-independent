@@ -156,6 +156,17 @@ def analyze_frames(
         _molecules(molecules, x, box, unfolded, stride) if molecules else ([], unfolded[::stride])
     )
     disp, unfolded = disp[::stride], unfolded[::stride]
+    hlag = (hbonds or {}).get("dynamics_max_lag_frames")
+    if hlag is not None:
+        if (
+            type(hlag) is not int
+            or not 1 <= hlag < n
+            or n * len(hbonds["triples"]) * (hlag + 1) > 100_000_000
+        ):
+            raise ValueError(
+                "require a positive hydrogen bond lag below saved frame count and at most 100 million origin comparisons"
+            )
+        ht, hbox, hx = t, box, x
     t, box, x = t[::stride], box[::stride], x[::stride]
     n = len(t)
     if block_frames < 1 or n < 2 * block_frames or n % block_frames:
@@ -287,22 +298,43 @@ def analyze_frames(
         import networkx as nx
 
         contacts = {}
+        if hlag is None:
+            hx, hbox = x, box
+        else:
+            from chem_compute_md.hbond_dynamics import dynamics
+
+            result["hydrogen_dynamics"] = dict(
+                lag_ps=(ht[: hlag + 1] - ht[0]).tolist(),
+                saved_frame_interval_ps=float((ht[-1] - ht[0]) / (len(ht) - 1)),
+                frames=len(ht),
+                definition="All post-discard saved frames before stride. Conditional on an occupied origin with observed endpoint. Continuous requires all intervening frames; intermittent permits rebindings. Residence uses first occupied to first absent time for complete events only. Censored events excluded; short events may be unresolved.",
+            )
         result["hydrogen_bonds"] = []
         for donor, h, acceptor in map(indices, hbonds["triples"]):
-            dh = _vectors(x[:, donor] - x[:, h], box)
-            ah = _vectors(x[:, acceptor] - x[:, h], box)
+            dh = _vectors(hx[:, donor] - hx[:, h], hbox)
+            ah = _vectors(hx[:, acceptor] - hx[:, h], hbox)
             scale = np.linalg.norm(dh, axis=1) * np.linalg.norm(ah, axis=1)
             if np.any(scale == 0):
                 raise ValueError("zero bond length")
             cosine = (dh * ah).sum(axis=1) / scale
             present = (cosine <= np.cos(np.deg2rad(hbonds["min_angle_deg"]))) & (
-                np.linalg.norm(_vectors(x[:, donor] - x[:, acceptor], box), axis=1)
+                np.linalg.norm(_vectors(hx[:, donor] - hx[:, acceptor], hbox), axis=1)
                 <= hbonds["max_da_nm"]
             )
             edge = tuple(sorted((donor, acceptor)))
+            details = {}
+            if hlag is not None:
+                details["dynamics"] = dynamics(present, ht, hlag)
+                present = present[::stride]
             contacts[edge] = contacts.get(edge, False) | present
             result["hydrogen_bonds"].append(
-                dict(donor=donor, hydrogen=h, acceptor=acceptor, occupancy=float(present.mean()))
+                dict(
+                    donor=donor,
+                    hydrogen=h,
+                    acceptor=acceptor,
+                    occupancy=float(present.mean()),
+                    **details,
+                )
             )
         largest = []
         edge_counts = []
@@ -367,7 +399,13 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                 frame["concentration_replica_sem_mol_L"] = {
                     key: value["replica_sem_mol_L"] for key, value in ensemble.items()
                 }
+        extra = {}
+        if "hydrogen_dynamics" in runs[0]:
+            from chem_compute_md.hbond_dynamics import combine
+
+            extra["hydrogen_dynamics"] = combine(runs)
         return dict(
+            **extra,
             replicas=runs,
             ensemble=ensemble,
             edges_nm=runs[0]["edges_nm"],
