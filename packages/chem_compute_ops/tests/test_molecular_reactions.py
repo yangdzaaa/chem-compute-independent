@@ -126,9 +126,27 @@ def test_molecular_batch(application, engine):
     result = service.execute(args)["result"]
     assert result["status"] == "complete", result["conformers"]
     assert result["parse_count"] == 6
-    if engine == "gaussian":
-        import copy
+    import copy
 
+    model = copy.deepcopy(args["parameters"])
+    model["reactions"].append(
+        dict(label="reverse", reactants={"product": 1}, products={"reactant": 1})
+    )
+    case = dict(
+        id="one",
+        engine=engine,
+        parameters=model,
+        independent_sigma_kj_mol=dict(reactant=3, product=4),
+        cycles=[dict(terms={"transfer": 1, "reverse": 1})],
+    )
+    report = service.execute(
+        dict(operation="reaction_free_energies", parameters=dict(cases=[case]))
+    )["result"]["runs"][0]
+    assert report["closures"][0]["residual_kj_mol"] == pytest.approx(0)
+    assert report["reactions"][0]["species_sigma_kj_mol"] == 5
+    assert result["ensembles"]["reactant"]["relative_partition"] == pytest.approx(4)
+    assert result["ensembles"]["reactant"]["missing_weight_upper"] == 0
+    if engine == "gaussian":
         layered = copy.deepcopy(args)
         model = "oniom(HF/def2-SVP:UFF)"
         layered["parameters"].update(energy_scope="oniom", layer_model=model)
@@ -268,6 +286,12 @@ def test_solution_ensemble_reduction(application, engine):
     assert service.execute(args)["result"]["reactions"][0][
         "reduction_potential_v"
     ] == pytest.approx(0.3)
+    reduced = p["species"]["reactant-reduced"]
+    reduced["conformers"].append({"path": "missing.out", "degeneracy": 2, "lower_bound_kj_mol": 0})
+    result = service.execute(args)["result"]
+    assert result["ensembles"]["reactant-reduced"]["missing_weight_upper"] == pytest.approx(2 / 3)
+    assert result["reactions"][0]["status"] == "partial"
+    reduced["conformers"].pop()
     ref = dict(
         label="synthetic",
         source="analytic fixture",

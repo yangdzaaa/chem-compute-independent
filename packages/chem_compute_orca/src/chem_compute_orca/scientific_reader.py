@@ -75,7 +75,8 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
     if irc_role:
         from .irc import endpoint_record
 
-        return {**endpoint_record(segment, irc_role), "segment": source}
+        return {**endpoint_record(segment, irc_role), "segment": source,
+                "s2": printed_electronic(segment).get("s2")}
     read = _cclib(segment)
     if read["status"] != "ok":
         raise ValueError("orca_scientific_data_unavailable:" + str(read.get("reason")))

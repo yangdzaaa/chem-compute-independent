@@ -114,6 +114,9 @@ class ProjectAnalysisService:
 
             return self._finish(request, summaries(self,request))
         if operation == "reaction_free_energies":
+            if "cases" in request["parameters"]:
+                from chem_compute_core.molecular_cycles import evaluate
+                return self._finish(request,evaluate(request["parameters"],self._source,self.readers))
             from chem_compute_core.molecular_reactions import reaction_batch
 
             engine = request["engine"]
@@ -398,8 +401,14 @@ class ProjectAnalysisService:
                 stable_material(source_descriptor), backend])
             cached = cache_root / (cache_key + ".json")
             if cached.is_file():
-                saved = json.loads(cached.read_text())
-                if all(self.files.get(item["path"], content=False).get("hash") == item["sha256"] for item in saved.get("artifacts", [])):
+                try:
+                    entry = json.loads(cached.read_text())
+                    saved=entry["outcome"]
+                    valid=(entry["checksum"]==molecular.identity([cache_key,saved]) and all(
+                        self.files.get(item["path"],content=False).get("hash")==item["sha256"] for item in saved.get("artifacts",[])))
+                except (OSError,ValueError,KeyError,TypeError):
+                    valid=False
+                if valid:
                     response = self._finish(request, {**saved, "analysis_reused": True})
                     return {**response, "analysis_reused": True}
             outcome = multiwfn_backend.run({**request, "operation": request.get("native_operation", "run"),
@@ -423,7 +432,7 @@ class ProjectAnalysisService:
             if outcome["status"] != "blocked":
                 from chem_compute_ops.project_field_store import ProjectFieldStore
 
-                ProjectFieldStore._write_cache(cached, outcome)
+                ProjectFieldStore._write_cache(cached, {"outcome":outcome,"checksum":molecular.identity([cache_key,outcome])})
                 outcome["analysis_reused"] = False
             return self._finish(request, outcome) if outcome["status"] != "blocked" else outcome
 
@@ -479,7 +488,7 @@ class ProjectAnalysisService:
             book = openpyxl.Workbook()
             sheet = book.active
             sheet.title = "Scientific data"
-            if document.get("schema_version") in ("molecular.crosscheck.v1","molecular.spectra.v1","molecular.native.v1","molecular.reaction.v1","molecular.summary.v1") or "channels" in document or "excited_states" in document or ("points" in document and "processing_id" in document):
+            if document.get("schema_version") in ("molecular.cycles.v1","molecular.crosscheck.v1","molecular.spectra.v1","molecular.native.v1","molecular.reaction.v1","molecular.summary.v1") or "channels" in document or "excited_states" in document or ("points" in document and "processing_id" in document):
                 from chem_compute_ops.molecular_export import molecular_sheets
 
                 molecular_sheets(book,document)

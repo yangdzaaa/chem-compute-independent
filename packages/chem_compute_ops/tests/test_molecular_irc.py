@@ -90,6 +90,10 @@ def test_path(application, engine):
     result = service.execute(args)["result"]
     assert result["status"] == "matched" and result["assignment"]["forward"] == "product"
     assert not result["scientifically_qualified"]
+    args["parameters"]["spin_tolerance"] = 0.05
+    assert service.execute(args)["result"]["status"] == "blocked"
+    args["parameters"].pop("spin_tolerance")
+
     joined = request(engine)
     boundary = "--Link1--\n" if engine == "gaussian" else "JOB NUMBER 2\n"
     (root / "both.out").write_text(

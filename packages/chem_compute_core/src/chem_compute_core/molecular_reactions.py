@@ -13,7 +13,7 @@ from scipy.special import logsumexp
 
 from .molecular_analysis import finite, identity
 from .molecular_fragments import Energy, analyze_fragments
-from .molecular_irc import _rmsd, assess_paths
+from .molecular_irc import _rmsd, assess_paths, check_spin
 from .molecular_thermochemistry import EH, entropy_floor, relative_exchange, reservoir_exchange
 
 KJ = EH * Avogadro / 1000
@@ -111,6 +111,20 @@ def _ensemble(rows, rt):
     minimum = min(r["g_hartree"] for r in valid)
     weights = np.array([math.log(r["degeneracy"]) - (r["g_hartree"] - minimum) / rt for r in valid])
     logz = float(logsumexp(weights))
+    missing = [r for r in rows if r["status"] != "used"]
+    bias = population = None
+    if all(
+        finite(r.get("lower_bound_kj_mol")) and type(r["degeneracy"]) is int and r["degeneracy"] > 0
+        for r in missing
+    ):
+        upper = float(
+            logsumexp(
+                [logz]
+                + [math.log(r["degeneracy"]) - r["lower_bound_kj_mol"] / (rt * KJ) for r in missing]
+            )
+        )
+        bias = (upper - logz) * rt * KJ
+        population = -math.expm1(logz - upper)
     for row, w in zip(valid, weights, strict=True):
         row["weight"] = math.exp(float(w) - logz)
     return {
@@ -118,6 +132,10 @@ def _ensemble(rows, rt):
         "used": len(valid),
         "requested": len(rows),
         "g_hartree": minimum - rt * logz,
+        "relative_partition": math.exp(logz),
+        "minimum_hartree": minimum,
+        "missing_weight_upper": population,
+        "free_energy_bias_upper_kj_mol": bias,
     }
 
 
@@ -299,6 +317,7 @@ def reaction_batch(engine, version, p, source, reader):
     species = p["species"]
     for name, spec in species.items():
         rows = []
+        geometries = []
         for i, conf in enumerate(spec["conformers"]):
             row = dict(
                 species=name,
@@ -306,12 +325,55 @@ def reaction_batch(engine, version, p, source, reader):
                 status="blocked",
                 path=conf.get("path"),
                 degeneracy=conf.get("degeneracy"),
+                lower_bound_kj_mol=conf.get("lower_bound_kj_mol"),
             )
             rows.append(row)
             try:
                 if type(row["degeneracy"]) is not int or row["degeneracy"] < 1:
                     raise ValueError("positive_integer_degeneracy_required")
                 record = read(conf, "stationary")
+                row["spin_check"] = check_spin(record, p.get("spin_tolerance"))
+                if "smiles" in spec:
+                    from ase.data import chemical_symbols
+
+                    from .molecular_candidates import candidates
+
+                    z, positions = record["frames"][-1]
+                    xyz = (
+                        "\n".join(
+                            [
+                                str(len(z)),
+                                "",
+                                *(
+                                    f"{chemical_symbols[n]} {x} {y} {v}"
+                                    for n, (x, y, v) in zip(z, positions, strict=True)
+                                ),
+                            ]
+                        )
+                        + "\n"
+                    )
+                    (checked,) = candidates(
+                        xyz.encode(),
+                        dict(
+                            smiles=spec["smiles"],
+                            charge=spec["charge"],
+                            multiplicity=spec["multiplicity"],
+                            rmsd_angstrom=spec["rmsd_angstrom"],
+                            atom_maps=[conf.get("atom_map", list(range(len(z))))],
+                        ),
+                    )
+                    row.update(
+                        smiles=checked["smiles"],
+                        atom_map=checked["atom_map"],
+                        optimized_id=checked["candidate_id"],
+                    )
+                    ordered = [positions[j] for j in checked["atom_map"]]
+                    record["frames"][-1] = (checked["atomnos"], ordered)
+                    if any(
+                        _rmsd(checked["atomnos"], other, ordered) < spec["rmsd_angstrom"]
+                        for other in geometries
+                    ):
+                        raise ValueError("duplicate_optimized_geometry")
                 row["energy_scope"] = record.get("energy_scope", "molecular")
                 if row["energy_scope"] == "oniom":
                     row["layer_model"] = record["layer_model"]
@@ -374,6 +436,8 @@ def reaction_batch(engine, version, p, source, reader):
                         ):
                             raise ValueError("ts_irc_origin_mismatch")
                 seen.add(key)
+                if "smiles" in spec:
+                    geometries.append(ordered)
                 row["status"] = "used"
             except ERRORS as exc:
                 row["reason"] = str(exc)

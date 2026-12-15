@@ -31,6 +31,41 @@ def molecular_sheets(book, document):
                     cell.number_format = "0.00000000"
         sheet.auto_filter.ref = sheet.dimensions
 
+    if document.get("schema_version") == "molecular.cycles.v1":
+        runs = document["runs"]
+        table("Conditions", ["id", "engine", "status", "reason", "conditions", "analysis_id"], runs)
+        table(
+            "Cycles",
+            [
+                "id",
+                "label",
+                "status",
+                "reason",
+                "stoichiometry",
+                "cycle_energy_kj_mol",
+                "species_sigma_kj_mol",
+                "pka",
+                "species_sigma_pka",
+                "reduction_potential_v",
+                "species_sigma_v",
+                "reference",
+                "reference_label",
+                "reference_value",
+                "analysis_ids",
+            ],
+            ({"id": run["id"], **r} for run in runs for r in run.get("reactions", [])),
+        )
+        table(
+            "Closure",
+            ["id", "terms", "residual_kj_mol"],
+            ({"id": run["id"], **r} for run in runs for r in run.get("closures", [])),
+        )
+        table(
+            "Comparisons",
+            ["left", "right", "status", "reason", "right_minus_left_kj_mol"],
+            document["comparisons"],
+        )
+        return
     if document.get("schema_version") == "molecular.crosscheck.v1":
         rows = document["rows"]
         table(
@@ -115,6 +150,10 @@ def molecular_sheets(book, document):
                     "shielding_ppm",
                     "reference_ppm",
                     "g_iso",
+                    "native_links",
+                    "g_principal",
+                    "direction",
+                    "g_effective",
                     "microwave_ghz",
                     "model",
                 ],
@@ -358,7 +397,17 @@ def molecular_sheets(book, document):
     )
     table(
         "Ensembles",
-        ["species", "status", "used", "requested", "g_hartree"],
+        [
+            "species",
+            "status",
+            "used",
+            "requested",
+            "g_hartree",
+            "minimum_hartree",
+            "relative_partition",
+            "missing_weight_upper",
+            "free_energy_bias_upper_kj_mol",
+        ],
         ({"species": key, **row} for key, row in document["ensembles"].items()),
     )
     rows = document["conformers"]
@@ -379,6 +428,11 @@ def molecular_sheets(book, document):
             "qh_shift_hartree",
             "bsse_hartree",
             "imaginary_cm1",
+            "spin_check",
+            "lower_bound_kj_mol",
+            "smiles",
+            "atom_map",
+            "optimized_id",
             "energy_scope",
             "layer_model",
             "single_point",
