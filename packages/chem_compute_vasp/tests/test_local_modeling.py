@@ -401,6 +401,8 @@ def test_mcp021_classifies_fcc_hcp_hollows_and_enumerates_azimuths() -> None:
     )
     candidates = enumerate_adsorbate_candidates(angle_request)
     assert len(candidates) == 4
+    assert candidates[0].metadata["enumeration"]["visited"] == 4
+    assert candidates[0].metadata["enumeration"]["unsampled"] == 0
     assert {candidate.metadata["azimuth_angle_deg"] for candidate in candidates} == {
         0.0,
         90.0,

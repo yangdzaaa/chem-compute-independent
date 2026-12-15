@@ -249,7 +249,28 @@ def _screen(invocation: Any, invoke: Any, model: Any, *, manifest: Any=None, sou
     compositions = {tuple(sorted(entry.structure.species)) for entry in checked.source_manifest.candidates}
     if len(compositions) != 1:
         raise ValueError("adsorption_comparison_group_composition_mismatch")
+    reviews = {}
+    policy = invocation.arguments["execution"].get("adsorption_scientific_policy") or {}
+    if relax and policy.get("adsorbate_indices"):
+        from chem_compute_vasp.adsorption_policy import assess_adsorption_policy
+
+        parent = policy.get("parent_structure_path")
+        parent_poscar = Path(parent).read_bytes().decode() if parent else None
+        for candidate in preview["selected_candidates"]:
+            review = assess_adsorption_policy(candidate["poscar_preview"], policy, parent_poscar=parent_poscar)
+            if len(policy["adsorbate_indices"]) > 1 and not (
+                policy.get("bond_radius_scale") and policy.get("bond_pairs")
+            ):
+                review["blockers"].append("target_graph_evidence_required")
+                review["status"] = "BLOCK"
+            elif len(policy["adsorbate_indices"]) > 1 and {
+                tuple(sorted(pair)) for pair in policy["bond_pairs"]
+            } != {tuple(pair) for pair in review["bond_graph"]}:
+                review["blockers"].append("target_connectivity_changed")
+                review["status"] = "BLOCK"
+            reviews[candidate["candidate_id"]] = review
     return {"model_id": model["id"], "model_configuration": spec,
+            "endpoint_reviews": reviews,
             "input_checkpoints": [ref.model_dump(mode="json") for ref in _input_refs(invocation)],
             "model_provenance": result.get("model_provenance"), "preview": preview}
 
@@ -335,6 +356,14 @@ def _advance(invocation: Any, invoke: Any) -> Any:
             for candidate in record["preview"]["selected_candidates"]:
                 suffix = hashlib.sha256(candidate["candidate_id"].encode()).hexdigest()[:12]
                 candidate_id = candidate["candidate_id"][:95] + f"-{suffix}-relax-{index:02}"
+                review = record.get("endpoint_reviews", {}).get(candidate["candidate_id"])
+                if review and review["status"] != "PASS":
+                    lineage.append({"candidate_id":candidate_id+"-review",
+                                    "source_candidate_id":candidate["candidate_id"],
+                                    "relaxation_record":ref, "excluded_from_target":True,
+                                    "optimized_structure_sha256":candidate["structure_sha256"],
+                                    "review":review})
+                    continue
                 entries.append(CandidateManifestEntry(candidate_id=candidate_id,
                     source_ref="campaign:adsorption-relaxed/candidate:" + candidate_id,
                     geometry_group=args["group"]["comparison_group"], structure_sha256=candidate["structure_sha256"],
@@ -342,6 +371,8 @@ def _advance(invocation: Any, invoke: Any) -> Any:
                 lineage.append({"candidate_id": candidate_id, "source_candidate_id": candidate["candidate_id"],
                                 "relaxation_model": record["model_id"], "relaxation_record": ref,
                                 "optimized_structure_sha256": candidate["structure_sha256"]})
+        if len(entries) < 2:
+            raise ValueError("adsorption_fewer_than_two_eligible_relaxed_endpoints_review_originals")
         if len(entries) > 128:
             raise ValueError("adsorption_relaxed_manifest_exceeds_128_candidates")
         manifest = CandidateStructureManifest.issue(manifest_id="adsorption-relaxed-candidates",

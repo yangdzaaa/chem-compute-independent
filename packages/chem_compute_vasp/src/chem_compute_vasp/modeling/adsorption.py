@@ -34,6 +34,7 @@ class AdsorbateModelingRequest(ModelingRequestBase):
     surface_supercell: tuple[int, int, int] = (1, 1, 1)
     coverage_fractions: tuple[float, ...] = (1.0,)
     max_configurations: int = Field(default=128, ge=1, le=10000)
+    retain_equivalent_seeds: bool = False
     min_interatomic_distance_angstrom: float = Field(default=0.7, gt=0, le=3)
 
     @field_validator("coverage_fractions")
@@ -280,8 +281,10 @@ def enumerate_adsorbate_candidates(
         adsorbate_structure.cart_coords,
     )
     candidates: list[LocalModelCandidate] = []
+    possible = 0
     for coverage_fraction in expanded.coverage_fractions:
         target = round(coverage_fraction * len(sites))
+        possible += math.comb(len(sites), target) * (len(expanded.azimuth_angles_deg) if target else 1)
         if target and len(expanded.azimuth_angles_deg) > expanded.max_configurations:
             raise ValueError("max_configurations must allow at least one candidate per azimuth angle")
         configurations = (
@@ -383,11 +386,15 @@ def enumerate_adsorbate_candidates(
             [candidate.structure for candidate in angle_candidates]
         )
         unique_structure_ids.update(snapshot.structure_id for snapshot in unique_snapshots)
-    return tuple(
-        candidate
-        for candidate in candidates
-        if candidate.structure.structure_id in unique_structure_ids
-    )
+    retained = [candidate for candidate in candidates if expanded.retain_equivalent_seeds
+                or candidate.structure.structure_id in unique_structure_ids]
+    accounting = {"site_count_after_symmetry":len(sites),"possible_site_orientations":possible,
+                  "visited":len(candidates),"unsampled":possible-len(candidates),
+                  "budget_limited":possible>len(candidates),
+                  "equivalent_seeds_omitted":len(candidates)-len(retained),
+                  "post_fit_equivalence":"not_evaluated"}
+    return tuple(candidate.model_copy(update={"metadata":{**candidate.metadata,"enumeration":accounting}})
+                 for candidate in retained)
 
 
 def _validate_adsorbate_collisions(

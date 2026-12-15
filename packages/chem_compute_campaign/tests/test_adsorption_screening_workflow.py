@@ -206,6 +206,32 @@ def test_changed_teacher_template_blocks_before_prepare(tmp_path, monkeypatch):
     assert "chem_compute_project_prepare" not in calls
 
 
+def test_missing_endpoint_contact_is_retained_but_not_handed_to_prepare(tmp_path, monkeypatch):
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "evidence"))
+    inputs = workflow_inputs(tmp_path)
+    inputs["execution"]["adsorption_scientific_policy"].update(
+        adsorbate_indices=[1], slab_indices=[0], anchor_indices=[1],
+        allowed_anchor_elements=["O"], contact={"max_distance_angstrom":1.5},
+    )
+
+    def invoke(tool, args):
+        if tool == "chem_compute_project_structure_screen":
+            return fake_scoring(args)
+        if tool == "chem_compute_call_tool":
+            return mlip_compare_model_agreement(args["arguments"])
+        pytest.fail("altered endpoint reached project preparation")
+
+    result = orchestrate_autonomous_research(AutonomousResearchRequest(
+        research_question="Check target", available_resources={"project_root":str(tmp_path)},
+        execute_requested=True, recipe_id=RECIPE_ID, recipe_inputs=inputs), invoke,
+        recipe_registry=default_workflow_recipe_registry())
+    assert result.status=="blocked"
+    assert result.stage_receipts[-1].stage_id == "relaxed-manifest", result
+    evidence=json.loads(next((tmp_path/"evidence").rglob("relax-00.json")).read_text())
+    assert len(evidence["preview"]["selected_candidates"])==2
+    assert all(r["status"]=="BLOCK" for r in evidence["endpoint_reviews"].values())
+
+
 def test_model_failure_blocks_its_group_before_prepare_or_submit(tmp_path, monkeypatch):
     monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "evidence"))
     inputs = workflow_inputs(tmp_path)
