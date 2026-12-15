@@ -11,6 +11,7 @@ from typing import Any
 from chem_compute_core.file_output import write_new_text
 from chem_compute_core.log_stream import scan_text_log
 
+from chem_compute_gaussian.electronic_summary import ElectronicSummary
 from chem_compute_gaussian.family_evidence import (
     FamilyEvidenceScanner,
     extract_family_evidence,
@@ -378,6 +379,7 @@ class GaussianLogScanner:
         self.parsed = _parse_gaussian_segment("", source=self.source)
         self.metadata = GaussianMetadataScanner()
         self.family = FamilyEvidenceScanner()
+        self.electronic = ElectronicSummary()
         self.geometry = GaussianGeometryScanner(start_line=self.boundary.start_line)
 
     def _archive(self, *, end_line: int) -> None:
@@ -424,6 +426,7 @@ class GaussianLogScanner:
                 block = []
                 self._archive(end_line=self.boundary.line_number - 1)
                 self._start_line = self.boundary.start_line
+            self.electronic.consume(line)
             block.append(line)
         self._consume_part("".join(block))
 
@@ -479,6 +482,7 @@ class GaussianLogScanner:
         current = dict(self.parsed)
         current.update(self.metadata.result())
         current["family_evidence"] = self.family.result()
+        current["printed_electronic"] = self.electronic.result()
         current["geometry_convergence"] = self.geometry.result()
         if current["normal_termination"] and not current["error_termination"]:
             current.update(failure_class="none", error_markers=[])

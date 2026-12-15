@@ -6,7 +6,7 @@ from openpyxl.styles import Font, PatternFill
 from openpyxl.utils import get_column_letter
 
 
-def reaction_sheets(book, document):
+def molecular_sheets(book, document):
     def table(name, columns, rows):
         sheet = book.create_sheet(name)
         sheet.append(columns)
@@ -31,6 +31,111 @@ def reaction_sheets(book, document):
                     cell.number_format = "0.00000000"
         sheet.auto_filter.ref = sheet.dimensions
 
+    if "points" in document and "processing_id" in document:
+        table("Spectrum", ["x", "y"], document["points"])
+        table("Sticks", ["index", "x", "weight", "frequency_cm1", "energy_ev"], document["sticks"])
+        table(
+            "Processing",
+            ["key", "value"],
+            (
+                {"key": k, "value": document[k]}
+                for k in (
+                    "x_unit",
+                    "y_unit",
+                    "fwhm_unit",
+                    "parameters",
+                    "processing_id",
+                    "analysis_id",
+                )
+                if k in document
+            ),
+        )
+        return
+    if document.get("schema_version") == "molecular.summary.v1":
+        table(
+            "Outputs",
+            [
+                "engine",
+                "path",
+                "candidate_id",
+                "segment",
+                "level",
+                "energy_hartree",
+                "status",
+                "reason",
+                "sha256",
+                "reader",
+            ],
+            document["rows"],
+        )
+        pairs = []
+        for row in document["rows"]:
+            data = row.get("printed_electronic", {})
+            for method, records in [
+                ("Mayer", data.get("mayer", {}).get("pairs", [])),
+                ("Wiberg", data.get("wiberg", [])),
+                ("NPA", data.get("npa", [])),
+            ]:
+                pairs.extend({"path": row["path"], "method": method, **value} for value in records)
+        if pairs:
+            table(
+                "Population",
+                ["path", "method", "atoms", "order", "atom_index", "element", "charge_e"],
+                pairs,
+            )
+        book.active = book["Outputs"]
+        return
+    if "channels" in document:
+        table(
+            "Orbitals",
+            ["spin", "index", "energy_ev", "occupation", "occupied", "analysis_id"],
+            (
+                dict(
+                    **orbital,
+                    energy_ev=orbital["energy"],
+                    spin=channel["spin"],
+                    analysis_id=document["analysis_id"],
+                )
+                for channel in document["channels"]
+                for orbital in channel.get("orbitals", [])
+            ),
+        )
+        return
+    if "excited_states" in document:
+        if document["excited_states"]:
+            table(
+                "Excitations",
+                ["root", "energy_cm1", "energy_ev", "wavelength_nm", "etoscs", "etsyms"],
+                document["excited_states"],
+            )
+        if document.get("chemical_shifts"):
+            table(
+                "NMR",
+                ["atom_index", "element", "reference_ppm", "shielding_ppm", "shift_ppm"],
+                document["chemical_shifts"],
+            )
+        modes = document.get("vibrations", {})
+        if modes.get("vibfreqs"):
+            table(
+                "Modes",
+                ["index", "frequency_cm1", "ir_km_mol", "raman_A4_amu"],
+                (
+                    {
+                        "index": i,
+                        "frequency_cm1": value,
+                        **{
+                            label: modes[field][i]
+                            for field, label in [
+                                ("vibirs", "ir_km_mol"),
+                                ("vibramans", "raman_A4_amu"),
+                            ]
+                            if i < len(modes.get(field, []))
+                        },
+                    }
+                    for i, value in enumerate(modes["vibfreqs"])
+                ),
+            )
+        return
     table(
         "Reactions",
         [

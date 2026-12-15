@@ -69,6 +69,24 @@ NMR 和 TDDFT 分别检查屏蔽张量和激发能数量，缺失时查看 cclib
 的片段和，已有 ghost 能量时只作交叉核对。ORCA 仅核对独立复合物单点总能，
 ghost 项须显式给出。组分身份为调用者声明，能量均为电子能。
 
+### 从构象到输出归集
+
+`conformer_inputs` 读取 `source_path` 的单帧或多帧 XYZ / extxyz。
+可先用 `structure_conformer_search` 选择 RDKit 种子，再通过
+`gaussian_prepare_conformers` 的 xTB/CREST 结果取得 candidates.extxyz。
+指定 `output_stem`、`engine` 和 `parameters` 中的 `smiles`、`charge`、
+`multiplicity`、`rmsd_angstrom`。Gaussian 另传 route、memory、nprocshared，
+ORCA 另传 keywords、maxcore_mb、nprocs。保持 RDKit 加氢后的原子顺序。
+核对三维立体化学，固定原子对应去重，保留原始帧号、候选 ID 和文件摘要。
+几何去重次数不能直接作为热力学简并度。
+
+`output_summaries` 使用 `parameters.sources` 数组。每项填写 engine、path、level，
+可选 segment_index 和 candidate_id。Gaussian 的 SCF、MP2、CCSD、CCSD(T)、
+ONIOM、CP 分别取对应输出字段。ORCA 的 FINAL 仅取唯一单点总能，选择
+MP2、RI-MP2、CCSD(T)、DLPNO-CCSD(T) 或 DLPNO-CCSD(T1) 还要匹配回显。
+workers 可取 1 至 4。相同内容与解析参数复用缓存，文件改变后重新解析。
+失败项保留原因，修复后重跑原请求即可。通过 export_data 导出 XLSX 时保留各项来源。
+
 ### 构象与反应自由能
 
 在 `visualization_molecular_analysis` 指定 `operation="reaction_free_energies"`，
@@ -98,6 +116,10 @@ ghost 项须显式给出。组分身份为调用者声明，能量均为电子�
 `partial` 仅表示可用子集估算。缺少 TS 证据时保留可算的反应自由能，势垒留空。
 使用 `export_data`、`format="xlsx"` 并传入返回的 result 作为 document，
 可导出反应、系综、构象、条件、路径和片段数据。所有反应与势垒数值以 kJ/mol 计。
+
+在 reactions 中也可用 label 和 exchange 指定参比反应，initial、final、
+reference_initial、reference_final 均填写已定义的物种名。其余电子、质子和
+pH 参数与 tables 一致。使用同批溶剂及 1M 目标标准态，计算四个系综的相对值。
 
 | 操作 | 语义 |
 |---|---|

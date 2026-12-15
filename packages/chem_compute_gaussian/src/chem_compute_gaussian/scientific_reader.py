@@ -11,10 +11,10 @@ from chem_compute_core.molecular_analysis import scientific_json
 
 from chem_compute_gaussian.toolkit import parse_gaussian_text
 
-VERSION = "gaussian.scientific-reader.v2"
+VERSION = "gaussian.scientific-reader.v3"
 
 
-def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, irc_role=None, fragment_energy=False) -> dict[str, Any]:
+def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, irc_role=None, fragment_energy=False,summary_level=None) -> dict[str, Any]:
     text = raw.decode("utf-8", errors="replace")
     if Path(path).suffix.lower() in {".fchk", ".fch"}:
         parser, segment, source = FChk, text, {"segment_index": 0, "format": "fchk"}
@@ -36,6 +36,22 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
         source = {**parsed["log_scope"], "segment_index": selected,
             "segment_count": len(starts), "start_line": starts[selected] + 1, "end_line": end}
         parser = Gaussian
+    if summary_level is not None:
+        if parser is not Gaussian or not parsed["normal_termination"] or parsed["error_termination"]:
+            raise ValueError("complete_gaussian_output_required")
+        family=parsed["family_evidence"]
+        electronic=parsed["printed_electronic"]
+        energies=electronic["correlated_total_hartree"]
+        if family.get("counterpoise_detected"):
+            energies={"CP":family.get("counterpoise_corrected_energy_hartree")} if family.get("bsse_energy_hartree") is not None else {}
+        elif "oniom_gridpoints" in family:
+            energies={"ONIOM":family.get("oniom_extrapolated_energy_hartree")} if family.get("oniom_layers_complete") else {}
+        else:
+            energies={**energies,"SCF":parsed.get("last_scf_energy_hartree")}
+        if energies.get(summary_level) is None:
+            raise ValueError("requested_gaussian_total_unavailable")
+        return {"energy_hartree":energies[summary_level],"segment":selected,"printed_electronic":electronic,
+                "optimization_converged":parsed["optimization_completed"],"imaginary_count":parsed["imaginary_frequency_count"]}
     if fragment_energy:
         if parser is not Gaussian or not parsed["normal_termination"] or parsed["error_termination"]:
             raise ValueError("gaussian_normal_counterpoise_output_required")
@@ -53,6 +69,7 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
         raise ValueError("gaussian_scientific_data_unavailable")
     values = scientific_json(data.getattributes(tolists=True))
     if parser is Gaussian:
+        values["printed_electronic"]=parsed["printed_electronic"]
         family = parsed["family_evidence"]
         if family.get("counterpoise_detected") or "oniom_gridpoints" in family:
             values["energy_scope"] = "fragment_or_layer"

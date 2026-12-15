@@ -180,7 +180,7 @@ def spectrum(document: dict[str, Any], *, kind: str, fwhm: float,
         "sticks": sticks, "omitted": omitted, "x_unit": x_unit, "y_unit": "relative" if normalize else unit,
         "fwhm_unit": "eV" if kind == "uv_vis" else "cm^-1", "normalization_divisor": divisor,
         "wavelength_view": "energy-domain ordinate evaluated at hc/lambda; no density Jacobian" if axis == "nm" else None,
-        "parameters": parameters, "processing_id": identity([VERSION, document["analysis_id"], parameters])}
+        "parameters": parameters, "analysis_id":document["analysis_id"], "processing_id": identity([VERSION, document["analysis_id"], parameters])}
 
 
 def vibration_frames(document: dict[str, Any], *, mode_index: int, amplitude_angstrom: float,
@@ -316,10 +316,10 @@ def tables(document: dict[str, Any], *, qh_cutoff_cm1: float | None = None,
         "electronic_energies_ev": {key: data[key] for key in ("scfenergies", "ccenergies", "mpenergies") if key in data},
         "scan": {key: data[key] for key in ("scannames", "scanparm", "scanenergies", "scancoords") if key in data},
         "atomic_properties": {key: data[key] for key in ("atomnos", "atomcharges", "atomspins", "moments", "nmrtensors", "nmrcouplingtensors") if key in data},
-        "excited_states": [{"index": i, "energy_cm1": energy, "energy_ev": energy * WAVENUMBER_EV,
+        "excited_states": [{"index": i, "root":i+1, "energy_cm1": energy, "energy_ev": energy * WAVENUMBER_EV,
             "wavelength_nm": EV_NM / (energy * WAVENUMBER_EV) if energy > 0 else None,
             **{key: data[key][i] for key in ("etoscs", "etsecs", "etsyms", "etdips", "etmagdips", "etrotats") if i < len(data.get(key, []))}}
-            for i, energy in enumerate(data.get("etenergies", []))],
+            for i, energy in enumerate(data.get("etenergies", [])) if finite(energy) and energy>0],
         "thermochemistry": thermal,
         "convergence": {key: data[key] for key in ("scfvalues", "scftargets", "geovalues", "geotargets", "optstatus", "optdone") if key in data},
         "vibrations": {key: data[key] for key in ("vibfreqs", "vibirs", "vibramans", "vibdisps", "vibrmasses", "vibfconsts") if key in data}}
