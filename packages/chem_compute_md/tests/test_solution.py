@@ -108,6 +108,23 @@ def test_native_packmol(tmp_path, monkeypatch):
     assert stats["frames"] == 6 and stats["lag_ps"][-1] == pytest.approx(0.01)
 
 
+def test_target_and_ionic_strength():
+    spec = dict(
+        box_nm=[3, 3, 3],
+        seed=2,
+        tolerance_angstrom=2,
+        components=[
+            dict(name="NA", target_mol_L=0.1, charge_e=1),
+            dict(name="CL", target_mol_L=0.1, charge_e=-1),
+        ],
+    )
+    plan = check(packmol=spec)["packing"]
+    assert plan["ionic_strength_mol_L"] == pytest.approx(2 / (27 * 0.602214076))
+    assert plan["counts"] == {"NA": 2, "CL": 2}
+    spec["components"][1]["target_mol_L"] = 0.001
+    assert check(packmol=spec)["status"] == "BLOCK"
+
+
 def test_packing():
     spec = dict(
         box_nm=[2, 2, 3],
