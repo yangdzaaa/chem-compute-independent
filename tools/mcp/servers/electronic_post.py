@@ -260,7 +260,17 @@ def electronic_run_tool(arguments: JsonDict) -> JsonDict:
     if key.lower() == "multiwfn" and "mulliken_fragments" in arguments:
         result["spin_population"] = {"status": "insufficient_evidence"}
         if result.get("status") == "completed" and arguments.get("stdin_text", "").split()[:3] == ["7", "5", "1"]:
-            result["spin_population"] = mulliken_spin(result.get("stdout", ""), arguments["mulliken_fragments"])
+            stdout = result.get("stdout", "")
+            # Large basis listings push the startup banner out of the transport tail.
+            # Require a count from the actual FCHK, never from the last printed row.
+            if args and not re.search(r"Atoms:\s*\d+", stdout):
+                source = Path(arguments["workdir"]) / args[0]
+                if source.suffix.lower() in {".fch", ".fchk"} and source.is_file():
+                    with source.open("rb") as stream:
+                        count = re.search(rb"(?m)^Number of atoms\s+I\s+(\d+)\s*$", stream.read(4096))
+                    if count:
+                        stdout = f"Atoms: {int(count[1])}\n" + stdout
+            result["spin_population"] = mulliken_spin(stdout, arguments["mulliken_fragments"])
     return result
 
 

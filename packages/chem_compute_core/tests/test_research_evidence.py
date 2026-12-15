@@ -14,7 +14,7 @@ def test_short_xvg(tmp_path):
     assert result["sampling_diagnostics"]["reason"] == "too_few_samples"
 
 
-def test_spin_cancellation():
+def test_spin_cancellation(tmp_path, monkeypatch):
     parse = load_mcp_module("servers.electronic_post").mulliken_spin
     text = """Atoms: 2
 Atom  Alpha pop.   Beta pop.    Spin pop.     Atomic charge
@@ -23,6 +23,21 @@ Atom  Alpha pop.   Beta pop.    Spin pop.     Atomic charge
  Total net charge: 0 Total spin electrons: 0"""
     assert parse(text, {"ligand": [2]})["fragments"]["ligand"] == -1
     assert parse(text[:-1], {})["status"] == "insufficient_evidence"
+    mod = load_mcp_module("servers.electronic_post")
+    monkeypatch.setattr(
+        mod, "run_process", lambda **kw: dict(status="completed", stdout=text.split("\n", 1)[1])
+    )
+    (tmp_path / "sample.fchk").write_text("Number of atoms  I  2\n")
+    result = mod.electronic_run_tool(
+        dict(
+            workdir=str(tmp_path),
+            tool_id="Multiwfn",
+            args=["sample.fchk"],
+            stdin_text="7\n5\n1\nn\n0\n0\nq\n",
+            mulliken_fragments={"ligand": [2]},
+        )
+    )
+    assert result["spin_population"]["fragments"]["ligand"] == -1
 
 
 def test_shared_vertical_reference():
