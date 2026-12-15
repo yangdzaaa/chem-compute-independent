@@ -341,7 +341,7 @@ def tools() -> list[ToolSpec]:
                                 "status",
                             ],
                         },
-                        "description": "One converged=true, status=ok or executed DFT energy per candidate. Use a common settings_hash in each group. Caller-supplied references only.",
+                        "description": "One converged=true, status=ok or executed DFT energy per candidate. Use a common settings_hash per group. Include metal, species_label and parent_id for parent-balanced descriptive errors. Caller-supplied references only.",
                     },
                     "height_tolerance_A": {"type": "number", "minimum": 0},
                     "force_floor_eV_A": {"type": "number", "minimum": 0},

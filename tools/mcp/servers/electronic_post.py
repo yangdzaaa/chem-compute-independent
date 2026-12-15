@@ -122,6 +122,57 @@ def dos_schema():
     )
 
 
+def analysis_schema():
+    sample = source_schema()
+    sample["properties"].update(
+        kind={
+            "type": "string",
+            "enum": ["bands", "optics", "gw", "wannier_eig"],
+            "description": "Default bands. XML for bands/optics, OUTCAR for GW and .eig for Wannier.",
+        },
+        response={
+            "type": "string",
+            "description": "Exact dielectricfunction comment for multiple spectra.",
+        },
+        polarization={
+            "type": "array",
+            "items": {"type": "number"},
+            "minItems": 3,
+            "maxItems": 3,
+            "description": "Required Cartesian direction for optics.",
+        },
+        kpath={
+            "type": "string",
+            "description": "Optional reciprocal line-mode KPOINTS text to verify against XML.",
+        },
+        projection=object_schema(
+            {"atom": {"type": "integer", "minimum": 1}, "orbital": {"type": "string"}},
+            ["atom", "orbital"],
+        ),
+        next=object_schema(
+            {
+                "target": {"type": "string", "enum": ["scf", "bands", "dos"]},
+                "mesh": {
+                    "type": "array",
+                    "items": {"type": "integer", "minimum": 1},
+                    "minItems": 3,
+                    "maxItems": 3,
+                },
+                "kpath": {"type": "string", "description": "Reciprocal line-mode KPOINTS text."},
+                "nedos": {"type": "integer", "minimum": 2},
+            },
+            ["target"],
+        ),
+    )
+    return object_schema(
+        {
+            "samples": {"type": "array", "minItems": 1, "maxItems": 16, "items": sample},
+            "detail": {"type": "boolean"},
+        },
+        ["samples"],
+    )
+
+
 def dataset_schema():
     window = {
         "type": "array",
@@ -146,7 +197,7 @@ def dataset_schema():
             "components": {
                 "type": "array",
                 "uniqueItems": True,
-                "items": {"type": "string", "enum": ["locpot", "bader", "ddec", "moments", "cohp"]},
+                "items": {"type": "string", "enum": ["locpot", "bader", "ddec", "moments", "cohp","coop","elf","chgdiff","occupied"]},
             },
             "windows": object_schema({"lower": window, "upper": window}, ["lower", "upper"]),
             "max_range_ev": {"type": "number", "minimum": 0},
@@ -283,6 +334,7 @@ def tools() -> list[ToolSpec]:
             description="Use parse_only with dos_batch for XML PDOS and moments. One-based atoms, E-E_F windows and symmetric near_fermi_ev radius. Optional dataset joins per-sample files. Supply lower/upper fractional c windows and max_range_ev for LOCPOT, evidence.structure for CSV and detail=true for full data.",
             input_schema=object_schema(
                 {
+                    "analysis_batch":analysis_schema(),
                     "dataset":dataset_schema(),
                     "dos_batch": dos_schema(),
                     "workdir": {"type": "string"},
@@ -598,6 +650,11 @@ def phonopy_run_and_parse(arguments: JsonDict) -> JsonDict:
 
 def sumo_band_dos_render(arguments: JsonDict) -> JsonDict:
     workdir = Path(str(arguments["workdir"])).resolve()
+    if "analysis_batch" in arguments:
+        from chem_compute_vasp.electronic_bands import batch
+        if not arguments.get("parse_only") or "dataset" in arguments or "dos_batch" in arguments:
+            return {"status":"blocked","reason":"exclusive_parse_only_required"}
+        return batch(workdir,arguments["analysis_batch"])
     if "dataset" in arguments and "dos_batch" not in arguments:
         return {"status": "blocked", "reason": "dos_batch_required"}
     if "dos_batch" in arguments:
@@ -927,8 +984,10 @@ def parse_wannier_summary(win: Path, wout: Path) -> JsonDict:
             num_wann = int(match.group(1))
     total_spread = None
     if wout.exists():
-        values = parse_floats(wout.read_text(encoding="utf-8", errors="replace"))
-        total_spread = values[-1] if values else None
+        text=wout.read_text(encoding="utf-8", errors="replace")
+        values=re.findall(r"(?im)^\s*(?:Total spread|Omega Total|Total Spread \(Ang\^2\))\s*[:=]?\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[EeDd][+-]?\d+)?)\s*$",text)
+        if values:
+            total_spread=float(values[-1].upper().replace("D","E"))
     return {
         "num_wann": num_wann,
         "total_spread": total_spread,

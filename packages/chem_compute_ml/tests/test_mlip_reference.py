@@ -4,6 +4,19 @@ import pytest
 from chem_compute_ml.mlip_comparison import mlip_compare_model_agreement
 
 
+def test_parent_balanced_dft_check():
+    args = inputs()
+    for i, row in enumerate(args["dft_rows"]):
+        row.update(metal="Si", species_label="bulk", parent_id=str(i // 2))
+    result = mlip_compare_model_agreement(args)["comparisons"][0]["dft_check"]
+    record = result["models"]["B"]["strata"][0]
+    assert record["parents"] == 2 and record["candidates"] == 3
+    assert record["parent_mean_absolute_error_ev"] == pytest.approx(1.5)
+    assert record["force_parents"] == 2
+    args["result_rows"][0]["dft_settings_hash"] = "mismatch"
+    assert mlip_compare_model_agreement(args)["status"] == "partial"
+
+
 def inputs():
     refs = []
     rows = []

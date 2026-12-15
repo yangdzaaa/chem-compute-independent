@@ -175,6 +175,9 @@ def sample_rows(root, sample, options):
                 "near_fermi_states": near,
                 "missing": missing,
             }
+            if options.get("occupied"):
+                lo, hi = options["window_ev"]
+                row["occupied_states"] = moments(x, y, [lo, 0])[0] if lo < 0 <= hi else None
             if options.get("curves"):
                 info["energy_ev"] = x.tolist()
                 row["density_states_per_ev"] = y.tolist()
@@ -484,6 +487,7 @@ def dos_batch(root: Path, options: dict, *, reuse=None) -> dict[str, Any]:
             else:
                 checked_path(root, sample)
                 recipe = {k: options[k] for k in ("window_ev", "near_fermi_ev", "selections")}
+                recipe["occupied"] = options.get("occupied", False)
                 before = cached_rows.cache_info().hits
                 info, records = json.loads(
                     cached_rows(

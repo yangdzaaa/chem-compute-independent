@@ -308,6 +308,50 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
     }
 
 
+def _parent_strata(refs, errors, force_errors):
+    from statistics import mean
+
+    groups = {}
+    missing = []
+    for key, ref in refs.items():
+        metal = ref.get("metal")
+        species = ref.get("species_label") or ref.get("adsorbate")
+        parent = ref.get("parent_id")
+        if not all(
+            isinstance(v, str) and v.strip().lower() not in ("", "unknown", "?", "n/a")
+            for v in (metal, species, parent)
+        ):
+            missing.append(key)
+            continue
+        groups.setdefault((metal, species), {}).setdefault(parent, []).append(key)
+    strata = []
+    for (metal, species), parents in sorted(groups.items()):
+        force = [
+            mean(force_errors[key] for key in ids if key in force_errors)
+            for ids in parents.values()
+            if any(key in force_errors for key in ids)
+        ]
+        strata.append(
+            dict(
+                metal=metal,
+                species=species,
+                parents=len(parents),
+                candidates=sum(map(len, parents.values())),
+                force_parents=len(force),
+                parent_mean_absolute_error_ev=mean(
+                    mean(errors[k] for k in ids) for ids in parents.values()
+                ),
+                parent_mean_vector_rmse_ev_per_angstrom=mean(force) if force else None,
+                status="descriptive" if len(parents) > 1 else "single_parent",
+            )
+        )
+    return dict(
+        strata=strata,
+        missing_stratum_ids=sorted(missing),
+        missing_force_ids=sorted(refs.keys() - force_errors.keys()),
+    )
+
+
 def _check_reference(comparison, candidates, rows, tolerance):
     import numpy as np
 
@@ -338,11 +382,17 @@ def _check_reference(comparison, candidates, rows, tolerance):
     for model, data in predictions.items():
         if data["missing_candidates"]:
             raise ValueError("incomplete_model_coverage")
-        errors = []
+        errors = {}
+        force_errors = {}
         squared = []
         covered = []
         for key, ref in refs.items():
             source = candidates[key][model]["source"]
+            if source.get("dft_settings_hash", settings) != settings:
+                raise ValueError("prediction_reference_settings_mismatch")
+            for field in ("metal", "species_label", "adsorbate", "parent_id"):
+                if field in source and field in ref and source[field] != ref[field]:
+                    raise ValueError("prediction_reference_mismatch:" + field)
             species = source.get("geometry", {}).get("species")
             if (
                 not candidates[key][model]["weight_ref"]
@@ -356,7 +406,7 @@ def _check_reference(comparison, candidates, rows, tolerance):
                     or source.get(field) != ref[field]
                 ):
                     raise ValueError("unmatched_" + field)
-            errors.append(abs(data["ranking"][key]["relative_energy_ev"] - relative[key]))
+            errors[key] = abs(data["ranking"][key]["relative_energy_ev"] - relative[key])
             if all(frame.get("forces_ev_per_angstrom") is not None for frame in (source, ref)):
                 vectors = []
                 for frame in (source, ref):
@@ -368,11 +418,14 @@ def _check_reference(comparison, candidates, rows, tolerance):
                     ):
                         raise ValueError("invalid_raw_force_vectors")
                     vectors.append(a)
-                squared.extend(np.sum((vectors[0] - vectors[1]) ** 2, axis=1))
+                residuals = np.sum((vectors[0] - vectors[1]) ** 2, axis=1)
+                squared.extend(residuals)
+                force_errors[key] = math.sqrt(float(np.mean(residuals)))
                 covered.append(key)
         kept = set(data["top_k_candidate_ids_including_boundary_ties"])
         models[model] = dict(
-            relative_mae_ev=sum(errors) / len(errors),
+            **_parent_strata(refs, errors, force_errors),
+            relative_mae_ev=sum(errors.values()) / len(errors),
             top_k_recall=len(best & kept) / len(best),
             missed_dft_top_k=sorted(best - kept),
             force_candidate_ids=sorted(covered),

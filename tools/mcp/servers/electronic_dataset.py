@@ -11,6 +11,9 @@ from urllib.parse import quote
 from chem_compute_vasp.electronic_descriptors import dos_batch, field_observation
 
 FILES = {
+    "coop": ["COOPCAR.lobster", "ICOOPLIST.lobster", "lobsterout"],
+    "elf": ["ELFCAR"],
+    "chgdiff": ["CHGDIFF"],
     "bader": ["ACF.dat"],
     "ddec": ["DDEC6_even_tempered_net_atomic_charges.xyz"],
     "locpot": ["LOCPOT"],
@@ -140,7 +143,7 @@ def moments(path, source):
     return values
 
 
-def bond(directory, source, spec, sites):
+def bond(directory, source, spec, sites, kind="cohp"):
     import re
 
     import numpy as np
@@ -152,7 +155,7 @@ def bond(directory, source, spec, sites):
     if not quality["finished"] or not quality["spilling_by_occurrence_percent"]:
         raise ValueError("lobster_quality_missing")
     label = spec["bond_label"]
-    result = parse_lobster_cohp(directory, label)
+    result = parse_lobster_cohp(directory, label, kind)
     if result["spin_polarized"] != (source["method"]["ISPIN"] == 2):
         raise ValueError("bond_spin_mismatch")
     record = result["list_record"]
@@ -183,8 +186,8 @@ def bond(directory, source, spec, sites):
     values = {}
     for channel, data in result["channels"].items():
         spin = channel if result["spin_polarized"] else "unpolarized"
-        values["icohp." + spin] = data["list_value_raw"]
-        values["cohp_at_ef." + spin] = float(np.interp(0, energies, data["raw"]))
+        values["i" + kind + "." + spin] = data["list_value_raw"]
+        values[kind + "_at_ef." + spin] = float(np.interp(0, energies, data["raw"]))
     return values, {
         "label": label,
         "sites": matched,
@@ -192,9 +195,40 @@ def bond(directory, source, spec, sites):
         "length_angstrom": float(length),
         "translation": record["translation"],
         "spilling_percent": quality["spilling_by_occurrence_percent"],
-        "reference": "COHPCAR energy relative to LOBSTER Fermi",
+        "reference": "LOBSTER Fermi",
         "sign": "raw",
     }
+
+
+def site_grid(path, src, sites, component):
+    import numpy as np
+    from pymatgen.io.vasp.outputs import Chgcar, Elfcar
+    from scipy.ndimage import map_coordinates
+
+    obj = (Elfcar if component == "elf" else Chgcar).from_file(str(path))
+    if (
+        not sites
+        or [s.specie.symbol for s in obj.structure] != src["symbols"]
+        or not np.allclose(obj.structure.lattice.matrix, src["lattice_angstrom"], atol=1e-5, rtol=0)
+    ):
+        raise ValueError("grid_structure_mismatch")
+    match_positions(src, obj.structure.cart_coords)
+    if component == "elf" and set(obj.data) != {"total"}:
+        raise ValueError("scalar_elf_required")
+    data = obj.data["total"]
+    if not np.isfinite(data).all():
+        raise ValueError("nonfinite_grid")
+    meta = {"grid": list(data.shape), "sampling": "periodic trilinear site mean"}
+    if component == "chgdiff":
+        meta.update(integral_e=float(data.mean()), derivation_verified=False)
+        data = data / obj.structure.volume
+    samples = map_coordinates(
+        data, (np.asarray(src["fractional"]) * data.shape).T, order=1, mode="grid-wrap"
+    )
+    return {
+        site + "." + component: float(samples[np.array(ids) - 1].mean())
+        for site, ids in sites.items()
+    }, meta
 
 
 @lru_cache(maxsize=160)
@@ -204,8 +238,10 @@ def component_result(directory, component, digests, context):
     details = {}
     if component == "locpot":
         values, details["platforms"] = slab(path, src, spec)
-    elif component == "cohp":
-        values, details["bond"] = bond(directory, src, spec, sites)
+    elif component in ("cohp", "coop"):
+        values, details[component] = bond(directory, src, spec, sites, component)
+    elif component in ("elf", "chgdiff"):
+        values, details[component] = site_grid(path, src, sites, component)
     else:
         if not sites:
             raise ValueError("site_selection_required")
@@ -219,7 +255,11 @@ def component_result(directory, component, digests, context):
 
 def material_dataset(root, batch, config):
     reused = []
-    base = dos_batch(root, {**batch, "feature_matrix": True}, reuse=reused)
+    base = dos_batch(
+        root,
+        {**batch, "feature_matrix": True, "occupied": "occupied" in config["components"]},
+        reuse=reused,
+    )
     matrix = base["feature_matrix"]
     export = matrix["ml_export"]
     sources = {s["id"]: s for s in base["sources"]}
@@ -234,6 +274,10 @@ def material_dataset(root, batch, config):
     if "locpot" in components:
         for side in ("lower", "upper"):
             register("work_function." + side, "locpot", "eV")
+    if "occupied" in components:
+        for name in export["feature_columns"]:
+            if name.endswith(".states"):
+                register(name.removesuffix("states") + "occupied_states", "occupied", "states")
     for selection in batch["selections"]:
         if selection["orbital"] == "total":
             continue
@@ -246,6 +290,15 @@ def material_dataset(root, batch, config):
             register(prefix + "ddec_net", "ddec", "e")
         if "moments" in components:
             register(prefix + "moment", "moments", "mu_B")
+        if "elf" in components:
+            register(prefix + "elf", "elf", "dimensionless")
+        if "chgdiff" in components:
+            register(prefix + "chgdiff", "chgdiff", "e/angstrom^3")
+    if "coop" in components:
+        for spin in ("up", "down", "unpolarized"):
+            if any(spin in s["spin_channels"] for s in sources.values()):
+                register("coop_at_ef." + spin, "coop", "1/eV")
+                register("icoop." + spin, "coop", "dimensionless")
     if "cohp" in components:
         for spin in ("up", "down", "unpolarized"):
             if any(spin in s["spin_channels"] for s in sources.values()):
@@ -276,6 +329,21 @@ def material_dataset(root, batch, config):
         }
         for component in components:
             try:
+                if component == "occupied":
+                    for r in base["rows"]:
+                        if r["id"] != key or not r["spin"]:
+                            continue
+                        spin = r["spin"]
+                        if batch.get("matrix_spin") == "combined":
+                            if spin not in ("sum", "unpolarized"):
+                                continue
+                            spin = "combined"
+                        name = "dos." + ".".join(
+                            quote(v, safe="").replace(".", "%2E")
+                            for v in (r["site"], r["orbital"], spin, "occupied_states")
+                        )
+                        row[name] = r["occupied_states"]
+                    continue
                 if key not in sources:
                     raise ValueError("source_unavailable")
                 src = sources[key]
@@ -291,6 +359,7 @@ def material_dataset(root, batch, config):
                     "locpot": ("windows", "max_range_ev"),
                     "bader": ("valence_e",),
                     "cohp": ("bond_label",),
+                    "coop": ("bond_label",),
                 }.get(component, ())
                 params = config if component == "locpot" else spec
                 subset = {k: params[k] for k in inputs if k in params}
@@ -391,6 +460,8 @@ def material_dataset(root, batch, config):
             "moment": "signed collinear projection",
             "work_function": "scalar vacuum minus XML Fermi, fractional c windows",
             "icohp": "raw, negative bonding",
+            "icoop": "raw, positive bonding",
+            "occupied": "integral from window lower bound to E_F, zero-temperature step approximation",
         },
     }
     json.dumps(dataset, allow_nan=False)
