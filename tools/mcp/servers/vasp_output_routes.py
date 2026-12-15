@@ -671,11 +671,79 @@ def parse_oszicar_md(path: Path) -> list[JsonDict]:
     return steps
 
 
+def _mesh_thermal(path: Path, temperatures: list[float]) -> JsonDict:
+    import numpy as np
+    import yaml
+    from phonopy.phonon.thermal_properties import mode_cv, mode_F, mode_S, mode_ZPE
+    from phonopy.physical_units import get_physical_units
+
+    raw = path.read_bytes()
+    try:
+        mesh = yaml.safe_load(raw)
+    except yaml.YAMLError as exc:
+        raise ValueError("invalid_mesh_yaml") from exc
+    points, grid, atoms = mesh["phonon"], mesh["mesh"], mesh["natom"]
+    if (len(grid) != 3 or any(type(n) is not int or n < 1 for n in grid)
+            or len(points) != mesh["nqpoint"] or type(atoms) is not int or atoms < 1):
+        raise ValueError("invalid_mesh_dimensions")
+    weights, bands, positions = [], [], set()
+    for point in points:
+        q = tuple(round(float(x) % 1, 10) for x in point["q-position"])
+        weight = point["weight"]
+        modes = [float(b["frequency"]) for b in point["band"]]
+        if (len(q) != 3 or not all(map(math.isfinite, q)) or q in positions
+                or type(weight) is not int or weight < 1 or len(modes) != 3 * atoms
+                or not all(map(math.isfinite, modes))):
+            raise ValueError("invalid_q_point_or_mode_coverage")
+        if modes.count(0) > (3 if not any(q) else 0):
+            raise ValueError("unresolved_zero_modes")
+        positions.add(q)
+        weights.append(weight)
+        bands.append(modes)
+    if sum(weights) != math.prod(grid):
+        raise ValueError("mesh_weight_sum_mismatch")
+    frequencies = np.asarray(bands)
+    result = dict(mesh=grid, source_sha256=hashlib.sha256(raw).hexdigest(),
+                  normalization="per_primitive_cell", minimum_thz=float(frequencies.min()),
+                  imaginary_modes=int((frequencies < 0).sum()),
+                  excluded_gamma_zero_modes=int((frequencies == 0).sum()),
+                  scope="sampled_q_points_only", mesh_convergence_verified=False)
+    if result["imaginary_modes"]:
+        return dict(result, status="blocked", blockers=["imaginary_modes_on_mesh"])
+    positive = frequencies > 0
+    energies = frequencies[positive] * get_physical_units().THzToEv
+    if not energies.size:
+        raise ValueError("no_positive_modes")
+    factors = np.broadcast_to(np.asarray(weights)[:, None], frequencies.shape)[positive] / sum(weights)
+    zpe = float(factors @ mode_ZPE(0, energies))
+    rows = []
+    for t in temperatures:
+        if not 0 <= t < math.inf:
+            raise ValueError("invalid_temperature")
+        free, entropy, cv = zpe, 0.0, 0.0
+        if t:
+            with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+                free, entropy, cv = (float(factors @ fn(t, energies)) for fn in (mode_F, mode_S, mode_cv))
+        internal = free + t * entropy
+        if not all(map(math.isfinite, (free, entropy, cv, internal))):
+            raise ValueError("thermal_terms_outside_numeric_range")
+        rows.append(dict(temperature_k=t, helmholtz_ev=free, entropy_ev_k=entropy,
+                         internal_energy_ev=internal, heat_capacity_ev_k=cv))
+    return dict(result, status="review", blockers=[], zero_point_energy_ev=zpe, thermal_rows=rows)
+
+
 def vasp_parse_phonon(arguments: JsonDict) -> JsonDict:
     from servers.vasp_compute_audit import find_frequency_outcar, observe_frequency_outcar
 
     workdir = Path(arguments["workdir"]).resolve()
     result = parse_phonon_result(workdir)
+    if temperatures := arguments.get("mesh_temperatures_k"):
+        try:
+            result["mesh_review"] = _mesh_thermal(workdir / "mesh.yaml", temperatures)
+        except (ImportError, OSError, KeyError, TypeError, ValueError, ArithmeticError) as exc:
+            result["mesh_review"] = {"status": "unavailable", "blockers": [str(exc)]}
+        if result["mesh_review"]["blockers"]:
+            result["status"] = "partial"
     if sources := arguments.get("frequency_outcars"):
         observations = []
         for name in sources:

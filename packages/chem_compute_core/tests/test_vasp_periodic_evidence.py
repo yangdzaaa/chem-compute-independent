@@ -173,6 +173,25 @@ def test_neb_restart_and_stress_stdio(tmp_path, route):
     assert stress["stress_review"] == "review"
 
 
+def test_mesh_thermal_stdio(tmp_path, route):
+    path = tmp_path / "mesh.yaml"
+    sample = ("mesh: [3,1,1]\nnqpoint: 2\nnatom: 1\nphonon:\n"
+              "- q-position: [0,0,0]\n  weight: 1\n  band: [{frequency: 0}, {frequency: 0}, {frequency: 0}]\n"
+              "- q-position: [0.33333333,0,0]\n  weight: 2\n  band: [{frequency: 3}, {frequency: 3}, {frequency: 3}]\n")
+    def run():
+        return route("vasp_parse_phonon", tmp_path, mesh_temperatures_k=[0, 300])["mesh_review"]
+    path.write_text(sample)
+    data = run()
+    zero, hot = data["thermal_rows"]
+    assert zero["helmholtz_ev"] == pytest.approx(3 * 0.0041356677, rel=1e-5)
+    assert hot["helmholtz_ev"] < zero["helmholtz_ev"]
+    assert hot["internal_energy_ev"] == pytest.approx(hot["helmholtz_ev"] + 300 * hot["entropy_ev_k"])
+    path.write_text(sample.replace("frequency: 3", "frequency: -3"))
+    assert run()["blockers"] == ["imaginary_modes_on_mesh"]
+    path.write_text(sample.replace("weight: 2", "weight: 1"))
+    assert "thermal_rows" not in run()
+
+
 def test_output_recovery_stdio(tmp_path, route):
     write_minimal_vasp_input_set(tmp_path)
     (tmp_path / "INCAR").write_text("NSW=2\nIBRION=0\nPOTIM=1\nTEBEG=300\n")

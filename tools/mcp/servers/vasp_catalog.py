@@ -952,6 +952,11 @@ def output_tools(_handlers) -> list[ToolSpec]:
                     "temperature_k": {"type": "number", "exclusiveMinimum": 0},
                     "expected_mode_count": {"type": "integer", "minimum": 1},
                     "transition_state": {"type": "boolean"},
+                    "mesh_temperatures_k": {
+                        "type": "array", "minItems": 1, "maxItems": 128, "uniqueItems": True,
+                        "items": {"type": "number", "minimum": 0},
+                        "description": "Weighted phonopy mesh.yaml (THz), harmonic quantities per primitive cell.",
+                    },
                     "frequency_outcar": {
                         "type": "string",
                         "description": "Frequency OUTCAR under workdir. Defaults to vib/OUTCAR or OUTCAR, with legacy names also accepted.",
