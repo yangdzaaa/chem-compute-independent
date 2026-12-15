@@ -631,10 +631,15 @@ def assess_directory(
                 blockers.append("zero_frequency_requires_explicit_method")
             energies.append(energy)
         if not blockers:
+            thermal = harmonic_frequency_correction(energies, temperature)
             thermochemistry = {
-                "frequency_correction_ev": harmonic_frequency_correction(
-                    energies, temperature
-                )["frequency_correction_ev"],
+                **thermal,
+                "includes_zero_point_energy": True,
+                "correction_term": {
+                    "correction_kind": "thermal",
+                    "energy_ev": thermal["frequency_correction_ev"],
+                    "evidence_ref": f"vasp-harmonic:{electronic['source']['source_sha256']}:{temperature}K",
+                },
                 "temperature_k": temperature,
                 "imaginary_corrections": corrections,
                 "model": "ASE.HarmonicThermo.adsorbate",

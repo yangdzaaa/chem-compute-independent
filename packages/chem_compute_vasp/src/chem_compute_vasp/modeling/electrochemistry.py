@@ -272,6 +272,18 @@ class ElectrochemicalReactionRequest(ModelingRequestBase):
 
     @model_validator(mode="after")
     def validate_state_bindings(self) -> ElectrochemicalReactionRequest:
+        for terms in (self.correction_terms, *(state.correction_terms for state in self.states)):
+            harmonic = [term for term in terms if term.evidence_ref.startswith("vasp-harmonic:")]
+            if not harmonic:
+                continue
+            if len(harmonic) > 1 or any(
+                term.correction_kind.lower() in {"zpe", "zero_point", "zero_point_energy", "thermal"}
+                for term in terms if term is not harmonic[0]
+            ):
+                raise ValueError("harmonic_correction_includes_zpe_double_count")
+            match = re.fullmatch(r"vasp-harmonic:[0-9a-f]{64}:([0-9.eE+-]+)K", harmonic[0].evidence_ref)
+            if not match or float(match[1]) != self.temperature_k:
+                raise ValueError("harmonic_temperature_mismatch")
         state_refs = [state.state_ref for state in self.states]
         if len(set(state_refs)) != len(state_refs):
             raise ValueError("reaction states must have unique state_ref values")
