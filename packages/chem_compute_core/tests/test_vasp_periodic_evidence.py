@@ -457,6 +457,18 @@ def test_family_replay(tmp_path):
     assert result["retry"] == ["2","1","3"]
 
 
+def test_vibration_unit_consistency_stdio(tmp_path, route):
+    path = tmp_path / "OUTCAR"
+    def check_mode(mev):
+        path.write_text("Iteration 1( 1)\naborting loop because EDIFF is reached\n"
+                        f"1 f = 3 THz 100 cm-1 {mev} meV\nGeneral timing and accounting informations\n")
+        return route("vasp_parse_phonon", tmp_path, temperature_k=300, expected_mode_count=1)["harmonic_thermochemistry"]
+    result = check_mode(12.4)
+    assert result["zero_point_energy_ev"] == pytest.approx(.0062)
+    assert check_mode(.0124)["status"] == "unavailable"
+    assert check_mode("1E-12")["status"] == "unavailable"
+
+
 def test_output_recovery_stdio(tmp_path, route):
     write_minimal_vasp_input_set(tmp_path)
     (tmp_path / "INCAR").write_text("NSW=2\nIBRION=0\nPOTIM=1\nTEBEG=300\n")
