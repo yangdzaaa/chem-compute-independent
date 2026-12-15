@@ -20,7 +20,7 @@ from chem_compute_core.molecular_spectroscopy import build_infrared_spectrum
 
 from chem_compute_orca.inputs import NUMBER
 
-PARSER_CONTRACT = "orca.native-output.v3"
+PARSER_CONTRACT = "orca.native-output.v4"
 
 
 def current_segment(text: str) -> tuple[str, dict[str, Any]]:
@@ -139,6 +139,8 @@ def _cclib(text: str) -> dict[str, Any]:
         "charge",
         "mult",
         "scfenergies",
+        "ccenergies",
+        "mpenergies",
         "optdone",
         "geovalues",
         "geotargets",
@@ -195,6 +197,8 @@ def _cclib(text: str) -> dict[str, Any]:
         "units": {
             "atomcoords": "angstrom",
             "scfenergies": "eV",
+            "ccenergies": "eV",
+            "mpenergies": "eV",
             "vibfreqs": "cm^-1",
             "moenergies": "eV",
             "etenergies": "cm^-1",

@@ -76,7 +76,7 @@ class ProjectAnalysisService:
         if operation == "capabilities":
             import inspect
 
-            functions = {"uv_vis": molecular.spectrum, "raman": molecular.spectrum,
+            functions = {"tables": molecular.tables, "uv_vis": molecular.spectrum, "raman": molecular.spectrum,
                 "vibration": molecular.vibration_frames, "trajectory": molecular.trajectory,
                 "profile": scalar_analysis.profile, "slice": scalar_analysis.slice_grid,
                 "integrate": scalar_analysis.integrate, "combine": scalar_analysis.combine,

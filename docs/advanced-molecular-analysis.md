@@ -11,6 +11,28 @@
 `tables` 返回已有的原子属性、偶极、NMR/耦合张量、激发态、收敛与热化学。
 缺失字段保持缺失，模式不从 Hessian 重算，HESS 不证明作业收敛。
 
+在 `visualization_molecular_analysis` 选择 `operation="tables"`，传入导入所得的
+`document`。返回的 `electronic_energies_ev` 保留 SCF、MP 和 CC 各自的序列，扫描
+数组在 `scan`。下列选项放在 `parameters` 内。
+
+- `shielding_references_ppm={"H":31.0,"C":185.0}` 按元素计算参比屏蔽减样品
+  各向同性屏蔽。数字仅演示参数格式，须与计算方法、溶剂和参比物匹配。
+- `qh_cutoff_cm1=100, rrho_confirmed=true` 对全正频率极小值采用熵项截频。
+  先确认原始 G 来自未修正 RRHO，避免对 ORCA 已修正的熵重复处理。
+  仅替换低频振动熵，焓和零点能不变，结果单列在 `thermochemistry.quasi_harmonic`。
+- `exchange` 是相对热力学循环对象。当前文档为目标初态，另传三个完整文档
+  `final`、`reference_initial`、`reference_final` 和 `reference_label`、
+  `reference_value`、`solvent`、`standard_state`。程序检查温度、元素和电荷变化，
+  使用四份原始 G，按目标反应减参比反应计算 ΔΔG。溶剂、标准态及方法一致性由调用者核对。
+  `kind="pka"` 两组均按解离方向，`protons=-1`，参比值为 pKa。
+  `kind="reduction"` 用正整数 `electrons` 表示得到的电子数，参比值为 V。
+  `kind="pcet"` 还要求正整数 `protons`、`reference_ph` 和 `ph`，
+  每升高一个 pH 单位，电位降低 (质子数/电子数) RT ln(10)/F。
+
+ORCA 项目解析按输入核对 OptTS 优化收敛，联合频率任务要求一个虚频，反应模式及
+IRC 端点仍需复核。单坐标等距松弛扫描逐点检查编号、优化和能量，其他网格保留为未核验。
+NMR 和 TDDFT 分别检查屏蔽张量和激发能数量，缺失时查看 cclib 读取状态。
+
 | 操作 | 语义 |
 |---|---|
 | orbitals | 分 restricted/alpha/beta 能级、占据和 HOMO/LUMO；轨道能隙不作光学带隙 |

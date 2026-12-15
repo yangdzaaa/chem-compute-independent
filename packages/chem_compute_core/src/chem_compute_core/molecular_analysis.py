@@ -20,6 +20,7 @@ HARTREE_EV = physical_constants["Hartree energy in eV"][0]
 WAVENUMBER_EV = Planck * c * 100 / electron_volt
 UNITS = {"atomcoords": "angstrom", "atommasses": "dalton", "scfenergies": "eV",
     "moenergies": "eV", "etenergies": "cm^-1", "vibfreqs": "cm^-1",
+    "ccenergies": "eV", "mpenergies": "eV", "scanenergies": "eV",
     "vibirs": "km/mol", "vibramans": "angstrom^4/dalton", "enthalpy": "hartree",
     "freeenergy": "hartree", "zpve": "hartree", "entropy": "hartree/K",
     "temperature": "K", "pressure": "atm", "moments": {"origin": "angstrom", "dipole": "debye", "higher_multipoles": "cclib documented order-dependent units"},
@@ -250,7 +251,11 @@ def trajectory(document: dict[str, Any], *, coordinate: list[int] | None = None,
         "native_path": {key: data[key] for key in ("optstatus", "scanparm", "scanenergies", "scancoords") if key in data}}
 
 
-def tables(document: dict[str, Any]) -> dict[str, Any]:
+def tables(document: dict[str, Any], *, qh_cutoff_cm1: float | None = None,
+           rrho_confirmed: bool = False, exchange: dict | None = None,
+           shielding_references_ppm: dict | None = None) -> dict[str, Any]:
+    from .molecular_thermochemistry import entropy_floor, relative_exchange
+
     data = document["data"]
     electronic_ev = (data.get("scfenergies") or [None])[-1]
     thermal = {key: data[key] for key in ("enthalpy", "freeenergy", "entropy", "zpve", "temperature", "pressure") if key in data}
@@ -263,7 +268,29 @@ def tables(document: dict[str, Any]) -> dict[str, Any]:
         for key in ("enthalpy", "freeenergy"):
             if finite(thermal.get(key)):
                 thermal[key + "_correction_hartree"] = thermal[key] - electronic_hartree
+    if qh_cutoff_cm1 is not None:
+        thermal["quasi_harmonic"] = entropy_floor(data, qh_cutoff_cm1, rrho_confirmed)
+    if exchange is not None:
+        thermal["exchange"] = relative_exchange(document, **exchange)
+    shifts = []
+    if shielding_references_ppm is not None:
+        from ase.data import chemical_symbols
+
+        for index, tensor in data.get("nmrtensors", {}).items():
+            atom = int(index)
+            element = chemical_symbols[data["atomnos"][atom]]
+            shielding = tensor.get("isotropic")
+            reference = shielding_references_ppm.get(element)
+            if not finite(shielding) or not finite(reference):
+                raise ValueError("finite_shielding_and_element_reference_required")
+            shifts.append({"atom_index": atom, "element": element, "reference_ppm": reference,
+                           "shielding_ppm": shielding, "shift_ppm": reference - shielding})
+        if not shifts:
+            raise ValueError("nmr_isotropic_shieldings_required")
     return {"analysis_id": document["analysis_id"], "units": document["units"],
+        "chemical_shifts": shifts,
+        "electronic_energies_ev": {key: data[key] for key in ("scfenergies", "ccenergies", "mpenergies") if key in data},
+        "scan": {key: data[key] for key in ("scannames", "scanparm", "scanenergies", "scancoords") if key in data},
         "atomic_properties": {key: data[key] for key in ("atomnos", "atomcharges", "atomspins", "moments", "nmrtensors", "nmrcouplingtensors") if key in data},
         "excited_states": [{"index": i, "energy_cm1": energy, "energy_ev": energy * WAVENUMBER_EV,
             "wavelength_nm": EV_NM / (energy * WAVENUMBER_EV) if energy > 0 else None,

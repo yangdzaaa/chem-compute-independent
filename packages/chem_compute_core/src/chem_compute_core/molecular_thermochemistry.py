@@ -1,0 +1,128 @@
+"""Explicit frequency-floor entropy and balanced relative solution cycles."""
+
+from __future__ import annotations
+
+import math
+from collections import Counter
+
+from scipy.constants import Boltzmann, Planck, c, electron_volt, physical_constants
+
+from .molecular_analysis import finite
+
+EH = physical_constants["Hartree energy"][0]
+
+
+def entropy_floor(data, cutoff, confirmed):
+    t, g = data.get("temperature"), data.get("freeenergy")
+    modes = data.get("vibfreqs")
+    if confirmed is not True or not finite(cutoff) or cutoff <= 0:
+        raise ValueError("confirmed_rrho_and_positive_cutoff_required")
+    if (
+        not finite(t)
+        or t <= 0
+        or not finite(g)
+        or not modes
+        or any(not finite(v) or v <= 0 for v in modes)
+    ):
+        raise ValueError("minimum_positive_modes_temperature_and_gibbs_required")
+
+    def entropy(v):
+        x = Planck * c * 100 * v / (Boltzmann * t)
+        return x * math.exp(-x) / -math.expm1(-x) - math.log(-math.expm1(-x))
+
+    changed = [v for v in modes if v < cutoff]
+    delta = Boltzmann * t / EH * math.fsum(entropy(v) - entropy(cutoff) for v in changed)
+    return {
+        "method": "rrho_entropy_floor_v1",
+        "cutoff_cm1": cutoff,
+        "affected_cm1": changed,
+        "delta_g_hartree": delta,
+        "freeenergy_hartree": g + delta,
+    }
+
+
+def relative_exchange(
+    initial,
+    *,
+    final,
+    reference_initial,
+    reference_final,
+    kind,
+    reference_value,
+    reference_label,
+    solvent,
+    standard_state,
+    electrons=0,
+    protons=0,
+    reference_ph=None,
+    ph=None,
+):
+    """Target forward change minus reference forward change, per molecule."""
+    docs = [initial, final, reference_initial, reference_final]
+    if not all(
+        isinstance(s, str) and s.strip() for s in (solvent, standard_state, reference_label)
+    ):
+        raise ValueError("explicit_solution_and_reference_required")
+    if not finite(reference_value) or type(electrons) is not int or type(protons) is not int:
+        raise ValueError("invalid_exchange_parameters")
+    if kind == "pka":
+        if electrons or protons != -1:
+            raise ValueError("pka_requires_single_deprotonation")
+    elif kind in ("reduction", "pcet"):
+        if electrons <= 0 or (protons != 0 if kind == "reduction" else protons <= 0):
+            raise ValueError("invalid_reduction_stoichiometry")
+    else:
+        raise ValueError("unknown_exchange_kind")
+    if kind == "pcet":
+        if not finite(ph) or not finite(reference_ph):
+            raise ValueError("pcet_requires_ph_and_reference_ph")
+    elif ph is not None or reference_ph is not None:
+        raise ValueError("ph_adjustment_only_for_pcet")
+    t = initial["data"].get("temperature")
+    values = []
+    for doc in docs:
+        d = doc["data"]
+        if (
+            not finite(t)
+            or t <= 0
+            or d.get("temperature") != t
+            or not finite(d.get("freeenergy"))
+            or doc["units"].get("freeenergy") != "hartree"
+        ):
+            raise ValueError("matched_temperature_and_gibbs_hartree_required")
+        if not d.get("atomnos") or type(d.get("charge")) is not int:
+            raise ValueError("exchange_composition_and_charge_required")
+        values.append(d["freeenergy"])
+    for left, right in ((initial, final), (reference_initial, reference_final)):
+        a, b = left["data"], right["data"]
+        change = Counter(b["atomnos"])
+        change.subtract(a["atomnos"])
+        if (
+            any(n for z, n in change.items() if z != 1)
+            or change[1] != protons
+            or (b["charge"] - a["charge"] != protons - electrons)
+        ):
+            raise ValueError("exchange_atom_or_charge_imbalance")
+    dg = math.fsum([-values[0], values[1], values[2], -values[3]]) * EH
+    rtln10 = Boltzmann * t * math.log(10)
+    result = {
+        "kind": kind,
+        "reference_label": reference_label,
+        "reference_value": reference_value,
+        "solvent": solvent,
+        "standard_state": standard_state,
+        "temperature_k": t,
+        "electrons": electrons,
+        "protons": protons,
+        "delta_delta_g_ev": dg / electron_volt,
+        "analysis_ids": [d["analysis_id"] for d in docs],
+        "scientifically_qualified": False,
+    }
+    if kind == "pka":
+        result["pka"] = reference_value + dg / rtln10
+    else:
+        if kind == "pcet":
+            result.update(ph=ph, reference_ph=reference_ph)
+            dg += protons * rtln10 * (ph - reference_ph)
+        result["reduction_potential_v"] = reference_value - dg / (electrons * electron_volt)
+    return result

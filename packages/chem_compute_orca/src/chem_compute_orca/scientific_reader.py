@@ -9,7 +9,7 @@ from typing import Any
 from chem_compute_orca.hess_reader import parse_hess
 from chem_compute_orca.results import _cclib, current_segment, printed_vibrations
 
-VERSION = "orca.scientific-reader.v1"
+VERSION = "orca.scientific-reader.v2"
 
 
 def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None) -> dict[str, Any]:
