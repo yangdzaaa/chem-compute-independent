@@ -42,6 +42,22 @@ def _bins(edges, limit):
     return e
 
 
+def _projection(x, box, surface, edges_nm):
+    area_vector = np.cross(box[:, 0], box[:, 1])
+    area = np.linalg.norm(area_vector, axis=1)
+    normal = area_vector / area[:, None]
+    volume = np.linalg.det(box)
+    period = (volume / area)[:, None]
+    edges = _bins(edges_nm, period.min() / 2)
+    projected = np.einsum("faj,fj->fa", x, normal)
+    anchor = projected[:, surface[:1]]
+    plane = _mic(projected[:, surface] - anchor, period)
+    if np.any(np.ptp(plane, axis=1) >= period[:, 0] / 2):
+        raise ValueError("select one compact surface layer")
+    z = _mic(projected - anchor - plane.mean(axis=1, keepdims=True), period)
+    return z, edges, area, normal, period, volume
+
+
 def _profile(z, edges, area, block):
     counts = np.array([np.histogram(row, edges)[0] for row in z])
     density = counts / (area[:, None] * np.diff(edges))
@@ -183,18 +199,7 @@ def analyze_frames(
 
     mobile = indices(indices(carbon) + indices(nitrogen))
     indices(indices(surface) + mobile)
-    area_vector = np.cross(box[:, 0], box[:, 1])
-    area = np.linalg.norm(area_vector, axis=1)
-    normal = area_vector / area[:, None]
-    volume = np.linalg.det(box)
-    period = (volume / area)[:, None]
-    edges = _bins(edges_nm, period.min() / 2)
-    projected = np.einsum("faj,fj->fa", x, normal)
-    anchor = projected[:, surface[:1]]
-    plane = _mic(projected[:, surface] - anchor, period)
-    if np.any(np.ptp(plane, axis=1) >= period[:, 0] / 2):
-        raise ValueError("select one compact surface layer")
-    z = _mic(projected - anchor - plane.mean(axis=1, keepdims=True), period)
+    z, edges, area, normal, period, volume = _projection(x, box, surface, edges_nm)
     result = dict(
         frames=n,
         molecules=molecular,
@@ -383,8 +388,17 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         files = [Path(p).resolve() for g in groups for p in g["paths"]]
         if len(set(files)) != len(files):
             raise ValueError("trajectory reused between replicas")
+        states = options.pop("resume_state", {}) or {}
         runs = [
-            analyze_segments(g["paths"], topology, discard_ps, stride, seed=g["seed"], **options)
+            analyze_segments(
+                g["paths"],
+                topology,
+                discard_ps,
+                stride,
+                seed=g["seed"],
+                resume_state=states.get(str(g["seed"])),
+                **options,
+            )
             for g in groups
         ]
         ensemble = {}
@@ -400,6 +414,8 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                     key: value["replica_sem_mol_L"] for key, value in ensemble.items()
                 }
         extra = {}
+        if "resume_state" in runs[0]:
+            extra["resume_state"] = {str(r["seed"]): r.pop("resume_state") for r in runs}
         if "hydrogen_dynamics" in runs[0]:
             from chem_compute_md.hbond_dynamics import combine
 
@@ -417,6 +433,16 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
     top = md.load_topology(str(topology))
     from chem_compute_md.trajectory_stream import blocks
 
+    detail = options.pop("detail", "full")
+    state = options.pop("resume_state", None)
+    if detail == "density":
+        from chem_compute_md.trajectory_stream import density
+
+        return density(
+            paths, topology, top.n_atoms, discard_ps, stride, seed, state, options, _projection
+        )
+    if state:
+        raise ValueError("resume_state requires density detail")
     history = []
     reader = blocks(
         paths,

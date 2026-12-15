@@ -51,6 +51,26 @@ def series(tmp_path):
     return args, write
 
 
+def test_stream_resume(series):
+    args, write = series
+    full = write("whole.trr", range(12))
+    left = write("left.xtc", range(7))
+    right = write("right.trr", range(5, 12))
+    opts = dict(**args, detail="density", chunk_frames=2, step_interval=20)
+    a = analyze_segments([full], **args)
+    first = analyze_segments([left], **opts)
+    assert first["pending_frames"] == 1 and "time_ps" not in first
+    resumed = analyze_segments([left, right], resume_state=first["resume_state"], **opts)
+    assert resumed["new_frames"] == 5
+    for k in ["C", "N"]:
+        for field in ["mol_L", "block_sem_mol_L"]:
+            assert resumed[k][field] == pytest.approx(a[k][field])
+    with pytest.raises(ValueError, match="state"):
+        analyze_segments(
+            [left, right], resume_state=first["resume_state"], **(opts | dict(stride=2))
+        )
+
+
 def test_chunks(series):
     args, write = series
     full = write("whole.xtc", range(12))

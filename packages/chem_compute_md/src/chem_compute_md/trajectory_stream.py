@@ -44,13 +44,17 @@ def _overlap(md, prior, current, t, atoms, chunk, step_interval):
     return matched
 
 
-def blocks(paths, atoms, chunk_frames, step_interval, expected_last_step, history):
+def blocks(paths, atoms, chunk_frames, step_interval, expected_last_step, history, prior=None):
     import mdtraj as md
 
     if not 1 <= chunk_frames <= 65536 or (step_interval is not None and step_interval < 1):
         raise ValueError("invalid chunk size or step interval")
     chunk = min(chunk_frames, max(1, 500000 // atoms))
     previous = last_step = dt = None
+    if prior:
+        previous = history[-1][-1]
+        last_step = prior["last_step"]
+        dt = prior["interval"]
     for path in map(str, paths):
         if Path(path).suffix.lower() not in {".xtc", ".trr"}:
             raise ValueError("supply ordered XTC/TRR files")
@@ -85,3 +89,128 @@ def blocks(paths, atoms, chunk_frames, step_interval, expected_last_step, histor
             history.append((path, overlap, count - overlap, float(first), float(previous)))
     if expected_last_step is not None and last_step != expected_last_step:
         raise ValueError("trajectory final step differs from requested step")
+
+
+def _identity(path):
+    p = Path(path).resolve()
+    stat = p.stat()
+    return [str(p), stat.st_size, str(stat.st_mtime_ns)]
+
+
+def density(paths, topology, atoms, discard, stride, seed, state, options, project):
+    """Resume over closed segments. Welford moments require storage only per bin."""
+    import hashlib
+    import json
+
+    chunk = options.pop("chunk_frames", 256)
+    target = options.pop("expected_last_step", None)
+    if set(options) - {
+        "surface",
+        "carbon",
+        "nitrogen",
+        "edges_nm",
+        "block_frames",
+        "step_interval",
+    }:
+        raise ValueError("density detail accepts selections and sampling only")
+    surface, c, n = [options[key] for key in ("surface", "carbon", "nitrogen")]
+    ids = surface + c + n
+    if not all((surface, c, n)) or len(set(ids)) != len(ids) or min(ids) < 0 or max(ids) >= atoms:
+        raise ValueError("invalid density selections")
+    width = options["block_frames"]
+    edges = options["edges_nm"]
+    if width < 1 or len(edges) < 2:
+        raise ValueError("invalid block or grid")
+    config = hashlib.sha256(
+        json.dumps([_identity(topology), discard, stride, seed, options], sort_keys=True).encode()
+    ).hexdigest()
+    files = [_identity(p) for p in paths]
+    state = state or {}
+    done = len(state.get("files", []))
+    if state and (state.get("config") != config or files[:done] != state["files"]):
+        raise ValueError("resume state does not match closed segments or settings")
+    history = [(str(paths[i]), *row) for i, row in enumerate(state.get("segments", []))]
+    if len(history) != done:
+        raise ValueError("invalid state segment count")
+    shape = (2, len(edges) - 1)
+    mean, m2, pending = [
+        np.array(state.get(k, np.zeros(shape)), float) for k in ("mean", "m2", "pending")
+    ]
+    raw = state.get("raw", 0)
+    selected = state.get("selected", 0)
+    initial = selected
+    last = state.get("last_step")
+    first = state.get("first_time")
+    dt = state.get("interval")
+    total = sum(row[2] for row in history)
+    for xyz, t, s, box in blocks(
+        paths[done:], atoms, chunk, options.get("step_interval"), target, history, state
+    ):
+        last = int(s[-1])
+        if first is None:
+            first = float(t[0])
+        total += len(t)
+        if total > 1:
+            dt = (float(t[-1]) - first) / (total - 1)
+        skip = int(np.searchsorted(t, discard))
+        take = slice(skip + (-raw) % stride, None, stride)
+        raw += len(t) - skip
+        if not len(t[take]):
+            continue
+        cell = box[take].astype(float)
+        coords = xyz[take][:, ids].astype(float)
+        if (
+            not np.isfinite(coords).all()
+            or not np.isfinite(cell).all()
+            or np.any(np.linalg.det(cell) <= 0)
+        ):
+            raise ValueError("invalid trajectory or cell")
+        z, e, area, *_ = project(coords, cell, list(range(len(surface))), edges)
+        for row, a in zip(z[:, len(surface) :], area, strict=True):
+            pending += np.array([np.histogram(v, e)[0] for v in (row[: len(c)], row[len(c) :])]) / (
+                a * np.diff(e) * 0.602214076
+            )
+            selected += 1
+            if selected % width == 0:
+                sample = pending / width
+                delta = sample - mean
+                mean += delta / (selected // width)
+                m2 += delta * (sample - mean)
+                pending.fill(0)
+    if files != [_identity(p) for p in paths]:
+        raise ValueError("segments changed during read")
+    count = selected // width
+    if not count:
+        raise ValueError("at least one complete density block required")
+    summary = dict(
+        config=config,
+        files=files,
+        segments=[row[1:] for row in history],
+        raw=raw,
+        selected=selected,
+        first_time=first,
+        last_step=last,
+        interval=dt,
+        mean=mean.tolist(),
+        m2=m2.tolist(),
+        pending=pending.tolist(),
+    )
+    result = dict(
+        frames=selected,
+        new_frames=selected - initial,
+        blocks=count,
+        pending_frames=selected % width,
+        edges_nm=edges,
+        seed=seed,
+        duplicates_removed=sum(r[1] for r in history),
+        resume_state=summary,
+        scientific_qualification_passed=False,
+        limitations="Only complete blocks contribute. SEM assumes independent blocks. Resume requires unchanged closed segments.",
+    )
+    for i, key in enumerate(("C", "N")):
+        result[key] = dict(
+            mol_L=mean[i].tolist(),
+            number_nm3=(mean[i] * 0.602214076).tolist(),
+            block_sem_mol_L=np.sqrt(m2[i] / (count * (count - 1))).tolist() if count > 1 else None,
+        )
+    return result

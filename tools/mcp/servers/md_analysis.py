@@ -55,6 +55,8 @@ def tools() -> list[ToolSpec]:
                     "topology": {"type": "string"},
                     "discard_ps": {"type": "number"},
                     "stride": {"type": "integer", "minimum": 1},
+                    "detail":{"type":"string","enum":["full","density"],"description":"Default full. Density streams only C/N profiles with complete-block SEM, pending counts and resume_state."},
+                    "resume_state":{"type":"object","description":"For density only, pass the previous state with unchanged closed paths followed by new segments, in seed order for replicas."},
                     "chunk_frames": {"type":"integer","minimum":1,"maximum":65536,"description":"Maximum raw XTC/TRR frames per read, default 256."},
                     "step_interval": {"type":"integer","minimum":1,"description":"Validate saved integrator step spacing including restart overlaps."},
                     "expected_last_step": {"type":"integer","description":"Reject an incomplete production trajectory."},
