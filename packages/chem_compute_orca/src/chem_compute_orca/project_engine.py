@@ -103,6 +103,8 @@ class OrcaProjectEngine(NativeProjectEngine):
         for dependency in audit["dependencies"]:
             if dependency not in contents:
                 blockers.append("orca_input_dependency_missing:" + dependency)
+            elif not contents[dependency]:
+                blockers.append("orca_input_dependency_empty:" + dependency)
             elif dependency.lower().endswith(".xyz"):
                 geometry = read_xyz_structure("orca", dependency, contents[dependency])
                 blockers.extend(geometry["blockers"])
@@ -246,6 +248,11 @@ class OrcaProjectEngine(NativeProjectEngine):
             container["dependencies"][0] if match and match[1].lower() == "xyzfile" else name
         )
         original = adapter.read_structure(geometry_name, inputs[geometry_name])
+        binding = input_binding(parsed, container, original)
+        if binding["blockers"]:
+            raise ValueError(",".join(binding["blockers"]))
+        if not data.get("atomnos") or len(data["atomcoords"][-1]) != len(original["symbols"]):
+            raise ValueError("orca_complete_final_geometry_unavailable")
         geometry = {
             **original,
             "positions": data["atomcoords"][-1],

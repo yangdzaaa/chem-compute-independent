@@ -388,19 +388,21 @@ def input_binding(
         result["reason"] = "orca_input_binding_geometry_or_reader_unavailable"
         return result
     keywords = metadata.get("keywords")
-    if keywords is None or any(
-        key not in data for key in ("charge", "mult", "atomnos", "atomcoords")
-    ):
-        result["reason"] = "orca_printed_input_binding_fields_missing"
-        return result
     blockers = []
-    if sorted(str(word).casefold() for word in keywords) != sorted(
+    if keywords is not None and sorted(str(word).casefold() for word in keywords) != sorted(
         expected["keywords"].casefold().split()
     ):
         blockers.append("orca_printed_keywords_input_mismatch")
     for key, printed in (("charge", "charge"), ("multiplicity", "mult")):
-        if data[printed] != expected[key]:
+        if printed in data and data[printed] != expected[key]:
             blockers.append("orca_printed_" + key + "_input_mismatch")
+    if not data.get("atomnos") or not data.get("atomcoords"):
+        return {
+            **result,
+            "status": "blocked" if blockers else "unavailable",
+            "blockers": blockers,
+            "reason": "orca_printed_input_binding_fields_missing",
+        }
     symbols = [chemical_symbols[number] for number in data["atomnos"]]
     positions = data["atomcoords"][0] if data["atomcoords"] else []
     if symbols != geometry["symbols"]:
@@ -414,4 +416,10 @@ def input_binding(
         for left, right in zip(positions, geometry["positions"], strict=True)
     ):
         blockers.append("orca_initial_coordinates_input_mismatch")
-    return {**result, "status": "blocked" if blockers else "verified", "blockers": blockers}
+    if keywords is None or "charge" not in data or "mult" not in data:
+        result["reason"] = "orca_printed_input_binding_fields_missing"
+    return {
+        **result,
+        "status": "blocked" if blockers else "unavailable" if "reason" in result else "verified",
+        "blockers": blockers,
+    }

@@ -75,13 +75,17 @@ def inspect_input(text: str) -> dict[str, Any]:
                     offset += len(line)
                 if not atoms:
                     blockers.append("orca_xyz_geometry_empty")
-    for match in re.finditer(r'(?im)^\s*%(?:moinp|pointcharges)\s+"([^"\r\n]+)"', visible):
+    for match in re.finditer(r'(?im)^\s*(?:%?moinp|%pointcharges)\s+"([^"\r\n]+)"', visible):
         dependencies.append(match[1])
     for match in re.finditer(r'(?i)\b(?:InHessName|Hess_Filename)\s+"([^"\r\n]+)"', visible):
         dependencies.append(match[1])
     solvents = re.findall(r"(?i)\b(CPCM|SMD)\(([^)]+)\)", words)
     solvents.extend(("SMD", m[1]) for m in re.finditer(r'(?i)\bSMDsolvent\s+"([^"]+)"', visible))
     task_words = set(words.lower().split())
+    if ("moread" in task_words or re.search(r"(?i)\bguess\s+moread\b", visible)) and not re.search(
+        r'(?im)^\s*%?moinp\s+"[^"\r\n]+"', visible
+    ):
+        blockers.append("orca_moread_requires_explicit_moinp")
     ts = "optts" in task_words
     scan = re.search(r"(?is)%geom\b(?:(?!\bend\b).)*?\bscan\b(.*?)\bend\b", visible)
     grid = (

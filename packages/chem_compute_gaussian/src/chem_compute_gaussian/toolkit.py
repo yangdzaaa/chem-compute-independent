@@ -616,7 +616,7 @@ try:
         # Only explicit full-array requests need MO coefficients, displacements,
         # and every optimization frame in the subprocess JSON transport.
         compact = sys.argv[5] == "compact"
-        names = ("vibfreqs", "vibirs", "homos", "atomnos", "atomcoords",
+        names = ("charge", "mult", "vibfreqs", "vibirs", "homos", "atomnos", "atomcoords",
                  "scfenergies", "moenergies") if compact else data.getattributes()
         counts = {}
         for name in names:
@@ -696,7 +696,7 @@ def summarize_cclib_data(data: JsonDict) -> JsonDict:
     summary["vibrations"] = {
         name: data[name] for name in ("vibfreqs", "vibirs") if name in data
     }
-    for name in ("geometry_xyz", "geometry_diagnostic"):
+    for name in ("charge", "mult", "geometry_xyz", "geometry_diagnostic"):
         if name in data:
             summary[name] = data[name]
     if data.get("scfenergies"):

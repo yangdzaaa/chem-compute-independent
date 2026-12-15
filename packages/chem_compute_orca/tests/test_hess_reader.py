@@ -21,3 +21,11 @@ def test_hess_preserves_cartesian_modes_and_distinguishes_km_mol_from_t_squared(
         parse_hess(hess().replace("2 0 0 1", ""))
     with pytest.raises(ValueError, match="pairing"):
         parse_hess(hess().replace("1000 123 42", "1100 123 42"))
+
+
+def test_hess_does_not_return_negative_ir_or_discard_state():
+    with pytest.raises(ValueError, match="intensity"):
+        parse_hess(hess().replace("1000 123 42", "1000 123 -42"))
+    parsed = parse_hess("$charge\n0\n$multiplicity\n2\n" + hess())
+    assert (parsed["charge"], parsed["mult"]) == (0, 2)
+    assert isinstance(parsed["charge"], int)

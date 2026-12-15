@@ -110,6 +110,27 @@ def test_external_final_geometry_recovery_updates_xyz_and_preserves_input(monkey
     assert geometry["positions"][1][2] == 0.75
 
 
+def test_restart_rejects_wrong_state_and_missing_or_empty_dependencies(monkeypatch, tmp_path):
+    import chem_compute_orca.project_engine as module
+
+    engine = OrcaProjectEngine(None)
+    data = {"charge": 1, "mult": 2, "atomnos": [1, 1], "atomcoords": [[[0, 0, 0], [0, 0, 0.8]]]}
+    monkeypatch.setattr(
+        module,
+        "parse_output",
+        lambda path: {"source_unchanged": True, "cclib": {"status": "ok", "data": data}},
+    )
+    with pytest.raises(ValueError, match="charge_input_mismatch"):
+        engine.final_geometry_inputs(
+            {"h2.inp": INPUT}, tmp_path / "h2.out", {"input_file": "h2.inp"}
+        )
+    bundle = {"h2.inp": b'! MOREAD\n%moinp "prior.gbw"\n' + INPUT, "prior.gbw": b""}
+    assert not engine.check(bundle, {"resources": RESOURCES})["can_submit"]
+    assert not engine.check({"h2.inp": b"! MOREAD\n" + INPUT}, {"resources": RESOURCES})[
+        "can_submit"
+    ]
+
+
 def test_progress_observes_the_current_output_tail_without_inventing_percentage():
     engine = OrcaProjectEngine(None)
     progress = engine.progress(

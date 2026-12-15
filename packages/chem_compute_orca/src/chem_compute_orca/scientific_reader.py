@@ -14,7 +14,7 @@ from chem_compute_orca.results import (
     printed_vibrations,
 )
 
-VERSION = "orca.scientific-reader.v2"
+VERSION = "orca.scientific-reader.v3"
 
 
 def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None) -> dict[str, Any]:
