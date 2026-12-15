@@ -34,7 +34,10 @@ def vasp_restart_plan(arguments: JsonDict) -> JsonDict:
             fixture_mode=optional_string(arguments.get("remote_fixture_mode")),
             max_file_bytes=int(arguments.get("remote_max_file_bytes") or 2_000_000),
             prefix="chem_compute_vasp_restart_",
+            remote_root=optional_string(arguments.get("remote_root")),
         )
+        if vasp_remote_audit.incomplete_snapshot(snapshot, outputs=True):
+            return vasp_remote_audit.snapshot_gap(snapshot, raw_workdir, target)
         result = vasp_restart_plan(
             {
                 **arguments,
@@ -66,6 +69,11 @@ def vasp_restart_plan(arguments: JsonDict) -> JsonDict:
     remote_file_metadata = arguments.get("remote_file_metadata")
     advice = vasp_recovery_advice(workdir, remote_file_metadata=remote_file_metadata)
     files = vasp_restart_observed_files(workdir, remote_file_metadata=remote_file_metadata)
+    for name, check in advice["recovery_evidence"]["electronic_checkpoints"].items():
+        if check["status"] != "header_checks_passed":
+            files.pop(name, None)
+    if not advice["restart_eligible"]:
+        files.pop("CONTCAR", None)
     copy_files = [
         name
         for name in ["CONTCAR", "WAVECAR", "CHGCAR", "POTCAR", "KPOINTS", "INCAR"]
@@ -87,6 +95,7 @@ def vasp_restart_plan(arguments: JsonDict) -> JsonDict:
         "target_workdir": target_workdir,
         "task_family": family,
         "restart_mode": advice["restart_mode"],
+        "recovery_evidence": advice["recovery_evidence"],
         "restart_eligible": advice["restart_eligible"],
         "copy_files": copy_files,
         "missing_restart_artifacts": advice["missing_restart_artifacts"],
@@ -390,7 +399,10 @@ def prepare_vasp_restart_remote(arguments: JsonDict) -> JsonDict:
         read_metadata=read_vasp_metadata,
         collect_dependencies=collect_task_dependencies,
         arguments={},
+        remote_root=optional_string(arguments.get("remote_root")),
     )
+    if vasp_remote_audit.incomplete_snapshot(snapshot, outputs=True):
+        return vasp_remote_audit.snapshot_gap(snapshot, source_workdir, target)
     local_arguments = dict(arguments)
     local_arguments["backend"] = "local"
     local_arguments["workdir"] = str(snapshot["local_workdir"])
@@ -529,6 +541,8 @@ def choose_restart_action(
         and (workdir / "CONTCAR").exists()
         and (workdir / "CONTCAR").stat().st_size > 0
     ):
+        if not valid_contcar(workdir):
+            return "blocked_for_manual_review", ["invalid_contcar_or_changed_constraints"]
         return "continue_from_contcar", []
     if (
         mode in {"clean_failed_start", "auto"}
@@ -584,10 +598,62 @@ def vasp_restart_observed_files(
     return files
 
 
+def valid_contcar(workdir: Path) -> bool:
+    import numpy as np
+    from ase.io import read
+    from chem_compute_vasp.force_metrics import poscar_free_mask
+
+    try:
+        start, final = (read(workdir / name, format="vasp") for name in ("POSCAR", "CONTCAR"))
+        return bool(
+            start.get_chemical_symbols() == final.get_chemical_symbols()
+            and np.isfinite(final.positions).all()
+            and abs(np.linalg.det(final.cell.array)) > 0
+            and poscar_free_mask(workdir / "POSCAR") == poscar_free_mask(workdir / "CONTCAR")
+        )
+    except (ValueError, IndexError, KeyError, OSError, RuntimeError, StopIteration, TypeError):
+        return False
+
+
+def inspect_checkpoints(workdir: Path, files: dict[str, Path], geometry_valid: bool) -> JsonDict:
+    import struct
+
+    from chem_compute_vasp.checkpoint_probe import inspect_directory
+    from chem_compute_vasp.electronic_restart import validate_restart
+
+    results = {}
+    for name, mode in (("WAVECAR", "wavefunction"), ("CHGCAR", "charge")):
+        if name not in files or not files[name].is_file():
+            results[name] = {"status": "not_evaluated"}
+            continue
+        try:
+            details = inspect_directory(str(workdir), [name])
+            if not geometry_valid:
+                results[name] = {"status": "not_evaluated", "reason": "contcar_unverified"}
+                continue
+            validate_restart(
+                (workdir / "INCAR").read_text(), (workdir / "CONTCAR").read_text(), details, mode
+            )
+        except (
+            ValueError,
+            StopIteration,
+            KeyError,
+            IndexError,
+            TypeError,
+            OSError,
+            struct.error,
+            RuntimeError,
+        ) as exc:
+            results[name] = {"status": "do_not_reuse", "reason": str(exc) or "checkpoint_truncated"}
+        else:
+            results[name] = {"status": "header_checks_passed", "sha256": details[name]["sha256"]}
+    return results
+
+
 def vasp_recovery_advice(workdir: Path, *, remote_file_metadata: object | None = None) -> JsonDict:
     from servers.vasp_convergence import vasp_diagnose_convergence
 
-    diagnosis = vasp_diagnose_convergence({"workdir": str(workdir)})
+    diagnosis = vasp_diagnose_convergence({"workdir": str(workdir), "capture_restart_frame": True})
     files = vasp_restart_observed_files(workdir, remote_file_metadata=remote_file_metadata)
     failure_class = str(diagnosis.get("failure_class"))
     markers = set((diagnosis.get("outcar_summary") or {}).get("error_markers") or [])
@@ -645,13 +711,58 @@ def vasp_recovery_advice(workdir: Path, *, remote_file_metadata: object | None =
     ]
     stderr_markers = set((diagnosis.get("stderr_summary") or {}).get("markers") or [])
     restart_blocking_markers = stderr_markers - {"walltime_stop", "slurm_cancelled"}
-    restart_eligible = "CONTCAR" in files and not restart_blocking_markers
+    geometry_valid = "CONTCAR" in files and valid_contcar(workdir)
+    health = diagnosis.get("trajectory_health") or {}
+    restart_eligible = (
+        geometry_valid and not restart_blocking_markers and "disk_full" not in markers
+    )
+    checkpoints = inspect_checkpoints(workdir, files, geometry_valid)
+    observed_mode = restart_mode
+    restart_mode = (
+        classify_restart_mode(
+            {
+                name: path
+                for name, path in files.items()
+                if name not in checkpoints or checkpoints[name]["status"] == "header_checks_passed"
+            }
+        )
+        if restart_eligible
+        else "not_restartable"
+    )
+    if "disk_full" in markers:
+        recommendations.insert(
+            0,
+            "restore available disk space and keep original files; review a separate recovery directory",
+        )
+    if not geometry_valid:
+        recommendations.insert(
+            0,
+            "do not copy invalid or unavailable CONTCAR; check the last complete SCF-converged geometry against POSCAR before reuse",
+        )
+    if any(item["status"] == "do_not_reuse" for item in checkpoints.values()):
+        recommendations.insert(0, "exclude invalid checkpoints; plan a fresh electronic start")
+    recovery_evidence = {
+        "contcar_structure_and_constraints_valid": geometry_valid,
+        "observed_artifacts_only": True,
+        "observed_mode_before_integrity_checks": observed_mode,
+        "electronic_checkpoints": checkpoints,
+        "geometry_for_review": "CONTCAR"
+        if geometry_valid and "disk_full" not in markers
+        else "last_converged_geometry"
+        if health.get("last_converged_geometry")
+        else "POSCAR"
+        if "POSCAR" in files
+        else "unknown",
+        "last_scf_converged_step": health.get("last_scf_converged_step"),
+        "species_identity": "not_evaluated",
+    }
     return {
         "status": "ok",
         "workdir": str(workdir),
         "failure_class": failure_class,
         "markers": sorted(markers),
         "restart_eligible": restart_eligible,
+        "recovery_evidence": recovery_evidence,
         "restart_mode": restart_mode,
         "restart_artifacts": existing_names(files, ["CONTCAR", "WAVECAR", "CHGCAR", "STOPCAR"]),
         "missing_restart_artifacts": missing_restart_artifacts,

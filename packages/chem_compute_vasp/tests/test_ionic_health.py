@@ -1,0 +1,72 @@
+import pytest
+from chem_compute_vasp.text_output import stream_outcar_summary
+
+
+def frame(step, force, converged=True):
+    result = "because EDIFF is reached" if converged else "EDIFF was not reached (unconverged)"
+    return f"""Iteration {step}( 1)
+ free energy TOTEN = -1.2 eV
+ Iteration {step}( 2)
+ free energy TOTEN = -1.5 eV
+ aborting loop {result}
+ POSITION    TOTAL-FORCE
+ ----
+ 0 0 0 9 0 0
+ 0 0 1 0 0 {force}
+ ----
+ free energy TOTEN = -1.5 eV
+ LOOP+: cpu time 1.0: real time 2.0
+"""
+
+
+def test_electronic_and_ionic_evidence_are_bound_to_complete_frames(tmp_path):
+    (tmp_path / "POSCAR").write_text(
+        "CuH\n1\n5 0 0\n0 5 0\n0 0 5\nCu H\n1 1\nSelective dynamics\nDirect\n0 0 0 F F F\n0 0 .2 T T T\n"
+    )
+    path = tmp_path / "OUTCAR"
+    path.write_text(
+        "NELM = 2\nEDIFFG = -0.03\n"
+        + "".join(frame(i, 0.024844, i > 3) for i in range(1, 6))
+        + "Iteration 6( 1)\nTOTAL-FORCE\n---\n0 0 0 1 2 3\n"
+    )
+    h = stream_outcar_summary(
+        path, 128, health_options={"adsorbate_indices_1based": [2], "surface_normal": [0, 0, 2]}
+    )["trajectory_health"]
+    assert h["complete_steps"] == 5
+    assert not h["latest_frame_confirmed"]
+    segment = h["segments"][0]
+    assert segment["nonconverged_fraction"] == 0.6
+    assert segment["nelm_contact_fraction"] == 1
+    assert segment["total_scf_iterations"] == 10
+    assert segment["frames"][-1]["scf_converged"]
+    assert segment["frames"][0]["adsorbate_normal_force_ev_per_ang"] == pytest.approx(0.024844)
+    assert segment["frames"][0]["fixed_raw_max_ev_per_ang"] == 9
+    assert segment["frames"][-1]["active_max_force_ev_per_ang"] == pytest.approx(0.024844)
+    assert segment["first_windows"]["10"] is None
+
+
+def test_restarts_and_oscillation(tmp_path):
+    path = tmp_path / "OUTCAR"
+    path.write_text(
+        "".join(frame(i, 10 + i % 2) for i in range(1, 16)) + "IBRION = 1\n" + frame(1, 1)
+    )
+    segments = stream_outcar_summary(path, 128, health_options={})["trajectory_health"]["segments"]
+    assert len(segments) == 2
+    assert segments[0]["turning_fraction"] == 1
+    assert segments[1]["turning_fraction"] is None
+    assert segments[1]["first_windows"]["5"] is None
+
+
+def test_grid_and_shift_observed_in_outcar(tmp_path):
+    path = tmp_path / "OUTCAR"
+    path.write_text(
+        "generate k-points for: 3 3 1\n k-points in reciprocal lattice and weights:\n 0.33333333 0 0 1\n\n"
+    )
+    for mesh, shift, status in (
+        ("3 3 1", "0 0 0", "consistent"),
+        ("3 3 1", "0.5 0 0", "mismatch"),
+        ("1 1 1", "0 0 0", "mismatch"),
+    ):
+        (tmp_path / "KPOINTS").write_text(f"mesh\n0\nGamma\n{mesh}\n{shift}\n")
+        result = stream_outcar_summary(path, health_options={})["trajectory_health"]
+        assert result["kpoints"]["status"] == status

@@ -1,0 +1,351 @@
+"""Observations aligned to terminated OUTCAR force blocks, in file order."""
+
+from __future__ import annotations
+
+import hashlib
+import math
+import re
+from collections import Counter
+from itertools import pairwise
+from statistics import mean
+
+from chem_compute_vasp.diagnostic_trends import _force_trend
+from chem_compute_vasp.force_metrics import ForceMetrics
+
+_PARAM = re.compile(r"^\s*(NELM|IBRION|POTIM|EDIFFG?|IALGO|ALGO|ISIF|ISPIN|ENCUT)\s*=\s*([^;\s]+)")
+_WARNING = re.compile(r"\b(WARNING|BRMIX|ZBRENT|EDDDAV|ZHEGV|VERY BAD NEWS)\b", re.I)
+_GRID = re.compile(r"generate k-points for:\s*(\d+)\s+(\d+)\s+(\d+)", re.I)
+_MAG = re.compile(r"number of electron\s+\S+\s+magnetization\s+(\S+)\s*$")
+_RMS = re.compile(r"rms\(total\)\s*=\s*(\S+)")
+
+
+def _number(value: str | None) -> float | None:
+    try:
+        n = float(value)
+    except (TypeError, ValueError):
+        return None
+    return n if math.isfinite(n) else None
+
+
+def _segment(frames, parameters):
+    count = len(frames)
+    field = (
+        "active_max_force_ev_per_ang"
+        if frames[0]["active_max_force_ev_per_ang"] is not None
+        else "max_force_ev_per_ang"
+    )
+    forces = [frame[field] for frame in frames]
+    differences = [b - a for a, b in pairwise(forces)]
+    turns = sum(a * b < 0 for a, b in pairwise(differences))
+    stall = 0
+    for change in reversed(differences):
+        if change != 0:
+            break
+        stall += 1
+    iterations = [f["scf_iterations"] for f in frames]
+    known = [n for n in iterations if n is not None]
+    failed = sum(f["scf_converged"] is False for f in frames)
+    unknown = sum(f["scf_converged"] is None for f in frames)
+    limit = _number(parameters.get("NELM"))
+    threshold = _number(parameters.get("EDIFFG"))
+    met = {}
+    if threshold is not None and threshold < 0:
+        for key in (
+            "active_max_force_ev_per_ang",
+            "adsorbate_active_max_ev_per_ang",
+            "substrate_active_max_ev_per_ang",
+        ):
+            met[key] = next(
+                (f["step"] for f in frames if f.get(key) is not None and f[key] < -threshold), None
+            )
+    for first, second in pairwise(frames):
+        if second["free_energy_ev"] is not None and first["free_energy_ev"] is not None:
+            second["energy_change_ev"] = second["free_energy_ev"] - first["free_energy_ev"]
+    return {
+        "parameters": parameters,
+        "frames": frames,
+        "first_scf_iterations": iterations[0],
+        "total_scf_iterations": sum(known) if len(known) == count else None,
+        "mean_scf_iterations": mean(known) if len(known) == count else None,
+        "nelm_contact_fraction": sum(n >= limit for n in known) / count
+        if limit and len(known) == count
+        else None,
+        "nonconverged_fraction": failed / count if not unknown else None,
+        "nonconverged_steps": failed,
+        "unknown_scf_steps": unknown,
+        "first_step_below_negative_ediffg": met,
+        "first_windows": {
+            str(n): _force_trend(frames[:n], field) if count >= n else None for n in (5, 10, 20)
+        },
+        "turning_fraction": turns / (count - 2) if count > 2 else None,
+        "trailing_exact_plateau_steps": stall if differences else None,
+        "repeated_printed_geometries": sum(
+            f["repeated_geometry"] for f in frames if f["repeated_geometry"] is not None
+        )
+        if all(f["repeated_geometry"] is not None for f in frames)
+        else None,
+        "review": "check_scf_optimizer_geometry_and_spin"
+        if failed or (turns >= 3 and turns == count - 2)
+        else "inspect_trend",
+        "review_basis": "explicit SCF failure or >=3 successive alternating force changes, advisory only (v1)",
+    }
+
+
+class IonicHealth:
+    def __init__(self, options):
+        self.ads = set(options.get("adsorbate_indices_1based") or [])
+        if any(type(i) is not int or i < 1 for i in self.ads):
+            raise ValueError("adsorbate_indices_must_be_one_based")
+        self.normal = options.get("surface_normal")
+        if self.normal is not None:
+            length = math.hypot(*self.normal)
+            if len(self.normal) != 3 or not math.isfinite(length) or length == 0:
+                raise ValueError("finite_nonzero_surface_normal_required")
+            self.normal = [x / length for x in self.normal]
+        self.params = {}
+        self.segments = []
+        self.frames = []
+        self.warnings = Counter()
+        self.mesh = None
+        self.kpoints = None
+        self.reading_kpoints = False
+        self.ionic = None
+        self.previous = None
+        self.seen = set()
+        self.last_step = 0
+        self.last_converged_geometry = None
+        self.capture_geometry = options.get("capture_restart_frame") is True
+        self.bound = None
+        self._reset()
+
+    def _reset(self):
+        self.iterations = None
+        self.converged = None
+        self.energies = []
+        self.mag = None
+        self.rms = None
+        self.moments = None
+        self.reading_moments = False
+        self.bound = None
+
+    def _finish(self):
+        if self.frames:
+            self.segments.append(_segment(self.frames, self.params.copy()))
+        self.frames = []
+        self.previous = None
+        self.seen.clear()
+        self.ionic = None
+        self._reset()
+
+    def consume(self, line: str, forces: ForceMetrics, cell, iteration, energy, sample):
+        if match := _PARAM.search(line):
+            name, value = match.groups()
+            if self.frames and self.params.get(name) != value:
+                self._finish()
+            self.params[name] = value
+        if match := _GRID.search(line):
+            self.mesh = list(map(int, match.groups()))
+        if "k-points in reciprocal lattice and weights:" in line:
+            self.reading_kpoints = True
+            self.kpoints = []
+        elif self.reading_kpoints:
+            values = [_number(x) for x in line.split()]
+            if len(values) == 4 and None not in values:
+                self.kpoints.append(values[:3])
+            else:
+                self.reading_kpoints = False
+        if match := _WARNING.search(line):
+            self.warnings[match[1].upper()] += 1
+        if iteration:
+            ionic, electronic = map(int, iteration.groups())
+            if electronic == 1 or ionic != self.ionic:
+                if self.ionic is not None and ionic <= self.ionic:
+                    self._finish()
+                self._reset()
+                self.ionic = ionic
+            self.iterations = electronic
+        if "EDIFF was not reached" in line:
+            self.converged = False
+        elif "EDIFF is reached" in line:
+            self.converged = True
+        if match := _MAG.search(line):
+            self.mag = _number(match[1])
+        if match := _RMS.search(line):
+            self.rms = _number(match[1])
+        if line.strip() == "magnetization (x)":
+            self.moments = []
+            self.reading_moments = True
+        elif self.reading_moments:
+            fields = line.split()
+            if fields and fields[0].isdigit() and int(fields[0]) == len(self.moments) + 1:
+                self.moments.append(_number(fields[-1]))
+            elif self.moments:
+                self.reading_moments = False
+        if energy is not None:
+            if self.bound is not None:
+                self.bound["free_energy_ev"] = energy
+            else:
+                self.energies.append(energy)
+        if self.bound is not None and sample and sample[0] == "LOOP+":
+            self.bound["wall_seconds"] = sample[1]
+        if forces.steps and forces.steps != self.last_step:
+            self._frame(forces, cell)
+
+    def _frame(self, forces, cell):
+        self.last_step = forces.steps
+        row = dict(forces.history[-1])
+        row.update(
+            ionic_iteration=self.ionic,
+            scf_iterations=self.iterations,
+            scf_converged=self.converged,
+            scf_energy_range_ev=max(self.energies) - min(self.energies)
+            if len(self.energies) > 1
+            else None,
+            rms_total=self.rms,
+            cell_magnetization_mu_b=self.mag,
+            wall_seconds=None,
+            free_energy_ev=None,
+            repeated_geometry=None,
+            max_displacement_ang=None,
+        )
+        if forces.last_positions:
+            if self.capture_geometry and self.converged and cell and forces.mask:
+                self.last_converged_geometry = {
+                    "step": forces.steps,
+                    "cell_ang": cell,
+                    "positions_ang": forces.last_positions,
+                    "free_mask": forces.mask,
+                    "species_source": "POSCAR, same atom order required",
+                    "scope": "review_geometry_only",
+                }
+            key = hashlib.sha256(repr((cell, forces.last_positions)).encode()).digest()
+            row["repeated_geometry"] = key in self.seen
+            self.seen.add(key)
+            if cell and self.previous and len(self.previous) == len(forces.last_positions):
+                import numpy as np
+                from ase.geometry import find_mic
+
+                if abs(np.linalg.det(cell)) > 0:
+                    row["max_displacement_ang"] = float(
+                        max(find_mic(np.array(forces.last_positions) - self.previous, cell)[1])
+                    )
+            self.previous = forces.last_positions
+        indices = set(range(1, len(forces.last) + 1))
+        if not self.ads.issubset(indices):
+            raise ValueError("adsorbate_index_out_of_range")
+        if forces.mask:
+            fixed = [
+                math.hypot(*f) for f, m in zip(forces.last, forces.mask, strict=True) if not any(m)
+            ]
+            row["fixed_raw_max_ev_per_ang"] = max(fixed, default=None)
+            if self.ads:
+                for group, group_ids in (
+                    ("adsorbate", self.ads),
+                    ("substrate", indices - self.ads),
+                ):
+                    active = [
+                        math.hypot(
+                            *(
+                                v
+                                for v, free in zip(
+                                    forces.last[i - 1], forces.mask[i - 1], strict=True
+                                )
+                                if free
+                            )
+                        )
+                        for i in group_ids
+                        if any(forces.mask[i - 1])
+                    ]
+                    row[group + "_active_max_ev_per_ang"] = max(active, default=None)
+        if self.ads and self.normal:
+            row["adsorbate_normal_force_ev_per_ang"] = sum(
+                sum(v * n for v, n in zip(forces.last[i - 1], self.normal, strict=True))
+                for i in self.ads
+            )
+        if (
+            self.moments
+            and len(self.moments) == len(indices)
+            and None not in self.moments
+            and self.ads
+        ):
+            row["adsorbate_site_moments_mu_b"] = {
+                str(i): self.moments[i - 1] for i in sorted(self.ads)
+            }
+            row["adsorbate_projected_moment_mu_b"] = sum(
+                row["adsorbate_site_moments_mu_b"].values()
+            )
+        self.frames.append(row)
+        self.bound = row
+
+    def verify_grid(self, path):
+        result = {"status": "insufficient_evidence", "observed_mesh": self.mesh}
+        if not path.is_file() or self.mesh is None:
+            return result
+        try:
+            from pymatgen.io.vasp.inputs import Kpoints
+
+            expected = Kpoints.from_file(path)
+        except (OSError, IndexError, ValueError, TypeError, ImportError):
+            return result
+        if expected.num_kpts != 0 or expected.style.name not in {"Gamma", "Monkhorst"}:
+            return result
+        result.update(
+            input_mesh=list(expected.kpts[0]),
+            input_shift=list(expected.kpts_shift),
+            input_centering=expected.style.name,
+        )
+        if result["input_mesh"] != self.mesh:
+            result["status"] = "mismatch"
+        elif self.kpoints:
+            # OUTCAR prints reciprocal coordinates to eight decimal places.
+            # Odd Monkhorst-Pack and Gamma grids are physically indistinguishable.
+            offsets = [
+                s + (0.5 if expected.style.name == "Monkhorst" and n % 2 == 0 else 0)
+                for s, n in zip(expected.kpts_shift, self.mesh, strict=True)
+            ]
+            matches = all(
+                abs(math.remainder(x * n - s, 1)) <= n * 5.01e-9
+                for point in self.kpoints
+                for x, n, s in zip(point, self.mesh, offsets, strict=True)
+            )
+            result.update(
+                status="consistent" if matches else "mismatch",
+                reciprocal_points_checked=len(self.kpoints),
+                scope="mesh and observed reciprocal coordinates, not irreducible weights",
+            )
+        return result
+
+    def result(self, forces, directory):
+        latest = bool(forces.latest_complete and self.bound is not None)
+        last = self.bound if latest else None
+        threshold = _number(self.params.get("EDIFFG"))
+        force = last.get("active_max_force_ev_per_ang") if last else None
+        self._finish()
+        return {
+            "schema_version": "vasp.ionic-health.v1",
+            "kpoints": self.verify_grid(directory / "KPOINTS"),
+            "complete_steps": forces.steps,
+            "latest_frame_confirmed": latest,
+            "endpoint_scf_converged": last.get("scf_converged") if last else None,
+            "endpoint_force_below_negative_ediffg": force < -threshold
+            if force is not None and threshold is not None and threshold < 0
+            else None,
+            "last_converged_geometry": self.last_converged_geometry,
+            "segments": self.segments,
+            "warning_counts": dict(self.warnings),
+            "surface_normal": self.normal,
+            "adsorbate_indices_1based": sorted(self.ads),
+            "remaining_steps": {
+                "status": "insufficient_evidence",
+                "reason": "no independently validated predictor",
+            },
+            "last_scf_converged_step": next(
+                (
+                    r["step"]
+                    for s in reversed(self.segments)
+                    for r in reversed(s["frames"])
+                    if r["scf_converged"] is True
+                ),
+                None,
+            ),
+        }

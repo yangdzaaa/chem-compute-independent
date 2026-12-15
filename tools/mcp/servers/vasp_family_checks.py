@@ -39,6 +39,7 @@ def vasp_acceptance_check(arguments: JsonDict) -> JsonDict:
                 arguments.get("remote_max_file_bytes") or MAX_REMOTE_SNAPSHOT_FILE_BYTES
             ),
             prefix="chem_compute_vasp_acceptance_",
+            remote_root=optional_string(arguments.get("remote_root")),
         )
         from servers.vasp_remote_audit import incomplete_snapshot
 
@@ -171,6 +172,7 @@ def vasp_task_family_check(arguments: JsonDict) -> JsonDict:
                 arguments.get("remote_max_file_bytes") or MAX_REMOTE_SNAPSHOT_FILE_BYTES
             ),
             prefix="chem_compute_vasp_family_",
+            remote_root=optional_string(arguments.get("remote_root")),
         )
         from servers.vasp_remote_audit import incomplete_snapshot
 

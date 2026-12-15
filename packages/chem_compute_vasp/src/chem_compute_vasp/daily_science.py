@@ -372,10 +372,16 @@ def assess_directory(
         reference.read_text(), final, spec, allow_cell_change=allow_cell_change
     )
     summary = stream_outcar_summary(
-        directory / "OUTCAR", poscar_path=original_poscar, capture_relaxation_step=stage == "relax"
+        directory / "OUTCAR", poscar_path=original_poscar, capture_relaxation_step=stage == "relax",
+        health_options=spec if stage == "relax" else None,
     )
     electronic = electronic_and_modes(directory / "OUTCAR")
     blockers = list(geometry["blockers"])
+    health = summary.get("trajectory_health") or {}
+    if (health.get("kpoints") or {}).get("status") == "mismatch":
+        blockers.append("outcar_kpoints_mismatch")
+    if any(segment["nonconverged_steps"] for segment in health.get("segments", [])):
+        blockers.append("unconverged_electronic_steps_in_relaxation")
     if method:
         if stage != method["stage"]:
             blockers.append("scientific_method_stage_mismatch")

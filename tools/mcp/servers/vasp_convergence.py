@@ -48,7 +48,11 @@ def vasp_parse_outcar_summary(arguments: JsonDict) -> JsonDict:
         {
             "status": "ok",
             "path": str(path),
-            **stream_outcar_summary(path, int(arguments.get("max_bytes") or 2_000_000)),
+            **stream_outcar_summary(
+                path,
+                int(arguments.get("max_bytes") or 2_000_000),
+                health_options=arguments.get("_health_options"),
+            ),
         },
         raw_path=raw_path,
         path=path,
@@ -117,7 +121,9 @@ def vasp_diagnose_convergence(arguments: JsonDict) -> JsonDict:
     )
     oszicar = vasp_parse_oszicar({"path": str(oszicar_path)}) if oszicar_path.exists() else None
     outcar = (
-        vasp_parse_outcar_summary({"path": str(outcar_path), "max_bytes": 2_000_000})
+        vasp_parse_outcar_summary(
+            {"path": str(outcar_path), "max_bytes": 2_000_000, "_health_options": arguments}
+        )
         if outcar_path.exists()
         else None
     )
@@ -153,7 +159,12 @@ def vasp_diagnose_convergence(arguments: JsonDict) -> JsonDict:
     requires_contcar = normalized_task_type not in {"phonon"} and not inferred_frequency
     failure_class = "unknown"
     action = "inspect OUTCAR/OSZICAR and rerun parser with full files"
-    if stderr_summary and stderr_summary["markers"]:
+    if "disk_full" in (stderr_summary or {}).get("markers", []) or "disk_full" in (
+        outcar or {}
+    ).get("error_markers", []):
+        failure_class = "disk_full"
+        action = "restore free space and verify output and checkpoint integrity before recovery"
+    elif stderr_summary and stderr_summary["markers"]:
         failure_class = "stderr_runtime_error"
         action = "inspect vasp.err/stdout before restarting or accepting outputs"
     elif outcar and outcar["error_markers"]:
@@ -180,9 +191,27 @@ def vasp_diagnose_convergence(arguments: JsonDict) -> JsonDict:
     elif not oszicar and not outcar:
         failure_class = "missing_outputs"
         action = "verify run directory and scheduler stdout/stderr"
+    health = (outcar or {}).pop("trajectory_health", None)
+    if health and health["kpoints"]["status"] == "mismatch" and failure_class != "disk_full":
+        failure_class = "outcar_kpoints_mismatch"
+        action = "compare KPOINTS and submitted input hashes to the OUTCAR grid before accepting"
+    elif (
+        health
+        and any(s["nonconverged_steps"] for s in health["segments"])
+        and failure_class in {"electronic_nonconvergence", "converged"}
+    ):
+        if (
+            health["latest_frame_confirmed"]
+            and health["last_scf_converged_step"] == health["complete_steps"]
+        ):
+            failure_class = "earlier_electronic_nonconvergence"
+            action = (
+                "review earlier SCF failures separately from the last converged electronic cycle"
+            )
     return {
         "status": "ok",
         "failure_class": failure_class,
+        "trajectory_health": health,
         "convergence": convergence,
         "suggested_next_action": action,
         "oszicar_summary": oszicar,

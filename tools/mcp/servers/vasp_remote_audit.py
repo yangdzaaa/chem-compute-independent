@@ -75,7 +75,7 @@ def incomplete_snapshot(snapshot: JsonDict, *, outputs: bool = False) -> bool:
     required = {"INCAR", "KPOINTS", "POSCAR", "POTCAR"}
     if outputs:
         required.update({"OSZICAR", "OUTCAR", "CONTCAR", "vasp.err"})
-    return snapshot.get("status") != "ok" or any(
+    return snapshot.get("status") not in {"ok","completed"} or any(
         row["name"] in required
         and row.get("read_status") in {"unknown", "timeout", "partial", "permission_denied", "present"}
         for row in snapshot.get("files", [])

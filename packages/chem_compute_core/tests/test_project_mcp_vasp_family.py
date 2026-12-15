@@ -2279,6 +2279,21 @@ def test_vasp_task_readiness_audit_band_requires_line_mode_kpoints(tmp_path: Pat
         process.kill()
 
 
+def test_disk_full_recovery_does_not_offer_damaged_checkpoint(tmp_path,monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "tools" / "mcp"))
+    from servers.vasp_recovery import vasp_recovery_advice
+
+    write_minimal_vasp_input_set(tmp_path)
+    (tmp_path/"vasp.err").write_text("No space left on device\n")
+    (tmp_path/"CONTCAR").write_text("truncated\n")
+    (tmp_path/"WAVECAR").write_bytes(b"short")
+    result=vasp_recovery_advice(tmp_path)
+    assert result["failure_class"]=="disk_full"
+    assert not result["restart_eligible"]
+    assert result["recovery_evidence"]["geometry_for_review"]=="POSCAR"
+    assert result["recovery_evidence"]["electronic_checkpoints"]["WAVECAR"]["status"]=="do_not_reuse"
+
+
 def test_vasp_recovery_advice_classifies_restart_artifacts_after_walltime(tmp_path: Path) -> None:
     write_minimal_vasp_input_set(tmp_path)
     (tmp_path / "OUTCAR").write_text("wall time exceeded\n", encoding="utf-8")
@@ -2304,7 +2319,8 @@ def test_vasp_recovery_advice_classifies_restart_artifacts_after_walltime(tmp_pa
         )
         payload = json.loads(response["result"]["content"][0]["text"])
         assert payload["restart_eligible"] is True
-        assert payload["restart_mode"] == "wavefunction_only"
+        assert payload["restart_mode"] == "geometry_only"
+        assert payload["recovery_evidence"]["electronic_checkpoints"]["WAVECAR"]["status"] == "do_not_reuse"
         assert payload["missing_restart_artifacts"] == ["CHGCAR"]
         assert any("CHGCAR missing" in item for item in payload["recommendations"])
     finally:
@@ -2430,8 +2446,9 @@ def test_vasp_required_task_family_tools_run_on_fixture(tmp_path: Path) -> None:
             9,
         )
         assert restart["status"] == "ok"
-        assert restart["restart_mode"] == "wavefunction_and_charge"
-        assert {"CONTCAR", "WAVECAR", "CHGCAR"}.issubset(set(restart["copy_files"]))
+        assert restart["restart_mode"] == "geometry_only"
+        assert "CONTCAR" in restart["copy_files"]
+        assert not {"WAVECAR", "CHGCAR"}.intersection(restart["copy_files"])
     finally:
         process.kill()
 
@@ -2498,11 +2515,12 @@ def test_vasp_restart_plan_remote_backend_preserves_source_path(
         assert payload["snapshot_workdir"] != payload["source_workdir"]
         assert payload["status"] == "ok"
         assert "CONTCAR" in payload["copy_files"]
-        assert payload["restart_mode"] == restart_mode
+        assert payload["restart_mode"] == "geometry_only"
+        assert payload["recovery_evidence"]["observed_mode_before_integrity_checks"] == restart_mode
         remote_files = {item["name"]: item for item in payload["remote"]["files"]}
         for name in ("WAVECAR", "CHGCAR"):
             nonempty_source = bool(checkpoints.get(name))
-            assert (name in payload["copy_files"]) is nonempty_source
+            assert name not in payload["copy_files"]
             assert (name in payload["missing_restart_artifacts"]) is not nonempty_source
             assert not (Path(payload["snapshot_workdir"]) / name).exists()
             assert remote_files[name]["fetched"] is False

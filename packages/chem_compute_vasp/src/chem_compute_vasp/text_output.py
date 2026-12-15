@@ -188,6 +188,7 @@ def stream_outcar_summary(
     *,
     poscar_path: Path | None = None,
     capture_relaxation_step: bool = False,
+    health_options: JsonDict | None = None,
     contents: bytes | None = None,
 ) -> JsonDict:
     summary: JsonDict = {
@@ -227,7 +228,11 @@ def stream_outcar_summary(
     except (ValueError, IndexError, OSError) as exc:
         summary["force_mask_warning"] = str(exc)
     forces = ForceMetrics(mask, capture_final_step=capture_relaxation_step)
-    relaxation = RelaxationStep() if capture_relaxation_step else None
+    from chem_compute_vasp.ionic_health import IonicHealth
+
+    health = IonicHealth(health_options) if health_options is not None else None
+    forces.track_positions = capture_relaxation_step or health is not None
+    relaxation = RelaxationStep() if forces.track_positions else None
 
     def consume(text: str) -> None:
         nonlocal tail
@@ -248,6 +253,11 @@ def stream_outcar_summary(
             forces.consume_line(line)
             if relaxation is not None:
                 relaxation.consume_line(line, forces)
+                if health is not None:
+                    record = _OUTCAR_TOTAL_ENERGY_RECORD.search(line)
+                    health.consume(line, forces, relaxation.cell, ElectronicCycleTracker.ITERATION.search(line),
+                                   _finite_outcar_energy_number(record[1]) if record else None,
+                                   parse_outcar_loop_seconds(line))
             if (sample := parse_outcar_loop_seconds(line)) is not None:
                 tag, seconds = sample
                 loop_counts[tag] += 1
@@ -303,7 +313,9 @@ def stream_outcar_summary(
 
     summary.update(scan_text_log(path, consume, buffer_bytes=buffer_bytes, contents=contents))
     summary.update(forces.result())
-    if relaxation is not None:
+    if health is not None:
+        summary["trajectory_health"] = health.result(forces,structure.parent)
+    if relaxation is not None and capture_relaxation_step:
         summary["force_history_scope"] = "last_complete_block"
         summary["final_ionic_step"] = relaxation.result(forces)
     if any(loop_counts.values()) or any(value is not None for value in timing.values()):
@@ -453,6 +465,7 @@ OUTCAR_ERROR_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("segmentation_fault", re.compile(r"\bsegmentation fault\b|\bSIGSEGV\b", re.I)),
     ("walltime_stop", re.compile(r"\bwall\s*time\b.*\bexceeded\b|\btime limit\b", re.I)),
     ("out_of_memory", re.compile(r"\bout of memory\b|\bOOM\b|\bcannot allocate memory\b", re.I)),
+    ("disk_full", re.compile(r"no space left on device|disk quota exceeded|ENOSPC",re.I)),
     ("mpi_abort", re.compile(r"\bMPI_Abort\b|\bMPI_ABORT\b|\bmpirun noticed\b", re.I)),
     ("forrtl_error", re.compile(r"\bforrtl:\s*(severe|error)\b", re.I)),
 )
@@ -500,6 +513,8 @@ STDERR_ERROR_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     ("executable_missing", re.compile(r"\bvasp_executable_missing\b", re.I)),
     ("mpi_library_missing", re.compile(r"\bvasp_mpi_library_missing\b", re.I)),
+    ("disk_full", re.compile(r"no space left on device|disk quota exceeded|ENOSPC", re.I)),
+    ("shared_library_missing",re.compile(r"error while loading shared libraries|cannot open shared object file",re.I)),
     ("slurm_cancelled", re.compile(r"\bCANCELLED\b|\bDUE TO TIME LIMIT\b", re.I)),
     ("walltime_stop", re.compile(r"\bwall\s*time\b.*\bexceeded\b|\btime limit\b", re.I)),
     ("out_of_memory", re.compile(r"\bout of memory\b|\bOOM\b|\bcannot allocate memory\b", re.I)),
@@ -560,7 +575,15 @@ def parse_poscar_summary_text(text: str) -> JsonDict | None:
     symbols_line_index = 5
     counts_line_index = 6
     symbols = lines[symbols_line_index].split()
-    counts = [int(float(part)) for part in lines[counts_line_index].split()]
+    try:
+        counts = [int(part) for part in lines[counts_line_index].split()]
+    except ValueError:
+        return None
+    if any(value<1 for value in counts):
+        return None
+    first_atom = 9 if lines[7].lower().startswith("s") else 8
+    if len(lines) < first_atom + sum(counts):
+        return None
     if not symbols or not counts or len(symbols) != len(counts):
         return None
     return {

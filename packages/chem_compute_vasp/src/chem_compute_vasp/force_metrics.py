@@ -28,6 +28,7 @@ class ForceMetrics:
         self.latest_complete = False
         self.history: list[dict[str, float | int | None]] = []
         self.capture_final_step = capture_final_step
+        self.track_positions = capture_final_step
         self.positions: list[tuple[float, ...]] = []
         self.last_positions: list[tuple[float, ...]] = []
 
@@ -91,7 +92,7 @@ class ForceMetrics:
                     values = ()
                 if len(values) == 6 and all(math.isfinite(v) for v in values):
                     self.rows.append((values[3], values[4], values[5]))
-                    if self.capture_final_step:
+                    if self.track_positions:
                         self.positions.append(values[:3])
                     return
             separator = set(line.strip()) <= {"-"}
