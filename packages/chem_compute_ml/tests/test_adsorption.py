@@ -210,6 +210,16 @@ def test_single_frame_model_comparison_keeps_opposing_net_normal():
     )
 
 
+def test_rigid_moments_against_direct_sum():
+    atoms = sample()
+    forces = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [1.0, 0.0, 2.0], [-1.0, 0.0, -2.0]])
+    metrics = force_metrics(atoms, policy, forces)["raw"]
+    assert metrics["torque_eV"] == pytest.approx([0, -2.4, 0])
+    assert np.array(metrics["rotation"]) + np.array(metrics["translation"]) + np.array(
+        metrics["internal"]
+    ) == pytest.approx(forces[2:])
+
+
 def test_incompatible_material(monkeypatch):
     from chem_compute_ml import local_catalog
 

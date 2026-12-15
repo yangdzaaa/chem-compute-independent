@@ -225,4 +225,7 @@ def test_sampled_chain(call):
     assert result["false_elimination_rate"] == pytest.approx(missed / (len(kept) + missed))
     assert result["standard_error"] > 0 and result["top_k_recall"] is None
     assert result["validated_groups"] == len(kept) + 2
+    ci = result["false_elimination_interval"]
+    assert ci["lower"] == pytest.approx(1 / (len(kept) + 1))
+    assert ci["upper"] == pytest.approx((2 * missed - 1) / 5)
     assert not result["generalization_verified"]

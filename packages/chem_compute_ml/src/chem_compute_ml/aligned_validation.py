@@ -148,10 +148,79 @@ def plan_branches(plan):
     paired = dict(origins=origins, holdout_metals=held, runs=[])
     from collections import Counter
 
+    attempts = []
+    history = defaultdict(list)
+    lookup = {o["pair_id"]: o for o in origins}
+    systems = {}
+    failed_states = {"FAILED", "CANCELLED", "CANCELED", "TIMEOUT", "OUT_OF_MEMORY"}
+    for event in plan.get("attempts", []):
+        pid, arm = event["pair_id"], event["arm"]
+        if (
+            pid not in lookup
+            or arm not in ("A", "B", "C")
+            or type(event["attempt"]) is not int
+            or event["attempt"] < 1
+        ):
+            raise ValueError("invalid_pair_attempt")
+        origin = lookup[pid]
+        if event.get("initial_hash") != origin["initial_hash"] or any(
+            event.get(k, v) != v for k, v in origin.items()
+        ):
+            raise ValueError("attempt_origin_mismatch")
+        system = event["system_id"]
+        if not system or systems.setdefault(system, (pid, arm)) != (pid, arm):
+            raise ValueError("conflicting_attempt_system")
+        state = event["state"].upper()
+        if event.get("preview") or any(
+            event.get(k) is not None and type(event[k]) is not bool
+            for k in ("accepted", "identity_retained", "intact_target")
+        ):
+            raise ValueError("invalid_attempt_observation")
+        if (
+            event.get("accepted") is not None
+            and state != "COMPLETED"
+            and state not in failed_states
+        ) or (
+            event.get("accepted") is True
+            and (
+                state in failed_states
+                or (event.get("identity_retained") is False and event.get("intact_target"))
+            )
+        ):
+            raise ValueError("contradictory_attempt_acceptance")
+        history[pid, arm].append(dict(origin, **event))
+    pending = []
+    for pid in lookup:
+        for arm in "ABC":
+            events = sorted(history[pid, arm], key=lambda e: e["attempt"])
+            for i, event in enumerate(events, 1):
+                if event["attempt"] != i or any(
+                    event.get(k) != events[0].get(k) for k in ("system_id", "hardware")
+                ):
+                    raise ValueError("unmatched_or_incomplete_attempt_history")
+                if (
+                    i < len(events)
+                    and event["state"].upper() not in failed_states
+                    and event.get("accepted") is not False
+                ):
+                    raise ValueError("retry_requires_resolved_failure")
+                attempts.append(event)
+            if not events:
+                pending.append(dict(pair_id=pid, arm=arm, reason="missing_attempt"))
+            elif (
+                events[-1]["state"].upper() not in failed_states
+                and type(events[-1].get("accepted")) is not bool
+            ):
+                pending.append(dict(pair_id=pid, arm=arm, reason="missing_label"))
+
     return dict(
         paired=paired,
         paired_sha256=digest(paired),
         structures=structures,
+        from_tasks=bool(attempts),
+        tasks=attempts,
+        tasks_sha256=digest(attempts),
+        pending=pending,
         closed=False,
         status_counts={
             arm: dict(Counter(r["status"] for r in structures if r["arm"] == arm)) for arm in "ABC"
@@ -287,9 +356,12 @@ def summarize(aligned, rows, compact):
     from collections import Counter
 
     reports = aligned["frames"]
+    heights = defaultdict(list)
     strata = defaultdict(set)
     conflicts = []
     for row, r in zip(rows, reports, strict=True):
+        if r.get("rigid") and r.get("force_basis") == "raw":
+            heights[(r["comparison_group"], r["candidate_id"])].append((row, r))
         if (
             r["status"] == "aligned"
             and r["comparison_group"] not in aligned["excluded_groups"]
@@ -310,7 +382,59 @@ def summarize(aligned, rows, compact):
                             net_error=v["net_normal_error"],
                         )
                     )
+    comparisons = []
+    for (group, key), items in heights.items():
+        signatures = {
+            digest(
+                [
+                    row["dft"],
+                    row["normal"],
+                    row["adsorbate_indices"],
+                    row.get("mask_basis"),
+                    row["near_zero_ev_per_angstrom"],
+                ]
+            )
+            for row, _ in items
+        }
+        if (
+            len(signatures) != 1
+            or len(items) < 2
+            or len({r["weight_ref"] for _, r in items}) != len(items)
+        ):
+            continue
+        floor = items[0][0]["near_zero_ev_per_angstrom"]
+        for basis in ("raw", "active"):
+            parts = [r["groups"]["adsorbate"] for _, r in items]
+            if basis == "active":
+                parts = [p["active"] for p in parts]
+            values = [p["ml_net_normal"] for p in parts]
+            reverse = min(values) < -floor and max(values) > floor
+            ref = parts[0]["dft_net_normal"]
+            eligible = group not in aligned["excluded_groups"] and all(
+                r["status"] == "aligned" for _, r in items
+            )
+            comparisons.append(
+                dict(
+                    comparison_group=group,
+                    candidate_id=key,
+                    basis=basis,
+                    normal_by_weight={
+                        r["weight_ref"]: v for (_, r), v in zip(items, values, strict=True)
+                    },
+                    reference_normal=ref,
+                    reference_near_zero=abs(ref) <= floor,
+                    reference_eligible=eligible,
+                    opposite_signs=reverse,
+                    near_zero_ev_per_angstrom=floor,
+                    action="retain_alternatives"
+                    if reverse
+                    or not eligible
+                    or any(p["net_normal_sign_correct"] is not True for p in parts)
+                    else "scan_required",
+                )
+            )
     aligned["summary"] = dict(
+        height_comparisons=comparisons,
         counts=dict(Counter(r["status"] for r in reports)),
         height_review=dict(Counter(r.get("height_review", "unavailable") for r in reports)),
         net_reversals=conflicts,
@@ -449,6 +573,7 @@ def paired_export(args, comparisons, aligned):
                     top_k_recall=audit["top_k_recall"],
                     false_elimination_rate=audit["false_elimination_rate"],
                     screening_standard_error=audit["standard_error"],
+                    false_elimination_interval=audit["false_elimination_interval"],
                     screening_status=audit["status"],
                 )
                 runs.append(dict(run, evidence_sha256=digest(run)))

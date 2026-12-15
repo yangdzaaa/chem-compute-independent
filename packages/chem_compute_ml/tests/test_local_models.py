@@ -249,6 +249,21 @@ def test_relax_compact_keeps_initial_final_and_skips_loading_on_reuse(local_mode
     # A standalone score of this input must agree with the optimizer's first frame.
     scored = local_inference(request)
     assert scored["records"][0]["adsorption_summary"] == {"initial": summary["initial"]}
+    multi = dict(request, all_frames=True, compact=False)
+    atoms.calc = None
+    other = atoms.copy()
+    other.positions[1, 2] += 0.2
+    write(source, [atoms, other])
+    first_batch = local_inference(multi)
+    other.positions[1, 2] += 0.1
+    write(source, [atoms, other])
+    changed = local_inference(multi)
+    assert changed["reused_frames"] == 1
+    assert first_batch["records"][1]["energy_ev"] != changed["records"][1]["energy_ev"]
+    write(source, [other, atoms])
+    reordered = local_inference(multi)
+    assert reordered["reused_frames"] == 2
+    assert reordered["records"][0]["energy_ev"] == changed["records"][1]["energy_ev"]
 
 
 def test_checkpoint_partial_hit_and_package_change(local_models, monkeypatch):

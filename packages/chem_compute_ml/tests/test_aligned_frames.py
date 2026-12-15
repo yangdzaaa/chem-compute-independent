@@ -126,6 +126,23 @@ def test_all_arms(call):
     assert rows[1]["geometry"]["positions_angstrom"][1][2] == 1.9
 
 
+def test_attempt_history(call):
+    req = plan()
+    start = call(req)["abc"]["paired"]["origins"][0]["initial_hash"]
+    failed = dict(
+        pair_id="one", initial_hash=start, arm="B", system_id="b", attempt=1, state="FAILED"
+    )
+    retry = dict(failed, attempt=2, state="COMPLETED")
+    req["abc_plan"]["attempts"] = [retry, failed]
+    out = call(req)["abc"]
+    assert [r["attempt"] for r in out["tasks"]] == [1, 2]
+    assert digest(out["tasks"]) == out["tasks_sha256"]
+    assert out["pending"][1]["reason"] == "missing_label"
+    assert out["from_tasks"] and not out["closed"]
+    failed["state"] = "RUNNING"
+    assert call(req)["status"] == "blocked"
+
+
 def test_wrong_start(call):
     req = plan()
     req["abc_plan"]["origins"][0]["relaxed"][0]["initial_hash"] = "different"
@@ -179,6 +196,21 @@ def test_cancellation_and_projection(call):
     assert f["height_review"] == "no_adsorbate"
     assert result["summary"]["decision_weight"] is None
     assert not result["summary"]["eligible_for_calibration"]
+
+
+def test_two_weights_disagree_on_unverified_reference(call):
+    args = batch()
+    args["aligned_frames"] = args["aligned_frames"][:2]
+    for row in args["aligned_frames"]:
+        row.update(adsorbate_indices=[1, 2], near_zero_ev_per_angstrom=0.01)
+        row["ml"].pop("charge")
+        row["dft"]["forces_ev_per_angstrom"][1][2] = 0.002
+    args["aligned_frames"][1]["ml"]["forces_ev_per_angstrom"][2][2] = 0.12
+    item = call(dict(args, compact=True))["aligned"]["summary"]["height_comparisons"][0]
+    assert item["opposite_signs"] and item["reference_near_zero"]
+    assert item["action"] == "retain_alternatives" and not item["reference_eligible"]
+    args["aligned_frames"][1]["normal"] = [0, 0, -1]
+    assert not call(args)["aligned"]["summary"]["height_comparisons"]
 
 
 def test_rigid_group(call):
@@ -258,6 +290,8 @@ def test_compact_and_sampled(call):
         (0.6 * 0.5 / 2) ** 0.5
     )
     assert audit["standard_error"] > 0 and audit["top_k_recall"] is None
+    assert audit["false_elimination_interval"]["lower"] == 0.5
+    assert audit["false_elimination_interval"]["upper"] == 0.8
 
 
 def test_unknown_state_does_not_weight():
