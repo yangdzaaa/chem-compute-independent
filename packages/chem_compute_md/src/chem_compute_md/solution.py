@@ -28,8 +28,18 @@ def packing(spec, coordinate):
     molecules = ["[ molecules ]"]
     charge = 0
     molarity = {}
+    counts = {}
+    deviations = {}
+    strength = 0.0
     for row in spec["components"]:
-        name, count, q = row["name"], row["count"], row["charge_e"]
+        name, count, q = row["name"], row.get("count"), row["charge_e"]
+        if "target_mol_L" in row:
+            target = row["target_mol_L"]
+            if count is not None or not math.isfinite(target) or target <= 0:
+                raise ValueError("specify count or positive target_mol_L")
+            count = math.floor(target * math.prod(box) * 0.602214076 + 0.5)
+            if not count:
+                raise ValueError(f"{name} rounds to zero molecules; enlarge box")
         if (
             name in names
             or not re.fullmatch("[A-Za-z0-9_+-]+", name)
@@ -51,6 +61,10 @@ def packing(spec, coordinate):
         molecules.append(f"{name} {count}")
         charge += q * count
         molarity[name] = count / math.prod(box) / 0.602214076
+        counts[name] = count
+        strength += 0.5 * molarity[name] * q * q
+        if "target_mol_L" in row:
+            deviations[name] = molarity[name] - row["target_mol_L"]
     if abs(charge) > 1e-6:
         raise ValueError(f"non-neutral mixture: {charge:g} e")
     return dict(
@@ -58,6 +72,10 @@ def packing(spec, coordinate):
         command="packmol < packmol.inp",
         molecules="\n".join(molecules) + "\n",
         nominal_mol_L=molarity,
+        counts=counts,
+        rounding_error_mol_L=deviations,
+        ionic_strength_mol_L=strength,
+        net_charge_e=charge,
         conversion_argv=[
             "gmx",
             "editconf",
@@ -86,9 +104,23 @@ def topology_check(coordinate, topology):
     if [a.name for a in top.topology.atoms()] != gro.atomNames:
         raise ValueError("coordinate and topology atom count or names differ")
     system = top.createSystem(rigidWater=False)
+    for i in range(system.getNumParticles()):
+        mass = system.getParticleMass(i).value_in_unit(unit.dalton)
+        if not math.isfinite(mass) or mass < 0 or (mass == 0 and not system.isVirtualSite(i)):
+            raise ValueError(f"invalid particle mass at index {i}")
     forces = [f for f in system.getForces() if isinstance(f, NonbondedForce)]
     if len(forces) != 1 or system.getNumParticles() != len(gro.positions):
         raise ValueError("unsupported nonbonded model or particle count mismatch")
+    for i in range(system.getNumParticles()):
+        _, sigma, epsilon = forces[0].getParticleParameters(i)
+        if any(
+            not math.isfinite(v) or v < 0
+            for v in (
+                sigma.value_in_unit(unit.nanometer),
+                epsilon.value_in_unit(unit.kilojoule_per_mole),
+            )
+        ):
+            raise ValueError(f"invalid nonbonded parameter at index {i}")
     charge = sum(
         forces[0].getParticleParameters(i)[0].value_in_unit(unit.elementary_charge)
         for i in range(system.getNumParticles())

@@ -145,7 +145,7 @@ def tools() -> list[ToolSpec]:
                     "trajectory_ref": {"type": "string"},
                     "parameters": {"type": "object", "properties": {
                         "openmm_check":{"type":"boolean","description":"Read local GRO/TOP paths and construct a neutral OpenMM system without running dynamics."},
-                        "packmol":{"type":"object","description":"Neutral mixture. Supply box_nm [x,y,z], seed, tolerance_angstrom and components [{name,count,charge_e}]. Uses name.pdb in topology order."},
+                        "packmol":{"type":"object","description":"Neutral mixture. Supply box_nm [x,y,z], seed, tolerance_angstrom and components with name, charge_e and either count or target_mol_L (nearest integer, ties up). Uses name.pdb in topology order."},
                         "gromacs_pipeline": {"type":"object","description":"Render Bash for local .gro and .top basenames in an isolated directory. Supply mdp texts keyed em/nvt/npt/production, distinct integer seeds (NVT gen-vel=yes without gen-seed), optional resume=nvt/npt/production using original TPR/CPT and generated sha256 file. Optional equilibration maps nvt/npt to Temperature (K), Pressure (bar) or Density (kg/m3) with [min_mean, max_mean, max_abs_half_drift, even_tail_count]."}
                     }},
                     "resources": {"type": "object"},

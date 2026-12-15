@@ -22,6 +22,10 @@ def test_layer_selection_and_incomparable_references():
     assert table(oniom)["table"][0]["energy_hartree"] == -6
     assert table(cp)["table"][0]["energy_hartree"] == -4
     assert table(cp, ordinary)["status"] == "BLOCK"
+    correlated = dict(ordinary, printed_electronic={"correlated_total_hartree": {"MP2": -3}})
+    assert table(correlated)["status"] == "BLOCK"
+    assert table(dict(correlated, level="MP2"))["table"][0]["energy_hartree"] == -3
+    assert table(dict(correlated, level="MP2"), ordinary)["status"] == "BLOCK"
     assert table(cp, oniom)["status"] == "BLOCK"
     assert table({**ordinary, "energy_scope": "qmmm"})["status"] == "BLOCK"
     assert table({**ordinary, "family_evidence": {"oniom_gridpoints": []}})["status"] == "BLOCK"

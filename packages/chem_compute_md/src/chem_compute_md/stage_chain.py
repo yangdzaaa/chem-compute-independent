@@ -136,6 +136,9 @@ def stage_plan(options, coordinate, topology):
             if name == resume:
                 lines.extend([f"test -s {base}.{ext}" for ext in ("cpt", "tpr", "log")])
                 lines.append(f"sha256sum -c {base}.sha256")
+                lines.append(
+                    f"if test -s {base}.restart.sha256; then sha256sum -c {base}.restart.sha256 && mv {base}.restart.sha256 {base}.prior.sha256 || exit 67; fi"
+                )
                 lines.append(f"printf '%s' {shlex.quote(source)} | cmp - {base}.mdp")
                 run += f" -cpi {base}.cpt -append"
             else:
@@ -154,7 +157,13 @@ def stage_plan(options, coordinate, topology):
                 )
             lines.extend(
                 [
+                    f"echo {name}:running >> {prefix}stages.log",
                     run,
+                    *(
+                        [f"sha256sum {base}.cpt {base}.log {base}.tpr > {base}.restart.sha256"]
+                        if i
+                        else []
+                    ),
                     f"test -s {base}.gro",
                     f"grep -q 'Finished mdrun' {base}.log",
                     f"if grep -Ei 'LINCS WARNING|Fatal error|constraint error|non-finite' {base}.log; then exit 68; fi",
@@ -178,6 +187,7 @@ def stage_plan(options, coordinate, topology):
                     + ".log || { echo INCOMPLETE_STAGE >&2; exit 69; }"
                 )
                 lines.extend(_checks(base, checks.get(name, {})))
+            lines.append(f"echo {name}:checks_passed >> {prefix}stages.log")
             previous = base
         lines.append(f"test -s {previous}.xtc || test -s {previous}.trr")
         replicas.append(dict(seed=seed, bash="\n".join(lines) + "\n", production_prefix=previous))
