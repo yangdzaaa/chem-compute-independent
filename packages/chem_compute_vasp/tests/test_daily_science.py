@@ -90,6 +90,45 @@ def directory(tmp_path, **kwargs):
     return tmp_path
 
 
+def test_endpoint_alignment_uses_only_mapped_stable_slab(tmp_path):
+    from chem_compute_vasp.daily_science import align_endpoint
+
+    # Two Cu atoms straddle the minimum-image branch cut at half the a vector.
+    header = "slab\n1\n10 0 0\n3 9 0\n0 0 20\nCu O\n2 1\nCartesian\n"
+    final = header + "0 0 0\n3 0 0\n0 0 2\n"
+    candidate = header + "8.001 0 0\n4.999 0 0\n-4.5 0 2.25\n"
+    config = {
+        "candidate_poscar": candidate,
+        "candidate_indices_in_dft_order_1based": [2, 1, 3],
+        "stable_substrate_1based": [1, 2],
+        "adsorbate_indices_1based": [3],
+        "surface_normal": [0, 0, 1],
+        "max_stable_residual_ang": 0.002,
+    }
+    result = align_endpoint(final, {"endpoint_alignment": config})
+    assert result["lateral_displacement_ang"] == pytest.approx(0.5)
+    assert result["height_error_ang"] == pytest.approx(0.25)
+    assert result["rmsd_ang"]["adsorbate"] == pytest.approx((0.5**2 + 0.25**2) ** 0.5)
+    config["max_stable_residual_ang"] = 0.0001
+    assert align_endpoint(final, {"endpoint_alignment": config})["status"] == "not_evaluated"
+    config["stable_substrate_1based"] = [1, 3]
+    with pytest.raises(ValueError, match="endpoint_alignment"):
+        align_endpoint(final, {"endpoint_alignment": config})
+
+    config.update(
+        candidate_poscar=structure(h=1.4),
+        stable_substrate_1based=[1],
+        adsorbate_indices_1based=[2],
+        candidate_indices_in_dft_order_1based=[1, 2],
+    )
+    assessed = assess_directory(directory(tmp_path), {**spec(), "endpoint_alignment": config})
+    alignment = assessed["endpoint_alignment"]
+    assert alignment["bonds"][0]["error_ang"] == pytest.approx(0.4)
+    assert alignment["bonds"][0]["candidate_in_range"] is False
+    assert alignment["dft_gate_passed"] is True
+    assert alignment["dissociation_agreement"] == "not_evaluated"
+
+
 def test_active_force_and_chemical_identity_are_independent(tmp_path):
     root = directory(tmp_path)
     result = assess_directory(root, spec())

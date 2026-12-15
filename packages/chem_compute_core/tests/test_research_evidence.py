@@ -52,7 +52,58 @@ def test_shared_vertical_reference():
     )
     assert result["missing"] == ["r", "a", "b", "c"]
     assert result["reference_conflicts"] == {"r": ["geometry_hash"]}
+    assert {v["label"] for v in result["distinct_node_priority"]} == {"a", "b", "c"}
     assert (
         mod.reaction_profile_energy_table({"nodes": [ref, dict(ref, energy_kind="G")]})["status"]
         == "BLOCK"
     )
+
+
+def test_mechanism_requires_distinct_states_and_evidence():
+    tool = load_mcp_module("servers.reaction_profile").reaction_profile_missing_nodes
+    assert tool({})["node_inventory"] == "not_evaluated"
+    hypotheses = [
+        {
+            "name": "coadsorption",
+            "required_labels": ["aldehyde*", "pair*"],
+            "references": ["clean"],
+            "controls": ["surface blocked"],
+            "barriers": ["surface TS"],
+            "solvation": ["water"],
+        },
+        {
+            "name": "single",
+            "required_labels": ["aldehyde*", "solution hydroxylamine"],
+            "references": ["clean"],
+        },
+        {
+            "name": "solution",
+            "required_labels": ["solution aldehyde", "solution hydroxylamine"],
+            "controls": ["no catalyst"],
+        },
+    ]
+    nodes = [
+        {"label": "aldehyde*", "identity_valid": False},
+        {"label": "surface blocked", "verified": True, "evidence_ref": "experiment-1"},
+    ]
+    result = tool({"nodes": nodes, "hypotheses": hypotheses})
+    assert result["affected_hypotheses"]["clean"] == ["coadsorption", "single"]
+    assert result["hypothesis_contrasts"][0]["missing_distinct_nodes"] == [
+        "solution hydroxylamine",
+        "pair*",
+    ]
+    assert result["hypotheses"][0]["review"]["controls"]["status"] == "evidence_present"
+    assert result["unverified_evidence"] == {
+        "surface TS": ["coadsorption"],
+        "water": ["coadsorption"],
+        "no catalyst": ["solution"],
+    }
+    assert result["excluded_nodes"] == ["aldehyde*"]
+    result = tool(
+        {
+            "nodes": [{"label": "adsorption"}],
+            "hypotheses": [{"name": "one", "required_labels": ["adsorption"]}],
+        }
+    )
+    assert result["status"] == "REVIEW"
+    assert result["mechanism_evidence"] == "insufficient_evidence"

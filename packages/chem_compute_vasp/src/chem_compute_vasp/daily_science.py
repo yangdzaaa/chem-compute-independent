@@ -206,6 +206,105 @@ def compare_geometry_text(
     }
 
 
+def align_endpoint(final: str, spec: dict[str, Any]) -> dict[str, Any]:
+    """Compare a mapped candidate to CONTCAR, translating only by the stable slab drift."""
+    import numpy as np
+    from ase.geometry import find_mic
+
+    config = spec["endpoint_alignment"]
+    text = config["candidate_poscar"]
+    candidate = _read_single_vasp(io.StringIO(text))
+    dft = _read_single_vasp(io.StringIO(final))
+    n = len(dft)
+
+    def indices(name: str) -> Any:
+        ids = config[name]
+        if (
+            not ids
+            or any(type(i) is not int or not 1 <= i <= n for i in ids)
+            or len(set(ids)) != len(ids)
+        ):
+            raise ValueError("endpoint_alignment_invalid_indices:" + name)
+        return np.asarray(ids) - 1
+
+    order = indices("candidate_indices_in_dft_order_1based")
+    stable = indices("stable_substrate_1based")
+    ads = indices("adsorbate_indices_1based")
+    limit = float(config["max_stable_residual_ang"])
+    normal = np.asarray(config["surface_normal"], dtype=float)
+    cell_tol = float(spec.get("cell_tolerance_ang", 1e-8))
+    if (
+        len(candidate) != n
+        or len(order) != n
+        or set(stable) & set(ads)
+        or not math.isfinite(limit)
+        or limit < 0
+        or not math.isfinite(cell_tol)
+        or cell_tol < 0
+        or normal.shape != (3,)
+        or not 0 < np.linalg.norm(normal) < math.inf
+        or not np.array_equal(candidate.numbers[order], dft.numbers)
+        or not np.array_equal(np.asarray(poscar_mask_text(text))[order], poscar_mask_text(final))
+        or not np.allclose(candidate.cell, dft.cell, atol=cell_tol, rtol=0)
+        or not np.isfinite([candidate.positions, dft.positions]).all()
+    ):
+        raise ValueError("endpoint_alignment_mapping_cell_or_constraint_invalid")
+    normal = normal / np.linalg.norm(normal)
+    delta = candidate.positions[order] - dft.positions
+    # Unwrap all support shifts relative to one shift before averaging. An
+    # absolute MIC per atom can cancel a drift close to half a lattice vector.
+    anchor = delta[stable[0]]
+    relative, _ = find_mic(delta[stable] - anchor, dft.cell)  # type: ignore[no-untyped-call]
+    shift = anchor + relative.mean(axis=0)
+    offsets, distance = find_mic(delta - shift, dft.cell)  # type: ignore[no-untyped-call]
+    residual = float(distance[stable].max())
+    result = {
+        "method": "ASE.MIC.stable_substrate_translation.v1",
+        "candidate_sha256": hashlib.sha256(text.encode()).hexdigest(),
+        "parameters": {k: v for k, v in config.items() if k != "candidate_poscar"},
+        "translation_removed_ang": shift.tolist(),
+        "max_stable_residual_ang": residual,
+        "dissociation_agreement": "not_evaluated",
+    }
+    if residual > limit:
+        return {**result, "status": "not_evaluated", "reason": "stable_substrate_deformed"}
+    drift = np.average(offsets[ads], axis=0, weights=dft.get_masses()[ads])
+    height = float(drift @ normal)
+    groups = {
+        "all": np.arange(n),
+        "adsorbate": ads,
+        "stable_substrate": stable,
+        "substrate": np.setdiff1d(np.arange(n), ads),
+    }
+    bonds = []
+    for rule in spec.get("bonds", []):
+        i, j = int(rule["i_1based"]) - 1, int(rule["j_1based"]) - 1
+        if i == j or min(i, j) < 0 or max(i, j) >= n:
+            raise ValueError("bond_atom_index_invalid")
+        a = float(candidate.get_distance(order[i], order[j], mic=True))
+        b = float(dft.get_distance(i, j, mic=True))
+        lo, hi = float(rule["min_ang"]), float(rule["max_ang"])
+        bonds.append(
+            {
+                **rule,
+                "candidate_ang": a,
+                "dft_ang": b,
+                "error_ang": a - b,
+                "candidate_in_range": lo <= a <= hi,
+                "dft_in_range": lo <= b <= hi,
+            }
+        )
+    return {
+        **result,
+        "status": "compared",
+        "bonds": bonds,
+        "rmsd_ang": {k: float(np.sqrt(np.mean(distance[g] ** 2))) for k, g in groups.items()},
+        "height_error_ang": height,
+        "lateral_displacement_ang": float(np.linalg.norm(drift - height * normal)),
+        "scope": "Candidate minus DFT, mass-weighted MIC displacement. Independent labels required for site and dissociation accuracy.",
+    }
+
+
 def incar_values(text: str) -> dict[str, str]:
     result: dict[str, str] = {}
     for line in text.splitlines():
@@ -527,6 +626,13 @@ def assess_directory(
         for path, digest in hashes.items()
     ):
         blockers.append("scientific_geometry_or_parameters_changed")
+    comparison = {}
+    if "endpoint_alignment" in spec:
+        if stage != "relax":
+            raise ValueError("endpoint_alignment_requires_relaxation")
+        comparison["endpoint_alignment"] = {
+            **align_endpoint(final, spec), "dft_gate_passed": not blockers
+        }
     return {
         "status": "accepted" if not blockers else "blocked",
         "blockers": sorted(set(blockers)),
@@ -536,6 +642,7 @@ def assess_directory(
         "method_version": spec["method_version"],
         **({"applied_method": method} if method else {}),
         "geometry": geometry,
+        **comparison,
         "summary": summary,
         "electronic": electronic,
         "vasprun_xml": xml,

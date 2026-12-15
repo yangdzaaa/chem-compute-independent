@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 from pathlib import Path
 
 from chem_mcp_shared import JsonDict, ToolSpec, object_schema
@@ -30,13 +31,40 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             "reaction_profile_missing_nodes",
-            "Prioritize shared references across hypotheses. A complete node list cannot assign mechanism.",
-            profile_schema({
-                "hypotheses": {"type": "array", "items": {"type": "object",
-                    "description": "name, required_labels, controls, missing_evidence"}},
-                "reference_requirements": {"type": "object",
-                    "description": "Expected method, charge, multiplicity, energy_kind and geometry_hash by label. Include temperature_k for thermal data."},
-            }),
+            "List shared references, distinguishing states and missing controls. Node completeness does not assign mechanism.",
+            profile_schema(
+                {
+                    "hypotheses": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "description": "Required state labels, reference labels and evidence labels for each proposed pathway. A control is verified only by a node with evidence_ref and verified=true.",
+                            "required": ["name", "required_labels"],
+                            "properties": {
+                                "name": {"type": "string", "minLength": 1},
+                                **{
+                                    key: {
+                                        "type": "array",
+                                        "items": {"type": "string", "minLength": 1},
+                                    }
+                                    for key in (
+                                        "required_labels",
+                                        "references",
+                                        "barriers",
+                                        "solvation",
+                                        "controls",
+                                        "missing_evidence",
+                                    )
+                                },
+                            },
+                        },
+                    },
+                    "reference_requirements": {
+                        "type": "object",
+                        "description": "Expected method, charge, multiplicity, energy_kind and geometry_hash by label. Include temperature_k for thermal data.",
+                    },
+                }
+            ),
             reaction_profile_missing_nodes,
         ),
         ToolSpec(
@@ -69,12 +97,18 @@ def reaction_profile_from_gaussian_gates(arguments: JsonDict) -> JsonDict:
 
 def reaction_profile_energy_table(arguments: JsonDict) -> JsonDict:
     raw = arguments.get("nodes") or []
-    mixed = [field for field in ("energy_kind", "method", "temperature_k")
-             if any(field in n for n in raw) and
-             (any(n.get(field) is None for n in raw) or len({str(n[field]) for n in raw}) > 1)]
+    mixed = [
+        field
+        for field in ("energy_kind", "method", "temperature_k")
+        if any(field in n for n in raw)
+        and (any(n.get(field) is None for n in raw) or len({str(n[field]) for n in raw}) > 1)
+    ]
     if mixed:
-        return boundary({"blockers": ["incomparable_reference_data"], "fields": mixed, "table": []},
-                        status="BLOCK", side_effect_level="P0_readonly")
+        return boundary(
+            {"blockers": ["incomparable_reference_data"], "fields": mixed, "table": []},
+            status="BLOCK",
+            side_effect_level="P0_readonly",
+        )
     nodes = normalize_nodes(arguments.get("nodes") or [])
     if not nodes:
         return boundary(
@@ -107,10 +141,24 @@ def reaction_profile_energy_table(arguments: JsonDict) -> JsonDict:
 
 def reaction_profile_missing_nodes(arguments: JsonDict) -> JsonDict:
     nodes = arguments.get("nodes") or []
-    labels = {str(node.get("label")) for node in nodes}
+    counts = Counter(str(node["label"]) for node in nodes if node.get("label"))
+    labels = set(counts)
+    duplicate_labels = {label for label, count in counts.items() if count > 1}
+    unusable = {
+        node["label"]
+        for node in nodes
+        if node.get("label")
+        and (
+            node.get("verified") is False
+            or node.get("identity_valid") is False
+            or str(node.get("scientific_gate_status", "")).upper()
+            in {"BLOCK", "BLOCKED", "FAIL", "FAILED", "REJECTED"}
+        )
+    }
+    labels.difference_update(duplicate_labels | unusable)
     required = [str(label) for label in arguments.get("required_labels") or []]
     requirements = arguments.get("reference_requirements") or {}
-    conflicts = {}
+    conflicts = {label: ["ambiguous"] for label in duplicate_labels}
     for label, expected in requirements.items():
         required.append(label)
         matches = [node for node in nodes if node.get("label") == label]
@@ -120,27 +168,121 @@ def reaction_profile_missing_nodes(arguments: JsonDict) -> JsonDict:
         if len(matches) != 1:
             conflicts[label] = ["ambiguous" if matches else "absent"]
         else:
-            mismatch = sorted(key for key in fields if expected.get(key) in (None, "")
-                              or matches[0].get(key) != expected[key])
+            mismatch = sorted(
+                key
+                for key in fields
+                if expected.get(key) in (None, "") or matches[0].get(key) != expected[key]
+            )
             if mismatch:
                 conflicts[label] = mismatch
     labels.difference_update(conflicts)
     hypotheses = []
     coverage = {}
+    verified = {
+        node["label"]
+        for node in nodes
+        if node.get("label") in labels and node.get("verified") is True and node.get("evidence_ref")
+    }
+    declared = {}
+    evidence_gaps = {}
     for hypothesis in arguments.get("hypotheses", []):
-        needed = list(dict.fromkeys(hypothesis["required_labels"]))
+        name = hypothesis["name"]
+        if name in declared:
+            raise ValueError("duplicate_hypothesis_name")
+        states = list(dict.fromkeys(hypothesis["required_labels"]))
+        references = list(dict.fromkeys(hypothesis.get("references") or []))
+        needed = list(dict.fromkeys([*states, *references]))
+        declared[name] = set(needed)
         required.extend(needed)
         gaps = [label for label in needed if label not in labels]
         for label in gaps:
-            coverage.setdefault(label, []).append(hypothesis["name"])
-        hypotheses.append({**hypothesis, "missing": gaps, "mechanism": "not_evaluated"})
+            coverage.setdefault(label, []).append(name)
+        review = {}
+        for field in ("barriers", "solvation", "controls"):
+            expected = list(dict.fromkeys(hypothesis.get(field) or []))
+            absent = [label for label in expected if label not in verified]
+            review[field] = {
+                "status": "not_specified"
+                if not expected
+                else "incomplete"
+                if absent
+                else "evidence_present",
+                "unverified": absent,
+            }
+            for label in absent:
+                evidence_gaps.setdefault(label, []).append(name)
+        hypotheses.append(
+            {
+                **hypothesis,
+                "missing": gaps,
+                "missing_states": [label for label in states if label not in labels],
+                "missing_references": [label for label in references if label not in labels],
+                "unspecified_reference_checks": [
+                    label for label in references if label not in requirements
+                ],
+                "unverified_nodes": [
+                    label for label in needed if label in labels and label not in verified
+                ],
+                "review": review,
+                "mechanism": "not_evaluated",
+            }
+        )
     missing = [label for label in dict.fromkeys(required) if label not in labels]
     missing.sort(key=lambda label: -len(coverage.get(label, [])))
+    # Pairwise symmetric differences distinguish branch-specific gaps from shared prerequisites.
+    from itertools import combinations
+
+    contrasts = []
+    distinguishing = Counter()
+    for first, second in combinations(declared, 2):
+        unique = declared[first] ^ declared[second]
+        distinguishing.update(x for x in missing if x in unique)
+        contrasts.append(
+            {
+                "hypotheses": [first, second],
+                "missing_distinct_nodes": [x for x in missing if x in unique],
+                "shared_missing_nodes": [
+                    x for x in missing if x in declared[first] & declared[second]
+                ],
+            }
+        )
+    review_pending = not required or any(
+        h["missing"]
+        or h["unverified_nodes"]
+        or not h["required_labels"]
+        or not h.get("references")
+        or h["unspecified_reference_checks"]
+        or h.get("missing_evidence")
+        or any(r["status"] != "evidence_present" for r in h["review"].values())
+        for h in hypotheses
+    )
     return boundary(
-        {"missing": missing, "hypotheses": hypotheses, "affected_hypotheses": coverage,
-         "reference_conflicts": conflicts, "mechanism": "not_evaluated",
-         "review": ["barriers", "solvation", "experimental_controls"]},
-        status="PASS" if not missing else "BLOCK",
+        {
+            "missing": missing,
+            "hypotheses": hypotheses,
+            "affected_hypotheses": coverage,
+            "hypothesis_contrasts": contrasts,
+            "distinct_node_priority": [
+                {"label": label, "contrasting_pairs": count}
+                for label, count in distinguishing.most_common()
+            ],
+            "unverified_evidence": evidence_gaps,
+            "excluded_nodes": sorted(unusable),
+            "node_inventory": "not_evaluated"
+            if not required
+            else "incomplete"
+            if missing
+            else "complete",
+            "mechanism_evidence": "not_evaluated"
+            if not hypotheses
+            else "insufficient_evidence"
+            if review_pending or missing
+            else "ready_for_review",
+            "reference_conflicts": conflicts,
+            "mechanism": "not_evaluated",
+            "review": ["barriers", "solvation", "experimental_controls"],
+        },
+        status="BLOCK" if missing else "REVIEW" if review_pending else "PASS",
         side_effect_level="P0_readonly",
     )
 
