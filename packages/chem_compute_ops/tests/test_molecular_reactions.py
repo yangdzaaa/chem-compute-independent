@@ -77,6 +77,39 @@ def test_molecular_batch(application, engine):
     result = service.execute(args)["result"]
     assert result["status"] == "complete", result["conformers"]
     assert result["parse_count"] == 6
+    if engine == "gaussian":
+        import copy
+
+        layered = copy.deepcopy(args)
+        model = "oniom(HF/def2-SVP:UFF)"
+        layered["parameters"].update(energy_scope="oniom", layer_model=model)
+        layers = """ONIOM: gridpoint 1 method: low system: model energy: -2.0
+ONIOM: gridpoint 2 method: high system: model energy: -3.0
+ONIOM: gridpoint 3 method: low system: real energy: -111.5
+ONIOM: extrapolated energy = -112.5
+"""
+        for f in root.glob("*.out"):
+            text = (
+                f.read_text()
+                .replace("HF/def2-SVP", model)
+                .replace("SCF Done:", layers + "SCF Done:")
+            )
+            if "Free Energies=" in text:
+                g = float(text.split("Free Energies=")[1].split()[0])
+                text = text.replace(
+                    "Temperature",
+                    f"Thermal correction to Gibbs Free Energy= {g + 112.5:.6f}\nTemperature",
+                )
+            (root / ("layer-" + f.name)).write_text(text)
+        for species in layered["parameters"]["species"].values():
+            for conf in species["conformers"]:
+                conf["path"] = "layer-" + conf["path"]
+                for s in conf.get("irc", {}).get("sources", {}).values():
+                    s["path"] = "layer-" + s["path"]
+        res = service.execute(layered)["result"]
+        assert res["status"] == "complete", res["conformers"]
+        layered["parameters"]["layer_model"] = "other"
+        assert service.execute(layered)["result"]["status"] != "complete"
     from openpyxl import load_workbook
 
     service.execute(
@@ -92,6 +125,7 @@ def test_molecular_batch(application, engine):
     assert book["Conformers"]["E3"].value == pytest.approx(0.75)
     assert book["Reactions"]["F2"].value == pytest.approx(-22.8184, abs=0.01)
     assert book["IRC"].max_row == 5
+    assert result["conformers"][0]["energy_scope"] == "molecular"
     assert result["conformers"][1]["weight"] == pytest.approx(0.75)
     reaction = result["reactions"][0]
     assert reaction["delta_g_kj_mol"] == pytest.approx(-22.8184, abs=0.01)

@@ -244,6 +244,13 @@ def reaction_batch(engine, version, p, source, reader):
                 else:
                     rec = reader(path, raw, segment_index=segment, irc_role=kind)
                     _route(rec["route"], p)
+                    if rec.get("energy_scope", "molecular") != p.get("energy_scope", "molecular"):
+                        raise ValueError("incompatible_energy_scope")
+                    if rec.get("energy_scope") == "oniom" and (
+                        not p.get("layer_model")
+                        or p["layer_model"].lower() != rec["layer_model"].lower()
+                    ):
+                        raise ValueError("oniom_layer_model_mismatch")
                 cache[key] = rec
             except ERRORS as exc:
                 cache[key] = str(exc)
@@ -270,6 +277,11 @@ def reaction_batch(engine, version, p, source, reader):
                 if type(row["degeneracy"]) is not int or row["degeneracy"] < 1:
                     raise ValueError("positive_integer_degeneracy_required")
                 record = read(conf, "stationary")
+                row["energy_scope"] = record.get("energy_scope", "molecular")
+                if row["energy_scope"] == "oniom":
+                    row["layer_model"] = record["layer_model"]
+                    if "fragments" in conf or "counterpoise" in conf:
+                        raise ValueError("layer_and_cp_combination_unsupported")
                 row.update(
                     sha256=record["sha256"], segment_index=record["segment"]["segment_index"]
                 )

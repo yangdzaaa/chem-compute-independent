@@ -259,6 +259,8 @@ def molecular_sheets(book, document):
             "qh_shift_hartree",
             "bsse_hartree",
             "imaginary_cm1",
+            "energy_scope",
+            "layer_model",
             "path",
             "segment_index",
             "sha256",
