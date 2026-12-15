@@ -289,6 +289,7 @@ def tables(document: dict[str, Any], *, qh_cutoff_cm1: float | None = None,
             raise ValueError("nmr_isotropic_shieldings_required")
     return {"analysis_id": document["analysis_id"], "units": document["units"],
         "chemical_shifts": shifts,
+        "printed_electronic": data.get("printed_electronic", {}),
         "electronic_energies_ev": {key: data[key] for key in ("scfenergies", "ccenergies", "mpenergies") if key in data},
         "scan": {key: data[key] for key in ("scannames", "scanparm", "scanenergies", "scancoords") if key in data},
         "atomic_properties": {key: data[key] for key in ("atomnos", "atomcharges", "atomspins", "moments", "nmrtensors", "nmrcouplingtensors") if key in data},

@@ -75,8 +75,12 @@ def inspect_input(text: str) -> dict[str, Any]:
                     offset += len(line)
                 if not atoms:
                     blockers.append("orca_xyz_geometry_empty")
-    for match in re.finditer(r'(?im)^\s*%moinp\s+"([^"\r\n]+)"', visible):
+    for match in re.finditer(r'(?im)^\s*%(?:moinp|pointcharges)\s+"([^"\r\n]+)"', visible):
         dependencies.append(match[1])
+    for match in re.finditer(r'(?i)\b(?:InHessName|Hess_Filename)\s+"([^"\r\n]+)"', visible):
+        dependencies.append(match[1])
+    solvents = re.findall(r"(?i)\b(CPCM|SMD)\(([^)]+)\)", words)
+    solvents.extend(("SMD", m[1]) for m in re.finditer(r'(?i)\bSMDsolvent\s+"([^"]+)"', visible))
     task_words = set(words.lower().split())
     ts = "optts" in task_words
     scan = re.search(r"(?is)%geom\b(?:(?!\bend\b).)*?\bscan\b(.*?)\bend\b", visible)
@@ -106,6 +110,9 @@ def inspect_input(text: str) -> dict[str, Any]:
         "atoms": atoms,
         "atom_rows": rows,
         "dependencies": list(dict.fromkeys(dependencies)),
+        "solvent_requests": [
+            {"model": model.upper(), "solvent": solvent} for model, solvent in solvents
+        ],
         "transition_state_requested": ts,
         "scan_requested": bool(scan),
         "scan_point_count": int(grid[1]) if grid else None,
@@ -147,6 +154,7 @@ def audit_input(text: str) -> dict[str, Any]:
             "charge",
             "multiplicity",
             "dependencies",
+            "solvent_requests",
             "optimization_requested",
             "frequency_requested",
             "transition_state_requested",

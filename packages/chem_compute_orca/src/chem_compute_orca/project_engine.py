@@ -38,12 +38,22 @@ class OrcaProjectEngine(NativeProjectEngine):
     analysis_input_files = None
     capabilities: ClassVar[dict[str, Any]] = {
         "input_mode": "existing_inp_cartesian_xyz_or_xyzfile",
-        "supported_task_families": ["single_point", "optimization", "frequency", "opt_freq"],
+        "supported_task_families": [
+            "single_point",
+            "optimization",
+            "frequency",
+            "opt_freq",
+            "transition_state",
+            "relaxed_scan",
+            "nmr",
+            "tddft",
+        ],
         "recovery_modes": ["original", "final_geometry"],
         "limitations": [
             "One molecular job per task; compound and specialized workflows need separate adapters.",
             "Executable, version and method availability must be verified on the selected site.",
             "Printed km/mol IR columns are required; transition dipole squares are kept distinct.",
+            "OptTS mode identity and IRC endpoints need review. Scan checks require one uniform grid.",
         ],
     }
 
@@ -265,9 +275,7 @@ class OrcaProjectEngine(NativeProjectEngine):
             if match and match[1].lower() == "xyzfile"
             else input_path
         )
-        geometry = OrcaWorkbenchAdapter().read_structure(
-            geometry_path.name, read(geometry_path)
-        )
+        geometry = OrcaWorkbenchAdapter().read_structure(geometry_path.name, read(geometry_path))
         binding = input_binding(parsed, audit, geometry)
         parsed["input_binding"] = binding
         parsed["quality"]["method_species_binding"] = binding["status"]

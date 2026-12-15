@@ -9,6 +9,17 @@ INPUT = b"! HF STO-3G Opt Freq\n%pal nprocs 2 end\n%maxcore 256\n* xyz 0 1\nH 0 
 RESOURCES = {"nodes": 1, "ntasks": 2, "mem": "1GB", "partition": "test", "walltime": "00:05:00"}
 
 
+def test_embedding_and_hessian_are_required_input_dependencies():
+    inp = b'%pointcharges "env.pc"\n%geom InHess Read InHessName "old.hess" end\n' + INPUT.replace(
+        b" Opt", b" CPCM(water) OptTS"
+    )
+    checked = OrcaProjectEngine(None).check({"h2.inp": inp}, {"resources": RESOURCES})
+    assert not checked["can_submit"]
+    assert checked["input_audit"]["solvent_requests"] == [{"model": "CPCM", "solvent": "water"}]
+    for name in ("env.pc", "old.hess"):
+        assert "orca_input_dependency_missing:" + name in checked["blockers"]
+
+
 def test_native_orca_resources_and_launch_contract():
     engine = OrcaProjectEngine(None)
     arguments = {

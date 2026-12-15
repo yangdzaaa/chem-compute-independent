@@ -94,6 +94,8 @@ class ProjectAnalysisService:
             parsed = result.get("analysis_result") or (result.get("result") or {}).get("parsed") or {}
             cclib = parsed.get("cclib") or {}
             data = cclib.get("data", cclib)
+            if parsed.get("printed_electronic"):
+                data = {**data, "printed_electronic": parsed["printed_electronic"]}
             if not data.get("atomcoords"):
                 raise ValueError("task_complete_scientific_arrays_unavailable_reanalyze_or_import_output")
             document = molecular.result_document(data, engine=(record.get("context") or {}).get("engine", request.get("engine", "unknown")),

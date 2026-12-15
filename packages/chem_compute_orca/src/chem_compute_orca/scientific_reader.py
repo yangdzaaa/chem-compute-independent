@@ -7,7 +7,12 @@ from pathlib import Path
 from typing import Any
 
 from chem_compute_orca.hess_reader import parse_hess
-from chem_compute_orca.results import _cclib, current_segment, printed_vibrations
+from chem_compute_orca.results import (
+    _cclib,
+    current_segment,
+    printed_electronic,
+    printed_vibrations,
+)
 
 VERSION = "orca.scientific-reader.v2"
 
@@ -31,6 +36,7 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None) 
     if read["status"] != "ok":
         raise ValueError("orca_scientific_data_unavailable:" + str(read.get("reason")))
     data = read["data"]
+    data["printed_electronic"] = printed_electronic(segment)
     # Printed IR mode identities override no other scientific quantity.
     vibrations = printed_vibrations(segment)
     if vibrations.get("vibfreqs"):

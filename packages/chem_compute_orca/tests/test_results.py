@@ -59,6 +59,19 @@ def test_ts_mode_identity_and_follow_up(tmp_path):
         assert result["follow_up"] and not result["scientifically_qualified"]
 
 
+def test_spin_and_mayer_are_local_to_last_job(tmp_path):
+    text = OUTPUT.replace(
+        "FINAL SINGLE",
+        "Expectation value of <S**2> : 0.80\n"
+        "Mayer bond orders larger than 0.1\n B( 0-Fe, 1-N ) : 0.35 B( 0-Fe, 2-O ) : 0.5\nFINAL SINGLE",
+    )
+    parsed = parse(tmp_path, text)
+    assert parsed["printed_electronic"]["mayer"]["pairs"][1] == {"atoms": [0, 2], "order": 0.5}
+    spin = assess_output(parsed, {"multiplicity": 2})["spin_diagnostics"]
+    assert spin["expected_s2"] == 0.75 and spin["observed_s2"] == 0.80
+    assert not parse(tmp_path, text + OUTPUT)["printed_electronic"]
+
+
 def test_requested_results_cannot_pass_on_final_energy_alone(tmp_path):
     expected = audit_input(
         "! NMR IRC Opt\n%geom Scan B 0 1 = 1, 2, 3 end end\n"
