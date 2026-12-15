@@ -255,6 +255,19 @@ def test_finite_series_real_generators_to_analysis_with_wait_and_resume(tmp_path
     assert json.loads(record.read_text())["claim_release"] is False
     if kind == "convergence":
         assert json.loads(record.read_text())["results"][0]["recommended_value"] == 400
+        from servers.vasp_family_checks import vasp_task_family_check
+
+        args = dict(task_family="convergence", workdir=inputs["execution"]["local_dir"],
+                    modeling_request=inputs["modeling_request"], analysis_parameters=inputs["analysis_parameters"])
+        plan = vasp_task_family_check(dict(args, mode="preflight"))
+        assert len(plan["points"]) == 3
+        replay = vasp_task_family_check(args)
+        assert replay["status"] == "ok", replay
+        assert replay["details"]["recommended_input"]["incar_overrides"] == {"ENCUT": 400}
+        (Path(args["workdir"]) / "point-001" / "OUTCAR").write_text("truncated")
+        blocked = vasp_task_family_check(args)
+        assert blocked["status"] == "needs_attention"
+        assert "recommended_input" not in blocked["details"]
 
 
 @pytest.mark.parametrize("kind", ["phonon", "elastic", "defect"])

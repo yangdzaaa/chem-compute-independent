@@ -331,6 +331,14 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                     "mode": {"type": "string"},
                     "expected_frequency_modes": {"type": "integer", "minimum": 1},
                     "temperature_k": {"type": "number", "exclusiveMinimum": 0},
+                    "modeling_request": {
+                        "type": "object",
+                        "description": "For task_family=convergence, supply source_structure, increasing values and axis encut, kpoints, vacuum, layers (repeat unit without vacuum, add vacuum_angstrom), or supercell. Preflight previews bundles. Acceptance reads point-000 onward under workdir.",
+                    },
+                    "analysis_parameters": {
+                        "type": "object",
+                        "description": "Convergence requires policy=static-specialized-series.v1 and tolerance_ev_per_atom.",
+                    },
                     "remote_root": {"type": "string"},
                     "remote_fixture_mode": {"type": "string"},
                     "remote_max_file_bytes": {"type": "integer"},

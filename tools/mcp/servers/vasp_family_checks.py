@@ -167,6 +167,16 @@ def vasp_task_family_check(arguments: JsonDict) -> JsonDict:
     from servers.vasp_campaign_paths import snapshot_remote_single_vasp_workdir
     from servers.vasp_values import is_remote_backend
 
+    if arguments["task_family"] == "convergence":
+        from chem_compute_vasp.modeling.specialized import inspect_convergence
+
+        if is_remote_backend(arguments.get("backend")):
+            raise ValueError("convergence_requires_local_collected_point_directories")
+        return inspect_convergence(
+            Path(arguments["workdir"]).resolve(), arguments["modeling_request"],
+            arguments["analysis_parameters"], arguments.get("mode") in {"preflight", "prepare"},
+        )
+
     if is_remote_backend(arguments.get("backend")):
         target = normalize_remote_target(optional_string(arguments.get("target")))
         source_workdir = str(arguments["workdir"])

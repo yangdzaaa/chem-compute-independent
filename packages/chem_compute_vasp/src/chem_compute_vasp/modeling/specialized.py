@@ -80,18 +80,76 @@ def _convergence_series(request: dict[str, Any], parameters: dict[str, Any]) -> 
     return series
 
 
-def convergence_report(observations: list[dict[str, Any]], tolerance: float) -> dict[str, Any]:
+def point_input(entry: dict[str, Any]) -> dict[str, Any]:
+    axis = entry["metadata"]["axis"]
+    value = entry["metadata"]["value"]
+    if axis == "encut":
+        return {"incar_overrides": {"ENCUT": value}}
+    if axis == "kpoints":
+        return {"kpoints": value}
+    return {"poscar_content": entry["poscar"]}
+
+
+def convergence_report(observations: list[dict[str, Any]], tolerance: float,
+                       series: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """Require two refinements and bound the entire remaining energy range."""
     energies = [item["energy_ev"] / len(item["forces"]) for item in observations]
     spans = [max(energies[i:]) - min(energies[i:]) for i in range(len(energies))]
     values = [item["metadata"]["value"] for item in observations]
     selected = next((value for value, span in zip(values[:-2], spans[:-2], strict=True)
                      if span <= tolerance), None)
-    return {"axis": observations[0]["metadata"]["axis"], "values": values,
+    handoff = {}
+    if series and selected is not None:
+        entry = series[values.index(selected)]
+        handoff = {"recommended_input": point_input(entry), "selected_key": entry["key"],
+                   "selected_structure_sha256": entry["structure"]["content_sha256"]}
+    return {**handoff, "axis": observations[0]["metadata"]["axis"], "values": values,
             "energy_ev_per_atom": energies, "remaining_range_ev_per_atom": spans,
             "tolerance_ev_per_atom": tolerance, "recommended_value": selected,
             "status": "plateau" if selected is not None else "extend_series",
             "scope": "static energy per atom only, no inference for surface or adsorption energies"}
+
+
+def inspect_convergence(root: Path, request: dict[str, Any], parameters: dict[str, Any],
+                        preflight: bool) -> dict[str, Any]:
+    import hashlib
+    from xml.etree.ElementTree import ParseError
+
+    series = build_specialized_series("convergence", request, parameters)
+    points = []
+    blockers = []
+    observations = []
+    for entry in series:
+        key = entry["key"]
+        point = {"key": key, "value": entry["metadata"]["value"],
+                 "structure_sha256": entry["structure"]["content_sha256"]}
+        points.append(point)
+        if preflight:
+            point["input_bundle_arguments"] = {"poscar_content": entry["poscar"], **point_input(entry)}
+            continue
+        try:
+            directory = root / key
+            digests = {}
+            for name in ("POSCAR", "CONTCAR", "OUTCAR", "vasprun.xml", "INCAR", "KPOINTS"):
+                path = directory / name
+                if not path.resolve().is_relative_to(root) or not path.is_file() or not path.stat().st_size:
+                    raise ValueError("missing_or_invalid:" + name)
+                with path.open("rb") as stream:
+                    digests[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+            observed = read_specialized_observation(str(directory), entry)
+            observations.append(observed)
+            point.update(artifact_sha256=digests, energy_ev=observed["energy_ev"])
+        except (OSError, ValueError, KeyError, TypeError, IndexError, ParseError) as exc:
+            blockers.append(f"{key}:{exc}")
+    report = {}
+    if not blockers and not preflight:
+        report = convergence_report(observations, parameters["tolerance_ev_per_atom"], series)
+        if report["status"] != "plateau":
+            blockers.append("extend_series")
+    return {"task_family": "convergence", "workdir": str(root), "points": points,
+            "details": report, "status": "needs_attention" if blockers else "ok",
+            "blockers": blockers, "scientific_qualification_status": "not_evaluated",
+            "can_promote_to_success": False}
 
 
 def build_specialized_series(kind: str, request: dict[str, Any], parameters: dict[str, Any]) -> list[dict[str, Any]]:

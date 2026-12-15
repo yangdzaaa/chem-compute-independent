@@ -235,7 +235,7 @@ def _advance(invocation: Any, invoke_tool: Any) -> Any:
         results = []
         parameters = invocation.arguments["analysis_parameters"]
         if kind == "convergence":
-            results.append(convergence_report(observations, parameters["tolerance_ev_per_atom"]))
+            results.append(convergence_report(observations, parameters["tolerance_ev_per_atom"], series))
             calls = []
         else:
             calls = specialized_analysis_calls(kind, invocation.arguments["modeling_request"], parameters, observations)
