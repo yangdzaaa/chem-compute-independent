@@ -116,6 +116,10 @@ def test_clean_reference_closure(tmp_path, count):
         thermal = corrected["free_energy"]
         f = thermal["states"]["reference"]["frequency_correction_ev"]
         if count:
+            assert thermal["reaction_per_cell"]["electrons_consumed"] == count
+            assert thermal["reaction_per_cell"]["reservoir_shift_ev"] == pytest.approx(.3 * count)
+            assert thermal["reaction_per_cell"]["delta_g_ev"] == pytest.approx(
+                thermal["path_endpoint"]["adsorption_free_energy_ev_per_cell"])
             assert thermal["relaxed_ev_per_molecule"] == pytest.approx(-1 + .4 / count - f + .3)
             assert thermal["deformation_free_energy_ev"] == pytest.approx(.4)
             assert thermal["closure_error_ev"] == pytest.approx(0)
