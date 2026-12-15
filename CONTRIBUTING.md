@@ -1,12 +1,12 @@
 # 参与 Chem Compute 开发
 
-先读[根目录工作约定](AGENTS.md)和涉及包的 `AGENTS.md`。从[交接说明](docs/ASTRA_HANDOFF.md)了解近期变更，用[架构地图](docs/ARCHITECTURE_MAP.md)定位责任包。当前只修复实际使用中阻塞日常操作的问题。
+先读[根目录工作约定](AGENTS.md)和涉及包的 `AGENTS.md`。从[交接说明](docs/ASTRA_HANDOFF.md)了解近期变更，用[架构地图](docs/ARCHITECTURE_MAP.md)定位责任包。科学功能扩展与日常故障修复均从可复现的用户操作出发。
 
 ## 复现与修改
 
 1. 确认仓库根目录、当前提交与 `git status --short`，保留已有修改。记录失败操作、输入、预期结果和实际回执。
 2. 优先用现有测试复现，必要时补最小回归用例。核对现有实现和可复用库，保持跨包边界与科学默认值。
-3. 只改故障涉及的路径。操作方式变化时更新[相应指南](docs/README.md)。
+3. 只改任务涉及的路径。科学功能应通过现有入口验证正常输入、异常或不完整证据及下游结果。操作方式变化时更新[相应指南](docs/README.md)。
 
 ## 本机验证
 
@@ -24,6 +24,6 @@ CHEM_COMPUTE_TEST_PYTHON="$PY" "$PY" tools/run_focused_tests.py packages/chem_co
 
 ## 交付
 
-审阅差异，只提交本次修改。产品源码修改通过验证并提交后，按[安装说明](docs/MCP_PORTABLE_INSTALL.md)同步当前绑定副本并执行 `verify`。普通副本使用安装器的 `--overwrite`，manager/release 布局走对应升级流程。保留现有 MCP 配置，单独核对会话实际加载的版本。
+审阅差异，只提交本次修改。并行任务使用独立工作区和分支，先分别验证，再在隔离工作区联合验收。按用户授权合并后，按[安装说明](docs/MCP_PORTABLE_INSTALL.md)同步交付版本并执行 `verify`。普通副本使用安装器的 `--overwrite`，manager/release 布局走对应升级流程。保留现有 MCP 配置，单独核对会话实际加载的版本。
 
 用中文报告用户可见结果、验证范围、剩余限制和提交状态。提交说明与最终汇报保留开发记录。
