@@ -28,6 +28,7 @@ def remote_stage_gaussian_bundle(arguments: JsonDict) -> JsonDict:
     source = Path(str(arguments["local_bundle_dir"])).resolve()
     remote_workdir = str(arguments["remote_workdir"])
     recursive = bool(arguments.get("recursive"))
+    record_manifest = arguments.get("record_manifest", bool(arguments.get("manifest_path")))
     manifest_path = Path(
         str(arguments.get("manifest_path") or source / "gaussian_stage_manifest.json")
     ).resolve()
@@ -104,13 +105,14 @@ def remote_stage_gaussian_bundle(arguments: JsonDict) -> JsonDict:
                 "temporary_cleanup": "not_needed" if reused else "removed",
             },
         }
-        manifest_path.parent.mkdir(parents=True, exist_ok=True)
-        write_text_lf(manifest_path, json.dumps(manifest, indent=2))
+        if record_manifest:
+            manifest_path.parent.mkdir(parents=True, exist_ok=True)
+            write_text_lf(manifest_path, json.dumps(manifest, indent=2))
         return gaussian_remote_boundary(
             {
                 **manifest,
-                "manifest_path": str(manifest_path),
-                "output_refs": [str(manifest_path)],
+                **({"manifest_path": str(manifest_path)} if record_manifest else {}),
+                "output_refs": [str(manifest_path)] if record_manifest else [],
                 "blockers": readback_blockers,
             },
             status="ok" if not readback_blockers else "BLOCK",
@@ -246,8 +248,9 @@ def remote_stage_gaussian_bundle(arguments: JsonDict) -> JsonDict:
             else "check_required",
         },
     }
-    manifest_path.parent.mkdir(parents=True, exist_ok=True)
-    write_text_lf(manifest_path, json.dumps(manifest, indent=2))
+    if record_manifest:
+        manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        write_text_lf(manifest_path, json.dumps(manifest, indent=2))
     ok = (
         mkdir_result.get("status") == "completed"
         and put_result.get("status") == "completed"
@@ -256,13 +259,13 @@ def remote_stage_gaussian_bundle(arguments: JsonDict) -> JsonDict:
     return gaussian_remote_boundary(
         {
             **manifest,
-            "manifest_path": str(manifest_path),
+            **({"manifest_path": str(manifest_path)} if record_manifest else {}),
             "mkdir_result": mkdir_result,
             "put_result": put_result,
             "unpack_result": unpack_result,
             "readback_result": readback_result,
             "blockers": list(dict.fromkeys(readback_blockers)),
-            "output_refs": [str(manifest_path)],
+            "output_refs": [str(manifest_path)] if record_manifest else [],
         },
         status="ok" if ok and not readback_blockers else "BLOCK",
         side_effect_level="P3_remote_file_write",

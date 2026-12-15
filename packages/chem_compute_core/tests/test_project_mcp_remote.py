@@ -4366,8 +4366,8 @@ def test_remote_transfer_gaussian_collects_nested_attempt_outputs_and_stages_pre
             item["relative_source"].endswith("input/ni_zn_task.log")
             for item in collected["artifacts"]
         )
-        manifest = json.loads(Path(collected["manifest_path"]).read_text(encoding="utf-8"))
-        assert all(len(item["sha256"]) == 64 for item in manifest["artifacts"] if item["exists"])
+        assert "manifest_path" not in collected
+        assert all(len(item["sha256"]) == 64 for item in collected["artifacts"] if item["exists"])
 
         staged = call_mcp_tool(
             process,
@@ -4548,6 +4548,8 @@ def test_local_stage_gaussian_bundle_reuses_exact_inputs_and_excludes_old_checkp
     assert first["status"] == "ok"
     assert second["status"] == "ok"
     assert second["transfer_summary"]["reused_files"] == 2
+    assert "manifest_path" not in first and "manifest_path" not in second
+    assert not (bundle / "gaussian_stage_manifest.json").exists()
     assert second["transfer_summary"]["local_copied_files"] == 0
     assert {path.name for path in destination.iterdir()} == {"input.gjf", "input.chk"}
 
@@ -4794,7 +4796,7 @@ def test_remote_collect_gaussian_outputs_blocks_missing_local_source(tmp_path: P
     assert payload["status"] == "BLOCK"
     assert "source_dir_missing" in payload["blockers"]
     assert payload["artifacts"] == []
-    assert Path(payload["manifest_path"]).exists()
+    assert "manifest_path" not in payload
     assert payload["can_promote_to_success"] is False
 
 

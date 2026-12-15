@@ -52,6 +52,7 @@ def transfer_collect_task_artifacts_with_hash(arguments: JsonDict) -> JsonDict:
     backend = str(arguments.get("backend") or "remote").lower()
     source_dir = str(arguments["source_dir"])
     local_dir = Path(str(arguments["local_dir"])).resolve()
+    record_manifest = arguments.get("record_manifest", bool(arguments.get("manifest_path")))
     requested_manifest_path = Path(
         os.path.abspath(str(arguments.get("manifest_path") or local_dir / "artifact_manifest.json"))
     )
@@ -68,7 +69,7 @@ def transfer_collect_task_artifacts_with_hash(arguments: JsonDict) -> JsonDict:
             source_dir=source_dir,
             local_dir=str(local_dir),
             artifact_names=artifact_names,
-            manifest_path=str(manifest_path),
+            manifest_path=str(manifest_path) if record_manifest else None,
             timeout_seconds=timeout_seconds,
             resources=resources,
             expected_artifacts=artifact_names,
@@ -92,7 +93,8 @@ def transfer_collect_task_artifacts_with_hash(arguments: JsonDict) -> JsonDict:
             local_dir / posixpath.normpath(name.replace("\\", "/"))
             for name in artifact_names or VASP_COLLECT_DEFAULT_ARTIFACTS
         )
-        _check_new_collection_manifest(requested_manifest_path, effective_artifact_paths)
+        if record_manifest:
+            _check_new_collection_manifest(requested_manifest_path, effective_artifact_paths)
     except (OSError, ValueError) as exc:
         return {
             "status": "BLOCK",
@@ -209,10 +211,11 @@ def transfer_collect_task_artifacts_with_hash(arguments: JsonDict) -> JsonDict:
         "remote_hashes": remote_hashes,
     }
     try:
-        _check_new_collection_manifest(
-            requested_manifest_path, (Path(str(item["path"])) for item in artifacts)
-        )
-        publish_new_bytes(manifest_path, json.dumps(manifest, indent=2).encode("utf-8"))
+        if record_manifest:
+            _check_new_collection_manifest(
+                requested_manifest_path, (Path(str(item["path"])) for item in artifacts)
+            )
+            publish_new_bytes(manifest_path, json.dumps(manifest, indent=2).encode("utf-8"))
     except (OSError, ValueError) as exc:
         return {
             "status": "BLOCK",
@@ -229,7 +232,8 @@ def transfer_collect_task_artifacts_with_hash(arguments: JsonDict) -> JsonDict:
         }
     return {
         "status": "ok",
-        "manifest_path": str(manifest_path),
+        **({"manifest_path": str(manifest_path)} if record_manifest else {}),
+        "remote_hashes": remote_hashes,
         "artifacts": artifacts,
         "collect_result": collected,
         "authorization": authorization,
