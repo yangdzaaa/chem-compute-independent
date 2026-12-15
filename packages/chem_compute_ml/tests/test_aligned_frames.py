@@ -143,6 +143,53 @@ def test_attempt_history(call):
     assert call(req)["status"] == "blocked"
 
 
+def test_running_and_drift(call):
+    args = plan()
+    origin = call(args)["abc"]["paired"]["origins"][0]
+    event = dict(
+        origin, system_id="A1", arm="A", attempt=1, state="RUNNING", source_sha256="a" * 64
+    )
+    args["abc_plan"]["origins"][0]["source_sha256"] = "a" * 64
+    args["abc_plan"]["attempts"] = [event]
+    assert call(args)["abc"]["pending"][0]["reason"] == "in_progress"
+    event["source_sha256"] = "b" * 64
+    assert call(args)["status"] == "blocked"
+
+
+def test_unequal_strata(call):
+    rows = [
+        dict(
+            candidate_id=str(i),
+            kept=i == 0,
+            valid=True if i == 0 else None,
+            stratum="a" if i < 5 else "b",
+        )
+        for i in range(13)
+    ]
+    screen = dict(
+        composition="AgNH",
+        model_version="m1",
+        dft_settings_hash="v1",
+        validity_rule="intact",
+        k=1,
+        degeneracy_ev=0.0,
+        sampling="stratified_srswor",
+        draw=dict(seed=7, rejected_per_stratum=2),
+        candidates=rows,
+    )
+    req = dict(result_rows=[], screens=[screen])
+    draw = call(req)["screens"][0]["draw"]
+    for i, item in enumerate(draw):
+        rows[int(item["candidate_id"])]["valid"] = bool(i % 2)
+    report = call(req)["screens"][0]
+    assert {r["inclusion_probability"] for r in draw} == {0.5, 0.25}
+    assert report["false_elimination_rate"] == pytest.approx(6 / 7)
+    assert report["top_k_recall"] is None
+    screen["expected_design_sha256"] = report["design_sha256"]
+    rows[2]["stratum"] = "b"
+    assert call(req)["status"] == "blocked"
+
+
 def test_wrong_start(call):
     req = plan()
     req["abc_plan"]["origins"][0]["relaxed"][0]["initial_hash"] = "different"

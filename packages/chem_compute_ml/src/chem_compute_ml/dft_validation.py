@@ -275,9 +275,38 @@ def screening(data):
             raise ValueError("incomparable_screening_rows")
         strata[(r["kept"], r.get("stratum"))].append(r)
     valid = [r for r in rows if r.get("valid") is True]
+    import hashlib
+    import json
+
+    design = {
+        k: data.get(k)
+        for k in (
+            "composition",
+            "model_version",
+            "dft_settings_hash",
+            "validity_rule",
+            "k",
+            "degeneracy_ev",
+            "sampling",
+            "draw",
+        )
+    }
+    design["pool"] = sorted(
+        [
+            {k: r.get(k) for k in ("candidate_id", "source_sha256", "kept", "stratum", "ml_ev")}
+            for r in rows
+        ],
+        key=lambda r: str(r["candidate_id"]),
+    )
+    binding = hashlib.sha256(
+        json.dumps(design, sort_keys=True, allow_nan=False).encode()
+    ).hexdigest()
+    if data.get("expected_design_sha256", binding) != binding:
+        raise ValueError("screening_design_drift")
     complete = all(type(r.get("valid")) is bool for r in rows)
     result = {
         "validated": sum(type(r.get("valid")) is bool for r in rows),
+        "design_sha256": binding,
         "total": len(rows),
         "validity_rule": data["validity_rule"],
         "k": k,

@@ -41,6 +41,12 @@ def plan_branches(plan):
             )
         }
         pid = origin["pair_id"]
+        if "source_sha256" in item:
+            import re
+
+            if not re.fullmatch("[0-9a-f]{64}", item["source_sha256"]):
+                raise ValueError("invalid_origin_source")
+            origin["source_sha256"] = item["source_sha256"]
         if pid in ids or not all(origin.values()):
             raise ValueError("invalid_or_duplicate_origin")
         ids.add(pid)
@@ -211,7 +217,13 @@ def plan_branches(plan):
                 events[-1]["state"].upper() not in failed_states
                 and type(events[-1].get("accepted")) is not bool
             ):
-                pending.append(dict(pair_id=pid, arm=arm, reason="missing_label"))
+                state = events[-1]["state"].upper()
+                reason = (
+                    "in_progress"
+                    if state in {"RUNNING", "PENDING", "SUBMITTED", "QUEUED", "CONFIGURING"}
+                    else "missing_label"
+                )
+                pending.append(dict(pair_id=pid, arm=arm, reason=reason))
 
     return dict(
         paired=paired,
