@@ -144,7 +144,7 @@ def remote_run_shell(arguments: JsonDict, *, process_executor, remote_executor) 
         return block
     return remote_executor(
         target=target,
-        remote_command=command,
+        remote_command=f"cd -- {quote_linux(workdir)} || exit 1\n{command}",
         timeout_seconds=timeout_seconds,
         expected_outputs=expected_outputs,
         tool_id="remote-shell",

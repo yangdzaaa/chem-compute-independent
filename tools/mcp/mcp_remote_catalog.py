@@ -14,6 +14,7 @@ from servers.remote_monitor_snapshot import MONITOR_MAX_JOB_IDS, MONITOR_MAX_WOR
 
 ROOT_FIELDS = {
     "remote_run_command": "workdir",
+    "remote_submit_short_smoke_job": "workdir",
     "remote_run_shell": "workdir",
     "remote_run_with_modules": "workdir",
     "remote_scheduler": "workdir",
@@ -23,7 +24,7 @@ ROOT_FIELDS = {
     "remote_collect_vasp_artifacts": "remote_workdir",
     "remote_collect_gaussian_outputs": "remote_workdir",
     "remote_jobsub": "workdir",
-    "remote_pack": "remote_workdir",
+    "remote_pack": "workdir",
 }
 
 
