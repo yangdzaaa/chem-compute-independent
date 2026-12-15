@@ -102,3 +102,27 @@ def test_barrier_requires_three_complete_frequency_runs(tmp_path):
     term = ElectrochemicalCorrection.model_validate(state["correction_term"])
     assert term.energy_ev == state["frequency_correction_ev"]
     assert state["outcar_sha256"] in term.evidence_ref
+
+
+def test_charge_interpolation_requires_completed_bracketing_runs(tmp_path):
+    import_vasp_server()
+    from servers.vasp_charge_post import vasp_charge_post_check
+
+    series = {"vacuum_side": "upper", "reference_energy_ev": 4.5, "target_potential_v": 0.25,
+              "points": [{"outcar": str(i), "charge_e": i} for i in (-1, 0, 1)]}
+    args = {"workdir": str(tmp_path), "fixed_charge_series": series}
+    for i in (-1, 0, 1):
+        (tmp_path / str(i)).write_text(
+            "Iteration 1( 1)\naborting loop because EDIFF is reached\nE-fermi : 0.0\n"
+            f"vacuum level on the upper side and lower side of the slab : {4.5 + i} 4.5\n"
+            "General timing and accounting informations\n"
+        )
+    report = vasp_charge_post_check(args)
+    assert report["target"]["estimated_charge_e"] == pytest.approx(0.25)
+    assert report["target"]["constant_potential_verified"] is False
+    series["target_potential_v"] = 2
+    assert vasp_charge_post_check(args)["status"] == "BLOCK"
+    series["target_potential_v"] = 0
+    path = tmp_path / "1"
+    path.write_text(path.read_text().split("General timing")[0])
+    assert vasp_charge_post_check(args)["status"] == "BLOCK"

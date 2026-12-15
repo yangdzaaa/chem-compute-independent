@@ -628,6 +628,10 @@ def family_gate_tools(_handlers) -> list[ToolSpec]:
                         "properties": {
                             "vacuum_side": {"type": "string", "enum": ["upper", "lower", "mean"]},
                             "reference_energy_ev": {"type": "number"},
+                            "target_potential_v": {
+                                "type": "number",
+                                "description": "Interpolate a trial charge only within the observed monotone potential range.",
+                            },
                             "locpot_windows": {
                                 "type": "object",
                                 "additionalProperties": False,

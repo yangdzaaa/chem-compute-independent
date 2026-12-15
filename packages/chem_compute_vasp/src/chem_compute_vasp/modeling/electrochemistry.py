@@ -46,9 +46,12 @@ from chem_compute_vasp.modeling.common import ModelingRequestBase
 def fixed_charge_work_function_series(
     sources: list[tuple[float, Path, Path | None]], *, vacuum_side: str, reference_ev: float,
     locpot_windows: dict[str, list[float]] | None = None,
+    target_potential_v: float | None = None,
 ) -> dict[str, Any]:
     """Read explicit vacuum levels and fit the charge series used in const_pot.py."""
     import numpy as np
+
+    from chem_compute_vasp.text_output import stream_outcar_summary
 
     if not math.isfinite(reference_ev):
         raise ValueError("finite_potential_reference_required")
@@ -64,6 +67,10 @@ def fixed_charge_work_function_series(
         if not 0 <= start < stop <= 1:
             raise ValueError("invalid_locpot_fractional_window")
     for charge, path, locpot in sources:
+        summary = stream_outcar_summary(path)
+        if (not summary["completed"] or summary["truncated"] or summary["error_markers"]
+                or summary["nelm_reached"] or not summary["electronic_cycles"]["all_cycles_converged"]):
+            raise ValueError(f"charge_point_incomplete_or_unconverged:{path}")
         if not math.isfinite(charge):
             raise ValueError("finite_charge_required")
         fermi = upper = lower = None
@@ -95,7 +102,7 @@ def fixed_charge_work_function_series(
         rows.append({
             "charge_e": charge, "source_outcar": str(path), "fermi_energy_ev": fermi,
             "upper_vacuum_ev": upper, "lower_vacuum_ev": lower,
-            "vacuum_source": vacuum_source,
+            "vacuum_source": vacuum_source, "outcar_sha256": summary["source_sha256"],
             "work_function_ev": work_function, "potential_v": work_function - reference_ev,
         })
     charges = np.asarray([row["charge_e"] for row in rows])
@@ -105,7 +112,23 @@ def fixed_charge_work_function_series(
     slope, intercept = np.polyfit(potentials, charges, 1)
     residual = np.sum((charges - (slope * potentials + intercept)) ** 2)
     total = np.sum((charges - charges.mean()) ** 2)
+    target = {}
+    if target_potential_v is not None:
+        order = np.argsort(potentials)
+        ordered = potentials[order]
+        differences = np.diff(charges[order])
+        if not ordered[0] <= target_potential_v <= ordered[-1]:
+            raise ValueError("target_potential_outside_observed_range")
+        if np.any(np.diff(ordered) < 1e-10) or not (np.all(differences > 0) or np.all(differences < 0)):
+            raise ValueError("target_requires_monotone_charge_potential_series")
+        target["target"] = {
+            "potential_v": target_potential_v,
+            "estimated_charge_e": float(np.interp(target_potential_v, ordered, charges[order])),
+            "method": "piecewise_linear_fixed_charge_interpolation",
+            "constant_potential_verified": False,
+        }
     return {
+        **target,
         "status": "review", "method": "const_pot.fixed_charge_work_function_series.v1",
         "vacuum_side": vacuum_side, "reference_energy_ev": reference_ev, "points": rows,
         "locpot_fractional_c_windows": windows,
