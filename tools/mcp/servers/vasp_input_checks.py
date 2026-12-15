@@ -216,6 +216,8 @@ def vasp_kpoints_plan(arguments: JsonDict) -> JsonDict:
     else:
         shift = [float(value) for value in shift_value]
     if strategy in {"line", "line-mode", "band"}:
+        if "mesh" in arguments or "shift" in arguments:
+            problems.append("line_mode_requires_path_without_mesh_or_shift")
         raw_line_path = arguments.get("line_path", DEFAULT_BAND_LINE_PATH)
         points = arguments.get("points_per_segment", 20)
         line_path, line_path_problems = validate_kpoints_line_path(raw_line_path)
@@ -233,8 +235,14 @@ def vasp_kpoints_plan(arguments: JsonDict) -> JsonDict:
         "2d",
     }:
         problems.append("unsupported_kpoints_strategy")
+    if strategy == "gamma-only" and (mesh != [1, 1, 1] or any(shift)):
+        problems.append("gamma_only_requires_1x1x1_zero_shift_use_gamma_for_mesh")
+    if strategy in {"slab-2d", "slab", "2d"} and mesh and shift and (mesh[2] != 1 or shift[2] != 0):
+        problems.append("slab_requires_nz_1_and_zero_z_shift")
+    requested = {"requested_mesh": arguments.get("mesh"), "requested_shift": arguments.get("shift")}
     if problems:
         return {
+            **requested,
             "status": "invalid",
             "strategy": strategy,
             "blockers": ["invalid_kpoints"],
@@ -242,19 +250,12 @@ def vasp_kpoints_plan(arguments: JsonDict) -> JsonDict:
             "content": None,
             "can_promote_to_success": False,
         }
-    if strategy in {"gamma", "gamma-only"}:
-        mesh = [1, 1, 1]
-        shift = [0.0, 0.0, 0.0]
-        content = "Gamma\n0\nGamma\n1 1 1\n0 0 0\n"
-        mode = "Gamma"
-    elif strategy in {"monkhorst", "monkhorst-pack", "mp"}:
-        content = f"Monkhorst-Pack\n0\nMonkhorst-Pack\n{mesh[0]} {mesh[1]} {mesh[2]}\n{shift[0]:g} {shift[1]:g} {shift[2]:g}\n"
-        mode = "Monkhorst-Pack"
-    elif strategy in {"slab-2d", "slab", "2d"}:
-        mesh[2] = 1
-        shift = [0.0, 0.0, 0.0]
-        content = f"Slab 2D Gamma centered\n0\nGamma\n{mesh[0]} {mesh[1]} 1\n0 0 0\n"
-        mode = "Slab-2D"
+    if strategy not in {"line", "line-mode", "band"}:
+        scheme = "Monkhorst-Pack" if strategy in {"monkhorst", "monkhorst-pack", "mp"} else "Gamma"
+        mode = "Slab-2D" if strategy in {"slab-2d", "slab", "2d"} else scheme
+        title = "Slab 2D Gamma centered" if mode == "Slab-2D" else scheme
+        shifted = " ".join(str(int(v)) if v.is_integer() else repr(v) for v in shift)
+        content = f"{title}\n0\n{scheme}\n{mesh[0]} {mesh[1]} {mesh[2]}\n{shifted}\n"
     else:
         content = (
             "\n".join(["Line-mode band path", str(points), "Line-mode", "reciprocal", *line_path])
@@ -262,6 +263,7 @@ def vasp_kpoints_plan(arguments: JsonDict) -> JsonDict:
         )
         mode = "Line-mode"
     return {
+        **requested,
         "status": "ok",
         "strategy": strategy,
         "mode": mode,

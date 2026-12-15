@@ -2352,7 +2352,7 @@ def test_vasp_required_task_family_tools_run_on_fixture(tmp_path: Path) -> None:
             3,
         )
         slab = call_mcp_tool(
-            process, "vasp_kpoints_plan", {"strategy": "slab-2d", "mesh": [4, 4, 9]}, 4
+            process, "vasp_kpoints_plan", {"strategy": "slab-2d", "mesh": [4, 4, 1]}, 4
         )
         assert gamma["mode"] == "Gamma"
         assert line["mode"] == "Line-mode"

@@ -245,6 +245,7 @@ def _plan_input_providers(arguments, matrix, workdir, family):
         and vaspkit_found
         and strategy_id in gamma_strategies
         and "kpoints" not in arguments
+        and "shift" not in arguments
     ):
         # Preserve the default Gamma-only mesh. VASPKIT documents 0 as one point.
         kspacing = 0
@@ -258,6 +259,7 @@ def _plan_input_providers(arguments, matrix, workdir, family):
             or strategy_id not in gamma_strategies | mp_strategies
             or (strategy_id == "gamma-only" and kspacing != 0)
             or "kpoints" in arguments
+            or "shift" in arguments
         ):
             raise _InputCompilationBlocked(
                 {"status": "BLOCK", "blockers": ["vaspkit_kspacing_or_strategy_invalid"]}
@@ -275,10 +277,19 @@ def _plan_input_providers(arguments, matrix, workdir, family):
             "content": None,
         }
     else:
+        grid = {}
+        if "kpoints" in arguments:
+            grid["mesh"] = arguments["kpoints"]
+        elif strategy_id not in gamma_strategies | {"line", "line-mode", "band"}:
+            grid["mesh"] = matrix.get("default_kpoints") or [1, 1, 1]
+            if strategy_id in {"slab", "slab-2d", "2d"}:
+                grid["mesh"] = [*grid["mesh"][:2], 1]
+        if "shift" in arguments:
+            grid["shift"] = arguments["shift"]
         kpoints_plan = vasp_kpoints_plan(
             {
                 "strategy": kpoints_strategy,
-                "mesh": arguments.get("kpoints", matrix.get("default_kpoints") or [1, 1, 1]),
+                **grid,
                 "line_path": arguments.get("line_path", DEFAULT_BAND_LINE_PATH),
                 "points_per_segment": arguments.get("points_per_segment", 20),
             }

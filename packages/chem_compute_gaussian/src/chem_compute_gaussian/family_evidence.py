@@ -24,18 +24,10 @@ def _extract_chunk_evidence(text: str) -> dict[str, Any]:
     shieldings = re.findall(rf"\bIsotropic\s*=\s*({NUMBER})", text, re.I)
     tensor_components = re.findall(rf"\b(?:XX|YX|ZX|XY|YY|ZY|XZ|YZ|ZZ)\s*=\s*({NUMBER})", text)
     multiplicity = re.findall(r"Multiplicity\s*=\s*(\d+)", text, re.I)
-    scan_energies = []
-    for line in text.splitlines():
-        if "Eigenvalues --" in line:
-            scan_energies.extend(finite_numbers(line.split("--", 1)[1]))
     return {
         "irc_forward_points": len(re.findall(r"Point Number\s+\d+\s+in\s+FORWARD", text, re.I)),
         "irc_reverse_points": len(re.findall(r"Point Number\s+\d+\s+in\s+REVERSE", text, re.I)),
         "irc_completion_count": len(re.findall(r"reaction path calculation complete", lower)),
-        "scan_summary": "summary of optimized potential surface scan" in lower
-        or "summary of the potential surface scan" in lower,
-        "scan_energy_count": len(scan_energies),
-        "scan_energy_preview_hartree": scan_energies[-12:],
         "excited_state_count": len(excited),
         "invalid_excited_state_count": sum(
             not math.isfinite(float(e.replace("D", "E").replace("d", "e")))
@@ -94,35 +86,27 @@ class FamilyEvidenceScanner:
 
     def __init__(self) -> None:
         self.evidence: dict[str, Any] = {}
-        self._scan_table = False
+        self._segments: list[dict[str, Any]] = []
+        self._table: dict[str, Any] | None = None
+        self._columns: list[int] = []
+        self._point: int | None = None
+        self._expected: int | None = None
+        self._completed: set[int] = set()
+        self._tail = ""
         self._tensor: set[str] | None = None
         self._tensor_invalid = False
         self._incomplete_tensors = 0
 
     def consume(self, text: str) -> None:
+        lines = (self._tail + text).splitlines(keepends=True)
+        self._tail = lines.pop() if lines and not lines[-1].endswith(("\n", "\r")) else ""
+        self._consume_lines("".join(lines))
+
+    def _consume_lines(self, text: str) -> None:
         part = _extract_chunk_evidence(text)
-        # Only count energies in a scan summary, not unrelated orbital eigenvalues.
-        part["scan_energy_count"] = 0
-        part["scan_energy_preview_hartree"] = []
         for line in text.splitlines():
             lower = line.lower()
-            if "summary of" in lower and "scan" in lower:
-                self._scan_table = True
-            elif self._scan_table:
-                values = []
-                if "eigenvalues --" in lower:
-                    values = finite_numbers(line.split("--", 1)[1])
-                elif re.match(r"^\s*\d+\s+", line):
-                    # Unrelaxed scan: point, scanned coordinates, energy (last column).
-                    row = finite_numbers(line)
-                    if len(row) >= 3:
-                        values = row[-1:]
-                elif not line.strip() or "normal termination" in lower:
-                    self._scan_table = False
-                part["scan_energy_count"] += len(values)
-                part["scan_energy_preview_hartree"] = (
-                    part["scan_energy_preview_hartree"] + values
-                )[-12:]
+            self._scan_line(lower.strip())
             if "isotropic" in lower and "=" in line:
                 self._finish_tensor()
                 self._tensor = set()
@@ -139,13 +123,108 @@ class FamilyEvidenceScanner:
                     self._tensor.add(name)
         merge_family_evidence(self.evidence, part)
 
+    def _scan_line(self, line: str) -> None:
+        if "on scan point" in line and (
+            step := re.search(r"on scan point\s+(\d+)\s+out of\s+(\d+)", line)
+        ):
+            self._point, self._expected = map(int, step.groups())
+            self._table = None
+            return
+        if line.startswith("optimization completed") and self._point is not None:
+            self._completed.add(self._point)
+        if line.startswith(
+            ("summary of optimized potential surface scan", "summary of the potential surface scan")
+        ):
+            optimized = "optimized" in line
+            offset = _last_value(line, rf"add\s+({NUMBER})\s+to energies") if "add" in line else 0.0
+            self._table = {
+                "format": "optimized" if optimized else "unrelaxed",
+                "offset_hartree": offset,
+                "expected_count": self._expected if optimized else None,
+                "points": [],
+                "malformed": offset is None,
+            }
+            self._segments.append(self._table)
+            self._columns = []
+            self._point = self._expected = None
+            self._convergence = self._completed
+            self._completed = set()
+            return
+        table = self._table
+        if table is None:
+            return
+        if not line or "termination" in line or "scf done:" in line:
+            self._table = None
+            return
+        coordinates = None
+        if table["format"] == "optimized":
+            if re.fullmatch(r"\d+(?:\s+\d+)*", line):
+                self._columns = list(map(int, line.split()))
+                table["malformed"] = True
+                return
+            if not re.match(r"^eigenvalues\s+--", line) or not self._columns:
+                return
+            numbers = line.split("--", 1)[1]
+            values = finite_numbers(numbers)
+            ids = self._columns
+            self._columns = []
+            if len(values) != len(ids) or re.sub(NUMBER, "", numbers).strip():
+                table["invalid_row"] = True
+                return
+            table["malformed"] = table["offset_hartree"] is None
+        elif re.match(r"^\d+\s+", line):
+            values = finite_numbers(line)
+            if len(values) < 3 or re.sub(NUMBER, "", line).strip():
+                table["invalid_row"] = True
+                return
+            ids = [int(values[0])]
+            coordinates = values[1:-1]
+            values = values[-1:]
+        else:
+            if table["points"]:
+                self._table = None
+            return
+        for number, value in zip(ids, values, strict=True):
+            point = {
+                "point": number,
+                "raw_hartree": value,
+                "energy_hartree": value + table["offset_hartree"]
+                if table["offset_hartree"] is not None
+                else None,
+                "converged": True if number in self._convergence and coordinates is None else None,
+            }
+            if coordinates is not None:
+                point["coordinates"] = coordinates
+            table["points"].append(point)
+
     def _finish_tensor(self) -> None:
         if self._tensor is not None and (len(self._tensor) != 9 or self._tensor_invalid):
             self._incomplete_tensors += 1
         self._tensor = None
 
     def result(self) -> dict[str, Any]:
+        if self._tail:
+            self._consume_lines(self._tail)
+            self._tail = ""
         result = dict(self.evidence)
+        energies = []
+        for table in self._segments:
+            rows = table["points"]
+            expected = table["expected_count"] or len(rows)
+            table["complete"] = (
+                bool(rows)
+                and not table["malformed"]
+                and not table.get("invalid_row")
+                and len(rows) == expected
+                and all(row["point"] == i for i, row in enumerate(rows, 1))
+            )
+            energies.extend(row["energy_hartree"] for row in rows)
+        result.update(
+            scan_summary=bool(self._segments),
+            scan_energy_count=len(energies),
+            scan_energy_preview_hartree=energies[-12:],
+            scan_segments=self._segments,
+        )
         result["nmr_incomplete_tensor_count"] = self._incomplete_tensors + int(
             self._tensor is not None and (len(self._tensor) != 9 or self._tensor_invalid)
         )
@@ -175,6 +254,17 @@ def family_blockers(kind: str, parsed: dict[str, Any], arguments: dict[str, Any]
     elif kind == "scan":
         if not evidence.get("scan_summary") or evidence.get("scan_energy_count", 0) < 2:
             blockers.append("scan_point_energy_summary_missing")
+        if not evidence.get("scan_segments") or any(
+            not segment["complete"] for segment in evidence["scan_segments"]
+        ):
+            blockers.append("scan_table_incomplete")
+        if any(
+            row["converged"] is not True
+            for segment in evidence.get("scan_segments", [])
+            if segment["format"] == "optimized"
+            for row in segment["points"]
+        ):
+            blockers.append("scan_point_convergence_unverified")
     elif kind == "tddft":
         states = evidence.get("excited_state_preview", [])
         if (

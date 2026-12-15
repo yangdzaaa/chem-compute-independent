@@ -6,7 +6,7 @@ from chem_compute_gaussian.toolkit import gate_gaussian_result, parse_gaussian_f
 END = "\nSCF Done: E(UHF) = -1.2\nNormal termination of Gaussian\n"
 EVIDENCE = {
     "irc": "Point Number 1 in FORWARD path direction.\nPoint Number 2 in FORWARD path direction.\nReaction path calculation complete.\nPoint Number 1 in REVERSE path direction.\nPoint Number 2 in REVERSE path direction.\nReaction path calculation complete.",
-    "scan": "Summary of Optimized Potential Surface Scan\n Eigenvalues -- -1.2 -1.3 -1.4",
+    "scan": "on scan point 1 out of 2\nOptimization completed.\non scan point 2 out of 2\nOptimization completed.\nSummary of Optimized Potential Surface Scan\n 1 2\n Eigenvalues -- -1.2 -1.3",
     "tddft": "Excited State 1: Singlet-A 3.20 eV 387.4 nm f=0.1",
     "nmr": "SCF GIAO Magnetic shielding tensor (ppm):\n 1 H Isotropic = 30.0 Anisotropy = 1.0\n XX= 30.0 YX= 0 ZX= 0\n XY= 0 YY= 30.0 ZY= 0\n XZ= 0 YZ= 0 ZZ= 30.0",
     "counterpoise": "Counterpoise corrected energy = -1.2\n BSSE energy = 0.001",
@@ -87,3 +87,35 @@ def test_scan_ignores_unrelated_eigenvalues_and_reads_unrelaxed_table(tmp_path):
         )["status"]
         == "BLOCK"
     )
+
+
+def test_scan_columns_offset_convergence_and_multiple_segments(tmp_path):
+    lines = [f"on scan point {i} out of 13\nOptimization completed." for i in range(1, 14)]
+    lines += ["Summary of Optimized Potential Surface Scan (add -8221.0 to energies):"]
+    for start in (1, 6, 11):
+        points = list(range(start, min(start + 5, 14)))
+        lines += [" ".join(map(str, points)), " Eigenvalues --" + "  -0.56020" * len(points)]
+    lines += [
+        "Alpha occ. eigenvalues -- -1 -2",
+        "Summary of the potential surface scan:",
+        " N R1 Energy",
+        "1 1.0 -3",
+        "2 1.2 -2",
+    ]
+    path = tmp_path / "scan.log"
+    path.write_text("\n".join(lines) + END)
+    parsed = parse_gaussian_file({"path": str(path), "max_bytes": 128, "use_cclib": False})[
+        "parsed"
+    ]
+    first, second = parsed["family_evidence"]["scan_segments"]
+    assert len(first["points"]) == 13
+    assert first["points"][-1] == {
+        "point": 13,
+        "raw_hartree": -0.56020,
+        "energy_hartree": pytest.approx(-8221.56020),
+        "converged": True,
+    }
+    assert second["points"][0]["coordinates"] == [1.0]
+    assert gate_gaussian_result("scan", {"parsed": parsed})["status"] == "PASS"
+    for broken in ("\n".join(lines[1:]), "\n".join(lines[:19])):
+        assert gate_gaussian_result("scan", {"log_text": broken + END})["status"] == "BLOCK"

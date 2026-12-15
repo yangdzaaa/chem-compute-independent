@@ -102,15 +102,16 @@ def test_vasp_kpoints_plan_validates_line_path_and_preserves_supported_modes(
         "points_per_segment_must_be_positive_integer",
     }.issubset(invalid["problems"])
 
-    gamma = vasp.vasp_kpoints_plan({"strategy": "gamma", "mesh": [5, 5, 5]})
+    gamma = vasp.vasp_kpoints_plan({"strategy": "gamma", "mesh": [3, 3, 1], "shift": [0.5, 0, 0]})
     monkhorst = vasp.vasp_kpoints_plan({"strategy": "monkhorst", "mesh": [2, 3, 4]})
     slab = vasp.vasp_kpoints_plan({"strategy": "slab-2d", "mesh": [4, 4, 9]})
     line = vasp.vasp_kpoints_plan({"strategy": "line", "line_path": ["G 0 0 0", "X 0.5 0 0"]})
     assert gamma["mode"] == "Gamma"
-    assert gamma["mesh"] == [1, 1, 1]
+    assert gamma["mesh"] == [3, 3, 1]
+    assert "3 3 1\n0.5 0 0" in gamma["content"]
+    assert vasp.vasp_kpoints_plan({"strategy": "gamma-only", "mesh": [3, 3, 1]})["content"] is None
     assert "2 3 4" in monkhorst["content"]
-    assert "4 4 1" in slab["content"]
-    assert slab["mesh"] == [4, 4, 1]
+    assert slab["content"] is None
     assert line["mode"] == "Line-mode"
     assert line["content"].endswith("G 0 0 0\nX 0.5 0 0\n")
 
@@ -126,6 +127,22 @@ def test_vasp_kpoints_plan_validates_line_path_and_preserves_supported_modes(
     assert compiled["blockers"] == ["invalid_kpoints"]
     assert compiled["files"] == {}
     assert not (tmp_path / "invalid-kpoints" / "KPOINTS").exists()
+
+
+def test_gamma_mesh_survives_compilation(tmp_path: Path) -> None:
+    vasp = import_vasp_server()
+    poscar, potcar = _write_two_species_inputs(tmp_path / "source")
+    workdir = tmp_path / "compiled"
+    result = vasp.vasp_input_bundle_compile({
+        "workdir": str(workdir), "task_family": "static",
+        "poscar_path": str(poscar), "potcar_path": str(potcar),
+        "kpoints_strategy": "gamma", "kpoints": [3,3,1], "shift": [0.5,0,0],
+        "prefer_vaspkit": True, "write": True,
+        "expected_kpoints": {"mesh":[3,3,1],"centering":"Gamma","shift":[0.5,0,0]},
+    })
+    assert result["status"] == "compiled"
+    assert result["kpoints_plan"]["content"] == (workdir / "KPOINTS").read_text()
+    assert "3 3 1\n0.5 0 0" in result["kpoints_plan"]["content"]
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Fixture executable uses POSIX shell")

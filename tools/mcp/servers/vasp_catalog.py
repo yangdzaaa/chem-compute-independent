@@ -1028,6 +1028,12 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
                         "description": "Local library of <potential>/POTCAR files. Assemble in POSCAR order using the declared potential_family and optional potential_mapping.",
                     },
                     "kpoints_strategy": {"type": "string"},
+                    "shift": {
+                        "type": "array",
+                        "items": {"type": "number"},
+                        "minItems": 3,
+                        "maxItems": 3,
+                    },
                     "kpoints": {"type": "array", "items": {"type": "integer"}},
                     "expected_kpoints": {
                         "type": "object",
