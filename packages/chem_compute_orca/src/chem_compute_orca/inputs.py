@@ -15,6 +15,21 @@ ATOM = re.compile(rf"^\s*([A-Za-z]{{1,2}})\s+({NUMBER})\s+({NUMBER})\s+({NUMBER}
 GEOMETRY = re.compile(r"^\s*\*\s*(xyzfile|xyz)\s+(-?\d+)\s+([1-9]\d*)([^\r\n]*)", re.M | re.I)
 
 
+def conformer_input(candidate, settings):
+    cores, memory = settings["nprocs"], settings["maxcore_mb"]
+    if any(type(v) is not int or v < 1 for v in (cores, memory)):
+        raise ValueError("positive_orca_resources_required")
+    text = (
+        f"! {settings['keywords']}\n%pal nprocs {cores} end\n%maxcore {memory}\n"
+        f"# {candidate['candidate_id']}\n* xyz {candidate['charge']} {candidate['multiplicity']}\n"
+        f"{candidate['coordinates']}\n*\n"
+    )
+    audit = audit_input(text)
+    if audit["blockers"]:
+        raise ValueError(",".join(audit["blockers"]))
+    return text
+
+
 def inspect_input(text: str) -> dict[str, Any]:
     if not isinstance(text, str) or "\0" in text:
         raise ValueError("orca_input_text_invalid")
