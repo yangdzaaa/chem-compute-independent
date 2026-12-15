@@ -1,4 +1,4 @@
-"""Planar electrode observables for orthorhombic cells, nm and ps."""
+"""Planar electrode observables for right-handed row-vector cells, nm and ps."""
 
 from pathlib import Path
 
@@ -7,6 +7,26 @@ import numpy as np
 
 def _mic(d, box):
     return d - box * np.rint(d / box)
+
+
+def _vectors(d, cell):
+    from ase.geometry import find_mic
+
+    if cell.ndim == 3:
+        return np.stack([_vectors(v, c) for v, c in zip(d, cell, strict=True)])
+    if np.array_equal(cell, np.diag(cell.diagonal())):
+        return _mic(d, cell.diagonal())
+    return find_mic(d.reshape(-1, 3), cell)[0].reshape(d.shape)
+
+
+def _unwrap(x, cell):
+    """Integrate nearest-image fractional increments in the arrival cell."""
+    inverse = np.linalg.inv(cell)
+    frac = x @ inverse
+    steps = _vectors(np.diff(frac, axis=0) @ cell[1:], cell[1:])
+    disp = np.concatenate([np.zeros_like(x[:1]), steps.cumsum(axis=0)])
+    unfolded = np.concatenate([frac[:1], frac[:1] + (steps @ inverse[1:]).cumsum(axis=0)]) @ cell
+    return disp, unfolded
 
 
 def _bins(edges, limit):
@@ -60,14 +80,18 @@ def analyze_frames(
 ):
     t, box, x = [np.asarray(a, float) for a in (times_ps, boxes_nm, xyz_nm)]
     n = len(t)
+    if box.shape == (n, 3):
+        if np.any(box <= 0):
+            raise ValueError("positive box lengths required")
+        box = box[:, :, None] * np.eye(3)
     if (
         t.shape != (n,)
         or x.ndim != 3
         or x.shape[0] != n
         or x.shape[2] != 3
-        or box.shape != (n, 3)
+        or box.shape != (n, 3, 3)
         or not all(np.isfinite(a).all() for a in (x, t, box))
-        or np.any(box <= 0)
+        or np.any(np.linalg.det(box) <= 0)
     ):
         raise ValueError("invalid trajectory shapes, values or cell")
     if stride < 1 or n < 2:
@@ -79,9 +103,9 @@ def analyze_frames(
         atol=max(1e-7, 2 * float(np.spacing(np.float32(abs(t).max())))),
     ):
         raise ValueError("require uniformly increasing frame times")
-    fixed = np.allclose(box, box[0], rtol=1e-6)
-    steps = _mic(np.diff(x, axis=0), box[1:, None, :])
-    disp = np.concatenate([np.zeros_like(x[:1]), steps.cumsum(axis=0)])[::stride]
+    fixed = np.array_equal(box, np.broadcast_to(box[0], box.shape))
+    disp, unfolded = _unwrap(x, box)
+    disp, unfolded = disp[::stride], unfolded[::stride]
     t, box, x = t[::stride], box[::stride], x[::stride]
     n = len(t)
     if block_frames < 1 or n < 2 * block_frames or n % block_frames:
@@ -98,16 +122,29 @@ def analyze_frames(
 
     mobile = indices(indices(carbon) + indices(nitrogen))
     indices(indices(surface) + mobile)
-    edges = _bins(edges_nm, box[:, 2].min() / 2)
-    period = box[:, 2, None]
-    anchor = x[:, surface[:1], 2]
-    plane = _mic(x[:, surface, 2] - anchor, period)
+    area_vector = np.cross(box[:, 0], box[:, 1])
+    area = np.linalg.norm(area_vector, axis=1)
+    normal = area_vector / area[:, None]
+    volume = np.linalg.det(box)
+    period = (volume / area)[:, None]
+    edges = _bins(edges_nm, period.min() / 2)
+    projected = np.einsum("faj,fj->fa", x, normal)
+    anchor = projected[:, surface[:1]]
+    plane = _mic(projected[:, surface] - anchor, period)
     if np.any(np.ptp(plane, axis=1) >= period[:, 0] / 2):
         raise ValueError("select one compact surface layer")
-    z = _mic(x[:, :, 2] - anchor - plane.mean(axis=1, keepdims=True), period)
-    area = box[:, 0] * box[:, 1]
+    z = _mic(projected - anchor - plane.mean(axis=1, keepdims=True), period)
     result = dict(
         frames=n,
+        normals=normal.tolist(),
+        area_nm2=area.tolist(),
+        height_nm=period.ravel().tolist(),
+        bin_volumes_nm3=(area[:, None] * np.diff(edges)).tolist(),
+        lab_msd_nm2=((unfolded[:, mobile] - unfolded[0, mobile]) ** 2)
+        .sum(axis=2)
+        .mean(axis=1)
+        .tolist(),
+        nonaffine_msd_nm2=(disp[:, mobile] ** 2).sum(axis=2).mean(axis=1).tolist(),
         time_ps=t.tolist(),
         lag_ps=(t - t[0]).tolist(),
         edges_nm=edges.tolist(),
@@ -116,7 +153,7 @@ def analyze_frames(
         N=_profile(z[:, nitrogen], edges, area, block_frames),
         scientific_qualification_passed=False,
         limitations=[
-            "Atomic molarity relative to one planar layer, positive normal +z",
+            "Atomic molarity along a cross b. Laboratory MSD includes cell motion; nonaffine MSD integrates minimum-image increments after mapping the preceding frame into the current cell. Assumes continuous lattice basis.",
             "Block SEM assumes independent blocks. continuous_survival and mobile_msd_nm2 use first origin",
             "Unwrapping assumes sub-half-box displacements. Check drift and sampling before diffusion fits",
         ],
@@ -124,7 +161,9 @@ def analyze_frames(
     if fixed:
         result["mobile_msd_nm2"] = (disp[:, mobile] ** 2).sum(axis=2).mean(axis=1).tolist()
     else:
-        result["limitations"].append("Variable box: MSD omitted")
+        result["limitations"].append(
+            "Variable box: lateral MSD uses nonaffine displacement relative to the origin plane. No diffusion qualification."
+        )
     if max_lag_frames is not None:
         if not 1 <= max_lag_frames < n or n * len(mobile) * max_lag_frames > 100_000_000:
             raise ValueError("invalid lag or excessive origin count")
@@ -135,47 +174,42 @@ def analyze_frames(
             survival = []
             origins = []
             msd = []
-            xy = disp[:, ids, :2]
+            xy = disp[:, ids]
             for lag in range(max_lag_frames + 1):
                 if lag:
                     alive = alive[:-1] & inside[lag:]
                 count = int(inside[: n - lag].sum())
                 origins.append(count)
                 survival.append(float(alive.sum() / count) if count else None)
-                if fixed:
-                    msd.append(float(((xy[lag:] - xy[: n - lag]) ** 2).sum(axis=2).mean()))
+                delta = xy[lag:] - xy[: n - lag]
+                msd.append(
+                    float((np.cross(delta, normal[: n - lag, None]) ** 2).sum(axis=2).mean())
+                )
             result[label].update(survival_all_origins=survival, occupied_origins=origins)
-            if fixed:
-                result[label]["lateral_msd_nm2"] = msd
+            result[label]["lateral_msd_nm2"] = msd
     if orientation:
         a, b = zip(*(indices(pair) for pair in orientation), strict=True)
-        v = _mic(x[:, b] - x[:, a], box[:, None])
+        v = _vectors(x[:, b] - x[:, a], box)
         norms = np.linalg.norm(v, axis=2)
         if np.any(norms == 0):
             raise ValueError("zero orientation vector")
         counts = np.histogram(z[:, a], edges)[0]
-        sums = np.histogram(z[:, a], edges, weights=v[:, :, 2] / norms)[0]
-        result["orientation_cos_z"] = [
+        sums = np.histogram(z[:, a], edges, weights=np.einsum("faj,fj->fa", v, normal) / norms)[0]
+        result["orientation_cos_normal"] = [
             float(s / c) if c else None for s, c in zip(sums, counts, strict=True)
         ]
+        if np.allclose(normal, [0, 0, 1]):
+            result["orientation_cos_z"] = result["orientation_cos_normal"]
     if rdf_edges_nm is not None:
-        r = _bins(rdf_edges_nm, box.min() / 2)
+        r = _bins(rdf_edges_nm, 0.5 / np.linalg.norm(np.linalg.inv(box), axis=1).max())
         if r[0] != 0:
             raise ValueError("RDF must start at zero")
         hist = np.zeros(len(r) - 1)
         for frame, cell in zip(x, box, strict=True):
             for atom in carbon:
-                distances = np.linalg.norm(_mic(frame[nitrogen] - frame[atom], cell), axis=1)
+                distances = np.linalg.norm(_vectors(frame[nitrogen] - frame[atom], cell), axis=1)
                 hist += np.histogram(distances, r)[0]
-        ideal = (
-            4
-            * np.pi
-            / 3
-            * np.diff(r**3)
-            * len(carbon)
-            * len(nitrogen)
-            * np.sum(1 / box.prod(axis=1))
-        )
+        ideal = 4 * np.pi / 3 * np.diff(r**3) * len(carbon) * len(nitrogen) * np.sum(1 / volume)
         result["CN"] = dict(
             edges_nm=r.tolist(),
             rdf=(hist / ideal).tolist(),
@@ -186,7 +220,7 @@ def analyze_frames(
         from scipy.spatial.transform import Rotation
 
         ids = indices(alignment)
-        whole = _mic(x[:1, ids] - x[0, ids[0]], box[0]) + disp[:, ids]
+        whole = _vectors(x[:, ids] - x[:, ids[:1]], box)
         centered = whole - whole.mean(axis=1, keepdims=True)
         if np.any(np.linalg.matrix_rank(centered) < 2):
             raise ValueError("alignment needs noncollinear atoms")
@@ -204,14 +238,14 @@ def analyze_frames(
         contacts = {}
         result["hydrogen_bonds"] = []
         for donor, h, acceptor in map(indices, hbonds["triples"]):
-            dh = _mic(x[:, donor] - x[:, h], box)
-            ah = _mic(x[:, acceptor] - x[:, h], box)
+            dh = _vectors(x[:, donor] - x[:, h], box)
+            ah = _vectors(x[:, acceptor] - x[:, h], box)
             scale = np.linalg.norm(dh, axis=1) * np.linalg.norm(ah, axis=1)
             if np.any(scale == 0):
                 raise ValueError("zero bond length")
             cosine = (dh * ah).sum(axis=1) / scale
             present = (cosine <= np.cos(np.deg2rad(hbonds["min_angle_deg"]))) & (
-                np.linalg.norm(_mic(x[:, donor] - x[:, acceptor], box), axis=1)
+                np.linalg.norm(_vectors(x[:, donor] - x[:, acceptor], box), axis=1)
                 <= hbonds["max_da_nm"]
             )
             edge = tuple(sorted((donor, acceptor)))
@@ -279,10 +313,8 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             raise ValueError("supply ordered XTC/TRR files")
         parts = []
         for chunk in md.iterload(str(path), top=str(topology), chunk=100):
-            if chunk.unitcell_angles is None or not np.allclose(
-                chunk.unitcell_angles, 90, atol=1e-4
-            ):
-                raise ValueError("orthorhombic periodic boxes required")
+            if chunk.unitcell_vectors is None:
+                raise ValueError("periodic boxes required")
             if chunk.n_frames:
                 total += chunk.n_frames * chunk.n_atoms
                 if total > 5000000:
@@ -299,7 +331,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             overlap = len(prev.time) - start
             if any(
                 not np.array_equal(getattr(prev, k)[start:], getattr(segment, k)[:overlap])
-                for k in ("time", "xyz", "unitcell_lengths")
+                for k in ("time", "xyz", "unitcell_vectors")
             ):
                 raise ValueError("conflicting overlap")
             if overlap == segment.n_frames:
@@ -317,6 +349,6 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         duplicates_removed=removed,
         seed=seed,
         **analyze_frames(
-            times_ps=tr.time, boxes_nm=tr.unitcell_lengths, xyz_nm=tr.xyz, stride=stride, **options
+            times_ps=tr.time, boxes_nm=tr.unitcell_vectors, xyz_nm=tr.xyz, stride=stride, **options
         ),
     )
