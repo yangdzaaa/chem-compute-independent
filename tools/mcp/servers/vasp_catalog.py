@@ -375,6 +375,18 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                         "description": "Static defect and pristine subdirectory, same cell and settings. E_F relative to VBM. Corrections in eV.",
                         "properties": {
                             "pristine_directory": {"type": "string", "minLength": 1},
+                            "thermal": {
+                                "type": "object", "additionalProperties": False,
+                                "description": "Use matching defect and pristine vib/ files. Supply per-atom chemical potential adjustments at this temperature for all exchanged species.",
+                                "properties": {
+                                    "temperature_k": {"type":"number","exclusiveMinimum":0},
+                                    "defect_modes": {"type":"integer","minimum":1},
+                                    "pristine_modes": {"type":"integer","minimum":1},
+                                    "reference_ref": {"type":"string","minLength":1},
+                                    "reservoir_adjustments_ev": {"type":"object","additionalProperties":{"type":"number"}},
+                                },
+                                "required":["temperature_k","defect_modes","pristine_modes","reference_ref","reservoir_adjustments_ev"],
+                            },
                             "chemical_potentials_ev": {"type": "object", "additionalProperties": {"type": "number"}},
                             "chemical_potential_set_ref": {"type": "string", "minLength": 1},
                             "reference_state_refs": {"type": "array", "items": {"type": "string"}},

@@ -251,6 +251,20 @@ def test_formation_pair_stdio(tmp_path, route):
     report = run()
     assert not report["blockers"]
     assert report["details"]["formation"]["formation_energy_ev"] == pytest.approx(1.8)
+    for state in (tmp_path,path):
+        vib = state / "vib"
+        vib.mkdir()
+        for name in ("POSCAR","POTCAR","KPOINTS"):
+            (vib / name).write_bytes((state / name).read_bytes())
+        (vib / "INCAR").write_text((state / "INCAR").read_text()+"\nIBRION=5\n")
+        (vib / "OUTCAR").write_text("Iteration 1( 1)\naborting loop because EDIFF is reached\n"
+            "1 f = 3 THz 100 cm-1 12.4 meV\nGeneral timing and accounting informations\n")
+    refs["thermal"] = dict(temperature_k=300, defect_modes=1, pristine_modes=1,
+                           reservoir_adjustments_ev={"H": .03}, reference_ref="gas:300")
+    assert run()["details"]["formation"]["free_energy_ev"] == pytest.approx(1.83)
+    refs["thermal"]["pristine_modes"] = 2
+    assert "frequency_mode_count_mismatch" in run()["blockers"]
+    del refs["thermal"]
     refs["charge_state"] = 0
     assert "charge_state_nelect_mismatch" in run()["blockers"]
     refs["charge_state"] = 1

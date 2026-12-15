@@ -184,7 +184,7 @@ def _charge_envelope(rows, scan, refs):
         q = report["reference_inputs"]["charge_state"]
         if any(line["q"] == q for line in lines):
             raise ValueError("duplicate_charge_state")
-        intercept = report["formation_energy_ev"] - q * refs["fermi_level_ev"]
+        intercept = report.get("free_energy_ev", report["formation_energy_ev"]) - q * refs["fermi_level_ev"]
         shifts = [[-n*(x-mu[s]) for x in bounds[s]] for s,n in report["atom_count_deltas"].items()]
         lines.append(dict(q=q, label=row["label"], at_vbm_ev=intercept, at_cbm_ev=intercept+gap*q,
                           chemical_range_at_vbm_ev=[intercept+sum(map(fn,shifts)) for fn in (min,max)]))
@@ -231,6 +231,7 @@ def _charge_envelope(rows, scan, refs):
             line["chemical_range_at_vbm_ev"] = [line["at_vbm_ev"]+shift for shift in shifts]
     return dict(lines=lines, transitions=transitions, band_gap_ev=gap, band_edge_ref=scan["band_edge_ref"],
                 stable_intervals=stable, phase_constraints=phases,
+                thermal_reference=refs.get("thermal"),
                 bounds_scope="declared_phase_region" if phases else "independent_intervals_no_phase_diagram",
                 correction_verified=False)
 
@@ -905,6 +906,7 @@ def _formation_pair(root: Path, params: JsonDict) -> JsonDict:
     )
 
     args = dict(params)
+    thermal = args.pop("thermal", None)
     pristine = (root / args.pop("pristine_directory")).resolve()
     if not pristine.is_relative_to(root) or pristine == root:
         raise ValueError("distinct_pristine_child_required")
@@ -960,6 +962,30 @@ def _formation_pair(root: Path, params: JsonDict) -> JsonDict:
         pristine_total_energy_ev=sources["pristine"]["toten_ev"], **args,
     )
     report = calculate_defect_formation_energy(request).model_dump(mode="json")
+    if thermal:
+        shifts = thermal["reservoir_adjustments_ev"]
+        if (set(shifts) != set(deltas) or not thermal["reference_ref"].strip()
+                or not all(map(math.isfinite, shifts.values()))):
+            raise ValueError("incomplete_thermal_reservoir_reference")
+        states = {}
+        for role, path in (("defect",root), ("pristine",pristine)):
+            vib = path / "vib"
+            for name in ("POSCAR","KPOINTS","POTCAR"):
+                if (path / name).read_bytes() != (vib / name).read_bytes():
+                    raise ValueError(role + "_frequency_reference_mismatch:" + name)
+            vib_tags = parse_incar(vib / "INCAR")
+            if vib_tags.get("IBRION") not in {"5","6","7","8"}:
+                raise ValueError(role + "_frequency_method_missing")
+            static_tags = parse_incar(path / "INCAR")
+            for tag in (set(static_tags) | set(vib_tags)) - {"SYSTEM","NSW","IBRION","POTIM","NFREE","EDIFF","NWRITE"}:
+                if static_tags.get(tag) != vib_tags.get(tag):
+                    raise ValueError(role + "_frequency_method_mismatch:" + tag)
+            states[role] = outcar_harmonic_thermochemistry(
+                vib / "OUTCAR", temperature=thermal["temperature_k"], expected_mode_count=thermal[role+"_modes"])
+        delta = states["defect"]["frequency_correction_ev"] - states["pristine"]["frequency_correction_ev"]
+        reservoir = -sum(n*shifts[k] for k,n in deltas.items())
+        report.update(thermal_states=states, thermal_reference=thermal, vibrational_difference_ev=delta,
+                      reservoir_shift_ev=reservoir, free_energy_ev=report["formation_energy_ev"]+delta+reservoir)
     digest = hashlib.sha256(potcar + settings[1] + repr(sorted(settings[0].items())).encode())
     return dict(report, sources=sources, atom_count_deltas=deltas, reference_inputs=args,
                 method_sha256=digest.hexdigest(),
