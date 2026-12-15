@@ -774,6 +774,23 @@ def _mesh_thermal(path: Path, temperatures: list[float], targets: list[float]) -
                   excluded_gamma_zero_modes=int((frequencies == 0).sum()),
                   scope="sampled_q_points_only", mesh_convergence_verified=False)
     if result["imaginary_modes"]:
+        projections = []
+        for point in points:
+            for index, band in enumerate(point["band"], 1):
+                if float(band["frequency"]) >= 0:
+                    continue
+                row = dict(q=point["q-position"], band=index, frequency_thz=float(band["frequency"]),
+                           status="missing_eigenvector")
+                if "eigenvector" in band:
+                    vector = np.asarray(band["eigenvector"], dtype=float)
+                    if vector.shape != (atoms,3,2) or not np.isfinite(vector).all():
+                        raise ValueError("invalid_complex_mode_shape")
+                    weights = np.square(vector).sum(axis=(1,2))
+                    if not 0 < weights.sum() < math.inf:
+                        raise ValueError("invalid_complex_mode_norm")
+                    row.update(status="normalized_squared_eigenvector", atom_weights=(weights/weights.sum()).tolist())
+                projections.append(row)
+        result["imaginary_projections"] = projections
         return dict(result, status="blocked", blockers=["imaginary_modes_on_mesh"])
     positive = frequencies > 0
     energies = frequencies[positive] * get_physical_units().THzToEv

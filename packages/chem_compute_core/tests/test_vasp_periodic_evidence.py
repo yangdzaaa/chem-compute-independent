@@ -194,6 +194,8 @@ def test_mesh_thermal_stdio(tmp_path, route):
     assert outside["status"] == "outside_range"
     path.write_text(sample.replace("frequency: 3", "frequency: -3"))
     assert run()["blockers"] == ["imaginary_modes_on_mesh"]
+    path.write_text(path.read_text().replace("frequency: -3", "frequency: -3, eigenvector: [[[0,1],[0,0],[0,0]]]"))
+    assert run()["imaginary_projections"][0]["atom_weights"] == [1.0]
     path.write_text(sample.replace("weight: 2", "weight: 1"))
     assert "thermal_rows" not in run()
 
