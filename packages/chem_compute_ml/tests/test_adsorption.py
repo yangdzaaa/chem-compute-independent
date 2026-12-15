@@ -111,6 +111,37 @@ def test_scan_curvature_contact_and_budget():
     assert evaluate_scan(rows, scan)["minima_count"] == 0
 
 
+def test_scan_plateau_and_alternatives():
+    from chem_compute_ml.adsorption_scan import evaluate_scan
+
+    scan = dict(
+        offsets_A=[-1, 0, 1, 2, 3],
+        budget=6,
+        plateau=dict(points=2, spread_eV=0.01, max_force_eV_A=0.05),
+        perturbations=[dict(z_A=0, angle_deg=20)],
+    )
+    rows = []
+    for i, (energy, normal) in enumerate([(1, 2), (0, 0), (1, -2), (2, 0), (2, 0), (-0.1, 0)]):
+        g = describe(sample(), policy)
+        if i in (3, 4):
+            g.update(contacts=[], coordination=0)
+        rows.append(
+            dict(
+                candidate_id=str(i),
+                energy_ev=energy,
+                adsorption=g,
+                force_metrics=dict(raw=dict(normal=normal, parallel=[0] * 3, torque_eV=[0] * 3)),
+            )
+        )
+    result = evaluate_scan(rows, scan)
+    assert result["plateau"]["status"] == "supported"
+    assert result["local_minima"][0]["well_depth_eV"] == 2
+    assert result["retain_alternatives"] == ["5"]
+    rows[4]["force_metrics"]["raw"]["parallel"] = [1, 0, 0]
+    assert evaluate_scan(rows, scan)["local_minima"][0]["well_depth_eV"] is None
+    assert evaluate_scan(rows[:3], scan)["status"] == "incomplete_window"
+
+
 def test_model_disagreement():
     from chem_compute_ml.mlip_comparison import mlip_compare_model_agreement
 

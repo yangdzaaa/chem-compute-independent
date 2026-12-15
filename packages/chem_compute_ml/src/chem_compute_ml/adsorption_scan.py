@@ -64,6 +64,16 @@ def scan_positions(a, p, scan):
 
 def evaluate_scan(rows, scan):
     z = np.array(scan["offsets_A"], float)
+    expected = len(z) + len(scan.get("perturbations", []))
+    if len(rows) != expected or len(z) < 3:
+        return dict(
+            status="incomplete_window",
+            expected=expected,
+            observed=len(rows),
+            local_minima=[],
+            zero_crossings_A=[],
+            plateau=dict(status="unknown"),
+        )
     samples = rows[: len(z)]
     energies = np.array([r["energy_ev"] for r in samples])
     force = np.array([r["force_metrics"]["raw"]["normal"] for r in samples])
@@ -131,19 +141,34 @@ def evaluate_scan(rows, scan):
                 }
             )
             proposed.extend([(z[i - 1] + z[i]) / 2, (z[i] + z[i + 1]) / 2])
+    plateau = dict(status="not_requested")
     if "plateau" in scan:
         policy = scan["plateau"]
         k = policy["points"]
         if not 2 <= k < len(z):
             raise ValueError("invalid_platform_size")
-        if (
-            np.ptp(energies[-k:]) <= policy["spread_eV"]
-            and max(abs(force[-k:])) <= policy["max_force_eV_A"]
-            and all(
-                r["adsorption"]["coordination"] == 0 and not r["adsorption"]["short"]
-                for r in samples[-k:]
-            )
-        ):
+        peak = max(
+            float(np.hypot(f, np.linalg.norm(r["force_metrics"]["raw"]["parallel"])))
+            for f, r in zip(force[-k:], samples[-k:], strict=True)
+        )
+        checks = dict(
+            flat=bool(np.ptp(energies[-k:]) <= policy["spread_eV"]),
+            weak_net_force=peak <= policy["max_force_eV_A"],
+            separated=all(
+                g["coordination"] == 0
+                and not g["short"]
+                and not {"contacts", "bonds"}.intersection(g["incomplete"])
+                and g["bonds"] == samples[0]["adsorption"]["bonds"]
+                for g in [r["adsorption"] for r in samples[-k:]]
+            ),
+        )
+        plateau = dict(
+            status="supported" if all(checks.values()) else "unsupported",
+            checks=checks,
+            max_net_force_eV_A=peak,
+            spread_eV=float(np.ptp(energies[-k:])),
+        )
+        if all(checks.values()):
             for item in minima:
                 i = item["index"]
                 if (
@@ -156,8 +181,20 @@ def evaluate_scan(rows, scan):
     perturbations = []
     for point, row in zip(scan.get("perturbations", []), rows[len(z) :], strict=True):
         i = np.where(z == point["z_A"])[0]
+        delta = float(row["energy_ev"] - energies[i[0]]) if len(i) else None
+        g = row["adsorption"]
+        changed = not len(i) or any(
+            g[key] != samples[i[0]]["adsorption"][key] for key in ("contacts", "bonds")
+        )
         perturbations.append(
-            {**point, "delta_eV": float(row["energy_ev"] - energies[i[0]]) if len(i) else None}
+            dict(
+                **point,
+                candidate_id=row.get("candidate_id"),
+                delta_eV=delta,
+                retain_for_review=bool(
+                    changed or delta is None or delta < 0 or g["short"] or g["incomplete"]
+                ),
+            )
         )
 
     def crossings(level):
@@ -170,6 +207,9 @@ def evaluate_scan(rows, scan):
     repulsion = scan.get("repulsion_eV_A")
     return {
         "points": points,
+        "status": "evaluated",
+        "plateau": plateau,
+        "retain_alternatives": [p["candidate_id"] for p in perturbations if p["retain_for_review"]],
         "local_minima": minima,
         "minima_count": len(minima),
         "zero_crossings_A": crossings(0),
