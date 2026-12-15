@@ -34,6 +34,22 @@ See the executable [request examples](../packages/chem_compute_core/tests/test_c
   the same time and initial conditions. Provide species order, source and
   matching conditions. Residuals use the local generator. No steady-state
   or turnover claim follows from a finite-time endpoint.
+* For open `microkinetics`, set `handoff.model` to `open`. See the
+  [competition and transfer cases](../packages/chem_compute_core/tests/test_open_kinetics.py).
+  Use standard Gibbs energies `g_ev` per species and `forward_barrier_ev` per event
+  from the listed standard reactants. Every species and step must share a
+  temperature, method and reference convention. Keep pressure contributions
+  out of these energies. Fixed reservoirs have empty `sites` and either a
+  dimensionless activity or ideal gas pressure and standard pressure in bar.
+  Surface species include vacancies with empty formulas. Give the integer site
+  occupancies, initial amounts and pool capacities per common reference site.
+  The ideal surface activity equals this dimensionless amount. All kinetic
+  coefficients use this same normalization. Reverse barriers follow from
+  stoichiometric Gibbs differences. The BDF endpoint reports signed reservoir
+  production per reference site per second and the largest absolute surface
+  derivative. Check multiple times and initial states before claiming steady
+  state. External transport, lateral interactions and site correlations
+  require separate models.
 
 ## Method profiles
 

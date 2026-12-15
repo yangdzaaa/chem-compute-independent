@@ -295,6 +295,11 @@ def chem_compute_campaign_plan_followups(arguments: JsonDict) -> JsonDict:
 
                 followups.append(select_snapshot(task["handoff"]))
                 caveats.append("sample_mode_only_not_sampling_convergence")
+            elif isinstance(task["handoff"], dict) and task["handoff"].get("model") == "open":
+                from chem_compute_campaign.open_kinetics import open_transient
+
+                followups.append(open_transient(task["handoff"]))
+                caveats.append("endpoint_residual_only_check_time_and_initial_state_sensitivity")
             else:
                 from chem_compute_campaign.kinetic_handoff import kinetic_transient
 

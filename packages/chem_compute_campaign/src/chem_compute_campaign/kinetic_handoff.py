@@ -177,6 +177,18 @@ def _compare(obs, network, coverage, generator):
     return result
 
 
+def eyring_pair(thermal, forward_barrier, reverse_barrier):
+    if min(forward_barrier, reverse_barrier) < 0:
+        raise ValueError("negative_free_energy_barrier")
+    forward, reverse = (
+        thermal / Planck * math.exp(-barrier * elementary_charge / thermal)
+        for barrier in (forward_barrier, reverse_barrier)
+    )
+    if not 0 < min(forward, reverse) <= max(forward, reverse) < math.inf:
+        raise ValueError("rate_out_of_range")
+    return forward, reverse
+
+
 def kinetic_transient(data):
     network = Network.model_validate(data)
     states, reference = _checked_states(network)
@@ -190,12 +202,7 @@ def kinetic_transient(data):
         if ts < max(a, b):
             raise ValueError(f"negative_free_energy_barrier:{step.ts}")
         i, j = index[step.reactant], index[step.product]
-        forward, reverse = (
-            thermal / Planck * math.exp(-barrier * elementary_charge / thermal)
-            for barrier in (ts - a, ts - b)
-        )
-        if not 0 < min(forward, reverse) <= max(forward, reverse) < math.inf:
-            raise ValueError("rate_out_of_range")
+        forward, reverse = eyring_pair(thermal, ts - a, ts - b)
         generator[i, i] -= forward
         generator[j, i] += forward
         generator[j, j] -= reverse
