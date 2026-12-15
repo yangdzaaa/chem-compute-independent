@@ -605,6 +605,9 @@ def test_elastic_stress_strain_analysis_requires_independent_directions() -> Non
     )
     assert len(result.voigt_stiffness_gpa) == 6
     assert result.young_modulus_gpa == pytest.approx(2.0)
+    assert result.minimum_stiffness_eigenvalue_gpa == pytest.approx(1)
+    assert result.stability_review == "positive_definite"
+    assert result.strain_condition_number == pytest.approx(1)
     assert result.fit_rmse_gpa == pytest.approx(0.0)
     assert len(result.input_sha256) == 64
     with pytest.raises(ValueError, match="six independent"):

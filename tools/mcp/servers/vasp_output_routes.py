@@ -584,7 +584,7 @@ def vasp_parse_aimd(arguments: JsonDict) -> JsonDict:
 
 
 def _drift_segments(steps: list[JsonDict], dt: float, window: int) -> list[JsonDict]:
-    from statistics import linear_regression
+    from statistics import linear_regression, stdev
 
     rows = []
     start = 0
@@ -600,8 +600,10 @@ def _drift_segments(steps: list[JsonDict], dt: float, window: int) -> list[JsonD
             row["blockers"].append("insufficient_samples")
         else:
             times = [i * dt for i in range(len(group))]
-            for key, unit in (("temperature", "k"), ("energy", "ev")):
+            for key, unit in (("temperature", "k"), ("energy", "ev"), ("magnetization", "mu_b")):
                 values = [step[key] for step in group]
+                if key == "magnetization" and all(v is None for v in values):
+                    continue
                 if None in values:
                     row["blockers"].append(key + "_missing")
                     continue
@@ -610,6 +612,7 @@ def _drift_segments(steps: list[JsonDict], dt: float, window: int) -> list[JsonD
                 row[f"{key}_slope_{unit}_ps"] = slope
                 row[f"{key}_rmse_{unit}"] = math.sqrt(sum(x*x for x in residuals) / len(group))
                 row[f"{key}_mean_{unit}"] = sum(values) / len(group)
+                row[f"{key}_sample_sd_{unit}"] = stdev(values)
         rows.append(row)
         start = end
     return rows
@@ -713,6 +716,8 @@ def parse_oszicar_md(path: Path) -> list[JsonDict]:
                     "step": int(step_match.group(1)),
                     "temperature": last_finite_record_float(line, r"\bT\s*="),
                     "energy": last_finite_record_float(line, r"\bE\s*="),
+                    "magnetization": last_finite_record_float(line, r"\bmag\s*=")
+                    if re.search(r"\bmag\s*=\s*\S+\s*$", line, re.I) else None,
                 }
             )
     return steps
@@ -1000,11 +1005,17 @@ def parse_elastic_eos_result(workdir: Path, *, fit: str | None = None) -> JsonDi
         try:
             eos = EquationOfState(volumes, [r["energy"] for r in rows], eos=fit)
             v, e, b = eos.fit()
+            residual = eos.func(np.asarray(volumes), *eos.eos_parameters) - np.array([r["energy"] for r in rows])
+            if not np.isfinite(residual).all():
+                raise ValueError("nonfinite_eos_residual")
             if not min(volumes) < v < max(volumes) or b <= 0 or not np.isfinite([v, e, b]).all():
                 raise ValueError("unbracketed_or_unstable_eos")
         except (ValueError, RuntimeError, ArithmeticError, np.linalg.LinAlgError) as exc:
             return {**result, "blockers": [str(exc)]}
         return {**result, "status": "review", "fit": {"model": fit, "volume_angstrom3": float(v),
+                "energy_rmse_ev": float(np.sqrt(np.mean(residual**2))),
+                "predicted_minus_observed_ev": residual.tolist(),
+                "largest_residual_label": rows[int(np.argmax(np.abs(residual)))]["label"],
                 "minimum_energy_ev": float(e), "bulk_modulus_gpa": float(b / GPa)}}
     return {
         "status": "ok",
