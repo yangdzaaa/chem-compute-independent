@@ -181,6 +181,21 @@ def test_cancellation_and_projection(call):
     assert not result["summary"]["eligible_for_calibration"]
 
 
+def test_two_weights_disagree_on_unverified_reference(call):
+    args = batch()
+    args["aligned_frames"] = args["aligned_frames"][:2]
+    for row in args["aligned_frames"]:
+        row.update(adsorbate_indices=[1, 2], near_zero_ev_per_angstrom=0.01)
+        row["ml"].pop("charge")
+        row["dft"]["forces_ev_per_angstrom"][1][2] = 0.002
+    args["aligned_frames"][1]["ml"]["forces_ev_per_angstrom"][2][2] = 0.12
+    item = call(dict(args, compact=True))["aligned"]["summary"]["height_comparisons"][0]
+    assert item["opposite_signs"] and item["reference_near_zero"]
+    assert item["action"] == "retain_alternatives" and not item["reference_eligible"]
+    args["aligned_frames"][1]["normal"] = [0, 0, -1]
+    assert not call(args)["aligned"]["summary"]["height_comparisons"]
+
+
 def test_rigid_group(call):
     args = batch()
     for row in args["aligned_frames"]:

@@ -75,7 +75,7 @@ def compare_frame(row):
             result[key + "_error"] = (
                 ml[key] - dft[key] if None not in (ml.get(key), dft.get(key)) else None
             )
-        for key in ("site", "dissociated"):
+        for key in ("site", "dissociated", "coordination", "identity"):
             result[key + "_correct"] = (
                 ml[key] == dft[key]
                 if dft.get("independent_label") is True and None not in (ml.get(key), dft.get(key))

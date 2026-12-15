@@ -660,6 +660,23 @@ def joint_score_agreement(models: list[JsonDict], arguments: JsonDict) -> JsonDi
         )
     if len(scores) != len(models):
         report["status"] = "partial"
+    conflicts = {
+        r["candidate_id"]
+        for r in report["physical_agreement"]
+        if r.get("agreement", {}).get("net_normal_sign") is False
+    }
+    report["opposite_normal_ids"] = sorted(conflicts)
+    for model in scores:
+        scan = model.get("height_scan")
+        if scan and conflicts:
+            scan["retain_alternatives"] = sorted(set(scan["retain_alternatives"]) | conflicts)
+            for minimum in scan["local_minima"]:
+                if scan["points"][minimum["index"]]["candidate_id"] in conflicts:
+                    minimum.update(
+                        candidate_for_review=False,
+                        well_depth_eV=None,
+                        reason="opposite_model_normal_forces",
+                    )
     if arguments.get("compact"):
         for item in report["physical_agreement"]:
             item.pop("force_std_eV_A", None)

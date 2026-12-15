@@ -287,9 +287,12 @@ def summarize(aligned, rows, compact):
     from collections import Counter
 
     reports = aligned["frames"]
+    heights = defaultdict(list)
     strata = defaultdict(set)
     conflicts = []
     for row, r in zip(rows, reports, strict=True):
+        if r.get("rigid") and r.get("force_basis") == "raw":
+            heights[(r["comparison_group"], r["candidate_id"])].append((row, r))
         if (
             r["status"] == "aligned"
             and r["comparison_group"] not in aligned["excluded_groups"]
@@ -310,7 +313,59 @@ def summarize(aligned, rows, compact):
                             net_error=v["net_normal_error"],
                         )
                     )
+    comparisons = []
+    for (group, key), items in heights.items():
+        signatures = {
+            digest(
+                [
+                    row["dft"],
+                    row["normal"],
+                    row["adsorbate_indices"],
+                    row.get("mask_basis"),
+                    row["near_zero_ev_per_angstrom"],
+                ]
+            )
+            for row, _ in items
+        }
+        if (
+            len(signatures) != 1
+            or len(items) < 2
+            or len({r["weight_ref"] for _, r in items}) != len(items)
+        ):
+            continue
+        floor = items[0][0]["near_zero_ev_per_angstrom"]
+        for basis in ("raw", "active"):
+            parts = [r["groups"]["adsorbate"] for _, r in items]
+            if basis == "active":
+                parts = [p["active"] for p in parts]
+            values = [p["ml_net_normal"] for p in parts]
+            reverse = min(values) < -floor and max(values) > floor
+            ref = parts[0]["dft_net_normal"]
+            eligible = group not in aligned["excluded_groups"] and all(
+                r["status"] == "aligned" for _, r in items
+            )
+            comparisons.append(
+                dict(
+                    comparison_group=group,
+                    candidate_id=key,
+                    basis=basis,
+                    normal_by_weight={
+                        r["weight_ref"]: v for (_, r), v in zip(items, values, strict=True)
+                    },
+                    reference_normal=ref,
+                    reference_near_zero=abs(ref) <= floor,
+                    reference_eligible=eligible,
+                    opposite_signs=reverse,
+                    near_zero_ev_per_angstrom=floor,
+                    action="retain_alternatives"
+                    if reverse
+                    or not eligible
+                    or any(p["net_normal_sign_correct"] is not True for p in parts)
+                    else "scan_required",
+                )
+            )
     aligned["summary"] = dict(
+        height_comparisons=comparisons,
         counts=dict(Counter(r["status"] for r in reports)),
         height_review=dict(Counter(r.get("height_review", "unavailable") for r in reports)),
         net_reversals=conflicts,
