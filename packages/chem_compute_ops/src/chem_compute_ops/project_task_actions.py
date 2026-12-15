@@ -909,6 +909,10 @@ class _ProjectTaskActions:
         source, record = hydrate_task(arguments)
         if not record:
             return self.blocked("task_record_missing")
+        if "incar_overrides" in arguments and (
+            arguments.get("recovery_mode") != "final_geometry" or source.get("engine") != "vasp"
+        ):
+            return self.blocked("incar_overrides_require_vasp_final_geometry")
         from chem_compute_ops.project_layout import recovery_paths
 
         paths = recovery_paths(source, arguments)

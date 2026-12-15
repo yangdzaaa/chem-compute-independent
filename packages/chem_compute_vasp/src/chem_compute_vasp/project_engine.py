@@ -130,6 +130,12 @@ class VaspProjectEngine(NativeProjectEngine):
     def recovery_artifact_name(self, arguments: Any) -> Any:
         return "CONTCAR"
 
+    def adjust_recovery_inputs(self, inputs: Any, arguments: Any) -> Any:
+        from chem_compute_vasp.daily_science import adjust_relaxation_incar, relaxation_overrides
+
+        raw, changes = adjust_relaxation_incar(inputs["INCAR"], relaxation_overrides(arguments))
+        return {**inputs, "INCAR": raw}, changes
+
     def final_geometry_inputs(self, inputs: Any, output: Any, arguments: Any) -> Any:
         import numpy as np
         from pymatgen.io.vasp.inputs import Incar, Poscar

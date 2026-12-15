@@ -315,6 +315,59 @@ def incar_values(text: str) -> dict[str, str]:
     return result
 
 
+def relaxation_overrides(arguments: dict[str, Any]) -> dict[str, int]:
+    if "incar_overrides" not in arguments:
+        return {}
+    updates = arguments["incar_overrides"]
+    if not isinstance(updates, dict) or not updates or set(updates) - {"IBRION", "NSW"}:
+        raise ValueError("recovery_requires_IBRION_or_NSW")
+    for tag, value in updates.items():
+        if type(value) is not int or value < 1 or (tag == "IBRION" and value > 3):
+            raise ValueError("invalid_relaxation_override:" + tag)
+    if arguments.get("electronic_restart_mode"):
+        raise ValueError("geometry_override_conflicts_with_electronic_restart")
+    return updates
+
+
+def adjust_relaxation_incar(raw: bytes, updates: dict[str, int]) -> tuple[bytes, dict[str, Any]]:
+    """Patch only explicit integer tokens. Also shipped to the cluster helper."""
+    if not updates:
+        return raw, {}
+    text = raw.decode("utf-8")
+    if re.search(r"\\\s*(?:[#!].*)?$", text, re.MULTILINE):
+        raise ValueError("recovery_multiline_incar_not_supported")
+    seen = {}
+    edits = []
+    for match in re.finditer(r"[#!][^\r\n]*|[^;#!\r\n]+", text):
+        field = match.group()
+        key, sep, value = field.partition("=")
+        tag = key.strip().upper()
+        if not sep or tag not in ("IBRION", "NSW"):
+            continue
+        if tag in seen or not re.fullmatch(r"[+-]?[0-9]+", value.strip()):
+            raise ValueError("ambiguous_recovery_incar:" + tag)
+        seen[tag] = int(value)
+        if tag in updates:
+            end = match.start() + len(field.rstrip())
+            edits.append((end - len(value.strip()), end, str(updates[tag])))
+    for start, end, token in reversed(edits):
+        text = text[:start] + token + text[end:]
+    newline = "\r\n" if "\r\n" in text else "\n"
+    for tag in ("IBRION", "NSW"):
+        if tag in updates and tag not in seen:
+            if not text.endswith(("\n", "\r")):
+                text += newline
+            text += tag + " = " + str(updates[tag]) + newline
+    effective = incar_values(text)
+    if (int(effective.get("NSW", 0)) < 1 or int(effective.get("IBRION", 0)) not in (1, 2, 3)
+            or int(effective.get("IMAGES", 0)) != 0):
+        raise ValueError("recovery_requires_explicit_relaxation_settings")
+    changes = {tag: {"before": seen.get(tag), "after": int(effective[tag])} for tag in updates}
+    if any(changes[tag]["after"] != value for tag, value in updates.items()):
+        raise ValueError("recovery_incar_readback_mismatch")
+    return text.encode("utf-8"), changes
+
+
 def render_incar_stage(text: str, updates: dict[str, Any]) -> str:
     values = incar_values(text)
     for key, value in updates.items():

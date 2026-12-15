@@ -1,8 +1,13 @@
 from __future__ import annotations
 
 import ast
+import hashlib
+import json
 import shlex
+import subprocess
+import sys
 
+import pytest
 from _mcp_router_helpers import load_mcp_module
 
 
@@ -28,3 +33,99 @@ def test_generated_recovery_program_has_complete_python36_helpers(tmp_path):
     )
     assert metadata["symbols"] == ["Cu"]
     assert shlex.split(script.splitlines()[1])[0] == "python3"
+
+
+@pytest.mark.parametrize("updates", [
+    {}, {"IBRION": True}, {"IBRION": 0}, {"NSW": -1}, {"NSW": 2.5},
+    {"NSW": "10; ISTART=1"}, {"ENCUT": 450},
+])
+def test_reject_unsafe_recovery_updates(updates):
+    from chem_compute_vasp.daily_science import relaxation_overrides
+
+    with pytest.raises(ValueError):
+        relaxation_overrides({"incar_overrides": updates})
+
+
+def test_incar_patch_only_changes_active_settings():
+    from chem_compute_vasp.daily_science import adjust_relaxation_incar
+
+    raw = b"# NSW = 3\r\nibrion = 1 ; ENCUT = 500 ! NSW=4\r\n"
+    patched, changes = adjust_relaxation_incar(raw, {"IBRION": 2, "NSW": 40})
+    assert patched == raw.replace(b" = 1 ", b" = 2 ") + b"NSW = 40\r\n"
+    assert changes["NSW"]["before"] is None
+    assert adjust_relaxation_incar(raw, {}) == (raw, {})
+    with pytest.raises(ValueError, match="ambiguous"):
+        adjust_relaxation_incar(raw + b"IBRION=2", {"NSW": 3})
+
+
+def test_recovery_source_rechecked_without_repeated_reads(tmp_path, monkeypatch):
+    from chem_compute_ops import project_recovery as recovery
+
+    path = tmp_path / "INCAR"
+    path.write_bytes(b"NSW=10")
+    identity = {"INCAR": {"sha256": hashlib.sha256(path.read_bytes()).hexdigest()}}
+    record = {"input_identity": identity, "output_identity": {"CONTCAR": {}}}
+    monkeypatch.setattr(recovery, "latest_task", lambda _: record)
+    stamps = {}
+    recovery._verified(path, identity["INCAR"], stamps, code="input_changed")
+    monkeypatch.setattr(recovery, "_read", lambda _: pytest.fail("unnecessary content read"))
+    recovery._unchanged_parent({}, record, identity, "CONTCAR", {}, stamps)
+    replacement = tmp_path / "changed"
+    replacement.write_bytes(b"NSW=20")
+    replacement.replace(path)
+    with pytest.raises(ValueError, match="input_changed"):
+        recovery._unchanged_parent({}, record, identity, "CONTCAR", {}, stamps)
+
+
+@pytest.mark.skipif(sys.platform != "linux" and sys.platform != "darwin", reason="POSIX helper")
+def test_generated_recovery_verifies_overrides_and_hashes(tmp_path, monkeypatch):
+    import shutil
+
+    remote = load_mcp_module("vaspkit_remote")
+    parent, child = tmp_path / "run", tmp_path / "next"
+    parent.mkdir()
+    poscar = b"Cu\n1\n4 0 0\n0 4 0\n0 0 4\nCu\n1\nDirect\n0 0 0\n"
+    inputs = {
+        "POSCAR": poscar,
+        "INCAR": b"ENCUT=420; IBRION=1; NSW=10 ! original\n",
+        "KPOINTS": b"mesh\n0\nGamma\n3 3 1\n0 0 0\n",
+        "POTCAR": b"TITEL = PAW_PBE Cu 01Jan2000\nVRHFIN =Cu:\nEnd of Dataset\n",
+    }
+    for name, data in inputs.items():
+        (parent / name).write_bytes(data)
+    geometry = poscar.replace(b"Direct\n0 ", b"Direct\n0.1 ")
+    (parent / "CONTCAR").write_bytes(geometry)
+    def digest(data):
+        return hashlib.sha256(data).hexdigest()
+
+    record = {
+        "input_identity": {n: {"sha256": digest(v)} for n, v in inputs.items()},
+        "output_identity": {"CONTCAR": {"sha256": digest(geometry)}},
+    }
+    script = remote.recovery_script(
+        {"remote_root": str(tmp_path)}, {"incar_overrides": {"IBRION": 2, "NSW": 90}},
+        record, old=str(parent), new=str(child),
+    )
+    config = json.loads(shlex.split(script.splitlines()[1])[2])
+    helpers = script.split("<<'PY'\n", 1)[1].rsplit("print(json.dumps(recover_on_cluster", 1)[0]
+    namespace = {}
+    exec(compile(helpers, "<recovery>", "exec"), namespace)
+    # macOS mv lacks GNU -T. Emulate only the final no-clobber rename.
+    def publish(argv, **kwargs):
+        assert argv[:3] == ["mv", "-nT", "--"] and not child.exists()
+        shutil.move(argv[3], argv[4])
+
+    monkeypatch.setattr(subprocess, "run", publish)
+    recover = namespace["recover_on_cluster"]
+    assert "parent_output_changed" in recover(dict(config, contcar_hash="0" * 64))["blockers"][0]
+    assert not child.exists()
+    result = recover(config)
+    assert result["status"] == "prepared", result
+    assert result["incar_changes"]["IBRION"] == {"before": 1, "after": 2}
+    assert (child / "INCAR").read_bytes() == b"ENCUT=420; IBRION=2; NSW=90 ! original\n"
+    assert (child / "POSCAR").read_bytes() == geometry
+    for name, data in inputs.items():
+        assert (parent / name).read_bytes() == data
+        assert result["parent_sha256"][name] == digest(data)
+        assert result["input_identity"][name]["sha256"] == digest((child / name).read_bytes())
+    assert recover(config)["status"] == "blocked"

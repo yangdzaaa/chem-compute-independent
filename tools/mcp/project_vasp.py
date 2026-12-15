@@ -271,8 +271,11 @@ def recover_remote_geometry(arguments, source, record, executor):
     if new == old:
         raise ValueError("new_remote_workdir_required")
     if not electronic:
+        from chem_compute_ops.project_recovery import geometry_recovery_report
+        from chem_compute_vasp.daily_science import relaxation_overrides
         from vaspkit_remote import recovery_script
 
+        overrides = relaxation_overrides(arguments)
         if arguments.get("execute") is True and not record.get("scheduler_terminal_confirmed"):
             raise ValueError("geometry_restart_requires_confirmed_terminal_source")
         next_args = {
@@ -285,6 +288,8 @@ def recover_remote_geometry(arguments, source, record, executor):
         for key in ("job_id", "job_ids", "scheduler_workdir", "array_task_index",
                     "expected_remote_hashes", "remote_input_sources", "restart_identity"):
             next_args.pop(key, None)
+        if overrides:
+            next_args["task_family"] = "relax"
         result = {
             "status": "planned",
             "task_id": new_id,
@@ -292,6 +297,7 @@ def recover_remote_geometry(arguments, source, record, executor):
             "remote_workdir": new,
             "execution_location": "remote_target",
             "source_contcar": old + "/CONTCAR",
+            "incar_overrides": overrides,
             "submission_performed": False,
             "readback_verified": False,
         }
@@ -312,10 +318,43 @@ def recover_remote_geometry(arguments, source, record, executor):
                 status="blocked",
                 blockers=execution.get("blockers") or ["remote_geometry_recovery_execution_failed"],
             )
-        if result.get("status") == "planned":
+        if result.get("status") == "planned" or (
+            result.get("status") == "prepared" and result.get("readback_verified") is not True
+        ):
             result.update(status="blocked", blockers=["remote_geometry_recovery_receipt_invalid"])
-        result["execution"] = execution
-        if result.get("readback_verified"):
+        # The transport can echo the entire Python program and its JSON receipt.
+        result["execution"] = {
+            k: v for k, v in execution.items()
+            if k not in {"command_preview", "stdout", "remote_command", "stdin_text"}
+        }
+        if result.get("status") == "prepared" and result.get("readback_verified") is True:
+            identity = result.get("input_identity") or {}
+            changes = result.get("incar_changes") or {}
+            if overrides and (
+                not all(identity.get(name, {}).get("sha256") for name in INPUTS)
+                or not result.get("source_contcar_sha256")
+                or not result.get("parent_sha256")
+                or {k: v.get("after") for k, v in changes.items()} != overrides
+            ):
+                return {**result, "status": "blocked", "readback_verified": False,
+                        "blockers": ["remote_geometry_recovery_receipt_invalid"]}
+            if identity and result.get("parent_sha256"):
+                report = geometry_recovery_report(
+                    arguments, result["parent_sha256"], result["source_contcar_sha256"],
+                    identity, changes, readback=True,
+                )
+                report["verified_parent_inputs"] = sorted(
+                    set(record.get("input_identity") or {}).intersection(INPUTS)
+                )
+                report["potcar_action"] = (result.get("potcar") or {}).get("action")
+                report["geometry"] = result.get("geometry")
+                result["recovery_report"] = report
+                result["lineage"] = {
+                    "parent_task_id": record["task_id"],
+                    "parent_calculation_id": record.get("calculation_id"),
+                    "recovery_mode": "final_geometry",
+                    "recovery_report": report,
+                }
             result["task_record_ref"] = save_task_event(
                 next_args, action="recover_inputs", result={**result, "job_ids": []}
             )

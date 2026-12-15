@@ -866,6 +866,12 @@ def test_native_collect_parse_and_new_run_preserve_parent(application, engine, r
     old_bundle = Path(parent["context"]["workdir"])
     before = {path.name: file_identity(path) for path in old_bundle.iterdir() if path.is_file()}
     arguments = {"task_id": "native", "new_task_id": "next", "recovery_mode": recovery_mode}
+    if engine == "vasp" and recovery_mode == "final_geometry":
+        arguments.update(incar_overrides={"IBRION": 2, "NSW": 80},
+                         parameter_reasons={"IBRION": "改用共轭梯度", "NSW": "本轮最多八十步"})
+    else:
+        invalid = app.call("recover", {**arguments, "incar_overrides": {"NSW": 80}})
+        assert "incar_overrides_require_vasp_final_geometry" in invalid["blockers"]
     preview = app.call("recover", {**arguments, "execute": False})
     assert preview["status"] == "planned", preview
     assert not Path(preview["new_workdir"]).exists()
@@ -883,7 +889,7 @@ def test_native_collect_parse_and_new_run_preserve_parent(application, engine, r
         changed = app.call("recover", {**arguments, "execute": True})
         assert "recovery_original_input_identity_changed" in changed["blockers"], changed
         (old_bundle / sealed_input).write_bytes(original_bytes)
-    if engine == "gaussian" and recovery_mode == "final_geometry":
+    if recovery_mode == "final_geometry":
         # The MCP host uses the same native recovery port and authority, even
         # though it still retains its specialized legacy VASP recovery hook.
         sys.path.insert(0, str(repo / "tools" / "mcp"))
@@ -909,6 +915,16 @@ def test_native_collect_parse_and_new_run_preserve_parent(application, engine, r
         assert child_bytes != (old_bundle / name).read_bytes()
         if engine == "vasp":
             assert child_bytes == outputs["CONTCAR"]
+            report = child["lineage"]["recovery_report"]
+            assert recovered["recovery_report"] == report
+            assert report["incar_changes"] == preview["recovery_report"]["incar_changes"]
+            assert report["incar_changes"]["IBRION"]["before"] == -1
+            assert report["incar_changes"]["NSW"]["after"] == 80
+            assert report["incar_changes"]["IBRION"]["reason"] == "改用共轭梯度"
+            assert (child_bundle / "INCAR").read_text() == "ENCUT=400\nNSW=80\nIBRION=2\nEDIFF=1E-6\n"
+            assert report["child_sha256"]["INCAR"] == file_identity(child_bundle / "INCAR")["sha256"]
+            assert report["parent_sha256"]["INCAR"] == before["INCAR"]["sha256"]
+            assert not recovered["submission_performed"]
         else:
             from chem_compute_core.project_structure_io import read_xyz_structure
             from chem_compute_gaussian.workbench_adapter import GaussianWorkbenchAdapter
