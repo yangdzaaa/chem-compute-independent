@@ -171,10 +171,15 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="vasp_validate_input_set",
-            description="Validate required VASP inputs and strictly parse POSCAR atom counts, element order, coordinate mode, selective-dynamics flags, and trailing content.",
+            description="Validate VASP inputs in one read. Return explicit INCAR controls, mesh and shift, constraint counts, redacted potential metadata, file hashes and strict POSCAR diagnostics.",
             input_schema=object_schema(
                 {
                     "workdir": {"type": "string"},
+                    "compact": {"type": "boolean", "description": "Omit per-atom POSCAR arrays after validation."},
+                    "expected_kpoints": {
+                        "type": "object",
+                        "description": "Verify an automatic Gamma or Monkhorst mesh, centering and shift using the same expectation as vasp_input_bundle_compile.",
+                    },
                     "backend": {"type": "string"},
                     "target": {"type": "string"},
                     "remote_root": {"type": "string"},

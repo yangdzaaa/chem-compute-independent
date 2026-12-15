@@ -100,10 +100,29 @@ def _vaspkit_grid_mesh(raw: bytes, scheme: str) -> list[int]:
     return mesh if len(mesh) == 3 and all(n > 0 for n in mesh) else []
 
 
-def verify_kpoints_expectation(content: str, expected: JsonDict, *, provider: str) -> JsonDict:
-    """Compare generated mesh, centering and shift, independently of process exit status."""
+def observed_kpoints_mesh(content: str) -> JsonDict:
+    """Return only automatic regular grids. Do not infer a mesh from a title or point."""
+    lines = content.splitlines()
+    if len(lines) < 3 or lines[2].strip().lower()[:1] not in {"g", "m"}:
+        return {"mesh": None, "centering": None, "shift": None}
     from pymatgen.io.vasp.inputs import Kpoints
 
+    # Kpoints.from_str silently substitutes zero when a supplied shift fails to parse.
+    lines = [lines[0], *(re.split(r"[#!]", line, maxsplit=1)[0].strip() for line in lines[1:])]
+    if len(lines) < 4 or int(lines[1].split()[0]) != 0:
+        raise ValueError("kpoints_mesh_invalid")
+    if len(lines) > 4 and lines[4]:
+        shift = [float(x) for x in lines[4].split()]
+        if len(shift) != 3 or not all(math.isfinite(x) for x in shift):
+            raise ValueError("kpoints_mesh_invalid")
+    parsed = Kpoints.from_str("\n".join(lines))
+    if min(parsed.kpts[0]) < 1:
+        raise ValueError("kpoints_mesh_invalid")
+    return {"mesh": list(parsed.kpts[0]), "centering": parsed.style.name, "shift": list(parsed.kpts_shift)}
+
+
+def verify_kpoints_expectation(content: str, expected: JsonDict, *, provider: str) -> JsonDict:
+    """Compare generated mesh, centering and shift, independently of process exit status."""
     mesh = expected.get("mesh") if isinstance(expected, dict) else None
     shift = expected.get("shift", [0, 0, 0]) if isinstance(expected, dict) else None
     center = str(expected.get("centering", "Gamma")).lower() if isinstance(expected, dict) else ""
@@ -126,13 +145,8 @@ def verify_kpoints_expectation(content: str, expected: JsonDict, *, provider: st
         raise ValueError("expected_kpoints_invalid")
     actual = None
     try:
-        parsed = Kpoints.from_str(content)
-        actual = {
-            "mesh": list(parsed.kpts[0]),
-            "centering": parsed.style.name,
-            "shift": list(parsed.kpts_shift),
-        }
-        matches = parsed.num_kpts == 0 and actual == {
+        actual = observed_kpoints_mesh(content)
+        matches = actual == {
             "mesh": mesh,
             "centering": centers[center],
             "shift": shift,

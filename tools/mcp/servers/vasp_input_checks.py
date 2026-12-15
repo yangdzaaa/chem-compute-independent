@@ -9,17 +9,32 @@ import re
 from pathlib import Path
 
 from chem_compute_vasp.daily_inputs import parse_potcar_metadata as parse_potcar_metadata
+from chem_compute_vasp.daily_inputs import parse_potcar_metadata_bytes
 from chem_compute_vasp.daily_science import incar_values
-from chem_compute_vasp.text_output import parse_poscar_summary
+from chem_compute_vasp.text_output import parse_poscar_summary, parse_poscar_summary_text
 from chem_mcp_shared import JsonDict, normalize_remote_target, optional_string
 
 from servers.vasp_incar_profiles import DEFAULT_BAND_LINE_PATH
 from servers.vasp_remote_audit import incomplete_snapshot, snapshot_gap
 
 
+def _constraint_counts(structure: JsonDict | None) -> JsonDict | None:
+    if not structure or not structure.get("parseable"):
+        return None
+    n = structure["atom_count"]
+    if not structure["selective_dynamics"]:
+        return {"fixed": 0, "partial": 0, "free": n, "active_dof": 3 * n}
+    allowed = [sum(flags) for flags in structure["selective_flags"]]
+    return {
+        "fixed": allowed.count(0), "partial": sum(x in (1, 2) for x in allowed),
+        "free": allowed.count(3), "active_dof": sum(allowed),
+    }
+
+
 def vasp_validate_input_set(arguments: JsonDict) -> JsonDict:
+    from servers.vasp_audit_utils import parse_poscar
     from servers.vasp_campaign_paths import snapshot_remote_single_vasp_workdir
-    from servers.vasp_compute_audit import parse_vasp_audit_poscar
+    from servers.vasp_input_compiler import observed_kpoints_mesh, verify_kpoints_expectation
     from servers.vasp_input_contracts import (
         build_vasp_input_file_manifest,
         build_vasp_input_identity_manifest,
@@ -37,6 +52,7 @@ def vasp_validate_input_set(arguments: JsonDict) -> JsonDict:
             fixture_mode=optional_string(arguments.get("remote_fixture_mode")),
             max_file_bytes=int(arguments.get("remote_max_file_bytes") or 2_000_000),
             prefix="chem_compute_vasp_validate_",
+            inputs_only=True,
             remote_root=optional_string(arguments.get("remote_root")),
         )
         if incomplete_snapshot(snapshot):
@@ -91,33 +107,56 @@ def vasp_validate_input_set(arguments: JsonDict) -> JsonDict:
     workdir = Path(str(arguments["workdir"])).resolve()
     required = ["INCAR", "POSCAR", "KPOINTS", "POTCAR"]
     files = {name: workdir / name for name in required}
-    missing = [name for name, path in files.items() if not path.exists()]
+    # Parse and hash the same bytes. Never expose the POTCAR body to the client.
+    raw = {name: path.read_bytes() for name, path in files.items() if path.is_file()}
+    missing = [name for name in files if name not in raw]
     problems: list[str] = []
     warnings: list[str] = []
-    if files["POTCAR"].exists():
-        potcar_size = files["POTCAR"].stat().st_size
-        if potcar_size <= 0:
+    incar = None
+    grid = None
+    comparison = None
+    if "POTCAR" in raw:
+        if not raw["POTCAR"]:
             problems.append("empty_potcar")
         warnings.append("POTCAR is licensed material; verify provenance and do not commit it")
-    if files["INCAR"].exists():
-        incar = incar_values(files["INCAR"].read_text(encoding="utf-8", errors="replace"))
+    if "INCAR" in raw:
+        incar = incar_values(raw["INCAR"].decode("utf-8", errors="replace"))
         if "ENCUT" not in incar:
             warnings.append("INCAR missing explicit ENCUT")
         if "EDIFF" not in incar:
             warnings.append("INCAR missing explicit EDIFF")
-    if files["KPOINTS"].exists():
-        kpoints = files["KPOINTS"].read_text(encoding="utf-8", errors="replace").strip()
-        if not kpoints:
+    if "KPOINTS" in raw:
+        kpoints = raw["KPOINTS"].decode("utf-8", errors="replace")
+        if not kpoints.strip():
             problems.append("empty_kpoints")
+        elif "expected_kpoints" in arguments:
+            try:
+                comparison = verify_kpoints_expectation(
+                    kpoints, arguments["expected_kpoints"], provider="input_set"
+                )
+                grid = comparison["actual"]
+                problems.extend(comparison["blockers"])
+            except ValueError:
+                problems.append("expected_kpoints_invalid")
+        else:
+            try:
+                grid = observed_kpoints_mesh(kpoints)
+            except (IndexError, TypeError, ValueError):
+                problems.append("kpoints_mesh_invalid")
     structure_summary = None
-    if files["POSCAR"].exists():
-        structure_summary = parse_vasp_audit_poscar(files["POSCAR"])
+    poscar = None
+    if "POSCAR" in raw:
+        text = raw["POSCAR"].decode("utf-8", errors="replace")
+        poscar = parse_poscar_summary_text(text)
+        structure_summary = parse_poscar(files["POSCAR"], text=text)
         problems.extend(str(problem) for problem in structure_summary.get("problems") or [])
         selective_policy = arguments.get("selective_dynamics_policy")
         if selective_policy is not None:
+            from servers.structure_poscar import _parse_poscar_bytes
+
             try:
                 structure_module = importlib.import_module("servers.structure")
-                parsed_structure = structure_module.parse_poscar(files["POSCAR"])
+                parsed_structure = _parse_poscar_bytes(raw["POSCAR"])
                 policy_audit = structure_module.audit_selective_dynamics_policy(
                     parsed_structure, selective_policy
                 )
@@ -140,10 +179,19 @@ def vasp_validate_input_set(arguments: JsonDict) -> JsonDict:
             problems = [problem for problem in problems if problem != "missing_required_files"]
     if missing:
         problems.append("missing_required_files")
+    proxy = workdir / "POTCAR.symbols"
+    source = "POTCAR" if "POTCAR" in raw else "POTCAR.symbols" if proxy.is_file() else None
+    potcar = parse_potcar_metadata_bytes(raw["POTCAR"]) if "POTCAR" in raw else parse_potcar_metadata(proxy)
+    dataset_count = potcar["dataset_end_count"] if "POTCAR" in raw else None
+    if isinstance(remote_file_metadata, dict):
+        dataset_count = (remote_file_metadata.get("POTCAR") or {}).get("dataset_end_count")
+        if type(dataset_count) is not int or dataset_count < 0:
+            dataset_count = None
     current_manifest = build_vasp_input_identity_manifest(
         file_manifest=build_vasp_input_file_manifest(
-            workdir, remote_file_metadata=remote_file_metadata
+            workdir, planned_bytes=raw, remote_file_metadata=remote_file_metadata
         ),
+        parsed_inputs=(poscar, potcar),
         task_family=optional_string(arguments.get("task_family")) or "unspecified",
         poscar_path=files["POSCAR"],
         potcar_path=files["POTCAR"],
@@ -151,20 +199,11 @@ def vasp_validate_input_set(arguments: JsonDict) -> JsonDict:
         potential_mapping=arguments.get("potential_mapping"),
     )
     problems.extend(str(item) for item in current_manifest.get("blockers") or [])
-    potcar_validation_path = files["POTCAR"]
-    if not potcar_validation_path.is_file() and (workdir / "POTCAR.symbols").is_file():
-        potcar_validation_path = workdir / "POTCAR.symbols"
-    if files["POSCAR"].is_file() and potcar_validation_path.is_file():
-        potcar_order = vasp_potcar_verify_order(
-            {
-                "poscar_path": str(files["POSCAR"]),
-                "potcar_path": str(potcar_validation_path),
-                "potential_family": arguments.get("potential_family"),
-                "potential_mapping": arguments.get("potential_mapping"),
-            }
-        )
-        if potcar_order.get("status") != "ok":
-            problems.extend(str(item) for item in potcar_order.get("problems") or [])
+    if source and "POSCAR" in raw:
+        if not poscar:
+            problems.append("poscar_unparseable")
+        elif potcar["symbols"] and len(poscar["symbols"]) != potcar["entry_count"]:
+            problems.append("potcar_entry_count_mismatch")
     expected_manifest = arguments.get("expected_manifest")
     identity_check = {"status": "not_requested", "blockers": []}
     if isinstance(expected_manifest, dict):
@@ -175,6 +214,15 @@ def vasp_validate_input_set(arguments: JsonDict) -> JsonDict:
             task_family=optional_string(arguments.get("task_family")),
         )
         problems.extend(identity_check["blockers"])
+    constraints = _constraint_counts(structure_summary)
+    if arguments.get("compact") and structure_summary:
+        for key in ("cartesian", "fractional", "selective_flags", "atom_symbols"):
+            structure_summary.pop(key, None)
+    controls = {
+        "ENCUT", "EDIFF", "EDIFFG", "NELM", "NSW", "IBRION", "ISIF", "ISMEAR", "SIGMA",
+        "ISPIN", "LNONCOLLINEAR", "LSORBIT", "LDAU", "GGA", "METAGGA", "IVDW", "NELECT",
+        "ALGO", "PREC", "POTIM", "KPAR", "NCORE", "ISTART", "ICHARG", "LCHARG", "LWAVE",
+    }
     return {
         "status": "ok" if not problems else "invalid",
         "backend": "local",
@@ -183,6 +231,18 @@ def vasp_validate_input_set(arguments: JsonDict) -> JsonDict:
             name: {"path": str(path), "exists": path.exists()} for name, path in files.items()
         },
         "structure": structure_summary,
+        "input_settings": {
+            "incar": {k: v for k, v in incar.items() if k in controls} if incar is not None else None,
+            "kpoints": grid,
+            "kpoints_check": comparison,
+            "constraints": constraints,
+            "potcar": {
+                "source": source,
+                "symbols": potcar["symbols"] or None,
+                "dataset_end_count": dataset_count,
+                "content_redacted": True,
+            },
+        },
         "problems": problems,
         "warnings": warnings,
         "input_manifest": current_manifest,
@@ -338,6 +398,7 @@ def vasp_potcar_verify_order(arguments: JsonDict) -> JsonDict:
             fixture_mode=optional_string(arguments.get("remote_fixture_mode")),
             max_file_bytes=int(arguments.get("remote_max_file_bytes") or 2_000_000),
             prefix="chem_compute_vasp_potcar_",
+            inputs_only=True,
             remote_root=optional_string(arguments.get("remote_root")),
         )
         if incomplete_snapshot(snapshot):

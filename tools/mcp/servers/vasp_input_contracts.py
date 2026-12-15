@@ -357,16 +357,20 @@ def build_vasp_input_identity_manifest(
     potcar_path: Path,
     potential_family: str | None = None,
     potential_mapping: object = None,
+    parsed_inputs: tuple[JsonDict | None, JsonDict] | None = None,
 ) -> JsonDict:
     from servers.vasp_input_checks import normalize_potential_family, normalize_potential_mapping
     from servers.vasp_submit_input_gates import summary_dict
     from servers.vasp_values import stable_json_hash
 
-    structure = parse_poscar_summary(poscar_path)
-    potcar_metadata_path = potcar_path
-    if not potcar_metadata_path.is_file() and (potcar_path.parent / "POTCAR.symbols").is_file():
-        potcar_metadata_path = potcar_path.parent / "POTCAR.symbols"
-    potcar = parse_potcar_metadata(potcar_metadata_path)
+    if parsed_inputs is None:
+        structure = parse_poscar_summary(poscar_path)
+        potcar_metadata_path = potcar_path
+        if not potcar_metadata_path.is_file() and (potcar_path.parent / "POTCAR.symbols").is_file():
+            potcar_metadata_path = potcar_path.parent / "POTCAR.symbols"
+        potcar = parse_potcar_metadata(potcar_metadata_path)
+    else:
+        structure, potcar = parsed_inputs
     declared_mapping = normalize_potential_mapping(potential_mapping)
     actual_mapping = potcar.get("potential_mapping")
     family = optional_string(potcar.get("potential_family"))
@@ -392,8 +396,10 @@ def build_vasp_input_identity_manifest(
     if not body["species_order"]:
         body["blockers"].append("poscar_identity_unavailable")
     potcar_symbols = [str(item) for item in potcar.get("symbols") or []]
-    if potcar_symbols != species_order:
+    if potcar_symbols and species_order and potcar_symbols != species_order:
         body["blockers"].append("potcar_symbol_order_mismatch")
+    elif species_order and not potcar_symbols:
+        body["blockers"].append("potcar_symbol_order_unverified")
     if potential_family:
         if not family:
             body["blockers"].append("potential_family_unverified")

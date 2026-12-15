@@ -41,11 +41,14 @@ from chem_mcp_shared import (
 )
 from chem_mcp_shared import run_remote_snapshot_process as shared_run_remote_snapshot_process
 
-REMOTE_VASP_AUDIT_FILES = [
+REMOTE_VASP_INPUT_FILES = [
     "INCAR",
     "KPOINTS",
     "POSCAR",
     "POTCAR",
+]
+REMOTE_VASP_AUDIT_FILES = [
+    *REMOTE_VASP_INPUT_FILES,
     "candidate-source.json",
     "OUTCAR",
     "OSZICAR",
@@ -72,7 +75,7 @@ LocalAudit = Callable[[JsonDict], JsonDict]
 
 
 def incomplete_snapshot(snapshot: JsonDict, *, outputs: bool = False) -> bool:
-    required = {"INCAR", "KPOINTS", "POSCAR", "POTCAR"}
+    required = set(REMOTE_VASP_INPUT_FILES)
     if outputs:
         required.update({"OSZICAR", "OUTCAR", "CONTCAR", "vasp.err"})
     return snapshot.get("status") not in {"ok","completed"} or any(
@@ -193,13 +196,15 @@ def snapshot_remote_vasp_workdir(
     collect_dependencies: CollectDependencies,
     arguments: JsonDict | None = None,
     remote_root: str | None = None,
+    inputs_only: bool = False,
 ) -> JsonDict:
+    filenames = REMOTE_VASP_INPUT_FILES if inputs_only else REMOTE_VASP_AUDIT_FILES
     local_workdir = snapshot_root
     local_workdir.mkdir(parents=True, exist_ok=True)
     execution: JsonDict
     if fixture_mode == "local_snapshot":
         source = Path(source_workdir).resolve()
-        dependency_fetches = local_fixture_dependency_fetches(
+        dependency_fetches = [] if inputs_only else local_fixture_dependency_fetches(
             source=source,
             destination_parent=local_workdir.parent,
             arguments=arguments or {},
@@ -209,6 +214,7 @@ def snapshot_remote_vasp_workdir(
         file_metadata = copy_vasp_snapshot_tree(
             source,
             local_workdir,
+            inputs_only=inputs_only,
             arguments=arguments or {},
             read_metadata=read_metadata,
             collect_dependencies=collect_dependencies,
@@ -245,13 +251,14 @@ def snapshot_remote_vasp_workdir(
     else:
         execution = fetch_remote_vasp_files(
             source_workdir=source_workdir,
+            **({"filenames": filenames} if inputs_only else {}),
             target=target,
             destination=local_workdir,
             max_file_bytes=max_file_bytes,
             remote_root=remote_root,
         )
         local_campaign_root = local_workdir.parent
-        execution["dependency_fetches"] = fetch_remote_declared_dependency_dirs(
+        execution["dependency_fetches"] = [] if inputs_only else fetch_remote_declared_dependency_dirs(
             local_workdir=local_workdir,
             source_workdir=source_workdir,
             target=target,
@@ -302,7 +309,9 @@ def snapshot_remote_vasp_workdir(
         "source_workdir": source_workdir,
         "local_workdir": local_workdir,
         "local_campaign_root": local_campaign_root,
-        "files": snapshot_file_manifest(local_workdir, execution.get("file_metadata", {}), execution),
+        "files": snapshot_file_manifest(
+            local_workdir, execution.get("file_metadata", {}), execution, filenames=filenames
+        ),
         "execution": execution,
     }
     if isinstance(execution.get("transport_receipt"), dict):
@@ -320,22 +329,21 @@ def copy_vasp_snapshot_tree(
     read_metadata: ReadMetadata,
     collect_dependencies: CollectDependencies,
     max_file_bytes: int = 2_000_000,
+    inputs_only: bool = False,
 ) -> JsonDict:
     destination_parent = destination.parent
     primary_metadata: JsonDict = {}
-    for task_dir in [
+    dependencies = [] if inputs_only else local_parent_dependency_dirs(
         source,
-        *local_parent_dependency_dirs(
-            source,
-            read_metadata=read_metadata,
-            collect_dependencies=collect_dependencies,
-            arguments=arguments,
-        ),
-    ]:
+        read_metadata=read_metadata,
+        collect_dependencies=collect_dependencies,
+        arguments=arguments,
+    )
+    for task_dir in [source, *dependencies]:
         target_dir = destination_parent / task_dir.name
         target_dir.mkdir(parents=True, exist_ok=True)
         file_metadata: JsonDict = {}
-        for name in REMOTE_VASP_AUDIT_FILES:
+        for name in REMOTE_VASP_INPUT_FILES if inputs_only else REMOTE_VASP_AUDIT_FILES:
             src = task_dir / name
             if src.exists() and src.is_file():
                 size = src.stat().st_size
@@ -515,6 +523,7 @@ def fetch_remote_vasp_files(
     decode_total_limit_bytes: int = MAX_REMOTE_SNAPSHOT_DECODE_BYTES,
     decode_file_limit_bytes: int = MAX_REMOTE_SNAPSHOT_FILE_BYTES,
     remote_root: str | None = None,
+    filenames: list[str] | None = None,
 ) -> JsonDict:
     # Prefer the caller's project root; fall back to the global configuration.
     configured_root, root_error = remote_project_root_for_target(target, fallback_root=REMOTE_PROJECT_ROOT)
@@ -561,7 +570,7 @@ def fetch_remote_vasp_files(
             logical_name="vasp_snapshot_workdir",
             limitations=("transport_not_invoked_local_policy_block",),
         )
-    script = build_remote_vasp_snapshot_script(source_workdir, max_file_bytes)
+    script = build_remote_vasp_snapshot_script(source_workdir, max_file_bytes, filenames)
     result = run_remote_snapshot_process(
         target=target,
         remote_command="bash -lc "
@@ -721,20 +730,23 @@ def run_remote_snapshot_process(
     )
 
 
-def build_remote_vasp_snapshot_script(source_workdir: str, max_file_bytes: int) -> str:
+def build_remote_vasp_snapshot_script(
+    source_workdir: str, max_file_bytes: int, filenames: list[str] | None = None
+) -> str:
     from chem_mcp_shared import build_remote_file_snapshot_script
 
     return build_remote_file_snapshot_script(
-        source_workdir, REMOTE_VASP_AUDIT_FILES, max_file_bytes
+        source_workdir, filenames or REMOTE_VASP_AUDIT_FILES, max_file_bytes
     )
 
 
 def snapshot_file_manifest(workdir: Path, file_metadata: JsonDict | None = None,
-                           execution: JsonDict | None = None) -> list[JsonDict]:
+                           execution: JsonDict | None = None, *,
+                           filenames: list[str] | None = None) -> list[JsonDict]:
     file_metadata = file_metadata or {}
     execution = execution or {}
     files: list[JsonDict] = []
-    for name in REMOTE_VASP_AUDIT_FILES:
+    for name in filenames or REMOTE_VASP_AUDIT_FILES:
         path = workdir / name
         raw_metadata = file_metadata.get(name)
         metadata: JsonDict = raw_metadata if isinstance(raw_metadata, dict) else {}

@@ -122,44 +122,43 @@ def read_metadata(workdir: Path, raw: object) -> JsonDict:
 
 
 def parse_incar(path: Path) -> JsonDict:
-    settings: dict[str, str] = {}
+    from chem_compute_vasp.daily_science import incar_values
+
     if not path.exists():
-        return {"exists": False, "settings": settings}
-    for raw_line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = raw_line.split("#", 1)[0].split("!", 1)[0].strip()
-        if "=" in line:
-            key, value = line.split("=", 1)
-            settings[key.strip().upper()] = value.strip()
+        return {"exists": False, "settings": {}}
+    settings = incar_values(path.read_text(encoding="utf-8", errors="replace"))
     return {"exists": True, "settings": settings}
 
 
 def parse_kpoints(path: Path) -> JsonDict:
+    from servers.vasp_input_compiler import observed_kpoints_mesh
+
     if not path.exists():
         return {"exists": False, "parseable": False, "mesh": None, "line_mode": False}
     text = path.read_text(encoding="utf-8", errors="replace")
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
-    mesh = None
-    for line in lines:
-        parts = line.split()
-        if len(parts) >= 3 and all(re.fullmatch(r"[+-]?\d+", part) for part in parts[:3]):
-            mesh = [int(part) for part in parts[:3]]
-            break
-    line_mode = any("line" in line.lower() for line in lines[:4])
+    lines = text.splitlines()
+    mode = lines[2].strip() if len(lines) > 2 else ""
+    try:
+        grid = observed_kpoints_mesh(text)
+    except (IndexError, TypeError, ValueError):
+        return {"exists": True, "parseable": False, "mesh": None, "line_mode": False}
     return {
         "exists": True,
-        "parseable": bool(lines),
-        "mode": lines[2] if len(lines) > 2 else None,
-        "mesh": mesh,
-        "line_mode": line_mode,
+        "parseable": bool(mode),
+        "mode": mode or None,
+        **grid,
+        "line_mode": mode.lower().startswith("l"),
     }
 
 
-def parse_poscar(path: Path) -> JsonDict:
+def parse_poscar(path: Path, *, text: str | None = None) -> JsonDict:
     if not path.exists():
         return {"exists": False, "parseable": False, "problems": ["missing"]}
     problems: list[str] = []
     try:
-        raw_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        if text is None:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        raw_lines = text.splitlines()
         if len(raw_lines) < 8:
             return {"exists": True, "parseable": False, "problems": ["poscar_too_short"]}
 

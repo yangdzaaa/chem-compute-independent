@@ -44,6 +44,33 @@ def _write_two_species_inputs(workdir: Path) -> tuple[Path, Path]:
     return poscar, potcar
 
 
+def test_input_snapshot_skips_large_results_and_dependencies(tmp_path, monkeypatch):
+    vasp = import_vasp_server()
+    from servers import vasp_remote_audit as audit
+
+    case = tmp_path / "case"
+    _write_two_species_inputs(case)
+    (case / "INCAR").write_text("ENCUT = 400\n")
+    (case / "KPOINTS").write_text("mesh\n0\nGamma\n3 3 1\n0 0 0\n")
+    (case / "WAVECAR").write_bytes(b"do not hash")
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
+    result = vasp.vasp_validate_input_set(dict(
+        workdir=str(case), backend="remote", target="default", remote_fixture_mode="local_snapshot"
+    ))
+    assert {f["name"] for f in result["remote"]["files"]} == {"INCAR", "KPOINTS", "POSCAR", "POTCAR"}
+    assert not (Path(result["snapshot_workdir"]) / "WAVECAR").exists()
+    calls = []
+    monkeypatch.setattr(audit, "run_remote_snapshot_process", lambda **kw: calls.append(
+        kw["remote_command"]) or {"status": "failed", "failure_class": "remote_timeout"})
+    blocked = vasp.vasp_validate_input_set(dict(
+        workdir="/test/case", backend="remote", target="default", remote_root="/test",
+    ))
+    assert blocked["scientific_qualification_status"] == "not_evaluated"
+    assert len(calls) == 1
+    selection = calls[0].split("for f in ", 1)[1].split("; do", 1)[0]
+    assert "POTCAR" in selection and "WAVECAR" not in selection and "OUTCAR" not in selection
+
+
 def test_snapshot_failure_is_not_a_scientific_result(tmp_path, monkeypatch):
     vasp = import_vasp_server()
     from chem_compute_core.runtime_support import decode_remote_snapshot_stdout
@@ -443,6 +470,65 @@ def test_vasp_input_bundle_can_defer_licensed_potcar_to_remote_generation(
     assert (workdir / "POSCAR").is_file()
     assert (workdir / "INCAR").is_file()
     assert (workdir / "KPOINTS").is_file()
+
+
+def test_input_settings_bind_one_read_and_distinguish_constraints(tmp_path, monkeypatch):
+    vasp = import_vasp_server()
+    write_minimal_vasp_input_set(tmp_path)
+    (tmp_path / "INCAR").write_text("ENCUT=410 ; EDIFF=1E-6 # NSW=50\nEDIFFG=-0.03")
+    (tmp_path / "KPOINTS").write_text("8 8 8\n0\nGamma\n3 3 1\n0.5 0 0 ! shifted\n")
+    (tmp_path / "POSCAR").write_text(
+        "slab\n1\n3 0 0\n0 3 0\n0 0 15\nH\n3\nSelective dynamics\nDirect\n"
+        "0 0 0 F F F\n0 0 .1 T T F\n0 0 .2 T T T\n"
+    )
+    reads = []
+    original = Path.open
+
+    def record(path, *args, **kwargs):
+        if path.parent == tmp_path:
+            reads.append(path.name)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", record)
+    expected = {"centering": "Gamma", "mesh": [3, 3, 1], "shift": [0.5, 0, 0]}
+    args = {"workdir": str(tmp_path), "compact": True, "expected_kpoints": expected}
+    result = vasp.vasp_validate_input_set(args)
+    assert sorted(reads) == ["INCAR", "KPOINTS", "POSCAR", "POTCAR"]
+    assert result["status"] == "ok"
+    settings = result["input_settings"]
+    assert settings["incar"] == {"ENCUT": "410", "EDIFF": "1E-6", "EDIFFG": "-0.03"}
+    assert settings["kpoints"] == expected
+    assert settings["potcar"]["source"] == "POTCAR"
+    assert settings["potcar"]["dataset_end_count"] == 1
+    assert settings["constraints"] == {"fixed": 1, "partial": 1, "free": 1, "active_dof": 5}
+    assert "cartesian" not in result["structure"] and "VRHFIN" not in json.dumps(result)
+    full = vasp.vasp_validate_input_set({"workdir": str(tmp_path)})
+    assert full["structure"]["cartesian"]
+    assert full["input_manifest"] == result["input_manifest"]
+    from servers.vasp_audit_utils import parse_incar, parse_kpoints
+
+    assert parse_incar(tmp_path / "INCAR")["settings"] == settings["incar"]
+    audited = parse_kpoints(tmp_path / "KPOINTS")
+    assert audited["mesh"] == [3, 3, 1] and audited["shift"] == [0.5, 0, 0]
+    wrong = vasp.vasp_validate_input_set(dict(args, expected_kpoints={"mesh": [3, 3, 1]}))
+    assert "kpoints_expectation_mismatch" in wrong["problems"]
+
+
+def test_input_settings_never_promote_proxy_or_invalid_shift(tmp_path):
+    vasp = import_vasp_server()
+    write_minimal_vasp_input_set(tmp_path)
+    args = {"workdir": str(tmp_path)}
+    (tmp_path / "KPOINTS").write_text("sample\n0\nGamma\n3 3 1\nwrong shift\n")
+    result = vasp.vasp_validate_input_set(args)
+    assert result["status"] == "invalid" and "kpoints_mesh_invalid" in result["problems"]
+    (tmp_path / "KPOINTS").write_text("3 3 1\n1\nReciprocal\n0 0 0 1\n")
+    (tmp_path / "POTCAR").rename(tmp_path / "POTCAR.symbols")
+    result = vasp.vasp_validate_input_set(args)
+    assert result["status"] == "invalid"
+    assert result["input_settings"]["kpoints"]["mesh"] is None
+    assert result["input_settings"]["potcar"]["source"] == "POTCAR.symbols"
+    assert result["input_settings"]["potcar"]["dataset_end_count"] is None
+    assert result["input_manifest"]["file_hashes"]["POTCAR"] is None
 
 
 def test_vasp_validate_input_set_uses_actual_potcar_order_family_and_mapping(
