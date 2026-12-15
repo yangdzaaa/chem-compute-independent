@@ -124,6 +124,12 @@ See the executable [request examples](../packages/chem_compute_core/tests/test_c
   Older length-only snapshots assume a Cartesian orthorhombic cell.
   Density-only inputs
   lack an independent coordinate check. Do not combine replicas as frames.
+  For a whole-molecule shell set `shell_seed` to the requested replica
+  and match `center` and `cutoff_angstrom` to the upstream shell. Keep all
+  snapshots and the molecule partition. The bridge checks residence events,
+  censoring and the modal frame against coordinates before rendering. Use
+  the returned particle order for constraints. A modal frame represents
+  one replica and carries no ensemble convergence claim.
   For open kinetics supply `local_activity` explicitly. The ideal dilute model
   assumes one selected marker per molecule of the mapped reservoir, within
   one exact surface-normal bin in nm. Declare the identity evidence, reference state,
@@ -133,6 +139,25 @@ See the executable [request examples](../packages/chem_compute_core/tests/test_c
   per marker. These screening thresholds do not establish independence.
   Selectivity is a molar share of listed nonnegative net product fluxes
   at the requested time. Uncertainties cover sampling only.
+* The [condition examples](../packages/chem_compute_core/tests/test_kinetic_conditions.py)
+  show how to supply `che` to an open network. Use explicit unit-activity
+  proton and electron reservoirs with baseline energies and a transfer
+  coefficient for each exchange step. The linear free-energy model changes
+  both barriers consistently with the reservoir shift. Each temperature
+  needs its own matched state and barrier data. This does not establish
+  constant-potential electronic response. A charge-transfer step cannot
+  substitute a fixed-charge NEB barrier for this model.
+  `molecular_thermal` accepts one nondegenerate minimum in a verified
+  molecular reaction report. Supply its aligned electronic energy in eV,
+  source hash and explicit alignment reference. The caller establishes
+  the mapping of the molecular method and energy zero to the network.
+  For fixed reservoirs use `steady_review` with distinct initial coverages
+  and a coverage tolerance. The midpoint and endpoint checks can reveal
+  unresolved drift or distinct stationary candidates. They cannot prove
+  uniqueness. Optional `product` and `step_ev` request a central difference
+  of log production rate under a shared shift of both barriers.
+  Use one task per condition in `bridge_batch`. Regenerate older v1
+  snapshots from full inputs before using incremental scans.
 * For [time-resolved local exposure](../packages/chem_compute_core/tests/test_joint_exposure.py)
   add `local_activity.exposure` with surface `site_particle_ids`, `radius_nm`,
   `boundaries_ps`, `interpolation=left_hold` and `sampling_ref`. Use complete

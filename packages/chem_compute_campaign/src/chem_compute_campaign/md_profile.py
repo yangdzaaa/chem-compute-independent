@@ -97,6 +97,9 @@ class Result(Input):
     blockers: list = Field(default_factory=list)
     molecules: list[Molecule] = Field(default_factory=list)
     precision: dict = Field(default_factory=dict)
+    shell: dict | None = None
+    equilibration: dict | None = None
+    duplicates_removed: int = Field(default=0, ge=0)
 
 
 class Analysis(Input):
@@ -131,6 +134,7 @@ class Analysis(Input):
         edges = np.array(r.edges_nm)
         if (
             r.blockers
+            or (r.equilibration is not None and r.equilibration.get("within_limits") is not True)
             or r.readiness.get("blockers")
             or len(t) != r.frames
             or r.frames % r.blocks

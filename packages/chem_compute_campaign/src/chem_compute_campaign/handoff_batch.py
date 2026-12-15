@@ -115,6 +115,8 @@ def replay(task, invoke):
                         "kind",
                         "type",
                         "residual_s_inv",
+                        "residual_within_tolerance",
+                        "steady_window",
                         "energy_sigma0_ev",
                         "scientific_qualification_passed",
                         "qualification_ceiling",
@@ -124,6 +126,8 @@ def replay(task, invoke):
                     if k in value
                 }
             )
+            if "steady_review" in value:
+                row["steady_status"] = value["steady_review"]["status"]
         else:
             failures += 1
             row["reason"] = str(result["caveats"][0])[:240]
