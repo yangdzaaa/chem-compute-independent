@@ -14,7 +14,7 @@ from chem_compute_orca.results import (
     printed_vibrations,
 )
 
-VERSION = "orca.scientific-reader.v6"
+VERSION = "orca.scientific-reader.v7"
 
 
 def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, irc_role=None, fragment_energy=False, summary_level=None, progress_state=None) -> dict[str, Any]:
@@ -46,7 +46,19 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
             raise ValueError("unsupported_orca_total")
         if summary_level!="FINAL" and summary_level not in route.upper().split():
             raise ValueError("orca_method_not_confirmed")
-        energy=single_point_reference(segment)["complex_energy_hartree"]
+        stationary = "FINAL ENERGY EVALUATION AT THE STATIONARY POINT"
+        converged = "THE OPTIMIZATION HAS CONVERGED"
+        done = "OPTIMIZATION RUN DONE"
+        reference = segment
+        if stationary in segment or converged in segment or done in segment:
+            if (any(segment.count(marker) != 1 for marker in (stationary, converged, done))
+                    or not segment.index(converged) < segment.index(stationary) < segment.index(done)
+                    or re.search(r"BSSE|COUNTERPOISE|QM/?MM|SCF NOT CONVERGED|ERROR TERMINATION|RELAXED SURFACE SCAN", segment, re.I)):
+                raise ValueError("orca_unambiguous_optimization_required")
+            reference = segment.split(stationary)[1]
+            if "FINAL SINGLE POINT ENERGY" not in reference.split(done)[0]:
+                raise ValueError("orca_stationary_energy_missing")
+        energy=single_point_reference(reference)["complex_energy_hartree"]
         tags = set(re.findall(r"(?m)^[ \t]*(?:\|[ \t]*\d+>[ \t]*)?#[ \t]*([a-f0-9]{64})[ \t\r]*$", segment))
         return {"echoed_candidate_id": tags.pop() if len(tags) == 1 else None,
                 "energy_hartree":energy,"segment":source["segment_index"],"route":route,"printed_electronic":printed_electronic(segment)}

@@ -28,15 +28,20 @@ def advance(state, raw):
                 trend.append(value)
                 del trend[:-5]
                 p["energy_count"] = p.get("energy_count", 0) + 1
+        if "NORMAL MODES" in line:
+            state.pop("frequencies", None)
         if "VIBRATIONAL FREQUENCIES" in line:
+            state["frequencies"] = True
             p.update(frequency_count=0, imaginary_count=0)
-        if "frequency_count" in p and (m := re.match(rf"\d+:\s*({NUMBER})\s*cm\*\*-1", line)):
+        if state.get("frequencies") and (m := re.match(rf"\d+:\s*({NUMBER})\s*cm\*\*-1", line)):
             p["frequency_count"] += 1
             p["imaginary_count"] += int(m[1].startswith("-") and float(m[1].replace("D", "E")) < 0)
         if m := re.search(
             r"\b(IRC|RELAXED SURFACE SCAN)\s+(?:STEP|POINT)\s*[:#]?\s*(\d+)", line, re.I
         ):
             p["irc_point" if m[1].upper() == "IRC" else "scan_point"] = int(m[2])
+        if "THE OPTIMIZATION HAS CONVERGED" in line:
+            p["optimization_converged"] = True
         if "Geometry convergence" in line:
             state["table"] = {}
         if "table" in state and (

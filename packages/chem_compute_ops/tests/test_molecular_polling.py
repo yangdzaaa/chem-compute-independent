@@ -96,3 +96,56 @@ def test_verified_replay(poll, engine, head, step, end, restart):
     for item in (evidence / "molecular-summaries").rglob("*.json"):
         item.write_text('{"bad":1}')
     check("damaged_cache")
+
+
+def test_orca_opt_final_and_ambiguous_sequence(poll):
+    path, run, _ = poll
+    text = """Program Version 6.1
+FINAL SINGLE POINT ENERGY -1.0
+*** THE OPTIMIZATION HAS CONVERGED ***
+*** FINAL ENERGY EVALUATION AT THE STATIONARY POINT ***
+FINAL SINGLE POINT ENERGY -1.2
+*** OPTIMIZATION RUN DONE ***
+VIBRATIONAL FREQUENCIES
+  1: -12.0 cm**-1
+NORMAL MODES
+  1: 90.0 cm**-1
+****ORCA TERMINATED NORMALLY****
+"""
+    path.write_text(text)
+    row = run("orca")
+    assert row["energy_hartree"] == -1.2
+    assert row["progress"]["frequency_count"] == 1
+    for modified in (
+        text.replace("HAS CONVERGED", "FAILED"),
+        text.replace("RUN DONE", "RUN STOPPED"),
+        "QM/MM\n" + text,
+    ):
+        path.write_text(modified)
+        assert run("orca")["status"] == "blocked"
+
+
+def test_running_step_delta_and_restart(poll):
+    path, run, _ = poll
+    path.write_text("""SCF Done: E(RHF) = -1
+ Item Value Threshold Converged?
+ Maximum Force 0.02 0.01 NO
+ RMS Force 0.01 0.01 YES
+ Maximum Displacement 0.02 0.01 NO
+ RMS Displacement 0.01 0.01 YES
+ Point Number 3 in FORWARD path direction
+ CCSD(T)= -1.09
+""")
+    p = run()["progress"]
+    assert p["irc_forward_point"] == 3 and p["correlated_total_hartree"]["CCSD(T)"] == -1.09
+    with path.open("a") as f:
+        f.write(
+            "SCF Done: E(RHF) = -1.5\n Item Value Threshold Converged?\n Maximum Force 0.01 0.01 YES\n"
+        )
+    r = run()
+    assert r["delta"]["energy_hartree"] == -0.5
+    assert r["progress"]["max_force_ratio_trend"] == [2]
+    assert not r["progress"]["correlated_total_hartree"]
+    with path.open("a") as f:
+        f.write("Normal termination of Gaussian\nSCF Done: E(RHF) = -2\n")
+    assert run()["status"] == "blocked"

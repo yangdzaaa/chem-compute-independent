@@ -94,6 +94,10 @@ def snapshot(files, cache, reader, version, spec, refresh):
             )
             selected = spec.get("segment_index")
             try:
+                if selected is not None and (
+                    type(selected) is not int or not 0 <= selected <= p["segment"]
+                ):
+                    raise ValueError("segment_index_out_of_range")
                 if Path(path).suffix.lower() in {".hess", ".fchk", ".fch"}:
                     raise ValueError("text_output_required")
                 if selected is None or selected == p["segment"]:
@@ -104,6 +108,7 @@ def snapshot(files, cache, reader, version, spec, refresh):
                     stream.seek(state.get("start", 0))
                     selected = None
                 else:
+                    row["progress_scope"] = "latest_segment_only"
                     stream.seek(0)
                 raw = stream.read(size - stream.tell())
                 io["read_bytes"] += len(raw)

@@ -43,6 +43,8 @@ def advance(state, raw):
         lower = line.strip().lower()
         scan._scan_line(lower)
         if "SCF Done:" in line:
+            if p["termination"] == "normal":
+                p.update(termination="error", reason="ambiguous_restart_after_termination")
             electronic.energies.clear()
             match = re.search(rf"SCF Done:\s+\S+\s*=\s*({NUMBER})(?=\s|$)", line)
             if match and (values := finite_numbers(match[1])):
