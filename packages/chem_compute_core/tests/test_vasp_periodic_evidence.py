@@ -152,6 +152,41 @@ def route():
         process.wait()
 
 
+def test_output_recovery_stdio(tmp_path, route):
+    write_minimal_vasp_input_set(tmp_path)
+    (tmp_path / "INCAR").write_text("NSW=2\nIBRION=0\nPOTIM=1\nTEBEG=300\n")
+    header = (tmp_path / "POSCAR").read_text().split("Cartesian")[0]
+    frames = header + "Direct configuration= 1\n0 0 0\nDirect configuration= 2\n"
+    (tmp_path / "XDATCAR").write_text(frames)
+    log = tmp_path / "OSZICAR"
+    log.write_text("1 T= 300 E= -5\n1 T= 305 E= -4.9\n")
+    result = route("vasp_parse_aimd", tmp_path)
+    assert {"md_step_discontinuity", "incomplete_trajectory"} <= set(result["blockers"])
+    log.write_text("1 T= 300 E= -5\n2 T= 305 E= -4.9\n")
+    (tmp_path / "XDATCAR").write_text(frames + "0 0 0.1\n")
+    assert route("vasp_parse_aimd", tmp_path)["blockers"] == []
+    (tmp_path / "phonopy.yaml").write_text("natom: 1\n")
+    (tmp_path / "band.yaml").write_text("frequency: -0.5\nfrequency: 1\nfrequency: 2\n")
+    assert route("vasp_parse_phonon", tmp_path)["imaginary_mode_count"] == 1
+    (tmp_path / "OUTCAR").write_text("in kB 10 20 30 40 50 60\nin kB ***\n")
+    assert route("vasp_parse_elastic_eos", tmp_path)["rows"][0]["stress_kb"] is None
+
+
+def test_defect_readback_stdio(tmp_path, route):
+    write_minimal_vasp_input_set(tmp_path)
+    (tmp_path / "INCAR").write_text("NELECT=4\n")
+    (tmp_path / "LOCPOT").write_text("alignment")
+    path = tmp_path / "OUTCAR"
+    data = ("Iteration 1( 1)\naborting loop because EDIFF is reached\n"
+            "free energy TOTEN = -5 eV\nGeneral timing and accounting informations\n")
+    path.write_text(data)
+    def run():
+        return route("vasp_task_family_check", tmp_path, task_family="defect")
+    assert "defect_nelect_unverified" in run()["blockers"]
+    path.write_text("NELECT = 4.0\n" + data)
+    assert run()["details"]["defect_total_energy_ev"] == -5
+
+
 def test_soc_axis_comparison_stdio(tmp_path, route):
     for label, axis, energy in (("z", "0 0 1", -10), ("x", "1 0 0", -9.998)):
         path = tmp_path / label
