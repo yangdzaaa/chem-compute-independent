@@ -70,3 +70,89 @@ def test_no_gate_or_wrong_unit(interface):
     assert plan(interface, gate="PENDING")["status"] == "BLOCK"
     assert plan(dict(interface, length_unit="bohr"))["status"] == "BLOCK"
     assert plan({})["status"] == "BLOCK"
+
+
+@pytest.fixture
+def kinetics():
+    action = load_mcp_module("project_vasp")._ProjectVaspActions(None)
+    states = [
+        dict(
+            state_id=name,
+            unit="eV",
+            method_profile="test",
+            temperature_k=300,
+            delta_static_ev=energy,
+            delta_frequency_ev=0.0,
+            delta_reference_ev=0.0,
+            evidence=[name + "-freq"],
+            net_formula="H2",
+            charge=0,
+            site="top",
+            reference_state="gas-1bar",
+            imaginary_modes=int(name == "TS"),
+            trajectory=dict(
+                identity="graph_preserved",
+                retain_original_label=True,
+                initial={"bonds": [[0, 1]]},
+                final={"bonds": [[0, 1]]},
+            ),
+        )
+        for name, energy in [("A", 0.0), ("B", 0.02), ("TS", 0.8)]
+    ]
+    energy = action.free_energy(
+        dict(
+            states=states,
+            method_profile="test",
+            temperature_k=300,
+            reference_stoichiometry={s["state_id"]: {"H2": -1} for s in states},
+        )
+    )
+    return dict(
+        free_energy=energy,
+        steps=[
+            dict(
+                reactant="A",
+                product="B",
+                ts="TS",
+                verified_endpoints=["A", "B"],
+                connectivity_evidence="irc.log",
+            )
+        ],
+        initial={"A": 1.0, "B": 0.0},
+        time_s=1.0,
+    )
+
+
+def test_transient(kinetics):
+    import math
+
+    result = plan(kinetics, "microkinetics")["required_followups"][0]
+    step = result["rates"][0]
+    kf, kr = step["forward_s_inv"], step["reverse_s_inv"]
+    assert kf / kr == pytest.approx(math.exp(-0.02 / (8.617333262e-5 * 300)))
+    assert result["coverage"]["B"] == pytest.approx(kf / (kf + kr) * (1 - math.exp(-(kf + kr))))
+    assert result["residual_s_inv"] > 0
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"unit": "Ha"},
+        {"reference_state": "solution"},
+        {"reference_stoichiometry": {"H": -2}},
+        {"temperature_k": 310},
+        {"charge": 1},
+        {"imaginary_modes": 0},
+        {"evidence": []},
+        {"delta_g_ev": 0.9},
+        {"delta_static_ev": 0.01, "delta_g_ev": 0.01},
+    ],
+)
+def test_bad_ts(kinetics, change):
+    kinetics["free_energy"]["rows"][-1].update(change)
+    assert plan(kinetics, "microkinetics")["status"] == "BLOCK"
+
+
+def test_bad_connectivity(kinetics):
+    kinetics["steps"][0]["verified_endpoints"] = ["B", "C"]
+    assert plan(kinetics, "microkinetics")["status"] == "BLOCK"
