@@ -425,7 +425,7 @@ def _workflow_cost(spec, rows, reuse):
 
 
 def evaluate_efficiency(tasks, options):
-    from .historical_cost import history
+    from .historical_cost import history, recoveries
 
     rows = _unique(
         [observed_attempt(t) for t in tasks if not t.get("preview")], ("system_id", "attempt")
@@ -494,6 +494,7 @@ def evaluate_efficiency(tasks, options):
         buckets[(r.get("phase", "unknown"), "retry" if r["attempt"] > 1 else "initial")].append(r)
     return {
         "version": "observed-cost.v1",
+        "recoveries": recoveries(rows),
         **({"history": history(options["history"])} if "history" in options else {}),
         **({"workflows": [_workflow_cost(w, rows, reuse)
                           for w in _unique(options["workflows"], ("id",))]}

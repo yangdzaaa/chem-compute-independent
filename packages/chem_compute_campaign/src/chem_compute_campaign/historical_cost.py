@@ -90,3 +90,59 @@ def history(spec):
             for (m, f, a), rows in sorted(groups.items())
         ],
     )
+
+
+def recoveries(rows):
+    """Check parent/child identity before counting continuation costs."""
+    index = {(r["system_id"], r["attempt"]): r for r in rows}
+    results = []
+    for child in rows:
+        lin = child.get("lineage") or {}
+        report = lin.get("recovery_report")
+        if not report:
+            continue
+        parent = index.get((child["system_id"], child["attempt"] - 1))
+        source = lin["source_artifact"]
+        if (
+            not parent
+            or not parent.get("task_id")
+            or not child.get("task_id")
+            or child["task_id"] == parent["task_id"]
+            or lin["parent_task_id"] != parent["task_id"]
+            or report["parent_task_id"] != parent["task_id"]
+            or lin["recovery_mode"] != "final_geometry"
+            or source["name"] != "CONTCAR"
+            or source["sha256"] != report["source_contcar_sha256"]
+            or not re.fullmatch("[0-9a-f]{64}", source["sha256"])
+            or report["geometry_checked"] is not True
+            or report["submission_performed"] is not False
+            or child.get("recovery_report", report) != report
+        ):
+            raise ValueError("recovery_lineage_mismatch")
+        for side, task in (("parent", parent), ("child", child)):
+            hashes = {k: v["sha256"] for k, v in lin[side + "_input_identity"].items()}
+            if (
+                "POSCAR" not in hashes
+                or hashes != report[side + "_sha256"]
+                or any(not re.fullmatch("[0-9a-f]{64}", v) for v in hashes.values())
+                or any(
+                    task.get("input_identity", {}).get(k, {}).get("sha256", v) != v
+                    for k, v in hashes.items()
+                )
+            ):
+                raise ValueError("recovery_input_mismatch")
+        if report["child_sha256"]["POSCAR"] != source["sha256"]:
+            raise ValueError("recovery_geometry_mismatch")
+        results.append(
+            dict(
+                parent_task_id=parent["task_id"],
+                task_id=child["task_id"],
+                geometry_readback=report["readback_verified"] is True,
+                source_contcar_sha256=source["sha256"],
+                incar_changes=report["incar_changes"],
+                retry_core_hours=child.get("dft_core_hours"),
+                checkpoint_reuse=None,
+                avoided_core_hours=None,
+            )
+        )
+    return results
