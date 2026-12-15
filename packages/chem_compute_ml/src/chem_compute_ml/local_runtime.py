@@ -439,7 +439,21 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
                 mask[constraint.get_indices()] &= ~constraint.mask
         # VASP flags use direct coordinates. Other ASE constraints need an explicit mapping.
         if all(isinstance(c, (FixAtoms, FixScaled)) for c in atoms.constraints):
+            from chem_compute_ml.aligned_validation import digest
+
             row["active_mask"] = mask.tolist()
+            row["mask_basis"] = "direct"
+            row["initial_hash"] = digest(
+                dict(
+                    geometry=dict(
+                        species=symbols,
+                        cell_angstrom=initial.cell.tolist(),
+                        positions_angstrom=initial.positions.tolist(),
+                        pbc=pbc,
+                    ),
+                    active_mask=row["active_mask"],
+                )
+            )
         row["active_force_max_ev_per_angstrom"] = float(np.linalg.norm(active_forces, axis=1).max())
         row["force_max_scope"] = "all_atoms_raw"
         row["geometry_sha256"] = hashlib.sha256(

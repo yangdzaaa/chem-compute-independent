@@ -182,6 +182,37 @@ def test_upstream_evidence_required_on_both_routes(tmp_path, monkeypatch):
             assert not (response.get("result") or {}).get("training_executed")
 
 
+def test_electronic_dataset(tmp_path, monkeypatch):
+    import json
+
+    data = electronic_case()
+    dataset = json.loads((Path(__file__).parent / "fixtures/electronic_f25371c2.json").read_text())
+    data.update(dataset=dataset, export_model=True)
+    for label in data["labels"]:
+        label["task_id"] = "task-" + label["sample_id"]
+
+    def run(req):
+        return route(tmp_path, monkeypatch, req)["result"]
+
+    receipt = run(data)["receipt"]
+    assert len(receipt["request"]["features"]) == 9
+    assert receipt["matrix"]["trainable_samples"] == ["1", "2"]
+    replay = dict(
+        operation="predict_grouped_v1",
+        artifact=receipt["artifact"],
+        expected_sha256=receipt["artifact_sha256"],
+        feature_matrix=data["feature_matrix"],
+        dataset=dataset,
+    )
+    assert run(replay)["receipt"]["predictions"] == receipt["export_check"]
+    dataset["missing_reasons"][0][6] = "unmapped_basin"
+    for req in (data, replay):
+        assert "unmapped_basin" in run(req)["message"]
+    dataset["missing_reasons"][0][6] = None
+    dataset["sample_metadata"]["1"]["parent_id"] = "different"
+    assert "parent" in run(data)["message"]
+
+
 def test_alignment(tmp_path, monkeypatch):
     result = route(tmp_path, monkeypatch, case())
     assert result["result_status"] == "ok", result

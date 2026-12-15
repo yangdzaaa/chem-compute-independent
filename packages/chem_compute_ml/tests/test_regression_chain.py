@@ -90,6 +90,19 @@ def call(tmp_path, monkeypatch):
     return invoke
 
 
+def test_partitioned_train(call):
+    req = training()
+    ref = call(req)["receipt"]
+    req["feature_matrix"] = matrix(0, 4)
+    req["additional_batches"] = [dict(feature_matrix=matrix(4, 5), labels=req["labels"][4:])]
+    req["labels"] = req["labels"][:4]
+    replay = call(req)["receipt"]
+    assert replay["artifact_sha256"] == ref["artifact_sha256"]
+    assert replay["test_metrics"] == ref["test_metrics"]
+    req["additional_batches"][0]["labels"][0]["parent_id"] = "s0"
+    assert call(req)["status"] == "BLOCK"
+
+
 def test_calibrated_artifact(call):
     receipt = call(training())["receipt"]
     s = receipt["test_strata"][0]

@@ -69,6 +69,8 @@ class DescriptorMatrix(_Record):
 
 
 class MatrixRegression(_Record):
+    additional_batches: list[dict] = Field(default_factory=list)
+    dataset: dict | None = None
     export_model: bool = False
     operation: Literal["matrix_regression_v1"]
     feature_matrix: DescriptorMatrix
@@ -332,28 +334,151 @@ def unpack(matrix):
     return features, spec
 
 
+def electronic_features(matrix, data):
+    features, spec = unpack(matrix)
+    if data is None:
+        return features, spec, matrix.values
+    if (
+        not matrix.ml_export
+        or data["schema_version"] != "vasp.electronic.dataset.v1"
+        or data["samples"] != matrix.samples
+        or data["compatibility"] != matrix.compatibility
+        or data["dos_reference"] != matrix.reference
+        or data["dos_recipe_sha256"] != matrix.ml_export["recipe_sha256"]
+        or data["window_ev"] != matrix.window_ev
+        or data["near_fermi_ev"] != matrix.near_fermi_ev
+    ):
+        raise ValueError("dataset_matrix_mismatch")
+    cols = data["feature_columns"]
+    units = data["feature_units"]
+    dos = matrix.ml_export["feature_columns"]
+    if len(set(cols)) != len(cols) or set(cols) != set(units) or cols[: len(dos)] != dos:
+        raise ValueError("dataset_columns_mismatch")
+    for k, reasons in zip(matrix.samples, data["missing_reasons"], strict=True):
+        for col, reason in zip(cols, reasons, strict=True):
+            if reason is not None:
+                raise ValueError(f"missing_feature:{k}:{col}:{reason}")
+    for field, sha in (("csv", "sha256"), ("observations_csv", "observations_sha256")):
+        if not data[field] or hashlib.sha256(data[field].encode()).hexdigest() != data[sha]:
+            raise ValueError("missing_or_invalid_dataset_" + field)
+    reader = csv.reader(io.StringIO(data["csv"], newline=""))
+    if next(reader, None) != ["sample_id", "task_id", "source_sha256", *cols]:
+        raise ValueError("dataset_header_mismatch")
+    observations = csv.DictReader(io.StringIO(data["observations_csv"], newline=""))
+    values = []
+    for src, record, line, base in zip(
+        matrix.provenance, data["rows"], reader, matrix.values, strict=True
+    ):
+        key = src["id"]
+        audit = data["sources"][key]
+        if (
+            line[:3] != [key, src["task_id"], src["source_sha256"]]
+            or audit["issues"]
+            or any(
+                src[k] != audit[k]
+                for k in ("source_sha256", "task_id", "fermi_ev", "resolved_sites")
+            )
+            or data["sample_metadata"][key]["task_id"] != src["task_id"]
+            or data["source_checks"][key]["structure"]["status"] != "matched"
+        ):
+            raise ValueError("dataset_unverified_source:" + key)
+        vector = [record[c] for c in cols]
+        if vector[: len(dos)] != base or vector != list(map(float, line[3:])):
+            raise ValueError("dataset_values_mismatch:" + key)
+        for col, v in zip(cols, vector, strict=True):
+            obs = next(observations, None)
+            if (
+                not obs
+                or obs["sample_id"] != key
+                or obs["task_id"] != src["task_id"]
+                or obs["feature"] != col
+                or obs["source"] != data["feature_source"][col]
+                or obs["unit"] != units[col]
+                or obs["missing_reason"]
+                or float(obs["value"]) != v
+                or obs["source_sha256"] not in [src["source_sha256"], *audit["hashes"].values()]
+            ):
+                raise ValueError(f"dataset_observation_mismatch:{key}:{col}")
+        values.append(vector)
+    if next(observations, None):
+        raise ValueError("unexpected_dataset_observations")
+    spec["electronic"] = {
+        k: data[k]
+        for k in (
+            "feature_columns",
+            "feature_units",
+            "feature_source",
+            "max_range_ev",
+            "conventions",
+            "dos_recipe_sha256",
+        )
+    }
+    return (
+        [dict(name=c, unit=units[c], source="electronic:" + digest(spec)) for c in cols],
+        spec,
+        values,
+    )
+
+
 def convert(raw):
+    if raw.get("additional_batches"):
+        base = {k: v for k, v in raw.items() if k != "additional_batches"}
+        batch, info = convert(base)
+        info["batch_hashes"] = [info["matrix_sha256"]]
+        for extra in raw["additional_batches"]:
+            if (
+                not isinstance(extra, dict)
+                or not {"feature_matrix", "labels"} <= extra.keys()
+                or extra.keys() - {"feature_matrix", "labels", "dataset"}
+            ):
+                raise ValueError("invalid_matrix_batch")
+            next_batch, next_info = convert({**base, "dataset": None, **extra})
+            if info["spec"] != next_info["spec"]:
+                raise ValueError("incompatible_matrix_batch")
+            batch["rows"].extend(next_batch["rows"])
+            info["batch_hashes"].append(next_info["matrix_sha256"])
+            info["trainable_samples"].extend(next_info["trainable_samples"])
+            info["provenance"].extend(next_info["provenance"])
+        info["matrix_sha256"] = digest(info["batch_hashes"])
+        info["dataset_sha256"] = digest(
+            [part.get("dataset") for part in [base, *raw["additional_batches"]]]
+        )
+        info["duplicate_feature_values"] = len({tuple(r["values"]) for r in batch["rows"]}) != len(
+            batch["rows"]
+        )
+        return batch, info
     request = MatrixRegression.model_validate(raw)
     matrix = request.feature_matrix
-    features, spec = unpack(matrix)
+    features, spec, vectors = electronic_features(matrix, request.dataset)
     labels = {r.sample_id: r for r in request.labels}
     if len(labels) != len(request.labels) or set(labels) != set(matrix.samples):
         raise ValueError("matrix_label_id_mismatch")
     rows = []
-    for key, src, values in zip(matrix.samples, matrix.provenance, matrix.values, strict=True):
+    for key, src, values in zip(matrix.samples, matrix.provenance, vectors, strict=True):
         label = labels[key]
+        if request.dataset:
+            meta = request.dataset["sample_metadata"][key]
+            if (
+                meta.get("parent_id", label.parent_id) != label.parent_id
+                or label.task_id != src["task_id"]
+            ):
+                raise ValueError("dataset_parent_or_task_mismatch:" + key)
         if label.task_id is not None and label.task_id != src.get("task_id"):
             raise ValueError(f"label_task_mismatch:{key}")
         if label.source_sha256.lower() != src["source_sha256"].lower():
             raise ValueError(f"label_source_mismatch:{key}")
         rows.append(dict(**label.model_dump(), values=values))
     return dict(
-        request.model_dump(exclude={"feature_matrix", "labels", "operation"}),
+        request.model_dump(
+            exclude={"feature_matrix", "labels", "operation", "dataset", "additional_batches"}
+        ),
         operation="grouped_regression_v1",
         features=features,
         rows=rows,
     ), dict(
         spec=spec,
+        trainable_samples=matrix.samples,
+        dataset_sha256=digest(request.dataset) if request.dataset else None,
         provenance=matrix.provenance,
         matrix_sha256=digest(raw["feature_matrix"]),
         method_compatibility_verified=matrix.ml_export is not None,

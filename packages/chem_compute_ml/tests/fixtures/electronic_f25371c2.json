@@ -1,0 +1,275 @@
+{
+  "observations_csv": "sample_id,task_id,parent_id,substrate_id,site_label,adsorbate_atoms,species,feature,unit,value,missing_reason,source,source_sha256,issues\r\n1,task-1,,,,[],,dos.metal.s.combined.states,states,2.0,,dos,6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b,{}\r\n1,task-1,,,,[],,dos.metal.s.combined.center_ev,eV,0.0,,dos,6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b,{}\r\n1,task-1,,,,[],,dos.metal.s.combined.width_ev,eV,0.5773502691896257,,dos,6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b,{}\r\n1,task-1,,,,[],,dos.metal.s.combined.near_fermi_states,states,0.5,,dos,6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b,{}\r\n1,task-1,,,,[],,work_function.lower,eV,3.0,,locpot,59c6d809f95f96c09a13eebca2f5381827c416cdda8674d17fc1c8892f17eb90,{}\r\n1,task-1,,,,[],,work_function.upper,eV,4.0,,locpot,59c6d809f95f96c09a13eebca2f5381827c416cdda8674d17fc1c8892f17eb90,{}\r\n1,task-1,,,,[],,metal.bader_basin,e,6.5,,bader,8df7420d21f1c2bc73b7bcf4706e286b82c49d73a4b6fdf4de937b18eca44de1,{}\r\n1,task-1,,,,[],,metal.bader_net,e,0.5,,bader,8df7420d21f1c2bc73b7bcf4706e286b82c49d73a4b6fdf4de937b18eca44de1,{}\r\n1,task-1,,,,[],,metal.ddec_net,e,-0.2,,ddec,e171104a8bd33458d060f445cb3d0841798a8dbf570a7a767a3695410a21ee66,{}\r\n2,task-2,,,,[],,dos.metal.s.combined.states,states,2.0,,dos,d4735e3a265e16eee03f59718b9b5d03019c07d8b6c51f90da3a666eec13ab35,{}\r\n2,task-2,,,,[],,dos.metal.s.combined.center_ev,eV,0.0,,dos,d4735e3a265e16eee03f59718b9b5d03019c07d8b6c51f90da3a666eec13ab35,{}\r\n2,task-2,,,,[],,dos.metal.s.combined.width_ev,eV,0.5773502691896257,,dos,d4735e3a265e16eee03f59718b9b5d03019c07d8b6c51f90da3a666eec13ab35,{}\r\n2,task-2,,,,[],,dos.metal.s.combined.near_fermi_states,states,0.5,,dos,d4735e3a265e16eee03f59718b9b5d03019c07d8b6c51f90da3a666eec13ab35,{}\r\n2,task-2,,,,[],,work_function.lower,eV,10.0,,locpot,98370bf8ad29d506e06471ad6c05ebba20fcaa15892879d55cc956052166cf36,{}\r\n2,task-2,,,,[],,work_function.upper,eV,11.0,,locpot,98370bf8ad29d506e06471ad6c05ebba20fcaa15892879d55cc956052166cf36,{}\r\n2,task-2,,,,[],,metal.bader_basin,e,7.5,,bader,8df7420d21f1c2bc73b7bcf4706e286b82c49d73a4b6fdf4de937b18eca44de1,{}\r\n2,task-2,,,,[],,metal.bader_net,e,-0.5,,bader,8df7420d21f1c2bc73b7bcf4706e286b82c49d73a4b6fdf4de937b18eca44de1,{}\r\n2,task-2,,,,[],,metal.ddec_net,e,0.2,,ddec,dea080573de2c0fb5979122abbe714f7af03a08a548e294e9de780e6cc53b7e3,{}\r\n",
+  "observations_sha256": "5e6f2bd75432a2063defd2cc7d94b56cdf8f2074ac2e9a3cbb4159cc6c4fe501",
+  "schema_version": "vasp.electronic.dataset.v1",
+  "training_ready": false,
+  "dos_recipe_sha256": "b72f455e0272b7ffe54a45a1e1425d54b93d7407928b07e2179bd08f6ca6db37",
+  "components": [
+    "locpot",
+    "bader",
+    "ddec"
+  ],
+  "max_range_ev": 0.05,
+  "missing_reasons": [
+    [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ],
+    [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  ],
+  "feature_source": {
+    "dos.metal.s.combined.states": "dos",
+    "dos.metal.s.combined.center_ev": "dos",
+    "dos.metal.s.combined.width_ev": "dos",
+    "dos.metal.s.combined.near_fermi_states": "dos",
+    "work_function.lower": "locpot",
+    "work_function.upper": "locpot",
+    "metal.bader_basin": "bader",
+    "metal.bader_net": "bader",
+    "metal.ddec_net": "ddec"
+  },
+  "source_checks": {
+    "1": {
+      "task_identity_verified": false,
+      "source_sha256_verified": true,
+      "structure": {
+        "tolerance_angstrom": 0.00001,
+        "max_displacement_angstrom": 0,
+        "status": "matched",
+        "site_atoms": {
+          "metal": [
+            1
+          ]
+        },
+        "site_labels_verified": false,
+        "sha256": "fed6bdcef0c33fc39c1ddadcf6da20c6228e128b16a5106cde8f8506ff5194da",
+        "digest_checked": false
+      },
+      "status": "matched"
+    },
+    "2": {
+      "task_identity_verified": false,
+      "source_sha256_verified": true,
+      "structure": {
+        "tolerance_angstrom": 0.00001,
+        "max_displacement_angstrom": 0,
+        "status": "matched",
+        "site_atoms": {
+          "metal": [
+            2
+          ]
+        },
+        "site_labels_verified": false,
+        "sha256": "39df55521d9041e820a510f4013d915f9d983c8572bd73c48fda9e8b84730692",
+        "digest_checked": false
+      },
+      "status": "matched"
+    }
+  },
+  "sample_metadata": {
+    "1": {
+      "task_id": "task-1",
+      "parent_verified": false
+    },
+    "2": {
+      "task_id": "task-2",
+      "parent_verified": false
+    }
+  },
+  "compatibility": {
+    "policy": "vasp.xml.dos.strict.v1",
+    "status": "compatible",
+    "issues": {},
+    "mismatches": {},
+    "reference": "E-E_F per sample",
+    "task_identity_verified": false,
+    "potential_bytes_verified": false,
+    "scope": "XML settings, automatic mesh, potential titles, atom counts and DOS Fermi alignment"
+  },
+  "dos_reference": "E-E_F per sample",
+  "window_ev": [
+    -1,
+    1
+  ],
+  "near_fermi_ev": [
+    -0.25,
+    0.25
+  ],
+  "samples": [
+    "1",
+    "2"
+  ],
+  "rows": [
+    {
+      "dos.metal.s.combined.states": 2,
+      "dos.metal.s.combined.center_ev": 0,
+      "dos.metal.s.combined.width_ev": 0.5773502691896257,
+      "dos.metal.s.combined.near_fermi_states": 0.5,
+      "work_function.lower": 3,
+      "work_function.upper": 4,
+      "metal.bader_basin": 6.5,
+      "metal.bader_net": 0.5,
+      "metal.ddec_net": -0.2
+    },
+    {
+      "dos.metal.s.combined.states": 2,
+      "dos.metal.s.combined.center_ev": 0,
+      "dos.metal.s.combined.width_ev": 0.5773502691896257,
+      "dos.metal.s.combined.near_fermi_states": 0.5,
+      "work_function.lower": 10,
+      "work_function.upper": 11,
+      "metal.bader_basin": 7.5,
+      "metal.bader_net": -0.5,
+      "metal.ddec_net": 0.2
+    }
+  ],
+  "sources": {
+    "1": {
+      "issues": {},
+      "hashes": {
+        "LOCPOT": "59c6d809f95f96c09a13eebca2f5381827c416cdda8674d17fc1c8892f17eb90",
+        "ACF.dat": "8df7420d21f1c2bc73b7bcf4706e286b82c49d73a4b6fdf4de937b18eca44de1",
+        "DDEC6_even_tempered_net_atomic_charges.xyz": "e171104a8bd33458d060f445cb3d0841798a8dbf570a7a767a3695410a21ee66"
+      },
+      "directory": "1",
+      "same_run_verified": false,
+      "source_sha256": "6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b",
+      "task_id": "task-1",
+      "fermi_ev": 5,
+      "resolved_sites": [
+        {
+          "site": "metal",
+          "orbital": "s",
+          "atoms": [
+            1
+          ],
+          "species": [
+            "Fe"
+          ]
+        }
+      ],
+      "platforms": {
+        "lower": {
+          "window": [
+            0,
+            0.25
+          ],
+          "planes": 2,
+          "span_ev": 0,
+          "vacuum_ev": 8
+        },
+        "upper": {
+          "window": [
+            0.75,
+            1
+          ],
+          "planes": 2,
+          "span_ev": 0,
+          "vacuum_ev": 9
+        }
+      },
+      "declared_valence_e": [
+        7,
+        7
+      ]
+    },
+    "2": {
+      "issues": {},
+      "hashes": {
+        "LOCPOT": "98370bf8ad29d506e06471ad6c05ebba20fcaa15892879d55cc956052166cf36",
+        "ACF.dat": "8df7420d21f1c2bc73b7bcf4706e286b82c49d73a4b6fdf4de937b18eca44de1",
+        "DDEC6_even_tempered_net_atomic_charges.xyz": "dea080573de2c0fb5979122abbe714f7af03a08a548e294e9de780e6cc53b7e3"
+      },
+      "directory": "2",
+      "same_run_verified": false,
+      "source_sha256": "d4735e3a265e16eee03f59718b9b5d03019c07d8b6c51f90da3a666eec13ab35",
+      "task_id": "task-2",
+      "fermi_ev": -2,
+      "resolved_sites": [
+        {
+          "site": "metal",
+          "orbital": "s",
+          "atoms": [
+            2
+          ],
+          "species": [
+            "Ni"
+          ]
+        }
+      ],
+      "platforms": {
+        "lower": {
+          "window": [
+            0,
+            0.25
+          ],
+          "planes": 2,
+          "span_ev": 0,
+          "vacuum_ev": 8
+        },
+        "upper": {
+          "window": [
+            0.75,
+            1
+          ],
+          "planes": 2,
+          "span_ev": 0,
+          "vacuum_ev": 9
+        }
+      },
+      "declared_valence_e": [
+        7,
+        7
+      ]
+    }
+  },
+  "feature_units": {
+    "dos.metal.s.combined.states": "states",
+    "dos.metal.s.combined.center_ev": "eV",
+    "dos.metal.s.combined.width_ev": "eV",
+    "dos.metal.s.combined.near_fermi_states": "states",
+    "work_function.lower": "eV",
+    "work_function.upper": "eV",
+    "metal.bader_basin": "e",
+    "metal.bader_net": "e",
+    "metal.ddec_net": "e"
+  },
+  "feature_columns": [
+    "dos.metal.s.combined.states",
+    "dos.metal.s.combined.center_ev",
+    "dos.metal.s.combined.width_ev",
+    "dos.metal.s.combined.near_fermi_states",
+    "work_function.lower",
+    "work_function.upper",
+    "metal.bader_basin",
+    "metal.bader_net",
+    "metal.ddec_net"
+  ],
+  "csv": "sample_id,task_id,source_sha256,dos.metal.s.combined.states,dos.metal.s.combined.center_ev,dos.metal.s.combined.width_ev,dos.metal.s.combined.near_fermi_states,work_function.lower,work_function.upper,metal.bader_basin,metal.bader_net,metal.ddec_net\r\n1,task-1,6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b,2.0,0.0,0.5773502691896257,0.5,3.0,4.0,6.5,0.5,-0.2\r\n2,task-2,d4735e3a265e16eee03f59718b9b5d03019c07d8b6c51f90da3a666eec13ab35,2.0,0.0,0.5773502691896257,0.5,10.0,11.0,7.5,-0.5,0.2\r\n",
+  "sha256": "1c5ba3090b6a0e6ea42e9ccab852c55cdc073f9f1dce1f515e7a1388a272a0f3",
+  "conventions": {
+    "charge": "net positive for electron loss; basin is electron count",
+    "moment": "signed collinear projection",
+    "work_function": "scalar vacuum minus XML Fermi, fractional c windows",
+    "icohp": "raw, negative bonding",
+    "icoop": "raw, positive bonding",
+    "occupied": "integral from window lower bound to E_F, zero-temperature step approximation"
+  }
+}
