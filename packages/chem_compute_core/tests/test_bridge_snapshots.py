@@ -87,3 +87,17 @@ def test_recheck_external(batch, tmp_path):
     path.write_text("changed")
     out = batch(since_token=a["snapshot_token"], changes=[])
     assert out["failed"] == 1 and out["reused"] == 0
+
+
+def test_dependencies(batch):
+    mid = dict(item("b"), depends_on=["a"])
+    last = dict(item("c"), depends_on=["b"])
+    a = batch(items=[last, mid, item("a"), item("d")])
+    b = batch(since_token=a["snapshot_token"], changes=[item("a", 2.0)])
+    assert b["recomputed"] == 3 and b["reused"] == 1
+    assert {r["task_id"] for r in b["rows"]} == {"a", "b", "c"}
+    c = batch(since_token=b["snapshot_token"], changes=[], removed_ids=["a"])
+    assert c["failed"] == 2
+    d = batch(since_token=c["snapshot_token"], changes=[item("a", 2.0)])
+    assert d["failed"] == 0 and d["reused"] == 1
+    assert batch(items=[mid, dict(item("a"), depends_on=["b"])])["status"] == "BLOCK"

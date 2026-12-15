@@ -28,7 +28,7 @@ class Snapshot:
         refs = [task[k] for k in ("project_id", "source_ref", "batch_ref")]
         if not all(isinstance(v, str) and v.strip() for v in refs):
             raise ValueError("project_source_and_batch_required")
-        self.scope = ["bridge.v2", *refs]
+        self.scope = ["bridge.v3", *refs]
         self.previous = None
         token = task.get("since_token")
         if token and re.fullmatch("[0-9a-f]{64}", token):
@@ -70,7 +70,9 @@ class Snapshot:
             old
             and not refresh
             and old["result"]["status"] == "ok"
-            and _encode(item) == _encode(old["item"])
+            and item.get("_parent_digests", {}) == old["parents"]
+            and _encode({k: v for k, v in item.items() if k != "_parent_digests"})
+            == _encode(old["item"])
         ):
             return old["result"], True
         return invoke({"task": item}), False
