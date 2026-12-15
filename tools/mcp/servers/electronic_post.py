@@ -39,7 +39,27 @@ def source_schema():
 
 def dos_schema():
     sample = source_schema()
+    digest = {"type": "string", "pattern": "^[a-fA-F0-9]{64}$"}
+    attachment = object_schema(
+        {"path": {"type": "string", "minLength": 1}, "sha256": digest}, ["path"]
+    )
     sample["properties"].update(
+        evidence=object_schema(
+            {
+                "structure": {
+                    **attachment,
+                    "description": "Ordered POSCAR or CONTCAR matching XML final geometry.",
+                },
+                "receipt": {
+                    **attachment,
+                    "description": "Local ExecutionAttemptRecord or ArtifactReceiptModel JSON with metadata.task_id.",
+                },
+                "potcar_sha256": {
+                    **digest,
+                    "description": "Declared digest only. No POTCAR content.",
+                },
+            }
+        ),
         task_id={
             "type": "string",
             "minLength": 1,

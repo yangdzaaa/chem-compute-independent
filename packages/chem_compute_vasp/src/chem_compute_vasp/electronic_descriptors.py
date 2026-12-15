@@ -7,6 +7,7 @@ from typing import Any
 
 from chem_compute_vasp import dos
 from chem_compute_vasp.electronic_compatibility import compare_methods, method_evidence
+from chem_compute_vasp.electronic_sources import check_sources
 
 
 def checked_path(root: Path, sample: dict, limit: int = 128_000_000) -> Path:
@@ -455,7 +456,8 @@ def ml_export(matrix):
 def dos_batch(root: Path, options: dict) -> dict[str, Any]:
     lo, hi = options["window_ev"]
     radius = options["near_fermi_ev"]
-    samples = options["samples"]
+    attachments = {s["id"]: s["evidence"] for s in options["samples"] if "evidence" in s}
+    samples = [{k: v for k, v in s.items() if k != "evidence"} for s in options["samples"]]
     if any(sel.get("mapped") and "atoms" in sel for sel in options["selections"]):
         raise ValueError("ambiguous_atom_mapping")
     if not all(map(math.isfinite, (lo, hi, radius))) or lo >= hi or radius <= 0:
@@ -492,6 +494,15 @@ def dos_batch(root: Path, options: dict) -> dict[str, Any]:
         "scientifically_qualified": False,
     }
     result["compatibility"] = compare_methods(samples, sources, errors, rows)
+    if attachments:
+        by_id = {s["id"]: s for s in sources}
+        checks = {
+            key: check_sources(root, by_id.get(key), [r for r in rows if r["id"] == key], ref)
+            for key, ref in attachments.items()
+        }
+        result["source_checks"] = checks
+        if any(c["status"] != "matched" for c in checks.values()) and result["status"] == "ok":
+            result["status"] = "partial"
     if options.get("feature_matrix"):
         matrix = feature_matrix(
             samples,
@@ -512,5 +523,9 @@ def dos_batch(root: Path, options: dict) -> dict[str, Any]:
         matrix["method_compatibility_verified"] = result["compatibility"]["status"] == "compatible"
         matrix["training_ready"] = False
         matrix["ml_export"] = ml_export(matrix)
+        if any(c["status"] != "matched" for c in result.get("source_checks", {}).values()):
+            export = matrix["ml_export"]
+            export.update(status="blocked", csv=None, sha256=None)
+            export["blockers"].append("source_check_failed")
         result["feature_matrix"] = matrix
     return result

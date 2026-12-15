@@ -6,6 +6,102 @@ import pytest
 from _mcp_router_helpers import load_mcp_module
 
 
+def test_local_evidence(tmp_path, monkeypatch):
+    import json
+
+    from pymatgen.core import Lattice, Structure
+    from pymatgen.electronic_structure.core import Orbital, Spin
+
+    from chem_compute_vasp import dos
+
+    structure = Structure(Lattice.cubic(4), ["Ag", "O"], [[0, 0, 0], [0.5, 0.5, 0.5]])
+    channels = {Spin.up: [1, 1, 1]}
+    run = SimpleNamespace(
+        parameters={"ISPIN": 1},
+        final_structure=structure,
+        atomic_symbols=["Ag", "O"],
+        efermi=0,
+        tdos=SimpleNamespace(energies=[-1, 0, 1], densities=channels),
+        pdos=[{Orbital.s: channels}] * 2,
+    )
+    monkeypatch.setattr(dos, "_load_vasprun", lambda _: run)
+
+    def local(name, content):
+        (tmp_path / name).write_text(content)
+        return dict(path=name, sha256=hashlib.sha256(content.encode()).hexdigest())
+
+    digest = local("vasprun.xml", "xml")["sha256"]
+    sample = dict(
+        id="a", task_id="t", path="vasprun.xml", source_sha256=digest, site_atoms={"top": [1]}
+    )
+    args = dict(
+        workdir=str(tmp_path),
+        parse_only=True,
+        dos_batch=dict(
+            samples=[sample],
+            selections=[dict(site="top", mapped=True, orbital="s")],
+            window_ev=[-1, 1],
+            near_fermi_ev=0.1,
+            feature_matrix=True,
+        ),
+    )
+    parse = load_mcp_module("servers.electronic_post").sumo_band_dos_render
+    baseline = parse(args)
+    pos = "Ag O\n1\n4 0 0\n0 4 0\n0 0 4\nAg O\n1 1\nDirect\n1 0 0\n.5 .5 .5\n"
+    evidence = {"structure": local("CONTCAR", pos), "potcar_sha256": "f" * 64}
+    sample["evidence"] = evidence
+    result = parse(args)
+    assert result["feature_matrix"] == baseline["feature_matrix"]
+    report = result["source_checks"]["a"]
+    assert report["structure"]["status"] == "matched"
+    assert report["structure"]["site_atoms"] == {"top": [1]}
+    assert not report["task_identity_verified"]
+    assert report["potcar"]["status"] == "declared_only"
+    for changed in (
+        pos.replace("Ag O", "O Ag"),
+        pos.replace("1 0 0", "0.1 0 0"),
+        pos.replace("4 0 0", "5 0 0"),
+    ):
+        evidence["structure"] = local("CONTCAR", changed)
+        assert parse(args)["source_checks"]["a"]["structure"]["status"] == "conflict"
+    evidence["structure"] = local("CONTCAR", pos)
+    receipt = dict(
+        artifact_receipt_id="r",
+        uri=str(tmp_path / "vasprun.xml"),
+        sha256=digest,
+        byte_size=3,
+        media_type="application/xml",
+        artifact_role="output",
+        producer_ref="p",
+        metadata={"task_id": "t"},
+    )
+    evidence["receipt"] = local("task.json", json.dumps(receipt))
+    report = parse(args)["source_checks"]["a"]
+    assert report["receipt"]["status"] == "matched"
+    assert not report["task_identity_verified"]
+    receipt["metadata"]["site_atoms"] = {"top": [2]}
+    evidence["receipt"] = local("task.json", json.dumps(receipt))
+    assert parse(args)["source_checks"]["a"]["receipt"]["reason"] == "receipt_site_mapping_mismatch"
+    receipt["metadata"]["site_atoms"] = {"top": [1]}
+    receipt["metadata"]["potcar_sha256"] = "a" * 64
+    evidence["receipt"] = local("task.json", json.dumps(receipt))
+    assert parse(args)["source_checks"]["a"]["receipt"]["reason"] == "potcar_digest_claim_mismatch"
+    del receipt["metadata"]["potcar_sha256"]
+    receipt["metadata"]["task_id"] = "other"
+    evidence["receipt"] = local("task.json", json.dumps(receipt))
+    assert parse(args)["source_checks"]["a"]["receipt"]["status"] == "conflict"
+    evidence["receipt"]["sha256"] = "0" * 64
+    assert parse(args)["source_checks"]["a"]["receipt"]["reason"] == "digest_mismatch"
+    from test_collected_artifact_identity import _attempt, _identity
+
+    attempt = _attempt(collected_artifacts=(_identity(sha256=digest, byte_size=3),))
+    sample["task_id"] = attempt.task_ref.ref_id
+    evidence["receipt"] = local("attempt.json", attempt.model_dump_json())
+    assert parse(args)["source_checks"]["a"]["receipt"]["status"] == "matched"
+    sample["site_atoms"]["top"] = [3]
+    assert parse(args)["source_checks"]["a"]["structure"]["reason"] == "unresolved_site"
+
+
 def test_mixed_materials(tmp_path, monkeypatch):
     from pymatgen.core import Lattice, Structure
     from pymatgen.electronic_structure.core import Orbital, Spin
