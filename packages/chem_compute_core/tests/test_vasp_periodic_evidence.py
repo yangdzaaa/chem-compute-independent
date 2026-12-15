@@ -155,6 +155,17 @@ def test_charge_interpolation_requires_completed_bracketing_runs(tmp_path):
     report = vasp_charge_post_check(args)
     assert report["target"]["estimated_charge_e"] == pytest.approx(0.25)
     assert report["target"]["constant_potential_verified"] is False
+    batch = dict(series, target_potentials_v=[-.25, .5, 1.2], electrode="SHE",
+                 reference_ref="test:absolute-SHE", reference_uncertainty_v=.05,
+                 energy_convention="vacuum_minus_fermi", target_tolerance_v=.1)
+    del batch["target_potential_v"]
+    curve = vasp_charge_post_check(dict(args, fixed_charge_series=batch))
+    assert curve["targets"][0]["estimated_charge_e"] == pytest.approx(-.25)
+    assert curve["targets"][1]["charge_interval_e"] == pytest.approx([.45, .55])
+    assert curve["targets"][2]["status"] == "outside_range"
+    assert curve["constant_potential_verified"] is False
+    batch["energy_convention"] = "grand_potential"
+    assert vasp_charge_post_check(dict(args, fixed_charge_series=batch))["status"] == "BLOCK"
     with (tmp_path / "1").open("a") as handle:
         handle.write(" LSOL = T\n EFIELD = 0.1\n")
     assert vasp_charge_post_check(args)["status"] == "BLOCK"

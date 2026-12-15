@@ -663,6 +663,15 @@ def family_gate_tools(_handlers) -> list[ToolSpec]:
                         "properties": {
                             "vacuum_side": {"type": "string", "enum": ["upper", "lower", "mean"]},
                             "reference_energy_ev": {"type": "number"},
+                            "target_potentials_v": {"type": "array", "items": {"type": "number"},
+                                                    "minItems": 1, "maxItems": 256},
+                            "electrode": {"enum": ["SHE", "RHE", "custom"]},
+                            "reference_ref": {"type": "string", "minLength": 1},
+                            "energy_convention": {"enum": ["vacuum_minus_fermi"]},
+                            "reference_uncertainty_v": {"type": "number", "minimum": 0},
+                            "target_tolerance_v": {"type": "number", "exclusiveMinimum": 0},
+                            "ph": {"type": "number"},
+                            "temperature_k": {"type": "number", "exclusiveMinimum": 0},
                             "target_potential_v": {
                                 "type": "number",
                                 "description": "Interpolate a trial charge only within the observed monotone potential range.",

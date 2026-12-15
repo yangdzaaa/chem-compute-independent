@@ -84,6 +84,7 @@ def vasp_charge_post_check(arguments: JsonDict) -> JsonDict:
                 reference_ev=series["reference_energy_ev"],
                 locpot_windows=series.get("locpot_windows"),
                 target_potential_v=series.get("target_potential_v"),
+                curve=series if "target_potentials_v" in series else None,
             )
         except (ImportError, OSError, ValueError, KeyError) as exc:
             return {
