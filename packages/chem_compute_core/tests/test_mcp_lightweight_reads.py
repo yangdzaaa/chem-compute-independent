@@ -1,0 +1,138 @@
+"""Wire-size and read-only batch regressions for the unified MCP router."""
+
+import json
+
+from _mcp_router_helpers import load_chem_mcp_server, load_mcp_module
+from jsonschema import validate
+
+
+def request():
+    return {
+        "server": "vasp",
+        "tool": "vasp_kpoints_plan",
+        "arguments": {"strategy": "gamma"},
+        "fields": ["mesh", "mode"],
+        "batch": [
+            {"id": "a", "arguments": {"mesh": [3, 3, 1]}},
+            {"id": "bad", "arguments": {"mesh": [0, 1, 1]}},
+            {"id": "c", "arguments": {"mesh": [2, 2, 1]}},
+        ],
+    }
+
+
+def test_batch_preserves_partial_results_and_isolation():
+    app = load_chem_mcp_server()
+    args = request()
+    tool = app.build_tools("compute")["chem_compute_call_tool"]
+    discovery = app.chem_compute_list_tools({
+        "server": "vasp", "tool": "vasp_kpoints_plan", "detail": "input"
+    })
+    assert discovery["tools"][0]["local_batch"] is True
+    validate(args, tool.input_schema)
+    reply = app.chem_compute_call_tool(args)
+    validate(reply, tool.output_schema)
+    assert reply["status"] == "partial"
+    assert reply["result"]["unsuccessful_ids"] == ["bad"]
+    first, failed, last = reply["result"]["items"]
+    assert first["result"]["mesh"] == [3, 3, 1] and first["result"]["mode"] == "Gamma"
+    assert last["result"]["mesh"] == [2, 2, 1]
+    assert "content" not in first["result"]
+    assert failed["status"] in {"error", "failed", "blocked"}
+    assert failed.get("error") or failed["result"]["problems"]
+    assert not reply["can_promote_to_success"]
+    assert args == request()
+
+
+def test_unsafe_batch_never_dispatches(monkeypatch):
+    app = load_chem_mcp_server()
+    router = load_mcp_module("mcp_router_call")
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("unsafe dispatch")
+
+    monkeypatch.setattr(router, "_dispatch_domain_call", forbidden)
+    for overrides in (
+        {"tool": "remote_submit_canonical_vasp_task"},
+        {"server": "other"},
+        {"batch": []},
+        {"batch": request()["batch"] * 2},
+        {"batch": [{"id": "x", "arguments": {"backend": "remote"}}]},
+        {"execution_binding": {}},
+    ):
+        reply = app.chem_compute_call_tool({**request(), **overrides})
+        assert reply["handler_executed"] is False
+        assert reply["status"] == "error"
+
+
+def test_selection_distinguishes_missing_and_keeps_diagnostics():
+    app = load_chem_mcp_server()
+    args = request()
+    args.pop("batch")
+    args["fields"] = ["mesh", "not_present"]
+    reply = app.chem_compute_call_tool(args)
+    assert reply["result"]["mesh"] == [1, 1, 1]
+    assert reply["selection"]["missing"] == ["not_present"]
+    assert "content" not in reply["result"]
+    assert reply["result"]["status"] == "ok"
+    args.pop("fields")
+    assert app.chem_compute_call_tool(args)["result"]["content"]
+
+
+def test_selection_keeps_zero_and_nested_warnings_without_changing_payload():
+    load_chem_mcp_server()
+    select = load_mcp_module("mcp_router_call")._select_fields
+    raw = {"status": "ok", "warnings": ["review"], "large": [1, 2, 3],
+           "stats": {"warnings": ["partial"], "value": 0, "unit": "eV", "array": [1]}}
+    reply = {"result": raw, "status": "ok"}
+    select(reply, ["stats.value", "stats.missing"])
+    assert reply["result"]["stats"] == {"warnings": ["partial"], "value": 0, "unit": "eV"}
+    assert reply["result"]["warnings"] == ["review"]
+    assert reply["selection"]["missing"] == ["stats.missing"]
+    assert "array" in raw["stats"]
+    for payload in (dict(raw, job_id="44"), dict(raw, scheduler_accepted=True)):
+        response = {"status": "ok", "result": payload}
+        select(response, ["stats.value"])
+        assert response["result"] == payload
+
+
+def test_select_columns_preserves_identity_order_and_reports_missing_indices():
+    load_chem_mcp_server()
+    select = load_mcp_module("mcp_router_call")._select_fields
+    jobs = [{"job_id": "7", "state": "RUNNING", "data": {"steps": 0, "extra": [2]}},
+            {"job_id": "8", "state": "PENDING", "warnings": ["partial"]}]
+    reply = {"status": "ok", "result": {"jobs": jobs, "job_ids": ["7", "8"]}}
+    select(reply, ["jobs.state", "jobs.data.steps"])
+    assert reply["result"]["jobs"] == [
+        {"job_id": "7", "state": "RUNNING", "data": {"steps": 0}}, jobs[1]
+    ]
+    assert reply["selection"]["missing"] == ["jobs[1].data.steps"]
+    assert jobs[0]["data"]["extra"] == [2]
+    many = {"status": "ok", "result": {"jobs": [{"job_id": str(i)} for i in range(100)]}}
+    select(many, ["jobs.data.steps"])
+    assert len(many["selection"]["missing"]) == 32
+    assert many["selection"]["missing_count"] == 100
+
+
+def test_schema_failure_does_not_repeat_required_fields_or_echo_long_inputs():
+    schema = load_mcp_module("mcp_schemas")
+    spec = schema.object_schema(
+        {"a": {}, "b": {}, "c": {}, "mesh": {"type": "array"}}, required=["a", "b", "c"]
+    )
+    errors = schema.validate_mcp_arguments(spec, {"mesh": "large input" * 1000})
+    assert len(errors) == 4
+    assert errors.count("arguments.a is required") == 1
+    assert "arguments.mesh" in errors[-1] and "array" in errors[-1]
+    assert "large input" not in errors[-1]
+
+
+def test_text_fallback_is_compact_lossless_json_and_aliases_are_discoverable():
+    app = load_chem_mcp_server()
+    schema = load_mcp_module("mcp_schemas")
+    spec = app.build_tools("compute")["chem_compute_call_tool"]
+    sdk = schema.mcp_sdk_tool("compute", spec)
+    assert "chem.compute/compatibilityAliases" not in sdk.meta
+    assert schema.mcp_tool_discovery_row("compute", spec)["compatibility_aliases"]
+    payload = {"test": ["中文", 0, False, None, "a, b: c"]}
+    result = app.mcp_success_call_result(payload)
+    assert result.content[0].text == json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    assert result.structuredContent == payload

@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from functools import lru_cache
 from typing import Any
 
 import anyio
+from chem_compute_core.execution_mode import configured_execution_mode
 from chem_compute_ops.sqlite_durable_state_store import DurableStateIntegrityError
 from chem_mcp_shared import JsonDict, ToolSpec
 from mcp.server import InitializationOptions, NotificationOptions, Server
@@ -45,9 +47,14 @@ async def run_sdk_mcp_server(
     server_name = "chem-compute" if server == "compute" else f"chem-{server}-mcp"
     app = Server(server_name)
 
+    @lru_cache(maxsize=3)
+    def published_tools(mode: str) -> list[mcp_types.Tool]:
+        # The host binds the direct tools once per process. Their schemas depend on mode.
+        return [mcp_sdk_tool(server, tools[name]) for name in sorted(tools)]
+
     @app.list_tools()
     async def list_tools() -> list[mcp_types.Tool]:
-        return [mcp_sdk_tool(server, tools[name]) for name in sorted(tools)]
+        return published_tools(configured_execution_mode().value)
 
     @app.call_tool(validate_input=False)
     async def call_tool(

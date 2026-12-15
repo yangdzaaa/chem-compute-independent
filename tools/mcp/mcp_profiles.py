@@ -1,6 +1,26 @@
 """Internal MCP domains and discovery contracts."""
 from __future__ import annotations
 
+# Explicit local-only operations. Never infer read-only behavior from the name
+# or trust a caller-provided hint. Each item still uses the ordinary dispatcher.
+LOCAL_BATCH_TOOLS = {
+    "vasp": (
+        "vasp_kpoints_plan", "vasp_validate_input_set", "vasp_potcar_verify_order",
+        "vasp_parse_outcar_summary", "vasp_parse_oszicar", "vasp_parse_vasprun",
+    ),
+    "gaussian": (
+        "gaussian_parse_log_summary", "gaussian_parse_scan", "gaussian_audit_input",
+        "gaussian_audit_basis_ecp", "gaussian_audit_charge_multiplicity",
+        "gaussian_audit_route", "gaussian_audit_modredundant",
+    ),
+    "structure": (
+        "structure_check_clashes", "structure_check_connectivity", "structure_check_bond_lengths",
+    ),
+    "md-analysis": (
+        "md_analysis_energy_table", "md_analysis_rdf_from_distances", "md_analysis_diffusion_from_msd",
+    ),
+}
+
 SERVER_CHOICES = [
     "compute",
     "design-kb",
@@ -111,7 +131,7 @@ _DIRECT_SLURM_SUBMIT_TOOLS = frozenset(
 )
 
 
-MCP_DISCOVERY_DETAILS = ("summary", "full", "index")
+MCP_DISCOVERY_DETAILS = ("summary", "full", "index", "input")
 
 
 MCP_DISCOVERY_SUMMARY_MAX_ENUM_VALUES = 12

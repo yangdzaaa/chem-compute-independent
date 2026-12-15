@@ -9,6 +9,7 @@ from functools import lru_cache
 from threading import Lock
 from typing import Any
 
+import mcp_loader
 from chem_compute_core.execution_mode import (
     ExecutionMode,
     active_execution_mode,
@@ -75,15 +76,11 @@ def suggest_compute_server(server: str) -> str | None:
 
 
 def chem_compute_list_servers(arguments: JsonDict) -> JsonDict:
-    _ = arguments
     servers = compute_domain_servers()
-    server_metadata = {
-        server: {
-            "access": "chem_compute_internal_route",
-            "recommended_entrypoint": "chem-compute",
-            "separate_mcp_registration": False,
-        }
-        for server in servers
+    metadata = {
+        "access": "chem_compute_internal_route",
+        "recommended_entrypoint": "chem-compute",
+        "separate_mcp_registration": False,
     }
     return {
         "contract_version": "chem.mcp.router.v1",
@@ -93,7 +90,9 @@ def chem_compute_list_servers(arguments: JsonDict) -> JsonDict:
         "server_count": len(servers),
         "router_server": "chem-compute",
         "router_only": True,
-        "server_metadata": server_metadata,
+        **({"shared_metadata": metadata} if arguments.get("compact") is True else {
+            "server_metadata": {server: metadata.copy() for server in servers}
+        }),
         "boundary": (
             "register only chem-compute; these are internal engine/domain routes discovered and invoked "
             "through the same MCP session"
@@ -114,8 +113,24 @@ _MCP_DISCOVERY_CACHE_LOCK = Lock()
 
 
 @lru_cache(maxsize=64)
-def _mcp_discovery_catalog(server: str, catalog: Callable) -> dict:
+def _mcp_discovery_catalog(server: str, catalog: Callable, loader: Callable) -> dict:
+    # The catalog can delegate through a scoped loader. Never reuse its tools
+    # (or derived schemas) after that loader has been replaced.
     return catalog(server)
+
+
+def _clear_discovery_caches() -> None:
+    _mcp_discovery_view.cache_clear()
+    _mcp_discovery_catalog.cache_clear()
+
+
+def _canonical_group(
+    server: str, names: list[str], catalog: Callable, loader: Callable
+) -> tuple[str, ...]:
+    available = _mcp_discovery_catalog(server, catalog, loader)
+    return tuple(dict.fromkeys(
+        normalize_tool_call_name(server, name.strip(), available) for name in names
+    ))
 
 
 @lru_cache(maxsize=64)
@@ -126,8 +141,10 @@ def _mcp_discovery_view(
     requested_tool: str | tuple[str, ...] | None,
     detail: str,
     catalog: Callable,
+    loader: Callable,
+    query: str | None = None,
 ) -> _MCPDiscoveryView:
-    available_tools = _mcp_discovery_catalog(server, catalog)
+    available_tools = _mcp_discovery_catalog(server, catalog, loader)
     available_names = tuple(sorted(available_tools))
     selected_names = available_names
     canonical_tool = None
@@ -140,6 +157,14 @@ def _mcp_discovery_view(
         selected_names = tuple(
             name for name in selected_names if name in MCP_DISCOVERY_STAGE_TOOLS[stage]
         )
+    if query:
+        terms = query.casefold().split()
+
+        def matches(name: str) -> bool:
+            text = f"{name} {available_tools[name].description}".casefold()
+            return all(term in text for term in terms)
+
+        selected_names = tuple(filter(matches, selected_names))
     rows = [
         mcp_tool_discovery_row(server, available_tools[name], mode=mode, detail=detail)
         for name in selected_names
@@ -149,11 +174,76 @@ def _mcp_discovery_view(
     selection = json.dumps(
         [
             runtime_server_version(), server, mode.value, canonical_tool, stage, detail,
-            available_names,
+            available_names, *([query] if query else []),
         ]
     )
     schema_version = hashlib.sha256((selection + rows_json).encode()).hexdigest()
     return _MCPDiscoveryView(available_names, len(selected_names), rows_json, schema_version)
+
+
+def _selected_tools(
+    arguments: JsonDict, result: JsonDict, mode: ExecutionMode, catalog: Callable
+) -> JsonDict:
+    """Reuse named views, never enumerate unrelated servers or decode unchanged schemas."""
+    groups = arguments["selections"]
+    invalid = canonical_mcp_error(
+        code="invalid_tool_selection",
+        message="Use selections alone with 1-32 tool names grouped by distinct servers.",
+    )
+    if (
+        not isinstance(groups, dict) or not 1 <= len(groups) <= 32
+        or any(key in arguments for key in ("tool", "tools", "server", "stage", "query"))
+    ):
+        return dict(result, error=invalid)
+    requests = {}
+    count = 0
+    for raw_server, names in groups.items():
+        server = normalize_compute_server_name(raw_server)
+        if server not in SERVER_CHOICES:
+            return dict(result, error=canonical_mcp_error(
+                code="unknown_server", message="Unknown server in selections.",
+                details={"server": raw_server, "suggested_server": suggest_compute_server(server)},
+            ))
+        if (
+            server in requests or not isinstance(names, list) or not 1 <= len(names) <= 32 - count
+            or not all(isinstance(name, str) and name.strip() for name in names)
+        ):
+            return dict(result, error=invalid)
+        count += len(names)
+        requests[server] = names
+
+    views = {}
+    refresh = arguments.get("refresh") is True
+    with _MCP_DISCOVERY_CACHE_LOCK:
+        if refresh:
+            _clear_discovery_caches()
+        loader = mcp_loader.load_server_module
+        for server, names in requests.items():
+            canonical = _canonical_group(server, names, catalog, loader)
+            view = _mcp_discovery_view(server, mode, None, canonical, result["detail"], catalog, loader)
+            if view.schema_version is None:
+                from difflib import get_close_matches
+
+                missing = next(name for name in canonical if name not in view.available_names)
+                return dict(result, error=canonical_mcp_error(
+                    code="unknown_tool", message="Unknown tool in selections.",
+                    details={"server": server, "canonical_tool": missing,
+                             "suggestions": get_close_matches(missing, view.available_names, n=5)},
+                ))
+            views[server] = view
+
+    version = hashlib.sha256("".join(v.schema_version for v in views.values()).encode()).hexdigest()
+    unchanged = not refresh and arguments.get("if_schema_version") == version
+    rows = [] if unchanged else [
+        {**row, "server": server,
+         "call_with": "direct" if server == "compute" else "chem_compute_call_tool"}
+        for server, view in views.items() for row in json.loads(view.rows_json)
+    ]
+    return dict(
+        result, status="ok", server="multiple", requested_server=None,
+        available_tool_count=sum(len(v.available_names) for v in views.values()),
+        schema_version=version, not_modified=unchanged, tools=rows, tool_count=len(rows),
+    )
 
 
 def chem_compute_list_tools(arguments: JsonDict, *, catalog: Callable) -> JsonDict:
@@ -196,6 +286,17 @@ def chem_compute_list_tools(arguments: JsonDict, *, catalog: Callable) -> JsonDi
         )
         return result
     result.update(execution_mode=execution_mode.value, detail=detail)
+    if "selections" in arguments:
+        return _selected_tools(arguments, result, execution_mode, catalog)
+    query = arguments.get("query")
+    if "query" in arguments and (
+        not isinstance(query, str) or not query.strip() or len(query) > 128
+        or "tool" in arguments or "tools" in arguments
+    ):
+        return dict(result, error=canonical_mcp_error(
+            code="invalid_tool_selection",
+            message="Use a nonempty query of up to 128 characters without tool or tools.",
+        ))
     if stage is not None and stage not in MCP_DISCOVERY_STAGE_TOOLS:
         result["error"] = canonical_mcp_error(
             code="invalid_discovery_stage",
@@ -226,18 +327,13 @@ def chem_compute_list_tools(arguments: JsonDict, *, catalog: Callable) -> JsonDi
     refresh = arguments.get("refresh") is True
     with _MCP_DISCOVERY_CACHE_LOCK:
         if refresh:
-            _mcp_discovery_view.cache_clear()
-            _mcp_discovery_catalog.cache_clear()
+            _clear_discovery_caches()
+        loader = mcp_loader.load_server_module
         if requested_tool is not None:
             requested_tool = normalize_tool_call_name(
-                server, requested_tool, _mcp_discovery_catalog(server, catalog))
-        selection = requested_tool
-        if group:
-            available = _mcp_discovery_catalog(server, catalog)
-            selection = tuple(dict.fromkeys(
-                normalize_tool_call_name(server, name.strip(), available) for name in group
-            ))
-        view = _mcp_discovery_view(server, execution_mode, stage, selection, detail, catalog)
+                server, requested_tool, _mcp_discovery_catalog(server, catalog, loader))
+        selection = _canonical_group(server, group, catalog, loader) if group else requested_tool
+        view = _mcp_discovery_view(server, execution_mode, stage, selection, detail, catalog, loader, query)
     result["available_tool_count"] = len(view.available_names)
     if view.schema_version is None:
         result["error"] = canonical_mcp_error(
@@ -260,7 +356,9 @@ def chem_compute_list_tools(arguments: JsonDict, *, catalog: Callable) -> JsonDi
         not_modified=not_modified,
         call_with="direct" if server == "compute" else "chem_compute_call_tool",
     )
-    if stage is not None and view.tool_count == 0:
+    if query and view.tool_count == 0:
+        result["empty_reason"] = "query_matches_no_tools"
+    elif stage is not None and view.tool_count == 0:
         result["empty_reason"] = "stage_filter_matches_no_tools"
         result["next_call"] = {
             "tool": "chem_compute_list_tools",

@@ -20,7 +20,7 @@ from mcp_results import canonical_mcp_error as canonical_mcp_error
 from mcp_results import mcp_error_call_result as mcp_error_call_result
 from mcp_results import mcp_success_call_result as mcp_success_call_result
 from mcp_schemas import normalize_tool_call_name as normalize_tool_call_name
-from mcp_tool_registry import build_tools
+from mcp_tool_registry import build_tools, dispatch_tools
 from project_background import sdk_monitor_thread_binding
 
 from mcp import types as mcp_types
@@ -234,9 +234,20 @@ async def _handle_sdk_call_tool(
     binding_arguments: Mapping[str, object] = call_arguments
     nested_arguments: dict[str, object] | None = None
     if canonical_tool == "chem_compute_call_tool" and server == "compute":
+        if "batch" in call_arguments and execution_binding is not None:
+            return mcp_error_call_result({
+                "requested_tool": name, "canonical_tool": canonical_tool,
+                "compatibility_alias_used": name != canonical_tool, "handler_executed": False,
+                "call_status": "error", "result_status": "failed", "payload": None,
+                "error": canonical_mcp_error(
+                    code="invalid_local_batch", message="Local batches cannot bind execution attempts."
+                ),
+            })
         nested_server = normalize_compute_server_name(call_arguments.get("server"))
         nested_name = str(call_arguments.get("tool") or "").strip()
-        nested_tools = build_tools(nested_server) if nested_server in SERVER_CHOICES else {}
+        nested_tools = (
+            dispatch_tools(nested_server, build_tools) if nested_server in SERVER_CHOICES else {}
+        )
         binding_tool = normalize_tool_call_name(nested_server, nested_name, nested_tools)
         raw_nested_arguments = call_arguments.get("arguments")
         if isinstance(raw_nested_arguments, dict):

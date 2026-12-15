@@ -185,11 +185,8 @@ def router_discovery_tools(_handlers) -> list[ToolSpec]:
     return [
         ToolSpec(
             name="chem_compute_list_servers",
-            description=(
-                "List all Chem Compute MCP domain servers available through the lightweight "
-                "compute router."
-            ),
-            input_schema=object_schema({}),
+            description="List Chem Compute routes. Use compact=true to share identical metadata.",
+            input_schema=object_schema({"compact": {"type": "boolean"}}),
             handler=_handlers['chem_compute_list_servers'],
         ),
         ToolSpec(
@@ -212,20 +209,28 @@ def router_discovery_tools(_handlers) -> list[ToolSpec]:
         ToolSpec(
             name="chem_compute_list_tools",
             description=(
-                "Discover a workflow stage or one named tool on a Chem Compute server. "
-                "Use server=chem-compute for directly exposed project tools. For engine tools, "
-                "use the engine server name and the stage to get a compact index, then request "
-                "detail=full for a chosen tool. Reuse its schema during the workflow."
+                "Use server with optional query or stage to find tools. Use selections for exact "
+                "input schemas across servers in one call. Project tools use server=chem-compute. "
+                "Reuse schemas during the workflow."
             ),
             input_schema=object_schema(
                 {
                     "server": {"type": "string"},
+                    "query": {
+                        "type": "string", "minLength": 1, "maxLength": 128,
+                        "description": "Match all words in tool name and description. Omit tool and tools.",
+                    },
+                    "selections": {
+                        "type": "object", "minProperties": 1, "maxProperties": 32,
+                        "additionalProperties": {
+                            "type": "array", "minItems": 1, "maxItems": 32, "uniqueItems": True,
+                            "items": {"type": "string", "minLength": 1},
+                        },
+                        "description": "Map server names to lists of tools (32 total). Replaces server, tool, tools, query and stage. Defaults to input.",
+                    },
                     "tool": {
                         "type": "string",
-                        "description": (
-                            "Optional canonical tool name. Supplying it limits discovery to "
-                            "one tool. Use tools instead for a group."
-                        ),
+                        "description": "One canonical tool name. Defaults to full.",
                     },
                     "tools": {
                         "type": "array", "minItems": 1, "maxItems": 32, "uniqueItems": True,
@@ -236,9 +241,8 @@ def router_discovery_tools(_handlers) -> list[ToolSpec]:
                         "type": "string",
                         "enum": list(MCP_DISCOVERY_DETAILS),
                         "description": (
-                            "Use index for tool names and short descriptions (the stage default), "
-                            "summary for field names, or full for schemas. The default is index; "
-                            "selecting tool or tools defaults to full schemas."
+                            "index lists tools, summary lists fields, input returns complete inputSchema, "
+                            "full adds outputs, examples and aliases."
                         ),
                     },
                     "stage": {"type": "string", "enum": list(MCP_DISCOVERY_STAGE_TOOLS)},
@@ -257,7 +261,6 @@ def router_discovery_tools(_handlers) -> list[ToolSpec]:
                         "default": ExecutionMode.ASSIST.value,
                     },
                 },
-                required=["server"],
             ),
             handler=_handlers['chem_compute_list_tools'],
             output_schema=mcp_discovery_output_schema(),
@@ -294,6 +297,19 @@ def router_discovery_tools(_handlers) -> list[ToolSpec]:
                     "server": {"type": "string"},
                     "tool": {"type": "string"},
                     "arguments": {"type": "object"},
+                    "fields": {
+                        "type": "array", "minItems": 1, "maxItems": 32, "uniqueItems": True,
+                        "items": {"type": "string", "pattern": r"^[\w-]+(?:\.[\w-]+){0,7}$", "maxLength": 256},
+                        "description": "Select result paths or columns, e.g. mesh or jobs.JobState. Check selection.missing. Failure receipts may be returned in full.",
+                    },
+                    "batch": {
+                        "type": "array", "minItems": 1, "maxItems": 100,
+                        "items": object_schema({
+                            "id": {"type": "string", "minLength": 1, "maxLength": 128},
+                            "arguments": {"type": "object"},
+                        }, required=["id", "arguments"]),
+                        "description": "For local_batch=true in named discovery. One tool, unique IDs, per-item arguments override shared arguments. No remote actions or writes.",
+                    },
                     "execution_mode": {
                         "type": "string",
                         "enum": [item.value for item in ExecutionMode],
@@ -818,7 +834,10 @@ def project_action_tools(_handlers, native_output_definitions, native_output_sch
                         "description": "One engine per batch. VASP directories or Gaussian logs inside project_root. Preview by default. execute=true parses and records each independently. Use view=results via project_tasks to read the saved results.",
                     },
                     "engine": {"type": "string", "enum": ["md", "gaussian", "orca", "vasp"]},
-                    "receipt_detail": {"type": "string", "enum": ["summary", "full"]},
+                    "receipt_detail": {
+                        "type": "string", "enum": ["summary", "full"],
+                        "description": "Use summary for saved metrics, warnings and a full-details reference.",
+                    },
                     **{key: {"type": "string", "minLength": 1, "maxLength": 128}
                        for key in ("objective_ref", "research_question_ref", "branch_ref")},
                     "workdir": {"type": "string"},

@@ -29,15 +29,147 @@ from mcp_discovery import normalize_compute_server_name as normalize_compute_ser
 from mcp_discovery import raw_compute_server_name as raw_compute_server_name
 from mcp_discovery import suggest_compute_server as suggest_compute_server
 from mcp_invocation import invoke_mcp_tool as invoke_mcp_tool
+from mcp_profiles import LOCAL_BATCH_TOOLS
 from mcp_results import canonical_mcp_error as canonical_mcp_error
 from mcp_results import mcp_invocation_envelope as mcp_invocation_envelope
 from mcp_schemas import normalize_tool_call_name as normalize_tool_call_name
-from mcp_tool_registry import build_tools
+from mcp_tool_registry import build_tools, dispatch_tools
+
+
+def _select_fields(response: JsonDict, fields: list[str]) -> None:
+    result = response.get("result")
+    job_read = response.get("canonical_tool") in {"remote_job_detail", "remote_slurm_queue"}
+    if response["status"] != "ok" and not (job_read and response["status"] == "partial"):
+        return
+    if not isinstance(result, dict):
+        return
+    # Preserve complete failure receipts and the identity of any external operation.
+    if any(result.get(k) for k in (
+        "job_id", "submission_attempted", "submission_performed", "execution_performed",
+        "mutating_side_effects_executed", "scheduler_request_sent", "files_written", "process_started",
+        "recording_error", "__mcp_content__", "scheduler_accepted", "retry_permitted", "lease_id",
+    )):
+        return
+    keep = {
+        "status", "blockers", "problems", "warnings", "scientific_warnings", "errors", "error",
+        "gate", "checks", "can_promote_to_success", "scientific_qualification_passed", "unit",
+        "scientific_qualification_status", "units", "source", "completeness", "truncated",
+        "details_path", "details_sha256", "limitations", "missing_evidence", "failure_class",
+        "observed_at", "quality_status", "uncertainty", "convergence", "identity",
+        "job_id", "JobId", "task_id", "candidate_id", "id", "job_ids", "missing_job_ids",
+        "workdir_mismatch_job_ids", "accounting_unavailable", "parse_failures", "issues",
+        "fatal_markers", "warning_classes", "failure_reason", "stage_response", "retry_permitted",
+    }
+    if response["status"] == "partial":
+        keep.update({"failed_by_job", "execution"})
+    missing = []
+    missing_count = 0
+    tree = {}
+    for path in fields:
+        branch = tree
+        for part in path.split("."):
+            branch = branch.setdefault(part, {})
+        branch[None] = True
+
+    def unavailable(branch, prefix):
+        nonlocal missing_count
+        if None in branch:
+            missing_count += 1
+            if len(missing) < 32:
+                missing.append(prefix)
+            return
+        for name, nested in branch.items():
+            unavailable(nested, f"{prefix}.{name}")
+
+    def project(value, branch, prefix):
+        if None in branch:
+            return value
+        if isinstance(value, (list, tuple)):
+            return [project(item, branch, f"{prefix}[{idx}]") for idx, item in enumerate(value)]
+        if not isinstance(value, dict):
+            unavailable(branch, prefix)
+            return None
+        row = {k: v for k, v in value.items() if k in keep}
+        for name, nested in branch.items():
+            path = f"{prefix}.{name}" if prefix else name
+            if name not in value:
+                unavailable(nested, path)
+            elif name not in keep:
+                row[name] = project(value[name], nested, path)
+        return row
+
+    response["result"] = project(result, tree, "")
+    response["selection"] = {"fields": fields, "missing": missing}
+    if missing_count > len(missing):
+        response["selection"]["missing_count"] = missing_count
+
+
+def _local_batch(arguments: JsonDict) -> JsonDict:
+    tool = arguments["tool"]
+    server = normalize_compute_server_name(arguments["server"])
+    mode = normalize_execution_mode(
+        arguments.get("execution_mode"), default=active_execution_mode() or configured_execution_mode()
+    )
+    common = arguments.get("arguments") or {}
+    items = arguments["batch"]
+    valid = (
+        tool in LOCAL_BATCH_TOOLS.get(server, ())
+        and "execution_binding" not in arguments
+        and isinstance(items, list) and 1 <= len(items) <= 100
+        and all(isinstance(i, dict) and isinstance(i.get("id"), str) and i["id"].strip()
+                and isinstance(i.get("arguments"), dict) for i in items)
+        and len({i["id"] for i in items}) == len(items)
+    )
+    calls = [{**common, **i["arguments"]} for i in items] if valid else []
+    if not calls or any(
+        a.get("backend", "local") != "local" or a.get("execute")
+        or any(k in a for k in ("target", "remote_root", "execution_binding", "decision_context"))
+        for a in calls
+    ):
+        return mcp_invocation_envelope({
+            "requested_tool": tool, "canonical_tool": None, "compatibility_alias_used": False,
+            "handler_executed": False, "call_status": "error", "result_status": "failed",
+            "error": canonical_mcp_error(
+                code="invalid_local_batch",
+                message="Use unique IDs and local read arguments for a supported tool.",
+                details={"supported_tools": list(LOCAL_BATCH_TOOLS.get(server, ()))},
+            ),
+        }, server=server, requested_server=arguments["server"], execution_mode=mode.value)
+    rows = []
+    unsuccessful = []
+    base = {k: v for k, v in arguments.items() if k not in {"batch", "fields"}}
+    base["execution_mode"] = mode.value
+    for item, kwargs in zip(items, calls, strict=True):
+        reply = _dispatch_domain_call(dict(base, arguments=kwargs))
+        if arguments.get("fields"):
+            _select_fields(reply, arguments["fields"])
+        row = {k: reply[k] for k in ("status", "handler_executed", "run_id", "result")}
+        if reply["status"] != "ok" or reply["result_status"] != "ok":
+            unsuccessful.append(item["id"])
+            row.update(error=reply["error"], result_status=reply["result_status"])
+        if reply.get("selection", {}).get("missing"):
+            row["missing_fields"] = reply["selection"]["missing"]
+            if "missing_count" in reply["selection"]:
+                row["missing_count"] = reply["selection"]["missing_count"]
+        rows.append(dict(row, id=item["id"]))
+    status = "ok" if not unsuccessful else "failed" if len(unsuccessful) == len(rows) else "partial"
+    return mcp_invocation_envelope({
+        "requested_tool": tool, "canonical_tool": tool, "compatibility_alias_used": False,
+        "handler_executed": any(r["handler_executed"] for r in rows),
+        "call_status": "ok", "result_status": status, "error": None,
+        "payload": {"status": status, "items": rows, "unsuccessful_ids": unsuccessful,
+                    "fields": arguments.get("fields"), "can_promote_to_success": False},
+    }, server=server, requested_server=arguments["server"], execution_mode=mode.value)
 
 
 def chem_compute_call_tool(arguments: JsonDict) -> JsonDict:
     started = monotonic()
-    response = _dispatch_domain_call(arguments)
+    if "batch" in arguments:
+        response = _local_batch(arguments)
+    else:
+        response = _dispatch_domain_call(arguments)
+        if arguments.get("fields"):
+            _select_fields(response, arguments["fields"])
     response["router_elapsed_s"] = monotonic() - started
     return response
 
@@ -48,7 +180,7 @@ def _dispatch_domain_call(arguments: JsonDict) -> JsonDict:
     raw_tool = str(arguments.get("tool") or "").strip()
     try:
         execution_mode = normalize_execution_mode(
-            arguments.get("execution_mode"), default=configured_execution_mode()
+            arguments.get("execution_mode"), default=active_execution_mode() or configured_execution_mode()
         )
     except ValueError as exc:
         outcome = {
@@ -97,7 +229,7 @@ def _dispatch_domain_call(arguments: JsonDict) -> JsonDict:
             server_alias_used=raw_server if raw_server and raw_server != server else None,
             execution_mode=execution_mode.value,
         )
-    tools = build_tools(server)
+    tools = dispatch_tools(server, build_tools)
     effective_decision_context = arguments.get("decision_context")
     if effective_decision_context is None:
         effective_decision_context = active_decision_context()

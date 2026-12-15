@@ -15,6 +15,7 @@ from chem_compute_core.execution_mode import (
 from chem_mcp_shared import JsonDict, ToolSpec
 from execution_authority import DECISION_CONTEXT_FIELDS, execution_authority_required
 from mcp_profiles import _DIRECT_SLURM_SUBMIT_TOOLS as _DIRECT_SLURM_SUBMIT_TOOLS
+from mcp_profiles import LOCAL_BATCH_TOOLS
 from mcp_profiles import MCP_DISCOVERY_DETAILS as MCP_DISCOVERY_DETAILS
 from mcp_profiles import MCP_DISCOVERY_STAGE_TOOLS as MCP_DISCOVERY_STAGE_TOOLS
 from mcp_profiles import (
@@ -342,6 +343,8 @@ def _mcp_discovery_schema_summary(schema: object, *, depth: int = 0) -> JsonDict
 def _mcp_discovery_detail(arguments: JsonDict) -> str:
     raw_detail = arguments.get("detail")
     if raw_detail is None or str(raw_detail).strip() == "":
+        if "selections" in arguments:
+            return "input"
         return "full" if arguments.get("tool") or arguments.get("tools") else "index"
     detail = str(raw_detail).strip().lower()
     if detail not in MCP_DISCOVERY_DETAILS:
@@ -351,7 +354,7 @@ def _mcp_discovery_detail(arguments: JsonDict) -> str:
 
 
 def mcp_sdk_tool(server: str, tool: ToolSpec) -> mcp_types.Tool:
-    aliases = mcp_tool_compatibility_aliases(server, tool.name)
+    # Deprecated aliases are still accepted and listed in named full discovery.
     input_schema = mcp_tool_input_schema(server, tool, mode=configured_execution_mode())
     annotations = (
         mcp_types.ToolAnnotations.model_validate(tool.annotations)
@@ -367,8 +370,6 @@ def mcp_sdk_tool(server: str, tool: ToolSpec) -> mcp_types.Tool:
         _meta={
             "chem.compute/contractVersion": "chem.mcp.discovery.v1",
             "chem.compute/canonicalName": tool.name,
-            "chem.compute/compatibilityAliases": aliases,
-            "chem.compute/aliasStatus": "deprecated",
         },
         examples=mcp_tool_examples(tool),
         defaults=json_schema_defaults(input_schema),
@@ -382,6 +383,7 @@ def mcp_tool_discovery_row(
     mode: ExecutionMode | str | None = None,
     detail: str = "full",
 ) -> JsonDict:
+    batch = {"local_batch": True} if tool.name in LOCAL_BATCH_TOOLS.get(server, ()) else {}
     if detail in {"index", "summary"}:
         description = tool.description
         if len(description) > 160:
@@ -391,6 +393,8 @@ def mcp_tool_discovery_row(
     input_schema = mcp_tool_input_schema(
         server, tool, mode=configured_execution_mode() if mode is None else mode
     )
+    if detail == "input":
+        return {"name": tool.name, "inputSchema": input_schema, **batch}
     if detail == "summary":
         return {
             "name": tool.name,
@@ -402,6 +406,7 @@ def mcp_tool_discovery_row(
     return {
         "name": tool.name,
         "canonical_name": tool.name,
+        **batch,
         "description": tool.description,
         "schema_detail": "full",
         "inputSchema": input_schema,
@@ -421,6 +426,7 @@ def mcp_expected_fields(schema: JsonDict) -> list[str]:
 def validate_mcp_arguments(schema: JsonDict, value: Any, *, path: str = "arguments") -> list[str]:
     validator = jsonschema.Draft202012Validator(schema)
     formatted: list[str] = []
+    reported_required = set()
     for error in sorted(
         validator.iter_errors(value),
         key=lambda item: tuple(str(part) for part in item.absolute_path),
@@ -429,6 +435,11 @@ def validate_mcp_arguments(schema: JsonDict, value: Any, *, path: str = "argumen
         for part in error.absolute_path:
             location += f"[{part}]" if isinstance(part, int) else f".{part}"
         if error.validator == "required" and isinstance(error.instance, dict):
+            # jsonschema reports one error per absent field for this same rule.
+            rule = (location, tuple(error.validator_value))
+            if rule in reported_required:
+                continue
+            reported_required.add(rule)
             for field in error.validator_value:
                 if field not in error.instance:
                     formatted.append(f"{location}.{field} is required")
@@ -438,8 +449,14 @@ def validate_mcp_arguments(schema: JsonDict, value: Any, *, path: str = "argumen
             for field in sorted(set(error.instance) - set(properties)):
                 formatted.append(f"{location}.{field} is not allowed")
             continue
-        formatted.append(f"{location}: {error.message}")
-    return formatted
+        message = error.message
+        if len(message) > 512:
+            expected = str(error.validator_value)
+            message = f"failed {error.validator} validation (input omitted)"
+            if len(expected) <= 160:
+                message += f", expected {expected}"
+        formatted.append(f"{location}: {message}")
+    return list(dict.fromkeys(formatted))
 
 
 def mcp_invocation_output_schema() -> JsonDict:
@@ -482,6 +499,7 @@ def mcp_invocation_output_schema() -> JsonDict:
             },
             "contract_version": {"type": "string", "const": "chem.mcp.invocation.v1"},
             "router_elapsed_s": {"type": "number", "minimum": 0, "description": "In-process dispatch including handler; excludes client transport."},
+            "selection": {"type": "object"},
             "status": {
                 "type": "string",
                 "enum": ["ok", "partial", "blocked", "failed", "error"],

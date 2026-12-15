@@ -1,9 +1,22 @@
 """Resolve each existing tool catalog on demand, without importing the startup host."""
 from __future__ import annotations
 
+from collections.abc import Callable
+
+import mcp_loader
 from chem_mcp_shared import ToolSpec
 from mcp_loader import load_server_module_tools
 from mcp_profiles import SERVER_MODULES
+
+
+def dispatch_tools(
+    server: str, catalog: Callable[[str], dict[str, ToolSpec]]
+) -> dict[str, ToolSpec]:
+    """Share discovery's raw catalog and refresh boundary, never a call or decision."""
+    from mcp_discovery import _MCP_DISCOVERY_CACHE_LOCK, _mcp_discovery_catalog
+
+    with _MCP_DISCOVERY_CACHE_LOCK:
+        return _mcp_discovery_catalog(server, catalog, mcp_loader.load_server_module)
 
 
 def build_tools(server: str) -> dict[str, ToolSpec]:

@@ -6,7 +6,7 @@ from mcp_operation_values import optional_string as optional_string
 from mcp_project_context import (
     _LIFECYCLE_PROTECTED_CONTEXT_FIELDS as _LIFECYCLE_PROTECTED_CONTEXT_FIELDS,
 )
-from mcp_tool_registry import build_tools
+from mcp_tool_registry import build_tools, dispatch_tools
 
 
 def lifecycle_target_tool(server: str, tool: str, arguments: JsonDict) -> JsonDict:
@@ -238,7 +238,7 @@ def lifecycle_filtered_target_arguments(
     nested_key: str | None = None,
     forced: JsonDict | None = None,
 ) -> JsonDict:
-    spec = build_tools(server).get(tool)
+    spec = dispatch_tools(server, build_tools).get(tool)
     if spec is None:
         return {}
     properties = spec.input_schema.get("properties") or {}
@@ -266,7 +266,7 @@ def lifecycle_filtered_target_arguments(
 
 
 def lifecycle_required_fields_missing(*, server: str, tool: str, arguments: JsonDict) -> list[str]:
-    spec = build_tools(server).get(tool)
+    spec = dispatch_tools(server, build_tools).get(tool)
     if spec is None:
         return ["target_tool_not_registered"]
     return [

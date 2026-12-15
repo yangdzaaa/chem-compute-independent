@@ -109,7 +109,7 @@ def mcp_error_call_result(outcome: JsonDict) -> mcp_types.CallToolResult:
         content=[
             mcp_types.TextContent(
                 type="text",
-                text=json.dumps(payload, ensure_ascii=False, sort_keys=True),
+                text=json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
             )
         ],
         structuredContent=payload,
@@ -367,7 +367,7 @@ def mcp_success_call_result(
     content: list[mcp_types.TextContent | mcp_types.ImageContent] = [
         mcp_types.TextContent(
             type="text",
-            text=json.dumps(structured_content, ensure_ascii=False, sort_keys=True),
+            text=json.dumps(structured_content, ensure_ascii=False, separators=(",", ":")),
         )
     ]
     for item in rich_content:
