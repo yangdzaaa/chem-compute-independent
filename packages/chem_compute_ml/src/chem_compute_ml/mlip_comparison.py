@@ -229,7 +229,7 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
         "status": "ok"
         if comparisons and not unassigned_rows and not issues
         else "partial"
-        if comparisons
+        if comparisons or any(d["force_comparison"] == "raw" for d in diagnostics)
         else "blocked",
         "comparison_group_count": len(comparisons),
         "comparisons": comparisons,
@@ -295,8 +295,11 @@ def _agreement(rows, arguments):
         "force_comparison": "requires_same_ordered_geometry_and_constraints",
     }
     if not (
-        consistent("geometry_sha256")
+        rows[0].get("geometry_sha256")
+        and rows[0].get("constraints_sha256")
+        and consistent("geometry_sha256")
         and consistent("constraints_sha256")
+        and all(r.get("force_basis", "raw") == "raw" for r in rows)
         and all(r.get("forces_ev_per_angstrom") for r in rows)
     ):
         return data
@@ -304,10 +307,39 @@ def _agreement(rows, arguments):
     if f.ndim != 3 or f.shape[2] != 3 or not np.isfinite(f).all():
         raise ValueError("expected_aligned_finite_atomic_vectors")
     data.update(force_comparison="raw", force_std_eV_A=f.std(axis=0, ddof=1).tolist())
+    # Individual directions can agree while cancellation reverses the net force.
+    surface = [r.get("adsorption") or {} for r in rows]
+    normals = [s.get("normal") for s in surface]
+    groups = [s.get("policy", {}).get("adsorbate_indices") for s in surface]
+    indices = groups[0]
+    floor = arguments.get("force_floor_eV_A", 0)
+    if (
+        indices
+        and normals[0]
+        and all(g == indices for g in groups)
+        and all(n == normals[0] for n in normals)
+    ):
+        normal = np.asarray(normals[0], dtype=float)
+        if (
+            normal.shape != (3,)
+            or not np.isfinite(normal).all()
+            or not np.linalg.norm(normal)
+            or any(type(i) is not int or not 0 <= i < f.shape[1] for i in indices)
+            or len(set(indices)) != len(indices)
+        ):
+            raise ValueError("invalid_adsorption_force_projection")
+        projected = f[:, indices].sum(axis=1) @ (normal / np.linalg.norm(normal))
+        signs = np.sign(projected[np.abs(projected) > floor])
+        data.update(net_normal_eV_A=projected.tolist(), net_normal_excluded=len(rows) - len(signs))
+        if len(set(signs)) > 1:
+            flags["net_normal_sign"] = False
+            data["advice"] = "retain_alternatives_for_dft"
+        else:
+            flags["net_normal_sign"] = True if len(signs) == len(rows) else None
     pairs = []
     for i, j in combinations(range(len(rows)), 2):
         norms = np.linalg.norm(f[[i, j]], axis=2)
-        valid = (norms > arguments.get("force_floor_eV_A", 0)).all(axis=0)
+        valid = (norms > floor).all(axis=0)
         dots = np.sum(f[i, valid] * f[j, valid], axis=1)
         pairs.append(
             {

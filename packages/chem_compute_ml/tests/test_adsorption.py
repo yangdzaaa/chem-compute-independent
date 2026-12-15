@@ -136,6 +136,37 @@ def test_model_disagreement():
     )
 
 
+def test_single_frame_model_comparison_keeps_opposing_net_normal():
+    from chem_compute_ml.mlip_comparison import mlip_compare_model_agreement
+
+    rows = [
+        dict(
+            comparison_group="Cu",
+            model=m,
+            candidate_id="one",
+            status="ok",
+            geometry_sha256="same",
+            constraints_sha256="same",
+            energy_ev=0,
+            forces_ev_per_angstrom=[[0, 0, 1], [0, 0, z]],
+            adsorption={"normal": [0, 0, 1], "policy": {"adsorbate_indices": [0, 1]}},
+        )
+        for m, z in [("A", -0.5), ("B", -1.5), ("C", -1.000001)]
+    ]
+    result = mlip_compare_model_agreement({"result_rows": rows, "force_floor_eV_A": 1e-5})
+    assert result["status"] == "partial" and not result["comparisons"]
+    d = result["physical_agreement"][0]
+    assert d["direction"][0]["mean_cosine"] == 1
+    assert d["net_normal_eV_A"] == pytest.approx([0.5, -0.5, -1e-6])
+    assert d["agreement"]["net_normal_sign"] is False and d["net_normal_excluded"] == 1
+    assert d["advice"] == "retain_alternatives_for_dft"
+    rows[0]["adsorption"]["normal"] = [0, 0, -1]
+    assert (
+        "net_normal_eV_A"
+        not in mlip_compare_model_agreement({"result_rows": rows})["physical_agreement"][0]
+    )
+
+
 def test_incompatible_material(monkeypatch):
     from chem_compute_ml import local_catalog
 
