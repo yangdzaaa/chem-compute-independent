@@ -40,6 +40,51 @@ def test_followup_preserves_spin_and_path():
     assert preview(run, dict(target="dos", mesh=[4, 4, 1], nedos=500))["inputs"] is None
 
 
+def test_fixed_density_needs_matching_scf(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    import numpy as np
+    from pymatgen.core import Lattice, Structure
+
+    from chem_compute_vasp import electronic_bands as bands
+
+    params = dict(
+        ICHARG=11,
+        NSW=0,
+        ISPIN=1,
+        NBANDS=2,
+        LSORBIT=False,
+        LNONCOLLINEAR=False,
+        GGA="PE",
+        ENMAX=400,
+        LDAU=False,
+        NELECT=2,
+        LHFCALC=False,
+        LMETAGGA=False,
+    )
+    run = SimpleNamespace(
+        parameters=params,
+        efermi=7,
+        actual_kpoints=[[0, 0, 0], [0.5, 0, 0]],
+        actual_kpoints_weights=[0.5, 0.5],
+        eigenvalues={1: np.array([[[1.0, 1], [3, 0]], [[0, 1], [4, 0]]])},
+        converged_electronic=True,
+        converged_ionic=True,
+        vasp_version="6.2.1",
+        potcar_symbols=["PAW_PBE Fe"],
+        final_structure=Structure(Lattice.cubic(3), ["Fe"], [[0, 0, 0]]),
+    )
+    scf = SimpleNamespace(**{**vars(run), "parameters": dict(params, ICHARG=2), "efermi": 2})
+    monkeypatch.setattr(bands, "read_band_run", lambda path: scf if path.name == "scf.xml" else run)
+    path = tmp_path / "bands.xml"
+    assert bands.bands(path, {})["edges"]["type"] == "unknown"
+    item = {"scf": {"path": str(tmp_path / "scf.xml")}}
+    assert bands.bands(path, item)["edges"]["gap_ev"] == 2
+    scf.parameters["ENMAX"] = 500
+    with pytest.raises(ValueError, match="scf_method"):
+        bands.bands(path, item)
+
+
 def test_spectroscopy_batch(tmp_path):
     import hashlib
 
