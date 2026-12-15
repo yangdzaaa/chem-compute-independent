@@ -215,7 +215,7 @@ def test_preview_remains_read_only_even_with_conflicting_files(inputs):
 
 
 @pytest.mark.parametrize("mode", ["assist", "reproducible"])
-def test_daily_router_allows_identical_retry_without_research_authority(inputs, monkeypatch, mode):
+def test_project_router_allows_identical_retry_without_research_authority(inputs, monkeypatch, mode):
     from _mcp_router_helpers import load_chem_mcp_server
 
     server = load_chem_mcp_server()
@@ -328,7 +328,7 @@ def test_linked_source_is_rejected_before_any_write(inputs, source_name):
 
 
 @pytest.mark.parametrize("mode", ["assist", "reproducible"])
-def test_daily_router_rejects_workdir_alias_even_within_project(inputs, mode):
+def test_project_router_rejects_workdir_alias_even_within_project(inputs, mode):
     from _mcp_router_helpers import load_chem_mcp_server
 
     actual = Path(inputs["project_root"]) / "actual"

@@ -10,7 +10,7 @@ TOOLS_MCP = Path(__file__).resolve().parents[3] / "tools" / "mcp"
 if str(TOOLS_MCP) not in sys.path:
     sys.path.insert(0, str(TOOLS_MCP))
 
-from daily_execution import record_daily_execution  # noqa: E402
+from chem_compute_ops.job_execution import record_job_execution  # noqa: E402
 from servers.authorization import AuthorizationTicketRootPolicyError  # noqa: E402
 
 
@@ -21,14 +21,14 @@ def _arguments(project_root: Path, evidence_root: Path) -> dict[str, str]:
     }
 
 
-def test_daily_execution_receipt_is_external_and_redacted(tmp_path, monkeypatch) -> None:
+def test_job_execution_receipt_is_external_and_redacted(tmp_path, monkeypatch) -> None:
     project_root = tmp_path / "project"
     evidence_root = tmp_path / "evidence"
     project_root.mkdir()
     evidence_root.mkdir()
     monkeypatch.setenv("CHEM_COMPUTE_EXECUTION_MODE", "assist")
 
-    result = record_daily_execution(
+    result = record_job_execution(
         _arguments(project_root, evidence_root),
         run_id="md-gromacs-run-1",
         command="md_engine_gromacs_run",
@@ -58,12 +58,12 @@ def test_daily_execution_receipt_is_external_and_redacted(tmp_path, monkeypatch)
     assert "sbatch" not in serialized
 
 
-def test_daily_execution_requires_external_evidence_root(tmp_path, monkeypatch) -> None:
+def test_job_execution_requires_external_evidence_root(tmp_path, monkeypatch) -> None:
     project_root = tmp_path / "project"
     project_root.mkdir()
     monkeypatch.delenv("CHEM_COMPUTE_EVIDENCE_ROOT", raising=False)
     with pytest.raises(AuthorizationTicketRootPolicyError, match="evidence_root_not_configured"):
-        record_daily_execution(
+        record_job_execution(
             {"project_root": str(project_root)},
             run_id="run-1",
             command="md_engine_gromacs_run",
@@ -75,12 +75,12 @@ def test_daily_execution_requires_external_evidence_root(tmp_path, monkeypatch) 
 @pytest.mark.parametrize(
     ("field", "value", "error"),
     [
-        ("run_id", "../escape", "daily_execution_run_id_invalid"),
-        ("target", "cluster/a", "daily_execution_target_invalid"),
-        ("job_id", "job-1", "daily_execution_job_id_invalid"),
+        ("run_id", "../escape", "job_execution_run_id_invalid"),
+        ("target", "cluster/a", "job_execution_target_invalid"),
+        ("job_id", "job-1", "job_execution_job_id_invalid"),
     ],
 )
-def test_daily_execution_rejects_unsafe_identifiers(
+def test_job_execution_rejects_unsafe_identifiers(
     tmp_path, monkeypatch, field, value, error
 ) -> None:
     project_root = tmp_path / "project"
@@ -97,13 +97,13 @@ def test_daily_execution_rejects_unsafe_identifiers(
     }
     values[field] = value
     with pytest.raises(ValueError, match=error):
-        record_daily_execution(
+        record_job_execution(
             _arguments(project_root, evidence_root),
             **values,
         )
 
 
-def test_daily_execution_rejects_symlinked_evidence_root(tmp_path, monkeypatch) -> None:
+def test_job_execution_rejects_symlinked_evidence_root(tmp_path, monkeypatch) -> None:
     project_root = tmp_path / "project"
     evidence_root = tmp_path / "evidence"
     evidence_link = tmp_path / "evidence-link"
@@ -119,7 +119,7 @@ def test_daily_execution_rejects_symlinked_evidence_root(tmp_path, monkeypatch) 
         AuthorizationTicketRootPolicyError,
         match="evidence_root_reparse_forbidden",
     ):
-        record_daily_execution(
+        record_job_execution(
             _arguments(project_root, evidence_link),
             run_id="run-1",
             command="md_engine_gromacs_run",

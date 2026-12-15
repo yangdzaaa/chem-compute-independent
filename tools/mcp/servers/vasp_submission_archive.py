@@ -112,7 +112,7 @@ def tools():
             name="vasp_submission_archive",
             description=(
                 "Archive one original signed VASP submission output and provenance into an "
-                "immutable local ArtifactStore, or inspect its latest durable progress. Daily "
+                "immutable local ArtifactStore, or inspect its latest durable progress. Project "
                 "assist/reproducible only, preview by default. Requires the original saved "
                 "collection plan, pinned source/collection and byte budgets. New writes use "
                 "independent current local/archive project authority and the explicit external "
@@ -307,7 +307,7 @@ def vasp_submission_archive(arguments):
 
     try:
         if mode not in {ExecutionMode.ASSIST, ExecutionMode.REPRODUCIBLE}:
-            raise ValueError("original submission archive requires daily execution mode")
+            raise ValueError("original submission archive requires project execution mode")
         request = SubmissionArchiveRequest.model_validate(arguments)
         if not request.execute or request.dry_run:
             return result(status="planned")

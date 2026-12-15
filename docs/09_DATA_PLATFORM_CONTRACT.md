@@ -12,4 +12,4 @@
 - 机器连接和项目配置分开管理。迁移先规划，再复制或重建、核验、切换。回退配置时保留源数据。
 - [Compose 示例](../deploy/README.md)还包含 PostgreSQL 和 NATS。部署示例与当前项目实际选用的服务独立。
 
-详见[服务命令和参数](MCP_DAILY_USE.md#可选的文件存储检索与缓存)、[文件来源和校验](08_ARTIFACT_PROVENANCE_CONTRACT.md)。
+详见[服务命令和参数](MCP_USAGE.md#可选的文件存储检索与缓存)、[文件来源和校验](08_ARTIFACT_PROVENANCE_CONTRACT.md)。

@@ -13,17 +13,17 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from chem_compute_core.file_output import publish_new_bytes, write_new_bytes
-from chem_compute_vasp.daily_inputs import normalize_task_family as normalize_task_family
-from chem_compute_vasp.daily_inputs import (
-    parse_potcar_metadata_bytes as parse_potcar_metadata_bytes,
-)
-from chem_compute_vasp.daily_science import incar_values
+from chem_compute_vasp.calculation_analysis import incar_values
 from chem_compute_vasp.incar_annotations import (
     TEACHER_INCAR_TEMPLATE_VERSION,
     missing_task_parameter_reasons,
     render_annotated_incar,
 )
 from chem_compute_vasp.incar_catalog import DEFAULT_VASP_VERSION, TAG_CATALOG_SOURCE
+from chem_compute_vasp.input_validation import normalize_task_family as normalize_task_family
+from chem_compute_vasp.input_validation import (
+    parse_potcar_metadata_bytes as parse_potcar_metadata_bytes,
+)
 from chem_compute_vasp.text_output import parse_poscar_summary_text
 from chem_compute_vasp.vaspkit_runtime import (
     LOCAL_VASPKIT_FIXED_STRUCTURE,

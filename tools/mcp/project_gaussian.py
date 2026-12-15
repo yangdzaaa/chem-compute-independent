@@ -1,4 +1,4 @@
-"""Compose existing molecular helpers, Gaussian writer and daily remote preflight."""
+"""Compose existing molecular helpers, Gaussian writer and remote preflight."""
 
 from __future__ import annotations
 
@@ -12,11 +12,11 @@ import project_remote_inputs
 from chem_compute_core.file_output import write_new_bytes
 from project_remote_inputs import scoped_paths, stage_new_remote_files
 from servers import gaussian, structure
-from servers.gaussian_daily import _input_checks, _memory_mb, daily_gaussian_request_blockers
+from servers.gaussian_submission import _input_checks, _memory_mb, gaussian_request_blockers
 
 
 def prepare_molecular_input(arguments, executor):
-    from servers.gaussian_daily import daily_gaussian_submit
+    from servers.gaussian_submission import submit_gaussian_job
 
     info = {
         "execution_order": [
@@ -112,7 +112,7 @@ def prepare_molecular_input(arguments, executor):
     name = str(arguments.get("input_file") or "input.gjf")
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*\.(?:gjf|com)", name, re.I):
         return blocked("explicit_input_basename_required")
-    request_blockers = daily_gaussian_request_blockers(
+    request_blockers = gaussian_request_blockers(
         {
             **arguments,
             "input_file": name,
@@ -263,13 +263,13 @@ def prepare_molecular_input(arguments, executor):
                 info["initial_geometry"]["input_refs"] = [source] if source else []
         info["input_path"] = str(output)
         staged = stage_new_remote_files(
-            arguments, executor, {name: output}, engine="gaussian", action="daily_gaussian_prepare"
+            arguments, executor, {name: output}, engine="gaussian", action="prepare_gaussian_inputs"
         )
         info["remote_staging"] = staged
         info["readback_verified"] = staged["readback_verified"]
         if not staged["readback_verified"]:
             return staged, info
-        result = daily_gaussian_submit(
+        result = submit_gaussian_job(
             {
                 **arguments,
                 "input_file": name,

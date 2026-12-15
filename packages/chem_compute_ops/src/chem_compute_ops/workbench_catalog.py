@@ -31,11 +31,12 @@ from chem_compute_ops.project_identity import (
     directory_identity,
     directory_identity_matches,
 )
+from chem_compute_ops.task_record_storage import DB_SCHEMA, TASK_DIRECTORY, TASK_SCOPE
 
 CATALOG_SCOPE = "workbench_project_catalog"
 CATALOG_SCHEMA = "chem_compute.workbench.project_catalog.v1"
 _IDENTITY_SCOPE = "project_directory_identity"
-_TASK_SCOPE = "daily_task"
+_TASK_SCOPE = TASK_SCOPE
 _PAGE_SIZE = 500
 _MAX_RECORDS = 100000
 
@@ -160,7 +161,7 @@ def discover_projects(
                             dsn=selected_dsn,
                             schema=schema
                             or os.environ.get(
-                                "CHEM_COMPUTE_TASK_AUTHORITY_SCHEMA", "chem_compute_daily"
+                                "CHEM_COMPUTE_TASK_AUTHORITY_SCHEMA", DB_SCHEMA
                             ),
                             read_only=True,
                         ),
@@ -213,7 +214,7 @@ def discover_projects(
 
 
 def is_expired_development_project(row: Mapping[str, Any], evidence_root: Path) -> bool:
-    """Omit retired development fixtures from the daily project projection.
+    """Omit retired development fixtures from the project projection.
 
     Authority records remain available for inspection. A missing ordinary
     project is still actionable; only a removed pytest session or an unavailable
@@ -558,8 +559,8 @@ def _evidence_pointer(
         path = item.get("snapshot_path") if isinstance(item, Mapping) else None
         if isinstance(path, str) and Path(path).is_absolute():
             parts = Path(path).parts
-            if "daily-tasks" in parts:
-                index = parts.index("daily-tasks")
+            if TASK_DIRECTORY in parts:
+                index = parts.index(TASK_DIRECTORY)
                 return Path(*parts[:index]), "task_snapshot"
     project_id = hashlib.sha256(os.path.normcase(str(root)).encode()).hexdigest()[:16]
     if base.name == project_id and base.parent.name == "projects":
@@ -571,7 +572,7 @@ def _sqlite_authorities(base: Path, errors: list[dict[str, str]]) -> list[Path]:
     if _path_error(base) is not None:
         errors.append({"source": "sqlite", "error": "catalog_evidence_base_unavailable"})
         return []
-    candidates = [base / "daily-tasks" / "authority.sqlite3"]
+    candidates = [base / TASK_DIRECTORY / "authority.sqlite3"]
     projects = base / "projects"
     if projects.is_dir() and not projects.is_symlink():
         for index, child in enumerate(sorted(projects.iterdir(), key=lambda path: path.name)):
@@ -582,7 +583,7 @@ def _sqlite_authorities(base: Path, errors: list[dict[str, str]]) -> list[Path]:
                 break
             if child.name.startswith("._") or child.is_symlink() or not child.is_dir():
                 continue
-            candidates.append(child / "daily-tasks" / "authority.sqlite3")
+            candidates.append(child / TASK_DIRECTORY / "authority.sqlite3")
     result = []
     for candidate in candidates:
         if candidate.exists() and not _has_symlink(candidate) and candidate.is_file():

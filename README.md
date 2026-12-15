@@ -2,7 +2,7 @@
 
 Chem Compute 供 Codex 准备和检查计算输入、提交任务、跟踪进度、回收并解释结果。真实项目和运行记录保存在开发仓库之外。
 
-- **使用**　[文档导航](docs/README.md) · [日常计算](docs/MCP_DAILY_USE.md) · [跨电脑安装](docs/MCP_PORTABLE_INSTALL.md) · [INCAR 标签参考](docs/usage/VASP_INCAR_TAG_REFERENCE.md)
+- **使用**　[文档导航](docs/README.md) · [日常计算](docs/MCP_USAGE.md) · [跨电脑安装](docs/MCP_PORTABLE_INSTALL.md) · [INCAR 标签参考](docs/usage/VASP_INCAR_TAG_REFERENCE.md)
 - **开发**　[Astra 优化交接](docs/ASTRA_HANDOFF.md) · [贡献指南](CONTRIBUTING.md) · [架构地图](docs/ARCHITECTURE_MAP.md)
 
 ## 运行环境与入口
@@ -81,7 +81,7 @@ COD 公开 CIF 和 JARVIS-DFT 的公开 `JVASP-*` CIF 不需要密钥；NOMAD �
 
 科学图通过 `visualization` 域的 `visualization_scientific_plot` 使用共享文档：`from_result` 复用已分析的 Gaussian/ORCA IR，`from_figure` 复用已有工作台图表；`load/save` 编辑数据、样式、标注与叠加，保存已有文件时传 `base_sha256`；`process` 调用同一 IR 展宽实现；`preview/export` 无界面生成预览或 600 DPI PNG、矢量 PDF。文档采用项目现有文件版本机制，可从工作台文件编辑器修改，也可由 Agent 经 MCP 接续。页面、字体与线宽使用物理单位，不依赖应用壳。项目分析的默认回执省略长数组；完整结果通过回执的 `details_call` 或 `receipt_detail=full` 取得。
 
-远端调用按项目传入 `remote_root`，并核对目标、任务目录和授权范围。首次操作见[一次配置](docs/MCP_DAILY_USE.md#一次配置)。已有作业先[找回任务](docs/MCP_DAILY_USE.md#找回中止和恢复任务)。
+远端调用按项目传入 `remote_root`，并核对目标、任务目录和授权范围。首次操作见[一次配置](docs/MCP_USAGE.md#一次配置)。已有作业先[找回任务](docs/MCP_USAGE.md#找回中止和恢复任务)。
 
 源码位于 exFAT 外置盘时，`uv sync` 需加 `--link-mode=copy`；pypi.org 不通时使用 `--index-url https://pypi.tuna.tsinghua.edu.cn/simple`。修改源码后可对当前已绑定的 Chem Compute 副本使用 `--overwrite` 直接覆盖安装；它只接受带 `install-manifest.json` 的既有副本，并在失败时恢复原目录。
 

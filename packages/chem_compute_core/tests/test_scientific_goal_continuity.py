@@ -17,7 +17,7 @@ from chem_compute_ops.research_plan_store import (
     ResearchPlanStoreError,
 )
 
-pytest_plugins = ["test_daily_project_flow"]
+pytest_plugins = ["test_project_execution_flow"]
 
 GOAL_A = (
     "证明ED-Zn-1催化剂相比对比催化剂Ni能够稳定苯乙基自由基中间体状态，"

@@ -11,7 +11,7 @@ from chem_compute_campaign.autonomous_orchestration import (
 )
 from chem_compute_ops.research_plan_store import ResearchPlanStore
 
-pytest_plugins = ["test_daily_project_flow"]
+pytest_plugins = ["test_project_execution_flow"]
 
 
 @pytest.mark.parametrize("engine", ["vasp", "gaussian"])

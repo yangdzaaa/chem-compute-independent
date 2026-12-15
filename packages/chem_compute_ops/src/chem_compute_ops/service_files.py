@@ -1,4 +1,4 @@
-"""Daily file copy/read operations for local, MinIO and mirrored projects."""
+"""Project file copy/read operations for local, MinIO and mirrored projects."""
 
 from __future__ import annotations
 

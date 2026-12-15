@@ -85,7 +85,7 @@ def tools():
                 "poll, training, local materialization or archival. The application transport "
                 "profile chooses executables; request data cannot. May write a current internal "
                 "ticket to the existing external evidence root; failed reads may already have "
-                "used transport and never retry automatically. Daily assist/reproducible only. "
+                "used transport and never retry automatically. Assist/reproducible only. "
                 "Logical payload budget is not hard memory isolation or scientific qualification."
             ),
             input_schema=_schema(),
@@ -339,7 +339,7 @@ def ml_train_read_vasp_state_artifact(arguments):
         }
 
     if mode not in {ExecutionMode.ASSIST, ExecutionMode.REPRODUCIBLE}:
-        return result(blockers=["state_artifact_byte_read_daily_mode_required"])
+        return result(blockers=["state_artifact_byte_read_requires_assist_or_reproducible"])
     try:
         payload = json.loads(json.dumps(arguments, allow_nan=False))
         if not Draft202012Validator(_schema()).is_valid(payload):

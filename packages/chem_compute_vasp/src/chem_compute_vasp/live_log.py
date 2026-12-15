@@ -12,7 +12,7 @@ from pathlib import Path
 from threading import Lock
 from typing import Any, BinaryIO
 
-from chem_compute_vasp.daily_inputs import last_finite_record_float
+from chem_compute_vasp.input_validation import last_finite_record_float
 from chem_compute_vasp.text_output import outcar_collector
 
 _HISTORY = 12

@@ -67,7 +67,7 @@ def _submit_arguments(
             "weight_ref": "chgnet-r2scan",
             "steps": 5,
             "fmax": 0.1,
-            "task": "daily-prescreen",
+            "task": "submission_case-prescreen",
         },
         "resources": {
             "nodes": 1,
@@ -164,13 +164,13 @@ def test_project_facade_mlip_batch_executes_once_and_resumes_by_manifest_path(
 
     monkeypatch.setattr(mlip, "run_remote_process", fake_run_remote_process)
     monkeypatch.setattr("mcp_router_call.chem_compute_call_tool", capture_call_tool)
-    manifest_path = f"{remote_root}/batches/daily/manifest.json"
+    manifest_path = f"{remote_root}/batches/submission_case/manifest.json"
     arguments = _submit_arguments(
         project_root=project_root,
         lease_path=str(lease["lease_path"]),
         target=target,
         manifest_path=manifest_path,
-        task_id="mlip-daily-submit",
+        task_id="mlip-submission_case-submit",
     )
     arguments["execute"] = True
 
@@ -180,7 +180,7 @@ def test_project_facade_mlip_batch_executes_once_and_resumes_by_manifest_path(
         status = mcp_server.chem_compute_project_status(
             {
                 "project_root": str(project_root),
-                "task_id": "mlip-daily-submit",
+                "task_id": "mlip-submission_case-submit",
                 "engine": "ml",
                 "backend": "remote",
                 "target": target,
@@ -192,7 +192,7 @@ def test_project_facade_mlip_batch_executes_once_and_resumes_by_manifest_path(
         collected = mcp_server.chem_compute_project_collect(
             {
                 "project_root": str(project_root),
-                "task_id": "mlip-daily-submit",
+                "task_id": "mlip-submission_case-submit",
                 "engine": "ml",
                 "backend": "remote",
                 "target": target,

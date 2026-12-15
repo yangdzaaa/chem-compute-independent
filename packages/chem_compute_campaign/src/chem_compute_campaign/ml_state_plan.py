@@ -258,7 +258,7 @@ def compile_ml_candidate_state_plan(
                             *spec.evidence_refs,
                             spec.task_id,
                             plan_id,
-                            "vasp.daily-input-receipt." + prepared["receipt_sha256"],
+                            "vasp.input-receipt." + prepared["receipt_sha256"],
                         )
                     )
                 ),

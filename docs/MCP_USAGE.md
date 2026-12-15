@@ -293,6 +293,10 @@ Codex 可启动随程序提供的只读科研工作台，结果到达即更新�
 
 域工具通过 `chem_compute_call_tool` 调用。传 `fields=["jobs.JobState","jobs.WorkDir"]` 可选取作业表的两列，保留行顺序和作业编号。检查 `selection.missing` 以及警告和状态，缺失字段不能当作零。失败和写操作可能保留完整回执。已保存的项目分析用 `receipt_detail="summary"` 获取指标、警告和 `details_call`，用该引用回查完整结果。
 
+工具目录按计算阶段查找。三种执行模式共用同一目录，执行权限仍按每个操作检查。用 `server="vasp", stage="prepare"` 可找到 `vasp_input_render`、`vasp_input_restore` 和 `vasp_input_publish`。前两步不写文件，发布前核对当前回执及另存的 SHA-256。旧版输入回执须用原始参数重新生成。项目 VASP 的 `assist` 和 `reproducible` 默认返回相同粒度的摘要。
+
+VASP 输入发布与暂存、Gaussian 暂存与回收、带哈希的通用回收默认直接返回结果。需要单独保存清单时传 `record_manifest=true`。支持 `manifest_path` 的工具传入路径也会保存，显式 `record_manifest=false` 优先。ML 状态发布保留 `candidate-state-inputs.json` 供回收核验，赝势策略清单仍属于输入。重复回收相同本地文件会核对内容并复用，冲突文件不会被覆盖。
+
 工具详情显示 `local_batch=true` 时，可以把同一工具的 1–100 次本地只读调用合成一次，公共参数放在 `arguments`，逐项参数覆盖同名字段。例如
 
 ```json
@@ -322,7 +326,7 @@ Codex 可启动随程序提供的只读科研工作台，结果到达即更新�
 | 批量解析本地结果 | `chem_compute_project_analyze` | 指定 `project_root` 和单个 `engine`，用 `local_outputs` 将 1–100 个任务 ID 映射到 VASP 输出目录或 Gaussian 日志路径。默认预览，执行时加 `execute=true`。按 `recorded_count` 核对记录数，修复缺失文件后只重试 `retry_task_ids` 里的任务 |
 | 对照已保存的分析 | `chem_compute_project_tasks` | 使用 `view="results"`，指定 `task_ids` 或分页查询。查看 `metrics`、`scientific_warnings`、`assessment_status` 和缺失任务。此操作不重新读取源文件，输出变化后须重新解析 |
 
-输入和输出检查可以少走几步。VASP 验输入时传 `compact=true` 和计划的 `expected_kpoints`，从 `input_settings` 同时核对网格、约束、INCAR 和赝势证据。Gaussian 的项目日志解析可传 `analyze_arguments={"checks":["minimum","thermochemistry"]}`，分别查看两项结论。MLIP 本地评分使用 `checkpoint=true` 复用匹配结果，指定 `adsorption` 和 `compact=true` 可直接查看 `records[].adsorption_summary`，原子明细见 `details_path`。
+输入和输出检查可以少走几步。VASP 验输入默认省略逐原子数组，需要坐标时传 `compact=false`。传入计划的 `expected_kpoints`，从 `input_settings` 同时核对网格、约束、INCAR 和赝势证据。Gaussian 的项目日志解析可传 `analyze_arguments={"checks":["minimum","thermochemistry"]}`，分别查看两项结论。MLIP 本地评分使用 `checkpoint=true` 复用匹配结果，指定 `adsorption` 和 `compact=true` 可直接查看 `records[].adsorption_summary`，原子明细见 `details_path`。
 
 VASP 常规新任务提交示例，所有路径和软件名均由实际环境确定：
 

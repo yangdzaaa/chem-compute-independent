@@ -1,4 +1,4 @@
-"""Shared native input checks and batch rendering for daily project use."""
+"""Shared native input checks and batch rendering for project use."""
 
 from __future__ import annotations
 

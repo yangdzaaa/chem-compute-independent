@@ -1,4 +1,4 @@
-"""Current-source daily training manifests, without executing any model."""
+"""Current-source project training manifests, without executing any model."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from chem_compute_ml import MlPreparedTrainingManifest, load_ml_training_manifes
 
 HELPERS = runpy.run_path(
     str(
-        Path(__file__).resolve().parents[2] / "chem_compute_ml/tests/test_daily_training_preview.py"
+        Path(__file__).resolve().parents[2] / "chem_compute_ml/tests/test_training_preview_routing.py"
     )
 )
 TOOL = "ml_train_prepare_training_manifest"
@@ -25,7 +25,7 @@ TOOL = "ml_train_prepare_training_manifest"
 @pytest.fixture
 def payload(tmp_path):
     preparation = HELPERS["training_payload"](
-        HELPERS["prepare_daily"](HELPERS["daily_input_payload"](tmp_path))
+        HELPERS["prepare_project"](HELPERS["explicit_input_payload"](tmp_path))
     )
     preparation.pop("metric_results")
     return {
@@ -51,10 +51,10 @@ def _call(payload, mode="assist"):
 
 
 @pytest.mark.parametrize("mode", ["assist", "reproducible"])
-def test_daily_tool_builds_consumable_manifest_and_replays_read_only(tmp_path, payload, mode):
+def test_project_tool_builds_consumable_manifest_and_replays_read_only(tmp_path, payload, mode):
     payload["request"]["training_preparation"]["input_preview"]["execution_mode"] = mode
     before = copy.deepcopy(payload)
-    source = tmp_path / "daily.csv"
+    source = tmp_path / "submission_case.csv"
     raw = source.read_bytes()
     response = _call(payload, mode)
     assert response["result_status"] == "ok", response
@@ -96,13 +96,13 @@ def test_source_paths_rejected_before_any_csv_read(tmp_path, payload, monkeypatc
     snapshot = payload["request"]["training_preparation"]["input_preview"]["dataset_snapshot"]
     bad_path = {
         "outside": tmp_path.parent / "outside.csv",
-        "relative": Path("daily.csv"),
-        "parent": tmp_path / ".." / tmp_path.name / "daily.csv",
+        "relative": Path("submission_case.csv"),
+        "parent": tmp_path / ".." / tmp_path.name / "submission_case.csv",
         "symlink": tmp_path / "alias.csv",
         "missing": tmp_path / "missing.csv",
     }[kind]
     if kind == "symlink":
-        bad_path.symlink_to(tmp_path / "daily.csv")
+        bad_path.symlink_to(tmp_path / "submission_case.csv")
     for record in snapshot["source_hashes"]:
         record["source_path"] = str(bad_path)
     original = Path.read_bytes
@@ -135,7 +135,7 @@ def test_replay_rejects_drift_and_invalid_preparation(tmp_path, payload, mutatio
     elif mutation == "budget":
         replay["request"]["data_limits"]["max_cells"] = 1
     elif mutation == "source":
-        (tmp_path / "daily.csv").write_text("changed")
+        (tmp_path / "submission_case.csv").write_text("changed")
     else:
         replay["request"]["training_preparation"]["input_preview"]["execution_mode"] = (
             "reproducible"
@@ -156,7 +156,7 @@ def test_direct_controlled_handler_rejects_before_validation_or_read(monkeypatch
     )
     with execution_mode_scope("controlled"):
         result = ml_training_manifest.ml_train_prepare_training_manifest({})
-    assert result["blockers"] == ["ml_training_manifest_daily_mode_required"]
+    assert result["blockers"] == ["ml_training_manifest_requires_assist_or_reproducible"]
     assert result["readback_attempted"] is False
 
 
@@ -192,4 +192,4 @@ def test_current_source_process_replays_same_training_manifest(tmp_path, payload
     finally:
         process.terminate()
         process.wait(timeout=15)
-    assert list(tmp_path.iterdir()) == [tmp_path / "daily.csv"]
+    assert list(tmp_path.iterdir()) == [tmp_path / "submission_case.csv"]

@@ -23,7 +23,7 @@ def dataset_request(tmp_path: Path) -> dict[str, object]:
         encoding="utf-8",
     )
     return {
-        "dataset_id": "dataset.daily.fixture",
+        "dataset_id": "dataset.submission_case.fixture",
         "source_path": str(source),
         "source_refs": ["source.synthetic"],
         "split_strategy": {
@@ -56,7 +56,7 @@ def _call(tmp_path, tool, payload, *, mode="assist"):
 
 
 @pytest.mark.parametrize("mode", ["assist", "reproducible"])
-def test_daily_freeze_and_json_snapshot_recheck_without_authority(
+def test_project_freeze_and_json_snapshot_recheck_without_authority(
     tmp_path, dataset_request, monkeypatch, mode
 ):
     monkeypatch.setattr(

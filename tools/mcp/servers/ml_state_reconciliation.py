@@ -92,7 +92,7 @@ def tools():
                 "completed tasks with no saved receipt report that absence without fabrication. "
                 "Failed continuation may leave "
                 "observations or queue progress; no transaction spans sources, stores and remote "
-                "operations. Daily assist/reproducible modes only."
+                "operations. Assist/reproducible modes only."
             ),
             input_schema=_schema(),
             handler=ml_train_reconcile_vasp_state,
@@ -191,7 +191,7 @@ def ml_train_reconcile_vasp_state(arguments):
         }
 
     if mode not in {ExecutionMode.ASSIST, ExecutionMode.REPRODUCIBLE}:
-        return result(blockers=["ml_state_reconciliation_daily_mode_required"])
+        return result(blockers=["ml_state_reconciliation_requires_assist_or_reproducible"])
     try:
         payload = json.loads(json.dumps(arguments, allow_nan=False))
         if not Draft202012Validator(_schema()).is_valid(payload):

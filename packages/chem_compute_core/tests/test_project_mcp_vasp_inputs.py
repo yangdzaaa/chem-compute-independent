@@ -1496,7 +1496,7 @@ def test_vasp_input_bundle_compile_emits_submit_handoff_summary(tmp_path: Path) 
 
 @pytest.mark.parametrize("family", ["relax", "slab", "adsorption", "static"])
 def test_vasp_bundle_preview_uses_teacher_incar_template(tmp_path: Path, family: str) -> None:
-    from chem_compute_vasp.daily_science import incar_values
+    from chem_compute_vasp.calculation_analysis import incar_values
 
     source = tmp_path / "source"
     write_adsorption_vasp_input_set(source)

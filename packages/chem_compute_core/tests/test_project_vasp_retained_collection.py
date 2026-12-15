@@ -1,4 +1,4 @@
-"""Daily project analysis reuses only its verified original collection."""
+"""Project analysis reuses only its verified original collection."""
 
 from __future__ import annotations
 
@@ -62,7 +62,7 @@ def retained_case(request, monkeypatch, tmp_path):
     )
 
     def forbidden(*args, **kwargs):
-        pytest.fail("daily collection requested a mutation authorization")
+        pytest.fail("project collection requested a mutation authorization")
 
     def resolve(target, path, **kwargs):
         calls.append("resolve")

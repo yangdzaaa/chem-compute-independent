@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from _mcp_router_helpers import load_mcp_module
 
-pytest_plugins = ["test_daily_project_flow"]
+pytest_plugins = ["test_project_execution_flow"]
 
 
 @pytest.fixture(autouse=True)
@@ -273,7 +273,7 @@ def test_md_hash_mismatch_cannot_retain_engine_numeric_result(project):
 
 
 @pytest.mark.parametrize("current", ["running", "restarted", "completed"])
-def test_gaussian_daily_analysis_uses_current_step_for_facts_and_structure(project, current):
+def test_gaussian_submission_analysis_uses_current_step_for_facts_and_structure(project, current):
     server, args, _ = project
     root = Path(args["project_root"])
     path = root / "input.log"

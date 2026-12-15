@@ -189,7 +189,7 @@ def test_installed_launcher_is_relocatable(tmp_path: Path) -> None:
         process.communicate(timeout=10)
 
 
-def test_install_manifest_catches_tampering_and_ships_daily_assets(tmp_path: Path) -> None:
+def test_install_manifest_catches_tampering_and_ships_project_assets(tmp_path: Path) -> None:
     import json
     import subprocess
 
@@ -197,7 +197,7 @@ def test_install_manifest_catches_tampering_and_ships_daily_assets(tmp_path: Pat
     root = installer.install(tmp_path / "auditable-install")
     manifest = json.loads((root / "install-manifest.json").read_text())
     assert manifest["package_versions"]["chem-compute-core"]
-    assert (root / "docs/MCP_DAILY_USE.md").is_file()
+    assert (root / "docs/MCP_USAGE.md").is_file()
     assert (root / "skills/chem-real-compute-orchestration/SKILL.md").is_file()
     assert (root / "skills/vasp-calculation-brain/SKILL.md").is_file()
     assert (root / "skills/vasp-calculation-brain/references/execution-authorization.md").is_file()
@@ -215,7 +215,7 @@ def test_install_manifest_catches_tampering_and_ships_daily_assets(tmp_path: Pat
 
 
 @pytest.mark.parametrize("mode", ["assist", "reproducible"])
-def test_daily_plan_uses_project_entrypoints_without_research_packets(mode):
+def test_project_plan_uses_project_entrypoints_without_research_packets(mode):
     from _mcp_router_helpers import load_chem_mcp_server
 
     router = load_chem_mcp_server()

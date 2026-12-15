@@ -15,7 +15,7 @@ HELPERS = FIXTURE["HELPERS"]
 
 
 def case(tmp_path):
-    request, payload, daily = FIXTURE["candidate_case"](tmp_path)
+    request, payload, submission_case = FIXTURE["candidate_case"](tmp_path)
     pool = Path(request["pool_artifact"]["uri"])
     pool.write_text(
         "candidate_ref,structure_ref,reaction_ref,feature\ncandidate.A,s1,r1,1\ncandidate.B,s-new,r-new,2\n"
@@ -29,7 +29,7 @@ def case(tmp_path):
     ):
         prediction["candidate_row_sha256"] = HELPERS["_sha"](row)
     FIXTURE["rewrite_candidates"](request, payload, tmp_path)
-    return request, payload, daily
+    return request, payload, submission_case
 
 
 def policy():
@@ -47,8 +47,8 @@ def policy():
 
 
 def test_known_highest_score_is_excluded_before_original_ranking(tmp_path):
-    request, _, daily = case(tmp_path)
-    unfiltered, _ = FIXTURE["ranking_request"](request, daily)
+    request, _, submission_case = case(tmp_path)
+    unfiltered, _ = FIXTURE["ranking_request"](request, submission_case)
     assert (
         ml.build_ml_active_learning_bridge(
             ml.MlActiveLearningBridgeRequest.model_validate_json(json.dumps(unfiltered))
@@ -61,7 +61,7 @@ def test_known_highest_score_is_excluded_before_original_ranking(tmp_path):
     assert [row["candidate_ref"] for row in receipt.benchmark_payload["candidate_scores"]] == [
         "candidate.B"
     ]
-    ranking, _ = FIXTURE["ranking_request"](request, daily)
+    ranking, _ = FIXTURE["ranking_request"](request, submission_case)
     bridge = ml.build_ml_active_learning_bridge(
         ml.MlActiveLearningBridgeRequest.model_validate_json(json.dumps(ranking))
     )
@@ -151,14 +151,14 @@ def test_declared_condition_and_exact_numeric_text_do_not_collapse(tmp_path, val
 
 
 def test_all_excluded_blocks_original_proposals_without_fallback(tmp_path):
-    request, payload, daily = case(tmp_path)
+    request, payload, submission_case = case(tmp_path)
     rows = _rows(request)
     rows[1].update(structure_ref="s1", reaction_ref="r1", feature="1")
     _pool(request, payload, tmp_path, rows)
     request["known_label_exclusion"] = policy()
     receipt = FIXTURE["import_candidates"](request)
     assert len(receipt.exclusions) == 2 and receipt.eligible_candidate_scores == ()
-    ranking, _ = FIXTURE["ranking_request"](request, daily)
+    ranking, _ = FIXTURE["ranking_request"](request, submission_case)
     bridge = ml.build_ml_active_learning_bridge(
         ml.MlActiveLearningBridgeRequest.model_validate_json(json.dumps(ranking))
     )

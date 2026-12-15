@@ -17,7 +17,7 @@ from chem_compute_core.project_runtime_ports import (
     build_remote_log_tail_command,
     decode_remote_log_tails,
     parse_sacct_jobs,
-    record_daily_execution,
+    record_job_execution,
     record_project_execution,
     run_process,
     run_remote_process,
@@ -484,7 +484,7 @@ def md_engine_gromacs_run(arguments: JsonDict) -> JsonDict:
         )
 
     mode = _gromacs_execution_mode(arguments)
-    daily_bounded_submit = authorization.get("status") == "not_required"
+    bounded_submit = authorization.get("status") == "not_required"
     project_record = _gromacs_project_log_arguments(arguments, plan=plan, run_id=run_id)
     record_arguments = {
         "ticket_path": optional_string(arguments.get("authorization_ticket_path")),
@@ -497,8 +497,8 @@ def md_engine_gromacs_run(arguments: JsonDict) -> JsonDict:
             started = _record_gromacs_project_event(
                 arguments, plan=plan, run_id=run_id, event="started", status="started"
             )
-        elif daily_bounded_submit:
-            started = record_daily_execution(
+        elif bounded_submit:
+            started = record_job_execution(
                 arguments,
                 run_id=run_id,
                 command="md_engine_gromacs_run",
@@ -542,8 +542,8 @@ def md_engine_gromacs_run(arguments: JsonDict) -> JsonDict:
                 status=status,
                 result_summary=status,
             )
-        elif daily_bounded_submit:
-            record = record_daily_execution(
+        elif bounded_submit:
+            record = record_job_execution(
                 arguments,
                 run_id=run_id,
                 command="md_engine_gromacs_run",

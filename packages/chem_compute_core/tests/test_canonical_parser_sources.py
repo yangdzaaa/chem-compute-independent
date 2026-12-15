@@ -108,7 +108,7 @@ def _payload(directory: Path, engine: str = "gaussian") -> dict:
 
 def _forbidden(*args, **kwargs):
     raise AssertionError(
-        "daily parsing must not consult research authority or preview source bytes"
+        "project parsing must not consult research authority or preview source bytes"
     )
 
 
@@ -151,7 +151,7 @@ def test_parser_schema_is_embeddable_and_rejects_caller_context(canonical, tmp_p
 @pytest.mark.parametrize("mode", ["assist", "reproducible"])
 @pytest.mark.parametrize("action", ["parse", "qualification"])
 @pytest.mark.parametrize("engine", BACKENDS)
-def test_daily_modes_invoke_native_parsers_without_research_authority(
+def test_project_modes_invoke_native_parsers_without_research_authority(
     canonical, tmp_path, mode, action, engine
 ):
     payload = _payload(tmp_path, engine)
@@ -370,7 +370,7 @@ def test_preview_does_not_read_absent_sources_or_invoke_parser(
     assert "qualification_result_ref" not in result
 
 
-def test_daily_unbound_parsing_requires_a_task_id(canonical, tmp_path, monkeypatch):
+def test_project_unbound_parsing_requires_a_task_id(canonical, tmp_path, monkeypatch):
     payload = _payload(tmp_path)
     payload.pop("task_id")
     monkeypatch.setattr(canonical, "verified_output_snapshot", _forbidden)

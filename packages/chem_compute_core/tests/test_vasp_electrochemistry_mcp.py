@@ -1,4 +1,4 @@
-"""Source-backed daily VASP readback tools; only synthetic external files."""
+"""Source-backed VASP readback tools; only synthetic external files."""
 
 from __future__ import annotations
 
@@ -105,7 +105,7 @@ def _directory(payload, operation):
 def test_discovery_has_full_schemas_and_readonly_annotations():
     tools = load_chem_mcp_server().build_tools("vasp")
     for operation in OPERATIONS:
-        assert PREFIX + operation in tools, "daily collected-energy tool missing"
+        assert PREFIX + operation in tools, "submission_case collected-energy tool missing"
         tool = tools[PREFIX + operation]
         fields = {
             "source_context": {"source"},
@@ -317,7 +317,7 @@ def test_collected_tool_refuses_unversioned_legacy_derivation(tmp_path, requests
 
 
 @pytest.mark.parametrize("mode", ["assist", "reproducible"])
-def test_daily_json_workflow_reparses_without_writes_or_research_gate(
+def test_project_json_workflow_reparses_without_writes_or_research_gate(
     tmp_path, requests, monkeypatch, mode
 ):
     monkeypatch.setattr(
@@ -428,11 +428,11 @@ def test_direct_controlled_call_blocks_before_project_or_domain(
 
 
 @pytest.mark.parametrize("operation", OPERATIONS)
-def test_router_controlled_call_reaches_explicit_daily_boundary(tmp_path, requests, operation):
+def test_router_controlled_call_reaches_explicit_project_boundary(tmp_path, requests, operation):
     payload = _payloads(tmp_path, requests)[operation]
     response = _call(tmp_path, operation, payload, "controlled")
     assert response["result_status"] == "blocked", response
-    assert response["result"]["blockers"] == ["vasp_electrochemistry_daily_mode_required"]
+    assert response["result"]["blockers"] == ["vasp_electrochemistry_requires_assist_or_reproducible"]
     assert response["result"]["readback_attempted"] is False
 
 

@@ -19,10 +19,10 @@ from mcp_router_call import lifecycle_delegate_tool as lifecycle_delegate_tool
 
 
 def _remote_vasp_bundle_using_legacy_potcar(arguments: JsonDict) -> JsonDict:
-    """Use the daily VASP staging adapter for a project bundle missing POTCAR.
+    """Use the VASP staging adapter for a project bundle missing POTCAR.
 
     The shared native workbench accepts only complete local bundles. The
-    established daily VASP adapter can generate and verify a missing remote
+    established VASP adapter can generate and verify a missing remote
     POTCAR through the target's configured VASPKIT profile. Keep path
     containment and existing task-plan selection intact while choosing that
     already-supported route for a new/unplanned remote task.

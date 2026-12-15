@@ -10,12 +10,12 @@ import sys
 
 import pytest
 
-pytest_plugins = ["test_vasp_daily"]
+pytest_plugins = ["test_vasp_submission"]
 
 
 @pytest.fixture
-def cluster(daily, monkeypatch, tmp_path):
-    module, arguments, workdir, _ = daily
+def cluster(submission_case, monkeypatch, tmp_path):
+    module, arguments, workdir, _ = submission_case
     jobsub = importlib.import_module("cluster_jobsub")
     shared = importlib.import_module("chem_mcp_shared")
     bindir = tmp_path / "bin"
@@ -139,29 +139,29 @@ def test_menu_batch_can_fill_only_unspecified_native_options(cluster):
     assert preview["generation_argv"][1:6] == ["--batch", "--task", "3", "-s", "cp2k"]
 
 
-def test_daily_jobsub_retains_native_time_when_user_omits_it(cluster):
-    _, daily, arguments, _, command = cluster
+def test_project_jobsub_retains_native_time_when_user_omits_it(cluster):
+    _, submission_case, arguments, _, command = cluster
     arguments["jobsub"] = {"command": str(command), "software": "vasp-cpu", "version": "6.3.2", "variant": "std"}
     del arguments["resources"]["walltime"]
-    result = daily.daily_vasp_submit(arguments)
+    result = submission_case.submit_vasp_job(arguments)
     assert result["status"] == "planned", result
     assert result["walltime_policy"]["source"] == "jobsub_template"
     assert result["walltime_policy"]["effective"] == "999:00:00"
     assert not any(option.startswith("--time=") for option in result["jobsub"]["sbatch_options"])
 
 
-def test_daily_vasp_uses_target_profile_and_submits_native_file(cluster, monkeypatch):
-    _, daily, arguments, workdir, command = cluster
+def test_project_vasp_uses_target_profile_and_submits_native_file(cluster, monkeypatch):
+    _, submission_case, arguments, workdir, command = cluster
     profile = {"command": str(command), "software": "vasp-cpu", "version": "6.3.2-baolu", "variant": "std"}
     monkeypatch.setenv("CHEM_COMPUTE_VASP_JOBSUB_PROFILES", json.dumps({arguments["target"]: profile}))
-    preview = daily.daily_vasp_submit(arguments)
+    preview = submission_case.submit_vasp_job(arguments)
     assert preview["status"] == "planned", preview
     assert "# native environment" in preview["slurm_script"]
     assert "module load" not in preview["slurm_script"]
     assert not list(workdir.glob("jobsub*"))
-    replay = daily.daily_vasp_submit({**arguments, "resources": preview["resources"]})
+    replay = submission_case.submit_vasp_job({**arguments, "resources": preview["resources"]})
     assert replay["resource_plan_sha256"] == preview["resource_plan_sha256"]
-    result = daily.daily_vasp_submit({**arguments, "dry_run": False})
+    result = submission_case.submit_vasp_job({**arguments, "dry_run": False})
     assert result["status"] == "submitted", result
     assert result["job_id"] == "17001"
     generated = workdir / result["jobsub"]["script_filename"]
@@ -171,7 +171,7 @@ def test_daily_vasp_uses_target_profile_and_submits_native_file(cluster, monkeyp
     assert "--ntasks=2" in argv
     assert "--time=00:05:00" in argv
     assert argv[-1] == generated.name
-    duplicate = daily.daily_vasp_submit({**arguments, "dry_run": False})
+    duplicate = submission_case.submit_vasp_job({**arguments, "dry_run": False})
     assert duplicate["submission_uncertain"] is True
 
 
@@ -267,7 +267,7 @@ def test_cpu_only_submit_receipt_preserves_final_resources(cluster, monkeypatch)
 def test_vasp_jobsub_enforces_restored_project_science_on_exact_remote_bytes(cluster, monkeypatch, condition):
     from _mcp_test_helpers import write_adsorption_vasp_input_set
 
-    jobsub, daily, args, workdir, command = cluster
+    jobsub, submission_case, args, workdir, command = cluster
     auth = importlib.import_module("servers.authorization")
     tasks = importlib.import_module("project_tasks")
     write_adsorption_vasp_input_set(workdir)
@@ -286,7 +286,7 @@ def test_vasp_jobsub_enforces_restored_project_science_on_exact_remote_bytes(clu
         return {**values, "adsorption_scientific_policy": policy}, {}
 
     monkeypatch.setattr(tasks, "hydrate_task", hydrate)
-    monkeypatch.setattr(daily.vasp, "vasp_validate_input_set", lambda _: {
+    monkeypatch.setattr(submission_case.vasp, "vasp_validate_input_set", lambda _: {
         "status": "ok", "snapshot_workdir": str(workdir),
         "remote": {"files": [{"name": "POSCAR", "sha256": source_hash}]},
     })
@@ -317,7 +317,7 @@ def test_vasp_jobsub_enforces_restored_project_science_on_exact_remote_bytes(clu
 
 @pytest.mark.parametrize("damage", ["changed_script", "symlink", "changed_input"])
 def test_jobsub_submission_preserves_conflicting_files(cluster, damage):
-    _, daily, args, workdir, command = cluster
+    _, submission_case, args, workdir, command = cluster
     args = {**args, "jobsub": {"command": str(command), "version": "6.3.2-baolu", "variant": "std"}, "dry_run": False}
     path = workdir / "do.pbs"
     if damage == "changed_script":
@@ -326,7 +326,7 @@ def test_jobsub_submission_preserves_conflicting_files(cluster, damage):
         path.symlink_to(workdir / "INCAR")
     else:
         (workdir / "POTCAR").write_text("changed input\n")
-    result = daily.daily_vasp_submit(args)
+    result = submission_case.submit_vasp_job(args)
     assert not result["submission_performed"], result
     assert not (workdir / "sbatch-arguments.json").exists()
     if damage == "changed_script":

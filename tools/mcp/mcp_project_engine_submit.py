@@ -1,4 +1,4 @@
-"""Project-scoped daily VASP and Gaussian submission using existing engine runners."""
+"""Project-scoped VASP and Gaussian submission using existing engine runners."""
 from __future__ import annotations
 
 import uuid
@@ -16,7 +16,7 @@ from servers.authorization import (
 )
 
 
-def _project_facade_daily_submit(
+def _project_facade_engine_submit(
     arguments: JsonDict,
     *,
     project_root: Path,
@@ -25,10 +25,10 @@ def _project_facade_daily_submit(
     workdir: Path,
     backend: str,
 ) -> JsonDict:
-    from servers.gaussian_daily import daily_gaussian_submit
-    from servers.vasp_daily import daily_vasp_submit
+    from servers.gaussian_submission import submit_gaussian_job
+    from servers.vasp_submission import submit_vasp_job
 
-    submit = daily_vasp_submit if engine == "vasp" else daily_gaussian_submit
+    submit = submit_vasp_job if engine == "vasp" else submit_gaussian_job
     action = "submit_canonical_vasp_task" if engine == "vasp" else "submit_canonical_slurm"
     remote_workdir = optional_string(arguments.get("remote_workdir"))
     if not remote_workdir:
@@ -60,15 +60,15 @@ def _project_facade_daily_submit(
         for field in ("launcher", "module", "executable", "authorized_nodes", "jobsub"):
             if field not in arguments and prepared_plan.get(field) is not None:
                 arguments[field] = prepared_plan[field]
-    daily_arguments = {
+    submit_arguments = {
         **arguments,
         "workdir": remote_workdir,
         "dry_run": arguments.get("execute") is not True,
     }
     ticket: JsonDict | None = None
     project_authorization: JsonDict | None = None
-    run_id = str(arguments.get("run_id") or "daily." + uuid.uuid4().hex)
-    daily_arguments["run_id"] = run_id
+    run_id = str(arguments.get("run_id") or "job." + uuid.uuid4().hex)
+    submit_arguments["run_id"] = run_id
     record_args: JsonDict = {}
     if arguments.get("execute") is True:
         legacy_ticket = optional_string(arguments.get("authorization_ticket_path"))
@@ -92,10 +92,10 @@ def _project_facade_daily_submit(
                     delegated=project_authorization,
                     execution_allowed=False,
                 )
-            daily_arguments["project_lease_path"] = project_authorization["lease_path"]
-            daily_arguments["lease_id"] = project_authorization["lease_id"]
-            daily_arguments["project_operation"] = "submit"
-            daily_arguments.setdefault("remote_root", project_authorization.get("remote_root"))
+            submit_arguments["project_lease_path"] = project_authorization["lease_path"]
+            submit_arguments["lease_id"] = project_authorization["lease_id"]
+            submit_arguments["project_operation"] = "submit"
+            submit_arguments.setdefault("remote_root", project_authorization.get("remote_root"))
             record_args = {
                 "project_lease_path": project_authorization["lease_path"],
                 "lease_id": project_authorization["lease_id"],
@@ -111,15 +111,15 @@ def _project_facade_daily_submit(
                 "result_summary": f"{runtime_server_version()} task={task_id} workdir={remote_workdir}",
             }
             started = record_project_execution({**record_args, "event": "started", "status": "started"})
-            daily_arguments["_submission_receipt_owner"] = {
-                key: daily_arguments.get(key) for key in (
+            submit_arguments["_submission_receipt_owner"] = {
+                key: submit_arguments.get(key) for key in (
                     "run_id", "project_lease_path", "target", "engine", "workdir", "resources")}
         else:
             ticket = {
                 "status": "authorized",
                 "ticket_path": legacy_ticket,
             }
-            daily_arguments["authorization_ticket_path"] = legacy_ticket
+            submit_arguments["authorization_ticket_path"] = legacy_ticket
             record_args = {
                 "ticket_path": legacy_ticket,
                 "target": arguments.get("target"),
@@ -141,15 +141,15 @@ def _project_facade_daily_submit(
             )
     try:
         result = (
-            daily_vasp_submit(daily_arguments, expected_plan=prepared_plan)
+            submit_vasp_job(submit_arguments, expected_plan=prepared_plan)
             if prepared_plan
-            else submit(daily_arguments)
+            else submit(submit_arguments)
         )
     except Exception as exc:
         submission_attempted = ticket is not None or project_authorization is not None
         result = {
             "status": "uncertain" if submission_attempted else "BLOCK",
-            "blockers": ["daily_execution_error_check_remote_before_retry"],
+            "blockers": ["job_execution_error_check_remote_before_retry"],
             "submission_attempted": submission_attempted,
             "submission_performed": False,
             "exception_type": type(exc).__name__,

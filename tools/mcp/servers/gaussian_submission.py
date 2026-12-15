@@ -1,4 +1,4 @@
-"""Daily Gaussian submission using bounded input audits and project authorization."""
+"""Project Gaussian submission using bounded input audits and project authorization."""
 
 from __future__ import annotations
 
@@ -9,15 +9,15 @@ import tempfile
 import uuid
 from pathlib import Path, PurePosixPath
 
-from chem_compute_gaussian.daily_inputs import _input_checks as _input_checks
-from chem_compute_gaussian.daily_inputs import _memory_mb as _memory_mb
-from chem_compute_ops.project_authorization_scope import is_unlimited_slurm_time
-from chem_mcp_shared import JsonDict, fetch_remote_file_snapshot, run_remote_process
-from daily_execution import (
+from chem_compute_gaussian.input_validation import _input_checks as _input_checks
+from chem_compute_gaussian.input_validation import _memory_mb as _memory_mb
+from chem_compute_ops.job_execution import (
     resolve_partition_walltime,
     submission_receipt_owned_by_caller,
-    submit_daily_script,
+    submit_job_script,
 )
+from chem_compute_ops.project_authorization_scope import is_unlimited_slurm_time
+from chem_mcp_shared import JsonDict, fetch_remote_file_snapshot, run_remote_process
 
 from servers import gaussian, remote_cluster
 from servers.authorization import (
@@ -28,8 +28,8 @@ from servers.authorization import (
 )
 
 
-def daily_gaussian_request_blockers(arguments: JsonDict) -> list[str]:
-    """Check the existing daily request contract before input creation or upload."""
+def gaussian_request_blockers(arguments: JsonDict) -> list[str]:
+    """Check the existing project request contract before input creation or upload."""
     blockers: list[str] = []
     dry_run = arguments.get("dry_run", True)
     target = str(arguments.get("target") or "")
@@ -84,7 +84,7 @@ def daily_gaussian_request_blockers(arguments: JsonDict) -> list[str]:
     return blockers
 
 
-def daily_gaussian_submit(arguments: JsonDict) -> JsonDict:
+def submit_gaussian_job(arguments: JsonDict) -> JsonDict:
     """Preview or submit a single, fresh Gaussian input without research paperwork."""
     dry_run = arguments.get("dry_run", True)
     result: JsonDict = {
@@ -108,7 +108,7 @@ def daily_gaussian_submit(arguments: JsonDict) -> JsonDict:
     executable = str(
         arguments.get("executable") or os.environ.get("CHEM_COMPUTE_GAUSSIAN_EXECUTABLE") or "g16"
     )
-    blockers.extend(daily_gaussian_request_blockers(arguments))
+    blockers.extend(gaussian_request_blockers(arguments))
     if blockers:
         return result
     walltime = str(resources.get("walltime") or "").strip()
@@ -146,7 +146,7 @@ def daily_gaussian_submit(arguments: JsonDict) -> JsonDict:
         if authorization.get("status") != "authorized":
             blockers.extend(authorization.get("blockers") or ["authorization_ticket_required"])
             return result
-    with tempfile.TemporaryDirectory(prefix="chem_gaussian_daily_") as temp:
+    with tempfile.TemporaryDirectory(prefix="chem_gaussian_submission_") as temp:
         fetched = fetch_remote_file_snapshot(
             source_workdir=workdir,
             filenames=[name],
@@ -263,7 +263,7 @@ def daily_gaussian_submit(arguments: JsonDict) -> JsonDict:
                 result.update({"status": "BLOCK", "can_submit": False})
                 return result
         try:
-            submission = submit_daily_script(
+            submission = submit_job_script(
                 target=target,
                 workdir=workdir,
                 remote_root=root,

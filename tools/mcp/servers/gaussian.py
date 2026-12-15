@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from chem_compute_gaussian.daily_inputs import (
+from chem_compute_gaussian.input_validation import (
     render_gaussian_batch_sbatch as render_gaussian_batch_sbatch,
 )
 

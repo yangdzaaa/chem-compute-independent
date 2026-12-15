@@ -169,7 +169,7 @@ def tools():
             description=(
                 "Materialize one confirmed archived original VASP submission filename into an "
                 "explicit existing external evidence directory, or inspect latest durable state. "
-                "Daily assist/reproducible only; preview by default. Requires the original saved "
+                "Assist/reproducible only; preview by default. Requires the original saved "
                 "collection plan, source/collection/archive checkpoint pins and byte budgets. "
                 "New publication requires independent current local/materialize project scope. "
                 "Uses the original fixed submission database for exclusive ownership, durable "
@@ -709,7 +709,7 @@ class _SubmissionMaterialization:
     def run(self, arguments):
         try:
             if self.mode not in {ExecutionMode.ASSIST, ExecutionMode.REPRODUCIBLE}:
-                raise ValueError("original materialization requires daily execution mode")
+                raise ValueError("original materialization requires project execution mode")
             self.request = SubmissionMaterializationRequest.model_validate(arguments)
             if not self.request.execute or self.request.dry_run:
                 return self.result(status="planned")

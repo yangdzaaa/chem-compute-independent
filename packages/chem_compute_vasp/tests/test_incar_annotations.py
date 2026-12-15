@@ -1,7 +1,7 @@
 # ruff: noqa: RUF001
 import re
 
-from chem_compute_vasp.daily_science import incar_values
+from chem_compute_vasp.calculation_analysis import incar_values
 from chem_compute_vasp.incar_annotations import (
     _TEACHER_INCAR_TEMPLATE,
     TEACHER_INCAR_TEMPLATE_VERSION,

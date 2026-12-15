@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from itertools import pairwise
 from pathlib import Path
-from typing import Final, Literal, cast
+from typing import Literal
 
 from chem_compute_core.contracts import (
     CanonicalStructure,
@@ -61,11 +61,6 @@ _FORBIDDEN_OUTPUTS = {
     "capability_promoted",
     "final_success",
 }
-_DAILY_RENDERING_V1: Final = "chem.compute.vasp.daily-input-rendering.v1"
-_DAILY_RENDERING_V2: Final = "chem.compute.vasp.daily-input-rendering.v2"
-_DAILY_RENDERING_V3: Final = "chem.compute.vasp.daily-input-rendering.v3"
-HISTORICAL_DAILY_VASP_RENDERING_VERSIONS = (_DAILY_RENDERING_V2, _DAILY_RENDERING_V1)
-_INCAR_CONTEXT_FIELDS = {"parameter_reasons", "task_family", "vasp_version"}
 _FORBIDDEN_SIDE_EFFECTS = {
     "network_call",
     "remote_scheduler_submit",
@@ -264,8 +259,8 @@ class VaspInputRenderingRequest(BaseModel):
         return self
 
 
-class VaspDailyInputRenderingRequest(BaseModel):
-    """Explicit daily inputs; no scientific defaults or authority are inferred.
+class VaspExplicitInputRenderingRequest(BaseModel):
+    """Explicit project inputs; no scientific defaults or authority are inferred.
 
     Source refs are caller declarations bound to this payload, not authenticated
     evidence. Charge/spin metadata do not automatically set NELECT/ISPIN/MAGMOM.
@@ -323,7 +318,7 @@ class VaspDailyInputRenderingRequest(BaseModel):
         return value
 
     @model_validator(mode="after")
-    def validate_daily_request(self) -> VaspDailyInputRenderingRequest:
+    def validate_submission_request(self) -> VaspExplicitInputRenderingRequest:
         _require_non_empty_list(self.source_refs, "source_refs")
         for text in (self.render_id, *self.source_refs):
             if not text.strip() or any(c in text for c in "\n\r\x00"):
@@ -338,14 +333,14 @@ class VaspDailyInputRenderingRequest(BaseModel):
         if any(
             re.fullmatch(r"[A-Z][a-z]?", label) is None for label in self.coordinate_set.atom_labels
         ):
-            raise ValueError("daily POSCAR labels require explicit element symbols")
+            raise ValueError("project POSCAR labels require explicit element symbols")
         _validate_incar_tags(self.incar_tags)
         if any(
             isinstance(v, str) and (not v.strip() or any(c in v for c in "\n\r\x00;#!"))
             for v in self.incar_tags.values()
         ):
             raise ValueError(
-                "daily INCAR string values must be single values without comments or separators"
+                "project INCAR string values must be single values without comments or separators"
             )
         if any(
             re.fullmatch(r"sha256:[0-9a-f]{64}", v) is None
@@ -357,17 +352,15 @@ class VaspDailyInputRenderingRequest(BaseModel):
         return self
 
 
-class VaspDailyInputRenderingReceipt(BaseModel):
+class VaspExplicitInputRenderingReceipt(BaseModel):
     """Recoverable, internally consistent rendering, without execution permission."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    schema_version: Literal[
-        "chem.compute.vasp.daily-input-rendering.v1",
-        "chem.compute.vasp.daily-input-rendering.v2",
-        "chem.compute.vasp.daily-input-rendering.v3",
-    ] = _DAILY_RENDERING_V1
-    request: VaspDailyInputRenderingRequest
+    schema_version: Literal["chem.compute.vasp.explicit-input-rendering.v1"] = (
+        "chem.compute.vasp.explicit-input-rendering.v1"
+    )
+    request: VaspExplicitInputRenderingRequest
     request_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     rendered_files: list[VaspRenderedInputFile]
     filesystem_materialized: Literal[False] = False
@@ -378,77 +371,46 @@ class VaspDailyInputRenderingReceipt(BaseModel):
 
     @property
     def missing_incar_parameter_reasons(self) -> tuple[str, ...]:
-        if self.schema_version == _DAILY_RENDERING_V1:
-            return ()
         return missing_task_parameter_reasons(
             self.request.incar_tags, self.request.parameter_reasons
         )
 
     @model_validator(mode="after")
-    def validate_derivation(self) -> VaspDailyInputRenderingReceipt:
-        legacy = self.schema_version == _DAILY_RENDERING_V1
-        if legacy and self.request.model_fields_set & _INCAR_CONTEXT_FIELDS:
-            raise ValueError("legacy daily VASP receipt cannot contain INCAR annotation context")
-        if not legacy and not self.request.vasp_version:
-            raise ValueError("annotated daily VASP receipt requires a reference VASP version")
-        request = VaspDailyInputRenderingRequest.model_validate_json(
+    def validate_derivation(self) -> VaspExplicitInputRenderingReceipt:
+        if not self.request.vasp_version:
+            raise ValueError("annotated VASP receipt requires a reference VASP version")
+        request = VaspExplicitInputRenderingRequest.model_validate_json(
             json.dumps(self.request.model_dump(mode="json"), allow_nan=False)
         )
-        if self.request_sha256 != _daily_payload_sha256(request.model_dump(mode="json")):
-            raise ValueError("daily rendering request digest drift")
+        if self.request_sha256 != _explicit_payload_sha256(request.model_dump(mode="json")):
+            raise ValueError("project rendering request digest drift")
         expected = [
             item.model_dump(mode="json")
-            for item in _render_vasp_input_files(request, incar_receipt_version=self.schema_version)
+            for item in _render_vasp_input_files(request)
         ]
         if [item.model_dump(mode="json") for item in self.rendered_files] != expected:
-            raise ValueError("daily rendered files differ from explicit request")
+            raise ValueError("project rendered files differ from explicit request")
         return self
 
 
-def render_daily_vasp_input_bundle(
-    request: VaspDailyInputRenderingRequest,
-) -> VaspDailyInputRenderingReceipt:
-    return replay_daily_vasp_input_bundle(request, schema_version=_DAILY_RENDERING_V3)
-
-
-def replay_legacy_daily_vasp_input_bundle(
-    request: VaspDailyInputRenderingRequest,
-) -> VaspDailyInputRenderingReceipt:
-    """Reproduce v1 bytes for comparison with an existing historical commitment."""
-    return replay_daily_vasp_input_bundle(request, schema_version=_DAILY_RENDERING_V1)
-
-
-def replay_daily_vasp_input_bundle(
-    request: VaspDailyInputRenderingRequest,
-    *,
-    schema_version: str,
-) -> VaspDailyInputRenderingReceipt:
-    """Recompute the representation of a known receipt version."""
-    if schema_version not in {_DAILY_RENDERING_V1, _DAILY_RENDERING_V2, _DAILY_RENDERING_V3}:
-        raise ValueError("unsupported daily VASP rendering version")
+def render_explicit_vasp_input_bundle(
+    request: VaspExplicitInputRenderingRequest,
+) -> VaspExplicitInputRenderingReceipt:
     # Reparse nested models too: model_copy and later list mutation bypass validation.
-    legacy = schema_version == _DAILY_RENDERING_V1
-    if legacy and request.model_fields_set & _INCAR_CONTEXT_FIELDS:
-        raise ValueError("legacy daily VASP receipt cannot contain INCAR annotation context")
     payload = request.model_dump(mode="json")
-    if not legacy and request.vasp_version is None:
+    if request.vasp_version is None:
         payload["vasp_version"] = DEFAULT_VASP_VERSION
-    request = VaspDailyInputRenderingRequest.model_validate_json(
+    request = VaspExplicitInputRenderingRequest.model_validate_json(
         json.dumps(payload, allow_nan=False)
     )
-    return VaspDailyInputRenderingReceipt(
-        schema_version=cast(Literal[
-            "chem.compute.vasp.daily-input-rendering.v1",
-            "chem.compute.vasp.daily-input-rendering.v2",
-            "chem.compute.vasp.daily-input-rendering.v3",
-        ], schema_version),
+    return VaspExplicitInputRenderingReceipt(
         request=request,
-        request_sha256=_daily_payload_sha256(request.model_dump(mode="json")),
-        rendered_files=_render_vasp_input_files(request, incar_receipt_version=schema_version),
+        request_sha256=_explicit_payload_sha256(request.model_dump(mode="json")),
+        rendered_files=_render_vasp_input_files(request),
     )
 
 
-def _daily_payload_sha256(payload: object) -> str:
+def _explicit_payload_sha256(payload: object) -> str:
     return _content_sha256(
         json.dumps(
             payload, allow_nan=False, ensure_ascii=True, sort_keys=True, separators=(",", ":")
@@ -456,29 +418,29 @@ def _daily_payload_sha256(payload: object) -> str:
     )
 
 
-def vasp_daily_input_receipt_sha256(receipt: VaspDailyInputRenderingReceipt) -> str:
-    checked = VaspDailyInputRenderingReceipt.model_validate_json(
+def vasp_explicit_input_receipt_sha256(receipt: VaspExplicitInputRenderingReceipt) -> str:
+    checked = VaspExplicitInputRenderingReceipt.model_validate_json(
         json.dumps(receipt.model_dump(mode="json"), allow_nan=False)
     )
-    return _daily_payload_sha256(checked.model_dump(mode="json"))
+    return _explicit_payload_sha256(checked.model_dump(mode="json"))
 
 
-def restore_daily_vasp_input_bundle(
-    receipt: VaspDailyInputRenderingReceipt | Mapping[str, object], *, expected_sha256: str
-) -> VaspDailyInputRenderingReceipt:
+def restore_explicit_vasp_input_bundle(
+    receipt: VaspExplicitInputRenderingReceipt | Mapping[str, object], *, expected_sha256: str
+) -> VaspExplicitInputRenderingReceipt:
     """Revalidate a saved receipt against a separately retained digest.
 
     Digest equality proves content identity, not source authenticity or scientific
     suitability. This function reads no paths and never materializes inputs.
     """
     payload = receipt.model_dump(mode="json") if isinstance(receipt, BaseModel) else dict(receipt)
-    checked = VaspDailyInputRenderingReceipt.model_validate_json(
+    checked = VaspExplicitInputRenderingReceipt.model_validate_json(
         json.dumps(payload, allow_nan=False)
     )
     if not re.fullmatch(r"[0-9a-f]{64}", expected_sha256) or (
-        _daily_payload_sha256(checked.model_dump(mode="json")) != expected_sha256
+        _explicit_payload_sha256(checked.model_dump(mode="json")) != expected_sha256
     ):
-        raise ValueError("daily rendering receipt digest mismatch")
+        raise ValueError("project rendering receipt digest mismatch")
     return checked
 
 
@@ -1542,7 +1504,7 @@ def _require_non_empty_list(values: list[str], field_name: str) -> None:
 
 
 def _validate_render_structure(
-    request: VaspInputRenderingRequest | VaspDailyInputRenderingRequest,
+    request: VaspInputRenderingRequest | VaspExplicitInputRenderingRequest,
 ) -> None:
     if request.method_profile.engine_family != EngineFamily.VASP:
         raise ValueError("VASP input rendering requires a VASP method profile")
@@ -1671,7 +1633,7 @@ def _authoritative_vasp_input_values(
 
 
 def _slab_vacuum_gap_angstrom(
-    request: VaspInputRenderingRequest | VaspDailyInputRenderingRequest,
+    request: VaspInputRenderingRequest | VaspExplicitInputRenderingRequest,
 ) -> float:
     a, b, c = request.lattice_vectors_angstrom
     normal = (
@@ -1731,9 +1693,7 @@ def _ordered_element_labels(atom_labels: list[str]) -> list[str]:
 
 
 def _render_vasp_input_files(
-    request: VaspInputRenderingRequest | VaspDailyInputRenderingRequest,
-    *,
-    incar_receipt_version: str = _DAILY_RENDERING_V3,
+    request: VaspInputRenderingRequest | VaspExplicitInputRenderingRequest,
 ) -> list[VaspRenderedInputFile]:
     element_order = _ordered_element_labels(request.coordinate_set.atom_labels)
     element_counts = [
@@ -1748,16 +1708,12 @@ def _render_vasp_input_files(
         _rendered_input_file(
             relative_path="INCAR",
             role="parameter_input",
-            content=(
-                _render_legacy_incar(request.incar_tags)
-                if incar_receipt_version == _DAILY_RENDERING_V1
-                else render_annotated_incar(
-                    {tag: _format_incar_value(value) for tag, value in request.incar_tags.items()},
-                    task_family=request.task_family or "unspecified",
-                    parameter_reasons=request.parameter_reasons,
-                    vasp_version=request.vasp_version,
-                    display_full_catalog=incar_receipt_version == _DAILY_RENDERING_V2,
-                )
+            content=render_annotated_incar(
+                {tag: _format_incar_value(value) for tag, value in request.incar_tags.items()},
+                task_family=request.task_family or "unspecified",
+                parameter_reasons=request.parameter_reasons,
+                vasp_version=request.vasp_version,
+                display_full_catalog=False,
             ),
         ),
         _rendered_input_file(
@@ -1778,7 +1734,7 @@ def _render_vasp_input_files(
 
 
 def _render_poscar(
-    request: VaspInputRenderingRequest | VaspDailyInputRenderingRequest,
+    request: VaspInputRenderingRequest | VaspExplicitInputRenderingRequest,
     element_order: list[str],
     element_counts: list[int],
 ) -> str:
@@ -1804,12 +1760,8 @@ def _render_poscar(
     return "\n".join(lines)
 
 
-def _render_legacy_incar(tags: Mapping[str, str | int | float | bool]) -> str:
-    return "\n".join(f"{name} = {_format_incar_value(tags[name])}" for name in sorted(tags))
-
-
 def _render_kpoints(
-    request: VaspInputRenderingRequest | VaspDailyInputRenderingRequest,
+    request: VaspInputRenderingRequest | VaspExplicitInputRenderingRequest,
 ) -> str:
     kpoints = request.kpoints
     if kpoints is None:

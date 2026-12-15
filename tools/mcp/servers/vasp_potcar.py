@@ -6,7 +6,7 @@ import hashlib
 import re
 from pathlib import Path, PurePosixPath
 
-from chem_compute_vasp.daily_inputs import (
+from chem_compute_vasp.input_validation import (
     parse_potcar_metadata_bytes as parse_potcar_metadata_bytes,
 )
 from chem_compute_vasp.vaspkit_runtime import (

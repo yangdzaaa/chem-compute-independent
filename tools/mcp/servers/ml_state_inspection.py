@@ -63,7 +63,7 @@ def tools() -> list[ToolSpec]:
                 "never initialize/repair a queue, enqueue, claim, retry, publish or dispatch. "
                 "Completed states still require original output collection and scientific review. "
                 "Queue status does not verify a live runner, input publication or actual execution. "
-                "Original sources must remain available; no cross-source atomicity. Daily modes only."
+                "Original sources must remain available; no cross-source atomicity. Assist and reproducible modes only."
                 " The nested preparation_request may explicitly redeclare artifact_read_root for "
                 "external historical model/prediction files; CSV/pool/queue remain project-local. "
                 "Normalized scope binds the original admission and observation identities. "
@@ -156,7 +156,7 @@ def ml_train_inspect_vasp_states(arguments: JsonDict) -> JsonDict:
         }
 
     if mode not in {ExecutionMode.ASSIST, ExecutionMode.REPRODUCIBLE}:
-        return result(blockers=["ml_state_inspection_daily_mode_required"])
+        return result(blockers=["ml_state_inspection_requires_assist_or_reproducible"])
     try:
         from servers.ml_queued_candidate_check import _admit_ranking_paths
         from servers.ml_train import _artifact_read_scope, _artifact_scope_result

@@ -11,7 +11,7 @@ from chem_compute_campaign.autonomous_orchestration import (
     build_autonomous_research_plan,
 )
 
-pytest_plugins = ["test_daily_project_flow"]
+pytest_plugins = ["test_project_execution_flow"]
 
 
 def quantum_request(engine, tmp_path, **overrides):
@@ -151,7 +151,7 @@ def test_generated_quantum_chain_uses_task_authority_after_saved_plan_restart(
 ):
     from chem_compute_ops.research_plan_store import ResearchPlanStore
     from project_tasks import hydrate_task
-    from servers import authorization, gaussian_daily, vasp_daily
+    from servers import authorization, gaussian_submission, vasp_submission
 
     server, args, _ = project
     lease = authorization.authorization_create_project_lease(
@@ -167,7 +167,7 @@ def test_generated_quantum_chain_uses_task_authority_after_saved_plan_restart(
     assert lease["status"] == "ok", lease
     calls = []
 
-    def daily(values):
+    def submission_case(values):
         calls.append(deepcopy(values))
         assert values["workdir"] == args["remote_workdir"]
         assert values["module"] == "selected/module"
@@ -176,8 +176,8 @@ def test_generated_quantum_chain_uses_task_authority_after_saved_plan_restart(
             return {"status": "planned", "can_submit": True, "blockers": []}
         return {"status": "submitted", "can_submit": True, "job_id": "123"}
 
-    monkeypatch.setattr(gaussian_daily, "daily_gaussian_submit", daily)
-    monkeypatch.setattr(vasp_daily, "daily_vasp_submit", daily)
+    monkeypatch.setattr(gaussian_submission, "submit_gaussian_job", submission_case)
+    monkeypatch.setattr(vasp_submission, "submit_vasp_job", submission_case)
     monkeypatch.setattr(
         load_mcp_module("mcp_project_preparation"),
         "_project_facade_vasp_prepare",

@@ -1,4 +1,4 @@
-"""Source-backed daily rendering only; no files, engine, model or authority store."""
+"""Source-backed project rendering only; no files, engine, model or authority store."""
 
 from __future__ import annotations
 
@@ -18,9 +18,9 @@ def case():
     sys.path.insert(0, str(root / "tools/mcp"))
     module = importlib.import_module("servers.vasp_modeling_tools")
     helpers = runpy.run_path(
-        str(root / "packages/chem_compute_vasp/tests/test_daily_input_rendering.py")
+        str(root / "packages/chem_compute_vasp/tests/test_explicit_input_rendering.py")
     )
-    payload = helpers["daily_payload"]()
+    payload = helpers["explicit_payload"]()
     payload.pop("execution_mode")
     return module, payload
 
@@ -38,16 +38,27 @@ def call(name, arguments, mode):
     )
 
 
+@pytest.mark.parametrize("mode", ["assist", "reproducible", "controlled"])
+def test_prepare_discovery_exposes_input_lifecycle(case, mode):
+    import chem_mcp_server
+
+    catalog = chem_mcp_server.chem_compute_list_tools(
+        {"server": "vasp", "stage": "prepare", "execution_mode": mode}
+    )
+    names = {row["name"] for row in catalog["tools"]}
+    assert {"vasp_input_render", "vasp_input_restore", "vasp_input_publish"} <= names
+
+
 @pytest.mark.parametrize("mode", ["assist", "reproducible"])
-def test_daily_render_and_restore_through_source_router(case, mode):
+def test_explicit_render_and_restore_through_source_router(case, mode):
     _, request = case
-    result = call("vasp_input_render_daily", {"request": request}, mode)
+    result = call("vasp_input_render", {"request": request}, mode)
     assert result["status"] == "ok", result
     content = result["result"]
     assert content["side_effects_executed"] is False
     assert content["render_receipt"]["request"]["execution_mode"] == mode
     restored = call(
-        "vasp_input_restore_daily",
+        "vasp_input_restore",
         {
             "receipt": content["render_receipt"],
             "receipt_sha256": content["receipt_sha256"],
@@ -62,7 +73,7 @@ def test_daily_render_and_restore_through_source_router(case, mode):
 def test_preview_lists_enabled_values_without_task_reasons(case):
     _, request = case
     request["parameter_reasons"].pop("ENCUT")
-    preview = call("vasp_input_render_daily", {"request": request}, "assist")
+    preview = call("vasp_input_render", {"request": request}, "assist")
     assert preview["result_status"] == "ok", preview
     result = preview["result"]
     assert result["missing_incar_parameter_reasons"] == ["ENCUT"]
@@ -70,11 +81,11 @@ def test_preview_lists_enabled_values_without_task_reasons(case):
 
 
 @pytest.mark.parametrize("mode", ["assist", "reproducible", "controlled"])
-def test_daily_tools_publish_strict_readonly_schema(case, mode):
+def test_project_tools_publish_strict_readonly_schema(case, mode):
     import chem_mcp_server
     import jsonschema
 
-    for name in ("vasp_input_render_daily", "vasp_input_restore_daily"):
+    for name in ("vasp_input_render", "vasp_input_restore"):
         tool = chem_mcp_server.build_tools("vasp")[name]
         assert tool.annotations["readOnlyHint"] is True
         assert tool.annotations["openWorldHint"] is False
@@ -83,12 +94,12 @@ def test_daily_tools_publish_strict_readonly_schema(case, mode):
         assert schema["additionalProperties"] is False
 
 
-def test_controlled_cannot_use_daily_entry(case):
+def test_controlled_cannot_use_project_entry(case):
     module, request = case
-    result = call("vasp_input_render_daily", {"request": request}, "controlled")
+    result = call("vasp_input_render", {"request": request}, "controlled")
     assert result["status"] != "ok", result
-    with execution_mode_scope("controlled"), pytest.raises(ValueError, match="daily VASP"):
-        module.vasp_input_render_daily({"request": request, "execution_mode": "assist"})
+    with execution_mode_scope("controlled"), pytest.raises(ValueError, match="VASP"):
+        module.vasp_input_render({"request": request, "execution_mode": "assist"})
 
 
 @pytest.mark.parametrize(
@@ -98,18 +109,18 @@ def test_controlled_cannot_use_daily_entry(case):
 def test_embedded_mode_cannot_override_route(case, outer, inner):
     module, request = case
     request["execution_mode"] = inner
-    result = call("vasp_input_render_daily", {"request": request}, outer)
+    result = call("vasp_input_render", {"request": request}, outer)
     assert result["status"] != "ok", result
     with execution_mode_scope(outer), pytest.raises(ValueError, match="active route"):
-        module.vasp_input_render_daily({"request": request})
+        module.vasp_input_render({"request": request})
 
 
 def test_restore_does_not_relabel_original_mode(case):
     module, request = case
     with execution_mode_scope("assist"):
-        result = module.vasp_input_render_daily({"request": request})
+        result = module.vasp_input_render({"request": request})
     with execution_mode_scope("reproducible"), pytest.raises(ValueError, match="active route"):
-        module.vasp_input_restore_daily(
+        module.vasp_input_restore(
             {
                 "receipt": result["render_receipt"],
                 "receipt_sha256": result["receipt_sha256"],
@@ -118,26 +129,26 @@ def test_restore_does_not_relabel_original_mode(case):
 
 
 @pytest.mark.parametrize("field", ["workdir", "project_root", "write"])
-def test_new_daily_tool_rejects_mutating_or_authority_arguments(case, field):
+def test_new_project_tool_rejects_mutating_or_authority_arguments(case, field):
     _, request = case
-    result = call("vasp_input_render_daily", {"request": request, field: "unexpected"}, "assist")
+    result = call("vasp_input_render", {"request": request, field: "unexpected"}, "assist")
     assert result["status"] != "ok", result
 
 
-def test_router_ignores_outer_daily_research_context_but_request_cannot_embed_it(case):
+def test_router_ignores_outer_project_research_context_but_request_cannot_embed_it(case):
     module, request = case
-    # Existing daily router removes irrelevant outer research context. It must
+    # Existing project router removes irrelevant outer research context. It must
     # not bind, persist, or copy it into this new rendering contract.
-    result = call("vasp_input_render_daily", {"request": request, "decision_context": {}}, "assist")
+    result = call("vasp_input_render", {"request": request, "decision_context": {}}, "assist")
     assert result["status"] == "ok", result
     assert "decision_context" not in result["result"]["render_receipt"]["request"]
     request["decision_context"] = {}
-    assert call("vasp_input_render_daily", {"request": request}, "assist")["status"] != "ok"
+    assert call("vasp_input_render", {"request": request}, "assist")["status"] != "ok"
     with execution_mode_scope("assist"), pytest.raises(ValueError):
-        module.vasp_input_render_daily({"request": request})
+        module.vasp_input_render({"request": request})
 
 
-def test_direct_daily_render_never_reads_writes_or_executes(case, monkeypatch):
+def test_direct_explicit_render_never_reads_writes_or_executes(case, monkeypatch):
     module, request = case
 
     def forbidden(*args, **kwargs):
@@ -150,8 +161,8 @@ def test_direct_daily_render_never_reads_writes_or_executes(case, monkeypatch):
     monkeypatch.setattr(subprocess, "run", forbidden)
     monkeypatch.setattr(subprocess, "Popen", forbidden)
     with execution_mode_scope("assist"):
-        result = module.vasp_input_render_daily({"request": request})
-        restored = module.vasp_input_restore_daily(
+        result = module.vasp_input_render({"request": request})
+        restored = module.vasp_input_restore(
             {
                 "receipt": result["render_receipt"],
                 "receipt_sha256": result["receipt_sha256"],

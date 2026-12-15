@@ -13,7 +13,6 @@ from pathlib import Path
 
 import pytest
 from chem_compute_core.durable_state import durable_state_payload_sha256 as sha
-from test_daily_vasp_publication_mcp import publication_case as publication_case
 from test_ml_artifact_uri_mcp import _call
 from test_ml_collected_feedback_mcp import _mutate_task
 from test_ml_external_queue_mcp import _files
@@ -25,6 +24,7 @@ from test_ml_external_vasp_preparation_mcp import (
 from test_ml_state_publication_mcp import _records
 from test_ml_state_publication_mcp import queued_publication as queued_publication
 from test_ml_vasp_preparation_mcp import preparation_case as preparation_case
+from test_vasp_input_publication_mcp import publication_case as publication_case
 
 TOOL = "ml_train_publish_vasp_state"
 
@@ -124,7 +124,7 @@ def test_external_state_publishes_exact_inputs_and_binding(external_publication_
     potential = b"".join(Path(p).read_bytes() for p in case.publication["potcar_component_paths"])
     assert (target / "POTCAR").read_bytes() == potential
     assert potential.decode() not in json.dumps(value)
-    assert len(list(target.iterdir())) == 7
+    assert len(list(target.iterdir())) == 6
     assert json.loads(Path(value["binding_path"]).read_bytes()) == value["binding"]
     assert (
         hashlib.sha256(Path(value["binding_path"]).read_bytes()).hexdigest()
@@ -185,7 +185,7 @@ def _forbid_plan_and_publish(monkeypatch):
         pytest.fail("domain/queue/publication entered before path admission")
 
     monkeypatch.setattr(ml_state_collection, "_revalidate_inputs", fail)
-    monkeypatch.setattr(module, "vasp_input_publish_daily", fail)
+    monkeypatch.setattr(module, "vasp_input_publish", fail)
 
 
 @pytest.mark.parametrize(
@@ -275,7 +275,7 @@ def test_replay_checks_original_sources_and_environment(
     from servers import ml_state_publication as module
 
     monkeypatch.setattr(
-        module, "vasp_input_publish_daily", lambda *a: pytest.fail("publish after source drift")
+        module, "vasp_input_publish", lambda *a: pytest.fail("publish after source drift")
     )
     before = _files(case.root.parent)
     rejected = _publish(case, first["result"]["replay_request"])
@@ -310,7 +310,7 @@ def test_external_publication_keeps_structure_and_task_commitments(external_publ
 
 @pytest.mark.parametrize("kind", ["model", "environment"])
 @pytest.mark.parametrize(
-    "stage,expected_files", [("before-inputs", 0), ("before-binding", 6), ("before-success", 7)]
+    "stage,expected_files", [("before-inputs", 0), ("before-binding", 5), ("before-success", 6)]
 )
 def test_source_drift_at_write_boundaries_preserves_files_and_resumes(
     external_publication_case, monkeypatch, kind, stage, expected_files
@@ -341,7 +341,7 @@ def test_source_drift_at_write_boundaries_preserves_files_and_resumes(
 
             context.setattr(module, "_observe", observed)
         elif stage == "before-binding":
-            publish = module.vasp_input_publish_daily
+            publish = module.vasp_input_publish
 
             def published(*a):
                 value = publish(*a)
@@ -349,7 +349,7 @@ def test_source_drift_at_write_boundaries_preserves_files_and_resumes(
                 drift()
                 return value
 
-            context.setattr(module, "vasp_input_publish_daily", published)
+            context.setattr(module, "vasp_input_publish", published)
         else:
             save = vasp.publish_new_bytes
 
@@ -372,12 +372,12 @@ def test_source_drift_at_write_boundaries_preserves_files_and_resumes(
     monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", original_env)
     restored = _publish(case, rejected["result"]["replay_request"])
     assert restored["result_status"] == "ok", restored
-    assert len(_files(target)) == 7
+    assert len(_files(target)) == 6
     assert all(_files(target)[path] == facts for path, facts in before.items())
     assert records == _records(case.publication)
 
 
-@pytest.mark.parametrize("position", [0, 3, 6])
+@pytest.mark.parametrize("position", [0, 3, 5])
 @pytest.mark.parametrize("after", [False, True])
 def test_partial_external_publication_reuses_exact_files(
     external_publication_case, monkeypatch, position, after
@@ -409,7 +409,7 @@ def test_partial_external_publication_reuses_exact_files(
     assert len(before) == position + int(after)
     restored = _publish(case, first["result"]["replay_request"])
     assert restored["result_status"] == "ok", restored
-    assert len(_files(target)) == 7
+    assert len(_files(target)) == 6
     assert all(_files(target)[path] == facts for path, facts in before.items())
 
 
@@ -472,7 +472,7 @@ print(json.dumps(response["result"]))
     assert process.returncode == 0, process.stderr
     value = json.loads(process.stdout)
     assert value["artifact_read_root"] == str(case.root)
-    assert len(_files(target)) == 7
+    assert len(_files(target)) == 6
     assert all(_files(target)[path] == facts for path, facts in before.items())
 
 
@@ -483,7 +483,7 @@ def test_concurrent_external_publication_keeps_original_binding(external_publica
         responses = list(pool.map(lambda _: _publish(case), range(3)))
     assert all(r["result_status"] == "ok" for r in responses), responses
     assert len({r["result"]["binding_sha256"] for r in responses}) == 1
-    assert len(_files(Path(case.publication["workdir"]))) == 7
+    assert len(_files(Path(case.publication["workdir"]))) == 6
     assert records == _records(case.publication)
 
 

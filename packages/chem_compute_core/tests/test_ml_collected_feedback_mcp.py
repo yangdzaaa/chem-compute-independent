@@ -443,7 +443,7 @@ def test_direct_controlled_collected_feedback_stops_before_handling(monkeypatch)
     )
     with execution_mode_scope("controlled"):
         result = ml_collected_feedback.ml_train_plan_collected_next_round({})
-    assert result["blockers"] == ["ml_collected_feedback_daily_mode_required"]
+    assert result["blockers"] == ["ml_collected_feedback_requires_assist_or_reproducible"]
 
 
 def test_shared_completed_states_can_support_multiple_added_labels(

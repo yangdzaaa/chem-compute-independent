@@ -405,8 +405,8 @@ def project_prepare_tools(_handlers, StructureScreeningWorkflowRequest) -> list[
                 "the MCP will not guess a cluster path. This is a compact "
                 "user-facing facade over the existing engine preflight handlers; it does not "
                 "submit jobs and does not accept internal execution-binding fields. Local VASP "
-                "preparation prefers installed VASPKIT for compatible meshes and the configured PBE library. For daily "
-                "remote VASP, local_bundle_dir/input_bundle_arguments use the daily staging adapter; "
+                "preparation prefers installed VASPKIT for compatible meshes and the configured PBE library. For project "
+                "remote VASP, local_bundle_dir/input_bundle_arguments use the project staging adapter; "
                 "when POSCAR, INCAR and KPOINTS are project-local but POTCAR is absent, that adapter "
                 "can generate and verify POTCAR remotely with the configured VASPKIT profile. "
                 "source_directory selects the native workbench path, which requires a complete local "
@@ -463,12 +463,12 @@ def project_prepare_tools(_handlers, StructureScreeningWorkflowRequest) -> list[
                     "logical_task_id": {"type": "string"},
                     "campaign_root": {"type": "string"},
                     "parameters": {"type": "object"},
-                    "resources": {"type": "object", "description": "Scheduler resources including nodes, ntasks, partition and memory as required by the daily adapter. VASP and Gaussian accept walltime=UNLIMITED or read the Slurm partition default when walltime is omitted."},
+                    "resources": {"type": "object", "description": "Scheduler resources including nodes, ntasks, partition and memory as required by the project adapter. VASP and Gaussian accept walltime=UNLIMITED or read the Slurm partition default when walltime is omitted."},
                     "project_lease_path": {"type": "string"},
                     "lease_id": {"type": "string"},
                     "input_bundle_arguments": {
                         "type": "object",
-                        "description": "For daily remote Gaussian: exactly one molecular source, smiles or a readable structure_path (plain XYZ in Angstrom, single 3D MOL/SDF); the source may be outside project_root and is read-only, while generated inputs stay in the project. Renders and stages a new input before preflight; existing remote gjf/com remains supported when absent. For VASP: input bundle compiler options. Set parameter_reasons to record why chosen INCAR values apply and vasp_version when the target executable version is known. For native KPOINTS set vaspkit_kspacing (2*pi/Angstrom) and kpoints_strategy, omitting a fixed kpoints mesh. A named vaspkit_incar_template selects native INCAR. selective_dynamics_policy assigns every zero-based POSCAR atom index to one role group and selects fixed, mobile, bottom_layers, or z_range constraints; bottom_layers uses only the selected group, so fixed catalyst particles and mobile adsorbates are handled independently. Resulting POSCAR T/F markers are audited against the exact policy. Local preparation can use PBE_PATH in ~/.vaspkit to generate missing POTCAR with VASPKIT. Remote preparation can defer POTCAR to cluster VASPKIT. POTCAR receipts contain redacted metadata.",
+                        "description": "For remote Gaussian: exactly one molecular source, smiles or a readable structure_path (plain XYZ in Angstrom, single 3D MOL/SDF); the source may be outside project_root and is read-only, while generated inputs stay in the project. Renders and stages a new input before preflight; existing remote gjf/com remains supported when absent. For VASP: input bundle compiler options. Set parameter_reasons to record why chosen INCAR values apply and vasp_version when the target executable version is known. For native KPOINTS set vaspkit_kspacing (2*pi/Angstrom) and kpoints_strategy, omitting a fixed kpoints mesh. A named vaspkit_incar_template selects native INCAR. selective_dynamics_policy assigns every zero-based POSCAR atom index to one role group and selects fixed, mobile, bottom_layers, or z_range constraints; bottom_layers uses only the selected group, so fixed catalyst particles and mobile adsorbates are handled independently. Resulting POSCAR T/F markers are audited against the exact policy. Local preparation can use PBE_PATH in ~/.vaspkit to generate missing POTCAR with VASPKIT. Remote preparation can defer POTCAR to cluster VASPKIT. POTCAR receipts contain redacted metadata.",
                     },
                     "candidate_source": {
                         "type": "object",
@@ -618,8 +618,8 @@ def project_action_tools(_handlers, native_output_definitions, native_output_sch
                 "task_id and engine. For remote work pass the exact target, authorized remote_root and "
                 "task workdir. The user supplies "
                 "project/task/engine inputs; internal authorization and lifecycle fields are generated "
-                "by the router, while remote submission remains explicitly opt-in. Daily remote "
-                "VASP can prepare, stage and submit complete local inputs in one call. Daily remote "
+                "by the router, while remote submission remains explicitly opt-in. Remote "
+                "VASP can prepare, stage and submit complete local inputs in one call. Remote "
                 "Gaussian can generate, stage and submit a molecular input when its source and "
                 "scientific settings are complete. For remote calls, supply the explicit project_root, "
                 "remote_root and task workdir; resources such as walltime and memory are never guessed. "
@@ -645,11 +645,11 @@ def project_action_tools(_handlers, native_output_definitions, native_output_sch
                     "remote_root": {"type": "string", "description": "Absolute authorized root on the selected remote target. Pass it explicitly; the MCP does not guess cluster project paths."},
                     "local_bundle_dir": {
                         "type": "string",
-                        "description": "Daily remote VASP input bundle directory inside the project.",
+                        "description": "Remote VASP input bundle directory inside the project.",
                     },
                     "input_bundle_arguments": {
                         "type": "object",
-                        "description": "Daily remote VASP bundle compiler options, including poscar_content or poscar_path and explicit INCAR, k-point and potential choices. For daily remote Gaussian, supply exactly one smiles or structure_path molecular source with explicit scientific_spec settings.",
+                        "description": "Remote VASP bundle compiler options, including poscar_content or poscar_path and explicit INCAR, k-point and potential choices. For remote Gaussian, supply exactly one smiles or structure_path molecular source with explicit scientific_spec settings.",
                     },
                     "expected_input_identity": {
                         "type": "object",
@@ -662,7 +662,7 @@ def project_action_tools(_handlers, native_output_definitions, native_output_sch
                     "remote_name": {"type": "string"},
                     "reviewed_slurm_script": {
                         "type": "string",
-                        "description": "Exact reviewed UTF-8 Slurm script for an individual daily VASP submit. Supply its SHA-256 and matching explicit scheduler resources. The validator accepts supported long options and common aliases (-n/-N/-p/-J/-t/-c/-w/-o/-e/-x/-D); --chdir must equal remote_workdir. The script remains byte-identical and owns its startup checks. Run prepare first when this task has no saved verified input identity.",
+                        "description": "Exact reviewed UTF-8 Slurm script for an individual VASP submit. Supply its SHA-256 and matching explicit scheduler resources. The validator accepts supported long options and common aliases (-n/-N/-p/-J/-t/-c/-w/-o/-e/-x/-D); --chdir must equal remote_workdir. The script remains byte-identical and owns its startup checks. Run prepare first when this task has no saved verified input identity.",
                     },
                     "jobsub": JOBSUB_SCHEMA,
                     "reviewed_slurm_script_sha256": {
@@ -680,7 +680,7 @@ def project_action_tools(_handlers, native_output_definitions, native_output_sch
                     "deffnm": {"type": "string"},
                     "job_name": {
                         "type": "string",
-                        "description": "Slurm job name. For daily VASP, defaults to the logical task ID.",
+                        "description": "Slurm job name. For VASP, defaults to the logical task ID.",
                     },
                     "module": {"type": "string"},
                     "executable": {"type": "string"},
@@ -1363,7 +1363,7 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
                 "tasks": {"type": "array", "items": {"type": "object"}},
                 "efficiency": {"type": "object", "description": "Attempts keyed by system_id and attempt in tasks. Optional analysis_receipt with matching task_id, scheduler_receipt with matching job_id and remote_workdir. Options: closed, group_by, events, repairs, reuse, intervals. Repairs use fault_id and attempt, per-attempt core_hours, accepted, recurred, followup_complete and optional followup_until_s with observed_s."},
                 "validation": {"type": "object", "description": "frames: candidate_id, ml, dft, zero-based atom_map, geometry_tolerance_angstrom, normal, near_zero_ev_per_angstrom, groups. calibration: edges, holdout_metals, group, optional rule_id, max_component_rmse and min_parents. screens: composition, model_version, dft_settings_hash, k, degeneracy_ev, validity_rule, candidates. For stratified_srswor sampling, optional draw: seed, rejected_per_stratum."},
-                "paired": {"type": "object", "description": "origins, holdout_metals, optional per_stratum and seed, matched runs A/B/C, limits. Runs accept project analysis_receipt and scheduler_receipt as in efficiency. Supply result_id for accepted runs to compare cost per unique result. See MCP_DAILY_USE."},
+                "paired": {"type": "object", "description": "origins, holdout_metals, optional per_stratum and seed, matched runs A/B/C, limits. Runs accept project analysis_receipt and scheduler_receipt as in efficiency. Supply result_id for accepted runs to compare cost per unique result. See MCP_USAGE."},
             }),
             handler=_handlers['chem_compute_campaign_evidence_matrix'],
         ),

@@ -31,7 +31,7 @@ For MCP-managed project files, follow the shared layout: local run files in `03_
 
 When the submit route supports a background monitor, the Agent selects its notification profile (normally `auto`) without asking the user. Ordinary progress stays quiet; wake messages lead with readable Chinese status and next steps, with IDs and hash-checked snapshot references below.
 
-Use default `assist` mode for daily work. Neither `assist` nor `reproducible` requires a research decision package, task-center admission, state-center snapshot, or signed scientific review merely to score structures, perform a bounded relaxation, train, or analyze an ordinary task.
+Use default `assist` mode for project work. Neither `assist` nor `reproducible` requires a research decision package, task-center admission, state-center snapshot, or signed scientific review merely to score structures, perform a bounded relaxation, train, or analyze an ordinary task.
 
 - Discover current `ml-data`, `ml-train`, and `mlip` schemas through `chem_compute_list_tools`.
 - For models on the current computer, query `mlip_runtime_profile` with `execution_site="local"` and follow its `config_path`, `handoff_path`, and machine inventory. General local MLIP routes support `chgnet`, `sevennet`, `mattersim`, `matgl`, `mace`, `aimnet2`, `orb`, and `upet`; AIMNet2 uses the molecular route. Omitted `execution_site` retains the remote defaults and does not enumerate local installations. A catalog entry is a registration, not a model-load check: verify its current weight path/hash and named environment before execution. Preserve separate compatibility environments and historical installation receipts; update the current machine registration when a verified weight is found elsewhere.

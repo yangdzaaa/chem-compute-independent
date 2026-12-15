@@ -288,8 +288,8 @@ def jobsub_script_resources(script: str) -> JsonDict:
 
 def remote_jobsub(arguments: JsonDict) -> JsonDict:
     """Discover, preview, generate or submit through the cluster's current jobsub."""
+    from chem_compute_ops.job_execution import active_queue_guard, submit_job_script
     from chem_mcp_shared import normalize_remote_target, run_remote_process
-    from daily_execution import active_queue_guard, submit_daily_script
     from servers.authorization import record_project_execution, validate_project_lease_scope
 
     target = normalize_remote_target(arguments.get("target"))
@@ -417,7 +417,7 @@ def remote_jobsub(arguments: JsonDict) -> JsonDict:
     if started.get("status") != "ok":
         return {"status": "blocked", "blockers": started.get("blockers", []), "execution_record": started}
     try:
-        result = submit_daily_script(
+        result = submit_job_script(
             target=target, workdir=workdir, remote_root=root, script=plan["slurm_script"],
             input_hashes=hashes, protected_outputs=protected, timeout_seconds=timeout,
             executor=run_remote_process, reviewed_script_sha256=plan["script_sha256"],

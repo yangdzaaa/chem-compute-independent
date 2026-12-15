@@ -31,7 +31,7 @@ class ProjectLeaseFixedStateAuthorizationResolver:
     """Recheck a current lease/internal ticket and narrow it to original tasks.
 
     One internal submit ticket must exactly cover the configured commands,
-    paths and output files. Old text-only leases continue their original daily
+    paths and output files. Old text-only leases continue their original project
     paths, but cannot grant this route's GPU/storage/profile permissions.
     Resource caps conservatively cover sums across the complete bound group;
     this does not account for other project jobs or enforce scheduler quotas.

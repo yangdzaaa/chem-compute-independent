@@ -1,4 +1,4 @@
-"""Daily current-source publication feeds the original CLI with synthetic models."""
+"""Project current-source publication feeds the original CLI with synthetic models."""
 
 import json
 import runpy
@@ -19,18 +19,18 @@ HELPERS = runpy.run_path(
 
 
 @pytest.mark.parametrize("flavor", ["plain", "electrochemical"])
-def test_daily_published_handoff_reaches_scoped_candidate_command(tmp_path, monkeypatch, flavor):
+def test_project_published_handoff_reaches_scoped_candidate_command(tmp_path, monkeypatch, flavor):
     case = HELPERS["external_case"].__wrapped__(
         tmp_path, monkeypatch, SimpleNamespace(param=flavor)
     )
     payload = case.publication.request.model_dump(mode="json")
     content = case.publication.request.archive_write_request.content
     payload["archive_write_request"].pop("content")
-    case.scope = case.root / "daily-store"
+    case.scope = case.root / "submission_case-store"
     payload["archive_write_request"]["profile"]["base_uri"] = "file://" + str(case.scope)
     source = case.worker.project_root / "archive.json"
     source.write_bytes(content)
-    operation = case.root / "daily-publication"
+    operation = case.root / "submission_case-publication"
     response = load_chem_mcp_server().chem_compute_call_tool(
         {
             "server": "ml-train",

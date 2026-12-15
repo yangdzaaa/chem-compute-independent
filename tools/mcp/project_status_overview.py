@@ -31,7 +31,7 @@ from chem_mcp_shared import (
     snapshot_connection_scope,
 )
 from mcp_identity import runtime_server_version
-from mcp_lifecycle_status import daily_job_summary as _summary
+from mcp_lifecycle_status import job_progress_summary as _summary
 from mcp_profiles import PROJECT_FACADE_CONTRACT_VERSION
 from mcp_project_context import _project_facade_resolve_local_path
 from mcp_router_call import lifecycle_delegate_tool

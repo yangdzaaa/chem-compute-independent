@@ -7,7 +7,7 @@ from pathlib import Path, PurePosixPath
 
 from chem_compute_core.monitor_snapshot import MonitorLogObservation, MonitorSnapshotReceipt
 from chem_compute_core.transport_observation import TransportPathStatus
-from chem_compute_vasp.daily_inputs import int_or_none as int_or_none
+from chem_compute_vasp.input_validation import int_or_none as int_or_none
 from chem_mcp_shared import JsonDict, optional_string
 
 

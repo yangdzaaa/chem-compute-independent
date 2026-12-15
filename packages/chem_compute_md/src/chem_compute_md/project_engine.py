@@ -12,7 +12,7 @@ from typing import Any, ClassVar
 from chem_compute_core.project_engine import NativeProjectEngine, project_source, resource_blockers
 from chem_compute_core.project_runtime_ports import project_runtime_scope
 
-from chem_compute_md import daily_runtime
+from chem_compute_md import gromacs_runtime
 
 
 class MdProjectEngine(NativeProjectEngine):
@@ -22,7 +22,7 @@ class MdProjectEngine(NativeProjectEngine):
         "input_mode": "already_prepared_tpr",
         "supported_task_families": ["gromacs_prepared_run", "existing_energy_msd_rdf_analysis"],
         "limitations": ["Does not build a system or recompile MDP/topology changes into a TPR.",
-            "Uses the existing bounded GROMACS daily route; statistical qualification remains separate.",
+            "Uses the existing bounded GROMACS project route; statistical qualification remains separate.",
             "The selected remote GROMACS module/executable must be configured and probed."],
     }
 
@@ -63,13 +63,13 @@ class MdProjectEngine(NativeProjectEngine):
                     return staged
             args["expected_input_identity"] = record["input_identity"]
         with project_runtime_scope(self.runtime):
-            result = daily_runtime.md_engine_gromacs_run(args)
+            result = gromacs_runtime.md_engine_gromacs_run(args)
         if action == "submit" and result.get("job_id"):
             result["scheduler_identity"] = self.runtime.capture_scheduler_identity(args, result["job_id"])
         return {**result, "submit_executed": result.get("submission_performed", False)}
 
     def script(self, arguments: Any) -> Any:
-        raise ValueError("gromacs_uses_existing_daily_submit_handler")
+        raise ValueError("gromacs_uses_existing_engine_submit_handler")
 
     def output_names(self, arguments: Any) -> Any:
         deffnm = str(arguments.get("deffnm") or Path(arguments.get("input_file") or "run.tpr").stem)

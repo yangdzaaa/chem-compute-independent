@@ -15,9 +15,9 @@ from chem_compute_core import (
 
 def _spec():
     return QueueTaskSpec(
-        task_id="daily.stage",
-        campaign_id="daily",
-        graph_id="daily",
+        task_id="submission_case.stage",
+        campaign_id="submission_case",
+        graph_id="submission_case",
         node_id="stage",
         engine_family="vasp",
         runner_profile_ref="default.runner",
@@ -31,7 +31,7 @@ def test_default_strict_scope_does_not_accept_missing_authorization(tmp_path):
         queue.enqueue_task(_spec())
 
 
-def test_daily_callback_checks_every_operation_and_rejection_blocks_queue(tmp_path):
+def test_project_callback_checks_every_operation_and_rejection_blocks_queue(tmp_path):
     actions = []
 
     def authorize(source, action):
@@ -75,7 +75,7 @@ def test_callback_dispatch_is_durable_and_current_rejection_prevents_submit(tmp_
         skip_authorization=False,
         operation_authorizer=authorize,
         state_store=state,
-        state_namespace="daily",
+        state_namespace="submission_case",
     )
     dispatcher.register_runner("vasp", runner)
     first = dispatcher.dispatch_task(request)
@@ -84,12 +84,12 @@ def test_callback_dispatch_is_durable_and_current_rejection_prevents_submit(tmp_
         skip_authorization=False,
         operation_authorizer=authorize,
         state_store=state,
-        state_namespace="daily",
+        state_namespace="submission_case",
     )
     restarted.register_runner("vasp", runner)
     assert restarted.recover_dispatch(request).run_id == first.run_id
     allow = False
-    rejected = restarted.dispatch_task(request.model_copy(update={"task_id": "daily.other"}))
+    rejected = restarted.dispatch_task(request.model_copy(update={"task_id": "submission_case.other"}))
     assert rejected.failure_kind == "authorization_denied"
     strict = LocalOperationAuthorization(
         skip_authorization=False,

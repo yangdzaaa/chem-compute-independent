@@ -15,7 +15,7 @@ import pytest
 
 import chem_compute_ml as ml
 
-HELPERS = runpy.run_path(str(Path(__file__).with_name("test_daily_training_preview.py")))
+HELPERS = runpy.run_path(str(Path(__file__).with_name("test_training_preview_routing.py")))
 
 
 def _sha(value):
@@ -38,9 +38,9 @@ def _artifact(path, artifact_id, role, run_id):
 
 
 def _case(tmp_path, *, split="validation", targets=(3, -0.5, 2, 7)):
-    daily = HELPERS["daily_input_payload"](tmp_path)
-    old = ml.DatasetSnapshot.model_validate_json(json.dumps(daily["dataset_snapshot"]))
-    path = tmp_path / "daily.csv"
+    submission_case = HELPERS["explicit_input_payload"](tmp_path)
+    old = ml.DatasetSnapshot.model_validate_json(json.dumps(submission_case["dataset_snapshot"]))
+    path = tmp_path / "submission_case.csv"
     path.write_text(
         "structure_group,reaction_group,feature,target,split\n"
         "s1,r1,1,2,train\ns2,r2,2,3,train\n"
@@ -57,8 +57,8 @@ def _case(tmp_path, *, split="validation", targets=(3, -0.5, 2, 7)):
             feature_recipe=old.feature_recipe,
         )
     )
-    daily["dataset_snapshot"] = snapshot.model_dump(mode="json")
-    daily["split_spec"] = snapshot.split_spec
+    submission_case["dataset_snapshot"] = snapshot.model_dump(mode="json")
+    submission_case["split_spec"] = snapshot.split_spec
     rows = list(csv.DictReader(io.StringIO(path.read_text())))
     model_path = tmp_path / "model.bin"
     model_path.write_bytes(b"opaque synthetic model; never deserialize")
@@ -105,7 +105,7 @@ def _case(tmp_path, *, split="validation", targets=(3, -0.5, 2, 7)):
         "max_rows": 100,
         "source_refs": ["source.synthetic"],
     }
-    return request, payload, daily
+    return request, payload, submission_case
 
 
 def _fixture_prediction(target):
@@ -180,9 +180,9 @@ def test_evaluator_reuses_full_group_and_snapshot_validation(tmp_path):
 
 
 def test_unattached_preview_keeps_existing_serialized_shape(tmp_path):
-    daily = HELPERS["daily_input_payload"](tmp_path)
-    training = HELPERS["training_payload"](HELPERS["prepare_daily"](daily))
-    result = HELPERS["compile_daily"](training)
+    submission_case = HELPERS["explicit_input_payload"](tmp_path)
+    training = HELPERS["training_payload"](HELPERS["prepare_project"](submission_case))
+    result = HELPERS["compile_project"](training)
     assert "prediction_evaluation" not in result.model_dump(mode="json")
     assert "prediction_evaluation" not in ml.MlTrainingEvaluationPreviewRequest.model_validate_json(
         json.dumps(training)
@@ -228,7 +228,7 @@ def test_exact_holdout_rows_and_original_truth_required(tmp_path, change):
     elif change == "extra":
         payload["predictions"].append({"row_sha256": "f" * 64, "prediction": 4})
     elif change in {"train", "test"}:
-        rows = list(csv.DictReader(io.StringIO((tmp_path / "daily.csv").read_text())))
+        rows = list(csv.DictReader(io.StringIO((tmp_path / "submission_case.csv").read_text())))
         payload["predictions"][0]["row_sha256"] = _sha(
             next(r for r in rows if r["split"] == change)
         )
@@ -248,7 +248,7 @@ def test_prediction_must_be_finite_number(tmp_path, bad):
         _evaluate(request)
 
 
-@pytest.mark.parametrize("file", ["daily.csv", "model.bin", "predictions.json"])
+@pytest.mark.parametrize("file", ["submission_case.csv", "model.bin", "predictions.json"])
 def test_recovery_rereads_original_bytes(tmp_path, file):
     request, _, _ = _case(tmp_path)
     result = _evaluate(request)
@@ -304,22 +304,22 @@ def test_request_boundaries(tmp_path, field, value):
 
 
 def test_validation_evaluation_enters_preview_with_traceable_metrics(tmp_path):
-    request, _, daily = _case(tmp_path)
+    request, _, submission_case = _case(tmp_path)
     receipt = _evaluate(request)
-    training = HELPERS["training_payload"](HELPERS["prepare_daily"](daily))
+    training = HELPERS["training_payload"](HELPERS["prepare_project"](submission_case))
     training["resource_profile"]["max_validation_rows"] = 4
     training["metrics"] = ["mae", "rmse"]
     training["metric_results"] = dict(receipt.metric_results)
     training["metric_directions"] = {"mae": "lower_is_better", "rmse": "lower_is_better"}
     training["benchmark_metric_targets"] = {}
     training["prediction_evaluation"] = receipt.model_dump(mode="json")
-    preview = HELPERS["compile_daily"](training)
+    preview = HELPERS["compile_project"](training)
     assert preview.prediction_evaluation == receipt
     assert {e.source_ref for e in preview.metric_evidence} == {receipt.receipt_sha256}
     assert preview.training_run_permitted is False
     training["metric_results"]["mae"] = 0
     with pytest.raises(ValueError, match="evaluation"):
-        HELPERS["compile_daily"](training)
+        HELPERS["compile_project"](training)
 
 
 @pytest.mark.parametrize("bad", ["not-a-number", "nan", "inf", "-inf"])
@@ -428,9 +428,9 @@ def test_new_source_process_recovery(tmp_path):
 
 @pytest.mark.parametrize("change", ["test", "model", "training_profile", "dataset", "receipt"])
 def test_imported_evaluation_cannot_be_rebound_in_preview(tmp_path, change):
-    request, _, daily = _case(tmp_path, split="test" if change == "test" else "validation")
+    request, _, submission_case = _case(tmp_path, split="test" if change == "test" else "validation")
     receipt = _evaluate(request)
-    training = HELPERS["training_payload"](HELPERS["prepare_daily"](daily))
+    training = HELPERS["training_payload"](HELPERS["prepare_project"](submission_case))
     training["resource_profile"]["max_validation_rows"] = 4
     training.update(
         metrics=["mae", "rmse"],
@@ -447,11 +447,11 @@ def test_imported_evaluation_cannot_be_rebound_in_preview(tmp_path, change):
         other = tmp_path / "other"
         other.mkdir()
         _, _, different = _case(other)
-        training["input_preview"] = HELPERS["prepare_daily"](different).model_dump(mode="json")
+        training["input_preview"] = HELPERS["prepare_project"](different).model_dump(mode="json")
     elif change == "receipt":
         training["prediction_evaluation"]["receipt_sha256"] = "f" * 64
     with pytest.raises(ValueError, match="evaluation"):
-        HELPERS["compile_daily"](training)
+        HELPERS["compile_project"](training)
 
 
 def test_evaluation_binding_survives_existing_ranking_archive_restart(tmp_path):
@@ -459,9 +459,9 @@ def test_evaluation_binding_survives_existing_ranking_archive_restart(tmp_path):
 
     from chem_compute_ops import SqliteDurableStateStore
 
-    request, _, daily = _case(tmp_path)
+    request, _, submission_case = _case(tmp_path)
     receipt = _evaluate(request)
-    training = HELPERS["training_payload"](HELPERS["prepare_daily"](daily))
+    training = HELPERS["training_payload"](HELPERS["prepare_project"](submission_case))
     training["resource_profile"]["max_validation_rows"] = 4
     training.update(
         metrics=["mae", "rmse"],
@@ -470,7 +470,7 @@ def test_evaluation_binding_survives_existing_ranking_archive_restart(tmp_path):
         benchmark_metric_targets={},
         prediction_evaluation=receipt.model_dump(mode="json"),
     )
-    preview = HELPERS["compile_daily"](training)
+    preview = HELPERS["compile_project"](training)
     ranking = ml.MlActiveLearningBridgeRequest(
         request_id="ranking.evaluated",
         training_preview=preview,

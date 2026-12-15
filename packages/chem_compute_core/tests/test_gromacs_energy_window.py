@@ -8,7 +8,7 @@ from _mcp_router_helpers import load_mcp_module
 from _md_runtime_helpers import gromacs_request, load_md_engine, manifest
 from chem_compute_core.execution_mode import execution_mode_scope
 
-pytest_plugins = ["test_daily_project_flow"]
+pytest_plugins = ["test_project_execution_flow"]
 
 _FIELDS = ("analysis_start_ps", "analysis_end_ps")
 

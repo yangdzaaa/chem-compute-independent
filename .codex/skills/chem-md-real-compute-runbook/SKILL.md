@@ -31,7 +31,7 @@ For MCP-managed project files, follow the shared layout: local run files in `03_
 
 When the submit route supports a background monitor, the Agent selects its notification profile (normally `auto`) without asking the user. Ordinary progress stays quiet; wake messages lead with readable Chinese status and next steps, with IDs and hash-checked snapshot references below.
 
-Use default `assist` mode for daily work. Neither `assist` nor `reproducible` requires the full research approval chain merely to prepare, execute, collect, or analyze an ordinary task. Do not request research decision packages, task-center admission, state-center snapshots, or signed scientific reviews for those operations.
+Use default `assist` mode for project work. Neither `assist` nor `reproducible` requires the full research approval chain merely to prepare, execute, collect, or analyze an ordinary task. Do not request research decision packages, task-center admission, state-center snapshots, or signed scientific reviews for those operations.
 
 - Discover current `md-engine` and `md-analysis` schemas through `chem_compute_list_tools`.
 - Apply the user's latest resource/action authorization, including explicit changes to an earlier scope. Update the MCP record with a new `authorization_create_project_lease` ID, keep the old execution record, and explicitly pass its returned `lease_path` as `project_lease_path`; do not let an obsolete ticket override the user or request the same permission again. Keep unchanged constraints and actual backend limits; an agent-selected default is not a permanent user cap.

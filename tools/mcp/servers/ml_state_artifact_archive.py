@@ -1,4 +1,4 @@
-"""Daily local archival of original completed-state bytes and read-only recovery."""
+"""Project local archival of original completed-state bytes and read-only recovery."""
 
 from __future__ import annotations
 
@@ -104,7 +104,7 @@ def tools():
                 "Save immutable intents/responses/checkpoints before writes; resume_from pins a prior checkpoint and new "
                 "attempt directory. Confirmed raw prefixes resume without transport using current archive authority; pending "
                 "writes never retry or adopt unknown objects. Full completed replay uses reads only. No queue updates, "
-                "submit/poll, local materialization, training or scientific approval. Daily assist/reproducible only; "
+                "submit/poll, local materialization, training or scientific approval. Assist/reproducible only; "
                 "payload caps exclude record/manifest overhead and are not hard memory isolation."
             ),
             input_schema=_schema(),
@@ -124,7 +124,7 @@ def tools():
                 "state inspection/runtime fields, collection digest, filename/max_bytes and checkpoint_path/sha256. "
                 "No current write lease or remote byte-read permission is required. No transport, ticket issuance, "
                 "object/record writes, repair, queue changes, training or materialization. Return original/archived "
-                "identity and complete/pending status, not raw content or scientific qualification. Daily modes only."
+                "identity and complete/pending status, not raw content or scientific qualification. Assist and reproducible modes only."
             ),
             input_schema=_schema(inspect=True),
             handler=ml_train_inspect_vasp_state_archive,
@@ -371,7 +371,7 @@ def _operation(arguments, *, inspect=False):
         }
 
     if mode not in {ExecutionMode.ASSIST, ExecutionMode.REPRODUCIBLE}:
-        return result(blockers=["state_artifact_archive_daily_mode_required"])
+        return result(blockers=["state_artifact_archive_requires_assist_or_reproducible"])
     try:
         payload = json.loads(json.dumps(arguments, allow_nan=False))
         if (

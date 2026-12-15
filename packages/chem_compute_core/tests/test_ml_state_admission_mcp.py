@@ -505,5 +505,5 @@ def test_controlled_mode_stops_before_handling(monkeypatch):
     monkeypatch.setattr(module, "_schema", lambda: pytest.fail("controlled request handled"))
     with execution_mode_scope("controlled"):
         response = module.ml_train_enqueue_vasp_states({})
-    assert response["blockers"] == ["ml_state_queue_daily_mode_required"]
+    assert response["blockers"] == ["ml_state_queue_requires_assist_or_reproducible"]
     assert not response["persistence_attempted"]

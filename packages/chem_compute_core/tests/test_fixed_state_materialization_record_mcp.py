@@ -66,7 +66,7 @@ def record_payload(c, pin):
             "materialization_project_lease_path"
         ],
         "operator": "synthetic",
-        "purpose": "retain the complete original observation for daily recovery",
+        "purpose": "retain the complete original observation for submission_case recovery",
         "max_total_record_bytes": 2_000_000,
     }
 
@@ -510,7 +510,7 @@ def test_controlled_record_handler_refuses_before_parsing(monkeypatch):
     monkeypatch.setattr(module, "_schema", lambda **kw: pytest.fail("controlled parsed"))
     with execution_mode_scope("controlled"):
         result = module.ml_train_persist_vasp_state_materialization_reconciliation({})
-    assert result["blockers"] == ["state_materialization_daily_mode_required"]
+    assert result["blockers"] == ["state_materialization_requires_assist_or_reproducible"]
     assert not result["side_effects_executed"]
 
 

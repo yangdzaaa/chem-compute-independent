@@ -209,7 +209,7 @@ def install_snapshot(runtime: ServiceRuntime, snapshot: SearchSnapshot, settings
                 profile,
                 ticket=ticket,
                 operator="project-services",
-                purpose="daily retrieval",
+                purpose="project retrieval",
                 client_factory=lambda *_: client,
                 secret_resolver=lambda _ref: api_key,
             )

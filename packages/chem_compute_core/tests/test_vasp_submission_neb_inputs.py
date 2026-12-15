@@ -22,7 +22,7 @@ from chem_compute_vasp.modeling import (
 @pytest.fixture
 def neb_inputs(tmp_path, monkeypatch):
     import_vasp_server()
-    daily = importlib.reload(importlib.import_module("servers.vasp_daily"))
+    submission_case = importlib.reload(importlib.import_module("servers.vasp_submission"))
     stage = importlib.reload(importlib.import_module("project_vasp"))
     local = tmp_path / "project with spaces" / "inputs"
     write_minimal_vasp_input_set(local)
@@ -36,7 +36,7 @@ def neb_inputs(tmp_path, monkeypatch):
         update={"structure_id": "neb.final", "fractional_coordinates": ((0.15, 0.1, 0.1),)}
     )
     request = NebInterpolationRequest(
-        request_id="daily-neb",
+        request_id="submission_case-neb",
         initial_structure=initial,
         final_structure=final,
         intermediate_image_count=1,
@@ -78,21 +78,21 @@ def neb_inputs(tmp_path, monkeypatch):
             ],
         },
     }
-    monkeypatch.setattr(daily.vasp, "vasp_validate_input_set", lambda _: metadata)
+    monkeypatch.setattr(submission_case.vasp, "vasp_validate_input_set", lambda _: metadata)
     monkeypatch.setattr(
-        daily.vasp, "validate_vasp_mutation_authorization", lambda *a, **k: {"status": "authorized"}
+        submission_case.vasp, "validate_vasp_mutation_authorization", lambda *a, **k: {"status": "authorized"}
     )
     monkeypatch.setattr(
-        daily.vasp, "build_vasp_submit_structure_preflight_gate", lambda *a, **k: {"status": "PASS"}
+        submission_case.vasp, "build_vasp_submit_structure_preflight_gate", lambda *a, **k: {"status": "PASS"}
     )
     observation = {"node_status": {"status": "completed"}, "queue": {"status": "completed"}}
     monkeypatch.setattr(
-        daily.vasp,
+        submission_case.vasp,
         "vasp_active_submit_conflict",
         lambda *a, **k: {"status": "PASS", "execution": observation},
     )
     monkeypatch.setattr(
-        daily.vasp,
+        submission_case.vasp,
         "collect_vasp_scheduler_snapshot",
         lambda *a, **k: (
             [{"node": "test-node", "cpus": 8, "state": "idle", "eligible_partitions": ["test"]}],
@@ -130,7 +130,7 @@ def neb_inputs(tmp_path, monkeypatch):
             "stderr": completed.stderr,
         }
 
-    monkeypatch.setattr(daily, "run_remote_process", execute)
+    monkeypatch.setattr(submission_case, "run_remote_process", execute)
     monkeypatch.setattr(
         stage, "configured_authorization_context", lambda _: {"project_root": str(local.parent)}
     )
@@ -151,7 +151,7 @@ def neb_inputs(tmp_path, monkeypatch):
             for row in metadata["remote"]["files"]
         },
     }
-    return daily, stage, arguments, local, metadata, execute, calls
+    return submission_case, stage, arguments, local, metadata, execute, calls
 
 
 @pytest.mark.parametrize("relative", ["calculations/new_remote_task_01", "calculations/candidate_01"])
@@ -233,7 +233,7 @@ def test_staging_retry_preserves_existing_tree_on_conflict(neb_inputs, damage):
 
 
 def test_neb_prepare_inspection_uses_existing_shared_remote_transport(neb_inputs, monkeypatch):
-    daily, _, arguments, local, _, execute, calls = neb_inputs
+    submission_case, _, arguments, local, _, execute, calls = neb_inputs
     import chem_mcp_shared
 
     # Keep the real shared SSH adapter and replace only the process boundary.
@@ -246,8 +246,8 @@ def test_neb_prepare_inspection_uses_existing_shared_remote_transport(neb_inputs
         return execute(remote_command=kwargs["command"][-1])
 
     monkeypatch.setattr(chem_mcp_shared, "run_process", process)
-    monkeypatch.setattr(daily, "run_remote_process", chem_mcp_shared.run_remote_process)
-    result = daily.inspect_neb_input_tree(arguments, local)
+    monkeypatch.setattr(submission_case, "run_remote_process", chem_mcp_shared.run_remote_process)
+    result = submission_case.inspect_neb_input_tree(arguments, local)
     assert result["status"] == "ok", result
     assert not result["blockers"]
     assert "01/POSCAR" in result["input_identity"]
@@ -261,7 +261,7 @@ def test_neb_prepare_inspection_uses_existing_shared_remote_transport(neb_inputs
 def test_neb_submit_rechecks_actual_candidate_tree_before_scheduler(
     neb_inputs, monkeypatch, damage
 ):
-    daily, _, arguments, local, _, _, calls = neb_inputs
+    submission_case, _, arguments, local, _, _, calls = neb_inputs
     if damage == "image_hash":
         (local / "01/POSCAR").write_text((local / "01/POSCAR").read_text() + "drift\n")
     elif damage == "image_count":
@@ -275,19 +275,19 @@ def test_neb_submit_rechecks_actual_candidate_tree_before_scheduler(
     else:
         (local / "INCAR").write_text((local / "INCAR").read_text().replace("IMAGES=1", "IMAGES=2"))
     monkeypatch.setattr(
-        daily.vasp,
+        submission_case.vasp,
         "collect_vasp_scheduler_snapshot",
         lambda *a, **k: pytest.fail("damaged input must block before scheduler"),
     )
-    result = daily.daily_vasp_submit({**arguments, "dry_run": False})
+    result = submission_case.submit_vasp_job({**arguments, "dry_run": False})
     assert result["submission_performed"] is False
     assert result["blockers"]
     assert all(call.get("tool_id") != "sbatch" for call in calls)
 
 
 def test_neb_submit_and_startup_guard_bind_image_hashes_and_preserve_outputs(neb_inputs):
-    daily, _, arguments, local, _, execute, calls = neb_inputs
-    result = daily.daily_vasp_submit({**arguments, "dry_run": False})
+    submission_case, _, arguments, local, _, execute, calls = neb_inputs
+    result = submission_case.submit_vasp_job({**arguments, "dry_run": False})
     assert result["submission_performed"] is True, result
     script = (local / "received-script").read_text()
     assert "01/POSCAR" in script
@@ -301,9 +301,9 @@ def test_neb_submit_and_startup_guard_bind_image_hashes_and_preserve_outputs(neb
 
 
 def test_neb_existing_image_output_blocks_atomic_submit_and_preserves_bytes(neb_inputs):
-    daily, _, arguments, local, _, _, _ = neb_inputs
+    submission_case, _, arguments, local, _, _, _ = neb_inputs
     output = local / "01/OUTCAR"
     output.write_text("keep existing image result\n")
-    result = daily.daily_vasp_submit({**arguments, "dry_run": False})
+    result = submission_case.submit_vasp_job({**arguments, "dry_run": False})
     assert result["submission_performed"] is False
     assert output.read_text() == "keep existing image result\n"

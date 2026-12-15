@@ -1,4 +1,4 @@
-"""Daily input staging over the existing project lease and remote executor."""
+"""Project input staging over the existing project lease and remote executor."""
 
 from __future__ import annotations
 
@@ -45,7 +45,7 @@ def mutation(
     paths: Any,
     operation: str="prepare",
     engine: str="vasp",
-    action: str="daily_vasp_prepare",
+    action: str="prepare_vasp_inputs",
 ) -> Any:
     """Validate the project lease and append correlated events around transport."""
     resources = arguments.get("resources")

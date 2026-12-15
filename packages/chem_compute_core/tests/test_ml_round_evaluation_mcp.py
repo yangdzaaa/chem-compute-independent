@@ -473,7 +473,7 @@ def test_controlled_route_rejects_before_handling_any_request(monkeypatch):
     monkeypatch.setattr(ml_round_evaluation, "_schema", lambda: pytest.fail("request handled"))
     with execution_mode_scope("controlled"):
         result = ml_round_evaluation.ml_train_evaluate_collected_next_round({})
-    assert result["blockers"] == ["ml_round_evaluation_daily_mode_required"]
+    assert result["blockers"] == ["ml_round_evaluation_requires_assist_or_reproducible"]
 
 
 def _rank(project, evaluated, mode):

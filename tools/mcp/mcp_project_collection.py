@@ -200,7 +200,7 @@ def _project_facade_collect(arguments: JsonDict, *, engine_call, native_applicat
             execute_requested=arguments.get("execute") is True,
         )
     if backend != "local" and read_only_remote_collection:
-        return _collect_daily_quantum_outputs(
+        return _collect_project_quantum_outputs(
             arguments=arguments,
             backend=backend,
             checksum_tool=checksum_tool,
@@ -576,8 +576,8 @@ def _collect_other_engine_outputs(*, arguments, backend, checksum_tool, download
     )
 
 
-def _collect_daily_quantum_outputs(*, arguments, backend, checksum_tool, download, engine, local_dir, project_root, remote_workdir, resolve_source, task_id, workdir) -> JsonDict:
-    """Collect explicitly named daily VASP and Gaussian artifacts through read-only remote transfers."""
+def _collect_project_quantum_outputs(*, arguments, backend, checksum_tool, download, engine, local_dir, project_root, remote_workdir, resolve_source, task_id, workdir) -> JsonDict:
+    """Collect explicitly named VASP and Gaussian artifacts through read-only remote transfers."""
     from project_neb import safe_neb_artifact_name
 
     names = [str(name) for name in arguments.get("artifact_names") or []]

@@ -6,8 +6,8 @@ import re
 from pathlib import Path
 
 from chem_compute_core.text_hygiene import write_text_lf
-from chem_compute_vasp.daily_inputs import existing_names as existing_names
-from chem_compute_vasp.daily_inputs import normalize_task_family as normalize_task_family
+from chem_compute_vasp.input_validation import existing_names as existing_names
+from chem_compute_vasp.input_validation import normalize_task_family as normalize_task_family
 from chem_mcp_shared import (
     JsonDict,
     normalize_remote_target,

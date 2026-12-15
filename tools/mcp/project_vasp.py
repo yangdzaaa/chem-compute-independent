@@ -1,4 +1,4 @@
-"""Daily project VASP operations composed over the existing lease and executor."""
+"""Project project VASP operations composed over the existing lease and executor."""
 
 from __future__ import annotations
 
@@ -272,7 +272,7 @@ def recover_remote_geometry(arguments, source, record, executor):
         raise ValueError("new_remote_workdir_required")
     if not electronic:
         from chem_compute_ops.project_recovery import geometry_recovery_report
-        from chem_compute_vasp.daily_science import relaxation_overrides
+        from chem_compute_vasp.calculation_analysis import relaxation_overrides
         from vaspkit_remote import recovery_script
 
         overrides = relaxation_overrides(arguments)
@@ -305,7 +305,7 @@ def recover_remote_geometry(arguments, source, record, executor):
         if arguments.get("execute") is not True:
             return result
         execution = mutation(
-            next_args, executor, script, paths=[old, new], action="daily_vasp_prepare"
+            next_args, executor, script, paths=[old, new], action="prepare_vasp_inputs"
         )
         try:
             observed = json.loads(str(execution.get("stdout") or ""))
@@ -391,10 +391,10 @@ def recover_remote_geometry(arguments, source, record, executor):
     if observation.get("status") != "completed":
         return {"status": "blocked", "blockers": ["restart_geometry_read_failed"]}
     data = base64.b64decode(str(observation.get("stdout") or ""), validate=False)
-    from chem_compute_vasp.daily_science import compare_geometry_text
+    from chem_compute_vasp.calculation_analysis import compare_geometry_text
 
     reference = (Path(snapshot["snapshot_workdir"]) / "POSCAR").read_text()
-    from chem_compute_vasp.daily_science import incar_values
+    from chem_compute_vasp.calculation_analysis import incar_values
 
     incar = incar_values((Path(snapshot["snapshot_workdir"]) / "INCAR").read_text())
     geometry = compare_geometry_text(
@@ -424,7 +424,7 @@ def recover_remote_geometry(arguments, source, record, executor):
     ):
         next_args.pop(key, None)
     if electronic:
-        from chem_compute_vasp.daily_science import render_incar_stage
+        from chem_compute_vasp.calculation_analysis import render_incar_stage
         from chem_compute_vasp.electronic_restart import validate_restart
 
         from chem_compute_vasp import checkpoint_probe
@@ -822,7 +822,10 @@ class _ProjectVaspActions:
         return result
 
     def assess_source(self, values, record, *, required_inputs=("INCAR", "POSCAR")):
-        from chem_compute_vasp.daily_science import assess_directory, resolve_scientific_method
+        from chem_compute_vasp.calculation_analysis import (
+            assess_directory,
+            resolve_scientific_method,
+        )
         from chem_compute_vasp.model_identity import (
             MODEL_REQUIRED_INPUT_NAMES,
             bind_model_identity,
@@ -906,7 +909,7 @@ class _ProjectVaspActions:
 
     def advance(self, arguments):
         from chem_compute_core.file_output import write_new_bytes
-        from chem_compute_vasp.daily_science import incar_values, render_incar_stage
+        from chem_compute_vasp.calculation_analysis import incar_values, render_incar_stage
         from vasp_science_source import original_input_digest, revalidate_science_source
 
         values, record = hydrate_task(arguments)
@@ -1249,7 +1252,7 @@ class _ProjectVaspActions:
         }
 
     def free_energy(self, arguments):
-        from chem_compute_vasp.daily_science import free_energy_components
+        from chem_compute_vasp.calculation_analysis import free_energy_components
 
         checks = {}
         for state in arguments["states"]:
@@ -1365,7 +1368,7 @@ def _project_vasp_action_tools(actions):
         ),
         ToolSpec(
             "chem_compute_project_route",
-            "Shortest daily calculation route and reusable project context.",
+            "Shortest project calculation route and reusable project context.",
             object_schema({"delivery_target": {"type": "string", "enum": ["submission", "results"]}}),
             guarded(actions.route),
         ),

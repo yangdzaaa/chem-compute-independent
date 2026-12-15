@@ -1,4 +1,4 @@
-"""Daily project-scoped adapter for label preparation and recoverable publication."""
+"""Project project-scoped adapter for label preparation and recoverable publication."""
 
 from __future__ import annotations
 
@@ -40,7 +40,7 @@ def tools() -> list[ToolSpec]:
             description=(
                 "Revalidate a project-local electrochemical parent CSV and derive a complete "
                 "label-update plan/hash without writing. Save the returned JSON and hash for "
-                "explicit materialization/recovery. Daily assist/reproducible only; no training."
+                "explicit materialization/recovery. Assist/reproducible only; no training."
             ),
             input_schema=_dataset_schema("request", MlDatasetUpdateRequest),
             handler=ml_data_prepare_label_update,
@@ -54,7 +54,7 @@ def tools() -> list[ToolSpec]:
                 "Never overwrite. May create destination parent directories. Safe to retry the "
                 "same plan after errors, including errors after publication. Returns a verified "
                 "dataset_update for ml_train_plan_next_round; does not train, collect or dispatch. "
-                "Daily assist/reproducible only. A verified result does not distinguish creation "
+                "Assist/reproducible only. A verified result does not distinguish creation "
                 "from reuse; side_effects_executed is null after materialization was attempted."
             ),
             input_schema=apply_schema,
@@ -158,7 +158,7 @@ def _operation(arguments: JsonDict, *, materialize: bool) -> JsonDict:
         }
 
     if mode not in {ExecutionMode.ASSIST, ExecutionMode.REPRODUCIBLE}:
-        return result(status="BLOCK", blockers=["ml_label_update_daily_mode_required"])
+        return result(status="BLOCK", blockers=["ml_label_update_requires_assist_or_reproducible"])
     try:
         root = arguments["project_root"]
         if not isinstance(root, str) or not root.strip():

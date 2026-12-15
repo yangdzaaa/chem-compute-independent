@@ -5,11 +5,11 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from chem_compute_vasp.daily_inputs import check_relax as check_relax
-from chem_compute_vasp.daily_inputs import check_static as check_static
-from chem_compute_vasp.daily_inputs import existing_names as existing_names
-from chem_compute_vasp.daily_inputs import int_or_none as int_or_none
-from chem_compute_vasp.daily_inputs import normalize_task_family as normalize_task_family
+from chem_compute_vasp.input_validation import check_relax as check_relax
+from chem_compute_vasp.input_validation import check_static as check_static
+from chem_compute_vasp.input_validation import existing_names as existing_names
+from chem_compute_vasp.input_validation import int_or_none as int_or_none
+from chem_compute_vasp.input_validation import normalize_task_family as normalize_task_family
 from chem_compute_vasp.text_output import parse_poscar_summary, parse_runbook_summary
 from chem_mcp_shared import (
     MAX_REMOTE_SNAPSHOT_FILE_BYTES,

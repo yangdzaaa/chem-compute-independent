@@ -48,7 +48,7 @@ def _source_fingerprint() -> str:
         repo / "packages/chem_compute_vasp/src/chem_compute_vasp/monitor_convergence.py",
         repo / "packages/chem_compute_vasp/src/chem_compute_vasp/text_output.py",
         repo / "packages/chem_compute_vasp/src/chem_compute_vasp/force_metrics.py",
-        repo / "packages/chem_compute_vasp/src/chem_compute_vasp/daily_science.py",
+        repo / "packages/chem_compute_vasp/src/chem_compute_vasp/calculation_analysis.py",
     ]
     digest = hashlib.sha256()
     for path in paths:

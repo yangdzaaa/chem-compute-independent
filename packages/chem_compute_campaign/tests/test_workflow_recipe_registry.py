@@ -682,7 +682,7 @@ def _candidate_lifecycle_recipe_inputs(preview, tmp_path, *, submit_authorized: 
 @pytest.mark.parametrize(
     ("status", "files_written", "blockers"),
     [
-        ("blocked", True, ["vasp_daily_preflight_blocked"]),
+        ("blocked", True, ["vasp_submission_preflight_blocked"]),
         ("planned", False, []),
     ],
 )

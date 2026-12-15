@@ -22,7 +22,7 @@ from quantum_failure_diagnosis import quantum_failure_diagnosis
 from quantum_job_status import allocation_job_id, scheduler_observation
 
 
-def _daily_scheduler(
+def _job_scheduler(
     observation: JsonDict, job: JsonDict, job_id: str, workdir: str, queue: JsonDict
 ) -> JsonDict:
     """Bind the requested allocation and path before attributing any output to them."""
@@ -102,7 +102,7 @@ def _daily_scheduler(
     }
 
 
-def _daily_advice(summary: JsonDict) -> JsonDict:
+def _project_advice(summary: JsonDict) -> JsonDict:
     status = summary["status"]
     if status == "unknown" or summary["identity"] != "matched":
         action = "只读核对调度记录、作业号和工作目录。"
@@ -123,7 +123,7 @@ def _daily_advice(summary: JsonDict) -> JsonDict:
     return {**summary, "next_step": action}
 
 
-def daily_job_summary(snapshot: JsonDict, job_id: str, workdir: str) -> JsonDict:
+def job_progress_summary(snapshot: JsonDict, job_id: str, workdir: str) -> JsonDict:
     """One VASP allocation from an existing remote_vasp_monitor_snapshot, no extra I/O."""
     from chem_compute_vasp.diagnostic_trends import bounded_progress_trends
     from project_monitor_events import _vasp_progress_row
@@ -133,9 +133,9 @@ def daily_job_summary(snapshot: JsonDict, job_id: str, workdir: str) -> JsonDict
     )
     observation = scheduler_observation(projected, [job_id])
     job = ((snapshot.get("jobs") or {}).get("lookup_by_job") or {}).get(job_id) or {}
-    summary = _daily_scheduler(observation, job, job_id, workdir, snapshot.get("queue") or {})
+    summary = _job_scheduler(observation, job, job_id, workdir, snapshot.get("queue") or {})
     if summary["identity"] != "matched" or summary["status"] in {"pending", "unknown"}:
-        return _daily_advice(summary)
+        return _project_advice(summary)
     tasks = [r for r in snapshot.get("progress") or [] if r.get("workdir") == workdir]
     summary["progress_status"] = "unavailable"
     if len(tasks) != 1 or tasks[0].get("path_status") != "observed":
@@ -143,13 +143,13 @@ def daily_job_summary(snapshot: JsonDict, job_id: str, workdir: str) -> JsonDict
             summary["warnings"].append(
                 (tasks[0].get("error") or {}).get("failure_class") or "progress_path_unverified"
             )
-        return _daily_advice(summary)
+        return _project_advice(summary)
     task = dict(tasks[0])
     for name, exclusion in (task.get("excluded_outputs") or {}).items():
         summary["warnings"].append(f"{exclusion.get('failure_class', 'excluded')}:{name}")
     if task.get("resolved_workdir") != workdir:
         summary["anomalies"].append("progress_directory_mismatch")
-        return _daily_advice(summary)
+        return _project_advice(summary)
     for name, fields in (
         (
             "OUTCAR",
@@ -203,7 +203,7 @@ def daily_job_summary(snapshot: JsonDict, job_id: str, workdir: str) -> JsonDict
                 for key in ("outcar_tail", "oszicar_tail", "vasp_err_tail", "latest_outcar_loop")
             ):
                 summary[dest].append(event[tag])
-    return _daily_advice(summary)
+    return _project_advice(summary)
 
 
 def _gaussian_job_summary(
@@ -217,7 +217,7 @@ def _gaussian_job_summary(
         if str(r.get("job_id")) == job_id
     ]
     task = tasks[0] if len(tasks) == 1 else {}
-    summary = _daily_scheduler(
+    summary = _job_scheduler(
         observation,
         matches[0] if len(matches) == 1 else {},
         job_id,
@@ -225,14 +225,14 @@ def _gaussian_job_summary(
         {"jobs": [task.get("scheduler") or {}]},
     )
     if summary["identity"] != "matched" or summary["status"] in {"pending", "unknown"}:
-        return _daily_advice(summary)
+        return _project_advice(summary)
     summary["progress_status"] = "unavailable"
     if not task or not lifecycle_status_call_has_evidence(progress):
-        return _daily_advice(summary)
+        return _project_advice(summary)
     log_path = task.get("log_path")
     if task.get("workdir") != workdir or (log_path and posixpath.dirname(log_path) != workdir):
         summary["anomalies"].append("progress_directory_mismatch")
-        return _daily_advice(summary)
+        return _project_advice(summary)
     stage = task.get("log_stage") or {}
     summary["anomalies"].extend(stage.get("error_markers") or [])
     info = {
@@ -248,7 +248,7 @@ def _gaussian_job_summary(
             "ionic_steps": stage.get("opt_step"),
             "log_path": log_path,
         }
-    return _daily_advice(summary)
+    return _project_advice(summary)
 
 
 def lifecycle_status_call_has_evidence(call: JsonDict) -> bool:
@@ -755,30 +755,30 @@ def chem_compute_real_run_status(arguments: JsonDict) -> JsonDict:
         progress=progress,
     )
     observation = scheduler_observation(scheduler, job_ids)
-    daily = None
+    progress_summary = None
     if len(job_ids) == 1 and include_scheduler and arguments.get("status_only"):
         directory = optional_string(arguments.get("remote_workdir")) or ""
-        daily = (
-            daily_job_summary((monitor_snapshot or {}).get("result") or {}, job_ids[0], directory)
+        progress_summary = (
+            job_progress_summary((monitor_snapshot or {}).get("result") or {}, job_ids[0], directory)
             if engine == "vasp"
             else _gaussian_job_summary(scheduler, observation, progress, job_ids[0], directory)
         )
         if not include_progress:
-            daily.update(progress_status="not_requested", progress={})
-        if daily["status"] == "unknown" and observation["status"] != "unknown":
+            progress_summary.update(progress_status="not_requested", progress={})
+        if progress_summary["status"] == "unknown" and observation["status"] != "unknown":
             observation.update(status="unknown", terminal_confirmed=False)
             observation["jobs"][0].update(
                 status="unknown",
                 terminal_confirmed=False,
-                reason=(daily["anomalies"] or ["queue_incomplete"])[0],
+                reason=(progress_summary["anomalies"] or ["queue_incomplete"])[0],
             )
-        if include_progress and daily["progress_status"] != "observed":
+        if include_progress and progress_summary["progress_status"] != "observed":
             monitoring.update(
                 status_evidence_complete=False, engine_progress_evidence_observed=False
             )
             if monitoring["monitoring_evidence_status"] == "PASS":
                 monitoring.update(status="REVIEW", monitoring_evidence_status="REVIEW")
-            if daily["status"] == "pending":
+            if progress_summary["status"] == "pending":
                 monitoring["status_evidence_blockers"] = [
                     blocker for blocker in monitoring["status_evidence_blockers"]
                     if blocker != "engine_progress_evidence_missing"
@@ -802,7 +802,7 @@ def chem_compute_real_run_status(arguments: JsonDict) -> JsonDict:
         "engine": engine,
         "action": "status",
         "scheduler": scheduler,
-        **({"job_summary": daily} if daily else {}),
+        **({"job_summary": progress_summary} if progress_summary else {}),
         "scheduler_observation": observation,
         "job_ids": job_ids,
         **({"job_id": job_ids[0]} if len(job_ids) == 1 else {}),

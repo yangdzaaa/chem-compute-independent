@@ -18,7 +18,7 @@ HELPERS = runpy.run_path(str(Path(__file__).with_name("test_prediction_evaluatio
 
 
 def candidate_case(tmp_path):
-    evaluation_request, _, daily = HELPERS["_case"](tmp_path)
+    evaluation_request, _, submission_case = HELPERS["_case"](tmp_path)
     evaluation = HELPERS["_evaluate"](evaluation_request)
     pool = tmp_path / "pool.csv"
     pool.write_text(
@@ -96,7 +96,7 @@ def candidate_case(tmp_path):
         ],
     }
     rewrite_candidates(request, payload, tmp_path)
-    return request, payload, daily
+    return request, payload, submission_case
 
 
 def rewrite_candidates(request, payload, tmp_path):
@@ -113,9 +113,9 @@ def import_candidates(request):
     )
 
 
-def ranking_request(request, daily):
+def ranking_request(request, submission_case):
     receipt = import_candidates(request)
-    training = HELPERS["HELPERS"]["training_payload"](HELPERS["HELPERS"]["prepare_daily"](daily))
+    training = HELPERS["HELPERS"]["training_payload"](HELPERS["HELPERS"]["prepare_project"](submission_case))
     training["resource_profile"]["max_validation_rows"] = 4
     training.update(
         metrics=["mae", "rmse"],
@@ -124,7 +124,7 @@ def ranking_request(request, daily):
         benchmark_metric_targets={},
         prediction_evaluation=receipt.request.evaluation_receipt.model_dump(mode="json"),
     )
-    preview = HELPERS["HELPERS"]["compile_daily"](training)
+    preview = HELPERS["HELPERS"]["compile_project"](training)
     payload = {
         "request_id": "ranking.imported",
         "training_preview": preview.model_dump(mode="json"),
@@ -245,7 +245,7 @@ def test_negative_uncertainty_rejected(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "file", ["pool.csv", "candidate-predictions.json", "model.bin", "daily.csv", "predictions.json"]
+    "file", ["pool.csv", "candidate-predictions.json", "model.bin", "submission_case.csv", "predictions.json"]
 )
 def test_restore_rereads_every_original_source(tmp_path, file):
     request, _, _ = candidate_case(tmp_path)
@@ -265,9 +265,9 @@ def test_resource_budgets(tmp_path, field):
 
 
 def test_ranking_consumes_file_rows_and_cannot_substitute_scores(tmp_path):
-    request, _, daily = candidate_case(tmp_path)
+    request, _, submission_case = candidate_case(tmp_path)
     receipt = import_candidates(request)
-    payload, _ = ranking_request(request, daily)
+    payload, _ = ranking_request(request, submission_case)
     ranking = ml.MlActiveLearningBridgeRequest.model_validate_json(json.dumps(payload))
     bridge = ml.build_ml_active_learning_bridge(ranking)
     assert bridge.ranked_candidate_refs == ["candidate.A", "candidate.B"]
@@ -403,8 +403,8 @@ def test_test_set_metrics_cannot_be_used_for_candidate_selection(tmp_path):
     "change", ["pool", "evaluation", "metrics", "acquisition", "score_field", "binding"]
 )
 def test_ranking_binding_drift_rejected(tmp_path, change):
-    request, _, daily = candidate_case(tmp_path)
-    payload, _ = ranking_request(request, daily)
+    request, _, submission_case = candidate_case(tmp_path)
+    payload, _ = ranking_request(request, submission_case)
     if change == "pool":
         payload["candidate_pool_ref"] = "wrong"
     elif change == "evaluation":
@@ -430,8 +430,8 @@ def test_rank_archive_and_queue_preserve_candidate_input_binding(tmp_path):
     from chem_compute_core import DomainRef, SqliteQueueConsumer
     from chem_compute_ops import SqliteDurableStateStore
 
-    request, _, daily = candidate_case(tmp_path)
-    payload, _ = ranking_request(request, daily)
+    request, _, submission_case = candidate_case(tmp_path)
+    payload, _ = ranking_request(request, submission_case)
     ranking = ml.MlActiveLearningBridgeRequest.model_validate_json(json.dumps(payload))
     database = tmp_path / "rankings.sqlite"
     bridge = ml.persist_ml_active_learning_bridge(
@@ -483,8 +483,8 @@ def test_queue_rejects_candidate_summary_drift_before_access(
     from chem_compute_campaign import bind_ml_campaign_proposal_to_queue
     from chem_compute_core import DomainRef, InMemoryQueueConsumer
 
-    request, _, daily = candidate_case(tmp_path)
-    payload, _ = ranking_request(request, daily)
+    request, _, submission_case = candidate_case(tmp_path)
+    payload, _ = ranking_request(request, submission_case)
     bridge = ml.build_ml_active_learning_bridge(
         ml.MlActiveLearningBridgeRequest.model_validate_json(json.dumps(payload))
     )
@@ -527,8 +527,8 @@ def test_queue_rejects_evaluation_receipt_binding_drift_after_provenance_rehash(
     from chem_compute_campaign import bind_ml_campaign_proposal_to_queue
     from chem_compute_core import DomainRef, InMemoryQueueConsumer
 
-    request, _, daily = candidate_case(tmp_path)
-    payload, _ = ranking_request(request, daily)
+    request, _, submission_case = candidate_case(tmp_path)
+    payload, _ = ranking_request(request, submission_case)
     bridge = ml.build_ml_active_learning_bridge(
         ml.MlActiveLearningBridgeRequest.model_validate_json(json.dumps(payload))
     )
@@ -557,8 +557,8 @@ def test_queue_rejects_model_reference_drift_after_provenance_rehash(tmp_path):
     from chem_compute_campaign import bind_ml_campaign_proposal_to_queue
     from chem_compute_core import DomainRef, InMemoryQueueConsumer
 
-    request, _, daily = candidate_case(tmp_path)
-    payload, _ = ranking_request(request, daily)
+    request, _, submission_case = candidate_case(tmp_path)
+    payload, _ = ranking_request(request, submission_case)
     bridge = ml.build_ml_active_learning_bridge(
         ml.MlActiveLearningBridgeRequest.model_validate_json(json.dumps(payload))
     )
@@ -590,8 +590,8 @@ def test_queue_rejects_model_or_feature_digest_drift_after_provenance_rehash(
     from chem_compute_campaign import bind_ml_campaign_proposal_to_queue
     from chem_compute_core import DomainRef, InMemoryQueueConsumer
 
-    request, _, daily = candidate_case(tmp_path)
-    payload, _ = ranking_request(request, daily)
+    request, _, submission_case = candidate_case(tmp_path)
+    payload, _ = ranking_request(request, submission_case)
     bridge = ml.build_ml_active_learning_bridge(
         ml.MlActiveLearningBridgeRequest.model_validate_json(json.dumps(payload))
     )
@@ -615,8 +615,8 @@ def test_queue_rejects_model_or_feature_digest_drift_after_provenance_rehash(
 
 
 def test_prediction_provenance_recovery_rejects_evaluation_receipt_binding_drift(tmp_path):
-    request, _, daily = candidate_case(tmp_path)
-    payload, _ = ranking_request(request, daily)
+    request, _, submission_case = candidate_case(tmp_path)
+    payload, _ = ranking_request(request, submission_case)
     bridge = ml.build_ml_active_learning_bridge(
         ml.MlActiveLearningBridgeRequest.model_validate_json(json.dumps(payload))
     )
@@ -644,7 +644,7 @@ def test_new_source_process_candidate_recovery(tmp_path):
 
 
 def _label_identity_case(tmp_path):
-    request, payload, daily = candidate_case(tmp_path)
+    request, payload, submission_case = candidate_case(tmp_path)
     spec = {
         "contract_version": "chem_compute_ml.candidate_label_identity.v1",
         "reaction_column": "reaction_ref",
@@ -653,16 +653,16 @@ def _label_identity_case(tmp_path):
     request["label_identity_spec"] = spec
     payload["label_identity_spec"] = dict(spec)
     rewrite_candidates(request, payload, tmp_path)
-    return request, payload, daily
+    return request, payload, submission_case
 
 
 def test_label_identity_roles_recover_and_survive_ranking(tmp_path):
-    request, _, daily = _label_identity_case(tmp_path)
+    request, _, submission_case = _label_identity_case(tmp_path)
     receipt = import_candidates(request)
     assert isinstance(receipt.request.label_identity_spec, ml.MlCandidateLabelIdentitySpec)
     restored = ml.MlCandidatePredictionReceipt.model_validate_json(receipt.model_dump_json())
     assert ml.validate_ml_candidate_prediction_receipt(restored) == receipt
-    ranking, _ = ranking_request(request, daily)
+    ranking, _ = ranking_request(request, submission_case)
     bridge = ml.build_ml_active_learning_bridge(
         ml.MlActiveLearningBridgeRequest.model_validate_json(json.dumps(ranking))
     )
@@ -671,8 +671,8 @@ def test_label_identity_roles_recover_and_survive_ranking(tmp_path):
 
 
 def test_candidate_provenance_recovery_rejects_erased_required_binding(tmp_path):
-    request, _, daily = _label_identity_case(tmp_path)
-    ranking, _ = ranking_request(request, daily)
+    request, _, submission_case = _label_identity_case(tmp_path)
+    ranking, _ = ranking_request(request, submission_case)
     bridge = ml.build_ml_active_learning_bridge(
         ml.MlActiveLearningBridgeRequest.model_validate_json(json.dumps(ranking))
     )
@@ -759,10 +759,10 @@ def test_label_role_values_cannot_have_hidden_whitespace(tmp_path, identity):
 
 
 def test_unattached_roles_preserve_original_request_and_binding_shape(tmp_path):
-    request, _, daily = candidate_case(tmp_path)
+    request, _, submission_case = candidate_case(tmp_path)
     receipt = import_candidates(request)
     assert "label_identity_spec" not in receipt.request.model_dump(mode="json")
-    payload, _ = ranking_request(request, daily)
+    payload, _ = ranking_request(request, submission_case)
     bridge = ml.build_ml_active_learning_bridge(
         ml.MlActiveLearningBridgeRequest.model_validate_json(json.dumps(payload))
     )

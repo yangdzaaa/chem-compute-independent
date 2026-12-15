@@ -1,6 +1,6 @@
 """The single shallow layout for MCP-owned project material.
 
-Bindings use the daily-task store, so path allocation survives retries and process
+Bindings use the project-task store, so path allocation survives retries and process
 restarts without another project database or per-event receipt files.
 """
 

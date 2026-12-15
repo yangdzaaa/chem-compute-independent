@@ -12,9 +12,9 @@ _INPUT = "%chk=water.chk\n%mem=1GB\n%nprocshared=2\n#p hf/sto-3g sp\n\nWater\n\n
 
 
 @pytest.fixture
-def daily(monkeypatch, tmp_path):
+def submission_case(monkeypatch, tmp_path):
     import_vasp_server()
-    module = importlib.import_module("servers.gaussian_daily")
+    module = importlib.import_module("servers.gaussian_submission")
     workdir = tmp_path / "remote project" / "gaussian task"
     workdir.mkdir(parents=True)
     source = workdir / "water.gjf"
@@ -50,12 +50,12 @@ def daily(monkeypatch, tmp_path):
     return module, args, workdir
 
 
-def test_gaussian_daily_preview_without_molecule_or_research_tickets(daily, monkeypatch):
-    module, args, _ = daily
+def test_gaussian_submission_preview_without_molecule_or_research_tickets(submission_case, monkeypatch):
+    module, args, _ = submission_case
     monkeypatch.setattr(
         module, "validate_authorization_ticket_scope", lambda **k: pytest.fail("ticket")
     )
-    result = module.daily_gaussian_submit(args)
+    result = module.submit_gaussian_job(args)
     assert result["status"] == "planned", result
     assert "--exclusive" not in result["slurm_script"]
     assert "--nodelist" not in result["slurm_script"]
@@ -65,32 +65,32 @@ def test_gaussian_daily_preview_without_molecule_or_research_tickets(daily, monk
 
 
 @pytest.mark.parametrize("walltime", [None, "UNLIMITED"])
-def test_gaussian_daily_plans_unlimited_partition_or_explicit_request(daily, walltime):
-    module, args, _ = daily
+def test_gaussian_submission_plans_unlimited_partition_or_explicit_request(submission_case, walltime):
+    module, args, _ = submission_case
     if walltime is None:
         args["resources"].pop("walltime")
         args["fixture_partition_stdout"] = "PartitionName=short DefaultTime=NONE MaxTime=UNLIMITED"
     else:
         args["resources"]["walltime"] = walltime
-    result = module.daily_gaussian_submit(args)
+    result = module.submit_gaussian_job(args)
     assert result["status"] == "planned", result
     assert result["resources"]["walltime"] == "UNLIMITED"
     assert "#SBATCH --time=0\n" in result["slurm_script"]
 
 
-def test_gaussian_daily_submitted_job_records_completed_execution(daily, monkeypatch):
-    module, args, _ = daily
+def test_gaussian_submission_submitted_job_records_completed_execution(submission_case, monkeypatch):
+    module, args, _ = submission_case
     recorded = []
     monkeypatch.setattr(module, "validate_project_lease_scope", lambda *a, **k: {"status": "authorized"})
     monkeypatch.setattr(
         module, "record_project_execution",
         lambda values: recorded.append(values) or {"status": "ok"},
     )
-    monkeypatch.setattr(module, "submit_daily_script", lambda **k: {
+    monkeypatch.setattr(module, "submit_job_script", lambda **k: {
         "status": "submitted", "submission_performed": True, "job_id": "23456",
     })
 
-    result = module.daily_gaussian_submit({
+    result = module.submit_gaussian_job({
         **args, "dry_run": False, "project_lease_path": "/tmp/lease.json",
     })
 
@@ -100,10 +100,10 @@ def test_gaussian_daily_submitted_job_records_completed_execution(daily, monkeyp
     assert recorded[-1]["job_ids"] == ["23456"]
 
 
-def test_gaussian_daily_rejects_input_changed_since_prepare(daily, monkeypatch):
-    module, args, _ = daily
-    monkeypatch.setattr(module, "submit_daily_script", lambda **_: pytest.fail("changed input submitted"))
-    result = module.daily_gaussian_submit({
+def test_gaussian_submission_rejects_input_changed_since_prepare(submission_case, monkeypatch):
+    module, args, _ = submission_case
+    monkeypatch.setattr(module, "submit_job_script", lambda **_: pytest.fail("changed input submitted"))
+    result = module.submit_gaussian_job({
         **args, "dry_run": False, "expected_input_identity": {"water.gjf": {"sha256": "a" * 64}},
     })
     assert result["blockers"] == ["gaussian_prepared_input_identity_mismatch"]
@@ -118,21 +118,21 @@ def test_gaussian_daily_rejects_input_changed_since_prepare(daily, monkeypatch):
         (("%mem=1GB", "%mem=1G"), "gaussian_memory_requires_byte_unit"),
         (("%chk=water.chk", "%chk=../../other.chk"), "checkpoint_must_be_task_local_basename"),
         (("0 1", "0 0"), "invalid_multiplicity"),
-        (("O 0.0 0.0 0.0", "O NaN 0.0 0.0"), "daily_explicit_cartesian_geometry_required"),
+        (("O 0.0 0.0 0.0", "O NaN 0.0 0.0"), "project_explicit_cartesian_geometry_required"),
         (
             ("#p hf/sto-3g sp", "#p hf/sto-3g geom=allcheck guess=read"),
-            "daily_external_or_restart_input_requires_specialized_path",
+            "project_external_or_restart_input_requires_specialized_path",
         ),
     ],
 )
-def test_gaussian_daily_keeps_technical_input_checks(daily, replacement, blocker):
-    module, args, workdir = daily
+def test_gaussian_submission_keeps_technical_input_checks(submission_case, replacement, blocker):
+    module, args, workdir = submission_case
     (workdir / "water.gjf").write_text(_INPUT.replace(*replacement))
-    assert blocker in module.daily_gaussian_submit(args)["blockers"]
+    assert blocker in module.submit_gaussian_job(args)["blockers"]
 
 
-def test_gaussian_daily_scope_denial_precedes_remote_read(daily, monkeypatch):
-    module, args, _ = daily
+def test_gaussian_submission_scope_denial_precedes_remote_read(submission_case, monkeypatch):
+    module, args, _ = submission_case
     args["dry_run"] = False
     monkeypatch.setattr(
         module,
@@ -140,7 +140,7 @@ def test_gaussian_daily_scope_denial_precedes_remote_read(daily, monkeypatch):
         lambda **k: {"status": "denied", "blockers": ["authorization_resource_budget_exceeded"]},
     )
     monkeypatch.setattr(module, "fetch_remote_file_snapshot", lambda **k: pytest.fail("read"))
-    assert module.daily_gaussian_submit(args)["blockers"] == [
+    assert module.submit_gaussian_job(args)["blockers"] == [
         "authorization_resource_budget_exceeded"
     ]
 
@@ -149,10 +149,10 @@ def test_gaussian_daily_scope_denial_precedes_remote_read(daily, monkeypatch):
     "damage",
     ["normal", "output", "checkpoint", "broken_link", "changed_input", "duplicate", "symlink"],
 )
-def test_gaussian_daily_executes_real_guard_with_fake_scheduler(
-    daily, monkeypatch, tmp_path, damage
+def test_gaussian_submission_executes_real_guard_with_fake_scheduler(
+    submission_case, monkeypatch, tmp_path, damage
 ):
-    module, args, workdir = daily
+    module, args, workdir = submission_case
     args["dry_run"] = False
     if damage == "output":
         (workdir / "water.log").write_text("preserve\n")
@@ -189,11 +189,11 @@ def test_gaussian_daily_executes_real_guard_with_fake_scheduler(
         }
 
     monkeypatch.setattr(module, "run_remote_process", execute)
-    result = module.daily_gaussian_submit(args)
+    result = module.submit_gaussian_job(args)
     assert result["submission_performed"] is (damage == "normal"), result
     if damage == "normal":
         assert result["job_id"] == "23456"
-        second = module.daily_gaussian_submit(args)
+        second = module.submit_gaussian_job(args)
         assert second["status"] == "uncertain"
         assert second["retry_permitted"] is False
     elif damage == "duplicate":
@@ -207,24 +207,24 @@ def test_gaussian_daily_executes_real_guard_with_fake_scheduler(
         assert (workdir / "water.log").read_text() == "preserve\n"
 
 
-def test_gaussian_daily_failed_queue_does_not_submit(daily, monkeypatch):
-    module, args, _ = daily
+def test_gaussian_submission_failed_queue_does_not_submit(submission_case, monkeypatch):
+    module, args, _ = submission_case
     monkeypatch.setattr(
         module.remote_cluster,
         "remote_slurm_queue",
         lambda _: {"execution": {"status": "failed"}, "jobs": []},
     )
-    assert "scheduler_observation_failed" in module.daily_gaussian_submit(args)["blockers"]
+    assert "scheduler_observation_failed" in module.submit_gaussian_job(args)["blockers"]
 
 
 @pytest.mark.parametrize("damage", ["normal", "input_changed", "scratch_symlink"])
-def test_gaussian_job_start_rechecks_inputs_and_scratch(daily, monkeypatch, tmp_path, damage):
-    module, args, workdir = daily
+def test_gaussian_job_start_rechecks_inputs_and_scratch(submission_case, monkeypatch, tmp_path, damage):
+    module, args, workdir = submission_case
     args["dry_run"] = False
     monkeypatch.setattr(
         module, "run_remote_process", lambda **k: {"status": "completed", "stdout": "1234\n"}
     )
-    result = module.daily_gaussian_submit(args)
+    result = module.submit_gaussian_job(args)
     assert result["submission_performed"]
     outside = tmp_path / "outside"
     outside.mkdir()
@@ -250,49 +250,49 @@ def test_gaussian_job_start_rechecks_inputs_and_scratch(daily, monkeypatch, tmp_
 
 
 @pytest.mark.parametrize("route", ["#p hf/sto-3g sp Output=WFN", "#p hf/sto-3g sp\n Output=WFX"])
-def test_gaussian_explicit_output_cannot_escape_task(daily, route):
-    module, args, workdir = daily
+def test_gaussian_explicit_output_cannot_escape_task(submission_case, route):
+    module, args, workdir = submission_case
     text = _INPUT.replace("#p hf/sto-3g sp", route) + "/outside/task.wfx\n\n"
     (workdir / "water.gjf").write_text(text)
     assert (
-        "daily_explicit_output_requires_specialized_path"
-        in module.daily_gaussian_submit(args)["blockers"]
+        "project_explicit_output_requires_specialized_path"
+        in module.submit_gaussian_job(args)["blockers"]
     )
 
 
-def test_gaussian_output_in_title_does_not_block_normal_task(daily):
-    module, args, workdir = daily
+def test_gaussian_output_in_title_does_not_block_normal_task(submission_case):
+    module, args, workdir = submission_case
     (workdir / "water.gjf").write_text(_INPUT.replace("Water", "Water output comparison"))
-    assert module.daily_gaussian_submit(args)["status"] == "planned"
+    assert module.submit_gaussian_job(args)["status"] == "planned"
 
 
 @pytest.mark.parametrize("integer", ["0", "+1", "-2"])
-def test_gaussian_daily_rejects_ambiguous_integer_first_coordinate_without_rewriting(
-    daily, integer
+def test_gaussian_submission_rejects_ambiguous_integer_first_coordinate_without_rewriting(
+    submission_case, integer
 ):
-    module, args, workdir = daily
+    module, args, workdir = submission_case
     source = workdir / "water.gjf"
     text = _INPUT.replace("O 0.0 0.0 0.0", f"O {integer} 0.0 0.0")
     source.write_text(text)
-    result = module.daily_gaussian_submit(args)
+    result = module.submit_gaussian_job(args)
     assert "gaussian_cartesian_first_coordinate_requires_float" in result["blockers"]
     assert "0.0 or 1e-3" in result["input_audit"]["geometry_hint"]
     assert source.read_text() == text
 
 
 @pytest.mark.parametrize("coordinate", ["1e-3", "-2E+1", "0.0", ".5", "1."])
-def test_gaussian_daily_accepts_explicit_float_and_exponent_coordinates(daily, coordinate):
-    module, args, workdir = daily
+def test_gaussian_submission_accepts_explicit_float_and_exponent_coordinates(submission_case, coordinate):
+    module, args, workdir = submission_case
     (workdir / "water.gjf").write_text(_INPUT.replace("O 0.0 0.0 0.0", f"O {coordinate} 0.0 0.0"))
-    result = module.daily_gaussian_submit(args)
+    result = module.submit_gaussian_job(args)
     assert result["status"] == "planned", result
 
 
-def test_gaussian_daily_preview_exposes_exact_checked_input_identity(daily):
+def test_gaussian_submission_preview_exposes_exact_checked_input_identity(submission_case):
     import hashlib
 
-    module, args, workdir = daily
-    result = module.daily_gaussian_submit(args)
+    module, args, workdir = submission_case
+    result = module.submit_gaussian_job(args)
     assert result["can_submit"], result
     assert (
         result["input_identity"]["water.gjf"]["sha256"]

@@ -90,7 +90,7 @@ class S3FileTransfer:
         with response["Body"] as body:
             actual = hashlib.file_digest(body, "sha256").hexdigest()
         if actual != expected_sha256:
-            raise ArtifactStoreIntegrityError("daily_object_hash_mismatch")
+            raise ArtifactStoreIntegrityError("project_object_hash_mismatch")
 
     def download(self, key: str, destination: Any, expected_sha256: str) -> None:
         import hashlib
@@ -99,7 +99,7 @@ class S3FileTransfer:
         with destination.open("rb") as handle:
             actual = hashlib.file_digest(handle, "sha256").hexdigest()
         if actual != expected_sha256:
-            raise ArtifactStoreIntegrityError("daily_object_hash_mismatch")
+            raise ArtifactStoreIntegrityError("project_object_hash_mismatch")
 
 
 class _SecretResolutionError(ValueError):

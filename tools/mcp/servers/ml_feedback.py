@@ -1,4 +1,4 @@
-"""Read-only daily adapter for validated labels and existing queue observations."""
+"""Read-only project adapter for validated labels and existing queue observations."""
 
 from __future__ import annotations
 
@@ -54,7 +54,7 @@ def tools() -> list[ToolSpec]:
                 "in one transaction. Bind completed candidate/run/evidence/dataset lineage "
                 "and, for imported candidates, their pre-bound explicit reaction/structure roles "
                 "and return a deterministic next-round preparation plan. Does not append "
-                "labels, save plans, train, dispatch or qualify science. Daily modes only. "
+                "labels, save plans, train, dispatch or qualify science. Assist and reproducible modes only. "
                 "SQLite WAL readers may coordinate local auxiliary files."
             ),
             input_schema=schema,
@@ -141,7 +141,7 @@ def ml_train_plan_next_round(arguments: JsonDict) -> JsonDict:
         }
 
     if mode not in {ExecutionMode.ASSIST, ExecutionMode.REPRODUCIBLE}:
-        return result(status="BLOCK", blockers=["ml_feedback_daily_mode_required"])
+        return result(status="BLOCK", blockers=["ml_feedback_requires_assist_or_reproducible"])
     try:
         if set(arguments) != {
             "project_root",

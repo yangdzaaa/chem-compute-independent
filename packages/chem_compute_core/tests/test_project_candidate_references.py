@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 from _mcp_router_helpers import load_mcp_module
-from test_daily_project_flow import project as project
+from test_project_execution_flow import project as project
 
 POSCAR = "H\n1\n4 0 0\n0 4 0\n0 0 4\nH\n1\nDirect\n0 0 0\n"
 
@@ -19,7 +19,7 @@ POSCAR = "H\n1\n4 0 0\n0 4 0\n0 0 4\nH\n1\nDirect\n0 0 0\n"
 @pytest.fixture
 def candidate_project(project, monkeypatch):
     server, args, _ = project
-    from servers import authorization, vasp, vasp_daily
+    from servers import authorization, vasp, vasp_submission
 
     lease = authorization.authorization_create_project_lease({
         **args,
@@ -77,11 +77,11 @@ def candidate_project(project, monkeypatch):
             }),
         }
 
-    def daily(values, *, plan_only=False, expected_plan=None):
+    def submission_case(values, *, plan_only=False, expected_plan=None):
         return {"status": "planned", "can_submit": True, "resources": values["resources"]}
 
     monkeypatch.setattr(load_mcp_module("mcp_project_preparation"), "lifecycle_delegate_tool", delegate)
-    monkeypatch.setattr(vasp_daily, "daily_vasp_submit", daily)
+    monkeypatch.setattr(vasp_submission, "submit_vasp_job", submission_case)
     monkeypatch.setattr(vasp, "vasp_potcar_verify_order", lambda _: {
         "status": "ok", "potcar_sha256": "e" * 64, "potcar_byte_size": 16,
         "potential_family": "PBE", "potential_mapping": {"H": "H"},

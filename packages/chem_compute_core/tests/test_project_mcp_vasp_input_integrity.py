@@ -491,7 +491,7 @@ def test_input_settings_bind_one_read_and_distinguish_constraints(tmp_path, monk
 
     monkeypatch.setattr(Path, "open", record)
     expected = {"centering": "Gamma", "mesh": [3, 3, 1], "shift": [0.5, 0, 0]}
-    args = {"workdir": str(tmp_path), "compact": True, "expected_kpoints": expected}
+    args = {"workdir": str(tmp_path), "expected_kpoints": expected}
     result = vasp.vasp_validate_input_set(args)
     assert sorted(reads) == ["INCAR", "KPOINTS", "POSCAR", "POTCAR"]
     assert result["status"] == "ok"
@@ -502,7 +502,7 @@ def test_input_settings_bind_one_read_and_distinguish_constraints(tmp_path, monk
     assert settings["potcar"]["dataset_end_count"] == 1
     assert settings["constraints"] == {"fixed": 1, "partial": 1, "free": 1, "active_dof": 5}
     assert "cartesian" not in result["structure"] and "VRHFIN" not in json.dumps(result)
-    full = vasp.vasp_validate_input_set({"workdir": str(tmp_path)})
+    full = vasp.vasp_validate_input_set({"workdir": str(tmp_path), "compact": False})
     assert full["structure"]["cartesian"]
     assert full["input_manifest"] == result["input_manifest"]
     from servers.vasp_audit_utils import parse_incar, parse_kpoints

@@ -125,8 +125,6 @@ _DIRECT_SLURM_SUBMIT_TOOLS = frozenset(
         "submit_canonical_vasp_task",
         "remote_submit_canonical_vasp_task",
         "md_engine_gromacs_run",
-        "daily_vasp_submit",
-        "daily_gaussian_submit",
     }
 )
 
@@ -150,6 +148,7 @@ MCP_DISCOVERY_STAGE_TOOLS = {
         "vasp_modeling_structure_screen_preview", "vasp_modeling_supercell",
     }),
     "prepare": frozenset({
+        "vasp_input_render", "vasp_input_restore", "vasp_input_publish",
         "chem_compute_project_prepare", "chem_compute_project_advance",
         "chem_compute_project_recover",
         "chem_compute_text_input_hygiene", "structure_review_vasp",

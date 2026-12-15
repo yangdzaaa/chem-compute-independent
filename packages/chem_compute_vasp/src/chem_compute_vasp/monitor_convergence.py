@@ -12,7 +12,7 @@ from pathlib import Path
 from textwrap import dedent
 from typing import Any
 
-from chem_compute_vasp.daily_science import compare_geometry_text, incar_values
+from chem_compute_vasp.calculation_analysis import compare_geometry_text, incar_values
 from chem_compute_vasp.force_metrics import ForceMetrics, poscar_mask_text
 from chem_compute_vasp.text_output import OUTCAR_ERROR_PATTERNS, ElectronicCycleTracker
 

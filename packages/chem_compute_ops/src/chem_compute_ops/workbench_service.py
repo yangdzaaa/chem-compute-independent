@@ -27,6 +27,7 @@ from chem_compute_core.durable_state import (
     DurableStateWriteStatus,
 )
 
+from chem_compute_ops.task_record_storage import TASK_SCOPE
 from chem_compute_ops.workbench_catalog import is_expired_development_project
 
 OPERATION_SCOPE = "workbench_operation"
@@ -714,11 +715,11 @@ def _task_overview_row(payload: dict[str, Any], recorded_at: str, monitor_second
 def _authority_task_entries(store: DurableStateStorePort, prefix: str, limit: int) -> Iterator[Any]:
     reader = getattr(store, "read_scope_page", None)
     if reader is None:
-        yield from cast(Any, store).read_scope("daily_task", entity_prefix=prefix, limit=limit)
+        yield from cast(Any, store).read_scope(TASK_SCOPE, entity_prefix=prefix, limit=limit)
         return
     after, count = prefix, 0
     while True:
-        page = reader("daily_task", after_entity_id=after, limit=500)
+        page = reader(TASK_SCOPE, after_entity_id=after, limit=500)
         if not page:
             return
         for record in page:

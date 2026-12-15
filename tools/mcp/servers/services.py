@@ -1,4 +1,4 @@
-"""Thin daily MCP facade; the CLI invokes exactly the same production functions."""
+"""Thin project MCP facade; the CLI invokes exactly the same production functions."""
 
 from chem_compute_core.runtime_support import ToolSpec, object_schema
 from chem_compute_ops.service_backends import service_action

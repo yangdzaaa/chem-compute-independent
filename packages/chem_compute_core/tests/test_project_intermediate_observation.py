@@ -9,7 +9,7 @@ import pytest
 from _mcp_router_helpers import load_chem_mcp_server, load_mcp_module
 from test_quantum_job_status import gaussian, row, vasp
 
-pytest_plugins = ["test_daily_project_flow"]
+pytest_plugins = ["test_project_execution_flow"]
 
 
 def status_call(server, root, **extra):
@@ -284,7 +284,7 @@ def running_snapshot(path):
 
 
 def test_snapshot_summary_checks_output_identity_and_incomplete_sources():
-    summary = load_mcp_module("mcp_lifecycle_status").daily_job_summary
+    summary = load_mcp_module("mcp_lifecycle_status").job_progress_summary
     path = "/p/a"
     snapshot = running_snapshot(path)
     assert summary(snapshot, "123", path)["warnings"] == ["first"]

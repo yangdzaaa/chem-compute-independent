@@ -1,4 +1,4 @@
-"""Daily tools delegate archive publication and persist explicit recovery records."""
+"""Project tools delegate archive publication and persist explicit recovery records."""
 
 from __future__ import annotations
 
@@ -90,7 +90,7 @@ def tools():
                 "project-confined. Save immutable intents/responses and confirmed checkpoints; resume_from "
                 "pins one prior checkpoint and requires a NEW operation_dir. Unknown committed writes "
                 "are not adopted or retried. Return receipt_path/hash and summary; no model loading, "
-                "training/inference, queue, remote or scientific qualification. Daily modes only."
+                "training/inference, queue, remote or scientific qualification. Assist and reproducible modes only."
             ),
             input_schema=_schema(),
             handler=ml_train_publish_training_archive,
@@ -320,7 +320,7 @@ def _result(mode, **values):
 def ml_train_publish_training_archive(arguments):
     mode = active_execution_mode() or configured_execution_mode()
     if mode not in {ExecutionMode.ASSIST, ExecutionMode.REPRODUCIBLE}:
-        return _result(mode, blockers=["ml_publication_daily_mode_required"])
+        return _result(mode, blockers=["ml_publication_requires_assist_or_reproducible"])
     records = store = None
     claimed = False
     try:
@@ -489,7 +489,7 @@ def _summary(receipt):
 def ml_train_validate_training_publication(arguments):
     mode = active_execution_mode() or configured_execution_mode()
     if mode not in {ExecutionMode.ASSIST, ExecutionMode.REPRODUCIBLE}:
-        return _result(mode, blockers=["ml_publication_daily_mode_required"])
+        return _result(mode, blockers=["ml_publication_requires_assist_or_reproducible"])
     try:
         payload = json.loads(json.dumps(arguments, allow_nan=False))
         if not Draft202012Validator(_schema(validate=True)).is_valid(payload):

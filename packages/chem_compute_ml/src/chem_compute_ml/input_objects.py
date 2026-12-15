@@ -428,7 +428,7 @@ def _validate_mode_bindings(value: MlInputObjectPreviewRequest | MlInputObjectPr
         or getattr(value, "decision_bound_input_manifest", None) is not None
     ):
         raise MlQualificationBoundaryError(
-            "daily ML preview cannot carry controlled decision bindings"
+            "project ML preview cannot carry controlled decision bindings"
         )
 
 

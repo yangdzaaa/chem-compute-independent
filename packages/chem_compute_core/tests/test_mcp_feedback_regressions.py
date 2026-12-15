@@ -13,7 +13,7 @@ from _mcp_router_helpers import load_mcp_module
 from _mcp_test_helpers import import_vasp_server, write_minimal_vasp_input_set
 from chem_compute_vasp.text_output import stream_outcar_summary, stream_vasprun_summary
 
-pytest_plugins = ["test_vasp_daily", "test_daily_project_flow"]
+pytest_plugins = ["test_vasp_submission", "test_project_execution_flow"]
 
 
 def test_mcp005_preserves_final_outcar_and_xml_energy_definitions(tmp_path: Path):
@@ -80,13 +80,13 @@ def test_mcp013_facade_keeps_poscar_constraints_in_verified_snapshot(tmp_path: P
     assert "POSCAR" in result["output_identity"]
 
 
-def test_mcp002_missing_adsorption_fields_reach_facade_blockers(daily, monkeypatch):
-    module, args, _, _ = daily
+def test_mcp002_missing_adsorption_fields_reach_facade_blockers(submission_case, monkeypatch):
+    module, args, _, _ = submission_case
     problems = module.vasp.adsorption_submit_contract_problems({})
     monkeypatch.setattr(module.vasp, "build_vasp_submit_structure_preflight_gate", lambda *a, **k: {
         "status": "BLOCK", "required_for_task_family": True, "problems": problems,
     })
-    result = module.daily_vasp_submit({**args, "task_family": "adsorption"})
+    result = module.submit_vasp_job({**args, "task_family": "adsorption"})
     assert "fixed_layer_indices_required" in result["blockers"]
     assert "adsorbate_indices_required" in result["blockers"]
 
@@ -336,14 +336,14 @@ def test_mcp010_remote_potcar_uses_explicit_native_selection(tmp_path, potential
 
 @pytest.mark.parametrize("cpus", [52, 64, 104])
 @pytest.mark.parametrize("launcher", ["mpirun", "srun"])
-def test_mcp001_whole_node_queues_across_partitions_and_uses_allocated_cpus(daily, monkeypatch, tmp_path, cpus, launcher):
-    module, args, _, _ = daily
+def test_mcp001_whole_node_queues_across_partitions_and_uses_allocated_cpus(submission_case, monkeypatch, tmp_path, cpus, launcher):
+    module, args, _, _ = submission_case
     monkeypatch.setattr(module.vasp, "collect_vasp_scheduler_snapshot", lambda *a: (
         [{"node": f"n{n}", "cpus": n, "state": "allocated", "eligible_partitions": [f"p{n}"]}
          for n in (52, 64, 104, 128)], [],
         {"node_status": {"status": "completed"}, "queue": {"status": "completed"}},
     ))
-    result = module.daily_vasp_submit({**args, "launcher": launcher, "resources": {
+    result = module.submit_vasp_job({**args, "launcher": launcher, "resources": {
         "nodes": 1, "whole_node": True, "max_ntasks": 104, "walltime": "00:05:00",
         "partition": "p52,p64,p104", "exclude_nodes": ["unwanted"],
     }})

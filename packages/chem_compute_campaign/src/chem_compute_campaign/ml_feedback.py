@@ -277,7 +277,7 @@ def _bind_prepared_state_source(
         or durable_state_payload_sha256(prepared["render_receipt"]) != source.input_receipt_sha256
     ):
         raise ValueError("collected input does not match fixed prepared state receipt")
-    if not {parent, plan, "vasp.daily-input-receipt." + source.input_receipt_sha256}.issubset(
+    if not {parent, plan, "vasp.input-receipt." + source.input_receipt_sha256}.issubset(
         task.spec.evidence_refs
     ):
         raise ValueError("prepared state task preparation evidence missing")

@@ -1,4 +1,4 @@
-"""Current-source daily queue admission; all data and authority are synthetic."""
+"""Current-source project queue admission; all data and authority are synthetic."""
 
 import copy
 import json
@@ -39,7 +39,7 @@ def admission_arguments(tmp_path, ranking_arguments, monkeypatch):  # noqa: F811
 
 
 @pytest.mark.parametrize("mode", ["assist", "reproducible"])
-def test_daily_admission_persists_candidate_with_enqueue_only_authority(
+def test_project_admission_persists_candidate_with_enqueue_only_authority(
     tmp_path, admission_arguments, monkeypatch, mode
 ):
     monkeypatch.setattr(
@@ -336,7 +336,7 @@ def test_authorized_evidence_is_complete_before_queue_insert(
     assert result["result_status"] == "ok", result
 
 
-def test_two_concurrent_daily_calls_share_one_task(tmp_path, admission_arguments):
+def test_two_concurrent_project_calls_share_one_task(tmp_path, admission_arguments):
     # Load/validate schemas before the test threads enter the already initialized router.
     load_chem_mcp_server().build_tools("ml-train")
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -410,8 +410,8 @@ def test_imported_prediction_lineage_is_revalidated_at_admission(tmp_path, monke
     evidence = tmp_path.parent / f"{tmp_path.name}-evidence"
     evidence.mkdir()
     monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(evidence))
-    request, _, daily = FIXTURE["candidate_case"](tmp_path)
-    bridge, training = FIXTURE["ranking_request"](request, daily)
+    request, _, submission_case = FIXTURE["candidate_case"](tmp_path)
+    bridge, training = FIXTURE["ranking_request"](request, submission_case)
     bridge.pop("training_preview")
     ranking_request = {"request": bridge, "evaluation_request": training}
     ranked = _call(tmp_path, "ml_train_rank_candidates", ranking_request)
@@ -491,7 +491,7 @@ def test_conflicting_intent_is_preserved_and_blocks_queue_reuse(tmp_path, admiss
     )
 
 
-def test_controlled_mode_cannot_fall_through_to_daily_local_authority(
+def test_controlled_mode_cannot_fall_through_to_project_local_authority(
     tmp_path, admission_arguments
 ):
     from chem_compute_core.execution_mode import execution_mode_scope

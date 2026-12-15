@@ -1,7 +1,7 @@
 from pathlib import Path
 
 import pytest
-from chem_compute_vasp.daily_science import (
+from chem_compute_vasp.calculation_analysis import (
     assess_directory,
     compare_geometry_text,
     free_energy_components,
@@ -91,7 +91,7 @@ def directory(tmp_path, **kwargs):
 
 
 def test_endpoint_alignment_uses_only_mapped_stable_slab(tmp_path):
-    from chem_compute_vasp.daily_science import align_endpoint
+    from chem_compute_vasp.calculation_analysis import align_endpoint
 
     # Two Cu atoms straddle the minimum-image branch cut at half the a vector.
     header = "slab\n1\n10 0 0\n3 9 0\n0 0 20\nCu O\n2 1\nCartesian\n"

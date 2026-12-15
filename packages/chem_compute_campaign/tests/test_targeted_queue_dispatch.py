@@ -78,7 +78,7 @@ def selection_case(request, tmp_path):
             priority=priority,
             task_payload={"source": "synthetic.original." + name},
             authorization_ref=DomainRef(ref_type="authorization", ref_id="synthetic.authority"),
-            decision_package_ref=DomainRef(ref_type="operation_request", ref_id="synthetic.daily"),
+            decision_package_ref=DomainRef(ref_type="operation_request", ref_id="synthetic.submission_case"),
             depends_on_task_ids=dependencies,
             resource_hints={"max_cpus": 1, "max_walltime_minutes": 5},
             enqueued_at=datetime(2026, 1, 1, tzinfo=UTC) + timedelta(seconds=index),

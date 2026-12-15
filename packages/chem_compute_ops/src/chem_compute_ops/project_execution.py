@@ -1,6 +1,6 @@
 """File and scheduler ports used by ordinary project engine adapters.
 
-This composes the existing input staging, daily submission reservation, Slurm
+This composes the existing input staging, project submission reservation, Slurm
 parser, log tail and artifact identity protocols. It never starts MCP or Codex.
 """
 
@@ -30,7 +30,7 @@ from chem_compute_core.runtime_support import (
 )
 
 from chem_compute_ops._file_lock import project_file_lock
-from chem_compute_ops.daily_execution import active_queue_guard, submit_daily_script
+from chem_compute_ops.job_execution import active_queue_guard, submit_job_script
 from chem_compute_ops.project_authorization import (
     assert_no_reparse_path,
     configured_authorization_context,
@@ -149,9 +149,9 @@ class ProjectExecutionRuntime:
         return self.transfer(*args, **kwargs)
 
     @staticmethod
-    def record_daily_execution(*args: Any, **kwargs: Any) -> Any:
-        from chem_compute_ops.daily_execution import record_daily_execution
-        return record_daily_execution(*args, **kwargs)
+    def record_job_execution(*args: Any, **kwargs: Any) -> Any:
+        from chem_compute_ops.job_execution import record_job_execution
+        return record_job_execution(*args, **kwargs)
 
     @staticmethod
     def authorization_record_execution(*args: Any, **kwargs: Any) -> Any:
@@ -368,7 +368,7 @@ class ProjectExecutionRuntime:
         started = record_project_execution({**receipt_args, "event": "started", "status": "started"})
         if started.get("status") != "ok":
             return _blocked("project_execution_receipt_failed", authorization=started)
-        result = submit_daily_script(
+        result = submit_job_script(
             target=arguments["target"], workdir=workdir, remote_root=arguments["remote_root"],
             script=script, input_hashes={name: item["sha256"] for name, item in record["input_identity"].items()},
             protected_outputs=protected_outputs,

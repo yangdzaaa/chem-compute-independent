@@ -60,7 +60,7 @@ def resource_blockers(arguments: dict[str, Any]) -> list[str]:
 
 
 class NativeProjectEngine:
-    """Share transport-independent daily action sequencing across engines."""
+    """Share transport-independent project action sequencing across engines."""
 
     engine_id: str
     adapter_version: str

@@ -31,7 +31,7 @@ def native_application_result(action: str, arguments: JsonDict, *, executor, tra
     native_plan = adapter_version.startswith("chem.compute.")
     # Once a task has a saved plan, keep using the adapter that prepared it.
     # A repeated source_directory/input_path from the caller must not silently
-    # switch an older daily task to the native workbench on submit/collect.
+    # switch an older project task to the native workbench on submit/collect.
     native = native_plan or (
         not plan and bool(arguments.get("source_directory") or arguments.get("input_path"))
     )
@@ -41,7 +41,7 @@ def native_application_result(action: str, arguments: JsonDict, *, executor, tra
     if mode is ExecutionMode.CONTROLLED:
         return {"contract_version": PROJECT_FACADE_CONTRACT_VERSION, "action": action,
             "engine": arguments.get("engine", ""), "status": "blocked",
-            "blockers": ["native_project_workbench_requires_daily_mode"],
+            "blockers": ["native_project_workbench_requires_assist_or_reproducible"],
             "execution_mode": mode.value, "run_id": str(arguments.get("run_id") or "project." + uuid.uuid4().hex),
             "execution_allowed": False, "execute_requested": arguments.get("execute") is True,
             "can_promote_to_success": False}
@@ -56,7 +56,7 @@ def native_application_result(action: str, arguments: JsonDict, *, executor, tra
 
 
 def shared_project_action(action: str, arguments: JsonDict, *, executor, transfer) -> JsonDict:
-    """Run a daily action through the shared application boundary.
+    """Run a project action through the shared application boundary.
 
     Native project tasks use ``ProjectApplication`` directly. Historical and
     specialized tasks retain their existing MCP adapters, composed here so

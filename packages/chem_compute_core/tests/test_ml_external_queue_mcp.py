@@ -18,14 +18,14 @@ from chem_compute_core.durable_state import durable_state_payload_sha256 as sha
 from chem_compute_core.local_engine_files import local_reference_path
 from test_ml_artifact_uri_mcp import _call
 from test_ml_external_artifacts_mcp import _forbid_domain_reads
-from test_ml_external_artifacts_mcp import daily_case as make_daily_case
+from test_ml_external_artifacts_mcp import project_case as make_project_case
 
 from chem_compute_core import SqliteQueueConsumer, read_sqlite_queue_tasks
 
 
 @pytest.fixture
 def admission_case(tmp_path, monkeypatch, request):
-    case = make_daily_case.__wrapped__(
+    case = make_project_case.__wrapped__(
         tmp_path,
         monkeypatch,
         SimpleNamespace(param=getattr(request, "param", ("assist", "plain"))),

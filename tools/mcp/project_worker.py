@@ -1,4 +1,4 @@
-"""Bounded detached daily workflow; all chemistry and mutations use project tools."""
+"""Bounded detached project workflow; all chemistry and mutations use project tools."""
 
 from __future__ import annotations
 
@@ -15,6 +15,8 @@ import time
 import uuid
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
+
+from chem_compute_ops.task_record_storage import TASK_DIRECTORY
 
 
 def atomic_json(path, value):
@@ -74,7 +76,7 @@ def recover_project_workflows(evidence_root=None):
     root = Path(root).expanduser()
     if not root.is_absolute() or not root.is_dir() or root.resolve() != root:
         return
-    for pattern in ("daily-tasks/*/workflow", "projects/*/daily-tasks/*/workflow"):
+    for pattern in (f"{TASK_DIRECTORY}/*/workflow", f"projects/*/{TASK_DIRECTORY}/*/workflow"):
         for directory in root.glob(pattern):
             checkpoint = directory / "state.json"
             requested = directory / "start-requested"
@@ -89,7 +91,7 @@ def recover_project_workflows(evidence_root=None):
                     {"project_root": state["project_root"], "evidence_root": str(root)},
                     create_directories=False,
                 )
-                expected = Path(project["evidence_root"]) / "daily-tasks" / directory.parent.name / "workflow"
+                expected = Path(project["evidence_root"]) / TASK_DIRECTORY / directory.parent.name / "workflow"
                 if expected != directory:
                     continue
                 with project_file_lock(directory.parent / "workflow-control"):
@@ -124,9 +126,9 @@ def workflow_control(arguments):
     if start_on_create and action != "create":
         raise ValueError("workflow_start_on_create_requires_create")
     if action in {"create", "start", "resume"}:
-        from daily_execution import daily_automation_mode
+        from chem_compute_ops.job_execution import require_project_execution_mode
 
-        mode = daily_automation_mode(arguments)
+        mode = require_project_execution_mode(arguments)
     if action == "create":
         branches = arguments.get("branches") or []
         plan_ids = arguments.get("plan_ids")
@@ -512,7 +514,7 @@ def tick(directory, state, facade, task_tools):
                 raise ValueError("upstream_scheduler_failed")
             if not branch.get("source_dir"):
                 from chem_compute_ops.retained_collection import load_retained_vasp_collection
-                from chem_compute_vasp.daily_science import resolve_scientific_method
+                from chem_compute_vasp.calculation_analysis import resolve_scientific_method
                 from project_layout import allocate_run
 
                 scientific_spec = args.get("scientific_spec") or {}

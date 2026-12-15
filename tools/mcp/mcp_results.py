@@ -117,7 +117,7 @@ def mcp_error_call_result(outcome: JsonDict) -> mcp_types.CallToolResult:
     )
 
 
-def _daily_vasp_submission_receipt(submission: JsonDict) -> JsonDict:
+def _compact_vasp_submission_receipt(submission: JsonDict) -> JsonDict:
     inputs = submission.get("input_set") or {}
     structure = inputs.get("structure") or {}
     authorization = submission.get("authorization") or {}
@@ -188,7 +188,7 @@ def _full_project_receipt(payload: JsonDict) -> JsonDict:
     return result
 
 
-def _daily_project_receipt(payload: JsonDict) -> JsonDict:
+def _compact_project_receipt(payload: JsonDict) -> JsonDict:
     if payload.get("contract_version") != PROJECT_FACADE_CONTRACT_VERSION or payload.get(
         "execution_mode"
     ) not in {"assist", "reproducible"}:
@@ -291,7 +291,7 @@ def _daily_project_receipt(payload: JsonDict) -> JsonDict:
 def mcp_success_call_result(
     payload: JsonDict, *, full_receipt: bool = False
 ) -> mcp_types.CallToolResult:
-    project_receipt = _full_project_receipt if full_receipt else _daily_project_receipt
+    project_receipt = _full_project_receipt if full_receipt else _compact_project_receipt
     structured_content = project_receipt(payload)
     if payload.get("contract_version") == "chem.mcp.invocation.v1":
         result = payload.get("result")
@@ -301,15 +301,15 @@ def mcp_success_call_result(
         not full_receipt
         and structured_content.get("contract_version") == PROJECT_FACADE_CONTRACT_VERSION
         and payload.get("engine") == "vasp"
-        and payload.get("execution_mode") == "assist"
+        and payload.get("execution_mode") in {"assist", "reproducible"}
     ):
         details = structured_content.get("details") or {}
         if payload.get("action") == "submit" and isinstance(details.get("submission"), dict):
             structured_content["details"] = {
-                **details, "submission": _daily_vasp_submission_receipt(details["submission"]),
+                **details, "submission": _compact_vasp_submission_receipt(details["submission"]),
             }
         if payload.get("action") == "status" and details:
-            structured_content["details"] = _daily_vasp_status_receipt(details)
+            structured_content["details"] = _compact_vasp_status_receipt(details)
         stages = payload.get("prepare_stages")
         if payload.get("action") == "prepare" and isinstance(stages, dict):
             summary = {
@@ -335,7 +335,7 @@ def mcp_success_call_result(
                         if field in stage
                     }
             if isinstance(stages.get("submission_preflight"), dict):
-                summary["submission_preflight"] = _daily_vasp_submission_receipt(
+                summary["submission_preflight"] = _compact_vasp_submission_receipt(
                     stages["submission_preflight"]
                 )
             structured_content["prepare_stages"] = summary
@@ -387,7 +387,7 @@ def mcp_success_call_result(
     )
 
 
-def _daily_vasp_status_receipt(details: JsonDict) -> JsonDict:
+def _compact_vasp_status_receipt(details: JsonDict) -> JsonDict:
     summary = {
         key: value for key, value in details.items()
         if key not in {"scheduler", "monitor_snapshot", "progress"}

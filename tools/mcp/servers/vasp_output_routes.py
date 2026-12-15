@@ -8,16 +8,16 @@ import re
 from itertools import pairwise
 from pathlib import Path
 
-from chem_compute_vasp.daily_inputs import last_finite_record_float as last_finite_record_float
-from chem_compute_vasp.daily_inputs import normalize_task_family as normalize_task_family
-from chem_compute_vasp.daily_inputs import parse_toten_energy as parse_toten_energy
-from chem_compute_vasp.daily_science import (
+from chem_compute_vasp.calculation_analysis import (
     outcar_harmonic_thermochemistry,
     parse_slow_growth_report,
 )
 from chem_compute_vasp.diagnostic_trends import analyze_md_temperature
 from chem_compute_vasp.dos import render_vaspkit_pdos_png, vaspkit_projected_dos_sum
 from chem_compute_vasp.force_metrics import parse_force_metrics
+from chem_compute_vasp.input_validation import last_finite_record_float as last_finite_record_float
+from chem_compute_vasp.input_validation import normalize_task_family as normalize_task_family
+from chem_compute_vasp.input_validation import parse_toten_energy as parse_toten_energy
 from chem_compute_vasp.text_output import read_bounded
 from chem_mcp_shared import JsonDict
 

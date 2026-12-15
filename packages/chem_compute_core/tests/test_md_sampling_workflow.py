@@ -8,7 +8,7 @@ import pytest
 from _mcp_router_helpers import load_chem_mcp_server, load_mcp_module
 from test_output_identity import manifest
 
-pytest_plugins = ["test_daily_project_flow"]
+pytest_plugins = ["test_project_execution_flow"]
 
 
 def test_existing_energy_default_plan_matches_project_schema_without_tpr(tmp_path):

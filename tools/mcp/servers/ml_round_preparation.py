@@ -71,7 +71,7 @@ def tools() -> list[ToolSpec]:
                 "observed metrics. input_request omits dataset_snapshot; it is derived here. "
                 "Return a deterministic preparation plus replay_request for fresh-source-process "
                 "recovery. All paths checked before reads; no writes, model execution, dispatch, "
-                "or science qualification. Daily modes only; WAL readers may coordinate sidecars."
+                "or science qualification. Assist and reproducible modes only; WAL readers may coordinate sidecars."
                 " External collected-file reads require current top-level collected_read_root "
                 "inside the configured evidence root, never scope from nested feedback."
             ),
@@ -108,7 +108,7 @@ def ml_train_prepare_collected_next_round(arguments: JsonDict) -> JsonDict:
         }
 
     if mode not in {ExecutionMode.ASSIST, ExecutionMode.REPRODUCIBLE}:
-        return result(status="BLOCK", blockers=["ml_round_preparation_daily_mode_required"])
+        return result(status="BLOCK", blockers=["ml_round_preparation_requires_assist_or_reproducible"])
     try:
         payload = json.loads(json.dumps(arguments, allow_nan=False))
         if not Draft202012Validator(_schema()).is_valid(payload):
@@ -119,7 +119,7 @@ def ml_train_prepare_collected_next_round(arguments: JsonDict) -> JsonDict:
             raise ValueError("saved next-round plan hash mismatch")
         raw = dict(payload["input_request"])
         if raw.get("execution_mode", mode.value) != mode.value:
-            raise ValueError("input execution mode must match the active daily route")
+            raise ValueError("input execution mode must match the active project route")
         # Neither preparation spec contains file sources. All source paths are
         # confined to feedback_request, whose existing adapter admits EVERY
         # CSV, queue/sidecar and state path before constructing domain models.

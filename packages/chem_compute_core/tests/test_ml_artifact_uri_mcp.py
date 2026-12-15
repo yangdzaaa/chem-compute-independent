@@ -326,7 +326,7 @@ def test_candidate_uri_scope_precedes_every_nested_domain_request(
 def test_csv_source_still_requires_plain_absolute_project_path(tmp_path, monkeypatch):
     request, _, _ = EVALUATION["_case"](tmp_path)
     request["dataset_snapshot"]["source_hashes"][0]["source_path"] = (
-        tmp_path / "daily.csv"
+        tmp_path / "submission_case.csv"
     ).as_uri()
     load_chem_mcp_server()
     from servers import ml_train

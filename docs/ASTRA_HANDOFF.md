@@ -9,7 +9,7 @@
 以下按提交记录整理。测试链接用于定位回归用例，本页不记录本轮运行结果。
 
 - **统一 MCP 入口**（`019b16c3`、`1e1acd76`）。先发现工具，再获取所选工具的 schema。遇到工具缺失或参数不符，先核对客户端绑定的版本，再查[路由测试](../packages/chem_compute_core/tests/test_project_mcp_router.py)和[安装接口测试](../packages/chem_compute_core/tests/test_codex_install_interface.py)。
-- **复用已核验的收集结果**（`bd7f8ab3`）。遇到重复下载、分析丢失来源或阶段推进失败，先核对原任务、输入目录和收集清单，参见 [VASP 项目流程](usage/DAILY_VASP_PROJECT_WORKFLOW.md)与[日常流程测试](../packages/chem_compute_core/tests/test_daily_project_flow.py)。
+- **复用已核验的收集结果**（`bd7f8ab3`）。遇到重复下载、分析丢失来源或阶段推进失败，先核对原任务、输入目录和收集清单，参见 [VASP 项目流程](usage/VASP_PROJECT_WORKFLOW.md)与[日常流程测试](../packages/chem_compute_core/tests/test_project_execution_flow.py)。
 - **Gaussian / ORCA 高级分析**（`4739ae73`）。按[操作说明](advanced-molecular-analysis.md)核对源文件、单位、帧和导出结果，参见[分子分析测试](../packages/chem_compute_core/tests/test_molecular_analysis.py)和[科学绘图测试](../packages/chem_compute_core/tests/test_scientific_plot.py)。
 
 ## 尚待核实的实机结果

@@ -275,7 +275,7 @@ def _mcp_discovery_schema_summary(schema: object, *, depth: int = 0) -> JsonDict
 
     ``chem_compute_list_tools`` is a router tool, so its result is placed in the
     model context as ordinary tool output.  Full Pydantic schemas for VASP and
-    ML tools can be hundreds of kilobytes; the daily discovery path only needs
+    ML tools can be hundreds of kilobytes; the project discovery path only needs
     names and required fields to choose a next tool.  A caller can request the
     authoritative schema with ``detail=full``.
     """

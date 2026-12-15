@@ -8,7 +8,7 @@ import re
 from pathlib import Path
 from types import ModuleType
 
-from chem_compute_vasp.daily_inputs import normalize_task_family as normalize_task_family
+from chem_compute_vasp.input_validation import normalize_task_family as normalize_task_family
 from chem_compute_vasp.text_output import (
     parse_poscar_summary,
     parse_vasp_stderr,

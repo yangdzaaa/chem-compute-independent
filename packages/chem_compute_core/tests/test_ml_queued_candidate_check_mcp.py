@@ -19,9 +19,9 @@ from chem_compute_core import read_sqlite_queue_tasks
 @pytest.fixture
 def queued_case(tmp_path, monkeypatch, request):
     mode = getattr(request, "param", "assist")
-    request, _, daily = FIXTURE["candidate_case"](tmp_path)
-    daily["execution_mode"] = mode
-    ranking, evaluation = FIXTURE["ranking_request"](request, daily)
+    request, _, submission_case = FIXTURE["candidate_case"](tmp_path)
+    submission_case["execution_mode"] = mode
+    ranking, evaluation = FIXTURE["ranking_request"](request, submission_case)
     ranking.pop("training_preview")
     ranking_request = {"request": ranking, "evaluation_request": evaluation}
     old = _call(tmp_path, "ml_train_rank_candidates", ranking_request, mode)
@@ -216,7 +216,7 @@ def test_multiple_explicit_tasks_read_once_and_all_filtered(tmp_path, queued_cas
 
 def _another_ranking(project, *, rename=False, other_structure=False):
     project.mkdir()
-    request, predictions, daily = FIXTURE["candidate_case"](project)
+    request, predictions, submission_case = FIXTURE["candidate_case"](project)
     pool = project / "pool.csv"
     text = pool.read_text()
     if rename:
@@ -238,7 +238,7 @@ def _another_ranking(project, *, rename=False, other_structure=False):
     ):
         predicted["candidate_row_sha256"] = sha(row)
     FIXTURE["rewrite_candidates"](request, predictions, project)
-    ranking, evaluation = FIXTURE["ranking_request"](request, daily)
+    ranking, evaluation = FIXTURE["ranking_request"](request, submission_case)
     ranking.pop("training_preview")
     ranking["candidate_pool_ref"] = "pool.another"
     result = _call(

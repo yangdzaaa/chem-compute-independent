@@ -1,12 +1,16 @@
-"""Native arrays composed over daily VASP checks and the shared submit guard."""
+"""Native arrays composed over VASP checks and the shared submit guard."""
 
 from __future__ import annotations
 
 import uuid
 
+from chem_compute_ops.job_execution import (
+    require_project_execution_mode,
+    submission_input_guard,
+    submit_job_script,
+)
 from chem_compute_ops.project_authorization_records import record_scheduler_outcome
 from chem_mcp_shared import quote_linux
-from daily_execution import daily_automation_mode, daily_input_guard, submit_daily_script
 from project_tasks import hydrate_task, save_task_event
 from project_vasp import scoped_paths
 from servers.authorization import (
@@ -39,7 +43,7 @@ def render_array(entries, concurrency):
     ]
     guards = []
     for index, (values, preview) in enumerate(entries):
-        guard = daily_input_guard(
+        guard = submission_input_guard(
             values["remote_root"],
             values["remote_workdir"],
             {key: item["sha256"] for key, item in preview["input_identity"].items()},
@@ -63,9 +67,9 @@ def submit_project_array(arguments, executor, facade):
 
 
 def _submit_project_array(arguments, executor, facade):
-    from servers.vasp_daily import _NO_OVERWRITE, daily_vasp_submit
+    from servers.vasp_submission import _NO_OVERWRITE, submit_vasp_job
 
-    daily_automation_mode(arguments)
+    require_project_execution_mode(arguments)
     tasks = arguments.get("tasks") or []
     if not facade or not 1 <= len(tasks) <= 100:
         raise ValueError("bounded_task_batch_required")
@@ -130,7 +134,7 @@ def _submit_project_array(arguments, executor, facade):
             return {"status": "blocked", "preparation": outcome, "submission_performed": False}
         values, _ = hydrate_task(values)
         with project_authorization_scope(values["project_root"]):
-            daily = {**values, "workdir": values["remote_workdir"], "dry_run": not execute}
+            submit_arguments = {**values, "workdir": values["remote_workdir"], "dry_run": not execute}
             project_lease = bool(
                 values.get("project_lease_path") or values.get("lease_id")
             )
@@ -148,8 +152,8 @@ def _submit_project_array(arguments, executor, facade):
                 )
                 if checked.get("status") != "authorized":
                     return checked
-                daily["project_lease_path"] = checked["lease_path"]
-                daily["lease_id"] = checked["lease_id"]
+                submit_arguments["project_lease_path"] = checked["lease_path"]
+                submit_arguments["lease_id"] = checked["lease_id"]
                 records.append(
                     {
                         "project_lease_path": checked["lease_path"],
@@ -177,7 +181,7 @@ def _submit_project_array(arguments, executor, facade):
                 )
                 if ticket.get("status") != "authorized":
                     return ticket
-                daily["authorization_ticket_path"] = ticket["ticket_path"]
+                submit_arguments["authorization_ticket_path"] = ticket["ticket_path"]
                 records.append(
                     {
                         "ticket_path": ticket["ticket_path"],
@@ -186,7 +190,7 @@ def _submit_project_array(arguments, executor, facade):
                         "command": "submit_canonical_vasp_task",
                     }
                 )
-            preview = daily_vasp_submit(daily, render_only=True)
+            preview = submit_vasp_job(submit_arguments, render_only=True)
         if not preview.get("can_submit"):
             return {"status": "blocked", "preflight": preview, "submission_performed": False}
         preview["protected_outputs"] = [
@@ -249,7 +253,7 @@ def _submit_project_array(arguments, executor, facade):
             paths=[control],
         )
         if created.get("status") == "completed":
-            result = submit_daily_script(
+            result = submit_job_script(
                 target=prepared[0]["target"],
                 workdir=control,
                 remote_root=prepared[0]["remote_root"],

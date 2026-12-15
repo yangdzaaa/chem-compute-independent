@@ -595,7 +595,7 @@ def test_project_operation_result_writes_safe_task_and_energy_figure(tmp_path: P
         action="analyze",
         result={
             "status": "ok",
-            "run_id": "run.daily.001",
+            "run_id": "run.submission_case.001",
             "project_root": "/private/project",
             "workdir": "/private/project/task",
             "blockers": [],

@@ -1,4 +1,4 @@
-"""Publish one queued fixed state through the existing daily input publisher."""
+"""Publish one queued fixed state through the existing project input publisher."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ from servers.authorization import (
 from servers.ml_queue_admission import _queue_path
 from servers.ml_state_admission import _admitted_specs
 from servers.ml_state_admission import _schema as admission_schema
-from servers.vasp_daily_publication import _project_path, vasp_input_publish_daily
+from servers.vasp_input_publication import _project_path, vasp_input_publish
 
 BINDING_NAME = "candidate-state-inputs.json"
 
@@ -92,12 +92,12 @@ def tools() -> list[ToolSpec]:
                 "sources and every admitted task spec in the existing local queue. Select one "
                 "undispatched task by task_id and complete task_spec_sha256. Publish exactly its "
                 "prepared input receipt using ordered local POTCAR components and the existing "
-                "daily publisher into an explicit project child workdir. Save candidate-state-inputs.json "
+                "project publisher into an explicit project child workdir. Save candidate-state-inputs.json "
                 "binding the fixed queue spec, full replay sources and publication request. Existing "
                 "identical files are reused; conflicts are never overwritten. Replay rechecks all "
                 "sources and resumes partial files. Does not mutate, claim or dispatch queue tasks, "
                 "run models/training/science, or grant execution authority. Not a multi-file or "
-                "cross-source transaction; failed attempts may leave files. Daily modes only."
+                "cross-source transaction; failed attempts may leave files. Assist and reproducible modes only."
                 " Explicit nested preparation_request.artifact_read_root admits historical "
                 "model/prediction files; CSV/pool/queue, POTCAR sources and outputs remain "
                 "project-local. Normalize scope into the original operation, binding and replay. "
@@ -180,7 +180,7 @@ def ml_train_publish_vasp_state(arguments: JsonDict) -> JsonDict:
         }
 
     if mode not in {ExecutionMode.ASSIST, ExecutionMode.REPRODUCIBLE}:
-        return result(blockers=["ml_state_publication_daily_mode_required"])
+        return result(blockers=["ml_state_publication_requires_assist_or_reproducible"])
     try:
         from servers.ml_queued_candidate_check import _admit_ranking_paths
         from servers.ml_train import _artifact_read_scope, _artifact_scope_result
@@ -263,7 +263,7 @@ def ml_train_publish_vasp_state(arguments: JsonDict) -> JsonDict:
         # above is also checked before that call; later races remain partial.
         revalidate_fixed_inputs()
         write_attempted = True
-        published = vasp_input_publish_daily(publication_request)
+        published = vasp_input_publish(publication_request)
         write_attempted = published["write_attempted"]
         if published["status"] != "ok":
             return result(blockers=published["blockers"], publication=published)
@@ -273,22 +273,11 @@ def ml_train_publish_vasp_state(arguments: JsonDict) -> JsonDict:
         revalidate_fixed_inputs()
         write_attempted = True
         saved = _publish_vasp_compiled_inputs(workdir, {BINDING_NAME: raw})
-        # Binding publication is a later persistence boundary than the daily
+        # Binding publication is a later persistence boundary than the project
         # publisher's readback. Verify its exact files again before reporting
         # the queue-to-input connection; this is still not an atomic snapshot.
-        manifest_raw = (
-            json.dumps(
-                published["manifest"], sort_keys=True, separators=(",", ":"), allow_nan=False
-            )
-            + "\n"
-        ).encode()
         files = [
             *published["manifest"]["files"],
-            {
-                "name": "daily-input-publication.json",
-                "byte_length": len(manifest_raw),
-                "sha256": published["manifest_sha256"],
-            },
             {"name": BINDING_NAME, "byte_length": len(raw), "sha256": digest},
         ]
         for item in files:

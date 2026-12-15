@@ -9,6 +9,17 @@ from typing import Any, cast
 
 from chem_compute_core.runtime_support import JsonDict
 
+# Physical identifiers shared by writers, workers, discovery and reconciliation.
+# Changing any address in isolation can hide an active job or defeat its lock.
+DB_SCHEMA = "chem_compute_daily"
+TASK_DIRECTORY = "daily-tasks"
+TASK_SCOPE = "daily_task"
+EXECUTION_SCOPE = "daily_execution"
+IMPORTED_EVENT_SCOPE = "daily_task_legacy_event"
+IMPORTED_FILE_SCOPE = "daily_task_legacy_file"
+IMPORTED_BLOB_SCOPE = "daily_task_legacy_blob"
+SUBMIT_LOCK = ".chem-compute-daily-submit.lock"
+
 EVENT_SCHEMA = "chem.compute.task-event.v2"
 _REF = re.compile(
     r"chem-task://([a-f0-9]{64})/([A-Za-z0-9][A-Za-z0-9_.-]{0,127})(?:/([a-f0-9]{32}))?"

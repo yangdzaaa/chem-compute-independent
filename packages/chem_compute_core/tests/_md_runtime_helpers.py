@@ -13,13 +13,13 @@ import pytest
 
 
 @pytest.fixture
-def isolated_daily_authority(monkeypatch):
+def isolated_project_authority(monkeypatch):
     """Keep real receipt assertions within a task-owned PostgreSQL schema."""
     dsn = os.environ.get("CHEM_COMPUTE_TASK_AUTHORITY_DSN", "").strip()
     if not dsn:
         yield
         return
-    schema = "test_md_daily_" + uuid.uuid4().hex[:12]
+    schema = "test_md_project_" + uuid.uuid4().hex[:12]
     monkeypatch.setenv("CHEM_COMPUTE_TASK_AUTHORITY_SCHEMA", schema)
     try:
         yield

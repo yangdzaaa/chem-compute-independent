@@ -18,14 +18,14 @@ from chem_compute_vasp.modeling import (
 )
 
 from chem_compute_vasp import (
-    VaspDailyInputRenderingRequest,
-    render_daily_vasp_input_bundle,
-    vasp_daily_input_receipt_sha256,
+    VaspExplicitInputRenderingRequest,
+    render_explicit_vasp_input_bundle,
+    vasp_explicit_input_receipt_sha256,
 )
 
 HERE = Path(__file__).parent
 HELPERS = runpy.run_path(str(HERE / "test_collected_electrochemical_states.py"))
-DAILY = runpy.run_path(str(HERE / "test_daily_input_rendering.py"))
+RENDERING = runpy.run_path(str(HERE / "test_explicit_input_rendering.py"))
 
 
 def bound_request(tmp_path, state="reactant"):
@@ -36,7 +36,7 @@ def bound_request(tmp_path, state="reactant"):
 def with_inputs(original):
     state = original.state_ref
     root = Path(original.output_directory)
-    payload = DAILY["daily_payload"]()
+    payload = RENDERING["explicit_payload"]()
     payload["canonical_structure"]["canonical_object_id"] = original.structure_identity_ref
     payload["coordinate_set"]["source_ref"]["ref_id"] = original.structure_identity_ref
     payload["method_profile"]["profile_id"] = original.method_profile_ref
@@ -57,8 +57,8 @@ def with_inputs(original):
     )
     payload["potcar_content_sha256"] = sha256(b"".join(parts)).hexdigest()
     payload["potcar_byte_length"] = sum(map(len, parts))
-    receipt = render_daily_vasp_input_bundle(
-        VaspDailyInputRenderingRequest.model_validate_json(json.dumps(payload))
+    receipt = render_explicit_vasp_input_bundle(
+        VaspExplicitInputRenderingRequest.model_validate_json(json.dumps(payload))
     )
     files = {f.relative_path: f.content.encode() for f in receipt.rendered_files}
     files["POTCAR"] = b"".join(parts)
@@ -86,7 +86,7 @@ def with_inputs(original):
         input_ids[name] = artifact.artifact_id
     raw["input_binding"] = {
         "receipt": receipt.model_dump(mode="json"),
-        "receipt_sha256": vasp_daily_input_receipt_sha256(receipt),
+        "receipt_sha256": vasp_explicit_input_receipt_sha256(receipt),
         "file_artifact_ids": input_ids,
     }
     return reviewed(raw)
@@ -113,7 +113,7 @@ def reviewed(raw):
         *source.file_artifact_ids.values(),
         *source.input_binding.file_artifact_ids.values(),
         vasp_collected_energy_review_ref(source),
-        "vasp.daily-input-receipt." + source.input_binding.receipt_sha256,
+        "vasp.input-receipt." + source.input_binding.receipt_sha256,
     ]
     for name in ("convergence_gate", "structure_identity_gate"):
         raw[name]["evidence_refs"] = [*refs, source.structure_identity_ref]

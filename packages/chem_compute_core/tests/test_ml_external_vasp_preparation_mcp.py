@@ -64,11 +64,11 @@ def external_preparation_case(tmp_path, monkeypatch, request):
     )
     inputs = {}
     render_helpers = runpy.run_path(
-        str(Path(__file__).parents[2] / "chem_compute_vasp/tests/test_daily_input_rendering.py")
+        str(Path(__file__).parents[2] / "chem_compute_vasp/tests/test_explicit_input_rendering.py")
     )
     for column in imported["request"]["label_identity_spec"]["structure_columns"]:
         identity = candidate["identity_refs"][column]
-        raw = render_helpers["daily_payload"]()
+        raw = render_helpers["explicit_payload"]()
         raw.pop("execution_mode")
         raw["canonical_structure"]["canonical_object_id"] = identity
         raw["coordinate_set"]["source_ref"]["ref_id"] = identity
@@ -124,35 +124,12 @@ def _plan(case, arguments):
     return _call(case.worker.project_root, "ml_train_plan_vasp_states", arguments, case.mode)
 
 
-@pytest.mark.parametrize("version", ["v1", "v2"])
-def test_candidate_preparation_replays_a_pinned_legacy_input(
-    external_preparation_case, monkeypatch, version
-):
-    from chem_compute_vasp.input_compile import replay_daily_vasp_input_bundle
-    from servers import ml_vasp_preparation as module
-
+def test_candidate_preparation_rejects_changed_digest(external_preparation_case):
     case = external_preparation_case
-    if version == "v1":
-        for request in case.preparation["structure_requests"].values():
-            request.pop("parameter_reasons")
-    with monkeypatch.context() as legacy:
-        legacy.setattr(
-            module,
-            "render_daily_vasp_input_bundle",
-            lambda request: replay_daily_vasp_input_bundle(
-                request, schema_version=f"chem.compute.vasp.daily-input-rendering.{version}"
-            ),
-        )
-        original = _prepare(case)
-    assert original["result_status"] == "ok", original
-    saved = original["result"]
-    replay = _prepare(
-        case,
-        {key: value for key, value in saved["replay_request"].items() if key != "project_root"},
-    )
-    assert replay["result_status"] == "ok", replay
-    assert replay["result"]["preparation"] == saved["preparation"]
-    assert replay["result"]["preparation_sha256"] == saved["preparation_sha256"]
+    saved = _prepare(case)["result"]
+    request = {k: v for k, v in saved["replay_request"].items() if k != "project_root"}
+    request["expected_preparation_sha256"] = "0" * 64
+    assert _prepare(case, request)["result_status"] == "blocked"
 
 
 @pytest.mark.parametrize(
@@ -305,7 +282,7 @@ def test_bad_external_scope_stops_before_ranking_queue_or_renderer(
 
     monkeypatch.setattr(ml_train.MlRankingSnapshot, "model_validate_json", forbidden)
     monkeypatch.setattr(module, "read_sqlite_queue_tasks", forbidden)
-    monkeypatch.setattr(module, "render_daily_vasp_input_bundle", forbidden)
+    monkeypatch.setattr(module, "render_explicit_vasp_input_bundle", forbidden)
     before = _files(case.root.parent)
     response = _prepare(case, arguments)
     assert response["result_status"] == "blocked", response
@@ -341,7 +318,7 @@ def test_external_scope_does_not_admit_source_pool_or_queue(
 
     monkeypatch.setattr(ml_train.MlRankingSnapshot, "model_validate_json", forbidden)
     monkeypatch.setattr(module, "read_sqlite_queue_tasks", forbidden)
-    monkeypatch.setattr(module, "render_daily_vasp_input_bundle", forbidden)
+    monkeypatch.setattr(module, "render_explicit_vasp_input_bundle", forbidden)
     before = _files(case.root.parent)
     result = _prepare(case, arguments)
     assert result["result_status"] == "blocked", result
@@ -370,7 +347,7 @@ def test_preparation_replay_revalidates_original_external_sources(
     from servers import ml_vasp_preparation as module
 
     monkeypatch.setattr(
-        module, "render_daily_vasp_input_bundle", lambda *a: pytest.fail("render after drift")
+        module, "render_explicit_vasp_input_bundle", lambda *a: pytest.fail("render after drift")
     )
     before = _files(case.root.parent)
     result = _prepare(case, first["result"]["replay_request"])

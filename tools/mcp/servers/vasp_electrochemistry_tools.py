@@ -1,4 +1,4 @@
-"""Daily, read-only project adapter for collected VASP energy and reaction labels."""
+"""Project, read-only project adapter for collected VASP energy and reaction labels."""
 
 from __future__ import annotations
 
@@ -130,7 +130,7 @@ def tools() -> list[ToolSpec]:
             "Reparse four project-local collected files, compare their actual hashes/sizes "
             "to the expected core artifact manifest and explicit reviews. An explicit "
             "input_binding additionally checks prepared structure/method identity and all "
-            "four collected input contents against the pinned daily receipt. Return a "
+            "four collected input contents against the pinned project receipt. Return a "
             "complete replayable energy-state receipt. Energy kind is explicit and required."
         ),
         "restore_state": (
@@ -155,7 +155,7 @@ def tools() -> list[ToolSpec]:
             name="vasp_electrochemistry_" + operation,
             description=description
             + (
-                " Daily assist/reproducible only; read-only engineering consistency. Does not "
+                " Assist/reproducible only; read-only engineering consistency. Does not "
                 "authenticate collection/review issuers, qualify science, train or dispatch."
                 " Optional collected_read_root explicitly admits external collected files within "
                 "the current evidence root; redeclare on every call, including restore/label. "
@@ -221,7 +221,7 @@ def _check_all_paths(project: Path, payload: JsonDict, operation: Operation) -> 
         sources = [payload["receipt"]["request"]]
     else:
         if payload["request"].get("decision_context") is not None:
-            raise ValueError("daily collected-label request must not contain decision_context")
+            raise ValueError("project collected-label request must not contain decision_context")
         sources = [receipt["request"] for receipt in payload["energy_receipts"]]
     # Admit ALL paths before constructing domain models or reading any source.
     # Artifact URI strings are provenance only; domain code never fetches them.
@@ -274,7 +274,7 @@ def _operation(arguments: JsonDict, operation: Operation) -> JsonDict:
         }
 
     if mode not in {ExecutionMode.ASSIST, ExecutionMode.REPRODUCIBLE}:
-        return result(status="BLOCK", blockers=["vasp_electrochemistry_daily_mode_required"])
+        return result(status="BLOCK", blockers=["vasp_electrochemistry_requires_assist_or_reproducible"])
     try:
         payload = json.loads(json.dumps(arguments, allow_nan=False))
         # Same published schema applies to direct handlers too. Validation here

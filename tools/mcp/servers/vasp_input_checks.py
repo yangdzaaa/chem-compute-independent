@@ -8,9 +8,9 @@ import math
 import re
 from pathlib import Path
 
-from chem_compute_vasp.daily_inputs import parse_potcar_metadata as parse_potcar_metadata
-from chem_compute_vasp.daily_inputs import parse_potcar_metadata_bytes
-from chem_compute_vasp.daily_science import incar_values
+from chem_compute_vasp.calculation_analysis import incar_values
+from chem_compute_vasp.input_validation import parse_potcar_metadata as parse_potcar_metadata
+from chem_compute_vasp.input_validation import parse_potcar_metadata_bytes
 from chem_compute_vasp.text_output import parse_poscar_summary, parse_poscar_summary_text
 from chem_mcp_shared import JsonDict, normalize_remote_target, optional_string
 
@@ -215,7 +215,7 @@ def vasp_validate_input_set(arguments: JsonDict) -> JsonDict:
         )
         problems.extend(identity_check["blockers"])
     constraints = _constraint_counts(structure_summary)
-    if arguments.get("compact") and structure_summary:
+    if arguments.get("compact", True) and structure_summary:
         for key in ("cartesian", "fractional", "selective_flags", "atom_symbols"):
             structure_summary.pop(key, None)
     controls = {

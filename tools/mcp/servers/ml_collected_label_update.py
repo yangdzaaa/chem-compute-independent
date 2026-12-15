@@ -99,7 +99,7 @@ def tools() -> list[ToolSpec]:
                 + "Use an explicit project, parent snapshot, new dataset/destination, campaign/graph/round. "
                 "No caller-supplied labels, update plans or skip flags. No automatic reviews, queue mutation, "
                 "training or runner. Content integrity does not authenticate issuers or science. "
-                "Cross-source observations are not atomic. Daily modes only."
+                "Cross-source observations are not atomic. Assist and reproducible modes only."
                 " Optional current collected_read_root admits external collected files only, "
                 "inside the configured evidence root. Dataset and queue scope remain project-local; "
                 "redeclare at materialization/replay. Saved preparations never grant read authority."
@@ -274,7 +274,7 @@ def _operation(arguments, *, materialize):
         }
 
     if mode not in {ExecutionMode.ASSIST, ExecutionMode.REPRODUCIBLE}:
-        return result(blockers=["ml_collected_label_update_daily_mode_required"])
+        return result(blockers=["ml_collected_label_update_requires_assist_or_reproducible"])
     try:
         payload = json.loads(json.dumps(arguments, allow_nan=False))
         if not Draft202012Validator(_schema(materialize=materialize)).is_valid(payload):

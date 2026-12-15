@@ -8,7 +8,7 @@
 
 - **工具不可见、schema 不匹配、安装版本不一致**　查看[安装器](../tools/codex_install.py)、[MCP 路由与适配](../tools/mcp/)和[路由测试](../packages/chem_compute_core/tests/test_project_mcp_router.py)。对照[安装指南](MCP_PORTABLE_INSTALL.md)区分源码、安装副本和活动会话。
 - **命令行与项目操作不一致**　查看[命令行包](../packages/chem_compute_cli/)和[项目客户端测试](../packages/chem_compute_cli/tests/test_project_client.py)。公开入口为 `chem-compute`。
-- **任务状态、准备、提交、回收或恢复异常**　从[日常流程测试](../packages/chem_compute_core/tests/test_daily_project_flow.py)对照项目入口和[共享运行时](../packages/chem_compute_core/)。具体引擎的输入、输出和科学检查回到对应包。
+- **任务状态、准备、提交、回收或恢复异常**　从[日常流程测试](../packages/chem_compute_core/tests/test_project_execution_flow.py)对照项目入口和[共享运行时](../packages/chem_compute_core/)。具体引擎的输入、输出和科学检查回到对应包。
 - **结果数值、单位、轨迹或图形异常**　先区分源文件、引擎解析和共享分析。分别查[分子分析](../packages/chem_compute_core/src/chem_compute_core/molecular_analysis.py)、[场景](../packages/chem_compute_core/src/chem_compute_core/molecular_scene.py)或[绘图测试](../packages/chem_compute_core/tests/test_scientific_plot.py)。
 - **网页和 MCP 结果不一致**　按[工作台说明](local-project-workbench.md)核对项目、任务、文件版本和来源，再定位[应用](../apps/)与共享服务。
 

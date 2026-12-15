@@ -2,10 +2,10 @@
 
 [插件清单](../schemas/plugin_manifest.schema.json)描述注册信息。项目适配器按操作支持输入、资源检查、脚本、输出清单、进度和解析。插件注册、项目入口支持和实际软件可用性需分别核对。
 
-- [VASP](usage/DAILY_VASP_PROJECT_WORKFLOW.md) 关注结构、INCAR、KPOINTS、赝势来源和阶段间输入身份。
-- [Gaussian](MCP_DAILY_USE.md#从分子直接准备-gaussian-输入) 关注电荷、自旋、路线、检查点和计算段。续算保留原始来源。
-- [ORCA](MCP_DAILY_USE.md#orca) 由[项目适配器](../packages/chem_compute_orca/src/chem_compute_orca/project_engine.py)检查单个输入、依赖和资源。解析与 [HESS 读取](../packages/chem_compute_orca/src/chem_compute_orca/hess_reader.py)各有独立测试。
-- [MD](MCP_DAILY_USE.md#从科研问题推进已准备的-md-输入) 关注输入依赖、轨迹、拓扑、单位和采样窗口。
+- [VASP](usage/VASP_PROJECT_WORKFLOW.md) 关注结构、INCAR、KPOINTS、赝势来源和阶段间输入身份。
+- [Gaussian](MCP_USAGE.md#从分子直接准备-gaussian-输入) 关注电荷、自旋、路线、检查点和计算段。续算保留原始来源。
+- [ORCA](MCP_USAGE.md#orca) 由[项目适配器](../packages/chem_compute_orca/src/chem_compute_orca/project_engine.py)检查单个输入、依赖和资源。解析与 [HESS 读取](../packages/chem_compute_orca/src/chem_compute_orca/hess_reader.py)各有独立测试。
+- [MD](MCP_USAGE.md#从科研问题推进已准备的-md-输入) 关注输入依赖、轨迹、拓扑、单位和采样窗口。
 - [ML](../packages/chem_compute_ml/) 要区分模型登记、评分、短弛豫、训练准备与实际训练。权重身份、环境和适用元素影响结果可比性。
 
 ## 受控工作流的输入要求

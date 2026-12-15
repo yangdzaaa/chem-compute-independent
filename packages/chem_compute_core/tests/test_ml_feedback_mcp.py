@@ -1,4 +1,4 @@
-"""Daily feedback reads actual queue observations and validated project-local labels."""
+"""Project feedback reads actual queue observations and validated project-local labels."""
 
 from __future__ import annotations
 
@@ -349,7 +349,7 @@ def test_direct_controlled_mode_stops_before_project_or_file_handling(monkeypatc
     )
     with execution_mode_scope("controlled"):
         result = ml_feedback.ml_train_plan_next_round({})
-    assert result["blockers"] == ["ml_feedback_daily_mode_required"]
+    assert result["blockers"] == ["ml_feedback_requires_assist_or_reproducible"]
 
 
 @pytest.mark.parametrize("failure", ["hash", "file", "coverage"])

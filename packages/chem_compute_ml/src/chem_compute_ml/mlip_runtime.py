@@ -984,7 +984,7 @@ def _validate_assist_remote_score_request(
     side_effect_level: str,
     project_authorized: bool = False,
 ) -> JsonDict | None:
-    # Read-only remote operations (runtime probe, scoring) are daily inspection,
+    # Read-only remote operations (runtime probe, scoring) are project inspection,
     # not research-governed work; only the target scope is checked here.
     if side_effect_level == "P3_remote_read":
         allowed_target_error = _validate_assist_remote_target(arguments)

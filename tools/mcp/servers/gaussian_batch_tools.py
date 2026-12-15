@@ -8,7 +8,7 @@ import tempfile
 from pathlib import Path
 
 from chem_compute_core.text_hygiene import write_text_lf
-from chem_compute_gaussian.daily_inputs import (
+from chem_compute_gaussian.input_validation import (
     render_gaussian_batch_sbatch as render_gaussian_batch_sbatch,
 )
 from chem_mcp_shared import (

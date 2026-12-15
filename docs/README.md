@@ -5,10 +5,10 @@
 ## 按操作查找
 
 - **安装与升级**　[本机示例](../README.md) · [跨电脑安装、验证与版本切换](MCP_PORTABLE_INSTALL.md)
-- **开始计算**　[日常调用](MCP_DAILY_USE.md#日常调用) · [分子初始结构](MCP_DAILY_USE.md#分子初始结构) · [ORCA](MCP_DAILY_USE.md#orca) · [Gaussian 输入](MCP_DAILY_USE.md#从分子直接准备-gaussian-输入) · [MD 输入](MCP_DAILY_USE.md#从科研问题推进已准备的-md-输入)
-- **VASP**　[项目流程与阶段推进](usage/DAILY_VASP_PROJECT_WORKFLOW.md) · [INCAR 标签](usage/VASP_INCAR_TAG_REFERENCE.md) · [方法配置](method_profiles/)
-- **跟踪已有作业**　[中途查看与保存结果](MCP_DAILY_USE.md#中途查看与保存结果) · [找回、中止和恢复任务](MCP_DAILY_USE.md#找回中止和恢复任务) · [失败处理](MCP_DAILY_USE.md#失败处理与边界)
-- **查看与分析**　[本地工作台](local-project-workbench.md) · [结构工作台](weas-structure-workbench.md) · [Gaussian / ORCA 高级分析](advanced-molecular-analysis.md) · [MD 辅助统计](MCP_DAILY_USE.md#md-辅助统计)
+- **开始计算**　[日常调用](MCP_USAGE.md#日常调用) · [分子初始结构](MCP_USAGE.md#分子初始结构) · [ORCA](MCP_USAGE.md#orca) · [Gaussian 输入](MCP_USAGE.md#从分子直接准备-gaussian-输入) · [MD 输入](MCP_USAGE.md#从科研问题推进已准备的-md-输入)
+- **VASP**　[项目流程与阶段推进](usage/VASP_PROJECT_WORKFLOW.md) · [INCAR 标签](usage/VASP_INCAR_TAG_REFERENCE.md) · [方法配置](method_profiles/)
+- **跟踪已有作业**　[中途查看与保存结果](MCP_USAGE.md#中途查看与保存结果) · [找回、中止和恢复任务](MCP_USAGE.md#找回中止和恢复任务) · [失败处理](MCP_USAGE.md#失败处理与边界)
+- **查看与分析**　[本地工作台](local-project-workbench.md) · [结构工作台](weas-structure-workbench.md) · [Gaussian / ORCA 高级分析](advanced-molecular-analysis.md) · [MD 辅助统计](MCP_USAGE.md#md-辅助统计)
 
 ## 修改项目时
 
@@ -19,7 +19,7 @@
 ## Codex 读取哪些约定
 
 - [开发与计算规则](../AGENTS.md)统一规定任务范围。包内说明补充本包约束。[启动提示](../prompts/CODEX_START_HERE.md)、[会话恢复](03_CODEX_EXECUTION_PROTOCOL.md)和[代码阅读工具](20_CODEX_SUBAGENT_OPERATING_MODEL.md)用于继续工作。
-- [跨引擎编排](../.codex/skills/chem-real-compute-orchestration/SKILL.md)配合 [VASP](../.codex/skills/chem-vasp-real-compute-runbook/SKILL.md)、[Gaussian](../.codex/skills/chem-gaussian-real-compute-runbook/SKILL.md)、[MD](../.codex/skills/chem-md-real-compute-runbook/SKILL.md)、[ML](../.codex/skills/chem-ml-real-compute-runbook/SKILL.md) 操作说明使用。ORCA 查[项目输入与回收](MCP_DAILY_USE.md#orca)。[VASP 科学参考](../.codex/skills/vasp-calculation-brain/SKILL.md)用于方法选择、诊断和证据评估。
+- [跨引擎编排](../.codex/skills/chem-real-compute-orchestration/SKILL.md)配合 [VASP](../.codex/skills/chem-vasp-real-compute-runbook/SKILL.md)、[Gaussian](../.codex/skills/chem-gaussian-real-compute-runbook/SKILL.md)、[MD](../.codex/skills/chem-md-real-compute-runbook/SKILL.md)、[ML](../.codex/skills/chem-ml-real-compute-runbook/SKILL.md) 操作说明使用。ORCA 查[项目输入与回收](MCP_USAGE.md#orca)。[VASP 科学参考](../.codex/skills/vasp-calculation-brain/SKILL.md)用于方法选择、诊断和证据评估。
 - [计算授权范围](14_REAL_COMPUTE_AUTHORIZATION.md) · [故障定位](16_OBSERVABILITY_AND_OPERATIONS.md) · [验证结论](15_TEST_AND_EVIDENCE_CONTRACT.md)
 
 ## 程序与接口

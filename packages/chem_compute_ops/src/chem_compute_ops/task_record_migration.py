@@ -12,10 +12,15 @@ from typing import Any
 
 from chem_compute_core.durable_state import DurableStateKey, DurableStateWriteRequest
 
-from chem_compute_ops.task_record_storage import task_event
+from chem_compute_ops.task_record_storage import (
+    IMPORTED_BLOB_SCOPE,
+    IMPORTED_EVENT_SCOPE,
+    IMPORTED_FILE_SCOPE,
+    task_event,
+)
 
-FILE_SCOPE = "daily_task_legacy_file"
-BLOB_SCOPE = "daily_task_legacy_blob"
+FILE_SCOPE = IMPORTED_FILE_SCOPE
+BLOB_SCOPE = IMPORTED_BLOB_SCOPE
 
 
 def _file_key(project_root: str, path: str) -> DurableStateKey:
@@ -177,7 +182,7 @@ def import_task_events(arguments: dict[str, Any], paths: list[Path]) -> dict[str
         changed = _put(
             backend,
             DurableStateKey(
-                scope="daily_task_legacy_event", entity_id=key.entity_id + ":" + record["event_id"]
+                scope=IMPORTED_EVENT_SCOPE, entity_id=key.entity_id + ":" + record["event_id"]
             ),
             {
                 **event,

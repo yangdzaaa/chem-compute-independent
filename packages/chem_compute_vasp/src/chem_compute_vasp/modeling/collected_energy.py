@@ -34,8 +34,8 @@ from pydantic import (
 )
 
 from chem_compute_vasp.input_compile import (
-    VaspDailyInputRenderingReceipt,
-    restore_daily_vasp_input_bundle,
+    VaspExplicitInputRenderingReceipt,
+    restore_explicit_vasp_input_bundle,
 )
 from chem_compute_vasp.modeling.electrochemistry import (
     ElectrochemicalCorrection,
@@ -89,7 +89,7 @@ class VaspCollectedInputBinding(BaseModel):
     contract_version: Literal["chem_compute_vasp.collected_input_binding.v1"] = (
         "chem_compute_vasp.collected_input_binding.v1"
     )
-    receipt: VaspDailyInputRenderingReceipt
+    receipt: VaspExplicitInputRenderingReceipt
     receipt_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     file_artifact_ids: dict[Literal["POSCAR", "INCAR", "KPOINTS", "POTCAR"], str]
     publication_binding_ref: str | None = Field(
@@ -105,7 +105,7 @@ class VaspCollectedInputBinding(BaseModel):
 
     @model_validator(mode="after")
     def validate_binding(self) -> VaspCollectedInputBinding:
-        restore_daily_vasp_input_bundle(self.receipt, expected_sha256=self.receipt_sha256)
+        restore_explicit_vasp_input_bundle(self.receipt, expected_sha256=self.receipt_sha256)
         if set(self.file_artifact_ids) != {"POSCAR", "INCAR", "KPOINTS", "POTCAR"} or (
             len(set(self.file_artifact_ids.values())) != 4
             or any(not v.strip() or v != v.strip() for v in self.file_artifact_ids.values())
@@ -182,7 +182,7 @@ class VaspCollectedEnergySource(BaseModel):
         if self.input_binding is None:
             return ()
         return (
-            "vasp.daily-input-receipt." + self.input_binding.receipt_sha256,
+            "vasp.input-receipt." + self.input_binding.receipt_sha256,
             *(
                 (self.input_binding.publication_binding_ref,)
                 if self.input_binding.publication_binding_ref

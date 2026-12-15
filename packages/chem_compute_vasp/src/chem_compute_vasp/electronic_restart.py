@@ -7,7 +7,7 @@ import math
 from collections.abc import Mapping
 from typing import Any
 
-from chem_compute_vasp.daily_science import incar_values
+from chem_compute_vasp.calculation_analysis import incar_values
 
 
 def validate_restart(

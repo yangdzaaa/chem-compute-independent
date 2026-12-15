@@ -95,7 +95,7 @@ def linux_executor(tmp_path):
 def test_project_submit_can_prepare_and_stage_molecular_input(
     setup, monkeypatch, linux_executor, case
 ):
-    from servers import authorization, gaussian_daily
+    from servers import authorization, gaussian_submission
 
     server, args = setup
     if case != "named":
@@ -125,7 +125,7 @@ def test_project_submit_can_prepare_and_stage_molecular_input(
     args["project_lease_path"] = lease["lease_path"]
     calls = []
 
-    def run_daily(values):
+    def run_project(values):
         assert case in executing_cases, "preflight requires staged inputs"
         assert values["input_file"] == name
         contents = (Path(values["workdir"]) / name).read_bytes()
@@ -142,7 +142,7 @@ def test_project_submit_can_prepare_and_stage_molecular_input(
         return linux_executor(**kwargs)
 
     monkeypatch.setattr("mcp_project_adapters.run_remote_process", execute)
-    monkeypatch.setattr(gaussian_daily, "daily_gaussian_submit", run_daily)
+    monkeypatch.setattr(gaussian_submission, "submit_gaussian_job", run_project)
     outcome = server.invoke_mcp_tool(
         "compute", "chem_compute_project_submit", server.build_tools("compute"), args
     )
@@ -223,7 +223,7 @@ def test_smiles_prepares_real_geometry_and_verified_gaussian_input(
     name = args["input_file"] if explicit_name else "input.gjf"
     if not explicit_name:
         args.pop("input_file")
-    from servers import gaussian_daily
+    from servers import gaussian_submission
 
     stage = importlib.import_module("project_remote_inputs")
     execution_events = []
@@ -244,8 +244,8 @@ def test_smiles_prepares_real_geometry_and_verified_gaussian_input(
 
     monkeypatch.setattr("mcp_project_adapters.run_remote_process", linux_executor)
     monkeypatch.setattr(
-        gaussian_daily,
-        "daily_gaussian_submit",
+        gaussian_submission,
+        "submit_gaussian_job",
         lambda values: {
             "status": "planned",
             "can_submit": True,
@@ -443,7 +443,7 @@ def test_staging_refuses_overwrite_scope_denial_and_false_readback(
         )
 
     result = stage.stage_new_remote_files(
-        args, execute, {"water.gjf": source}, engine="gaussian", action="daily_gaussian_prepare"
+        args, execute, {"water.gjf": source}, engine="gaussian", action="prepare_gaussian_inputs"
     )
     assert not result["readback_verified"], result
     assert not result["input_identity"]
@@ -492,7 +492,7 @@ def test_gaussian_remote_retry_blocks_changed_tree_without_overwrite(
         linux_executor,
         {source.name: source},
         engine="gaussian",
-        action="daily_gaussian_prepare",
+        action="prepare_gaussian_inputs",
     )
     assert not result["readback_verified"], result
     assert not result["input_identity"]
@@ -534,7 +534,7 @@ def test_gaussian_remote_retry_reuses_exact_tree_without_rewriting(setup, monkey
         linux_executor,
         {source.name: source},
         engine="gaussian",
-        action="daily_gaussian_prepare",
+        action="prepare_gaussian_inputs",
     )
     assert result["readback_verified"], result
     assert result["input_identity"][source.name]["size"] == len(source.read_bytes())
@@ -571,7 +571,7 @@ def test_remote_staging_hashes_reused_local_bytes_once(setup, monkeypatch, linux
         linux_executor,
         {"water.gjf": source, "water-copy.gjf": source},
         engine="gaussian",
-        action="daily_gaussian_prepare",
+        action="prepare_gaussian_inputs",
     )
     assert result["readback_verified"], result
     assert len(hashes) == 1
@@ -609,7 +609,7 @@ def test_remote_staging_executor_exception_records_failed_event(setup, monkeypat
         fail_executor,
         {source.name: source},
         engine="gaussian",
-        action="daily_gaussian_prepare",
+        action="prepare_gaussian_inputs",
     )
     assert not result["readback_verified"], result
     assert result["execution"]["blockers"] == ["remote_execution_failed"]

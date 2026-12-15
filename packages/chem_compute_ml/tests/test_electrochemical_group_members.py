@@ -19,7 +19,7 @@ import chem_compute_ml as ml
 
 _helpers = runpy.run_path(str(Path(__file__).with_name("test_electrochemical_dataset.py")))
 _row, _request = _helpers["_row"], _helpers["_request"]
-_training_payload = runpy.run_path(str(Path(__file__).with_name("test_daily_training_preview.py")))[
+_training_payload = runpy.run_path(str(Path(__file__).with_name("test_training_preview_routing.py")))[
     "training_payload"
 ]
 _MEMBER_CHECK = "electrochemical_structure_members_not_cross_split.v1"

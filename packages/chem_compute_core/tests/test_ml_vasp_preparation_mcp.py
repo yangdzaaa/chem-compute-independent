@@ -20,8 +20,8 @@ from chem_compute_core import read_sqlite_queue_tasks
 @pytest.fixture
 def preparation_case(tmp_path, monkeypatch, request):
     mode = getattr(request, "param", "assist")
-    request, predictions, daily = FIXTURE["_label_identity_case"](tmp_path)
-    daily["execution_mode"] = mode
+    request, predictions, submission_case = FIXTURE["_label_identity_case"](tmp_path)
+    submission_case["execution_mode"] = mode
     request["identity_columns"].append("other_structure")
     request["label_identity_spec"]["structure_columns"].append("other_structure")
     pool = Path(request["pool_artifact"]["uri"])
@@ -44,7 +44,7 @@ def preparation_case(tmp_path, monkeypatch, request):
     for item, row in zip(predictions["predictions"], rows, strict=True):
         item["candidate_row_sha256"] = sha(row)
     FIXTURE["rewrite_candidates"](request, predictions, tmp_path)
-    ranking, training = FIXTURE["ranking_request"](request, daily)
+    ranking, training = FIXTURE["ranking_request"](request, submission_case)
     ranking.pop("training_preview")
     ranking_request = {"request": ranking, "evaluation_request": training}
     ranked = _call(tmp_path, "ml_train_rank_candidates", ranking_request, mode)
@@ -72,11 +72,11 @@ def preparation_case(tmp_path, monkeypatch, request):
     assert admitted["result_status"] == "ok", admitted
     task = admitted["result"]["task"]
     helpers = runpy.run_path(
-        str(Path(__file__).parents[2] / "chem_compute_vasp/tests/test_daily_input_rendering.py")
+        str(Path(__file__).parents[2] / "chem_compute_vasp/tests/test_explicit_input_rendering.py")
     )
     inputs = {}
     for identity in ("structure.A", "structure.A.final"):
-        payload = helpers["daily_payload"]()
+        payload = helpers["explicit_payload"]()
         payload.pop("execution_mode")
         payload["canonical_structure"]["canonical_object_id"] = identity
         payload["coordinate_set"]["source_ref"]["ref_id"] = identity
@@ -303,7 +303,7 @@ def test_ranking_paths_checked_before_queue_or_domain_reads(
     assert result["result_status"] == "blocked", result
 
 
-def test_daily_preparation_requires_imported_explicit_identity_roles(tmp_path, preparation_case):
+def test_project_preparation_requires_imported_explicit_identity_roles(tmp_path, preparation_case):
     preparation_case["snapshot"]["request"]["candidate_predictions"] = None
     preparation_case["snapshot_sha256"] = sha(preparation_case["snapshot"])
     result = prepare(tmp_path, preparation_case)
@@ -360,7 +360,7 @@ def test_preparation_does_not_launch_process_or_mutate_queue(
 
 
 @pytest.mark.parametrize("preparation_case", ["assist", "reproducible"], indirect=True)
-def test_both_daily_modes_and_source_process_recovery(tmp_path, preparation_case):
+def test_both_project_modes_and_source_process_recovery(tmp_path, preparation_case):
     from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
 
     mode = preparation_case["snapshot"]["request"]["training_preview"]["execution_mode"]

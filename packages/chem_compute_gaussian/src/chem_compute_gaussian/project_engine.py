@@ -1,4 +1,4 @@
-"""Native Gaussian project actions sharing the daily input checks and parser."""
+"""Native Gaussian project actions sharing the project input checks and parser."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from chem_compute_core.project_structure_io import read_xyz_structure
 from chem_compute_core.runtime_support import quote_linux
 
 from chem_compute_gaussian import toolkit
-from chem_compute_gaussian.daily_inputs import (
+from chem_compute_gaussian.input_validation import (
     _input_checks,
     _memory_mb,
     render_gaussian_batch_sbatch,
@@ -30,7 +30,7 @@ class GaussianProjectEngine(NativeProjectEngine):
         "input_mode": "existing_explicit_cartesian_gjf_com",
         "supported_task_families": ["single_point", "optimization", "frequency", "opt_freq"],
         "recovery_modes": ["original", "final_geometry"],
-        "limitations": ["The existing daily audit requires explicit Cartesian geometry and matching Link0 resources.",
+        "limitations": ["The existing project audit requires explicit Cartesian geometry and matching Link0 resources.",
             "Link1, checkpoint geometry, external/restart inputs use their existing specialized route.",
             "Registration does not confirm a configured Gaussian executable or scientific qualification."],
     }

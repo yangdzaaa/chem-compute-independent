@@ -339,7 +339,7 @@ def _parse_verified_contents(
                         execution_evidence_ref="runner.acceptance."
                         + digest(source.submission.runner_result.model_dump(mode="json")),
                     ),
-                    # Daily native submissions may have no canonical research
+                    # Project native submissions may have no canonical research
                     # context or chain. Preserve that absence; the parser binds
                     # their task/run through the original four receipts.
                     run_handle=collection.run_handle
@@ -450,7 +450,7 @@ def vasp_submission_outputs(arguments):
         if request.parse_source == "materialized" and (
             active_execution_mode() or configured_execution_mode()
         ) not in {ExecutionMode.ASSIST, ExecutionMode.REPRODUCIBLE}:
-            raise ValueError("local original submission parsing requires daily execution mode")
+            raise ValueError("local original submission parsing requires project execution mode")
         if not request.execute or request.dry_run:
             return {**base, "status": "planned", "remote_read_attempted": False}
         source = (

@@ -8,9 +8,9 @@ import os
 import re
 from pathlib import Path
 
-from chem_compute_vasp.daily_inputs import last_finite_record_float as last_finite_record_float
-from chem_compute_vasp.daily_inputs import parse_toten_energy as parse_toten_energy
-from chem_compute_vasp.daily_inputs import summarize_outcar_tail as summarize_outcar_tail
+from chem_compute_vasp.input_validation import last_finite_record_float as last_finite_record_float
+from chem_compute_vasp.input_validation import parse_toten_energy as parse_toten_energy
+from chem_compute_vasp.input_validation import summarize_outcar_tail as summarize_outcar_tail
 from chem_compute_vasp.text_output import (
     NELM_REACHED_PATTERNS,
     OUTCAR_ERROR_PATTERNS,

@@ -1,4 +1,4 @@
-"""Gaussian project preparation and inline submission using the existing molecular and daily adapters."""
+"""Gaussian project preparation and inline submission using the existing molecular and submission adapters."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -69,18 +69,18 @@ def _project_facade_prepare_and_submit_gaussian(arguments: JsonDict, *, project_
 
 def _project_facade_gaussian_prepare(arguments, *, project_root, task_id, workdir, backend, remote_executor):
     engine = 'gaussian'
-    from servers.gaussian_daily import daily_gaussian_submit
+    from servers.gaussian_submission import submit_gaussian_job
 
     molecular = bool(arguments.get("structure_path") or arguments.get("input_bundle_arguments"))
     preparation = {}
     if molecular:
         from project_gaussian import prepare_molecular_input
 
-        daily, preparation = prepare_molecular_input(arguments, remote_executor)
+        engine_check, preparation = prepare_molecular_input(arguments, remote_executor)
     elif arguments.get("execute") is not True:
-        daily = {"status": "planned", "blockers": [], "can_submit": False}
+        engine_check = {"status": "planned", "blockers": [], "can_submit": False}
     else:
-        daily = daily_gaussian_submit(
+        engine_check = submit_gaussian_job(
             {**arguments, "workdir": arguments.get("remote_workdir"), "dry_run": True}
         )
     return _project_facade_projection(
@@ -91,16 +91,16 @@ def _project_facade_gaussian_prepare(arguments, *, project_root, task_id, workdi
         workdir=workdir,
         backend=backend,
         delegated={
-            "result": daily,
+            "result": engine_check,
             "side_effects_executed": bool(preparation.get("input_path")),
             "mutating_side_effects_executed": bool(preparation.get("input_path")),
         },
-        execution_allowed=daily.get("can_submit") is True,
+        execution_allowed=engine_check.get("can_submit") is True,
         execute_requested=arguments.get("execute") is True,
         extra={
-            "details": {"preflight": daily, "preparation": preparation},
-            "input_file": daily.get("input_file") or arguments.get("input_file"),
-            "input_identity": daily.get("input_identity", {}),
+            "details": {"preflight": engine_check, "preparation": preparation},
+            "input_file": engine_check.get("input_file") or arguments.get("input_file"),
+            "input_identity": engine_check.get("input_identity", {}),
             "visualization_structures": preparation.get("visualization_structures", []),
         },
     )

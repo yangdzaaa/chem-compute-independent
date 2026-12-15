@@ -11,11 +11,11 @@ from pathlib import Path
 import pytest
 from _mcp_router_helpers import load_mcp_module
 
-pytest_plugins = ["test_daily_project_flow", "test_vasp_daily"]
+pytest_plugins = ["test_project_execution_flow", "test_vasp_submission"]
 
 
 def test_native_array_dispatch_has_separate_directories_and_startup_hashes(project, tmp_path):
-    from daily_execution import submit_daily_script
+    from chem_compute_ops.job_execution import submit_job_script
     from project_array import render_array
 
     entries = []
@@ -84,7 +84,7 @@ def test_native_array_dispatch_has_separate_directories_and_startup_hashes(proje
             "stderr": completed.stderr,
         }
 
-    blocked = submit_daily_script(
+    blocked = submit_job_script(
         target="test-cluster",
         workdir=str(control),
         remote_root=str(tmp_path),
@@ -432,20 +432,20 @@ def test_workflow_control_and_detached_process_exit_after_parent_session(project
     assert status == "expired", (directory / "worker.log").read_text()
 
 
-def test_restart_inputs_are_allowed_only_with_verified_hashes(daily):
-    module, args, _, _ = daily
+def test_restart_inputs_are_allowed_only_with_verified_hashes(submission_case):
+    module, args, _, _ = submission_case
     # Existing output protection cannot be disabled merely by naming a checkpoint.
-    result = module.daily_vasp_submit(
+    result = module.submit_vasp_job(
         {**args, "restart_identity": {"WAVECAR": {"sha256": "a" * 64}}}
     )
     assert "restart_checkpoint_identity_changed:WAVECAR" in result["blockers"]
 
 
-def test_shared_submit_transport_uses_its_actual_signature(daily, monkeypatch):
+def test_shared_submit_transport_uses_its_actual_signature(submission_case, monkeypatch):
     import inspect
 
+    from chem_compute_ops.job_execution import submit_job_script
     from chem_mcp_shared import run_remote_process
-    from daily_execution import submit_daily_script
 
     signature = inspect.signature(run_remote_process)
 
@@ -453,7 +453,7 @@ def test_shared_submit_transport_uses_its_actual_signature(daily, monkeypatch):
         signature.bind(**values)
         return {"status": "completed", "stdout": "456\n"}
 
-    result = submit_daily_script(
+    result = submit_job_script(
         target="test-cluster",
         workdir="/scratch/project/next",
         remote_root="/scratch/project",
@@ -476,9 +476,9 @@ def test_shared_submit_transport_uses_its_actual_signature(daily, monkeypatch):
     ],
 )
 def test_shared_submit_distinguishes_guard_and_scheduler_results(
-    daily, tmp_path, queue_check, scheduler_reply, status
+    submission_case, tmp_path, queue_check, scheduler_reply, status
 ):
-    from daily_execution import submit_daily_script
+    from chem_compute_ops.job_execution import submit_job_script
 
     workdir = tmp_path / "task"
     workdir.mkdir()
@@ -502,7 +502,7 @@ def test_shared_submit_distinguishes_guard_and_scheduler_results(
             "stderr": completed.stderr,
         }
 
-    result = submit_daily_script(
+    result = submit_job_script(
         target="test-cluster",
         workdir=str(workdir),
         remote_root=str(tmp_path),
@@ -528,14 +528,14 @@ def test_shared_submit_distinguishes_guard_and_scheduler_results(
         assert (lock / "job-id").read_text() == "12345;cluster\n"
 
 
-def test_daily_automation_never_downgrades_controlled_mode(project):
+def test_job_automation_never_downgrades_controlled_mode(project):
     from project_array import submit_project_array
     from project_worker import workflow_control
 
     _, args, _ = project
-    with pytest.raises(ValueError, match="controlled_daily_automation_not_supported"):
+    with pytest.raises(ValueError, match="controlled_project_automation_not_supported"):
         submit_project_array({**args, "execution_mode": "controlled"}, None, {})
-    with pytest.raises(ValueError, match="controlled_daily_automation_not_supported"):
+    with pytest.raises(ValueError, match="controlled_project_automation_not_supported"):
         workflow_control(
             {
                 **args,
@@ -555,7 +555,7 @@ def test_array_uses_real_scoped_tickets_and_strict_transport_signature(
     import project_array
     import project_background
     from project_tasks import latest_task
-    from servers import authorization, vasp_daily
+    from servers import authorization, vasp_submission
 
     _, args, _ = project
     lease = authorization.authorization_create_project_lease(
@@ -625,7 +625,7 @@ def test_array_uses_real_scoped_tickets_and_strict_transport_signature(
             return {"status": "failed"}
         return {"status": "completed", "stdout": "999\n" if tool_id == "sbatch" else ""}
 
-    monkeypatch.setattr(vasp_daily, "daily_vasp_submit", preview)
+    monkeypatch.setattr(vasp_submission, "submit_vasp_job", preview)
     if submit_state == "start_blocked":
         def deny_second_start(record):
             if record["event"] == "started" and record["task_path"].endswith("/Cu111_static_02"):
@@ -636,7 +636,7 @@ def test_array_uses_real_scoped_tickets_and_strict_transport_signature(
     if submit_state in {"blocked", "uncertain"}:
         monkeypatch.setattr(
             project_array,
-            "submit_daily_script",
+            "submit_job_script",
             lambda **_: {
                 "status": submit_state,
                 "submission_attempted": submit_state == "uncertain",
@@ -882,8 +882,8 @@ def test_worker_rechecks_revoked_lease_at_successor_submission(project, tmp_path
 
 
 @pytest.mark.parametrize("filename", ["INCAR", "POSCAR", "KPOINTS", "POTCAR"])
-def test_checkpoint_input_changes_are_rejected_before_submission(daily, filename):
-    module, args, workdir, snapshot = daily
+def test_checkpoint_input_changes_are_rejected_before_submission(submission_case, filename):
+    module, args, workdir, snapshot = submission_case
     (workdir / "WAVECAR").write_bytes(b"checkpoint")
     digest = hashlib.sha256(b"checkpoint").hexdigest()
     snapshot["remote"]["files"].append({"name": "WAVECAR", "sha256": digest})
@@ -893,7 +893,7 @@ def test_checkpoint_input_changes_are_rejected_before_submission(daily, filename
         if row["name"] != "WAVECAR"
     }
     binding[filename] = "0" * 64
-    result = module.daily_vasp_submit(
+    result = module.submit_vasp_job(
         {
             **args,
             "restart_identity": {

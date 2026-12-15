@@ -9,7 +9,7 @@ from chem_compute_md.msd_profile import GromacsMsdParameters
 from chem_compute_ops.workbench_projection import record_project_operation_result
 from test_output_identity import manifest
 
-pytest_plugins = ["test_daily_project_flow"]
+pytest_plugins = ["test_project_execution_flow"]
 
 
 def fitted_result(tmp_path, end=0.05):

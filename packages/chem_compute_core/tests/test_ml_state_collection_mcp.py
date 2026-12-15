@@ -13,7 +13,6 @@ from chem_compute_core.contracts import ArtifactBundle, ArtifactReceipt, GateRes
 from chem_compute_core.durable_state import durable_state_payload_sha256 as sha
 from test_collected_input_binding_mcp import HELPERS, synthetic_output_bytes
 from test_collected_input_binding_mcp import bound_feedback as bound_feedback
-from test_daily_vasp_publication_mcp import publication_case as publication_case
 from test_ml_candidate_predictions_mcp import _call
 from test_ml_collected_feedback_mcp import _mutate_task
 from test_ml_collected_feedback_mcp import collected_feedback_case as collected_feedback_case
@@ -31,6 +30,7 @@ from test_prepared_state_feedback_mcp import (
 from test_prepared_state_feedback_mcp import (
     prepared_feedback as prepared_feedback,
 )
+from test_vasp_input_publication_mcp import publication_case as publication_case
 
 from chem_compute_vasp import modeling
 
@@ -227,7 +227,6 @@ def test_completion_and_source_scope_are_required(tmp_path, published_collection
         "KPOINTS",
         "POTCAR",
         "POTCAR.manifest.json",
-        "daily-input-publication.json",
         "candidate-state-inputs.json",
     ],
 )
@@ -347,7 +346,7 @@ def test_collection_never_publishes_mutates_or_approves(
 
     from chem_compute_core.execution_mode import execution_mode_scope
     from servers import ml_state_collection as module
-    from servers import ml_state_publication, vasp_daily_publication
+    from servers import ml_state_publication, vasp_input_publication
 
     from chem_compute_core import SqliteQueueConsumer
 
@@ -360,7 +359,7 @@ def test_collection_never_publishes_mutates_or_approves(
         monkeypatch.setattr(SqliteQueueConsumer, name, forbidden)
     monkeypatch.setattr(subprocess, "Popen", forbidden)
     monkeypatch.setattr(ml_state_publication, "ml_train_publish_vasp_state", forbidden)
-    monkeypatch.setattr(vasp_daily_publication, "vasp_input_publish_daily", forbidden)
+    monkeypatch.setattr(vasp_input_publication, "vasp_input_publish", forbidden)
     monkeypatch.setattr(modeling, "bind_vasp_collected_energy_state", forbidden)
     before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in tmp_path.rglob("*") if p.is_file()}
     result = _call(tmp_path, TOOL, arguments)
