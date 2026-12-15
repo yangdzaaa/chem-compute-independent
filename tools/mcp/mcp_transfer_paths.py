@@ -338,7 +338,25 @@ def build_guarded_remote_transfer_source_command(
     remote_root: str = REMOTE_PROJECT_ROOT,
     scan_descendants: bool = True,
     max_file_bytes: int | None = None,
+    snapshot_prefix_bytes: int | None = None,
 ) -> str:
+    snapshot = []
+    if snapshot_prefix_bytes is not None:
+        if type(snapshot_prefix_bytes) is not int or snapshot_prefix_bytes < 0:
+            raise ValueError("invalid_snapshot_prefix")
+        # Hash only the initial byte range even if the engine keeps appending.
+        # All reads execute after the ordinary path and sensitive-file guards.
+        snapshot = [
+            "set -o pipefail",
+            '[ -f "$resolved_source" ] || transfer_read_block remote_file_required 71',
+            'size=$(wc -c < "$resolved_source" | tr -d " ")',
+            f'prefix={snapshot_prefix_bytes}',
+            'snapshot_hash() { if [ "$1" = 0 ]; then sha256sum </dev/null; '
+            'else head -c "$1" < "$resolved_source" | sha256sum; fi; }',
+            'full=$(snapshot_hash "$size")',
+            'if [ "$size" = "$prefix" ]; then prior=$full; else prior=$(snapshot_hash "$prefix"); fi',
+            'printf "chem_snapshot|%s|%s|%s\\n" "$size" "${full%% *}" "${prior%% *}"',
+        ]
     if max_file_bytes is not None and (
         type(max_file_bytes) is not int or not 1 <= max_file_bytes <= 128_000_000
     ):
@@ -380,6 +398,7 @@ def build_guarded_remote_transfer_source_command(
                 if max_file_bytes is not None
                 else []
             ),
+            *snapshot,
             'printf "%s\\n" "$resolved_source"',
         ]
     )
@@ -393,6 +412,7 @@ def resolve_remote_transfer_source(
     timeout_seconds: int = 120,
     scan_descendants: bool = True,
     max_file_bytes: int | None = None,
+    snapshot_prefix_bytes: int | None = None,
     remote_root: str | None = None,
     process_executor,
     remote_executor,
@@ -419,6 +439,7 @@ def resolve_remote_transfer_source(
             remote_root=effective_root,
             scan_descendants=scan_descendants,
             max_file_bytes=max_file_bytes,
+            snapshot_prefix_bytes=snapshot_prefix_bytes,
         ),
         timeout_seconds=timeout_seconds,
         expected_outputs=[],
@@ -430,6 +451,12 @@ def resolve_remote_transfer_source(
     if is_transient_ssh_disconnect(result):
         result = remote_executor(**command_args)
     lines = [line.strip() for line in str(result.get("stdout") or "").splitlines() if line.strip()]
+    if snapshot_prefix_bytes is not None and result.get("status") == "completed":
+        match = re.fullmatch(r"chem_snapshot\|(\d+)\|([a-f0-9]{64})\|([a-f0-9]{64})", lines[-2]) if len(lines) >= 2 else None
+        if not match:
+            return {**result, "status": "blocked", "blockers": ["invalid_snapshot_probe"]}
+        result = {**result, "snapshot_size": int(match[1]), "snapshot_sha256": match[2],
+                  "prefix_sha256": match[3]}
     return {**result, "path": lines[-1] if lines else None}
 
 

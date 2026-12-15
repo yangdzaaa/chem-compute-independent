@@ -820,7 +820,15 @@ def remote_transfer_tools(_handlers: dict[str, Any]) -> list[ToolSpec]:
                     "local_path": {"type": "string"},
                     "expected_sha256": {
                         "type": "string", "pattern": "^[a-f0-9]{64}$",
-                        "description": "Verified source digest for resumable OUTCAR or vasprun.xml downloads. Use remote_checksum before each call.",
+                        "description": "Known source digest for resumable OUTCAR, OSZICAR or vasprun.xml downloads. Optional with incremental.",
+                    },
+                    "incremental": {
+                        "type": "boolean",
+                        "description": "Probe and verify a resumable snapshot of OUTCAR, OSZICAR or vasprun.xml. Use a fresh local_path for each revision.",
+                    },
+                    "previous_local_path": {
+                        "type": "string", "minLength": 1,
+                        "description": "Reuse an earlier snapshot under allowed_local_root after remote prefix verification. Implies incremental. Use a new destination.",
                     },
                     "method": {"type": "string"},
                     "create_parents": {"type": "boolean"},
