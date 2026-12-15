@@ -26,6 +26,10 @@ class NebInterpolationRequest(ModelingRequestBase):
     final_structure: LocalStructureSnapshot
     intermediate_image_count: int = Field(ge=1, le=99)
     mic: bool = False
+    shortest_cartesian: bool = Field(
+        default=False, exclude_if=lambda value: not value,
+        description="Use ASE minimum-image Cartesian displacements with matched endpoint identities.",
+    )
 
 
 class NebOptimizationRequest(NebInterpolationRequest):
@@ -78,12 +82,25 @@ def _validated_interpolation(
         snapshot_to_ase(request.initial_structure) for _ in range(request.intermediate_image_count)
     )
     images.append(snapshot_to_ase(request.final_structure))
-    interpolate(images, mic=request.mic, use_scaled_coord=True)  # type: ignore[no-untyped-call]
+    if request.shortest_cartesian:
+        if request.mic:
+            raise ValueError("choose_shortest_cartesian_or_scaled_mic")
+        if request.initial_structure.atom_identity != request.final_structure.atom_identity:
+            raise ValueError("map_endpoint_atom_identities_before_interpolation")
+        interpolate(images, mic=True, use_scaled_coord=False, apply_constraint=False)
+    else:
+        interpolate(images, mic=request.mic, use_scaled_coord=True)  # type: ignore[no-untyped-call]
     if len(images) != request.intermediate_image_count + 2:
         raise ValueError("NEB interpolation changed image count")
     initial = request.initial_structure
     start = np.array(initial.fractional_coordinates, dtype=float)
     end = np.array(request.final_structure.fractional_coordinates, dtype=float)
+    if request.shortest_cartesian:
+        from ase.geometry import find_mic
+
+        cell = np.asarray(initial.lattice_angstrom)
+        delta, _ = find_mic((end - start) @ cell, cell, pbc=initial.pbc)
+        end = start + np.linalg.solve(cell.T, delta.T).T
     # ASE's existing scaled-coordinate algorithm wraps endpoints when mic=True;
     # it does not find the shortest Cartesian path in this mode.
     if request.mic:
