@@ -11,7 +11,7 @@ def plan(**options):
         em="integrator=steep\nemtol=100\nnsteps=500",
         nvt=mdp + "gen-vel=yes\npcoupl=no",
         npt=pressure,
-        production=pressure,
+        production=pressure + "nstxout-compressed=10\n",
     )
     refs = dict(
         system_asset_ref="cell",
@@ -31,8 +31,6 @@ def test_pipeline(tmp_path):
     script = result["replicas"][0]["bash"]
     assert "-t r7_nvt.cpt" in script and "-t r7_npt.cpt" in script
     assert "gen-seed = 11" in result["replicas"][1]["bash"]
-    for name in ("input.gro", "system.top"):
-        (tmp_path / name).write_text("fixture")
     stub = """gmx() {
       local cmd=$1
       shift
@@ -44,20 +42,24 @@ def test_pipeline(tmp_path):
             echo cpt > "$2.cpt"
             echo 'Finished mdrun' > "$2.log"
             echo "Maximum force = $force" >> "$2.log"
+            echo 'Step Time' >> "$2.log"
+            echo "$step 0.2" >> "$2.log"
             echo traj > "$2.xtc" ;;
         esac
         shift
       done
     }
     """
-    for force in (101, 99):
+    for force, step in ((101, 100), (99, 100), (98, 90)):
         work = tmp_path / str(force)
         work.mkdir()
         for name in ("input.gro", "system.top"):
             (work / name).write_text("fixture")
-        status = subprocess.run(["bash", "-c", stub + f"force={force}\n" + script], cwd=work)
-        assert (status.returncode == 0) == (force < 100)
-        assert (work / "r7_production.xtc").exists() == (force < 100)
+        status = subprocess.run(
+            ["bash", "-c", stub + f"force={force}\nstep={step}\n" + script], cwd=work
+        )
+        assert (status.returncode == 0) == (force < 100 and step == 100)
+        assert (work / "r7_production.xtc").exists() == (force < 100 and step == 100)
 
 
 def test_resume(tmp_path):

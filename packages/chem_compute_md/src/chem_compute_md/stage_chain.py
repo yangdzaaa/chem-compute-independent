@@ -51,6 +51,10 @@ def _settings(name, text):
         raise ValueError(f"{name}: continue velocities from checkpoint")
     if name == "npt" and kv.get("pcoupl", "no") == "no":
         raise ValueError("npt: pressure coupling required")
+    if name == "production" and not any(
+        0 < int(kv.get(key, "0")) <= int(kv["nsteps"]) for key in ("nstxout", "nstxout-compressed")
+    ):
+        raise ValueError("production: enable coordinate output within nsteps")
     return kv
 
 
@@ -124,6 +128,13 @@ def stage_plan(options, coordinate, topology):
                 )
             else:
                 lines.append(f"test -s {base}.cpt")
+                target = int(settings[name].get("init-step", 0)) + int(settings[name]["nsteps"])
+                lines.append(
+                    f"awk -v target={target} "
+                    """'$1=="Step" && $2=="Time" {getline; last=$1} END {exit !(last ~ /^[0-9]+$/ && last+0==target)}' """
+                    + base
+                    + ".log || { echo INCOMPLETE_STAGE >&2; exit 69; }"
+                )
             previous = base
         lines.append(f"test -s {previous}.xtc || test -s {previous}.trr")
         replicas.append(dict(seed=seed, bash="\n".join(lines) + "\n", production_prefix=previous))
