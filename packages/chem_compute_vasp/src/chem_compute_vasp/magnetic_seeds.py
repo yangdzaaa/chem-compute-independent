@@ -67,10 +67,22 @@ def compare_spin_seeds(
             "near_degenerate": None,
         }
         rows.append(entry)
+        fingerprints.append({})
         try:
             settings = Incar.from_file(directory / "INCAR")
             entry["seed_mu_b"] = settings.pop("MAGMOM", None)
             settings.pop("SYSTEM", None)
+            fingerprints[-1] = dict(settings)
+            hashes = {}
+            entry["input_sha256"] = hashes
+            for name in ("POSCAR", "KPOINTS", "POTCAR"):
+                path = directory / name
+                if not path.is_file() or path.stat().st_size == 0:
+                    entry.setdefault("unavailable_inputs", []).append(name)
+                    blocked.append("input_identity_incomplete")
+                    continue
+                with path.open("rb") as source:
+                    hashes[name] = hashlib.file_digest(source, "sha256").hexdigest()
             if (
                 settings.get("ISPIN") != 2
                 or settings.get("LSORBIT")
@@ -86,6 +98,8 @@ def compare_spin_seeds(
                 health_options={"adsorbate_indices_1based": list(indices)},
             )
             health = summary["trajectory_health"]
+            entry["execution"] = health["execution"]
+            entry["outcar_sha256"] = summary.get("source_sha256")
             if (
                 not summary["completed"]
                 or not summary["source_unchanged"]
@@ -114,16 +128,20 @@ def compare_spin_seeds(
                 raise ValueError("spin_or_energy_evidence_missing")
             if health["kpoints"]["status"] == "mismatch":
                 raise ValueError("kpoints_mismatch")
-            hashes = {}
-            for name in ("POSCAR", "KPOINTS", "POTCAR"):
-                with (directory / name).open("rb") as source:
-                    hashes[name] = hashlib.file_digest(source, "sha256").hexdigest()
-            entry["input_sha256"] = hashes
-            fingerprints.append((hashes, settings))
         except (OSError, ValueError, TypeError, IndexError, KeyError, RuntimeError) as exc:
             entry["reason"] = str(exc)
             blocked.append("spin_seed_evidence_incomplete")
-    if any(f != fingerprints[0] for f in fingerprints[1:]):
+    differences = {}
+    for group, records in (
+        ("INCAR", fingerprints),
+        ("execution", [row.get("execution", {}) for row in rows]),
+        ("input_sha256", [row.get("input_sha256", {}) for row in rows]),
+    ):
+        for key in sorted(set().union(*records)):
+            values = [record.get(key) for record in records]
+            if any(item != values[0] for item in values[1:]):
+                differences[f"{group}.{key}"] = values
+    if differences:
         blocked.append("geometry_potentials_grid_or_incar_differ")
     if len(rows) < 2 or len({str(item.get("seed_mu_b")) for item in rows}) < 2:
         blocked.append("distinct_seeds_required")
@@ -138,6 +156,8 @@ def compare_spin_seeds(
         "scope": "static collinear runs, identical POSCAR/KPOINTS/POTCAR and settings except SYSTEM and MAGMOM",
         "near_degeneracy_ev": tolerance_ev,
         "indices_1based": list(indices),
+        "differences_in_run_order": differences,
+        "attribution": "mixed_or_incomplete" if blocked else "fixed_geometry_seed_control",
         "runs": rows,
     }
 

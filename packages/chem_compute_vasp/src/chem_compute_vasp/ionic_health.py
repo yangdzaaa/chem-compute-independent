@@ -17,6 +17,9 @@ _WARNING = re.compile(r"\b(WARNING|BRMIX|ZBRENT|EDDDAV|ZHEGV|VERY BAD NEWS)\b", 
 _GRID = re.compile(r"generate k-points for:\s*(\d+)\s+(\d+)\s+(\d+)", re.I)
 _MAG = re.compile(r"number of electron\s+\S+\s+magnetization\s+(\S+)\s*$")
 _RMS = re.compile(r"rms\(total\)\s*=\s*(\S+)")
+_RANKS = re.compile(r"running\s+(\d+)\s+mpi-ranks")
+_BAND = re.compile(r"distr:\s+one band on NCORE=\s*(\d+)")
+_NBANDS = re.compile(r"number of bands\s+NBANDS\s*=\s*(\d+)")
 
 
 def _number(value: str | None) -> float | None:
@@ -103,6 +106,7 @@ class IonicHealth:
                 raise ValueError("finite_nonzero_surface_normal_required")
             self.normal = [x / length for x in self.normal]
         self.params = {}
+        self.execution = {}
         self.segments = []
         self.frames = []
         self.warnings = Counter()
@@ -138,6 +142,12 @@ class IonicHealth:
         self._reset()
 
     def consume(self, line: str, forces: ForceMetrics, cell, iteration, energy, sample):
+        if match := _RANKS.search(line):
+            self.execution["mpi_ranks"] = int(match[1])
+        if match := _BAND.search(line):
+            self.execution["NCORE"] = int(match[1])
+        if match := _NBANDS.search(line):
+            self.execution["NBANDS"] = int(match[1])
         if match := _PARAM.search(line):
             name, value = match.groups()
             if self.frames and self.params.get(name) != value:
@@ -323,6 +333,7 @@ class IonicHealth:
         self._finish()
         return {
             "schema_version": "vasp.ionic-health.v1",
+            "execution": self.execution,
             "kpoints": self.verify_grid(directory / "KPOINTS"),
             "complete_steps": forces.steps,
             "latest_frame_confirmed": latest,

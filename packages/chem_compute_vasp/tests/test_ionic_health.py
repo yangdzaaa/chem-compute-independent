@@ -98,3 +98,15 @@ def test_fixed_geometry_spin_seeds_and_mixed_control(tmp_path):
     assert result["runs"][1]["near_degenerate"]
     (dirs[1] / "INCAR").write_text("ISPIN=2\nMAGMOM=1 -1\nALGO=Normal\n")
     assert compare_spin_seeds(dirs, [2], 0.002)["status"] == "not_evaluated"
+    for i, directory in enumerate(dirs):
+        (directory / "POTCAR").unlink()
+        (directory / "INCAR").write_text(f"ISPIN=2\nNSW=0\nMAGMOM={i} -1\nNCORE={8 + 5 * i}\n")
+        path = directory / "OUTCAR"
+        path.write_text(f"running {64 + 40 * i} mpi-ranks\n" + path.read_text())
+    mixed = compare_spin_seeds(dirs, [2], 0.002)
+    assert mixed["differences_in_run_order"] == {
+        "INCAR.NCORE": [8, 13],
+        "execution.mpi_ranks": [64, 104],
+    }
+    assert mixed["runs"][0]["unavailable_inputs"] == ["POTCAR"]
+    assert mixed["runs"][1]["delta_energy_ev"] is None
