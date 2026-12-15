@@ -3,9 +3,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from threading import Lock
 from typing import Any
 
@@ -110,6 +114,61 @@ class _MCPDiscoveryView:
 
 
 _MCP_DISCOVERY_CACHE_LOCK = Lock()
+_DEFAULT_LOADER = mcp_loader.load_server_module
+
+
+def _schema_slot(arguments: JsonDict, mode: ExecutionMode, catalog: Callable):
+    """Persist only exact public schema requests. Never deserialize a handler."""
+    from mcp_tool_registry import build_tools
+
+    root = os.environ.get("CHEM_COMPUTE_EVIDENCE_ROOT")
+    if (not root or not Path(root).is_absolute() or mode is ExecutionMode.CONTROLLED
+            or catalog is not build_tools or mcp_loader.load_server_module is not _DEFAULT_LOADER
+            or not any(k in arguments for k in ("tool", "tools", "selections"))):
+        return None
+    directory = Path(root) / "mcp-schemas"
+    if directory.is_symlink():
+        return None
+    # Preserve grouped selection order. A runtime change invalidates old definitions.
+    request = {k: v for k, v in arguments.items() if k not in ("refresh", "if_schema_version")}
+    key = hashlib.sha256(json.dumps([
+        runtime_server_version(), sys.version, mode.value, request,
+    ]).encode()).hexdigest()
+    return directory / (key[:2] + ".json"), key
+
+
+def _read_schemas(path: Path, key: str) -> JsonDict | None:
+    try:
+        if path.is_symlink() or path.stat().st_size > 2_000_000:
+            return None
+        digest, body = path.read_bytes().split(b"\n", 1)
+        if digest != hashlib.sha256(key.encode() + body).hexdigest().encode():
+            return None
+        result = json.loads(body)
+        if isinstance(result, dict) and result.get("schema_version") and result.get("tools"):
+            return result
+    except (OSError, ValueError, RecursionError):
+        pass
+    return None
+
+
+def _save_schemas(path: Path, key: str, result: JsonDict) -> None:
+    body = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode()
+    if len(body) > 1_999_900:
+        return
+    temporary = None
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(hashlib.sha256(key.encode() + body).hexdigest().encode() + b"\n" + body)
+        temporary.replace(path)
+    except OSError:
+        if temporary is not None:
+            from contextlib import suppress
+
+            with suppress(OSError):
+                temporary.unlink(missing_ok=True)
 
 
 @lru_cache(maxsize=64)
@@ -286,6 +345,27 @@ def chem_compute_list_tools(arguments: JsonDict, *, catalog: Callable) -> JsonDi
         )
         return result
     result.update(execution_mode=execution_mode.value, detail=detail)
+    slot = _schema_slot(arguments, execution_mode, catalog)
+    if slot and arguments.get("refresh") is not True:
+        cached = _read_schemas(*slot)
+        if cached is not None:
+            if arguments.get("if_schema_version") == cached["schema_version"]:
+                cached.update(tools=[], tool_count=0, not_modified=True)
+            return dict(cached, schema_reused=True)
+    response = _discover(arguments, result, execution_mode, catalog, stage)
+    if slot and response["status"] == "ok" and response["tools"]:
+        _save_schemas(*slot, response)
+    return response
+
+
+def _discover(
+    arguments: JsonDict, result: JsonDict, execution_mode: ExecutionMode, catalog: Callable,
+    stage: str | None,
+) -> JsonDict:
+    raw_server = result["requested_server"]
+    server = result["server"]
+    requested_tool = result["requested_tool"]
+    detail = result["detail"]
     if "selections" in arguments:
         return _selected_tools(arguments, result, execution_mode, catalog)
     query = arguments.get("query")

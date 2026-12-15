@@ -562,6 +562,7 @@ def mcp_discovery_output_schema() -> JsonDict:
             "detail": {"type": ["string", "null"], "enum": [*MCP_DISCOVERY_DETAILS, None]},
             "stage": {"type": ["string", "null"], "enum": [*MCP_DISCOVERY_STAGE_TOOLS, None]},
             "schema_version": {"type": "string"},
+            "schema_reused": {"type": "boolean"},
             "not_modified": {"type": "boolean"},
             "empty_reason": {"type": "string"},
             "next_call": {"type": "object"},

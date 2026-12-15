@@ -7,6 +7,38 @@ from _mcp_router_helpers import load_chem_mcp_server, load_mcp_module
 from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
 
 
+def test_named_schema_survives_restart_and_cache_damage(tmp_path):
+    selection = {"selections": {"vasp": ["vasp_kpoints_plan"], "compute": ["chem_compute_project_status"]}}
+
+    def session(*requests):
+        process = start_mcp_server(
+            "compute", env_overrides={"CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path)},
+        )
+        try:
+            initialize_mcp(process)
+            return [call_mcp_tool(process, "chem_compute_list_tools", query, i)
+                    for i, query in enumerate(requests, 2)]
+        finally:
+            process.kill()
+            process.wait()
+
+    first, = session(selection)
+    assert first["tool_count"] == 2
+    conditional = dict(selection, if_schema_version=first["schema_version"])
+    same, full, forced, controlled = session(
+        conditional, selection, dict(conditional, refresh=True),
+        dict(selection, execution_mode="controlled"),
+    )
+    assert same["schema_reused"] and same["not_modified"] and same["tools"] == []
+    assert full["schema_reused"] and full["tools"] == first["tools"]
+    assert not forced.get("schema_reused") and forced["tools"] == first["tools"]
+    assert not controlled.get("schema_reused")
+    slot, = (tmp_path / "mcp-schemas").glob("*.json")
+    slot.write_text("{}", encoding="utf-8")
+    recovered, = session(selection)
+    assert not recovered.get("schema_reused") and recovered["tools"] == first["tools"]
+
+
 def test_compact_discovery_over_stdio():
     process = start_mcp_server("compute")
     try:
