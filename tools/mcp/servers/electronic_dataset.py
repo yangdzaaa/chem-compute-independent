@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import math
+from functools import lru_cache
 from urllib.parse import quote
 
 from chem_compute_vasp.electronic_descriptors import dos_batch, field_observation
@@ -196,6 +197,26 @@ def bond(directory, source, spec, sites):
     }
 
 
+@lru_cache(maxsize=160)
+def component_result(directory, component, digests, context):
+    src, sites, spec = json.loads(context)
+    path = directory / FILES[component][0]
+    details = {}
+    if component == "locpot":
+        values, details["platforms"] = slab(path, src, spec)
+    elif component == "cohp":
+        values, details["bond"] = bond(directory, src, spec, sites)
+    else:
+        if not sites:
+            raise ValueError("site_selection_required")
+        values = site_properties(component, path, src, spec, sites)
+        if component == "bader":
+            details["declared_valence_e"] = spec.get("valence_e")
+    if hashes(directory, FILES[component]) != dict(digests):
+        raise ValueError("file_changed")
+    return json.dumps([values, details], allow_nan=False)
+
+
 def material_dataset(root, batch, config):
     reused = []
     base = dos_batch(root, {**batch, "feature_matrix": True}, reuse=reused)
@@ -204,8 +225,35 @@ def material_dataset(root, batch, config):
     sources = {s["id"]: s for s in base["sources"]}
     units = dict(export["feature_units"])
     components = config["components"]
+    feature_source = {name: "dos" for name in units}
+
+    def register(name, component, unit):
+        feature_source[name] = component
+        units[name] = unit
+
+    if "locpot" in components:
+        for side in ("lower", "upper"):
+            register("work_function." + side, "locpot", "eV")
+    for selection in batch["selections"]:
+        if selection["orbital"] == "total":
+            continue
+        prefix = quote(selection["site"], safe="").replace(".", "%2E") + "."
+        if "bader" in components:
+            register(prefix + "bader_basin", "bader", "e")
+            if any("valence_e" in item for item in config["files"].values()):
+                register(prefix + "bader_net", "bader", "e")
+        if "ddec" in components:
+            register(prefix + "ddec_net", "ddec", "e")
+        if "moments" in components:
+            register(prefix + "moment", "moments", "mu_B")
+    if "cohp" in components:
+        for spin in ("up", "down", "unpolarized"):
+            if any(spin in s["spin_channels"] for s in sources.values()):
+                register("cohp_at_ef." + spin, "cohp", "eV/eV")
+                register("icohp." + spin, "cohp", "eV")
     rows = []
     audit = {}
+    hits = 0
     for prov, raw in zip(matrix["provenance"], matrix["values"], strict=True):
         key = prov["id"]
         spec = config["files"].get(key, {})
@@ -216,6 +264,10 @@ def material_dataset(root, batch, config):
             "hashes": {},
             "directory": spec.get("directory"),
             "same_run_verified": False,
+            "source_sha256": prov["source_sha256"],
+            "task_id": prov.get("task_id"),
+            "fermi_ev": prov["fermi_ev"],
+            "resolved_sites": prov["resolved_sites"],
         }
         sites = {
             quote(r["site"], safe="").replace(".", "%2E"): r["atoms"]
@@ -235,31 +287,40 @@ def material_dataset(root, batch, config):
                 record["hashes"].update(before)
                 if any(spec.get("sha256", {}).get(n, v).lower() != v for n, v in before.items()):
                     raise ValueError("digest_mismatch")
-                if component == "locpot":
-                    values, record["platforms"] = slab(directory / names[0], src, config)
-                elif component == "cohp":
-                    values, record["bond"] = bond(directory, src, spec, sites)
-                else:
-                    if not sites:
-                        raise ValueError("site_selection_required")
-                    values = site_properties(component, directory / names[0], src, spec, sites)
-                    if component == "bader":
-                        record["declared_valence_e"] = spec.get("valence_e")
-                if any(v is not None and not math.isfinite(v) for v in values.values()):
-                    raise ValueError("nonfinite_value")
-                if hashes(directory, names) != before:
-                    raise ValueError("file_changed")
+                inputs = {
+                    "locpot": ("windows", "max_range_ev"),
+                    "bader": ("valence_e",),
+                    "cohp": ("bond_label",),
+                }.get(component, ())
+                params = config if component == "locpot" else spec
+                subset = {k: params[k] for k in inputs if k in params}
+                context = json.dumps(
+                    [
+                        {
+                            k: src[k]
+                            for k in (
+                                "symbols",
+                                "fractional",
+                                "lattice_angstrom",
+                                "fermi_ev",
+                                "source_sha256",
+                                "method",
+                            )
+                        },
+                        sites,
+                        subset,
+                    ],
+                    sort_keys=True,
+                )
+                prior = component_result.cache_info().hits
+                values, extra = json.loads(
+                    component_result(directory, component, tuple(before.items()), context)
+                )
+                hits += int(component_result.cache_info().hits > prior)
+                record.update(extra)
                 if any(v is None for v in values.values()):
                     record["issues"][component] = "nonflat_vacuum_window"
                 row.update(values)
-                units.update(
-                    {
-                        k: "eV/eV"
-                        if k.startswith("cohp_at_ef.")
-                        else {"locpot": "eV", "cohp": "eV", "moments": "mu_B"}.get(component, "e")
-                        for k in values
-                    }
-                )
             except Exception as exc:
                 record["issues"][component] = (
                     str(exc)[:120] if isinstance(exc, ValueError) else type(exc).__name__
@@ -273,10 +334,16 @@ def material_dataset(root, batch, config):
             != "matched"
         ):
             blockers.append(f"{key}:structure_unchecked")
-    for row in rows:
+    missing = []
+    for key, row, reasons in zip(matrix["samples"], rows, matrix["missing_reasons"], strict=True):
+        cells = dict(zip(export["feature_columns"], reasons, strict=True))
         for feature in units:
             if row.setdefault(feature, None) is None:
                 blockers.append("missing_features")
+                cells.setdefault(
+                    feature, audit[key]["issues"].get(feature_source[feature], "not_available")
+                )
+        missing.append([cells.get(name) for name in units])
     content = None
     if not blockers:
         output = io.StringIO(newline="")
@@ -289,6 +356,8 @@ def material_dataset(root, batch, config):
     summary = {
         "samples": len(rows),
         "reused_dos": len(reused),
+        "reused_components": hits,
+        "compatibility": base["compatibility"]["status"],
         "columns": len(units),
         "blockers": sorted(set(blockers)),
         "issues": {k: v["issues"] for k, v in audit.items() if v["issues"]},
@@ -298,6 +367,18 @@ def material_dataset(root, batch, config):
     if not config.get("detail"):
         return {"status": status, "dataset_summary": summary}
     dataset = {
+        "schema_version": "vasp.electronic.dataset.v1",
+        "training_ready": False,
+        "dos_recipe_sha256": export["recipe_sha256"],
+        "components": components,
+        "max_range_ev": config.get("max_range_ev"),
+        "missing_reasons": missing,
+        "feature_source": feature_source,
+        "source_checks": base.get("source_checks", {}),
+        "compatibility": base["compatibility"],
+        "dos_reference": matrix["reference"],
+        "window_ev": matrix["window_ev"],
+        "near_fermi_ev": matrix["near_fermi_ev"],
         "samples": matrix["samples"],
         "rows": rows,
         "sources": audit,

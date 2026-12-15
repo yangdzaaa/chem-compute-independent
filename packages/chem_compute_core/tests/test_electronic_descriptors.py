@@ -273,6 +273,7 @@ def check_dataset(tmp_path, module, options):
     config["detail"] = True
     full = analyze()
     assert full["dataset_summary"]["reused_dos"] == 2
+    assert full["dataset_summary"]["reused_components"] == 6
     dataset = full["dataset"]
     assert dataset["rows"][0]["work_function.upper"] == 4
     assert dataset["rows"][1]["metal.bader_net"] == -0.5
@@ -285,6 +286,14 @@ def check_dataset(tmp_path, module, options):
     assert partial["dataset"]["csv"] is None
     assert partial["dataset"]["rows"][1]["metal.bader_net"] == -0.5
     assert partial["dataset"]["rows"][0]["metal.bader_net"] is None
+    index = dataset["feature_columns"].index("metal.bader_net")
+    assert partial["dataset"]["missing_reasons"][0][index] == "ordered_positions_mismatch"
+    assert len(partial["dataset"]["missing_reasons"][0]) == len(dataset["feature_columns"])
+    assert partial["dataset_summary"]["reused_components"] == 5
+    config["max_range_ev"] = 0.1
+    assert analyze()["dataset_summary"]["reused_components"] == 3
+    config["files"]["2"]["sha256"] = {"LOCPOT": "0" * 64}
+    assert analyze()["dataset_summary"]["issues"]["2"]["locpot"] == "digest_mismatch"
 
 
 def test_descriptor_batch(tmp_path, monkeypatch):
@@ -434,6 +443,46 @@ def test_bond_curve(tmp_path, kind):
     assert channel["integrated_raw"] == [-1, -3]
     assert channel["bonding"][0] == (2 if kind == "cohp" else 0)
     assert curve["list_record"]["translation"] == [0, 1, 0]
+    if kind == "cohp":
+        dataset = load_mcp_module("servers.electronic_dataset")
+        (tmp_path / "lobsterout").write_text("finished successfully\nTotal spilling: 1.3 %\n")
+        source = dict(
+            symbols=["Fe", "O"],
+            lattice_angstrom=[[4, 0, 0], [0, 4, 0], [0, 0, 4]],
+            fractional=[[0, 0.5, 0], [0, 0, 0]],
+            method={"ISPIN": 1},
+        )
+        values, _ = dataset.bond(tmp_path, source, {"bond_label": "1"}, {"metal": [1]})
+        assert values == {"cohp_at_ef.unpolarized": -1, "icohp.unpolarized": -3}
+        source["method"]["ISPIN"] = 2
+        with pytest.raises(ValueError, match="bond_spin"):
+            dataset.bond(tmp_path, source, {"bond_label": "1"}, {"metal": [1]})
+
+
+def test_magnetic_site_sign(tmp_path, monkeypatch):
+    from pymatgen.io.vasp import outputs
+
+    dataset = load_mcp_module("servers.electronic_dataset")
+    source = dict(
+        symbols=["Fe", "O"],
+        lattice_angstrom=[[4, 0, 0], [0, 4, 0], [0, 0, 4]],
+        fractional=[[0, 0.5, 0], [0, 0, 0]],
+        method={"ISPIN": 2},
+        fermi_ev=4,
+    )
+    path = tmp_path / "OUTCAR"
+    path.write_text("magnetization (x)\nPOSITION TOTAL-FORCE\n------\n0 2 0\n0 0 0\n")
+    monkeypatch.setattr(
+        outputs,
+        "Outcar",
+        lambda _: SimpleNamespace(efermi=4, magnetization=[{"tot": -2}, {"tot": 1}]),
+    )
+    assert dataset.site_properties("moments", path, source, {}, {"metal": [1]}) == {
+        "metal.moment": -2
+    }
+    source["fermi_ev"] = 5
+    with pytest.raises(ValueError, match="fermi_mismatch"):
+        dataset.moments(path, source)
 
 
 def test_bader_population(tmp_path):

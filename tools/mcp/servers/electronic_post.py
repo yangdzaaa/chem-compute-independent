@@ -280,7 +280,7 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="sumo_band_dos_render",
-            description="Plan sumo rendering or use parse_only with dos_batch for vasprun.xml DOS, site PDOS and band moments. One-based atoms, E-E_F windows, symmetric near_fermi_ev radius.",
+            description="Use parse_only with dos_batch for XML PDOS and moments. One-based atoms, E-E_F windows and symmetric near_fermi_ev radius. Optional dataset joins per-sample files. Supply lower/upper fractional c windows and max_range_ev for LOCPOT, evidence.structure for CSV and detail=true for full data.",
             input_schema=object_schema(
                 {
                     "dataset":dataset_schema(),
