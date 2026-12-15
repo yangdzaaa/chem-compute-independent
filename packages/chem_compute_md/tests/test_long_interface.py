@@ -207,6 +207,22 @@ def test_new_process_resume(series, tmp_path, ext):
     )
 
 
+@pytest.mark.parametrize("suffix", ["xtc", "trr"])
+def test_bad_frame_header(series, tmp_path, suffix):
+    args, write = series
+    path = tmp_path / ("corrupt." + suffix)
+    write(path.name, range(16))
+    raw = path.read_bytes()
+    k = len(raw) // 2
+    path.write_bytes(raw[:k] + b"fail" + raw[k + 4 :])
+    with pytest.raises(ValueError, match="frame header"):
+        analyze_segments([str(path)], detail="density", growing=True, **args)
+    with pytest.raises((ValueError, RuntimeError)):
+        analyze_segments([str(path)], **args)
+    path.write_bytes(raw)
+    assert analyze_segments([str(path)], detail="density", growing=True, **args)["frames"] == 16
+
+
 def test_correlated_trace(series):
     args, write = series
     data = analyze_segments([write("trace.trr", range(128))], sampling_diagnostics=True, **args)

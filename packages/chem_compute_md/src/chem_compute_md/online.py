@@ -6,6 +6,15 @@ from pathlib import Path
 import numpy as np
 
 
+def validate_header(raw, pos, suffix, remaining):
+    """Validate the XDR magic while allowing an unfinished trailing word."""
+    magic = {".xtc": 1995, ".trr": 1993}[suffix].to_bytes(4, "big")
+    raw.seek(pos)
+    header = raw.read(min(remaining, 4))
+    if not magic.startswith(header):
+        raise ValueError(f"invalid {suffix} frame header at byte {pos}")
+
+
 def growing_blocks(path, atoms, chunk, interval, target, state, cursor, overlap=0):
     from MDAnalysis.lib.formats.libmdaxdr import TRRFile, XTCFile
 
@@ -20,7 +29,7 @@ def growing_blocks(path, atoms, chunk, interval, target, state, cursor, overlap=
         raise ValueError("trajectory prefix truncated")
     digest = hashlib.sha256()
     previous, dt, last = old.get("time"), state.get("interval"), state.get("last_step")
-    with p.open("rb") as raw:
+    with p.open("rb") as raw, p.open("rb") as headers:
 
         def advance(stop):
             while raw.tell() < stop:
@@ -37,10 +46,12 @@ def growing_blocks(path, atoms, chunk, interval, target, state, cursor, overlap=
                 raise ValueError("atom count mismatch")
             stream._bytes_seek(pos)
             for _ in range(overlap):
+                validate_header(headers, pos, p.suffix.lower(), limit - pos)
                 stream.read()
                 pos = stream._bytes_tell()
             frames = []
             while pos < limit:
+                validate_header(headers, pos, p.suffix.lower(), limit - pos)
                 try:
                     frame = stream.read()
                 except (EOFError, StopIteration, OSError):

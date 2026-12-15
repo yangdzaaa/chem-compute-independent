@@ -44,6 +44,24 @@ def _overlap(md, prior, current, t, atoms, chunk, step_interval):
     return matched
 
 
+def _check_tail(path, offset):
+    """An XDR index can silently stop at a damaged frame before EOF."""
+    try:
+        from MDAnalysis.lib.formats.libmdaxdr import TRRFile, XTCFile
+    except ImportError:
+        return
+    source = Path(path)
+    cls = XTCFile if source.suffix.lower() == ".xtc" else TRRFile
+    with cls(path) as stream:
+        stream._bytes_seek(int(offset))
+        try:
+            stream.read()
+        except (OSError, EOFError, StopIteration) as exc:
+            raise ValueError(f"incomplete final frame in {source.name}") from exc
+        if stream._bytes_tell() != source.stat().st_size:
+            raise ValueError(f"unread bytes after last indexed frame in {source.name}")
+
+
 def blocks(
     paths,
     atoms,
@@ -71,6 +89,7 @@ def blocks(
             count = len(f)
             if not count:
                 raise ValueError("empty segment")
+            _check_tail(path, f.offsets[-1])
             first = _read(f, 1, atoms)[1][0]
             f.seek(0)
             overlap = 0
