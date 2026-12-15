@@ -36,6 +36,7 @@ def tools() -> list[ToolSpec]:
             description="1D nonperiodic PMF from equilibrated samples. Supply ordered harmonic umbrella windows (k in kJ/mol/CV²) for binned WHAM or Metadynamics with rbias=V-c(t) in kJ/mol. Use consistent CV units.",
             input_schema=object_schema({
                 **refs,"edges":edges,"temperature_k":{"type":"number","exclusiveMinimum":0},
+                "colvar":object_schema({"path":{"type":"string"},"cv":{"type":"string"},"cv_unit":{"type":"string"},"bias":{"type":"string","description":"PLUMED rbias column"},"energy_unit":{"enum":["kJ/mol","kcal/mol"]},"time_unit":{"enum":["fs","ps","ns"]}},required=["path","cv","cv_unit","bias","energy_unit","time_unit"]),
                 "blocks":{"type":"integer","minimum":2,"maximum":32,"description":"Equal contiguous blocks per series. SEM assumes independent blocks."},
                 "reference_bin":{"type":"integer","minimum":0,"description":"Required with blocks. Estimate SEM of each PMF difference to this zero-based bin."},
                 "windows":{"type":"array","items":object_schema({"center":{"type":"number"},"k":{"type":"number"},"samples":samples},required=["center","k","samples"])},
@@ -55,6 +56,7 @@ def tools() -> list[ToolSpec]:
                     "topology": {"type": "string"},
                     "discard_ps": {"type": "number"},
                     "stride": {"type": "integer", "minimum": 1},
+                    "aimd":object_schema({"frame_interval_fs":{"type":"number","exclusiveMinimum":0,"description":"One ASE periodic extxyz or XDATCAR per replica, embedded topology, Angstrom. Declare physical frame spacing."},"step_interval":{"type":"integer","minimum":1},"first_step":{"type":"integer"},"first_time_ps":{"type":"number"}},required=["frame_interval_fs","first_step","step_interval"]),
                     "growing":{"type":"boolean","description":"For density, resume a single growing XTC/TRR per replica with SHA-256 prefix verification. Optional orientation and rdf_edges_nm."},
                     "precision":object_schema({"min_blocks":{"type":"integer","minimum":2},"max_sem_mol_L":{"type":"number","minimum":0},"max_half_drift_mol_L":{"type":"number","minimum":0}},required=["min_blocks","max_sem_mol_L","max_half_drift_mol_L"]),
                     "transport_fit_ps":{**edges,"maxItems":2,"description":"Start/end lag ps for per-bin continuous residence and survivor-conditioned lateral diffusion. Uses saved frames before stride and complete blocks."},

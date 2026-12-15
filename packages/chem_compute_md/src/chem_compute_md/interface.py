@@ -470,6 +470,18 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         )
     if not paths or stride < 1:
         raise ValueError("require trajectories and positive stride")
+    if "aimd" in options:
+        from chem_compute_md.trajectory_sources import aimd_frames
+
+        if (
+            len(paths) != 1
+            or options.pop("detail", "full") != "full"
+            or options.pop("resume_state", None)
+        ):
+            raise ValueError("one full AIMD file per replica required")
+        return aimd_frames(
+            paths[0], options.pop("aimd"), discard_ps, stride, seed, options, analyze_frames
+        )
     top = md.load_topology(str(topology))
     from chem_compute_md.trajectory_stream import blocks
 
