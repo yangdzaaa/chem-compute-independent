@@ -1145,15 +1145,34 @@ def method_evidence(
         from ase.io.vasp import read_vasp
         from ase.neighborlist import neighbor_list
 
-        try:
-            atoms = read_vasp(files["POSCAR"])
+        def water_bonds(atoms):
+            from collections import Counter
+
             i, j = neighbor_list("ij", atoms, {("O", "H"): 1.2})
             pairs = {(int(a), int(b)) for a, b in zip(i, j, strict=True) if atoms[a].symbol == "O"}
-            waters = [o for o in sorted({a for a, _ in pairs}) if sum(a == o for a, _ in pairs) == 2]
+            oxygens = Counter(a for a, _ in pairs)
+            hydrogen = Counter(b for _, b in pairs)
+            shared = {a for a,b in pairs if hydrogen[b] != 1}
+            return {(a,b) for a,b in pairs if oxygens[a] == 2 and a not in shared}
+
+        try:
+            atoms = read_vasp(files["POSCAR"])
+            pairs = water_bonds(atoms)
+            waters = sorted({o for o, _ in pairs})
             details.update(water_candidate_oxygen_indices_1based=[o + 1 for o in waters], oh_cutoff_angstrom=1.2)
             if not waters:
                 blockers.append("no_water_geometry_candidates")
-        except (KeyError, IndexError, ValueError, RuntimeError, OSError):
+            if mode != "preflight" and int(incar.get("NSW", "0")) > 0:
+                if "CONTCAR" not in files:
+                    blockers.append("water_final_geometry_missing")
+                else:
+                    final = read_vasp(files["CONTCAR"])
+                    bonds = water_bonds(final)
+                    details["final_water_oxygen_indices_1based"] = sorted({o+1 for o,_ in bonds})
+                    if list(final.symbols) != list(atoms.symbols) or bonds != pairs:
+                        blockers.append("water_connectivity_changed")
+                        details["next_step"] = "Review proton transfer, dissociation and atom ordering."
+        except (KeyError, IndexError, ValueError, RuntimeError, OSError, StopIteration):
             blockers.append("water_geometry_unreadable")
         warnings.append("geometry_candidates_require_species_and_hydrogen_bond_review")
     if mode == "preflight":

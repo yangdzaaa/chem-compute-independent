@@ -363,6 +363,26 @@ def test_method_compare_stdio(tmp_path, route, family, tags):
     assert run()["retry"] == ["1"]
 
 
+def test_water_final_stdio(tmp_path, route):
+    write_minimal_vasp_input_set(tmp_path)
+    pot = tmp_path / "POTCAR"
+    pot.write_text(pot.read_text().replace(" H ", " O ").replace("=H:", "=O:") + pot.read_text())
+    pos = tmp_path / "POSCAR"
+    pos.write_text(pos.read_text().replace("H\n1\n", "O H\n1 2\n") + "\n0.96 0 0\n0 0.96 0\n")
+    (tmp_path / "INCAR").write_text("IBRION=2\nNSW=10\n")
+    (tmp_path / "OUTCAR").write_text("Iteration 1( 1)\naborting loop because EDIFF is reached\n"
+        "free energy TOTEN = -5 eV\nreached required accuracy\nGeneral timing and accounting informations\n")
+    def run():
+        return route("vasp_task_family_check", tmp_path, task_family="explicit_water")
+    assert "water_final_geometry_missing" in run()["blockers"]
+    (tmp_path / "CONTCAR").write_text(pos.read_text().replace("0.96", "3.0"))
+    assert "water_connectivity_changed" in run()["blockers"]
+    (tmp_path / "CONTCAR").write_text(pos.read_text())
+    result = run()
+    assert not result["blockers"]
+    assert result["details"]["final_water_oxygen_indices_1based"] == [1]
+
+
 def test_output_recovery_stdio(tmp_path, route):
     write_minimal_vasp_input_set(tmp_path)
     (tmp_path / "INCAR").write_text("NSW=2\nIBRION=0\nPOTIM=1\nTEBEG=300\n")
