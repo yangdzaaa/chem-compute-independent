@@ -440,6 +440,13 @@ def test_charge_interpolation_requires_completed_bracketing_runs(tmp_path, route
     assert curve["targets"][0]["estimated_charge_e"] == pytest.approx(-.25)
     assert curve["targets"][1]["charge_interval_e"] == pytest.approx([.45, .55])
     assert curve["targets"][2]["status"] == "outside_range"
+    for i in (-1, 0, 1):
+        p = tmp_path / str(i)
+        p.write_text(f"NELECT = {10-i}\nLDIPOL = T\nIDIPOL = 3\n" + p.read_text())
+    assert vasp_charge_post_check(args)["neutral_electron_count"] == 10
+    p.write_text(p.read_text().replace("NELECT = 9", "NELECT = 10"))
+    assert vasp_charge_post_check(args)["status"] == "BLOCK"
+    p.write_text(p.read_text().replace("NELECT = 10", "NELECT = 9"))
     assert curve["constant_potential_verified"] is False
     batch["energy_convention"] = "grand_potential"
     assert vasp_charge_post_check(dict(args, fixed_charge_series=batch))["status"] == "error"
