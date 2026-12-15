@@ -5,6 +5,47 @@ import re
 from xml.etree import ElementTree as ET
 
 
+class ResponseTarget:
+    """Retain only ALGO and a single requested dielectric tensor, even in large projected runs."""
+
+    def __init__(self, response):
+        self.response = response
+        self.algorithm = None
+        self.tensor = None
+        self.builder = None
+        self.depth = 0
+
+    def start(self, tag, attrs):
+        if not self.depth:
+            if tag == "dielectricfunction" and self.response in (
+                None,
+                attrs.get("comment", "unnamed"),
+            ):
+                if self.tensor is not None:
+                    raise ValueError("select_one_dielectric_response_by_comment")
+            elif tag != "i" or attrs.get("name") != "ALGO":
+                return
+            self.builder = ET.TreeBuilder()
+        self.builder.start(tag, attrs)
+        self.depth += 1
+
+    def data(self, text):
+        if self.depth:
+            self.builder.data(text)
+
+    def end(self, tag):
+        if self.depth:
+            self.builder.end(tag)
+            self.depth -= 1
+            if not self.depth:
+                node = self.builder.close()
+                self.builder = None
+                if tag == "i":
+                    self.algorithm = node.text.strip()
+                else:
+                    self.tensor = node
+
+
 def optics(path, item):
     import numpy as np
     from scipy.constants import c, electron_volt, hbar
@@ -14,35 +55,23 @@ def optics(path, item):
         raise ValueError("nonzero_polarization_required")
     x, y, z = direction / np.linalg.norm(direction)
     weights = np.array([x * x, y * y, z * z, 2 * x * y, 2 * y * z, 2 * z * x])
-    matches = []
-    algorithm = None
-    active = False
-    for event, node in ET.iterparse(path, events=("start", "end")):
-        if event == "start":
-            if node.tag == "dielectricfunction":
-                active = True
-            continue
-        if node.tag == "i" and node.get("name") == "ALGO":
-            algorithm = node.text.strip()
-        if node.tag == "dielectricfunction":
-            label = node.get("comment", "unnamed")
-            if item.get("response", label) == label:
-                pair = []
-                for part in ("real", "imag"):
-                    rows = node.findall(part + "/array/set/r")
-                    if not 2 <= len(rows) <= 50000:
-                        raise ValueError("dielectric_grid_missing_or_large")
-                    table = np.asarray([r.text.split() for r in rows], float)
-                    if table.shape[1] != 7 or not np.isfinite(table).all():
-                        raise ValueError("six_component_symmetric_tensor_required")
-                    pair.append(table)
-                matches.append((label, *pair))
-            active = False
-        if not active:
-            node.clear()
-    if len(matches) != 1:
+    target = ResponseTarget(item.get("response"))
+    ET.parse(path, parser=ET.XMLParser(target=target))
+    algorithm = target.algorithm
+    node = target.tensor
+    if node is None:
         raise ValueError("select_one_dielectric_response_by_comment")
-    label, real, imag = matches[0]
+    label = node.get("comment", "unnamed")
+    pair = []
+    for part in ("real", "imag"):
+        rows = node.findall(part + "/array/set/r")
+        if not 2 <= len(rows) <= 50000:
+            raise ValueError("dielectric_grid_missing_or_large")
+        table = np.asarray([r.text.split() for r in rows], float)
+        if table.shape[1] != 7 or not np.isfinite(table).all():
+            raise ValueError("six_component_symmetric_tensor_required")
+        pair.append(table)
+    real, imag = pair
     energy = real[:, 0]
     if energy[0] < 0 or not np.all(np.diff(energy) > 0) or not np.array_equal(energy, imag[:, 0]):
         raise ValueError("dielectric_grid_mismatch")

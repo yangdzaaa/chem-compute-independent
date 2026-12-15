@@ -12,14 +12,33 @@ from chem_compute_vasp.electronic_compatibility import compare_methods, method_e
 from chem_compute_vasp.electronic_sources import check_sources
 
 
+def file_stamp(path):
+    st = path.stat()
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def unchanged(stamps):
+    for path, stamp in stamps:
+        if file_stamp(path) != stamp:
+            raise ValueError("source_changed_during_read")
+
+
 def checked_path(root: Path, sample: dict, limit: int = 128_000_000) -> Path:
+    return verified_file(root, sample, limit)[0]
+
+
+def verified_file(root, sample, limit=128_000_000):
     path = (root / sample["path"]).resolve()
-    if not path.is_relative_to(root) or not path.is_file() or not 0 < path.stat().st_size <= limit:
+    if not path.is_relative_to(root) or not path.is_file():
+        raise ValueError("missing_or_oversized_local_file")
+    stamp = file_stamp(path)
+    if not 0 < stamp[2] <= limit:
         raise ValueError("missing_or_oversized_local_file")
     with path.open("rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != sample["source_sha256"].lower():
             raise ValueError("source_hash_mismatch")
-    return path
+    unchanged([(path, stamp)])
+    return path, stamp
 
 
 def moments(x, y, window):
@@ -85,14 +104,14 @@ def projected(run, selection, spin):
     return ids, np.sum(values, axis=0, dtype=float)
 
 
-def sample_rows(root, sample, options):
+def sample_rows(root, sample, options, *, verified=None):
     import numpy as np
 
-    path = checked_path(root, sample)
+    path, stamp = verified or verified_file(root, sample)
     if path.suffix.lower() != ".xml":
         raise ValueError("vasprun_xml_required")
     run = dos._load_vasprun(path)
-    checked_path(root, sample)
+    unchanged([(path, stamp)])
     params = run.parameters
     if params.get("LSORBIT") or params.get("LNONCOLLINEAR"):
         raise ValueError("noncollinear_not_supported")
@@ -459,9 +478,10 @@ def ml_export(matrix):
 
 
 @lru_cache(maxsize=32)
-def cached_rows(root, sample_json, recipe_json):
+def cached_rows(root, sample_json, recipe_json, verified):
     return json.dumps(
-        sample_rows(root, json.loads(sample_json), json.loads(recipe_json)), allow_nan=False
+        sample_rows(root, json.loads(sample_json), json.loads(recipe_json), verified=verified),
+        allow_nan=False,
     )
 
 
@@ -485,19 +505,23 @@ def dos_batch(root: Path, options: dict, *, reuse=None, cache=None) -> dict[str,
             if (reuse is None and not cache) or options.get("curves"):
                 info, records = sample_rows(root, sample, options)
             else:
-                checked_path(root, sample)
+                verified = verified_file(root, sample)
                 recipe = {k: options[k] for k in ("window_ev", "near_fermi_ev", "selections")}
                 recipe["occupied"] = options.get("occupied", False)
                 before = cached_rows.cache_info().hits
 
-                def compute(sample=sample, recipe=recipe):
+                def compute(sample=sample, recipe=recipe, verified=verified):
                     return cached_rows(
-                        root, json.dumps(sample, sort_keys=True), json.dumps(recipe, sort_keys=True)
+                        root,
+                        json.dumps(sample, sort_keys=True),
+                        json.dumps(recipe, sort_keys=True),
+                        verified,
                     )
 
                 info, records = json.loads(
                     cache.get(["dos", sample, recipe], compute) if cache else compute()
                 )
+                unchanged([verified])
                 if reuse is not None and cached_rows.cache_info().hits > before:
                     reuse.append(sample["id"])
         except Exception as exc:
