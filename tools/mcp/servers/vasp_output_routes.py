@@ -8,6 +8,7 @@ import re
 from itertools import pairwise
 from pathlib import Path
 
+from chem_compute_vasp.daily_inputs import int_or_none
 from chem_compute_vasp.daily_inputs import last_finite_record_float as last_finite_record_float
 from chem_compute_vasp.daily_inputs import normalize_task_family as normalize_task_family
 from chem_compute_vasp.daily_inputs import parse_toten_energy as parse_toten_energy
@@ -588,13 +589,27 @@ def parse_aimd_result(workdir: Path) -> JsonDict:
 
     xdatcar_path = workdir / "XDATCAR"
     oszicar_path = workdir / "OSZICAR"
-    xdat_steps = parse_xdatcar_steps(xdatcar_path) if xdatcar_path.exists() else 0
+    incar = parse_incar(workdir / "INCAR")
+    xdat_steps, broken = _trajectory_frames(xdatcar_path) if xdatcar_path.is_file() else (0, True)
     md_steps = parse_oszicar_md(oszicar_path) if oszicar_path.exists() else []
     temperatures = [step["temperature"] for step in md_steps if step.get("temperature") is not None]
     energies = [step["energy"] for step in md_steps if step.get("energy") is not None]
-    trajectory_broken = bool(md_steps and xdat_steps and abs(len(md_steps) - xdat_steps) > 1)
+    blockers = []
+    if not md_steps or any(step["step"] != i for i, step in enumerate(md_steps, 1)):
+        blockers.append("md_step_discontinuity")
+    if len(temperatures) != len(md_steps) or len(energies) != len(md_steps):
+        blockers.append("md_temperature_or_energy_missing")
+    if len(md_steps) != int_or_none(incar.get("NSW")):
+        blockers.append("md_step_count_unverified")
+    stride = int_or_none(incar.get("NBLOCK", "1"))
+    trajectory_broken = broken or not stride or stride < 1 or xdat_steps != len(md_steps) // stride
+    if trajectory_broken:
+        blockers.append("incomplete_trajectory")
     return {
-        "status": "ok",
+        "status": "partial" if blockers else "ok",
+        "blockers": blockers,
+        "ensemble_equilibration_verified": False,
+        "energy_kind": "OSZICAR.E_eV",
         "workdir": str(workdir),
         "xdatcar_steps": xdat_steps,
         "oszicar_steps": len(md_steps),
@@ -603,13 +618,35 @@ def parse_aimd_result(workdir: Path) -> JsonDict:
         "temperature_drift": temperatures[-1] - temperatures[0] if len(temperatures) >= 2 else None,
         "temperature_trend": analyze_md_temperature(
             temperatures,
-            tebeg=float_or_none(parse_incar(workdir / "INCAR").get("TEBEG")),
+            tebeg=float_or_none(incar.get("TEBEG")),
         ),
         "energy_first": energies[0] if energies else None,
         "energy_last": energies[-1] if energies else None,
         "energy_drift": energies[-1] - energies[0] if len(energies) >= 2 else None,
         "trajectory_broken": trajectory_broken,
     }
+
+
+def _trajectory_frames(path: Path) -> tuple[int, bool]:
+    count = 0
+    with path.open(errors="replace") as handle:
+        header = [handle.readline() for _ in range(6)]
+        counts = parse_poscar_counts(header[5]) or parse_poscar_counts(handle.readline())
+        if not counts:
+            return 0, True
+        atoms = sum(counts)
+        for line in handle:
+            if not re.match(r"\s*Direct\s+configuration=\s*\d+", line, re.I):
+                continue
+            for _ in range(atoms):
+                tokens = handle.readline().split()
+                try:
+                    if len(tokens) < 3 or not all(math.isfinite(float(x)) for x in tokens[:3]):
+                        return count, True
+                except ValueError:
+                    return count, True
+            count += 1
+    return count, not count
 
 
 def parse_xdatcar_steps(path: Path) -> int:
@@ -620,19 +657,15 @@ def parse_xdatcar_steps(path: Path) -> int:
 def parse_oszicar_md(path: Path) -> list[JsonDict]:
     steps = []
     for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        if "T=" not in line and "E0=" not in line and "F=" not in line:
+        if "T=" not in line:
             continue
         step_match = re.match(r"\s*(\d+)", line)
-        temp_match = re.search(r"\bT=\s*([+-]?\d+(?:\.\d+)?)", line)
-        energy_match = re.search(
-            r"\b(?:E0|F|E)=\s*([+-]?(?:\d+\.\d+|\.\d+|\d+)(?:[Ee][+-]?\d+)?)", line
-        )
-        if step_match or temp_match or energy_match:
+        if step_match:
             steps.append(
                 {
-                    "step": int(step_match.group(1)) if step_match else len(steps) + 1,
-                    "temperature": float(temp_match.group(1)) if temp_match else None,
-                    "energy": float(energy_match.group(1)) if energy_match else None,
+                    "step": int(step_match.group(1)),
+                    "temperature": last_finite_record_float(line, r"\bT\s*="),
+                    "energy": last_finite_record_float(line, r"\bE\s*="),
                 }
             )
     return steps
@@ -698,6 +731,9 @@ def parse_phonon_result(workdir: Path) -> JsonDict:
     if not phonopy_yaml.exists():
         phonopy_yaml = workdir / "band.yaml"
     frequencies = parse_phonopy_frequencies(phonopy_yaml) if phonopy_yaml.exists() else []
+    if not frequencies and (workdir / "band.yaml").is_file():
+        phonopy_yaml = workdir / "band.yaml"
+        frequencies = parse_phonopy_frequencies(phonopy_yaml)
     imaginary = [value for value in frequencies if value < -1e-6]
     return {
         "status": "ok",
@@ -705,6 +741,10 @@ def parse_phonon_result(workdir: Path) -> JsonDict:
         "force_constants_present": force_constants.exists() and force_constants.stat().st_size > 0,
         "phonopy_yaml": str(phonopy_yaml) if phonopy_yaml.exists() else None,
         "frequency_count": len(frequencies),
+        "frequency_unit": "THz",
+        "spectrum_review": "missing" if not frequencies else (
+            "imaginary_modes_observed" if imaginary else "no_imaginary_modes_observed"
+        ),
         "imaginary_mode_count": len(imaginary),
         "min_frequency": min(frequencies) if frequencies else None,
         "imaginary_modes": imaginary[:20],
@@ -721,6 +761,8 @@ def parse_phonopy_frequencies(path: Path) -> list[float]:
 
 
 def parse_elastic_eos_result(workdir: Path, *, fit: str | None = None) -> JsonDict:
+    from chem_compute_vasp.text_output import stream_outcar_summary
+
     from servers.vasp_campaign_snapshot import read_campaign_outcar_tail
 
     candidate_dirs = [workdir, *[path for path in workdir.iterdir() if path.is_dir()]]
@@ -734,21 +776,27 @@ def parse_elastic_eos_result(workdir: Path, *, fit: str | None = None) -> JsonDi
                 retry.append(directory.name)
             continue
         text = read_campaign_outcar_tail(outcar, 2_000_000)
+        final_cycle = re.split(r"(?im)^\s*vasp\.\d|Iteration\s+\d+\(\s*1\)", text)[-1]
         rows.append(
             {
                 "label": directory.name,
                 "path": str(outcar),
                 "volume": last_finite_record_float(text, r"volume[ \t]+of[ \t]+cell[ \t]*:"),
                 "energy": parse_toten_energy(text),
-                "stress_kb": parse_stress_kb(text),
+                "stress_kb": parse_stress_kb(final_cycle),
             }
         )
+        summary = stream_outcar_summary(outcar)
+        row = rows[-1]
+        row["outcar_sha256"] = summary["source_sha256"]
+        row["stress_review"] = "unavailable"
+        if (row["stress_kb"] and summary["completed"] and not summary["truncated"]
+                and re.search(r"general timing and accounting informations|voluntary context switches", final_cycle, re.I)
+                and not summary["error_markers"] and summary["electronic_cycles"]["all_cycles_converged"]):
+            xx, yy, zz, xy, yz, zx = (-x / 10 for x in row["stress_kb"])
+            row["stress_tensor_gpa_tension_positive"] = [[xx, xy, zx], [xy, yy, yz], [zx, yz, zz]]
+            row["stress_review"] = "review"
         if fit:
-            from chem_compute_vasp.text_output import stream_outcar_summary
-
-            summary = stream_outcar_summary(outcar)
-            row = rows[-1]
-            row["outcar_sha256"] = summary["source_sha256"]
             try:
                 signature = [hashlib.sha256((directory / name).read_bytes()).hexdigest()
                              for name in ("INCAR", "KPOINTS", "POTCAR")]
@@ -788,6 +836,7 @@ def parse_elastic_eos_result(workdir: Path, *, fit: str | None = None) -> JsonDi
         "status": "ok",
         "workdir": str(workdir),
         "row_count": len(rows),
+        "stress_retry_labels": [r["label"] for r in rows if r["stress_review"] != "review"],
         "fit_input": [
             {"label": row["label"], "volume": row["volume"], "energy": row["energy"]}
             for row in rows
@@ -805,9 +854,11 @@ def parse_last_match_float(text: str, pattern: str) -> float | None:
 def parse_stress_kb(text: str) -> list[float] | None:
     for line in reversed(text.splitlines()):
         if "in kB" in line:
-            values = parse_floats(line)
-            if len(values) >= 6:
-                return values[-6:]
+            try:
+                values = list(map(float, line.split("in kB", 1)[1].split()))
+            except ValueError:
+                return None
+            return values if len(values) == 6 and all(map(math.isfinite, values)) else None
     return None
 
 

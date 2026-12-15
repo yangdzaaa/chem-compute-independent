@@ -139,9 +139,96 @@ def test_barrier_requires_three_complete_frequency_runs(tmp_path):
     assert state["outcar_sha256"] in term.evidence_ref
 
 
-def test_charge_interpolation_requires_completed_bracketing_runs(tmp_path):
-    import_vasp_server()
-    from servers.vasp_charge_post import vasp_charge_post_check
+@pytest.fixture
+def route():
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+
+    process = start_mcp_server("vasp")
+    try:
+        initialize_mcp(process)
+        yield lambda name, root, **kw: call_mcp_tool(process, name, {"workdir": str(root), **kw})
+    finally:
+        process.kill()
+        process.wait()
+
+
+def test_neb_restart_and_stress_stdio(tmp_path, route):
+    write_minimal_vasp_input_set(tmp_path)
+    (tmp_path / "INCAR").write_text("IMAGES=1\nIBRION=3\n")
+    for label in ("00", "01", "02"):
+        write_minimal_vasp_input_set(tmp_path / label)
+    image = tmp_path / "01" / "OUTCAR"
+    complete = ("Iteration 1( 1)\naborting loop because EDIFF is reached\n"
+                "free energy TOTEN = -5 eV\nreached required accuracy\n"
+                "General timing and accounting informations\n")
+    image.write_text(complete + "vasp.6.4\nIteration 1( 1)\n")
+    def inspect():
+        return route("vasp_task_family_check", tmp_path, task_family="neb")
+    assert "neb_image_incomplete_or_unconverged:01" in inspect()["blockers"]
+    image.write_text(complete)
+    assert inspect()["details"]["converged_internal_images"] == ["01"]
+    image.write_text(complete.replace("reached required accuracy", "in kB 10 20 30 40 50 60"))
+    stress = route("vasp_parse_elastic_eos", tmp_path)["rows"][0]
+    assert stress["stress_tensor_gpa_tension_positive"] == [[-1,-4,-6],[-4,-2,-5],[-6,-5,-3]]
+    assert stress["stress_review"] == "review"
+
+
+def test_output_recovery_stdio(tmp_path, route):
+    write_minimal_vasp_input_set(tmp_path)
+    (tmp_path / "INCAR").write_text("NSW=2\nIBRION=0\nPOTIM=1\nTEBEG=300\n")
+    header = (tmp_path / "POSCAR").read_text().split("Cartesian")[0]
+    frames = header + "Direct configuration= 1\n0 0 0\nDirect configuration= 2\n"
+    (tmp_path / "XDATCAR").write_text(frames)
+    log = tmp_path / "OSZICAR"
+    log.write_text("1 T= 300 E= -5\n1 T= 305 E= -4.9\n")
+    result = route("vasp_parse_aimd", tmp_path)
+    assert {"md_step_discontinuity", "incomplete_trajectory"} <= set(result["blockers"])
+    log.write_text("1 T= 300 E= -5\n2 T= 305 E= -4.9\n")
+    (tmp_path / "XDATCAR").write_text(frames + "0 0 0.1\n")
+    assert route("vasp_parse_aimd", tmp_path)["blockers"] == []
+    (tmp_path / "phonopy.yaml").write_text("natom: 1\n")
+    (tmp_path / "band.yaml").write_text("frequency: -0.5\nfrequency: 1\nfrequency: 2\n")
+    assert route("vasp_parse_phonon", tmp_path)["imaginary_mode_count"] == 1
+    (tmp_path / "OUTCAR").write_text("in kB 10 20 30 40 50 60\nin kB ***\n")
+    assert route("vasp_parse_elastic_eos", tmp_path)["rows"][0]["stress_kb"] is None
+
+
+def test_defect_readback_stdio(tmp_path, route):
+    write_minimal_vasp_input_set(tmp_path)
+    (tmp_path / "INCAR").write_text("NELECT=4\n")
+    (tmp_path / "LOCPOT").write_text("alignment")
+    path = tmp_path / "OUTCAR"
+    data = ("Iteration 1( 1)\naborting loop because EDIFF is reached\n"
+            "free energy TOTEN = -5 eV\nGeneral timing and accounting informations\n")
+    path.write_text(data)
+    def run():
+        return route("vasp_task_family_check", tmp_path, task_family="defect")
+    assert "defect_nelect_unverified" in run()["blockers"]
+    path.write_text("NELECT = 4.0\n" + data)
+    assert run()["details"]["defect_total_energy_ev"] == -5
+
+
+def test_soc_axis_comparison_stdio(tmp_path, route):
+    for label, axis, energy in (("z", "0 0 1", -10), ("x", "1 0 0", -9.998)):
+        path = tmp_path / label
+        write_minimal_vasp_input_set(path)
+        (path / "INCAR").write_text(f"LSORBIT=T\nSAXIS={axis}\nNSW=0\nMAGMOM=0 0 1\n")
+        (path / "OUTCAR").write_text(
+            f"LSORBIT = T\nSAXIS = {axis}\nIteration 1( 1)\naborting loop because EDIFF is reached\n"
+            f"free energy TOTEN = {energy} eV\nGeneral timing and accounting informations\n"
+        )
+
+    def compare():
+        return route("vasp_soc_magnetism_check", tmp_path, anisotropy_directories=["z", "x"])
+
+    assert compare()["rows"][1]["relative_mev_per_cell"] == pytest.approx(2)
+    (path / "OUTCAR").write_text((path / "OUTCAR").read_text().replace("1 0 0", "0 0 1"))
+    assert compare()["retry_labels"] == ["x"]
+
+
+def test_charge_interpolation_requires_completed_bracketing_runs(tmp_path, route):
+    def vasp_charge_post_check(args):
+        return route("vasp_charge_post_check", tmp_path, fixed_charge_series=args["fixed_charge_series"])
 
     series = {"vacuum_side": "upper", "reference_energy_ev": 4.5, "target_potential_v": 0.25,
               "points": [{"outcar": str(i), "charge_e": i} for i in (-1, 0, 1)]}
@@ -155,6 +242,17 @@ def test_charge_interpolation_requires_completed_bracketing_runs(tmp_path):
     report = vasp_charge_post_check(args)
     assert report["target"]["estimated_charge_e"] == pytest.approx(0.25)
     assert report["target"]["constant_potential_verified"] is False
+    batch = dict(series, target_potentials_v=[-.25, .5, 1.2], electrode="SHE",
+                 reference_ref="test:absolute-SHE", reference_uncertainty_v=.05,
+                 energy_convention="vacuum_minus_fermi", target_tolerance_v=.1)
+    del batch["target_potential_v"]
+    curve = vasp_charge_post_check(dict(args, fixed_charge_series=batch))
+    assert curve["targets"][0]["estimated_charge_e"] == pytest.approx(-.25)
+    assert curve["targets"][1]["charge_interval_e"] == pytest.approx([.45, .55])
+    assert curve["targets"][2]["status"] == "outside_range"
+    assert curve["constant_potential_verified"] is False
+    batch["energy_convention"] = "grand_potential"
+    assert vasp_charge_post_check(dict(args, fixed_charge_series=batch))["status"] == "error"
     with (tmp_path / "1").open("a") as handle:
         handle.write(" LSOL = T\n EFIELD = 0.1\n")
     assert vasp_charge_post_check(args)["status"] == "BLOCK"

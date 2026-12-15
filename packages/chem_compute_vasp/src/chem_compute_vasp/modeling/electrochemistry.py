@@ -47,6 +47,7 @@ def fixed_charge_work_function_series(
     sources: list[tuple[float, Path, Path | None]], *, vacuum_side: str, reference_ev: float,
     locpot_windows: dict[str, list[float]] | None = None,
     target_potential_v: float | None = None,
+    curve: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Read explicit vacuum levels and fit the charge series used in const_pot.py."""
     import numpy as np
@@ -126,6 +127,47 @@ def fixed_charge_work_function_series(
     residual = np.sum((charges - (slope * potentials + intercept)) ** 2)
     total = np.sum((charges - charges.mean()) ** 2)
     target = {}
+    if curve is not None:
+        if target_potential_v is not None or curve["energy_convention"] != "vacuum_minus_fermi":
+            raise ValueError("choose_batch_only_with_absolute_vacuum_reference")
+        if (curve["electrode"] not in {"SHE", "RHE", "custom"} or not curve["reference_ref"].strip()
+                or reference_ev <= 0):
+            raise ValueError("explicit_absolute_electrode_reference_required")
+        if curve["electrode"] == "RHE" and (
+            not math.isfinite(curve["ph"]) or not 0 < curve["temperature_k"] < math.inf
+        ):
+            raise ValueError("rhe_requires_ph_and_temperature")
+        uncertainty = curve["reference_uncertainty_v"]
+        tolerance = curve["target_tolerance_v"]
+        if not 0 <= uncertainty < math.inf or not 0 < tolerance < math.inf:
+            raise ValueError("invalid_charge_curve_uncertainty_or_tolerance")
+        order = np.argsort(potentials)
+        v, q = potentials[order], charges[order]
+        if np.any(np.diff(v) < 1e-10) or not (np.all(np.diff(q) > 0) or np.all(np.diff(q) < 0)):
+            raise ValueError("target_requires_monotone_charge_potential_series")
+        targets = []
+        for requested in curve["target_potentials_v"]:
+            if not math.isfinite(requested):
+                raise ValueError("finite_target_potential_required")
+            closest = int(np.argmin(abs(v - requested)))
+            deviation = float(v[closest] - requested)
+            item = {"potential_v": requested, "nearest_charge_e": float(q[closest]),
+                    "observed_minus_target_v": deviation, "within_tolerance": abs(deviation) <= tolerance,
+                    "status": "outside_range"}
+            if v[0] <= requested <= v[-1]:
+                lower, upper = requested - uncertainty, requested + uncertainty
+                interval = None
+                if v[0] <= lower and upper <= v[-1]:
+                    interval = sorted(np.interp([lower, upper], v, q).tolist())
+                item.update(status="interpolated" if interval else "uncertainty_outside_range",
+                            estimated_charge_e=float(np.interp(requested, v, q)), charge_interval_e=interval)
+            targets.append(item)
+        target.update(targets=targets, reference={k: curve[k] for k in (
+            "electrode", "reference_ref", "reference_uncertainty_v", "energy_convention",
+            "target_tolerance_v", "ph", "temperature_k") if k in curve},
+            potential_definition="vacuum_minus_fermi_minus_supplied_absolute_electrode_energy",
+            uncertainty_scope="reference_shift_only_no_extrapolation",
+            charge_curve=[rows[i] for i in order])
     if target_potential_v is not None:
         order = np.argsort(potentials)
         ordered = potentials[order]
@@ -142,6 +184,7 @@ def fixed_charge_work_function_series(
         }
     return {
         **target,
+        "constant_potential_verified": False, "evidence_kind": "fixed_charge",
         "status": "review", "method": "const_pot.fixed_charge_work_function_series.v1",
         "vacuum_side": vacuum_side, "reference_energy_ev": reference_ev, "points": rows,
         "observed_settings": series_context, "charge_binding": "caller_supplied",

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import math
+import re
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -24,10 +26,79 @@ from chem_compute_vasp.neb_observation import parse_neb_structure_fingerprint
 from chem_mcp_shared import JsonDict
 
 
+def _axis(value: str) -> tuple[float, ...]:
+    vector = tuple(map(float, value.split()))
+    length = math.hypot(*vector)
+    if len(vector) != 3 or not 0 < length < math.inf:
+        raise ValueError("invalid_saxis")
+    return tuple(x / length for x in vector)
+
+
+def _compare_soc(root: Path, labels: list[str]) -> JsonDict:
+    from chem_compute_vasp.text_output import stream_outcar_summary
+
+    from servers.vasp_output_routes import truthy
+
+    rows = []
+    retry = []
+    settings = None
+    axes = []
+    for label in labels:
+        row = {"label": label}
+        rows.append(row)
+        try:
+            directory = (root / label).resolve()
+            if not directory.is_relative_to(root):
+                raise ValueError("soc_directory_outside_workdir")
+            tags = incar_values((directory / "INCAR").read_text())
+            axis = _axis(tags.pop("SAXIS", ""))
+            if not truthy(tags.get("LSORBIT")) or int(tags.get("NSW", "0")) != 0:
+                raise ValueError("static_soc_required")
+            signature = (tags, *(hashlib.sha256((directory / name).read_bytes()).hexdigest()
+                                 for name in ("POSCAR", "KPOINTS", "POTCAR")))
+            outcar = directory / "OUTCAR"
+            summary = stream_outcar_summary(outcar)
+            row.update(axis=axis, outcar_sha256=summary["source_sha256"])
+            if (not summary["completed"] or summary["truncated"] or summary["error_markers"]
+                    or not summary["electronic_cycles"]["all_cycles_converged"]
+                    or summary["total_energy_ev"] is None):
+                raise ValueError("incomplete_soc_output")
+            actual = {}
+            with outcar.open(errors="replace") as handle:
+                for line in handle:
+                    if re.match(r"\s*vasp\.\d", line):
+                        actual.clear()
+                    if match := re.match(r"\s*(LSORBIT|SAXIS)\s*=\s*(.*)", line):
+                        actual[match[1]] = match[2].split()
+            observed = _axis(" ".join(actual.get("SAXIS", [])[:3]))
+            if not truthy(actual.get("LSORBIT", [""])[0]) or math.dist(axis, observed) > 1e-5:
+                raise ValueError("soc_axis_readback_mismatch")
+            if settings is not None and signature != settings:
+                raise ValueError("soc_inputs_differ_beyond_saxis")
+            if any(math.dist(axis, other) < 1e-5 for other in axes):
+                raise ValueError("duplicate_saxis")
+            settings = signature
+            axes.append(axis)
+            row["toten_ev"] = summary["total_energy_ev"]
+        except (OSError, ValueError, IndexError) as exc:
+            row["blocker"] = str(exc)
+            retry.append(label)
+    if not retry:
+        minimum = min(r["toten_ev"] for r in rows)
+        for row in rows:
+            row["relative_mev_per_cell"] = 1000 * (row["toten_ev"] - minimum)
+    return {"status": "needs_attention" if retry else "review", "rows": rows,
+            "retry_labels": retry, "final_moment_direction_verified": False}
+
+
 def vasp_soc_magnetism_check(arguments: JsonDict) -> JsonDict:
     from servers.vasp_family_checks import vasp_family_result
 
     workdir = Path(arguments["workdir"]).resolve()
+    if labels := arguments.get("anisotropy_directories"):
+        if arguments.get("spin_comparison") or arguments.get("include_site_moments"):
+            return {"status": "BLOCK", "blockers": ["choose_one_magnetic_operation"]}
+        return _compare_soc(workdir, labels)
     if comparison := arguments.get("spin_comparison"):
         return compare_spin_seeds(
             [workdir, *(Path(p).resolve() for p in comparison["other_workdirs"])],
@@ -84,6 +155,7 @@ def vasp_charge_post_check(arguments: JsonDict) -> JsonDict:
                 reference_ev=series["reference_energy_ev"],
                 locpot_windows=series.get("locpot_windows"),
                 target_potential_v=series.get("target_potential_v"),
+                curve=series if "target_potentials_v" in series else None,
             )
         except (ImportError, OSError, ValueError, KeyError) as exc:
             return {
