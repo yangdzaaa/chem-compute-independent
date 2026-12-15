@@ -290,7 +290,12 @@ def vasp_task_family_check(arguments: JsonDict) -> JsonDict:
                      or set(scan["states"]) != set(shared["series_directories"])):
             raise ValueError("charge_scan_requires_matching_defect_formation_series")
         rows, ready, retry = [], [], []
-        for label in shared.pop("series_directories"):
+        from concurrent.futures import ThreadPoolExecutor
+
+        workers = shared.pop("workers", 1)
+        labels = shared.pop("series_directories")
+
+        def evaluate(label):
             try:
                 directory = (base / label).resolve()
                 if not directory.is_relative_to(base) or directory == base or not directory.is_dir():
@@ -304,7 +309,15 @@ def vasp_task_family_check(arguments: JsonDict) -> JsonDict:
                 row = vasp_task_family_check(request)
             except (OSError, KeyError, ValueError, TypeError, IndexError) as exc:
                 row = {"status": "needs_attention", "blockers": [str(exc)]}
-            rows.append({"label": label, **row})
+            return {"label": label, **row}
+
+        if workers > 1:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                rows = list(pool.map(evaluate, labels))
+        else:
+            rows = list(map(evaluate, labels))
+        for row in rows:
+            label = row["label"]
             (ready if row["status"] == "ok" else retry).append(label)
         batch = {"status": "needs_attention" if retry else "ok", "rows": rows, "ready": ready,
                  "retry": retry, "can_promote_to_success": False}
@@ -328,6 +341,7 @@ def vasp_task_family_check(arguments: JsonDict) -> JsonDict:
             Path(arguments["workdir"]).resolve(), arguments["modeling_request"],
             arguments["analysis_parameters"], arguments.get("mode") in {"preflight", "prepare"},
             arguments.get("axis_checks", {}), arguments.get("free_energy"),
+            workers=arguments.get("workers", 1), reuse=arguments.get("reuse_observations", False),
         )
 
     if is_remote_backend(arguments.get("backend")):

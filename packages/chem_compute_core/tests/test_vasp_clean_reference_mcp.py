@@ -75,6 +75,43 @@ def test_excess_surface(tmp_path):
         process.wait()
 
 
+def test_cached_replay(tmp_path):
+    cache = tmp_path / "evidence"
+    cache.mkdir()
+    args = dict(workdir=str(tmp_path), task_family="convergence",
+                analysis_parameters=dict(policy="static-specialized-series.v1", tolerance_ev_per_atom=.1),
+                modeling_request=dict(axis="encut", values=[400,500,600],
+                                      source_structure=snapshot(["Cu"], [[0,0,0]])))
+    def once(**options):
+        process = start_mcp_server("vasp", env_overrides={"CHEM_COMPUTE_EVIDENCE_ROOT":str(cache)})
+        try:
+            initialize_mcp(process)
+            return call_mcp_tool(process, "vasp_task_family_check", dict(args, **options))
+        finally:
+            process.kill()
+            process.wait()
+    for point in once(mode="preflight")["points"]:
+        write_point(tmp_path / point["key"], point, -1)
+    baseline = once()
+    assert baseline["status"] == "ok"
+    for hits in (0,3):
+        result = once(reuse_observations=True, workers=2)
+        assert result.pop("replay")["hits"] == hits
+        assert result == baseline
+    next(cache.rglob("*.json")).write_text("broken")
+    assert once(reuse_observations=True)["replay"]["hits"] == 2
+    args["analysis_parameters"]["tolerance_ev_per_atom"] = .01
+    assert once(reuse_observations=True)["replay"]["hits"] == 0
+    args["analysis_parameters"]["tolerance_ev_per_atom"] = .1
+    path = tmp_path / "point-001/vasprun.xml"
+    path.write_text(path.read_text().replace("-1.0", "-2.0") + "\n")
+    assert once(reuse_observations=True)["replay"]["hits"] == 2
+    path.unlink()
+    failed = once(reuse_observations=True)
+    assert failed["status"] == "needs_attention"
+    assert failed["replay"]["hits"] == 2
+
+
 @pytest.mark.parametrize("count", [0, 1, 2])
 def test_clean_reference_closure(tmp_path, count):
     base = [[0, 0, 0], [.5, .5, .2]]

@@ -338,6 +338,8 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                         },
                         "required": ["min_overlap", "force_limit_ev_ang"],
                     },
+                    "reuse_observations": {"type":"boolean","description":"Cache validated convergence point observations under CHEM_COMPUTE_EVIDENCE_ROOT. Rehash all inputs and outputs on replay."},
+                    "workers": {"type":"integer","minimum":1,"maximum":4,"description":"Bound local series or convergence point parallelism. Defaults to serial."},
                     "compare_static": {
                         "type": "boolean",
                         "description": "Review static series at identical geometry and settings except MAGMOM seeds. Require matching electron counts and method echoes.",

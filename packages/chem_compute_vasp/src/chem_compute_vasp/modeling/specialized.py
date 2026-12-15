@@ -372,9 +372,58 @@ def convergence_report(observations: list[dict[str, Any]], tolerance: float | di
             "scope": "static energy per atom only, no inference for surface or adsorption energies"}
 
 
-def inspect_convergence(root: Path, request: dict[str, Any], parameters: dict[str, Any],
-                        preflight: bool) -> dict[str, Any]:
+def _replay_point(directory, entry, digests, params, cache, stamps):
     import hashlib
+    import json
+    from tempfile import NamedTemporaryFile
+
+    def verify_files():
+        for name, stamp in stamps.items():
+            stat = (directory / name).stat()
+            if (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns) != stamp:
+                raise ValueError("changed_during_point_review:" + name)
+
+    if cache is None:
+        data = read_specialized_observation(str(directory), entry)
+        verify_files()
+        return data, False
+    folder, version = cache
+    identity = json.dumps([version, entry, digests, params], sort_keys=True).encode()
+    key = hashlib.sha256(identity).hexdigest()
+    target = folder / (key + ".json")
+    try:
+        record = json.loads(target.read_bytes())
+        body = record["data"]
+        if hashlib.sha256(key.encode() + body.encode()).hexdigest() == record["digest"]:
+            data = json.loads(body)
+            verify_files()
+            return data, True
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        pass
+    data = read_specialized_observation(str(directory), entry)
+    verify_files()
+    temp = None
+    try:
+        body = json.dumps(data, allow_nan=False)
+        digest = hashlib.sha256(key.encode() + body.encode()).hexdigest()
+        with NamedTemporaryFile(mode="w", dir=folder, delete=False) as stream:
+            temp = Path(stream.name)
+            json.dump(dict(data=body, digest=digest), stream)
+        temp.replace(target)
+    except (OSError, TypeError, ValueError):
+        pass
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
+    return data, False
+
+
+def inspect_convergence(root: Path, request: dict[str, Any], parameters: dict[str, Any],
+                        preflight: bool, *, workers: int = 1, reuse: bool = False) -> dict[str, Any]:
+    import hashlib
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+    from importlib.metadata import version
     from xml.etree.ElementTree import ParseError
 
     try:
@@ -386,35 +435,62 @@ def inspect_convergence(root: Path, request: dict[str, Any], parameters: dict[st
     points = []
     blockers = []
     observations = []
-    for entry in series:
+    cache = None
+    if reuse and not preflight and os.getenv("CHEM_COMPUTE_EVIDENCE_ROOT"):
+        folder = Path(os.environ["CHEM_COMPUTE_EVIDENCE_ROOT"]).resolve() / "vasp-convergence-v1"
+        try:
+            folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if not folder.is_symlink():
+                cache = (folder, (hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+                                  version("pymatgen"), version("ase"), np.__version__))
+        except OSError:
+            cache = None
+
+    def evaluate(entry):
         key = entry["key"]
         point = {"key": key, "value": entry["metadata"]["value"], "role": entry["metadata"]["role"],
                  "structure_sha256": entry["structure"]["content_sha256"]}
-        points.append(point)
         if preflight:
             point["input_bundle_arguments"] = {"poscar_content": entry["poscar"], **point_input(entry)}
-            continue
+            return point, None, False, None
         try:
             directory = root / key
             digests = {}
+            stamps = {}
             for name in ("POSCAR", "CONTCAR", "OUTCAR", "vasprun.xml", "INCAR", "KPOINTS"):
                 path = directory / name
                 if not path.resolve().is_relative_to(root) or not path.is_file() or not path.stat().st_size:
                     raise ValueError("missing_or_invalid:" + name)
                 with path.open("rb") as stream:
+                    stat = os.fstat(stream.fileno())
+                    stamps[name] = stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
                     digests[name] = hashlib.file_digest(stream, "sha256").hexdigest()
-            observed = read_specialized_observation(str(directory), entry)
-            observations.append(observed)
+            observed, hit = _replay_point(directory, entry, digests, parameters, cache, stamps)
             point.update(artifact_sha256=digests, energy_ev=observed["energy_ev"],
                          fixed_settings=observed["fixed_settings"])
+            return point, observed, hit, None
         except (OSError, ValueError, KeyError, TypeError, IndexError, ParseError) as exc:
-            blockers.append(f"{key}:{exc}")
+            return point, None, False, f"{key}:{exc}"
+    if workers > 1 and not preflight:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(evaluate, series))
+    else:
+        results = list(map(evaluate, series))
+    hits = 0
+    for point, observation, hit, error in results:
+        points.append(point)
+        hits += int(hit)
+        if error:
+            blockers.append(error)
+        if observation:
+            observations.append(observation)
     report = {}
     if not blockers and not preflight:
         report = convergence_report(observations, parameters, series)
         if report["status"] != "plateau":
             blockers.append(report["status"])
-    return {"task_family": "convergence", "workdir": str(root), "points": points,
+    replay = {"replay": {"enabled": cache is not None, "hits": hits, "workers": workers}} if reuse else {}
+    return {**replay, "task_family": "convergence", "workdir": str(root), "points": points,
             "details": report, "status": "needs_attention" if blockers else "ok",
             "blockers": blockers, "scientific_qualification_status": "not_evaluated",
             "can_promote_to_success": False}
@@ -422,9 +498,9 @@ def inspect_convergence(root: Path, request: dict[str, Any], parameters: dict[st
 
 def inspect_periodic_workflow(root: Path, request: dict[str, Any], parameters: dict[str, Any],
                               preflight: bool, checks: dict[str, Any],
-                              thermal: dict[str, Any] | None) -> dict[str, Any]:
+                              thermal: dict[str, Any] | None, *, workers: int = 1, reuse: bool = False) -> dict[str, Any]:
     """Replay independent scans without silently combining their settings."""
-    result = inspect_convergence(root, request, parameters, preflight)
+    result = inspect_convergence(root, request, parameters, preflight, workers=workers, reuse=reuse)
     if not checks and thermal is None:
         return result
     missing = [] if result["status"] == "ok" else [request.get("axis", "primary")]
@@ -446,7 +522,7 @@ def inspect_periodic_workflow(root: Path, request: dict[str, Any], parameters: d
             params[key] = spec["tolerance"]
             if "relaxed_clean_references" in params:
                 params["relaxed_clean_references"] = spec["relaxed_clean_references"]
-            scan = inspect_convergence(directory, model, params, preflight)
+            scan = inspect_convergence(directory, model, params, preflight, workers=workers, reuse=reuse)
         except (ValueError, KeyError, TypeError, StopIteration) as exc:
             scan = {"status": "needs_attention", "blockers": [str(exc)]}
         result["axis_checks"][axis] = scan
