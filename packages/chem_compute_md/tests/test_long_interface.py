@@ -175,6 +175,40 @@ def test_window_pairs(series):
         profile(**(data | dict(trajectory_windows=[windows[0], windows[0]])))
 
 
+def test_engine_units(series, tmp_path):
+    import mdtraj as md
+
+    args, write = series
+    path = write("test.xtc", range(8))
+    tr = md.load(path, top=args["topology"])
+    dcd = str(tmp_path / "openmm.dcd")
+    tr.save(dcd)
+    dump = tmp_path / "dump"
+    with dump.open("w") as out:
+        for i, positions in enumerate(tr.xyz):
+            out.write(
+                f"ITEM: TIMESTEP\n{i * 20}\nITEM: NUMBER OF ATOMS\n4\nITEM: BOX BOUNDS pp pp pp\n0 20\n0 20\n0 20\nITEM: ATOMS id element x y z\n"
+            )
+            for j in reversed(range(4)):
+                out.write(
+                    f"{j + 1} {['Au', 'C', 'N', 'O'][j]} "
+                    + " ".join(map(str, 10 * positions[j]))
+                    + "\n"
+                )
+    reference = analyze_segments([path], **args)
+    for source, engine, dt in [
+        (dcd, "openmm", 0.0125),
+        (str(dump), "lammps_real", 12.5),
+        (str(dump), "lammps_metal", 0.0125),
+    ]:
+        obs = analyze_segments(
+            [source], native=dict(engine=engine, dt=dt, first_step=0, step_interval=20), **args
+        )
+        assert obs["time_ps"] == reference["time_ps"]
+        assert obs["mobile_msd_nm2"] == pytest.approx(reference["mobile_msd_nm2"], abs=1e-6)
+        assert obs["C"]["mol_L"] == pytest.approx(reference["C"]["mol_L"])
+
+
 def test_chunks(series):
     args, write = series
     full = write("whole.xtc", range(12))

@@ -108,6 +108,75 @@ def distance_windows(specs, topology, pair, time_range):
     return rows, sources
 
 
+def native_frames(path, topology, spec, discard, stride, seed, options, analyze):
+    import mdtraj as md
+    from ase.io import iread
+
+    engine = spec["engine"]
+    step = spec["step_interval"]
+    first = spec["first_step"]
+    dt = spec["dt"] * (0.001 if engine == "lammps_real" else 1.0)
+    if dt <= 0 or step < 1 or not np.isfinite(dt):
+        raise ValueError("invalid step interval or timestep")
+    top = md.load_topology(topology)
+    if engine == "openmm":
+        if Path(path).suffix.lower() != ".dcd":
+            raise ValueError("OpenMM native input requires a DCD")
+        from MDAnalysis.coordinates.DCD import DCDReader
+
+        x, cells = [], []
+        with DCDReader(str(path)) as reader:
+            for frame in reader:
+                if frame.triclinic_dimensions is None or frame.n_atoms != top.n_atoms:
+                    raise ValueError("periodic DCD with matching topology required")
+                x.append(frame.positions * 0.1)
+                cells.append(frame.triclinic_dimensions * 0.1)
+    elif engine in ("lammps_real", "lammps_metal"):
+        x, cells = [], []
+        with open(path) as stream:
+            for line in stream:
+                if line.startswith("ITEM: ATOMS") and not {"id", "element"}.issubset(
+                    line.split()[2:]
+                ):
+                    raise ValueError("LAMMPS dump requires id and element")
+        for i, frame in enumerate(
+            iread(
+                path, index=":", format="lammps-dump-text", order=True, units=engine.split("_")[1]
+            )
+        ):
+            if frame.info["timestep"] != first + i * step or not frame.pbc.all():
+                raise ValueError("inconsistent LAMMPS steps or missing periodic boundary")
+            if frame.get_chemical_symbols() != [
+                a.name.capitalize()
+                if a.element is None or a.element.symbol == "VS"
+                else a.element.symbol
+                for a in top.atoms
+            ]:
+                raise ValueError("element order does not match topology")
+            x.append(frame.positions * 0.1)
+            cells.append(frame.cell.array * 0.1)
+    else:
+        raise ValueError("unknown engine")
+    time = (first + step * np.arange(len(x))) * dt
+    start = int(np.searchsorted(time, discard))
+    result = analyze(
+        times_ps=time[start:], boxes_nm=cells[start:], xyz_nm=x[start:], stride=stride, **options
+    )
+    for snap in result.get("snapshots", []):
+        i = start + snap["frame"] * stride
+        snap.update(
+            source_frame=i,
+            joined_frame=i,
+            source_path=str(path),
+            topology=str(topology),
+            atom_names=[a.name for a in top.atoms],
+            atom_serials=[a.serial for a in top.atoms],
+            step=first + i * step,
+            seed=seed,
+        )
+    return dict(seed=seed, duplicates_removed=0, declared_time_grid=spec, **result)
+
+
 def aimd_frames(path, spec, discard, stride, seed, options, analyze):
     from ase.io import iread
 
