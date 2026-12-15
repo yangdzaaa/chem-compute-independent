@@ -7,12 +7,17 @@ from pathlib import Path
 from typing import Any
 
 from chem_compute_orca.hess_reader import parse_hess
-from chem_compute_orca.results import _cclib, current_segment, printed_vibrations
+from chem_compute_orca.results import (
+    _cclib,
+    current_segment,
+    printed_electronic,
+    printed_vibrations,
+)
 
-VERSION = "orca.scientific-reader.v1"
+VERSION = "orca.scientific-reader.v4"
 
 
-def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None) -> dict[str, Any]:
+def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, irc_role=None) -> dict[str, Any]:
     text = raw.decode("utf-8", errors="replace")
     if Path(path).suffix.lower() == ".hess":
         return {"data": parse_hess(text), "source": {"segment_index": 0, "format": "hess"}, "parser_version": VERSION}
@@ -27,10 +32,17 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None) 
         segment = text[start:end]
         source = {"segment_index": segment_index, "segment_count": len(boundaries) - 1,
             "start_line": text.count("\n", 0, start) + 1, "end_line": text.count("\n", 0, end)}
+    if irc_role:
+        from .irc import endpoint_record
+
+        return {**endpoint_record(segment, irc_role), "segment": source}
     read = _cclib(segment)
     if read["status"] != "ok":
         raise ValueError("orca_scientific_data_unavailable:" + str(read.get("reason")))
     data = read["data"]
+    if re.search(r"\bQM/?MM\b",segment,re.I):
+        data["energy_scope"] = "qmmm"
+    data["printed_electronic"] = printed_electronic(segment)
     # Printed IR mode identities override no other scientific quantity.
     vibrations = printed_vibrations(segment)
     if vibrations.get("vibfreqs"):

@@ -178,7 +178,16 @@ def screening(data):
         "spearman": None,
         "status": "insufficient_evidence",
         "standard_error": None,
+        "limitations": [],
     }
+    if not complete:
+        result["limitations"].append("partial_references_top_k_unavailable")
+        if not any(not r["kept"] and type(r.get("valid")) is bool for r in rows):
+            result["limitations"].append("kept_only_no_rejected_validation")
+    elif not valid:
+        result["limitations"].append("no_valid_reference")
+    elif len(valid) < k or any(r.get("dft_ev") is None for r in valid):
+        result["limitations"].append("insufficient_dft_top_k_references")
     if "draw" in data:
         plan = data["draw"]
         size = plan["rejected_per_stratum"]
@@ -235,7 +244,8 @@ def screening(data):
                     result["spearman"] = float(spearmanr(x, y).statistic)
     elif not complete and data.get("sampling") == "stratified_srswor":
         totals = []
-        for (kept, _), group in strata.items():
+        result["strata"] = []
+        for (kept, stratum), group in strata.items():
             sample = [r for r in group if type(r.get("valid")) is bool]
             n, N = len(sample), len(group)
             if n == 0 or (
@@ -243,13 +253,25 @@ def screening(data):
                 and (
                     n < 2
                     or any(
-                        not isfinite(r["inclusion_probability"])
+                        r.get("inclusion_probability") is None
+                        or not isfinite(r["inclusion_probability"])
                         or abs(r["inclusion_probability"] - n / N) > 1e-10
                         for r in sample
                     )
                 )
             ):
+                result["limitations"].append("insufficient_stratum_or_invalid_probability")
                 return result
+            result["strata"].append(
+                dict(
+                    kept=kept,
+                    stratum=stratum,
+                    population=N,
+                    sampled=n,
+                    weight=N / n,
+                    estimated_valid=N * sum(r["valid"] for r in sample) / n,
+                )
+            )
             totals.append((int(not kept), N, [int(r["valid"]) for r in sample]))
         denom = sum(N * sum(x) / len(x) for _, N, x in totals)
         if denom:

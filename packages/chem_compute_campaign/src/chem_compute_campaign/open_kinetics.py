@@ -1,0 +1,290 @@
+"""Ideal mass action with fixed reservoirs and amounts per reference site."""
+
+import math
+from typing import Annotated, Literal
+
+import numpy as np
+from ase.formula import Formula
+from pydantic import Field
+from scipy.constants import Boltzmann
+from scipy.integrate import solve_ivp
+
+from .kinetic_handoff import Input, Name, eyring_pair
+
+Positive = Annotated[float, Field(gt=0)]
+Amount = Annotated[float, Field(ge=0)]
+Count = Annotated[int, Field(gt=0, le=128)]
+
+
+class Context(Input):
+    temperature_k: Positive
+    method_profile: Name
+    reference_state: Name
+    unit: Literal["eV"]
+
+
+class Species(Context):
+    formula: str
+    charge: int
+    sites: dict[Name, Count]
+    g_ev: float
+    evidence: Name
+    activity: Amount | None = None
+    pressure_bar: Amount | None = None
+    standard_pressure_bar: Positive | None = None
+
+    def reservoir(self):
+        if self.sites:
+            if any(
+                x is not None
+                for x in (self.activity, self.pressure_bar, self.standard_pressure_bar)
+            ):
+                raise ValueError("surface_activity_must_be_dynamic")
+            return None
+        if (
+            self.activity is not None
+            and self.pressure_bar is None
+            and self.standard_pressure_bar is None
+        ):
+            return self.activity
+        if (
+            self.activity is None
+            and self.pressure_bar is not None
+            and self.standard_pressure_bar is not None
+        ):
+            ratio = self.pressure_bar / self.standard_pressure_bar
+            if math.isfinite(ratio):
+                return ratio
+        raise ValueError("supply_activity_or_pressure_and_standard")
+
+
+class Reaction(Context):
+    reactants: dict[Name, Count] = Field(min_length=1)
+    products: dict[Name, Count] = Field(min_length=1)
+    ts: Name
+    forward_barrier_ev: Amount
+    imaginary_modes: Literal[1]
+    connectivity_evidence: Name
+
+
+class OpenNetwork(Input):
+    model: Literal["open"]
+    pools: dict[Name, Positive] = Field(min_length=1)
+    species: dict[Name, Species] = Field(min_length=1, max_length=128)
+    steps: list[Reaction] = Field(min_length=1, max_length=256)
+    initial: dict[Name, Amount]
+    time_s: Positive
+    residual_tolerance_s_inv: Positive
+
+
+def _compile(net):
+    names = list(net.species)
+    active = list(net.initial)
+    context = net.steps[0].model_dump(include=set(Context.model_fields))
+    external = {}
+    elements = {}
+    for name, s in net.species.items():
+        if s.model_dump(include=set(Context.model_fields)) != context:
+            raise ValueError(f"inconsistent_standard_state:{name}")
+        if not s.sites.keys() <= net.pools.keys():
+            raise ValueError(f"unknown_site_pool:{name}")
+        activity = s.reservoir()
+        if activity is not None:
+            external[name] = activity
+        counts = Formula(s.formula, strict=True).count() if s.formula else {}
+        if (s.formula and (not counts or min(counts.values()) <= 0)) or (
+            not counts and not s.sites and not s.charge
+        ):
+            raise ValueError(f"invalid_formula:{name}")
+        elements[name] = counts
+    if not active or not external or set(active) != set(names) - external.keys():
+        raise ValueError("surface_and_reservoir_partition")
+    if len({s.ts for s in net.steps}) != len(net.steps):
+        raise ValueError("duplicate_transition_state")
+    order = active + list(external)
+    weights = np.array([[net.species[n].sites.get(p, 0) for n in active] for p in net.pools])
+    left = np.array([[s.reactants.get(n, 0) for n in order] for s in net.steps])
+    right = np.array([[s.products.get(n, 0) for n in order] for s in net.steps])
+    nu = right - left
+    rates = []
+    for step, row in zip(net.steps, nu, strict=True):
+        if step.model_dump(include=set(Context.model_fields)) != context:
+            raise ValueError(f"inconsistent_barrier_context:{step.ts}")
+        if (step.reactants.keys() | step.products.keys()) - net.species.keys():
+            raise ValueError(f"undeclared_species:{step.ts}")
+        if not row[: len(active)].any() or (weights @ row[: len(active)]).any():
+            raise ValueError(f"site_balance_failure:{step.ts}")
+        balance = {}
+        for n, v in zip(order, row.tolist(), strict=True):
+            for key, count in {**elements[n], "charge": net.species[n].charge}.items():
+                balance[key] = balance.get(key, 0) + v * count
+        if any(balance.values()):
+            raise ValueError(f"atom_or_charge_balance_failure:{step.ts}")
+        delta = math.fsum(v * net.species[n].g_ev for n, v in zip(order, row.tolist(), strict=True))
+        reverse = step.forward_barrier_ev - delta
+        kf, kr = eyring_pair(Boltzmann * step.temperature_k, step.forward_barrier_ev, reverse)
+        rates.append(
+            {
+                **step.model_dump(),
+                "reaction_ev": delta,
+                "reverse_barrier_ev": reverse,
+                "forward_s_inv": kf,
+                "reverse_s_inv": kr,
+            }
+        )
+    if not nu[:, len(active) :].any():
+        raise ValueError("no_reservoir_exchange")
+    return weights, external, left, right, rates
+
+
+class LocalActivity(Input):
+    model: Literal["ideal_dilute"]
+    standard_mol_L: Positive
+    max_mol_L: Positive
+    applicability: Name
+    reference_state: Name
+    bin_nm: list[float] = Field(min_length=2, max_length=2)
+    markers: dict[Literal["C", "N"], Name] = Field(min_length=2)
+    identity_ref: Name
+    independent_blocks_ref: Name | None = None
+    products: list[Name] = Field(min_length=2)
+
+
+def _profile_transient(data):
+    from .md_profile import Analysis
+
+    md = Analysis.model_validate(data["md_analysis"]).checked()
+    cfg = LocalActivity.model_validate(data["local_activity"])
+    raw = {k: v for k, v in data.items() if k not in {"md_analysis", "local_activity"}}
+    net = OpenNetwork.model_validate(raw)
+    if len(set(cfg.markers.values())) != 2 or len(set(cfg.products)) != len(cfg.products):
+        raise ValueError("duplicate_marker_or_product")
+    r = md.result
+    bins = [i for i in range(len(r.edges_nm) - 1) if r.edges_nm[i : i + 2] == cfg.bin_nm]
+    if len(bins) != 1:
+        raise ValueError("select_one_exact_md_bin_nm")
+    columns = []
+    for label, key in cfg.markers.items():
+        s = net.species[key]
+        if (
+            s.temperature_k != md.temperature_k
+            or s.reference_state != cfg.reference_state
+            or s.sites
+            or any(v is not None for v in (s.activity, s.pressure_bar, s.standard_pressure_bar))
+            or Formula(s.formula, strict=True).count().get(label) != 1
+        ):
+            raise ValueError(f"incompatible_marker_or_standard:{key}")
+        columns.append(np.asarray(getattr(r, label).block_means_mol_L)[:, bins[0]])
+    blocks = np.column_stack(columns)
+    if blocks.max() > cfg.max_mol_L:
+        raise ValueError("outside_declared_dilute_range")
+    if set(cfg.products) & set(cfg.markers.values()) or any(
+        net.species[k].sites for k in cfg.products
+    ):
+        raise ValueError("expected_distinct_external_products")
+
+    def evaluate(mean):
+        request = net.model_dump()
+        for key, c in zip(cfg.markers.values(), mean, strict=True):
+            request["species"][key]["activity"] = float(c) / cfg.standard_mol_L
+        out = open_transient(request)
+        rates = {k: out["reservoir_production_per_site_s"][k] for k in cfg.products}
+        total = sum(rates.values())
+        out["selectivity"] = (
+            {k: v / total for k, v in rates.items()}
+            if total > 0 and min(rates.values()) >= 0
+            else None
+        )
+        return out
+
+    result = evaluate(blocks.mean(axis=0))
+    result.update(
+        md_source=md.provenance(),
+        local_activity=cfg.model_dump(),
+        selectivity_basis="molar_net_production_of_listed_products",
+    )
+    info = {"status": "insufficient_evidence", "blocks": r.blocks}
+    result["uncertainty"] = info
+    if not cfg.independent_blocks_ref or r.blocks < 3 or np.any((blocks > 0).sum(axis=0) < 2):
+        info["reason"] = "need_independence_reference_three_blocks_two_occupied_per_marker"
+        return result
+    estimates = [evaluate((blocks.sum(0) - row) / (r.blocks - 1)) for row in blocks]
+
+    def sem(field):
+        return {
+            k: float(np.std([x[field][k] for x in estimates]) * np.sqrt(r.blocks - 1))
+            for k in cfg.products
+        }
+
+    info.update(
+        status="paired_delete_one_block",
+        production_sem=sem("reservoir_production_per_site_s"),
+        all_residuals_within_tolerance=all(
+            x["residual_within_tolerance"] for x in [result, *estimates]
+        ),
+    )
+    if result["selectivity"] and all(x["selectivity"] for x in estimates):
+        info["selectivity_sem"] = sem("selectivity")
+    return result
+
+
+def open_transient(data):
+    if "md_analysis" in data or "local_activity" in data:
+        return _profile_transient(data)
+    net = OpenNetwork.model_validate(data)
+    weights, external, left, right, rates = _compile(net)
+    x0 = np.array(list(net.initial.values()))
+    capacity = np.array(list(net.pools.values()))
+    if not np.allclose(weights @ x0, capacity, atol=1e-12, rtol=1e-10):
+        raise ValueError("initial_site_balance_failure")
+    kf = np.array([r["forward_s_inv"] for r in rates])
+    kr = np.array([r["reverse_s_inv"] for r in rates])
+    stoich = (right - left).T
+    surface = stoich[: len(x0)]
+    fixed = np.array(list(external.values()))
+
+    def flux(x):
+        activities = np.concatenate((x, fixed))
+        return kf * np.prod(activities**left, axis=1) - kr * np.prod(activities**right, axis=1)
+
+    with np.errstate(over="raise", invalid="raise"):
+        solution = solve_ivp(
+            lambda t, x: surface @ flux(x),
+            (0, net.time_s),
+            x0,
+            method="BDF",
+            rtol=1e-10,
+            atol=1e-13,
+        )
+        if not solution.success:
+            raise ValueError(f"integration_failed:{solution.message}")
+        if not np.isfinite(solution.y).all() or solution.y.min() < -1e-11:
+            raise ValueError("nonphysical_surface_amount")
+        if not np.allclose(weights @ solution.y, capacity[:, None], atol=1e-11, rtol=1e-8):
+            raise ValueError("integrated_site_balance_failure")
+        x = np.maximum(solution.y[:, -1], 0.0)
+        net_flux = flux(x)
+        change = stoich @ net_flux
+    if not np.isfinite(change).all():
+        raise ValueError("nonfinite_flux")
+    residual = float(max(abs(change[: len(x)])))
+    for rate, value in zip(rates, net_flux.tolist(), strict=True):
+        rate["net_flux_per_site_s"] = value
+    return {
+        "type": "open_mass_action",
+        "normalization": "per_reference_site",
+        "solver": "SciPy BDF",
+        "time_s": net.time_s,
+        "initial": net.initial,
+        "coverage": dict(zip(net.initial, x.tolist(), strict=True)),
+        "pool_totals": dict(zip(net.pools, (weights @ x).tolist(), strict=True)),
+        "reservoir_activities": external,
+        "reservoir_production_per_site_s": dict(
+            zip(external, change[len(x) :].tolist(), strict=True)
+        ),
+        "rates": rates,
+        "species": {n: s.model_dump() for n, s in net.species.items()},
+        "residual_s_inv": residual,
+        "residual_tolerance_s_inv": net.residual_tolerance_s_inv,
+        "residual_within_tolerance": residual <= net.residual_tolerance_s_inv,
+    }

@@ -1,0 +1,156 @@
+import shutil
+import subprocess
+
+import pytest
+from chem_compute_md.daily_runtime import md_system_preflight
+
+
+def check(**extras):
+    return md_system_preflight(
+        dict(
+            system_asset_ref="cell",
+            topology_ref="system.top",
+            coordinate_ref="input.gro",
+            force_field_ref="ff",
+            backend_profile_ref="gmx",
+            box_ref="box",
+            parameters=extras,
+        )
+    )
+
+
+@pytest.mark.skipif(not shutil.which("packmol"), reason="Packmol unavailable")
+def test_native_packmol(tmp_path, monkeypatch):
+    spec = dict(
+        box_nm=[2, 2, 2],
+        seed=34,
+        tolerance_angstrom=2,
+        components=[dict(name="AR", count=3, charge_e=0)],
+    )
+    (tmp_path / "AR.pdb").write_text(
+        "HETATM    1 AR   ARG A   1       0.000   0.000   0.000  1.00  0.00          AR\nEND\n"
+    )
+    deck = tmp_path / "packmol.inp"
+    deck.write_text(check(packmol=spec)["packing"]["input"])
+    with deck.open() as source:
+        subprocess.run(["packmol"], stdin=source, cwd=tmp_path, timeout=15, check=True)
+    assert (tmp_path / "packed.pdb").read_text().count("HETATM") == 3
+    mm = pytest.importorskip("openmm")
+    md = pytest.importorskip("mdtraj")
+    import numpy as np
+    from chem_compute_md.interface import analyze_segments
+    from openmm import app, unit
+
+    monkeypatch.chdir(tmp_path)
+    packed = md.load("packed.pdb")
+    packed.unitcell_lengths = np.array([spec["box_nm"]])
+    packed.unitcell_angles = np.full((1, 3), 90)
+    packed.save("input.gro")
+    (tmp_path / "system.top").write_text(
+        ARGON_TOP.split("[ molecules ]")[0].replace("ARG 1\n[ atoms ]", "AR 1\n[ atoms ]")
+        + check(packmol=spec)["packing"]["molecules"]
+    )
+    result = check(openmm_check=True)
+    assert result["status"] == "PASS", result.get("solution_diagnostic")
+    gro = app.GromacsGroFile("input.gro")
+    top = app.GromacsTopFile("system.top", periodicBoxVectors=gro.getPeriodicBoxVectors())
+    system = top.createSystem(
+        nonbondedMethod=app.CutoffPeriodic, nonbondedCutoff=0.8 * unit.nanometer
+    )
+    barostat = mm.MonteCarloBarostat(1, 300, 0)
+    barostat.setRandomNumberSeed(34)
+    system.addForce(barostat)
+    integrator = mm.LangevinMiddleIntegrator(300, 1, 0.001)
+    integrator.setRandomNumberSeed(34)
+    sim = app.Simulation(
+        top.topology, system, integrator, mm.Platform.getPlatformByName("Reference")
+    )
+    sim.context.setPositions(gro.positions)
+    sim.minimizeEnergy(maxIterations=100)
+    sim.context.setVelocitiesToTemperature(300, 34)
+    sim.step(10)
+    barostat.setFrequency(2)
+    sim.context.reinitialize(preserveState=True)
+    sim.step(10)
+    assert sim.currentStep == 20
+    barostat.setFrequency(0)
+    sim.context.reinitialize(preserveState=True)
+    sim.saveCheckpoint("production.chk")
+    sim.step(2)
+    sim.loadCheckpoint("production.chk")
+    assert sim.currentStep == 20
+    xyz = []
+    times = []
+    cells = []
+    for _ in range(6):
+        sim.step(2)
+        state = sim.context.getState(positions=True, energy=True)
+        assert np.isfinite(state.getPotentialEnergy().value_in_unit(unit.kilojoule_per_mole))
+        xyz.append(state.getPositions(asNumpy=True).value_in_unit(unit.nanometer))
+        times.append(state.getTime().value_in_unit(unit.picosecond))
+        cells.append(state.getPeriodicBoxVectors(asNumpy=True).value_in_unit(unit.nanometer))
+    trajectory = md.Trajectory(np.array(xyz), packed.topology, time=times)
+    trajectory.unitcell_vectors = np.array(cells)
+    trajectory.save("production.xtc")
+    # Three Ar tracers exercise the indexing and unit conversions only.
+    stats = analyze_segments(
+        ["production.xtc"],
+        "input.gro",
+        0,
+        1,
+        surface=[0],
+        carbon=[1],
+        nitrogen=[2],
+        edges_nm=[-0.9, 0, 0.9],
+        block_frames=2,
+        max_lag_frames=2,
+    )
+    assert stats["frames"] == 6 and stats["lag_ps"][-1] == pytest.approx(0.01)
+
+
+def test_packing():
+    spec = dict(
+        box_nm=[2, 2, 3],
+        seed=34,
+        tolerance_angstrom=2,
+        components=[
+            dict(name="SOL", count=220, charge_e=0),
+            dict(name="NA", count=1, charge_e=1),
+            dict(name="CL", count=1, charge_e=-1),
+        ],
+    )
+    plan = check(packmol=spec)["packing"]
+    assert "inside box 1 1 1 19 19 29" in plan["input"]
+    assert "SOL 220" in plan["molecules"]
+    spec["components"].pop()
+    assert check(packmol=spec)["status"] == "BLOCK"
+
+
+ARGON_TOP = """[ defaults ]
+1 2 yes 0.5 0.5
+[ atomtypes ]
+AR 18 39.95 0.0 A 0.34 0.99
+[ moleculetype ]
+ARG 1
+[ atoms ]
+1 AR 1 ARG AR 1 0 39.95
+[ system ]
+test
+[ molecules ]
+ARG 2
+"""
+
+
+def test_forcefield(tmp_path, monkeypatch):
+    pytest.importorskip("openmm")
+    monkeypatch.chdir(tmp_path)
+    top = tmp_path / "system.top"
+    top.write_text(ARGON_TOP)
+    (tmp_path / "input.gro").write_text(
+        "test\n2\n    1ARG     AR    1   0.100   0.100   0.100\n    2ARG     AR    2   0.800   0.800   0.800\n 2 2 2\n"
+    )
+    result = check(openmm_check=True)
+    assert result["openmm"]["particles"] == 2
+    assert result["openmm"]["net_charge_e"] == 0
+    top.write_text(top.read_text().replace("ARG 2", "ARG 1"))
+    assert check(openmm_check=True)["status"] == "BLOCK"

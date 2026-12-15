@@ -11,10 +11,10 @@ from chem_compute_core.molecular_analysis import scientific_json
 
 from chem_compute_gaussian.toolkit import parse_gaussian_text
 
-VERSION = "gaussian.scientific-reader.v1"
+VERSION = "gaussian.scientific-reader.v2"
 
 
-def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None) -> dict[str, Any]:
+def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, irc_role=None) -> dict[str, Any]:
     text = raw.decode("utf-8", errors="replace")
     if Path(path).suffix.lower() in {".fchk", ".fch"}:
         parser, segment, source = FChk, text, {"segment_index": 0, "format": "fchk"}
@@ -32,10 +32,20 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None) 
             raise ValueError("gaussian_segment_index_out_of_range")
         end = starts[selected + 1] if selected + 1 < len(starts) else len(lines)
         segment = "".join(lines[starts[selected]:end])
-        source = {**parse_gaussian_text(segment)["log_scope"], "segment_index": selected,
+        parsed = parse_gaussian_text(segment)
+        source = {**parsed["log_scope"], "segment_index": selected,
             "segment_count": len(starts), "start_line": starts[selected] + 1, "end_line": end}
         parser = Gaussian
+    if irc_role:
+        from .irc import endpoint_record
+
+        return {**endpoint_record(segment, irc_role), "segment": source}
     data = parser(io.StringIO(segment), loglevel=logging.CRITICAL).parse()
     if data is None:
         raise ValueError("gaussian_scientific_data_unavailable")
-    return {"data": scientific_json(data.getattributes(tolists=True)), "source": source, "parser_version": VERSION}
+    values = scientific_json(data.getattributes(tolists=True))
+    if parser is Gaussian:
+        family = parsed["family_evidence"]
+        if family.get("counterpoise_detected") or "oniom_gridpoints" in family:
+            values["energy_scope"] = "fragment_or_layer"
+    return {"data": values, "source": source, "parser_version": VERSION}

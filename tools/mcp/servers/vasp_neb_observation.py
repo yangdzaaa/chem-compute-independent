@@ -726,13 +726,15 @@ def prepare_neb_ts_frequency(
 
 
 def _neb_harmonic_barriers(result: JsonDict, settings: JsonDict) -> JsonDict:
+    if result.get("qualification_ceiling") != "internal_review_candidate":
+        raise ValueError("neb_barrier_review_required_before_harmonic_correction")
     if result["forward_barrier_ev"] is None or result["reverse_barrier_ev"] is None:
         raise ValueError("electronic_neb_barriers_required")
     paths = {
         state: Path(settings[f"{state}_outcar"]).resolve()
         for state in ("initial", "transition", "final")
     }
-    if len(set(paths.values())) != len(paths):
+    if len({(path.stat().st_dev, path.stat().st_ino) for path in paths.values()}) != len(paths):
         raise ValueError("distinct_state_frequency_outcars_required")
     states = {
         state: outcar_harmonic_thermochemistry(
@@ -763,6 +765,11 @@ def _neb_harmonic_barriers(result: JsonDict, settings: JsonDict) -> JsonDict:
         "status": "review",
         "temperature_k": settings["temperature_k"],
         "state_frequency_binding": "caller_supplied",
+        "transition_image_id": result.get("transition_image_id"),
+        "reaction_harmonic_free_energy_ev": (
+            barriers["forward"]["harmonic_free_energy_barrier_ev"]
+            - barriers["reverse"]["harmonic_free_energy_barrier_ev"]
+        ),
         "states": states,
         **barriers,
     }

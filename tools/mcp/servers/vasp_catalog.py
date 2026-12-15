@@ -321,7 +321,7 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="vasp_task_family_check",
-            description="Run task-family-specific VASP preflight/acceptance checks for NEB, DOS/band, phonon, AIMD, SOC, charge post, defect, hybrid, elastic/EOS, or restart tasks.",
+            description="VASP preflight or acceptance evidence including cell_relax, ci_neb, dimer, frequency, ts_frequency, aimd, dft_u, hse, optics, wannier90, gw, bse and interfaces. Frequency acceptance requires expected_frequency_modes. Supply temperature_k for harmonic corrections.",
             input_schema=object_schema(
                 {
                     "backend": {"type": "string"},
@@ -329,6 +329,16 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                     "workdir": {"type": "string"},
                     "task_family": {"type": "string"},
                     "mode": {"type": "string"},
+                    "expected_frequency_modes": {"type": "integer", "minimum": 1},
+                    "temperature_k": {"type": "number", "exclusiveMinimum": 0},
+                    "modeling_request": {
+                        "type": "object",
+                        "description": "For task_family=convergence, supply source_structure, increasing values and axis encut, kpoints, vacuum, layers (repeat unit without vacuum, add vacuum_angstrom), or supercell. Preflight previews bundles. Acceptance reads point-000 onward under workdir.",
+                    },
+                    "analysis_parameters": {
+                        "type": "object",
+                        "description": "Use policy=static-specialized-series.v1 and tolerance_ev_per_atom. For a surface observable replace that tolerance and supply reference_structure and reference_kpoints. surface_energy requires bulk reference, surface_faces=symmetric or asymmetric_average and tolerance_ev_per_angstrom2. adsorption_energy requires molecular reference, adsorbate_indices_1based and tolerance_ev_per_adsorbate. Clean slab uses frozen coordinates.",
+                    },
                     "remote_root": {"type": "string"},
                     "remote_fixture_mode": {"type": "string"},
                     "remote_max_file_bytes": {"type": "integer"},
@@ -618,6 +628,10 @@ def family_gate_tools(_handlers) -> list[ToolSpec]:
                         "properties": {
                             "vacuum_side": {"type": "string", "enum": ["upper", "lower", "mean"]},
                             "reference_energy_ev": {"type": "number"},
+                            "target_potential_v": {
+                                "type": "number",
+                                "description": "Interpolate a trial charge only within the observed monotone potential range.",
+                            },
                             "locpot_windows": {
                                 "type": "object",
                                 "additionalProperties": False,

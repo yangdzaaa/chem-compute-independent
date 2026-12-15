@@ -5,7 +5,25 @@ import hashlib
 import importlib
 
 import pytest
-from chem_compute_core.multiwfn_backend import run
+from chem_compute_core.multiwfn_backend import capabilities, run
+
+
+def test_discovery_does_not_execute_unconfigured_candidate(tmp_path, monkeypatch):
+    import os
+
+    name = "Multiwfn.exe" if os.name == "nt" else "Multiwfn"
+    binary = tmp_path / name
+    binary.write_bytes(b"never execute")
+    binary.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.delenv("CHEM_COMPUTE_MULTIWFN_EXECUTABLE", raising=False)
+    assert capabilities()["path_candidate"]
+    assert run({},workspace=tmp_path)["blockers"] == ["multiwfn_executable_not_configured"]
+    assert capabilities(name)["execution_available"]
+    assert run({},workspace=tmp_path,executable=str(tmp_path/"missing"))["blockers"] == ["multiwfn_executable_missing"]
+    if os.name!="nt":
+        binary.chmod(0o600)
+        assert capabilities(str(binary))["configuration_error"]=="multiwfn_executable_not_executable"
 
 
 def test_windows_backend_request_source_resources_and_native_artifact_replay(tmp_path, monkeypatch):
@@ -13,6 +31,7 @@ def test_windows_backend_request_source_resources_and_native_artifact_replay(tmp
 
     executable = tmp_path / "Multiwfn.exe"
     executable.write_bytes(b"protocol fixture; never executed")
+    executable.chmod(0o700)
     (tmp_path / "settings.ini").write_text("nthreads= 2\n")
     source = tmp_path / "source.fchk"
     source.write_text("owned immutable source")
@@ -46,6 +65,7 @@ def test_windows_backend_request_source_resources_and_native_artifact_replay(tmp
 def test_all_native_family_adapters_close_sessions_and_bind_context(tmp_path, monkeypatch, family, module, class_name, operation):
     executable = tmp_path / "Multiwfn.exe"
     executable.write_bytes(b"not executed")
+    executable.chmod(0o700)
     source = tmp_path / "source.molden"
     source.write_text("immutable protocol fixture")
     digest = hashlib.sha256(source.read_bytes()).hexdigest()

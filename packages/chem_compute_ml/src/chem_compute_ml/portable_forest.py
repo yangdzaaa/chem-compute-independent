@@ -1,0 +1,146 @@
+"""Data-only forest snapshots. No pickle, dynamic classes or native tree restoration."""
+
+import platform
+from typing import Literal
+
+from pydantic import Field
+
+from chem_compute_ml.grouped_regression import Candidate, Column, _Record
+from chem_compute_ml.matrix_regression import DescriptorMatrix, digest, unpack
+
+
+class PredictGrouped(_Record):
+    operation: Literal["predict_grouped_v1"]
+    artifact: dict
+    expected_sha256: str = Field(pattern="^[0-9a-f]{64}$")
+    feature_matrix: DescriptorMatrix | None = None
+    features: list[Column] | None = None
+    candidates: list[Candidate] | None = None
+
+
+def versions():
+    import numpy
+    import sklearn
+
+    return dict(
+        python=platform.python_version(), numpy=numpy.__version__, sklearn=sklearn.__version__
+    )
+
+
+def export(model, result, batch, spec):
+    trees = []
+    for estimator in model.estimators_:
+        tree = estimator.tree_
+        trees.append(
+            [
+                [int(left), int(right), int(f), float(t), float(v)]
+                for left, right, f, t, v in zip(
+                    tree.children_left,
+                    tree.children_right,
+                    tree.feature,
+                    tree.threshold,
+                    tree.value[:, 0, 0],
+                    strict=True,
+                )
+            ]
+        )
+    artifact = dict(
+        format="grouped_rf_json_v1",
+        versions=versions(),
+        preprocessing="ordered_float32",
+        features=result["request"]["features"],
+        target=result["request"]["target"],
+        matrix_spec=spec,
+        request_sha256=result["request_sha256"],
+        trees=trees,
+    )
+    result.update(
+        artifact=artifact,
+        artifact_sha256=digest(artifact),
+        export_check=[
+            dict(sample_id=r.sample_id, prediction=float(v))
+            for r, v in zip(batch.rows, model.predict([r.values for r in batch.rows]), strict=True)
+        ],
+    )
+
+
+def predict(raw):
+    import numpy as np
+
+    request = PredictGrouped.model_validate(raw)
+    artifact = request.artifact
+    if digest(artifact) != request.expected_sha256:
+        raise ValueError("artifact_digest_mismatch")
+    if (
+        artifact.get("format") != "grouped_rf_json_v1"
+        or artifact.get("preprocessing") != "ordered_float32"
+    ):
+        raise ValueError("unknown_forest_format")
+    if artifact.get("versions") != versions():
+        raise ValueError("dependency_version_mismatch")
+    if request.feature_matrix is not None:
+        if request.features is not None or request.candidates is not None:
+            raise ValueError("ambiguous_prediction_input")
+        matrix = request.feature_matrix
+        features, spec = unpack(matrix)
+        ids, values = matrix.samples, matrix.values
+    else:
+        if not request.features or not request.candidates:
+            raise ValueError("missing_prediction_inputs")
+        features = [f.model_dump() for f in request.features]
+        spec = None
+        ids = [c.sample_id for c in request.candidates]
+        values = [c.values for c in request.candidates]
+    if artifact["features"] != features or artifact["matrix_spec"] != spec:
+        raise ValueError("preprocessing_mismatch")
+    x = np.asarray(values, dtype=np.float32)
+    if (
+        x.shape != (len(ids), len(features))
+        or not np.isfinite(x).all()
+        or len(set(ids)) != len(ids)
+    ):
+        raise ValueError("invalid_candidate_matrix")
+    trees = artifact["trees"]
+    if not isinstance(trees, list) or not 1 <= len(trees) <= 256:
+        raise ValueError("invalid_forest_size")
+    sums = np.zeros(len(ids))
+    for tree in trees:
+        if not isinstance(tree, list) or not tree:
+            raise ValueError("invalid_tree")
+        pending = {0}
+        for i, node in enumerate(tree):
+            if not isinstance(node, list) or len(node) != 5 or i not in pending:
+                raise ValueError("invalid_node")
+            left, right, f, t, v = node
+            if (
+                any(type(a) is not int for a in (left, right, f))
+                or type(t) is not float
+                or type(v) is not float
+            ):
+                raise ValueError("invalid_node_types")
+            if left == right == -1 and f == -2:
+                continue
+            if (
+                not (i < left < right < len(tree) and 0 <= f < len(features))
+                or left in pending
+                or right in pending
+            ):
+                raise ValueError("invalid_tree_edges")
+            pending.update((left, right))
+        for j, row in enumerate(x):
+            i = 0
+            while tree[i][0] != -1:
+                left, right, f, t, _ = tree[i]
+                i = left if float(row[f]) <= t else right
+            sums[j] += tree[i][4]
+    if not np.isfinite(sums).all():
+        raise ValueError("nonfinite_prediction")
+    return dict(
+        target=Column.model_validate(artifact["target"]).model_dump(),
+        artifact_sha256=request.expected_sha256,
+        origin_authenticated=False,
+        predictions=[
+            dict(sample_id=k, prediction=float(v))
+            for k, v in zip(ids, sums / len(trees), strict=True)
+        ],
+    )

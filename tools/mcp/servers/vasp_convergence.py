@@ -8,6 +8,7 @@ from chem_compute_vasp.daily_inputs import int_or_none as int_or_none
 from chem_compute_vasp.daily_inputs import positive_int as positive_int
 from chem_compute_vasp.diagnostic_trends import summarize_output_trends
 from chem_compute_vasp.text_output import (
+    ionic_stop_check,
     parse_poscar_summary,
     parse_runbook_summary,
     parse_vasp_stderr,
@@ -352,6 +353,17 @@ def classify_vasp_convergence(
             "reason": "OUTCAR was sampled; full evidence is required for qualification.",
         }
     if ionic_marker and completed and not outcar_summary.get("nelm_reached"):
+        ediffg = float_or_none(incar.get("EDIFFG"))
+        if not is_static and not is_frequency and ediffg is not None:
+            check = ionic_stop_check(ediffg, outcar_summary.get("ionic_stop", {}), outcar_summary)
+            return {
+                "status": "not_converged" if check["blockers"] else "converged",
+                "mode": "ionic_and_electronic",
+                "criterion": "EDIFFG",
+                "thresholds": {"EDIFF": ediff, "EDIFFG": ediffg},
+                "evidence": check,
+                "reason": ", ".join(check["blockers"]) or "Final ionic criterion satisfied.",
+            }
         return {
             "status": "converged",
             "mode": "ionic_and_electronic",

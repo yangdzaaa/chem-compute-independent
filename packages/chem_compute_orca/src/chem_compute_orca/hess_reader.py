@@ -44,6 +44,12 @@ def parse_hess(text: str) -> dict[str, Any]:
         "atomcoords": [[[float(value) * Bohr for value in row[2:5]] for row in rows]],
         "source_lines": {key: lines[0][0] for key, lines in sections.items() if lines},
         "displacement_convention": "cartesian", "normal_termination": None}
+    for section, key in (("$charge", "charge"), ("$multiplicity", "mult")):
+        if sections.get(section):
+            value = float(sections[section][0][1])
+            if not value.is_integer() or (key == "mult" and value < 1):
+                raise ValueError("hess_invalid_" + key)
+            result[key] = int(value)
     frequencies = sections.get("$vibrational_frequencies", [])
     if frequencies:
         if int(frequencies[0][1]) != dim or len(frequencies) != dim + 1:
@@ -79,8 +85,7 @@ def parse_hess(text: str) -> dict[str, Any]:
         if not seen.all() or not np.isfinite(matrix).all():
             raise ValueError("hess_mode_matrix_truncated_or_nonfinite")
         result["vibdisps"] = matrix.T.reshape(dim, count, 3).tolist()
-    for key, target in (("$charge", "charge"), ("$multiplicity", "mult"),
-        ("$actual_temperature", "temperature"), ("$act_energy", "electronic_energy_hartree")):
+    for key, target in (("$actual_temperature", "temperature"), ("$act_energy", "electronic_energy_hartree")):
         if key in sections and len(sections[key]) == 1:
             result[target] = float(sections[key][0][1])
     for section, target in (("$ir_spectrum", "vibirs"), ("$raman_spectrum", "vibramans")):
@@ -99,6 +104,8 @@ def parse_hess(text: str) -> dict[str, Any]:
             raise ValueError("hess_spectrum_frequency_pairing_mismatch")
         # ORCA six-column IR: frequency, T², km/mol, Tx, Ty, Tz.
         column = 2 if section == "$ir_spectrum" and all(len(row) == 6 for row in table) else 1
+        if any(not np.isfinite(row[column]) or row[column] < 0 for row in table):
+            raise ValueError("hess_invalid_spectrum_intensity")
         if section == "$ir_spectrum" and column == 1:
             result["ir_transition_dipole_squared"] = [row[1] for row in table]
         else:

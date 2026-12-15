@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from itertools import combinations
 
 from chem_compute_core.runtime_support import JsonDict
@@ -36,6 +37,21 @@ def _invalid_ranking_option(arguments: JsonDict) -> str | None:
 def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
     if issue := _invalid_ranking_option(arguments):
         return {"status": "blocked", "blockers": [issue], "comparison_groups": []}
+    audits = {}
+    try:
+        if "screens" in arguments:
+            from chem_compute_ml.dft_validation import screening
+
+            audits["screens"] = [screening(s) for s in arguments["screens"]]
+        if "calibration" in arguments:
+            from chem_compute_ml.split_calibration import calibrate
+
+            audits["calibration"] = calibrate(arguments["calibration"])
+    except (KeyError, ValueError, TypeError, OverflowError, AttributeError) as exc:
+        return {"status": "blocked", "blockers": [str(exc)[:500]], "can_promote_to_success": False}
+    limited = any(s["status"] == "insufficient_evidence" for s in audits.get("screens", [])) or any(
+        m["status"] != "empirical" for m in audits.get("calibration", {}).get("models", [])
+    )
     tie_tolerance = arguments.get("tie_tolerance_ev", 1e-6)
     top_k = arguments.get("top_k", 5)
     rows = [dict(row) for row in arguments.get("result_rows") or []]
@@ -67,6 +83,23 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
                 }
             )
             continue
+        if "supported_elements" in row:
+            elements = row["supported_elements"]
+            species = (row.get("geometry") or {}).get("species")
+            if (
+                not isinstance(elements, list)
+                or not species
+                or any(s not in elements for s in species)
+            ):
+                issues.append(
+                    dict(
+                        comparison_group=group,
+                        candidate_id=candidate,
+                        model=model,
+                        reason="unsupported_elements" if species else "unknown_species",
+                    )
+                )
+                continue
         result_key = (group, candidate, model)
         if result_key in conflicted_results:
             continue
@@ -88,6 +121,8 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
             continue
         candidate_rows = grouped.setdefault(group, {}).setdefault(candidate, {})
         if model in candidate_rows:
+            if "dft_rows" in arguments:
+                issues.append(dict(comparison_group=group, reason="duplicate_prediction"))
             if not math.isclose(
                 float(candidate_rows[model]["energy_ev"]), float(energy), abs_tol=1e-12
             ):
@@ -233,11 +268,31 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
                 "candidates": candidate_summaries,
             }
         )
+    if "dft_rows" in arguments:
+        references = {}
+        for ref in arguments["dft_rows"]:
+            key = str(ref.get("comparison_group", ""))
+            references.setdefault(key, []).append(ref)
+        for key in references.keys() - grouped.keys():
+            issues.append(dict(comparison_group=key, reason="unmatched_dft_group"))
+        for comparison in comparisons:
+            group = comparison["comparison_group"]
+            try:
+                if any(i["comparison_group"] == group for i in issues):
+                    raise ValueError("invalid_model_rows")
+                comparison["dft_check"] = _check_reference(
+                    comparison, grouped[group], references.get(group, []), tie_tolerance
+                )
+            except (ValueError, TypeError, OverflowError) as exc:
+                issues.append(dict(comparison_group=group, reason=str(exc)))
+                comparison["dft_check"] = dict(status="not_evaluated", reason=str(exc))
+    standalone = bool(audits) and not rows and "dft_rows" not in arguments
     return {
+        **audits,
         "status": "ok"
-        if comparisons and not unassigned_rows and not issues
+        if (standalone or comparisons) and not unassigned_rows and not issues and not limited
         else "partial"
-        if comparisons or any(d["force_comparison"] == "raw" for d in diagnostics)
+        if audits or comparisons or any(d["force_comparison"] == "raw" for d in diagnostics)
         else "blocked",
         "comparison_group_count": len(comparisons),
         "comparisons": comparisons,
@@ -251,6 +306,94 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
         "evidence_boundary": EVIDENCE_BOUNDARY,
         "can_promote_to_success": False,
     }
+
+
+def _check_reference(comparison, candidates, rows, tolerance):
+    import numpy as np
+
+    refs = {str(row.get("candidate_id", "")): row for row in rows}
+    if len(refs) != len(rows) or refs.keys() != candidates.keys():
+        raise ValueError("dft_candidate_coverage_mismatch")
+    settings = rows[0].get("settings_hash")
+    energies = {}
+    for key, ref in refs.items():
+        energy = ref.get("energy_ev")
+        if (
+            ref.get("converged") is not True
+            or ref.get("status") not in ("ok", "executed")
+            or not isinstance(settings, str)
+            or not settings.strip()
+            or ref.get("settings_hash") != settings
+            or type(energy) not in (float, int)
+            or not math.isfinite(energy)
+        ):
+            raise ValueError("invalid_dft_energy_convergence_or_settings")
+        energies[key] = energy
+    minimum = min(energies.values())
+    relative = {k: v - minimum for k, v in energies.items()}
+    ranks = _tie_aware_ranks(relative, tolerance)
+    best = {k for k, r in ranks.items() if r["rank_min"] <= comparison["top_k"]}
+    models = {}
+    predictions = comparison["model_comparisons"]
+    for model, data in predictions.items():
+        if data["missing_candidates"]:
+            raise ValueError("incomplete_model_coverage")
+        errors = []
+        squared = []
+        covered = []
+        for key, ref in refs.items():
+            source = candidates[key][model]["source"]
+            species = source.get("geometry", {}).get("species")
+            if (
+                not candidates[key][model]["weight_ref"]
+                or not isinstance(species, list)
+                or not species
+            ):
+                raise ValueError("missing_model_reference_or_species")
+            for field in ("geometry_sha256", "constraints_sha256"):
+                if (
+                    not re.fullmatch("[0-9a-fA-F]{64}", ref.get(field, ""))
+                    or source.get(field) != ref[field]
+                ):
+                    raise ValueError("unmatched_" + field)
+            errors.append(abs(data["ranking"][key]["relative_energy_ev"] - relative[key]))
+            if all(frame.get("forces_ev_per_angstrom") is not None for frame in (source, ref)):
+                vectors = []
+                for frame in (source, ref):
+                    a = np.asarray(frame["forces_ev_per_angstrom"], dtype=float)
+                    if (
+                        frame.get("force_basis") != "raw"
+                        or a.shape != (len(species), 3)
+                        or not np.isfinite(a).all()
+                    ):
+                        raise ValueError("invalid_raw_force_vectors")
+                    vectors.append(a)
+                squared.extend(np.sum((vectors[0] - vectors[1]) ** 2, axis=1))
+                covered.append(key)
+        kept = set(data["top_k_candidate_ids_including_boundary_ties"])
+        models[model] = dict(
+            relative_mae_ev=sum(errors) / len(errors),
+            top_k_recall=len(best & kept) / len(best),
+            missed_dft_top_k=sorted(best - kept),
+            force_candidate_ids=sorted(covered),
+            force_vector_rmse_ev_per_angstrom=math.sqrt(sum(squared) / len(squared))
+            if squared
+            else None,
+        )
+    return dict(
+        status="compared",
+        settings_hash=settings,
+        models=models,
+        dft_relative_ev=relative,
+        dft_top_k=sorted(best),
+        independence_verified=False,
+        relative_energy_span_ev={
+            k: float(np.ptp([v["ranking"][k]["relative_energy_ev"] for v in predictions.values()]))
+            for k in refs
+        }
+        if len(models) > 1
+        else None,
+    )
 
 
 def _spearman(results):

@@ -11,6 +11,49 @@
 `tables` 返回已有的原子属性、偶极、NMR/耦合张量、激发态、收敛与热化学。
 缺失字段保持缺失，模式不从 Hessian 重算，HESS 不证明作业收敛。
 
+在 `visualization_molecular_analysis` 选择 `operation="tables"`，传入导入所得的
+`document`。返回的 `electronic_energies_ev` 保留 SCF、MP 和 CC 各自的序列，扫描
+数组在 `scan`。下列选项放在 `parameters` 内。
+
+- `shielding_references_ppm={"H":31.0,"C":185.0}` 按元素计算参比屏蔽减样品
+  各向同性屏蔽。数字仅演示参数格式，须与计算方法、溶剂和参比物匹配。
+- `qh_cutoff_cm1=100, rrho_confirmed=true` 对全正频率极小值采用熵项截频。
+  先确认原始 G 来自未修正 RRHO，避免对 ORCA 已修正的熵重复处理。
+  仅替换低频振动熵，焓和零点能不变，结果单列在 `thermochemistry.quasi_harmonic`。
+- `exchange` 是相对热力学循环对象。当前文档为目标初态，另传三个完整文档
+  `final`、`reference_initial`、`reference_final` 和 `reference_label`、
+  `reference_value`、`solvent`、`standard_state`。程序检查温度、元素和电荷变化，
+  使用四份原始 G，按目标反应减参比反应计算 ΔΔG。溶剂、标准态及方法一致性由调用者核对。
+  `kind="pka"` 两组均按解离方向，`protons=-1`，参比值为 pKa。
+  `kind="reduction"` 用正整数 `electrons` 表示得到的电子数，参比值为 V。
+  `kind="pcet"` 还要求正整数 `protons`、`reference_ph` 和 `ph`，
+  每升高一个 pH 单位，电位降低 (质子数/电子数) RT ln(10)/F。
+
+ORCA 项目解析按输入核对 OptTS 优化收敛，联合频率任务要求一个虚频，反应模式及
+IRC 端点仍需复核。单坐标等距松弛扫描逐点检查编号、优化和能量，其他网格保留为未核验。
+NMR 和 TDDFT 分别检查屏蔽张量和激发能数量，缺失时查看 cclib 读取状态。
+
+`trajectory` 的 `parameters` 可传 `contact_groups=[[0,1],[2,3]]` 和
+`contact_cutoff_angstrom=3.5`，逐帧输出两组间阈值内的原子对及距离。几何接触
+只能用于筛选。ORCA 原文提供的自旋期望值和带打印阈值的 Mayer 键级见
+`tables.printed_electronic`。导出单个候选构型时使用 `export_data`、
+`format="xyz"` 和 `parameters={"frame_index":1}`（从 0 编号），可供 ORCA
+`xyzfile` 读取。省略帧号时导出所有帧。
+
+`irc_endpoints` 用同一引擎的两份单向路径输出与两份独立的优化频率输出核对端点。
+传入 `engine`，并在 `parameters` 内提供以下字段。
+
+- `sources` 按 `forward`、`reverse`、`reactant`、`product` 分别提供项目相对
+  `path`、从公共原子序号到该输出行号的零基排列 `atom_map` 和可选 `segment_index`。
+- `atomnos`、`charge`、`multiplicity` 指定公共原子序数序列和电子态。
+  `expected_bonds` 的 `reactant` 和 `product` 分别列出全部成键原子对。
+- `bond_scale` 乘以 ASE 共价半径之和作为连通阈值。`max_rmsd_angstrom` 限制
+  两路起点之间及末帧与相应极小值之间刚体对齐后的 RMSD。
+
+仅接受可定位单向点号、末帧和完成标记的输出。相同元素标记的同构图不作区分，
+构象异构和立体异构需另行复核。`result.status=matched` 仅表示上述检查通过。
+核查映射、模式及势能面后再用于机理解释。单份路径门检保留点号诊断，无法单独验收端点。
+
 | 操作 | 语义 |
 |---|---|
 | orbitals | 分 restricted/alpha/beta 能级、占据和 HOMO/LUMO；轨道能隙不作光学带隙 |
@@ -63,7 +106,9 @@ Molden/FCHK，再通过项目文件服务保存；未配置不会尝试猜测程
 `native_operation`、parameters 与 source_descriptor 遵循上游相应 session 的数值请求。
 输入/伴随文件使用项目相对路径，后端在本次独占快照目录执行，产物再通过文件服务写回项目。
 参数、源内容、可执行文件和 settings 均进入身份。未配置时明确返回
-`multiwfn_executable_not_configured`。
+`multiwfn_executable_not_configured`。可用 `capabilities.multiwfn.path_candidate`
+查看 PATH 命中的候选入口。只有显式配置的路径或命令名用于执行。配置失效时分别返回
+`multiwfn_executable_missing` 或 `multiwfn_executable_not_executable`。
 
 17 个上游数值模块的固定来源、hash 和修改范围在 `chem_compute_core/_ester/SOURCE.json`，
 许可随包保留；这是非官方接入。协议替身证明封装和产物交接，不是原生科学数值验收。

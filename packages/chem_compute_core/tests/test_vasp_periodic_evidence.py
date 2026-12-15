@@ -1,0 +1,128 @@
+import pytest
+from _mcp_test_helpers import import_vasp_server, write_minimal_vasp_input_set
+
+
+def check(root, family, **options):
+    return import_vasp_server().vasp_task_family_check(
+        {"workdir": str(root), "task_family": family, **options}
+    )
+
+
+@pytest.mark.parametrize(("family", "tags"), [
+    ("cell_relax", "ISIF=3; IBRION=2; NSW=50"),
+    ("dimer", "IBRION=44; NSW=40"),
+    ("dft_u", "LDAU=T; LDAUL=2; LDAUU=4; LDAUJ=0"),
+    ("hse", "LHFCALC=T; HFSCREEN=0.2"),
+    ("implicit_solvent", "LSOL=T"),
+    ("constant_potential", "LSOL=T; EFERMI_REF=-4.6"),
+    ("electric_field", "IDIPOL=3; EFIELD=-0.1"),
+    ("optics", "LOPTICS=T"),
+    ("wannier90", "LWANNIER90=T"),
+    ("gw", "ALGO=GW0"),
+    ("bse", "ALGO=BSE"),
+])
+def test_method_requires_inputs_and_outputs(tmp_path, family, tags):
+    write_minimal_vasp_input_set(tmp_path)
+    assert check(tmp_path, family, mode="preflight")["blockers"]
+    (tmp_path / "INCAR").write_text("ENCUT=400\nEDIFF=1E-5\n" + tags + "\n")
+    assert not check(tmp_path, family, mode="preflight")["blockers"]
+    assert "method_outcar_missing" in check(tmp_path, family)["blockers"]
+
+
+def test_ts_handoff(tmp_path):
+    write_minimal_vasp_input_set(tmp_path)
+    (tmp_path / "INCAR").write_text("ENCUT=400\nEDIFF=1E-5\nIBRION=5\nNSW=1\n")
+    (tmp_path / "OUTCAR").write_text(
+        "Iteration 1( 1)\naborting loop because EDIFF is reached\n"
+        "1 f/i= 2 THz 66.7 cm-1 8.3 meV\n2 f = 3 THz 100 cm-1 12.4 meV\n"
+        "General timing and accounting informations for this job:\n"
+    )
+    options = dict(expected_frequency_modes=2, temperature_k=300)
+    result = check(tmp_path, "ts_frequency", **options)
+    assert not result["blockers"]
+    assert result["details"]["thermochemistry"]["excluded_imaginary_mode_indices"] == [1]
+    assert "unexpected_imaginary_mode_count" in check(tmp_path, "frequency", **options)["blockers"]
+    assert check(tmp_path, "ts_frequency", expected_frequency_modes=1)["blockers"]
+    out = tmp_path / "OUTCAR"
+    out.write_text(out.read_text().replace("EDIFF is reached", "unknown reason"))
+    assert "electronic_cycles_unverified" in check(tmp_path, "ts_frequency", **options)["blockers"]
+
+
+@pytest.mark.parametrize("family", ["soc_magnetism", "phonon", "hybrid", "defect", "elastic_eos", "aimd"])
+def test_empty_artifacts_do_not_prove_execution(tmp_path, family):
+    write_minimal_vasp_input_set(tmp_path)
+    for name in ("OUTCAR", "vasprun.xml", "OSZICAR"):
+        (tmp_path / name).touch()
+    assert "execution_evidence_incomplete" in check(tmp_path, family)["blockers"]
+
+
+def test_explicit_water_candidate(tmp_path):
+    write_minimal_vasp_input_set(tmp_path)
+    assert "no_water_geometry_candidates" in check(tmp_path, "explicit_water", mode="preflight")["blockers"]
+    poscar = tmp_path / "POSCAR"
+    poscar.write_text(poscar.read_text().replace("H\n1\n", "O H\n1 2\n") + "\n0.96 0 0\n0 0.96 0\n")
+    water = check(tmp_path, "explicit_water", mode="preflight")
+    assert water["details"]["water_candidate_oxygen_indices_1based"] == [1]
+
+
+def test_ci_neb_and_aimd(tmp_path):
+    write_minimal_vasp_input_set(tmp_path)
+    (tmp_path / "INCAR").write_text("IMAGES=2\nIBRION=3\nPOTIM=-1\nNSW=-5\n")
+    for name in ("00", "01", "02"):
+        write_minimal_vasp_input_set(tmp_path / name)
+    blockers = check(tmp_path, "ci_neb")["blockers"]
+    assert {"ci_neb_requires_lclimb", "neb_image_count_or_sequence_mismatch",
+            "neb_image_incomplete_or_unconverged:01"}.issubset(blockers)
+    assert {"aimd_requires_ibrion_zero", "aimd_requires_positive_potim",
+            "aimd_requires_positive_nsw"}.issubset(check(tmp_path, "aimd")["blockers"])
+
+
+def test_barrier_requires_three_complete_frequency_runs(tmp_path):
+    from chem_compute_vasp.modeling.electrochemistry import ElectrochemicalCorrection
+
+    server = import_vasp_server()
+    settings = {"temperature_k": 300, "expected_mode_count": 2}
+    result = {"forward_barrier_ev": 0.7, "reverse_barrier_ev": 0.3,
+              "qualification_ceiling": "internal_review_candidate"}
+    for state in ("initial", "transition", "final"):
+        path = tmp_path / state
+        settings[state + "_outcar"] = str(path)
+        mode = "f/i" if state == "transition" else "f"
+        path.write_text(
+            "Iteration 1( 1)\naborting loop because EDIFF is reached\n"
+            f"1 {mode} = 2 THz 66.7 cm-1 8.3 meV\n2 f = 3 THz 100 cm-1 12.4 meV\n"
+            "General timing and accounting informations\n"
+        )
+    barriers = server._neb_harmonic_barriers(result, settings)
+    assert barriers["forward"]["zero_point_corrected_barrier_ev"] == pytest.approx(0.7 - 0.0083 / 2)
+    (tmp_path / "final").write_text(path.read_text().split("General timing")[0])
+    with pytest.raises(ValueError, match="incomplete"):
+        server._neb_harmonic_barriers(result, settings)
+    state = barriers["states"]["initial"]
+    term = ElectrochemicalCorrection.model_validate(state["correction_term"])
+    assert term.energy_ev == state["frequency_correction_ev"]
+    assert state["outcar_sha256"] in term.evidence_ref
+
+
+def test_charge_interpolation_requires_completed_bracketing_runs(tmp_path):
+    import_vasp_server()
+    from servers.vasp_charge_post import vasp_charge_post_check
+
+    series = {"vacuum_side": "upper", "reference_energy_ev": 4.5, "target_potential_v": 0.25,
+              "points": [{"outcar": str(i), "charge_e": i} for i in (-1, 0, 1)]}
+    args = {"workdir": str(tmp_path), "fixed_charge_series": series}
+    for i in (-1, 0, 1):
+        (tmp_path / str(i)).write_text(
+            "Iteration 1( 1)\naborting loop because EDIFF is reached\nE-fermi : 0.0\n"
+            f"vacuum level on the upper side and lower side of the slab : {4.5 + i} 4.5\n"
+            "General timing and accounting informations\n"
+        )
+    report = vasp_charge_post_check(args)
+    assert report["target"]["estimated_charge_e"] == pytest.approx(0.25)
+    assert report["target"]["constant_potential_verified"] is False
+    series["target_potential_v"] = 2
+    assert vasp_charge_post_check(args)["status"] == "BLOCK"
+    series["target_potential_v"] = 0
+    path = tmp_path / "1"
+    path.write_text(path.read_text().split("General timing")[0])
+    assert vasp_charge_post_check(args)["status"] == "BLOCK"

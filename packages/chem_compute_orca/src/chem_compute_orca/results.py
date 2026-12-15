@@ -20,7 +20,7 @@ from chem_compute_core.molecular_spectroscopy import build_infrared_spectrum
 
 from chem_compute_orca.inputs import NUMBER
 
-PARSER_CONTRACT = "orca.native-output.v3"
+PARSER_CONTRACT = "orca.native-output.v4"
 
 
 def current_segment(text: str) -> tuple[str, dict[str, Any]]:
@@ -38,6 +38,26 @@ def current_segment(text: str) -> tuple[str, dict[str, Any]]:
         "selection": "last_job_only",
         "segment_sha256": hashlib.sha256(text[start:].encode()).hexdigest(),
     }
+
+
+def printed_electronic(text: str) -> dict[str, Any]:
+    """Last printed spin expectation and thresholded Mayer pairs, zero-based."""
+    spin = re.findall(rf"(?im)^\s*Expectation value of <S\*\*2>\s*[:=]\s*({NUMBER})", text)
+    headings = list(re.finditer(r"(?im)^\s*Mayer bond orders[^\n]*", text))
+    result = {}
+    if spin:
+        result["s2"] = float(spin[-1])
+    if headings:
+        rows = []
+        for line in text[headings[-1].end() :].strip().splitlines():
+            pairs = re.findall(
+                rf"B\(\s*(\d+)-[A-Za-z]+\s*,\s*(\d+)-[A-Za-z]+\s*\)\s*:\s*({NUMBER})", line
+            )
+            if not pairs:
+                break
+            rows.extend({"atoms": [int(a), int(b)], "order": float(value)} for a, b, value in pairs)
+        result["mayer"] = {"heading": headings[-1][0].strip(), "pairs": rows}
+    return result
 
 
 def printed_vibrations(text: str) -> dict[str, Any]:
@@ -139,6 +159,8 @@ def _cclib(text: str) -> dict[str, Any]:
         "charge",
         "mult",
         "scfenergies",
+        "ccenergies",
+        "mpenergies",
         "optdone",
         "geovalues",
         "geotargets",
@@ -172,6 +194,7 @@ def _cclib(text: str) -> dict[str, Any]:
         "scftargets",
         "optstatus",
         "scanparm",
+        "scannames",
         "scanenergies",
         "scancoords",
         "enthalpy",
@@ -194,6 +217,8 @@ def _cclib(text: str) -> dict[str, Any]:
         "units": {
             "atomcoords": "angstrom",
             "scfenergies": "eV",
+            "ccenergies": "eV",
+            "mpenergies": "eV",
             "vibfreqs": "cm^-1",
             "moenergies": "eV",
             "etenergies": "cm^-1",
@@ -215,6 +240,18 @@ def parse_output(path: Path, *, use_cclib: bool = True, raw: bytes | None = None
     versions = re.findall(r"\bProgram Version\s+(\S+)", text[: len(text) - len(segment)] + segment)
     energy = re.findall(rf"^\s*FINAL SINGLE POINT ENERGY\s+({NUMBER})\s*$", segment, re.M)
     vibrations = printed_vibrations(segment)
+    steps = list(re.finditer(r"RELAXED SURFACE SCAN STEP\s+(\d+)\b", segment))
+    scan_points = []
+    for i, step in enumerate(steps):
+        block = segment[step.end() : steps[i + 1].start() if i + 1 < len(steps) else None]
+        energies = re.findall(rf"^\s*FINAL SINGLE POINT ENERGY\s+({NUMBER})\s*$", block, re.M)
+        scan_points.append(
+            {
+                "point": int(step[1]),
+                "converged": "THE OPTIMIZATION HAS CONVERGED" in block,
+                "energy_hartree": float(energies[-1]) if energies else None,
+            }
+        )
     enrichment = _cclib(segment) if use_cclib else {"status": "not_requested"}
     after = path.stat()
     unchanged = (before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) == (
@@ -249,8 +286,12 @@ def parse_output(path: Path, *, use_cclib: bool = True, raw: bytes | None = None
         "normal_termination": normal,
         "error_markers": errors,
         "optimization_converged": bool(re.search(r"THE OPTIMIZATION HAS CONVERGED", segment)),
+        "scan_points": scan_points,
+        "irc_converged": bool(re.search(r"(?im)^\s*\**\s*IRC (?:HAS )?CONVERGED\b", segment)),
         "last_scf_energy_hartree": float(energy[-1]) if energy else None,
+        "energy_scope": "qmmm" if re.search(r"\bQM/?MM\b",segment,re.I) else "molecular",
         "vibrations": vibrations,
+        "printed_electronic": printed_electronic(segment),
         "ir_spectrum": spectrum,
         "cclib": enrichment,
         "warnings": [] if enrichment["status"] == "ok" else ["cclib_enrichment_unavailable"],
@@ -269,18 +310,62 @@ def assess_output(parsed: dict[str, Any], expected: dict[str, Any]) -> dict[str,
         blockers.append("orca_final_energy_missing")
     if expected.get("optimization_requested") and not parsed["optimization_converged"]:
         blockers.append("orca_optimization_not_converged")
+    data = parsed.get("cclib", {}).get("data", {})
+    if expected.get("nmr_requested") and not data.get("nmrtensors"):
+        blockers.append("orca_nmr_shielding_missing")
+    if expected.get("excited_states_requested"):
+        energies = data.get("etenergies", [])
+        if len(energies) < (expected.get("requested_roots") or 1):
+            blockers.append("orca_excited_states_incomplete")
+        if any(not math.isfinite(e) or e <= 0 for e in energies):
+            blockers.append("orca_excitation_energy_invalid")
+    if expected.get("irc_requested") and not parsed.get("irc_converged"):
+        blockers.append("orca_irc_convergence_unverified")
+    elif expected.get("irc_requested"):
+        blockers.append("irc_endpoint_identity_requires_irc_endpoints")
+    if expected.get("scan_requested"):
+        points = parsed.get("scan_points", [])
+        if (
+            len(points) < 2
+            or len(points) != expected.get("scan_point_count")
+            or any(
+                p["point"] != i or not p["converged"] or p["energy_hartree"] is None
+                for i, p in enumerate(points, 1)
+            )
+        ):
+            blockers.append("orca_scan_point_convergence_unverified")
+    ts = expected.get("transition_state_requested")
+    spin = {}
+    if expected.get("multiplicity"):
+        target = (expected["multiplicity"] ** 2 - 1) / 4
+        observed = parsed.get("printed_electronic", {}).get("s2")
+        spin = {
+            "expected_s2": target,
+            "observed_s2": observed,
+            "deviation": observed - target if observed is not None else None,
+        }
     if expected.get("frequency_requested"):
         frequencies = parsed["vibrations"]["vibfreqs"]
         if not frequencies:
             blockers.append("orca_vibrational_frequencies_missing")
-        if any(value < 0 for value in frequencies):
+        if ts and sum(value < 0 for value in frequencies) != 1:
+            blockers.append("orca_ts_requires_one_imaginary_frequency")
+        if not ts and any(value < 0 for value in frequencies):
             blockers.append("orca_imaginary_frequencies_for_minimum")
-        if parsed["ir_spectrum"]["status"] != "available":
+        if not ts and parsed["ir_spectrum"]["status"] != "available":
             blockers.append("orca_paired_ir_intensities_missing")
     return {
         "status": "pass" if not blockers else "blocked",
         "blockers": blockers,
-        "scope": "termination_energy_and_requested_minimum_opt_freq",
+        "scope": "termination_energy_and_requested_output_evidence",
+        "spin_diagnostics": spin,
+        "follow_up": (
+            ["verify_imaginary_mode_and_irc_endpoints"]
+            if expected.get("frequency_requested")
+            else ["run_frequency_at_ts_geometry"]
+        )
+        if ts
+        else [],
         "method_species_binding": "not_assessed",
         "scientifically_qualified": False,
     }
@@ -306,19 +391,21 @@ def input_binding(
         result["reason"] = "orca_input_binding_geometry_or_reader_unavailable"
         return result
     keywords = metadata.get("keywords")
-    if keywords is None or any(
-        key not in data for key in ("charge", "mult", "atomnos", "atomcoords")
-    ):
-        result["reason"] = "orca_printed_input_binding_fields_missing"
-        return result
     blockers = []
-    if sorted(str(word).casefold() for word in keywords) != sorted(
+    if keywords is not None and sorted(str(word).casefold() for word in keywords) != sorted(
         expected["keywords"].casefold().split()
     ):
         blockers.append("orca_printed_keywords_input_mismatch")
     for key, printed in (("charge", "charge"), ("multiplicity", "mult")):
-        if data[printed] != expected[key]:
+        if printed in data and data[printed] != expected[key]:
             blockers.append("orca_printed_" + key + "_input_mismatch")
+    if not data.get("atomnos") or not data.get("atomcoords"):
+        return {
+            **result,
+            "status": "blocked" if blockers else "unavailable",
+            "blockers": blockers,
+            "reason": "orca_printed_input_binding_fields_missing",
+        }
     symbols = [chemical_symbols[number] for number in data["atomnos"]]
     positions = data["atomcoords"][0] if data["atomcoords"] else []
     if symbols != geometry["symbols"]:
@@ -332,4 +419,10 @@ def input_binding(
         for left, right in zip(positions, geometry["positions"], strict=True)
     ):
         blockers.append("orca_initial_coordinates_input_mismatch")
-    return {**result, "status": "blocked" if blockers else "verified", "blockers": blockers}
+    if keywords is None or "charge" not in data or "mult" not in data:
+        result["reason"] = "orca_printed_input_binding_fields_missing"
+    return {
+        **result,
+        "status": "blocked" if blockers else "unavailable" if "reason" in result else "verified",
+        "blockers": blockers,
+    }

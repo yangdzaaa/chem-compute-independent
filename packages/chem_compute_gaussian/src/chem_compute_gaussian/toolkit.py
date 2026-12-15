@@ -616,7 +616,7 @@ try:
         # Only explicit full-array requests need MO coefficients, displacements,
         # and every optimization frame in the subprocess JSON transport.
         compact = sys.argv[5] == "compact"
-        names = ("vibfreqs", "vibirs", "homos", "atomnos", "atomcoords",
+        names = ("charge", "mult", "vibfreqs", "vibirs", "homos", "atomnos", "atomcoords",
                  "scfenergies", "moenergies") if compact else data.getattributes()
         counts = {}
         for name in names:
@@ -696,7 +696,7 @@ def summarize_cclib_data(data: JsonDict) -> JsonDict:
     summary["vibrations"] = {
         name: data[name] for name in ("vibfreqs", "vibirs") if name in data
     }
-    for name in ("geometry_xyz", "geometry_diagnostic"):
+    for name in ("charge", "mult", "geometry_xyz", "geometry_diagnostic"):
         if name in data:
             summary[name] = data[name]
     if data.get("scfenergies"):
@@ -742,6 +742,8 @@ def gate_gaussian_result(gate_kind: str, arguments: JsonDict) -> JsonDict:
     if gate_kind not in GATE_EXPECTATIONS:
         blockers.append("unknown_gate_kind")
     blockers.extend(family_blockers(gate_kind, parsed, arguments))
+    if gate_kind == "irc" and not blockers:
+        blockers.append("irc_endpoint_identity_requires_irc_endpoints")
     if parsed.get("error_termination"):
         blockers.append("gaussian_error_termination")
     if parsed.get("truncated"):

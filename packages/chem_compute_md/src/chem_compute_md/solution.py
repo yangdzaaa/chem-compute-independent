@@ -1,0 +1,103 @@
+"""Dry packing plan and explicit local topology cross-check."""
+
+import math
+import re
+
+
+def packing(spec, coordinate):
+    box = spec["box_nm"]
+    tol = spec["tolerance_angstrom"]
+    seed = spec["seed"]
+    if (
+        len(box) != 3
+        or not math.isfinite(tol)
+        or tol <= 0
+        or any(not math.isfinite(d) or d * 10 <= tol for d in box)
+    ):
+        raise ValueError("invalid box or contact tolerance")
+    if (
+        type(seed) is not int
+        or seed <= 0
+        or not spec["components"]
+        or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*\.gro", coordinate)
+    ):
+        raise ValueError("require positive seed, components and GRO basename")
+    bounds = " ".join(f"{v:g}" for v in [tol / 2] * 3 + [10 * d - tol / 2 for d in box])
+    lines = [f"tolerance {tol:g}", f"seed {seed}", "filetype pdb", "output packed.pdb"]
+    names = set()
+    molecules = ["[ molecules ]"]
+    charge = 0
+    molarity = {}
+    for row in spec["components"]:
+        name, count, q = row["name"], row["count"], row["charge_e"]
+        if (
+            name in names
+            or not re.fullmatch("[A-Za-z0-9_+-]+", name)
+            or name.lower() == "packed"
+            or type(count) is not int
+            or count <= 0
+            or not math.isfinite(q)
+        ):
+            raise ValueError("invalid component name, count or charge")
+        names.add(name)
+        lines.extend(
+            [
+                f"structure {name}.pdb",
+                f"  number {count}",
+                f"  inside box {bounds}",
+                "end structure",
+            ]
+        )
+        molecules.append(f"{name} {count}")
+        charge += q * count
+        molarity[name] = count / math.prod(box) / 0.602214076
+    if abs(charge) > 1e-6:
+        raise ValueError(f"non-neutral mixture: {charge:g} e")
+    return dict(
+        input="\n".join(lines) + "\n",
+        command="packmol < packmol.inp",
+        molecules="\n".join(molecules) + "\n",
+        nominal_mol_L=molarity,
+        conversion_argv=[
+            "gmx",
+            "editconf",
+            "-f",
+            "packed.pdb",
+            "-o",
+            coordinate,
+            "-box",
+            *map(str, box),
+        ],
+        execution_performed=False,
+    )
+
+
+def topology_check(coordinate, topology):
+    from openmm import NonbondedForce, unit
+    from openmm.app import GromacsGroFile, GromacsTopFile
+
+    gro = GromacsGroFile(coordinate)
+    vectors = gro.getPeriodicBoxVectors()
+    if vectors is None or any(
+        v[i].value_in_unit(unit.nanometer) <= 0 for i, v in enumerate(vectors)
+    ):
+        raise ValueError("missing positive periodic cell")
+    top = GromacsTopFile(topology, periodicBoxVectors=vectors)
+    if [a.name for a in top.topology.atoms()] != gro.atomNames:
+        raise ValueError("coordinate and topology atom count or names differ")
+    system = top.createSystem(rigidWater=False)
+    forces = [f for f in system.getForces() if isinstance(f, NonbondedForce)]
+    if len(forces) != 1 or system.getNumParticles() != len(gro.positions):
+        raise ValueError("unsupported nonbonded model or particle count mismatch")
+    charge = sum(
+        forces[0].getParticleParameters(i)[0].value_in_unit(unit.elementary_charge)
+        for i in range(system.getNumParticles())
+    )
+    if not math.isfinite(charge) or abs(charge) > 1e-4:
+        raise ValueError(f"check net charge {charge} e")
+    return dict(
+        particles=system.getNumParticles(),
+        net_charge_e=charge,
+        forces=[type(f).__name__ for f in system.getForces()],
+        energy_evaluated=False,
+    )

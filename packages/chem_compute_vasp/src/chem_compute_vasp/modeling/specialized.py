@@ -23,10 +23,267 @@ from chem_compute_vasp.modeling.structures import LocalStructureSnapshot
 SPECIALIZED_POLICY = "static-specialized-series.v1"
 
 
+def _positive(value: Any) -> bool:
+    return type(value) in (int, float) and np.isfinite(value) and value > 0
+
+
+def _convergence_series(request: dict[str, Any], parameters: dict[str, Any]) -> list[dict[str, Any]]:
+    from math import prod
+
+    from chem_compute_vasp.modeling.adapters import snapshot_from_ase
+
+    axis, values = request["axis"], request["values"]
+    if axis not in ("encut", "kpoints", "vacuum", "layers", "supercell"):
+        raise ValueError("unsupported_convergence_axis")
+    allowed = {"request_id", "source_structure", "axis", "values"}
+    if axis == "layers":
+        allowed.add("vacuum_angstrom")
+        if not _positive(request.get("vacuum_angstrom")):
+            raise ValueError("layers_require_fixed_vacuum_angstrom")
+    observable = parameters.get("observable")
+    required = {"policy"}
+    tolerance_key = "tolerance_ev_per_atom"
+    if observable in ("surface_energy", "adsorption_energy"):
+        required.update({"observable", "reference_structure", "reference_kpoints"})
+        mesh = parameters.get("reference_kpoints")
+        if not isinstance(mesh, list) or len(mesh) != 3 or not all(type(n) is int and n > 0 for n in mesh):
+            raise ValueError("explicit_reference_mesh_required")
+        if axis == "supercell" and isinstance(values, list) and any(
+            not isinstance(v, list) or len(v) != 3 or v[2] != 1 for v in values
+        ):
+            raise ValueError("surface_supercell_requires_in_plane_repeats")
+        if observable == "surface_energy":
+            required.add("surface_faces")
+            if parameters.get("surface_faces") not in ("symmetric", "asymmetric_average"):
+                raise ValueError("surface_faces_require_symmetric_or_asymmetric_average")
+            tolerance_key = "tolerance_ev_per_angstrom2"
+        else:
+            if axis == "layers":
+                raise ValueError("cannot_repeat_adsorbate_inside_slab")
+            required.add("adsorbate_indices_1based")
+            tolerance_key = "tolerance_ev_per_adsorbate"
+    if set(request) - allowed or set(parameters) != required | {tolerance_key}:
+        raise ValueError("unexpected_convergence_inputs")
+    if not _positive(parameters[tolerance_key]):
+        raise ValueError("positive_energy_tolerance_required")
+    if not isinstance(values, list) or not 3 <= len(values) <= 32:
+        raise ValueError("convergence_requires_3_to_32_points")
+    source = LocalStructureSnapshot.model_validate(request["source_structure"])
+    if not all(source.pbc) or not source.species:
+        raise ValueError("periodic_source_required")
+    if observable:
+        reference = LocalStructureSnapshot.model_validate(parameters["reference_structure"])
+        if not all(reference.pbc) or not reference.species:
+            raise ValueError("periodic_reference_cell_required")
+        indices = parameters.get("adsorbate_indices_1based", [])
+        if observable == "adsorption_energy" and (
+            not isinstance(indices, list) or not indices or len(indices) >= len(source.species)
+            or any(type(n) is not int or not 1 <= n <= len(source.species) for n in indices)
+            or len(set(indices)) != len(indices)
+        ):
+            raise ValueError("invalid_adsorbate_indices")
+    series = []
+    previous = None
+    for index, value in enumerate(values):
+        if axis in ("kpoints", "supercell"):
+            if not isinstance(value, list) or len(value) != 3 or any(type(n) is not int or n < 1 for n in value):
+                raise ValueError("positive_integer_triplet_required")
+            point = value
+        else:
+            if not _positive(value) or (axis == "layers" and type(value) is not int):
+                raise ValueError("invalid_convergence_value")
+            point = [value]
+        if previous is not None and (point == previous or any(a < b for a, b in zip(point, previous, strict=True))):
+            raise ValueError("convergence_values_must_increase")
+        previous = point
+        key = f"point-{index:03d}"
+        snapshot = source
+        if axis in ("vacuum", "layers", "supercell") or observable:
+            atoms = snapshot_to_ase(source)
+            if observable:
+                atoms.set_tags([int(i + 1 in indices) for i in range(len(atoms))])
+            repeat = value if axis == "supercell" else (1, 1, value if axis == "layers" else 1)
+            if prod(repeat) * len(atoms) > 10000:
+                raise ValueError("convergence_structure_too_large")
+            atoms = atoms.repeat(repeat)
+            if axis in ("layers", "vacuum"):
+                gap = value if axis == "vacuum" else request["vacuum_angstrom"]
+                atoms.center(vacuum=gap / 2, axis=2)
+            atoms = atoms[sorted(range(len(atoms)), key=lambda i: source.species.index(atoms[i].symbol))]
+            snapshot = snapshot_from_ase(atoms, structure_id=key)
+        meta = {"role": "scan", "axis": axis, "value": value}
+        if observable:
+            area = float(np.linalg.norm(np.cross(*atoms.cell.array[:2])))
+            if not np.isfinite(area) or area <= 0:
+                raise ValueError("invalid_surface_area")
+            counted = atoms if observable == "surface_energy" else atoms[atoms.get_tags() == 1]
+            coefficient = len(counted) / len(reference.species)
+            if any(n * len(reference.species) != Counter(reference.species)[symbol] * len(counted)
+                   for symbol, n in Counter(counted.get_chemical_symbols()).items()):
+                raise ValueError("reference_stoichiometry_mismatch")
+            if observable == "adsorption_energy" and not coefficient.is_integer():
+                raise ValueError("whole_adsorbate_references_required")
+            meta.update(area_angstrom2=area, reference_coefficient=coefficient)
+        series.append(_entry(key, snapshot, meta))
+        if observable == "adsorption_energy":
+            clean = snapshot_from_ase(atoms[atoms.get_tags() == 0], structure_id=key + "-clean")
+            series.append(_entry(key + "-clean", clean, dict(meta, role="clean")))
+        if observable:
+            series.append(_entry(key + "-reference", reference, dict(
+                meta, role="reference", reference_kpoints=parameters["reference_kpoints"])))
+    return series
+
+
+def point_input(entry: dict[str, Any]) -> dict[str, Any]:
+    axis = entry["metadata"]["axis"]
+    value = entry["metadata"]["value"]
+    if entry["metadata"]["role"] == "reference":
+        args = {"kpoints": entry["metadata"]["reference_kpoints"]}
+        if axis == "encut":
+            args["incar_overrides"] = {"ENCUT": value}
+        return args
+    if axis == "encut":
+        return {"incar_overrides": {"ENCUT": value}}
+    if axis == "kpoints":
+        return {"kpoints": value}
+    return {"poscar_content": entry["poscar"]}
+
+
+def _surface_report(rows: list[dict[str, Any]], parameters: dict[str, Any],
+                    series: list[dict[str, Any]]) -> dict[str, Any]:
+    surface = parameters["observable"] == "surface_energy"
+    width = 2 if surface else 3
+    unit = "ev_per_angstrom2" if surface else "ev_per_adsorbate"
+    tolerance = parameters["tolerance_" + unit]
+    values, numbers, components = [], [], []
+    baseline = {}
+    for index in range(0, len(rows), width):
+        group = rows[index:index + width]
+        meta = group[0]["metadata"]
+        common = None
+        potentials = {}
+        for row in group:
+            role = row["metadata"]["role"]
+            fixed = dict(row["fixed_settings"])
+            stable = dict(fixed)
+            if meta["axis"] == "encut":
+                stable.pop("ENCUT", None)
+            if meta["axis"] == "kpoints" and role != "reference":
+                stable.pop("mesh", None)
+            if baseline.setdefault(role, stable) != stable:
+                return {"status": "incomparable_settings", "recommended_value": None}
+            for title in fixed.pop("potcar", []):
+                parts = title.split()
+                element = parts[1].split("_")[0] if len(parts) > 1 else title
+                if potentials.setdefault(element, title) != title:
+                    return {"status": "incomparable_settings", "recommended_value": None}
+            if role == "reference":
+                for name in ("mesh", "scheme", "shift"):
+                    fixed.pop(name, None)
+                    common.pop(name, None)
+            if common is None:
+                common = fixed
+            elif common != fixed:
+                return {"status": "incomparable_settings", "recommended_value": None}
+        coefficient = meta["reference_coefficient"]
+        difference = group[0]["energy_ev"] - coefficient * group[-1]["energy_ev"]
+        if not surface:
+            difference -= group[1]["energy_ev"]
+        numbers.append(difference / (2 * meta["area_angstrom2"] if surface else coefficient))
+        values.append(meta["value"])
+        components.append({"energies_ev": {item["key"]: item["energy_ev"] for item in group},
+                           "reference_coefficient": coefficient, "area_angstrom2": meta["area_angstrom2"]})
+    spans = [max(numbers[i:]) - min(numbers[i:]) for i in range(len(numbers))]
+    selected = next((i for i, span in enumerate(spans[:-2]) if span <= tolerance), None)
+    result = {"observable": parameters["observable"], "unit": unit, "observable_values": numbers,
+              "components": components, "remaining_range": spans, "tolerance": tolerance,
+              "axis": rows[0]["metadata"]["axis"], "values": values,
+              "status": "extend_series", "recommended_value": None,
+              "scope": "mean_over_two_exposed_faces" if surface else "frozen_slab_per_reference_molecule"}
+    if surface:
+        result["surface_faces"] = parameters["surface_faces"]
+    if selected is not None:
+        entry = series[selected * width]
+        result.update(status="plateau", recommended_value=values[selected], selected_key=entry["key"],
+                      recommended_input=point_input(entry), selected_structure_sha256=entry["structure"]["content_sha256"])
+    return result
+
+
+def convergence_report(observations: list[dict[str, Any]], tolerance: float | dict[str, Any],
+                       series: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """Require two refinements and bound the entire remaining energy range."""
+    if isinstance(tolerance, dict):
+        if tolerance.get("observable") and series:
+            return _surface_report(observations, tolerance, series)
+        tolerance = float(tolerance["tolerance_ev_per_atom"])
+    if any(row.get("fixed_settings") != observations[0].get("fixed_settings") for row in observations):
+        return {"status": "incomparable_settings", "recommended_value": None,
+                "fixed_settings": [row.get("fixed_settings") for row in observations]}
+    energies = [item["energy_ev"] / len(item["forces"]) for item in observations]
+    spans = [max(energies[i:]) - min(energies[i:]) for i in range(len(energies))]
+    values = [item["metadata"]["value"] for item in observations]
+    selected = next((value for value, span in zip(values[:-2], spans[:-2], strict=True)
+                     if span <= tolerance), None)
+    handoff = {}
+    if series and selected is not None:
+        entry = series[values.index(selected)]
+        handoff = {"recommended_input": point_input(entry), "selected_key": entry["key"],
+                   "selected_structure_sha256": entry["structure"]["content_sha256"]}
+    return {**handoff, "axis": observations[0]["metadata"]["axis"], "values": values,
+            "energy_ev_per_atom": energies, "remaining_range_ev_per_atom": spans,
+            "tolerance_ev_per_atom": tolerance, "recommended_value": selected,
+            "status": "plateau" if selected is not None else "extend_series",
+            "scope": "static energy per atom only, no inference for surface or adsorption energies"}
+
+
+def inspect_convergence(root: Path, request: dict[str, Any], parameters: dict[str, Any],
+                        preflight: bool) -> dict[str, Any]:
+    import hashlib
+    from xml.etree.ElementTree import ParseError
+
+    series = build_specialized_series("convergence", request, parameters)
+    points = []
+    blockers = []
+    observations = []
+    for entry in series:
+        key = entry["key"]
+        point = {"key": key, "value": entry["metadata"]["value"],
+                 "structure_sha256": entry["structure"]["content_sha256"]}
+        points.append(point)
+        if preflight:
+            point["input_bundle_arguments"] = {"poscar_content": entry["poscar"], **point_input(entry)}
+            continue
+        try:
+            directory = root / key
+            digests = {}
+            for name in ("POSCAR", "CONTCAR", "OUTCAR", "vasprun.xml", "INCAR", "KPOINTS"):
+                path = directory / name
+                if not path.resolve().is_relative_to(root) or not path.is_file() or not path.stat().st_size:
+                    raise ValueError("missing_or_invalid:" + name)
+                with path.open("rb") as stream:
+                    digests[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+            observed = read_specialized_observation(str(directory), entry)
+            observations.append(observed)
+            point.update(artifact_sha256=digests, energy_ev=observed["energy_ev"])
+        except (OSError, ValueError, KeyError, TypeError, IndexError, ParseError) as exc:
+            blockers.append(f"{key}:{exc}")
+    report = {}
+    if not blockers and not preflight:
+        report = convergence_report(observations, parameters, series)
+        if report["status"] != "plateau":
+            blockers.append(report["status"])
+    return {"task_family": "convergence", "workdir": str(root), "points": points,
+            "details": report, "status": "needs_attention" if blockers else "ok",
+            "blockers": blockers, "scientific_qualification_status": "not_evaluated",
+            "can_promote_to_success": False}
+
+
 def build_specialized_series(kind: str, request: dict[str, Any], parameters: dict[str, Any]) -> list[dict[str, Any]]:
     """Derive a bounded, ordered series. Inputs cannot supply their own task graph."""
     if parameters.get("policy") != SPECIALIZED_POLICY:
         raise ValueError("specialized_policy_must_be_explicit_static-specialized-series.v1")
+    if kind == "convergence":
+        return _convergence_series(request, parameters)
     allowed = {
         "phonon": {"policy", "mesh", "temperatures_k", "cutoff_frequency_cm1", "pretend_real",
                    "force_constant_calculator", "imaginary_frequency_tolerance_cm1"},
@@ -170,6 +427,14 @@ def read_specialized_observation(directory: str, entry: dict[str, Any]) -> dict[
     if int(run.parameters.get("NSW", -1)) != 0 or int(run.parameters.get("IBRION", 0)) != -1:
         raise ValueError("specialized_v1_requires_static_NSW0_IBRIONminus1")
     last = run.ionic_steps[-1]
+    metadata = entry["metadata"]
+    if metadata.get("axis") == "encut" and run.parameters.get("ENCUT") != metadata["value"]:
+        raise ValueError("convergence_actual_encut_mismatch")
+    if "axis" in metadata and not getattr(run, "kpoints", None):
+        raise ValueError("convergence_actual_mesh_missing")
+    expected_mesh = metadata.get("reference_kpoints", metadata.get("value") if metadata.get("axis") == "kpoints" else None)
+    if expected_mesh and list(run.kpoints.kpts[0]) != expected_mesh:
+        raise ValueError("convergence_actual_mesh_mismatch")
     contcar = Poscar.from_file(root / "CONTCAR", check_for_potcar=False).structure
     for structure in (poscar, contcar, run.initial_structure, last.get("structure"), run.final_structure):
         if structure is None or [str(site.specie) for site in structure] != list(expected.species):
@@ -188,7 +453,22 @@ def read_specialized_observation(directory: str, entry: dict[str, Any]) -> dict[
         raise ValueError("specialized_final_stress_missing_or_invalid")
     if energy is None or not np.isfinite(energy):
         raise ValueError("specialized_final_sigma0_energy_missing_or_invalid")
-    return {"key": entry["key"], "structure_sha256": expected.content_sha256,
+    evidence = {}
+    if "axis" in metadata:
+        fixed = {key: run.parameters.get(key) for key in (
+            "ENCUT", "PREC", "ISMEAR", "SIGMA", "EDIFF", "ISPIN", "GGA", "METAGGA",
+            "LHFCALC", "HFSCREEN", "LSOL", "LDAU", "LDAUL", "LDAUU", "LDAUJ", "IVDW",
+        )}
+        fixed["potcar"] = list(run.potcar_symbols or [])
+        if metadata["axis"] == "encut" and "reference_coefficient" not in metadata:
+            fixed.pop("ENCUT")
+        if run.kpoints is not None:
+            fixed["scheme"] = str(run.kpoints.style)
+            fixed["shift"] = list(run.kpoints.kpts_shift)
+            if metadata["axis"] != "kpoints" or "reference_coefficient" in metadata:
+                fixed["mesh"] = list(run.kpoints.kpts[0])
+        evidence["fixed_settings"] = fixed
+    return {**evidence, "key": entry["key"], "structure_sha256": expected.content_sha256,
             "metadata": entry["metadata"], "final_step_index": len(run.ionic_steps) - 1,
             "forces": forces.tolist(), "force_unit": "eV/angstrom",
             "stress": (-0.1 * stress).tolist(), "stress_unit": "GPa",

@@ -1,0 +1,516 @@
+"""Local, source-bound VASP observations. No implicit cross-run alignment."""
+
+import hashlib
+import math
+from pathlib import Path
+from typing import Any
+
+from chem_compute_vasp import dos
+from chem_compute_vasp.electronic_compatibility import compare_methods, method_evidence
+
+
+def checked_path(root: Path, sample: dict, limit: int = 128_000_000) -> Path:
+    path = (root / sample["path"]).resolve()
+    if not path.is_relative_to(root) or not path.is_file() or not 0 < path.stat().st_size <= limit:
+        raise ValueError("missing_or_oversized_local_file")
+    with path.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != sample["source_sha256"].lower():
+            raise ValueError("source_hash_mismatch")
+    return path
+
+
+def moments(x, y, window):
+    """Integrate the piecewise linear interpolant exactly through second order."""
+    import numpy as np
+
+    lo, hi = window
+    if lo < x[0] or hi > x[-1]:
+        return None, None, None
+    knots = np.r_[lo, x[(x > lo) & (x < hi)], hi]
+    # Two-point Gauss quadrature integrates cubic polynomials exactly.
+    half = np.diff(knots) / 2
+    mid = knots[:-1] + half
+    nodes = np.concatenate([mid - half / math.sqrt(3), mid + half / math.sqrt(3)])
+    weights = np.tile(half, 2) * np.interp(nodes, x, y)
+    area = float(weights.sum())
+    if area <= 0:
+        return area, None, None
+    center = float(weights @ nodes / area)
+    variance = float(weights @ ((nodes - center) ** 2) / area)
+    return area, center, math.sqrt(variance) if variance >= 0 else None
+
+
+def projected(run, selection, spin):
+    import numpy as np
+
+    symbols = run.atomic_symbols
+    element = selection.get("element")
+    ids = selection.get(
+        "atoms", [i for i, s in enumerate(symbols, 1) if not element or s == element]
+    )
+    if (
+        not ids
+        or len(ids) != len(set(ids))
+        or any(i < 1 or i > len(symbols) or (element and symbols[i - 1] != element) for i in ids)
+    ):
+        raise ValueError("site_selection_mismatch")
+    orbital = selection["orbital"]
+    if orbital == "total":
+        if element or "atoms" in selection:
+            raise ValueError("total_is_cell_only")
+        return [], np.asarray(run.tdos.densities[spin], float)
+    if not run.pdos or len(run.pdos) != len(symbols):
+        raise ValueError("projection_missing")
+    values = []
+    for i in ids:
+        channels = [
+            v
+            for k, v in run.pdos[i - 1].items()
+            if orbital == "ldos"
+            or k.name == orbital
+            or getattr(getattr(k, "orbital_type", None), "name", None) == orbital
+        ]
+        if not channels or any(spin not in v for v in channels):
+            raise ValueError("orbital_or_spin_missing")
+        if (
+            orbital in ("p", "d", "f")
+            and len(channels) != {"p": 3, "d": 5, "f": 7}[orbital]
+            and not any(k.name == orbital for k in run.pdos[i - 1])
+        ):
+            raise ValueError("incomplete_shell")
+        values.extend(v[spin] for v in channels)
+    return ids, np.sum(values, axis=0, dtype=float)
+
+
+def sample_rows(root, sample, options):
+    import numpy as np
+
+    path = checked_path(root, sample)
+    if path.suffix.lower() != ".xml":
+        raise ValueError("vasprun_xml_required")
+    run = dos._load_vasprun(path)
+    checked_path(root, sample)
+    params = run.parameters
+    if params.get("LSORBIT") or params.get("LNONCOLLINEAR"):
+        raise ValueError("noncollinear_not_supported")
+    if getattr(run, "dos_has_errors", False) or run.tdos is None:
+        raise ValueError("invalid_dos")
+    spins = sorted(run.tdos.densities, key=int, reverse=True)
+    if list(map(int, spins)) != ([1, -1] if params.get("ISPIN") == 2 else [1]):
+        raise ValueError("spin_mismatch")
+    x = np.asarray(run.tdos.energies, float) - float(run.efermi)
+    if not 2 <= len(x) <= 10000 or not np.isfinite(x).all() or not (np.diff(x) > 0).all():
+        raise ValueError("invalid_grid")
+    info = {
+        **sample,
+        "fermi_ev": float(run.efermi),
+        "task_id_verified": False,
+        "spin_channels": ["up", "down", "sum"] if len(spins) == 2 else ["unpolarized"],
+        "version": getattr(run, "vasp_version", None),
+        "electronic_converged": getattr(run, "converged_electronic", None),
+        "ionic_converged": getattr(run, "converged_ionic", None),
+        **method_evidence(run),
+        "symbols": run.atomic_symbols,
+        "fractional": run.final_structure.frac_coords.tolist(),
+        "lattice_angstrom": run.final_structure.lattice.matrix.tolist(),
+        "grid_ev": [float(x[0]), float(x[-1]), len(x)],
+    }
+
+    rows = []
+    radius = options["near_fermi_ev"]
+    for selection in options["selections"]:
+        base = {"id": sample["id"], "source_sha256": sample["source_sha256"], **selection}
+        try:
+            if selection.get("mapped"):
+                mapped = sample.get("site_atoms", {}).get(selection["site"])
+                if not mapped:
+                    raise ValueError("site_map_missing")
+                selection = {**selection, "atoms": mapped}
+            curves = {}
+            for spin in spins:
+                ids, y = projected(run, selection, spin)
+                if y.shape != x.shape or not np.isfinite(y).all():
+                    raise ValueError("invalid_density")
+                if len(spins) == 2:
+                    curves["up" if int(spin) == 1 else "down"] = y
+                else:
+                    curves["unpolarized"] = y
+            if len(spins) == 2:
+                curves["sum"] = curves["up"] + curves["down"]
+        except ValueError as exc:
+            rows.append(
+                {
+                    **base,
+                    "spin": None,
+                    "missing": [str(exc)],
+                    "states": None,
+                    "center_ev": None,
+                    "width_ev": None,
+                    "near_fermi_states": None,
+                }
+            )
+            continue
+        for name, y in curves.items():
+            area, center, width = moments(x, y, options["window_ev"])
+            near = moments(x, y, [-radius, radius])[0]
+            missing = []
+            if center is None:
+                missing.append("window_outside_grid" if area is None else "nonpositive_weight")
+            elif width is None:
+                missing.append("negative_variance")
+            if near is None:
+                missing.append("near_fermi_outside_grid")
+            row = {
+                **base,
+                "atoms": ids,
+                "species": [run.atomic_symbols[i - 1] for i in ids],
+                "spin": name,
+                "states": area,
+                "negative_density_points": int((y < 0).sum()),
+                "center_ev": center,
+                "width_ev": width,
+                "near_fermi_states": near,
+                "missing": missing,
+            }
+            if options.get("curves"):
+                info["energy_ev"] = x.tolist()
+                row["density_states_per_ev"] = y.tolist()
+            rows.append(row)
+    return info, rows
+
+
+def projected_bands(path, options):
+    from pymatgen.io.vasp.outputs import Procar
+
+    if path.name != "PROCAR":
+        raise ValueError("PROCAR_required")
+    run = Procar(path)
+    if run.is_soc or run.nkpoints * run.nbands > 50000 or not 1 <= options["atom"] <= run.nions:
+        raise ValueError("bounded_collinear_procar_and_valid_atom_required")
+    counts = []
+    totals = bands = ions = 0
+    with path.open() as handle:
+        for line in handle:
+            if "# of k-points:" in line:
+                counts.append(line.split())
+            elif line.strip().startswith("band "):
+                bands += 1
+            elif line.strip().startswith("tot "):
+                totals += 1
+            elif line.strip() and line.split()[0].isdigit():
+                ions += 1
+    if (
+        bands != run.nkpoints * run.nbands * len(run.data)
+        or totals != bands
+        or ions != bands * run.nions
+    ):
+        raise ValueError("incomplete_or_phase_resolved_procar")
+    if len(counts) != len(run.data) or any(
+        (int(c[3]), int(c[7]), int(c[11])) != (run.nkpoints, run.nbands, run.nions) for c in counts
+    ):
+        raise ValueError("incomplete_or_deduplicated_procar")
+    idx = run.orbitals.index(options["orbital"])
+    channels = {}
+    for spin, weights in run.data.items():
+        key = ("up" if int(spin) == 1 else "down") if len(run.data) == 2 else "unpolarized"
+        channels[key] = {
+            "energy_ev": (run.eigenvalues[spin] - options["fermi_ev"]).tolist(),
+            "occupation": run.occupancies[spin].tolist(),
+            "weight": weights[:, :, options["atom"] - 1, idx].tolist(),
+        }
+    return {
+        "channels": channels,
+        "kpoints_fractional": run.kpoints.tolist(),
+        "k_weights": run.weights.tolist(),
+        "reference": "E minus supplied Fermi level",
+        "axes": ["kpoint", "band"],
+    }
+
+
+def field_observation(path, options):
+    import numpy as np
+    from pymatgen.io.vasp.outputs import Chgcar, Elfcar, Locpot
+
+    if path.name == "DDEC6_even_tempered_net_atomic_charges.xyz":
+        lines = path.read_text().splitlines()
+        n = int(lines[0])
+        atoms = []
+        for i, line in enumerate(lines[2 : 2 + n], 1):
+            symbol, x, y, z, q = line.split()
+            atoms.append(
+                {
+                    "index": i,
+                    "symbol": symbol,
+                    "xyz_angstrom": list(map(float, (x, y, z))),
+                    "net_charge_e": float(q),
+                }
+            )
+        if n < 1 or len(atoms) != n:
+            raise ValueError("incomplete_ddec")
+        return {"atoms": atoms, "total_net_charge_e": sum(a["net_charge_e"] for a in atoms)}
+    readers = {"LOCPOT": Locpot, "CHGDIFF": Chgcar, "ELFCAR": Elfcar}
+    if path.name not in readers:
+        raise ValueError("unsupported_field")
+    field = readers[path.name].from_file(str(path))
+    component = options.get("component", "total")
+    if component not in field.data or (path.name == "LOCPOT" and len(field.data) > 2):
+        raise ValueError(f"component_unavailable:{list(field.data)}")
+    data = field.data[component]
+    if not np.isfinite(data).all():
+        raise ValueError("nonfinite_grid")
+    frac = np.arange(data.shape[2]) / data.shape[2]
+    profile = data.mean(axis=(0, 1))
+    result = {
+        "shape": list(data.shape),
+        "component": component,
+        "fractional_c": frac.tolist(),
+        "lattice_angstrom": field.structure.lattice.matrix.tolist(),
+        "unit": "dimensionless",
+    }
+    if path.name == "CHGDIFF":
+        result.update(integral_e=float(data.mean()), unit="e/angstrom^3", derivation_verified=False)
+        profile = profile / field.structure.volume
+    if path.name == "LOCPOT":
+        result.update(unit="eV")
+        if "vacuum_fraction" in options or "fermi_ev" in options:
+            lo, hi = options["vacuum_fraction"]
+            points = profile[(frac >= lo) & (frac < hi)]
+            if not 0 <= lo < hi <= 1 or len(points) < 2 or len(field.data) != 1:
+                raise ValueError("scalar_vacuum_window_requires_two_planes")
+            vacuum = float(points.mean())
+            result.update(
+                vacuum_ev=vacuum,
+                window_range_ev=float(np.ptp(points)),
+                work_function_ev=vacuum - options["fermi_ev"],
+                plateau_verified=False,
+            )
+    result["planar_average"] = profile.tolist()
+    return result
+
+
+def observation(root, options, *, bands):
+    import json
+
+    sample = options["source"]
+    try:
+        path = checked_path(root, sample)
+        result = (projected_bands if bands else field_observation)(path, options)
+        checked_path(root, sample)
+        json.dumps(result, allow_nan=False)
+    except Exception as exc:
+        return {"status": "blocked", "source": sample, "reason": str(exc)[:300]}
+    return {"status": "ok", "scientifically_qualified": False, **options, **result}
+
+
+def feature_matrix(samples, rows, selections, sources, errors, combined):
+    """Keep missing samples and spin channels aligned without imputation."""
+    metrics = ("states", "center_ev", "width_ev", "near_fermi_states")
+    lookup = {(r["id"], r["site"], r["orbital"], r["spin"]): r for r in rows}
+    spins = [
+        s
+        for s in ("unpolarized", "up", "down", "sum")
+        if any(s in src["spin_channels"] for src in sources)
+    ]
+    verified = {src["id"]: src for src in sources}
+    resolved = {}
+    channel = {}
+    for src in sources:
+        key = src["id"]
+        channel[key] = src["spin_channels"][-1]
+        resolved[key] = [
+            {
+                "site": r["site"],
+                "orbital": r["orbital"],
+                "atoms": r["atoms"],
+                "species": r["species"],
+            }
+            for r in rows
+            if r["id"] == key and r["spin"] == channel[key]
+        ]
+    if combined:
+        spins = ["combined"]
+        for r in rows:
+            if r["spin"] == channel[r["id"]]:
+                lookup[r["id"], r["site"], r["orbital"], "combined"] = r
+    failures = {err["id"]: err["reason"] for err in errors}
+
+    def reason(key, a, b, c, d):
+        if key in failures:
+            return failures[key]
+        if not combined and c not in verified[key]["spin_channels"]:
+            return "spin_not_applicable"
+        row = lookup.get((key, a, b, c))
+        if row is None:
+            return lookup[key, a, b, None]["missing"][0]
+        if row[d] is not None:
+            return None
+        return "near_fermi_outside_grid" if d == "near_fermi_states" else row["missing"][0]
+
+    columns = [
+        (sel["site"], sel["orbital"], s, m) for sel in selections for s in spins for m in metrics
+    ]
+    return {
+        "samples": [item["id"] for item in samples],
+        "columns": [
+            dict(site=a, orbital=b, spin=c, metric=d, unit="eV" if d.endswith("_ev") else "states")
+            for a, b, c, d in columns
+        ],
+        "provenance": [
+            {
+                **item,
+                "resolved_sites": resolved.get(item["id"], []),
+                "matrix_channel": channel.get(item["id"]) if combined else "resolved",
+                "task_id_verified": False,
+                **{
+                    k: verified.get(item["id"], {}).get(k)
+                    for k in ("version", "method", "electronic_converged", "ionic_converged")
+                },
+                "fermi_ev": verified.get(item["id"], {}).get("fermi_ev"),
+                "source_verified": item["id"] in verified,
+                "source_error": failures.get(item["id"]),
+            }
+            for item in samples
+        ],
+        "missing_reasons": [[reason(item["id"], *col) for col in columns] for item in samples],
+        "values": [
+            [lookup.get((item["id"], a, b, c), {}).get(d) for a, b, c, d in columns]
+            for item in samples
+        ],
+        "imputed": False,
+        "method_compatibility_verified": False,
+    }
+
+
+def ml_export(matrix):
+    """A feature-only CSV for joining labels by sample ID, never a training manifest."""
+    import csv
+    import io
+    import json
+    from urllib.parse import quote
+
+    metadata = ["sample_id", "task_id", "source_sha256"]
+    reasons = []
+    if not matrix["method_compatibility_verified"]:
+        reasons.append("method_" + matrix["compatibility"]["status"])
+    if any(v is None or not math.isfinite(v) for row in matrix["values"] for v in row):
+        reasons.append("incomplete_features")
+    for src in matrix["provenance"]:
+        for field in ("electronic_converged", "ionic_converged"):
+            if src.get(field) is not True:
+                reasons.append(f"{src['id']}:{field}_unconfirmed")
+        if any(not s.strip() or s.strip() != s for s in (src["id"], src.get("task_id", ""))):
+            reasons.append(f"{src['id']}:invalid_identity")
+    names = []
+    units = {}
+    recipe = {
+        k: matrix[k]
+        for k in (
+            "reference",
+            "normalization",
+            "window_ev",
+            "near_fermi_ev",
+            "width",
+            "selections",
+            "columns",
+        )
+    }
+    digest = hashlib.sha256(
+        json.dumps(recipe, sort_keys=True, allow_nan=False).encode()
+    ).hexdigest()
+    for col in matrix["columns"]:
+        name = "dos." + ".".join(
+            quote(col[k], safe="").replace(".", "%2E")
+            for k in ("site", "orbital", "spin", "metric")
+        )
+        names.append(name)
+        units[name] = col["unit"]
+    content = None
+    if not reasons:
+        stream = io.StringIO(newline="")
+        writer = csv.writer(stream)
+        writer.writerow(metadata + names)
+        for src, row in zip(matrix["provenance"], matrix["values"], strict=True):
+            writer.writerow([src["id"], src["task_id"], src["source_sha256"], *row])
+        content = stream.getvalue()
+    return {
+        "status": "blocked" if reasons else "features_only",
+        "training_ready": False,
+        "blockers": reasons,
+        "feature_columns": names,
+        "feature_units": units,
+        "excluded_columns": metadata,
+        "recipe_sha256": digest,
+        "csv": content,
+        "sha256": hashlib.sha256(content.encode()).hexdigest() if content else None,
+        "required_before_training": [
+            "task_identity_check",
+            "target_column_and_units",
+            "group_columns",
+            "split_column",
+            "leakage_review",
+        ],
+    }
+
+
+def dos_batch(root: Path, options: dict) -> dict[str, Any]:
+    lo, hi = options["window_ev"]
+    radius = options["near_fermi_ev"]
+    samples = options["samples"]
+    if any(sel.get("mapped") and "atoms" in sel for sel in options["selections"]):
+        raise ValueError("ambiguous_atom_mapping")
+    if not all(map(math.isfinite, (lo, hi, radius))) or lo >= hi or radius <= 0:
+        raise ValueError("invalid_energy_windows")
+    for items, key in ((samples, "id"), (options["selections"], "site")):
+        keys = [(item[key], item.get("orbital")) for item in items]
+        if not keys or len(set(keys)) != len(keys):
+            raise ValueError("duplicate_or_empty_selection")
+    rows, sources, errors = [], [], []
+    points = 0
+    for sample in samples:
+        try:
+            info, records = sample_rows(root, sample, options)
+        except Exception as exc:
+            errors.append({**sample, "reason": str(exc)[:300], "type": type(exc).__name__})
+            continue
+        points += sum(len(r.get("density_states_per_ev", ())) for r in records)
+        if points > 100000:
+            raise ValueError("curve_limit_reduce_batch_or_disable_curves")
+        sources.append(info)
+        rows.extend(records)
+    partial = errors or any(r["missing"] for r in rows)
+    result = {
+        "schema_version": "vasp.dos.descriptors.v1",
+        "status": "blocked" if not any(r["spin"] for r in rows) else "partial" if partial else "ok",
+        "reference": "E-E_F per sample",
+        "normalization": "cell or sum of selected atoms",
+        "width": "weighted standard deviation",
+        "window_ev": [lo, hi],
+        "near_fermi_ev": [-radius, radius],
+        "sources": sources,
+        "rows": rows,
+        "errors": errors,
+        "scientifically_qualified": False,
+    }
+    result["compatibility"] = compare_methods(samples, sources, errors, rows)
+    if options.get("feature_matrix"):
+        matrix = feature_matrix(
+            samples,
+            rows,
+            options["selections"],
+            sources,
+            errors,
+            options.get("matrix_spin") == "combined",
+        )
+        matrix.update(
+            {
+                k: result[k]
+                for k in ("reference", "normalization", "width", "window_ev", "near_fermi_ev")
+            }
+        )
+        matrix["selections"] = options["selections"]
+        matrix["compatibility"] = result["compatibility"]
+        matrix["method_compatibility_verified"] = result["compatibility"]["status"] == "compatible"
+        matrix["training_ready"] = False
+        matrix["ml_export"] = ml_export(matrix)
+        result["feature_matrix"] = matrix
+    return result

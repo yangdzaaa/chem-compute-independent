@@ -1,0 +1,172 @@
+import math
+
+import pytest
+from test_campaign_handoffs import plan
+
+
+@pytest.fixture
+def competition():
+    context = dict(
+        temperature_k=300.0, unit="eV", reference_state="fixture-1bar", method_profile="test"
+    )
+
+    def species(formula, sites, **kw):
+        return dict(
+            **context, formula=formula, sites=sites, charge=0, g_ev=0.0, evidence="fixture", **kw
+        )
+
+    def step(left, right, name):
+        return dict(
+            **context,
+            reactants=left,
+            products=right,
+            ts=name,
+            forward_barrier_ev=0.76,
+            connectivity_evidence=name + ".irc",
+            imaginary_modes=1,
+        )
+
+    return dict(
+        model="open",
+        pools={"M": 1.0},
+        initial={"*": 1.0, "CO*": 0.0, "N2*": 0.0},
+        time_s=20.0,
+        residual_tolerance_s_inv=1e-8,
+        species={
+            "*": species("", {"M": 1}),
+            "CO*": species("CO", {"M": 1}),
+            "N2*": species("N2", {"M": 1}),
+            "CO": species("CO", {}, pressure_bar=2.0, standard_pressure_bar=1.0),
+            "N2": species("N2", {}, activity=1.0),
+        },
+        steps=[
+            step({"CO": 1, "*": 1}, {"CO*": 1}, "tsC"),
+            step({"N2": 1, "*": 1}, {"N2*": 1}, "tsN"),
+        ],
+    )
+
+
+def run(data):
+    out = plan(data, "microkinetics")
+    assert out["status"] == "ok", out
+    return out["required_followups"][0]
+
+
+def test_competition(competition):
+    result = run(competition)
+    assert result["coverage"] == pytest.approx({"*": 0.25, "CO*": 0.5, "N2*": 0.25})
+    assert result["residual_within_tolerance"]
+    assert all(abs(step["net_flux_per_site_s"]) < 1e-8 for step in result["rates"])
+    gas = competition["species"]["CO"]
+    del gas["pressure_bar"], gas["standard_pressure_bar"]
+    gas["activity"] = 2.0
+    assert run(competition)["coverage"] == pytest.approx(result["coverage"])
+
+
+def test_first_order_limit(competition):
+    competition["species"]["N2"]["activity"] = 0.0
+    competition["species"]["CO*"]["g_ev"] = 0.02
+    competition["time_s"] = 0.01
+    result = run(competition)
+    step = result["rates"][0]
+    k, r = step["forward_s_inv"], step["reverse_s_inv"]
+    assert k / r == pytest.approx(math.exp(-0.02 / (8.617333262e-5 * 300)))
+    assert result["coverage"]["CO*"] == pytest.approx(
+        2 * k / (2 * k + r) * (1 - math.exp(-(2 * k + r) * 0.01))
+    )
+    assert not result["residual_within_tolerance"]
+
+
+def test_two_pools(competition):
+    competition["pools"]["X"] = 0.2
+    competition["initial"]["X"] = 0.2
+    sp = competition["species"]
+    sp["X"] = dict(sp["*"], sites={"X": 1})
+    sp["CO*"]["sites"]["X"] = 1
+    competition["steps"][0]["reactants"]["X"] = 1
+    result = run(competition)
+    assert min(result["coverage"].values()) >= 0
+    assert result["pool_totals"] == pytest.approx({"X": 0.2, "M": 1})
+    assert result["coverage"]["CO*"] < 0.2
+    assert result["residual_within_tolerance"]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(formula="CN"),
+        dict(sites={"M": 2}),
+        dict(unit="Ha"),
+        dict(charge=1),
+        dict(temperature_k=310),
+        dict(reference_state="other"),
+        dict(evidence=""),
+        dict(g_ev=1.0),
+        dict(activity=1.0),
+        dict(g_ev=float("nan")),
+    ],
+)
+def test_bad_surface(competition, change):
+    competition["species"]["CO*"].update(change)
+    assert plan(competition, "microkinetics")["status"] == "BLOCK"
+
+
+def test_driven_source_router(competition):
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+
+    competition["species"]["out"] = dict(competition["species"]["N2"], formula="CO", activity=0.1)
+    competition["steps"].append(
+        dict(
+            competition["steps"][0],
+            reactants={"CO*": 1},
+            products={"out": 1, "*": 1},
+            ts="tsOut",
+            connectivity_evidence="out.irc",
+        )
+    )
+    process = start_mcp_server("compute")
+    try:
+        initialize_mcp(process)
+        payload = call_mcp_tool(
+            process,
+            "chem_compute_campaign_plan_followups",
+            {
+                "task": {
+                    "task_id": "driven",
+                    "task_family": "microkinetics",
+                    "gate_status": "PASS",
+                    "handoff": competition,
+                }
+            },
+            1,
+        )
+        result = payload["required_followups"][0]
+        assert result["residual_within_tolerance"]
+        production = result["reservoir_production_per_site_s"]
+        assert production["out"] > 0
+        assert production["out"] == pytest.approx(-production["CO"])
+    finally:
+        process.kill()
+        process.wait()
+
+
+def test_integration_failure(competition, monkeypatch):
+    from types import SimpleNamespace
+
+    from chem_compute_campaign import open_kinetics
+
+    monkeypatch.setattr(
+        open_kinetics,
+        "solve_ivp",
+        lambda *a, **kw: SimpleNamespace(success=False, message="stalled"),
+    )
+    result = plan(competition, "microkinetics")
+    assert result["status"] == "BLOCK" and "integration_failed" in result["caveats"][0]
+
+
+@pytest.mark.parametrize(
+    "change", [dict(activity=1.0), dict(pressure_bar=-1), dict(standard_pressure_bar=0)]
+)
+def test_bad_gas(competition, change):
+    competition["species"]["CO"].update(change)
+    assert plan(competition, "microkinetics")["status"] == "BLOCK"

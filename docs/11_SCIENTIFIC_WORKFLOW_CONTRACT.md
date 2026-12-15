@@ -4,6 +4,84 @@
 
 Scientific workflows may be redesigned systemically. This document defines how redesign is governed so that scientific choices remain explicit, testable, and reviewable.
 
+## Local campaign handoffs
+
+Call `chem_compute_campaign_plan_followups` with `task.task_id`, a passing
+`task.gate.status` without warnings, `task.task_family` and `task.handoff`.
+Read `required_followups[0]` on success or `caveats` on BLOCK. This operation
+uses inline data only. Source references are caller supplied and no jobs run.
+See the executable [request examples](../packages/chem_compute_core/tests/test_campaign_handoffs.py).
+
+* For `md_interface`, give trajectory and topology references (`source`, `topology`),
+  `length_unit` (nm or angstrom), three PBC flags in `pbc`, `center` and `neighbors`
+  as particle IDs, `cutoff_angstrom`, `equilibrated_after_ps` and `target` (dft or aimd).
+  Each of the `frames` carries `time_ps`, ordered `particle_ids`, `symbols`, Cartesian
+  `positions` and row-vector `cell`. Each retained frame has equal weight. The earliest
+  frame with the modal minimum-image neighbor count supplies the POSCAR. Ties favor
+  the first observed count. Check the cell and boundary conditions before use.
+  Set `resolve_elements` to e.g. `["C","N"]` for a matching neighbor selection
+  to choose by joint composition. These are per-frame atom contact counts.
+  Molecular concentrations and reservoir activities require independent evidence.
+  Optional `exports` include cp2k SUBSYS, qe geometry cards (ibrav=0), plumed
+  distances, or isolated xtb, crest and pyscf inputs with explicit `charge` and
+  `spin` (2S). Supply all method settings separately.
+  For local single points use the exported XYZ as `input.xyz`, followed by
+  the returned args and `--sp`. Pass `single_points` keyed by xtb or crest
+  with input_sha256, exit_code, stdout and stderr. The parser checks the
+  supplied digest against the selected geometry and reports total energy in
+  Hartree. This does not establish thermochemistry or conformer convergence.
+* For `microkinetics`, pass a `chem_compute_project_free_energy` result as
+  `free_energy`. Include trajectory and balance checks, evidence references,
+  `site`, `charge`, `reference_state` and `imaginary_modes` in the upstream states.
+  Use a common composition and reference for every minimum and saddle.
+  Set `initial` to the normalized coverage mapping, `time_s` to elapsed seconds,
+  and each entry in `steps` to reactant, product and ts state IDs with
+  `verified_endpoints` and `connectivity_evidence`. The closed unimolecular
+  model uses Eyring rates with unit transmission. Optional `observations`
+  accept a CatMAP coverage_map at a unique descriptor or Cantera coverages at
+  the same time and initial conditions. Provide species order, source and
+  matching conditions. Residuals use the local generator. No steady-state
+  or turnover claim follows from a finite-time endpoint.
+* For open `microkinetics`, set `handoff.model` to `open`. See the
+  [competition and transfer cases](../packages/chem_compute_core/tests/test_open_kinetics.py).
+  Use standard Gibbs energies `g_ev` per species and `forward_barrier_ev` per event
+  from the listed standard reactants. Every species and step must share a
+  temperature, method and reference convention. Keep pressure contributions
+  out of these energies. Fixed reservoirs have empty `sites` and either a
+  dimensionless activity or ideal gas pressure and standard pressure in bar.
+  Surface species include vacancies with empty formulas. Give the integer site
+  occupancies, initial amounts and pool capacities per common reference site.
+  The ideal surface activity equals this dimensionless amount. All kinetic
+  coefficients use this same normalization. Reverse barriers follow from
+  stoichiometric Gibbs differences. The BDF endpoint reports signed reservoir
+  production per reference site per second and the largest absolute surface
+  derivative. Check multiple times and initial states before claiming steady
+  state. External transport, lateral interactions and site correlations
+  require separate models.
+* The [MD coupling example](../packages/chem_compute_core/tests/test_md_profile_handoff.py)
+  takes a single `md_analysis_interface` receipt in `handoff.md_analysis.result`.
+  Supply paths, topology, sampling reference, temperature, ordered symbols and
+  unique particle IDs plus the original zero-based surface, carbon and nitrogen
+  indices. Equal time spacing and complete equal blocks are required. Request
+  every retained snapshot for representative selection. For matrix snapshots
+  the row vectors in `cell_nm` define the instantaneous area and normal
+  (a cross b), with height equal to volume divided by area. Use the checked
+  periodic images in `whole_xyz_nm` for export. The selected frame retains
+  topology and segment metadata under `md_source.selected_frame`. Map
+  particle IDs in topology order. Atom serials are separate identifiers.
+  Older length-only snapshots assume a Cartesian orthorhombic cell.
+  Density-only inputs
+  lack an independent coordinate check. Do not combine replicas as frames.
+  For open kinetics supply `local_activity` explicitly. The ideal dilute model
+  assumes one selected marker per molecule of the mapped reservoir, within
+  one exact surface-normal bin in nm. Declare the identity evidence, reference state,
+  concentration standard, applicability and maximum block concentration.
+  The output uses the mean profile. Paired delete-one-block errors require
+  an independence reference, at least three blocks and two occupied blocks
+  per marker. These screening thresholds do not establish independence.
+  Selectivity is a molar share of listed nonnegative net product fluxes
+  at the requested time. Uncertainties cover sampling only.
+
 ## Method profiles
 
 A method profile is a versioned scientific configuration. It must include:

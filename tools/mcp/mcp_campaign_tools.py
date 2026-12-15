@@ -284,6 +284,32 @@ def chem_compute_campaign_plan_followups(arguments: JsonDict) -> JsonDict:
     status = str(gate.get("status") or task.get("gate_status") or "PENDING").upper()
     followups: list[JsonDict] = []
     caveats: list[str] = []
+    if family in {"md_interface", "microkinetics"}:
+        try:
+            if status != "PASS" or gate.get("warnings") or not task.get("task_id"):
+                raise ValueError("passing_source_task_required")
+            if not task.get("handoff"):
+                raise ValueError("handoff_required")
+            if family == "md_interface":
+                from chem_compute_campaign.interface_handoff import select_snapshot
+
+                followups.append(select_snapshot(task["handoff"]))
+                caveats.append("sample_mode_only_not_sampling_convergence")
+            elif isinstance(task["handoff"], dict) and task["handoff"].get("model") == "open":
+                from chem_compute_campaign.open_kinetics import open_transient
+
+                followups.append(open_transient(task["handoff"]))
+                caveats.append("endpoint_residual_only_check_time_and_initial_state_sensitivity")
+            else:
+                from chem_compute_campaign.kinetic_handoff import kinetic_transient
+
+                followups.append(kinetic_transient(task["handoff"]))
+                caveats.append("closed_network_transient_only_no_steady_state_or_tof_claim")
+        except (ValueError, TypeError, KeyError, ArithmeticError) as exc:
+            return {
+                "status": "BLOCK", "gate_status": "BLOCK", "task_id": task.get("task_id"),
+                "required_followups": [], "caveats": [str(exc)], "can_promote_to_success": False,
+            }
     if status == "PASS" and family in {"ts", "transition_state"}:
         status = "PASS_WITH_CAVEAT"
         caveats.append("ts_requires_irc_and_endpoint_followup")

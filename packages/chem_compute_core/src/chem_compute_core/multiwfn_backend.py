@@ -29,11 +29,21 @@ FAMILIES = {
 
 def capabilities(executable: str | None = None) -> dict[str, Any]:
     executable = executable or os.environ.get("CHEM_COMPUTE_MULTIWFN_EXECUTABLE")
+    candidate = shutil.which("Multiwfn") or shutil.which("multiwfn")
     path = Path(executable).expanduser() if executable else None
+    if path and path.name == str(executable):
+        located = shutil.which(str(executable))
+        path = Path(located) if located else None
+    available = bool(path and path.is_file() and os.access(path, os.X_OK))
+    reason = None if available else (
+        "multiwfn_executable_not_configured" if not executable else
+        "multiwfn_executable_missing" if not path or not path.is_file() else
+        "multiwfn_executable_not_executable")
     return {"backend": "Multiwfn", "adapter_version": "ester-studio.multiwfn.v2.2.3",
-        "configured": bool(path and path.is_file()), "executable": str(path) if path else None,
+        "configured": available, "executable": str(path.absolute()) if path else None,
+        "path_candidate": candidate, "configuration_error": reason,
         "configuration_variable": "CHEM_COMPUTE_MULTIWFN_EXECUTABLE", "families": FAMILIES,
-        "execution_available": bool(path and path.is_file()),
+        "execution_available": available,
         "native_numeric_validation": "requires configured native executable"}
 
 
@@ -76,7 +86,7 @@ def _jsonable(value):
 def run(request: dict[str, Any], *, workspace: Path, executable: str | None = None) -> dict[str, Any]:
     configured = request.get("_backend_identity") or backend_identity(executable)
     if not configured["configured"]:
-        return {"status": "blocked", "blockers": ["multiwfn_executable_not_configured"], "backend": configured}
+        return {"status": "blocked", "blockers": [configured.get("configuration_error") or "multiwfn_executable_not_configured"], "backend": configured}
     family = request["family"]
     operation = request.get("operation", "run")
     if family not in FAMILIES:

@@ -76,7 +76,7 @@ class ProjectAnalysisService:
         if operation == "capabilities":
             import inspect
 
-            functions = {"uv_vis": molecular.spectrum, "raman": molecular.spectrum,
+            functions = {"tables": molecular.tables, "uv_vis": molecular.spectrum, "raman": molecular.spectrum,
                 "vibration": molecular.vibration_frames, "trajectory": molecular.trajectory,
                 "profile": scalar_analysis.profile, "slice": scalar_analysis.slice_grid,
                 "integrate": scalar_analysis.integrate, "combine": scalar_analysis.combine,
@@ -86,6 +86,19 @@ class ProjectAnalysisService:
                 "parameter_signatures": {name: str(inspect.signature(function)) for name, function in functions.items()},
                 "scene_schema": MolecularScene.model_json_schema(),
                 "source_index_base": 0, "frontend_framework_required": False}
+        if operation == "irc_endpoints":
+            from chem_compute_core.molecular_irc import assess_paths
+
+            engine = request["engine"]
+            version, reader = self.readers[engine]
+
+            def read(spec, role):
+                raw, digest = self._source(spec["path"])
+                record = reader(spec["path"], raw, segment_index=spec.get("segment_index"), irc_role=role)
+                return {**record, "path": spec["path"], "sha256": digest, "reader": version}
+
+            result = assess_paths(request.get("parameters") or {}, read)
+            return self._finish(request, {**result, "engine": engine})
         if operation == "from_task":
             record = self.read_task(request["task_id"]) if self.read_task else None
             if not record:
@@ -94,6 +107,11 @@ class ProjectAnalysisService:
             parsed = result.get("analysis_result") or (result.get("result") or {}).get("parsed") or {}
             cclib = parsed.get("cclib") or {}
             data = cclib.get("data", cclib)
+            family = parsed.get("family_evidence") or {}
+            if family.get("counterpoise_detected") or "oniom_gridpoints" in family or parsed.get("energy_scope")=="qmmm":
+                data = {**data, "energy_scope":"fragment_or_layer"}
+            if parsed.get("printed_electronic"):
+                data = {**data, "printed_electronic": parsed["printed_electronic"]}
             if not data.get("atomcoords"):
                 raise ValueError("task_complete_scientific_arrays_unavailable_reanalyze_or_import_output")
             document = molecular.result_document(data, engine=(record.get("context") or {}).get("engine", request.get("engine", "unknown")),
@@ -331,7 +349,8 @@ class ProjectAnalysisService:
             if cached.is_file():
                 saved = json.loads(cached.read_text())
                 if all(self.files.get(item["path"], content=False).get("hash") == item["sha256"] for item in saved.get("artifacts", [])):
-                    return {**saved, "analysis_reused": True}
+                    response = self._finish(request, {**saved, "analysis_reused": True})
+                    return {**response, "analysis_reused": True}
             outcome = multiwfn_backend.run({**request, "operation": request.get("native_operation", "run"),
                 "source": source_descriptor, "companions": companions, "parameters": parameters,
                 "_backend_identity": backend}, workspace=work / "native")
@@ -368,6 +387,13 @@ class ProjectAnalysisService:
             data = document.get("data", document)
             stream = io.StringIO()
             frames = data.get("atomcoords", data.get("frames"))
+            parameters = request.get("parameters") or {}
+            if "frame_index" in parameters:
+                index = parameters["frame_index"]
+                if type(index) is not int or not frames or not 0 <= index < len(frames):
+                    raise ValueError("xyz_frame_index_out_of_range")
+                frames = [frames[index]]
+            frames = [frame["coordinates"] if isinstance(frame, dict) else frame for frame in frames]
             write(stream, [Atoms(numbers=data["atomnos"], positions=frame) for frame in frames], format="extxyz")
             return self._binary(request["output_path"], stream.getvalue().encode())
         if format == "cube":

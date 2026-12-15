@@ -20,6 +20,7 @@ HARTREE_EV = physical_constants["Hartree energy in eV"][0]
 WAVENUMBER_EV = Planck * c * 100 / electron_volt
 UNITS = {"atomcoords": "angstrom", "atommasses": "dalton", "scfenergies": "eV",
     "moenergies": "eV", "etenergies": "cm^-1", "vibfreqs": "cm^-1",
+    "ccenergies": "eV", "mpenergies": "eV", "scanenergies": "eV",
     "vibirs": "km/mol", "vibramans": "angstrom^4/dalton", "enthalpy": "hartree",
     "freeenergy": "hartree", "zpve": "hartree", "entropy": "hartree/K",
     "temperature": "K", "pressure": "atm", "moments": {"origin": "angstrom", "dipole": "debye", "higher_multipoles": "cclib documented order-dependent units"},
@@ -214,11 +215,23 @@ def vibration_frames(document: dict[str, Any], *, mode_index: int, amplitude_ang
 
 
 def trajectory(document: dict[str, Any], *, coordinate: list[int] | None = None,
+    contact_groups: list[list[int]] | None = None, contact_cutoff_angstrom: float | None = None,
     reference_energy_ev: float | None = None) -> dict[str, Any]:
     from ase import Atoms
 
     data = document["data"]
     frames, energies = data.get("atomcoords", []), data.get("scfenergies", [])
+    if data.get("energy_scope") in ("qmmm","fragment_or_layer"):
+        energies = []
+    if contact_groups is not None or contact_cutoff_angstrom is not None:
+        if (not finite(contact_cutoff_angstrom) or contact_cutoff_angstrom <= 0
+            or not contact_groups or len(contact_groups) != 2
+            or not all(isinstance(group, list) and group for group in contact_groups)):
+            raise ValueError("two_contact_groups_and_positive_cutoff_required")
+        indices = contact_groups[0] + contact_groups[1]
+        if (any(type(i) is not int or not 0 <= i < len(data["atomnos"]) for i in indices)
+            or len(set(indices)) != len(indices)):
+            raise ValueError("distinct_in_range_contact_indices_required")
     if coordinate is not None and (len(coordinate) not in {2, 3, 4} or len(set(coordinate)) != len(coordinate)):
         raise ValueError("coordinate_requires_two_three_or_four_distinct_atom_indices")
     aligned = len(frames) == len(energies)
@@ -243,6 +256,14 @@ def trajectory(document: dict[str, Any], *, coordinate: list[int] | None = None,
         rows.append({"frame_index": index, "coordinates": frame, "energy_ev": energy,
             "relative_energy_ev": energy - reference if energy is not None and reference is not None else None,
             "coordinate": measured, "source_frame": index})
+        if contact_groups:
+            from scipy.spatial import cKDTree
+
+            left, right = contact_groups
+            a, b = (cKDTree(atoms.positions[group]) for group in contact_groups)
+            pairs = a.sparse_distance_matrix(b, contact_cutoff_angstrom, output_type="dict")
+            rows[-1]["contacts"] = [{"atoms": [left[i], right[j]], "distance_angstrom": float(distance)}
+                                    for (i, j), distance in sorted(pairs.items())]
     return {"frames": rows, "atomnos": data.get("atomnos"), "analysis_id": document["analysis_id"],
         "energy_alignment": "one_to_one" if aligned else "unavailable; SCF/geometry counts differ",
         "reference_energy_ev": reference, "coordinate_atoms": coordinate,
@@ -250,9 +271,15 @@ def trajectory(document: dict[str, Any], *, coordinate: list[int] | None = None,
         "native_path": {key: data[key] for key in ("optstatus", "scanparm", "scanenergies", "scancoords") if key in data}}
 
 
-def tables(document: dict[str, Any]) -> dict[str, Any]:
+def tables(document: dict[str, Any], *, qh_cutoff_cm1: float | None = None,
+           rrho_confirmed: bool = False, exchange: dict | None = None,
+           shielding_references_ppm: dict | None = None) -> dict[str, Any]:
+    from .molecular_thermochemistry import entropy_floor, relative_exchange
+
     data = document["data"]
     electronic_ev = (data.get("scfenergies") or [None])[-1]
+    if data.get("energy_scope") in ("qmmm","fragment_or_layer"):
+        electronic_ev = None
     thermal = {key: data[key] for key in ("enthalpy", "freeenergy", "entropy", "zpve", "temperature", "pressure") if key in data}
     if electronic_ev is not None:
         from cclib.parser.utils import convertor
@@ -263,7 +290,31 @@ def tables(document: dict[str, Any]) -> dict[str, Any]:
         for key in ("enthalpy", "freeenergy"):
             if finite(thermal.get(key)):
                 thermal[key + "_correction_hartree"] = thermal[key] - electronic_hartree
+    if qh_cutoff_cm1 is not None:
+        thermal["quasi_harmonic"] = entropy_floor(data, qh_cutoff_cm1, rrho_confirmed)
+    if exchange is not None:
+        thermal["exchange"] = relative_exchange(document, **exchange)
+    shifts = []
+    if shielding_references_ppm is not None:
+        from ase.data import chemical_symbols
+
+        for index, tensor in data.get("nmrtensors", {}).items():
+            atom = int(index)
+            element = chemical_symbols[data["atomnos"][atom]]
+            shielding = tensor.get("isotropic")
+            reference = shielding_references_ppm.get(element)
+            if not finite(shielding) or not finite(reference):
+                raise ValueError("finite_shielding_and_element_reference_required")
+            shifts.append({"atom_index": atom, "element": element, "reference_ppm": reference,
+                           "shielding_ppm": shielding, "shift_ppm": reference - shielding})
+        if not shifts:
+            raise ValueError("nmr_isotropic_shieldings_required")
     return {"analysis_id": document["analysis_id"], "units": document["units"],
+        "chemical_shifts": shifts,
+        "energy_scope": data.get("energy_scope","molecular"),
+        "printed_electronic": data.get("printed_electronic", {}),
+        "electronic_energies_ev": {key: data[key] for key in ("scfenergies", "ccenergies", "mpenergies") if key in data},
+        "scan": {key: data[key] for key in ("scannames", "scanparm", "scanenergies", "scancoords") if key in data},
         "atomic_properties": {key: data[key] for key in ("atomnos", "atomcharges", "atomspins", "moments", "nmrtensors", "nmrcouplingtensors") if key in data},
         "excited_states": [{"index": i, "energy_cm1": energy, "energy_ev": energy * WAVENUMBER_EV,
             "wavelength_nm": EV_NM / (energy * WAVENUMBER_EV) if energy > 0 else None,

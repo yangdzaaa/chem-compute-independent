@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from pathlib import Path
 
@@ -10,7 +11,12 @@ from chem_compute_vasp.daily_inputs import check_static as check_static
 from chem_compute_vasp.daily_inputs import existing_names as existing_names
 from chem_compute_vasp.daily_inputs import int_or_none as int_or_none
 from chem_compute_vasp.daily_inputs import normalize_task_family as normalize_task_family
-from chem_compute_vasp.text_output import parse_poscar_summary, parse_runbook_summary
+from chem_compute_vasp.daily_science import incar_values, outcar_harmonic_thermochemistry
+from chem_compute_vasp.text_output import (
+    parse_poscar_summary,
+    parse_runbook_summary,
+    stream_outcar_summary,
+)
 from chem_mcp_shared import (
     MAX_REMOTE_SNAPSHOT_FILE_BYTES,
     JsonDict,
@@ -161,6 +167,16 @@ def vasp_task_family_check(arguments: JsonDict) -> JsonDict:
     from servers.vasp_campaign_paths import snapshot_remote_single_vasp_workdir
     from servers.vasp_values import is_remote_backend
 
+    if arguments["task_family"] == "convergence":
+        from chem_compute_vasp.modeling.specialized import inspect_convergence
+
+        if is_remote_backend(arguments.get("backend")):
+            raise ValueError("convergence_requires_local_collected_point_directories")
+        return inspect_convergence(
+            Path(arguments["workdir"]).resolve(), arguments["modeling_request"],
+            arguments["analysis_parameters"], arguments.get("mode") in {"preflight", "prepare"},
+        )
+
     if is_remote_backend(arguments.get("backend")):
         target = normalize_remote_target(optional_string(arguments.get("target")))
         source_workdir = str(arguments["workdir"])
@@ -176,7 +192,7 @@ def vasp_task_family_check(arguments: JsonDict) -> JsonDict:
         )
         from servers.vasp_remote_audit import incomplete_snapshot
 
-        if incomplete_snapshot(snapshot, outputs=arguments.get("mode")!="prepare") or not snapshot.get("local_workdir"):
+        if incomplete_snapshot(snapshot, outputs=arguments.get("mode") not in {"prepare", "preflight"}) or not snapshot.get("local_workdir"):
             family = str(arguments["task_family"]).strip().lower().replace("-", "_")
             mode = optional_string(arguments.get("mode")) or "acceptance"
             return {
@@ -226,6 +242,7 @@ def vasp_task_family_check(arguments: JsonDict) -> JsonDict:
         workdir,
         family,
         mode,
+        options=arguments,
         remote_file_metadata=arguments.get("remote_file_metadata"),
     )
 
@@ -238,13 +255,18 @@ def vasp_family_result(
     profile: str | None = None,
     runbook: object | None = None,
     remote_file_metadata: object | None = None,
+    options: JsonDict | None = None,
 ) -> JsonDict:
     from servers.vasp_convergence import vasp_diagnose_convergence
     from servers.vasp_incar_profiles import normalize_profile, vasp_validate_incar_profile
     from servers.vasp_input_checks import vasp_validate_input_set
 
+    requested = family
+    mode = "preflight" if mode == "prepare" else mode
     family = normalize_task_family(family)
-    if family not in TASK_FAMILY_CHECKS:
+    if requested in SPECIAL_METHODS:
+        family = requested
+    if family not in TASK_FAMILY_CHECKS and family not in SPECIAL_METHODS:
         raise ValueError(f"unsupported VASP task family: {family}")
     input_arguments: JsonDict = {"workdir": str(workdir)}
     if remote_file_metadata is not None:
@@ -253,7 +275,41 @@ def vasp_family_result(
     diagnosis = vasp_diagnose_convergence({"workdir": str(workdir)})
     incar = parse_incar(workdir / "INCAR")
     files = {path.name: path for path in workdir.iterdir()} if workdir.exists() else {}
-    result = TASK_FAMILY_CHECKS[family](workdir, incar, files, diagnosis, mode)
+    if requested in SPECIAL_METHODS:
+        result = method_evidence(requested, incar, files, mode, options or {})
+    else:
+        result = TASK_FAMILY_CHECKS[family](workdir, incar, files, diagnosis, mode)
+    if requested in {"ci_neb", "cineb"} and incar.get("LCLIMB", "").strip(".").upper() not in {"T", "TRUE"}:
+        result["blockers"].append("ci_neb_requires_lclimb")
+    if mode != "preflight" and family in {
+        "hybrid", "soc_magnetism", "defect", "phonon", "aimd", "elastic_eos"
+    }:
+        out = workdir / "OUTCAR"
+        summary = stream_outcar_summary(out) if out.is_file() else {}
+        details = result["details"]
+        details["electronic_cycles"] = summary.get("electronic_cycles")
+        details["energy_ev"] = summary.get("total_energy_ev")
+        if not summary.get("completed") or summary.get("error_markers") or summary.get("nelm_reached"):
+            result["blockers"].append("execution_evidence_incomplete")
+        elif not summary["electronic_cycles"]["all_cycles_converged"]:
+            result["blockers"].append("electronic_cycles_unverified")
+        if family == "aimd":
+            from servers.vasp_output_routes import parse_aimd_result
+
+            trajectory = parse_aimd_result(workdir)
+            details["trajectory"] = trajectory
+            if trajectory["oszicar_steps"] != int_or_none(incar.get("NSW")) or trajectory["temperature_last"] is None:
+                result["blockers"].append("aimd_energy_or_temperature_steps_incomplete")
+        if family == "phonon" and incar.get("IBRION") in {"5", "6", "7", "8"}:
+            details["mode_count"] = summary.get("frequency_mode_count", 0)
+            details["imaginary_count"] = summary.get("frequency_imaginary_mode_count", 0)
+            if not details["mode_count"]:
+                result["blockers"].append("phonon_modes_missing")
+    if mode != "preflight" and family in {"relax", "cell_relax", "slab", "adsorption"}:
+        check = diagnosis.get("convergence", {})
+        if check.get("criterion") == "EDIFFG":
+            result["details"]["ionic_stop"] = check["evidence"]
+            result["blockers"].extend(check["evidence"]["blockers"])
     effective_profile = normalize_profile(profile or family)
     require_runbook_profile = False
     profile_summary = (
@@ -305,14 +361,7 @@ def parse_incar(path: Path) -> dict[str, str]:
 
 
 def parse_incar_text(text: str) -> dict[str, str]:
-    settings = {}
-    for raw_line in text.splitlines():
-        line = raw_line.split("#", 1)[0].split("!", 1)[0].strip()
-        if "=" not in line:
-            continue
-        key, value = line.split("=", 1)
-        settings[key.strip().upper()] = value.strip()
-    return settings
+    return incar_values(text)
 
 
 def check_neb(
@@ -321,7 +370,7 @@ def check_neb(
     image_dirs = sorted(
         (
             path
-            for path in workdir.iterdir()
+            for path in workdir.glob("*")
             if path.is_dir() and re.fullmatch(r"\d{2,}", path.name)
         ),
         key=lambda path: int(path.name),
@@ -332,6 +381,16 @@ def check_neb(
         blockers.append("neb_requires_endpoint_and_image_directories")
     if "IMAGES" not in incar:
         blockers.append("incar_missing_images")
+    elif str(len(image_dirs) - 2) != incar["IMAGES"] or any(
+        int(path.name) != index for index, path in enumerate(image_dirs)
+    ):
+        blockers.append("neb_image_count_or_sequence_mismatch")
+    if _mode != "preflight":
+        for path in image_dirs[1:-1]:
+            output = path / "OUTCAR"
+            summary = stream_outcar_summary(output) if output.is_file() else {}
+            if not summary.get("completed") or not summary.get("reached_required_accuracy") or summary.get("error_markers"):
+                blockers.append(f"neb_image_incomplete_or_unconverged:{path.name}")
     if not any((workdir / name).exists() for name in ["neb.dat", "NEB.dat"]):
         warnings.append("neb_dat_missing")
     missing_poscar = [path.name for path in image_dirs if not (path / "POSCAR").exists()]
@@ -411,10 +470,14 @@ def check_aimd(
 ) -> JsonDict:
     blockers = []
     warnings = []
-    if not incar.get("NSW") or int_or_none(incar.get("NSW")) in {None, 0}:
+    if not incar.get("NSW", "").isdigit() or int(incar["NSW"]) <= 0:
         blockers.append("aimd_requires_positive_nsw")
+    if incar.get("IBRION") != "0":
+        blockers.append("aimd_requires_ibrion_zero")
     if "POTIM" not in incar:
         blockers.append("aimd_missing_potim")
+    elif not positive_number(incar["POTIM"]):
+        blockers.append("aimd_requires_positive_potim")
     if "TEBEG" not in incar:
         warnings.append("tebeg_not_explicit")
     if mode != "preflight" and not any(
@@ -525,9 +588,7 @@ def check_hybrid(
 
     blockers = []
     warnings = []
-    if not truthy(incar.get("LHFCALC")) and not any(
-        key in incar for key in ["ALGO", "HFSCREEN", "AEXX"]
-    ):
+    if not truthy(incar.get("LHFCALC")) and not incar.get("ALGO", "").upper().startswith(("GW", "EVGW", "SCGW", "RPA", "BSE")):
         blockers.append("hybrid_or_many_body_settings_not_detected")
     if mode != "preflight" and "WAVECAR" not in files and "CHGCAR" not in files:
         warnings.append("expensive_run_restart_artifacts_not_seen")
@@ -619,6 +680,134 @@ def check_adsorption(
     )
     if runbook and not runbook.get("mentions_adsorption"):
         result["warnings"].append("runbook_does_not_mention_adsorption")
+    return result
+
+
+SPECIAL_METHODS = {
+    "cell_relax", "dimer", "frequency", "ts_frequency", "dft_u", "hse", "optics",
+    "wannier90", "gw", "bse", "implicit_solvent", "electric_field", "constant_potential",
+    "explicit_water",
+}
+
+
+def positive_number(value: str) -> bool:
+    try:
+        number = float(value)
+        return math.isfinite(number) and number > 0
+    except ValueError:
+        return False
+
+
+def method_evidence(
+    family: str, incar: dict[str, str], files: dict[str, Path], mode: str, options: JsonDict
+) -> JsonDict:
+    from servers.vasp_output_routes import truthy
+
+    blockers: list[str] = []
+    warnings: list[str] = []
+    details: JsonDict = {}
+    result = {"blockers": blockers, "warnings": warnings, "details": details}
+    algo = incar.get("ALGO", "").upper()
+    if family in {"cell_relax", "dimer"}:
+        if not incar.get("NSW", "").isdigit() or int(incar["NSW"]) <= 0:
+            blockers.append("positive_nsw_required")
+        if family == "cell_relax" and (
+            incar.get("ISIF") not in {"3", "4", "5", "6", "7", "8"}
+            or incar.get("IBRION") not in {"1", "2", "3"}
+        ):
+            blockers.append("cell_relax_requires_variable_cell_and_optimizer")
+        if family == "dimer":
+            if incar.get("IBRION") != "44":
+                blockers.append("improved_dimer_requires_ibrion_44")
+            warnings.append("verify_dimer_direction_and_follow_with_ts_frequency")
+    elif family in {"frequency", "ts_frequency"}:
+        if incar.get("IBRION") not in {"5", "6", "7", "8"}:
+            blockers.append("frequency_requires_vibrational_ibrion")
+    elif family == "dft_u":
+        if not truthy(incar.get("LDAU")) or not all(incar.get(k) for k in ("LDAUL", "LDAUU", "LDAUJ")):
+            blockers.append("explicit_ldau_and_species_parameters_required")
+    elif family == "hse":
+        if not truthy(incar.get("LHFCALC")) or not positive_number(incar.get("HFSCREEN", "")):
+            blockers.append("hse_requires_screened_exact_exchange")
+    elif family == "gw" and not re.fullmatch(r"(?:EV|SC|QPSC)?GW0?R?", algo):
+        blockers.append("gw_algorithm_required")
+    elif family == "bse" and algo != "BSE":
+        blockers.append("bse_algorithm_required")
+    elif family == "optics" and not truthy(incar.get("LOPTICS")):
+        blockers.append("loptics_required")
+    elif family == "wannier90" and not any(truthy(incar.get(k)) for k in ("LWANNIER90", "LWANNIER90_RUN")):
+        blockers.append("wannier90_interface_required")
+    elif family in {"implicit_solvent", "constant_potential"}:
+        if not truthy(incar.get("LSOL")):
+            blockers.append("lsol_required")
+        if family == "constant_potential":
+            if not positive_number(incar.get("EFERMI_REF", "").removeprefix("-")) or not incar.get("EFERMI_REF", "").startswith("-"):
+                blockers.append("vaspsolpp_negative_efermi_ref_required")
+            warnings.append("requires_vaspsolpp_and_independent_potential_reference_review")
+    elif family == "electric_field":
+        if not positive_number(incar.get("EFIELD", "").removeprefix("-")) or incar.get("IDIPOL") not in {"1", "2", "3"}:
+            blockers.append("nonzero_slab_field_and_direction_required")
+    elif family == "explicit_water":
+        from ase.io.vasp import read_vasp
+        from ase.neighborlist import neighbor_list
+
+        try:
+            atoms = read_vasp(files["POSCAR"])
+            i, j = neighbor_list("ij", atoms, {("O", "H"): 1.2})
+            pairs = {(int(a), int(b)) for a, b in zip(i, j, strict=True) if atoms[a].symbol == "O"}
+            waters = [o for o in sorted({a for a, _ in pairs}) if sum(a == o for a, _ in pairs) == 2]
+            details.update(water_candidate_oxygen_indices_1based=[o + 1 for o in waters], oh_cutoff_angstrom=1.2)
+            if not waters:
+                blockers.append("no_water_geometry_candidates")
+        except (KeyError, IndexError, ValueError, RuntimeError, OSError):
+            blockers.append("water_geometry_unreadable")
+        warnings.append("geometry_candidates_require_species_and_hydrogen_bond_review")
+    if mode == "preflight":
+        return result
+    out = files.get("OUTCAR")
+    if not out or not out.is_file():
+        blockers.append("method_outcar_missing")
+        return result
+    summary = stream_outcar_summary(out)
+    details.update(normal_termination=summary.get("completed"), energy_ev=summary.get("total_energy_ev"))
+    if not summary.get("completed") or summary.get("error_markers") or summary.get("nelm_reached"):
+        blockers.append("method_outcar_incomplete_or_failed")
+        return result
+    if family not in {"gw", "bse", "wannier90", "optics"}:
+        details["electronic_cycles"] = summary["electronic_cycles"]
+        if not summary["electronic_cycles"]["all_cycles_converged"]:
+            blockers.append("electronic_cycles_unverified")
+    if family in {"cell_relax", "dimer"}:
+        if not summary.get("reached_required_accuracy") or "CONTCAR" not in files or not files["CONTCAR"].stat().st_size:
+            blockers.append("optimization_accuracy_or_final_structure_missing")
+    elif family in {"frequency", "ts_frequency"}:
+        expected = options.get("expected_frequency_modes")
+        details.update(mode_count=summary["frequency_mode_count"], imaginary_count=summary["frequency_imaginary_mode_count"])
+        if type(expected) is not int or expected <= 0 or expected != details["mode_count"]:
+            blockers.append("frequency_mode_count_missing_or_mismatch")
+        if details["imaginary_count"] != int(family == "ts_frequency"):
+            blockers.append("unexpected_imaginary_mode_count")
+        if not blockers and "temperature_k" in options:
+            try:
+                details["thermochemistry"] = outcar_harmonic_thermochemistry(
+                    out, temperature=options["temperature_k"], expected_mode_count=expected,
+                    transition_state=family == "ts_frequency",
+                )
+            except ValueError as exc:
+                blockers.append(str(exc))
+        if family == "ts_frequency":
+            warnings.append("verify_imaginary_eigenvector_against_reaction_path")
+    elif family == "wannier90":
+        for name in ("wannier90.amn", "wannier90.mmn", "wannier90.eig"):
+            if name not in files or not files[name].stat().st_size:
+                blockers.append("missing_wannier_artifact:" + name)
+    elif family in {"gw", "optics", "bse"}:
+        pattern = r"QP-energies|QP shifts" if family == "gw" else r"frequency dependent.*dielectric"
+        with out.open(errors="replace") as stream:
+            if not any(re.search(pattern, line, re.I) for line in stream):
+                blockers.append("missing_spectral_output_marker")
+    elif summary.get("total_energy_ev") is None:
+        blockers.append("method_energy_missing")
     return result
 
 

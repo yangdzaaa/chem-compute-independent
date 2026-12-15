@@ -26,7 +26,83 @@ MAIN_PYTHON = str(B_DRIVE_MAIN_PYTHON)
 
 
 def tools() -> list[ToolSpec]:
+    indices = {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 1}
+    edges = {"type": "array", "items": {"type": "number"}, "minItems": 2}
+    refs={k:{"type":"string"} for k in ("topology_ref","force_field_ref","method_profile_ref","sampling_ref")}
+    samples={**edges,"minItems":1}
     return [
+        ToolSpec(
+            name="md_analysis_bias",
+            description="1D nonperiodic PMF from equilibrated samples. Supply ordered harmonic umbrella windows (k in kJ/mol/CV²) for binned WHAM or Metadynamics with rbias=V-c(t) in kJ/mol. Use consistent CV units.",
+            input_schema=object_schema({
+                **refs,"edges":edges,"temperature_k":{"type":"number","exclusiveMinimum":0},
+                "blocks":{"type":"integer","minimum":2,"maximum":32,"description":"Equal contiguous blocks per series. SEM assumes independent blocks."},
+                "reference_bin":{"type":"integer","minimum":0,"description":"Required with blocks. Estimate SEM of each PMF difference to this zero-based bin."},
+                "windows":{"type":"array","items":object_schema({"center":{"type":"number"},"k":{"type":"number"},"samples":samples},required=["center","k","samples"])},
+                "metadynamics":object_schema({"samples":samples,"rbias_kj_mol":samples},required=["samples","rbias_kj_mol"]),
+            },required=["edges","temperature_k"]),
+            handler=md_analysis_bias,
+        ),
+        ToolSpec(
+            name="md_analysis_interface",
+            description="Read ordered local XTC/TRR segments with MDTraj. Right-handed triclinic or changing cell, one surface layer, normal a cross b. Zero-based indices and frames. Atomic C/N density, SEM, survival, laboratory and nonaffine MSD, optional RDF, orientation, fit and H bonds. discard_ps is absolute start time.",
+            input_schema=object_schema(
+                {
+                    "paths": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+                    "seed": {"type":"integer","minimum":1,"description":"First replica seed, required with replicas."},
+                    "replicas": {"type":"array","maxItems":63,"description":"Additional independent repeats with common topology and selections. Each paths array contains consecutive segments only.","items":object_schema({"paths":{"type":"array","items":{"type":"string"},"minItems":1},"seed":{"type":"integer","minimum":1}},required=["paths","seed"])},
+                    "max_lag_frames":{"type":"integer","minimum":1,"description":"All-origin continuous survival within the edges and lateral MSD of all selected atoms, lag measured after subsampling."},
+                    "topology": {"type": "string"},
+                    "discard_ps": {"type": "number"},
+                    "stride": {"type": "integer", "minimum": 1},
+                    "block_frames": {"type": "integer", "minimum": 1},
+                    "surface": indices,
+                    "carbon": indices,
+                    "nitrogen": indices,
+                    "alignment": indices,
+                    "extract": indices,
+                    "molecules":{"type":"array","description":"Disjoint connected bond graphs. Provide masses in ascending atom index order for whole-molecule COM trajectories.","items":object_schema({"bonds":{"type":"array","minItems":1,"items":{**indices,"minItems":2,"maxItems":2}},"masses_da":{"type":"array","items":{"type":"number","exclusiveMinimum":0}}},required=["bonds","masses_da"])},
+                    "orientation": {
+                        "type": "array",
+                        "items": {**indices, "minItems": 2, "maxItems": 2},
+                    },
+                    "edges_nm": edges,
+                    "rdf_edges_nm": edges,
+                    "hbonds": object_schema(
+                        {
+                            "triples": {
+                                "type": "array",
+                                "items": {**indices, "minItems": 3, "maxItems": 3},
+                            },
+                            "max_da_nm": {"type": "number", "exclusiveMinimum": 0},
+                            "min_angle_deg": {"type": "number", "minimum": 0, "maximum": 180},
+                        },
+                        required=["triples", "max_da_nm", "min_angle_deg"],
+                    ),
+                    **{
+                        k: {"type": "string"}
+                        for k in (
+                            "topology_ref",
+                            "force_field_ref",
+                            "method_profile_ref",
+                            "sampling_ref",
+                        )
+                    },
+                },
+                required=[
+                    "paths",
+                    "topology",
+                    "discard_ps",
+                    "stride",
+                    "block_frames",
+                    "surface",
+                    "carbon",
+                    "nitrogen",
+                    "edges_nm",
+                ],
+            ),
+            handler=md_analysis_interface,
+        ),
         ToolSpec(
             name="md_analysis_profile",
             description="Return available MD analysis libraries and fallback lightweight analyzers.",
@@ -43,12 +119,13 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="md_analysis_energy_table",
-            description="Summarize a small CSV/whitespace energy table column.",
+            description="Summarize a table column. For local LAMMPS text logs set lammps_final_step to check and summarize separate thermo runs in native units.",
             input_schema=object_schema(
                 {
                     "path": {"type": "string"},
                     "column": {"type": "string"},
                     "delimiter": {"type": "string"},
+                    "lammps_final_step": {"type": "integer", "minimum": 0},
                     "topology_ref": {"type": "string"},
                     "force_field_ref": {"type": "string"},
                     "method_profile_ref": {"type": "string"},
@@ -107,6 +184,26 @@ def tools() -> list[ToolSpec]:
     ]
 
 
+def md_analysis_bias(arguments: JsonDict) -> JsonDict:
+    readiness = md_analysis_readiness_gate(arguments)
+    if readiness["blockers"]:
+        return md_analysis_blocked_payload(readiness)
+    from chem_compute_md.bias import profile
+
+    result = profile(**{k: v for k, v in arguments.items() if not k.endswith("_ref")})
+    return md_boundary_payload({"status": "ok", "readiness": readiness, **result})
+
+
+def md_analysis_interface(arguments: JsonDict) -> JsonDict:
+    readiness = md_analysis_readiness_gate(arguments)
+    if readiness["blockers"]:
+        return md_analysis_blocked_payload(readiness)
+    from chem_compute_md.interface import analyze_segments
+
+    result = analyze_segments(**{k: v for k, v in arguments.items() if not k.endswith("_ref")})
+    return md_boundary_payload({"status": "ok", "readiness": readiness, **result})
+
+
 def md_analysis_profile(_arguments: JsonDict) -> JsonDict:
     return md_boundary_payload(
         {
@@ -159,6 +256,14 @@ def md_analysis_energy_table(arguments: JsonDict) -> JsonDict:
         return md_analysis_blocked_payload(readiness)
     path = Path(str(arguments["path"])).resolve()
     column = str(arguments["column"])
+    if "lammps_final_step" in arguments:
+        from chem_compute_md.thermo_log import thermo_runs
+
+        runs = thermo_runs(path, column, arguments["lammps_final_step"])
+        return md_boundary_payload({
+            "status": "ok", "readiness": readiness, "column": column,
+            "runs": runs, "units_validated": False, "scientific_qualification_passed": False,
+        })
     if path.suffix.lower() == ".xvg":
         from chem_compute_core.contracts import ArtifactBundle, ArtifactReceipt
         from chem_compute_md.local_output import parse_md_artifacts
