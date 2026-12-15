@@ -20,7 +20,7 @@ def check(**extras):
 
 
 @pytest.mark.skipif(not shutil.which("packmol"), reason="Packmol unavailable")
-def test_native_packmol(tmp_path):
+def test_native_packmol(tmp_path, monkeypatch):
     spec = dict(
         box_nm=[2, 2, 2],
         seed=34,
@@ -35,6 +35,77 @@ def test_native_packmol(tmp_path):
     with deck.open() as source:
         subprocess.run(["packmol"], stdin=source, cwd=tmp_path, timeout=15, check=True)
     assert (tmp_path / "packed.pdb").read_text().count("HETATM") == 3
+    mm = pytest.importorskip("openmm")
+    md = pytest.importorskip("mdtraj")
+    import numpy as np
+    from chem_compute_md.interface import analyze_segments
+    from openmm import app, unit
+
+    monkeypatch.chdir(tmp_path)
+    packed = md.load("packed.pdb")
+    packed.unitcell_lengths = np.array([spec["box_nm"]])
+    packed.unitcell_angles = np.full((1, 3), 90)
+    packed.save("input.gro")
+    (tmp_path / "system.top").write_text(
+        ARGON_TOP.split("[ molecules ]")[0].replace("ARG 1\n[ atoms ]", "AR 1\n[ atoms ]")
+        + check(packmol=spec)["packing"]["molecules"]
+    )
+    result = check(openmm_check=True)
+    assert result["status"] == "PASS", result.get("solution_diagnostic")
+    gro = app.GromacsGroFile("input.gro")
+    top = app.GromacsTopFile("system.top", periodicBoxVectors=gro.getPeriodicBoxVectors())
+    system = top.createSystem(
+        nonbondedMethod=app.CutoffPeriodic, nonbondedCutoff=0.8 * unit.nanometer
+    )
+    barostat = mm.MonteCarloBarostat(1, 300, 0)
+    barostat.setRandomNumberSeed(34)
+    system.addForce(barostat)
+    integrator = mm.LangevinMiddleIntegrator(300, 1, 0.001)
+    integrator.setRandomNumberSeed(34)
+    sim = app.Simulation(
+        top.topology, system, integrator, mm.Platform.getPlatformByName("Reference")
+    )
+    sim.context.setPositions(gro.positions)
+    sim.minimizeEnergy(maxIterations=100)
+    sim.context.setVelocitiesToTemperature(300, 34)
+    sim.step(10)
+    barostat.setFrequency(2)
+    sim.context.reinitialize(preserveState=True)
+    sim.step(10)
+    assert sim.currentStep == 20
+    barostat.setFrequency(0)
+    sim.context.reinitialize(preserveState=True)
+    sim.saveCheckpoint("production.chk")
+    sim.step(2)
+    sim.loadCheckpoint("production.chk")
+    assert sim.currentStep == 20
+    xyz = []
+    times = []
+    cells = []
+    for _ in range(6):
+        sim.step(2)
+        state = sim.context.getState(positions=True, energy=True)
+        assert np.isfinite(state.getPotentialEnergy().value_in_unit(unit.kilojoule_per_mole))
+        xyz.append(state.getPositions(asNumpy=True).value_in_unit(unit.nanometer))
+        times.append(state.getTime().value_in_unit(unit.picosecond))
+        cells.append(state.getPeriodicBoxVectors(asNumpy=True).value_in_unit(unit.nanometer))
+    trajectory = md.Trajectory(np.array(xyz), packed.topology, time=times)
+    trajectory.unitcell_vectors = np.array(cells)
+    trajectory.save("production.xtc")
+    # Three Ar tracers exercise the indexing and unit conversions only.
+    stats = analyze_segments(
+        ["production.xtc"],
+        "input.gro",
+        0,
+        1,
+        surface=[0],
+        carbon=[1],
+        nitrogen=[2],
+        edges_nm=[-0.9, 0, 0.9],
+        block_frames=2,
+        max_lag_frames=2,
+    )
+    assert stats["frames"] == 6 and stats["lag_ps"][-1] == pytest.approx(0.01)
 
 
 def test_packing():
@@ -55,11 +126,7 @@ def test_packing():
     assert check(packmol=spec)["status"] == "BLOCK"
 
 
-def test_forcefield(tmp_path, monkeypatch):
-    pytest.importorskip("openmm")
-    monkeypatch.chdir(tmp_path)
-    top = tmp_path / "system.top"
-    top.write_text("""[ defaults ]
+ARGON_TOP = """[ defaults ]
 1 2 yes 0.5 0.5
 [ atomtypes ]
 AR 18 39.95 0.0 A 0.34 0.99
@@ -71,7 +138,14 @@ ARG 1
 test
 [ molecules ]
 ARG 2
-""")
+"""
+
+
+def test_forcefield(tmp_path, monkeypatch):
+    pytest.importorskip("openmm")
+    monkeypatch.chdir(tmp_path)
+    top = tmp_path / "system.top"
+    top.write_text(ARGON_TOP)
     (tmp_path / "input.gro").write_text(
         "test\n2\n    1ARG     AR    1   0.100   0.100   0.100\n    2ARG     AR    2   0.800   0.800   0.800\n 2 2 2\n"
     )
