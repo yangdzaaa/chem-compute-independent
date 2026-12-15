@@ -56,6 +56,7 @@ def tools() -> list[ToolSpec]:
                     "topology": {"type": "string"},
                     "discard_ps": {"type": "number"},
                     "stride": {"type": "integer", "minimum": 1},
+                    "sampling_diagnostics":{"type":"boolean","description":"Full mode only. Estimate per-bin autocorrelation, effective samples, correlated SEM and block-size sensitivity."},
                     "aimd":object_schema({"frame_interval_fs":{"type":"number","exclusiveMinimum":0,"description":"One ASE periodic extxyz or XDATCAR per replica, embedded topology, Angstrom. Declare physical frame spacing."},"step_interval":{"type":"integer","minimum":1},"first_step":{"type":"integer"},"first_time_ps":{"type":"number"}},required=["frame_interval_fs","first_step","step_interval"]),
                     "growing":{"type":"boolean","description":"For density, resume a single growing XTC/TRR per replica with SHA-256 prefix verification. Optional orientation and rdf_edges_nm."},
                     "precision":object_schema({"min_blocks":{"type":"integer","minimum":2},"max_sem_mol_L":{"type":"number","minimum":0},"max_half_drift_mol_L":{"type":"number","minimum":0}},required=["min_blocks","max_sem_mol_L","max_half_drift_mol_L"]),

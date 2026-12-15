@@ -58,13 +58,31 @@ def _projection(x, box, surface, edges_nm):
     return z, edges, area, normal, period, volume
 
 
-def _profile(z, edges, area, block):
+def _profile(z, edges, area, block, times=None):
     counts = np.array([np.histogram(row, edges)[0] for row in z])
     density = counts / (area[:, None] * np.diff(edges))
     blocks = density.reshape(-1, block, len(edges) - 1).mean(axis=1) / 0.602214076
     inside = (z >= edges[0]) & (z <= edges[-1])
     alive = np.logical_and.accumulate(inside, axis=0).sum(axis=1)
+    extra = {}
+    if times is not None:
+        import hashlib
+
+        from chem_compute_md.sampling_diagnostics import sampling_diagnostics
+
+        series = np.column_stack((times, density / 0.602214076))
+        diag = sampling_diagnostics(
+            series.tolist(),
+            sample_count=len(times),
+            source_sha256=hashlib.sha256(series.astype("<f8").tobytes()).hexdigest(),
+            metadata={"xaxis": "Time (ps)", "yaxis": "Concentration (mol/L)"},
+            legends={i: f"bin_{i}" for i in range(len(edges) - 1)},
+        )
+        diag["profile_id"] = "md.interface.concentration.v1"
+        diag["digest_scope"] = "derived time and molarity matrix, little-endian float64"
+        extra["sampling"] = diag
     return dict(
+        **extra,
         number_nm3=density.mean(axis=0).tolist(),
         mol_L=blocks.mean(axis=0).tolist(),
         block_sem_mol_L=(blocks.std(axis=0, ddof=1) / np.sqrt(len(blocks))).tolist(),
@@ -141,6 +159,7 @@ def analyze_frames(
     stride=1,
     molecules=None,
     transport_fit_ps=None,
+    sampling_diagnostics=False,
 ):
     t, box, x = [np.asarray(a, float) for a in (times_ps, boxes_nm, xyz_nm)]
     n = len(t)
@@ -219,8 +238,8 @@ def analyze_frames(
         lag_ps=(t - t[0]).tolist(),
         edges_nm=edges.tolist(),
         blocks=n // block_frames,
-        C=_profile(z[:, carbon], edges, area, block_frames),
-        N=_profile(z[:, nitrogen], edges, area, block_frames),
+        C=_profile(z[:, carbon], edges, area, block_frames, t if sampling_diagnostics else None),
+        N=_profile(z[:, nitrogen], edges, area, block_frames, t if sampling_diagnostics else None),
         scientific_qualification_passed=False,
         limitations=[
             "Atomic molarity along a cross b. Laboratory MSD includes cell motion; nonaffine MSD integrates minimum-image increments after mapping the preceding frame into the current cell. Assumes continuous lattice basis.",

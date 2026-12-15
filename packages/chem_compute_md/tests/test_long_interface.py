@@ -121,6 +121,13 @@ def test_growth(series, tmp_path, suffix):
         analyze_segments([str(path)], resume_state=a["resume_state"], **opts)
 
 
+def test_correlated_trace(series):
+    args, write = series
+    data = analyze_segments([write("trace.trr", range(128))], sampling_diagnostics=True, **args)
+    assert data["C"]["sampling"]["series"][0]["effective_sample_count"] <= 128
+    assert data["N"]["sampling"]["series"][0]["reason"] == "constant_series"
+
+
 def test_chunks(series):
     args, write = series
     full = write("whole.xtc", range(12))
