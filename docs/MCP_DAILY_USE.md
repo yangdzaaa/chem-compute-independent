@@ -397,6 +397,8 @@ VASP 可显式设置 `resources.mem`，例如 `2G`，检查值会实际写入调
 
 `chem_compute_campaign_evidence_matrix` 支持三个可选对象，可独立传入。未提供标签时省略该项，不补零。
 
+同一故障的多次修复可在 `efficiency.repairs` 使用相同 fault_id 和递增的正整数 attempt。每次只填本次 core_hours。完全相同的回执只计一次，最终科学结局取最后一次已完成随访的结果，末次随访未完成时保持待定。可同时提供同一时基的 followup_until_s 与 observed_s，未到期时即使声明随访完成也保持待定。早期已证实的同类故障复发仍计入复发率。
+
 同帧对照时，先用 `chem_compute_project_analyze` 请求 `receipt_detail="full"`、`include_force_reference=true`、一基编号 `adsorbate_indices_1based` 和外法向 `surface_normal`。将 `analysis_result.trajectory_health.first_force_reference` 与同一几何的 ML 完整评分记录分别放入 `validation.frames[].dft` 和 `.ml`。首帧电子未收敛、缺少掩码或元素顺序不符时，保留空值。用相同输出重复分析可查 `parse_reused`，强制重读用 `reuse_parsed=false`。
 
 统计时，`tasks[]` 和 `paired.runs[]` 均可带项目完整回执 `analysis_receipt` 及 Slurm 作业级记录 `scheduler_receipt`。分别核对 task_id、job_id 和 remote_workdir。保留原始输入与输出的对应关系，尤其在跨目录回收后核查输入摘要。计算核时只用作业分配记录，避免叠加 batch 步。每臂科学验收通过后给出稳定的 result_id，重复结果共用同一标识。缺少该标识时不作节省核时的推荐。

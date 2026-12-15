@@ -268,6 +268,26 @@ def test_paired_holdout_and_failure():
     assert treatment["dft_core_hours_per_unique_valid"] is None
 
 
+def test_fault_retries_charge_once_and_follow_last_attempt_window():
+    earlier = dict(fault_id="disk", attempt=1, core_hours=4, followup_complete=True,
+                   accepted=False, recurred=True)
+    later = dict(fault_id="disk", attempt=2, core_hours=2, accepted=True,
+                 followup_until_s=40, observed_s=39, followup_complete=True, recurred=False)
+    plan = dict(closed=True, repairs=[later, earlier, earlier])
+    report = evaluate_efficiency([], plan)["repairs"]
+    assert report["attempts"] == 2 and report["core_hours"]["sum"] == 6
+    assert report["scientific_success"]["n"] == 1 and report["pending"] == 1
+    assert report["scientific_success"]["final_rate"] is None
+    later["observed_s"] = 40
+    report = evaluate_efficiency([], plan)["repairs"]
+    assert report["scientific_success"]["final_rate"] == 1
+    assert report["same_failure"]["final_rate"] == 1
+    assert report["faults"][0]["core_hours"] == 6
+    plan["repairs"].append(dict(later, core_hours=5))
+    with pytest.raises(ValueError, match="conflicting_receipts"):
+        evaluate_efficiency([], plan)
+
+
 def test_open_window_does_not_finalize_small_strata_or_repair_followup():
     row = dict(system_id="a", attempt=1, state="done", accepted=True, submitted=True,
                duplicate=False, metal="Cu", result_id="r")

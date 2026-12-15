@@ -311,6 +311,54 @@ def summarize(rows, closed):
     }
 
 
+def _repair_summary(records, closed):
+    attempts = _unique(
+        [dict(r, attempt=r.get("attempt", 1)) for r in records], ("fault_id", "attempt")
+    )
+    groups = defaultdict(list)
+    for row in attempts:
+        if type(row["attempt"]) is not int or row["attempt"] < 1:
+            raise ValueError("invalid_repair_attempt")
+        groups[row["fault_id"]].append(row)
+    faults = []
+    for fault_id, history in groups.items():
+        history.sort(key=lambda row: row["attempt"])
+        last = history[-1]
+        complete = last.get("followup_complete") is True
+        if last.get("followup_until_s") is not None:
+            end, observed = last["followup_until_s"], last.get("observed_s")
+            if not isfinite(end) or (observed is not None and not isfinite(observed)):
+                raise ValueError("invalid_repair_followup")
+            complete = complete and observed is not None and observed >= end
+        # A later successful repair does not erase a documented recurrence.
+        recurred = None
+        if complete and any(r.get("recurred") is True for r in history):
+            recurred = True
+        elif complete and all(r.get("recurred") is False for r in history):
+            recurred = False
+        costs = _stats(history, "core_hours")
+        faults.append(
+            dict(
+                fault_id=fault_id,
+                attempts=len(history),
+                latest_attempt=last["attempt"],
+                followup_complete=complete,
+                followup_until_s=last.get("followup_until_s"),
+                accepted=last.get("accepted") if complete else None,
+                recurred=recurred,
+                core_hours=None if costs["unknown"] else costs["sum"],
+            )
+        )
+    return {
+        "attempts": len(attempts),
+        "faults": faults,
+        "pending": sum(not f["followup_complete"] for f in faults),
+        "scientific_success": _outcomes([f["accepted"] for f in faults], closed),
+        "same_failure": _outcomes([f["recurred"] for f in faults], closed),
+        "core_hours": _stats(attempts, "core_hours"),
+    }
+
+
 def evaluate_efficiency(tasks, options):
     rows = _unique(
         [observed_attempt(t) for t in tasks if not t.get("preview")], ("system_id", "attempt")
@@ -363,9 +411,7 @@ def evaluate_efficiency(tasks, options):
             }
             for k, g in groups.items()
         }
-    repairs = _unique(options.get("repairs", []), ("fault_id",))
     reuse = _unique(options.get("reuse", []), ("demand_id",))
-    evaluated = [r if r.get("followup_complete") is True else {} for r in repairs]
     queue = defaultdict(list)
     for r in rows:
         queue[r["system_id"]].append(r)
@@ -395,12 +441,7 @@ def evaluate_efficiency(tasks, options):
         ],
         "timeline": _timeline(options.get("intervals", [])),
         "diagnostics": _anomalies(options.get("events", [])),
-        "repairs": {
-            "pending": evaluated.count({}),
-            "scientific_success": _outcomes([r.get("accepted") for r in evaluated], closed),
-            "same_failure": _outcomes([r.get("recurred") for r in evaluated], closed),
-            "core_hours": _stats(repairs, "core_hours"),
-        },
+        "repairs": _repair_summary(options.get("repairs", []), closed),
         "reuse": _outcomes(
             [
                 r.get("replaced")
