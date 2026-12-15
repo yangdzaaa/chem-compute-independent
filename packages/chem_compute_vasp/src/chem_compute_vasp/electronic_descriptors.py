@@ -381,6 +381,77 @@ def feature_matrix(samples, rows, selections, sources, errors, combined):
     }
 
 
+def ml_export(matrix):
+    """A feature-only CSV for joining labels by sample ID, never a training manifest."""
+    import csv
+    import io
+    import json
+    from urllib.parse import quote
+
+    metadata = ["sample_id", "task_id", "source_sha256"]
+    reasons = []
+    if not matrix["method_compatibility_verified"]:
+        reasons.append("method_" + matrix["compatibility"]["status"])
+    if any(v is None or not math.isfinite(v) for row in matrix["values"] for v in row):
+        reasons.append("incomplete_features")
+    for src in matrix["provenance"]:
+        for field in ("electronic_converged", "ionic_converged"):
+            if src.get(field) is not True:
+                reasons.append(f"{src['id']}:{field}_unconfirmed")
+        if any(not s.strip() or s.strip() != s for s in (src["id"], src.get("task_id", ""))):
+            reasons.append(f"{src['id']}:invalid_identity")
+    names = []
+    units = {}
+    recipe = {
+        k: matrix[k]
+        for k in (
+            "reference",
+            "normalization",
+            "window_ev",
+            "near_fermi_ev",
+            "width",
+            "selections",
+            "columns",
+        )
+    }
+    digest = hashlib.sha256(
+        json.dumps(recipe, sort_keys=True, allow_nan=False).encode()
+    ).hexdigest()
+    for col in matrix["columns"]:
+        name = "dos." + ".".join(
+            quote(col[k], safe="").replace(".", "%2E")
+            for k in ("site", "orbital", "spin", "metric")
+        )
+        names.append(name)
+        units[name] = col["unit"]
+    content = None
+    if not reasons:
+        stream = io.StringIO(newline="")
+        writer = csv.writer(stream)
+        writer.writerow(metadata + names)
+        for src, row in zip(matrix["provenance"], matrix["values"], strict=True):
+            writer.writerow([src["id"], src["task_id"], src["source_sha256"], *row])
+        content = stream.getvalue()
+    return {
+        "status": "blocked" if reasons else "features_only",
+        "training_ready": False,
+        "blockers": reasons,
+        "feature_columns": names,
+        "feature_units": units,
+        "excluded_columns": metadata,
+        "recipe_sha256": digest,
+        "csv": content,
+        "sha256": hashlib.sha256(content.encode()).hexdigest() if content else None,
+        "required_before_training": [
+            "task_identity_check",
+            "target_column_and_units",
+            "group_columns",
+            "split_column",
+            "leakage_review",
+        ],
+    }
+
+
 def dos_batch(root: Path, options: dict) -> dict[str, Any]:
     lo, hi = options["window_ev"]
     radius = options["near_fermi_ev"]
@@ -440,5 +511,6 @@ def dos_batch(root: Path, options: dict) -> dict[str, Any]:
         matrix["compatibility"] = result["compatibility"]
         matrix["method_compatibility_verified"] = result["compatibility"]["status"] == "compatible"
         matrix["training_ready"] = False
+        matrix["ml_export"] = ml_export(matrix)
         result["feature_matrix"] = matrix
     return result

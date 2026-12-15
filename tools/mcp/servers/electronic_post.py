@@ -95,7 +95,7 @@ def dos_schema():
             },
             "feature_matrix": {
                 "type": "boolean",
-                "description": "Export ordered sample-by-feature JSON with nulls and explicit column identities.",
+                "description": "Return ordered JSON, method compatibility, missing reasons and feature-only CSV for complete compatible batches. Labels and group splits remain separate.",
             },
         },
         ["samples", "selections", "window_ev", "near_fermi_ev"],

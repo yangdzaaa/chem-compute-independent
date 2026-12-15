@@ -102,6 +102,22 @@ def test_mixed_materials(tmp_path, monkeypatch):
     good = analyze()
     assert good["feature_matrix"]["method_compatibility_verified"]
     assert good["sources"][0]["method"]["ENCUT"] == 450
+    from chem_compute_ml.dataset_ops import _read_csv_rows
+    from chem_compute_ml.training_manifest import _numeric
+
+    export = good["feature_matrix"]["ml_export"]
+    assert export["status"] == "features_only"
+    assert not export["training_ready"]
+    content = export["csv"].encode()
+    assert hashlib.sha256(content).hexdigest() == export["sha256"]
+    records, headers = _read_csv_rows(content)
+    assert list(headers[3:]) == export["feature_columns"]
+    assert records[1]["sample_id"] == "2"
+    assert _numeric(records[0][headers[3]]) == 2
+    assert export["feature_units"][headers[4]] == "eV"
+    second.converged_electronic = False
+    assert analyze()["feature_matrix"]["ml_export"]["csv"] is None
+    second.converged_electronic = True
     for key, bad in [("ENMAX", 500), ("GGA", "PS"), ("LORBIT", 10), ("SIGMA", 0.05)]:
         old = second.parameters[key]
         second.parameters[key] = bad
@@ -112,6 +128,7 @@ def test_mixed_materials(tmp_path, monkeypatch):
     second.tdos.efermi -= 1
     samples[1]["task_id"] = "task-1"
     assert "task_id_conflict" in analyze()["compatibility"]["issues"]["1"]
+    assert analyze()["feature_matrix"]["ml_export"]["csv"] is None
     samples[1]["task_id"] = "task-2"
     del second.parameters["SIGMA"]
     assert analyze()["compatibility"]["status"] == "unknown"
