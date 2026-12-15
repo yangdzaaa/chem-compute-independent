@@ -1,0 +1,109 @@
+"""Run clean-reference closure checks through the worktree's stdio server."""
+
+import pytest
+from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+from chem_compute_vasp.modeling import LocalStructureSnapshot
+
+
+def snapshot(species, positions, fixed=(), length=5):
+    return LocalStructureSnapshot.from_payload(
+        structure_id="test", species=species, fractional_coordinates=positions,
+        lattice_angstrom=[[length, 0, 0], [1, 4, 0], [0, 0, 15]], constraints=fixed,
+    ).model_dump(mode="json")
+
+
+def write_point(directory, point, energy):
+    from pymatgen.io.vasp.inputs import Poscar
+
+    directory.mkdir()
+    poscar = point["input_bundle_arguments"]["poscar_content"]
+    structure = Poscar.from_str(poscar).structure
+    for filename in ("POSCAR", "CONTCAR"):
+        (directory / filename).write_text(poscar)
+    (directory / "INCAR").write_text(f'ENCUT={point["value"]}\nNSW=0\nIBRION=-1\n')
+    (directory / "KPOINTS").write_text("Gamma\n0\nGamma\n1 1 1\n0 0 0\n")
+    (directory / "OUTCAR").write_text("vasp.6.test\nGeneral timing and accounting informations\n")
+    atoms = "".join(f"<rc><c>{s}</c><c>1</c></rc>" for s in structure.species)
+    def vectors(array):
+        return "".join("<v>" + " ".join(map(str, row)) + "</v>" for row in array)
+    geom = (f'<crystal><varray name="basis">{vectors(structure.lattice.matrix)}</varray></crystal>'
+            f'<varray name="positions">{vectors(structure.frac_coords)}</varray></structure>')
+    energies = "<energy>" + "".join(f'<i name="{k}">{energy}</i>' for k in
+                                    ("e_0_energy", "e_fr_energy", "e_wo_entrp")) + "</energy>"
+    (directory / "vasprun.xml").write_text(
+        '<modeling><generator><i name="version" type="string">6.test</i></generator>'
+        '<incar/><kpoints><generation param="Gamma"><v name="divisions" type="int">1 1 1</v>'
+        '<v name="usershift">0 0 0</v></generation><varray name="kpointlist"><v>0 0 0</v></varray>'
+        '<varray name="weights"><v>1</v></varray></kpoints>'
+        '<parameters><i name="NSW" type="int">0</i><i name="IBRION" type="int">-1</i>'
+        f'<i name="NELM" type="int">60</i><i name="ENCUT">{point["value"]}</i></parameters>'
+        f'<atominfo><array name="atoms"><set>{atoms}</set></array></atominfo>'
+        f'<structure name="initialpos">{geom}<calculation><scstep>{energies}</scstep>{energies}'
+        f'<structure>{geom}<varray name="forces">' + "<v>0 0 0</v>" * len(structure)
+        + '</varray><varray name="stress">' + "<v>0 0 0</v>" * 3
+        + f'</varray></calculation><structure name="finalpos">{geom}</modeling>'
+    )
+
+
+@pytest.mark.parametrize("count", [0, 1, 2])
+def test_clean_reference_closure(tmp_path, count):
+    base = [[0, 0, 0], [.5, .5, .2]]
+    source = snapshot(["Cu", "Cu"] + ["H"] * count, base + [[.1, .1, .3], [.4, .4, -.1]][:count], [[0]])
+    relaxed = snapshot(["Cu", "Cu"], [[.5, .5, .19], base[0]], [[1]])
+    clean = dict(structure=relaxed, indices_in_clean_order_1based=[2, 1], relaxation_ref="fixture:clean")
+    params = dict(policy="static-specialized-series.v1", reference_kpoints=[1, 1, 1],
+                  relaxed_clean_references=[clean] * 3, clean_reference="relaxed",
+                  relaxed_force_threshold_ev_per_ang=0.03,
+                  reference_structure=snapshot(["H" if count else "Cu"], [[0, 0, 0]]))
+    if count:
+        params.update(observable="adsorption_energy", tolerance_ev_per_adsorbate=.01,
+                      adsorbate_indices_1based=list(range(3, 3 + count)), adsorbed_faces=count)
+    else:
+        params.update(observable="surface_energy", surface_faces="asymmetric_average",
+                      tolerance_ev_per_angstrom2=.001)
+    args = dict(workdir=str(tmp_path), task_family="convergence", analysis_parameters=params,
+                modeling_request=dict(axis="encut", values=[400, 500, 600], source_structure=source))
+    process = start_mcp_server("vasp")
+    try:
+        initialize_mcp(process)
+        def call(mode):
+            return call_mcp_tool(process, "vasp_task_family_check", dict(args, mode=mode))
+        plan = call("preflight")
+        assert plan["status"] == "ok", plan
+        for point in plan["points"]:
+            energy = {"scan": -10 - 4 * count, "clean": -10, "relaxed_clean": -10.4,
+                      "reference": -3 if count else -6}[point["role"]]
+            write_point(tmp_path / point["key"], point, energy)
+        report = call("acceptance")
+        assert report["status"] == "ok", report
+        row = report["details"]["components"][0]
+        assert row["deformation_ev"] == pytest.approx(.4)
+        assert row["relaxed_value"] == pytest.approx(-1 + .4 / count if count else .04)
+        assert row["frozen_value"] == pytest.approx(-1 if count else .05)
+        if count:
+            assert row["adsorbates_per_angstrom2"] == pytest.approx(.05)
+        else:
+            assert report["details"]["selected_key"] == "point-000-relaxed"
+        del params["clean_reference"]
+        assert call("acceptance")["details"]["observable_values"] == pytest.approx([row["frozen_value"]] * 3)
+        params["clean_reference"] = "relaxed"
+        clean["indices_in_clean_order_1based"] = [1, 1]
+        assert call("preflight")["status"] == "needs_attention"
+        clean["indices_in_clean_order_1based"] = [2, 1]
+        clean["structure"] = snapshot(["Cu", "Cu"], [[.5, .5, .19], base[0]], [[1]], length=6)
+        assert call("preflight")["status"] == "needs_attention"
+        clean["structure"] = snapshot(["Cu", "Cu"], [[.5, .5, .19], base[0]])
+        assert "clean_constraint_mismatch" in call("preflight")["blockers"]
+        clean["structure"] = snapshot(["Cu", "Cu"], [[.5, .5, .19], [.1, 0, 0]], [[1]])
+        assert "clean_fixed_atom_moved" in call("preflight")["blockers"]
+        clean["structure"] = relaxed
+        xml = tmp_path / "point-000-relaxed" / "vasprun.xml"
+        original = xml.read_text()
+        xml.write_text(original.replace('<varray name="forces"><v>0 0 0</v><v>0 0 0</v>',
+                                        '<varray name="forces"><v>0 0 0</v><v>0 0 0.04</v>'))
+        assert "point-000-relaxed:relaxed_clean_residual_force_too_large" in call("acceptance")["blockers"]
+        xml.write_text(original.replace("</parameters>", '<i name="ISPIN" type="int">2</i></parameters>'))
+        assert "incomparable_settings" in call("acceptance")["blockers"]
+    finally:
+        process.kill()
+        process.wait()

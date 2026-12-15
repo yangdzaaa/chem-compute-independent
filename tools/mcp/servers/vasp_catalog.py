@@ -337,7 +337,18 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                     },
                     "analysis_parameters": {
                         "type": "object",
-                        "description": "Use policy=static-specialized-series.v1 and tolerance_ev_per_atom. For a surface observable replace that tolerance and supply reference_structure and reference_kpoints. surface_energy requires bulk reference, surface_faces=symmetric or asymmetric_average and tolerance_ev_per_angstrom2. adsorption_energy requires molecular reference, adsorbate_indices_1based and tolerance_ev_per_adsorbate. Clean slab uses frozen coordinates.",
+                        "description": (
+                            "Use policy=static-specialized-series.v1 and tolerance_ev_per_atom. For a surface "
+                            "observable replace that tolerance and supply reference_structure and reference_kpoints. "
+                            "surface_energy requires bulk reference, surface_faces=symmetric or asymmetric_average "
+                            "and tolerance_ev_per_angstrom2. adsorption_energy requires molecular reference, "
+                            "adsorbate_indices_1based and tolerance_ev_per_adsorbate. Optional adsorbed_faces "
+                            "(1 or 2) sets the area for molecule density. clean_reference defaults to frozen. "
+                            "To compare both, supply relaxed_force_threshold_ev_per_ang and relaxed_clean_references "
+                            "in scan order, each with structure, relaxation_ref and indices_in_clean_order_1based "
+                            "(relaxed indices in generated clean POSCAR order). Set clean_reference=relaxed "
+                            "to select by relaxed values. Static energies are recomputed for all geometries."
+                        ),
                     },
                     "remote_root": {"type": "string"},
                     "remote_fixture_mode": {"type": "string"},
