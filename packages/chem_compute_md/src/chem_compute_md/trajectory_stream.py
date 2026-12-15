@@ -166,11 +166,21 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         ):
             raise ValueError("invalid trajectory or cell")
         z, e, area, *_ = project(coords, cell, list(range(len(surface))), edges)
-        for row, a in zip(z[:, len(surface) :], area, strict=True):
-            pending += np.array([np.histogram(v, e)[0] for v in (row[: len(c)], row[len(c) :])]) / (
-                a * np.diff(e) * 0.602214076
-            )
-            selected += 1
+        # Sum inverse-area weights, not raw counts, for fluctuating cells.
+        mobile = z[:, len(surface) :]
+        bins = np.searchsorted(e, mobile, side="right") - 1
+        bins[mobile == e[-1]] = len(e) - 2
+        offset = 0
+        while offset < len(area):
+            stop = min(len(area), offset + width - selected % width)
+            for group, columns in enumerate((slice(None, len(c)), slice(len(c), None))):
+                b = bins[offset:stop, columns]
+                rows, cols = np.where((b >= 0) & (b < len(e) - 1))
+                pending[group] += np.bincount(
+                    b[rows, cols], weights=1 / area[offset + rows], minlength=len(e) - 1
+                ) / (np.diff(e) * 0.602214076)
+            selected += stop - offset
+            offset = stop
             if selected % width == 0:
                 sample = pending / width
                 delta = sample - mean
