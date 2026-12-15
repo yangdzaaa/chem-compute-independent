@@ -199,6 +199,18 @@ def analysis_schema():
 
 
 def dataset_schema():
+    identity = {"type": "string", "minLength": 1}
+    energy = object_schema(
+        {
+            "clean": source_schema(),
+            "isolated": source_schema(),
+            "material_id": identity,
+            "configuration_id": identity,
+            "rotation_group": identity,
+            "coverage_ml": {"type": "number", "exclusiveMinimum": 0},
+        },
+        ["clean", "isolated", "material_id", "configuration_id", "rotation_group", "coverage_ml"],
+    )
     window = {
         "type": "array",
         "items": {"type": "number", "minimum": 0, "maximum": 1},
@@ -214,6 +226,10 @@ def dataset_schema():
                 "additionalProperties": {"type": "string", "pattern": "^[a-fA-F0-9]{64}$"},
             },
             "bond_label": {"type": "string"},
+            "energy": {
+                **energy,
+                "description": "For dataset.study, provide hash-bound clean slab and one isolated CHON adsorbate vasprun.xml relative to workdir. Use the dos_batch XML for the adsorbed cell. IDs and monolayer coverage are declared.",
+            },
             "adsorption": object_schema(
                 {
                     "parent_id": {"type": "string", "minLength": 1},
@@ -258,6 +274,19 @@ def dataset_schema():
                 },
             },
             "windows": object_schema({"lower": window, "upper": window}, ["lower", "upper"]),
+            "study": object_schema(
+                {
+                    "features": {
+                        "type": "array",
+                        "items": identity,
+                        "uniqueItems": True,
+                        "minItems": 1,
+                        "maxItems": 32,
+                        "description": "Dataset column names for descriptive associations with electronic adsorption energy per cell. Use detail=true for evidence and exports.",
+                    }
+                },
+                ["features"],
+            ),
             "max_range_ev": {"type": "number", "minimum": 0},
             "detail": {"type": "boolean"},
             "files": {

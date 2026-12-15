@@ -138,6 +138,10 @@ def sample_rows(root, sample, options, *, verified=None):
         "grid_ev": [float(x[0]), float(x[-1]), len(x)],
     }
 
+    if options.get("energy"):
+        from chem_compute_vasp.electronic_adsorption import energy_fields
+
+        info.update(energy_fields(run))
     rows = []
     radius = options["near_fermi_ev"]
     for selection in options["selections"]:
@@ -508,6 +512,8 @@ def dos_batch(root: Path, options: dict, *, reuse=None, cache=None) -> dict[str,
                 verified = verified_file(root, sample)
                 recipe = {k: options[k] for k in ("window_ev", "near_fermi_ev", "selections")}
                 recipe["occupied"] = options.get("occupied", False)
+                if options.get("energy"):
+                    recipe["energy"] = True
                 before = cached_rows.cache_info().hits
 
                 def compute(sample=sample, recipe=recipe, verified=verified):

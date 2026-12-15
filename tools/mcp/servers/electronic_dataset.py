@@ -257,7 +257,12 @@ def material_dataset(root, batch, config, *, cache=None):
     reused = []
     base = dos_batch(
         root,
-        {**batch, "feature_matrix": True, "occupied": "occupied" in config["components"]},
+        {
+            **batch,
+            "feature_matrix": True,
+            "occupied": "occupied" in config["components"],
+            "energy": "study" in config,
+        },
         reuse=reused,
         cache=cache,
     )
@@ -481,6 +486,15 @@ def material_dataset(root, batch, config, *, cache=None):
         "training_ready": False,
         "csv_available": bool(content),
     }
+    extra = {}
+    if "study" in config:
+        from chem_compute_vasp.electronic_adsorption import study
+
+        analysis = study(root, config, base, metadata, audit, rows, units)
+        summary["study"] = analysis["summary"]
+        extra["adsorption_study"] = analysis
+        if analysis["summary"]["blockers"] and status == "ok":
+            status = "partial"
     if not config.get("detail"):
         return {"status": status, "dataset_summary": summary}
     table = io.StringIO(newline="")
@@ -563,4 +577,4 @@ def material_dataset(root, batch, config, *, cache=None):
         },
     }
     json.dumps(dataset, allow_nan=False)
-    return {**base, "status": status, "dataset_summary": summary, "dataset": dataset}
+    return {**base, **extra, "status": status, "dataset_summary": summary, "dataset": dataset}
