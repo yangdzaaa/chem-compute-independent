@@ -36,6 +36,10 @@ def tools() -> list[ToolSpec]:
             description="1D nonperiodic PMF from equilibrated samples. Supply ordered harmonic umbrella windows (k in kJ/mol/CV²) for binned WHAM or Metadynamics with rbias=V-c(t) in kJ/mol. Use consistent CV units.",
             input_schema=object_schema({
                 **refs,"edges":edges,"temperature_k":{"type":"number","exclusiveMinimum":0},
+                "topology":{"type":"string"},"distance_pair":{**indices,"minItems":2,"maxItems":2},
+                "time_range_ps":{**edges,"maxItems":2,"description":"Inclusive analysis interval after equilibration."},
+                "min_overlap":{"type":"number","minimum":0,"maximum":1},
+                "trajectory_windows":{"type":"array","minItems":2,"maxItems":128,"description":"One XTC/TRR path per harmonic center (nm), k in kJ/mol/nm². Supply common topology, zero-based distance_pair and time_range_ps.","items":object_schema({"path":{"type":"string"},"center":{"type":"number"},"k":{"type":"number"}},required=["path","center","k"])},
                 "colvar":object_schema({"path":{"type":"string"},"cv":{"type":"string"},"cv_unit":{"type":"string"},"bias":{"type":"string","description":"PLUMED rbias column"},"energy_unit":{"enum":["kJ/mol","kcal/mol"]},"time_unit":{"enum":["fs","ps","ns"]}},required=["path","cv","cv_unit","bias","energy_unit","time_unit"]),
                 "blocks":{"type":"integer","minimum":2,"maximum":32,"description":"Equal contiguous blocks per series. SEM assumes independent blocks."},
                 "reference_bin":{"type":"integer","minimum":0,"description":"Required with blocks. Estimate SEM of each PMF difference to this zero-based bin."},

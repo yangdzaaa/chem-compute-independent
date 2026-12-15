@@ -148,6 +148,33 @@ def test_rolling(series):
     )
 
 
+def test_window_pairs(series):
+    from chem_compute_md.bias import profile
+
+    args, write = series
+    windows = [
+        dict(path=write(name, range(64)), center=center, k=10)
+        for name, center in [("a.xtc", 0.1), ("b.trr", 0.3)]
+    ]
+    data = dict(
+        trajectory_windows=windows,
+        topology=args["topology"],
+        distance_pair=[1, 2],
+        time_range_ps=[2, 15.75],
+        min_overlap=0.5,
+        temperature_k=300,
+        edges=[0, 0.2, 0.4],
+        blocks=2,
+        reference_bin=0,
+    )
+    result = profile(**data)
+    assert result["sources"][0]["samples"] == 56
+    assert sum(result["probability_mass"]) == pytest.approx(1)
+    assert result["relative_ci95_kj_mol"][0] == [0, 0]
+    with pytest.raises(ValueError, match="reused"):
+        profile(**(data | dict(trajectory_windows=[windows[0], windows[0]])))
+
+
 def test_chunks(series):
     args, write = series
     full = write("whole.xtc", range(12))
