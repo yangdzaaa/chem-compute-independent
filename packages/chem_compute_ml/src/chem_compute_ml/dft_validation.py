@@ -108,35 +108,102 @@ def compare_frame(row):
     a, b = [_array(f["forces_ev_per_angstrom"], (n, 3)) for f in (ml, dft)]
     result["force_basis"] = ml["force_basis"]
     result["groups"] = {}
+    ads = row.get("adsorbate_indices")
+    result["height_review"] = "unspecified_adsorbate" if ads is None else "no_adsorbate"
+    if row.get("surface_indices"):
+        groups["surface_local"] = _indices(row["surface_indices"], n)
+    if ads:
+        groups["adsorbate"] = _indices(ads, n)
+    mask = masks[1]
+    partial = np.any(mask != mask[:, :1])
+    if partial and row.get("mask_basis") not in ("cartesian", "direct"):
+        raise ValueError("partial_mask_requires_explicit_basis")
+
+    def project(f):
+        if partial and row["mask_basis"] == "direct":
+            from ase.cell import Cell
+
+            lattice = Cell(cell)
+            return lattice.scaled_positions(lattice.cartesian_positions(f) * mask)
+        return f * mask
+
+    mapped = a[order]
+    active_ml, active_dft = project(mapped), project(b)
     for key, indices in groups.items():
-        x, y = a[order[indices]], b[indices]
-        err = x - y
-        u, v = np.linalg.norm(x, axis=1), np.linalg.norm(y, axis=1)
-        valid = (u > threshold) & (v > threshold)
-        dots = (x * y).sum(axis=1)
-        cos = np.clip(dots[valid] / (u[valid] * v[valid]), -1, 1)
-        fx, fy = x @ normal, y @ normal
-        usable = (abs(fx) > threshold) & (abs(fy) > threshold)
-        result["groups"][key] = {
-            "ml_net_normal": float(fx.sum()),
-            "dft_net_normal": float(fy.sum()),
-            "n": len(indices),
-            "component_mae": float(abs(err).mean()),
-            "vector_mae": float(np.linalg.norm(err, axis=1).mean()),
-            "vector_rmse": float(np.sqrt(np.mean(np.sum(err**2, axis=1)))),
-            "component_rmse": float(np.sqrt(np.mean(err**2))),
-            "max_vector_error": float(np.linalg.norm(err, axis=1).max()),
-            "mean_cosine": float(cos.mean()) if cos.size else None,
-            "near_zero_count": int((~valid).sum()),
-            "normal_sign_n": int(usable.sum()),
-            "normal_sign_accuracy": float(np.mean((fx[usable] * fy[usable]) > 0))
-            if usable.any()
-            else None,
-            "net_normal_sign_correct": bool(fx.sum() * fy.sum() > 0)
-            if min(abs(fx.sum()), abs(fy.sum())) > threshold
-            else None,
-        }
+        result["groups"][key] = _group_metrics(mapped[indices], b[indices], normal, threshold)
+        result["groups"][key]["active"] = _group_metrics(
+            active_ml[indices], active_dft[indices], normal, threshold
+        )
+    if ads:
+        from ase import Atoms
+
+        from chem_compute_ml.adsorption import force_metrics
+
+        atoms = Atoms(dg["species"], positions=dg["positions_angstrom"], cell=cell, pbc=pbc)
+        policy = dict(adsorbate_indices=ads, normal=normal)
+        if row.get("surface_indices"):
+            policy["surface_indices"] = row["surface_indices"]
+        result["rigid"] = {}
+        for basis, x, y in (("raw", mapped, b), ("active", active_ml, active_dft)):
+            lhs, rhs = [force_metrics(atoms, policy, f)["raw"] for f in (x, y)]
+            result["rigid"][basis] = dict(
+                torque_error_ev=float(
+                    np.linalg.norm(np.subtract(lhs["torque_eV"], rhs["torque_eV"]))
+                ),
+                lateral_error_ev_A=float(
+                    np.linalg.norm(np.subtract(lhs["parallel"], rhs["parallel"]))
+                ),
+                internal_max_error_ev_A=float(
+                    np.linalg.norm(np.subtract(lhs["internal"], rhs["internal"]), axis=1).max()
+                ),
+            )
+        part = result["groups"]["adsorbate"]
+        signs = [v["net_normal_sign_correct"] for v in (part, part["active"])]
+        result["height_review"] = (
+            "retain_alternatives"
+            if False in signs
+            else "near_zero_or_constrained"
+            if None in signs
+            else "scan_required"
+        )
     return result
+
+
+def _group_metrics(x, y, normal, threshold):
+    def cancellation(values):
+        total = float(abs(values).sum())
+        return 1 - abs(float(values.sum())) / total if total > threshold else None
+
+    err = x - y
+    u, v = np.linalg.norm(x, axis=1), np.linalg.norm(y, axis=1)
+    valid = (u > threshold) & (v > threshold)
+    dots = (x * y).sum(axis=1)
+    cos = np.clip(dots[valid] / (u[valid] * v[valid]), -1, 1)
+    fx, fy = x @ normal, y @ normal
+    usable = (abs(fx) > threshold) & (abs(fy) > threshold)
+    return {
+        "net_normal_error": float(fx.sum() - fy.sum()),
+        "net_vector_error": float(np.linalg.norm(err.sum(axis=0))),
+        "ml_cancellation": cancellation(fx),
+        "dft_cancellation": cancellation(fy),
+        "ml_net_normal": float(fx.sum()),
+        "dft_net_normal": float(fy.sum()),
+        "n": len(x),
+        "component_mae": float(abs(err).mean()),
+        "vector_mae": float(np.linalg.norm(err, axis=1).mean()),
+        "vector_rmse": float(np.sqrt(np.mean(np.sum(err**2, axis=1)))),
+        "component_rmse": float(np.sqrt(np.mean(err**2))),
+        "max_vector_error": float(np.linalg.norm(err, axis=1).max()),
+        "mean_cosine": float(cos.mean()) if cos.size else None,
+        "near_zero_count": int((~valid).sum()),
+        "normal_sign_n": int(usable.sum()),
+        "normal_sign_accuracy": float(np.mean((fx[usable] * fy[usable]) > 0))
+        if usable.any()
+        else None,
+        "net_normal_sign_correct": bool(fx.sum() * fy.sum() > 0)
+        if min(abs(fx.sum()), abs(fy.sum())) > threshold
+        else None,
+    }
 
 
 def screening(data):
@@ -315,6 +382,7 @@ def _calibration(rows, frames, plan):
         raise ValueError("invalid_group_error_rule")
     splits = {}
     bins = defaultdict(lambda: defaultdict(list))
+    unverified = set()
     for row, result in zip(rows, frames, strict=True):
         test = row["metal"] in held
         parent = row["parent_id"]
@@ -340,11 +408,22 @@ def _calibration(rows, frames, plan):
             int(np.searchsorted(edges, spread, side="right")),
         )
         bins[key][parent].append(result["groups"][plan["group"]]["component_rmse"])
+        if "ml" in row and any(
+            row["ml"].get(field) in (None, "", "unknown", "uncontrolled")
+            or row["ml"].get(field) != row["dft"].get(field)
+            for field in ("charge", "magnetic_state")
+        ):
+            unverified.add(key)
     records = []
     for (model, metal, facet, ads, index), parents in bins.items():
         errors = [float(np.mean(v)) for v in parents.values()]
         advice = None
-        if limit is not None and len(errors) >= minimum and min(errors) > limit:
+        if (
+            (model, metal, facet, ads, index) not in unverified
+            and limit is not None
+            and len(errors) >= minimum
+            and min(errors) > limit
+        ):
             advice = dict(
                 action="reduce_group_weight_and_retain_alternatives",
                 rule_id=plan["rule_id"],

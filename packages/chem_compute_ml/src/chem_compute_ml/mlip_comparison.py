@@ -303,6 +303,10 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
             paired_export(arguments, comparisons, audits["aligned"])
         except (KeyError, TypeError, ValueError) as exc:
             issues.append(dict(reason="paired_export_failed", detail=str(exc)))
+    if "aligned" in audits:
+        from chem_compute_ml.aligned_validation import summarize
+
+        summarize(audits["aligned"], arguments["aligned_frames"], arguments.get("compact", False))
     standalone = bool(audits) and not rows and "dft_rows" not in arguments
     return {
         **audits,

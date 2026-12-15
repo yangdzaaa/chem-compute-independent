@@ -90,6 +90,35 @@ def test_alignment(call):
     assert result["comparisons"][0]["dft_check"]["models"]["m2"]["top_k_recall"] == 0
 
 
+def test_cancellation_and_projection(call):
+    row = batch()["aligned_frames"][0]
+    row["ml"]["forces_ev_per_angstrom"] = [[0, 0, -2], [0, 0, 1], [0, 0, 1]]
+    row["dft"]["forces_ev_per_angstrom"] = [[0, 0, -1], [0, 0, 2], [0, 0, -1]]
+    row["ml"]["magnetic_state"] = "uncontrolled"
+    row["adsorbate_indices"] = []
+    result = call(dict(result_rows=[], aligned_frames=[row]))["aligned"]
+    f = result["frames"][0]
+    assert f["groups"]["all"]["net_normal_sign_correct"] is None
+    active = f["groups"]["all"]["active"]
+    assert active["net_normal_sign_correct"] is False
+    assert active["normal_sign_accuracy"] == 1 and active["net_normal_error"] == -2
+    assert active["ml_cancellation"] == pytest.approx(2 / 3)
+    assert f["height_review"] == "no_adsorbate"
+    assert result["summary"]["decision_weight"] is None
+    assert not result["summary"]["eligible_for_calibration"]
+
+
+def test_rigid_group(call):
+    args = batch()
+    for row in args["aligned_frames"]:
+        row.update(adsorbate_indices=[1, 2], surface_indices=[0])
+    result = call(args)["aligned"]
+    f = result["frames"][0]
+    assert f["rigid"]["raw"]["torque_error_ev"] > 0
+    assert f["groups"]["surface_local"]["active"]["net_normal_sign_correct"] is None
+    assert f["height_review"] == "retain_alternatives"
+
+
 def paired_case():
     args = batch()
     args["pair_plan"] = dict(

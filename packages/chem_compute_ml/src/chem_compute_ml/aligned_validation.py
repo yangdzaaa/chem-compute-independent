@@ -119,6 +119,9 @@ def align(rows):
         if name not in failed:
             accepted.extend(items)
             refs.extend(pool)
+    for report in reports:
+        if report["status"] == "geometry_only" and report.get("rigid"):
+            report["height_review"] = "state_unverified"
     return (
         dict(
             frames=reports,
@@ -129,6 +132,53 @@ def align(rows):
         accepted,
         refs,
     )
+
+
+def summarize(aligned, rows, compact):
+    from collections import Counter
+
+    reports = aligned["frames"]
+    strata = defaultdict(set)
+    conflicts = []
+    for row, r in zip(rows, reports, strict=True):
+        if (
+            r["status"] == "aligned"
+            and r["comparison_group"] not in aligned["excluded_groups"]
+            and row.get("parent_id")
+        ):
+            strata[(row.get("metal"), row.get("adsorbate"), r["weight_ref"])].add(row["parent_id"])
+        for label, part in r.get("groups", {}).items():
+            for basis, v in (("raw", part), ("active", part["active"])):
+                if v["net_normal_sign_correct"] is False:
+                    conflicts.append(
+                        dict(
+                            candidate_id=r["candidate_id"],
+                            comparison_group=r["comparison_group"],
+                            weight_ref=r["weight_ref"],
+                            group=label,
+                            basis=basis,
+                            atomic_agreement=v["normal_sign_accuracy"],
+                            net_error=v["net_normal_error"],
+                        )
+                    )
+    aligned["summary"] = dict(
+        counts=dict(Counter(r["status"] for r in reports)),
+        height_review=dict(Counter(r.get("height_review", "unavailable") for r in reports)),
+        net_reversals=conflicts,
+        decision_weight=None,
+        reliability_probability=None,
+        eligible_for_calibration=False,
+        strata=[
+            dict(metal=m, adsorbate=a, weight_ref=w, parents=len(p))
+            for (m, a, w), p in strata.items()
+        ],
+        scope="Whole-system cancellation does not establish stability. Only explicit adsorbate groups support height review.",
+    )
+    if compact:
+        aligned["frames"] = [
+            {k: v for k, v in r.items() if k not in ("groups", "atom_map", "rigid")}
+            for r in reports
+        ]
 
 
 def paired_export(args, comparisons, aligned):
