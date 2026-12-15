@@ -152,6 +152,27 @@ def route():
         process.wait()
 
 
+def test_neb_restart_and_stress_stdio(tmp_path, route):
+    write_minimal_vasp_input_set(tmp_path)
+    (tmp_path / "INCAR").write_text("IMAGES=1\nIBRION=3\n")
+    for label in ("00", "01", "02"):
+        write_minimal_vasp_input_set(tmp_path / label)
+    image = tmp_path / "01" / "OUTCAR"
+    complete = ("Iteration 1( 1)\naborting loop because EDIFF is reached\n"
+                "free energy TOTEN = -5 eV\nreached required accuracy\n"
+                "General timing and accounting informations\n")
+    image.write_text(complete + "vasp.6.4\nIteration 1( 1)\n")
+    def inspect():
+        return route("vasp_task_family_check", tmp_path, task_family="neb")
+    assert "neb_image_incomplete_or_unconverged:01" in inspect()["blockers"]
+    image.write_text(complete)
+    assert inspect()["details"]["converged_internal_images"] == ["01"]
+    image.write_text(complete.replace("reached required accuracy", "in kB 10 20 30 40 50 60"))
+    stress = route("vasp_parse_elastic_eos", tmp_path)["rows"][0]
+    assert stress["stress_tensor_gpa_tension_positive"] == [[-1,-4,-6],[-4,-2,-5],[-6,-5,-3]]
+    assert stress["stress_review"] == "review"
+
+
 def test_output_recovery_stdio(tmp_path, route):
     write_minimal_vasp_input_set(tmp_path)
     (tmp_path / "INCAR").write_text("NSW=2\nIBRION=0\nPOTIM=1\nTEBEG=300\n")

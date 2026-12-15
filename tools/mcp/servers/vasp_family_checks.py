@@ -419,12 +419,23 @@ def check_neb(
         int(path.name) != index for index, path in enumerate(image_dirs)
     ):
         blockers.append("neb_image_count_or_sequence_mismatch")
+    converged, retry = [], []
     if _mode != "preflight":
+        from servers.vasp_campaign_snapshot import read_campaign_outcar_tail
+
         for path in image_dirs[1:-1]:
             output = path / "OUTCAR"
             summary = stream_outcar_summary(output) if output.is_file() else {}
-            if not summary.get("completed") or not summary.get("reached_required_accuracy") or summary.get("error_markers"):
+            tail = read_campaign_outcar_tail(output, 2_000_000) if summary else ""
+            cycle = re.split(r"(?im)^\s*vasp\.\d|Iteration\s+\d+\(\s*1\)", tail)[-1].lower()
+            if (not summary.get("completed") or summary.get("error_markers")
+                    or "reached required accuracy" not in cycle
+                    or not summary["electronic_cycles"]["all_cycles_converged"]
+                    or "toten" not in cycle or summary["total_energy_ev"] is None):
+                retry.append(path.name)
                 blockers.append(f"neb_image_incomplete_or_unconverged:{path.name}")
+            else:
+                converged.append(path.name)
     if not any((workdir / name).exists() for name in ["neb.dat", "NEB.dat"]):
         warnings.append("neb_dat_missing")
     missing_poscar = [path.name for path in image_dirs if not (path / "POSCAR").exists()]
@@ -437,6 +448,8 @@ def check_neb(
         "details": {
             "image_dirs": [path.name for path in image_dirs],
             "outcar_ready_images": outcar_ready,
+            "converged_internal_images": converged,
+            "retry_internal_images": retry,
             "missing_poscar_images": missing_poscar,
             "ibrion": incar.get("IBRION"),
             "images": incar.get("IMAGES"),

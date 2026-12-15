@@ -761,6 +761,8 @@ def parse_phonopy_frequencies(path: Path) -> list[float]:
 
 
 def parse_elastic_eos_result(workdir: Path, *, fit: str | None = None) -> JsonDict:
+    from chem_compute_vasp.text_output import stream_outcar_summary
+
     from servers.vasp_campaign_snapshot import read_campaign_outcar_tail
 
     candidate_dirs = [workdir, *[path for path in workdir.iterdir() if path.is_dir()]]
@@ -774,21 +776,27 @@ def parse_elastic_eos_result(workdir: Path, *, fit: str | None = None) -> JsonDi
                 retry.append(directory.name)
             continue
         text = read_campaign_outcar_tail(outcar, 2_000_000)
+        final_cycle = re.split(r"(?im)^\s*vasp\.\d|Iteration\s+\d+\(\s*1\)", text)[-1]
         rows.append(
             {
                 "label": directory.name,
                 "path": str(outcar),
                 "volume": last_finite_record_float(text, r"volume[ \t]+of[ \t]+cell[ \t]*:"),
                 "energy": parse_toten_energy(text),
-                "stress_kb": parse_stress_kb(text),
+                "stress_kb": parse_stress_kb(final_cycle),
             }
         )
+        summary = stream_outcar_summary(outcar)
+        row = rows[-1]
+        row["outcar_sha256"] = summary["source_sha256"]
+        row["stress_review"] = "unavailable"
+        if (row["stress_kb"] and summary["completed"] and not summary["truncated"]
+                and re.search(r"general timing and accounting informations|voluntary context switches", final_cycle, re.I)
+                and not summary["error_markers"] and summary["electronic_cycles"]["all_cycles_converged"]):
+            xx, yy, zz, xy, yz, zx = (-x / 10 for x in row["stress_kb"])
+            row["stress_tensor_gpa_tension_positive"] = [[xx, xy, zx], [xy, yy, yz], [zx, yz, zz]]
+            row["stress_review"] = "review"
         if fit:
-            from chem_compute_vasp.text_output import stream_outcar_summary
-
-            summary = stream_outcar_summary(outcar)
-            row = rows[-1]
-            row["outcar_sha256"] = summary["source_sha256"]
             try:
                 signature = [hashlib.sha256((directory / name).read_bytes()).hexdigest()
                              for name in ("INCAR", "KPOINTS", "POTCAR")]
@@ -828,6 +836,7 @@ def parse_elastic_eos_result(workdir: Path, *, fit: str | None = None) -> JsonDi
         "status": "ok",
         "workdir": str(workdir),
         "row_count": len(rows),
+        "stress_retry_labels": [r["label"] for r in rows if r["stress_review"] != "review"],
         "fit_input": [
             {"label": row["label"], "volume": row["volume"], "energy": row["energy"]}
             for row in rows
