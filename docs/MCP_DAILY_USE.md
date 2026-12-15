@@ -296,7 +296,7 @@ Codex 可启动随程序提供的只读科研工作台，结果到达即更新�
 | 准备和检查 | `chem_compute_project_prepare` | 生成或检查输入；远端准备可传 `execute=true`，不提交作业 |
 | 按需预览 | `chem_compute_project_submit` + `execute=false` | 用户要求预览或诊断时检查输入、资源和阻塞原因，使用 `receipt_detail="full"` 查看脚本 |
 | 提交 | `chem_compute_project_submit` + `execute=true` | 复用不可变项目 lease，副作用前重新核对目标、路径、引擎、操作和资源，先向租约旁的项目执行日志追加 started，再提交并追加终态，返回作业编号；当前会话可绑定时自动注册 Slurm 后台终态跟进 |
-| 查看进度 | `chem_compute_project_status` | 轻量查询真实调度状态；显式 `include_progress=true` 或 `include_intermediate=true` 才读取深度进度或中间产物 |
+| 查看进度 | `chem_compute_project_status` | 已绑定单作业和目录的远端 VASP、Gaussian 日常查询默认返回调度和近期计算进度。只看调度用 `include_progress=false`。明确需要中间产物时用 `include_intermediate=true` |
 | 收回结果 | `chem_compute_project_collect` + `execute=true` | 收回声明的产物，检查路径、覆盖和哈希 |
 | 收回并解析 | `chem_compute_project_collect` + `execute=true, parse=true` | 在一次调用内回收 VASP 产物或单个 Gaussian 日志，再解析已校验的本地文件 |
 | 解释结果 | `chem_compute_project_analyze` | 解析结果并返回观察、科学警告和下一步 |
@@ -387,11 +387,25 @@ VASP 可显式设置 `resources.mem`，例如 `2G`，检查值会实际写入调
 
 ### 既有批次的接管与观察
 
-先用 `remote_slurm_queue` 带上 `target`、`user`、`workdir_prefix`。有回执时把作业号到绝对目录的映射放入 `expected_jobs`。查看 `completeness`、`missing_job_ids` 和 `workdir_mismatch_job_ids`。缺项查原作业详情和历史，不推定终态。`dependency_status` 区分 unknown、none、present。路径工具沿用同一 `remote_root`，显式目录应在目标配置范围内。
+同一服务有多个工具要查时，用 `chem_compute_list_tools(server="remote-cluster", tools=["remote_slurm_queue", "remote_vasp_monitor_snapshot"])` 一次取完整 schema。重复查询可带原来的 `if_schema_version`。
+
+日常先调一次 `chem_compute_project_status`。单任务用 `project_root` 和 `task_id`，看 `job_summary` 中的作业身份、资源、时间、近期能量和受力、告警及建议。日志尾部只能证明近期进度。完整回收解析后再看 `diagnostic_summary`，分别判断运行结束、数值收敛和科学验收。
+
+同一目标的 VASP 批次从下列方式中选一种，查询不会接管或重提作业。
+
+- 已登记任务用 `project_root` 加 `task_ids`，整个项目用 `project_root` 加 `status_scope="project"`。检查 `skipped_tasks`。
+- 已有清单用 `project_root`、`status_scope="project"`、`manifest_path="slurm_check.tsv"`、`target` 和 `remote_root`。项目内 TSV 需要 `job_id`、`workdir` 两列，忽略旧状态。也可直接传 `expected_jobs` 作业号到目录映射和相同的目标、根目录。
+- 已有监控用 `project_root` 加 `monitor_id`，只读留存快照和心跳。核对 `observed_at`、`age_seconds` 和 `worker_heartbeat`。监控中断不能判为计算失败。
+
+批次默认实时读。先看 `counts`、`pending_reasons`、`dependency_counts`、`issues` 和异常明细。默认折叠无变化的排队项，`receipt_detail="full"` 展开。翻页用原参数加 `page_token` 和 `offset=next_offset`。配置仓库外 `CHEM_COMPUTE_EVIDENCE_ROOT` 后可用 `max_age_seconds=60` 接受一分钟内的完整观测，或用 `changes_only=true` 实时比较同一组作业，上次观测为空时先给出基线。核对 `source` 和时间戳。状态未知时核对原作业详情和历史，不推定终态。
+
+需要原始队列时用 `remote_slurm_queue` 带上 `target`、`own_jobs_only=true` 和 `workdir_prefix`。有回执时把作业号到绝对目录的映射放入 `expected_jobs`。查看 `completeness`、`missing_job_ids` 和 `workdir_mismatch_job_ids`。`dependency_status` 区分 unknown、none、present。路径工具沿用同一 `remote_root`，显式目录应在目标配置范围内。
 
 `chem_compute_project_batch` 按 tasks 原顺序处理。已有任务用 `submission_mode=adopt`，每项携带 task_id、job_id、remote_workdir 和 input_hashes。新任务独立提交用 independent。先预览，执行时每页最多 100 条，下一次传相同清单和 `offset=progress.next_offset`。调度已发送但回执或写入未确定时先调用 project_reconcile 核对原作业。监控进程退出只说明观测中断。
 
 ### 吸附筛选与配对验证
+
+本机多模型比较用一次 `mlip_score_structure`，传已核实的 `weight_refs` 数组、`execution_site="local"`、`threads`、`checkpoint=true` 和 `compact=true`。逐模型核对执行和适用域，比较同一构型的力与同组成候选的模型内排序。保留分歧，不混排模型间的绝对能量。
 
 先查 `mlip_runtime_profile(execution_site="local", live_probe=true)`。在 structure_adsorption_preflight、mlip_score_structure 或 mlip_relax_short 传 `adsorption`，使用零基 adsorbate_indices、surface_indices、由底到顶的 layers 和朝外 normal。ranges 用按字母排序的元素对，pair_ranges 用升序原子号对，分别给出归一化距离范围。阈值及适用物种须来自该课题参考态。required_contacts 每对先写吸附原子，再写基底原子。保留断键、换锚和重构分支的前后结构。高度扫描的 offsets_A 是相对输入位置的位移。边界极小、无接触或无远端平台时查看原始曲线和缺证据项。
 
