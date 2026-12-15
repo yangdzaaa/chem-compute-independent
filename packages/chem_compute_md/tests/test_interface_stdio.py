@@ -175,7 +175,7 @@ def test_router(tmp_path):
                 else:
                     assert wham.structuredContent["result"]["probability_mass"] == [1.0, 0.0]
             colvar = tmp_path / "COLVAR"
-            colvar.write_text("#! FIELDS time d metad.rbias\n0 .5 1\n1 1.5 3\n")
+            colvar.write_text("#! FIELDS time d metad.rbias\n0 .5 1\n1 1.5 3\n2 .5 1\n3 1.5 3\n")
             bias = await session.call_tool(
                 "chem_compute_call_tool",
                 dict(
@@ -183,6 +183,8 @@ def test_router(tmp_path):
                     tool="md_analysis_bias",
                     arguments=dict(
                         edges=[0, 1, 2],
+                        blocks=2,
+                        reference_bin=0,
                         temperature_k=300,
                         colvar=dict(
                             path=str(colvar),
@@ -196,6 +198,9 @@ def test_router(tmp_path):
                 ),
             )
             assert bias.structuredContent["result"]["pmf_kj_mol"] == pytest.approx([2, 0])
+            assert bias.structuredContent["result"]["relative_ci95_kj_mol"][1] == pytest.approx(
+                [-2, -2]
+            )
             return schema.structuredContent, response.structuredContent
 
     schema, reply = asyncio.run(invoke())

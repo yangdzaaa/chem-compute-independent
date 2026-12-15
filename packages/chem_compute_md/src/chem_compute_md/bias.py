@@ -67,6 +67,7 @@ def profile(
         rows, sources = distance_windows(trajectory_windows, topology, distance_pair, time_range_ps)
         return dict(
             sources=sources,
+            input_kind="trajectory_windows",
             cv_unit="nm",
             distance_pair=distance_pair,
             topology=topology,
@@ -89,6 +90,7 @@ def profile(
         values, source = colvar_data(colvar, time_range_ps)
         return dict(
             source=source,
+            input_kind="PLUMED_COLVAR",
             **profile(
                 edges,
                 temperature_k,
@@ -105,6 +107,8 @@ def profile(
         or np.any(np.diff(e) <= 0)
     ):
         raise ValueError("invalid grid")
+    if not 0 <= min_overlap <= 1:
+        raise ValueError("min_overlap must be a fraction")
     rt = 0.00831446261815324 * temperature_k
     if not np.isfinite(rt) or rt <= 0 or (windows is None) == (metadynamics is None):
         raise ValueError("require positive K and exactly one bias method")
@@ -151,7 +155,10 @@ def profile(
                 if windows is not None
                 else dict(metadynamics=part(metadynamics, i))
             )
-            pmf = np.asarray(profile(edges, temperature_k, **options)["pmf_kj_mol"], float)
+            pmf = np.asarray(
+                profile(edges, temperature_k, min_overlap=min_overlap, **options)["pmf_kj_mol"],
+                float,
+            )
             if not np.isfinite(pmf[reference_bin]):
                 raise ValueError("reference bin missing from a block")
             estimates.append(pmf - pmf[reference_bin])
@@ -163,6 +170,7 @@ def profile(
         details.update(
             blocks=blocks,
             reference_bin=reference_bin,
+            relative_block_mean_kj_mol=[float(v) if np.isfinite(v) else None for v in delta],
             relative_sem_kj_mol=[float(v) if np.isfinite(v) else None for v in sem],
             relative_ci95_kj_mol=[
                 [float(d - w), float(d + w)] if np.isfinite(w) else None
@@ -172,6 +180,7 @@ def profile(
         )
     return dict(
         **details,
+        sample_origin="Supplied samples; model versus measured provenance and equilibration not independently verified",
         edges=e.tolist(),
         pmf_kj_mol=[float(y) if np.isfinite(y) else None for y in f],
         temperature_k=temperature_k,
