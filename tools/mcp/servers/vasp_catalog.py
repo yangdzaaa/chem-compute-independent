@@ -207,6 +207,10 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
             input_schema=object_schema(
                 {
                     "path": {"type": "string"},
+                    "incremental": {
+                        "type": "boolean",
+                        "description": "Local monitoring only. Resume complete lines in this process, sample the prefix on growth, retain 12 recent steps. Omit for full electronic history.",
+                    },
                     "backend": {"type": "string"},
                     "target": {"type": "string"},
                     "remote_fixture_mode": {"type": "string"},
@@ -222,6 +226,10 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
             input_schema=object_schema(
                 {
                     "path": {"type": "string"},
+                    "incremental": {
+                        "type": "boolean",
+                        "description": "Local monitoring only. Resume complete lines in this process, sample the prefix on growth, retain 12 recent steps. Omit for a complete SHA-256 scan.",
+                    },
                     "max_bytes": {"type": "integer"},
                     "backend": {"type": "string"},
                     "target": {"type": "string"},

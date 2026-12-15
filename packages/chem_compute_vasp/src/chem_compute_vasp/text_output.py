@@ -191,6 +191,23 @@ def stream_outcar_summary(
     health_options: JsonDict | None = None,
     contents: bytes | None = None,
 ) -> JsonDict:
+    consume, snapshot = outcar_collector(
+        poscar_path or path.parent / "POSCAR",
+        capture_relaxation_step=capture_relaxation_step,
+        health_options=health_options,
+    )
+    identity = scan_text_log(path, consume, buffer_bytes=buffer_bytes, contents=contents)
+    return {**snapshot(), **identity}
+
+
+def outcar_collector(
+    structure: Path,
+    *,
+    capture_relaxation_step: bool = False,
+    health_options: JsonDict | None = None,
+    history_limit: int | None = None,
+):
+    """Share one line parser between complete scans and local progress observations."""
     summary: JsonDict = {
         "completed": False,
         "reached_required_accuracy": False,
@@ -221,7 +238,7 @@ def stream_outcar_summary(
     loop_totals = {"LOOP": 0.0, "LOOP+": 0.0}
     frequency_modes: dict[int, float] = {}
     tail = ""
-    structure = poscar_path or path.parent / "POSCAR"
+    temperatures = 0
     mask = None
     try:
         mask = poscar_free_mask(structure) if structure.is_file() else None
@@ -235,7 +252,7 @@ def stream_outcar_summary(
     relaxation = RelaxationStep() if forces.track_positions else None
 
     def consume(text: str) -> None:
-        nonlocal tail
+        nonlocal tail, temperatures
         window = tail + text
         lower = window.lower()
         summary["completed"] |= (
@@ -303,40 +320,49 @@ def stream_outcar_summary(
                 except ValueError:
                     continue
                 if math.isfinite(value) and value >= 0:
+                    temperatures += 1
                     summary["aimd_temperature_history"].append(
                         {
-                            "observation": len(summary["aimd_temperature_history"]) + 1,
+                            "observation": temperatures,
                             "temperature_k": value,
                         }
                     )
         tail = window[-512:]
+        if history_limit:
+            del forces.history[:-history_limit]
+            del summary["aimd_temperature_history"][:-history_limit]
 
-    summary.update(scan_text_log(path, consume, buffer_bytes=buffer_bytes, contents=contents))
-    summary.update(forces.result())
-    if health is not None:
-        summary["trajectory_health"] = health.result(forces, structure.parent, structure)
-    if relaxation is not None and capture_relaxation_step:
-        summary["force_history_scope"] = "last_complete_block"
-        summary["final_ionic_step"] = relaxation.result(forces)
-    if any(loop_counts.values()) or any(value is not None for value in timing.values()):
-        timing.update(
-            electronic_samples=loop_counts["LOOP"],
-            ionic_samples=loop_counts["LOOP+"],
-            median_electronic_step_seconds=(
-                median(recent_electronic_seconds) if recent_electronic_seconds else None
-            ),
-        )
-        if loop_counts["LOOP"] and loop_totals["LOOP+"] > 1e-6:
-            ratio = loop_totals["LOOP"] / loop_totals["LOOP+"]
-            timing["loop_to_ionic_time_ratio"] = ratio
-            timing["loop_time_cross_check"] = 0.7 <= ratio <= 1.3
-        summary["timing"] = timing
-    frequencies = [frequency_modes[index] for index in sorted(frequency_modes)]
-    imaginary = [value for value in frequencies if value < 0]
-    summary["frequency_mode_count"] = len(frequencies)
-    summary["frequency_imaginary_mode_count"] = len(imaginary)
-    summary["frequency_imaginary_modes_cm1"] = imaginary[:20]
-    return summary
+    def snapshot() -> JsonDict:
+        if history_limit:
+            summary["aimd_temperature_count"] = temperatures
+            summary["force_table_pending"] = forces.rows is not None
+        summary.update(forces.result())
+        if health is not None:
+            summary["trajectory_health"] = health.result(forces, structure.parent, structure)
+        if relaxation is not None and capture_relaxation_step:
+            summary["force_history_scope"] = "last_complete_block"
+            summary["final_ionic_step"] = relaxation.result(forces)
+        if any(loop_counts.values()) or any(value is not None for value in timing.values()):
+            timing.update(
+                electronic_samples=loop_counts["LOOP"],
+                ionic_samples=loop_counts["LOOP+"],
+                median_electronic_step_seconds=(
+                    median(recent_electronic_seconds) if recent_electronic_seconds else None
+                ),
+            )
+            if loop_counts["LOOP"] and loop_totals["LOOP+"] > 1e-6:
+                ratio = loop_totals["LOOP"] / loop_totals["LOOP+"]
+                timing["loop_to_ionic_time_ratio"] = ratio
+                timing["loop_time_cross_check"] = 0.7 <= ratio <= 1.3
+            summary["timing"] = timing
+        frequencies = [frequency_modes[index] for index in sorted(frequency_modes)]
+        imaginary = [value for value in frequencies if value < 0]
+        summary["frequency_mode_count"] = len(frequencies)
+        summary["frequency_imaginary_mode_count"] = len(imaginary)
+        summary["frequency_imaginary_modes_cm1"] = imaginary[:20]
+        return summary
+
+    return consume, snapshot
 
 
 def stream_vasprun_summary(path: Path, buffer_bytes: int = 2_000_000) -> JsonDict:

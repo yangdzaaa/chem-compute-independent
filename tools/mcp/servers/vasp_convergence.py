@@ -21,10 +21,13 @@ def vasp_parse_outcar_summary(arguments: JsonDict) -> JsonDict:
     from servers.vasp_parser_snapshots import (
         _remote_parser_result,
         _remote_parser_snapshot,
+        live_parser_result,
         local_vasp_parser_input,
         project_local_vasp_parser_result,
     )
 
+    if arguments.get("incremental"):
+        return live_parser_result(arguments, "OUTCAR")
     raw_path = str(arguments["path"])
     remote_path, transport_payload, remote_blocker = _remote_parser_snapshot(
         arguments, logical_name="OUTCAR"

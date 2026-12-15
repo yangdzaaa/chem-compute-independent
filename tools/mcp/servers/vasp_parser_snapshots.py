@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 from pathlib import Path, PurePosixPath
 
 from chem_compute_core.contracts import ArtifactReceipt
@@ -18,8 +17,8 @@ from chem_compute_core.transport_observation import (
     TransportPathObservation,
     TransportPathStatus,
 )
-from chem_compute_vasp.daily_inputs import last_finite_record_float as last_finite_record_float
 from chem_compute_vasp.dos import parse_vasp_dos
+from chem_compute_vasp.live_log import OszicarSteps, observe_log
 from chem_compute_vasp.oszicar_electronic import (
     OSZICAR_ELECTRONIC_CONTRACT,
     parse_oszicar_electronic_history,
@@ -213,7 +212,26 @@ def _remote_parser_result(
     return result
 
 
+def live_parser_result(arguments: JsonDict, logical_name: str) -> JsonDict:
+    if str(arguments.get("backend", "local")).strip().lower() != "local":
+        return {
+            "status": "BLOCK", "blockers": ["incremental_requires_local_file"],
+            "scientific_qualification_status": "not_evaluated", "can_promote_to_success": False,
+        }
+    raw_path = str(arguments["path"])
+    path, blocker = local_vasp_parser_input(raw_path, logical_name=logical_name)
+    if blocker is not None:
+        return blocker
+    assert path is not None
+    data = observe_log(path, logical_name, int(arguments.get("max_bytes") or 262_144))
+    return project_local_vasp_parser_result(
+        dict(data, path=str(path)), raw_path=raw_path, path=path, logical_name=logical_name
+    )
+
+
 def vasp_parse_oszicar(arguments: JsonDict) -> JsonDict:
+    if arguments.get("incremental"):
+        return live_parser_result(arguments, "OSZICAR")
     raw_path = str(arguments["path"])
     remote_path, transport_payload, remote_blocker = _remote_parser_snapshot(
         arguments, logical_name="OSZICAR"
@@ -233,36 +251,8 @@ def vasp_parse_oszicar(arguments: JsonDict) -> JsonDict:
     assert path is not None
     source_bytes = path.read_bytes()
     lines = source_bytes.decode("utf-8", errors="replace").splitlines()
-    steps: list[JsonDict] = []
-    electronic_steps = 0
-    last_electronic_step: JsonDict | None = None
-    for line in lines:
-        if re.match(r"^\s*\d+\s+F=", line):
-            step_match = re.match(r"^\s*(\d+)", line)
-            steps.append(
-                {
-                    "step": int(step_match.group(1)) if step_match else len(steps) + 1,
-                    "free_energy": last_finite_record_float(line, r"\bF[ \t]*="),
-                    "e0": last_finite_record_float(line, r"\bE0[ \t]*="),
-                    "delta_e": last_finite_record_float(line, r"\bd[ \t]+E[ \t]*="),
-                    "raw": line.strip(),
-                }
-            )
-        elif re.match(r"^\s*(DAV|RMM|CG)\s*:", line):
-            electronic_steps += 1
-            match = re.match(
-                r"^\s*(?:DAV|RMM|CG)\s*:\s*(\d+)\s+\S+\s+"
-                r"([+-]?(?:\d+\.\d+|\.\d+|\d+)(?:[Ee][+-]?\d+)?)\s+"
-                r"([+-]?(?:\d+\.\d+|\.\d+|\d+)(?:[Ee][+-]?\d+)?)",
-                line,
-            )
-            if match:
-                last_electronic_step = {
-                    "iteration": int(match.group(1)),
-                    "delta_energy_ev": float(match.group(2)),
-                    "delta_eigenvalue_ev": float(match.group(3)),
-                    "raw": line.strip(),
-                }
+    history = OszicarSteps()
+    history.consume(lines)
     try:
         electronic_history = parse_oszicar_electronic_history(
             ArtifactReceipt(
@@ -286,11 +276,7 @@ def vasp_parse_oszicar(arguments: JsonDict) -> JsonDict:
             "status": "ok",
             "path": str(path),
             "electronic_history": electronic_history,
-            "ionic_steps": steps,
-            "ionic_step_count": len(steps),
-            "electronic_step_count": electronic_steps,
-            "last_electronic_step": last_electronic_step,
-            "last_free_energy": steps[-1]["free_energy"] if steps else None,
+            **history.result(),
         },
         raw_path=raw_path,
         path=path,
