@@ -167,6 +167,24 @@ def vasp_task_family_check(arguments: JsonDict) -> JsonDict:
     from servers.vasp_campaign_paths import snapshot_remote_single_vasp_workdir
     from servers.vasp_values import is_remote_backend
 
+    if "series_directories" in arguments:
+        if is_remote_backend(arguments.get("backend")):
+            raise ValueError("batch_requires_collected_local_directories")
+        base = Path(arguments["workdir"]).resolve()
+        shared = dict(arguments)
+        rows, ready, retry = [], [], []
+        for label in shared.pop("series_directories"):
+            try:
+                directory = (base / label).resolve()
+                if not directory.is_relative_to(base) or directory == base or not directory.is_dir():
+                    raise ValueError("missing_or_invalid_directory")
+                row = vasp_task_family_check(dict(shared, workdir=str(directory)))
+            except (OSError, KeyError, ValueError, TypeError, IndexError) as exc:
+                row = {"status": "needs_attention", "blockers": [str(exc)]}
+            rows.append({"label": label, **row})
+            (ready if row["status"] == "ok" else retry).append(label)
+        return {"status": "needs_attention" if retry else "ok", "rows": rows, "ready": ready,
+                "retry": retry, "can_promote_to_success": False}
     if arguments["task_family"] == "convergence":
         from chem_compute_vasp.modeling.specialized import inspect_periodic_workflow
 
@@ -311,6 +329,9 @@ def vasp_family_result(
         if check.get("criterion") == "EDIFFG":
             result["details"]["ionic_stop"] = check["evidence"]
             result["blockers"].extend(check["evidence"]["blockers"])
+    if (mode != "preflight" and family in SPECIAL_METHODS | {"soc_magnetism", "phonon", "hybrid", "defect"}
+            and (workdir / "OUTCAR").is_file()):
+        _compare_method_settings(workdir / "OUTCAR", incar, result)
     effective_profile = normalize_profile(profile or family)
     require_runbook_profile = False
     profile_summary = (
@@ -689,6 +710,32 @@ SPECIAL_METHODS = {
     "wannier90", "gw", "bse", "implicit_solvent", "electric_field", "constant_potential",
     "explicit_water",
 }
+
+
+def _compare_method_settings(path: Path, incar: dict[str, str], result: JsonDict) -> None:
+    keys = {"ENCUT", "ISPIN", "LSORBIT", "LNONCOLLINEAR", "LDAU", "LDAUTYPE",
+            "LHFCALC", "HFSCREEN", "AEXX", "LSOL", "EFIELD", "EFERMI_REF", "ISIF", "IBRION", "NELECT"}
+    observed = {}
+    with path.open(errors="replace") as handle:
+        for line in handle:
+            if "=" in line:
+                for key, raw in re.findall(r"\b([A-Z][A-Z0-9_]*)\s*=\s*([^\s;]+)", line):
+                    if key in keys:
+                        observed[key] = raw
+    result["details"]["effective_settings"] = observed
+    for key in keys.intersection(incar, observed):
+        requested, actual = incar[key], observed[key]
+        try:
+            matches = math.isclose(float(requested), float(actual), rel_tol=1e-6, abs_tol=1e-8)
+        except ValueError:
+            flags = {"TRUE": "T", "FALSE": "F"}
+            left, right = requested.strip(".").upper(), actual.strip(".").upper()
+            matches = flags.get(left, left) == flags.get(right, right)
+        if not matches:
+            result["blockers"].append("effective_setting_mismatch:" + key)
+    missing = sorted(keys.intersection(incar) - set(observed))
+    if missing:
+        result["warnings"].append("settings_not_echoed:" + ",".join(missing))
 
 
 def positive_number(value: str) -> bool:

@@ -155,9 +155,29 @@ def test_charge_interpolation_requires_completed_bracketing_runs(tmp_path):
     report = vasp_charge_post_check(args)
     assert report["target"]["estimated_charge_e"] == pytest.approx(0.25)
     assert report["target"]["constant_potential_verified"] is False
+    with (tmp_path / "1").open("a") as handle:
+        handle.write(" LSOL = T\n EFIELD = 0.1\n")
+    assert vasp_charge_post_check(args)["status"] == "BLOCK"
+    path = tmp_path / "1"
+    path.write_text(path.read_text().split(" LSOL")[0])
     series["target_potential_v"] = 2
     assert vasp_charge_post_check(args)["status"] == "BLOCK"
     series["target_potential_v"] = 0
     path = tmp_path / "1"
     path.write_text(path.read_text().split("General timing")[0])
     assert vasp_charge_post_check(args)["status"] == "BLOCK"
+
+
+def test_batch_method_readback_isolates_mismatch(tmp_path):
+    for index in (1, 2):
+        root = tmp_path / str(index)
+        write_minimal_vasp_input_set(root)
+        (root / "INCAR").write_text("ENCUT=400\nEDIFF=1E-5\nLHFCALC=T\nHFSCREEN=0.2\n")
+        (root / "OUTCAR").write_text(
+            f"LHFCALC = T\nHFSCREEN = {index * .2}\nIteration 1( 1)\naborting loop because EDIFF is reached\n"
+            "free energy TOTEN = -1 eV\nGeneral timing and accounting informations\n"
+        )
+    data = check(tmp_path, "hse", series_directories=["1", "2", "3"])
+    assert data["ready"] == ["1"]
+    assert data["retry"] == ["2", "3"]
+    assert "effective_setting_mismatch:HFSCREEN" in data["rows"][1]["blockers"]

@@ -331,6 +331,11 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                     "mode": {"type": "string"},
                     "expected_frequency_modes": {"type": "integer", "minimum": 1},
                     "temperature_k": {"type": "number", "exclusiveMinimum": 0},
+                    "series_directories": {
+                        "type": "array", "minItems": 1, "maxItems": 128, "uniqueItems": True,
+                        "items": {"type": "string"},
+                        "description": "Independent local child directories under workdir. Returns ready and retry lists.",
+                    },
                     "axis_checks": {
                         "type": "object",
                         "description": "Other independent scans under workdir/<axis>/point-*. Each requires values and tolerance in the primary observable unit. Supply vacuum_angstrom for layers and matching relaxed_clean_references for paired scans.",
