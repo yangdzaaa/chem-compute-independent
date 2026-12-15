@@ -1,9 +1,11 @@
-from servers.reaction_profile import reaction_profile_energy_table
+from _mcp_router_helpers import load_mcp_module
 
 
 def test_layer_selection_and_incomparable_references():
+    reaction_profile = load_mcp_module("servers.reaction_profile")
+
     def table(*nodes):
-        return reaction_profile_energy_table({"nodes": list(nodes)})
+        return reaction_profile.reaction_profile_energy_table({"nodes": list(nodes)})
 
     ordinary = {"last_scf_energy_hartree": -2}
     oniom = {
