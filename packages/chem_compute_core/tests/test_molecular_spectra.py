@@ -105,3 +105,20 @@ def test_epr_directions():
     assert a["x"] / b["x"] == pytest.approx(2.003 / 2.001)
     with pytest.raises(ValueError):
         magnetic(ORCA.replace("iso= 2.002", "iso= 2.6"), s, False)
+
+
+def test_sampling():
+    from chem_compute_core.molecular_spectra import batch
+    from chem_compute_gaussian.scientific_reader import VERSION, read_scientific
+
+    text = "#p HF/STO-3G\nSCF Done: E(RHF) = -1\n Frequencies -- 100\n IR Inten -- 2\nSCF Done: E(RHF) = -2\n Frequencies -- 200\n IR Inten -- 3\nNormal termination of Gaussian\n--Link1--\nError termination\n"
+    s = dict(engine="gaussian", path="file", method="HF", basis="STO-3G", kind="ir", fwhm=10)
+    a, b, c = batch(
+        dict(sources=[s, dict(s, segment_index=0), dict(s, segment_index=0, sample_index=0)]),
+        lambda path: (text.encode(), "hash"),
+        {"gaussian": (VERSION, read_scientific)},
+    )["rows"]
+    assert a["status"] == "blocked"
+    assert len(b["sticks"]) == 1 and b["sticks"][0]["x"] == 200
+    assert c["sticks"][0]["x"] == 100 and c["sample_start_line"] == 2
+    assert b["historical_segment"] and b["sample_count"] == 2
