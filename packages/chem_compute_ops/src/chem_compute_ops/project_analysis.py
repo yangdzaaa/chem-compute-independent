@@ -473,7 +473,7 @@ class ProjectAnalysisService:
             book = openpyxl.Workbook()
             sheet = book.active
             sheet.title = "Scientific data"
-            if document.get("schema_version") in ("molecular.reaction.v1","molecular.summary.v1") or "channels" in document or "excited_states" in document or ("points" in document and "processing_id" in document):
+            if document.get("schema_version") in ("molecular.native.v1","molecular.reaction.v1","molecular.summary.v1") or "channels" in document or "excited_states" in document or ("points" in document and "processing_id" in document):
                 from chem_compute_ops.molecular_export import molecular_sheets
 
                 molecular_sheets(book,document)

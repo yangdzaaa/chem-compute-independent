@@ -31,6 +31,52 @@ def molecular_sheets(book, document):
                     cell.number_format = "0.00000000"
         sheet.auto_filter.ref = sheet.dimensions
 
+    if document.get("schema_version") == "molecular.native.v1":
+        data = document["result"]
+        table(
+            "Native",
+            [
+                "family",
+                "source_sha256",
+                "analysis_id",
+                "binary_sha256",
+                "settings_sha256",
+                "scientific_qualification_passed",
+            ],
+            [document],
+        )
+        table("Artifacts", ["path", "sha256", "bytes"], document.get("artifacts", []))
+        if document["family"] == "reactivity":
+            table(
+                "Fukui",
+                ["sourceIndex", "element", "fPlus", "fMinus", "fZero", "dual"],
+                data["atoms"],
+            )
+            table(
+                "Approximation", ["approximation", "partition", "capabilities", "notices"], [data]
+            )
+        elif document["family"] == "surface":
+            table(
+                "Extrema",
+                [
+                    "function",
+                    "regionId",
+                    "type",
+                    "value",
+                    "valueUnit",
+                    "x",
+                    "y",
+                    "z",
+                    "coordinateUnit",
+                ],
+                (
+                    {**r, **dict(zip(("x", "y", "z"), r["position"], strict=True))}
+                    for r in data["extrema"]
+                ),
+            )
+        elif document["family"] == "interaction":
+            table("Fields", ["method", "quality", "fragments", "integrals"], [data])
+        return
     if "points" in document and "processing_id" in document:
         table("Spectrum", ["x", "y"], document["points"])
         table("Sticks", ["index", "x", "weight", "frequency_cm1", "energy_ev"], document["sticks"])

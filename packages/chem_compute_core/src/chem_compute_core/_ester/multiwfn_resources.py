@@ -158,6 +158,8 @@ def resolve_resources(executable=None,threads=None,memory_budget_bytes=None,*,cp
     cpus=logical_cpu_count() if cpu_count is None else _positive_integer(cpu_count,MAX_NATIVE_INTEGER,'Logical CPU count')
     physical=total_physical_memory() if physical_bytes is None else _positive_integer(physical_bytes,MAX_SAFE_INTEGER,'Physical RAM')
     settings_path=Path(executable).resolve().parent/'settings.ini' if executable else None
+    if settings_path and not settings_path.exists() and os.environ.get("Multiwfnpath"):
+        settings_path=Path(os.environ["Multiwfnpath"])/"settings.ini"
     present=False;raw=b''
     if settings_path is not None:
         try:

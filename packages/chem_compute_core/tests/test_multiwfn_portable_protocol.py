@@ -93,5 +93,7 @@ def test_all_native_family_adapters_close_sessions_and_bind_context(tmp_path, mo
     assert result["status"] == "analyzed"
     assert events[-1][0] == "closed"
     request = next(value for event, value in events if event == operation)
+    if family == "reactivity":
+        assert "stamp" in request
     stamp = request.get('request', request)['stamp']
     assert stamp["sourceRevision"] == digest and stamp["jobIndex"] is None
