@@ -1,0 +1,121 @@
+# 快照 73 既有 AI 审阅笔记，待人工确认
+
+## review:R15 · 数据泄漏与特征预处理
+
+scikit-learn 文档要求先划分数据，再用训练集拟合变换，并用该变换处理训练与测试输入。特征选择若先用全体数据拟合，同样会泄漏信息。
+
+**适用限制**　交叉验证时每折独立拟合，保留最后的外部测试集。流水线能管理拟合顺序，仍须检查同一分子、构型族或轨迹帧是否跨集合。
+
+定位 2026-12-13 / R15 · DOI 未登记
+
+文件 `integration/objects/c8/c8b1c2027b1926afb3949dac105a07542072d7720411547d15a25aa226cc2af7` · 记录指纹 `18069a7f62949cd25c90737c8d060e504a33734211f97694cce3d32bb0c3eb64`
+
+用 `python3 -B search.py --mode lexical --action trace review:R15 --json` 核对绑定来源。
+
+## review:R16 · AIMNet2-Pd 的溶剂参考
+
+所存模型指南将 AIMNet2-Pd 列为含 THF 的 CPCM 隐式溶剂效应的例外。该设定随模型给出，不能沿用多数 AIMNet2 模型的真空假设。
+
+**适用限制**　先核查权重版本、元素和体系类型，再判断目标环境是否相符。叠加溶剂校正前检查是否重复，其他溶剂的适用性须另验。
+
+定位 2026-12-13 / R16 · DOI 未登记
+
+文件 `integration/objects/b4/b40758c263d8fe0cb8c8579de997bca8dda1b852f5612f130e5e516fcf5d2344` · 记录指纹 `8d726b764499a14dd5cd24049343a6b0af6c63b425bd6a2d7f76b89987f68a8e`
+
+用 `python3 -B search.py --mode lexical --action trace review:R16 --json` 核对绑定来源。
+
+## review:R23 · 机器学习势的内部和外部验证
+
+预印本图 5 将同一参考库内的 k 折验证与另行构建的外部测试集分开。独立测试集可能来自不同于训练构型的分布。
+
+**适用限制**　记录构型生成途径、训练集重叠和误差分组。独立测试不自动保证分布外覆盖。此处定位到预印本，尚未逐段核实期刊版。图示未规定通用的误差阈值。
+
+定位 2026-12-13 / R23 · DOI 未登记
+
+文件 `integration/objects/a2/a2fde9e13952f69e76a13ddd45b71149bb45e466e053092537d74d23bc3cbba7` · 记录指纹 `e0b5eaba8bdafefbfd9ae861915dfd606372166c05f73f4aeb597b41e1508d4d`
+
+用 `python3 -B search.py --mode lexical --action trace review:R23 --json` 核对绑定来源。
+
+## review:R36 · 短链训练集的可迁移范围
+
+作者发现，当小分子覆盖目标相互作用时，模型可在近似化学环境下外推。直链变成支链或环状会改变环境分布。
+
+**适用限制**　分别按拓扑和链长留出，核查能量和力。不能把烷烃的训练长度经验套到异质界面。
+
+定位 Abstract (part 0) · Conclusions · ¶42 (part 42) · DOI 10.1021/acs.jctc.6c00365
+
+文件 `integration/objects/06/06ad2e774985ec48ee0651901c074852db6b9384d516ced99bd37c3ea70c83c4` · 记录指纹 `a7430f2b7ffbc3bf71f7d683fe0404e93e489484f750f98fba116d77d372f5dc`
+
+用 `python3 -B search.py --mode lexical --action trace review:R36 --json` 核对绑定来源。
+
+## review:R50 · MLatom 预训练模型的适用域
+
+文章说明不同模型和接口服务于不同性质，文中关于高精度近似的讨论明确涉及闭壳层有机分子基态性质。
+
+**适用限制**　使用前核对模型权重、元素、电荷、自旋和目标性质。不能将基态验证结果用于双光子吸收或周期体系。
+
+定位 Abstract (part 0) · Summary · ¶85 (part 85) · DOI 10.1021/acs.jctc.3c01203
+
+文件 `integration/objects/34/3438a53f4682805317b54b4f1444023a44af21128e7ff416f15224718aeb0618` · 记录指纹 `a2b0eaa1b71b78ec2eeb8bcbf938451a2c270ae9c1e381e188c9378dd060523f`
+
+用 `python3 -B search.py --mode lexical --action trace review:R50 --json` 核对绑定来源。
+
+## review:R76 · 分子性质模型在分布内外测试集上的表现相关性取决于拆分方法
+
+论文将测试集拆分策略分开评估。摘要报告骨架拆分的分布内外表现相关系数约 0.9，聚类拆分约 0.4。Lo-Hi 拆分下传统模型、图神经网络及预训练图神经网络的系数分别为 0.19、0.16、0.26。
+
+**适用限制**　相关系数描述模型表现之间的关联，不是单个模型的 ROC-AUC。模型选择必须对应预期应用域和拆分规则，不能拿随机或骨架拆分的高分替代目标域验证。
+
+定位 Abstract (part 0) · Analysis of the Relationship Between ID and OOD Performance · ¶85 (part 85) · Analysis of the Relationship Between ID and OOD Performance · ¶86 (part 86) · Analysis of the Relationship Between ID and OOD Performance · ¶87 (part 87) · DOI 10.1021/acs.jcim.5c00475
+
+文件 `integration/objects/85/85efbcbb44745d5b70991e217578f7144cf23ec894f32dcdb7f86ba20646387b` · 记录指纹 `a16bbacf214b1bb159eae8c2dcfd8a8bb3e4bbc26bee17fbdce93436262dc336`
+
+用 `python3 -B search.py --mode lexical --action trace review:R76 --json` 核对绑定来源。
+
+## review:R107 · 分布外分子属性预测的三次运行及不确定度
+
+XML 原分类是 case-report。方法段描述三个随机种子的独立训练，每次以验证集选模型，再用测试集计算 ROC-AUC，报告均值和标准差。表 4 三列中 CSRL 均值分别为 75.58、71.32 和 69.39，最大与最小相差 6.19 个表内分值单位。
+
+**适用限制**　三次训练的标准差不是测试样本置信区间。跨划分结果不能等同于配对独立重复，不能仅凭均值差宣称显著或推广到其他体系。仅核查评价协议与表内算术，未重训模型。
+
+定位 Experimental setup · ¶76 (part 76) · Performance comparison · ¶81 (part 81) · DOI 10.1093/bib/bbaf147
+
+文件 `integration/objects/46/46bc2bdba6ca9be215a990569da8c1a54b3d564bc7c08bf52f51e3eb7fa1ec1c` · 记录指纹 `1005e8e1706071f7bb5aab07ca659aac174006e37361d8134c92e29e22407131`
+
+用 `python3 -B search.py --mode lexical --action trace review:R107 --json` 核对绑定来源。
+
+## review:R112 · 碳势训练与测试样本的重复和剔除敏感性
+
+按原子顺序、周期边界、晶胞、坐标核对 Cambridge DAS 存档，450 个测试构型中第 385、386、387 帧与训练帧 3519、3527 重合。排除后保留 447 帧，28,145 个原子。每胞能量 RMSE 从 3.124609 变为 3.121744 eV。保留完整原表，另报敏感性。
+
+**适用限制**　相同原子排列与坐标命中只给出可确认重复的下界。未排除其他近重复、共享轨迹或母结构，也没有重训。这组数据不能直接证明目标体系的外部泛化。
+
+定位 2026-12-13 / R112 · DOI 未登记
+
+文件 `integration/objects/75/754f14d0933ebfc5957380019c2822db73e2ed5409c478c50405b4926eb278ab` · 记录指纹 `da9dc092c30e517789a3cb40e1d96f392c3203f20a5fd393ece098851b799f15`
+
+用 `python3 -B search.py --mode lexical --action trace review:R112 --json` 核对绑定来源。
+
+## review:R113 · 碳势示例中能量的归一化口径与预测版本差异
+
+作者笔记本保存的每胞 RMSE 为 3.217 eV，剑桥存档预测复算为 3.124609 eV。说明性代码将每胞残差除以 √N，这与每胞除以 N 的每原子误差不同，存档测试对应 0.366077 与 0.046136。相同原子、分量等权时，力向量 RMSE 为分量 RMSE 的 √3 倍，MAE 没有此恒等式。
+
+**适用限制**　尚缺 labelled-gap17-test-set.extxyz 原预测标签和生成它的模型配置。不能因统计量不同判定作者计算错误，也不能混用两组预测或把 √N 缩放当成每原子。
+
+定位 2026-12-13 / R113 · DOI 未登记
+
+文件 `integration/objects/3f/3fb6a31eb31ff96c37a830d83bc4e6c10b124c6b1f1bd01651df93bc8acd929b` · 记录指纹 `2aeb2b392f901da70bc3af2b81ba01d5e8277608e69b132ee18df9692b87480e`
+
+用 `python3 -B search.py --mode lexical --action trace review:R113 --json` 核对绑定来源。
+
+## review:R116 · 碳势示例的版本核查 · 预测标签与参考能量
+
+按作者笔记本的训练过滤条件复得 1648 帧。示例前五行的原子数和六位小数参考能量分别唯一对应剑桥训练帧 824 至 828。示例与存档的五个预测值均有差异，例如第 824 帧相差约 0.49729 eV。同一 450 帧测试集的 D、DA、DAS 存档每胞能量 RMSE 分别为 29.088157、5.721393、3.124609 eV。两套 XML 的稀疏点数量相同，模型标识及系数不同。
+
+**适用限制**　这五行是训练输出，无法代替原始测试标签。尚未确认逐原子几何、推理所用 XML 或软件设置。不能据此解释测试集误差差异或选定唯一权重。保留原始数据，不合并势版本。
+
+定位 2026-12-13 / R116 · DOI 未登记
+
+文件 `integration/objects/3a/3a6e22320a6731884bd130b7bea735af91bc0f97e953c658ebb36ec3adac74b5` · 记录指纹 `75bfd65ee6d32bf82f38837990d5d10512162a489cd61585f83a01d9595e20b4`
+
+用 `python3 -B search.py --mode lexical --action trace review:R116 --json` 核对绑定来源。

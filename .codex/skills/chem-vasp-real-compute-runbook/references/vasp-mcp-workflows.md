@@ -1,0 +1,26 @@
+# VASP MCP workflows
+
+With the daily profile, use `chem_compute_list_tools` with the named domain and tool to read the current schema, then use `chem_compute_call_tool` to invoke it. If the installed server returns an older schema, reconnect to the upgraded MCP before relying on these fields.
+
+## Audit and queue
+
+- Use `vasp.vasp_compute_task_audit` for one calculation or supply `task_directories` for explicit local or collected directories under `workdir`. A single remote task audit can include `vib/OUTCAR` or `vib/OUTCAR-`. A tail-only frequency observation is partial evidence. Read `output_trends` and `iteration_limits` from `vasp.vasp_diagnose_convergence` or project analysis when investigating force, energy, timing and NELM contacts.
+- Use `chem_compute_project_adjust_queue` for a registered pending Slurm job in the current project task. Preview the requested `priority`, `nice` or `partition` change. Supply the applicable project authorization before `execute=true`. Priority and Nice are mutually exclusive.
+
+## Magnetism and vibration
+
+- Use `vasp.vasp_recommend_task_settings` with `include_element_magmom` for the packaged element table, or `magnetic_order` for Wyckoff candidates, explicit `inherit_bulk` site mapping, or `distance_afm` propagation. Distance propagation takes zero-based target anchors and optional excluded atoms. Review conflicts and unassigned indices before choosing a collinear candidate. Use `vasp.vasp_soc_magnetism_check(include_site_moments=true)` to compare the initial and final per-site collinear moments.
+- For adsorbate-only vibrations, use the `phonon` recommendation with `bare_slab_workdir` and pass the reviewed `selective_dynamics_policy` to the input compiler. Use `vasp.vasp_parse_phonon` with `frequency_outcars` to summarize explicit files, or with `temperature_k` and `expected_mode_count` for the fixed-geometry harmonic correction.
+- Use `vasp.vasp_neb_qualify_barrier` with `prepare_ts_frequency` to stage local inputs from the reviewed transition image. Supply the collected NEB directory, a new output directory and the displacement. Use the returned project preparation arguments to hand off the child task. The optional `harmonic_correction` input uses explicit initial, transition and final frequency files.
+
+## Charge and electronic structure
+
+- In `vasp.vasp_charge_post_check`, use `prepare_fragments` with a parent CHGCAR for two fragments, or with `system_structure` and an explicit `fft_grid` for all three structures. With `reference_inputs` and an output directory, the tool can generate static inputs from the neutral reference. Review vacuum and NBANDS suggestions separately from the written INCAR. Use the project tools for each calculation. After collecting all three densities, use `charge_difference`, optionally with `verify_reference_inputs` and `volume_output`.
+- Use the same charge-post tool with `prepare_elf` or `inspect_elf` for ELF, or `prepare_lobster_reference` with reviewed `lobsterin` and explicit `nbands` for a COHP reference. Use `electronic-post.lobster_run_and_parse` with `parse_only=true` and `cohp_label` to read an existing curve. Use `electronic-post.bader_run_and_parse` with `parse_only=true` and `include_valence_deltas` to compare existing Bader populations with PAW valence.
+- Use `vasp.vasp_parse_dos_band` with `occupancy_cutoff` to review EIGENVAL coverage and spin-resolved band-edge k points. Use `projected_dos` with explicit DAT inputs and orbitals for summation and optional `output_dat` or `output_png`. The PNG displays spin-down on the negative half-axis. DAT output retains the stored signs. Use the target environment's VASPKIT when the workflow needs to produce its DAT files.
+- Use `fixed_charge_series` with explicit charge points, potential reference and vacuum side. Give fractional c-axis vacuum windows when using a LOCPOT fallback. Treat the fit as fixed-charge work-function analysis.
+
+## AIMD and trajectories
+
+- Use `vasp.vasp_recommend_task_settings` with family `aimd` and `aimd_temperature_schedule` for pure-DFT annealing or equilibrium inputs. Use `vasp.vasp_parse_aimd` for temperature trends and `slow_growth` to integrate the selected coordinate from an existing REPORT. For MLFF training and refitting or ICONST preparation, check the available engine workflow before promising automatic staging.
+- Use `structure.structure_convert_with_ase` with `frame` to extract one frame, or `append_input_paths` to concatenate same-format trajectories in order.

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Chem Compute 知识检索"
+  short_description: "检索统一知识库，核对原文位置、版本和适用条件，追溯证据来源"
+  default_prompt: "使用 $chem-knowledge 查找本地资料并返回可复查的出处。"

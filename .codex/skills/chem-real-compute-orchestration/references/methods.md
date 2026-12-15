@@ -1,0 +1,62 @@
+# Chem Compute shared scientific execution
+
+以下为 ChemExpert-73 的方法与适配示例。仅按任务选用科学检查项。`repo:` 指上游版本的资料位置。工具名、资源示例、默认值和界面均须核对当前实现。执行遵循[本项目技能](../SKILL.md)，不能根据示例发起操作或更改授权。
+
+For Slurm 19.05 fixed-width output, check snapshot completeness and the parse failure count before interpreting individual rows. A partial response must not be used to count unallocated GPU units. Report the raw record count separately from unique nodes.
+
+Use `remote_node_status` with `include_gpu=true` and `dedupe=true` for a read-only Slurm GPU snapshot. Read the partition list, raw GRES and usage separately. Treat unknown or inconsistent counts as unavailable evidence. Unallocated units may still be reserved, drained or inaccessible to the account. Never derive GPU capacity from a node name or idle CPU count. The snapshot does not establish that a training adapter or site environment supports GPU submission.
+
+For SevenNet and MatterSim use the local project task lifecycle with one CPU process or one reserved CUDA device. Confirm matching device identity and selected-state checks before using an analyzed model in a prediction task. Keep validation scores separate from final held-out results. See `repo:docs/mlp-transfer.md`.
+
+本项目由 MCP 统一执行。下文的 Runtime、GUI 和 SDK 是其他版本的适配示例。
+
+## Discover and execute
+
+On Windows use the shared Runtime connection and read-only process checks. If a service disappears, reconnect with the same project, evidence root and profile. Read the original task's status. An interrupted worker without a terminal receipt does not establish a solver exit code or permit retrying an uncertain submission.
+
+1. Read the requested project's existing tasks and research context. Reuse their stable identities and parent results; do not invent a second task registry, approval chain, workflow executor or model registry in a Skill.
+2. Discover the current host's capabilities and request schema. `repo:packages/chem_compute_core/src/chem_compute_core/business_capabilities.py` contains stable business identifiers; it does not prove an installed backend is available. Runtime project discovery is `GET /api/projects`; inspect each project's returned `capabilities`. Inspect domain schemas only for capabilities needed now.
+3. Prepare scientific inputs with explicit method/version, units, charge/spin or ensemble, structure and constraints, resource bounds and expected artifacts. Use the shared prepare/submit/monitor/collect/analyze/recover services and their actual responses. For transport examples see [shared-runtime.md](shared-runtime.md).
+4. Respect current user authorization. An existing grant covers the necessary bounded steps; do not request it again. Preserve runtime scope, path ownership, no-overwrite and duplicate-submission checks. When a legacy adapter needs an authorization record, update it through the existing service without rewriting records bound to historical jobs.
+5. Use SSH/SFTP/scheduler fallback only after the correct shared operation cannot complete that same authorized action. Record the specific gap and actual outcome. Do not retry an uncertain submission until the original job is reconciled, or bypass an actual permission denial. Resume shared services for subsequent supported steps.
+6. Separate scheduler completion, artifact collection, parsing, numerical convergence and physical qualification. A command receipt or a probe is not a complete scientific workflow.
+
+Use the ordinary independent Runtime research queue for desktop or unattended Bader, MACE loops and independent MACE tests. Select the matching scientific_workflow kind, supply its parameters and set a bounded deadline. Track the workflow ID with the existing workflow status and pause/resume controls. Closing an observer does not cancel jobs. Restart the Runtime with the same project and evidence root. Check dependency compatibility and unfinished submit intents before any recovery. Never launch a second controller for an active prefix. See `repo:docs/mace-training.md` and `repo:docs/bader-analysis-workflow.md`.
+
+For `mace_final_test`, pass the frozen `mace_model_select` report path and SHA-256, a fresh workflow ID, local device and bounded resources. Observe the same workflow on reconnection. Check the task and model identities with `mace_final_test_result`. For a Slurm CPU test use the prepared `mlp_evaluation` bundle in the ordinary task lifecycle. See `repo:docs/mace-training.md`.
+
+For local Gaussian or ORCA `molecular_sequence`, use a fresh workflow ID and the project XYZ digest with explicit electronic state and resources. Reconnect to the same workflow after a Runtime restart. Recheck each job, exit code, geometry and source using `molecular_sequence_result`. Never submit a duplicate optimization to recover a missing observation. Consult `repo:docs/molecular-sequence.md`.
+
+For a molecular saddle, keep the optimization and frequency tasks together under the original workflow. Use `molecular_mode_prepare` to publish a fresh pair of trial geometries. Keep the two subsequent minimum searches and their receipts separate. Use `microkinetics_molecular_run` to recheck the matched sources. See `repo:docs/microkinetics.md`.
+
+For single-job Slurm continuations in the Bader and MACE SDK workflows, match the submitted job ID to the observed job. Require a confirmed terminal state, verified scheduler identity, `COMPLETED` and a job `ExitCode` of `0:0`. Read the job rows from the scheduler lookup and accounting results. A successful scheduler query only describes the query. If exit evidence is absent or the rows disagree, stop automatic continuation and reconcile the existing task before taking another action.
+
+For a failed, cancelled or timed-out MACE run, record interruption separately from completed training. After confirming terminal identity, collect the published recovery archive. Use `mace_recovery_prepare` to prepare a new task from that archive. Keep both job IDs and their individual terminal records. A progress observation, cancellation request or pending snapshot alone cannot establish recovery eligibility. See `repo:docs/mace-training.md`.
+
+Set `CHEM_COMPUTE_EVIDENCE_ROOT` outside the source repository for real execution. Keep task/operation state in the program's existing store, actual inputs/outputs as files, and sensitive credentials out of logs. Preserve hashes, source times and missing evidence. Do not create parallel per-call receipt ledgers.
+
+## Resources, files and recovery
+
+Before remote writes, establish the actual account and canonical owned test/project root through a read operation. Use isolated new task directories and minimum necessary finite resources; preserve unrelated files and jobs. Windows local paths use local filesystem semantics; remote paths use POSIX semantics. Resource reservations are scheduling, not CPU/GPU-memory isolation.
+
+For continuation retain parent geometry/checkpoint hashes, method and stage-specific constraints. Inspect existing jobs before any resubmit. Cancel only verified jobs created by this task or explicitly adopted by the user within the authorized stop scope. Cleanup applies only to known task-owned expendable files; retain unknown ownership and scientific evidence.
+
+For completed CP2K AIMD segments collect `chem_compute-1.restart` with all step records before analysis. Check the Slurm job identity and successful exit. Use `cp2k_aimd_resume_prepare` to create a separate input directory from that analyzed task. Prepare a new AIMD task and distinguish preparation from submission. See [the MD runbook](../../chem-md-real-compute-runbook/SKILL.md) for supported ionic states and boundary checks.
+
+From an analyzed remote-PAW VASP static task, use `vasp_aimd_prepare` with its analysis ID for a new fixed-cell NVE or Andersen NVT segment. Carry the expected potential hash and mapping into project preparation. Collect all MD artifacts and use [the VASP runbook](../../chem-vasp-real-compute-runbook/SKILL.md) to check frame times before analysis or export.
+
+Use `vasp_aimd_resume_prepare` with the completed MD task ID, analysis ID and additional steps for subsequent segments. Keep the new input directory intact, including `aimd-restart.json`. Submit a separately named task. Check cumulative times, the local electronic step records and the recorded thermostat events before interpreting a trajectory.
+
+Use the existing background monitor where available. Keep ordinary checkpoints quiet and report meaningful failures, completion or required user input. Monitoring is ongoing work, not an invented scheduled automation.
+
+## Compatibility boundary
+
+For MACE GPU runs, use the Runtime site profile for the interpreter and module. Select a single node and budget at least one CPU core per GPU. Check the ordinary project job ID against the Slurm step allocation, process-visible GPU set and observed UUIDs. A successful script check cannot establish execution. Never use a device outside the allocation or reissue an uncertain submission. See `repo:docs/mace-training.md`.
+
+After isolated portable smoke tests, check `runtime_shutdown` in the receipt. The test uses its private evidence root and empty project to request shutdown through the Runtime. Preserve normal project services and unrelated processes. See `repo:docs/MCP_PORTABLE_INSTALL.md`.
+
+Historical execution labels and records remain readable where production adapters require them. They are not different scientific standards or the default plan for new work. Do not remove compatibility protections or claim migration complete merely because this Skill changed. Discover technical requirements from the actual selected service; resolve remaining compatibility gaps in production code.
+
+## Scientific domains
+
+Use the periodic/molecular runbooks for electronic structure, the MD runbook for MD/AIMD/MLMD, the ML runbook for ML/MLP, and the modeling, analysis, visualization and reaction-kinetics Skills for those domains. These are method guides; the program owns execution and state.

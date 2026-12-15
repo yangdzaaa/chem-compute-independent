@@ -1,0 +1,8 @@
+{
+  "purpose": "Schema-only examples; placeholders must be replaced before an authorized call. Never execute these during validation.",
+  "examples": [
+    {"server": "vasp", "tool": "vasp_validate_input_set", "arguments": {"workdir": "/absolute/project/inputs"}},
+    {"server": "md-engine", "tool": "md_engine_gromacs_run", "arguments": {"operation": "preview", "remote_workdir": "/absolute/remote/project/calculations/example"}},
+    {"server": "mlip", "tool": "mlip_runtime_profile", "arguments": {"execution_site": "local", "live_probe": false, "load_models": false}}
+  ]
+}

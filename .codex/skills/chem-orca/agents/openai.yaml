@@ -1,0 +1,4 @@
+interface:
+  display_name: "ORCA 量子化学"
+  short_description: "准备并检查 ORCA 分子计算、频率、激发态和磁屏蔽结果"
+  default_prompt: "使用 $chem-orca 核查 ORCA 的计算设置、终止状态和科学结论。"

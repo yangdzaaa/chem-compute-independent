@@ -1,4 +1,4 @@
 interface:
   display_name: "Chem VASP Runbook"
-  short_description: "Prepare and run VASP with MCP or an authorized direct route."
-  default_prompt: "Use $chem-vasp-real-compute-runbook to carry out this VASP task under my latest authorization, prefer MCP, and use the authorized direct route when needed."
+  short_description: "周期 DFT 输入、作业监控与结果验收"
+  default_prompt: "使用 $chem-vasp-real-compute-runbook 周期 DFT 输入、作业监控与结果验收。先走当前 MCP 入口，按最新授权操作，区分计算证据和参考案例。"

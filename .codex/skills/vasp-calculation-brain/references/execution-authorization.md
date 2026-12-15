@@ -39,8 +39,9 @@ record with its jobs, and do not modify a lease already hash-bound by an
 internal ticket or reuse a stale ticket. Record the user's update and actual
 resource choice; do not ask again for the same authorized change. If MCP cannot
 express the update, ordinary work can continue through SSH/shell within the
-latest user authorization. Do not bypass site permissions or required
-`controlled` scientific gates, and do not infer cancellation/retry authorization
+latest user authorization after the corresponding MCP attempt. Preserve site
+permissions and applicable scientific checks, including required `controlled`
+gates. Do not infer cancellation/retry authorization
 solely from permission to select resources.
 
 When scope is missing, complete independent authorized preparation and ask only

@@ -1,0 +1,4 @@
+interface:
+  display_name: "科学数据分析"
+  short_description: "核查电子结构、原子电荷、轨迹和光谱分析中的原始数据与比较条件"
+  default_prompt: "使用 $chem-scientific-analysis 把分析结论对应到原始计算输出和单位。"

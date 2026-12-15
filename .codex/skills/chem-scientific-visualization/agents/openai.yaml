@@ -1,0 +1,4 @@
+interface:
+  display_name: "科学可视化"
+  short_description: "把有来源的数据和结构转换成标明物理单位、参照与不确定度的图"
+  default_prompt: "使用 $chem-scientific-visualization 检查数据与单位并制作可追溯的科学图。"

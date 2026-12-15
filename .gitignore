@@ -33,3 +33,8 @@ examples/compute_authorizations/*.readback.json
 # Keep only templates and test fixtures
 !examples/compute_authorizations/TEST-AUTH-*.yaml
 !examples/compute_authorizations/*_template.yaml
+
+# ChemExpert personal offline material. Readers and original skill references are tracked.
+/.codex/skills/chem-knowledge/assets/chemexpert-73/*.json
+/.codex/skills/chem-knowledge/assets/chemexpert-73/handbook.html
+/.codex/skills/chem-knowledge/assets/chemexpert-73/integration/*.sqlite3*

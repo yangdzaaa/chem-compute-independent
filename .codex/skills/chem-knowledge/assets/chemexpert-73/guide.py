@@ -1,0 +1,416 @@
+"""Find a decision or verify its exact citation against the bundled offline reader."""
+
+# ruff: noqa: RUF001
+import argparse
+import hashlib
+import json
+import math
+import os
+import re
+import sys
+import unicodedata
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+
+
+def norm(s):
+    return unicodedata.normalize("NFKC", s).lower().replace("\u2212", "-")
+
+
+def terms(query):
+    # Keep case IDs, chemical formulae and log words intact. Use adjacent pairs
+    # only within long CJK sequences so free-form questions can find headings.
+    words = re.findall(r"[a-z0-9_]+|[\u3400-\u9fff]+", norm(query))
+    result = {}
+    for w in words:
+        if len(w) > 2 and w[0] >= "\u3400":
+            for j in range(len(w) - 1):
+                result[w[j : j + 2]] = 1
+        result[w] = 4 if len(w) > 1 else 1
+    for noise in ("怎么", "为什么", "什么", "怎样", "能否", "如何", "可以", "是否", "一个", "为什"):
+        result.pop(noise, None)
+    return result
+
+
+def ranked(cards, query, skill="", task=""):
+    words = terms(query)
+    if query and not words:
+        return []
+    matches = []
+    for code, card in cards.items():
+        if (skill and card["skill"] != skill) or (task and task not in card.get("tasks", [])):
+            continue
+        heading = norm(" ".join([code, card["title"], card["keywords"], card["field"]]))
+        text = norm(card["text"])
+        score = 0
+        if (
+            query
+            and ":" in query
+            and any(norm(ref).split("@")[0] == norm(query).split("@")[0] for ref in card["refs"])
+        ):
+            score = 10000
+        for word, weight in words.items():
+            if word[0].isascii():
+                pattern = r"(?<![a-z0-9_])" + re.escape(word) + r"(?![a-z0-9_])"
+                boost = 5 if re.search(pattern, heading) else int(bool(re.search(pattern, text)))
+            else:
+                boost = 5 if word in heading else int(word in text)
+            if word.isascii() and word in norm(card["keywords"]).split():
+                boost += 1
+            if word == norm(card["field"]):
+                boost += 2
+            score += weight * boost
+        if score or not query:
+            if norm(query) == code.lower():
+                score += 10000
+            matches.append((code, score))
+    matches.sort(key=lambda row: -row[1])
+    return [key for key, _ in matches]
+
+
+def reaction(ledger, identifier):
+    """Recompute from the signed ledger without substituting a missing activation energy."""
+    if identifier not in ledger["reactions"] or ledger["snapshot"] != 73:
+        raise ValueError("Unknown reaction: " + identifier)
+    item = ledger["reactions"][identifier]
+    details = []
+    for role, factor, uid in item["terms"]:
+        asset = ledger["structures"][uid]
+        details.append(
+            dict(
+                role=role,
+                coefficient=factor,
+                id="structure:" + uid,
+                contribution_eV=asset["energy_eV"] * factor,
+                **asset,
+            )
+        )
+    delta = math.fsum(row["contribution_eV"] for row in details)
+    if not (abs(delta - item["delta_eV"]) <= 1e-8 and abs(delta - item["reported_eV"]) <= 1e-5):
+        raise ValueError("Reaction energy mismatch: " + identifier)
+    notes = {
+        "image endpoints": "按帧序取末帧减首帧。离散最高点不能代替已验证的鞍点。",
+        "single multi-adsorbate cell": "产物结构已包含全部吸附物，终板只计一次。平均值与增量见 LIB11。",
+        "signed coefficients": "系数为产物减反应物，反应物内的负数移项后为正。",
+    }
+    if item["basis"] == "image endpoints":
+        maximum = max(t["energy_eV"] for t in details) - details[0]["energy_eV"]
+        if not (
+            abs(maximum - item["image_max_eV"]) <= 1e-8
+            and (item["activation_eV"] is None or abs(maximum - item["activation_eV"]) <= 1e-5)
+        ):
+            raise ValueError("Image energy mismatch: " + identifier)
+        for term in details:
+            term["relative_eV"] = term["energy_eV"] - details[0]["energy_eV"]
+    return dict(
+        item,
+        id=identifier,
+        snapshot=ledger["snapshot"],
+        terms=details,
+        delta_eV=delta,
+        interpretation=notes[item["basis"]],
+        residual_eV=delta - item["reported_eV"],
+    )
+
+
+def display_reaction(row):
+    print(row["id"], row["title"])
+    print(row["source"], row["doi"] or "", row["engine"], row["functional"])
+    print(row["basis"], row["interpretation"])
+    for r in row["terms"]:
+        rel = f"  相对首帧 {r['relative_eV']:+.9f}" if "relative_eV" in r else ""
+        print(f"{r['role']:12} {r['coefficient']:+g} × {r['energy_eV']:.11f} eV{rel}  {r['id']}")
+    print(f"ΔE = {row['delta_eV']:+.11f} eV   复算减来源 {row['residual_eV']:+.3g} eV")
+    if row["image_max_eV"] is not None:
+        print(f"离散最高点相对首帧 {row['image_max_eV']:.9f} eV")
+    barrier = row["activation_eV"]
+    print("来源未填活化能。" if barrier is None else f"来源活化能 {barrier:.9f} eV")
+    if row.get("same_title"):
+        print("同名记录须核对参照和构型", *row["same_title"])
+    print("只核对电子能加和。使用 --json 可读取原计量、结构指纹和文件散列。")
+
+
+def read_table(search, record, position, snapshot, fp, location):
+    """Read the full table through the same offline API, preserving all columns."""
+    rows = []
+    offset = 0
+    while True:
+        page = search(
+            record, action="tables", mode="lexical", part=position, offset=offset, limit=10
+        )
+        if (
+            page.get("snapshot") != snapshot
+            or page.get("fingerprint") != fp
+            or page.get("id") != record
+            or not page.get("hits")
+            or page["table"]["ordinal"] != position
+        ):
+            raise ValueError("Unverified table: " + record)
+        rows.extend(row["cells"] for row in page["hits"])
+        offset = page.get("next_offset")
+        if offset is None:
+            break
+        if offset != len(rows) or offset >= location["rows"]:
+            raise ValueError("Invalid table offset: " + record)
+    table = page["table"]
+    data = json.dumps([table["headers"], rows], ensure_ascii=False)
+    if (
+        len(rows) != location["rows"]
+        or hashlib.sha256(data.encode()).hexdigest() != location["table_sha256"]
+    ):
+        raise ValueError("Changed table: " + record)
+    return {**table, "rows": rows}
+
+
+def lookup(index, key):
+    location = index["locations"].get(key)
+    candidate = next((r for r in index.get("settings", []) if r["ref"] == key), None)
+    parameter = index.get("parameters", {}).get(key)
+    if not location and not candidate and not parameter:
+        raise ValueError("Unknown citation: " + key)
+    record, part = key.rsplit("@", 1)
+    info = index["sources"].get(record)
+    os.environ["CHEM_COMPUTE_KNOWLEDGE_ROOT"] = str(ROOT)
+    from integration.offline.local_library import search_library
+
+    position = int(part) if part.isdecimal() else 0
+    result = search_library(record, action="get", mode="lexical", part=position)
+    if result.get("snapshot") != index["snapshot"] or len(result.get("hits", [])) != 1:
+        raise ValueError("Snapshot or record unavailable: " + key)
+    hit = result["hits"][0]
+    if (
+        hit["id"] != record
+        or hit["part"] != position
+        or hit.get("state") != "available"
+        or hit.get("original_status") != "not_bundled"
+        or (
+            info
+            and any(hit.get(k) != info.get(k) for k in ("fingerprint", "sha256", "member_sha256"))
+        )
+    ):
+        raise ValueError("Unverified source: " + key)
+    if part.isdecimal():
+        digest = hashlib.sha256(hit["excerpt"].encode()).hexdigest()
+        if any(digest != x["text_sha256"] for x in (location, candidate, parameter) if x):
+            raise ValueError("Changed passage: " + key)
+    else:
+        # Do not substitute the first indexed passage for an unbundled archive member.
+        for name in ("excerpt", "part", "parts"):
+            hit.pop(name, None)
+        hit["locator"] = location["locator"]
+        if part.startswith("T"):
+            hit["table"] = read_table(
+                search_library,
+                record,
+                int(part[1:]),
+                index["snapshot"],
+                info["fingerprint"],
+                location,
+            )
+    if candidate:
+        hit["candidate_only"] = candidate
+    if parameter:
+        hit["method_context"] = {k: v for k, v in parameter.items() if k != "description"}
+    if record in index.get("highlights", {}):
+        hit["extracted"] = index["highlights"][record]
+    return dict(citation=key, snapshot=index["snapshot"], record=hit)
+
+
+def extracted(data, query, limit):
+    """Resolve alternative IDs first. Never duplicate a diagnostic in text search."""
+    q = query.strip()
+    if not q:
+        raise ValueError("请提供记录号或检索词")
+    key = data["aliases"].get(q, q)
+    sections = ("logs", "tests", "labels")
+    for section in sections:
+        if key in data[section]:
+            return [dict(id=q, canonical=key, section=section, **data[section][key])]
+    if q.startswith(("case:", "test:", "diagnostic:")):
+        raise ValueError("本次提取未包含该记录。可用 search.py 查独立索引。")
+    hits = []
+    words = norm(q).split()
+    for section in sections:
+        for uid, item in data[section].items():
+            text = norm(
+                " ".join(
+                    [
+                        uid,
+                        item.get("name", ""),
+                        item.get("member", ""),
+                        item.get("engine", ""),
+                        item.get("locator", ""),
+                        item.get("file", ""),
+                        *(s for _, s in item.get("hits", [])),
+                    ]
+                )
+            )
+            if all(word in text for word in words):
+                hits.append(dict(id=uid, section=section, **item))
+                if len(hits) >= limit:
+                    return hits
+    return hits
+
+
+def parameter_matches(parameters, query):
+    words = norm(query).split()
+    if not words:
+        return []
+    result = []
+    for key, row in parameters.items():
+        name = norm(row["title"])
+        haystack = norm(" ".join([key, row["program"], name]))
+        if all(w in haystack for w in words):
+            result.append((int(name.rsplit(".", 1)[-1] not in words), len(name), key))
+    return [dict(ref=key, **parameters[key]) for _, _, key in sorted(result)]
+
+
+def main():
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    parser = argparse.ArgumentParser(description="按题目、报错或来源编号查阅科研指南")
+    parser.add_argument("query", nargs="*")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--read", metavar="ID")
+    group.add_argument("--source", metavar="ID@PART")
+    group.add_argument(
+        "--parameter", metavar="NAME", help="按程序和名称查手册参数或接口，名称间用空格"
+    )
+    group.add_argument(
+        "--extract", metavar="ID_OR_TEXT", help="查原件标志行、上游测试断言位置或氮还原字段"
+    )
+    group.add_argument(
+        "--settings",
+        action="store_true",
+        help="列出同时匹配 VASP 截断能、真空层和力判据的方法段候选",
+    )
+    group.add_argument("--reaction", metavar="ID", help="按完整反应编号逐项复算电子能")
+    group.add_argument("--replay", metavar="ID", help="查看构建时复核的量和读数")
+    group.add_argument("--list", action="store_true")
+    parser.add_argument("--skill")
+    parser.add_argument("--task", help="按六类研究任务筛选")
+    parser.add_argument("--limit", type=int, default=8)
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args()
+    required = ["evidence.json"]
+    if args.extract is not None:
+        required.append("extracts.json")
+    if args.replay:
+        required.append("replay.json")
+    if args.reaction:
+        required.append("reactions.json")
+    for name in required:
+        if not (ROOT / name).is_file():
+            parser.error(f"缺少本机资料 {ROOT / name}。按 chem-knowledge/SKILL.md 放置已授权的数据文件。")
+    index = json.loads((ROOT / "evidence.json").read_text("utf8"))
+    cards = index["topics"]
+    exact = (
+        args.source
+        or args.read
+        or args.replay
+        or args.reaction
+        or args.extract is not None
+        or args.parameter is not None
+        or args.settings
+    )
+    if (
+        args.limit < 1
+        or ((exact or args.list) and args.query)
+        or (exact and (args.task or args.skill))
+    ):
+        parser.error("Select a single action and a positive limit")
+    if args.skill and args.skill not in {x["skill"] for x in cards.values()}:
+        parser.error("Unknown skill")
+    if args.task and args.task not in index["tasks"]:
+        parser.error("Unknown task. " + " / ".join(index["tasks"]))
+    if args.parameter is not None:
+        rows = parameter_matches(index["parameters"], args.parameter)[: args.limit]
+        if args.json:
+            print(json.dumps(rows, ensure_ascii=False, indent=2))
+        else:
+            print("自动摘录，Usage 为示例。请对照实际版本、输入和输出。")
+            if not rows:
+                print("未命中。请用 search.py 继续检索。")
+            for row in rows:
+                print(row["ref"], row.get("manual_ref", row.get("manual", "未匹配同散列手册")))
+                print(
+                    row.get("declaration", row["description"])
+                    .replace(" Usage:", "\nUsage:")
+                    .replace(" Lone keyword:", "\nLone keyword:")
+                )
+        return
+    if args.settings:
+        if args.json:
+            print(json.dumps(index["settings"], ensure_ascii=False, indent=2))
+        else:
+            print("论文候选段落 · 仅供回查，请用 --source 查看条件。")
+            print("原文定位\t截断能(eV)\t真空(Å)\t力(eV/Å)")
+            for r in index["settings"]:
+                print(f"{r['ref']}\t{r['cutoff_eV']:g}\t{r['vacuum_A']:g}\t{r['force_eV_A']:g}")
+        return
+    if args.extract is not None:
+        data = json.loads((ROOT / "extracts.json").read_text("utf8"))
+        if data["snapshot"] != index["snapshot"]:
+            parser.error("快照不一致")
+        try:
+            rows = extracted(data, args.extract, args.limit)
+        except ValueError as exc:
+            parser.error(str(exc))
+        if not args.json:
+            print("日志仅列各标志的末次命中，测试仅列静态断言位置。来源字段未独立证明收敛。")
+        print(json.dumps(rows, ensure_ascii=False, indent=2))
+        return
+    if args.replay:
+        key = args.replay.upper()
+        items = json.loads((ROOT / "replay.json").read_text("utf8"))
+        if key not in items:
+            parser.error("No archived measurement for " + key)
+        print(json.dumps({key: items[key]}, ensure_ascii=False, indent=2))
+        return
+    if args.reaction:
+        try:
+            data = reaction(json.loads((ROOT / "reactions.json").read_text("utf8")), args.reaction)
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+        if args.json:
+            print(json.dumps(data, ensure_ascii=False, indent=2))
+        else:
+            display_reaction(data)
+        return
+    if args.source:
+        try:
+            data = lookup(index, args.source)
+        except (ValueError, OSError) as exc:
+            parser.error(str(exc))
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return
+    if args.read:
+        key = args.read.upper()
+        if key not in cards:
+            parser.error("Unknown topic ID")
+        row = cards[key]
+        print(
+            json.dumps(dict(id=key, **row), ensure_ascii=False, indent=2)
+            if args.json
+            else f"{key} · {row['title']}\n\n{row['text']}\n"
+        )
+        return
+    if not args.query and not args.list and not args.skill and not args.task:
+        parser.print_help()
+        return
+    ids = ranked(cards, " ".join(args.query).strip(), args.skill, args.task)
+    if not args.list and args.query:
+        ids = ids[: args.limit]
+    results = [dict(id=k, title=cards[k]["title"], skill=cards[k]["skill"]) for k in ids]
+    if args.json:
+        print(json.dumps(results, ensure_ascii=False, indent=2))
+    elif not results:
+        print("指南没有匹配项。请用 search.py --mode lexical 回到完整索引。")
+    else:
+        for r in results:
+            print(f"{r['id']}  {r['title']}  [{r['skill']}]")
+
+
+if __name__ == "__main__":
+    main()

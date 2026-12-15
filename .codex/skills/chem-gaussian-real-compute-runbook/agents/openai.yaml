@@ -1,4 +1,4 @@
 interface:
   display_name: "Chem Gaussian Runbook"
-  short_description: "Run Gaussian with MCP or an authorized direct route."
-  default_prompt: "Use $chem-gaussian-real-compute-runbook to carry out this Gaussian task under my latest authorization, prefer MCP, and use the authorized direct route when needed."
+  short_description: "Gaussian 分子任务、扫描与频率验收"
+  default_prompt: "使用 $chem-gaussian-real-compute-runbook Gaussian 分子任务、扫描与频率验收。先走当前 MCP 入口，按最新授权操作，区分计算证据和参考案例。"

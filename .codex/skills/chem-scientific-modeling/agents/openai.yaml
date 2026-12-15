@@ -1,0 +1,4 @@
+interface:
+  display_name: "科学建模"
+  short_description: "检查分子、晶胞、表面与吸附模型的几何、约束和结构来源"
+  default_prompt: "使用 $chem-scientific-modeling 检查结构来源、周期边界和建模假设。"

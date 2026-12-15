@@ -1,0 +1,4 @@
+interface:
+  display_name: "电催化研究"
+  short_description: "核对吸附、反应能、电极电势、动力学和电化学实验的比较条件"
+  default_prompt: "使用 $chem-electrocatalysis 按参照态和实验条件核对电催化数据。"
