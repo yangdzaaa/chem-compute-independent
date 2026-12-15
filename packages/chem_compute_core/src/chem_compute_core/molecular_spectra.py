@@ -160,6 +160,8 @@ def vibrational(text, printed, kind, gaussian):
 
 def batch(p, source, readers):
     cache = {}
+    snapshots = {}
+    projections = {}
     rows = []
     tracks = {}
     for i, s in enumerate(p["sources"]):
@@ -170,7 +172,9 @@ def batch(p, source, readers):
             key = engine, path, s.get("segment_index")
             if key not in cache:
                 version, reader = readers[engine]
-                raw, digest = source(path)
+                if path not in snapshots:
+                    snapshots[path] = source(path)
+                raw, digest = snapshots[path]
                 cache[key] = (
                     *reader(path, raw, segment_index=key[2], spectral=True),
                     digest,
@@ -210,10 +214,20 @@ def batch(p, source, readers):
                 data = vibrational(text, printed, kind, gaussian)
             else:
                 raise ValueError("unsupported_spectrum")
-            doc = result_document(data, engine=engine, source={**row, "status": "parsed"})
-            result = spectrum(doc, kind=kind, fwhm=s["fwhm"], **s.get("options", {}))
+            doc = result_document(
+                data,
+                engine=engine,
+                source={k: row[k] for k in ("path", "sha256", "reader", "segment", "route")},
+            )
+            processing = identity([doc["analysis_id"], kind, s["fwhm"], s.get("options", {})])
+            if processing not in projections:
+                projections[processing] = spectrum(
+                    doc, kind=kind, fwhm=s["fwhm"], **s.get("options", {})
+                )
+            result = dict(projections[processing])
             if result["status"] != "available":
                 raise ValueError(result["reason"])
+            result["sticks"] = [dict(v) for v in result["sticks"]]
             for stick in result["sticks"]:
                 j = stick["index"]
                 if "mode_indices" in data:
@@ -238,13 +252,26 @@ def batch(p, source, readers):
                             )
                             == 1
                         ):
-                            stick["previous_candidate_root"] = tracks.get(k)
-                            tracks[k] = stick["root"]
+                            previous = tracks.get(k)
+                            if previous and previous[0] != doc["analysis_id"]:
+                                stick["previous_candidate_root"] = previous[1]
+                                stick["previous_case"] = previous[2]
+                            tracks[k] = doc["analysis_id"], stick["root"], i
             row.update(result)
-        except (ValueError, TypeError, IndexError, KeyError, OSError, OverflowError) as exc:
+        except (
+            ValueError,
+            TypeError,
+            IndexError,
+            KeyError,
+            OSError,
+            OverflowError,
+            AttributeError,
+        ) as exc:
             row["reason"] = str(exc)
     return dict(
         schema_version="molecular.spectra.v1",
+        parsed_segments=len(cache),
+        processed_spectra=len(projections),
         rows=rows,
         scientifically_qualified=False,
         analysis_id=identity(rows),

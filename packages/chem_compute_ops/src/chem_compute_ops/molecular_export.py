@@ -109,6 +109,7 @@ def molecular_sheets(book, document):
                     "symmetry",
                     "configuration",
                     "previous_candidate_root",
+                    "previous_case",
                     "atom_index",
                     "element",
                     "shielding_ppm",

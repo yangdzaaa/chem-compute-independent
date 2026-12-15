@@ -90,3 +90,8 @@ def test_tracking():
     assert rows[1]["sticks"][0]["root"] == 1
     assert rows[1]["sticks"][0]["previous_candidate_root"] == 2
     assert rows[2]["status"] == "blocked"
+    repeated = batch(
+        dict(sources=[s, s, dict(s, fwhm=0.4)]), read, {"gaussian": (VERSION, read_scientific)}
+    )
+    assert repeated["parsed_segments"] == 1 and repeated["processed_spectra"] == 2
+    assert "previous_candidate_root" not in repeated["rows"][1]["sticks"][0]
