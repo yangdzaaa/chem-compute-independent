@@ -89,6 +89,7 @@ def tools() -> list[ToolSpec]:
                     },
                     "edges_nm": edges,
                     "rdf_edges_nm": edges,
+                    "layer_rdf_edges_nm": {**edges, "description":"Full detail only. Same-layer lateral C-N annuli from zero, nm. Includes intramolecular pairs."},
                     "hbonds": object_schema(
                         {
                             "triples": {

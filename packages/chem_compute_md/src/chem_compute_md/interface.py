@@ -152,6 +152,7 @@ def analyze_frames(
     block_frames,
     orientation=None,
     rdf_edges_nm=None,
+    layer_rdf_edges_nm=None,
     alignment=None,
     hbonds=None,
     extract=None,
@@ -322,6 +323,14 @@ def analyze_frames(
         result["orientation_block_sem"] = [float(v) if np.isfinite(v) else None for v in sem]
         if np.allclose(normal, [0, 0, 1]):
             result["orientation_cos_z"] = result["orientation_cos_normal"]
+    if layer_rdf_edges_nm is not None:
+        from chem_compute_md.layer_pairs import layers
+
+        limit = (area / np.linalg.norm(box[:, :2], axis=2).max(axis=1)).min() / 2
+        r = _bins(layer_rdf_edges_nm, limit)
+        result["layer_CN"] = layers(
+            x, box, z, edges, area, normal, carbon, nitrogen, r, block_frames
+        )
     if rdf_edges_nm is not None:
         r = _bins(rdf_edges_nm, 0.5 / np.linalg.norm(np.linalg.inv(box), axis=1).max())
         if r[0] != 0:
@@ -531,6 +540,17 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                     key: value["replica_sem_mol_L"] for key, value in ensemble.items()
                 }
         extra = {}
+        from chem_compute_md.layer_pairs import combine as combine_values
+
+        if "layer_CN" in runs[0]:
+            extra["layer_CN"] = {
+                key: combine_values([run["layer_CN"][key] for run in runs])
+                for key in ("rdf", "coordination")
+            }
+        if "orientation_cos_normal" in runs[0]:
+            extra["orientation_cos_normal"] = combine_values(
+                [run["orientation_cos_normal"] for run in runs]
+            )
         if "shell" in runs[0]:
             from chem_compute_md.solvent_shell import combine_shells
 
