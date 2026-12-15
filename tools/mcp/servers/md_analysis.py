@@ -28,7 +28,19 @@ MAIN_PYTHON = str(B_DRIVE_MAIN_PYTHON)
 def tools() -> list[ToolSpec]:
     indices = {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 1}
     edges = {"type": "array", "items": {"type": "number"}, "minItems": 2}
+    refs={k:{"type":"string"} for k in ("topology_ref","force_field_ref","method_profile_ref","sampling_ref")}
+    samples={**edges,"minItems":1}
     return [
+        ToolSpec(
+            name="md_analysis_bias",
+            description="1D nonperiodic PMF from equilibrated samples. Supply ordered harmonic umbrella windows (k in kJ/mol/CV²) for binned WHAM or Metadynamics with rbias=V-c(t) in kJ/mol. Use consistent CV units.",
+            input_schema=object_schema({
+                **refs,"edges":edges,"temperature_k":{"type":"number","exclusiveMinimum":0},
+                "windows":{"type":"array","items":object_schema({"center":{"type":"number"},"k":{"type":"number"},"samples":samples},required=["center","k","samples"])},
+                "metadynamics":object_schema({"samples":samples,"rbias_kj_mol":samples},required=["samples","rbias_kj_mol"]),
+            },required=["edges","temperature_k"]),
+            handler=md_analysis_bias,
+        ),
         ToolSpec(
             name="md_analysis_interface",
             description="Read ordered local XTC/TRR segments with MDTraj. Orthorhombic box, one surface layer, +z normal. Zero-based indices. Atomic C/N density, SEM, survival, MSD and optional all-pair RDF, directed orientation, compact-group fit and D-H-A occupancy. discard_ps is absolute start time.",
@@ -163,6 +175,16 @@ def tools() -> list[ToolSpec]:
             handler=md_analysis_diffusion_from_msd,
         ),
     ]
+
+
+def md_analysis_bias(arguments: JsonDict) -> JsonDict:
+    readiness = md_analysis_readiness_gate(arguments)
+    if readiness["blockers"]:
+        return md_analysis_blocked_payload(readiness)
+    from chem_compute_md.bias import profile
+
+    result = profile(**{k: v for k, v in arguments.items() if not k.endswith("_ref")})
+    return md_boundary_payload({"status": "ok", "readiness": readiness, **result})
 
 
 def md_analysis_interface(arguments: JsonDict) -> JsonDict:
