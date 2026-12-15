@@ -449,6 +449,10 @@ class ProjectAnalysisService:
             book = openpyxl.Workbook()
             sheet = book.active
             sheet.title = "Scientific data"
+            if document.get("schema_version") == "molecular.reaction.v1":
+                from chem_compute_ops.molecular_export import reaction_sheets
+
+                reaction_sheets(book,document)
             sheet.append(["Quantity", "Value", "Unit", "Analysis reference"])
             for key, value in document.get("data", document).items():
                 text = json.dumps(value, ensure_ascii=False)
