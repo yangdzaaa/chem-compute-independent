@@ -68,6 +68,7 @@ def test_preparation_bridge(tmp_path):
     }
     ready = prepare_followup(tmp_path, record)
     assert ready["compiler_status"] == "preview", ready
+    assert ready["kpoints_verified"] and not ready["blockers"]
     assert ready["arguments"]["write"] is False
     assert not (tmp_path / "new").exists()
     (tmp_path / "new").mkdir()
@@ -117,6 +118,39 @@ def test_fixed_density_needs_matching_scf(monkeypatch, tmp_path):
     scf.parameters["ENMAX"] = 500
     with pytest.raises(ValueError, match="scf_method"):
         bands.bands(path, item)
+
+
+def test_disk_reuse(tmp_path, monkeypatch):
+    import hashlib
+
+    from chem_compute_vasp.electronic_bands import parsed
+
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "evidence"))
+    module = load_mcp_module("servers.electronic_post")
+    path = tmp_path / "a.eig"
+    path.write_text("1 1 1.0\n")
+    item = dict(
+        id="one",
+        kind="wannier_eig",
+        path=path.name,
+        source_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+    )
+    args = dict(
+        workdir=str(tmp_path),
+        parse_only=True,
+        analysis_batch=dict(samples=[item], detail=True, persistent_cache=True),
+    )
+    first = module.sumo_band_dos_render(args)
+    parsed.cache_clear()
+    second = module.sumo_band_dos_render(args)
+    assert first["records"] == second["records"]
+    assert second["disk_hits"] == 1
+    path.write_text("1 1 2.0\n")
+    assert module.sumo_band_dos_render(args)["status"] == "blocked"
+    item["source_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    changed = module.sumo_band_dos_render(args)
+    assert changed["disk_hits"] == 0
+    assert changed["records"][0]["eigenvalues_ev"] == [[2.0]]
 
 
 def test_spectroscopy_batch(tmp_path):

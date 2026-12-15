@@ -107,6 +107,10 @@ def dos_schema():
                 "items": {"type": "number"},
             },
             "near_fermi_ev": {"type": "number", "exclusiveMinimum": 0},
+            "persistent_cache": {
+                "type": "boolean",
+                "description": "Reuse verified observations under CHEM_COMPUTE_EVIDENCE_ROOT.",
+            },
             "curves": {"type": "boolean"},
             "matrix_spin": {
                 "type": "string",
@@ -179,6 +183,10 @@ def analysis_schema():
     )
     return object_schema(
         {
+            "persistent_cache": {
+                "type": "boolean",
+                "description": "Reuse verified observations under CHEM_COMPUTE_EVIDENCE_ROOT.",
+            },
             "samples": {"type": "array", "minItems": 1, "maxItems": 16, "items": sample},
             "detail": {"type": "boolean"},
         },
@@ -803,6 +811,16 @@ def prepare_followup(root, record):
             )
         except (ValueError, TypeError, IndexError):
             same = False
+        if not same and band:
+            # The shared line planner emits label-first points. Only translate
+            # when the planner preserved every requested endpoint.
+            text = generated["KPOINTS"]["content"].splitlines()
+            if [s.strip() for s in text[4:] if s.strip()] == [
+                s.strip() for s in lines if s.strip()
+            ] and int(text[1]) == expected.num_kpts:
+                result["kpoints_source"] = "verified_coordinate_first_preview"
+                result["KPOINTS"] = files["KPOINTS"]
+                same = True
         if not same:
             blockers.append("compiled_kpoints_mismatch_use_preview_kpoints")
         result["kpoints_verified"] = bool(same)
@@ -811,21 +829,31 @@ def prepare_followup(root, record):
 
 def sumo_band_dos_render(arguments: JsonDict) -> JsonDict:
     workdir = Path(str(arguments["workdir"])).resolve()
+    cache = None
+    if arguments.get("parse_only") and any(
+        arguments.get(k, {}).get("persistent_cache") for k in ("analysis_batch", "dos_batch")
+    ):
+        from servers.electronic_cache import ElectronicCache
+
+        try:
+            cache = ElectronicCache()
+        except (OSError, ValueError) as exc:
+            return {"status": "blocked", "reason": str(exc)}
     if "analysis_batch" in arguments:
         from chem_compute_vasp.electronic_bands import batch
 
         if not arguments.get("parse_only") or "dataset" in arguments or "dos_batch" in arguments:
             return {"status": "blocked", "reason": "exclusive_parse_only_required"}
         try:
-            response = batch(workdir, arguments["analysis_batch"])
+            response = batch(workdir, arguments["analysis_batch"], cache=cache)
             for record in response["records"]:
-                if "directory" in record.get("next",{}):
+                if "directory" in record.get("next", {}):
                     try:
-                        record["preparation"]=prepare_followup(workdir,record)
+                        record["preparation"] = prepare_followup(workdir, record)
                     except Exception as exc:
-                        record["preparation"]={"blockers":[str(exc)[:140]],"written":False}
+                        record["preparation"] = {"blockers": [str(exc)[:140]], "written": False}
                     if record["preparation"]["blockers"]:
-                        response["status"]="partial"
+                        response["status"] = "partial"
             return response
         except ValueError as exc:
             return {"status": "blocked", "reason": str(exc)}
@@ -840,8 +868,13 @@ def sumo_band_dos_render(arguments: JsonDict) -> JsonDict:
             if "dataset" in arguments:
                 from servers.electronic_dataset import material_dataset
 
-                return material_dataset(workdir, arguments["dos_batch"], arguments["dataset"])
-            return dos_batch(workdir, arguments["dos_batch"])
+                return material_dataset(
+                    workdir, arguments["dos_batch"], arguments["dataset"], cache=cache
+                )
+            result = dos_batch(workdir, arguments["dos_batch"], cache=cache)
+            if cache:
+                result["disk_hits"] = cache.hits
+            return result
         except ValueError as exc:
             return {"status": "blocked", "reason": str(exc)}
     run_result = None

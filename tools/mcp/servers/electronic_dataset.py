@@ -253,12 +253,13 @@ def component_result(directory, component, digests, context):
     return json.dumps([values, details], allow_nan=False)
 
 
-def material_dataset(root, batch, config):
+def material_dataset(root, batch, config, *, cache=None):
     reused = []
     base = dos_batch(
         root,
         {**batch, "feature_matrix": True, "occupied": "occupied" in config["components"]},
         reuse=reused,
+        cache=cache,
     )
     matrix = base["feature_matrix"]
     export = matrix["ml_export"]
@@ -347,7 +348,7 @@ def material_dataset(root, batch, config):
                     from chem_compute_vasp.electronic_bands import batch as band_batch
 
                     item = {k: prov[k] for k in ("id", "path", "source_sha256")}
-                    result = band_batch(root, {"samples": [item]})
+                    result = band_batch(root, {"samples": [item]}, cache=cache)
                     if not result["records"]:
                         raise ValueError("bands_unavailable")
                     edges = result["records"][0]["edges"]
@@ -409,8 +410,16 @@ def material_dataset(root, batch, config):
                     sort_keys=True,
                 )
                 prior = component_result.cache_info().hits
+
+                def compute(
+                    directory=directory, component=component, before=before, context=context
+                ):
+                    return component_result(directory, component, tuple(before.items()), context)
+
                 values, extra = json.loads(
-                    component_result(directory, component, tuple(before.items()), context)
+                    cache.get(["companion", component, before, context], compute)
+                    if cache
+                    else compute()
                 )
                 hits += int(component_result.cache_info().hits > prior)
                 record.update(extra)
@@ -464,6 +473,7 @@ def material_dataset(root, batch, config):
         "samples": len(rows),
         "reused_dos": len(reused),
         "reused_components": hits,
+        "disk_hits": cache.hits if cache else 0,
         "compatibility": base["compatibility"]["status"],
         "columns": len(units),
         "blockers": sorted(set(blockers)),
