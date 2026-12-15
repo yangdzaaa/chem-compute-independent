@@ -23,10 +23,83 @@ from chem_compute_vasp.modeling.structures import LocalStructureSnapshot
 SPECIALIZED_POLICY = "static-specialized-series.v1"
 
 
+def _positive(value: Any) -> bool:
+    return type(value) in (int, float) and np.isfinite(value) and value > 0
+
+
+def _convergence_series(request: dict[str, Any], parameters: dict[str, Any]) -> list[dict[str, Any]]:
+    from math import prod
+
+    from chem_compute_vasp.modeling.adapters import snapshot_from_ase
+
+    axis, values = request["axis"], request["values"]
+    if axis not in ("encut", "kpoints", "vacuum", "layers", "supercell"):
+        raise ValueError("unsupported_convergence_axis")
+    allowed = {"request_id", "source_structure", "axis", "values"}
+    if axis == "layers":
+        allowed.add("vacuum_angstrom")
+        if not _positive(request.get("vacuum_angstrom")):
+            raise ValueError("layers_require_fixed_vacuum_angstrom")
+    if set(request) - allowed or set(parameters) != {"policy", "tolerance_ev_per_atom"}:
+        raise ValueError("unexpected_convergence_inputs")
+    if not _positive(parameters["tolerance_ev_per_atom"]):
+        raise ValueError("positive_energy_tolerance_required")
+    if not isinstance(values, list) or not 3 <= len(values) <= 32:
+        raise ValueError("convergence_requires_3_to_32_points")
+    source = LocalStructureSnapshot.model_validate(request["source_structure"])
+    if not all(source.pbc) or not source.species:
+        raise ValueError("periodic_source_required")
+    series = []
+    previous = None
+    for index, value in enumerate(values):
+        if axis in ("kpoints", "supercell"):
+            if not isinstance(value, list) or len(value) != 3 or any(type(n) is not int or n < 1 for n in value):
+                raise ValueError("positive_integer_triplet_required")
+            point = value
+        else:
+            if not _positive(value) or (axis == "layers" and type(value) is not int):
+                raise ValueError("invalid_convergence_value")
+            point = [value]
+        if previous is not None and (point == previous or any(a < b for a, b in zip(point, previous, strict=True))):
+            raise ValueError("convergence_values_must_increase")
+        previous = point
+        key = f"point-{index:03d}"
+        snapshot = source
+        if axis in ("vacuum", "layers", "supercell"):
+            atoms = snapshot_to_ase(source)
+            repeat = value if axis == "supercell" else (1, 1, value if axis == "layers" else 1)
+            if prod(repeat) * len(atoms) > 10000:
+                raise ValueError("convergence_structure_too_large")
+            atoms = atoms.repeat(repeat)
+            if axis != "supercell":
+                gap = value if axis == "vacuum" else request["vacuum_angstrom"]
+                atoms.center(vacuum=gap / 2, axis=2)
+            atoms = atoms[sorted(range(len(atoms)), key=lambda i: source.species.index(atoms[i].symbol))]
+            snapshot = snapshot_from_ase(atoms, structure_id=key)
+        series.append(_entry(key, snapshot, {"role": "scan", "axis": axis, "value": value}))
+    return series
+
+
+def convergence_report(observations: list[dict[str, Any]], tolerance: float) -> dict[str, Any]:
+    """Require two refinements and bound the entire remaining energy range."""
+    energies = [item["energy_ev"] / len(item["forces"]) for item in observations]
+    spans = [max(energies[i:]) - min(energies[i:]) for i in range(len(energies))]
+    values = [item["metadata"]["value"] for item in observations]
+    selected = next((value for value, span in zip(values[:-2], spans[:-2], strict=True)
+                     if span <= tolerance), None)
+    return {"axis": observations[0]["metadata"]["axis"], "values": values,
+            "energy_ev_per_atom": energies, "remaining_range_ev_per_atom": spans,
+            "tolerance_ev_per_atom": tolerance, "recommended_value": selected,
+            "status": "plateau" if selected is not None else "extend_series",
+            "scope": "static energy per atom only, no inference for surface or adsorption energies"}
+
+
 def build_specialized_series(kind: str, request: dict[str, Any], parameters: dict[str, Any]) -> list[dict[str, Any]]:
     """Derive a bounded, ordered series. Inputs cannot supply their own task graph."""
     if parameters.get("policy") != SPECIALIZED_POLICY:
         raise ValueError("specialized_policy_must_be_explicit_static-specialized-series.v1")
+    if kind == "convergence":
+        return _convergence_series(request, parameters)
     allowed = {
         "phonon": {"policy", "mesh", "temperatures_k", "cutoff_frequency_cm1", "pretend_real",
                    "force_constant_calculator", "imaginary_frequency_tolerance_cm1"},
@@ -170,6 +243,13 @@ def read_specialized_observation(directory: str, entry: dict[str, Any]) -> dict[
     if int(run.parameters.get("NSW", -1)) != 0 or int(run.parameters.get("IBRION", 0)) != -1:
         raise ValueError("specialized_v1_requires_static_NSW0_IBRIONminus1")
     last = run.ionic_steps[-1]
+    metadata = entry["metadata"]
+    if metadata.get("axis") == "encut" and run.parameters.get("ENCUT") != metadata["value"]:
+        raise ValueError("convergence_actual_encut_mismatch")
+    if metadata.get("axis") == "kpoints" and (
+        run.kpoints is None or list(run.kpoints.kpts[0]) != metadata["value"]
+    ):
+        raise ValueError("convergence_actual_mesh_mismatch")
     contcar = Poscar.from_file(root / "CONTCAR", check_for_potcar=False).structure
     for structure in (poscar, contcar, run.initial_structure, last.get("structure"), run.final_structure):
         if structure is None or [str(site.specie) for site in structure] != list(expected.species):

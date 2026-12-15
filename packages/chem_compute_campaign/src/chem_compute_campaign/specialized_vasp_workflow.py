@@ -1,4 +1,4 @@
-"""Connect three finite VASP series to the existing durable recipe runner."""
+"""Connect finite VASP series to the existing durable recipe runner."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from typing import Any, cast
 from chem_compute_core.workflow_envelope import OutputRef, StageReceipt
 from chem_compute_vasp.modeling.specialized import (
     build_specialized_series,
+    convergence_report,
     read_specialized_observation,
     specialized_analysis_calls,
 )
@@ -31,7 +32,9 @@ from chem_compute_campaign.workflow_recipe_registry import (
     _submit_vasp_candidate,
 )
 
-SPECIALIZED_RECIPE_IDS = tuple(f"vasp.{kind}-lifecycle.v1" for kind in ("phonon", "elastic", "defect"))
+SPECIALIZED_RECIPE_IDS = tuple(
+    f"vasp.{kind}-lifecycle.v1" for kind in ("phonon", "elastic", "defect", "convergence")
+)
 _BACKEND = "project.specialized-vasp-series.v1"
 _INPUTS = ("modeling_request", "analysis_parameters", "execution")
 _FILES = ["POSCAR", "INCAR", "KPOINTS", "OUTCAR", "vasprun.xml", "CONTCAR"]
@@ -145,6 +148,10 @@ def _entry_context(invocation: Any, series: Any) -> Any:
     if not execution.get("resources"):
         raise ValueError("specialized_explicit_resources_required")
     incar = execution.get("incar_overrides", {})
+    if entry["metadata"].get("axis") == "encut":
+        execution["incar_overrides"] = {**incar, "ENCUT": entry["metadata"]["value"]}
+    if entry["metadata"].get("axis") == "kpoints":
+        execution["kpoints"] = entry["metadata"]["value"]
     if any(incar.get(name) != value for name, value in {"NSW": 0, "IBRION": -1, "ISIF": 2}.items()):
         raise ValueError("specialized_v1_requires_explicit_NSW0_IBRIONminus1_ISIF2")
     if "NELECT" in incar:
@@ -195,7 +202,7 @@ def _advance(invocation: Any, invoke_tool: Any) -> Any:
     series = _series(invocation.recipe_id, {name: invocation.arguments[name] for name in _INPUTS})
     kind = _kind(invocation.recipe_id)
     stage = invocation.stage.stage_id
-    if stage == "generate":
+    if stage == "generate" and kind != "convergence":
         tool = {"phonon": "vasp_modeling_phonon_displacements", "elastic": "vasp_modeling_elastic_strains",
                 "defect": "vasp_modeling_defect_candidates"}[kind]
         result = invoke("chem_compute_call_tool", {"server": "vasp", "tool": tool,
@@ -203,6 +210,7 @@ def _advance(invocation: Any, invoke_tool: Any) -> Any:
         expected = [item["metadata"]["candidate"] for item in series if item["metadata"]["role"] == "candidate"]
         if result.get("status") != "ok" or result.get("candidates") != expected:
             raise ValueError("specialized_public_generator_candidate_identity_mismatch")
+    if stage == "generate":
         # Validate the execution contract before writing the first input.
         _entry_context(replace(invocation, stage=invocation.stage.model_copy(
             update={"stage_id": series[0]["key"] + "-prepare"})), series)
@@ -225,8 +233,13 @@ def _advance(invocation: Any, invoke_tool: Any) -> Any:
                 "eV/angstrom", "GPa", "eV", "e_0_energy"):
                 raise ValueError("specialized_result_units_mismatch")
         results = []
-        for tool, arguments in specialized_analysis_calls(kind, invocation.arguments["modeling_request"],
-                                                         invocation.arguments["analysis_parameters"], observations):
+        parameters = invocation.arguments["analysis_parameters"]
+        if kind == "convergence":
+            results.append(convergence_report(observations, parameters["tolerance_ev_per_atom"]))
+            calls = []
+        else:
+            calls = specialized_analysis_calls(kind, invocation.arguments["modeling_request"], parameters, observations)
+        for tool, arguments in calls:
             result = invoke("chem_compute_call_tool", {"server": "vasp", "tool": tool, "arguments": arguments})
             if result.get("status") != "ok" or not result.get("input_sha256"):
                 raise ValueError("specialized_analysis_not_completed")
@@ -245,7 +258,7 @@ def _advance(invocation: Any, invoke_tool: Any) -> Any:
                     "analysis_kind": analysis["kind"], "scientific_qualification_passed": False,
                     "qualification_status": "not_established", "claim_release": False,
                     "publication_ready": False, "limitations": [
-                        "static_engineering_series_only; no convergence study or independent scientific review",
+                        "static_engineering_series_only_without_independent_scientific_review",
                         "elastic_v1_is_clamped_ion_infinitesimal_strain_with_host_stress_subtraction",
                         "defect_v1_is_unrelaxed_neutral_with_explicit_chemical_potentials_and_calculated_references"]})
         return _completed(invocation, [ref], files_written=True, output_collected=True, integrity_passed=True)

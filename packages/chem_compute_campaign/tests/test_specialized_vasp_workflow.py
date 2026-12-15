@@ -30,7 +30,10 @@ def inputs_for(tmp_path, kind):
     ).model_dump(mode="json")
     modeling = {"request_id": "series-test", "source_structure": source}
     parameters = {"policy": "static-specialized-series.v1"}
-    if kind == "phonon":
+    if kind == "convergence":
+        modeling.update(axis="encut", values=[400, 500, 600])
+        parameters.update(tolerance_ev_per_atom=0.001)
+    elif kind == "phonon":
         modeling.update(supercell_matrix=np.eye(3, dtype=int).tolist(), displacement_distance_angstrom=0.01)
         parameters.update(mesh=[1, 1, 1], temperatures_k=[0, 300], cutoff_frequency_cm1=1e-4)
     elif kind == "elastic":
@@ -87,12 +90,42 @@ def xml_for(entry, *, final_damage=None):
             + structure("initialpos") + step + last + structure("finalpos") + '</modeling>')
 
 
+@pytest.mark.parametrize(("axis", "values", "size"), [
+    ("layers", [1, 2, 3], 6), ("vacuum", [12, 15, 18], 2),
+    ("supercell", [[1, 1, 1], [2, 2, 1], [3, 3, 1]], 18),
+    ("kpoints", [[1, 1, 1], [3, 3, 1], [5, 5, 1]], 2),
+])
+def test_scan_geometry_and_oscillating_energy(tmp_path, axis, values, size):
+    from chem_compute_vasp.modeling.specialized import convergence_report
+
+    inputs = inputs_for(tmp_path, "convergence")
+    request = inputs["modeling_request"]
+    request.update(axis=axis, values=values)
+    if axis == "layers":
+        request.update(vacuum_angstrom=15)
+    series = build_specialized_series("convergence", request, inputs["analysis_parameters"])
+    assert len(series[-1]["structure"]["species"]) == size
+    if axis in ("vacuum", "layers"):
+        for item in series:
+            cell = item["structure"]
+            gap = (1 - np.ptp(np.array(cell["fractional_coordinates"])[:, 2])) * cell["lattice_angstrom"][2][2]
+            assert gap == pytest.approx(15 if axis == "layers" else item["metadata"]["value"])
+    rows = [dict(item, forces=[[0, 0, 0]], energy_ev=e)
+            for item, e in zip(series, [-1, -1.0001, -1.1], strict=True)]
+    assert convergence_report(rows, 0.001)["status"] == "extend_series"
+    with pytest.raises(ValueError, match="increase"):
+        build_specialized_series("convergence", dict(request, values=values[::-1]), inputs["analysis_parameters"])
+
+
 def write_outputs(directory, entry, damage=None):
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "POSCAR").write_text(entry["poscar"])
     (directory / "CONTCAR").write_text(entry["poscar"])
     (directory / "OUTCAR").write_text("vasp.6.test\nGeneral timing and accounting informations\n")
     (directory / "vasprun.xml").write_text(xml_for(entry, final_damage=damage))
+    if entry["metadata"].get("axis") == "encut":
+        tag = f'<i name="ENCUT">{entry["metadata"]["value"]}</i>'
+        (directory / "vasprun.xml").write_text(xml_for(entry).replace("</parameters>", tag + "</parameters>"))
 
 
 @pytest.mark.parametrize("kind", ["phonon", "elastic", "defect"])
@@ -128,7 +161,7 @@ def test_missing_or_mismatched_final_output_never_borrows_prior_step(tmp_path, d
         read_specialized_observation(str(tmp_path), entry)
 
 
-@pytest.mark.parametrize("kind", ["phonon", "elastic", "defect"])
+@pytest.mark.parametrize("kind", ["phonon", "elastic", "defect", "convergence"])
 @pytest.mark.parametrize("terminal", ["completed", "failed", "cancelled", "unknown"])
 def test_finite_series_real_generators_to_analysis_with_wait_and_resume(tmp_path, kind, terminal):
     from chem_compute_vasp.modeling import (
@@ -161,6 +194,8 @@ def test_finite_series_real_generators_to_analysis_with_wait_and_resume(tmp_path
             return {"status": "ok", **analyze(model.model_validate(args["arguments"])).model_dump(mode="json")}
         key = Path(args.get("remote_workdir", "")).name
         if tool == "chem_compute_project_prepare":
+            if kind == "convergence":
+                assert args["input_bundle_arguments"]["incar_overrides"]["ENCUT"] == by_key[key]["metadata"]["value"]
             return {"status": "planned", "execution_performed": True, "blockers": [],
                     "prepare_stages": {"readback_verified": True, "input_identity": {
                         "POSCAR": {"sha256": hashlib.sha256(by_key[key]["poscar"].encode()).hexdigest()},
@@ -218,6 +253,8 @@ def test_finite_series_real_generators_to_analysis_with_wait_and_resume(tmp_path
     assert not any(receipt.scientific_qualification_passed for receipt in result.stage_receipts)
     record = tmp_path / ".chem-compute" / "specialized" / result.plan_id / "analyze.json"
     assert json.loads(record.read_text())["claim_release"] is False
+    if kind == "convergence":
+        assert json.loads(record.read_text())["results"][0]["recommended_value"] == 400
 
 
 @pytest.mark.parametrize("kind", ["phonon", "elastic", "defect"])
