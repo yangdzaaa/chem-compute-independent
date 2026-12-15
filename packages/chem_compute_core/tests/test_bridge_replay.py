@@ -57,9 +57,26 @@ def test_pair_receipts():
     assert comp["arm_summary"]["A"]["dft_core_hours"]["sum"] == 2
     assert comp["arm_summary"]["C"]["acceptance"]["bounds"] == [0, 1]
     assert comp["metrics"]["dft_core_hours"]["pairs"] == 0
+    assert comp["arm_summary"]["A"]["acceptance"]["final_rate"] is None
+    assert comp["arm_summary"]["C"]["dft_core_hours_bounds"] == [1, None]
+    del tasks[1]["scheduler_receipt"]["ElapsedRaw"]
+    incomplete = matrix(tasks=tasks, paired=dict(plan, from_tasks=True))["paired"]
+    assert incomplete["comparisons"][1]["arm_summary"]["A"]["dft_core_hours_bounds"] == [1, None]
     assert out["paired"]["units"]["first_force"] == "eV/angstrom"
     tasks[-1]["hardware"] = "gpu"
     assert matrix(tasks=tasks, paired=dict(plan, from_tasks=True))["status"] == "BLOCK"
+
+
+def test_record_wrapper():
+    task = job("A", 1, "COMPLETED", accepted=True, result_id="r")
+    record = {k: task.pop(k) for k in ("task_id", "job_id", "remote_workdir", "engine")}
+    plan = dict(origins=[origin()], holdout_metals=["Cu"], from_tasks=True)
+    task["task_record"] = record
+    result = matrix(tasks=[task], paired=plan, efficiency={"closed": True})
+    assert result["paired"]["runs"][0]["dft_core_hours"] == 1
+    assert result["paired"]["closed"]
+    task["job_id"] = "other"
+    assert matrix(tasks=[task], paired=plan)["status"] == "BLOCK"
 
 
 def test_ml_observations():

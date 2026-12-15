@@ -167,6 +167,12 @@ def observed_attempt(task):
             raise ValueError(f"receipt_conflict:{key}")
         row[key] = value
 
+    if "task_record" in row:
+        record = row.pop("task_record")
+        if not isinstance(record, dict) or not record.get("task_id"):
+            raise ValueError("invalid_task_record")
+        for key in ("task_id", "job_id", "remote_workdir", "engine", "state"):
+            bind(key, record.get(key))
     if "analysis_receipt" in row:
         receipt = row.pop("analysis_receipt")
         if (
@@ -396,6 +402,13 @@ def _workflow_cost(spec, rows, reuse):
             continue
         ends.append(final.get("accepted_s"))
     starts = [r.get("prepared_s") for r in billed]
+    observed = [v for v in starts + ends if v is not None]
+    if any(not isfinite(v) for v in observed) or any(
+        r["accepted_s"] < r["prepared_s"] for r in billed
+        if r.get("accepted_s") is not None and r.get("prepared_s") is not None
+    ):
+        raise ValueError("invalid_workflow_times")
+    span = max(observed) - min(observed) if observed else 0
     elapsed = None
     if not missing and None not in starts + ends:
         if not all(isfinite(v) for v in starts + ends) or max(ends) < max(starts):
@@ -404,9 +417,11 @@ def _workflow_cost(spec, rows, reuse):
     if any(r.get("currency") != currency for r in billed if r.get("fee") is not None):
         raise ValueError("workflow_currency_mismatch")
     fees = _stats(billed, "fee")
+    total = None if missing or fees["unknown"] else fees["sum"]
     return dict(id=spec["id"], incomplete=missing, reused=reused, retries=retries,
                 elapsed_s=elapsed, currency=currency, observed_fees=fees,
-                total_fee=None if missing or fees["unknown"] else fees["sum"])
+                elapsed_s_bounds=[span, elapsed], fee_bounds=[fees["sum"] or 0, total],
+                total_fee=total)
 
 
 def evaluate_efficiency(tasks, options):

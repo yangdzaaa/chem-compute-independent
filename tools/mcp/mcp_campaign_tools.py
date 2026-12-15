@@ -521,7 +521,11 @@ def chem_compute_campaign_evidence_matrix(arguments: JsonDict) -> JsonDict:
         if "paired" in arguments:
             from chem_compute_campaign.paired_screening import evaluate_pairs
 
-            result["paired"] = evaluate_pairs(arguments["paired"], arguments.get("tasks", []))
+            paired = dict(arguments["paired"])
+            if paired.get("from_tasks") and "efficiency" in arguments:
+                closed = arguments["efficiency"].get("closed") is True
+                paired["closed"] = closed and paired.get("closed", True) is True
+            result["paired"] = evaluate_pairs(paired, arguments.get("tasks", []))
         if "validation" in arguments:
             from chem_compute_ml.dft_validation import validate_predictions
 

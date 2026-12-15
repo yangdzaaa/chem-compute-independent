@@ -67,6 +67,8 @@ def _arm_summary(rows, closed):
     accepted = _outcomes([r.get("accepted") for r in rows], closed)
     identity = _outcomes([r.get("identity_retained") for r in rows], closed)
     costs = _stats(rows, "dft_core_hours")
+    observed = _stats([r for r in rows if r.get("dft_core_hours") is None], "observed_core_hours")
+    minimum = (costs["sum"] or 0) + (observed["sum"] or 0)
     results = [r.get("result_id") for r in rows if r.get("accepted") is True]
     unique = len(set(results)) if all(results) else None
     return {
@@ -74,6 +76,10 @@ def _arm_summary(rows, closed):
         "identity_retained": identity,
         "unique_valid": unique,
         "dft_core_hours": costs,
+        "dft_core_hours_bounds": [
+            minimum,
+            minimum if closed and not costs["unknown"] and not accepted["pending"] else None,
+        ],
         "dft_core_hours_per_unique_valid": costs["sum"] / unique
         if closed and unique and not accepted["pending"] and not costs["unknown"]
         else None,
@@ -118,8 +124,9 @@ def _join_tasks(plan, tasks):
         ):
             values = _stats(group, field)
             result[field] = None if values["unknown"] else values["sum"]
-        if result["accepted"] is None:
-            result["observed_core_hours"] = result.pop("dft_core_hours")
+            if field == "dft_core_hours" and (values["unknown"] or result["accepted"] is None):
+                result["observed_core_hours"] = values["sum"]
+                result.pop(field)
         merged.append(result)
     return merged + list(metadata.values())
 
@@ -134,7 +141,7 @@ def evaluate_pairs(plan, tasks=()):
             raise ValueError("paired_export_hash_mismatch")
         plan = {**exported, **{k: plan[k] for k in ("from_tasks", "limits", "closed") if k in plan}}
     if plan.get("from_tasks"):
-        plan = dict(plan, runs=_join_tasks(plan, tasks))
+        plan = dict(plan, runs=_join_tasks(plan, tasks), closed=plan.get("closed") is True)
     if any(not 0 <= v <= 1 for v in plan.get("limits", {}).values()):
         raise ValueError("invalid_reliability_limits")
     held = set(plan["holdout_metals"])
@@ -245,6 +252,10 @@ def evaluate_pairs(plan, tasks=()):
                     )
                 )
                 and len(pairs) == len(ids)
+                and (
+                    not plan.get("from_tasks")
+                    or all(a.get("hardware") and b.get("hardware") for a, b in pairs)
+                )
                 # Spending less on two entirely unsuccessful arms proves no gain.
                 and any(a.get("accepted") is True for a, _ in pairs)
                 and any(b.get("accepted") is True for _, b in pairs)
@@ -299,6 +310,7 @@ def evaluate_pairs(plan, tasks=()):
             )
     return {
         "version": "paired-dft.v1",
+        "closed": plan.get("closed", True),
         "units": dict(
             first_force="eV/angstrom",
             wall_s="s",
