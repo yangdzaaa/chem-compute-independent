@@ -254,12 +254,28 @@ def reaction_batch(engine, version, p, source, reader):
             snapshots[path] = source(path)
         raw, digest = snapshots[path]
         segment = spec.get("segment_index")
-        kind = role if role in ("forward", "reverse", "counterpoise") else "stationary"
+        kind = (
+            role if role in ("forward", "reverse", "counterpoise", "single_point") else "stationary"
+        )
         key = (digest, segment, kind)
         if key not in cache:
             try:
                 if kind == "counterpoise":
                     rec = reader(path, raw, segment_index=segment, fragment_energy=True)
+                elif kind == "single_point":
+                    model = p["single_point_model"]
+                    if model["environment"] != p["environment"] or model["method"] in (
+                        "FINAL",
+                        "CP",
+                        "SCF",
+                        "ONIOM",
+                    ):
+                        raise ValueError("explicit_correlated_model_same_environment_required")
+                    rec = reader(path, raw, segment_index=segment, irc_role=kind)
+                    _route(rec["route"], model)
+                    rec["energy_hartree"] = reader(
+                        path, raw, segment_index=segment, summary_level=model["method"]
+                    )["energy_hartree"]
                 else:
                     rec = reader(path, raw, segment_index=segment, irc_role=kind)
                     _route(rec["route"], p)
@@ -313,6 +329,31 @@ def reaction_batch(engine, version, p, source, reader):
                     read(conf["counterpoise"], "counterpoise") if "counterpoise" in conf else None
                 )
                 _read_energy(row, record, spec, conf, p, shift, engine, summary)
+                if "single_point_model" in p or "single_point" in conf:
+                    if "fragments" in conf or row["energy_scope"] != "molecular":
+                        raise ValueError("composite_requires_uncorrected_molecular_reference")
+                    point = read(conf["single_point"], "single_point")
+                    limit = p["single_point_model"]["max_rmsd_angstrom"]
+                    z, xyz = point["frames"][-1]
+                    if (
+                        z != spec["atomnos"]
+                        or point["state"] != record["state"]
+                        or not np.isfinite(xyz).all()
+                    ):
+                        raise ValueError("single_point_state_or_atoms_mismatch")
+                    distance = _rmsd(z, xyz, record["frames"][-1][1])
+                    if not finite(limit) or limit <= 0 or not finite(distance) or distance > limit:
+                        raise ValueError("single_point_geometry_mismatch")
+                    delta = point["energy_hartree"] - record["electronic"]
+                    row.update(
+                        single_point={
+                            k: point[k]
+                            for k in ("route", "path", "sha256", "segment", "energy_hartree")
+                        },
+                        single_point_rmsd_angstrom=distance,
+                        electronic_shift_hartree=delta,
+                    )
+                    row["g_hartree"] += delta
                 if spec["role"] == "ts":
                     path = assess_paths(conf["irc"], read)
                     row["irc"] = path

@@ -35,6 +35,15 @@ def endpoint_record(segment, role):
         frames.append((nums, xyz))
     record = {"frames": frames, "state": list(map(int, states.pop()))}
     evidence = extract_family_evidence(segment)
+    if role == "single_point":
+        if (
+            not frames
+            or evidence.get("counterpoise_detected")
+            or "oniom_gridpoints" in evidence
+            or re.search(r"ONIOM|Optimization completed", segment, re.I)
+        ):
+            raise ValueError("independent_molecular_single_point_required")
+        return {**record, "route": " ".join(re.findall(r"(?m)^\s*#.*$", segment))}
     if re.search(r"ONIOM:|ONIOM\s*\(", segment, re.I):
         models = set(re.findall(r"(?im)^\s*#.*?\b(oniom\([^()\n]+\))", segment))
         if len(models) != 1 or not evidence.get("oniom_layers_complete"):
