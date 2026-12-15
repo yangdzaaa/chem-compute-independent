@@ -118,13 +118,14 @@ def _local_vasp_structure_path(path: Path) -> Path:
     return path
 
 
-def _resume_xml(*, target, remote_path, destination, digest, timeout, process_executor, max_bytes):
+def _resume_output(*, target, remote_path, destination, digest, timeout, process_executor, max_bytes, method="scp"):
     """Serialize transfers to this destination and never resume across source revisions."""
     from chem_compute_ops._file_lock import project_file_lock
     from mcp_collection_files import _project_facade_readback_file_facts
 
-    if not re.fullmatch(r"[a-f0-9]{64}", digest) or destination.name != "vasprun.xml":
-        raise ValueError("invalid_xml_download_identity")
+    if (not re.fullmatch(r"[a-f0-9]{64}", digest) or destination.name not in {"vasprun.xml", "OUTCAR"}
+            or posixpath.basename(remote_path) != destination.name):
+        raise ValueError("invalid_output_download_identity")
     key = hashlib.sha256(f"{target}\0{remote_path}\0{digest}".encode()).hexdigest()
     directory = destination.parent / f".chem-xml-{key}"
     staged = directory / destination.name
@@ -145,7 +146,7 @@ def _resume_xml(*, target, remote_path, destination, digest, timeout, process_ex
                 return {"status": "blocked", "blockers": ["local_destination_exists"]}
             return {"status": "completed", "transfer_status": "reused", "bytes_received": 0,
                     "artifacts": [{"path": str(destination), "size": size, "exists": True}]}
-        changed = any(path.parent != directory for path in destination.parent.glob(".chem-xml-*/vasprun.xml"))
+        changed = any(path.parent != directory for path in destination.parent.glob(f".chem-xml-*/{destination.name}"))
         directory.mkdir(mode=0o700, exist_ok=True)
         if directory.is_symlink() or staged.is_symlink() or (
             staged.exists() and (not staged.is_file() or staged.stat().st_nlink != 1)
@@ -156,9 +157,10 @@ def _resume_xml(*, target, remote_path, destination, digest, timeout, process_ex
             raise ValueError("download_file_too_large")
         command = [local_command_path("scp"), "-C", f"{target}:{remote_path}", str(staged)]
         stdin = None
-        if offset and existing != digest:
+        if method == "sftp" or (offset and existing != digest):
             command = [local_command_path("sftp"), "-C", "-b", "-", target]
-            stdin = f"reget {sftp_batch_path(remote_path)} {sftp_batch_path(str(staged))}\n"
+            action = "reget" if offset else "get"
+            stdin = f"{action} {sftp_batch_path(remote_path)} {sftp_batch_path(str(staged))}\n"
         started = time.monotonic()
         try:
             result = {"status": "completed"} if existing == digest else process_executor(
@@ -268,7 +270,10 @@ def remote_transfer_get(arguments: JsonDict, *, process_executor, remote_executo
         requested_local_path = requested_local_path.with_name(f"{remote_name}.vasp")
     if not requested_local_path.is_absolute():
         requested_local_path = allowed_local_root / requested_local_path
-    if requested_local_path.exists() or requested_local_path.is_symlink():
+    resume_digest = arguments.get("expected_sha256")
+    if requested_local_path.is_symlink() or (
+        requested_local_path.exists() and (not resume_digest or not requested_local_path.is_file())
+    ):
         return {
             "status": "BLOCK",
             "failure_class": "local_write_policy",
@@ -326,9 +331,11 @@ def remote_transfer_get(arguments: JsonDict, *, process_executor, remote_executo
         raise ValueError(f"unsupported transfer get method: {method}")
     if bool(arguments.get("create_parents")):
         local_parent.mkdir(parents=True, exist_ok=True)
-    if arguments.get("_resume_xml_sha256"):
-        return _resume_xml(target=target, remote_path=remote_path, destination=local_path_object,
-                           digest=arguments["_resume_xml_sha256"], timeout=timeout_seconds,
+    if resume_digest:
+        if method not in {"scp","sftp"}:
+            return {"status":"BLOCK","blockers":["resume_requires_scp_or_sftp"]}
+        return _resume_output(target=target, remote_path=remote_path, destination=local_path_object,
+                           digest=resume_digest, timeout=timeout_seconds, method=method,
                            max_bytes=arguments.get("max_bytes"), process_executor=process_executor)
     staging_root = Path(tempfile.mkdtemp(prefix=".chem-download-", dir=local_parent))
     staged_path = staging_root / local_path_object.name
@@ -373,6 +380,8 @@ def remote_transfer_get(arguments: JsonDict, *, process_executor, remote_executo
         result = {
             "status": "timeout",
             "blockers": ["download_timeout"],
+            "staging_path": str(staged_path),
+            "bytes_present": staged_path.stat().st_size if staged_path.is_file() else None,
             "timeout_seconds": timeout_seconds,
             "artifacts": [],
             "can_promote_to_success": False,

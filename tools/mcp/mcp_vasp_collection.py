@@ -297,7 +297,7 @@ def _project_facade_collect_vasp_read_only_outputs(*, arguments: JsonDict, proje
             continue
 
         resume = {}
-        if name == "vasprun.xml":
+        if name in {"vasprun.xml","OUTCAR"}:
             before = checksum_tool({"location": "remote", "remote_root": remote_root,
                                     "target": target, "path": resolved_remote_path,
                                     "algorithm": "sha256", "timeout_seconds": timeout_seconds})
@@ -305,7 +305,7 @@ def _project_facade_collect_vasp_read_only_outputs(*, arguments: JsonDict, proje
             if before.get("status") not in {"completed", "ok"} or not digest or not re.fullmatch(r"[a-f0-9]{64}", digest[0]):
                 blockers.append(f"vasp_artifact_hash_read_failed:{name}")
                 continue
-            resume["_resume_xml_sha256"] = digest[0]
+            resume["expected_sha256"] = digest[0]
         transfer_start = time.monotonic()
         transfer = download(
             {

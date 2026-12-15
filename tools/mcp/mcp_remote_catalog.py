@@ -806,6 +806,10 @@ def remote_transfer_tools(_handlers: dict[str, Any]) -> list[ToolSpec]:
                     "target": {"type": "string"},
                     "remote_path": {"type": "string"},
                     "local_path": {"type": "string"},
+                    "expected_sha256": {
+                        "type": "string", "pattern": "^[a-f0-9]{64}$",
+                        "description": "Verified source digest for resumable OUTCAR or vasprun.xml downloads. Use remote_checksum before each call.",
+                    },
                     "method": {"type": "string"},
                     "create_parents": {"type": "boolean"},
                     "allowed_local_root": {"type": "string"},

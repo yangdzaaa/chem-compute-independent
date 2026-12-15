@@ -792,7 +792,7 @@ def test_vasp_source_collection_compresses_xml_and_preserves_partial_receipt(
     def fetch(**kwargs: Any) -> dict[str, Any]:
         command = kwargs["command"]
         staged_path = Path(command[-1])
-        assert ("-C" in command) == (staged_path.name == "vasprun.xml")
+        assert ("-C" in command) == (staged_path.name in {"vasprun.xml", "OUTCAR"})
         assert kwargs["timeout_seconds"] == 35
         if xml_times_out and staged_path.name == "vasprun.xml":
             staged_path.write_bytes(b"incomplete")

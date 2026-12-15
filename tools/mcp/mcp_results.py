@@ -51,7 +51,7 @@ def mcp_business_result_status(payload: JsonDict) -> str:
         "scheduler_mismatch",
     }:
         return "failed"
-    if raw_status in {"partial", "partial_ok", "partial_failed", "warning", "warn", "parse_warning"} or payload.get("completeness") == "partial":
+    if raw_status in {"timeout", "interrupted", "in_progress", "partial", "partial_ok", "partial_failed", "warning", "warn", "parse_warning"} or payload.get("completeness") == "partial":
         return "partial"
     if raw_status:
         return "ok"
