@@ -1084,25 +1084,31 @@ def build_remote_vasp_monitor_snapshot_script(
 def _status_frames(frames: list[JsonDict], job_ids: list[str]) -> list[JsonDict]:
     """Project a single accounting call back to exact per-allocation receipts."""
     expanded = []
+    requested = set(job_ids)
     for frame in frames:
         if frame["source"] == "queue" and frame["status"] == "observed":
             # Keep malformed lines for the normal queue completeness diagnostic.
             rows = [row for row in frame["payload"].splitlines()
-                    if row.count("|") not in {8, 9} or row.partition("|")[0].strip() in job_ids]
+                    if row.count("|") not in {8, 9} or row.partition("|")[0].strip() in requested]
             frame = {**frame, "payload": "\n".join(rows)}
         if frame["source"] != "sacct" or "," not in frame["key"]:
             expanded.append(frame)
             continue
         lines = str(frame["payload"]).splitlines()
         header = lines[:1] if lines and lines[0].startswith(("JobID|", "JobId|")) else []
+        # Index once per sacct response, including steps under the exact allocation.
+        by_job: dict[str, list[str]] = {}
+        if frame["status"] == "observed":
+            for row in lines:
+                owner = row.partition("|")[0].partition(".")[0]
+                if owner in requested:
+                    by_job.setdefault(owner, []).append(row)
         for job in frame["key"].split(","):
-            if job not in job_ids:
+            if job not in requested:
                 continue
             payload = frame["payload"]
             if frame["status"] == "observed":
-                payload = "\n".join(header + [
-                    row for row in lines if row.split("|", 1)[0].split(".", 1)[0] == job
-                ])
+                payload = "\n".join(header + by_job.get(job, []))
             expanded.append({**frame, "key": job, "source_id": f"sacct:{job}", "payload": payload})
     return expanded
 

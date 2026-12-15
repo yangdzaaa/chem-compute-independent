@@ -231,7 +231,9 @@ def _live(args, target, root, paths):
     absent = []
     if len(paths) > 32:
         queue = fetch(
-            "remote_slurm_queue", own_jobs_only=True, workdir_prefix=root.rstrip("/") + "/"
+            "remote_slurm_queue", own_jobs_only=True, workdir_prefix=root.rstrip("/") + "/",
+            **({"accounting_job_ids": list(paths)}
+               if len(paths) <= 2048 and len(",".join(paths)) <= 16000 else {}),
         )
         if queue.get("completeness") != "complete":
             issues.append("queue_incomplete")
@@ -264,6 +266,21 @@ def _live(args, target, root, paths):
             )
         for job in paths:
             if job not in rows:
+                account = queue.get("terminal_allocations", {}).get(job)
+                if (
+                    account and queue.get("completeness") == "complete"
+                    and account.get("WorkDir") == paths[job] and account.get("JobId") == job
+                ):
+                    item = _summary({
+                        "status": queue["status"], "target": target, "observed_at": stamp,
+                        "transport_receipt": queue["execution"],
+                        "queue": {"completeness": "complete", "jobs": []},
+                        "jobs": {"lookup_by_job": {job: account}},
+                    }, job, paths[job])
+                    if item["identity"] == "matched" and item.get("scheduler_terminal_confirmed"):
+                        item.update(progress_status="not_requested", detail_source="sacct")
+                        rows[job] = item
+                        continue
                 if queue.get("status") in {"ok", "no_jobs", "partial", "parse_warning"}:
                     absent.append(job)
             elif rows[job]["status"] == "running" and progress:

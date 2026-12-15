@@ -203,6 +203,11 @@ def scheduler_observation_tools(_handlers) -> list[ToolSpec]:
                     },
                     "own_jobs_only": {"type": "boolean", "default": False,
                         "description": "Scope squeue to the effective remote user without guessing the account from the target alias."},
+                    "accounting_job_ids": {
+                        "type": "array", "minItems": 1, "maxItems": 2048, "uniqueItems": True,
+                        "items": {"type": "string", "pattern": "^[0-9]+(_[0-9]+)?$"},
+                        "description": "With own_jobs_only, include exact dated terminal allocations absent from the live queue. Verify workdirs before use.",
+                    },
                 },
             ),
             handler=_handlers['remote_cluster_tool_handler']("remote_slurm_queue"),

@@ -1,0 +1,176 @@
+"""Exercise queue and accounting shell composition without accessing Slurm or SSH."""
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+from _mcp_router_helpers import load_mcp_module
+
+pytestmark = pytest.mark.skipif(os.name != "posix", reason="local Bash stubs")
+
+
+def test_accounting_split_keeps_steps_under_their_exact_allocation():
+    load_mcp_module("project_status_overview")
+    from servers.remote_monitor_snapshot import _status_frames
+
+    jobs = [str(i) for i in range(1, 1080)] + ["11_1", "11_10"]
+    lines = ["JobID|State", "11_100.batch|FAILED"]
+    for job in reversed(jobs):
+        lines.extend([f"{job}|COMPLETED", f"{job}.batch|COMPLETED"])
+    frame = dict(source="sacct", status="observed", key=",".join(jobs), payload="\n".join(lines))
+    rows = _status_frames([frame], jobs)
+    assert [r["key"] for r in rows] == jobs
+    for job, row in zip(jobs, rows, strict=True):
+        assert row["payload"].splitlines() == [
+            "JobID|State", f"{job}|COMPLETED", f"{job}.batch|COMPLETED"
+        ]
+
+
+@pytest.fixture
+def local_commands(tmp_path, monkeypatch):
+    mod = load_mcp_module("project_status_overview")
+    from servers import remote_cluster
+
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "evidence"))
+    stubs = tmp_path / "bin"
+    stubs.mkdir()
+    env = dict(os.environ, PATH=f"{stubs}:/usr/bin:/bin", LOG=str(tmp_path / "calls"))
+    for name, command in {
+        "squeue": 'printf "%s\\n" "$ROWS"',
+        "sacct": 'if [[ -n "$DENIED" ]]; then echo "Permission denied" >&2; exit 1; fi\n'
+                 'printf "%s\\n" "$HISTORY"',
+        "scontrol": 'echo "JobId=$3 WorkDir=/calc/$3 JobState=RUNNING"',
+    }.items():
+        file = stubs / name
+        file.write_text(f'#!/bin/bash\necho "{name} $*" >>"$LOG"\n{command}\n')
+        file.chmod(0o700)
+    transport = []
+
+    def emulate(**kw):
+        transport.append(kw["remote_command"])
+        result = subprocess.run(
+            ["bash", "-c", kw["remote_command"]], env=env, check=True, capture_output=True,
+            text=True, timeout=10,
+        )
+        return dict(status="completed", stdout=result.stdout, stderr=result.stderr)
+
+    monkeypatch.setattr(remote_cluster, "run_remote_snapshot_process", emulate)
+    monkeypatch.setattr(remote_cluster, "run_remote_process", emulate)
+    return mod, remote_cluster, env, transport
+
+
+def test_1079_scheduler_only_observation_uses_one_trip(local_commands, tmp_path, monkeypatch):
+    mod, cluster, env, transport = local_commands
+    env["ROWS"] = "\n".join(
+        f"{n}|cpu|vasp|test|PENDING|0|1|Resources|/calc/{n}|afterok:21" for n in range(1, 1079)
+    )
+    env["HISTORY"] = (
+        "JobID|JobName|State|ExitCode|NodeList|WorkDir|Start|Submit|AllocCPUS|AllocTRES|ElapsedRaw|NTasks|TotalCPU|MaxRSS\n"
+        "1079|vasp|COMPLETED|0:0|n1|/calc/1079|2026-01-02T01:00:00|2026-01-01T00:00:00|32|cpu=32|31|32|00:01:00|200\n"
+        "1079.batch|batch|COMPLETED|0:0|n1||2026-01-02T01:00:00|2026-01-01T00:00:00|32|cpu=32|31|32|00:01:00|200"
+    )
+
+    def delegate(*, tool, arguments, **kwargs):
+        assert tool == "remote_slurm_queue"
+        queue = cluster.remote_slurm_queue(arguments)
+        assert queue["terminal_allocations"]["1079"]["steps"][0]["JobId"] == "1079.batch"
+        return {"result": queue}
+
+    monkeypatch.setattr(mod, "lifecycle_delegate_tool", delegate)
+    result = mod.project_status_overview(dict(
+        target="default", project_root=str(tmp_path), remote_root="/calc", include_progress=False,
+        expected_jobs={str(i): str(i) for i in range(1, 1080)},
+    ))
+    assert result["counts"] == {"pending": 1078, "completed": 1}
+    assert result["dependency_counts"]["present"] == 1078
+    assert len(transport) == 1
+    calls = Path(env["LOG"]).read_text().splitlines()
+    assert len(calls) == 2 and "-j 1079 " in calls[1] and "-u " in calls[1]
+    assert result["jobs"][0]["scientific_status"] == "not_evaluated"
+
+
+@pytest.mark.parametrize("error", ["duplicate", "wrong_path", "bad_dates", "denied", "step"])
+def test_unconfirmed_accounting_keeps_original_fallback(local_commands, monkeypatch, tmp_path, error):
+    mod, cluster, env, _ = local_commands
+    env["ROWS"] = "\n".join(
+        f"{n}|cpu|vasp|test|PENDING|0|1|Resources|/calc/{n}|(null)" for n in range(1, 33)
+    )
+    row = "33|vasp|COMPLETED|0:0|n1|/calc/33|2026-01-02T01:00:00|2026-01-01T00:00:00"
+    env["HISTORY"] = "JobID|JobName|State|ExitCode|NodeList|WorkDir|Start|Submit\n" + {
+        "duplicate": row + "\n" + row, "wrong_path": row.replace("/33", "/wrong"),
+        "bad_dates": row.replace("2026-01-02", "2025-01-02"), "denied": row,
+        "step": row.replace("33|vasp", "33.batch|vasp"),
+    }[error]
+    if error == "denied":
+        env["DENIED"] = "1"
+    probes = []
+
+    def delegate(*, tool, arguments, **kwargs):
+        if tool == "remote_slurm_queue":
+            return {"result": cluster.remote_slurm_queue(arguments)}
+        probes.append(arguments["job_ids"])
+        return {"result": {"status": "failed"}}
+
+    monkeypatch.setattr(mod, "lifecycle_delegate_tool", delegate)
+    result = mod.project_status_overview(dict(
+        target="default", project_root=str(tmp_path), remote_root="/calc", include_progress=False,
+        expected_jobs={str(i): str(i) for i in range(1, 34)},
+    ))
+    assert probes == [["33"]]
+    assert result["counts"] == {"pending": 32, "unknown": 1}
+
+
+def test_batch_details_share_transport_and_exact_step_accounting(local_commands):
+    _, cluster, env, transport = local_commands
+    env["HISTORY"] = (
+        "JobID|JobName|State|ExitCode|NodeList|WorkDir\n"
+        "1|job|RUNNING|0:0|n1|/calc/1\n1.batch|batch|RUNNING|0:0|n1|\n"
+        "10|job|COMPLETED|0:0|n2|/calc/10\n"
+    )
+    result = cluster.remote_job_detail(dict(target="default", job_ids=["1", "2", "3"], include_sacct=True))
+    assert len(transport) == 1
+    assert result["status"] == "ok"
+    assert [j["JobId"] for j in result["jobs"]] == ["1", "2", "3"]
+    assert result["jobs"][0]["accounting"]["steps"][0]["JobId"] == "1.batch"
+    assert result["jobs"][1]["accounting"] is None
+    assert Path(env["LOG"]).read_text().count("sacct ") == 1
+
+
+def test_partial_job_detail_batch_preserves_only_complete_frames(local_commands, monkeypatch):
+    _, cluster, _, _ = local_commands
+    from test_project_mcp_remote import monitor_snapshot_frame
+
+    frame = monitor_snapshot_frame(
+        source="scontrol", key="1", payload="JobId=1 JobState=RUNNING WorkDir=/calc/1"
+    )
+    elapsed = 0
+
+    def interrupted(**kw):
+        nonlocal elapsed
+        elapsed += kw["timeout_seconds"]
+        return {"status": "failed", "failure_class": "timeout", "stdout": frame + frame[:20]}
+
+    monkeypatch.setattr(cluster, "monotonic", lambda: elapsed)
+    monkeypatch.setattr(cluster, "run_remote_snapshot_process", interrupted)
+    result = cluster.remote_job_detail(dict(target="default", job_ids=["1", "2", "3"]))
+    assert result["status"] == "partial_ok"
+    assert result["found_job_ids"] == ["1"] and result["missing_job_ids"] == ["2", "3"]
+    assert result["failed_by_job"]["2"]["primary"]["failure_class"] == "timeout"
+
+
+def test_duplicate_or_unrelated_sacct_rows_cannot_replace_missing_details(local_commands):
+    _, cluster, env, transport = local_commands
+    (Path(env["PATH"].split(":")[0]) / "scontrol").write_text(
+        '#!/bin/bash\necho "JobId=11 WorkDir=/calc/11 JobState=RUNNING"\n'
+    )
+    env["HISTORY"] = (
+        "JobID|JobName|State|ExitCode|NodeList|WorkDir\n"
+        "11|job|COMPLETED|0:0|n1|/calc/11\n"
+        "1|job|COMPLETED|0:0|n1|/calc/1\n"
+        "1|job|FAILED|1:0|n2|/calc/other\n"
+        "2.batch|batch|COMPLETED|0:0|n2|/calc/2\n"
+    )
+    result = cluster.remote_job_detail(dict(target="default", job_ids=["1", "2"], include_sacct=True))
+    assert len(transport) == 1
+    assert result["jobs"] == [] and result["missing_job_ids"] == ["1", "2"]
+    assert result["failed_by_job"]["1"]["fallback"]["failure_class"] == "scheduler_job_duplicate"

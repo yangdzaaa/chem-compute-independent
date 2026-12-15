@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import posixpath
 import re
+from datetime import datetime
 from pathlib import Path
 from time import monotonic
 
@@ -70,6 +71,66 @@ def resolve_remote_backend(arguments: JsonDict) -> tuple[str | None, JsonDict | 
     }
 
 
+def _queue_and_accounting_command(ids: list[str], fields: str, timeout: int) -> str:
+    from servers.remote_monitor_snapshot import _framed_script
+
+    # A single scoped SSH command. The remote side sends one accounting request
+    # for absent IDs only. A partial or malformed queue must never certify absence.
+    script = _framed_script([
+        'owner=$(id -un) || exit 1',
+        'export TZ=UTC0 SLURM_TIME_FORMAT=standard',
+        'emit_monitor_frame queue "" queue_read_failed squeue -u "$owner" --array -h -o ' + fields,
+        'if [[ "$status" == observed ]]; then',
+        "  absent=$(awk -F'|' -v ids=" + quote_linux(",".join(ids)) + r""" '
+          NF && (NF!=10 || $1 !~ /^[0-9]+(_[0-9]+)?$/ || !$5 || !$9 || seen[$1]++) {bad=1; exit}
+          END {
+            if (bad) exit
+            n=split(ids,a,",")
+            for(i=1;i<=n;i++) if(!(a[i] in seen)) {printf "%s%s",sep,a[i]; sep=","}
+          }' <<< "$payload")
+  if [[ -n "$absent" ]]; then
+    emit_monitor_frame sacct absent accounting_read_failed sacct -u "$owner" -j "$absent" \
+      --format=JobID,JobName,State,ExitCode,NodeList,WorkDir,Start,Submit,AllocCPUS,AllocTRES,ElapsedRaw,NTasks,TotalCPU,MaxRSS --units=M -P
+  fi
+fi""",
+    ], timeout, timeout)
+    return "bash -c " + quote_linux(script)
+
+
+def _terminal_allocations(payload: str, wanted: set[str]) -> JsonDict:
+    """Use a unique dated allocation, never a job step, partial row or ambiguous ID."""
+    lines = payload.splitlines()
+    if not lines or not lines[0].startswith("JobID|JobName|State|ExitCode|NodeList|WorkDir|Start|Submit"):
+        return {}
+    if any(line.count("|") != lines[0].count("|") for line in lines):
+        return {}
+    seen = set()
+    confirmed = {}
+    for row in parse_sacct_jobs(payload):
+        job = row["JobId"]
+        if job not in wanted:
+            continue
+        if job in seen:
+            confirmed.pop(job, None)
+            continue
+        seen.add(job)
+        try:
+            start, submit = (
+                datetime.strptime(row[key], "%Y-%m-%dT%H:%M:%S")
+                for key in ("StartTime", "SubmitTime")
+            )
+        except (KeyError, ValueError):
+            continue
+        if start < submit or not re.fullmatch(r"[0-9]+:[0-9]+", row["ExitCode"]):
+            continue
+        if (row["JobState"] == "COMPLETED" and row["ExitCode"] == "0:0") or re.fullmatch(
+            r"CANCELLED( by [0-9]+)?|FAILED|TIMEOUT|OUT_OF_MEMORY|NODE_FAIL|BOOT_FAIL|DEADLINE|PREEMPTED",
+            row["JobState"],
+        ):
+            confirmed[job] = row
+    return confirmed
+
+
 def remote_slurm_queue(arguments: JsonDict) -> JsonDict:
     project_filter = optional_string(arguments.get("project_filter"))
     engine = optional_string(arguments.get("engine"))
@@ -97,6 +158,18 @@ def remote_slurm_queue(arguments: JsonDict) -> JsonDict:
         return {"status": "BLOCK", "blockers": ["invalid_expected_job_id"], "jobs": []}
     fields = "'%i|%P|%j|%u|%T|%M|%D|%R|%Z|%E'"
     command = f"squeue {user_filter}-h -o {fields}"
+    account_ids = arguments.get("accounting_job_ids")
+    if account_ids is not None:
+        if (
+            arguments.get("own_jobs_only") is not True or expected
+            or not 1 <= len(account_ids) <= 2048
+            or any(not re.fullmatch(r"[0-9]+(?:_[0-9]+)?", j) for j in account_ids)
+            or len(",".join(account_ids)) > 16000
+        ):
+            return {"status": "BLOCK", "blockers": ["invalid_accounting_job_scope"], "jobs": []}
+        command = _queue_and_accounting_command(
+            account_ids, fields, int(arguments.get("timeout_seconds") or 60)
+        )
     stdout, execution = remote_text_or_fixture(
         arguments,
         command,
@@ -104,8 +177,27 @@ def remote_slurm_queue(arguments: JsonDict) -> JsonDict:
         side_effect_level="P3_remote_probe",
         preserve_stdout=True,
     )
+    accounting = {}
+    if account_ids and execution.get("status") != "fixture":
+        from servers.remote_monitor_snapshot import MonitorFrameDecodeError
+
+        try:
+            frames = parse_remote_vasp_monitor_frames(stdout)
+        except MonitorFrameDecodeError as exc:
+            frames = exc.frames
+            execution["stdout_truncated"] = True
+        stdout = ""
+        if frames and frames[0]["source"] == "queue" and frames[0]["status"] == "observed":
+            stdout = frames[0]["payload"]
+            if len(frames) == 2 and frames[1]["source"] == "sacct" and frames[1]["status"] == "observed":
+                accounting = _terminal_allocations(frames[1]["payload"], set(account_ids))
+        else:
+            execution.update(status="failed", failure_class=execution.get("failure_class") or "queue_read_failed")
+        execution["command_preview"] = "squeue (own jobs), sacct (absent requested IDs)"
     raw_lines = [line for line in stdout.splitlines() if line.strip()]
     jobs, parse_failures = parse_squeue_rows_with_diagnostics(stdout)
+    for row in jobs:
+        accounting.pop(row["job_id"], None)
     rechecks = []
     unseen = sorted(expected.keys() - {j["job_id"] for j in jobs})
     if arguments.get("fixture_stdout") is None and execution.get("status") == "completed":
@@ -189,6 +281,7 @@ def remote_slurm_queue(arguments: JsonDict) -> JsonDict:
         "status": status,
         "missing_job_ids": missing,
         "workdir_mismatch_job_ids": mismatched,
+        **({"terminal_allocations": accounting} if account_ids and status in {"ok", "no_jobs"} else {}),
         "rechecks": rechecks,
         "completeness": "partial" if truncated or parse_failures or incomplete else (
             "complete" if execution_ok and status != "scheduler_mismatch" else "unknown"
@@ -377,8 +470,73 @@ def apply_partition_topology(nodes: list[JsonDict], topology: dict[str, list[str
             node["eligible_partitions"] = partitions
 
 
+_ACCOUNTING_COLUMNS = "--format=JobID,JobName,State,ExitCode,NodeList,WorkDir,AllocCPUS,AllocTRES,ElapsedRaw,NTasks,TotalCPU,MaxRSS"
+
+
+class _JobDetailBatch:
+    """Serve individual controller/accounting probes from one request-local SSH stream."""
+
+    def __init__(self, job_ids: list[str], include_sacct: bool):
+        self.job_ids = job_ids
+        self.include_sacct = include_sacct
+        self.transport: JsonDict | None = None
+        self.frames: dict[str, JsonDict] = {}
+
+    def _read(self, target: str | None, timeout: int) -> None:
+        from servers.remote_monitor_snapshot import (
+            MonitorFrameDecodeError,
+            _framed_script,
+            _status_frames,
+        )
+
+        commands = [
+            "for job in " + quote_linux_args(self.job_ids) + "; do",
+            '  emit_monitor_frame scontrol "$job" scheduler_job_lookup_failed scontrol show job "$job" -o',
+            "done",
+        ]
+        if self.include_sacct:
+            commands.extend([
+                "ids=" + quote_linux(",".join(self.job_ids)),
+                'emit_monitor_frame sacct "$ids" scheduler_accounting_lookup_failed sacct -j "$ids" '
+                + _ACCOUNTING_COLUMNS + " --units=M -P",
+            ])
+        result = run_remote_snapshot_process(
+            target=target, timeout_seconds=timeout, tool_id="scontrol",
+            side_effect_level="P3_remote_probe",
+            remote_command="bash -c " + quote_linux(_framed_script(commands, timeout, timeout)),
+        )
+        self.transport = compact_process_result(result)
+        self.transport["command_preview"] = "scontrol show job" + (" + sacct" if self.include_sacct else "")
+        try:
+            frames = parse_remote_vasp_monitor_frames(result.get("stdout") or "")
+        except MonitorFrameDecodeError as exc:
+            frames = exc.frames
+            self.transport["stdout_truncated"] = True
+        for frame in _status_frames(frames, self.job_ids):
+            self.frames[frame["source_id"]] = frame
+
+    def probe(self, arguments: JsonDict, tool: str) -> tuple[str, JsonDict]:
+        if self.transport is None:
+            self._read(
+                normalize_remote_target(optional_string(arguments.get("target"))),
+                arguments["timeout_seconds"],
+            )
+        frame = self.frames.get(f"{tool}:{arguments['_probe_id']}")
+        if not frame:
+            return "", {
+                "status": "failed", "tool_id": tool,
+                "failure_class": (self.transport or {}).get("failure_class") or "job_detail_frame_missing",
+            }
+        if frame["status"] != "observed":
+            return "", {
+                "status": "failed", "tool_id": tool, "failure_class": frame["failure_class"],
+                "stderr": frame["payload"][-512:],
+            }
+        return frame["payload"], {"status": "completed", "tool_id": tool}
+
+
 def remote_job_detail(arguments: JsonDict) -> JsonDict:
-    job_ids = [str(job_id) for job_id in arguments.get("job_ids") or []]
+    job_ids = list(dict.fromkeys(str(job_id) for job_id in arguments.get("job_ids") or []))
     if not job_ids:
         raise ValueError("job_ids cannot be empty")
     executions: list[JsonDict] = []
@@ -389,13 +547,20 @@ def remote_job_detail(arguments: JsonDict) -> JsonDict:
     timeout = int(arguments.get("timeout_seconds") or 60)
     deadline = monotonic() + timeout
     fixture_mode = arguments.get("fixture_stdout") is not None
+    batch = None
+    if (
+        not fixture_mode and 1 < len(job_ids) <= 2048 and len(",".join(job_ids)) <= 16000
+        and all(re.fullmatch(r"[0-9]+(?:[_+][0-9]+)?", job) for job in job_ids)
+    ):
+        batch = _JobDetailBatch(job_ids, bool(arguments.get("include_sacct")))
 
-    def probe(command: str, tool_id: str) -> tuple[str, JsonDict]:
+    def probe(job: str, command: str, tool_id: str) -> tuple[str, JsonDict]:
         remaining = deadline - monotonic()
-        if not fixture_mode and remaining <= 0:
+        if not fixture_mode and remaining <= 0 and not (batch and batch.transport is not None):
             return "", {"status": "not_run", "failure_class": "job_detail_deadline_exceeded", "tool_id": tool_id}
         return remote_text_or_fixture(
-            {**arguments, "timeout_seconds": max(1, min(timeout, int(remaining)))},
+            {**arguments, "timeout_seconds": max(1, min(timeout, int(remaining))),
+             "_detail_batch": batch, "_probe_id": job},
             command,
             tool_id=tool_id,
             side_effect_level="P3_remote_probe",
@@ -403,11 +568,16 @@ def remote_job_detail(arguments: JsonDict) -> JsonDict:
 
     for job_id in job_ids:
         command = quote_linux_args(["scontrol", "show", "job", job_id, "-o"])
-        stdout, execution = probe(command, "scontrol")
+        stdout, execution = probe(job_id, command, "scontrol")
         executions.append(execution)
         failed_by_job.setdefault(job_id, {})["primary"] = execution
-        parsed_jobs = parse_scontrol_jobs(stdout)
-        if execution.get("status") in {"fixture", "completed"} and parsed_jobs:
+        parsed_jobs = []
+        if execution.get("status") in {"fixture", "completed"}:
+            parsed_jobs = [j for j in parse_scontrol_jobs(stdout) if j.get("JobId") == job_id]
+        if len(parsed_jobs) > 1:
+            execution.update(status="failed", failure_class="scheduler_job_duplicate")
+            continue
+        if parsed_jobs:
             jobs.extend(enrich_job_detail_paths(parsed_jobs))
             if not arguments.get("include_sacct"):
                 continue
@@ -422,39 +592,41 @@ def remote_job_detail(arguments: JsonDict) -> JsonDict:
                     "sacct",
                     "-j",
                     job_id,
-                    "--format=JobID,JobName,State,ExitCode,NodeList,WorkDir,AllocCPUS,AllocTRES,ElapsedRaw,NTasks,TotalCPU,MaxRSS",
+                    _ACCOUNTING_COLUMNS,
                     "--units=M",
                     "-P",
                 ]
             )
-            sacct_stdout, sacct_execution = probe(sacct_command, "sacct")
+            sacct_stdout, sacct_execution = probe(job_id, sacct_command, "sacct")
             failed_by_job.setdefault(job_id, {})["fallback"] = sacct_execution
-            if sacct_execution.get("status") not in {"fixture", "completed"} and slurm_accounting_unavailable(
-                sacct_execution.get("stderr")
+            if sacct_execution.get("failure_class") == SLURM_ACCOUNTING_UNAVAILABLE or (
+                sacct_execution.get("status") not in {"fixture", "completed"}
+                and slurm_accounting_unavailable(sacct_execution.get("stderr"))
             ):
                 accounting_unavailable = True
                 sacct_execution["failure_class"] = SLURM_ACCOUNTING_UNAVAILABLE
             executions.append(sacct_execution)
-            if accounting_unavailable:
+            if sacct_execution.get("status") not in {"fixture", "completed"}:
                 continue
-            sacct_jobs = parse_sacct_jobs(sacct_stdout)
-            if sacct_jobs:
-                if execution.get("status") in {"fixture", "completed"} and parsed_jobs:
-                    for job in jobs:
-                        if job.get("JobId") == job_id:
-                            job["accounting"] = next(
-                                (row for row in sacct_jobs if row["JobId"] == job_id), None
-                            )
-                else:
-                    fallback_used = True
-                    jobs.extend(enrich_job_detail_paths(sacct_jobs))
+            sacct_jobs = [j for j in parse_sacct_jobs(sacct_stdout) if j["JobId"] == job_id]
+            if len(sacct_jobs) > 1:
+                sacct_execution.update(status="failed", failure_class="scheduler_job_duplicate")
+            elif parsed_jobs:
+                jobs[-1]["accounting"] = sacct_jobs[0] if sacct_jobs else None
+            elif sacct_jobs:
+                fallback_used = True
+                jobs.extend(enrich_job_detail_paths(sacct_jobs))
     ok = all(
         execution.get("status") in {"fixture", "completed"}
         or execution.get("failure_class") == SLURM_ACCOUNTING_UNAVAILABLE
         for execution in executions
     )
     found_job_ids = sorted({str(job.get("JobId") or job.get("JobID")) for job in jobs})
-    missing_job_ids = [job_id for job_id in job_ids if job_id not in set(found_job_ids)]
+    found = set(found_job_ids)
+    missing_job_ids = [job_id for job_id in job_ids if job_id not in found]
+    if batch and batch.transport is not None:
+        executions = [batch.transport]
+        ok = ok and batch.transport["status"] == "completed" and not batch.transport["stdout_truncated"]
     all_requested_found = not missing_job_ids
     if ok and all_requested_found and not fallback_used:
         status = "ok"
@@ -700,6 +872,9 @@ def remote_text_or_fixture(
     side_effect_level: str,
     preserve_stdout: bool = False,
 ) -> tuple[str, JsonDict]:
+    batch = arguments.get("_detail_batch")
+    if isinstance(batch, _JobDetailBatch):
+        return batch.probe(arguments, tool_id)
     fixture_stdout = arguments.get("fixture_stdout")
     if fixture_stdout is not None:
         return str(fixture_stdout), {
