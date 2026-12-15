@@ -7,10 +7,167 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "tools" / "mcp"))
 
 from test_project_mcp_remote import monitor_snapshot_frame  # noqa: E402
+
+
+@pytest.mark.parametrize("evicted", [False, True])
+def test_status_only_batches_exact_jobs_and_keeps_progress(tmp_path, monkeypatch, evicted):
+    import shlex
+
+    cluster = importlib.import_module("servers.remote_cluster")
+    requests = []
+    ids = [str(n) for n in range(101, 109)]
+    paths = []
+    for job in ids:
+        path = tmp_path / ("long-工作目录-" + job)
+        path.mkdir()
+        (path / "OUTCAR").write_text(" NELM = 120\n" +
+            "".join(f" FORCES: max atom, RMS = {i}.00 0.11\n" for i in range(30)) +
+            " Iteration    3(  7)\n LOOP:  cpu time  3.2: real time  4.7\n")
+        (path / "OSZICAR").write_text(" 1 F= -245.1 E0= -245.0\nDAV:   7  -123.45\n")
+        (path / "vasp.err").write_text("tail\n")
+        paths.append(str(path))
+    counts = tmp_path / "calls"
+    shell = r"""
+squeue() {
+    echo "queue $*" >> "$COUNTS"
+    if [[ "$EVICTED" == yes && "$*" == *"--jobs="* ]]; then
+        echo 'slurm_load_jobs error: Invalid job id specified' >&2
+        return 1
+    fi
+    for n in {101..106}; do
+        echo "$n|compute|vasp|user|RUNNING|00:05|1|cn1|$ROOT/long-工作目录-$n|(null)"
+    done
+    echo "107|compute|vasp|user|PENDING|00:00|1|Priority|$ROOT/long-工作目录-107|afterok:101"
+    if [[ "$*" != *"--jobs="* ]]; then echo '999|compute|x|user|PENDING|0|1|x|/unrelated|'; fi
+}
+scontrol() {
+    echo "control $*" >> "$COUNTS"
+    if [[ "$3" == 108 ]]; then echo 'slurm_load_jobs error: Invalid job id specified' >&2; return 1; fi
+    state=RUNNING; if [[ "$3" == 107 ]]; then state=PENDING; fi
+    echo "JobId=$3 JobState=$state WorkDir=$ROOT/long-工作目录-$3 TimeLimit=01:00:00"
+}
+sacct() {
+    echo "acct $*" >> "$COUNTS"
+    echo 'JobID|State|ExitCode|WorkDir'
+    echo "108|COMPLETED|0:0|$ROOT/long-工作目录-108"
+    echo '108.batch|FAILED|1:0|/wrong-step'
+}
+stat() { echo "25 1700000000"; }
+export -f squeue scontrol sacct stat
+"""
+
+    def execute(**kwargs):
+        requests.append(kwargs)
+        command = kwargs["remote_command"]
+        assert len(command.encode()) <= 24000
+        assert "sinfo " not in command and "show partition" not in command
+        completed = subprocess.run(["bash", "-c", shell + shlex.split(command)[2]],
+            env={**os.environ, "COUNTS": str(counts), "ROOT": str(tmp_path),
+                 "EVICTED": "yes" if evicted else "no"}, capture_output=True, check=True, timeout=15)
+        assert not completed.stderr, completed.stderr
+        return {"status": "completed", "_stdout_bytes": completed.stdout}
+
+    monkeypatch.setattr(cluster, "run_remote_snapshot_process", execute)
+    snapshot = cluster.remote_vasp_monitor_snapshot({
+        "target": "default", "remote_root": str(tmp_path), "job_ids": ids,
+        "status_only": True, "workdirs": paths[::-1], "timeout_seconds": 15, "lines": 1,
+    })
+    assert len(requests) == 1
+    assert snapshot["status"] == "completed", snapshot["sources"]
+    assert snapshot["jobs"]["lookup_by_job"]["108"]["detail_source"] == "sacct"
+    assert snapshot["jobs"]["lookup_by_job"]["101"]["JobState"] == "RUNNING"
+    assert not snapshot["logs"] and not snapshot["nodes"] and not snapshot["images"]
+    assert [j["job_id"] for j in snapshot["queue"]["jobs"]] == ids[:-1]
+    assert snapshot["queue"]["jobs"][-1]["dependency"] == "afterok:101"
+    progress = {task["workdir"]: task for task in snapshot["progress"]}
+    assert set(progress) == set(paths) - {paths[6]}
+    for task in progress.values():
+        assert "NELM = 120" in task["outcar_nelm"]
+        assert "Iteration" in task["latest_outcar_iteration"]
+        assert "LOOP:" in task["latest_outcar_loop"]
+        assert len(task["recent_outcar_forces"].splitlines()) == 20
+        assert "29.00" in task["recent_outcar_forces"].splitlines()[-1]
+        assert "1 F= -245.1" in task["recent_oszicar_ionic"]
+        assert "-123.45" in task["oszicar_tail"]
+        assert "tail" in task["vasp_err_tail"]
+    calls = counts.read_text().splitlines()
+    assert len([line for line in calls if line.startswith("acct ")]) == 1
+    assert any("--jobs=" + ",".join(ids) in line for line in calls)
+
+
+def test_status_only_accounting_exact_allocation_and_missing_identity():
+    cluster = importlib.import_module("servers.remote_cluster")
+    frames = (
+        monitor_snapshot_frame(source="queue", payload="999_1|compute|x|user|RUNNING|0|1|cn1|/else|\n12")
+        + monitor_snapshot_frame(source="nodes", payload="", status="not_applicable")
+        + monitor_snapshot_frame(source="partitions", payload="", status="not_applicable")
+        + "".join(monitor_snapshot_frame(source="scontrol", key=job, payload="", status="missing")
+                  for job in ("1", "2", "3_1"))
+        + monitor_snapshot_frame(source="sacct", key="1,2,3_1", payload=(
+            "JobID|State|ExitCode|WorkDir\n1|COMPLETED|0:0|/test/1\n2.batch|FAILED|1:0|/test/2\n"
+            "3_1|CANCELLED|0:15|/test/3\n3_1|FAILED|1:0|/test/3\n"))
+    )
+    result = cluster.remote_vasp_monitor_snapshot({
+        "status_only": True, "job_ids": ["1", "2", "3_1"], "fixture_stdout": frames,
+    })
+    assert result["status"] == "partial"
+    assert not result["queue"]["jobs"]
+    assert result["queue"]["completeness"] == "partial"
+    assert result["queue"]["parse_failures"] == ["12"]
+    assert result["jobs"]["lookup_by_job"]["1"]["JobState"] == "COMPLETED"
+    assert result["jobs"]["lookup_by_job"]["2"] is None
+    assert result["jobs"]["errors_by_job"]["2"]["failure_class"] == "scheduler_job_not_found"
+    assert result["jobs"]["errors_by_job"]["3_1"]["failure_class"] == "scheduler_job_duplicate"
+
+
+def test_status_only_unavailable_accounting_and_out_of_root_file(tmp_path, monkeypatch):
+    import shlex
+
+    cluster = importlib.import_module("servers.remote_cluster")
+    root = tmp_path / "allowed"
+    path = root / "task"
+    path.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.write_text("sensitive text")
+    (path / "OSZICAR").symlink_to(outside)
+
+    def execute(**kwargs):
+        shell = (
+            "squeue() { return 0; }\n"
+            "scontrol() { echo 'slurm_load_jobs error: Invalid job id specified' >&2; return 1; }\n"
+            "sacct() { echo 'sacct: error: slurmdbd: Connection refused' >&2; return 1; }\n"
+            "export -f squeue scontrol sacct\n"
+        )
+        completed = subprocess.run(["bash", "-c", shell + shlex.split(kwargs["remote_command"])[2]],
+                                   capture_output=True, check=True, timeout=15)
+        return {"status": "completed", "_stdout_bytes": completed.stdout}
+
+    monkeypatch.setattr(cluster, "run_remote_snapshot_process", execute)
+    result = cluster.remote_vasp_monitor_snapshot({
+        "target": "default", "remote_root": str(root), "job_ids": ["1", "2"],
+        "status_only": True, "workdirs": [str(path)],
+    })
+    assert result["status"] == "partial"
+    assert result["jobs"]["lookup_by_job"] == {"1": None, "2": None}
+    for job in ("1", "2"):
+        assert result["jobs"]["errors_by_job"][job]["failure_class"] == "scheduler_accounting_unavailable"
+    assert result["tasks"][0]["status"] == "partial"
+    assert result["progress"][0]["files"]["OSZICAR"]["path_status"] == "failed"
+    assert "sensitive text" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("args", [{"job_ids": []}, {"job_ids": ["*"]},
+                                  {"job_ids": ["1"], "include_convergence_evidence": True}])
+def test_status_only_scope_rejected_before_invoking_remote(args):
+    cluster = importlib.import_module("servers.remote_cluster")
+    with pytest.raises(ValueError, match="monitor_status_only"):
+        cluster.remote_vasp_monitor_snapshot({"status_only": True, "fixture_stdout": "", **args})
 
 
 def test_monitor_batches_share_deadline_and_keep_completed_evidence(monkeypatch):

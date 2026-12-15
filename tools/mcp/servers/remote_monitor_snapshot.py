@@ -299,6 +299,7 @@ def _monitor_request_batches(
     include_structure_files: bool = False,
     include_convergence_evidence: bool = False,
     adaptive_sampling: bool = False,
+    status_only: bool = False,
 ) -> list[tuple[list[str], list[str]]]:
     """Pack monitor inputs into command-size-bounded remote batches."""
     items = [("job_id", value) for value in job_ids] + [("workdir", value) for value in workdirs]
@@ -316,6 +317,7 @@ def _monitor_request_batches(
             include_structure_files=include_structure_files,
             include_convergence_evidence=include_convergence_evidence,
             adaptive_sampling=adaptive_sampling,
+            status_only=status_only,
         )
         return len(quote_linux(script).encode("utf-8")) + 128
 
@@ -455,6 +457,14 @@ def _remote_vasp_monitor_snapshot(arguments: JsonDict) -> JsonDict:
         include_parser_files = False
     include_structure_files = bool(arguments.get("include_structure_files", False))
     include_convergence_evidence = bool(arguments.get("include_convergence_evidence", False))
+    status_only = arguments.get("status_only", False)
+    if type(status_only) is not bool:
+        raise ValueError("monitor_status_only_boolean_required")
+    if status_only:
+        if not job_ids or not all(re.fullmatch(r"[0-9]+(?:_[0-9]+)?", job) for job in job_ids):
+            raise ValueError("monitor_status_only_exact_job_ids_required")
+        if arguments.get("include_parser_files") or include_structure_files or include_convergence_evidence:
+            raise ValueError("monitor_status_only_conflicting_file_request")
     observed_at = datetime.now(UTC)
     blockers: dict[str, str] = {}
     transport_workdirs = list(workdirs)
@@ -482,6 +492,7 @@ def _remote_vasp_monitor_snapshot(arguments: JsonDict) -> JsonDict:
             include_structure_files=include_structure_files,
             include_convergence_evidence=include_convergence_evidence,
             adaptive_sampling=arguments.get("_adaptive_sampling") is True,
+            status_only=status_only,
         )):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -501,6 +512,7 @@ def _remote_vasp_monitor_snapshot(arguments: JsonDict) -> JsonDict:
                         include_convergence_evidence=include_convergence_evidence,
                         include_shared_sources=batch_index == 0,
                         adaptive_sampling=arguments.get("_adaptive_sampling") is True,
+                        status_only=status_only,
                         source_timeout_seconds=min(5, remaining),
                         convergence_timeout_seconds=min(25, remaining),
                     )
@@ -593,6 +605,8 @@ def _remote_vasp_monitor_snapshot(arguments: JsonDict) -> JsonDict:
                     "payload": "",
                 }
             )
+    if status_only:
+        frames = _status_frames(frames, job_ids)
     frames = _ensure_frame_coverage(frames, job_ids=job_ids, workdirs=workdirs)
     if deadline_exceeded:
         for frame in frames:
@@ -642,6 +656,34 @@ def _remote_vasp_monitor_snapshot(arguments: JsonDict) -> JsonDict:
     result["deadline_exceeded"] = deadline_exceeded
     result["timeout_seconds"] = timeout_seconds
     result["tasks"] = _monitor_task_results(frames, workdirs)
+    if status_only:
+        result["queue"]["query"].update(scope="requested_job_ids", job_ids=job_ids)
+        # Detailed launch commands and environment strings are neither needed
+        # for allocation identity nor suitable for a multi-job status receipt.
+        fields = {
+            "JobId", "JobID", "ArrayJobId", "ArrayTaskId", "JobName", "UserId", "JobState", "State",
+            "WorkDir", "ExitCode", "Reason", "Dependency", "Priority", "Nice", "Partition", "NodeList",
+            "BatchHost", "NumNodes", "NNodes", "NumCPUs", "AllocCPUS", "NumTasks", "NTasks", "CPUs/Task",
+            "SubmitTime", "StartTime", "EndTime", "RunTime", "ElapsedRaw", "TimeLimit", "Restarts",
+            "RestartCnt", "detail_source", "allocation_epoch", "AllocTRES", "TotalCPU", "MaxRSS",
+        }
+        for field in ("lookup_by_job", "accounting_by_job"):
+            for job, row in result["jobs"][field].items():
+                if row:
+                    result["jobs"][field][job] = {k: v for k, v in row.items() if k in fields}
+        skipped = {frame["key"] for frame in frames if frame["source"] == "progress"
+                   and frame["status"] == "not_applicable"}
+        progress = {row["workdir"]: row for row in result["progress"]}
+        for task in result["tasks"]:
+            if task["workdir"] in skipped:
+                task.update(status="skipped_pending")
+            elif row := progress.get(task["workdir"]):
+                if row.get("path_status") != "observed":
+                    task.update(status=row.get("path_status") or "unknown", errors=[row.get("error") or {}])
+                elif unavailable := [{"file": name, **(meta.get("error") or {})}
+                                     for name, meta in row.get("files", {}).items()
+                                     if meta.get("path_status") == "failed"]:
+                    task.update(status="partial", errors=unavailable)
     return result
 
 
@@ -904,12 +946,16 @@ def build_remote_vasp_monitor_snapshot_script(
     include_convergence_evidence: bool = False,
     include_shared_sources: bool = True,
     adaptive_sampling: bool = False,
+    status_only: bool = False,
     source_timeout_seconds: float = 5,
     convergence_timeout_seconds: float = 25,
 ) -> str:
     from servers import remote_cluster as cluster
 
     lines = max(1, min(lines, 500))
+    if status_only:
+        commands = _status_commands(cluster, job_ids, workdirs, lines, include_shared_sources)
+        return _framed_script(commands, source_timeout_seconds, convergence_timeout_seconds)
     shared_commands = [
         _emit_command(
             "queue",
@@ -1028,6 +1074,129 @@ def build_remote_vasp_monitor_snapshot_script(
                 *([f"emit_monitor_skip convergence {quote_linux(workdir)}"] if include_convergence_evidence else []),
                 "else", *commands[start:], "fi"]
     commands = [*shared_commands, *job_commands, *commands] if adaptive_sampling else [*commands, *shared_commands, *job_commands]
+    return _framed_script(commands, source_timeout_seconds, convergence_timeout_seconds)
+
+
+def _status_frames(frames: list[JsonDict], job_ids: list[str]) -> list[JsonDict]:
+    """Project a single accounting call back to exact per-allocation receipts."""
+    expanded = []
+    for frame in frames:
+        if frame["source"] == "queue" and frame["status"] == "observed":
+            # Keep malformed lines for the normal queue completeness diagnostic.
+            rows = [row for row in frame["payload"].splitlines()
+                    if row.count("|") not in {8, 9} or row.partition("|")[0].strip() in job_ids]
+            frame = {**frame, "payload": "\n".join(rows)}
+        if frame["source"] != "sacct" or "," not in frame["key"]:
+            expanded.append(frame)
+            continue
+        lines = str(frame["payload"]).splitlines()
+        header = lines[:1] if lines and lines[0].startswith(("JobID|", "JobId|")) else []
+        for job in frame["key"].split(","):
+            if job not in job_ids:
+                continue
+            payload = frame["payload"]
+            if frame["status"] == "observed":
+                payload = "\n".join(header + [
+                    row for row in lines if row.split("|", 1)[0].split(".", 1)[0] == job
+                ])
+            expanded.append({**frame, "key": job, "source_id": f"sacct:{job}", "payload": payload})
+    return expanded
+
+
+def _status_commands(cluster, job_ids, workdirs, lines, include_shared):
+    """Use one SSH call with isolated pipes for four concurrent, read-only probes."""
+    if any(not re.fullmatch(r"[0-9]+(?:_[0-9]+)?", job) for job in job_ids):
+        raise ValueError("monitor_status_only_exact_job_ids_required")
+    commands = [r'''
+run_group() {
+  local probe=$1
+  shift
+  while (( $# )); do
+    exec 3< <("$probe" "$1")
+    if (( $# >= 2 )); then exec 4< <("$probe" "$2"); fi
+    if (( $# >= 3 )); then exec 5< <("$probe" "$3"); fi
+    if (( $# >= 4 )); then exec 6< <("$probe" "$4"); fi
+    cat <&3; exec 3<&-
+    if (( $# >= 2 )); then cat <&4; exec 4<&-; fi
+    if (( $# >= 3 )); then cat <&5; exec 5<&-; fi
+    if (( $# >= 4 )); then cat <&6; exec 6<&-; fi
+    shift "$(( $# < 4 ? $# : 4 ))"
+  done
+}
+queue_rows=
+''']
+    if include_shared:
+        commands.extend(["emit_monitor_skip nodes ''", "emit_monitor_skip partitions ''"])
+    if job_ids:
+        # Older Slurm versions reject --jobs if an ID has already expired.
+        # In that case filter the user's live queue remotely before framing it.
+        query = r'''
+set -o pipefail
+user=$(id -un) || exit 1
+fmt='%i|%P|%j|%u|%T|%M|%D|%R|%Z|%E'
+if rows=$(squeue -u "$user" --array --jobs="$1" -h -o "$fmt" 2>&1); then
+  printf '%s\n' "$rows"
+elif [[ "$rows" == *"Invalid job id"* || "$rows" == *"Invalid job ID"* ]]; then
+  squeue -u "$user" --array -h -o "$fmt" | awk -F'|' -v ids=",$1," 'NF != 10 || index(ids, "," $1 ",")'
+else
+  printf '%s\n' "$rows" >&2
+  exit 1
+fi'''
+        commands.extend([
+            "ids=(" + " ".join(job_ids) + ")",
+            "emit_monitor_frame queue '' monitor_queue_command_failed bash -c "
+            + quote_linux(query) + " _ " + quote_linux(",".join(job_ids)),
+            r'''
+if [[ "$status" == observed ]]; then queue_rows=$payload; fi
+account_ids=
+for job in "${ids[@]}"; do
+  active=0
+  while IFS='|' read -r id part name owner state rest; do
+    [[ "$id" == "$job" ]] || continue
+    case "$state" in RUNNING|PENDING|CONFIGURING|COMPLETING) active=1 ;; esac
+  done <<< "$queue_rows"
+  if (( active )); then
+    emit_monitor_skip sacct "$job"
+  else
+    account_ids="${account_ids:+$account_ids,}$job"
+  fi
+done
+read_control() {
+  emit_monitor_frame scontrol "$1" scheduler_job_lookup_failed bash -c 'scontrol show job "$1" -o' _ "$1"
+}
+if [[ -n "$account_ids" ]]; then
+  exec 7< <(emit_monitor_frame sacct "$account_ids" scheduler_accounting_lookup_failed bash -c \
+    'sacct -j "$1" --format=JobID,JobName,State,ExitCode,NodeList,WorkDir,Start,Submit,AllocCPUS,AllocTRES,ElapsedRaw,NTasks,TotalCPU,MaxRSS --units=M -P' _ "$account_ids")
+fi
+run_group read_control "${ids[@]}"
+if [[ -n "$account_ids" ]]; then cat <&7; exec 7<&-; fi
+''',
+        ])
+    if workdirs:
+        reader = cluster.build_remote_vasp_progress_script(
+            [], lines, remote_root=_MONITOR_ROOT.get(), include_loop_timing=True, exact_path_argument=True,
+        )
+        commands.extend([
+            "reader=" + quote_linux(reader),
+            r'''
+read_progress() {
+  local job partition name owner state elapsed nodes reason directory dependency pending=0
+  emit_monitor_skip images "$1"
+  while IFS='|' read -r job partition name owner state elapsed nodes reason directory dependency; do
+    [[ "$directory" == "$1" ]] || continue
+    if [[ "$state" != PENDING ]]; then pending=0; break; fi
+    pending=1
+  done <<< "$queue_rows"
+  if (( pending )); then emit_monitor_skip progress "$1"
+  else emit_monitor_frame progress "$1" remote_vasp_progress_failed bash -c "$reader" _ "$1"; fi
+}
+''',
+            "run_group read_progress " + " ".join(map(quote_linux, workdirs)),
+        ])
+    return commands
+
+
+def _framed_script(commands, source_timeout_seconds, convergence_timeout_seconds):
     return "\n".join(
         [
             "set +e",

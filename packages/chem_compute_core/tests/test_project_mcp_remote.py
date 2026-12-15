@@ -3434,11 +3434,13 @@ def test_remote_cluster_publishes_strict_vasp_monitor_snapshot_contract() -> Non
             "fixture_stdout",
             "remote_root",
             "queue_workdir_prefix",
+            "status_only",
             "include_parser_files",
             "include_structure_files",
             "include_convergence_evidence",
             "walltime_minimum_loops",
         }
+        assert tool["inputSchema"]["properties"]["status_only"]["default"] is False
         assert tool["inputSchema"]["properties"]["job_ids"]["uniqueItems"] is True
         assert tool["inputSchema"]["properties"]["job_ids"]["items"]["minLength"] == 1
         assert tool["inputSchema"]["properties"]["job_ids"]["maxItems"] == 64
