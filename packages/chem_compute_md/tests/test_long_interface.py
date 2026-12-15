@@ -71,6 +71,27 @@ def test_stream_resume(series):
         )
 
 
+def test_residence_diffusion(series):
+    args, write = series
+    first = write("one.xtc", range(24))
+    second = write("two.trr", range(24))
+    result = analyze_segments(
+        [first],
+        seed=1,
+        replicas=[dict(seed=2, paths=[second])],
+        transport_fit_ps=[0, 0.5],
+        hbonds=dict(triples=[[0, 1, 2]], min_angle_deg=0, max_da_nm=0.8),
+        **(args | dict(block_frames=8)),
+    )
+    c = result["replicas"][0]["transport"]["C"][0]
+    assert c["complete_events"] == 5
+    assert c["mean_complete_residence_ps"] == 0.75
+    assert c["lateral_msd_nm2"] == pytest.approx([0, 0.01, 0.04], abs=1e-6)
+    assert c["candidate_diffusion_cm2_s"] == pytest.approx(0.02e-2, rel=1e-5)
+    assert result["transport"]["C"][0]["candidate_diffusion_cm2_s"]["sem"] < 1e-10
+    assert "occupancy_block_sem" in result["replicas"][0]["hydrogen_bonds"][0]
+
+
 def test_chunks(series):
     args, write = series
     full = write("whole.xtc", range(12))

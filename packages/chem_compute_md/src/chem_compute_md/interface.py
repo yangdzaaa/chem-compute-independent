@@ -140,6 +140,7 @@ def analyze_frames(
     max_lag_frames=None,
     stride=1,
     molecules=None,
+    transport_fit_ps=None,
 ):
     t, box, x = [np.asarray(a, float) for a in (times_ps, boxes_nm, xyz_nm)]
     n = len(t)
@@ -168,6 +169,8 @@ def analyze_frames(
         raise ValueError("require uniformly increasing frame times")
     fixed = np.array_equal(box, np.broadcast_to(box[0], box.shape))
     disp, unfolded = _unwrap(x, box)
+    if transport_fit_ps is not None:
+        raw_t, raw_x, raw_box, raw_disp = t, x, box, disp
     molecular, continuous = (
         _molecules(molecules, x, box, unfolded, stride) if molecules else ([], unfolded[::stride])
     )
@@ -225,6 +228,22 @@ def analyze_frames(
             "Unwrapping assumes sub-half-box displacements. Check drift and sampling before diffusion fits",
         ],
     )
+    if transport_fit_ps is not None:
+        from chem_compute_md.region_transport import transport
+
+        rz, _, _, rn, _, _ = _projection(raw_x, raw_box, surface, edges_nm)
+        if len(raw_t) % (block_frames * stride):
+            raise ValueError("transport requires complete pre-stride blocks")
+        result["transport"] = transport(
+            rz,
+            edges,
+            raw_t,
+            raw_disp,
+            rn,
+            {"C": carbon, "N": nitrogen},
+            transport_fit_ps,
+            block_frames * stride,
+        )
     if fixed:
         result["mobile_msd_nm2"] = (disp[:, mobile] ** 2).sum(axis=2).mean(axis=1).tolist()
     else:
@@ -332,6 +351,10 @@ def analyze_frames(
                 details["dynamics"] = dynamics(present, ht, hlag)
                 present = present[::stride]
             contacts[edge] = contacts.get(edge, False) | present
+            occupancy_blocks = present.reshape(-1, block_frames).mean(axis=1)
+            details["occupancy_block_sem"] = float(
+                occupancy_blocks.std(ddof=1) / np.sqrt(len(occupancy_blocks))
+            )
             result["hydrogen_bonds"].append(
                 dict(
                     donor=donor,
@@ -414,6 +437,10 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                     key: value["replica_sem_mol_L"] for key, value in ensemble.items()
                 }
         extra = {}
+        if "transport" in runs[0]:
+            from chem_compute_md.region_transport import ensemble as combine_transport
+
+            extra["transport"] = combine_transport(runs)
         if "resume_state" in runs[0]:
             extra["resume_state"] = {str(r["seed"]): r.pop("resume_state") for r in runs}
         if "hydrogen_dynamics" in runs[0]:
