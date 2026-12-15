@@ -34,7 +34,24 @@ def candidates(raw, parameters):
     if not isinstance(threshold, (int, float)) or not math.isfinite(threshold) or threshold <= 0:
         raise ValueError("positive_rmsd_required")
     kept = []
+    maps = parameters.get("atom_maps")
+    degeneracies = parameters.get("degeneracies")
     for i, atoms in enumerate(iread(io.StringIO(raw.decode()), format="extxyz", index=":")):
+        order = list(range(len(z)))
+        if maps is not None:
+            if (
+                i >= len(maps)
+                or len(atoms) != len(z)
+                or any(type(j) is not int for j in maps[i])
+                or sorted(maps[i]) != order
+            ):
+                raise ValueError("candidate_atom_mapping_invalid")
+            order = maps[i]
+            atoms = atoms[order]
+        if degeneracies is not None and (
+            i >= len(degeneracies) or type(degeneracies[i]) is not int or degeneracies[i] < 1
+        ):
+            raise ValueError("positive_degeneracy_per_frame_required")
         if atoms.numbers.tolist() != z or any(atoms.pbc) or not np.isfinite(atoms.positions).all():
             raise ValueError("candidate_atom_mapping_invalid")
         if atoms.info.get("charge", q) != q or atoms.info.get("spin", m) != m:
@@ -51,6 +68,8 @@ def candidates(raw, parameters):
         candidate_id = identity([canonical, q, m, z, coords])
         row = dict(
             frame_index=i,
+            atom_map=order,
+            degeneracy=degeneracies[i] if degeneracies is not None else None,
             candidate_id=candidate_id,
             smiles=canonical,
             atomnos=z,
@@ -58,7 +77,9 @@ def candidates(raw, parameters):
             multiplicity=m,
         )
         for previous, other in kept:
-            if _rmsd(z, coords, other) < threshold:
+            distance = _rmsd(z, coords, other)
+            if distance < threshold:
+                row["rmsd_angstrom"] = distance
                 row["duplicate_of"] = previous
                 break
         else:
@@ -70,3 +91,5 @@ def candidates(raw, parameters):
         yield row
     if not kept:
         raise ValueError("no_candidates")
+    if any(v is not None and len(v) != i + 1 for v in (maps, degeneracies)):
+        raise ValueError("per_frame_metadata_count_mismatch")
