@@ -189,6 +189,13 @@ def test_clean_reference_closure(tmp_path, count):
             assert thermal["relaxed_ev_per_molecule"] == pytest.approx(-1 + .4 / count - f + .3)
             assert thermal["deformation_free_energy_ev"] == pytest.approx(.4)
             assert thermal["closure_error_ev"] == pytest.approx(0)
+            solution = dict(activity=.1, reference_activity=1, temperature_k=300, reference_ref="fixture:standard")
+            args["free_energy"]["solution"] = solution
+            shifted = call("acceptance")["free_energy"]
+            assert shifted["selected_ev_per_molecule"] - thermal["selected_ev_per_molecule"] == pytest.approx(.05952643, abs=1e-6)
+            solution["temperature_k"] = 310
+            assert "free_energy" not in call("acceptance")
+            del args["free_energy"]["solution"]
             args["free_energy"]["states"]["reference"]["structure_sha256"] = "0" * 64
             failed = call("acceptance")
             assert failed["status"] == "needs_attention"

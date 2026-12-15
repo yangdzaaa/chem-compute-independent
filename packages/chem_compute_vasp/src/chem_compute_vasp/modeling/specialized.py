@@ -575,7 +575,7 @@ def _surface_free_energy(root: Path, result: dict[str, Any], spec: dict[str, Any
         )
         corrections[role] = states[role]["frequency_correction_ev"]
     if report["observable"] == "surface_energy":
-        if "che" in spec or "reference_adjustment_ev_per_molecule" in spec:
+        if "che" in spec or "solution" in spec or "reference_adjustment_ev_per_molecule" in spec:
             raise ValueError("bulk_reference_requires_cell_normalization")
         adjustment = spec["reference_adjustment_ev_per_bulk_cell"]
         if not np.isfinite(adjustment):
@@ -609,6 +609,17 @@ def _surface_free_energy(root: Path, result: dict[str, Any], spec: dict[str, Any
         convention=convention, temperature_k=temperature, **che
     )
     molecular = corrections["reference"] + adjustment
+    solution_shift = 0.0
+    if "solution" in spec:
+        from scipy.constants import Boltzmann, electron_volt
+
+        solution = spec["solution"]
+        if (solution["temperature_k"] != temperature or solution["reference_ref"] != spec["reference_ref"]
+                or not _positive(solution["activity"]) or not _positive(solution["reference_activity"])):
+            raise ValueError("invalid_solution_activity_or_standard_state")
+        solution_shift = float(Boltzmann/electron_volt * temperature * (
+            np.log(solution["activity"]) - np.log(solution["reference_activity"])))
+        molecular += solution_shift
     common = -molecular + electron + proton
     frozen = component["frozen_value"] + (corrections["scan"] - corrections["clean"]) / n + common
     output = {"temperature_k": temperature, "che": spec["che"], "reference_ref": spec["reference_ref"],
@@ -624,6 +635,7 @@ def _surface_free_energy(root: Path, result: dict[str, Any], spec: dict[str, Any
         output.update(relaxed_ev_per_molecule=relaxed, deformation_free_energy_ev=cost,
                       closure_error_ev=(relaxed - frozen) * n - cost)
     output["selected_ev_per_molecule"] = output[report["clean_reference"] + "_ev_per_molecule"]
+    output["solution_shift_ev_per_molecule"] = -solution_shift
     output["reaction_per_cell"] = {
         "molecules": n, "electrons_consumed": n * che["electrons_consumed"],
         "protons_consumed": n * che["protons_consumed"],
@@ -657,6 +669,8 @@ def _surface_free_energy(root: Path, result: dict[str, Any], spec: dict[str, Any
             for role in (clean_role, "reference")
         },
     }
+    if "solution" in spec:
+        output["path_endpoint"]["conditions"]["solution"] = spec["solution"]
     return output
 
 
