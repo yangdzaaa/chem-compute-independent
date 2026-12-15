@@ -113,12 +113,13 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="md_analysis_energy_table",
-            description="Summarize a small CSV/whitespace energy table column.",
+            description="Summarize a table column. For local LAMMPS text logs set lammps_final_step to check and summarize separate thermo runs in native units.",
             input_schema=object_schema(
                 {
                     "path": {"type": "string"},
                     "column": {"type": "string"},
                     "delimiter": {"type": "string"},
+                    "lammps_final_step": {"type": "integer", "minimum": 0},
                     "topology_ref": {"type": "string"},
                     "force_field_ref": {"type": "string"},
                     "method_profile_ref": {"type": "string"},
@@ -249,6 +250,14 @@ def md_analysis_energy_table(arguments: JsonDict) -> JsonDict:
         return md_analysis_blocked_payload(readiness)
     path = Path(str(arguments["path"])).resolve()
     column = str(arguments["column"])
+    if "lammps_final_step" in arguments:
+        from chem_compute_md.thermo_log import thermo_runs
+
+        runs = thermo_runs(path, column, arguments["lammps_final_step"])
+        return md_boundary_payload({
+            "status": "ok", "readiness": readiness, "column": column,
+            "runs": runs, "units_validated": False, "scientific_qualification_passed": False,
+        })
     if path.suffix.lower() == ".xvg":
         from chem_compute_core.contracts import ArtifactBundle, ArtifactReceipt
         from chem_compute_md.local_output import parse_md_artifacts
