@@ -39,6 +39,14 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
         return {"status": "blocked", "blockers": [issue], "comparison_groups": []}
     audits = {}
     try:
+        if "aligned_frames" in arguments:
+            from chem_compute_ml.aligned_validation import align
+
+            if arguments.get("result_rows") or "dft_rows" in arguments:
+                raise ValueError("ambiguous_reference_paths")
+            aligned, mapped, refs = align(arguments["aligned_frames"])
+            arguments = dict(arguments, result_rows=mapped, dft_rows=refs)
+            audits["aligned"] = aligned
         if "screens" in arguments:
             from chem_compute_ml.dft_validation import screening
 
@@ -49,8 +57,10 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
             audits["calibration"] = calibrate(arguments["calibration"])
     except (KeyError, ValueError, TypeError, OverflowError, AttributeError) as exc:
         return {"status": "blocked", "blockers": [str(exc)[:500]], "can_promote_to_success": False}
-    limited = any(s["status"] == "insufficient_evidence" for s in audits.get("screens", [])) or any(
-        m["status"] != "empirical" for m in audits.get("calibration", {}).get("models", [])
+    limited = (
+        bool(audits.get("aligned", {}).get("excluded_groups"))
+        or any(s["status"] == "insufficient_evidence" for s in audits.get("screens", []))
+        or any(m["status"] != "empirical" for m in audits.get("calibration", {}).get("models", []))
     )
     tie_tolerance = arguments.get("tie_tolerance_ev", 1e-6)
     top_k = arguments.get("top_k", 5)
