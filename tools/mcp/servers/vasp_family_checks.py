@@ -279,6 +279,9 @@ def _static_comparison(rows):
 def _family_cache(request):
     import hashlib
     import os
+    from importlib.metadata import version
+
+    from chem_compute_vasp import daily_science, text_output
 
     if not request.get("reuse_observations") or not os.getenv("CHEM_COMPUTE_EVIDENCE_ROOT"):
         return None
@@ -293,11 +296,15 @@ def _family_cache(request):
         if folder.is_symlink():
             return None
         digest = hashlib.sha256()
-        for source in (Path(__file__), Path(__file__).with_name("vasp_output_routes.py"),
-                       Path(__file__).with_name("vasp_convergence.py")):
+        for source in (Path(__file__), Path(daily_science.__file__), Path(text_output.__file__),
+                       *(Path(__file__).with_name(name) for name in (
+                           "vasp_output_routes.py", "vasp_convergence.py", "vasp_input_checks.py",
+                           "vasp_incar_profiles.py", "vasp_input_contracts.py"))):
             digest.update(source.read_bytes())
+        for package in ("numpy", "scipy", "ase", "pymatgen"):
+            digest.update(version(package).encode())
         return folder, digest.hexdigest()
-    except OSError:
+    except (OSError, ImportError):
         return None
 
 
@@ -310,7 +317,7 @@ def _family_replay(request, directory, cache):
     stamps, hashes = {}, {}
     files = list(directory.iterdir())
     for file in files:
-        if file.is_symlink() or not file.is_file():
+        if file.is_symlink() or not file.is_file() or file.name in {"WAVECAR", "CHGCAR", "PROCAR"}:
             return vasp_task_family_check(request), False
         with file.open("rb") as stream:
             stat = os.fstat(stream.fileno())

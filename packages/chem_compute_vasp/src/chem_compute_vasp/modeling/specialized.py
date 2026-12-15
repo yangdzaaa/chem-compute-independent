@@ -443,9 +443,14 @@ def inspect_convergence(root: Path, request: dict[str, Any], parameters: dict[st
         try:
             folder.mkdir(parents=True, exist_ok=True, mode=0o700)
             if not folder.is_symlink():
-                cache = (folder, (hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+                from chem_compute_vasp import daily_inputs, force_metrics, parse
+
+                digest = hashlib.sha256()
+                for source in (__file__, daily_inputs.__file__, force_metrics.__file__, parse.__file__):
+                    digest.update(Path(source).read_bytes())
+                cache = (folder, (digest.hexdigest(),
                                   version("pymatgen"), version("ase"), np.__version__))
-        except OSError:
+        except (OSError, ImportError):
             cache = None
 
     def evaluate(entry):
