@@ -272,6 +272,11 @@ def _profile_transient(data):
 
 
 def open_transient(data, *, integrate_flux=False):
+    if "che" in data:
+        from .kinetic_conditions import condition
+
+        request, evidence = condition(data)
+        return dict(open_transient(request), che=evidence)
     if any(isinstance(s, dict) and "neb" in s for s in data.get("steps", [])):
         from .periodic_handoff import bind_neb
 
@@ -283,6 +288,10 @@ def open_transient(data, *, integrate_flux=False):
         if "strata" in result:
             result["neb_evidence"] = evidence
         return result
+    if "steady_review" in data:
+        from .kinetic_conditions import steady_review
+
+        return steady_review(data, open_transient)
     if "md_analysis" in data or "local_activity" in data:
         return _profile_transient(data)
     net = OpenNetwork.model_validate(data)
