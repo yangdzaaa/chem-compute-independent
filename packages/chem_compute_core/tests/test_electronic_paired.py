@@ -65,6 +65,46 @@ def test_reordered_equivalent_sites():
         pair.mapping(ads, clean, [2], dict(clean_to_adsorbed=[1, 3], max_shift_angstrom=0.1))
 
 
+def test_numerics(tmp_path):
+    from chem_compute_vasp.electronic_spectra import optics
+    from scipy.constants import c, electron_volt, hbar
+
+    args = joined_inputs(tmp_path)
+    item = args["dos_batch"]["samples"][0]
+    path = tmp_path / item["path"]
+    text = path.read_text().replace("<r>2 0</r>", "<r>-1 1</r>")
+    path.write_text(text)
+    sample = dict(
+        id="1",
+        path=path.name,
+        source_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+        degeneracy_ev=0.001,
+        projection=dict(atom=1, orbital="s"),
+        kpath="test\n2\nLine-mode\nReciprocal\n0 0 0 ! G\n.5 0 0 ! X\n",
+    )
+    render = load_mcp_module("servers.electronic_post").sumo_band_dos_render
+    data = render(
+        dict(
+            workdir=str(tmp_path),
+            parse_only=True,
+            analysis_batch=dict(samples=[sample], detail=True),
+        )
+    )
+    record = data["records"][0]
+    assert record["path_verified"]
+    assert record["channels"]["unpolarized"]["degenerate"][0]["projection_sum"] == pytest.approx(
+        1.2
+    )
+    assert record["edges"]["type"] == "unknown"
+    rows = "<array><set><r>0 1 1 1 0 0 0</r><r>2 3 3 3 0 0 0</r></set></array>"
+    path.write_text(
+        f"<modeling><dielectricfunction><real>{rows}</real><imag>{rows.replace('3 3 3', '4 4 4')}</imag></dielectricfunction></modeling>"
+    )
+    assert optics(path, dict(polarization=[1, 1, 0]))["absorption_cm_inverse"][1] == pytest.approx(
+        4 * electron_volt / (hbar * c * 100)
+    )
+
+
 def test_metal(tmp_path):
     args = joined_inputs(tmp_path)
     args["dataset"]["study"].update(metal_site="metal", near_degenerate_ev=1.01)

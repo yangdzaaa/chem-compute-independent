@@ -112,6 +112,10 @@ def dos_schema():
                 "description": "Reuse verified observations under CHEM_COMPUTE_EVIDENCE_ROOT.",
             },
             "curves": {"type": "boolean"},
+            "grid_check": {
+                "type": "boolean",
+                "description": "Compare full and half-resolution DOS integrals; this only tests sensitivity to grid thinning.",
+            },
             "matrix_spin": {
                 "type": "string",
                 "enum": ["resolved", "combined"],
@@ -153,6 +157,11 @@ def analysis_schema():
         kpath={
             "type": "string",
             "description": "Optional reciprocal line-mode KPOINTS text to verify against XML.",
+        },
+        degeneracy_ev={
+            "type": "number",
+            "minimum": 0,
+            "description": "Group states at the same k-point by maximum energy spread and sum scalar projection weights.",
         },
         projection=object_schema(
             {"atom": {"type": "integer", "minimum": 1}, "orbital": {"type": "string"}},
