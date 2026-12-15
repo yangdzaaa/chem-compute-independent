@@ -75,3 +75,30 @@ def test_ci_neb_and_aimd(tmp_path):
             "neb_image_incomplete_or_unconverged:01"}.issubset(blockers)
     assert {"aimd_requires_ibrion_zero", "aimd_requires_positive_potim",
             "aimd_requires_positive_nsw"}.issubset(check(tmp_path, "aimd")["blockers"])
+
+
+def test_barrier_requires_three_complete_frequency_runs(tmp_path):
+    from chem_compute_vasp.modeling.electrochemistry import ElectrochemicalCorrection
+
+    server = import_vasp_server()
+    settings = {"temperature_k": 300, "expected_mode_count": 2}
+    result = {"forward_barrier_ev": 0.7, "reverse_barrier_ev": 0.3,
+              "qualification_ceiling": "internal_review_candidate"}
+    for state in ("initial", "transition", "final"):
+        path = tmp_path / state
+        settings[state + "_outcar"] = str(path)
+        mode = "f/i" if state == "transition" else "f"
+        path.write_text(
+            "Iteration 1( 1)\naborting loop because EDIFF is reached\n"
+            f"1 {mode} = 2 THz 66.7 cm-1 8.3 meV\n2 f = 3 THz 100 cm-1 12.4 meV\n"
+            "General timing and accounting informations\n"
+        )
+    barriers = server._neb_harmonic_barriers(result, settings)
+    assert barriers["forward"]["zero_point_corrected_barrier_ev"] == pytest.approx(0.7 - 0.0083 / 2)
+    (tmp_path / "final").write_text(path.read_text().split("General timing")[0])
+    with pytest.raises(ValueError, match="incomplete"):
+        server._neb_harmonic_barriers(result, settings)
+    state = barriers["states"]["initial"]
+    term = ElectrochemicalCorrection.model_validate(state["correction_term"])
+    assert term.energy_ev == state["frequency_correction_ev"]
+    assert state["outcar_sha256"] in term.evidence_ref
