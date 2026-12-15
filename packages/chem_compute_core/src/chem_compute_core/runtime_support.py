@@ -1109,7 +1109,10 @@ def run_remote_snapshot_process(
     # These are headless commands. Inheriting ForwardX11 from a user's SSH
     # profile can keep a channel open after stdout has completed and turn a
     # successful scheduler query into a timeout.
-    command = [local_command_path("ssh"), "-x", "-T", ssh_target, remote_command]
+    # Slurm tables and repeated output tails compress well on slow links.
+    # Limit checks still apply to the decoded stream from the SSH client.
+    compress = ["-C"] if tool_id in {"squeue", "remote-vasp-monitor-snapshot"} else []
+    command = [local_command_path("ssh"), "-x", "-T", *compress, ssh_target, remote_command]
     started = time.time()
     deadline = time.monotonic() + timeout_seconds
 

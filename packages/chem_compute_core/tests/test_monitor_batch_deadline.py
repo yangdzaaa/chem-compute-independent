@@ -15,6 +15,23 @@ sys.path.insert(0, str(ROOT / "tools" / "mcp"))
 from test_project_mcp_remote import monitor_snapshot_frame  # noqa: E402
 
 
+@pytest.mark.parametrize("tool", ["squeue", "remote-vasp-monitor-snapshot", "other"])
+def test_only_queue_and_monitor_enable_transport_compression(tool, monkeypatch):
+    from chem_compute_core import runtime_support
+
+    def inspect(argv, **kwargs):
+        assert ("-C" in argv) == (tool != "other")
+        assert "-T" in argv and "-x" in argv
+        raise OSError("test stops before transport")
+
+    monkeypatch.setattr(runtime_support.subprocess, "Popen", inspect)
+    result = runtime_support.run_remote_snapshot_process(
+        target="default", remote_command="ignored", timeout_seconds=1,
+        tool_id=tool, side_effect_level="P3_remote_probe",
+    )
+    assert result["failure_class"] == "launch_error"
+
+
 @pytest.mark.parametrize("evicted", [False, True])
 def test_status_only_batches_exact_jobs_and_keeps_progress(tmp_path, monkeypatch, evicted):
     import shlex
