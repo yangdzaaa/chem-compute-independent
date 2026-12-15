@@ -952,9 +952,10 @@ def output_tools(_handlers) -> list[ToolSpec]:
         ToolSpec(
             name="vasp_parse_elastic_eos",
             description="Parse elastic/EOS directory series for volume, energy, stress hints, and fitting input rows.",
-            input_schema=object_schema({"workdir": {"type": "string"}}, required=["workdir"]),
+            input_schema=object_schema({"workdir": {"type": "string"},
+                                        "fit": {"enum": ["p3", "birchmurnaghan", "vinet"]}}, required=["workdir"]),
             handler=lambda arguments: _handlers["parse_elastic_eos_result"](
-                Path(str(arguments["workdir"])).resolve()
+                Path(str(arguments["workdir"])).resolve(), fit=arguments.get("fit")
             ),
         ),
     ]

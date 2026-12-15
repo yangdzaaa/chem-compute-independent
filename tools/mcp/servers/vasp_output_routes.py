@@ -720,14 +720,18 @@ def parse_phonopy_frequencies(path: Path) -> list[float]:
     return frequencies
 
 
-def parse_elastic_eos_result(workdir: Path) -> JsonDict:
+def parse_elastic_eos_result(workdir: Path, *, fit: str | None = None) -> JsonDict:
     from servers.vasp_campaign_snapshot import read_campaign_outcar_tail
 
     candidate_dirs = [workdir, *[path for path in workdir.iterdir() if path.is_dir()]]
     rows = []
+    retry = []
+    settings = None
     for directory in sorted(candidate_dirs, key=lambda path: str(path)):
         outcar = directory / "OUTCAR"
         if not outcar.exists():
+            if fit and directory != workdir and (directory / "POSCAR").exists():
+                retry.append(directory.name)
             continue
         text = read_campaign_outcar_tail(outcar, 2_000_000)
         rows.append(
@@ -739,6 +743,47 @@ def parse_elastic_eos_result(workdir: Path) -> JsonDict:
                 "stress_kb": parse_stress_kb(text),
             }
         )
+        if fit:
+            from chem_compute_vasp.text_output import stream_outcar_summary
+
+            summary = stream_outcar_summary(outcar)
+            row = rows[-1]
+            row["outcar_sha256"] = summary["source_sha256"]
+            try:
+                signature = [hashlib.sha256((directory / name).read_bytes()).hexdigest()
+                             for name in ("INCAR", "KPOINTS", "POTCAR")]
+                if settings is None:
+                    settings = signature
+                if signature != settings:
+                    raise ValueError("eos_settings_mismatch")
+                if (not summary["completed"] or summary["truncated"] or summary["error_markers"]
+                        or not summary["electronic_cycles"]["all_cycles_converged"]
+                        or row["energy"] is None or not row["volume"] or row["volume"] <= 0):
+                    raise ValueError("incomplete_volume_point")
+            except (ValueError, OSError) as exc:
+                row["blocker"] = str(exc)
+                retry.append(directory.name)
+    if fit:
+        import numpy as np
+        from ase.eos import EquationOfState
+        from ase.units import GPa
+
+        result = {"rows": rows, "row_count": len(rows), "retry_labels": retry, "status": "needs_attention",
+                  "energy_kind": "TOTEN_eV", "volume_unit": "angstrom3", "stress_unit": "kbar"}
+        if retry:
+            return {**result, "blockers": ["repair_volume_points"]}
+        volumes = [r["volume"] for r in rows]
+        if len(set(volumes)) != len(rows) or len(rows) < 5:
+            return {**result, "blockers": ["five_or_more_distinct_volumes_required"]}
+        try:
+            eos = EquationOfState(volumes, [r["energy"] for r in rows], eos=fit)
+            v, e, b = eos.fit()
+            if not min(volumes) < v < max(volumes) or b <= 0 or not np.isfinite([v, e, b]).all():
+                raise ValueError("unbracketed_or_unstable_eos")
+        except (ValueError, RuntimeError, ArithmeticError, np.linalg.LinAlgError) as exc:
+            return {**result, "blockers": [str(exc)]}
+        return {**result, "status": "review", "fit": {"model": fit, "volume_angstrom3": float(v),
+                "minimum_energy_ev": float(e), "bulk_modulus_gpa": float(b / GPa)}}
     return {
         "status": "ok",
         "workdir": str(workdir),
