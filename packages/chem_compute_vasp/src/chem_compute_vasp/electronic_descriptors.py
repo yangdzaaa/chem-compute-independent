@@ -532,29 +532,128 @@ def dos_batch(root: Path, options: dict, *, reuse=None, cache=None) -> dict[str,
         result["source_checks"] = checks
         if any(c["status"] != "matched" for c in checks.values()) and result["status"] == "ok":
             result["status"] = "partial"
+    combined = options.get("matrix_spin") == "combined"
     if options.get("feature_matrix"):
-        matrix = feature_matrix(
+        result["feature_matrix"] = _matrix(
+            result,
             samples,
             rows,
             options["selections"],
             sources,
             errors,
-            options.get("matrix_spin") == "combined",
+            combined,
+            result["compatibility"],
         )
-        matrix.update(
-            {
-                k: result[k]
-                for k in ("reference", "normalization", "width", "window_ev", "near_fermi_ev")
-            }
-        )
-        matrix["selections"] = options["selections"]
-        matrix["compatibility"] = result["compatibility"]
-        matrix["method_compatibility_verified"] = result["compatibility"]["status"] == "compatible"
-        matrix["training_ready"] = False
-        matrix["ml_export"] = ml_export(matrix)
-        if any(c["status"] != "matched" for c in result.get("source_checks", {}).values()):
-            export = matrix["ml_export"]
-            export.update(status="blocked", csv=None, sha256=None)
-            export["blockers"].append("source_check_failed")
-        result["feature_matrix"] = matrix
+    if options.get("comparable_subsets"):
+        result["comparable_subsets"] = _subsets(result, samples, options["selections"], combined)
     return result
+
+
+def _matrix(result, samples, rows, selections, sources, errors, combined, compatibility):
+    matrix = feature_matrix(
+        samples,
+        rows,
+        selections,
+        sources,
+        errors,
+        combined,
+    )
+    matrix.update(
+        {
+            k: result[k]
+            for k in ("reference", "normalization", "width", "window_ev", "near_fermi_ev")
+        }
+    )
+    matrix["selections"] = selections
+    matrix["compatibility"] = compatibility
+    matrix["method_compatibility_verified"] = compatibility["status"] == "compatible"
+    matrix["training_ready"] = False
+    matrix["ml_export"] = ml_export(matrix)
+    if any(
+        c["status"] != "matched"
+        for key, c in result.get("source_checks", {}).items()
+        if key in matrix["samples"]
+    ):
+        export = matrix["ml_export"]
+        export.update(status="blocked", csv=None, sha256=None)
+        export["blockers"].append("source_check_failed")
+    return matrix
+
+
+def _subsets(result, samples, selections, combined):
+    """Partition before export. Never erase batch-wide task or source conflicts."""
+    groups = []
+    sources = {s["id"]: s for s in result["sources"]}
+    for sample in sorted(samples, key=lambda s: s["id"]):
+        key = sample["id"]
+        if key not in sources:
+            continue  # retained in top-level errors
+        src = sources[key]
+        rows = [r for r in result["rows"] if r["id"] == key]
+        missing = [
+            {k: r[k] for k in ("id", "site", "orbital", "spin", "missing")}
+            for r in rows
+            if r["missing"]
+        ]
+        usable = [
+            s
+            for s in selections
+            if not any(r["site"] == s["site"] and r["orbital"] == s["orbital"] for r in missing)
+        ]
+        if not usable:
+            usable = selections
+        keep = [
+            r
+            for r in rows
+            if any(r["site"] == s["site"] and r["orbital"] == s["orbital"] for s in usable)
+        ]
+        issues = [
+            v
+            for v in result["compatibility"]["issues"].get(key, [])
+            if v != "projection_unavailable"
+        ]
+        if result.get("source_checks", {}).get(key, {}).get("status", "matched") != "matched":
+            issues.append("source_check_failed")
+        if not (src["electronic_converged"] and src["ionic_converged"]):
+            issues.append("convergence_unconfirmed")
+        for group in groups:
+            if issues or group["issues"] or usable != group["selections"]:
+                continue
+            check = compare_methods(
+                group["samples"] + [sample], group["sources"] + [src], [], group["rows"] + keep
+            )
+            if check["status"] == "compatible":
+                break
+        else:
+            group = dict(
+                samples=[], sources=[], rows=[], excluded=[], issues=issues, selections=usable
+            )
+            groups.append(group)
+        group["samples"].append(sample)
+        group["sources"].append(src)
+        group["rows"].extend(keep)
+        group["excluded"].extend(missing)
+    output = []
+    for g in groups:
+        check = compare_methods(g["samples"], g["sources"], [], g["rows"])
+        matrix = _matrix(
+            result, g["samples"], g["rows"], g["selections"], g["sources"], [], combined, check
+        )
+        binding = dict(
+            provenance=matrix["provenance"],
+            potentials=[s["potential_titles"] for s in g["sources"]],
+            recipe=matrix["ml_export"]["recipe_sha256"],
+            csv=matrix["ml_export"]["sha256"],
+        )
+        digest = hashlib.sha256(
+            json.dumps(binding, sort_keys=True, allow_nan=False).encode()
+        ).hexdigest()
+        output.append(
+            dict(
+                binding_sha256=digest,
+                feature_matrix=matrix,
+                excluded=g["excluded"],
+                issues=g["issues"],
+            )
+        )
+    return output

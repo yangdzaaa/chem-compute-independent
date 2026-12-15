@@ -117,6 +117,10 @@ def dos_schema():
                 "enum": ["resolved", "combined"],
                 "description": "Combined uses unpolarized DOS or up+down before computing moments. Default resolved.",
             },
+            "comparable_subsets": {
+                "type": "boolean",
+                "description": "Return separate strict DOS matrices and feature CSVs by compatible method, reference, available selections and atom counts. Never concatenate groups. For dataset use detail=true.",
+            },
             "feature_matrix": {
                 "type": "boolean",
                 "description": "Return ordered JSON, method compatibility, missing reasons and feature-only CSV for complete compatible batches. Labels and group splits remain separate.",
