@@ -289,7 +289,26 @@ Codex 可启动随程序提供的只读科研工作台，结果到达即更新�
 
 输入和执行要求完整、用户已要求计算时，直接调用 `chem_compute_project_submit(execute=true)`。检查、输入身份、授权范围、资源计划、防重复提交、记录和 monitor 注册由服务端完成。用户明确要求预览、科学选择未定或需要诊断时才单独运行 preview。取得可信 job ID 后等待监控事件，不固定追加 status、queue、detail 或 progress 调用。
 
-已有项目入口的 schema 可以直接调用并在同一工作流复用。需要查找域工具时，用 `chem_compute_list_tools` 按工具名或 modeling、prepare、submit、status、collect、analyze 阶段查询相关域；复用 `schema_version`，仅在版本变化或参数错误时刷新。未选工具时默认 `detail="index"`，指定 `tool` 时默认 `detail="full"`。对同一查询用 `if_schema_version` 传回已缓存的版本。日常成功回执返回 status、task ID、job ID 和必要的 monitor 状态，诊断时可传 `receipt_detail="full"` 查看完整记录。
+已有项目入口的 schema 可直接复用。查服务用 `chem_compute_list_servers(compact=true)`。查工具用 `chem_compute_list_tools(server="vasp", query="kpoints")`，也可限定 modeling、prepare、submit、monitor、collect 或 analyze 阶段。跨服务取完整输入定义只需一次 `chem_compute_list_tools(selections={"vasp":["vasp_validate_input_set"],"gaussian":["gaussian_parse_log_summary"]})`。单个工具可选 `detail="input"`，需要输出定义和示例时选 `detail="full"`。仅对同一查询复用 `if_schema_version`，版本或执行模式改变后重新获取。
+
+域工具通过 `chem_compute_call_tool` 调用。传 `fields=["jobs.JobState","jobs.WorkDir"]` 可选取作业表的两列，保留行顺序和作业编号。检查 `selection.missing` 以及警告和状态，缺失字段不能当作零。失败和写操作可能保留完整回执。已保存的项目分析用 `receipt_detail="summary"` 获取指标、警告和 `details_call`，用该引用回查完整结果。
+
+工具详情显示 `local_batch=true` 时，可以把同一工具的 1–100 次本地只读调用合成一次，公共参数放在 `arguments`，逐项参数覆盖同名字段。例如
+
+```json
+{
+  "server": "vasp",
+  "tool": "vasp_kpoints_plan",
+  "arguments": {"strategy": "gamma"},
+  "fields": ["mesh", "shift"],
+  "batch": [
+    {"id": "slab-a", "arguments": {"mesh": [3, 3, 1]}},
+    {"id": "slab-b", "arguments": {"mesh": [5, 5, 1]}}
+  ]
+}
+```
+
+按 `result.items` 核对各项结果和 `missing_fields`，只对 `unsuccessful_ids` 中的问题项进行排查。批量入口不提交作业，也不执行远端操作。
 
 | 目的 | 接口 | 实际行为 |
 |---|---|---|
