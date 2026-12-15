@@ -329,6 +329,54 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                     "workdir": {"type": "string"},
                     "task_family": {"type": "string"},
                     "mode": {"type": "string"},
+                    "saddle_review": {
+                        "type": "object", "additionalProperties": False,
+                        "description": "Indexed Cartesian path and vib/OUTCAR at the saddle. Dimer uses initial/ and final/ endpoints. Same atom order required.",
+                        "properties": {
+                            "min_overlap": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
+                            "force_limit_ev_ang": {"type": "number", "exclusiveMinimum": 0},
+                        },
+                        "required": ["min_overlap", "force_limit_ev_ang"],
+                    },
+                    "compare_static": {
+                        "type": "boolean",
+                        "description": "Review static series at identical geometry and settings except MAGMOM seeds. Require matching electron counts and method echoes.",
+                    },
+                    "charge_scan": {
+                        "type": "object", "additionalProperties": False,
+                        "description": "Defect batch. Shared formation references, per-directory charge_state and optional correction_terms_ev/correction_evidence_refs. Chemical bounds [minimum,maximum] per species.",
+                        "properties": {
+                            "band_gap_ev": {"type": "number", "exclusiveMinimum": 0},
+                            "band_edge_ref": {"type": "string", "minLength": 1},
+                            "chemical_bounds_ev": {"type": "object", "additionalProperties": {
+                                "type": "array", "minItems": 2, "maxItems": 2, "items": {"type":"number"}}},
+                            "states": {"type": "object", "additionalProperties": {
+                                "type": "object", "additionalProperties": False,
+                                "properties": {
+                                    "charge_state": {"type": "integer"},
+                                    "correction_terms_ev": {"type": "array", "items": {"type": "number"}},
+                                    "correction_evidence_refs": {"type": "array", "items": {"type": "string"}},
+                                }, "required": ["charge_state"]}},
+                        },
+                        "required": ["band_gap_ev", "band_edge_ref", "chemical_bounds_ev", "states"],
+                    },
+                    "formation": {
+                        "type": "object", "additionalProperties": False,
+                        "description": "Static defect and pristine subdirectory, same cell and settings. E_F relative to VBM. Corrections in eV.",
+                        "properties": {
+                            "pristine_directory": {"type": "string", "minLength": 1},
+                            "chemical_potentials_ev": {"type": "object", "additionalProperties": {"type": "number"}},
+                            "chemical_potential_set_ref": {"type": "string", "minLength": 1},
+                            "reference_state_refs": {"type": "array", "items": {"type": "string"}},
+                            "charge_state": {"type": "integer"},
+                            "fermi_level_ev": {"type": "number"},
+                            "valence_band_max_ev": {"type": "number"},
+                            "correction_terms_ev": {"type": "array", "items": {"type": "number"}},
+                            "correction_evidence_refs": {"type": "array", "items": {"type": "string"}},
+                        },
+                        "required": ["pristine_directory", "chemical_potentials_ev", "chemical_potential_set_ref",
+                                     "reference_state_refs", "charge_state"],
+                    },
                     "expected_frequency_modes": {"type": "integer", "minimum": 1,
                         "description": "For dimer, check vib/ against CONTCAR and require one imaginary mode."},
                     "temperature_k": {"type": "number", "exclusiveMinimum": 0},
@@ -928,6 +976,10 @@ def output_tools(_handlers) -> list[ToolSpec]:
             input_schema=object_schema(
                 {
                     "workdir": {"type": "string"},
+                    "drift_window_steps": {
+                        "type": "integer", "minimum": 2,
+                        "description": "Fit disjoint OSZICAR windows in ps using INCAR POTIM in fs. Split at step resets and gaps.",
+                    },
                     "slow_growth": {
                         "type": "object",
                         "properties": {
@@ -952,6 +1004,11 @@ def output_tools(_handlers) -> list[ToolSpec]:
                     "temperature_k": {"type": "number", "exclusiveMinimum": 0},
                     "expected_mode_count": {"type": "integer", "minimum": 1},
                     "transition_state": {"type": "boolean"},
+                    "mesh_temperatures_k": {
+                        "type": "array", "minItems": 1, "maxItems": 128, "uniqueItems": True,
+                        "items": {"type": "number", "minimum": 0},
+                        "description": "Weighted phonopy mesh.yaml (THz), harmonic quantities per primitive cell.",
+                    },
                     "frequency_outcar": {
                         "type": "string",
                         "description": "Frequency OUTCAR under workdir. Defaults to vib/OUTCAR or OUTCAR, with legacy names also accepted.",

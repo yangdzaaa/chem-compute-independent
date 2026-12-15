@@ -77,8 +77,18 @@ def fixed_charge_work_function_series(
             raise ValueError("finite_charge_required")
         fermi = upper = lower = None
         context = {}
+        nelect = None
         with path.open(encoding="utf-8", errors="replace") as stream:
             for line in stream:
+                if re.match(r"\s*vasp\.\d", line):
+                    context.clear()
+                    nelect = fermi = upper = lower = None
+                if match := re.search(r"\bNELECT\s*=\s*(\S+)", line):
+                    nelect = float(match[1])
+                if match := re.search(r"\bDIPOL\s*=\s*(\S+\s+\S+\s+\S+)", line):
+                    context["DIPOL"] = list(map(float, match[1].split()))
+                if re.search(r"\bEFERMI_REF\s*=", line):
+                    raise ValueError("constant_potential_control_in_fixed_charge_series")
                 for key, raw in re.findall(
                     r"\b(ENCUT|ISPIN|LSOL|EB_K|EFIELD|IDIPOL|LDIPOL|ISOL|LAMBDA_D_K|IVDW|NKPTS|NIONS|GGA|LHFCALC|HFSCREEN)\s*=\s*([^\s;]+)", line
                 ):
@@ -90,6 +100,11 @@ def fixed_charge_work_function_series(
                     fermi = float(match[1])
                 if match := vacuum_record.search(line):
                     upper, lower = float(match[1]), float(match[2])
+        if context.get("EFIELD", 0) and (
+            context.get("LDIPOL") not in ("T", "TRUE", 1) or context.get("IDIPOL") != 3
+            or vacuum_side == "mean"
+        ):
+            raise ValueError("slab_field_requires_single_side_and_z_dipole_correction")
         if series_context is None:
             series_context = context
         elif context != series_context:
@@ -114,11 +129,19 @@ def fixed_charge_work_function_series(
         vacuum = sum(cast(tuple[float, ...], needed_sides)) / len(needed_sides)
         work_function = vacuum - cast(float, fermi)
         rows.append({
-            "charge_e": charge, "source_outcar": str(path), "fermi_energy_ev": fermi,
+            "charge_e": charge, "nelect": nelect, "source_outcar": str(path), "fermi_energy_ev": fermi,
             "upper_vacuum_ev": upper, "lower_vacuum_ev": lower,
             "vacuum_source": vacuum_source, "outcar_sha256": summary["source_sha256"],
             "work_function_ev": work_function, "potential_v": work_function - reference_ev,
         })
+    neutral = None
+    if any(row["nelect"] is not None for row in rows):
+        if any(row["nelect"] is None for row in rows):
+            raise ValueError("partial_nelect_coverage")
+        counts = [row["nelect"] + row["charge_e"] for row in rows]
+        if not np.isfinite(counts).all() or np.ptp(counts) > 1e-6:
+            raise ValueError("inconsistent_charge_and_nelect")
+        neutral = counts[0]
     charges = np.asarray([row["charge_e"] for row in rows])
     potentials = np.asarray([row["potential_v"] for row in rows])
     if len(set(charges)) < 2 or not np.isfinite(potentials).all() or np.ptp(potentials) < 1e-10:
@@ -188,6 +211,7 @@ def fixed_charge_work_function_series(
         "status": "review", "method": "const_pot.fixed_charge_work_function_series.v1",
         "vacuum_side": vacuum_side, "reference_energy_ev": reference_ev, "points": rows,
         "observed_settings": series_context, "charge_binding": "caller_supplied",
+        "neutral_electron_count": neutral, "charge_sign": "positive_removes_electrons",
         "locpot_fractional_c_windows": windows,
         "fit": {
             "slope_e_per_v": float(slope), "intercept_e": float(intercept),

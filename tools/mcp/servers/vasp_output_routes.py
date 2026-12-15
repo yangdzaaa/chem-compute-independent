@@ -567,7 +567,7 @@ def parse_procar_summary(path: Path) -> JsonDict:
 
 def vasp_parse_aimd(arguments: JsonDict) -> JsonDict:
     workdir = Path(arguments["workdir"]).resolve()
-    result = parse_aimd_result(workdir)
+    result = parse_aimd_result(workdir, window=arguments.get("drift_window_steps"))
     if settings := arguments.get("slow_growth"):
         try:
             report = (workdir / settings.get("report", "REPORT")).resolve()
@@ -583,7 +583,39 @@ def vasp_parse_aimd(arguments: JsonDict) -> JsonDict:
     return result
 
 
-def parse_aimd_result(workdir: Path) -> JsonDict:
+def _drift_segments(steps: list[JsonDict], dt: float, window: int) -> list[JsonDict]:
+    from statistics import linear_regression
+
+    rows = []
+    start = 0
+    for end in range(1, len(steps) + 1):
+        if (end < len(steps) and end - start < window
+                and steps[end]["step"] == steps[end - 1]["step"] + 1):
+            continue
+        group = steps[start:end]
+        row = dict(first_record=start + 1, last_record=end, first_step=group[0]["step"],
+                   last_step=group[-1]["step"], sample_span_ps=(len(group) - 1) * dt,
+                   samples=len(group), blockers=[])
+        if len(group) < 2:
+            row["blockers"].append("insufficient_samples")
+        else:
+            times = [i * dt for i in range(len(group))]
+            for key, unit in (("temperature", "k"), ("energy", "ev")):
+                values = [step[key] for step in group]
+                if None in values:
+                    row["blockers"].append(key + "_missing")
+                    continue
+                slope, intercept = linear_regression(times, values)
+                residuals = [v - intercept - slope*t for t, v in zip(times, values, strict=True)]
+                row[f"{key}_slope_{unit}_ps"] = slope
+                row[f"{key}_rmse_{unit}"] = math.sqrt(sum(x*x for x in residuals) / len(group))
+                row[f"{key}_mean_{unit}"] = sum(values) / len(group)
+        rows.append(row)
+        start = end
+    return rows
+
+
+def parse_aimd_result(workdir: Path, *, window: int | None = None) -> JsonDict:
     from servers.vasp_family_checks import parse_incar
     from servers.vasp_incar_profiles import float_or_none
 
@@ -605,7 +637,20 @@ def parse_aimd_result(workdir: Path) -> JsonDict:
     trajectory_broken = broken or not stride or stride < 1 or xdat_steps != len(md_steps) // stride
     if trajectory_broken:
         blockers.append("incomplete_trajectory")
+    dt = float_or_none(incar.get("POTIM"))
+    segments = {}
+    continuous = "md_step_discontinuity" not in blockers
+    if window:
+        if dt is None or not 0 < dt < math.inf or incar.get("IBRION") != "0":
+            blockers.append("aimd_requires_ibrion_zero_and_positive_timestep")
+        else:
+            segments = dict(
+                timestep_fs=dt, segments=_drift_segments(md_steps, dt / 1000, window),
+                conditions={k: incar.get(k) for k in ("MDALGO", "SMASS", "TEBEG", "TEEND", "NBLOCK")},
+                scope="OSZICAR.E trend only; thermostat work and equilibration not verified",
+            )
     return {
+        **segments,
         "status": "partial" if blockers else "ok",
         "blockers": blockers,
         "ensemble_equilibration_verified": False,
@@ -615,14 +660,16 @@ def parse_aimd_result(workdir: Path) -> JsonDict:
         "oszicar_steps": len(md_steps),
         "temperature_first": temperatures[0] if temperatures else None,
         "temperature_last": temperatures[-1] if temperatures else None,
-        "temperature_drift": temperatures[-1] - temperatures[0] if len(temperatures) >= 2 else None,
+        "temperature_drift": temperatures[-1] - temperatures[0]
+        if continuous and len(temperatures) == len(md_steps) >= 2 else None,
         "temperature_trend": analyze_md_temperature(
             temperatures,
             tebeg=float_or_none(incar.get("TEBEG")),
         ),
         "energy_first": energies[0] if energies else None,
         "energy_last": energies[-1] if energies else None,
-        "energy_drift": energies[-1] - energies[0] if len(energies) >= 2 else None,
+        "energy_drift": energies[-1] - energies[0]
+        if continuous and len(energies) == len(md_steps) >= 2 else None,
         "trajectory_broken": trajectory_broken,
     }
 
@@ -671,11 +718,79 @@ def parse_oszicar_md(path: Path) -> list[JsonDict]:
     return steps
 
 
+def _mesh_thermal(path: Path, temperatures: list[float]) -> JsonDict:
+    import numpy as np
+    import yaml
+    from phonopy.phonon.thermal_properties import mode_cv, mode_F, mode_S, mode_ZPE
+    from phonopy.physical_units import get_physical_units
+
+    raw = path.read_bytes()
+    try:
+        mesh = yaml.safe_load(raw)
+    except yaml.YAMLError as exc:
+        raise ValueError("invalid_mesh_yaml") from exc
+    points, grid, atoms = mesh["phonon"], mesh["mesh"], mesh["natom"]
+    if (len(grid) != 3 or any(type(n) is not int or n < 1 for n in grid)
+            or len(points) != mesh["nqpoint"] or type(atoms) is not int or atoms < 1):
+        raise ValueError("invalid_mesh_dimensions")
+    weights, bands, positions = [], [], set()
+    for point in points:
+        q = tuple(round(float(x) % 1, 10) for x in point["q-position"])
+        weight = point["weight"]
+        modes = [float(b["frequency"]) for b in point["band"]]
+        if (len(q) != 3 or not all(map(math.isfinite, q)) or q in positions
+                or type(weight) is not int or weight < 1 or len(modes) != 3 * atoms
+                or not all(map(math.isfinite, modes))):
+            raise ValueError("invalid_q_point_or_mode_coverage")
+        if modes.count(0) > (3 if not any(q) else 0):
+            raise ValueError("unresolved_zero_modes")
+        positions.add(q)
+        weights.append(weight)
+        bands.append(modes)
+    if sum(weights) != math.prod(grid):
+        raise ValueError("mesh_weight_sum_mismatch")
+    frequencies = np.asarray(bands)
+    result = dict(mesh=grid, source_sha256=hashlib.sha256(raw).hexdigest(),
+                  normalization="per_primitive_cell", minimum_thz=float(frequencies.min()),
+                  imaginary_modes=int((frequencies < 0).sum()),
+                  excluded_gamma_zero_modes=int((frequencies == 0).sum()),
+                  scope="sampled_q_points_only", mesh_convergence_verified=False)
+    if result["imaginary_modes"]:
+        return dict(result, status="blocked", blockers=["imaginary_modes_on_mesh"])
+    positive = frequencies > 0
+    energies = frequencies[positive] * get_physical_units().THzToEv
+    if not energies.size:
+        raise ValueError("no_positive_modes")
+    factors = np.broadcast_to(np.asarray(weights)[:, None], frequencies.shape)[positive] / sum(weights)
+    zpe = float(factors @ mode_ZPE(0, energies))
+    rows = []
+    for t in temperatures:
+        if not 0 <= t < math.inf:
+            raise ValueError("invalid_temperature")
+        free, entropy, cv = zpe, 0.0, 0.0
+        if t:
+            with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+                free, entropy, cv = (float(factors @ fn(t, energies)) for fn in (mode_F, mode_S, mode_cv))
+        internal = free + t * entropy
+        if not all(map(math.isfinite, (free, entropy, cv, internal))):
+            raise ValueError("thermal_terms_outside_numeric_range")
+        rows.append(dict(temperature_k=t, helmholtz_ev=free, entropy_ev_k=entropy,
+                         internal_energy_ev=internal, heat_capacity_ev_k=cv))
+    return dict(result, status="review", blockers=[], zero_point_energy_ev=zpe, thermal_rows=rows)
+
+
 def vasp_parse_phonon(arguments: JsonDict) -> JsonDict:
     from servers.vasp_compute_audit import find_frequency_outcar, observe_frequency_outcar
 
     workdir = Path(arguments["workdir"]).resolve()
     result = parse_phonon_result(workdir)
+    if temperatures := arguments.get("mesh_temperatures_k"):
+        try:
+            result["mesh_review"] = _mesh_thermal(workdir / "mesh.yaml", temperatures)
+        except (ImportError, OSError, KeyError, TypeError, ValueError, ArithmeticError) as exc:
+            result["mesh_review"] = {"status": "unavailable", "blockers": [str(exc)]}
+        if result["mesh_review"]["blockers"]:
+            result["status"] = "partial"
     if sources := arguments.get("frequency_outcars"):
         observations = []
         for name in sources:
@@ -760,6 +875,49 @@ def parse_phonopy_frequencies(path: Path) -> list[float]:
     return frequencies
 
 
+def _elastic_tensor(text: str, summary: JsonDict) -> JsonDict | None:
+    import numpy as np
+
+    blocks = re.split(r"(?im)^\s*TOTAL\s+ELASTIC\s+MODULI\s*", text)
+    if len(blocks) == 1:
+        return None
+    try:
+        if (not summary["completed"] or summary["truncated"] or summary["error_markers"]
+                or not summary["electronic_cycles"]["all_cycles_converged"]
+                or not re.search(r"general timing and accounting informations|voluntary context switches",
+                                 blocks[-1], re.I)):
+            raise ValueError("elastic_execution_incomplete")
+        lines = [line.split() for line in blocks[-1].splitlines()[:12] if line.strip().strip("-")]
+        if lines[0][0].lower() != "(kbar)":
+            raise ValueError("elastic_unit_requires_kbar")
+        order = ["XX", "YY", "ZZ", "YZ", "ZX", "XY"]
+        labels = lines[1][1:]
+        rows = lines[2:8]
+        if sorted(labels) != sorted(order) or [r[0] for r in rows] != labels:
+            raise ValueError("incomplete_elastic_tensor")
+        matrix = np.asarray([r[1:] for r in rows], dtype=float) / 10
+        if matrix.shape != (6, 6) or not np.isfinite(matrix).all():
+            raise ValueError("invalid_elastic_components")
+        index = [labels.index(k) for k in order]
+        matrix = matrix[np.ix_(index, index)]
+        asymmetry = float(np.abs(matrix - matrix.T).max())
+        result = dict(voigt_order=order, stiffness_gpa=matrix.tolist(), source_unit="kBar",
+                      max_asymmetry_gpa=asymmetry, scope="zero_external_stress_linear_elasticity")
+        if asymmetry > 1e-8:
+            return dict(result, status="blocked", blockers=["asymmetric_stiffness"])
+        eig = np.linalg.eigvalsh(matrix)
+        result["eigenvalues_gpa"] = eig.tolist()
+        if eig[0] <= 0:
+            return dict(result, status="blocked", blockers=["non_positive_stiffness"])
+        from pymatgen.core.elasticity.elastic import ElasticTensor
+
+        tensor = ElasticTensor.from_voigt(matrix)
+        return dict(result, status="review", blockers=[], bulk_voigt_gpa=float(tensor.k_voigt),
+                    shear_voigt_gpa=float(tensor.g_voigt))
+    except (IndexError, ValueError, ImportError, np.linalg.LinAlgError) as exc:
+        return {"status": "unavailable", "blockers": [str(exc)]}
+
+
 def parse_elastic_eos_result(workdir: Path, *, fit: str | None = None) -> JsonDict:
     from chem_compute_vasp.text_output import stream_outcar_summary
 
@@ -790,6 +948,8 @@ def parse_elastic_eos_result(workdir: Path, *, fit: str | None = None) -> JsonDi
         row = rows[-1]
         row["outcar_sha256"] = summary["source_sha256"]
         row["stress_review"] = "unavailable"
+        if tensor := _elastic_tensor(final_cycle, summary):
+            row["elastic_tensor"] = tensor
         if (row["stress_kb"] and summary["completed"] and not summary["truncated"]
                 and re.search(r"general timing and accounting informations|voluntary context switches", final_cycle, re.I)
                 and not summary["error_markers"] and summary["electronic_cycles"]["all_cycles_converged"]):
@@ -837,6 +997,7 @@ def parse_elastic_eos_result(workdir: Path, *, fit: str | None = None) -> JsonDi
         "workdir": str(workdir),
         "row_count": len(rows),
         "stress_retry_labels": [r["label"] for r in rows if r["stress_review"] != "review"],
+        "tensor_review_labels": [r["label"] for r in rows if r.get("elastic_tensor", {}).get("blockers")],
         "fit_input": [
             {"label": row["label"], "volume": row["volume"], "energy": row["energy"]}
             for row in rows

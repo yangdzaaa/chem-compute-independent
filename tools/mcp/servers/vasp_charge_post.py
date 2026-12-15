@@ -37,6 +37,7 @@ def _axis(value: str) -> tuple[float, ...]:
 def _compare_soc(root: Path, labels: list[str]) -> JsonDict:
     from chem_compute_vasp.text_output import stream_outcar_summary
 
+    from servers.vasp_family_checks import _compare_method_settings
     from servers.vasp_output_routes import truthy
 
     rows = []
@@ -71,6 +72,14 @@ def _compare_soc(root: Path, labels: list[str]) -> JsonDict:
                     if match := re.match(r"\s*(LSORBIT|SAXIS)\s*=\s*(.*)", line):
                         actual[match[1]] = match[2].split()
             observed = _axis(" ".join(actual.get("SAXIS", [])[:3]))
+            audit = {"details": {}, "blockers": [], "warnings": []}
+            _compare_method_settings(outcar, tags, audit)
+            if audit["blockers"]:
+                raise ValueError(audit["blockers"][0])
+            echo = audit["details"]["effective_settings"]
+            echo.pop("SAXIS", None)
+            row.update(method_readback=echo, warnings=audit["warnings"])
+            signature = (*signature, echo)
             if not truthy(actual.get("LSORBIT", [""])[0]) or math.dist(axis, observed) > 1e-5:
                 raise ValueError("soc_axis_readback_mismatch")
             if settings is not None and signature != settings:
@@ -88,6 +97,7 @@ def _compare_soc(root: Path, labels: list[str]) -> JsonDict:
         for row in rows:
             row["relative_mev_per_cell"] = 1000 * (row["toten_ev"] - minimum)
     return {"status": "needs_attention" if retry else "review", "rows": rows,
+            "axis_spread_mev_per_cell": None if retry else max(r["relative_mev_per_cell"] for r in rows),
             "retry_labels": retry, "final_moment_direction_verified": False}
 
 

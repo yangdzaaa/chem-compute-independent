@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+from itertools import pairwise
 from pathlib import Path
 
 from chem_compute_vasp.daily_inputs import check_relax as check_relax
@@ -163,6 +164,87 @@ def vasp_acceptance_check(arguments: JsonDict) -> JsonDict:
     }
 
 
+def _charge_envelope(rows, scan, refs):
+    gap = scan["band_gap_ev"]
+    if (not 0 < gap < math.inf or not scan["band_edge_ref"].strip()
+            or not 0 <= refs["fermi_level_ev"] <= gap):
+        raise ValueError("invalid_band_edges_or_fermi_level")
+    bounds = scan["chemical_bounds_ev"]
+    mu = refs["chemical_potentials_ev"]
+    if set(bounds) != set(mu) or any(not -math.inf < bounds[s][0] <= mu[s] <= bounds[s][1] < math.inf for s in mu):
+        raise ValueError("chemical_potential_outside_bounds")
+    lines = []
+    reference = None
+    for row in rows:
+        report = row["details"]["formation"]
+        key = report["sources"]["pristine"], report["atom_count_deltas"], report["method_sha256"]
+        if reference is not None and reference != key:
+            raise ValueError("different_defect_reference_or_composition")
+        reference = key
+        q = report["reference_inputs"]["charge_state"]
+        if any(line["q"] == q for line in lines):
+            raise ValueError("duplicate_charge_state")
+        intercept = report["formation_energy_ev"] - q * refs["fermi_level_ev"]
+        shifts = [[-n*(x-mu[s]) for x in bounds[s]] for s,n in report["atom_count_deltas"].items()]
+        lines.append(dict(q=q, label=row["label"], at_vbm_ev=intercept, at_cbm_ev=intercept+gap*q,
+                          chemical_range_at_vbm_ev=[intercept+sum(map(fn,shifts)) for fn in (min,max)]))
+    if len(lines) < 2:
+        raise ValueError("two_distinct_charge_states_required")
+    hull = []
+    for line in sorted(lines, key=lambda r: -r["q"]):
+        while hull:
+            prev, left = hull[-1]
+            x = (line["at_vbm_ev"] - prev["at_vbm_ev"]) / (prev["q"] - line["q"])
+            if x > left:
+                break
+            hull.pop()
+        hull.append((line, x if hull else -math.inf))
+    transitions = [dict(from_q=a["q"], to_q=b["q"], above_vbm_ev=x)
+                   for (a,_),(b,x) in pairwise(hull) if 0 < x < gap]
+    return dict(lines=lines, transitions=transitions, band_gap_ev=gap, band_edge_ref=scan["band_edge_ref"],
+                bounds_scope="independent_intervals_no_phase_diagram", correction_verified=False)
+
+
+def _static_comparison(rows):
+    import hashlib
+
+    from servers.vasp_output_routes import truthy
+
+    reference = None
+    energies = {}
+    for row in rows:
+        root = Path(row["workdir"])
+        tags = parse_incar(root / "INCAR")
+        details = row["details"]
+        observed = details.get("effective_settings", {})
+        if int(tags.get("NSW", "0")) != 0 or "EFERMI_REF" in tags:
+            raise ValueError("fixed_charge_static_runs_required")
+        if "EFIELD" in tags and not truthy(tags.get("LDIPOL")):
+            raise ValueError("field_requires_dipole_correction_for_comparison")
+        seed = tags.pop("MAGMOM", None)
+        tags.pop("SYSTEM", None)
+        hashes = [hashlib.sha256((root / name).read_bytes()).hexdigest()
+                  for name in ("POSCAR", "KPOINTS", "POTCAR")]
+        signature = tags, hashes, observed
+        if reference is not None and signature != reference:
+            raise ValueError("static_settings_or_geometry_mismatch:" + row["label"])
+        reference = signature
+        if row["mode"] == "preflight":
+            continue
+        if (not math.isfinite(float(observed.get("NELECT", "nan"))) or details.get("energy_ev") is None
+                or any(w.startswith("settings_not_echoed:") for w in row["warnings"])):
+            raise ValueError("static_readback_incomplete:" + row["label"])
+        details["magmom_seed"] = seed
+        energies[row["label"]] = details["energy_ev"]
+    if len(rows) < 2:
+        raise ValueError("two_static_runs_required")
+    if not energies:
+        return dict(status="preflight")
+    minimum = min(energies.values())
+    return dict(status="review", energy_kind="TOTEN", final_spin_identity_verified=False,
+                relative_mev_per_cell={k: (e-minimum)*1000 for k,e in energies.items()})
+
+
 def vasp_task_family_check(arguments: JsonDict) -> JsonDict:
     from servers.vasp_campaign_paths import snapshot_remote_single_vasp_workdir
     from servers.vasp_values import is_remote_backend
@@ -172,19 +254,41 @@ def vasp_task_family_check(arguments: JsonDict) -> JsonDict:
             raise ValueError("batch_requires_collected_local_directories")
         base = Path(arguments["workdir"]).resolve()
         shared = dict(arguments)
+        scan = shared.pop("charge_scan", None)
+        compare = shared.pop("compare_static", False)
+        if scan and (shared["task_family"] != "defect" or "formation" not in shared
+                     or set(scan["states"]) != set(shared["series_directories"])):
+            raise ValueError("charge_scan_requires_matching_defect_formation_series")
         rows, ready, retry = [], [], []
         for label in shared.pop("series_directories"):
             try:
                 directory = (base / label).resolve()
                 if not directory.is_relative_to(base) or directory == base or not directory.is_dir():
                     raise ValueError("missing_or_invalid_directory")
-                row = vasp_task_family_check(dict(shared, workdir=str(directory)))
+                request = dict(shared, workdir=str(directory))
+                if scan:
+                    formation = dict(shared["formation"])
+                    for key in ("correction_terms_ev", "correction_evidence_refs"):
+                        formation.pop(key, None)
+                    request["formation"] = dict(formation, **scan["states"][label])
+                row = vasp_task_family_check(request)
             except (OSError, KeyError, ValueError, TypeError, IndexError) as exc:
                 row = {"status": "needs_attention", "blockers": [str(exc)]}
             rows.append({"label": label, **row})
             (ready if row["status"] == "ok" else retry).append(label)
-        return {"status": "needs_attention" if retry else "ok", "rows": rows, "ready": ready,
-                "retry": retry, "can_promote_to_success": False}
+        batch = {"status": "needs_attention" if retry else "ok", "rows": rows, "ready": ready,
+                 "retry": retry, "can_promote_to_success": False}
+        if scan and not retry and shared.get("mode", "acceptance") == "acceptance":
+            try:
+                batch["charge_envelope"] = _charge_envelope(rows, scan, shared["formation"])
+            except (KeyError, ValueError, TypeError) as exc:
+                batch.update(status="needs_attention", blockers=[str(exc)])
+        if compare and not retry:
+            try:
+                batch["comparison"] = _static_comparison(rows)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                batch.update(status="needs_attention", blockers=[str(exc)])
+        return batch
     if arguments["task_family"] == "convergence":
         from chem_compute_vasp.modeling.specialized import inspect_periodic_workflow
 
@@ -300,6 +404,15 @@ def vasp_family_result(
         result = TASK_FAMILY_CHECKS[family](workdir, incar, files, diagnosis, mode)
     if requested in {"ci_neb", "cineb"} and incar.get("LCLIMB", "").strip(".").upper() not in {"T", "TRUE"}:
         result["blockers"].append("ci_neb_requires_lclimb")
+    if options and "saddle_review" in options and family in {"neb", "dimer"}:
+        saddle = {"status": "blocked", "blockers": [], "images": [], "can_promote_to_success": False}
+        result["details"]["saddle"] = saddle
+        try:
+            _review_saddle(workdir, family, incar, mode, options, saddle)
+        except (ValueError, OSError, IndexError, KeyError, TypeError, RuntimeError, StopIteration) as exc:
+            saddle["blockers"].append(str(exc) or "incomplete_saddle_evidence")
+            saddle["recovery"] = "Restore the identified image or rerun matching vib at the final saddle geometry."
+        result["blockers"].extend(saddle["blockers"])
     if mode != "preflight" and family in {
         "hybrid", "soc_magnetism", "defect", "phonon", "aimd", "elastic_eos"
     }:
@@ -366,6 +479,14 @@ def vasp_family_result(
     if mode != "preflight" and profile_summary and profile_summary["status"] != "ok":
         common_blockers.append("method_profile_invalid")
     blockers = [*common_blockers, *result["blockers"]]
+    if not blockers and options and "formation" in options:
+        if family != "defect" or mode != "acceptance":
+            blockers.append("formation_requires_defect_acceptance")
+        else:
+            try:
+                result["details"]["formation"] = _formation_pair(workdir, options["formation"])
+            except (OSError, ValueError, TypeError, KeyError, IndexError, ImportError) as exc:
+                blockers.append(str(exc))
     status = "ok" if not blockers else "needs_attention"
     return {
         "status": status,
@@ -396,6 +517,128 @@ def parse_incar(path: Path) -> dict[str, str]:
 
 def parse_incar_text(text: str) -> dict[str, str]:
     return incar_values(text)
+
+
+def _review_saddle(root, family, tags, mode, options, report):
+    import numpy as np
+    from ase.geometry import find_mic
+    from ase.io.vasp import read_vasp
+    from chem_compute_vasp.force_metrics import parse_force_metrics
+
+    from servers.vasp_campaign_snapshot import read_campaign_outcar_tail
+
+    config = options["saddle_review"]
+    method = {"ENCUT", "ISPIN", "NELECT", "GGA", "METAGGA", "LDAU", "LDAUL", "LDAUU", "LDAUJ",
+              "LHFCALC", "HFSCREEN", "AEXX", "IVDW", "LSOL", "EB_K", "EFIELD", "LDIPOL", "IDIPOL",
+              "DIPOL", "LSORBIT", "SAXIS", "LNONCOLLINEAR", "ISMEAR", "SIGMA"}
+    if family == "neb":
+        directories = sorted((p for p in root.iterdir() if p.is_dir() and p.name.isdecimal()),
+                             key=lambda p: int(p.name))
+        if [int(p.name) for p in directories] != list(range(int(tags["IMAGES"]) + 2)):
+            raise ValueError("missing_or_duplicate_image")
+    else:
+        directories = [root / "initial", root, root / "final"]
+    geometries = []
+    energies = []
+    for i, directory in enumerate(directories):
+        label = directory.name
+        local_tags = parse_incar(directory / "INCAR")
+        if any(local_tags[k] != tags[k] for k in method.intersection(local_tags, tags)):
+            raise ValueError("path_method_mismatch:" + label)
+        internal = 0 < i < len(directories) - 1
+        filename = "CONTCAR" if internal and mode != "preflight" else "POSCAR"
+        if not (directory / filename).is_file():
+            raise ValueError("missing_" + filename.lower() + ":" + label)
+        atoms = read_vasp(directory / filename)
+        if geometries and (not np.array_equal(atoms.numbers, geometries[0].numbers)
+                           or not np.allclose(atoms.cell, geometries[0].cell, atol=1e-6, rtol=0)):
+            raise ValueError("cell_or_index_mapping_mismatch:" + label)
+        geometries.append(atoms)
+        row = dict(image=label, geometry=filename)
+        report["images"].append(row)
+        if mode == "preflight":
+            continue
+        for key in ("KPOINTS", "POTCAR"):
+            local = directory / key
+            if local.exists() and local.read_bytes() != (root / key).read_bytes():
+                raise ValueError("path_reference_mismatch:" + label)
+        out = directory / "OUTCAR"
+        if not out.is_file():
+            raise ValueError("missing_outcar:" + label)
+        summary = stream_outcar_summary(out)
+        tail = read_campaign_outcar_tail(out, 2_000_000)
+        cycle = re.split(r"(?im)^\s*vasp\.\d|Iteration\s+\d+\(\s*1\)", tail)[-1]
+        if not re.search(r"general timing and accounting informations|voluntary context switches", cycle, re.I):
+            raise ValueError("truncated_outcar:" + label)
+        if (not summary["electronic_cycles"]["all_cycles_converged"] or summary["error_markers"]
+                or summary["total_energy_ev"] is None or "TOTEN" not in cycle
+                or (internal and "reached required accuracy" not in cycle.lower())):
+            raise ValueError("image_convergence_unverified:" + label)
+        energies.append(summary["total_energy_ev"])
+        metrics = parse_force_metrics(cycle)
+        valid_force = metrics["latest_force_block_complete"] and metrics["force_row_count"] == len(atoms)
+        row.update(energy_ev=energies[-1], outcar_sha256=summary["source_sha256"],
+                   max_force_ev_ang=metrics.get("max_force_ev_per_ang") if valid_force else None)
+    steps = [find_mic(b.positions - a.positions, a.cell)[0]
+             for a, b in pairwise(geometries)]
+    report.update(step_norms_ang=[float(np.linalg.norm(s)) for s in steps],
+                  mapping="same_species_order_minimum_image", energy_reference="initial_TOTEN_eV")
+    if not all(0 < n < math.inf for n in report["step_norms_ang"]):
+        raise ValueError("zero_or_invalid_path_step")
+    if mode == "preflight":
+        report["status"] = "geometry_review"
+        return
+    peak = int(np.argmax(energies))
+    if peak in (0, len(energies)-1) or energies.count(energies[peak]) != 1:
+        raise ValueError("unique_internal_saddle_required")
+    report.update(transition_image=directories[peak].name, forward_ev=energies[peak]-energies[0],
+                  reverse_ev=energies[peak]-energies[-1], reaction_ev=energies[-1]-energies[0])
+    force = report["images"][peak]["max_force_ev_ang"]
+    if force is None or force > config["force_limit_ev_ang"]:
+        raise ValueError("saddle_force_unverified_or_excessive")
+    vib = directories[peak] / "vib"
+    if not (vib / "OUTCAR").is_file():
+        raise ValueError("missing_frequency_outcar")
+    vib_tags = parse_incar(vib / "INCAR")
+    if vib_tags.get("IBRION") not in {"5", "6", "7", "8"}:
+        raise ValueError("saddle_frequency_method_missing")
+    if any(tags.get(k) != vib_tags.get(k) for k in method):
+        raise ValueError("saddle_frequency_method_mismatch")
+    freq = stream_outcar_summary(vib / "OUTCAR")
+    if not freq["completed"] or freq["error_markers"] or not freq["electronic_cycles"]["all_cycles_converged"]:
+        raise ValueError("frequency_output_incomplete")
+    if (freq["frequency_imaginary_mode_count"] != 1
+            or freq["frequency_mode_count"] != options.get("expected_frequency_modes")):
+        raise ValueError("single_imaginary_and_complete_modes_required")
+    ts = geometries[peak]
+    v = read_vasp(vib / "POSCAR")
+    if (not np.array_equal(v.numbers, ts.numbers) or not np.allclose(v.cell, ts.cell, atol=1e-6, rtol=0)
+            or np.max(find_mic(v.positions-ts.positions, ts.cell)[1]) > 1e-5
+            or any((vib / name).read_bytes() != (root / name).read_bytes() for name in ("KPOINTS", "POTCAR"))):
+        raise ValueError("saddle_frequency_reference_mismatch")
+    with (vib / "OUTCAR").open(errors="replace") as lines:
+        for line in lines:
+            if re.search(r"\bf/i\s*=", line):
+                if next(lines).split()[-3:] != ["dx", "dy", "dz"]:
+                    raise ValueError("mode_vector_header_missing")
+                values = np.array([next(lines).split() for _ in ts], dtype=float)
+                break
+        else:
+            raise ValueError("mode_vector_missing")
+    if (values.shape != (len(ts), 6) or not np.isfinite(values).all()
+            or np.max(find_mic(values[:, :3]-ts.positions, ts.cell)[1]) > 1e-4):
+        raise ValueError("mode_coordinates_mismatch")
+    tangent = steps[peak-1] + steps[peak]
+    vector = values[:, 3:]
+    norm = np.linalg.norm(vector) * np.linalg.norm(tangent)
+    if not 0 < norm < math.inf:
+        raise ValueError("undefined_tangent_or_mode")
+    overlap = float(abs(np.sum(vector*tangent))/norm)
+    report.update(absolute_overlap=overlap, projection="cartesian_central_secant",
+                  frequency_sha256=freq["source_sha256"], thresholds=config)
+    if overlap < config["min_overlap"]:
+        raise ValueError("mode_not_aligned")
+    report["status"] = "review"
 
 
 def check_neb(
@@ -605,6 +848,80 @@ def check_charge_post(
     }
 
 
+def _formation_pair(root: Path, params: JsonDict) -> JsonDict:
+    import hashlib
+    from collections import Counter
+
+    import numpy as np
+    from ase.io.vasp import read_vasp
+    from chem_compute_vasp.daily_inputs import parse_potcar_metadata_bytes
+    from chem_compute_vasp.modeling.formation_energy import (
+        DefectFormationEnergyRequest,
+        calculate_defect_formation_energy,
+    )
+
+    args = dict(params)
+    pristine = (root / args.pop("pristine_directory")).resolve()
+    if not pristine.is_relative_to(root) or pristine == root:
+        raise ValueError("distinct_pristine_child_required")
+    if not args["chemical_potential_set_ref"].strip():
+        raise ValueError("chemical_potential_reference_missing")
+    potcar = (root / "POTCAR").read_bytes()
+    symbols = parse_potcar_metadata_bytes(potcar)["symbols"]
+    zvals = re.findall(rb"\bZVAL\s*=\s*(\S+)", potcar)
+    if len(set(symbols)) != len(symbols) or len(symbols) != len(zvals):
+        raise ValueError("missing_or_ambiguous_zval")
+    valence = dict(zip(symbols, map(float, zvals), strict=True))
+    sources, counts = {}, []
+    settings = cell = None
+    for role, path, charge in (("defect", root, args["charge_state"]), ("pristine", pristine, 0)):
+        tags = parse_incar(path / "INCAR")
+        nelect = tags.pop("NELECT", None)
+        tags.pop("SYSTEM", None)
+        signature = tags, (path / "KPOINTS").read_bytes()
+        if (not tags or int(tags.get("NSW", "0")) != 0 or (path / "POTCAR").read_bytes() != potcar
+                or (settings is not None and settings != signature)):
+            raise ValueError("defect_reference_settings_mismatch")
+        settings = signature
+        atoms = read_vasp(path / "POSCAR")
+        if cell is not None and not np.allclose(cell, atoms.cell, rtol=0, atol=1e-7):
+            raise ValueError("defect_reference_cell_mismatch")
+        cell = atoms.cell
+        composition = Counter(atoms.get_chemical_symbols())
+        if list(composition) != symbols:
+            raise ValueError("defect_species_order_mismatch")
+        counts.append(composition)
+        expected = sum(valence[s] * n for s, n in composition.items()) - charge
+        out = path / "OUTCAR"
+        summary = stream_outcar_summary(out)
+        if (not summary["completed"] or summary["truncated"] or summary["error_markers"]
+                or not summary["electronic_cycles"]["all_cycles_converged"]
+                or summary["total_energy_ev"] is None):
+            raise ValueError(role + "_static_energy_incomplete")
+        review = {"details": {}, "blockers": [], "warnings": []}
+        _compare_method_settings(out, tags, review)
+        actual = float(review["details"]["effective_settings"].get("NELECT", "nan"))
+        if review["blockers"]:
+            raise ValueError(role + "_effective_settings_mismatch")
+        if (not math.isclose(expected, actual, rel_tol=0, abs_tol=1e-6)
+                or (nelect is not None and not math.isclose(float(nelect), actual, abs_tol=1e-6))):
+            raise ValueError("charge_state_nelect_mismatch")
+        sources[role] = dict(outcar_sha256=summary["source_sha256"], nelect=actual,
+                             toten_ev=summary["total_energy_ev"], warnings=review["warnings"])
+    counts[0].subtract(counts[1])
+    deltas = {k: n for k, n in counts[0].items() if n or k in args["chemical_potentials_ev"]}
+    request = DefectFormationEnergyRequest(
+        request_id="static-defect-pair", defect_candidate_ref=str(root), atom_count_deltas=deltas,
+        defect_total_energy_ev=sources["defect"]["toten_ev"],
+        pristine_total_energy_ev=sources["pristine"]["toten_ev"], **args,
+    )
+    report = calculate_defect_formation_energy(request).model_dump(mode="json")
+    digest = hashlib.sha256(potcar + settings[1] + repr(sorted(settings[0].items())).encode())
+    return dict(report, sources=sources, atom_count_deltas=deltas, reference_inputs=args,
+                method_sha256=digest.hexdigest(),
+                correction_verified=False, normalization="per_defect_supercell")
+
+
 def check_defect(
     workdir: Path, incar: dict[str, str], files: dict[str, Path], _diagnosis: JsonDict, mode: str
 ) -> JsonDict:
@@ -739,15 +1056,31 @@ SPECIAL_METHODS = {
 
 def _compare_method_settings(path: Path, incar: dict[str, str], result: JsonDict) -> None:
     keys = {"ENCUT", "ISPIN", "LSORBIT", "LNONCOLLINEAR", "LDAU", "LDAUTYPE",
-            "LHFCALC", "HFSCREEN", "AEXX", "LSOL", "EFIELD", "EFERMI_REF", "ISIF", "IBRION", "NELECT"}
+            "LHFCALC", "HFSCREEN", "AEXX", "LSOL", "EFIELD", "EFERMI_REF", "ISIF", "IBRION", "NELECT",
+            "LDIPOL", "IDIPOL", "EB_K", "ISOL", "LAMBDA_D_K", "TAU"}
+    arrays = {"LDAUL", "LDAUU", "LDAUJ", "DIPOL", "SAXIS"}
     observed = {}
     with path.open(errors="replace") as handle:
         for line in handle:
+            if re.match(r"\s*vasp\.\d", line):
+                observed.clear()
             if "=" in line:
+                if m := re.match(r"\s*(LDAUL|LDAUU|LDAUJ|DIPOL|SAXIS)\s*=\s*([^;!#]+)", line):
+                    observed[m[1]] = m[2].strip()
                 for key, raw in re.findall(r"\b([A-Z][A-Z0-9_]*)\s*=\s*([^\s;]+)", line):
                     if key in keys:
                         observed[key] = raw
     result["details"]["effective_settings"] = observed
+    for key in arrays.intersection(incar, observed):
+        try:
+            left = list(map(float, incar[key].split()))
+            right = list(map(float, observed[key].split()))
+            if len(left) != len(right) or not all(
+                math.isclose(a, b, abs_tol=1e-6) for a, b in zip(left, right, strict=True)
+            ):
+                result["blockers"].append("effective_setting_mismatch:" + key)
+        except ValueError:
+            result["warnings"].append("settings_not_echoed:" + key)
     for key in keys.intersection(incar, observed):
         requested, actual = incar[key], observed[key]
         try:
@@ -758,7 +1091,7 @@ def _compare_method_settings(path: Path, incar: dict[str, str], result: JsonDict
             matches = flags.get(left, left) == flags.get(right, right)
         if not matches:
             result["blockers"].append("effective_setting_mismatch:" + key)
-    missing = sorted(keys.intersection(incar) - set(observed))
+    missing = sorted((keys | arrays).intersection(incar) - set(observed))
     if missing:
         result["warnings"].append("settings_not_echoed:" + ",".join(missing))
 
@@ -824,15 +1157,34 @@ def method_evidence(
         from ase.io.vasp import read_vasp
         from ase.neighborlist import neighbor_list
 
-        try:
-            atoms = read_vasp(files["POSCAR"])
+        def water_bonds(atoms):
+            from collections import Counter
+
             i, j = neighbor_list("ij", atoms, {("O", "H"): 1.2})
             pairs = {(int(a), int(b)) for a, b in zip(i, j, strict=True) if atoms[a].symbol == "O"}
-            waters = [o for o in sorted({a for a, _ in pairs}) if sum(a == o for a, _ in pairs) == 2]
+            oxygens = Counter(a for a, _ in pairs)
+            hydrogen = Counter(b for _, b in pairs)
+            shared = {a for a,b in pairs if hydrogen[b] != 1}
+            return {(a,b) for a,b in pairs if oxygens[a] == 2 and a not in shared}
+
+        try:
+            atoms = read_vasp(files["POSCAR"])
+            pairs = water_bonds(atoms)
+            waters = sorted({o for o, _ in pairs})
             details.update(water_candidate_oxygen_indices_1based=[o + 1 for o in waters], oh_cutoff_angstrom=1.2)
             if not waters:
                 blockers.append("no_water_geometry_candidates")
-        except (KeyError, IndexError, ValueError, RuntimeError, OSError):
+            if mode != "preflight" and int(incar.get("NSW", "0")) > 0:
+                if "CONTCAR" not in files:
+                    blockers.append("water_final_geometry_missing")
+                else:
+                    final = read_vasp(files["CONTCAR"])
+                    bonds = water_bonds(final)
+                    details["final_water_oxygen_indices_1based"] = sorted({o+1 for o,_ in bonds})
+                    if list(final.symbols) != list(atoms.symbols) or bonds != pairs:
+                        blockers.append("water_connectivity_changed")
+                        details["next_step"] = "Review proton transfer, dissociation and atom ordering."
+        except (KeyError, IndexError, ValueError, RuntimeError, OSError, StopIteration):
             blockers.append("water_geometry_unreadable")
         warnings.append("geometry_candidates_require_species_and_hydrogen_bond_review")
     if mode == "preflight":

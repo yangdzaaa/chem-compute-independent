@@ -498,6 +498,13 @@ def _surface_free_energy(root: Path, result: dict[str, Any], spec: dict[str, Any
         output.update(relaxed_ev_per_molecule=relaxed, deformation_free_energy_ev=cost,
                       closure_error_ev=(relaxed - frozen) * n - cost)
     output["selected_ev_per_molecule"] = output[report["clean_reference"] + "_ev_per_molecule"]
+    output["reaction_per_cell"] = {
+        "molecules": n, "electrons_consumed": n * che["electrons_consumed"],
+        "protons_consumed": n * che["protons_consumed"],
+        "reservoir_shift_ev": n * (electron + proton),
+        "delta_g_ev": n * output["selected_ev_per_molecule"],
+        "constant_potential_verified": False,
+    }
     from chem_compute_vasp.neb_observation import parse_neb_structure_fingerprint
 
     points = {p["role"]: p for p in result["points"] if p["value"] == report["recommended_value"]}
@@ -723,7 +730,7 @@ def read_specialized_observation(directory: str, entry: dict[str, Any]) -> dict[
             "ENCUT", "PREC", "ISMEAR", "SIGMA", "EDIFF", "ISPIN", "GGA", "METAGGA",
             "LHFCALC", "HFSCREEN", "LSOL", "LDAU", "LDAUL", "LDAUU", "LDAUJ", "IVDW",
             "LASPH", "LREAL", "AEXX", "LDIPOL", "IDIPOL", "EFIELD", "LSORBIT",
-            "LNONCOLLINEAR", "EB_K", "TAU", "LAMBDA_D_K",
+            "LNONCOLLINEAR", "EB_K", "TAU", "LAMBDA_D_K", "DIPOL", "ISOL", "EFERMI_REF",
         )}
         fixed["potcar"] = list(run.potcar_symbols or [])
         if metadata["axis"] == "encut" and "reference_coefficient" not in metadata:
