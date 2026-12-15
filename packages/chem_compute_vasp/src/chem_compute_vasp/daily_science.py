@@ -17,6 +17,7 @@ from chem_compute_vasp.force_metrics import poscar_free_mask, poscar_mask_text
 from chem_compute_vasp.text_output import (
     ElectronicCycleTracker,
     _finite_outcar_energy_number,
+    ionic_stop_check,
     stream_outcar_summary,
     stream_vasprun_summary,
 )
@@ -549,6 +550,9 @@ def assess_directory(
         blockers.append("final_static_energy_missing_or_nonfinite")
     if stage == "relax":
         threshold = float(spec["force_threshold_ev_per_ang"])
+        if "EDIFFG" in values:
+            stop = ionic_stop_check(float(values["EDIFFG"]), summary["ionic_stop"], summary)
+            blockers.extend(stop["blockers"])
         if not math.isfinite(threshold) or threshold <= 0:
             raise ValueError("force_threshold_invalid")
         force = summary["active_max_force_ev_per_ang"]

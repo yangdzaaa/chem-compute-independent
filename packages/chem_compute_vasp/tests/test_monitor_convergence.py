@@ -134,3 +134,25 @@ def test_neb_and_md_need_their_own_qualification(tmp_path):
     result = assess_monitor_convergence(_read_convergence(str(tmp_path), []))
     assert result["status"] == "unknown"
     assert "task_family_requires_separate_qualification" in result["blockers"]
+
+
+def test_positive_ediffg_needs_adjacent_ionic_summaries(tmp_path):
+    write_run(tmp_path)
+    (tmp_path / "INCAR").write_text("EDIFF=1e-5\nEDIFFG=0.001\nIBRION=2\nNSW=100\n")
+    block = OUTCAR.split("reached required")[0]
+    footer = "FREE ENERGIE OF THE ION-ELECTRON SYSTEM (eV)\nfree energy TOTEN = "
+    initial = block + footer + "-1.0 eV\n"
+    last = block.replace("Iteration 1", "Iteration 2") + footer + "-1.0005 eV\n"
+    def assess(body):
+        (tmp_path / "OUTCAR").write_text(body + "reached required accuracy\n")
+        return assess_monitor_convergence(_read_convergence(str(tmp_path), []))
+    assert assess(initial + last)["status"] == "converged"
+    assert assess(initial + last.replace("-1.0005", "-1.01"))["status"] == "not_converged"
+    assert assess(initial + footer + "-1.0005 eV\n")["status"] != "converged"
+    assert assess(initial + last.replace("Iteration 2", "Iteration 3"))["status"] != "converged"
+
+
+def test_previous_force_is_not_the_final_force(tmp_path):
+    write_run(tmp_path)
+    (tmp_path / "OUTCAR").write_text(OUTCAR + "Iteration 2( 1)\naborting loop because EDIFF is reached\n")
+    assert assess_monitor_convergence(_read_convergence(str(tmp_path), []))["status"] != "converged"

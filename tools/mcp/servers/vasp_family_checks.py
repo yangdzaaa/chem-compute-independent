@@ -305,6 +305,11 @@ def vasp_family_result(
             details["imaginary_count"] = summary.get("frequency_imaginary_mode_count", 0)
             if not details["mode_count"]:
                 result["blockers"].append("phonon_modes_missing")
+    if mode != "preflight" and family in {"relax", "cell_relax", "slab", "adsorption"}:
+        check = diagnosis.get("convergence", {})
+        if check.get("criterion") == "EDIFFG":
+            result["details"]["ionic_stop"] = check["evidence"]
+            result["blockers"].extend(check["evidence"]["blockers"])
     effective_profile = normalize_profile(profile or family)
     require_runbook_profile = False
     profile_summary = (

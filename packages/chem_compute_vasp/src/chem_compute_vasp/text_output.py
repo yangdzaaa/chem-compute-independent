@@ -89,6 +89,72 @@ class ElectronicCycleTracker:
         }
 
 
+class IonicStopTracker:
+    """Bind force and ionic energy to the last two distinct electronic cycles."""
+
+    def __init__(self) -> None:
+        self.step = 0
+        self.force_seen = self.accuracy = False
+        self.headers = 0
+        self.energy = None
+        self.previous = None
+
+    def consume_line(self, line: str, forces: ForceMetrics) -> None:
+        match = ElectronicCycleTracker.ITERATION.search(line)
+        if match and int(match[2]) == 1:
+            step = int(match[1])
+            self.previous = self.energy if step == self.step + 1 and self.headers == 1 else None
+            self.step = step
+            self.energy = None
+            self.headers = 0
+            self.force_seen = self.accuracy = False
+        if "TOTAL-FORCE" in line.upper():
+            self.force_seen = True
+            self.accuracy = False
+            self.energy = None
+        if not self.force_seen or not forces.latest_complete:
+            return
+        if "FREE ENERGIE OF THE ION-ELECTRON SYSTEM" in line:
+            self.headers += 1
+        if self.headers == 1 and self.energy is None:
+            record = re.search(r"free\s+energy\s+TOTEN\s*=\s*(\S+)", line, re.I)
+            if record:
+                try:
+                    value = float(record[1])
+                    self.energy = value if math.isfinite(value) else None
+                except ValueError:
+                    pass
+        if "reached required accuracy" in line.lower():
+            self.accuracy = True
+
+    def result(self) -> dict[str, Any]:
+        delta = None
+        if self.previous is not None and self.energy is not None and self.headers == 1:
+            delta = abs(self.energy - self.previous)
+        return {"step": self.step, "final_force_seen": self.force_seen,
+                "final_accuracy": self.accuracy, "absolute_energy_change_ev": delta}
+
+
+def ionic_stop_check(ediffg: float, stop: JsonDict, forces: JsonDict) -> JsonDict:
+    force = forces.get("active_max_force_ev_per_ang")
+    delta = stop.get("absolute_energy_change_ev")
+    blockers = []
+    if not stop.get("final_force_seen") or not forces.get("latest_force_block_complete"):
+        blockers.append("final_ionic_force_table_missing")
+    if not stop.get("final_accuracy"):
+        blockers.append("ionic_accuracy_marker_missing")
+    if not math.isfinite(ediffg) or ediffg == 0:
+        blockers.append("no_finite_nonzero_ionic_threshold")
+    elif ediffg < 0:
+        if force is None or not math.isfinite(force) or force >= -ediffg:
+            blockers.append("active_force_not_converged")
+    elif delta is None or not math.isfinite(delta) or delta >= ediffg:
+        blockers.append("adjacent_ionic_energy_change_missing_or_above_threshold")
+    return {**stop, "active_max_force_ev_per_ang": force, "blockers": blockers,
+            "force_threshold_ev_per_ang": -ediffg if ediffg < 0 else None,
+            "energy_threshold_ev": ediffg if ediffg > 0 else None}
+
+
 class RelaxationStep:
     """Bind the last force table to its OUTCAR iteration and ionic energy footer."""
 
@@ -238,6 +304,7 @@ def outcar_collector(
     loop_totals = {"LOOP": 0.0, "LOOP+": 0.0}
     frequency_modes: dict[int, float] = {}
     cycles = ElectronicCycleTracker()
+    ionic_stop = IonicStopTracker()
     tail = ""
     temperatures = 0
     mask = None
@@ -270,6 +337,7 @@ def outcar_collector(
         for line in text.splitlines():
             cycles.consume_line(line)
             forces.consume_line(line)
+            ionic_stop.consume_line(line, forces)
             if relaxation is not None:
                 relaxation.consume_line(line, forces)
                 if health is not None:
@@ -363,6 +431,7 @@ def outcar_collector(
         imaginary = [value for value in frequencies if value < 0]
         summary["frequency_mode_count"] = len(frequencies)
         summary["electronic_cycles"] = cycles.result()
+        summary["ionic_stop"] = ionic_stop.result()
         summary["frequency_imaginary_mode_count"] = len(imaginary)
         summary["frequency_imaginary_modes_cm1"] = imaginary[:20]
         return summary
