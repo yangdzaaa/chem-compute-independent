@@ -84,6 +84,8 @@ def tools() -> list[ToolSpec]:
                     "nitrogen": indices,
                     "alignment": indices,
                     "extract": indices,
+                    "rebuild_changed":{"type":"boolean","description":"Recompute changed closed density replicas. Requires unchanged analysis settings."},
+                    "response_detail":{"enum":["auto","compact","full"],"description":"Auto compacts full runs over 1024 frames unless snapshots were requested. For bridge replay request full."},
                     "molecules":{"type":"array","description":"Disjoint connected bond graphs or atom_index for monatomic ions. Provide masses in ascending atom index order for whole-molecule COM trajectories.","items":object_schema({"atom_index":{"type":"integer","minimum":0},"bonds":{"type":"array","minItems":1,"items":{**indices,"minItems":2,"maxItems":2}},"masses_da":{"type":"array","items":{"type":"number","exclusiveMinimum":0}}},required=["masses_da"])},
                     "orientation": {
                         "type": "array",
@@ -228,7 +230,31 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
         return md_analysis_blocked_payload(readiness)
     from chem_compute_md.interface import analyze_segments
 
-    result = analyze_segments(**{k: v for k, v in arguments.items() if not k.endswith("_ref")})
+    options={k: v for k, v in arguments.items() if not k.endswith("_ref")}
+    response=options.pop("response_detail","auto")
+    result = analyze_segments(**options)
+    for run in result.get("replicas",[result]):
+        if "time_ps" not in run or response=="full" or (
+            response=="auto" and (run["frames"]<=1024 or run.get("snapshots"))
+        ):
+            continue
+        run["response_detail"]="compact"
+        run["time_range_ps"]=[run["time_ps"][0],run["time_ps"][-1]]
+        for key in ("time_ps","area_nm2","normals","height_nm","bin_volumes_nm3","lag_ps",
+                    "mobile_msd_nm2","lab_msd_nm2","nonaffine_msd_nm2"):
+            run.pop(key,None)
+        for label in ("C","N"):
+            for key in ("continuous_survival","block_means_mol_L"):
+                run[label].pop(key,None)
+        for molecule in run.get("molecules",[]):
+            for key in ("com_nm","lab_msd_nm2","nonaffine_msd_nm2"):
+                molecule.pop(key,None)
+        for section,keys in (("aligned",["rmsd_nm"]),("shell",["coordination","joint_counts"]),
+                             ("hydrogen_network",["edges_per_frame","largest_component"])):
+            for key in keys:
+                run.get(section,{}).pop(key,None)
+        if not options.get("extract"):
+            run.pop("snapshots",None)
     return md_boundary_payload({"status": "ok", "readiness": readiness, **result})
 
 

@@ -140,6 +140,10 @@ def test_router(tmp_path):
             )
             assert partial["failed_replicas"][0]["seed"] == 34 and "ensemble" not in partial
             initial = await stream(density | {"paths": paths[:1]})
+            compact = await stream(request | dict(response_detail="compact"))
+            assert compact["ensemble"] == response.structuredContent["result"]["ensemble"]
+            assert "time_ps" not in compact["replicas"][0]
+            assert compact["replicas"][0]["snapshots"][2]["step"] == 500
             resumed = await stream(
                 density | {"resume_state": initial["resume_state"], "expected_last_step": 500}
             )

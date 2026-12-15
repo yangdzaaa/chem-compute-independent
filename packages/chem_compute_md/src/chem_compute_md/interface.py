@@ -568,7 +568,11 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             else:
                 runs.append(run)
         if failures:
+            partial_state = {
+                str(run["seed"]): run.pop("resume_state") for run in runs if "resume_state" in run
+            }
             return dict(
+                **({"resume_state": partial_state} if partial_state else {}),
                 status="partial" if runs else "failed",
                 replicas=runs,
                 failed_replicas=failures,

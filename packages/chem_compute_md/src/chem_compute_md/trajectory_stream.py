@@ -180,6 +180,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     import json
 
     chunk = options.pop("chunk_frames", 256)
+    rebuild_changed = options.pop("rebuild_changed", False)
     from chem_compute_md.online import observe, report
 
     vectors = options.pop("_vectors")
@@ -218,6 +219,17 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
             rebuilt = True
     done = len(state.get("files", []))
     growing = options.get("growing", False)
+    changed = False
+    if (
+        rebuild_changed
+        and done
+        and not growing
+        and state.get("config") == config
+        and files[:done] != state["files"]
+    ):
+        state = {}
+        done = 0
+        changed = True
     if (
         growing
         and done
@@ -328,6 +340,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     ).hexdigest()
     result = dict(
         rebuilt_corrupt_state=rebuilt,
+        rebuilt_changed_segments=changed,
         frames=selected,
         new_frames=selected - initial,
         blocks=count,

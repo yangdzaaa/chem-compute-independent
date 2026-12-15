@@ -285,6 +285,15 @@ def test_corrupt_and_partial(series, tmp_path):
     partial = analyze_segments([path], isolate_failures=True, **config)
     assert partial["status"] == "partial" and "ensemble" not in partial
     assert partial["failed_replicas"][0]["seed"] == 5
+    write("b.trr", range(10))
+    retry = analyze_segments([path], resume_state=partial["resume_state"], **config)
+    assert [r["new_frames"] for r in retry["replicas"]] == [0, 10]
+    write("b.trr", range(12))
+    changed = analyze_segments(
+        [path], resume_state=retry["resume_state"], rebuild_changed=True, **config
+    )
+    assert [r["new_frames"] for r in changed["replicas"]] == [0, 12]
+    assert changed["ensemble"] == analyze_segments([path], **config)["ensemble"]
 
 
 def test_chunks(series):
