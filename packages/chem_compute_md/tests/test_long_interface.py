@@ -128,6 +128,26 @@ def test_correlated_trace(series):
     assert data["N"]["sampling"]["series"][0]["reason"] == "constant_series"
 
 
+def test_rolling(series):
+    args, write = series
+    a, b = write("a.xtc", range(8)), write("b.trr", range(6, 16))
+    c, d = write("c.trr", range(8)), write("d.xtc", range(6, 16))
+    opts = args | dict(detail="density", growing=True, seed=17, step_interval=20)
+    start = analyze_segments([a], replicas=[dict(seed=19, paths=[c])], **opts)
+    config = opts | dict(replicas=[dict(seed=19, paths=[c, d])])
+    resumed = analyze_segments([a, b], resume_state=start["resume_state"], **config)
+    rebuilt = analyze_segments([a, b], **config)
+    assert resumed["ensemble"] == rebuilt["ensemble"]
+    assert resumed["replicas"][1]["duplicates_removed"] == 2
+    assert resumed["replicas"][0]["new_frames"] == 8
+    assert (
+        analyze_segments([a, b], resume_state=resumed["resume_state"], **config)["replicas"][0][
+            "new_frames"
+        ]
+        == 0
+    )
+
+
 def test_chunks(series):
     args, write = series
     full = write("whole.xtc", range(12))
