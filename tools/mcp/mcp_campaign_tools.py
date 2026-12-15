@@ -324,6 +324,11 @@ def chem_compute_campaign_plan_followups(arguments: JsonDict) -> JsonDict:
                     prediction["periodic_state"] = mapped
                 followups.append(prediction)
                 caveats.append("endpoint_residual_only_check_time_and_initial_state_sensitivity")
+            elif isinstance(task["handoff"], dict) and "molecular" in task["handoff"]:
+                from chem_compute_campaign.molecular_kinetics import molecular_transient
+
+                followups.append(molecular_transient(task["handoff"]))
+                caveats.append("unimolecular_eyring_prediction_only")
             else:
                 from chem_compute_campaign.kinetic_handoff import kinetic_transient
 
