@@ -156,8 +156,10 @@ def analyze_frames(
     edges_nm,
     block_frames,
     orientation=None,
+    species=None,
     rdf_edges_nm=None,
     layer_rdf_edges_nm=None,
+    layer_geometry="lateral",
     alignment=None,
     hbonds=None,
     extract=None,
@@ -342,6 +344,30 @@ def analyze_frames(
                 )
             result[label].update(survival_all_origins=survival, occupied_origins=origins)
             result[label]["lateral_msd_nm2"] = msd
+    if species:
+        from chem_compute_md.double_layer import observables
+
+        if stride != 1:
+            raise ValueError("species residence requires stride=1")
+        result.update(
+            observables(
+                species,
+                x,
+                box,
+                t,
+                z,
+                edges,
+                area,
+                normal,
+                carbon,
+                nitrogen,
+                block_frames,
+                sampling_diagnostics,
+                indices,
+                _vectors,
+                _profile,
+            )
+        )
     if orientation:
         a, b = zip(*(indices(pair) for pair in orientation), strict=True)
         v = _vectors(x[:, b] - x[:, a], box)
@@ -366,13 +392,17 @@ def analyze_frames(
         result["orientation_block_sem"] = [float(v) if np.isfinite(v) else None for v in sem]
         if np.allclose(normal, [0, 0, 1]):
             result["orientation_cos_z"] = result["orientation_cos_normal"]
+    if layer_geometry not in ("lateral", "slab") or (
+        layer_geometry == "slab" and layer_rdf_edges_nm is None
+    ):
+        raise ValueError("supply layer_rdf_edges_nm and lateral or slab geometry")
     if layer_rdf_edges_nm is not None:
         from chem_compute_md.layer_pairs import layers
 
         limit = (area / np.linalg.norm(box[:, :2], axis=2).max(axis=1)).min() / 2
         r = _bins(layer_rdf_edges_nm, limit)
         result["layer_CN"] = layers(
-            x, box, z, edges, area, normal, carbon, nitrogen, r, block_frames
+            x, box, z, edges, area, normal, carbon, nitrogen, r, block_frames, layer_geometry
         )
     if rdf_edges_nm is not None:
         r = _bins(rdf_edges_nm, 0.5 / np.linalg.norm(np.linalg.inv(box), axis=1).max())
@@ -540,7 +570,12 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         if any(type(s) is not int or s <= 0 for s in seeds) or len(set(seeds)) != len(groups):
             raise ValueError("declare distinct positive seeds for independent replicas")
         files = [Path(p).resolve() for g in groups for p in g["paths"]]
-        if len(set(files)) != len(files):
+        identities = {
+            (s.st_dev, s.st_ino) for path in files if path.is_file() for s in (path.stat(),)
+        }
+        if len(set(files)) != len(files) or len(identities) != sum(
+            path.is_file() for path in files
+        ):
             raise ValueError("trajectory reused between replicas")
         states = options.pop("resume_state", {}) or {}
         runs = []
@@ -563,7 +598,11 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             else:
                 runs.append(run)
         if failures:
+            partial_state = {
+                str(run["seed"]): run.pop("resume_state") for run in runs if "resume_state" in run
+            }
             return dict(
+                **({"resume_state": partial_state} if partial_state else {}),
                 status="partial" if runs else "failed",
                 replicas=runs,
                 failed_replicas=failures,
@@ -585,11 +624,17 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         extra = {}
         from chem_compute_md.layer_pairs import combine as combine_values
 
-        if "layer_CN" in runs[0]:
-            extra["layer_CN"] = {
-                key: combine_values([run["layer_CN"][key] for run in runs])
-                for key in ("rdf", "coordination")
-            }
+        if "species" in runs[0]:
+            from chem_compute_md.double_layer import ensemble as combine_species
+
+            extra.update(combine_species(runs))
+
+        for field in ("layer_CN", "CN"):
+            if field in runs[0]:
+                extra[field] = {
+                    key: combine_values([run[field][key] for run in runs])
+                    for key in ("rdf", "coordination")
+                }
         if "orientation_cos_normal" in runs[0]:
             extra["orientation_cos_normal"] = combine_values(
                 [run["orientation_cos_normal"] for run in runs]

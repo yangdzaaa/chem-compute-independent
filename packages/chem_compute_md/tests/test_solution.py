@@ -20,10 +20,11 @@ def check(**extras):
 
 
 @pytest.mark.skipif(not shutil.which("packmol"), reason="Packmol unavailable")
-def test_native_packmol(tmp_path, monkeypatch):
+@pytest.mark.parametrize("seed", [34, 57])
+def test_native_packmol(tmp_path, monkeypatch, seed):
     spec = dict(
         box_nm=[2, 2, 2],
-        seed=34,
+        seed=seed,
         tolerance_angstrom=2,
         components=[dict(name="AR", count=3, charge_e=0)],
     )
@@ -61,16 +62,16 @@ def test_native_packmol(tmp_path, monkeypatch):
         nonbondedMethod=app.CutoffPeriodic, nonbondedCutoff=0.8 * unit.nanometer
     )
     barostat = mm.MonteCarloBarostat(1, 300, 0)
-    barostat.setRandomNumberSeed(34)
+    barostat.setRandomNumberSeed(seed)
     system.addForce(barostat)
     integrator = mm.LangevinMiddleIntegrator(300, 1, 0.001)
-    integrator.setRandomNumberSeed(34)
+    integrator.setRandomNumberSeed(seed)
     sim = app.Simulation(
         top.topology, system, integrator, mm.Platform.getPlatformByName("Reference")
     )
     sim.context.setPositions(gro.positions)
     sim.minimizeEnergy(maxIterations=100)
-    sim.context.setVelocitiesToTemperature(300, 34)
+    sim.context.setVelocitiesToTemperature(300, seed)
     sim.step(10)
     barostat.setFrequency(2)
     sim.context.reinitialize(preserveState=True)
@@ -79,16 +80,25 @@ def test_native_packmol(tmp_path, monkeypatch):
     barostat.setFrequency(0)
     sim.context.reinitialize(preserveState=True)
     sim.saveCheckpoint("production.chk")
+    original = sim.context.getState(positions=True).getPositions(asNumpy=True)
     sim.step(2)
     sim.loadCheckpoint("production.chk")
+    assert np.array_equal(original, sim.context.getState(positions=True).getPositions(asNumpy=True))
+    assert sim.context.getTime().value_in_unit(unit.picosecond) == pytest.approx(0.020)
     assert sim.currentStep == 20
     xyz = []
     times = []
     cells = []
     sim.reporters.append(app.DCDReporter("production.dcd", 2, enforcePeriodicBox=True))
+    temperature, pressure, energy = [], [], []
     for _ in range(6):
         sim.step(2)
         state = sim.context.getState(positions=True, energy=True)
+        temperature.append(
+            float(2 * state.getKineticEnergy() / (6 * unit.MOLAR_GAS_CONSTANT_R * unit.kelvin))
+        )
+        pressure.append(barostat.computeCurrentPressure(sim.context).value_in_unit(unit.bar))
+        energy.append(state.getPotentialEnergy().value_in_unit(unit.kilojoule_per_mole))
         assert np.isfinite(state.getPotentialEnergy().value_in_unit(unit.kilojoule_per_mole))
         xyz.append(state.getPositions(asNumpy=True).value_in_unit(unit.nanometer))
         times.append(state.getTime().value_in_unit(unit.picosecond))
@@ -111,12 +121,23 @@ def test_native_packmol(tmp_path, monkeypatch):
     )
     assert stats["frames"] == 6 and stats["lag_ps"][-1] == pytest.approx(0.01)
     sim.reporters.clear()
+    traces = dict(
+        time_ps=times,
+        temperature_k=temperature,
+        pressure_bar=pressure,
+        potential_kj_mol=energy,
+        temperature_limits=[0, 5000, 5000],
+        pressure_limits=[-1e6, 1e6, 1e6],
+        potential_limits=[-1e6, 1e6, 1e6],
+    )
     native = analyze_segments(
         ["production.dcd"],
         "input.gro",
         0,
         1,
-        native=dict(engine="openmm", dt=0.001, step_interval=2, first_step=22),
+        native=dict(engine="openmm", dt=0.001, step_interval=2, first_step=22, check_header=True),
+        expected_last_step=32,
+        thermo=traces,
         surface=[0],
         carbon=[1],
         nitrogen=[2],
@@ -125,6 +146,40 @@ def test_native_packmol(tmp_path, monkeypatch):
         max_lag_frames=2,
     )
     assert native["time_ps"] == pytest.approx(stats["time_ps"])
+    assert native["equilibration"]["potential_kj_mol"]["mean"] == pytest.approx(np.mean(energy))
+    assert not native["equilibration"]["sufficient_samples"]
+    truncated = tmp_path / "truncated.dcd"
+    truncated.write_bytes((tmp_path / "production.dcd").read_bytes()[:-8])
+    with pytest.raises((ValueError, OSError), match=r"step|DCD|frame"):
+        analyze_segments(
+            [str(truncated)],
+            "input.gro",
+            0,
+            1,
+            expected_last_step=32,
+            native=dict(engine="openmm", dt=0.001, step_interval=2, first_step=22),
+            surface=[0],
+            carbon=[1],
+            nitrogen=[2],
+            edges_nm=[-0.9, 0, 0.9],
+            block_frames=2,
+        )
+    assert result["openmm"]["system_sha256"] == check(openmm_check=True)["openmm"]["system_sha256"]
+    with pytest.raises(ValueError, match="DCD"):
+        analyze_segments(
+            ["production.dcd"],
+            "input.gro",
+            0,
+            1,
+            native=dict(
+                engine="openmm", dt=0.01, step_interval=2, first_step=22, check_header=True
+            ),
+            surface=[0],
+            carbon=[1],
+            nitrogen=[2],
+            edges_nm=[-0.9, 0, 0.9],
+            block_frames=2,
+        )
     assert native["mobile_msd_nm2"] == pytest.approx(stats["mobile_msd_nm2"], abs=1e-7)
 
 
@@ -142,6 +197,39 @@ def test_target_and_ionic_strength():
     assert plan["ionic_strength_mol_L"] == pytest.approx(2 / (27 * 0.602214076))
     assert plan["counts"] == {"NA": 2, "CL": 2}
     spec["components"][1]["target_mol_L"] = 0.001
+    assert check(packmol=spec)["status"] == "BLOCK"
+
+
+@pytest.mark.skipif(not shutil.which("packmol"), reason="Packmol unavailable")
+def test_electrode_layers(tmp_path):
+    spec = dict(
+        box_nm=[2, 2, 4],
+        seed=71,
+        tolerance_angstrom=2,
+        components=[
+            dict(name="AU", count=1, charge_e=0, fixed=True),
+            dict(name="NA", target_mol_L=0.4, charge_e=1, z_nm=[0.4, 1.4]),
+            dict(name="CL", target_mol_L=0.4, charge_e=-1, z_nm=[2.6, 3.6]),
+        ],
+    )
+    plan = check(packmol=spec)["packing"]
+    assert plan["counts"] == {"AU": 1, "NA": 1, "CL": 1}
+    assert plan["region_mol_L"]["NA"] == pytest.approx(1 / 4 / 0.602214076)
+    for name in plan["counts"]:
+        (tmp_path / f"{name}.pdb").write_text(
+            f"HETATM    1 {name}   ION A   1      10.000  10.000  20.000  1.00  0.00          {name}\nEND\n"
+        )
+    deck = tmp_path / "packmol.inp"
+    deck.write_text(plan["input"])
+    with deck.open() as source:
+        subprocess.run(["packmol"], stdin=source, cwd=tmp_path, timeout=15, check=True)
+    z = [
+        float(line[46:54]) / 10
+        for line in (tmp_path / "packed.pdb").read_text().splitlines()
+        if line.startswith(("ATOM", "HETATM"))
+    ]
+    assert z[0] == 2 and 0.4 <= z[1] <= 1.4 and 2.6 <= z[2] <= 3.6
+    spec["components"][1]["z_nm"] = [1, 1.05]
     assert check(packmol=spec)["status"] == "BLOCK"
 
 
@@ -189,5 +277,11 @@ def test_forcefield(tmp_path, monkeypatch):
     result = check(openmm_check=True)
     assert result["openmm"]["particles"] == 2
     assert result["openmm"]["net_charge_e"] == 0
+    gro = tmp_path / "input.gro"
+    gro.write_text(gro.read_text().replace(" 2 2 2", " 2 2 2 0 0 .9 0 0 0"))
+    assert check(openmm_check=True, cutoff_nm=0.95)["status"] == "BLOCK"
+    resolved = check(openmm_check=True, cutoff_nm=0.8)["openmm"]
+    assert resolved["atom_blocks"][0]["force_field_types"] == ["AR"]
+    assert resolved["volume_nm3"] == pytest.approx(8)
     top.write_text(top.read_text().replace("ARG 2", "ARG 1"))
     assert check(openmm_check=True)["status"] == "BLOCK"

@@ -180,6 +180,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     import json
 
     chunk = options.pop("chunk_frames", 256)
+    rebuild_changed = options.pop("rebuild_changed", False)
     from chem_compute_md.online import observe, report
 
     vectors = options.pop("_vectors")
@@ -218,6 +219,17 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
             rebuilt = True
     done = len(state.get("files", []))
     growing = options.get("growing", False)
+    changed = False
+    if (
+        rebuild_changed
+        and done
+        and not growing
+        and state.get("config") == config
+        and files[:done] != state["files"]
+    ):
+        state = {}
+        done = 0
+        changed = True
     if (
         growing
         and done
@@ -270,7 +282,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         if not len(t[take]):
             continue
         cell = box[take].astype(float)
-        coords = xyz[take][:, ids].astype(float)
+        coords = xyz[take][:, ids].astype(float, copy=False)
         if (
             not np.isfinite(coords).all()
             or not np.isfinite(cell).all()
@@ -278,9 +290,17 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         ):
             raise ValueError("invalid trajectory or cell")
         z, e, area, *_ = project(coords, cell, list(range(len(surface))), edges)
-        observe(
-            stats, options, xyz[take].astype(float), cell, edges, project, vectors, validate_bins
-        )
+        if options.get("orientation") or "rdf_edges_nm" in options:
+            observe(
+                stats,
+                options,
+                xyz[take].astype(float, copy=False),
+                cell,
+                edges,
+                project,
+                vectors,
+                validate_bins,
+            )
         # Sum inverse-area weights, not raw counts, for fluctuating cells.
         mobile = z[:, len(surface) :]
         bins = np.searchsorted(e, mobile, side="right") - 1
@@ -328,6 +348,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     ).hexdigest()
     result = dict(
         rebuilt_corrupt_state=rebuilt,
+        rebuilt_changed_segments=changed,
         frames=selected,
         new_frames=selected - initial,
         blocks=count,

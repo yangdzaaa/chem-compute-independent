@@ -47,12 +47,24 @@ def equilibrium(spec, time):
         raise ValueError(
             "thermodynamic time grid must match all retained raw frames (minimum four)"
         )
-    result = {"within_limits": True}
+    from chem_compute_md.sampling_diagnostics import MIN_ROWS
+
+    result = {
+        "within_limits": True,
+        "sufficient_samples": len(time) >= MIN_ROWS,
+        "sampling_scope": "Minimum raw count only, no stationarity or independence test",
+    }
     half = len(time) // 2
     for key, limits in (
         ("temperature_k", "temperature_limits"),
         ("pressure_bar", "pressure_limits"),
+        ("potential_kj_mol", "potential_limits"),
     ):
+        if key == "potential_kj_mol":
+            if key not in spec and limits not in spec:
+                continue
+            if key not in spec or limits not in spec:
+                raise ValueError("potential_kj_mol and potential_limits required together")
         v = np.asarray(spec[key], float)
         lo, hi, tol = spec[limits]
         if (

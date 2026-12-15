@@ -112,7 +112,14 @@ def stage_plan(options, coordinate, topology):
         or len(set(seeds)) != len(seeds)
     ):
         raise ValueError("require 1-64 distinct positive int32 seeds")
-    if resume is not None and resume not in STAGES[1:]:
+    if isinstance(resume, dict):
+        if (
+            not resume
+            or set(resume) - set(map(str, seeds))
+            or any(v not in STAGES[1:] for v in resume.values())
+        ):
+            raise ValueError("resume maps declared seed strings to dynamics stages")
+    elif resume is not None and resume not in STAGES[1:]:
         raise ValueError("resume requires a dynamics stage")
     for filename, suffix in [(coordinate, ".gro"), (topology, ".top")]:
         if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", filename) or not filename.endswith(
@@ -122,18 +129,21 @@ def stage_plan(options, coordinate, topology):
     settings = {name: _settings(name, mdp[name]) for name in STAGES}
     replicas = []
     for seed in seeds:
+        restart = resume.get(str(seed)) if isinstance(resume, dict) else resume
         prefix = f"r{seed}_"
         lines = ["#!/usr/bin/env bash", "set -euo pipefail", f"test -s {topology}"]
         previous = coordinate
         for i, name in enumerate(STAGES):
             base = prefix + name
-            if resume and i < STAGES.index(resume):
-                continue
             run = f"gmx mdrun -s {base}.tpr -deffnm {base}"
             source = mdp[name].rstrip() + "\n"
             if name == "nvt":
                 source += f"gen-seed = {seed}\n"
-            if name == resume:
+            if restart and i < STAGES.index(restart):
+                lines.append(f"printf '%s' {shlex.quote(source)} | cmp - {base}.mdp")
+                lines.append(f"sha256sum -c {base}.sha256")
+                continue
+            if name == restart:
                 lines.extend([f"test -s {base}.{ext}" for ext in ("cpt", "tpr", "log")])
                 lines.append(f"sha256sum -c {base}.sha256")
                 lines.append(
@@ -152,7 +162,7 @@ def stage_plan(options, coordinate, topology):
                         f"if compgen -G '{base}.*' >/dev/null; then echo '{base}: output exists' >&2; exit 66; fi",
                         f"printf '%s' {shlex.quote(source)} > {base}.mdp",
                         f"gmx grompp -f {base}.mdp -c {gro} -r {gro} -p {topology}{state} -po {base}.processed.mdp -pp {base}.processed.top -o {base}.tpr",
-                        f"sha256sum {base}.tpr {base}.mdp {topology} > {base}.sha256",
+                        f"sha256sum {base}.tpr {base}.mdp {topology} {gro} {base}.processed.top > {base}.sha256",
                     ]
                 )
             lines.extend(
@@ -180,16 +190,23 @@ def stage_plan(options, coordinate, topology):
             else:
                 lines.append(f"test -s {base}.cpt")
                 target = int(settings[name].get("init-step", 0)) + int(settings[name]["nsteps"])
+                end_time = float(settings[name].get("tinit", 0)) + target * float(
+                    settings[name]["dt"]
+                )
+                if not math.isfinite(end_time):
+                    raise ValueError("invalid stage final time")
                 lines.append(
-                    f"awk -v target={target} "
-                    """'$1=="Step" && $2=="Time" {getline; last=$1} END {exit !(last ~ /^[0-9]+$/ && last+0==target)}' """
+                    f"awk -v target={target} -v end_ps={end_time} "
+                    r"""'$1=="Step" && $2=="Time" {getline; last=$1; ps=$2} END {exit !(last ~ /^[0-9]+$/ && last+0==target && ps ~ /^[-+]?[0-9]+([.][0-9]*)?([Ee][+-]?[0-9]+)?$/ && (ps-end_ps)^2<=1e-10)}' """
                     + base
                     + ".log || { echo INCOMPLETE_STAGE >&2; exit 69; }"
                 )
                 lines.extend(_checks(base, checks.get(name, {})))
             lines.append(f"echo {name}:checks_passed >> {prefix}stages.log")
             previous = base
-        lines.append(f"test -s {previous}.xtc || test -s {previous}.trr")
+        compressed = int(settings["production"].get("nstxout-compressed", "0"))
+        ext = "xtc" if 0 < compressed <= int(settings["production"]["nsteps"]) else "trr"
+        lines.append(f"test -s {previous}.{ext}")
         replicas.append(dict(seed=seed, bash="\n".join(lines) + "\n", production_prefix=previous))
     production = settings["production"]
     interval = int(production.get("nstxout-compressed", "0"))

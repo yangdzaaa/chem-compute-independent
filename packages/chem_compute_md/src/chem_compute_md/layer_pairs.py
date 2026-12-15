@@ -14,15 +14,26 @@ def combine(values):
     )
 
 
-def layers(x, box, z, edges, area, normal, carbon, nitrogen, r, block):
+def _volume(r, heights, lo, hi):
+    # Cross section at signed distance u has area pi*(r²-u²).
+    total = np.zeros_like(r)
+    for height in heights:
+        a = np.minimum(r, height - lo)
+        b = np.minimum(r, hi - height)
+        total += np.pi * (r * r * (a + b) - (a**3 + b**3) / 3)
+    return np.diff(total)
+
+
+def layers(x, box, z, edges, area, normal, carbon, nitrogen, r, block, geometry):
     from ase.geometry import find_mic
 
     shape = (len(x) // block, len(edges) - 1, len(r) - 1)
     if r[0] != 0 or np.prod(shape) > 2_000_000 or len(x) * len(carbon) * len(nitrogen) > 50_000_000:
         raise ValueError("layer RDF requires zero start, <=2M block bins and <=50M frame pairs")
     hist = np.zeros(shape)
-    ideal = np.zeros((*shape[:2], 1))
-    exposure = np.zeros_like(ideal)
+    ideal = np.zeros(shape)
+    exposure = np.zeros((*shape[:2], 1))
+    slab = geometry == "slab"
     for i, cell in enumerate(box):
         k = i // block
         direction = normal[i]
@@ -38,20 +49,33 @@ def layers(x, box, z, edges, area, normal, carbon, nitrogen, r, block):
             c = pos[carbon][bins[carbon] == j]
             n = pos[nitrogen][bins[nitrogen] == j]
             exposure[k, j] += len(c)
-            ideal[k, j] += len(c) * len(n) / area[i]
             if len(c) and len(n):
+                if slab:
+                    cz = z[i, carbon][bins[carbon] == j]
+                    nz = z[i, nitrogen][bins[nitrogen] == j]
+                    lo, hi = edges[j : j + 2]
+                    ideal[k, j] += _volume(r, cz, lo, hi) * len(n) / (area[i] * (hi - lo))
+                else:
+                    ideal[k, j] += len(c) * len(n) * np.pi * np.diff(r**2) / area[i]
                 for start in range(0, len(c) * len(n), 16384):
                     idx = np.arange(start, min(start + 16384, len(c) * len(n)))
                     d = c[idx // len(n)] - n[idx % len(n)]
                     radius = find_mic(d, plane, pbc=[True, True, False])[1]
+                    if slab:
+                        radius = np.hypot(radius, cz[idx // len(n)] - nz[idx % len(n)])
                     hist[k, j] += np.histogram(radius, r)[0]
     result = dict(
         edges_nm=r.tolist(),
+        geometry=geometry,
         pairs=hist.sum(0).astype(int).tolist(),
         normalization="All same-layer C-N pairs, including intramolecular. Annulus area times sum(C*N/area). Cumulative coordination per observed C. Missing support in any block leaves SEM undefined.",
     )
+    if slab:
+        result["normalization"] = (
+            "Same-layer 3D distances with in-plane PBC only. Shell volume clipped at both layer faces per C times instantaneous uniform N density in that layer. Includes intramolecular pairs."
+        )
     for key, num, den in (
-        ("rdf", hist, ideal * np.pi * np.diff(r**2)),
+        ("rdf", hist, ideal),
         ("coordination", hist.cumsum(-1), exposure),
     ):
         with np.errstate(invalid="ignore"):

@@ -31,21 +31,23 @@ def tools() -> list[ToolSpec]:
     refs={k:{"type":"string"} for k in ("topology_ref","force_field_ref","method_profile_ref","sampling_ref")}
     samples={**edges,"minItems":1}
     limits={**edges,"minItems":3,"maxItems":3,"description":"Mean minimum, mean maximum, max absolute half-window drift"}
-    thermo=object_schema({"time_ps":edges,"temperature_k":edges,"pressure_bar":edges,"temperature_limits":limits,"pressure_limits":limits},required=["time_ps","temperature_k","pressure_bar","temperature_limits","pressure_limits"])
+    thermo=object_schema({"time_ps":edges,"temperature_k":edges,"pressure_bar":edges,"potential_kj_mol":edges,"potential_limits":limits,"temperature_limits":limits,"pressure_limits":limits},required=["time_ps","temperature_k","pressure_bar","temperature_limits","pressure_limits"])
     return [
         ToolSpec(
             name="md_analysis_bias",
-            description="1D nonperiodic PMF from equilibrated samples. Supply ordered harmonic umbrella windows (k in kJ/mol/CV²) for binned WHAM or Metadynamics with rbias=V-c(t) in kJ/mol. Use consistent CV units.",
+            description="1D PMF from equilibrated samples. Supply ordered harmonic umbrella windows (k in kJ/mol/CV²) for binned WHAM or Metadynamics with rbias=V-c(t) in kJ/mol. Use consistent CV units.",
             input_schema=object_schema({
                 **refs,"edges":edges,"temperature_k":{"type":"number","exclusiveMinimum":0},
+                "period":{"type":"number","exclusiveMinimum":0,"description":"Wrap samples into one full period. Use shortest harmonic distances and check overlap across seam."},
+                "cv_unit":{"type":"string","minLength":1},
                 "topology":{"type":"string"},"distance_pair":{**indices,"minItems":2,"maxItems":2},
                 "time_range_ps":{**edges,"maxItems":2,"description":"Inclusive analysis interval after equilibration."},
                 "min_overlap":{"type":"number","minimum":0,"maximum":1},
-                "trajectory_windows":{"type":"array","minItems":2,"maxItems":128,"description":"One XTC/TRR path per harmonic center (nm), k in kJ/mol/nm². Supply common topology, zero-based distance_pair and time_range_ps.","items":object_schema({"path":{"type":"string"},"center":{"type":"number"},"k":{"type":"number"}},required=["path","center","k"])},
-                "colvar":object_schema({"path":{"type":"string"},"cv":{"type":"string"},"cv_unit":{"type":"string"},"bias":{"type":"string","description":"PLUMED rbias column"},"energy_unit":{"enum":["kJ/mol","kcal/mol"]},"time_unit":{"enum":["fs","ps","ns"]}},required=["path","cv","cv_unit","bias","energy_unit","time_unit"]),
+                "trajectory_windows":{"type":"array","minItems":2,"maxItems":128,"description":"One XTC/TRR path per harmonic center (nm), k in kJ/mol/nm². Supply common topology, zero-based distance_pair and time_range_ps.","items":object_schema({"path":{"type":"string"},"temperature_k":{"type":"number","exclusiveMinimum":0},"cv_unit":{"type":"string"},"center":{"type":"number"},"k":{"type":"number"}},required=["path","center","k"])},
+                "colvar":object_schema({"path":{"type":"string"},"continuations":{"type":"array","maxItems":31,"items":{"type":"string"},"description":"Ordered restart files with matching time, CV and rbias over any overlap."},"cv":{"type":"string"},"cv_unit":{"type":"string"},"bias":{"type":"string","description":"PLUMED rbias column"},"energy_unit":{"enum":["kJ/mol","kcal/mol"]},"time_unit":{"enum":["fs","ps","ns"]}},required=["path","cv","cv_unit","bias","energy_unit","time_unit"]),
                 "blocks":{"type":"integer","minimum":2,"maximum":32,"description":"Equal contiguous blocks per series. SEM assumes independent blocks."},
                 "reference_bin":{"type":"integer","minimum":0,"description":"Required with blocks. Estimate SEM of each PMF difference to this zero-based bin."},
-                "windows":{"type":"array","items":object_schema({"center":{"type":"number"},"k":{"type":"number"},"samples":samples},required=["center","k","samples"])},
+                "windows":{"type":"array","items":object_schema({"temperature_k":{"type":"number","exclusiveMinimum":0},"cv_unit":{"type":"string"},"center":{"type":"number"},"k":{"type":"number"},"samples":samples},required=["center","k","samples"])},
                 "metadynamics":object_schema({"samples":samples,"rbias_kj_mol":samples},required=["samples","rbias_kj_mol"]),
             },required=["edges","temperature_k"]),
             handler=md_analysis_bias,
@@ -65,7 +67,7 @@ def tools() -> list[ToolSpec]:
                     "discard_ps": {"type": "number"},
                     "stride": {"type": "integer", "minimum": 1},
                     "isolate_failures":{"type":"boolean","description":"Retain valid per-seed results after input errors. Incomplete ensembles have no aggregate."},
-                    "native":object_schema({"engine":{"enum":["openmm","lammps_real","lammps_metal"]},"dt":{"type":"number","exclusiveMinimum":0,"description":"Integrator timestep in ps for OpenMM DCD or LAMMPS metal, fs for LAMMPS real."},"type_symbols":{"type":"array","items":{"type":"string"},"description":"LAMMPS elements in type order starting with type 1."},"step_interval":{"type":"integer","minimum":1},"first_step":{"type":"integer"}},required=["engine","dt","step_interval","first_step"]),
+                    "native":object_schema({"check_header":{"type":"boolean","description":"Check DCD header frame spacing against dt times step_interval."},"engine":{"enum":["openmm","lammps_real","lammps_metal"]},"dt":{"type":"number","exclusiveMinimum":0,"description":"Integrator timestep in ps for OpenMM DCD or LAMMPS metal, fs for LAMMPS real."},"type_symbols":{"type":"array","items":{"type":"string"},"description":"LAMMPS elements in type order starting with type 1."},"step_interval":{"type":"integer","minimum":1},"first_step":{"type":"integer"}},required=["engine","dt","step_interval","first_step"]),
                     "sampling_diagnostics":{"type":"boolean","description":"Full mode only. Estimate per-bin autocorrelation, effective samples, correlated SEM and block-size sensitivity."},
                     "aimd":object_schema({"frame_interval_fs":{"type":"number","exclusiveMinimum":0,"description":"One ASE periodic extxyz or XDATCAR per replica, embedded topology, Angstrom. Declare physical frame spacing."},"step_interval":{"type":"integer","minimum":1},"first_step":{"type":"integer"},"first_time_ps":{"type":"number"}},required=["frame_interval_fs","first_step","step_interval"]),
                     "growing":{"type":"boolean","description":"For density, append ordered XTC/TRR segments per replica. Only the last may grow. Its consumed prefix is verified by SHA-256. Omit missing state to rebuild."},
@@ -79,9 +81,12 @@ def tools() -> list[ToolSpec]:
                     "block_frames": {"type": "integer", "minimum": 1},
                     "surface": indices,
                     "carbon": indices,
+                    "species":{"type":"array","minItems":1,"description":"Full, stride 1. One site per ion or molecule. Optional paired tips give oxygen to H midpoint direction. Also report simultaneous C and N presence per layer.","items":object_schema({"name":{"type":"string"},"sites":indices,"tips":{"type":"array","items":{**indices,"minItems":2,"maxItems":2}}},required=["name","sites"])},
                     "nitrogen": indices,
                     "alignment": indices,
                     "extract": indices,
+                    "rebuild_changed":{"type":"boolean","description":"Recompute changed closed density replicas. Requires unchanged analysis settings."},
+                    "response_detail":{"enum":["auto","compact","full"],"description":"Auto compacts full runs over 1024 frames unless snapshots were requested. For bridge replay request full."},
                     "molecules":{"type":"array","description":"Disjoint connected bond graphs or atom_index for monatomic ions. Provide masses in ascending atom index order for whole-molecule COM trajectories.","items":object_schema({"atom_index":{"type":"integer","minimum":0},"bonds":{"type":"array","minItems":1,"items":{**indices,"minItems":2,"maxItems":2}},"masses_da":{"type":"array","items":{"type":"number","exclusiveMinimum":0}}},required=["masses_da"])},
                     "orientation": {
                         "type": "array",
@@ -89,6 +94,7 @@ def tools() -> list[ToolSpec]:
                     },
                     "edges_nm": edges,
                     "rdf_edges_nm": edges,
+                    "layer_geometry":{"enum":["lateral","slab"],"description":"Default lateral. Slab uses 3D distances and clips shells at both layer boundaries."},
                     "sampling_tick_ps": {"type":"number","exclusiveMinimum":0,"description":"Optional irregular time grid tick. Requires max_interval_ps and stride 1. H-bond lag counts then refer to ticks. Frame summaries remain observation-weighted."},
                     "max_interval_ps": {"type":"number","exclusiveMinimum":0,"description":"Maximum admissible time gap on the declared tick grid."},
                     "layer_rdf_edges_nm": {**edges, "description":"Full detail only. Same-layer lateral C-N annuli from zero, nm. Includes intramolecular pairs."},
@@ -225,7 +231,34 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
         return md_analysis_blocked_payload(readiness)
     from chem_compute_md.interface import analyze_segments
 
-    result = analyze_segments(**{k: v for k, v in arguments.items() if not k.endswith("_ref")})
+    options={k: v for k, v in arguments.items() if not k.endswith("_ref")}
+    response=options.pop("response_detail","auto")
+    result = analyze_segments(**options)
+    for run in result.get("replicas",[result]):
+        if "time_ps" not in run or response=="full" or (
+            response=="auto" and (run["frames"]<=1024 or run.get("snapshots"))
+        ):
+            continue
+        run["response_detail"]="compact"
+        run["time_range_ps"]=[run["time_ps"][0],run["time_ps"][-1]]
+        for key in ("time_ps","area_nm2","normals","height_nm","bin_volumes_nm3","lag_ps",
+                    "mobile_msd_nm2","lab_msd_nm2","nonaffine_msd_nm2"):
+            run.pop(key,None)
+        for label in ("C","N"):
+            for key in ("continuous_survival","block_means_mol_L"):
+                run[label].pop(key,None)
+        for molecule in run.get("molecules",[]):
+            for key in ("com_nm","lab_msd_nm2","nonaffine_msd_nm2"):
+                molecule.pop(key,None)
+        for species in run.get("species",[]):
+            for key in ("continuous_survival","block_means_mol_L"):
+                species["profile"].pop(key,None)
+        for section,keys in (("aligned",["rmsd_nm"]),("shell",["coordination","joint_counts"]),
+                             ("hydrogen_network",["edges_per_frame","largest_component"])):
+            for key in keys:
+                run.get(section,{}).pop(key,None)
+        if not options.get("extract"):
+            run.pop("snapshots",None)
     return md_boundary_payload({"status": "ok", "readiness": readiness, **result})
 
 

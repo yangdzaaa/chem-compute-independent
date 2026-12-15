@@ -21,5 +21,12 @@ def test_lateral_images_and_area():
     assert result["rdf"][0][0] == pytest.approx(4 / ((2 / 4 + 2 / 6) * np.pi * 0.04))
     assert result["rdf_block_sem"][0][0] == pytest.approx(1 / (np.pi * 0.04))
     assert result["rdf"][1] == [None, None]
+    thin = analyze_frames(**args, layer_rdf_edges_nm=[0, 0.2, 0.5], layer_geometry="slab")[
+        "layer_CN"
+    ]
+    ball = 4 * np.pi * 0.2**3 / 3
+    cap = np.pi * 0.1**2 * (0.2 - 0.1 / 3)
+    assert thin["rdf"][0][0] == pytest.approx(4 * 0.3 / ((2 / 4 + 2 / 6) * (ball - cap)))
+    assert thin["coordination"][0] == [1, 1]
     with pytest.raises(ValueError):
         analyze_frames(**args, layer_rdf_edges_nm=[0, 1.2])

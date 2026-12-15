@@ -108,6 +108,10 @@ def test_router(tmp_path):
                     stride=1,
                     extract=list(range(5)),
                     layer_rdf_edges_nm=[0, 0.35, 0.5],
+                    layer_geometry="slab",
+                    species=[dict(name="tracer", sites=[1])],
+                    rdf_edges_nm=[0, 0.35, 0.5],
+                    alignment=[0, 1, 2],
                     orientation=[[1, 2]],
                     shell=dict(center=0, radius_nm=0.65),
                     thermo=thermo,
@@ -115,6 +119,10 @@ def test_router(tmp_path):
                 )
             )
             assert layered["layer_CN"]["coordination"]["mean"] == [[1, 1]]
+            assert layered["joint_exposure"]["mean"] == [1]
+            assert layered["species"][0]["mol_L"]["mean"] == layered["ensemble"]["C"]["mol_L"]
+            assert layered["CN"]["coordination"]["mean"] == [1, 1]
+            assert len(layered["replicas"][0]["aligned"]["rmsf_nm"]) == 3
             assert layered["orientation_cos_normal"]["replica_sem"] == [0]
             ticks = await stream(request | dict(stride=1, sampling_tick_ps=0.5, max_interval_ps=1))
             assert ticks["replicas"][0]["hydrogen_bonds"][0]["dynamics"]["occupied_origins"] == [
@@ -135,6 +143,10 @@ def test_router(tmp_path):
             )
             assert partial["failed_replicas"][0]["seed"] == 34 and "ensemble" not in partial
             initial = await stream(density | {"paths": paths[:1]})
+            compact = await stream(request | dict(response_detail="compact"))
+            assert compact["ensemble"] == response.structuredContent["result"]["ensemble"]
+            assert "time_ps" not in compact["replicas"][0]
+            assert compact["replicas"][0]["snapshots"][2]["step"] == 500
             resumed = await stream(
                 density | {"resume_state": initial["resume_state"], "expected_last_step": 500}
             )
@@ -175,7 +187,9 @@ def test_router(tmp_path):
                 else:
                     assert wham.structuredContent["result"]["probability_mass"] == [1.0, 0.0]
             colvar = tmp_path / "COLVAR"
-            colvar.write_text("#! FIELDS time d metad.rbias\n0 .5 1\n1 1.5 3\n2 .5 1\n3 1.5 3\n")
+            colvar.write_text("#! FIELDS time d metad.rbias\n0 .5 1\n1 1.5 3\n")
+            restart = tmp_path / "restart"
+            restart.write_text("#! FIELDS time d metad.rbias\n1 1.5 3\n2 2.5 1\n3 1.5 3\n")
             bias = await session.call_tool(
                 "chem_compute_call_tool",
                 dict(
@@ -185,9 +199,11 @@ def test_router(tmp_path):
                         edges=[0, 1, 2],
                         blocks=2,
                         reference_bin=0,
+                        period=2,
                         temperature_k=300,
                         colvar=dict(
                             path=str(colvar),
+                            continuations=[str(restart)],
                             cv="d",
                             cv_unit="nm",
                             time_unit="ps",
@@ -198,6 +214,7 @@ def test_router(tmp_path):
                 ),
             )
             assert bias.structuredContent["result"]["pmf_kj_mol"] == pytest.approx([2, 0])
+            assert bias.structuredContent["result"]["source"]["duplicates_removed"] == 1
             assert bias.structuredContent["result"]["relative_ci95_kj_mol"][1] == pytest.approx(
                 [-2, -2]
             )
