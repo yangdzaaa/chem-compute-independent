@@ -125,6 +125,22 @@ def dos_schema():
 def analysis_schema():
     sample = source_schema()
     sample["properties"].update(
+        kind={
+            "type": "string",
+            "enum": ["bands", "optics", "gw", "wannier_eig"],
+            "description": "Default bands. XML for bands/optics, OUTCAR for GW and .eig for Wannier.",
+        },
+        response={
+            "type": "string",
+            "description": "Exact dielectricfunction comment for multiple spectra.",
+        },
+        polarization={
+            "type": "array",
+            "items": {"type": "number"},
+            "minItems": 3,
+            "maxItems": 3,
+            "description": "Required Cartesian direction for optics.",
+        },
         kpath={
             "type": "string",
             "description": "Optional reciprocal line-mode KPOINTS text to verify against XML.",

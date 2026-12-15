@@ -40,6 +40,51 @@ def test_followup_preserves_spin_and_path():
     assert preview(run, dict(target="dos", mesh=[4, 4, 1], nedos=500))["inputs"] is None
 
 
+def test_spectroscopy_batch(tmp_path):
+    import hashlib
+
+    module = load_mcp_module("servers.electronic_post")
+    samples = []
+
+    def add(name, kind, content, **extra):
+        path = tmp_path / name
+        path.write_text(content)
+        samples.append(
+            dict(
+                id=name,
+                path=name,
+                kind=kind,
+                source_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+                **extra,
+            )
+        )
+
+    rows = "<array><set><r>0 1 1 1 0 0 0</r><r>2 3 1 1 0 0 0</r></set></array>"
+    xml = f'<modeling><i name="ALGO">BSE</i><dielectricfunction comment="density"><real>{rows}</real><imag>{rows.replace("2 3", "2 4")}</imag></dielectricfunction></modeling>'
+    add("spec.xml", "optics", xml, polarization=[1, 0, 0])
+    add("bad.xml", "optics", xml.replace("2 4", "3 4"), polarization=[1, 0, 0])
+    add(
+        "OUTCAR",
+        "gw",
+        " k-point  1 : 0.0 0.0 0.0\n band No. KS-energies QP-energies sigma(KS) V_xc(KS) V^pw_x(r,r') Z occupation\n 1 -2 -2.2 -5 -4 -3 0.8 2.0\n\n",
+    )
+    add("w.eig", "wannier_eig", "1 1 -1\n2 1 2\n1 2 0\n2 2 4\n")
+    args = dict(
+        workdir=str(tmp_path), parse_only=True, analysis_batch=dict(samples=samples, detail=True)
+    )
+    result = module.sumo_band_dos_render(args)
+    assert result["status"] == "partial", result
+    assert result["errors"][0]["id"] == "bad.xml"
+    spec, gw, eig = result["records"]
+    assert spec["absorption_cm_inverse"][1] == pytest.approx(202709.23, rel=1e-5)
+    assert spec["algorithm"] == "BSE"
+    assert gw["quasiparticles"][0]["correction_ev"] == pytest.approx(-0.2)
+    assert eig["eigenvalues_ev"] == [[-1, 2], [0, 4]]
+    assert module.sumo_band_dos_render(args)["reused"] == 3
+    (tmp_path / "w.eig").write_text("1 1 -3\n")
+    assert len(module.sumo_band_dos_render(args)["errors"]) == 2
+
+
 def test_wannier_timing_is_not_spread(tmp_path):
     module = load_mcp_module("servers.electronic_post")
     (tmp_path / "wannier90.win").write_text("num_wann = 2")

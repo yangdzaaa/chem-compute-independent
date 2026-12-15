@@ -266,8 +266,13 @@ def bands(path, item):
 
 @lru_cache(maxsize=8)
 def parsed(path, digest, recipe):
+    from chem_compute_vasp.electronic_spectra import gw, optics, wannier
+
     item = json.loads(recipe)
-    return json.dumps(bands(path, item), allow_nan=False, separators=(",", ":"))
+    reader = {"bands": bands, "optics": optics, "gw": gw, "wannier_eig": wannier}[
+        item.get("kind", "bands")
+    ]
+    return json.dumps(reader(path, item), allow_nan=False, separators=(",", ":"))
 
 
 def batch(root, options):
@@ -300,6 +305,17 @@ def batch(root, options):
                         channel.pop(name, None)
                 data.pop("kpoints_fractional", None)
                 data.pop("weights", None)
+                for field in (
+                    "quasiparticles",
+                    "photon_ev",
+                    "real",
+                    "imag",
+                    "epsilon_real",
+                    "epsilon_imag",
+                    "absorption_cm_inverse",
+                    "eigenvalues_ev",
+                ):
+                    data.pop(field, None)
             records.append({**item, **data})
         except Exception as exc:
             errors.append(
