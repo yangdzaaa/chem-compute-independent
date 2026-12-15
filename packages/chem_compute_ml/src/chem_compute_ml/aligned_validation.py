@@ -422,6 +422,12 @@ def summarize(aligned, rows, compact):
                         r["weight_ref"]: v for (_, r), v in zip(items, values, strict=True)
                     },
                     reference_normal=ref,
+                    normal_span=max(values) - min(values),
+                    near_zero_weights=[
+                        r["weight_ref"]
+                        for (_, r), v in zip(items, values, strict=True)
+                        if abs(v) <= floor
+                    ],
                     reference_near_zero=abs(ref) <= floor,
                     reference_eligible=eligible,
                     opposite_signs=reverse,
@@ -434,6 +440,23 @@ def summarize(aligned, rows, compact):
                 )
             )
     aligned["summary"] = dict(
+        retain_candidates=[
+            dict(comparison_group=g, candidate_id=k)
+            for g, k in sorted(
+                {
+                    (c["comparison_group"], c["candidate_id"])
+                    for c in comparisons
+                    if c["action"] == "retain_alternatives"
+                }
+                | {
+                    (r["comparison_group"], r["candidate_id"])
+                    for r in reports
+                    if r.get("height_review")
+                    in ("state_unverified", "retain_alternatives", "near_zero_or_constrained")
+                }
+            )
+        ],
+        uncertainty_scope="Force spans describe the supplied weights only. No calibrated coverage or reliability probability.",
         height_comparisons=comparisons,
         counts=dict(Counter(r["status"] for r in reports)),
         height_review=dict(Counter(r.get("height_review", "unavailable") for r in reports)),

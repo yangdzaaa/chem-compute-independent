@@ -213,6 +213,23 @@ def test_two_weights_disagree_on_unverified_reference(call):
     assert not call(args)["aligned"]["summary"]["height_comparisons"]
 
 
+def test_projected_decision_and_conflicting_basis(call):
+    req = batch()
+    for row in req["aligned_frames"]:
+        row.update(adsorbate_indices=[1, 2], mask_basis="direct")
+        row["ml"]["active_mask"][2] = [1, 1, 0]
+        row["dft"]["active_mask"][1] = [1, 1, 0]
+        if row["ml"]["weight_ref"] == "m2":
+            row["ml"]["forces_ev_per_angstrom"][2][2] = 0.5
+    out = call(req)["aligned"]["summary"]
+    assert len(out["retain_candidates"]) == 3
+    raw, active = out["height_comparisons"][:2]
+    assert raw["normal_span"] == 1.5 and active["normal_span"] == 0
+    assert active["near_zero_weights"] == ["m1", "m2"]
+    req["aligned_frames"][0]["ml"]["mask_basis"] = "cartesian"
+    assert call(req)["aligned"]["frames"][0]["reason"] == "constraint_basis_conflict"
+
+
 def test_rigid_group(call):
     args = batch()
     for row in args["aligned_frames"]:

@@ -45,6 +45,8 @@ def compare_frame(row):
         or len(mg["species"]) != n
         or [mg["species"][i] for i in order] != dg["species"]
         or len(pbc) != 3
+        or any(type(v) is not bool for v in (*pbc, *mg["pbc"]))
+        or np.linalg.matrix_rank(cell[np.asarray(pbc)], tol=1e-12) != sum(pbc)
         or pbc != mg["pbc"]
         or not np.allclose(cell, _array(mg["cell_angstrom"], (3, 3)), rtol=0, atol=tol)
     ):
@@ -118,6 +120,12 @@ def compare_frame(row):
     partial = np.any(mask != mask[:, :1])
     if partial and row.get("mask_basis") not in ("cartesian", "direct"):
         raise ValueError("partial_mask_requires_explicit_basis")
+    if partial and any(
+        f.get("mask_basis", row["mask_basis"]) != row["mask_basis"] for f in (ml, dft)
+    ):
+        raise ValueError("constraint_basis_conflict")
+    if ads and set(ads).intersection(row.get("surface_indices", [])):
+        raise ValueError("adsorbate_surface_overlap")
 
     def project(f):
         if partial and row["mask_basis"] == "direct":
