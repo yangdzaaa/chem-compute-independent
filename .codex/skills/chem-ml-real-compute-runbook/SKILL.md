@@ -117,10 +117,10 @@ freezing its bond. Early identity stopping is used only when requested/configure
 
 - For AIMD feedback, call `ml-train/ml_train_mlp` through `chem_compute_call_tool`. Use `import_aimd` with the label report path and SHA-256, the matching frame bindings and an explicit energy reference. Keep the original parent and trajectory split. Pass `feedback_plan` and `previous_import` for cumulative results, and check the missing and rejected frame IDs before fitting. Use `fit` on the desired splits and `validate` on unseen trajectories. Keep each fit receipt and model SHA-256 together. Pass independent validation receipts in `independent_holdouts` during fine-tuning. For `fine_tune_overlaps_prior_holdout`, remove overlapping training sources and rebuild the split.
 - Inspect `energy_rmse_ev_per_atom`, `force_component_rmse_ev_per_angstrom` and `stress_component_rmse_ev_per_angstrom3` on the independent split. Use the same reference convention and atomic energy offsets across generations. Require an explicit pressure-positive or tensile-positive sign for supplied stress labels. The local CHGNet workflow checks composition, training volume, nearest element-pair distances and the declared charge and spin state. Explicit magnetic order is unsupported. Geometry support checks and synthetic tests leave real DFT accuracy unassessed.
-- Resume `dynamics` with `previous` and the same model and settings. After an interrupted call, replay the identical request in the same output directory and check `reused` and the receipt digest. If a segment stopped, inspect the stop code and the last accepted step. For a support violation, revert to a supported geometry or obtain new labels and validate a new model before starting a new trajectory. Use `plan_relabel` with the remaining budget, prior plans and known labels. Supply `protected_models` to exclude their holdout parents, trajectories and geometries before selecting DFT candidates. Inspect the receipt via `mlp_read_receipt` and follow `next_offset` until null.
+- Resume `dynamics` with `previous` and the same model and settings. Check `random_state.restored` and `random_state.used_for_thermostat` in the resumed receipt. For NVE, read `max_nve_abs_drift_ev_per_mobile_atom`. After an interrupted call, replay the identical request in the same output directory and check `reused` and the receipt digest. If a segment stopped, inspect the stop code and the last accepted step. For a support violation, revert to a supported geometry or obtain new labels and validate a new model before starting a new trajectory. Use `plan_relabel` with the remaining budget, prior plans and known labels. Supply `protected_models` to exclude their holdout parents, trajectories and geometries before selecting DFT candidates. Inspect the receipt via `mlp_read_receipt` and follow `next_offset` until null.
 - To recompute a saved MD frame, use `score` with `trajectory_frame` in the existing output directory. Replace the placeholders with your project, evidence and receipts. Set the fitted electronic state and select a saved step or the segment's last accepted step. Read `trajectory_frame.energy_delta_ev` against the saved potential energy, and read `records` from the scoring receipt for force and stress. A matching energy verifies replay with the same model, geometry and electronic state. An unsaved step requires a trajectory segment that records that step.
 
-```json mcp=ml_train_mlp
+```json mcp=ml_train_mlp case=trajectory_frame
 {
   "project_root": "<project root>",
   "artifact_read_root": "<evidence directory>",
@@ -136,6 +136,25 @@ freezing its bond. Early identity stopping is used only when requested/configure
       "receipt": {"path": "<segment receipt>", "sha256": "<segment receipt SHA-256>"},
       "step": 5
     }
+  }
+}
+```
+
+- Read `label_audit` from the fit receipt to trace the original energy kind, atom map, atomic reference sum, normalized residual and input and canonical stress conventions. Read `evaluation_metrics` on a validation receipt for errors by trajectory, parent and evidence kind. Compare the attempted, evaluated and outside-support counts alongside error metrics. Rotation and permutation checks cover rigid motions within the same ordered lattice basis. Validation against synthetic labels leaves real DFT accuracy and uncertainty calibration unassessed.
+- For diversity under a DFT budget, pass two to four distinct fitted `comparison_models` with the same declared electronic state. The planner checks known geometries, prior plans and protected holdouts before inference, allocates the scoring budget across trajectories, and prioritizes force disagreement while covering different trajectories. The score is the root mean variance of Cartesian forces across the models in eV/Å. Consult the failed and evaluated prediction counts and the model digests. A frame unsupported by any comparison model stays outside the selected set. Recover a partial label round through `previous_import` and select again with the original plans and known labels to fill the remaining budget.
+
+```json mcp=ml_train_mlp case=disagreement_plan
+{
+  "project_root": "<project root>",
+  "output_dir": "<evidence directory>",
+  "request": {
+    "operation": "plan_relabel",
+    "segments": [{"path": "<segment receipt>", "sha256": "<segment SHA-256>"}],
+    "comparison_models": [
+      {"receipt": {"path": "<first fit receipt>", "sha256": "<first receipt SHA-256>"}, "model_sha256": "<first model SHA-256>"},
+      {"receipt": {"path": "<second fit receipt>", "sha256": "<second receipt SHA-256>"}, "model_sha256": "<second model SHA-256>"}
+    ],
+    "budget": {"max_candidates": 2, "budget": 2, "cost_per_label": 1, "cost_unit": "DFT calculation", "max_scored_candidates": 4}
   }
 }
 ```
