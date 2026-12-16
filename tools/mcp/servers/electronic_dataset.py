@@ -411,6 +411,7 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
             "feature_matrix": True,
             "occupied": "occupied" in config["components"],
             "workers": config.get("workers", 1),
+            "chunk_size": config.get("chunk_size"),
             "incremental": config.get("incremental", False),
             "energy": "study" in config or pairing or clean_run or "charge_tolerance_e" in config,
             "survey": spectral or (bool(config.get("dos_windows")) and not clean_run),
@@ -701,20 +702,22 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
         return key, row, record, meta, hits
 
     pairs = zip(matrix["provenance"], matrix["values"], strict=True)
+    if spectral:
+        from servers.electronic_spectral_export import spectra
+
+        consume, finish = spectra(config, base, sources)
     for key, row, record, meta, reused_components in ordered_map(
-        enrich, pairs, config.get("workers", 1)
+        enrich, pairs, config.get("workers", 1), config.get("chunk_size")
     ):
+        if spectral:
+            consume(key, record)
         rows.append(row)
         audit[key] = record
         metadata[key] = meta
         hits += reused_components
     blockers = list(export["blockers"])
     survey = None
-    spectrum = None
-    if spectral:
-        from servers.electronic_spectral_export import spectra
-
-        spectrum = spectra(config, base, sources, audit)
+    spectrum = finish() if spectral else None
     if not clean_run and (
         spectral or "dos_windows" in config or any("context" in f for f in config["files"].values())
     ):

@@ -402,6 +402,12 @@ def dataset_schema():
                 "description": "Minimum absolute local moment to count as ordered in the collinear site pattern.",
             },
             "workers": {"type": "integer", "minimum": 1, "maximum": 4},
+            "chunk_size": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 32,
+                "description": "Upper bound on queued sample parses in each phase. Does not change matrix order.",
+            },
             "incremental": {
                 "type": "boolean",
                 "description": "Reuse same-process local file checks by device, inode, size, mtime and ctime. Disable to rehash all inputs.",

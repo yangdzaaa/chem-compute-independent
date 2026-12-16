@@ -125,6 +125,36 @@ def test_spectral_export(tmp_path):
     assert failed["dataset"]["csv"] == full["dataset"]["csv"]
 
 
+def test_fragment_name_isolation(tmp_path):
+    args = density_inputs(tmp_path)
+    args["dataset"]["files"]["2"]["density_parts"][1]["file"] = "slab"
+    (tmp_path / "3.xml").unlink()
+    result = load_mcp_module("servers.electronic_post").sumo_band_dos_render(args)
+    assert result["status"] == "partial"
+    assert result["dataset_summary"]["issues"]["2"]["chgdiff"] == "invalid_fragment_names"
+    assert "3.xml" in result["survey"]["records"]["3"]["missing_files"]
+    assert result["dataset"]["rows"][3]["metal.chgdiff"] == pytest.approx(1 / 64)
+
+
+def test_chunks_and_recovery(tmp_path):
+    args = optical_inputs(tmp_path)
+    render = load_mcp_module("servers.electronic_post").sumo_band_dos_render
+    args["dataset"]["chunk_size"] = 1
+    first = render(args)
+    args["dataset"]["chunk_size"] = 3
+    second = render(args)
+    assert first["spectra"] == second["spectra"]
+    assert first["dataset"] == second["dataset"]
+    path = tmp_path / "2.xml"
+    data = path.read_bytes()
+    path.write_bytes(data[:20])
+    failure = render(args)
+    assert failure["errors"][0]["id"] == "2"
+    assert failure["dataset"]["rows"][2:] == first["dataset"]["rows"][2:]
+    path.write_bytes(data)
+    assert render(args)["dataset"] == first["dataset"]
+
+
 def test_fragments(tmp_path):
     args = density_inputs(tmp_path)
     render = load_mcp_module("servers.electronic_post").sumo_band_dos_render

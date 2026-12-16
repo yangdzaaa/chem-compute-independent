@@ -62,6 +62,8 @@ def edges(table, kpoints, fermi):
 class BandStream:
     """Feed pymatgen bounded XML chunks, collecting a selected projection in the same pass."""
 
+    omitted = ("partial", "projected", "dielectricfunction")
+
     def __init__(self, stream, request):
         self.stream = stream
         self.parser = ET.XMLParser(target=self)
@@ -85,7 +87,7 @@ class BandStream:
         return data
 
     def start(self, tag, attrs):
-        if self.skip is None and tag in ("partial", "projected", "dielectricfunction"):
+        if self.skip is None and tag in self.omitted:
             self.skip = tag
             if tag == "projected" and self.request:
                 self.selected = {}
@@ -225,6 +227,74 @@ def preview(run, request):
         "mode": "preview",
         "policy": "static.gamma.v1",
     }
+
+
+class DosStream(BandStream):
+    """Retain empty ion sets for unrequested sites so pymatgen keeps VASP index order."""
+
+    omitted = ("projected", "dielectricfunction", "eigenvalues")
+
+    def __init__(self, stream, ions):
+        super().__init__(stream, None)
+        self.ions = ions
+        self.partial = False
+        self.suppress = False
+
+    def start(self, tag, attrs):
+        if tag == "partial" and self.skip is None:
+            self.partial = True
+            self.depth = self.index = 0
+        if self.partial and tag == "set":
+            self.depth += 1
+            if self.depth == 2:
+                self.index += 1
+                if self.ions is not None and self.index not in self.ions:
+                    self.parts.append("<set/>")
+                    self.suppress = True
+        if not self.suppress:
+            super().start(tag, attrs)
+
+    def data(self, text):
+        if not self.suppress:
+            super().data(text)
+
+    def end(self, tag):
+        if not self.suppress:
+            super().end(tag)
+        if self.partial and tag == "set":
+            self.depth -= 1
+            if self.depth == 1:
+                self.suppress = False
+        if tag == "partial":
+            self.partial = False
+
+
+def read_site_dos(path, sample, selections):
+    from pymatgen.io.vasp.outputs import Vasprun
+
+    ions = set()
+    for selection in selections:
+        if selection["orbital"] == "total":
+            continue
+        if selection.get("mapped"):
+            ions.update(sample.get("site_atoms", {}).get(selection["site"], []))
+        elif "atoms" in selection:
+            ions.update(selection["atoms"])
+        else:
+            ions = None
+            break
+
+    class SelectedDos(Vasprun):
+        def _parse(self, stream, **kwargs):
+            super()._parse(DosStream(stream, ions), **kwargs)
+
+    return SelectedDos(
+        path,
+        parse_potcar_file=False,
+        parse_dos=True,
+        parse_eigen=False,
+        parse_projected_eigen=False,
+    )
 
 
 def read_band_run(path, request=None):

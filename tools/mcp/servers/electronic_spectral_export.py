@@ -129,7 +129,7 @@ def observations(record, source, dos, quality):
                     )
 
 
-def spectra(config, base, sources, audit):
+def spectra(config, base, sources):
     opt = config["spectra"]
     offset = opt.get("offset", 0)
     limit = opt.get("limit", 5000)
@@ -159,7 +159,9 @@ def spectra(config, base, sources, audit):
     for row in base["rows"]:
         by_id[row["id"]].append(row)
     n = 0
-    for key, record in audit.items():
+
+    def consume(key, record):
+        nonlocal n
         quality = record.pop("_spectral_issues", {})
         quality.update(record["issues"])
         if key not in sources:
@@ -171,18 +173,22 @@ def spectra(config, base, sources, audit):
                 n += 1
         if quality:
             issues[key] = quality
-    content = output.getvalue()
-    return dict(
-        issues=issues,
-        offset=offset,
-        total=n,
-        next_offset=offset + limit if n > offset + limit else None,
-        csv=content,
-        sha256=hashlib.sha256(content.encode()).hexdigest(),
-        polarization=opt.get("polarization"),
-        response=opt.get("response"),
-        projection_convention="Raw scalar weights on requested ion and orbital. Completeness and orthogonality are not established.",
-        bond_convention="Raw COHP negative bonding, COOP positive bonding. Integral columns use native lower boundary.",
-        absorption_scope="Bulk, nonmagnetic, transverse principal polarization only",
-        training_ready=False,
-    )
+
+    def finish():
+        content = output.getvalue()
+        return dict(
+            issues=issues,
+            offset=offset,
+            total=n,
+            next_offset=offset + limit if n > offset + limit else None,
+            csv=content,
+            sha256=hashlib.sha256(content.encode()).hexdigest(),
+            polarization=opt.get("polarization"),
+            response=opt.get("response"),
+            projection_convention="Raw scalar weights on requested ion and orbital. Completeness and orthogonality are not established.",
+            bond_convention="Raw COHP negative bonding, COOP positive bonding. Integral columns use native lower boundary.",
+            absorption_scope="Bulk, nonmagnetic, transverse principal polarization only",
+            training_ready=False,
+        )
+
+    return consume, finish

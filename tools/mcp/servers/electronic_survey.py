@@ -138,13 +138,20 @@ def survey_windows(root, config, batch, base, sources, audit, files):
             for component in config["components"]:
                 names = files.get(component, ())
                 if component == "chgdiff" and "density_parts" in spec:
-                    names = grid_names(spec)
+                    try:
+                        names = grid_names(spec)
+                    except ValueError:
+                        issues.append("invalid_fragment_names")
+                        continue
                 for name in names:
                     path = directory / name
                     if not path.is_file():
                         missing.append(str(path.relative_to(root)))
         if not src:
             issues.append("check_xml_and_sha256")
+            xml = (root / sample["path"]).resolve()
+            if xml.is_relative_to(root) and not xml.is_file():
+                missing.append(str(xml.relative_to(root)))
         if missing:
             issues.append("recover_matching_companion_files")
         spin = src.get("method", {}).get("ISPIN")
