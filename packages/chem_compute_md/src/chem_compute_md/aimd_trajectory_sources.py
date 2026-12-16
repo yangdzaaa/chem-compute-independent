@@ -9,10 +9,12 @@ from io import StringIO
 from pathlib import Path
 from typing import Any
 from xml.etree import ElementTree as ET
+from xml.parsers import expat
 
 import numpy as np
 from ase import Atoms, units
 from ase.data import atomic_numbers
+from ase.geometry import find_mic
 from ase.io.vasp import read_vasp
 
 from .aimd_models import Segment, TrajectorySourceError
@@ -30,6 +32,7 @@ class SourceFrame:
     forces: np.ndarray | None = None
     thermo: dict[str, Any] = field(default_factory=dict)
     scf_status: str = "unknown"
+    calculation_mode: str = "unknown"
 
 
 def _number(text: str) -> float:
@@ -98,14 +101,32 @@ def _vasp_xml(segment: Segment) -> Iterator[SourceFrame]:
                     if segment.timestep_fs and potim and not np.isclose(segment.timestep_fs, potim):
                         raise ValueError("declared VASP timestep disagrees with XML POTIM")
                     frame = _vasp_xml_frame(node, symbols, step, count, nelm, ediff, pstress)
+                    frame.calculation_mode = (
+                        {-1: "single_point", 0: "md"}.get(ibrion, "ionic_steps")
+                        if ibrion is not None
+                        else "unknown"
+                    )
                     frame.time_fs = step * dt if dt is not None else None
                     count += 1
                     yield frame
                 # Removing completed root children bounds the tree to one ionic step.
                 root.remove(node)
     except ET.ParseError as exc:
+        truncated = exc.code in {
+            expat.errors.codes[name]
+            for name in (
+                "no element found",
+                "unclosed token",
+                "partial character",
+                "unclosed CDATA section",
+            )
+        }
         raise TrajectorySourceError(
-            "invalid_or_truncated_xml", str(exc), path=segment.path
+            "truncated_xml_tail"
+            if segment.allow_partial_tail and truncated
+            else "invalid_or_truncated_xml",
+            str(exc),
+            path=segment.path,
         ) from exc
 
 
@@ -123,9 +144,10 @@ def _vasp_xml_frame(node, symbols, step, count, nelm, ediff, pstress) -> SourceF
     free = node.findtext("energy/i[@name='e_fr_energy']")
     if free is not None:
         # Correct the external PV term using the convention of ASE's VASP XML reader.
-        thermo["electronic_free_energy_ev"] = _number(
-            free
-        ) - pstress * 0.1 * units.GPa * np.linalg.det(cell)
+        thermo["vasp_xml_free_energy_ev"] = _number(free)
+        thermo["electronic_free_energy_ev"] = thermo[
+            "vasp_xml_free_energy_ev"
+        ] - pstress * 0.1 * units.GPa * np.linalg.det(cell)
     native_scf_energy = node.findtext("scstep[last()]/energy/i[@name='e_fr_energy']")
     if native_scf_energy is not None:
         thermo["vasp_scf_free_energy_ev"] = _number(native_scf_energy)
@@ -154,15 +176,19 @@ _VASP_THERMO = re.compile(r"^\s*(\d+)\s+T\s*=")
 _VASP_FIELDS = re.compile(r"\b(T|E|F|E0|EK|SP|SK)\s*=\s*(\S+)")
 
 
-def _required_line(handle) -> str:
+def _required_line(handle, *, growing: bool = False) -> str:
     line = handle.readline()
-    if not line:
+    if not line or (growing and not line.endswith("\n")):
         raise EOFError("frame ended before all atom records were available")
     return line
 
 
 def _xdatcar(segment: Segment) -> Iterator[SourceFrame]:
     with segment.path.open() as handle:
+
+        def line_required():
+            return _required_line(handle, growing=segment.allow_partial_tail)
+
         symbols = ()
         cell = None
         index = 0
@@ -171,19 +197,19 @@ def _xdatcar(segment: Segment) -> Iterator[SourceFrame]:
                 continue
             step_match = _VASP_STEP.fullmatch(line)
             if not step_match:
-                header = line + "".join(_required_line(handle) for _ in range(6))
-                step_match = _VASP_STEP.fullmatch(_required_line(handle))
+                header = line + "".join(line_required() for _ in range(6))
+                step_match = _VASP_STEP.fullmatch(line_required())
                 if not step_match:
                     raise ValueError("expected a VASP 5+ XDATCAR Direct configuration marker")
                 count = sum(int(token) for token in header.splitlines()[6].split())
-                coordinates = "".join(_required_line(handle) for _ in range(count))
+                coordinates = "".join(line_required() for _ in range(count))
                 atoms = read_vasp(StringIO(header + "Direct\n" + coordinates))
                 symbols, cell = tuple(atoms.symbols), atoms.cell.array
                 positions = atoms.positions
             else:
                 if cell is None:
                     raise ValueError("missing initial XDATCAR cell header")
-                scaled = [[_number(t) for t in _required_line(handle).split()] for _ in symbols]
+                scaled = [[_number(t) for t in line_required().split()] for _ in symbols]
                 positions = np.asarray(scaled) @ cell
             step = int(step_match[1]) * segment.xdatcar_step_scale + segment.xdatcar_step_offset
             time_fs = step * segment.timestep_fs if segment.timestep_fs is not None else None
@@ -191,7 +217,7 @@ def _xdatcar(segment: Segment) -> Iterator[SourceFrame]:
             index += 1
 
 
-def _vasp_thermo(path: Path):
+def _vasp_thermo(path: Path, *, growing: bool = False):
     mapping = dict(
         T="temperature_k",
         E="vasp_oszicar_e_ev",
@@ -205,6 +231,8 @@ def _vasp_thermo(path: Path):
         for line in handle:
             match = _VASP_THERMO.match(line)
             if match:
+                if growing and not line.endswith("\n"):
+                    raise EOFError("OSZICAR thermo row is incomplete")
                 yield (
                     int(match[1]),
                     {mapping[key]: _number(value) for key, value in _VASP_FIELDS.findall(line)},
@@ -214,21 +242,24 @@ def _vasp_thermo(path: Path):
 _CP2K_TITLE = re.compile(r"(?:^|,)\s*(i|time|E)\s*=\s*([^,\s]+)", flags=re.I)
 
 
-def _cp2k_xyz(path: Path):
+def _cp2k_xyz(path: Path, *, growing: bool = False):
     with path.open() as handle:
         index = 0
         while line := handle.readline():
             if not line.strip():
                 continue
+            if growing and not line.endswith("\n"):
+                raise EOFError("CP2K atom count row is incomplete")
             count = int(line)
             if count <= 0:
                 raise ValueError("atom count must be positive")
             metadata = {
-                key.lower(): value for key, value in _CP2K_TITLE.findall(_required_line(handle))
+                key.lower(): value
+                for key, value in _CP2K_TITLE.findall(_required_line(handle, growing=growing))
             }
             if "i" not in metadata:
                 raise ValueError("missing CP2K XYZ step i= in frame title")
-            rows = [_required_line(handle).split() for _ in range(count)]
+            rows = [_required_line(handle, growing=growing).split() for _ in range(count)]
             if any(len(row) != 4 for row in rows):
                 raise ValueError("expected element and three Cartesian components")
             data = np.array([[_number(v) for v in row[1:]] for row in rows])
@@ -236,7 +267,7 @@ def _cp2k_xyz(path: Path):
             index += 1
 
 
-def _cp2k_table(path: Path, *, cell: bool):
+def _cp2k_table(path: Path, *, cell: bool, growing: bool = False):
     with path.open() as handle:
         header = next((line for line in handle if line.strip()), "")
         expected = ("[fs]", "[angstrom]", "Ax", "Cz") if cell else ("[fs]", "[a.u.]", "[K]", "Cons")
@@ -245,6 +276,8 @@ def _cp2k_table(path: Path, *, cell: bool):
         for line in handle:
             if not line.strip() or line.lstrip().startswith("#"):
                 continue
+            if growing and not line.endswith("\n"):
+                raise EOFError("CP2K companion table row is incomplete")
             step, *values = line.split()
             if len(values) != (11 if cell else 6):
                 raise ValueError(f"incomplete CP2K table record in {path} at step {step}")
@@ -277,10 +310,16 @@ class _Companion:
         self.current = None
         self.skipped = 0
         self.matched = 0
+        self.consumed = False
         self.advance()
 
     def advance(self):
-        self.current = next(self.rows, None)
+        try:
+            self.current = next(self.rows, None)
+        except EOFError as exc:
+            raise TrajectorySourceError(
+                "incomplete_companion_tail", str(exc), path=self.path
+            ) from exc
         if self.current is not None:
             step, _ = self.current
             if step <= self.previous:
@@ -293,17 +332,34 @@ class _Companion:
             self.previous = step
 
     def at(self, step):
+        if self.consumed:
+            self.consumed = False
+            self.advance()
         while self.current is not None and self.current[0] < step:
             self.skipped += 1
             self.advance()
         if self.current is not None and self.current[0] == step:
             _, row = self.current
             self.matched += 1
-            self.advance()
+            self.consumed = True
             return row
         return None
 
+    def frame_at(self, step, growing):
+        row = self.at(step)
+        if row is None and growing and self.current is None:
+            raise TrajectorySourceError(
+                "incomplete_companion_tail",
+                "aligned companion has not reached this frame",
+                path=self.path,
+                step=step,
+            )
+        return row
+
     def finish(self):
+        if self.consumed:
+            self.advance()
+            self.consumed = False
         while self.current is not None:
             self.skipped += 1
             self.advance()
@@ -319,24 +375,34 @@ def _check_time(observed: float | None, reference: float | None) -> float | None
 def _cp2k_frames(segment: Segment, companions) -> Iterator[SourceFrame]:
     scale = units.Bohr if segment.cp2k_position_unit == "bohr" else 1.0
     force_scale = units.Hartree / units.Bohr if segment.cp2k_force_unit == "hartree/bohr" else 1.0
-    for step, (index, symbols, positions, metadata) in _cp2k_xyz(segment.path):
+    for step, (index, symbols, positions, metadata) in _cp2k_xyz(
+        segment.path, growing=segment.allow_partial_tail
+    ):
         time = _number(metadata["time"]) if "time" in metadata else None
         thermo = {"potential_ev": _number(metadata["e"]) * units.Hartree} if "e" in metadata else {}
         if "cell" in companions:
-            cell_row = companions["cell"].at(step)
+            cell_row = companions["cell"].frame_at(step, segment.allow_partial_tail)
             if cell_row is None:
                 raise ValueError(f"missing CP2K cell at saved step {step}")
             cell_time, cell = cell_row
             time = _check_time(time, cell_time)
         else:
             cell = np.asarray(segment.fixed_cell_angstrom, dtype=float)
-        energy_row = companions["thermo"].at(step) if "thermo" in companions else None
+        energy_row = (
+            companions["thermo"].frame_at(step, segment.allow_partial_tail)
+            if "thermo" in companions
+            else None
+        )
         if energy_row is not None:
             energy_time, terms = energy_row
             time = _check_time(time, energy_time)
             _check_energy(thermo.get("potential_ev"), terms["potential_ev"], 3e-6)
             thermo.update(terms)
-        force_row = companions["force"].at(step) if "force" in companions else None
+        force_row = (
+            companions["force"].frame_at(step, segment.allow_partial_tail)
+            if "force" in companions
+            else None
+        )
         forces = None
         if force_row is not None:
             _, force_symbols, components, force_metadata = force_row
@@ -350,12 +416,14 @@ def _cp2k_frames(segment: Segment, companions) -> Iterator[SourceFrame]:
                 )
             forces = components * force_scale
         status = "unknown"
+        calculation_mode = "md" if energy_row is not None else "unknown"
         log_row = companions["log"].at(step) if "log" in companions else None
         if log_row:
             time = _check_time(time, log_row["time_fs"])
             log_energy = log_row["potential_hartree"] * units.Hartree
             native_energy = thermo.get("potential_ev")
             _check_energy(native_energy, log_energy, 3e-6)
+            calculation_mode = log_row["calculation_mode"]
             if native_energy is not None:
                 status = log_row["scf_status"]
                 native_forces = log_row["indexed_forces"]
@@ -371,7 +439,16 @@ def _cp2k_frames(segment: Segment, companions) -> Iterator[SourceFrame]:
                     if forces is None:
                         forces = log_forces
         yield SourceFrame(
-            step, index, symbols, positions * scale, cell, time, forces, thermo, status
+            step,
+            index,
+            symbols,
+            positions * scale,
+            cell,
+            time,
+            forces,
+            thermo,
+            status,
+            calculation_mode,
         )
 
 
@@ -380,19 +457,53 @@ def _check_energy(first, second, atol):
         raise ValueError("native companions disagree on aligned energy")
 
 
+def _vasp_log_alignment(frame, log, segment):
+    reference = frame.thermo.get(
+        "vasp_scf_free_energy_ev", frame.thermo.get("electronic_free_energy_ev")
+    )
+    _check_energy(reference, log["energy_ev"], 0.002)
+    if log["position_force_rows"] is not None:
+        rows = np.asarray(log["position_force_rows"])
+        if rows.shape != (len(frame.symbols), 6):
+            raise ValueError("OUTCAR position/force block atom count differs from the trajectory")
+        _, distances = find_mic(rows[:, :3] - frame.positions, frame.cell, segment.pbc)
+        if np.max(distances) > 3e-5:
+            raise ValueError("OUTCAR atom positions disagree with the trajectory frame")
+        if frame.forces is not None and not np.allclose(
+            frame.forces, rows[:, 3:], rtol=0, atol=2e-5
+        ):
+            raise ValueError("OUTCAR and trajectory forces disagree")
+        if frame.forces is None:
+            frame.forces = rows[:, 3:]
+        if reference is None and log["energy_ev"] is not None:
+            frame.thermo["vasp_scf_free_energy_ev"] = log["energy_ev"]
+            reference = log["energy_ev"]
+    if reference is not None and log["energy_ev"] is not None and log["scf_status"] == "converged":
+        if frame.scf_status == "limit_reached":
+            raise ValueError(
+                f"OUTCAR disagrees with XML electronic evidence at step {frame.native_step}"
+            )
+        frame.scf_status = "converged"
+
+
 def read_frames(segment: Segment, audit: dict) -> Iterator[SourceFrame]:
     """Yield complete ordered frames and update companion counts after exhaustion."""
     previous = None
     try:
         companions = {}
+        growing = segment.allow_partial_tail
         if segment.format == "cp2k_xyz":
             for name, path in segment.paths().items():
                 if name == "cell_path":
-                    companions["cell"] = _Companion(_cp2k_table(path, cell=True), path)
+                    companions["cell"] = _Companion(
+                        _cp2k_table(path, cell=True, growing=growing), path
+                    )
                 if name == "thermo_path":
-                    companions["thermo"] = _Companion(_cp2k_table(path, cell=False), path)
+                    companions["thermo"] = _Companion(
+                        _cp2k_table(path, cell=False, growing=growing), path
+                    )
                 if name == "force_path":
-                    companions["force"] = _Companion(_cp2k_xyz(path), path)
+                    companions["force"] = _Companion(_cp2k_xyz(path, growing=growing), path)
                 if name == "log_path":
                     companions["log"] = _Companion(
                         cp2k_log(path, segment.first_native_step or 0), path
@@ -401,7 +512,7 @@ def read_frames(segment: Segment, audit: dict) -> Iterator[SourceFrame]:
         else:
             if segment.thermo_path is not None:
                 companions["thermo"] = _Companion(
-                    _vasp_thermo(segment.thermo_path), segment.thermo_path
+                    _vasp_thermo(segment.thermo_path, growing=growing), segment.thermo_path
                 )
             if segment.log_path is not None:
                 companions["log"] = _Companion(vasp_log(segment.log_path), segment.log_path)
@@ -416,25 +527,35 @@ def read_frames(segment: Segment, audit: dict) -> Iterator[SourceFrame]:
                     step=step,
                 )
             if segment.format != "cp2k_xyz" and "thermo" in companions:
-                row = companions["thermo"].at(step)
+                row = companions["thermo"].frame_at(step, segment.allow_partial_tail)
                 if row:
                     if segment.format == "vasprun_xml":
                         # OSZICAR F is rounded, and its pressure convention need not match XML.
-                        row["vasp_oszicar_f_ev"] = row.pop("electronic_free_energy_ev", None)
+                        free_energy = row.pop("electronic_free_energy_ev", None)
+                        candidates = [
+                            frame.thermo[key]
+                            for key in (
+                                "vasp_xml_free_energy_ev",
+                                "electronic_free_energy_ev",
+                                "vasp_scf_free_energy_ev",
+                            )
+                            if key in frame.thermo
+                        ]
+                        if candidates and free_energy is not None:
+                            _check_energy(
+                                min(candidates, key=lambda value: abs(value - free_energy)),
+                                free_energy,
+                                0.002,
+                            )
+                        if free_energy is not None:
+                            row["vasp_oszicar_f_ev"] = free_energy
                     frame.thermo.update(row)
+                    if segment.format == "vasp_xdatcar":
+                        frame.calculation_mode = "md"
             if segment.format != "cp2k_xyz" and "log" in companions:
                 log = companions["log"].at(step)
-                if log and log["energy_ev"] is not None:
-                    reference = frame.thermo.get(
-                        "vasp_scf_free_energy_ev", frame.thermo.get("electronic_free_energy_ev")
-                    )
-                    _check_energy(reference, log["energy_ev"], 0.002)
-                    if reference is not None and log["scf_status"] == "converged":
-                        if frame.scf_status == "limit_reached":
-                            raise ValueError(
-                                f"OUTCAR disagrees with XML electronic evidence at step {step}"
-                            )
-                        frame.scf_status = "converged"
+                if log:
+                    _vasp_log_alignment(frame, log, segment)
             if frame.time_fs is None and segment.timestep_fs is not None:
                 frame.time_fs = frame.native_step * segment.timestep_fs
             if frame.time_fs is not None:

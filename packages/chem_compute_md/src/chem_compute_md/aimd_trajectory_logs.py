@@ -4,6 +4,7 @@ import re
 
 _SCALAR = r"([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[EeDd][-+]?\d+)?)"
 _CP_STEP = re.compile(r"^\s*(?:MD\| Step number\s+|STEP NUMBER\s*=\s*)(\d+)\s*$")
+_CP_RUN_TYPE = re.compile(r"^\s*GLOBAL\|\s*Run type\s+(\w+)\s*$", re.I)
 _CP_POT = re.compile(
     r"^\s*(?:MD(?:_INI)?\| Potential energy \[hartree\]\s+|"
     r"(?:INITIAL )?POTENTIAL ENERGY\s*\[hartree\]\s*=\s*)" + _SCALAR
@@ -27,9 +28,12 @@ def _native_float(value):
 def cp2k_log(path, initial_step):
     """Use a single QS evaluation whose energy independently agrees with the MD footer."""
     step, time, status, evaluation, forces, in_forces = None, None, None, None, [], False
+    run_type = None
     with path.open() as handle:
         for line in handle:
-            if match := _CP_STEP.match(line):
+            if match := _CP_RUN_TYPE.match(line):
+                run_type = match[1].upper()
+            elif match := _CP_STEP.match(line):
                 step, time = int(match[1]), None
             elif match := _CP_TIME.match(line):
                 time = _native_float(match[1])
@@ -62,28 +66,62 @@ def cp2k_log(path, initial_step):
                             potential_hartree=potential,
                             scf_status=evaluation[1] if matches else "unknown",
                             indexed_forces=forces if matches and not in_forces else [],
+                            calculation_mode="md",
                         ),
                     )
                 step, evaluation, time, forces, in_forces = None, None, None, [], False
+    if run_type in {"ENERGY", "ENERGY_FORCE"} and evaluation is not None:
+        yield (
+            initial_step,
+            dict(
+                time_fs=None,
+                potential_hartree=evaluation[0],
+                scf_status=evaluation[1],
+                indexed_forces=forces if not in_forces else [],
+                calculation_mode="single_point",
+            ),
+        )
 
 
 def vasp_log(path):
     """Bind the native EDIFF exit marker to the ionic step and final electronic TOTEN."""
     step, electronic_step, energy, converged = None, None, None, False
+    force_rows = []
+    force_state = "absent"
+
+    def record():
+        return dict(
+            energy_ev=energy,
+            scf_status="converged" if converged else "unknown",
+            position_force_rows=force_rows if force_state == "complete" else None,
+        )
+
     with path.open() as handle:
         for line in handle:
             if match := _VASP_ITER.search(line):
                 current, substep = int(match[1]), int(match[2])
                 if step is not None and (current != step or substep < electronic_step):
-                    yield (
-                        step,
-                        dict(energy_ev=energy, scf_status="converged" if converged else "unknown"),
-                    )
+                    yield step, record()
                     energy, converged = None, False
+                    force_rows, force_state = [], "absent"
                 step, electronic_step = current, substep
+            elif step is not None and "TOTAL-FORCE (eV/Angst)" in line:
+                force_rows, force_state = [], "reading"
+            elif force_state == "reading":
+                stripped = line.strip()
+                if stripped and set(stripped) == {"-"}:
+                    if force_rows:
+                        force_state = "complete"
+                elif len(stripped.split()) == 6:
+                    try:
+                        force_rows.append([_native_float(value) for value in stripped.split()])
+                    except ValueError:
+                        force_state = "invalid"
+                elif stripped:
+                    force_state = "invalid"
             elif step is not None and "aborting loop because EDIFF is reached" in line:
                 converged = True
             elif step is not None and (match := _VASP_TOTEN.match(line)):
                 energy = _native_float(match[1])
     if step is not None:
-        yield step, dict(energy_ev=energy, scf_status="converged" if converged else "unknown")
+        yield step, record()

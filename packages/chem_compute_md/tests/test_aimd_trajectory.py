@@ -271,3 +271,84 @@ def test_mid_ingest_source_mutation_does_not_commit_frames_or_identity(tmp_path,
     assert result["error"]["code"] == "source_changed"
     assert (result["frame_count"], result["symbols"], result["segments"]) == (0, [], [])
     assert ingest_aimd_trajectory(database, [_cp2k(source)])["frame_count"] == 1
+
+
+def test_cp2k_open_tail_waits_for_complete_companion_and_resumes(tmp_path):
+    source, log = tmp_path / "run.xyz", tmp_path / "run.ener"
+    atoms = [("H", [1, 0, 0])]
+    _positions(source, [(0, 0, -2, atoms), (1, 1, -2, atoms)])
+    header = "# Step Nr. Time[fs] Kin.[a.u.] Temp[K] Pot.[a.u.] Cons Qty[a.u.] UsedTime[s]\n"
+    log.write_text(header + "0 0 0.1 300 -2 -1.9 0.1\n1 1 0.1")
+    store = tmp_path / "tail.db"
+    spec = _cp2k(source, last=1, allow_partial_tail=True, thermo_path=str(log))
+    partial = ingest_aimd_trajectory(store, [spec])
+    assert partial["frame_count"] == 1
+    assert partial["pending_tail"]["path"] == str(log)
+    assert get_aimd_frame(store, 0)["thermo"]["temperature_k"] == 300
+    log.write_text(log.read_text() + " 301 -2 -1.9 0.1\n")
+    result = ingest_aimd_trajectory(store, [dict(spec, allow_partial_tail=False)])
+    assert result["status"] == "ok"
+    assert result["committed_segments_updated"] == 1
+    assert get_aimd_frame(store, 1)["thermo"]["temperature_k"] == 301
+
+
+def test_vasp_xml_eof_exposes_only_closed_ionic_blocks_and_rejects_corruption(tmp_path):
+    source = tmp_path / "vasprun.xml"
+    first = (
+        '<modeling><atominfo><array name="atoms"><set><rc><c>H</c></rc></set></array></atominfo>'
+        '<calculation><structure><crystal><varray name="basis"><v>5 0 0</v><v>0 5 0</v><v>0 0 5</v>'
+        '</varray></crystal><varray name="positions"><v>0.5 0 0</v>'
+        "</varray></structure></calculation>"
+    )
+    source.write_text(first + "<calcula")
+    store = tmp_path / "tail.db"
+    spec = dict(format="vasprun_xml", path=str(source), allow_partial_tail=True)
+    result = ingest_aimd_trajectory(store, [spec])
+    assert result["pending_tail"]["code"] == "truncated_xml_tail"
+    assert result["frame_count"] == 1
+    source.write_text(first + "<calculation></structure>")
+    assert ingest_aimd_trajectory(store, [spec])["error"]["code"] == "invalid_or_truncated_xml"
+    source.write_text(first + "</modeling>")
+    assert ingest_aimd_trajectory(store, [dict(spec, allow_partial_tail=False)])["status"] == "ok"
+
+
+def test_xdatcar_uses_only_position_aligned_outcar_forces(tmp_path):
+    trajectory = tmp_path / "XDATCAR"
+    trajectory.write_text("AIMD\n1\n3 0 0\n0 3 0\n0 0 3\nH\n1\nDirect configuration= 1\n0.5 0 0\n")
+    outcar = tmp_path / "OUTCAR"
+    text = (
+        "Iteration 1(1)\naborting loop because EDIFF is reached\n"
+        "POSITION TOTAL-FORCE (eV/Angst)\n----------\n4.5 0 0 0.1 0.2 0.3\n"
+        "----------\nfree energy TOTEN = -2\n"
+    )
+    outcar.write_text(text)
+    spec = dict(path=str(trajectory), log_path=str(outcar), format="vasp_xdatcar")
+    store = tmp_path / "aligned.db"
+    assert ingest_aimd_trajectory(store, [spec])["status"] == "ok"
+    frame = get_aimd_frame(store, 1)
+    assert frame["scf"] == "converged"
+    assert frame["forces_ev_per_angstrom"] == [[0.1, 0.2, 0.3]]
+    outcar.write_text(text.replace("4.5", "4.6"))
+    error = ingest_aimd_trajectory(tmp_path / "mismatched.db", [spec])["error"]
+    assert "positions disagree" in error["message"]
+
+
+def test_cp2k_energy_force_log_labels_the_matching_single_point(tmp_path):
+    source, log = tmp_path / "cp2k-pos.xyz", tmp_path / "cp2k.out"
+    _positions(source, [(0, 0, -2, [("H", [1, 0, 0])])])
+    log.write_text(
+        " GLOBAL| Run type                                                ENERGY_FORCE\n"
+        " *** SCF run converged in 8 steps ***\n"
+        " ENERGY| Total FORCE_EVAL ( QS ) energy [hartree] -2\n"
+        " ATOMIC FORCES in [a.u.]\n 1 1 H 0.01 0 0\n SUM OF ATOMIC FORCES\n"
+    )
+    spec = _cp2k(source, last=0, log_path=str(log))
+    store = tmp_path / "single-point.db"
+    assert ingest_aimd_trajectory(store, [spec])["status"] == "ok"
+    label = get_aimd_frame(store, 0)
+    assert label["source_calculation_mode"] == "single_point"
+    assert label["scf"] == "converged"
+    assert label["forces_ev_per_angstrom"][0][0] == pytest.approx(0.01 * units.Hartree / units.Bohr)
+    log.write_text(log.read_text().replace("[hartree] -2", "[hartree] -3"))
+    rejected = ingest_aimd_trajectory(tmp_path / "mismatched.db", [spec])
+    assert "aligned energy" in rejected["error"]["message"]

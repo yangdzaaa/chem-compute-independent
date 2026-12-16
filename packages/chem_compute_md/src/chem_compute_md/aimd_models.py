@@ -46,6 +46,13 @@ class Segment(BaseModel):
     cp2k_position_unit: Literal["angstrom", "bohr"] = "angstrom"
     xdatcar_step_scale: int = Field(default=1, ge=1)
     xdatcar_step_offset: int = 0
+    allow_partial_tail: bool = Field(
+        default=False, description="Accept the complete prefix of the final, still-open segment."
+    )
+    fill_missing_steps: bool = Field(
+        default=False,
+        description="Fill previously missing steps bracketed by verified observations.",
+    )
 
     @model_validator(mode="after")
     def check_format(self) -> Segment:
@@ -60,6 +67,8 @@ class Segment(BaseModel):
             self.xdatcar_step_scale != 1 or self.xdatcar_step_offset
         ):
             raise ValueError("configuration-marker mapping is only for XDATCAR")
+        if self.fill_missing_steps and self.allow_partial_tail:
+            raise ValueError("historical gap repair requires a closed segment")
         return self
 
     def paths(self) -> dict[str, Path]:
@@ -136,6 +145,14 @@ class SamplingOptions(SamplingWindow):
     interface: InterfaceOptions | None = None
 
 
+class LocalEnvironment(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    centers: list[int] = Field(min_length=1, max_length=1024)
+    neighbors: list[int] = Field(min_length=1, max_length=10000)
+    cutoff_angstrom: float = Field(gt=0)
+
+
 class SelectionOptions(SamplingWindow):
     observable: Literal[
         "temperature_k",
@@ -151,6 +168,9 @@ class SelectionOptions(SamplingWindow):
     seed: int = 0
     maximum_lag_frames: int = Field(default=128, ge=4, le=4096)
     interface: InterfaceOptions | None = None
+    local_environment: LocalEnvironment | None = None
+    max_frames: int | None = Field(default=None, ge=1, le=1980)
+    max_export_bytes: int | None = Field(default=None, ge=1)
 
     @model_validator(mode="after")
     def check_bins(self) -> SelectionOptions:
