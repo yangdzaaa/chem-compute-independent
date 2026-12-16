@@ -681,10 +681,22 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             extra.update(combine_species(runs))
 
         if "elapsed" in runs[0].get("joint_blocks", {}):
+            elapsed_runs = [run["joint_blocks"]["elapsed"] for run in runs]
             extra["joint_elapsed"] = {
-                key: combine_values([run["joint_blocks"]["elapsed"][key] for run in runs])
-                for key in ("CN_mean_product_mol_L2", "joint_occupied_time_fraction")
+                key: combine_values([row[key] for row in elapsed_runs])
+                for key in (
+                    "CN_mean_product_mol_L2",
+                    "joint_occupied_time_fraction",
+                    "CN_covariance_mol_L2",
+                    "C_minus_N_mean_mol_L",
+                )
             }
+            from chem_compute_md.hbond_dynamics import _summary
+
+            extra["joint_elapsed"]["mean_complete_residence_ps"] = [
+                _summary([layer["mean_complete_residence_ps"] for layer in layers])
+                for layers in zip(*(row["joint_residence"] for row in elapsed_runs), strict=True)
+            ]
 
         for field in ("layer_CN", "CN"):
             if field in runs[0]:
