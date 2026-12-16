@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
-import math
 import os
 import posixpath
 import re
@@ -11,7 +11,7 @@ import shutil
 import subprocess
 import tempfile
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from pathlib import Path
 
 from chem_mcp_shared import (
@@ -48,6 +48,7 @@ from mcp_transfer_paths import (
     sftp_batch_path,
     sftp_batch_remote_paths,
 )
+from mcp_transfer_retry import attempt_read
 
 
 def _execute_remote_transfer_put(
@@ -120,7 +121,53 @@ def _local_vasp_structure_path(path: Path) -> Path:
     return path
 
 
-_SNAPSHOT_NAMES = {"OUTCAR", "OSZICAR", "vasprun.xml"}
+def _download_lock(destination: Path) -> Path:
+    key = hashlib.sha256(os.fsencode(destination.name)).hexdigest()
+    return destination.parent / f".chem-download-{key}"
+
+
+def _publish_verified_file(staged, destination, size, digest, readback):
+    if destination.parent.resolve(strict=True) != destination.parent:
+        raise ValueError("local_destination_parent_changed")
+    with staged.open("rb") as source:
+        os.fsync(source.fileno())
+        verified = os.fstat(source.fileno())
+    try:
+        os.link(staged, destination)
+    except OSError as exc:
+        if exc.errno not in {errno.EXDEV, errno.ENOTSUP, errno.EPERM, errno.ENOSYS}:
+            raise
+    else:
+        current = destination.lstat()
+        if (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns) == (
+            verified.st_dev,
+            verified.st_ino,
+            size,
+            verified.st_mtime_ns,
+        ):
+            return
+        if (current.st_dev, current.st_ino) == (verified.st_dev, verified.st_ino):
+            destination.unlink()
+        raise ValueError("download_changed_during_publication")
+
+    owned = None
+    try:
+        with staged.open("rb") as source, destination.open("xb") as output:
+            owned = os.fstat(output.fileno())
+            shutil.copyfileobj(source, output, length=1024 * 1024)
+            output.flush()
+            os.fsync(output.fileno())
+        if readback(destination) != (size, digest):
+            raise ValueError("download_destination_digest_mismatch")
+    except (OSError, ValueError):
+        if owned is not None:
+            try:
+                current = destination.lstat()
+                if (current.st_dev, current.st_ino) == (owned.st_dev, owned.st_ino):
+                    destination.unlink()
+            except FileNotFoundError:
+                pass
+        raise
 
 
 def _seed_partial(seed: Path, staged: Path, snapshot: JsonDict) -> bool:
@@ -141,94 +188,173 @@ def _seed_partial(seed: Path, staged: Path, snapshot: JsonDict) -> bool:
     return True
 
 
-def _resume_output(*, target, remote_path, destination, digest, timeout, process_executor,
-                   max_bytes, method="scp", seed=None, snapshot=None, recheck=None, deadline=None):
+def _resume_output(
+    *,
+    target,
+    remote_path,
+    destination,
+    digest,
+    timeout,
+    process_executor,
+    max_bytes,
+    method="scp",
+    seed=None,
+    snapshot=None,
+    recheck=None,
+    deadline=None,
+):
     """Serialize transfers to this destination and never resume across source revisions."""
     from chem_compute_ops._file_lock import project_file_lock
     from mcp_collection_files import _project_facade_readback_file_facts
 
-    if (not re.fullmatch(r"[a-f0-9]{64}", digest) or destination.name not in _SNAPSHOT_NAMES
-            or posixpath.basename(remote_path) != destination.name):
+    if not re.fullmatch(r"[a-f0-9]{64}", digest):
         raise ValueError("invalid_output_download_identity")
-    key = hashlib.sha256(f"{target}\0{remote_path}\0{digest}".encode()).hexdigest()
+    key = hashlib.sha256(
+        f"{target}\0{remote_path}\0{destination.name}\0{digest}".encode()
+    ).hexdigest()
     directory = destination.parent / f".chem-xml-{key}"
     staged = directory / destination.name
-    # A detached transport can outlive a caller. Growing bytes are evidence to
-    # wait, never proof of completeness. The lock also serializes quiet periods.
-    if not directory.is_symlink() and not staged.is_symlink() and staged.is_file():
-        prior = staged.stat().st_size
-        time.sleep(0.1)
-        if staged.is_file() and (current := staged.stat().st_size) > prior:
-            return {"status": "in_progress", "bytes_present": current, "source_sha256": digest,
-                    "staging_path": str(staged), "artifacts": [], "next_action": "wait"}
-    # Keep the lock path shared with already-running clients.
+
+    def remaining():
+        seconds = timeout if deadline is None else deadline - time.monotonic()
+        if seconds <= 0:
+            raise TimeoutError("transfer_deadline_exceeded")
+        return seconds
+
     with ExitStack() as locks:
         try:
-            locks.enter_context(project_file_lock(
-                destination.parent / ".chem-xml-transfer", blocking=snapshot is None
-            ))
+            locks.enter_context(project_file_lock(_download_lock(destination), blocking=False))
         except BlockingIOError:
-            return {"status": "in_progress", "reason": "destination_directory_busy",
-                    "next_action": "wait", "artifacts": [], "can_promote_to_success": False}
+            progress = None
+            with suppress(FileNotFoundError):
+                if not directory.is_symlink() and not staged.is_symlink() and staged.is_file():
+                    progress = staged.stat().st_size
+            return {
+                "status": "in_progress",
+                "reason": "destination_file_busy",
+                "bytes_present": progress,
+                "expected_bytes": snapshot["snapshot_size"] if snapshot else None,
+                "source_sha256": digest,
+                "next_action": "wait",
+                "artifacts": [],
+                "can_promote_to_success": False,
+            }
         if destination.is_symlink():
             raise ValueError("download_symlink_forbidden")
         if destination.exists():
             size, actual = _project_facade_readback_file_facts(destination)
             if digest != actual or (snapshot and size != snapshot["snapshot_size"]):
-                return {"status": "blocked", "blockers": ["local_destination_exists"]}
-            return {"status": "completed", "transfer_status": "reused", "bytes_received": 0,
-                    "source_sha256": digest, "local_path": str(destination),
-                    "can_promote_to_success": False,
-                    "artifacts": [{"path": str(destination), "size": size, "exists": True}]}
-        changed = any(path.parent != directory for path in destination.parent.glob(f".chem-xml-*/{destination.name}"))
+                return {"status": "blocked", "blockers": ["local_destination_exists"],
+                        "failure_class": "destination_conflict", "local_sha256": actual,
+                        "source_sha256": digest, "artifacts": [], "can_promote_to_success": False}
+            return {
+                "status": "completed",
+                "transfer_status": "reused",
+                "bytes_received": 0,
+                "bytes_present": size,
+                "local_sha256": actual,
+                "source_sha256": digest,
+                "local_path": str(destination),
+                "can_promote_to_success": False,
+                "artifacts": [
+                    {"path": str(destination), "size": size, "exists": True, "sha256": actual}
+                ],
+            }
+        changed = any(
+            path.parent != directory
+            for path in destination.parent.glob(f".chem-xml-*/{destination.name}")
+        )
         directory.mkdir(mode=0o700, exist_ok=True)
-        if directory.is_symlink() or staged.is_symlink() or (
-            staged.exists() and (not staged.is_file() or staged.stat().st_nlink != 1)
+        if (
+            directory.is_symlink()
+            or staged.is_symlink()
+            or (staged.exists() and (not staged.is_file() or staged.stat().st_nlink != 1))
         ):
             raise ValueError("unsafe_download_checkpoint")
         if seed is not None and not staged.exists():
             if not _seed_partial(seed, staged, snapshot):
-                return {"status": "blocked", "blockers": ["snapshot_prefix_mismatch"],
-                        "can_promote_to_success": False, "artifacts": []}
+                return {
+                    "status": "blocked",
+                    "blockers": ["snapshot_prefix_mismatch"],
+                    "can_promote_to_success": False,
+                    "artifacts": [],
+                }
             offset, existing = snapshot["seed_size"], snapshot["prefix_sha256"]
+        elif snapshot and staged.is_file() and staged.stat().st_size < snapshot["snapshot_size"]:
+            # Full verification follows assembly. A shorter file cannot already
+            # match the snapshot, so avoid hashing the same prefix twice.
+            offset, existing = staged.stat().st_size, None
         else:
-            offset, existing = _project_facade_readback_file_facts(staged) if staged.exists() else (0, None)
+            offset, existing = (
+                _project_facade_readback_file_facts(staged) if staged.exists() else (0, None)
+            )
         if max_bytes is not None and offset > max_bytes:
             raise ValueError("download_file_too_large")
-        command = [local_command_path("scp"), "-C", f"{target}:{remote_path}", str(staged)]
-        stdin = None
-        if method == "sftp" or (offset and existing != digest):
-            command = [local_command_path("sftp"), "-C", "-b", "-", target]
-            action = "reget" if offset else "get"
-            stdin = f"{action} {sftp_batch_path(remote_path)} {sftp_batch_path(str(staged))}\n"
-        started = time.monotonic()
-        if deadline is not None:
-            timeout = math.ceil(deadline - started)
-            if timeout <= 0:
-                return {"status": "timeout", "bytes_present": offset, "artifacts": [],
-                        "source_sha256": digest, "can_promote_to_success": False}
-        try:
-            result = {"status": "completed"} if existing == digest else process_executor(
-                command=command, workdir=str(PROJECT_ROOT), timeout_seconds=timeout,
-                expected_outputs=[str(staged)], tool_id="sftp" if stdin else "scp",
-                env_id="remote-transfer", side_effect_level="P3_transfer_or_remote",
-                stdin_text=stdin, qualification_boundary="Transfer only. Requires source checksum verification.",
+
+        def fetch(seconds):
+            position = staged.stat().st_size if staged.is_file() else 0
+            command = [local_command_path("scp"), "-C", f"{target}:{remote_path}", str(staged)]
+            stdin = None
+            if method == "sftp" or position:
+                command = [local_command_path("sftp"), "-C", "-b", "-", target]
+                action = "reget" if position else "get"
+                stdin = f"{action} {sftp_batch_path(remote_path)} {sftp_batch_path(str(staged))}\n"
+            return process_executor(
+                command=command,
+                workdir=str(PROJECT_ROOT),
+                timeout_seconds=seconds,
+                expected_outputs=[str(staged)],
+                tool_id="sftp" if stdin else "scp",
+                env_id="remote-transfer",
+                side_effect_level="P3_transfer_or_remote",
+                stdin_text=stdin,
+                qualification_boundary="Transfer only. Requires source checksum verification.",
             )
-        except (subprocess.TimeoutExpired, TimeoutError, ConnectionError) as exc:
-            result = {"status": "timeout" if not isinstance(exc, ConnectionError) else "interrupted",
-                      "timeout_seconds": timeout, "error": type(exc).__name__}
+
+        started = time.monotonic()
+        result = (
+            {"status": "completed", "attempts": 0}
+            if existing == digest
+            else attempt_read(fetch, remaining)
+        )
         elapsed = time.monotonic() - started
         if staged.is_symlink() or (staged.is_file() and staged.stat().st_nlink != 1):
             raise ValueError("download_symlink_forbidden")
         size = staged.stat().st_size if staged.is_file() else None
-        result.update(artifacts=[], resume_offset=offset, bytes_present=size, transfer_seconds=elapsed,
-                      bytes_received=size - offset if size is not None and size >= offset else None,
-                      source_sha256=digest, other_source_partial=changed, staging_path=str(staged),
-                      can_promote_to_success=False)
+        result.update(
+            artifacts=[],
+            resume_offset=offset,
+            bytes_present=size,
+            transfer_seconds=elapsed,
+            bytes_received=size - offset if size is not None and size >= offset else None,
+            expected_bytes=snapshot["snapshot_size"] if snapshot else None,
+            source_sha256=digest,
+            other_source_partial=changed,
+            staging_path=str(staged),
+            can_promote_to_success=False,
+        )
         if result.get("status") != "completed":
+            if (
+                result.get("failure_class") == "transport_failed"
+                and size is not None
+                and size > offset
+            ):
+                result.update(
+                    status="interrupted", failure_class="incomplete_download", retryable=True
+                )
+            if result.get("retryable"):
+                result["next_action"] = "resume_download"
             return result
         if size is None or (max_bytes is not None and size > max_bytes):
             return {**result, "status": "blocked", "blockers": ["invalid_download_size"]}
+        if snapshot and size < snapshot["snapshot_size"]:
+            return {
+                **result,
+                "status": "interrupted",
+                "failure_class": "incomplete_download",
+                "retryable": True,
+                "next_action": "resume_download",
+            }
         if snapshot and size > snapshot["snapshot_size"]:
             # SFTP may have crossed the original EOF. Publish at most the
             # observed boundary. Truncate only our private staging inode.
@@ -238,46 +364,97 @@ def _resume_output(*, target, remote_path, destination, digest, timeout, process
         started = time.monotonic()
         size, actual = _project_facade_readback_file_facts(staged)
         result["checksum_seconds"] = time.monotonic() - started
-        if actual != digest or (snapshot and size != snapshot["snapshot_size"]):
-            # The staged bytes are not a valid prefix for a future reget.
-            staged.rename(directory / ("rejected-" + str(time.time_ns())))
-            return {**result, "status": "blocked", "blockers": ["download_digest_changed"]}
         if recheck is not None:
             # A reget never sees remotely rewritten bytes below the offset.
             # Recheck that prefix too before publishing the assembled snapshot.
             if deadline is not None and time.monotonic() >= deadline:
                 return {**result, "status": "timeout", "next_action": "retry_snapshot_recheck"}
-            try:
-                final = recheck(size)
-            except (subprocess.TimeoutExpired, TimeoutError, ConnectionError):
-                return {**result, "status": "interrupted", "next_action": "retry_snapshot_recheck"}
+            final = recheck(snapshot["snapshot_size"])
             if final.get("status") != "completed" or final.get("path") != remote_path:
-                return {**result, "status": "blocked", "blockers": ["snapshot_recheck_failed"]}
-            if final["snapshot_size"] < size or final["prefix_sha256"] != digest:
-                return {**result, "status": "blocked", "blockers": ["snapshot_source_rewritten"],
-                        "source_change": "rewritten_or_truncated"}
-            current = final["snapshot_size"] == size
-            result.update(snapshot_current=current, observed_source_size=final["snapshot_size"],
-                          transfer_status="incremental" if offset else "downloaded",
-                          source_change="unchanged" if current else "appended_during_transfer")
+                retryable = final.get("retryable", False)
+                return {
+                    **result,
+                    "status": final.get("status") if retryable else "blocked",
+                    "failure_class": final.get("failure_class", "source_changed"),
+                    "blockers": ["snapshot_recheck_failed"],
+                    "retryable": retryable,
+                    "next_action": "retry_snapshot_recheck" if retryable else None,
+                    "resolve_result": final,
+                }
+            if (
+                final["snapshot_size"] < snapshot["snapshot_size"]
+                or final["prefix_sha256"] != digest
+            ):
+                if actual != digest:
+                    staged.unlink()
+                    result["staging_path"] = None
+                return {
+                    **result,
+                    "status": "blocked",
+                    "blockers": ["snapshot_source_rewritten"],
+                    "failure_class": "source_changed",
+                    "source_change": "rewritten_or_truncated",
+                }
+            current = final["snapshot_size"] == snapshot["snapshot_size"]
+            result.update(
+                snapshot_current=current,
+                observed_source_size=final["snapshot_size"],
+                transfer_status="incremental" if offset else "downloaded",
+                source_change="unchanged" if current else "appended_during_transfer",
+            )
+        if actual != digest or (snapshot and size != snapshot["snapshot_size"]):
+            staged.unlink()
+            return {
+                **result,
+                "status": "blocked",
+                "failure_class": "checksum_mismatch",
+                "blockers": ["download_digest_changed"],
+                "staging_path": None,
+            }
+        if deadline is not None and time.monotonic() >= deadline:
+            return {
+                **result,
+                "status": "timeout",
+                "failure_class": "timeout",
+                "retryable": True,
+                "next_action": "retry_publication",
+            }
         try:
-            os.link(staged, destination)
+            _publish_verified_file(
+                staged, destination, size, digest, _project_facade_readback_file_facts
+            )
         except FileExistsError:
             return {**result, "status": "blocked", "blockers": ["local_destination_exists"]}
-        except OSError:
-            # Volumes without hard-link support still require exclusive publication.
-            _copy_new_download_file(str(staged), str(destination))
+        except (OSError, ValueError) as exc:
+            return {
+                **result,
+                "status": "blocked",
+                "failure_class": "local_publication",
+                "blockers": ["download_publish_failed"],
+                "publication_error": type(exc).__name__,
+            }
         staged.unlink()
         if not any(directory.iterdir()):
             directory.rmdir()
-        return {**result, "local_path": str(destination), "staging_path": None,
-                "artifacts": [{"path": str(destination), "size": size, "exists": True}]}
+        return {
+            **result,
+            "local_path": str(destination),
+            "staging_path": None,
+            "local_sha256": actual,
+            "transfer_status": result.get(
+                "transfer_status", "incremental" if offset else "downloaded"
+            ),
+            "artifacts": [
+                {"path": str(destination), "size": size, "exists": True, "sha256": actual}
+            ],
+        }
 
 
 def remote_transfer_get(arguments: JsonDict, *, process_executor, remote_executor) -> JsonDict:
     target = normalize_remote_target(optional_string(arguments.get("target")))
     requested_remote_path = str(arguments["remote_path"])
     timeout_seconds = int(arguments.get("timeout_seconds") or 600)
+    deadline = time.monotonic() + timeout_seconds
     # Resolve the namespace from the selected SSH target.  The legacy single
     # root remains an explicit fallback, but a configured target mapping wins.
     configured_root, root_error = remote_project_root_for_target(
@@ -335,14 +512,18 @@ def remote_transfer_get(arguments: JsonDict, *, process_executor, remote_executo
     remote_name = posixpath.basename(requested_remote_path.rstrip("/"))
     # Project collection keeps native filenames for engine parsers and recovery.
     # Standalone structure downloads retain their existing viewer extension.
-    if remote_name in {"POSCAR", "CONTCAR"} and arguments.get("_preserve_vasp_runtime_name") is not True:
+    if (
+        remote_name in {"POSCAR", "CONTCAR"}
+        and arguments.get("_preserve_vasp_runtime_name") is not True
+    ):
         requested_local_path = requested_local_path.with_name(f"{remote_name}.vasp")
     if not requested_local_path.is_absolute():
         requested_local_path = allowed_local_root / requested_local_path
     resume_digest = arguments.get("expected_sha256")
     incremental = arguments.get("incremental") is True or "previous_local_path" in arguments
     if requested_local_path.is_symlink() or (
-        requested_local_path.exists() and (not (resume_digest or incremental) or not requested_local_path.is_file())
+        requested_local_path.exists()
+        and (not (resume_digest or incremental) or not requested_local_path.is_file())
     ):
         return {
             "status": "BLOCK",
@@ -366,45 +547,51 @@ def remote_transfer_get(arguments: JsonDict, *, process_executor, remote_executo
         }
     seed = None
     seed_size = 0
-    if incremental:
-        if remote_name not in _SNAPSHOT_NAMES or local_path_object.name != remote_name:
-            return {"status": "blocked", "blockers": ["invalid_output_download_identity"]}
-        if "previous_local_path" in arguments:
-            seed = allowed_local_root / Path(arguments["previous_local_path"]).expanduser()
-            candidate = seed.resolve()
-            if (seed.is_symlink() or not candidate.is_relative_to(allowed_local_root)
-                    or candidate.name != remote_name or not candidate.is_file()
-                    or candidate == local_path_object):
-                return {"status": "blocked", "blockers": ["invalid_previous_snapshot"]}
-            seed = candidate
-            seed_size = seed.stat().st_size
+    if "previous_local_path" in arguments:
+        seed = allowed_local_root / Path(arguments["previous_local_path"]).expanduser()
+        candidate = seed.resolve()
+        if (
+            seed.is_symlink()
+            or not candidate.is_relative_to(allowed_local_root)
+            or not candidate.is_file()
+            or candidate == local_path_object
+        ):
+            return {"status": "blocked", "blockers": ["invalid_previous_snapshot"]}
+        seed = candidate
+        seed_size = seed.stat().st_size
 
-    deadline = time.monotonic() + timeout_seconds if incremental else None
-
-    def resolve(prefix_bytes=None):
-        remaining = timeout_seconds if deadline is None else math.ceil(deadline - time.monotonic())
-        if remaining <= 0:
+    def remaining():
+        seconds = deadline - time.monotonic()
+        if seconds <= 0:
             raise TimeoutError("transfer_deadline_exceeded")
+        return seconds
+
+    def resolve(prefix_bytes=None, *, prefix_only=False):
         return resolve_remote_transfer_source(
-            target, requested_remote_path, timeout_seconds=remaining,
-            remote_root=transfer_root, process_executor=process_executor,
+            target,
+            requested_remote_path,
+            timeout_seconds=timeout_seconds,
+            remote_root=transfer_root,
+            process_executor=process_executor,
             remote_executor=remote_executor,
+            remaining=remaining,
+            snapshot_prefix_only=prefix_only,
             **({"max_file_bytes": arguments["max_bytes"]} if "max_bytes" in arguments else {}),
             **({"snapshot_prefix_bytes": prefix_bytes} if prefix_bytes is not None else {}),
         )
 
-    try:
-        resolve_result = resolve(seed_size if incremental else None)
-    except (subprocess.TimeoutExpired, TimeoutError, ConnectionError) as exc:
-        return {"status": "timeout" if not isinstance(exc, ConnectionError) else "interrupted",
-                "next_action": "retry_snapshot_probe", "artifacts": [], "can_promote_to_success": False}
+    resolve_result = resolve(seed_size if incremental else None)
     if resolve_result.get("status") != "completed" or not resolve_result.get("path"):
+        can_retry = resolve_result.get("retryable", False)
         return {
-            "status": "BLOCK",
-            "failure_class": "remote_read_policy",
+            "status": resolve_result["status"] if can_retry else "BLOCK",
+            "failure_class": resolve_result.get("failure_class", "remote_read_policy"),
             "blockers": ["remote_source_resolution_failed"],
             "requested_remote_path": requested_remote_path,
             "resolve_result": resolve_result,
+            "retryable": can_retry,
+            "next_action": "retry_snapshot_probe" if can_retry else None,
+            "artifacts": [],
             "can_promote_to_success": False,
         }
     remote_path = str(resolve_result["path"])
@@ -420,12 +607,20 @@ def remote_transfer_get(arguments: JsonDict, *, process_executor, remote_executo
             "resolved_remote_path": remote_path,
             "can_promote_to_success": False,
         }
-    final_path = str(local_path_object)
     if incremental:
         if seed_size > resolve_result["snapshot_size"]:
-            return {"status": "blocked", "blockers": ["snapshot_source_truncated"]}
+            return {
+                "status": "blocked",
+                "failure_class": "source_changed",
+                "source_change": "truncated",
+                "blockers": ["snapshot_source_truncated"],
+            }
         if resume_digest and resume_digest != resolve_result["snapshot_sha256"]:
-            return {"status": "blocked", "blockers": ["snapshot_digest_changed"]}
+            return {
+                "status": "blocked",
+                "failure_class": "source_changed",
+                "blockers": ["snapshot_digest_changed"],
+            }
         resume_digest = resolve_result["snapshot_sha256"]
         resolve_result["seed_size"] = seed_size
     method = str(arguments.get("method") or "scp").lower()
@@ -434,13 +629,72 @@ def remote_transfer_get(arguments: JsonDict, *, process_executor, remote_executo
     if bool(arguments.get("create_parents")):
         local_parent.mkdir(parents=True, exist_ok=True)
     if resume_digest:
-        if method not in {"scp","sftp"}:
-            return {"status":"BLOCK","blockers":["resume_requires_scp_or_sftp"]}
-        return _resume_output(target=target, remote_path=remote_path, destination=local_path_object,
-                           digest=resume_digest, timeout=timeout_seconds, method=method,
-                           seed=seed, snapshot=resolve_result if incremental else None,
-                           recheck=resolve if incremental else None, deadline=deadline,
-                           max_bytes=arguments.get("max_bytes"), process_executor=process_executor)
+        if method not in {"scp", "sftp"}:
+            return {"status": "BLOCK", "blockers": ["resume_requires_scp_or_sftp"]}
+        return _resume_output(
+            target=target,
+            remote_path=remote_path,
+            destination=local_path_object,
+            digest=resume_digest,
+            timeout=timeout_seconds,
+            method=method,
+            seed=seed,
+            snapshot=resolve_result if incremental else None,
+            recheck=(lambda size: resolve(size, prefix_only=True)) if incremental else None,
+            deadline=deadline,
+            max_bytes=arguments.get("max_bytes"),
+            process_executor=process_executor,
+        )
+    from chem_compute_ops._file_lock import project_file_lock
+
+    with ExitStack() as locks:
+        try:
+            locks.enter_context(
+                project_file_lock(_download_lock(local_path_object), blocking=False)
+            )
+        except BlockingIOError:
+            return {
+                "status": "in_progress",
+                "reason": "destination_file_busy",
+                "next_action": "wait",
+                "artifacts": [],
+                "can_promote_to_success": False,
+            }
+        if local_path_object.exists() or local_path_object.is_symlink():
+            return {
+                "status": "BLOCK",
+                "blockers": ["local_destination_exists"],
+                "failure_class": "local_write_policy",
+                "can_promote_to_success": False,
+            }
+        return _get_unverified(
+            arguments,
+            target,
+            requested_remote_path,
+            remote_path,
+            local_path_object,
+            allowed_local_root,
+            method,
+            remaining,
+            process_executor,
+            timeout_seconds,
+        )
+
+
+def _get_unverified(
+    arguments,
+    target,
+    requested_remote_path,
+    remote_path,
+    local_path_object,
+    allowed_local_root,
+    method,
+    remaining,
+    process_executor,
+    timeout_seconds,
+):
+    local_parent = local_path_object.parent
+    final_path = str(local_path_object)
     staging_root = Path(tempfile.mkdtemp(prefix=".chem-download-", dir=local_parent))
     staged_path = staging_root / local_path_object.name
     local_path = str(staged_path)
@@ -469,7 +723,7 @@ def remote_transfer_get(arguments: JsonDict, *, process_executor, remote_executo
         result = process_executor(
             command=command,
             workdir=str(PROJECT_ROOT),
-            timeout_seconds=timeout_seconds,
+            timeout_seconds=remaining(),
             expected_outputs=[
                 local_path,
                 *[str(path) for path in arguments.get("expected_outputs") or []],
@@ -480,7 +734,7 @@ def remote_transfer_get(arguments: JsonDict, *, process_executor, remote_executo
             stdin_text=stdin_text,
             qualification_boundary="remote transfer result only; not artifact promotion or final scientific success",
         )
-    except subprocess.TimeoutExpired:
+    except (subprocess.TimeoutExpired, TimeoutError):
         result = {
             "status": "timeout",
             "blockers": ["download_timeout"],

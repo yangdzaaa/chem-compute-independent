@@ -107,9 +107,10 @@ def test_incremental_download_does_not_wait_behind_quiet_transfer(growing_output
 
     run, _, _, dest, sent, _ = growing_output
     dest.parent.mkdir()
+    transfer = load_mcp_module("mcp_transfer")
     with (
         ThreadPoolExecutor(max_workers=1) as pool,
-        project_file_lock(dest.parent / ".chem-xml-transfer"),
+        project_file_lock(transfer._download_lock(dest)),
     ):
         busy = pool.submit(run).result(timeout=3)
         assert busy["status"] == "in_progress" and not sent
@@ -177,6 +178,27 @@ def test_changes_while_fetching_must_not_certify_stale_bytes(growing_output, app
         assert dest.read_bytes() == original
     else:
         assert result["status"] == "blocked" and not dest.exists()
+    assert previous.read_bytes() == b"step one\n"
+
+
+def test_same_size_replacement_is_distinct_from_transport_corruption(growing_output):
+    run, previous, source, destination, _, changes = growing_output
+    original = source.read_bytes()
+
+    def replace_source(path, chunk):
+        replacement = path.with_suffix(".replacement")
+        replacement.write_bytes(original[:-len(chunk)] + b"x" * len(chunk))
+        replacement.replace(path)
+        return b"x" * len(chunk)
+
+    changes.append(replace_source)
+    changed = run()
+    assert changed["failure_class"] == "source_changed" and not destination.exists()
+    changes.append(lambda _source, chunk: b"y" * len(chunk))
+    corrupt = run()
+    assert corrupt["failure_class"] == "checksum_mismatch" and not destination.exists()
+    assert run()["status"] == "completed"
+    assert destination.read_bytes() == source.read_bytes()
     assert previous.read_bytes() == b"step one\n"
 
 
