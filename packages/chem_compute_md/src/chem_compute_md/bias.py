@@ -546,14 +546,18 @@ def profile(
             _window_histograms(windows, e, period, blocks, _histogram_cache)
         replicated = len({row["center"] for row in windows}) < len(windows)
         if overlap_only:
-            groups = _replicate_grids(windows, e)[1] if replicated else [windows]
+            starts, groups = (
+                _replicate_grids(windows, e) if replicated else ([0, len(windows)], [windows])
+            )
             return dict(
                 pmf_computed=False,
                 cv_unit=cv_unit,
                 temperature_k=temperature_k,
                 period=period,
                 overlap_diagnostics=[
-                    _overlap_report(group, e, period, min_overlap) for group in groups
+                    _overlap_report(group, e, period, min_overlap)
+                    | dict(window_indices=list(range(start, stop)))
+                    for group, (start, stop) in zip(groups, pairwise(starts), strict=True)
                 ],
                 scientific_qualification_passed=False,
             )
@@ -601,24 +605,27 @@ def profile(
 
         estimates = []
         for i in range(blocks):
-            options = (
-                dict(windows=[_row_block(w, i, blocks) for w in windows])
-                if windows is not None
-                else dict(metadynamics=_row_block(metadynamics, i, blocks))
-            )
-            pmf = np.asarray(
-                profile(
-                    edges,
-                    temperature_k,
-                    min_overlap=min_overlap,
-                    period=period,
-                    cv_unit=cv_unit,
-                    **options,
-                )["pmf_kj_mol"],
-                float,
-            )
-            if not np.isfinite(pmf[reference_bin]):
-                raise ValueError("reference bin missing from a block")
+            try:
+                options = (
+                    dict(windows=[_row_block(w, i, blocks) for w in windows])
+                    if windows is not None
+                    else dict(metadynamics=_row_block(metadynamics, i, blocks))
+                )
+                pmf = np.asarray(
+                    profile(
+                        edges,
+                        temperature_k,
+                        min_overlap=min_overlap,
+                        period=period,
+                        cv_unit=cv_unit,
+                        **options,
+                    )["pmf_kj_mol"],
+                    float,
+                )
+                if not np.isfinite(pmf[reference_bin]):
+                    raise ValueError("reference bin missing from a block")
+            except ValueError as exc:
+                raise ValueError(f"free energy block {i + 1}: {exc}") from exc
             estimates.append(pmf - pmf[reference_bin])
         from scipy.stats import t
 

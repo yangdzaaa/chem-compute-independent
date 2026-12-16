@@ -637,6 +637,25 @@ def test_router(tmp_path):
                 [-90.0],
                 [90.0],
             ]
+            rows = wham_example["windows"]
+            bad_replica = wham_example | dict(
+                windows=rows[:2] + [row | dict(samples=[row["center"]] * 6) for row in rows[2:]],
+                overlap_only=True,
+            )
+            replicas = (await run_cached(bad_replica))["result"]["overlap_diagnostics"]
+            assert [row["status"] for row in replicas] == ["connected", "disconnected"]
+            assert [row["window_indices"] for row in replicas] == [[0, 1], [2, 3]]
+            block_error = wham_example | dict(
+                windows=[
+                    rows[0] | dict(samples=[0.5] * 3 + [1.5] * 3),
+                    rows[1] | dict(samples=[1.5] * 6),
+                ]
+            )
+            failed_block = await run_cached(block_error, expected="error")
+            assert "free energy block 1: disconnected" in str(failed_block["error"])
+            assert (await run_cached(wham_example | dict(windows=rows[:2])))["result"][
+                "blocks"
+            ] == 2
             full_windows = (await run_cached(window_added | dict(colvar_segment_state={})))[
                 "result"
             ]
