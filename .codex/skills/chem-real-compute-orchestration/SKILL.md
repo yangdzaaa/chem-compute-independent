@@ -591,7 +591,7 @@ For known tools on multiple servers, request their complete schemas in one disco
 - When you lack a retained schema, omit its version to fetch the whole row. Use the discovery `next_call` to find a missing tool or server. Use `refresh=true` to rebuild the selected definitions and return them in full. Server-side `schema_cache_hits` counts cached definitions and says nothing about the client's retained rows or authorization to execute.
 - In the next session, send the revised `selections` and the versions of the rows you retained. `invalidated_tools` identifies changed definitions and names unavailable in the inspected servers. Replace changed definitions with the returned rows, discard unavailable ones, and use `position` to restore the requested order. A missing requested name returns `unknown_tool`. Inspect `missing_tools` for corrections and use `next_call` to recover the remaining selection or open a suggested exact schema. Keep `index`, `summary`, `input` and `full` versions distinct.
 
-Use `search_servers`, `stage` or `query` to narrow a catalog search before opening complete schemas. `limit` bounds each page. Continue with `next_call`, which pins the ordered catalog selection. If that selection changes, use the returned restart call. Each result supplies the server and call method for the next step.
+Use `search_servers`, `stage` or `query` to narrow a catalog search before opening complete schemas. `limit` bounds each page. Continue with `next_call`, which pins the ordered catalog selection. If that selection changes, use the returned restart call. On a paged request with `known_tool_versions`, the reuse positions are relative to that page. If a grouped exact request returns `correction_call`, it can retrieve the proposed definitions together. Check the canonical names and routes before invocation.
 
 ```json mcp=chem_compute_list_tools case=paged-capability-search
 {
@@ -599,6 +599,19 @@ Use `search_servers`, `stage` or `query` to narrow a catalog search before openi
   "stage": "prepare",
   "detail": "index",
   "limit": 2
+}
+```
+
+Use the following exact selection with clients that read `structuredContent`. It retains the full input definitions and returns a short status in the text block. Text-only clients use the default `text_mode="full"`. Use `detail="contract"` for complete input and output definitions with annotations. Use `detail="full"` for examples, extracted defaults and aliases as well. A `partial` result identifies a catalog that could not be loaded under `unavailable_servers`. Keep successful entries and retry missing catalogs using `retry_call` for paged searches or `next_call` for exact selections. Catalog visibility is separate from execution authorization.
+
+```json mcp=chem_compute_list_tools case=structured-schema-reuse
+{
+  "selections": {
+    "compute": ["chem_compute_project_status"],
+    "vasp": ["vasp_kpoints_plan"]
+  },
+  "detail": "input",
+  "text_mode": "summary"
 }
 ```
 
