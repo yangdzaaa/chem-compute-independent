@@ -12,6 +12,28 @@ from chem_compute_ops.workbench_monitor import _legacy_worker_is_live, observe_p
 from chem_compute_ops.workbench_service import WorkbenchProject, WorkbenchService
 
 
+def test_workbench_follows_task_cursors_and_marks_truncated_results():
+    from chem_compute_ops.workbench_service import list_project_tasks
+
+    def call(project, action, args):
+        assert action == "tasks" and args["limit"] == 100
+        start = int(args.get("cursor", "0"))
+        end = min(start + 100, 1079)
+        return dict(status="ok", total=1079, has_more=end < 1079,
+                    next_cursor=str(end) if end < 1079 else None,
+                    tasks=[{"task_id": str(i)} for i in range(start, end)])
+
+    result = list_project_tasks(SimpleNamespace(call=call), None)
+    assert [t["task_id"] for t in result["tasks"]] == list(map(str, range(1079)))
+    assert not result["has_more"] and result["next_cursor"] is None
+    for token in (None, "stuck"):
+        page = dict(status="ok", total=2, tasks=[{"task_id": "x"}],
+                    has_more=True, next_cursor=token)
+        result = list_project_tasks(SimpleNamespace(call=lambda *args, page=page: page), None)
+        assert result["status"] == "partial" and result["has_more"]
+        assert result["tasks"] == [{"task_id": "x"}]
+
+
 def test_known_jobs_round_robin_reuse_and_deadline_do_not_submit(tmp_path):
     class Application:
         def __init__(self):

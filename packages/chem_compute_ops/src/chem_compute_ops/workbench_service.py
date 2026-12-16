@@ -50,6 +50,41 @@ TASK_ACTIONS = frozenset(
 )
 
 
+def list_project_tasks(service: WorkbenchService, project: WorkbenchProject) -> dict[str, Any]:
+    """Read the durable index once per page, keeping the first (newest) copy of each task."""
+    args = {"view": "full", "limit": 100}
+    first = service.call(project, "tasks", args)
+    if not first.get("has_more"):
+        return first
+    tasks = {}
+    cursors = set()
+    page = first
+    reason = None
+    while True:
+        if page.get("status", "ok") != "ok":
+            reason = "task_page_unavailable"
+            break
+        for row in page.get("tasks", []):
+            tasks.setdefault(row["task_id"], row)
+        if page.get("total") != first.get("total"):
+            reason = "task_index_changed"
+            break
+        if not page.get("has_more"):
+            if first.get("total", len(tasks)) != len(tasks):
+                reason = "task_index_changed"
+            break
+        cursor = page.get("next_cursor")
+        if not cursor or cursor in cursors or len(cursors) >= first.get("total", 10000):
+            reason = "task_cursor_unavailable"
+            break
+        cursors.add(cursor)
+        page = service.call(project, "tasks", {**args, "cursor": cursor})
+    result = dict(first, tasks=list(tasks.values()), has_more=bool(reason), next_cursor=None)
+    if reason:
+        result.update(status="partial", pagination_status=reason)
+    return result
+
+
 def utc_now() -> str:
     return datetime.now(UTC).isoformat()
 

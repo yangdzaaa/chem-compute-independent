@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 from chem_compute_core.durable_state import DurableStateKey, DurableStateWriteRequest
 
 from ._file_lock import project_file_lock
-from .workbench_service import utc_now
+from .workbench_service import list_project_tasks, utc_now
 
 if TYPE_CHECKING:
     from .workbench_service import WorkbenchService
@@ -44,7 +44,11 @@ def observe_projects(service: WorkbenchService) -> None:
         if service._stop.is_set():
             return
         try:
-            listing = service.call(project, "tasks", {"view": "full", "limit": 1000})
+            listing = list_project_tasks(service, project)
+            if listing.get("has_more"):
+                service.emit("monitor.error", {"project_id": project.id,
+                             "code": listing["pagination_status"], "stale": True,
+                             "last_attempt_at": utc_now()})
             for task in task_rows(listing):
                 task_id = task.get("task_id")
                 jobs = task.get("job_ids") or ([task["job_id"]] if task.get("job_id") else [])
