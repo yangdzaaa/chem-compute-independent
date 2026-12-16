@@ -22,10 +22,16 @@ from inspect import getsource
 import numpy as np
 import scipy
 from pydantic import ValidationError
+from scipy.constants import Avogadro, elementary_charge
 from scipy.optimize import least_squares
 from scipy.stats import chi2
 
-from .kinetics_inference_design import candidate_prediction, information_gain, prepare_candidate
+from .kinetics_inference_design import (
+    candidate_prediction,
+    design_portfolio,
+    information_gain,
+    prepare_candidate,
+)
 from .kinetics_inference_forward import (
     PredictionError,
     digest,
@@ -49,7 +55,7 @@ from .kinetics_inference_uncertainty import (
 )
 
 RESULT_VERSION = "chem.compute.kinetics-inference-result.v1"
-CHECKPOINT_VERSION = "chem.compute.kinetics-inference-checkpoint.v3"
+CHECKPOINT_VERSION = "chem.compute.kinetics-inference-checkpoint.v4"
 RUNTIME = {
     "optimizer": "SciPy least_squares TRF",
     "scipy": scipy.__version__,
@@ -333,9 +339,10 @@ def _fit_start(
     initial = np.asarray(initial).copy()
     free = np.ones(len(initial), dtype=bool)
     if fixed is not None:
-        index, value = fixed
-        free[index] = False
-        initial[index] = value
+        fixed_values = fixed if isinstance(fixed, dict) else dict([fixed])
+        for index, value in fixed_values.items():
+            free[index] = False
+            initial[index] = value
 
     def expand(free_values):
         values = initial.copy()
@@ -555,6 +562,14 @@ def _design_candidate(candidate, config, specification, training, baseline, cuto
             return dict(status="unstable_candidate_sensitivity", coordinates=coordinates)
         return dict(
             status="evaluated",
+            cost=candidate.cost,
+            sensitivity=fine.tolist(),
+            standardized_sensitivity=(
+                (entry.error_factor @ fine).tolist()
+                if entry.error_factor is not None
+                else fine.tolist()
+            ),
+            correlation=entry.specification.observation_correlation or np.eye(len(fine)).tolist(),
             coordinates=coordinates,
             forward_cases=len(keys),
             reference_state=entry.network["steps"][0]["reference_state"],
@@ -628,11 +643,24 @@ def _experiment_design(specification, prepared, best, diagnostics, nearby, profi
         )
 
     ranked = sorted((row for row in rows if row["status"] == "evaluated"), key=score)
+    portfolio = (
+        design_portfolio(config.portfolio, rows, baseline, diagnostics["singular_value_cutoff"])
+        if config.portfolio
+        else None
+    )
     return dict(
         status="evaluated" if len(ranked) == len(rows) else "partial",
         scope="local_linear_information_at_selected_training_fit",
         ranking=[row["id"] for row in ranked],
-        candidates=rows,
+        candidates=[
+            {
+                k: v
+                for k, v in row.items()
+                if k not in {"sensitivity", "standardized_sensitivity", "correlation"}
+            }
+            for row in rows
+        ],
+        portfolio=portfolio,
         baseline_rank=diagnostics["rank"],
         global_identifiability_assessed=False,
         holdout_used=False,
@@ -665,6 +693,7 @@ def _holdout_intervals(
             values,
             matrix,
             budget,
+            dependency=_condition_dependency(prepared[condition_id], include_values=False),
         )
     return dict(
         status="estimated"
@@ -951,30 +980,69 @@ def _systematic_bias(folds, validation):
 
 
 class _FitUnits:
-    def __init__(self, problem_hash, budget, checkpoint, callback, *, cache_only=False):
-        self.header = dict(version=CHECKPOINT_VERSION, problem_sha256=problem_hash, runtime=RUNTIME)
+    def __init__(
+        self,
+        problem_hash,
+        training_hash,
+        partitions,
+        budget,
+        checkpoint,
+        callback,
+        *,
+        cache_only=False,
+        reuse_training=False,
+    ):
+        self.header = dict(
+            version=CHECKPOINT_VERSION,
+            problem_sha256=problem_hash,
+            training_sha256=training_hash,
+            partitions=partitions,
+            runtime=RUNTIME,
+        )
         self.budget = budget
         self.callback = callback
         self.position = 0
         self.records = []
         self.active = None
+        self.reusable = {}
+        self.holdout_history = {
+            name for name, partition in partitions.items() if partition == "holdout"
+        }
+        self.reused_units = 0
         if checkpoint is not None:
             try:
                 payload = {
                     name: checkpoint[name]
-                    for name in (*self.header, "records", "active", "forward_cache")
+                    for name in (
+                        *self.header,
+                        "records",
+                        "active",
+                        "forward_cache",
+                        "pending_reuse",
+                        "holdout_history",
+                    )
                 }
+                revision = cache_only or reuse_training
                 if (
                     any(
                         payload[name] != value
                         for name, value in self.header.items()
-                        if name != "problem_sha256" or not cache_only
+                        if not (
+                            revision and name in {"problem_sha256", "training_sha256", "partitions"}
+                        )
                     )
                     or checkpoint["sha256"] != digest(payload, stream=True)
                     or not isinstance(payload["records"], list)
                     or not isinstance(payload["forward_cache"], list)
+                    or not isinstance(payload["pending_reuse"], list)
+                    or not isinstance(payload["holdout_history"], list)
+                    or not all(isinstance(name, str) for name in payload["holdout_history"])
                 ):
                     raise ValueError("checkpoint_mismatch_or_corruption")
+                if reuse_training and any(
+                    partitions.get(name) == "training" for name in payload["holdout_history"]
+                ):
+                    raise ValueError("previous_holdout_cannot_be_promoted_in_checkpoint_revision")
                 memo = payload["forward_cache"]
                 if len(memo) > 64 or any(
                     not isinstance(pair, list)
@@ -985,17 +1053,26 @@ class _FitUnits:
                     for pair in memo
                 ):
                     raise ValueError("invalid_checkpoint_forward_cache")
-                for record in payload["records"]:
+                record_ids = set()
+                all_records = [*payload["records"], *payload["pending_reuse"]]
+                for record in all_records:
                     if (
                         not isinstance(record["id"], str)
+                        or record["id"] in record_ids
                         or type(record["forward_solves"]) is not int
                         or record["forward_solves"] < 0
                         or not isinstance(record["result"], dict)
+                        or (
+                            record["dependency"] is not None
+                            and not isinstance(record["dependency"], str)
+                        )
                     ):
                         raise ValueError("invalid_checkpoint_record")
+                    record_ids.add(record["id"])
                 active = payload["active"]
                 if active is not None and (
                     not isinstance(active["id"], str)
+                    or active["id"] in record_ids
                     or not isinstance(active["solves"], dict)
                     or type(active["forward_solves"]) is not int
                     or active["forward_solves"] < 0
@@ -1017,29 +1094,68 @@ class _FitUnits:
                     raise ValueError("invalid_checkpoint_active_unit")
             except (KeyError, TypeError) as exc:
                 raise ValueError("invalid_checkpoint") from exc
-            for key, result in deepcopy(memo):
-                self.budget.memoize(key, result)
+            if self.budget.cache_limit:
+                for key, result in deepcopy(memo[-self.budget.cache_limit :]):
+                    self.budget.memoize(key, result)
             if not cache_only:
+                self.holdout_history.update(payload["holdout_history"])
+            if (
+                reuse_training
+                and payload["problem_sha256"] != problem_hash
+                and payload["training_sha256"] == training_hash
+            ):
+                self.reusable = {
+                    row["id"]: deepcopy(row)
+                    for row in all_records
+                    if row["id"].startswith(
+                        (
+                            "fit/",
+                            "profile/",
+                            "fold/",
+                            "bootstrap/",
+                            "design/",
+                            "joint_profile/",
+                            "temperature_constant/",
+                            "temperature_constant_holdout/",
+                            "holdout/",
+                            "holdout_intervals/",
+                            "sample_replay/",
+                            "sample_lattice/",
+                        )
+                    )
+                    or row["id"] in {"training", "sensitivity"}
+                }
+            elif not cache_only and (
+                not reuse_training or payload["problem_sha256"] == problem_hash
+            ):
                 self.records = deepcopy(payload["records"])
                 self.active = deepcopy(payload["active"])
+                self.reusable = {row["id"]: deepcopy(row) for row in payload["pending_reuse"]}
 
-    def checkpoint(self):
+    def checkpoint(self, *, complete=False):
         payload = deepcopy(
             dict(
                 self.header,
                 records=self.records,
                 active=self.active,
+                pending_reuse=[] if complete else list(self.reusable.values()),
+                holdout_history=sorted(self.holdout_history),
                 forward_cache=[[key, result] for key, result in self.budget.memo.items()],
             )
         )
         return dict(payload, sha256=digest(payload, stream=True))
 
-    def run(self, unit_id, operation, *args, **kwargs):
+    def run(self, unit_id, operation, *args, dependency=None, **kwargs):
         self.budget.check()
+        reusable = self.reusable.pop(unit_id, None)
         if self.position < len(self.records):
             record = self.records[self.position]
             if record["id"] != unit_id:
                 raise ValueError("checkpoint_work_unit_mismatch")
+        elif reusable is not None and reusable["dependency"] == dependency:
+            record = reusable
+            self.records.append(record)
+            self.reused_units += 1
         else:
             if self.active is None:
                 self.active = dict(id=unit_id, forward_solves=0, solves={})
@@ -1051,7 +1167,12 @@ class _FitUnits:
                 result = operation(*args, **kwargs)
             finally:
                 self.active["forward_solves"] += self.budget.used - start
-            record = dict(id=unit_id, forward_solves=self.active["forward_solves"], result=result)
+            record = dict(
+                id=unit_id,
+                forward_solves=self.active["forward_solves"],
+                result=result,
+                dependency=dependency,
+            )
             self.records.append(record)
             self.active = None
             self.budget.cache = {}
@@ -1066,6 +1187,59 @@ def bind_inference_document(document):
         document = document.model_dump(mode="json")
     specification = InferenceInput.model_validate(document)
     return specification, digest(specification.model_dump(mode="json", exclude={"output"}))
+
+
+def _training_identity(specification):
+    return digest(
+        dict(
+            parameters=[p.model_dump(mode="json") for p in specification.parameters],
+            settings=specification.settings.model_dump(mode="json"),
+            training=[
+                c.model_dump(mode="json")
+                for c in specification.conditions
+                if c.partition == "training"
+            ],
+        ),
+        stream=True,
+    )
+
+
+def _condition_dependency(entry, *, include_values=True):
+    condition = entry.specification.model_dump(mode="json")
+    if not include_values:
+        for observation in condition["observations"]:
+            observation.pop("value")
+    return digest(condition)
+
+
+def _assess_holdout(prepared, ids, parameters, values, budget, units, *, prefix="holdout"):
+    blocks = [
+        units.run(
+            f"{prefix}/{condition_id}",
+            _assess,
+            prepared,
+            [condition_id],
+            parameters,
+            values,
+            budget,
+            dependency=_condition_dependency(prepared[condition_id]),
+        )
+        for condition_id in ids
+    ]
+    rows = [condition for block in blocks for condition in block["conditions"]]
+    residuals = [
+        observation["whitened_residual"]
+        for row in rows
+        for observation in row.get("observations", ())
+        if observation["valid_for_scoring"]
+    ]
+    failed = sum(block["failed_or_unresolved_conditions"] for block in blocks)
+    return dict(
+        status="partial" if failed else "complete",
+        conditions=rows,
+        metrics=_metrics(residuals),
+        failed_or_unresolved_conditions=failed,
+    )
 
 
 def _error(exc):
@@ -1275,6 +1449,171 @@ def _profiles(prepared, counts, specification, specs, best, diagnostics, nearby,
     return profiles
 
 
+def _joint_profiles(prepared, counts, specification, best, units, budget):
+    parameters, settings = specification.parameters, specification.settings
+    indices = {parameter.id: i for i, parameter in enumerate(parameters)}
+    output = []
+    for index, profile in enumerate(settings.joint_profiles):
+        names = profile.parameters
+        if len(set(names)) != len(names) or set(names) - indices.keys():
+            raise ValueError("joint_profile_requires_distinct_known_parameters")
+        columns = [indices[name] for name in names]
+        if len({tuple(point) for point in profile.points_ev}) != len(profile.points_ev) or any(
+            len(point) != len(columns)
+            or any(
+                not parameters[column].lower_ev <= value <= parameters[column].upper_ev
+                for column, value in zip(columns, point, strict=True)
+            )
+            for point in profile.points_ev
+        ):
+            raise ValueError("joint_profile_requires_distinct_in_bounds_points")
+        if best is None or best["status"] != "converged":
+            output.append(dict(parameters=names, status="fit_unresolved"))
+            continue
+        points = []
+        threshold = float(chi2.ppf(profile.level, len(names)))
+        for point_index, point in enumerate(profile.points_ev):
+            estimates = [
+                units.run(
+                    f"joint_profile/{index}/{point_index}/{start}",
+                    _fit_start,
+                    prepared,
+                    counts,
+                    settings,
+                    parameters,
+                    initial,
+                    budget,
+                    fixed=dict(zip(columns, point, strict=True)),
+                )
+                for start, initial in enumerate(
+                    [best["values_ev"], *_starts(settings, parameters)[1:]]
+                )
+            ]
+            selected = _best(estimates)
+            delta = (
+                selected["chi_squared"] - best["chi_squared"]
+                if selected and selected["status"] == "converged"
+                else None
+            )
+            points.append(
+                dict(
+                    values_ev=point,
+                    delta_chi_squared=delta,
+                    within_threshold=None if delta is None else delta <= threshold,
+                    estimates=estimates,
+                )
+            )
+        output.append(
+            dict(
+                parameters=names,
+                status="lower_objective_found"
+                if any(
+                    row["delta_chi_squared"] is not None
+                    and row["delta_chi_squared"] < -max(1e-7, abs(best["chi_squared"]) * 1e-8)
+                    for row in points
+                )
+                else "sampled",
+                level=profile.level,
+                delta_chi_squared_threshold=threshold,
+                points=points,
+                confidence_interpretation="diagnostic_grid_only",
+            )
+        )
+    return output
+
+
+def _temperature_models(
+    prepared, counts, specification, best, diagnostics, local, validation, units, budget
+):
+    settings, parameters = specification.settings, specification.parameters
+    fixed = {
+        i: 0.0
+        for i, parameter in enumerate(parameters)
+        if parameter.entropy_reference_temperature_k is not None
+    }
+    if not fixed:
+        return (
+            dict(status="not_requested")
+            if not settings.compare_constant_barrier
+            else dict(status="missing_entropy_terms")
+        )
+    factor = elementary_charge * Avogadro
+    training_temperatures = sorted(
+        {prepared[i].network["steps"][0]["temperature_k"] for i in counts}
+    )
+    if best is None or best["status"] != "converged":
+        return dict(status="fit_unresolved", training_temperatures_k=training_temperatures)
+    terms = {}
+    for index in fixed:
+        parameter = parameters[index]
+        scale = -factor / parameter.entropy_reference_temperature_k
+        terms[parameter.id] = dict(
+            targets=parameter.targets,
+            reference_temperature_k=parameter.entropy_reference_temperature_k,
+            entropy_j_mol_k=best["values_ev"][index] * scale,
+            standard_error_j_mol_k=abs(scale) * local["standard_error_ev"][parameter.id]
+            if local["status"] == "available"
+            else None,
+        )
+    report = dict(
+        status="identified_locally"
+        if local["status"] == "available"
+        else "entropy_evidence_unresolved",
+        training_temperatures_k=training_temperatures,
+        entropy_terms=terms,
+        uncertainty_status=local["status"],
+        local_rank=diagnostics.get("rank"),
+        expanded_holdout_metrics=(validation or {}).get("metrics"),
+    )
+    if not settings.compare_constant_barrier:
+        return report
+    if any(not parameters[index].lower_ev <= 0 <= parameters[index].upper_ev for index in fixed):
+        return report | dict(comparison_status="zero_entropy_outside_bounds")
+    estimates = [
+        units.run(
+            f"temperature_constant/{index}",
+            _fit_start,
+            prepared,
+            counts,
+            settings,
+            parameters,
+            initial,
+            budget,
+            fixed=fixed,
+        )
+        for index, initial in enumerate([best["values_ev"], *_starts(settings, parameters)[1:]])
+    ]
+    constant = _best(estimates)
+    report["constant_barrier_starts"] = estimates
+    if constant is None or constant["status"] != "converged":
+        return report | dict(comparison_status="constant_barrier_fit_unresolved")
+    ids = [
+        identifier
+        for identifier in prepared
+        if prepared[identifier].specification.partition == "holdout"
+    ]
+    prediction = (
+        _assess_holdout(
+            prepared,
+            ids,
+            parameters,
+            np.asarray(constant["values_ev"]),
+            budget,
+            units,
+            prefix="temperature_constant_holdout",
+        )
+        if ids
+        else None
+    )
+    return report | dict(
+        comparison_status="evaluated",
+        expanded_training_chi_squared=best["chi_squared"],
+        constant_training_chi_squared=constant["chi_squared"],
+        constant_holdout_metrics=(prediction or {}).get("metrics"),
+        constant_holdout_status=(prediction or {}).get("status", "not_requested"),
+    )
+
+
 def _result_view(result, output, units):
     if output.detail == "summary":
         for key in ("training", "independent_validation"):
@@ -1299,6 +1638,10 @@ def _result_view(result, output, units):
         result["profiles"] = [
             {k: v for k, v in row.items() if k != "points"} for row in result["profiles"]
         ]
+        result["joint_profiles"] = [
+            {k: v for k, v in row.items() if k != "points"} for row in result["joint_profiles"]
+        ]
+        result["temperature_models"].pop("constant_barrier_starts", None)
         local = result["local_parameter_uncertainty"]
         result["local_parameter_uncertainty"] = {
             k: v for k, v in local.items() if k not in {"correlation", "covariance_ev2"}
@@ -1326,7 +1669,7 @@ def _result_view(result, output, units):
             }
     result["detail"] = output.detail
     if output.include_checkpoint:
-        result["checkpoint"] = units.checkpoint()
+        result["checkpoint"] = units.checkpoint(complete=True)
     return result
 
 
@@ -1352,6 +1695,7 @@ def _sample_replay(prepared, specification, replicates, validation, local, units
     mappings = {mapping.condition_id: mapping for mapping in config.lattice_mappings}
     for identifier in config.condition_ids:
         entry = prepared[identifier]
+        condition_dependency = _condition_dependency(entry, include_values=False)
         rows = []
         evaluated = {}
         lattice_evaluated = {}
@@ -1367,6 +1711,7 @@ def _sample_replay(prepared, specification, replicates, validation, local, units
                     specification.parameters,
                     values,
                     budget,
+                    dependency=condition_dependency,
                 )
             forward = evaluated[key]
             row = dict(
@@ -1390,6 +1735,7 @@ def _sample_replay(prepared, specification, replicates, validation, local, units
                         mapping,
                         forward,
                         index,
+                        dependency=network_key,
                     )
                 row["lattice"] = lattice_evaluated[network_key]
             elif mapping is not None:
@@ -1434,10 +1780,17 @@ def fit_kinetics(
         budget = _Budget(max_forward_solves, cancelled, specification.output.forward_cache_entries)
         units = _FitUnits(
             problem_hash,
+            _training_identity(specification),
+            {
+                f"{kind}/{name}": c.partition
+                for c in specification.conditions
+                for kind, name in (("condition", c.id), ("group", c.group))
+            },
             budget,
             checkpoint,
             on_checkpoint,
             cache_only=specification.output.reuse_forward_cache_only,
+            reuse_training=specification.output.reuse_unchanged_fit_units,
         )
         parameters, settings = specification.parameters, specification.settings
         if settings.sample_replay:
@@ -1489,17 +1842,18 @@ def fit_kinetics(
             profiles = _profiles(
                 prepared, counts, specification, specs, best, diagnostics, nearby, units, budget
             )
+            joint_profiles = _joint_profiles(prepared, counts, specification, best, units, budget)
             local = parameter_uncertainty(
                 diagnostics,
                 best,
                 nearby,
                 sum(len(prepared[i].specification.observations) for i in counts),
                 len(parameters),
-                profiles,
+                [*profiles, *joint_profiles],
             )
             if best["status"] == "converged" and holdout_ids:
-                validation = units.run(
-                    "holdout", _assess, prepared, holdout_ids, parameters, values, budget
+                validation = _assess_holdout(
+                    prepared, holdout_ids, parameters, values, budget, units
                 )
             if settings.holdout_intervals:
                 holdout_intervals = _holdout_intervals(
@@ -1527,6 +1881,10 @@ def fit_kinetics(
             profiles = _profiles(
                 prepared, counts, specification, specs, best, diagnostics, nearby, units, budget
             )
+            joint_profiles = _joint_profiles(prepared, counts, specification, best, units, budget)
+        temperature_models = _temperature_models(
+            prepared, counts, specification, best, diagnostics, local, validation, units, budget
+        )
         lower_profile_objective = local["status"] == "profile_found_lower_objective"
         if not lower_profile_objective and _bootstrap_available(best, diagnostics, parameters):
             replicates = [
@@ -1547,7 +1905,14 @@ def fit_kinetics(
             prepared, specification, replicates, validation, local, units, budget
         )
         design = _experiment_design(
-            specification, prepared, best, diagnostics, nearby, profiles, units, budget
+            specification,
+            prepared,
+            best,
+            diagnostics,
+            nearby,
+            [*profiles, *joint_profiles],
+            units,
+            budget,
         )
         if units.position != len(units.records) or units.active is not None:
             raise ValueError("checkpoint_has_unexpected_work_units")
@@ -1579,6 +1944,25 @@ def fit_kinetics(
         )
         for profile in profiles
         if "regions_ev" in profile and settings.bootstrap_replicates
+    ]
+    uncertainty["joint_profile_comparison"] = [
+        dict(
+            parameters=profile["parameters"],
+            profile_level=profile["level"],
+            bootstrap_level=settings.interval_level,
+            matching_levels=profile["level"] == settings.interval_level,
+            sampled_points_inside_threshold=sum(
+                row["within_threshold"] is True for row in profile["points"]
+            ),
+            unresolved_grid_points=sum(
+                row["within_threshold"] is None for row in profile["points"]
+            ),
+            bootstrap_intervals_ev={
+                name: bootstrap_intervals.get(name) for name in profile["parameters"]
+            },
+        )
+        for profile in joint_profiles
+        if "points" in profile and settings.bootstrap_replicates
     ]
     result = dict(
         _base(problem_hash, "fit"),
@@ -1615,9 +1999,12 @@ def fit_kinetics(
         ),
         uncertainty=uncertainty,
         profiles=profiles,
+        joint_profiles=joint_profiles,
+        temperature_models=temperature_models,
         sample_replay=sample_replay,
         forward_solves=budget.used,
         reused_forward_solves=budget.reused,
+        reused_revision_units=units.reused_units,
         total_committed_forward_solves=sum(x["forward_solves"] for x in units.records),
     )
     return _result_view(result, specification.output, units)

@@ -168,7 +168,7 @@ def _barrier_coefficients(network, parameters):
         ):
             row = np.asarray(
                 [
-                    float(step.ts in p.targets)
+                    p.temperature_factor(step.temperature_k) * float(step.ts in p.targets)
                     if p.kind == "transition_state_shift"
                     else -sum(side.get(name, 0) for name in p.targets)
                     for p in parameters

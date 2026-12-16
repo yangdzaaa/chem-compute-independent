@@ -1,8 +1,10 @@
 """Local prospective information from independently measured candidate conditions."""
 
 import math
+from itertools import combinations
 
 import numpy as np
+from scipy.linalg import cholesky, solve_triangular
 
 from .kinetics_inference_forward import predict, prepare
 from .kinetics_inference_inputs import InferenceInput
@@ -84,10 +86,19 @@ def candidate_prediction(entry, parameters, values, solve):
     return entry.whiten(rows)
 
 
-def information_gain(training, candidate, cutoff):
+def _training_svd(training):
     _, before, directions = np.linalg.svd(
         training, full_matrices=training.shape[0] < training.shape[1]
     )
+    return before, directions
+
+
+def information_gain(training, candidate, cutoff):
+    return _information_gain(training, _training_svd(training), candidate, cutoff)
+
+
+def _information_gain(training, decomposition, candidate, cutoff):
+    before, directions = decomposition
     after = np.linalg.svd(np.vstack((training, candidate)), compute_uv=False)
     before_rank = int(np.count_nonzero(before > cutoff))
     after_rank = int(np.count_nonzero(after > cutoff))
@@ -105,4 +116,78 @@ def information_gain(training, candidate, cutoff):
         log_determinant_gain=float(2 * (np.log(after).sum() - np.log(before).sum()))
         if full
         else None,
+    )
+
+
+def design_portfolio(config, rows, baseline, cutoff):
+    """Enumerate budget-feasible sets and whiten their joint measurement errors."""
+    cross = config.cross_candidate_correlation
+    candidates = [row for row in rows if row["status"] == "evaluated"]
+    unavailable = [row["id"] for row in rows if row["status"] != "evaluated"]
+    if cross is not None and unavailable:
+        return dict(status="unresolved_correlated_candidate", unavailable_candidates=unavailable)
+    offsets = np.cumsum([0, *(len(row["sensitivity"]) for row in candidates)])
+    if cross is not None:
+        correlation = np.asarray(cross, dtype=float)
+        size = offsets[-1]
+        if (
+            correlation.shape != (size, size)
+            or not np.isfinite(correlation).all()
+            or not np.array_equal(correlation, correlation.T)
+            or not np.all(correlation.diagonal() == 1)
+        ):
+            raise ValueError("portfolio_requires_joint_correlation_in_candidate_observation_order")
+        try:
+            cholesky(correlation, lower=True)
+        except np.linalg.LinAlgError as exc:
+            raise ValueError("portfolio_joint_correlation_must_be_positive_definite") from exc
+        for index, row in enumerate(candidates):
+            section = slice(offsets[index], offsets[index + 1])
+            if not np.allclose(
+                correlation[section, section], row["correlation"], rtol=0, atol=1e-12
+            ):
+                raise ValueError("portfolio_diagonal_blocks_must_match_candidate_correlation")
+    decomposition = _training_svd(baseline)
+    considered = 0
+    best_key = None
+    best = None
+    for count in range(1, min(len(candidates), config.max_conditions) + 1):
+        for selection in combinations(range(len(candidates)), count):
+            if considered == config.max_combinations:
+                return dict(
+                    status="search_truncated",
+                    combinations_examined=considered,
+                    unavailable_candidates=unavailable,
+                    best=best,
+                )
+            considered += 1
+            cost = math.fsum(candidates[i]["cost"] for i in selection)
+            if cost > config.cost_budget and not math.isclose(
+                cost, config.cost_budget, rel_tol=1e-15
+            ):
+                continue
+            if cross is None:
+                sensitivity = np.vstack([candidates[i]["sensitivity"] for i in selection])
+            else:
+                indices = [j for i in selection for j in range(offsets[i], offsets[i + 1])]
+                factor = cholesky(correlation[np.ix_(indices, indices)], lower=True)
+                sensitivity = solve_triangular(
+                    factor,
+                    np.vstack([candidates[i]["standardized_sensitivity"] for i in selection]),
+                    lower=True,
+                )
+            gain = _information_gain(baseline, decomposition, sensitivity, cutoff)
+            score = gain["log_determinant_gain"]
+            if score is None:
+                score = gain["training_nullspace_information"]
+            names = sorted(candidates[i]["id"] for i in selection)
+            key = (-gain["augmented_rank"], -score, cost, names)
+            if best_key is None or key < best_key:
+                best_key = key
+                best = dict(candidate_ids=names, cost=cost, **gain)
+    return dict(
+        status="partial" if unavailable else "exact" if best else "no_feasible_combination",
+        combinations_examined=considered,
+        unavailable_candidates=unavailable,
+        best=best,
     )
