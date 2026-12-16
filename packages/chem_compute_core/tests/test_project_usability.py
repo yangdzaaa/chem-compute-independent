@@ -126,7 +126,7 @@ def test_existing_ssh_job_adoption_checks_owner_and_exact_path(project, owner, p
             "status": "completed",
             "stdout": (
                 f"OWNER=me\nWORKDIR={args['remote_workdir']}\n"
-                f"SCHEDULER_WORKDIR={args['remote_workdir']}\n"
+                f"SCHEDULER_WORKDIR={args['remote_workdir']}\nSOURCE=squeue\n"
                 f"123|{owner}|{path}|RUNNING\n"
             ),
         }
@@ -150,7 +150,7 @@ def test_existing_ssh_job_adoption_preserves_independent_scheduler_workdir(proje
             "status": "completed",
             "stdout": (
                 f"OWNER=me\nWORKDIR={args['remote_workdir']}\n"
-                f"SCHEDULER_WORKDIR={scheduler_workdir}\n"
+                f"SCHEDULER_WORKDIR={scheduler_workdir}\nSOURCE=squeue\n"
                 f"123|me|{scheduler_workdir}|RUNNING\n"
             ),
         }

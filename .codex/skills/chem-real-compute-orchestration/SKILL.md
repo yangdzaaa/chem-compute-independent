@@ -112,9 +112,14 @@ with the same project and task. A Slurm submit receipt identifies the allocated 
 Queue acceptance, current settings, and terminal accounting are separate observations.
 When the receipt survived but the task write failed, preserve its job ID and check
 accounting against the owner and scheduler work directory. A recorded submission
-time also distinguishes reused job IDs. A conflicting or missing match leaves the
-outcome unresolved. Keep that attempt in reconciliation and continue only the
-independent items permitted by the batch failure policy.
+time also distinguishes reused job IDs. Slurm can reset that time when requeuing.
+An active allocation with a different submission time leaves the older terminal
+record unresolved for the task. Queue and accounting probes are local to the
+task's recorded site. A truncated response leaves reconciliation pending. If the
+result is `submission_not_dispatched`, the local reservation proves dispatch had
+not begun. A fresh submission can then use the same task. Cancel and queue
+adjustment share the same task/job reservation while either outcome is pending.
+Continue only the independent items permitted by the batch failure policy.
 
 ```json mcp=chem_compute_project_reconcile case=scheduler_receipt
 {
@@ -125,8 +130,9 @@ independent items permitted by the batch failure policy.
 
 For `submission_mode="adopt"`, use the same ordered task list and the returned
 `progress.next_offset`. Existing bindings can be reused from task authority.
-An unbound task or requested input-identity update requires scheduler evidence
-and matching input hashes. A scheduler receipt alone establishes no numerical
+An unbound task requires scheduler evidence. VASP batch adoption also requires
+the four input hashes. ORCA, Gaussian and MD jobs use their own engine identity
+and do not require VASP files. A scheduler receipt alone establishes no numerical
 convergence or scientific qualification. [Slurm sbatch 25.05](https://slurm.schedmd.com/archive/slurm-25.05.0/sbatch.html)
 [Slurm sacct 25.05](https://slurm.schedmd.com/archive/slurm-25.05.0/sacct.html)
 

@@ -8,11 +8,16 @@ from functools import wraps
 from pathlib import Path
 from typing import Any
 
+from chem_compute_core.file_output import publish_new_bytes
 from chem_compute_core.runtime_support import JsonDict
 
 from chem_compute_ops import project_task_store as tasks
+from chem_compute_ops._file_lock import project_file_lock
 from chem_compute_ops.project_authorization import AuthorizationTicketRootPolicyError
 from chem_compute_ops.task_record_storage import task_record_receipt
+
+SUBMIT_MAY_DISPATCH = "Submission reserved; reconcile before any retry.\n"
+SUBMIT_NOT_DISPATCHED = b"PRE_DISPATCH\n"
 
 
 def _call_arguments(arguments: dict[str, Any]) -> Any:
@@ -282,6 +287,8 @@ def _reuse_submission(action: Any, arguments: dict[str, Any], hydrated: Any, rec
 
 
 def _reserve_submission(hydrated: Any, record: Any, mode: Any) -> Any:
+    from chem_compute_ops.project_layout import replace_text
+
     action = "submit"
     arguments = hydrated
     execute = True
@@ -289,8 +296,20 @@ def _reserve_submission(hydrated: Any, record: Any, mode: Any) -> Any:
     directory.mkdir(parents=True, exist_ok=True)
     reservation = directory / "submit-reservation"
     try:
-        with reservation.open("x", encoding="utf-8") as handle:
-            handle.write("Submission reserved; reconcile before any retry.\n")
+        with project_file_lock(reservation):
+            publish_new_bytes(reservation, SUBMIT_NOT_DISPATCHED)
+            try:
+                tasks.save_task_event(
+                    hydrated,
+                    action="submit_intent",
+                    result={"status": "started", "submission_uncertain": True},
+                    expected_record=record or {},
+                )
+            except (ValueError, OSError) as exc:
+                # The scheduler dispatch boundary is after the durable intent.
+                reservation.unlink(missing_ok=True)
+                return _finish(action, hydrated, _early_failure(action, arguments, execute, exc))
+            replace_text(reservation, SUBMIT_MAY_DISPATCH)
     except FileExistsError:
         return _finish(action,
             hydrated,
@@ -306,19 +325,39 @@ def _reserve_submission(hydrated: Any, record: Any, mode: Any) -> Any:
                 execution_mode=mode,
             ),
         )
-    try:
-        tasks.save_task_event(
-            hydrated,
-            action="submit_intent",
-            result={"status": "started", "submission_uncertain": True},
-            expected_record=record or {},
-        )
-    except (ValueError, OSError) as exc:
-        # The remote handler has not been invoked. A local intent write failure
-        # must not leave a permanent ambiguous submission behind.
-        reservation.unlink(missing_ok=True)
+    except (OSError, ValueError) as exc:
         return _finish(action, hydrated, _early_failure(action, arguments, execute, exc))
     return reservation
+
+
+def release_undispatched_submission(
+    arguments: JsonDict, record: JsonDict | None, reservation: Path,
+) -> JsonDict | None:
+    if reservation.is_symlink() or not reservation.is_file():
+        return None
+    # The dispatch owner holds this lock from publication to the transition
+    # that precedes the scheduler call. Its process may die on either side.
+    try:
+        with project_file_lock(reservation, blocking=False):
+            if reservation.is_symlink() or not reservation.is_file():
+                return None
+            with reservation.open("rb") as stream:
+                if stream.read(len(SUBMIT_NOT_DISPATCHED) + 1) != SUBMIT_NOT_DISPATCHED:
+                    return None
+            if record and record.get("job_ids"):
+                return None
+            if record and record.get("submission_uncertain"):
+                if record.get("action") != "submit_intent":
+                    return None
+                tasks.save_task_event(
+                    arguments, action="reconcile", expected_event_id=record["event_id"],
+                    result={"status": "submission_not_dispatched", "submission_uncertain": False},
+                )
+            reservation.unlink()
+    except BlockingIOError:
+        return None
+    return {"status": "submission_not_dispatched", "job_ids": [], "scheduler_request_sent": False,
+            "submission_uncertain": False, "retry_permitted": True, "persistence_status": "saved"}
 
 
 def _commit_execution_result(action: Any, hydrated: Any, result: dict[str, Any], record: Any, reservation: Any, retained_pin: Any) -> Any:
