@@ -689,6 +689,8 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
     workers = options.pop("replica_workers", 1)
     if workers < 1 or workers > 4 or (workers > 1 and options.get("detail") != "density"):
         raise ValueError("replica_workers must be 1-4; parallel reads require density detail")
+    if "step_clock" in options and ("native" in options or "aimd" in options):
+        raise ValueError("step_clock is only supported for classical XTC/TRR")
     analyzed_sources = ()
     if "aimd" not in options:
         analyzed_sources = (topology,)
@@ -973,6 +975,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         raise ValueError("resume_state requires density detail")
     sources = observe_block_sources(topology, paths) if options.get("joint_blocks") else None
     history = []
+    step_clock = options.pop("step_clock", None)
     reader = blocks(
         paths,
         top.n_atoms,
@@ -981,6 +984,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         options.pop("expected_last_step", None),
         history,
         max_interval_ps=options.get("max_interval_ps"),
+        step_clock=step_clock,
     )
     parts = []
     start = total = 0
@@ -1000,6 +1004,8 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
     removed = sum(row[1] for row in history)
     precision = options.pop("precision", None)
     result = analyze_frames(times_ps=times, boxes_nm=cells, xyz_nm=xyz, stride=stride, **options)
+    if step_clock is not None:
+        result["validated_step_clock"] = step_clock
     if precision:
         result["precision"] = {}
         for label in ("C", "N"):

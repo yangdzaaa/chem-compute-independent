@@ -166,6 +166,7 @@ def test_source_stdio_pipeline(tmp_path):
             assert follow["expected_last_step"] == 303
             assert follow["max_interval_ps"] == 0.02 and follow["sampling_tick_ps"] == 0.002
             assert "step_interval" not in follow
+            assert follow["step_clock"] == dict(dt_ps=0.002, origin_ps=0, max_step_gap=10)
             assert follow["paths"] == ["r17_production.trr"]
             assert "test -s r17_production.trr" in checked["pipeline"]["replicas"][0]["bash"]
             topology = tmp_path / follow["topology"]
@@ -176,38 +177,74 @@ def test_source_stdio_pipeline(tmp_path):
             )
             trajectory = str(tmp_path / follow["paths"][0])
             steps = np.r_[np.arange(200, 301, 10), 303].astype(np.int32)
-            with md.open(trajectory, "w") as sink:
-                sink.write(
-                    np.tile([[0, 0, 0], [0.1, 0.1, 0.1], [0.2, 0.1, 0.1]], (len(steps), 1, 1)),
-                    time=steps * 0.002,
-                    step=steps,
-                    box=np.tile(2 * np.eye(3), (len(steps), 1, 1)),
-                )
+
+            def write(trajectory, frame_steps, times):
+                coordinates = [[0, 0, 0], [0.1, 0.1, 0.1], [0.2, 0.1, 0.1]]
+                box = [[2, 0, 0], [0.4, 2, 0], [0.2, 0.3, 2]]
+                cells = np.tile(box, (len(times), 1, 1))
+                cells[:, 2, 2] += times
+                with md.open(trajectory, "w") as sink:
+                    sink.write(
+                        np.tile(coordinates, (len(times), 1, 1)),
+                        time=times,
+                        step=frame_steps,
+                        box=cells,
+                    )
+
+            write(trajectory, steps, steps * 0.002)
             schema = await session.call_tool(
                 "chem_compute_list_tools",
                 dict(server="md-analysis", detail="full", tool="md_analysis_interface"),
             )
             assert schema.structuredContent["tools"][0]["inputSchema"]
-            checked = await session.call_tool(
-                "chem_compute_call_tool",
-                dict(
-                    server="md-analysis",
-                    tool="md_analysis_interface",
-                    arguments=follow
-                    | dict(
-                        paths=[trajectory],
-                        topology=str(topology),
-                        surface=[0],
-                        carbon=[1],
-                        nitrogen=[2],
-                        discard_ps=0,
-                        stride=1,
-                        edges_nm=[0, 0.5],
-                        block_frames=2,
-                    ),
-                ),
+            analysis = follow | dict(
+                paths=[trajectory],
+                topology=str(topology),
+                surface=[0],
+                carbon=[1],
+                nitrogen=[2],
+                discard_ps=0,
+                stride=1,
+                edges_nm=[0, 0.5],
+                block_frames=2,
             )
-            assert checked.structuredContent["result"]["time_ps"][-1] == pytest.approx(0.606)
+
+            async def analyze(args, status="ok"):
+                reply = (
+                    await session.call_tool(
+                        "chem_compute_call_tool",
+                        dict(server="md-analysis", tool="md_analysis_interface", arguments=args),
+                    )
+                ).structuredContent
+                assert reply["status"] == status, reply
+                return reply["result"] if status == "ok" else str(reply["error"])
+
+            checked = await analyze(analysis)
+            assert checked["time_ps"][-1] == pytest.approx(0.606)
+            assert checked["validated_step_clock"] == follow["step_clock"]
+            first_part = str(tmp_path / "production-head.xtc")
+            second_part = str(tmp_path / "production-tail.trr")
+            write(first_part, steps[:8], steps[:8] * 0.002)
+            wrong_steps = steps[6:].copy()
+            wrong_steps[2] += 1
+            write(second_part, wrong_steps, steps[6:] * 0.002)
+            args = analysis | dict(detail="density", growing=True, paths=[first_part])
+            args.pop("expected_last_step")
+            prefix = await analyze(args)
+            replay = args | dict(
+                paths=[first_part, second_part],
+                resume_state=prefix["resume_state"],
+                expected_last_step=303,
+                extract=[11, 0],
+            )
+            assert "integrator step clock" in await analyze(replay, "error")
+            write(second_part, steps[6:], steps[6:] * 0.002)
+            recovered = await analyze(replay)
+            assert recovered["new_frames"] == 4
+            assert recovered["duplicates_removed"] == 2
+            assert [row["step"] for row in recovered["indexed_snapshots"]] == [303, 200]
+            assert recovered["recovery"]["reused_selected_frames"] == 8
+            assert recovered["C"]["mol_L"] == pytest.approx(checked["C"]["mol_L"])
 
     asyncio.run(invoke())
 

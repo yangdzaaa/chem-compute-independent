@@ -133,9 +133,13 @@ def blocks(
     prior=None,
     max_interval_ps=None,
     read_stats=None,
+    step_clock=None,
 ):
     import mdtraj as md
 
+    from chem_compute_md.online import check_step_clock, validate_step_clock
+
+    validate_step_clock(step_clock)
     if not 1 <= chunk_frames <= 65536 or (step_interval is not None and step_interval < 1):
         raise ValueError("invalid chunk size or step interval")
     chunk = min(chunk_frames, max(1, 500000 // atoms))
@@ -157,13 +161,17 @@ def blocks(
             f.seek(0)
             overlap = 0
             if previous is not None and first <= previous:
-                overlap = _overlap(md, history, f, first, atoms, chunk, step_interval, read)
+                overlap = _overlap(
+                    md, history, f, first, atoms, chunk, step_interval or step_clock, read
+                )
                 if read_stats is not None:
                     read_stats["overlap_reread_frames"] += overlap
             if overlap >= count:
                 raise ValueError("segment contributes no new frames")
             for i in range(overlap, count, chunk):
                 xyz, t, s, box = read(f, min(chunk, count - i), atoms)
+                if step_clock is not None:
+                    check_step_clock(t, s, last_step, step_clock)
                 if i == overlap:
                     first = t[0]
                 times = t if previous is None else np.r_[previous, t]
@@ -205,6 +213,7 @@ def _rolling(
     read_stats=None,
     prefix_digest=None,
     join_tail=None,
+    step_clock=None,
 ):
     import mdtraj as md
 
@@ -240,14 +249,21 @@ def _rolling(
                     # even when the XDR index cannot enumerate that file.
                     if trail and start >= trail[0][0] and trail[-1][0] == previous:
                         skip, overlap_end = _overlap_from_tail(
-                            path, start, trail, atoms, interval, read_stats
+                            path, start, trail, atoms, interval or step_clock, read_stats
                         )
                         if read_stats is not None:
                             read_stats["overlap_fingerprint_frames"] += skip
                     else:
                         with md.open(path, "r") as stream:
                             skip = _overlap(
-                                md, history, stream, start, atoms, chunk, interval, read
+                                md,
+                                history,
+                                stream,
+                                start,
+                                atoms,
+                                chunk,
+                                interval or step_clock,
+                                read,
                             )
                         if read_stats is not None:
                             read_stats["overlap_reread_frames"] += skip
@@ -269,6 +285,7 @@ def _rolling(
             frame_offset=offset + count,
             prefix_digest=prefix_digest,
             start_at=overlap_end,
+            step_clock=step_clock,
         ):
             times = batch[1]
             if first is None:
@@ -803,7 +820,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     windows = options.pop("elapsed_windows_ps", None)
     event_page = options.pop("residence_event_page", None)
     horizon = options.pop("residence_horizon_ps", None)
-    from chem_compute_md.online import advance_digest, observe, report
+    from chem_compute_md.online import advance_digest, observe, report, validate_step_clock
     from chem_compute_md.time_statistics import tick_indices
 
     vectors = options.pop("_vectors")
@@ -811,6 +828,8 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     unwrap = options.pop("_unwrap")
     target = options.pop("expected_last_step", None)
     interval = options.get("step_interval")
+    step_clock = options.get("step_clock")
+    validate_step_clock(step_clock)
     if not 1 <= chunk <= 65536 or (interval is not None and interval < 1):
         raise ValueError("invalid chunk size or step interval")
     if set(options) - {
@@ -820,6 +839,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         "edges_nm",
         "block_frames",
         "step_interval",
+        "step_clock",
         "growing",
         "orientation",
         "rdf_edges_nm",
@@ -1209,10 +1229,20 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
             read_stats,
             prefix_digest,
             join_tail,
+            step_clock,
         )
         if growing
         else blocks(
-            paths[done:], atoms, chunk, interval, target, history, state, max_interval, read_stats
+            paths[done:],
+            atoms,
+            chunk,
+            interval,
+            target,
+            history,
+            state,
+            max_interval,
+            read_stats,
+            step_clock,
         )
     )
     reused_selected = selected
@@ -1397,6 +1427,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         edges_nm=edges,
         seed=seed,
         duplicates_removed=sum(r[1] for r in history),
+        **({"validated_step_clock": step_clock} if step_clock is not None else {}),
         resume_state=summary,
         recovery=dict(
             reason=reason,

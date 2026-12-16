@@ -166,6 +166,13 @@ def tools() -> list[ToolSpec]:
                     "resume_encoding":{"enum":["json","gzip_base64"],"description":"Density only. Set to gzip_base64 to pack the outgoing resume state for transport. Default json."},
                     "chunk_frames": {"type":"integer","minimum":1,"maximum":65536,"description":"Maximum raw XTC/TRR frames per read, default 256."},
                     "step_interval": {"type":"integer","minimum":1,"description":"Validate saved integrator step spacing including restart overlaps."},
+                    "step_clock": object_schema({
+                        "dt_ps": {"type": "number", "exclusiveMinimum": 0},
+                        "origin_ps": {"type": "number"},
+                        "max_step_gap": {"type": "integer", "minimum": 1},
+                    }, required=["dt_ps", "origin_ps", "max_step_gap"]) | {
+                        "description": "Validate each XTC/TRR frame against time=origin_ps+dt_ps*step and bound gaps. May accompany the irregular time grid for variable save cadence.",
+                    },
                     "expected_last_step": {"type":"integer","description":"Reject an incomplete production trajectory."},
                     "block_frames": {"type": "integer", "minimum": 1},
                     "joint_blocks": {"type": "boolean", "description": "Full with stride 1 returns C/N block moments and source identities. Density with a declared tick grid returns resumable elapsed joint moments."},
