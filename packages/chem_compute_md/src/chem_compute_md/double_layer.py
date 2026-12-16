@@ -6,6 +6,7 @@ import numpy as np
 
 from chem_compute_md.layer_pairs import combine
 from chem_compute_md.sampling_diagnostics import sampling_diagnostics
+from chem_compute_md.time_statistics import elapsed_blocks, elapsed_orientation, residence_error
 
 
 def _bins(z, edges):
@@ -14,27 +15,24 @@ def _bins(z, edges):
     return ids
 
 
-def _residence_error(start, duration, nblocks, width):
-    """Delete one entry-time block at a time without splitting dwell events."""
-    ids = start // width
-    counts = np.bincount(ids, minlength=nblocks)
-    sums = np.bincount(ids, weights=duration, minlength=nblocks)
-    support = int(np.count_nonzero(counts))
-    result = dict(entry_blocks=support, residence_jackknife_sem_ps=None)
-    if not support:
-        return dict(**result, residence_status="no_complete_events")
-    if support < 2 or nblocks < 4:
-        return dict(**result, residence_status="insufficient_entry_blocks")
-    estimates = (duration.sum() - sums) / (len(duration) - counts)
-    result.update(
-        residence_status="conditional_on_independent_entry_blocks",
-        residence_jackknife_sem_ps=float(np.sqrt(nblocks - 1) * estimates.std()),
-    )
-    return result
-
-
 def observables(
-    specs, x, box, t, z, edges, area, normal, c, n, block, diagnostics, indices, vectors, profile
+    specs,
+    x,
+    box,
+    t,
+    z,
+    edges,
+    area,
+    normal,
+    c,
+    n,
+    block,
+    diagnostics,
+    indices,
+    vectors,
+    profile,
+    *,
+    elapsed=False,
 ):
     rows = []
     used = set()
@@ -48,7 +46,14 @@ def observables(
         row = dict(
             name=name,
             sites=sites,
-            profile=profile(z[:, sites], edges, area, block, t if diagnostics else None),
+            profile=profile(
+                z[:, sites],
+                edges,
+                area,
+                block,
+                t if diagnostics else None,
+                elapsed_times=t if elapsed else None,
+            ),
             layers=[],
         )
         if "tips" in spec:
@@ -63,6 +68,8 @@ def observables(
                 raise ValueError("undefined water midpoint direction")
             cos = np.einsum("faj,fj->fa", d, normal) / norms
             row["cos_normal"] = []
+            if elapsed:
+                row.update(time_cos_normal=[], time_cos_block_sem=[])
         for k in range(len(edges) - 1):
             mask = bins == k
             trans = np.diff(mask.astype(np.int8), axis=0, prepend=0, append=0)
@@ -73,7 +80,7 @@ def observables(
             row["layers"].append(
                 dict(
                     complete_events=len(duration),
-                    **_residence_error(start[ok], duration, len(t) // block, block),
+                    **residence_error(t, start[ok], duration, block, elapsed),
                     left_censored=int(mask[0].sum()),
                     right_censored=int(mask[-1].sum()),
                     mean_complete_residence_ps=float(duration.mean()) if len(duration) else None,
@@ -81,6 +88,10 @@ def observables(
             )
             if "tips" in spec:
                 row["cos_normal"].append(float(cos[mask].mean()) if mask.any() else None)
+                if elapsed:
+                    mean, sem = elapsed_orientation(t, mask, cos, len(t) // block)
+                    row["time_cos_normal"].append(mean)
+                    row["time_cos_block_sem"].append(sem)
         rows.append(row)
     both = []
     cb, nb = _bins(z[:, c], edges), _bins(z[:, n], edges)
@@ -94,6 +105,9 @@ def observables(
             sampling_status="constant" if event.all() or not event.any() else "observed_changes",
             block_sem=float(means.std(ddof=1) / np.sqrt(len(means))),
         )
+        if elapsed:
+            by_time = elapsed_blocks(t, event[:, None], len(means))[:, 0]
+            item["time_block_sem"] = float(by_time.std(ddof=1) / np.sqrt(len(by_time)))
         if diagnostics:
             trace = np.column_stack((t, event)).astype("<f8")
             item["sampling"] = sampling_diagnostics(
@@ -113,6 +127,10 @@ def ensemble(runs):
         item = dict(name=group[0]["name"], mol_L=combine([s["profile"]["mol_L"] for s in group]))
         if "cos_normal" in group[0]:
             item["cos_normal"] = combine([s["cos_normal"] for s in group])
+        if "time_mean_mol_L" in group[0]["profile"]:
+            item["time_mean_mol_L"] = combine([s["profile"]["time_mean_mol_L"] for s in group])
+        if "time_cos_normal" in group[0]:
+            item["time_cos_normal"] = combine([s["time_cos_normal"] for s in group])
         item["residence_ps"] = combine(
             [[v["mean_complete_residence_ps"] for v in s["layers"]] for s in group]
         )

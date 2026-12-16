@@ -131,6 +131,45 @@ def test_router(tmp_path):
                 4,
                 0,
             ]
+            irregular = []
+            for i, time in enumerate(([0, 1, 3, 4, 5, 7], [0, 2, 3, 4])):
+                path = str(tmp_path / f"irregular{i}.trr")
+                positions = xyz[: len(time)].copy()
+                positions[1:, 1, 1] = -0.7
+                with md.open(path, "w") as trajectory:
+                    trajectory.write(
+                        positions,
+                        time=np.array(time),
+                        step=np.array(time) * 100,
+                        box=cells[: len(time)],
+                    )
+                irregular.append(path)
+            timed = request | dict(
+                paths=irregular[:1],
+                replicas=[dict(seed=34, paths=irregular[1:])],
+                stride=1,
+                discard_ps=0,
+                block_frames=2,
+                response_detail="compact",
+                orientation=[[1, 2]],
+                sampling_tick_ps=1,
+                max_interval_ps=2,
+            )
+            timed.pop("extract")
+            timed_result = await stream(timed)
+            c = 1 / (4 * 0.5 * 0.602214076)
+            assert timed_result["ensemble"]["C"]["mol_L"] == pytest.approx(
+                [c * (1 / 6 + 1 / 4) / 2]
+            )
+            assert timed_result["ensemble"]["C"]["time_mean_mol_L"] == pytest.approx(
+                [c * (1 / 7 + 2 / 4) / 2]
+            )
+            assert timed_result["ensemble"]["C"]["time_replica_sem_mol_L"] == pytest.approx(
+                [c * (2 / 4 - 1 / 7) / 2]
+            )
+            assert timed_result["orientation_time_cos_normal"]["replica_sem"] == [0]
+            rejected = await stream(timed | dict(max_interval_ps=1), expected="error")
+            assert rejected is None
             for run in layered["replicas"]:
                 assert run["shell"]["representative"]["atom_indices"] == [0, 1, 2]
             partial = await stream(

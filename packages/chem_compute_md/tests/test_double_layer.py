@@ -67,3 +67,42 @@ def test_water_ion_and_joint():
     assert result["joint_exposure"][0]["sampling"]["reason"] == "too_few_samples"
     with pytest.raises(ValueError, match="stride"):
         analyze_frames(**args, stride=2)
+
+
+def test_elapsed_time_profiles_in_variable_triclinic_cell():
+    # a x b points along -y. Slab area doubles after the second observation.
+    cells = np.array([[[a, 0, 0], [0.5, 0, 2], [0.1, -2, 0.2]] for a in (2, 2, 4, 4)])
+    xyz = np.zeros((4, 5, 3))
+    xyz[:, 1, 1] = [-0.1, -0.6, -0.1, -0.6]
+    xyz[:, 2, 1] = -0.15
+    xyz[:, 3, 1] = xyz[:, 1, 1] + [-0.1, 0.1, 0.1, -0.1]
+    xyz[:, 4, 1] = xyz[:, 3, 1]
+    xyz[:, 4, 0] = 0.01
+    result = analyze_frames(
+        times_ps=[0, 1, 3, 4],
+        boxes_nm=cells,
+        xyz_nm=xyz,
+        surface=[0],
+        carbon=[1],
+        nitrogen=[2],
+        edges_nm=[0, 0.25],
+        block_frames=2,
+        sampling_tick_ps=1,
+        max_interval_ps=2,
+        species=[dict(name="water", sites=[1], tips=[[3, 4]])],
+        orientation=[[1, 3]],
+        joint_blocks=True,
+    )
+    c = 1 / 0.602214076
+    assert result["C"]["mol_L"] == pytest.approx([3 * c / 8])
+    assert result["C"]["time_mean_mol_L"] == pytest.approx([3 * c / 8])
+    assert result["C"]["time_block_sem_mol_L"] == pytest.approx([c / 8])
+    assert result["N"]["time_mean_mol_L"] == pytest.approx([7 * c / 8])
+    assert result["orientation_time_cos_normal"] == pytest.approx([0])
+    water = result["species"][0]
+    assert water["time_cos_normal"] == pytest.approx([0])
+    assert water["profile"]["time_mean_mol_L"] == result["C"]["time_mean_mol_L"]
+    both = result["joint_exposure"][0]
+    assert both["time_fraction"] == 0.5
+    assert both["time_block_sem"] == 0
+    assert result["joint_blocks"]["blocks"][0]["C_mean_mol_L"] == pytest.approx([c / 2])
