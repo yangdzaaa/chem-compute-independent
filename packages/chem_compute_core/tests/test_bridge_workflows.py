@@ -905,6 +905,18 @@ def test_source_joint_MD_to_mean_field_and_spatial(tmp_path, monkeypatch, mode):
         solved = result["details"]["mean"]["required_followups"][0]
         assert solved["molecular_thermal"]["components_ev"]["rotor"] != 0.0
         assert solved["molecular_thermal"]["molecular_formula_verified"]
+        # The stationary correction includes the rotor replacement once.
+        from scipy.constants import elementary_charge, physical_constants
+
+        hartree_ev = physical_constants["Hartree energy"][0] / elementary_charge
+        conformer = molecule["handoff"]["molecular"]["conformers"][0]
+        expected_correction = (
+            conformer["g_hartree"] - conformer["electronic_hartree"]
+        ) * hartree_ev
+        assert solved["molecular_thermal"]["correction_ev"] == pytest.approx(expected_correction)
+        corrected = solved["periodic_state"]["free_energy"]["rows"][0]
+        assert corrected["delta_static_ev"] == pytest.approx(0)
+        assert corrected["delta_frequency_ev"] == pytest.approx(0.01)
         mapped_rate = next(row for row in solved["rates"] if row["ts"] == "C_hop")
         assert mapped_rate["neb_evidence"]["qualification_id"] == report["qualification_id"]
         by_rule = {
@@ -929,6 +941,24 @@ def test_source_joint_MD_to_mean_field_and_spatial(tmp_path, monkeypatch, mode):
             )
             assert solved["uncertainty"]["paired_observations"]["covariance"] is None
             assert solved["md_source"]["joint_blocks"][0]["residence"][0]["right_censored"]
+            precorrected = deepcopy(options)
+            precorrected["items"][1]["handoff"]["molecular_thermal"]["applied_corrections"] = [
+                "rotor"
+            ]
+            denied = call_mcp_tool(process, call, dict(task=precorrected), 51)
+            assert denied["details"]["mean"]["caveats"] == [
+                "molecular_reference_or_species_mismatch"
+            ]
+            assert denied["details"]["spatial"]["caveats"] == [
+                "dependency_failed_or_missing:['mean']"
+            ]
+            misaligned = deepcopy(options)
+            misaligned["items"][1]["handoff"]["periodic_state"]["state"]["temperature_k"] += 5.0
+            denied = call_mcp_tool(process, call, dict(task=misaligned), 52)
+            assert denied["details"]["mean"]["status"] == "BLOCK", denied["details"]["mean"]
+            assert denied["details"]["spatial"]["caveats"] == [
+                "dependency_failed_or_missing:['mean']"
+            ]
         missing = deepcopy(options)
         missing["items"][0]["spatial_from_task"]["site_particle_ids"]["L"] = 2
         blocked = call_mcp_tool(process, call, dict(task=missing), 7)
