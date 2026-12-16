@@ -172,6 +172,7 @@ def tools() -> list[ToolSpec]:
                         "dt_ps": {"type": "number", "exclusiveMinimum": 0},
                         "origin_ps": {"type": "number"},
                         "max_step_gap": {"type": "integer", "minimum": 1},
+                        "first_step": {"type": "integer", "description": "Optional expected first stored frame before discard. Reject loss of an initial segment."},
                     }, required=["dt_ps", "origin_ps", "max_step_gap"]) | {
                         "description": "Validate each XTC/TRR frame against time=origin_ps+dt_ps*step and bound gaps. May accompany the irregular time grid for variable save cadence.",
                     },

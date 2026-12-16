@@ -96,6 +96,7 @@ def validate_step_clock(spec):
         or spec["dt_ps"] <= 0
         or type(spec["max_step_gap"]) is not int
         or spec["max_step_gap"] < 1
+        or ("first_step" in spec and type(spec["first_step"]) is not int)
     ):
         raise ValueError("step_clock needs a finite origin, positive dt and a positive integer gap")
 
@@ -103,6 +104,10 @@ def validate_step_clock(spec):
 def check_step_clock(times, steps, previous_step, clock):
     """Check actual XDR step labels even when the save cadence changes."""
     steps = np.asarray(steps, dtype=np.int64)
+    if previous_step is None and "first_step" in clock and steps[0] != clock["first_step"]:
+        raise ValueError(
+            f"XDR first integrator step differs from requested step {clock['first_step']}"
+        )
     expected = clock["origin_ps"] + steps * clock["dt_ps"]
     tolerance = np.maximum(1e-7, 2 * np.spacing(np.abs(times).astype(np.float32)))
     if not np.isfinite(expected).all() or np.any(np.abs(times - expected) > tolerance):

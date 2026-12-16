@@ -439,6 +439,8 @@ OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造�
 
 GROMACS 跨阶段使用绝对步号时，设 `require_contiguous_time=true` 并核对 `stage_timing` 的 `init-step`、`tinit` 和 `dt` 衔接。全拓扑分析要求全体系 XTC 或 TRR。若压缩组只含部分原子，设置全体系压缩组或开启全坐标 TRR。TRR 在常规步长之外额外保存末步时，沿用 `interface_inputs` 给出的 `sampling_tick_ps`、`max_interval_ps`、`expected_last_step` 和 `step_clock`。后者独立核对每个时间戳与积分步号、重启重复步的身份及最大步号间隔。时间符合但步号错位时，核对源段的积分时间原点和步号后重试。回收后还要核验源文件；预检只核对输入约定。[GROMACS 2022 MDP 选项](https://manual.gromacs.org/2022/user-guide/mdp-options.html)
 
+OpenMM 原生生产回执的 `interface_inputs.step_clock.first_step` 是首个应保存的步号，在 `discard_ps` 前核对。从生产起点分析时随同有序 `paths` 传给分析入口，首段缺失时按原段清单恢复。明确只读生产的后半段时，用已核验的实际首步调整该字段，保留原始时间轴。
+
 ```json mcp=md_system_preflight case=gromacs_contiguous_trr
 {
   "system_asset_ref": "periodic fixture",

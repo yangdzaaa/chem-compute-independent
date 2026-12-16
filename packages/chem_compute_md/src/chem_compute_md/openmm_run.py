@@ -298,7 +298,9 @@ def _advance(seed_dir, coordinate, prepared, topology_info, protocol, seed, max_
         record = _commit(
             segment,
             sim,
-            dict(identity=identity, start_step=step, end_step=stop, parent_checkpoint_sha256=parent),
+            dict(
+                identity=identity, start_step=step, end_step=stop, parent_checkpoint_sha256=parent
+            ),
             lambda parent, end=stop: _write_segment(parent, sim, protocol, barostat, end),
         )
         segments.append(_segment_output(segment, record))
@@ -325,6 +327,12 @@ def _advance(seed_dir, coordinate, prepared, topology_info, protocol, seed, max_
             stride=1,
             seed=seed,
             step_interval=protocol.output_stride,
+            step_clock=dict(
+                dt_ps=protocol.dt_ps,
+                origin_ps=0,
+                max_step_gap=protocol.output_stride,
+                first_step=warmup_step + protocol.output_stride,
+            ),
             expected_last_step=step,
         ),
         temperature=_temperature_conversion(sim.system),

@@ -100,6 +100,7 @@ def test_openmm_engine_stdio(tmp_path):
                 assert row["new_segments"] == row["reused_segments"] == 1
                 assert row["temperature"]["degrees_of_freedom"] == 6
                 assert row["interface_inputs"]["expected_last_step"] == 24
+                assert row["interface_inputs"]["step_clock"]["first_step"] == 10
                 assert row["checkpoint_chain"]["status"] == "verified_parents"
             segments = [[s["path"] for s in row["segments"]] for row in result["replicas"]]
             whole = await engine(
@@ -144,6 +145,24 @@ def test_openmm_engine_stdio(tmp_path):
                 ),
             )
             observed = analysis.structuredContent["result"]
+            truncated = await session.call_tool(
+                "chem_compute_call_tool",
+                dict(
+                    server="md-analysis",
+                    tool="md_analysis_interface",
+                    arguments=result["replicas"][0]["interface_inputs"]
+                    | dict(
+                        paths=segments[0][1:],
+                        carbon=[1],
+                        nitrogen=[2],
+                        surface=[0],
+                        edges_nm=[-0.9, 0, 0.9],
+                        block_frames=2,
+                    ),
+                ),
+            )
+            assert truncated.structuredContent["status"] == "error"
+            assert "first integrator step" in str(truncated.structuredContent["error"])
             evidence = observed["replicas"][0]["joint_blocks"]
             assert evidence["seed"] == 11
             assert evidence["blocks"][1]["first_step"] == 18
