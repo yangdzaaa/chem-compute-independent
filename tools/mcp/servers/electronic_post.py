@@ -182,7 +182,13 @@ def analysis_schema():
                 "directory": {
                     "type": "string",
                     "minLength": 1,
-                    "description": "New directory for local compiler preview only.",
+                    "description": "Local input directory within workdir. Preview by default.",
+                },
+                "potcar": source_schema(),
+                "scf_outputs": {
+                    "type": "array",
+                    "uniqueItems": True,
+                    "items": {"type": "string", "enum": ["all_electron_density", "local_potential", "elf", "lobster"]},
                 },
                 "charge": object_schema(
                     {
@@ -560,6 +566,7 @@ def tools() -> list[ToolSpec]:
             name="sumo_band_dos_render",
             description=(
                 "Use parse_only with analysis_batch for XML bands, spin, projections, input previews, optics, GW or Wannier .eig. "
+                "Use electronic_prepare_followup to prepare verified local inputs. "
                 "For DOS use dos_batch with one-based atoms, window_ev relative to each Fermi level and a positive near_fermi_ev radius. "
                 "Set dataset.detail=true and provide evidence.structure per sample for verified CSV. "
                 "For example, dataset.dos_windows=[{\"reference\":\"vacuum_upper\",\"window_ev\":[-6,-4]}] requires locpot, "
@@ -579,6 +586,25 @@ def tools() -> list[ToolSpec]:
                 required=["workdir"],
             ),
             handler=sumo_band_dos_render,
+        ),
+        ToolSpec(
+            name="electronic_prepare_followup",
+            description=(
+                "Prepare local VASP SCF, mesh DOS or fixed-density band inputs from a converged XML. "
+                "Supply next.directory and next.potcar, plus next.charge for bands. "
+                "execute=false previews. execute=true writes and verifies inputs without submitting. "
+                "Repeat an identical request to reuse intact files or complete an interrupted write."
+            ),
+            input_schema=object_schema(
+                {
+                    "workdir": {"type": "string"},
+                    "analysis_batch": analysis_schema(),
+                    "execute": {"type": "boolean", "default": False},
+                },
+                required=["workdir", "analysis_batch"],
+            ),
+            handler=electronic_prepare_followup,
+            annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True},
         ),
         ToolSpec(
             name="pyprocar_band_dos_render",
@@ -965,7 +991,7 @@ def phonopy_run_and_parse(arguments: JsonDict) -> JsonDict:
     }
 
 
-def prepare_followup(root, record):
+def prepare_followup(root, record, *, handoff=False, write=False):
     import numpy as np
     from chem_compute_vasp.electronic_descriptors import checked_path
     from pymatgen.io.vasp.inputs import Incar, Poscar
@@ -983,15 +1009,21 @@ def prepare_followup(root, record):
         "compiler_status": "not_called",
         "tool": "vasp_input_bundle_compile",
     }
-    if dest.is_symlink() or dest.exists() or not dest.resolve().is_relative_to(root):
+    if (
+        dest.is_symlink()
+        or dest.resolve() == root
+        or ".." in dest.parts
+        or not dest.resolve().is_relative_to(root)
+        or (dest.exists() and (not handoff or not dest.is_dir()))
+    ):
         blockers.append("destination_exists" if dest.exists() else "invalid_destination")
     if blockers:
         return result
     files = preview["inputs"]
     params = preview["parent_parameters"]
     incar = Incar.from_str(files["INCAR"])
-    if params["ENMAX"] is not None:
-        incar["ENCUT"] = params["ENMAX"]
+    if handoff and "ENCUT" not in incar:
+        blockers.append("parent_cutoff_missing")
     band = request["target"] == "bands"
     if band:
         if "charge" not in request:
@@ -1087,13 +1119,85 @@ def prepare_followup(root, record):
         if not same:
             blockers.append("compiled_kpoints_mismatch_use_preview_kpoints")
         result["kpoints_verified"] = bool(same)
+        if handoff and not blockers:
+            result.update(publish_followup(root, dest, record, compiled, result, write=write))
     return result
 
 
-def sumo_band_dos_render(arguments: JsonDict) -> JsonDict:
+def publish_followup(root, dest, record, compiled, preparation, *, write):
+    from chem_compute_ops.project_authorization import assert_no_reparse_path
+    from chem_compute_vasp.electronic_descriptors import unchanged, verified_file
+    from chem_compute_vasp.input_validation import parse_potcar_metadata_bytes
+
+    from servers.vasp_input_compiler import _publish_vasp_compiled_inputs
+
+    request = record["next"]
+    if "potcar" not in request:
+        return {"blockers": ["matching_potcar_required"]}
+    assert_no_reparse_path(root, dest)
+    parent = verified_file(root, record, 512_000_000)
+    potcar, stamp = verified_file(root, request["potcar"], 32_000_000)
+    potcar_raw = potcar.read_bytes()
+    metadata = parse_potcar_metadata_bytes(potcar_raw)
+    mapping = metadata.get("potential_mapping") or []
+    titles = [str(metadata["potential_family"]) + " " + m["potential"] for m in mapping]
+    observed = [" ".join(title.split()[:2]) for title in record["preview"]["potcar_titles"]]
+    if not observed or titles != observed or metadata["dataset_end_count"] != len(observed):
+        return {"blockers": ["potcar_title_or_dataset_mismatch"]}
+    if metadata["sha256"] != "sha256:" + request["potcar"]["source_sha256"].lower():
+        return {"blockers": ["source_hash_mismatch"]}
+    inputs = {
+        "POSCAR": record["preview"]["inputs"]["POSCAR"].encode(),
+        "INCAR": compiled["files"]["INCAR"]["content"].encode(),
+        "KPOINTS": preparation.get("KPOINTS", compiled["files"]["KPOINTS"]["content"]).encode(),
+        "POTCAR": potcar_raw,
+    }
+    stamps = [parent, (potcar, stamp)]
+    if "charge" in preparation:
+        charge, charge_stamp = verified_file(root, request["charge"], 512_000_000)
+        inputs["CHGCAR"] = charge.read_bytes()
+        if hashlib.sha256(inputs["CHGCAR"]).hexdigest() != request["charge"]["source_sha256"].lower():
+            return {"blockers": ["source_hash_mismatch"]}
+        stamps.append((charge, charge_stamp))
+    unchanged(stamps)
+    # Any existing output indicates the directory has been used since preparation.
+    if dest.is_dir() and any(p.name not in inputs for p in dest.iterdir()):
+        return {"blockers": ["destination_contains_other_files"]}
+    publication = None
+    if write:
+        try:
+            publication = _publish_vasp_compiled_inputs(dest, inputs)
+        except FileExistsError:
+            return {"blockers": ["destination_input_conflict"]}
+    return {
+        "written": bool(publication and publication["written_files"]),
+        "publication": publication,
+        "deferred": [],
+        "input_sha256": {name: hashlib.sha256(raw).hexdigest() for name, raw in inputs.items()},
+        "expected_artifacts": record["preview"]["expected_artifacts"],
+        "potcar_identity": "declared_sha256_and_xml_titles_checked",
+        "additional_project_inputs": ["CHGCAR"] if "CHGCAR" in inputs else [],
+        "project_prepare": {
+            "engine": "vasp", "backend": "local", "execute": False,
+            "task_family": preparation["arguments"]["task_family"], "local_bundle_dir": str(dest),
+        },
+    }
+
+
+def electronic_prepare_followup(arguments: JsonDict) -> JsonDict:
+    return sumo_band_dos_render(
+        {**arguments, "parse_only": not arguments.get("execute")},
+        handoff=True,
+        prepare_inputs=arguments.get("execute") is True,
+    )
+
+
+def sumo_band_dos_render(arguments: JsonDict, *, handoff=False, prepare_inputs=False) -> JsonDict:
     workdir = Path(str(arguments["workdir"])).resolve()
     cache = None
-    if arguments.get("parse_only") and any(
+    if prepare_inputs and (arguments.get("parse_only") or "analysis_batch" not in arguments):
+        return {"status": "blocked", "reason": "prepare_inputs_requires_exclusive_analysis"}
+    if (arguments.get("parse_only") or prepare_inputs) and any(
         arguments.get(k, {}).get("persistent_cache") for k in ("analysis_batch", "dos_batch")
     ):
         from servers.electronic_cache import ElectronicCache
@@ -1105,18 +1209,23 @@ def sumo_band_dos_render(arguments: JsonDict) -> JsonDict:
     if "analysis_batch" in arguments:
         from chem_compute_vasp.electronic_bands import batch
 
-        if not arguments.get("parse_only") or "dataset" in arguments or "dos_batch" in arguments:
+        if not (arguments.get("parse_only") or prepare_inputs) or "dataset" in arguments or "dos_batch" in arguments:
             return {"status": "blocked", "reason": "exclusive_parse_only_required"}
         try:
             response = batch(workdir, arguments["analysis_batch"], cache=cache)
             for record in response["records"]:
                 if "directory" in record.get("next", {}):
                     try:
-                        record["preparation"] = prepare_followup(workdir, record)
+                        record["preparation"] = prepare_followup(
+                            workdir, record, handoff=handoff, write=prepare_inputs
+                        )
                     except Exception as exc:
                         record["preparation"] = {"blockers": [str(exc)[:140]], "written": False}
                     if record["preparation"]["blockers"]:
                         response["status"] = "partial"
+                elif handoff:
+                    record["preparation"] = {"blockers": ["followup_directory_required"], "written": False}
+                    response["status"] = "partial"
             return response
         except ValueError as exc:
             return {"status": "blocked", "reason": str(exc)}

@@ -76,6 +76,115 @@ def test_preparation_bridge(tmp_path):
     assert "destination_exists" in prepare_followup(tmp_path, record)["blockers"]
 
 
+def test_source_mcp_prepares_and_reuses_followups(tmp_path):
+    import hashlib
+    from concurrent.futures import ThreadPoolExecutor
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+    from pymatgen.io.vasp.inputs import Incar, Kpoints
+    from test_electronic_adsorption import xml
+
+    def source(name, content):
+        path = tmp_path / name
+        path.write_text(content)
+        return {
+            "id": name,
+            "path": name,
+            "source_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        }
+
+    parent = source("parent.xml", xml(["H"], -2, 1))
+    potential = source("POTCAR", "TITEL = PAW_PBE H 2005\nVRHFIN = H: s1\nEnd of Dataset\n")
+    charge = source("CHGCAR", "H\n1\n4 0 0\n0 4 0\n0 0 4\nH\n1\nDirect\n0 0 0\n\n1 1 2\n1 1\n")
+    charge.pop("id")
+    band_path = "line\n10\nLine-mode\nReciprocal\n0 0 0 ! G\n0.5 0 0 ! X\n"
+    items = [
+        dict(
+            parent,
+            id="scf",
+            next=dict(
+                target="scf",
+                mesh=[2, 2, 1],
+                directory="scf",
+                potcar=potential,
+                scf_outputs=["all_electron_density", "local_potential", "elf", "lobster"],
+            ),
+        ),
+        dict(
+            parent,
+            id="bands",
+            next=dict(
+                target="bands", kpath=band_path, directory="bands", potcar=potential, charge=charge
+            ),
+        ),
+        dict(
+            parent,
+            id="dos",
+            next=dict(target="dos", mesh=[4, 4, 1], nedos=101, directory="dos", potcar=potential),
+        ),
+    ]
+    args = {"workdir": str(tmp_path), "analysis_batch": {"samples": items}}
+
+    def invoke(execute):
+        server = start_mcp_server(
+            "compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path)}
+        )
+        try:
+            initialize_mcp(server)
+            selection = call_mcp_tool(
+                server,
+                "chem_compute_list_tools",
+                {
+                    "server": "electronic-post",
+                    "tool": "electronic_prepare_followup",
+                    "detail": "full",
+                },
+                2,
+            )
+            assert selection["tools"][0]["inputSchema"]["properties"]["execute"]["default"] is False
+            response = call_mcp_tool(
+                server,
+                "chem_compute_call_tool",
+                {
+                    "server": "electronic-post",
+                    "tool": "electronic_prepare_followup",
+                    "arguments": dict(args, execute=execute),
+                },
+                3,
+            )
+            assert response["result"] is not None, repr(response.get("error"))
+            return {r["id"]: r["preparation"] for r in response["result"]["records"]}
+        finally:
+            server.kill()
+            server.wait()
+
+    preview = invoke(False)
+    assert all(not record["blockers"] for record in preview.values()), preview
+    assert not (tmp_path / "scf").exists()
+    assert {"AECCAR0", "AECCAR2", "LOCPOT", "ELFCAR", "WAVECAR"} <= set(
+        preview["scf"]["expected_artifacts"]
+    )
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = list(pool.map(invoke, (True, True)))
+    for item in preview:
+        assert not first[item]["blockers"] and not second[item]["blockers"], (
+            first[item],
+            second[item],
+        )
+        for name, digest in preview[item]["input_sha256"].items():
+            assert hashlib.sha256((tmp_path / item / name).read_bytes()).hexdigest() == digest
+    assert Incar.from_file(tmp_path / "dos" / "INCAR")["NEDOS"] == 101
+    assert Incar.from_file(tmp_path / "bands" / "INCAR")["ICHARG"] == 11
+    assert Kpoints.from_file(tmp_path / "bands" / "KPOINTS").kpts == [(0, 0, 0), (0.5, 0, 0)]
+    assert first["bands"]["additional_project_inputs"] == ["CHGCAR"]
+    (tmp_path / "scf" / "INCAR").unlink()
+    (tmp_path / "dos" / "INCAR").write_text("conflict\n")
+    recovered = invoke(True)
+    assert recovered["scf"]["publication"]["written_files"] == ["INCAR"]
+    assert recovered["dos"]["blockers"] == ["destination_input_conflict"]
+    assert (tmp_path / "dos" / "INCAR").read_text() == "conflict\n"
+
+
 def test_fixed_density_needs_matching_scf(monkeypatch, tmp_path):
     from types import SimpleNamespace
 
