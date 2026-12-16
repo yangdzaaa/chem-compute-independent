@@ -165,6 +165,13 @@ Before handing an MLIP candidate to VASP, run `vasp_validate_input_set` on the e
 
 ## Local Modeling Tools
 
+Use `method_readback` to compare explicit reviewed tags to INCAR at preflight and OUTCAR at acceptance. A missing echo remains a blocker for a requested tag. Recover the matching input and output of the specific attempt. Review each restart directory separately if the log contains more than one run.
+In a static defect pair, check the executed settings for both defect and pristine energies before interpreting formation energy. Hubbard arrays, spin axes and other supported method echoes must agree where both logs report them. A charged defect still needs a documented correction and the corresponding band-edge reference.
+
+```json mcp=vasp_task_family_check case=planned_method
+{"server":"vasp","tool":"vasp_task_family_check","arguments":{"workdir":"/path/to/collected-hse","task_family":"hse","method_readback":{"LHFCALC":"T","HFSCREEN":"0.2","AEXX":"0.25"}}}
+```
+
 For a convergence series, discover `vasp_task_family_check` and pass the following example through `chem_compute_call_tool`. Replace the workdir and supply a complete `source_structure` snapshot under `modeling_request`. This EOS example uses cell volumes in Å³ and an energy residual tolerance in eV per cell. Choose study-specific volumes and tolerance.
 
 ```json mcp=vasp_task_family_check case=convergence
@@ -341,6 +348,12 @@ Read `details.retry_internal_images` and the individual `image_observations` bef
 
 Use minimum-image displacements for paths that cross the cell. For a bent path, check the projections on both segments adjacent to the saddle. The mode vector must be complete and belong to the same frequency OUTCAR used for the barrier review. If the vector is repeated, incomplete or comes from a changed log, recover the complete frequency output. Thermal endpoint comparison requires a common energy convention. For a sigma-to-zero adsorption record, pass its bound TOTEN in `neb_reference` and check reaction-energy closure in eV per cell.
 
+For Dimer, pair the final structure with a frequency calculation in `vib/` using the same declared electronic method, k-point mesh and PAW datasets. Set the expected mode count of the actual active subspace. A changed INCAR method or a spectrum with more than one imaginary mode blocks this check. Recover the matching inputs and output in `vib/` before retrying. Direction still needs a path or downhill review.
+
+```json mcp=vasp_task_family_check case=dimer_frequency
+{"server":"vasp","tool":"vasp_task_family_check","arguments":{"workdir":"/path/to/collected-dimer","task_family":"dimer","expected_frequency_modes":2,"temperature_k":300}}
+```
+
 Use `review_artifacts_by_image` to locate the specific files to inspect or collect for a failed image. Direction review binds the ordered image identities and rejects reuse of a downhill OUTCAR across segments. With `harmonic_correction.temperatures_k`, each NEB temperature row reports the forward and reverse vibrational internal-energy and entropy changes and the corrected activation free energies.
 
 For fixed-cell activation enthalpies, populate this request with the qualified NEB request, three bound frequency POSCARs beside their corresponding OUTCARs, and the mode count for the common vibrational subspace.
@@ -356,6 +369,7 @@ Set `harmonic_correction.reuse_frequency_observations=true` to reuse validated s
 When a frequency OUTCAR is missing or incomplete, use `harmonic_barriers.retry_frequency_states` to identify its role, resolved path and reason. Recover that output through the bound task and repeat the request with frequency reuse enabled. The report lists the other parsed roles in `ready_frequency_states` and defers barrier evaluation until all three spectra are available.
 
 For an incomplete downhill trajectory, read the failed direction's `retry_directory` and `review_artifacts`. Verify the task and segment at that directory before recollecting. A method disagreement may require checking INCAR, KPOINTS, POTCAR and the executed OUTCAR together. The TST response includes the temperature used for both directional rates.
+For each downhill segment, `effective_settings` lists supported INCAR tags echoed in OUTCAR, including SOC, Hubbard U, and hybrid settings when printed. A differing echo for an explicit segment setting blocks the affected direction. Recover that segment's matching inputs and log, then retry with `reuse_observations=true` to retain unchanged segment observations.
 
 ## Monitoring Rule
 

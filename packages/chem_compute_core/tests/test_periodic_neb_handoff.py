@@ -200,6 +200,18 @@ def test_direction_and_electrode_scope_stdio():
         assert rate["forward_s_inv"] / rate["reverse_s_inv"] == pytest.approx(
             exp(-0.2 * electron_volt / thermal)
         )
+        for binding, field, invalid_value in (
+            (harmonic, "temperature_k", 350),
+            (data["steps"][-1]["neb"], "reference_state", "different-standard-state"),
+        ):
+            old = binding.get(field)
+            binding[field] = invalid_value
+            result = call_mcp_tool(process, call, request)
+            assert result["status"] == "BLOCK", result
+            if old is None:
+                del binding[field]
+            else:
+                binding[field] = old
         segments = direction["downhill"]["reverse"]["segments"]
         segments[0]["outcar_sha256"] = "a" * 64
         assert call_mcp_tool(process, call, request, 5)["caveats"] == [

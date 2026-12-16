@@ -408,6 +408,11 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                         "type": "boolean",
                         "description": "Review static series at identical geometry and settings except MAGMOM seeds. Require matching electron counts and method echoes.",
                     },
+                    "method_readback": {
+                        "type": "object", "minProperties": 1, "maxProperties": 40,
+                        "additionalProperties": {"type": "string", "minLength": 1, "maxLength": 512},
+                        "description": "Reviewed INCAR tag values. Compare the plan to collected INCAR in preflight and to executed OUTCAR echoes in acceptance.",
+                    },
                     "compare_magnetic_axes": {
                         "type": "object", "additionalProperties": False,
                         "description": "SOC series_directories. Compare same-method TOTEN by distinct SAXIS after verifying final spinor-frame net moments.",
