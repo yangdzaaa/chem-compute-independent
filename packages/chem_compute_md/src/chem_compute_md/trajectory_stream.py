@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 
 CHECKPOINT_BYTES = 2 * 1024**2
+JOIN_TAIL_FRAMES = 8
 
 
 def _read(stream, count, atoms, read_stats=None):
@@ -51,6 +52,34 @@ def _overlap(md, prior, current, t, atoms, chunk, step_interval, read=_read):
                     raise ValueError("conflicting overlap")
                 matched += size
     return matched
+
+
+def _frame_digest(xyz, box):
+    digest = hashlib.sha256()
+    for array in (xyz, box):
+        if not np.isfinite(array).all():
+            return None
+        canonical = array.copy()
+        canonical[(array == 0) & np.signbit(array)] = 0
+        digest.update(canonical.astype("<f4", copy=False).tobytes())
+    return digest.hexdigest()
+
+
+def _overlap_from_tail(path, start, trail, atoms, interval, read):
+    import mdtraj as md
+
+    pending = [row for row in trail if row[0] >= start]
+    with md.open(path, "r") as stream:
+        xyz, time, step, box = read(stream, len(pending), atoms)
+    for i, (expected_time, expected_step, expected_digest) in enumerate(pending):
+        if (
+            time[i] != expected_time
+            or (interval and step[i] != expected_step)
+            or expected_digest is None
+            or _frame_digest(xyz[i], box[i]) != expected_digest
+        ):
+            raise ValueError("conflicting overlap")
+    return len(pending)
 
 
 def _check_tail(path, offset, read_stats=None):
@@ -152,12 +181,14 @@ def _rolling(
     max_interval_ps=None,
     read_stats=None,
     prefix_digest=None,
+    join_tail=None,
 ):
     import mdtraj as md
 
     from chem_compute_md.online import growing_blocks
 
     prior = state
+    trail = join_tail if join_tail is not None else []
     read = partial(_read, read_stats=read_stats)
     dt = state.get("interval")
     previous = state.get("cursor", {}).get("time")
@@ -183,8 +214,15 @@ def _rolling(
                 if start <= previous:
                     # A forward read can validate overlap before a torn tail
                     # even when the XDR index cannot enumerate that file.
-                    with md.open(path, "r") as stream:
-                        skip = _overlap(md, history, stream, start, atoms, chunk, interval, read)
+                    if trail and start >= trail[0][0] and trail[-1][0] == previous:
+                        skip = _overlap_from_tail(path, start, trail, atoms, interval, read)
+                        if read_stats is not None:
+                            read_stats["overlap_fingerprint_frames"] += skip
+                    else:
+                        with md.open(path, "r") as stream:
+                            skip = _overlap(
+                                md, history, stream, start, atoms, chunk, interval, read
+                            )
                     offset = skip
             prior = {"interval": dt, "last_step": last}
             prefix_digest = None
@@ -225,6 +263,13 @@ def _rolling(
             last = int(batch[2][-1])
             previous = float(times[-1])
             count += len(times)
+            trail.extend(
+                [float(time), int(step), _frame_digest(xyz, box)]
+                for xyz, time, step, box in zip(
+                    *(values[-JOIN_TAIL_FRAMES:] for values in batch), strict=True
+                )
+            )
+            del trail[:-JOIN_TAIL_FRAMES]
             yield batch
         if not count or (cursor["pending_bytes"] and i < len(paths) - 1):
             raise ValueError("empty segment or incomplete nonterminal frame")
@@ -847,10 +892,15 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     last_observed = history[-1][-1] if history else None
     if growing:
         total = state.get("total", 0)
-    read_stats = dict(decoded_frames=0, hashed_prefix_bytes=prechecked_bytes)
+    read_stats = dict(
+        decoded_frames=0,
+        hashed_prefix_bytes=prechecked_bytes,
+        overlap_fingerprint_frames=0,
+    )
     segment_reads = []
-    read_totals = dict(decoded_frames=0, hashed_prefix_bytes=0)
+    read_totals = dict.fromkeys(read_stats, 0)
     checkpoint_size = sum(len(row) for row in checkpoints.values())
+    join_tail = list(state.get("join_tail", []))
 
     def snapshot():
         summary = dict(
@@ -869,6 +919,8 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         )
         if tick:
             summary["elapsed"] = elapsed
+        if join_tail:
+            summary["join_tail"] = join_tail
         if lag is not None:
             summary["block_msd"] = msd_state
         if joint:
@@ -923,6 +975,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
             max_interval,
             read_stats,
             prefix_digest,
+            join_tail,
         )
         if growing
         else blocks(

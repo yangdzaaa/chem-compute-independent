@@ -123,6 +123,8 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
 
 密度分析可用 `replica_workers=2` 并行读取两个独立副本，默认 1，最多 4，回包按请求种子顺序。配合 `isolate_failures=true` 保留其他副本的结果。声明 `expected_last_step` 严格拒绝不完整的副本。用 `extract` 从已校验的分段索引按页回读原始周期坐标。`indexed_snapshots` 保留原文件、源帧号、步号、时间和晶胞，帧号按去重、丢弃和 stride 后的序列解释。增长尾沿已验证的字节位置跳转，再解码目标附近的完整帧。达到位置缓存上限后会从最近保留的位置顺读，见 `indexed_anchor_seeks` 和 `indexed_frames_decoded`。桥接和连续解包坐标使用完整分析。氢键网络的真实时长均值见 `hydrogen_network.elapsed`。
 
+增长轨迹的短重启重叠可与可信前段最后八帧的坐标和晶胞摘要核对，声明步长时也核对源步号。回执的 `overlap_fingerprint_frames` 给出通过摘要核对的重复帧数。重叠超出该范围时读取旧轨迹的重叠帧。摘要来自已解码的记录，文件变更仍按路径身份和增长前缀校验。
+
 电荷分页用 `charge_segment_page` 指定零基 `offset` 和 1–32 的 `limit`。同一组路径及状态可以直接用返回的 `next_offset` 取下页。每段按去重后选帧等权，累计面电荷仍从第一个空间箱边界积分。缺少相邻检查点时该段标为 `checkpoint_unavailable`。全轨真实时长加权量继续由 `charge_profile.elapsed` 给出。
 
 要比较不同时窗，在同一密度请求和旧状态上加 `elapsed_window_ps=[3,5]`。两端须位于该副本实际观测区间，时间单位为 ps。返回 `elapsed_window` 中的 C/N 均值、已启用的联合矩和电荷。区间内按前一完整观测积分，区间端点跨越的采样间隔按实际重叠时长裁切。已有检查点间的积分直接相减，交界重读量见 `decoded_frames` 和 `replayed_segments`。需要重算的重叠边界仍按原轨迹验证。桥接使用完整分析的原始逐块输出。

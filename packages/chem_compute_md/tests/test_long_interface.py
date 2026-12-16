@@ -685,6 +685,7 @@ def test_fragmented_restart_overlap_checks_step_before_selecting_tail(series, tm
     state = analyze_segments([head], **opts)["resume_state"]
     joined = analyze_segments([head, str(partial)], **opts, resume_state=state, extract=[12])
     assert joined["duplicates_removed"] == 2
+    assert joined["recovery"]["overlap_fingerprint_frames"] == 2
     assert joined["pending_bytes"] == len(correct.read_bytes()) // 8 - 9
     assert joined["indexed_snapshots"][0]["source_frame"] == 6
     with md.open(str(correct)) as source:
