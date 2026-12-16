@@ -22,9 +22,12 @@ Positive = Annotated[float, Field(gt=0)]
 Seed = Annotated[int, Field(ge=0, le=2**53 - 1)]
 
 
+def canonical_json(value: object) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
 def digest(value: object) -> str:
-    payload = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
-    return hashlib.sha256(payload.encode()).hexdigest()
+    return hashlib.sha256(canonical_json(value).encode()).hexdigest()
 
 
 class Site(Input):
@@ -36,6 +39,7 @@ class Site(Input):
 class Edge(Input):
     sites: list[Name] = Field(min_length=2, max_length=2)
     kind: Name = "nearest"
+    directed: bool = False
 
 
 class ExplicitLattice(Input):
@@ -49,6 +53,7 @@ class Bond(Input):
     basis: list[Name] = Field(min_length=2, max_length=2)
     offset: list[int] = Field(min_length=1, max_length=3)
     kind: Name = "nearest"
+    directed: bool = False
 
 
 class PeriodicLattice(Input):
@@ -65,6 +70,31 @@ class Role(Input):
     site_type: Name
     before: Name
     after: Name
+
+
+class PairEndpoint(Input):
+    site_type: Name
+    state: Name
+
+
+class PairEnergy(Input):
+    edge_kind: Name
+    endpoints: list[PairEndpoint] = Field(min_length=2, max_length=2)
+    energy_ev: float
+
+
+class Thermodynamics(Input):
+    temperature_k: Positive
+    reference_state: Name
+    source: Name
+    pair_energies: list[PairEnergy] = Field(default_factory=list)
+    log_ratio_tolerance: Positive = 1e-8
+
+
+class LocalBalance(Input):
+    delta_omega_ev: float
+    barrier_split: Annotated[float, Field(ge=0, le=1)] = 0.5
+    source: Name
 
 
 class SuppliedRate(Input):
@@ -88,7 +118,9 @@ class Rule(Input):
     id: Name
     roles: list[Role] = Field(min_length=1, max_length=2)
     edge_kind: Name | None = None
+    orientation: Literal["either", "along", "against"] = "either"
     rate: Annotated[SuppliedRate | NetworkRate, Field(discriminator="mode")]
+    local_balance: LocalBalance | None = None
 
 
 class NetworkBinding(Input):
@@ -104,10 +136,12 @@ class Model(Input):
     site_types: dict[Name, list[Name]] = Field(min_length=1)
     rules: list[Rule] = Field(min_length=1)
     network: NetworkBinding | None = None
+    thermodynamics: Thermodynamics | None = None
     tof_site_types: list[Name] | None = None
     seeds: list[Seed] = Field(min_length=1, max_length=128)
     equilibration_s: Seconds
     end_time_s: Positive
+    production_blocks: Annotated[int, Field(ge=2, le=64)] | None = None
 
 
 @dataclass(frozen=True)
@@ -130,6 +164,7 @@ class Rate:
 class Compiled:
     sites: list[Site]
     edges: list[tuple[int, int, str]]
+    directed_edges: list[bool]
     instances: list[Instance]
     rates: list[Rate]
     incident_instances: list[list[int]]
@@ -174,14 +209,18 @@ def _periodic_sites(lattice: PeriodicLattice) -> tuple[list[Site], list[Edge]]:
                     raise ValueError("lattice_edge_limit_exceeded")
                 left, right = bond.basis
                 edges.append(
-                    Edge(sites=[site_id(cell, left), site_id(target, right)], kind=bond.kind)
+                    Edge(
+                        sites=[site_id(cell, left), site_id(target, right)],
+                        kind=bond.kind,
+                        directed=bond.directed,
+                    )
                 )
     if lattice.initial_overrides.keys() - {site.id for site in sites}:
         raise ValueError("unknown_initial_override_site")
     return sites, edges
 
 
-def _lattice(model: Model) -> tuple[list[Site], list[tuple[int, int, str]]]:
+def _lattice(model: Model) -> tuple[list[Site], list[tuple[int, int, str, bool]]]:
     lattice = model.lattice
     if isinstance(lattice, ExplicitLattice):
         sites, edges = lattice.sites, lattice.edges
@@ -201,11 +240,13 @@ def _lattice(model: Model) -> tuple[list[Site], list[tuple[int, int, str]]]:
             raise ValueError(f"self_edge_or_periodic_image_alias:{a}")
         if a not in site_indices or b not in site_indices:
             raise ValueError(f"unknown_edge_endpoint:{a}:{b}")
-        endpoints = tuple(sorted((site_indices[a], site_indices[b])))
-        if endpoints in seen:
+        directed_endpoints = (site_indices[a], site_indices[b])
+        unordered_endpoints = tuple(sorted(directed_endpoints))
+        if unordered_endpoints in seen:
             raise ValueError(f"duplicate_edge_or_periodic_image_alias:{a}:{b}")
-        seen.add(endpoints)
-        indexed.append((*endpoints, edge.kind))
+        seen.add(unordered_endpoints)
+        endpoints = directed_endpoints if edge.directed else unordered_endpoints
+        indexed.append((*endpoints, edge.kind, edge.directed))
     return sites, sorted(indexed)
 
 
@@ -315,6 +356,8 @@ def _instances(model, site_types, site_groups, edge_groups, rates):
         arity = len(rule.roles)
         if (arity == 1) != (rule.edge_kind is None):
             raise ValueError(f"edge_kind_required_for_two_roles_only:{rule.id}")
+        if arity == 1 and rule.orientation != "either":
+            raise ValueError(f"orientation_requires_edge:{rule.id}")
         for role in rule.roles:
             if {role.before, role.after} - set(model.site_types.get(role.site_type, ())):
                 raise ValueError(f"undeclared_role_state_or_site_type:{rule.id}:{role.site_type}")
@@ -326,10 +369,13 @@ def _instances(model, site_types, site_groups, edge_groups, rates):
         if arity == 1:
             assignments = ((site,) for site in site_groups.get(allowed_types[0], ()))
         else:
+            matches = edge_groups.get(rule.edge_kind, ())
+            if rule.orientation != "either" and any(not directed for _, _, directed in matches):
+                raise ValueError(f"oriented_rule_requires_directed_edge_kind:{rule.id}")
             assignments = (
                 order
-                for a, b in edge_groups.get(rule.edge_kind, ())
-                for order in ((a, b), (b, a))
+                for a, b, _ in matches
+                for order in _edge_orders(a, b, rule.orientation)
                 if (site_types[order[0]], site_types[order[1]]) == allowed_types
             )
         start = len(instances)
@@ -345,7 +391,8 @@ def _instances(model, site_types, site_groups, edge_groups, rates):
                     raise ValueError(
                         f"duplicate_lattice_transition:{model.rules[owner].id}:{rule.id}"
                     )
-                if key not in seen and rate.forward != rate.reverse:
+                split = rule.local_balance.barrier_split if rule.local_balance else 0.5
+                if key not in seen and (rate.forward != rate.reverse or split != 0.5):
                     raise ValueError(
                         f"asymmetric_rates_on_unoriented_reverse_assignments:{rule.id}"
                     )
@@ -359,6 +406,14 @@ def _instances(model, site_types, site_groups, edge_groups, rates):
     return instances
 
 
+def _edge_orders(a: int, b: int, orientation: str):
+    if orientation == "along":
+        return ((a, b),)
+    if orientation == "against":
+        return ((b, a),)
+    return ((a, b), (b, a))
+
+
 def compile_model(model: Model) -> Compiled:
     if model.equilibration_s >= model.end_time_s:
         raise ValueError("equilibration_must_end_before_production_end")
@@ -369,7 +424,9 @@ def compile_model(model: Model) -> Compiled:
     for kind, states in model.site_types.items():
         if not states or len(set(states)) != len(states):
             raise ValueError(f"site_type_requires_unique_states:{kind}")
-    sites, edges = _lattice(model)
+    sites, indexed = _lattice(model)
+    edges = [(a, b, kind) for a, b, kind, _ in indexed]
+    directed_edges = [directed for _, _, _, directed in indexed]
     site_types = [site.site_type for site in sites]
     site_groups: dict[str, list[int]] = {}
     for index, kind in enumerate(site_types):
@@ -383,10 +440,10 @@ def compile_model(model: Model) -> Compiled:
         or set(tof_types) - site_groups.keys()
     ):
         raise ValueError("invalid_tof_site_types")
-    edge_groups: dict[str, list[tuple[int, int]]] = {}
+    edge_groups: dict[str, list[tuple[int, int, bool]]] = {}
     incident_edges: list[list[int]] = [[] for _ in sites]
-    for index, (a, b, kind) in enumerate(edges):
-        edge_groups.setdefault(kind, []).append((a, b))
+    for index, (a, b, kind, directed) in enumerate(indexed):
+        edge_groups.setdefault(kind, []).append((a, b, directed))
         incident_edges[a].append(index)
         incident_edges[b].append(index)
     rates = _rates(model)
@@ -399,6 +456,7 @@ def compile_model(model: Model) -> Compiled:
     return Compiled(
         sites,
         edges,
+        directed_edges,
         instances,
         rates,
         incident_instances,

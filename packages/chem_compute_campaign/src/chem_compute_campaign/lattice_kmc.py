@@ -2,22 +2,27 @@
 
 import math
 from collections import Counter
+from copy import deepcopy
+from functools import lru_cache
+from itertools import pairwise
 from typing import Annotated, Literal
 
 import numpy as np
 from pydantic import Field
 
 from .kinetic_handoff import Input
-from .lattice_kmc_model import Model, Positive, Seconds, Seed, compile_model, digest
+from .lattice_kmc_interactions import compile_interactions, corrected_rate
+from .lattice_kmc_model import Model, Positive, Seconds, Seed, canonical_json, compile_model, digest
 from .lattice_kmc_observables import (
     Layout,
     Residence,
     aggregate_window,
-    window_durations,
     window_values,
 )
+from .lattice_kmc_sampling import ReviewTolerance, Sampling, block_errors, compare_windows
+from .lattice_kmc_size import SizeCheckpoint, SizeStudy, run_size_study
 
-CHECKPOINT_VERSION = "chem.compute.lattice-kmc-checkpoint.v1"
+CHECKPOINT_VERSION = "chem.compute.lattice-kmc-checkpoint.v2"
 RESULT_VERSION = "chem.compute.lattice-kmc-result.v1"
 SOLVER = "direct-ssa.binary-sum-tree.v1"
 WINDOWS = ("equilibration", "production")
@@ -28,8 +33,11 @@ class Options(Input):
     event_budget: Annotated[int, Field(ge=1, le=10_000_000)]
     stop_time_s: Positive | None = None
     rate_update: Literal["local", "full"] = "local"
-    detail: Literal["summary", "replicas"] = "summary"
+    detail: Literal["compact", "summary", "replicas"] = "summary"
+    row_limit: Annotated[int, Field(ge=1, le=256)] = 24
     include_checkpoint: bool = False
+    sampling_tolerance: ReviewTolerance | None = None
+    size_study: SizeStudy | None = None
 
 
 class ReplicaCheckpoint(Input):
@@ -38,8 +46,8 @@ class ReplicaCheckpoint(Input):
     last_event_time_s: Seconds
     pending_hazard: Positive | None
     state: list[str]
-    residence: list[list[Seconds]] = Field(min_length=2, max_length=2)
-    counts: list[list[Count]] = Field(min_length=2, max_length=2)
+    residence: list[list[Seconds]] = Field(min_length=2, max_length=66)
+    counts: list[list[Count]] = Field(min_length=2, max_length=66)
     event_count: Count
     rng_state: str
     rng_increment: str
@@ -59,6 +67,7 @@ def lattice_kmc_schema() -> dict:
         "document": Model.model_json_schema(),
         "options": Options.model_json_schema(),
         "checkpoint": Checkpoint.model_json_schema(),
+        "size_checkpoint": SizeCheckpoint.model_json_schema(),
         "result_contract_version": RESULT_VERSION,
     }
 
@@ -66,10 +75,11 @@ def lattice_kmc_schema() -> dict:
 class _PropensityTree:
     """Fixed reduction order, so a local update yields the full rebuild's sums."""
 
-    def __init__(self, compiled, state, update):
+    def __init__(self, compiled, state, update, interactions=None):
         self.compiled = compiled
         self.state = state
         self.update = update
+        self.interactions = interactions
         self.base = 1 << (len(compiled.instances) - 1).bit_length()
         self.sums = [0.0] * (2 * self.base)
         self.evaluations = 0
@@ -85,14 +95,19 @@ class _PropensityTree:
         self.evaluations += 1
         instance = self.compiled.instances[index]
         rate = self.compiled.rates[instance.rule_index]
-        if self.forward(instance):
-            return rate.forward
-        if all(
+        forward = self.forward(instance)
+        if not forward and not all(
             self.state[site] == state
             for site, state in zip(instance.sites, instance.after, strict=True)
         ):
-            return rate.reverse
-        return 0.0
+            return 0.0
+        base = rate.forward if forward else rate.reverse
+        if base and self.interactions is not None:
+            correction = self.interactions.corrections[index]
+            if correction is not None:
+                factor = correction.forward_factor if forward else correction.reverse_factor
+                return corrected_rate(base, factor, correction.delta(self.state))
+        return base
 
     @property
     def total(self):
@@ -112,6 +127,9 @@ class _PropensityTree:
             self.rebuild()
             return
         indices = {event for site in sites for event in self.compiled.incident_instances[site]}
+        if self.interactions is not None:
+            for site in sites:
+                indices.update(self.interactions.dependent_events.get(site, ()))
         nodes = set()
         for index in indices:
             node = self.base + index
@@ -155,7 +173,7 @@ def _bit_generator(seed, record):
     return generator
 
 
-def _initial_record(seed, compiled, layout):
+def _initial_record(seed, compiled, layout, sampling):
     bits = _bit_generator(seed, None).state["state"]
     return ReplicaCheckpoint(
         seed=seed,
@@ -163,15 +181,15 @@ def _initial_record(seed, compiled, layout):
         last_event_time_s=0.0,
         pending_hazard=None,
         state=[site.initial for site in compiled.sites],
-        residence=[[0.0] * layout.size for _ in WINDOWS],
-        counts=[[0] * (2 * len(compiled.rates)) for _ in WINDOWS],
+        residence=[[0.0] * layout.size for _ in range(sampling.row_count)],
+        counts=[[0] * (2 * len(compiled.rates)) for _ in range(sampling.row_count)],
         event_count=0,
         rng_state=format(bits["state"], "032x"),
         rng_increment=format(bits["inc"], "032x"),
     )
 
 
-def _load_checkpoint(value, fingerprint, model, compiled, layout):
+def _load_checkpoint(value, fingerprint, model, compiled, layout, sampling):
     checkpoint = Checkpoint.model_validate(value)
     if checkpoint.payload_sha256 != digest(checkpoint.model_dump(exclude={"payload_sha256"})):
         raise ValueError("lattice_checkpoint_integrity_mismatch")
@@ -188,18 +206,26 @@ def _load_checkpoint(value, fingerprint, model, compiled, layout):
                 state in model.site_types[site.site_type]
                 for state, site in zip(record.state, compiled.sites, strict=True)
             )
+            and len(record.residence) == len(record.counts) == sampling.row_count
             and all(len(row) == layout.size for row in record.residence)
             and all(len(row) == 2 * len(compiled.rates) for row in record.counts)
-            and record.event_count == sum(map(sum, record.counts))
+            and record.event_count == sum(map(sum, record.counts[:2]))
+            and (
+                sampling.row_count == 2
+                or all(
+                    sum(block[i] for block in record.counts[2:]) == count
+                    for i, count in enumerate(record.counts[1])
+                )
+            )
         ):
             raise ValueError("invalid_lattice_checkpoint_observables")
     return checkpoint.replicas
 
 
-def _advance(model, compiled, layout, options, record, horizon):
+def _advance(model, compiled, layout, sampling, interactions, options, record, horizon):
     generator = np.random.Generator(_bit_generator(record.seed, record))
     residence = Residence(layout, compiled, record.state)
-    propensities = _PropensityTree(compiled, record.state, options.rate_update)
+    propensities = _PropensityTree(compiled, record.state, options.rate_update, interactions)
     start_total = propensities.total
     if horizon < record.time_s:
         raise ValueError("stop_time_precedes_lattice_checkpoint")
@@ -228,11 +254,10 @@ def _advance(model, compiled, layout, options, record, horizon):
             break
         instance = propensities.choose(generator.random())
         forward = propensities.forward(instance)
-        durations = window_durations(model.equilibration_s, record.last_event_time_s, event_time)
-        for storage, duration in zip(record.residence, durations, strict=True):
-            residence.accumulate(storage, duration)
-        index = int(event_time >= model.equilibration_s)
-        record.counts[index][2 * instance.rule_index + int(not forward)] += 1
+        for index, duration in sampling.spans(record.last_event_time_s, event_time):
+            residence.accumulate(record.residence[index], duration)
+        for index in sampling.count_rows(event_time):
+            record.counts[index][2 * instance.rule_index + int(not forward)] += 1
         residence.update(instance.sites, instance.after if forward else instance.before)
         propensities.refresh(instance.sites)
         record.time_s = record.last_event_time_s = event_time
@@ -243,17 +268,12 @@ def _advance(model, compiled, layout, options, record, horizon):
     record.rng_state = format(bits["state"], "032x")
     record.rng_increment = format(bits["inc"], "032x")
     total = propensities.total
-    checkpoint_durations = window_durations(
-        model.equilibration_s, record.last_event_time_s, record.time_s
-    )
-    duration = window_durations(model.equilibration_s, 0.0, record.time_s)
-    values = []
-    for old, counts, extra, elapsed in zip(
-        record.residence, record.counts, checkpoint_durations, duration, strict=True
-    ):
-        integrated = old.copy()
-        residence.accumulate(integrated, extra)
-        values.append(window_values(layout, compiled, elapsed, integrated, counts))
+    open_spans = dict(sampling.spans(record.last_event_time_s, record.time_s))
+    values = [None] * sampling.row_count
+    for index, duration in sampling.spans(0.0, record.time_s):
+        integrated = record.residence[index].copy()
+        residence.accumulate(integrated, open_spans.get(index, 0.0))
+        values[index] = window_values(layout, compiled, duration, integrated, record.counts[index])
     return values, {
         "seed": record.seed,
         "trajectory_time_s": record.time_s,
@@ -273,6 +293,17 @@ def _advance(model, compiled, layout, options, record, horizon):
     }
 
 
+@lru_cache(maxsize=2)
+def _prepare(canonical_document):
+    model = Model.model_validate_json(canonical_document)
+    compiled = compile_model(model)
+    layout = Layout.build(model, compiled)
+    sampling = Sampling.build(model)
+    if len(model.seeds) * sampling.row_count * (layout.size + 2 * len(compiled.rates)) > 4_000_000:
+        raise ValueError("lattice_replica_observation_storage_limit_exceeded")
+    return compiled, layout, sampling, compile_interactions(model, compiled)
+
+
 def run_lattice_kmc(document: dict, *, options: dict, checkpoint: dict | None = None) -> dict:
     """Run a bounded segment from scratch or from a JSON-roundtripped checkpoint.
 
@@ -283,23 +314,33 @@ def run_lattice_kmc(document: dict, *, options: dict, checkpoint: dict | None = 
     """
     model = Model.model_validate(document)
     controls = Options.model_validate(options)
+    if controls.size_study is not None:
+        return run_size_study(model, controls, checkpoint, _run_single, _compact)
+    return _run_single(model, controls, checkpoint)
+
+
+def _run_single(model, controls, checkpoint):
     horizon = controls.stop_time_s if controls.stop_time_s is not None else model.end_time_s
     if horizon > model.end_time_s:
         raise ValueError("stop_time_exceeds_lattice_end_time")
-    fingerprint = digest(model.model_dump(mode="json"))
-    compiled = compile_model(model)
-    layout = Layout.build(model, compiled)
+    normalized = model.model_dump(mode="json")
+    fingerprint = digest(normalized)
+    compiled, layout, sampling, interactions = _prepare(canonical_json(normalized))
+    if controls.sampling_tolerance is not None and not sampling.boundaries:
+        raise ValueError("lattice_sampling_tolerance_requires_production_blocks")
+    row_limit = controls.row_limit if controls.detail == "compact" else None
     records = (
-        [_initial_record(seed, compiled, layout) for seed in model.seeds]
+        [_initial_record(seed, compiled, layout, sampling) for seed in model.seeds]
         if checkpoint is None
-        else _load_checkpoint(checkpoint, fingerprint, model, compiled, layout)
+        else _load_checkpoint(checkpoint, fingerprint, model, compiled, layout, sampling)
     )
     observations = [
-        _advance(model, compiled, layout, controls, record, horizon) for record in records
+        _advance(model, compiled, layout, sampling, interactions, controls, record, horizon)
+        for record in records
     ]
     complete = all(record.time_s == model.end_time_s for record in records)
     instances_by_rule = Counter(instance.rule_index for instance in compiled.instances)
-    required_durations = window_durations(model.equilibration_s, 0.0, model.end_time_s)
+    required_durations = [duration for _, duration in sampling.spans(0.0, model.end_time_s)][:2]
     windows = {}
     for index, (window, duration, end) in enumerate(
         zip(WINDOWS, required_durations, (model.equilibration_s, model.end_time_s), strict=True)
@@ -312,8 +353,46 @@ def run_lattice_kmc(document: dict, *, options: dict, checkpoint: dict | None = 
         # Event-budget stops depend on the trajectory. Finalising just the faster
         # replicas would condition the ensemble on their elapsed physical time.
         usable = eligible if len(eligible) == len(records) else []
-        windows[window] = aggregate_window(model, compiled, layout, duration, usable)
+        windows[window] = aggregate_window(model, compiled, layout, duration, usable, row_limit)
         windows[window]["completed_replica_count"] = len(eligible)
+        start = 0.0 if index == 0 else model.equilibration_s
+        windows[window]["absorbed_at_window_start_count"] = sum(
+            metadata["absorbed_at_s"] is not None and metadata["absorbed_at_s"] <= start
+            for _, metadata in observations
+            if duration
+        )
+        windows[window]["sampling_status"] = (
+            "not_requested" if not duration else "sampled" if usable else "incomplete"
+        )
+    if sampling.boundaries:
+        windows["production"]["block_sampling"] = {
+            "status": "complete" if complete else "incomplete",
+            "boundaries_s": list(sampling.boundaries),
+            "method": "non-overlapping time-block means; conditional on weak inter-block correlation",
+        }
+        if complete:
+            block_errors(
+                windows["production"], [values[2:] for values, _ in observations], compiled
+            )
+        if controls.sampling_tolerance is not None:
+            review = {"status": "incomplete"}
+            if complete:
+                first = aggregate_window(
+                    model,
+                    compiled,
+                    layout,
+                    sampling.boundaries[1] - sampling.boundaries[0],
+                    [values[2] for values, _ in observations],
+                )
+                last = aggregate_window(
+                    model,
+                    compiled,
+                    layout,
+                    sampling.boundaries[-1] - sampling.boundaries[-2],
+                    [values[-1] for values, _ in observations],
+                )
+                review = compare_windows(first, last, controls.sampling_tolerance)
+            windows["production"]["block_sampling"]["first_last_comparison"] = review
     summary = {
         "contract_version": RESULT_VERSION,
         "status": "complete" if complete else "partial",
@@ -329,14 +408,15 @@ def run_lattice_kmc(document: dict, *, options: dict, checkpoint: dict | None = 
             "mode": model.lattice.mode,
             "site_count": len(compiled.sites),
             "edge_count": len(compiled.edges),
-            "site_counts": compiled.site_counts,
+            "site_counts": compiled.site_counts.copy(),
+            "directed_edge_count": sum(compiled.directed_edges),
             "event_instances": len(compiled.instances),
         },
         "normalization": {
             "time_unit": "s",
             "rate_unit": "s^-1 per matching assignment",
             "coverage": "residence-time fraction of sites of the same type",
-            "pair": "residence-time fraction of directed edges of the declared kind and endpoint types",
+            "pair": "residence-time fraction by edge kind and endpoint type, along declared directions or both ways on unoriented edges",
             "correlation": "P(a,b) - P_left(a) P_right(b), with edge-endpoint marginals",
             "correlation_uncertainty": "independent-replica marginal products and delete-one jackknife (three or more replicas)",
             "reservoir_sign": "positive into reservoir",
@@ -350,14 +430,17 @@ def run_lattice_kmc(document: dict, *, options: dict, checkpoint: dict | None = 
                 "instance_count": instances_by_rule[index],
                 "forward_s_inv": rate.forward,
                 "reverse_s_inv": rate.reverse,
-                "reservoir_change_forward": rate.reservoir_change,
-                "provenance": rate.provenance,
+                "orientation": rule.orientation,
+                "reservoir_change_forward": rate.reservoir_change.copy(),
+                "provenance": deepcopy(rate.provenance),
             }
             for index, (rule, rate) in enumerate(zip(model.rules, compiled.rates, strict=True))
         ],
         "windows": windows,
         "replicas": [metadata for _, metadata in observations],
     }
+    if interactions is not None:
+        summary["local_detailed_balance"] = deepcopy(interactions.report)
     if model.network is not None:
         summary["open_network"] = {
             "input_sha256": digest(model.network.document.model_dump(mode="json")),
@@ -382,13 +465,34 @@ def run_lattice_kmc(document: dict, *, options: dict, checkpoint: dict | None = 
             metadata["site_state"] = dict(
                 zip((site.id for site in compiled.sites), record.state, strict=True)
             )
-            durations = window_durations(model.equilibration_s, 0.0, record.time_s)
+            durations = dict(sampling.spans(0.0, record.time_s))
             metadata["windows"] = {
                 window: aggregate_window(
-                    model, compiled, layout, elapsed, [value] if value is not None else []
+                    model,
+                    compiled,
+                    layout,
+                    durations[index],
+                    [values[index]] if values[index] is not None else [],
                 )
-                for window, elapsed, value in zip(WINDOWS, durations, values, strict=True)
+                for index, window in enumerate(WINDOWS)
             }
+            if sampling.boundaries:
+                metadata["production_blocks"] = [
+                    dict(
+                        start_s=start,
+                        end_s=end,
+                        **aggregate_window(
+                            model,
+                            compiled,
+                            layout,
+                            durations.get(index, 0.0),
+                            [values[index]] if values[index] is not None else [],
+                        ),
+                    )
+                    for index, (start, end) in enumerate(pairwise(sampling.boundaries), start=2)
+                ]
+    if row_limit is not None:
+        _compact(summary, row_limit)
     if controls.include_checkpoint or not complete:
         payload = {
             "contract_version": CHECKPOINT_VERSION,
@@ -398,3 +502,19 @@ def run_lattice_kmc(document: dict, *, options: dict, checkpoint: dict | None = 
         }
         summary["checkpoint"] = {**payload, "payload_sha256": digest(payload)}
     return summary
+
+
+def _compact(summary, row_limit, *, truncate_windows=False):
+    summary["rate_row_count"] = len(summary["rates"])
+    summary["rates"] = summary["rates"][:row_limit]
+    if "local_detailed_balance" in summary:
+        report = summary["local_detailed_balance"]
+        report["rule_row_count"] = len(report["rules"])
+        report["rules"] = report["rules"][:row_limit]
+    if truncate_windows:
+        for window in summary["windows"].values():
+            tables = ("coverage", "pairs", "event_fluxes", "reservoir_fluxes")
+            if "coverage" in window:
+                window["row_counts"] = {table: len(window[table]) for table in tables}
+                for table in tables:
+                    window[table] = window[table][:row_limit]
