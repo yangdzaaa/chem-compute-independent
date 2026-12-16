@@ -149,6 +149,25 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
 
 上面的 `joined` 示例以 `transport_fit_ps` 检查层内横向 MSD。逐层查看 `fit_support` 中的拟合窗内滞后覆盖和最少原点数。始终留层与起始在层内的两组可各自产生描述性拟合，当两者有效滞后不一致时，差值及对应块区间留空或仅汇总有配对证据的块。缺少共同滞后时可缩短到共同覆盖的拟合窗，并核对是否仍有足够时长和原点支持扩散判断。`diffusion_status` 保留未评估，保存帧之间的未观测离层仍不可辨识。
 
+`msd_directional` 用于等间隔块分析。平行和法向相对于各起点晶胞的 a×b，二者的平方位移之和为三维 MSD。可声明与 C/N 互不重叠的 `drift_atoms`，对每一时间原点和滞后扣除参考组的等权平均位移。只有明确给出 `fit_ps` 才计算描述性斜率和块区间，且同一窗须覆盖至少 3 个正滞后。邻块斜率相关在有 8 对时才有可能估计。区间以块独立为前提，若区间跨零则对应扩散系数的区间留空。核对平衡、线性区间、块长敏感性及周期跳跃后再判断扩散。示例用均匀平移夹具核对位移和去漂移。[MDAnalysis EinsteinMSD](https://docs.mdanalysis.org/stable/documentation_pages/analysis/msd.html)
+
+```json mcp=md_analysis_interface case=directional_msd
+{
+  "paths": ["directional.trr"],
+  "topology": "top.gro",
+  "surface": [0],
+  "carbon": [1],
+  "nitrogen": [2],
+  "edges_nm": [-0.5, 0.5],
+  "discard_ps": 0,
+  "stride": 1,
+  "block_frames": 5,
+  "detail": "density",
+  "msd_block_max_lag_frames": 3,
+  "msd_directional": {"drift_atoms": [0], "fit_ps": [0.5, 1.5]}
+}
+```
+
 密度模式在 `conditioned_species` 返回条件取向、驻留和删失，在 `hydrogen_residence` 返回逐供氢体–氢–受体三元组的占据和驻留。`shell_residence` 使用和整读一样的全分子壳层定义，需提供完整的分子划分。`stream_joint_residence` 将 C/N 同时占据的驻留写入 `joint_elapsed.joint_residence`。续读保存未结束事件的进入时间，末帧右删失随新增观测更新。跨源区间以前一观测加权，短暂离开仍受保存间隔限制。不同长度副本各自报告随访截断时间。等时长桥接块和坐标核验使用完整分析。增长轨迹的前缀或闭段修改后，先核对来源再重建相应状态。
 
 用上面的 `joint_density` 示例续读后，在 `shell_residence.observed_exchange` 核对 `entries`、`exits` 和同时观察到入壳、离壳的 `turnover_intervals`。`mean_CN_atom_counts` 及 `joint_CN_time_fraction` 按保存观测间的实际时长计算。首帧在壳内和末帧仍在壳内的分子分别保留首尾删失。跨源的相同重启记录去重后，只统计一次前后观测变化。只有一个完整帧时，时长归一量留空。若旧状态缺少交换累积量，移除 `resume_state` 后从原始轨迹重建。

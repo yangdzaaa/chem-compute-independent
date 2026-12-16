@@ -648,8 +648,10 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         raise ValueError("elapsed window queries require density detail")
     if options.get("detail", "full") != "density" and options.pop("elapsed_rdf", False):
         raise ValueError("elapsed_rdf requires density detail")
-    if options.get("detail", "full") != "density" and "msd_block_max_lag_frames" in options:
-        raise ValueError("msd_block_max_lag_frames requires density detail")
+    if options.get("detail", "full") != "density" and (
+        "msd_block_max_lag_frames" in options or "msd_directional" in options
+    ):
+        raise ValueError("block MSD requires density detail")
     if options.get("detail", "full") != "density" and (
         "residence_events" in options or "residence_event_page" in options
     ):

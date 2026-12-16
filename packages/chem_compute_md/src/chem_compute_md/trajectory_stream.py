@@ -784,6 +784,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         "_shell_groups",
         "residence_events",
         "msd_block_max_lag_frames",
+        "msd_directional",
         "elapsed_rdf",
     }:
         raise ValueError("density detail accepts selections and sampling only")
@@ -906,8 +907,26 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     width = options["block_frames"]
     edges = options["edges_nm"]
     lag = options.get("msd_block_max_lag_frames")
+    direction = options.get("msd_directional")
+    drift = direction.get("drift_atoms", []) if direction is not None else []
+    if direction is not None:
+        if lag is None or set(direction) - {"drift_atoms", "fit_ps"}:
+            raise ValueError("msd_directional requires msd_block_max_lag_frames and known options")
+        if (
+            len(set(drift)) != len(drift)
+            or set(drift).intersection(c + n)
+            or any(type(i) is not int or not 0 <= i < atoms for i in drift)
+        ):
+            raise ValueError(
+                "MSD drift reference atoms must be valid, unique and disjoint from C/N"
+            )
+        fit = direction.get("fit_ps")
+        if fit is not None and (
+            len(fit) != 2 or not np.isfinite(fit).all() or not 0 <= fit[0] < fit[1]
+        ):
+            raise ValueError("MSD fit_ps must contain increasing nonnegative times")
     if lag is not None and (
-        tick or not 1 <= lag <= min(64, width - 1) or width * (len(c) + len(n)) > 16384
+        tick or not 1 <= lag <= min(64, width - 1) or width * (len(c) + len(n) + len(drift)) > 16384
     ):
         raise ValueError(
             "block MSD requires uniform sampling, lag < block_frames (max 64), and at most 16384 block atom positions"
@@ -1189,7 +1208,14 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
             from chem_compute_md.online import observe_msd
 
             observe_msd(
-                msd_state, xyz[take][:, c + n].astype(float), cell, t[take], width, lag, unwrap
+                msd_state,
+                xyz[take][:, c + n + drift].astype(float),
+                cell,
+                t[take],
+                width,
+                lag,
+                unwrap,
+                direction=direction,
             )
         # Sum inverse-area weights, not raw counts, for fluctuating cells.
         bins = np.searchsorted(e, mobile, side="right") - 1
@@ -1418,7 +1444,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     if lag is not None:
         from chem_compute_md.online import report_msd
 
-        result["block_msd"] = report_msd(msd_state, width, lag)
+        result["block_msd"] = report_msd(msd_state, width, lag, direction=direction)
     if elapsed_rdf:
         from chem_compute_md.online import elapsed_rdf_report
 

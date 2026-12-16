@@ -170,6 +170,10 @@ def tools() -> list[ToolSpec]:
                         "type": "integer", "minimum": 1, "maximum": 64,
                         "description": "Density with uniformly spaced frames. Compute laboratory and nonaffine MSD for within-block origins and lags below block_frames.",
                     },
+                    "msd_directional": object_schema({
+                        "drift_atoms": {**indices, "description": "Optional disjoint reference atoms. Subtract their mean displacement over the same lag pair."},
+                        "fit_ps": {**edges, "maxItems": 2, "description": "Explicit lag window in ps for signed block slope and conditional uncertainty. Requires three or more sampled lags."},
+                    }) | {"description": "With block MSD, return parallel, normal and total motion using each origin interface plane. Includes lab and nonaffine values."},
                     "observable_segment_page": object_schema(
                         {
                             "offset": {"type": "integer", "minimum": 0},

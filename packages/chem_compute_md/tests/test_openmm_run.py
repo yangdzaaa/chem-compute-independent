@@ -154,6 +154,49 @@ def test_openmm_engine_stdio(tmp_path):
             assert observed["replicas"][0]["time_ps"] == pytest.approx(
                 [0.010, 0.012, 0.014, 0.016, 0.018, 0.020, 0.022, 0.024]
             )
+            directional = await session.call_tool(
+                "chem_compute_call_tool",
+                dict(
+                    server="md-analysis",
+                    tool="md_analysis_interface",
+                    arguments=result["replicas"][0]["interface_inputs"]
+                    | dict(
+                        replicas=[dict(seed=19, paths=segments[1])],
+                        carbon=[1],
+                        nitrogen=[2],
+                        surface=[0],
+                        edges_nm=[-0.9, 0.9],
+                        detail="density",
+                        block_frames=4,
+                        msd_block_max_lag_frames=3,
+                        msd_directional=dict(drift_atoms=[0]),
+                    ),
+                ),
+            )
+            for run_result, paths in zip(
+                directional.structuredContent["result"]["replicas"], segments, strict=True
+            ):
+                observed = run_result["block_msd"]["directional"]["nonaffine"]
+                components = []
+                for path in paths:
+                    with md.open(path) as reader:
+                        coords, _, _, box = reader.read()[:4]
+                    lengths = np.diagonal(box, axis1=1, axis2=2)
+                    df = np.diff(coords / lengths[:, None, :], axis=0)
+                    increments = (df - np.rint(df)) * lengths[1:, None, :]
+                    reference = (increments[:, 1:] - increments[:, :1]).cumsum(axis=0)
+                    reference = np.concatenate((np.zeros((1, 2, 3)), reference))
+                    components.append(
+                        [
+                            np.mean((reference[lag:] - reference[:-lag]) ** 2, axis=(0, 1))
+                            for lag in (1, 2, 3)
+                        ]
+                    )
+                expected = np.mean(components, axis=0)
+                assert observed["parallel"]["msd_nm2"] == pytest.approx(
+                    expected[:, :2].sum(axis=1), abs=5e-9
+                )
+                assert observed["normal"]["msd_nm2"] == pytest.approx(expected[:, 2], abs=5e-9)
             force_field.write_text(field.replace("0.99", "0.98"))
             incompatible = await engine(arguments)
             assert incompatible["status"] == "partial"

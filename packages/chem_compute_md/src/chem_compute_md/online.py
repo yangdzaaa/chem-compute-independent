@@ -231,8 +231,10 @@ def report(stats, options, result):
         )
 
 
-def observe_msd(state, coords, cell, time, width, lag_count, unwrap):
+def observe_msd(state, coords, cell, time, width, lag_count, unwrap, *, direction=None):
     """Use only origin pairs inside a complete frame block."""
+    if not np.isfinite(coords).all():
+        raise ValueError("nonfinite MSD coordinates or drift reference")
     checked_time = np.r_[state["last_time"], time] if "last_time" in state else time
     spacing = np.diff(checked_time)
     if len(spacing):
@@ -258,6 +260,27 @@ def observe_msd(state, coords, cell, time, width, lag_count, unwrap):
     adjacent = state.get("adjacent", {})
     flagged = state.get("flagged_intervals", 0)
     max_ratio = state.get("max_image_ratio", 0.0)
+    mobile = coords.shape[1]
+    if direction is not None:
+        directional = state.setdefault("directional", {})
+        mobile -= len(direction.get("drift_atoms", []))
+        state["mobile_atoms"] = mobile
+        directional_mean = np.asarray(directional.get("mean", np.zeros((2, 3, lag_count))))
+        directional_m2 = np.asarray(directional.get("m2", np.zeros_like(directional_mean)))
+        fit = direction.get("fit_ps")
+        if fit is not None and "dt" in state:
+            times = state["dt"] * np.arange(1, lag_count + 1)
+            tolerance = state["dt"] * 1e-6
+            fit_lags = (fit[0] - tolerance <= times) & (times <= fit[1] + tolerance)
+            if fit_lags.sum() < 3 or fit[1] > times[-1] + tolerance:
+                raise ValueError(
+                    "MSD fit_ps requires three sampled lags within the available lag grid"
+                )
+            centered = times[fit_lags] - times[fit_lags].mean()
+            slope_weights = centered / (centered @ centered)
+            slope_mean = np.asarray(directional.get("slope_mean", np.zeros((2, 3))))
+            slope_m2 = np.asarray(directional.get("slope_m2", np.zeros_like(slope_mean)))
+            slope_adjacent = directional.get("slope_adjacent", {})
     for block in range(complete):
         block_slice = slice(block * width, (block + 1) * width)
         box = cell[block_slice]
@@ -269,7 +292,7 @@ def observe_msd(state, coords, cell, time, width, lag_count, unwrap):
         values = np.asarray(
             [
                 [
-                    np.mean(np.sum((series[lag:] - series[:-lag]) ** 2, axis=2))
+                    np.mean(np.sum((series[lag:, :mobile] - series[:-lag, :mobile]) ** 2, axis=2))
                     for lag in range(1, lag_count + 1)
                 ]
                 for series in (lab, nonaffine)
@@ -280,6 +303,26 @@ def observe_msd(state, coords, cell, time, width, lag_count, unwrap):
         mean += change / block_count
         m2 += change * (values - mean)
         _observe_adjacent_msd(adjacent, values[:, -1])
+        if direction is not None:
+            components = _directional_msd(lab, nonaffine, box, lag_count, mobile)
+            change = components - directional_mean
+            directional_mean += change / block_count
+            directional_m2 += change * (components - directional_mean)
+            if fit is not None:
+                slopes = components[..., fit_lags] @ slope_weights
+                change = slopes - slope_mean
+                slope_mean += change / block_count
+                slope_m2 += change * (slopes - slope_mean)
+                _observe_adjacent_msd(slope_adjacent, slopes)
+    if direction is not None:
+        directional.update(mean=directional_mean.tolist(), m2=directional_m2.tolist())
+        if fit is not None and "dt" in state:
+            directional.update(
+                fit_lags=times[fit_lags].tolist(),
+                slope_mean=slope_mean.tolist(),
+                slope_m2=slope_m2.tolist(),
+                slope_adjacent=slope_adjacent,
+            )
     remaining = slice(complete * width, None)
     state.update(
         mean=mean.tolist(),
@@ -294,13 +337,28 @@ def observe_msd(state, coords, cell, time, width, lag_count, unwrap):
     )
 
 
+def _directional_msd(lab, nonaffine, box, lag_count, mobile):
+    normal = np.cross(box[:, 0], box[:, 1])
+    normal /= np.linalg.norm(normal, axis=1, keepdims=True)
+    components = np.empty((2, 3, lag_count))
+    for i, series in enumerate((lab, nonaffine)):
+        if series.shape[1] > mobile:
+            series = series[:, :mobile] - series[:, mobile:].mean(axis=1, keepdims=True)
+        for lag in range(1, lag_count + 1):
+            delta = series[lag:] - series[:-lag]
+            total = np.sum(delta**2, axis=-1).mean()
+            perpendicular = np.mean(np.einsum("faj,fj->fa", delta, normal[:-lag]) ** 2)
+            components[i, :, lag - 1] = max(0, total - perpendicular), perpendicular, total
+    return components
+
+
 def _observe_adjacent_msd(state, current):
     last = state.get("last")
     if last is not None:
         pair = np.stack((last, current))
         mean = np.asarray(state.get("mean", np.zeros_like(pair)))
         m2 = np.asarray(state.get("m2", np.zeros_like(pair)))
-        covariance = np.asarray(state.get("covariance", np.zeros(2)))
+        covariance = np.asarray(state.get("covariance", np.zeros_like(current)))
         count = state.get("count", 0) + 1
         delta = pair - mean
         mean += delta / count
@@ -312,7 +370,66 @@ def _observe_adjacent_msd(state, current):
     state["last"] = current.tolist()
 
 
-def report_msd(state, width, lag_count):
+def _msd_correlation(adjacent):
+    last = np.asarray(adjacent["last"])
+    result = np.full(last.shape, None)
+    if adjacent.get("count", 0) >= 8:
+        scale = np.sqrt(np.maximum(np.prod(adjacent["m2"], axis=0), 0))
+        supported = scale > 0
+        result[supported] = np.clip(
+            np.asarray(adjacent["covariance"])[supported] / scale[supported], -1, 1
+        )
+    return result.tolist()
+
+
+def _directional_report(state, count, direction, mobile, origins):
+    mean = np.asarray(state["mean"])
+    sem = np.sqrt(np.maximum(state["m2"], 0) / (count * (count - 1))) if count > 1 else None
+    rows = {}
+    slopes = state.get("slope_mean")
+    if slopes is not None:
+        from scipy.stats import t
+
+        slopes = np.asarray(slopes)
+        slope_ci = None
+        if count > 1:
+            radius = np.sqrt(np.maximum(state["slope_m2"], 0) / (count * (count - 1))) * t.ppf(
+                0.975, count - 1
+            )
+            slope_ci = np.stack((slopes - radius, slopes + radius), axis=-1)
+        correlation = _msd_correlation(state["slope_adjacent"])
+    for i, system in enumerate(("lab", "nonaffine")):
+        rows[system] = {}
+        for j, (component, dimensions) in enumerate((("parallel", 2), ("normal", 1), ("total", 3))):
+            row = rows[system][component] = dict(
+                msd_nm2=mean[i, j].tolist(),
+                block_sem_nm2=sem[i, j].tolist() if sem is not None else None,
+            )
+            if slopes is not None:
+                slope = float(slopes[i, j])
+                # 1 nm²/ps = 0.01 cm²/s. A negative slope stays a diagnostic.
+                factor = 0.01 / (2 * dimensions)
+                row["fit"] = dict(
+                    slope_nm2_ps=slope,
+                    slope_ci95_nm2_ps=slope_ci[i, j].tolist() if slope_ci is not None else None,
+                    candidate_diffusion_cm2_s=slope * factor if slope > 0 else None,
+                    candidate_ci95_cm2_s=(slope_ci[i, j] * factor).tolist()
+                    if slope_ci is not None and slope_ci[i, j, 0] > 0
+                    else None,
+                    adjacent_block_slope_correlation=correlation[i][j],
+                    status="descriptive" if slope > 0 else "nonpositive_slope",
+                )
+    return dict(
+        **rows,
+        drift_reference_atom_indices=direction.get("drift_atoms", []),
+        origin_atom_pairs_per_block=(origins * mobile).tolist(),
+        fit_lag_ps=state.get("fit_lags"),
+        plane="Origin frame a cross b; parallel and normal squared displacement sum to total",
+        uncertainty="Student t across complete blocks; overlapping origins within a block do not provide independent slopes",
+    )
+
+
+def report_msd(state, width, lag_count, *, direction=None):
     mean = np.asarray(state["mean"])
     count = state["blocks"]
     sem = (
@@ -323,13 +440,7 @@ def report_msd(state, width, lag_count):
     lags = np.arange(1, lag_count + 1)
     adjacent = state["adjacent"]
     pairs = adjacent.get("count", 0)
-    correlation = [None, None]
-    if pairs >= 8:
-        scale = np.sqrt(np.maximum(np.prod(adjacent["m2"], axis=0), 0))
-        correlation = [
-            float(np.clip(cov / sd, -1, 1)) if sd else None
-            for cov, sd in zip(adjacent["covariance"], scale, strict=True)
-        ]
+    correlation = _msd_correlation(adjacent)
     return dict(
         lag_ps=(lags * state["dt"]).tolist(),
         origins_per_block=(width - lags).tolist(),
@@ -353,4 +464,13 @@ def report_msd(state, width, lag_count):
             interpretation="Descriptive adjacent-block correlation at the longest lag; null for fewer than eight pairs or a constant series",
         ),
         uncertainty="SEM across complete disjoint origin blocks, conditional on block independence",
+        **(
+            {
+                "directional": _directional_report(
+                    state["directional"], count, direction, state["mobile_atoms"], width - lags
+                )
+            }
+            if direction is not None
+            else {}
+        ),
     )

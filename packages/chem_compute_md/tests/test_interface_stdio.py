@@ -327,6 +327,42 @@ def test_router(tmp_path):
             assert tail_msd["block_msd"] == (await stream(msd_args))["block_msd"]
             assert tail_msd["block_msd"]["completed_blocks"] == 2
             assert tail_msd["block_msd"]["diffusion_status"] == "unassessed"
+            directional = skill_example(
+                "chem-md-real-compute-runbook", "md_analysis_interface", case="directional_msd"
+            )
+            directional["topology"] = str(top)
+            path = tmp_path / directional["paths"][0]
+            directional["paths"] = [str(path)]
+            motion_times = np.arange(20, dtype=np.float32) * 0.5
+            motion = motion_times[:, None, None] * np.array(
+                [[[0.13, 0, 0], [0.23, 0, 0.04], [0.23, 0, -0.04]]]
+            )
+            motion += np.array([[[1.7, 0, 0], [1.8, 0, 0.1], [1.6, 0, 0.1]]])
+            with md.open(str(path), "w") as sink:
+                sink.write(
+                    motion % 2,
+                    time=motion_times,
+                    step=np.arange(20, dtype=np.int32),
+                    box=np.tile(2 * np.eye(3), (20, 1, 1)),
+                )
+            directional_answer = await stream(directional)
+            curve = directional_answer["block_msd"]["directional"]
+            lags_ps = np.array([0.5, 1, 1.5])
+            assert curve["origin_atom_pairs_per_block"] == [8, 6, 4]
+            for mode in ("lab", "nonaffine"):
+                assert curve[mode]["parallel"]["msd_nm2"] == pytest.approx((0.1 * lags_ps) ** 2)
+                assert curve[mode]["normal"]["msd_nm2"] == pytest.approx((0.04 * lags_ps) ** 2)
+                assert curve[mode]["parallel"]["fit"]["slope_nm2_ps"] == pytest.approx(0.02)
+                assert curve[mode]["parallel"]["fit"]["slope_ci95_nm2_ps"] == pytest.approx(
+                    [0.02, 0.02]
+                )
+            rerun = await stream(
+                directional | dict(resume_state=directional_answer["resume_state"])
+            )
+            assert rerun["block_msd"]["directional"] == curve
+            assert rerun["recovery"]["decoded_frames"] == 0
+            await stream(directional | dict(msd_directional={"drift_atoms": [1]}), expected="error")
+            await stream(directional | dict(msd_directional={"fit_ps": [1, 1.5]}), expected="error")
             radial = msd_args | dict(
                 rdf_edges_nm=[0, 0.35],
                 orientation=[[1, 2]],
@@ -855,7 +891,8 @@ def test_router(tmp_path):
             )
             assert partial["failed_replicas"][0]["seed"] == 34 and "ensemble" not in partial
             recoverable = streamed_timing | dict(
-                isolate_failures=True, resume_state=unchanged["resume_state"],
+                isolate_failures=True,
+                resume_state=unchanged["resume_state"],
                 replicas=[dict(seed=34, paths=irregular[1:], expected_last_step=999)],
             )
             previous = await stream(recoverable, expected="partial")
