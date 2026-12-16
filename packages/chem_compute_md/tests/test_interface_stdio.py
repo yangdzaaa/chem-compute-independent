@@ -255,6 +255,59 @@ def test_router(tmp_path):
             radial = radial_windows["elapsed_windows"]["windows"][0]["elapsed_rdf"]
             assert radial == radial_windows["elapsed_rdf"]
             assert radial["coordination"][1] == pytest.approx(1)
+            contact_example = skill_example(
+                "chem-md-real-compute-runbook", "md_analysis_interface", case="joint_contact"
+            )
+            contact_example["topology"] = str(top)
+            contact_example["paths"] = [str(tmp_path / name) for name in contact_example["paths"]]
+            contact_times = np.array([0, 1, 3, 4, 6, 7, 9, 10], dtype=np.float32)
+            boxes = np.tile([[2, 0, 0], [0.2, 2, 0], [0.1, 0.2, 2]], (8, 1, 1))
+            boxes[4:, 0, 0] = 2.4
+            contact_xyz = np.zeros((8, 3, 3))
+            contact_xyz[:, 1, 0] = boxes[:, 0, 0] - 0.1
+            contact_xyz[:, 2, 0] = [0.02, 0.04, 0.16, 0.03, 0.35, 0.08, 0.14, 0.12]
+            contact_xyz[:, 1:, 2] = np.array([-0.2, -0.2, 0.2, 0.2, -0.2, 0.2, 0.2, -0.2])[:, None]
+            for path, part in zip(
+                contact_example["paths"], [slice(0, 4), slice(3, None)], strict=True
+            ):
+                with md.open(path, "w") as sink:
+                    sink.write(
+                        contact_xyz[part],
+                        time=contact_times[part],
+                        step=contact_times[part].astype(np.int32),
+                        box=boxes[part],
+                    )
+            observed_contact = (await stream(contact_example))["joint_blocks"]["elapsed"]
+            detail_contact = observed_contact["contact"]
+            assert detail_contact["contact_time_ps"] == [3, 0, 4]
+            assert detail_contact["coexposure_time_ps"] == [4, 0, 6]
+            assert detail_contact["coordination_during_contact"] == [1, None, 1]
+            assert detail_contact["contact_given_coexposure"] == pytest.approx([0.75, None, 2 / 3])
+            assert (
+                sum(row["contact"]["contact_time_ps"][2] for row in observed_contact["blocks"]) == 4
+            )
+            assert detail_contact["charge_density_during_contact_e_nm3"] == pytest.approx(
+                [0.5 / (4 * 0.45), None, 0.5 * (2 / 4 + 2 / 4.8) / (4 * 0.45)]
+            )
+            streamed_contact = contact_example | dict(detail="density", chunk_frames=2)
+            contact_prefix = await stream(
+                streamed_contact | dict(paths=contact_example["paths"][:1])
+            )
+            contact_result = await stream(
+                streamed_contact
+                | dict(
+                    resume_state=contact_prefix["resume_state"],
+                    elapsed_window_ps=[2.5, 7.5],
+                )
+            )
+            for key, value in contact_result["joint_elapsed"]["contact"].items():
+                if isinstance(value, list):
+                    assert value == pytest.approx(detail_contact[key])
+                else:
+                    assert value == detail_contact[key]
+            window_contact = contact_result["elapsed_window"]["contact"]
+            assert window_contact["contact_time_ps"] == pytest.approx([0.5, 0, 2.5])
+            await stream(contact_example | dict(joint_contact_nm=1.1), expected="error")
             event_args = online_example | dict(
                 residence_events={"kind": "hydrogen", "index": 0},
                 residence_event_page={"offset": 0, "limit": 1},

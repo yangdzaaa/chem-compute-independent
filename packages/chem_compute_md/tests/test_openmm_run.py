@@ -465,6 +465,7 @@ def test_packed_water_mixed_salt_checkpoint(tmp_path, monkeypatch):
                 | dict(
                     sampling_tick_ps=0.002,
                     max_interval_ps=0.0021,
+                    joint_contact_nm=0.95,
                     extract=list(range(12)),
                     response_detail="full",
                 ),
@@ -530,7 +531,7 @@ def test_packed_water_mixed_salt_checkpoint(tmp_path, monkeypatch):
                         triples=[[probe, probe + 1, sites["CL"]]], min_angle_deg=150, max_da_nm=0.35
                     ),
                 )
-                complete = args | solvent | dict(surface=[surface])
+                complete = args | solvent | dict(surface=[surface], joint_contact_nm=0.6)
                 observed = await call("md-analysis", "md_analysis_interface", complete)
                 stream = {
                     key: value
@@ -564,6 +565,17 @@ def test_packed_water_mixed_salt_checkpoint(tmp_path, monkeypatch):
                 for replica, online, source in zip(
                     observed["replicas"], streamed["replicas"], (a, b), strict=True
                 ):
+                    full_contact = replica["joint_blocks"]["elapsed"]["contact"]
+                    streamed_contact = online["joint_elapsed"]["contact"]
+                    for field in (
+                        "contact_time_ps",
+                        "coexposure_time_ps",
+                        "contact_given_coexposure",
+                        "charge_density_during_contact_e_nm3",
+                    ):
+                        assert streamed_contact[field] == pytest.approx(
+                            full_contact[field], abs=1e-8
+                        )
                     full_layers = replica["species"][0]["conditioned"]["layers"]
                     for observed_layer, streamed_layer in zip(
                         full_layers, online["conditioned_species"][0]["layers"], strict=True

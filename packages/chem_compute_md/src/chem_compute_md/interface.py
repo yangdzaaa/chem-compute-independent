@@ -187,6 +187,7 @@ def analyze_frames(
     transport_fit_ps=None,
     sampling_diagnostics=False,
     joint_blocks=False,
+    joint_contact_nm=None,
     shell=None,
     thermo=None,
     sampling_tick_ps=None,
@@ -384,6 +385,27 @@ def analyze_frames(
         result["joint_blocks"] = exposure_blocks(
             t, z, edges, area, carbon, nitrogen, block_frames, elapsed=bool(tick)
         )
+    contact = None
+    if joint_contact_nm is not None:
+        if not joint_blocks or not tick:
+            raise ValueError("joint_contact_nm requires joint_blocks and the explicit time grid")
+        from chem_compute_md.contact_exposure import attach_contact_blocks, contact_moments
+        from chem_compute_md.double_layer import _bins as layer_bins
+
+        contact = contact_moments(
+            x[:, carbon],
+            x[:, nitrogen],
+            box,
+            layer_bins(z[:, mobile], edges),
+            area,
+            edges,
+            joint_contact_nm,
+            _vectors,
+        )
+        if charge_profile is None:
+            attach_contact_blocks(
+                result["joint_blocks"]["elapsed"], t, contact, joint_contact_nm, None
+            )
     if charge_profile is not None:
         from chem_compute_md.charge_profile import analyze_charge
 
@@ -395,6 +417,7 @@ def analyze_frames(
             block_frames,
             t if tick else None,
             joint=result.get("joint_blocks"),
+            contact=(contact, joint_contact_nm) if contact is not None else None,
         )
     if orientation:
         a, b = zip(*(indices(pair) for pair in orientation), strict=True)

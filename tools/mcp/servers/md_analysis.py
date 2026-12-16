@@ -130,6 +130,7 @@ def tools() -> list[ToolSpec]:
                     "expected_last_step": {"type":"integer","description":"Reject an incomplete production trajectory."},
                     "block_frames": {"type": "integer", "minimum": 1},
                     "joint_blocks": {"type": "boolean", "description": "Full with stride 1 returns C/N block moments and source identities. Density with a declared tick grid returns resumable elapsed joint moments."},
+                    "joint_contact_nm": {"type": "number", "exclusiveMinimum": 0, "description": "Same-layer C/N 3D minimum-image contact cutoff. Requires joint_blocks and an explicit time grid; reports contact-conditioned observables."},
                     "stream_joint_residence": {
                         "type": "boolean",
                         "description": "Density only. With joint_blocks and a tick grid, retain continuous jointly occupied spells across segments.",

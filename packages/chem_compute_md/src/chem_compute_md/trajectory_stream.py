@@ -563,6 +563,13 @@ def _elapsed_query(windows, summary, history, atoms, options, project, charges, 
     widths = np.diff(edges) * 0.602214076
     joint = options.get("joint_blocks", False)
     rdf = options.get("elapsed_rdf", False)
+    contact_cutoff = options.get("joint_contact_nm")
+    if contact_cutoff is not None:
+        from chem_compute_md.contact_exposure import (
+            contact_moments,
+            describe_contact,
+            integrate_contact,
+        )
     surface, carbon, nitrogen = (options[key] for key in ("surface", "carbon", "nitrogen"))
     counters = dict(
         indexed_frames_decoded=0, indexed_anchor_seeks=0, native_batch_reads=0, time_search_reads=0
@@ -581,22 +588,24 @@ def _elapsed_query(windows, summary, history, atoms, options, project, charges, 
         )
         joint_state = carried.get("joint", {})
         charge_state = carried.get("charge", {})
+        contact_state = carried.get("contact", {})
         radial = carried.get("observables", {}).get("rdf_elapsed", {})
         current = iter(stops)
         stop = next(current)
 
         def capture(time):
             dt = time - density["last_time"]
-            return [
-                np.asarray(row["integral"]) + dt * np.asarray(row[last])
-                for row, last in (
-                    (density, "last_density"),
-                    (joint_state, "last"),
-                    (charge_state, "last"),
-                    (radial, "last"),
+            return {
+                key: np.asarray(row["integral"]) + dt * np.asarray(row[last])
+                for key, row, last in (
+                    ("elapsed", density, "last_density"),
+                    ("joint", joint_state, "last"),
+                    ("charge", charge_state, "last"),
+                    ("rdf", radial, "last"),
+                    ("contact", contact_state, "last"),
                 )
                 if row
-            ]
+            }
 
         discard_count = summary["total"] - summary["raw"]
         offset = sum(row[2] for row in history[:start])
@@ -641,9 +650,8 @@ def _elapsed_query(windows, summary, history, atoms, options, project, charges, 
                                     bins, area, widths, len(carbon), step_times, joint_state
                                 )
                             if charges is not None:
-                                integrate_charge(
-                                    charge_state, charge_moments(z, e, area, charges), step_times
-                                )
+                                charge_values = charge_moments(z, e, area, charges)
+                                integrate_charge(charge_state, charge_values, step_times)
                             if rdf:
                                 samples = pair_counts(
                                     coords,
@@ -655,6 +663,19 @@ def _elapsed_query(windows, summary, history, atoms, options, project, charges, 
                                     per_frame=True,
                                 )
                                 integrate_rdf(radial, step_times, samples, 1 / np.linalg.det(boxes))
+                            if contact_cutoff is not None:
+                                values = contact_moments(
+                                    coords[:, carbon],
+                                    coords[:, nitrogen],
+                                    boxes,
+                                    bins,
+                                    area,
+                                    e,
+                                    contact_cutoff,
+                                    vectors,
+                                    charge_values[:, 0] if charges is not None else None,
+                                )
+                                integrate_contact(contact_state, values, step_times)
                         if stop <= times[-1]:
                             integrals[stop] = capture(stop)
                             stop = next(current, None)
@@ -664,7 +685,6 @@ def _elapsed_query(windows, summary, history, atoms, options, project, charges, 
                 source.close()
             offset += count
 
-    keys = ["elapsed", *(["joint"] if joint else []), *(["charge"] if charges is not None else [])]
     integrals = {}
     segment_ends = [row[-1] for row in history]
     queries = {}
@@ -694,9 +714,13 @@ def _elapsed_query(windows, summary, history, atoms, options, project, charges, 
         by_checkpoint = {}
         for stop in stops:
             if stop == full["last_time"]:
-                target[stop] = [summary[key]["integral"] for key in keys]
+                target[stop] = {
+                    key: summary[key]["integral"]
+                    for key in ("elapsed", "joint", "charge", "contact")
+                    if key in summary
+                }
                 if rdf:
-                    target[stop].append(summary["observables"]["rdf_elapsed"]["integral"])
+                    target[stop]["rdf"] = summary["observables"]["rdf_elapsed"]["integral"]
                 continue
             nearest = bisect_right(boundary_times, stop) - 1
             start = boundary_indices[nearest] if nearest >= 0 else 0
@@ -706,18 +730,19 @@ def _elapsed_query(windows, summary, history, atoms, options, project, charges, 
     results = []
     for (left, right), origin in zip(windows, origins, strict=True):
         bounds = integrals[origin]
-        averages = [
-            (np.asarray(end) - np.asarray(start)) / (right - left)
-            for start, end in zip(bounds[left], bounds[right], strict=True)
-        ]
-        carbon_mean, nitrogen_mean = averages[0]
+        differences = {
+            key: np.asarray(end) - np.asarray(bounds[left][key])
+            for key, end in bounds[right].items()
+        }
+        duration = right - left
+        carbon_mean, nitrogen_mean = differences["elapsed"] / duration
         result = dict(
             time_range_ps=[left, right],
             C_mean_mol_L=carbon_mean.tolist(),
             N_mean_mol_L=nitrogen_mean.tolist(),
         )
         if joint:
-            product, occupied = averages[1]
+            product, occupied = differences["joint"] / duration
             result.update(
                 CN_mean_product_mol_L2=product.tolist(),
                 joint_occupied_time_fraction=occupied.tolist(),
@@ -725,10 +750,16 @@ def _elapsed_query(windows, summary, history, atoms, options, project, charges, 
             )
         if charges is not None:
             result["charge_profile"] = describe_charge(
-                options["charge_profile"], charges, edges, averages[2 if joint else 1]
+                options["charge_profile"], charges, edges, differences["charge"] / duration
             )
         if rdf:
-            result["elapsed_rdf"] = elapsed_rdf_report(averages[-1], 1, options)
+            result["elapsed_rdf"] = elapsed_rdf_report(differences["rdf"], duration, options)
+        if contact_cutoff is not None:
+            result["contact"] = describe_contact(
+                differences["contact"],
+                contact_cutoff,
+                options["charge_profile"]["source_ref"] if charges is not None else None,
+            )
         results.append(result)
     return dict(
         windows=results,
@@ -776,6 +807,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         "sampling_tick_ps",
         "max_interval_ps",
         "joint_blocks",
+        "joint_contact_nm",
         "stream_joint_residence",
         "charge_profile",
         "species",
@@ -806,6 +838,17 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     max_interval = options.get("max_interval_ps")
     joint = options.get("joint_blocks", False)
     joint_residence = options.get("stream_joint_residence", False)
+    contact_cutoff = options.get("joint_contact_nm")
+    if contact_cutoff is not None:
+        if not joint or not tick or not np.isfinite(contact_cutoff) or contact_cutoff <= 0:
+            raise ValueError(
+                "joint_contact_nm requires joint_blocks, a positive cutoff and the explicit time grid"
+            )
+        from chem_compute_md.contact_exposure import (
+            contact_moments,
+            describe_contact,
+            integrate_contact,
+        )
     if joint_residence and not joint:
         raise ValueError("stream_joint_residence requires joint_blocks")
     charge_spec = options.get("charge_profile")
@@ -1032,6 +1075,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     msd_state = dict(state.get("block_msd", {}))
     elapsed = dict(state.get("elapsed", {}))
     joint_state = dict(state.get("joint", {}))
+    contact_state = dict(state.get("contact", {}))
     joint_spell_state = deepcopy(state.get("joint_residence", {}))
     if event_selection and kind == "joint":
         joint_spell_state["record_index"] = index
@@ -1084,6 +1128,8 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
             summary["block_msd"] = msd_state
         if joint:
             summary["joint"] = joint_state
+        if contact_cutoff is not None:
+            summary["contact"] = contact_state
         if joint_residence:
             summary["joint_residence"] = joint_spell_state
         if solvent:
@@ -1237,6 +1283,19 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
                     joint_state,
                     joint_spell_state if joint_residence else None,
                 )
+            if contact_cutoff is not None:
+                contact_values = contact_moments(
+                    xyz[take][:, c].astype(float),
+                    xyz[take][:, n].astype(float),
+                    cell,
+                    bins,
+                    area,
+                    e,
+                    contact_cutoff,
+                    vectors,
+                    values[:, 0] if charge_spec is not None else None,
+                )
+                integrate_contact(contact_state, contact_values, t[take])
         offset = 0
         while offset < len(area):
             stop = min(len(area), offset + width - selected % width)
@@ -1394,6 +1453,12 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
 
                 result["joint_elapsed"]["joint_residence"] = report_joint_residence(
                     joint_spell_state, len(edges) - 1
+                )
+            if contact_cutoff is not None:
+                result["joint_elapsed"]["contact"] = describe_contact(
+                    contact_state["integral"],
+                    contact_cutoff,
+                    charge_spec["source_ref"] if charge_spec else None,
                 )
     if growing:
         result["pending_bytes"] = cursor["pending_bytes"]

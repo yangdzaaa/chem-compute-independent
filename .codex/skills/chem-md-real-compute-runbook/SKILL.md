@@ -202,6 +202,27 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
 
 完整分析同时指定 `charge_profile`、`joint_blocks` 和时间格时，`joint_blocks.elapsed.blocks` 带同一时间窗的电荷密度与累计面电荷。每块还记录从该块进入的完整与右删失联合驻留事件数，以及完整事件时长之和。事件可跨块并随访至离开或轨迹终点。桥接读取同窗 C/N 及全轨联合驻留，新增逐块电荷和驻留字段可随结果保留供独立复核。
 
+`joint_contact_nm` 在相同空间层中按三维最短镜像判断 C/N 接触。用 `contact_time_ps` 除以 `coexposure_time_ps` 得到共同出现时的接触比例，并查看接触条件下的浓度、电荷密度及 C 的配位。分母为各层接触为真的观测期间所有选定 C 的原子时间。分别用两侧分箱解释结果，保留原始条件定义和力场电荷来源。整读提供等时长块和删除一块的标准误，移除任何一块后无暴露时区间留空。密度模式支持续读及时间窗回查，后者见 `elapsed_window.contact`。输入改变后按重建规则复验。
+
+```json mcp=md_analysis_interface case=joint_contact
+{
+  "paths": ["contact0.xtc", "contact1.trr"],
+  "topology": "top.gro",
+  "surface": [0],
+  "carbon": [1],
+  "nitrogen": [2],
+  "edges_nm": [-0.5, -0.05, 0.05, 0.5],
+  "discard_ps": 0,
+  "stride": 1,
+  "block_frames": 2,
+  "sampling_tick_ps": 1,
+  "max_interval_ps": 2,
+  "joint_blocks": true,
+  "joint_contact_nm": 0.2,
+  "charge_profile": {"charges_e": [-0.5, 1.5, -1], "source_ref": "neutral constructed charge fixture"}
+}
+```
+
 `charge_profile.charges_e` 按拓扑原子顺序给出整盒力场部分电荷，`source_ref` 记录参数来源。核对 `net_cell_charge_e`、`cell_neutral` 和积分范围外电荷。以 `a×b` 为法向，每帧按瞬时分箱体积计算 `density_e_nm3`，`cumulative_e_nm2` 从第一个箱边界置零。计算电势还需要独立的电静力模型和边界条件。密度模式的电荷均值纳入所有已选帧，标准误采用已完成的帧块。启用时间格时还返回观测时长加权的电荷均值。
 
 在水的 `species` 项加 `condition={"neighbors":[...],"cutoff_nm":...}`，并给每个氧位点提供 `tips` 和对应的 `hbonds.triples`。上例用三位点夹具演示，实际水样应按力场核对 O、H、受体和氢键角度。按层检查配位数、是否参与指定氢键、取向分布及同一联合状态的驻留。末帧用于删失标记，观测间隔按前一状态计时。用 `response_detail=full` 读取 `joint_blocks.elapsed.blocks` 中连续等时长窗口内的平均原子数、瞬时体积均值、共同占据比例和浓度协方差。桥接继续核验完整坐标和来源哈希。
