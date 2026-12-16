@@ -375,3 +375,110 @@ def test_failed_prepare_retains_execution_and_upstream_diagnostic(tmp_path):
     diagnostic = tmp_path / ".chem-compute/specialized" / result.plan_id / (receipt.stage_id + ".json")
     assert hashlib.sha256(diagnostic.read_bytes()).hexdigest() == receipt.output_refs[0].sha256
     assert json.loads(diagnostic.read_text())["remote_staging"]["stderr"] == "mkdir: parent missing"
+
+
+def test_specialized_records_survive_overlapping_retries_and_reject_tampering(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+
+    from chem_compute_campaign.specialized_vasp_workflow import _load, _save
+
+    def invocation(attempt):
+        return SimpleNamespace(project_root=str(tmp_path), workflow_id="wf.test",
+                               recipe_id="vasp.convergence-lifecycle.v1", attempt_id=f"attempt.{attempt}",
+                               stage=SimpleNamespace(stage_id="analyze"))
+
+    payloads = [{"measurement": value} for value in (0.2, 0.3, 0.2, 0.4)]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        refs = list(pool.map(lambda item: _save(invocation(item[0]), item[1]), enumerate(payloads)))
+    assert [ref.attempt_id for ref in refs] == [f"attempt.{i}" for i in range(4)]
+    assert [_load(invocation(4), ref) for ref in refs] == payloads
+    directory = tmp_path / ".chem-compute" / "specialized" / "wf.test"
+    assert len(list(directory.iterdir())) == 3
+    bad = refs[0].model_copy(update={"workflow_id": "wf.other"})
+    with pytest.raises(ValueError, match="specialized_record_reference_mismatch"):
+        _load(invocation(4), bad)
+    for file in directory.glob("*.json"):
+        if hashlib.sha256(file.read_bytes()).hexdigest() == refs[0].sha256:
+            file.write_text('{"measurement":0.9}')
+    with pytest.raises(ValueError, match="specialized_record_hash_mismatch"):
+        _load(invocation(4), refs[0])
+
+
+def test_eos_volume_series_via_router_with_cache_and_mixed_settings(tmp_path, monkeypatch):
+    root = Path(__file__).resolve().parents[3]
+    monkeypatch.syspath_prepend(str(root / "packages" / "chem_compute_core" / "tests"))
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+
+    inputs = inputs_for(tmp_path, "convergence")
+    volumes = [140, 145, 150, 160, 170, 175, 180]
+    request = dict(inputs["modeling_request"], axis="volume", values=volumes)
+    params = {"policy": "static-specialized-series.v1", "eos_model": "birchmurnaghan",
+              "max_fit_residual_ev": 1e-5}
+    args = {"backend": "local", "workdir": str(tmp_path / "outputs"), "task_family": "convergence",
+            "modeling_request": request, "analysis_parameters": params}
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    process = start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path),
+        "CHEM_COMPUTE_EVIDENCE_ROOT": str(evidence),
+        "CHEM_COMPUTE_AUTHORITY_DB": str(evidence / "authority.sqlite3"),
+        "CHEM_COMPUTE_TASK_AUTHORITY_DSN": "",
+    })
+    try:
+        initialize_mcp(process)
+        servers = call_mcp_tool(process, "chem_compute_list_servers", {})
+        assert "vasp" in servers["servers"]
+        schema = call_mcp_tool(process, "chem_compute_list_tools", {
+            "server": "vasp", "tool": "vasp_task_family_check", "detail": "full",
+        })
+        assert "volume" in schema["tools"][0]["inputSchema"]["properties"]["modeling_request"]["description"]
+
+        def review(mode, **options):
+            call = call_mcp_tool(process, "chem_compute_call_tool", {
+                "server": "vasp", "tool": "vasp_task_family_check",
+                "arguments": {**args, "mode": mode, **options},
+            })
+            assert call["call_status"] == "ok", call.get("error")
+            return call["result"]
+
+        preview = review("preflight")
+        assert preview["status"] == "ok", preview["blockers"]
+        assert [row["value"] for row in preview["points"]] == volumes
+        entries = build_specialized_series("convergence", request, params)
+        for entry, volume, point in zip(entries, volumes, preview["points"], strict=True):
+            assert entry["poscar"] == point["input_bundle_arguments"]["poscar_content"]
+            assert np.linalg.det(entry["structure"]["lattice_angstrom"]) == pytest.approx(volume)
+            directory = Path(args["workdir"]) / entry["key"]
+            write_outputs(directory, entry)
+            for name in ("INCAR", "KPOINTS"):
+                (directory / name).write_text(name)
+            # Third-order Birch-Murnaghan with V0=160 Å³, B0=0.5 eV/Å³ and B'=4.
+            energy = -12 + 9 * 160 * 0.5 / 8 * ((160 / volume) ** (2 / 3) - 1) ** 2
+            raw = (directory / "vasprun.xml").read_text().replace(">-12<", f">{energy:.12f}<")
+            raw = raw.replace("</parameters>", '<i name="ENCUT">400</i></parameters>')
+            raw = raw.replace("</atominfo>", '<array name="atomtypes"><set><rc>'
+                              '<c>2</c><c>Si</c><c>28</c><c>4</c><c>PAW_PBE Si</c>'
+                              '</rc></set></array></atominfo>')
+            (directory / "vasprun.xml").write_text(raw)
+
+        cold = review("acceptance", reuse_observations=True, workers=4)
+        assert cold["status"] == "ok", cold.get("blockers")
+        assert cold["details"]["fit"]["volume_angstrom3"] == pytest.approx(160)
+        assert cold["details"]["fit"]["bulk_modulus_gpa"] == pytest.approx(80.1088)
+        assert cold["details"]["fit"]["max_abs_residual_ev"] < 1e-7
+        hot = review("acceptance", reuse_observations=True, workers=1)
+        assert hot["details"] == cold["details"]
+        assert hot["replay"]["hits"] == len(volumes)
+        changed = Path(args["workdir"]) / entries[3]["key"] / "vasprun.xml"
+        changed.write_text(changed.read_text().replace('ENCUT">400', 'ENCUT">450'))
+        mixed = review("acceptance", reuse_observations=True, workers=4)
+        assert mixed["details"]["status"] == "incomparable_settings"
+        assert mixed["replay"]["hits"] == len(volumes) - 1
+        changed.write_text("<modeling>")
+        missing = review("acceptance", reuse_observations=True)
+        assert missing["status"] == "needs_attention"
+        assert missing["blockers"][0].startswith("point-003:")
+    finally:
+        process.kill()
+        process.wait()

@@ -7,11 +7,13 @@ import io
 import json
 import math
 import re
+from collections.abc import Iterable
 from importlib.resources import files
 from pathlib import Path
 from typing import Any
 
 from chem_compute_core.log_stream import scan_text_log
+from chem_compute_core.runtime_support import JsonDict
 
 from chem_compute_vasp.force_metrics import poscar_free_mask, poscar_mask_text
 from chem_compute_vasp.text_output import (
@@ -23,6 +25,47 @@ from chem_compute_vasp.text_output import (
 )
 
 _SIGMA_ENERGY_RECORD = re.compile(r"energy\(sigma->0\)[ \t]*=[ \t]*")
+
+
+def compare_outcar_method(handle: Iterable[str], incar: dict[str, str], result: JsonDict) -> None:
+    keys = {"ENCUT", "ISPIN", "LSORBIT", "LNONCOLLINEAR", "LDAU", "LDAUTYPE",
+            "LHFCALC", "HFSCREEN", "AEXX", "LSOL", "EFIELD", "EFERMI_REF", "ISIF", "IBRION", "NELECT",
+            "LDIPOL", "IDIPOL", "EB_K", "ISOL", "LAMBDA_D_K", "TAU", "MDALGO", "POTIM", "TEBEG", "TEEND", "NSW"}
+    arrays = {"LDAUL", "LDAUU", "LDAUJ", "DIPOL", "SAXIS"}
+    observed = {}
+    for line in handle:
+        if re.match(r"\s*vasp\.\d", line):
+            observed.clear()
+        if "=" in line:
+            if m := re.match(r"\s*(LDAUL|LDAUU|LDAUJ|DIPOL|SAXIS)\s*=\s*([^;!#]+)", line):
+                observed[m[1]] = m[2].strip()
+            for key, raw in re.findall(r"\b([A-Z][A-Z0-9_]*)\s*=\s*([^\s;]+)", line):
+                if key in keys:
+                    observed[key] = raw
+    result["details"]["effective_settings"] = observed
+    for key in arrays.intersection(incar, observed):
+        try:
+            left = list(map(float, incar[key].split()))
+            right = list(map(float, observed[key].split()))
+            if len(left) != len(right) or not all(
+                math.isclose(a, b, abs_tol=1e-6) for a, b in zip(left, right, strict=True)
+            ):
+                result["blockers"].append("effective_setting_mismatch:" + key)
+        except ValueError:
+            result["warnings"].append("settings_not_echoed:" + key)
+    for key in keys.intersection(incar, observed):
+        requested, actual = incar[key], observed[key]
+        try:
+            matches = math.isclose(float(requested), float(actual), rel_tol=1e-6, abs_tol=1e-8)
+        except ValueError:
+            flags = {"TRUE": "T", "FALSE": "F"}
+            left, right = requested.strip(".").upper(), actual.strip(".").upper()
+            matches = flags.get(left, left) == flags.get(right, right)
+        if not matches:
+            result["blockers"].append("effective_setting_mismatch:" + key)
+    missing = sorted((keys | arrays).intersection(incar) - set(observed))
+    if missing:
+        result["warnings"].append("settings_not_echoed:" + ",".join(missing))
 
 
 def parse_slow_growth_report(

@@ -8,6 +8,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
 
+from chem_compute_core.file_output import publish_new_bytes
 from chem_compute_core.workflow_envelope import OutputRef, StageReceipt
 from chem_compute_vasp.modeling.specialized import (
     build_specialized_series,
@@ -116,27 +117,58 @@ def _path(invocation: Any, name: Any) -> Any:
     root = Path(invocation.project_root or "")
     if not root.is_absolute():
         raise ValueError("specialized_project_root_must_be_absolute")
-    return root / ".chem-compute" / "specialized" / invocation.workflow_id / (name + ".json")
+    directory = root / ".chem-compute" / "specialized" / invocation.workflow_id
+    if not directory.resolve().is_relative_to(root.resolve()):
+        raise ValueError("specialized_record_directory_outside_project")
+    return directory / (name + ".json")
 
 
 def _save(invocation: Any, payload: Any) -> Any:
-    path = _path(invocation, invocation.stage.stage_id)
     content = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
-    if path.exists():
-        if path.is_symlink() or path.read_bytes() != content:
-            raise ValueError("specialized_receipt_file_conflict")
-    else:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("xb") as stream:
-            stream.write(content)
-    return _ref(invocation, "specialized-record:", hashlib.sha256(content).hexdigest())
+    digest = hashlib.sha256(content).hexdigest()
+    stage_id = invocation.stage.stage_id
+    # Preserve the first stage record for readers. A rerun may legitimately
+    # have different evidence, so retain it beside the first by content hash.
+    for name in (stage_id, f"{stage_id}.{digest}"):
+        path = _path(invocation, name)
+        try:
+            publish_new_bytes(path, content)
+            return _ref(invocation, "specialized-record:", digest)
+        except FileExistsError:
+            if path.is_symlink() or not path.is_file():
+                raise ValueError("specialized_receipt_file_conflict") from None
+            if path.read_bytes() == content:
+                return _ref(invocation, "specialized-record:", digest)
+    raise ValueError("specialized_receipt_file_conflict")
 
 
 def _load(invocation: Any, ref: Any) -> Any:
-    path = _path(invocation, ref.stage_id)
-    if path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest() != ref.sha256:
-        raise ValueError("specialized_record_hash_mismatch")
-    return json.loads(path.read_text())
+    if (ref.workflow_id != invocation.workflow_id or ref.recipe_id != invocation.recipe_id
+            or ref.ref_id != "specialized-record:" + ref.sha256):
+        raise ValueError("specialized_record_reference_mismatch")
+    for name in (ref.stage_id, f"{ref.stage_id}.{ref.sha256}"):
+        path = _path(invocation, name)
+        if path.is_file() and not path.is_symlink():
+            raw = path.read_bytes()
+            if hashlib.sha256(raw).hexdigest() == ref.sha256:
+                return json.loads(raw)
+    raise ValueError("specialized_record_hash_mismatch")
+
+
+def _artifact_digest(directory: str, name: str) -> str:
+    if name not in _FILES:
+        raise ValueError("specialized_collected_artifact_name_invalid")
+    path = Path(directory) / name
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("specialized_collected_artifact_missing_or_symlink:" + name)
+    before = path.stat()
+    with path.open("rb") as handle:
+        digest = hashlib.file_digest(handle, "sha256").hexdigest()
+    after = path.stat()
+    fields = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
+    if any(getattr(before, field) != getattr(after, field) for field in fields):
+        raise ValueError("specialized_collected_artifact_changed_during_read:" + name)
+    return digest
 
 
 def _entry_context(invocation: Any, series: Any) -> Any:
@@ -229,7 +261,7 @@ def _advance(invocation: Any, invoke_tool: Any) -> Any:
             _, context = _entry_context(replace(invocation, stage=invocation.stage.model_copy(
                 update={"stage_id": entry["key"] + "-parse"})), series)
             for name, digest in item["artifact_hashes"].items():
-                if hashlib.sha256((Path(context.arguments["local_dir"]) / name).read_bytes()).hexdigest() != digest:
+                if _artifact_digest(context.arguments["local_dir"], name) != digest:
                     raise ValueError("specialized_collected_output_changed_after_parse")
             if (item["force_unit"], item["stress_unit"], item["energy_unit"], item["energy_kind"]) != (
                 "eV/angstrom", "GPa", "eV", "e_0_energy"):
@@ -256,6 +288,12 @@ def _advance(invocation: Any, invoke_tool: Any) -> Any:
                 invocation.arguments["analysis_output"]) != refs[0]:
             raise ValueError("specialized_analysis_handoff_mismatch")
         analysis = _load(invocation, refs[0])
+        if analysis["kind"] == "convergence" and analysis["results"][0].get("axis") == "volume":
+            eos = analysis["results"][0]
+            if eos["status"] != "review":
+                return StageReceipt(**_base_receipt_values(
+                    invocation, state="blocked", blockers=("specialized_eos:" + eos["status"],),
+                    backend="local"))
         ref = _save(invocation, {"analysis_ref": refs[0].model_dump(mode="json"),
                     "analysis_kind": analysis["kind"], "scientific_qualification_passed": False,
                     "qualification_status": "not_established", "claim_release": False,
@@ -332,7 +370,7 @@ def _advance(invocation: Any, invoke_tool: Any) -> Any:
         refs = _input_refs(context)
         for ref in refs:
             name = ref.ref_id.removeprefix("artifact:")
-            if hashlib.sha256((Path(context.arguments["local_dir"]) / name).read_bytes()).hexdigest() != ref.sha256:
+            if _artifact_digest(context.arguments["local_dir"], name) != ref.sha256:
                 raise ValueError("specialized_parser_collected_hash_mismatch")
         parsed_observation = read_specialized_observation(context.arguments["local_dir"], entry)
         parsed_observation["artifact_hashes"] = {ref.ref_id.removeprefix("artifact:"): ref.sha256 for ref in refs}

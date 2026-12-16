@@ -272,6 +272,38 @@ def test_formation_pair_stdio(tmp_path, route):
     assert "defect_reference_settings_mismatch" in run()["blockers"]
 
 
+def test_defect_substitution_uses_shared_dataset_identity_and_new_species_reference(tmp_path, route):
+    bulk = tmp_path / "bulk"
+    h = "TITEL = PAW_PBE H\nVRHFIN =H: s1\nZVAL = 1.0\nEnd of Dataset\n"
+    he = "TITEL = PAW_PBE He\nVRHFIN =He: s2\nZVAL = 2.0\nEnd of Dataset\n"
+    for path, elements, numbers, energy, electrons, potential in (
+        (tmp_path, "H He", "1 1", -7, 3, h + he),
+        (bulk, "H", "2", -10, 2, h),
+    ):
+        write_minimal_vasp_input_set(path)
+        (path / "POSCAR").write_text(
+            f"Cell\n1\n5 0 0\n0 5 0\n0 0 5\n{elements}\n{numbers}\nDirect\n0 0 0\n0.5 0 0\n")
+        (path / "POTCAR").write_text(potential)
+        (path / "INCAR").write_text("ENCUT=400;EDIFF=1E-5\n")
+        (path / "OUTCAR").write_text(
+            f"NELECT = {electrons}\nIteration 1( 1)\naborting loop because EDIFF is reached\n"
+            f"free energy TOTEN = {energy} eV\nGeneral timing and accounting informations\n")
+    (tmp_path / "defect.json").write_text("{}")
+    refs = dict(pristine_directory="bulk", chemical_potentials_ev={"H": -2, "He": -0.5},
+                chemical_potential_set_ref="gases", reference_state_refs=["H2", "He"], charge_state=0)
+
+    def run():
+        return route("vasp_task_family_check", tmp_path, task_family="defect", formation=refs)
+
+    report = run()
+    assert not report["blockers"]
+    formation = report["details"]["formation"]
+    assert formation["formation_energy_ev"] == pytest.approx(1.5)
+    assert formation["atom_count_deltas"] == {"H": -1, "He": 1}
+    (bulk / "POTCAR").write_text(h.replace("PAW_PBE H", "PAW_PBE H_new"))
+    assert "defect_reference_potential_dataset_mismatch" in run()["blockers"]
+
+
 def test_md_segments_stdio(tmp_path, route):
     write_minimal_vasp_input_set(tmp_path)
     (tmp_path / "INCAR").write_text("IBRION=0;POTIM=2;NSW=6;TEBEG=300;SMASS=-3")
@@ -410,6 +442,51 @@ def test_method_compare_stdio(tmp_path, route, family, tags):
     out = path / "OUTCAR"
     out.write_text(out.read_text().replace(tags.splitlines()[-1], tags.splitlines()[-1].split("=")[0]+"=9"))
     assert run()["retry"] == ["1"]
+
+
+def test_soc_axis_comparison_requires_final_moment_orientation(tmp_path, route):
+    def tables(moments):
+        return "\n".join(
+            f"magnetization ({axis})\n# of ion s p d tot\n1 0 0 {moment} {moment}\n"
+            f"tot 0 0 {moment} {moment}\n"
+            for axis, moment in zip("xyz", moments, strict=True)
+        )
+
+    def write_axis(path, axis, energy, moments):
+        tags = f"ENCUT=400\nEDIFF=1E-5\nLSORBIT=T\nSAXIS={axis}\nMAGMOM=0 0 1\n"
+        (path / "INCAR").write_text(tags)
+        (path / "OUTCAR").write_text(
+            tags + "NIONS = 1\nNELECT = 1\nIteration 1( 1)\naborting loop because EDIFF is reached\n"
+            + f"free energy TOTEN = {energy} eV\n" + tables(moments)
+            + "General timing and accounting informations\n")
+
+    for label, axis, energy in (("x", "1 0 0", -5), ("z", "0 0 1", -5.01)):
+        path = tmp_path / label
+        write_minimal_vasp_input_set(path)
+        write_axis(path, axis, energy, (0.02, 0.00, 1.0))
+
+    def run():
+        return route("vasp_task_family_check", tmp_path, task_family="soc_magnetism",
+                     series_directories=["x", "z"], compare_magnetic_axes={
+                         "minimum_moment_mu_b": 0.5,
+                         "maximum_axis_deviation_deg": 5,
+                         "maximum_relative_moment_difference": 0.1,
+                     })
+
+    result = run()
+    assert result["status"] == "ok", result
+    comparison = result["comparison"]
+    assert comparison["relative_mev_per_cell"] == pytest.approx({"x": 10, "z": 0})
+    assert comparison["magnetic_axis_review"]["x"]["requested_axis_cartesian"] == [1, 0, 0]
+    assert comparison["magnetic_axis_review"]["x"]["axis_deviation_deg"] == pytest.approx(1.1457628)
+    write_axis(path, "0 0 1", -5.01, (0.3, 0.00, 1.0))
+    assert run()["blockers"] == ["mae_final_moment_off_requested_axis:z"]
+    write_axis(path, "0 0 1", -5.01, (0, 0, 1))
+    out = path / "OUTCAR"
+    out.write_text(out.read_text().replace("tot 0 0 1 1", "tot 0 0 0 0"))
+    result = run()
+    assert result["retry"] == ["z"]
+    assert "complete_final_magnetization_tables_required" in result["rows"][1]["blockers"]
 
 
 def test_water_final_stdio(tmp_path, route):

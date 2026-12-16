@@ -7,7 +7,11 @@ import re
 from itertools import pairwise
 from pathlib import Path
 
-from chem_compute_vasp.calculation_analysis import incar_values, outcar_harmonic_thermochemistry
+from chem_compute_vasp.calculation_analysis import (
+    compare_outcar_method,
+    incar_values,
+    outcar_harmonic_thermochemistry,
+)
 from chem_compute_vasp.input_validation import check_relax as check_relax
 from chem_compute_vasp.input_validation import check_static as check_static
 from chem_compute_vasp.input_validation import existing_names as existing_names
@@ -236,27 +240,57 @@ def _charge_envelope(rows, scan, refs):
                 correction_verified=False)
 
 
-def _static_comparison(rows):
+def _static_comparison(rows, axes=None):
     import hashlib
 
     from servers.vasp_output_routes import truthy
 
     reference = None
     energies = {}
+    magnetic_rows = {}
+    axis_vectors = []
     for row in rows:
         root = Path(row["workdir"])
         tags = parse_incar(root / "INCAR")
         details = row["details"]
-        observed = details.get("effective_settings", {})
+        observed = dict(details.get("effective_settings", {}))
         if int(tags.get("NSW", "0")) != 0 or "EFERMI_REF" in tags:
             raise ValueError("fixed_charge_static_runs_required")
         if "EFIELD" in tags and not truthy(tags.get("LDIPOL")):
             raise ValueError("field_requires_dipole_correction_for_comparison")
         seed = tags.pop("MAGMOM", None)
         tags.pop("SYSTEM", None)
+        if axes:
+            import numpy as np
+
+            if not truthy(tags.get("LSORBIT")) or not seed:
+                raise ValueError("mae_requires_soc_and_explicit_spin_seed")
+            vector = np.asarray([float(v) for v in tags.pop("SAXIS", "").split()])
+            if vector.shape != (3,) or not np.isfinite(vector).all() or np.linalg.norm(vector) == 0:
+                raise ValueError("mae_requires_explicit_finite_spin_axis")
+            vector /= np.linalg.norm(vector)
+            if any(abs(np.dot(vector, prior)) > 1 - 1e-8 for prior in axis_vectors):
+                raise ValueError("duplicate_mae_spin_axis")
+            axis_vectors.append(vector)
+            if row["mode"] != "preflight":
+                if "SAXIS" not in observed:
+                    raise ValueError("mae_executed_spin_axis_unavailable:" + row["label"])
+                observed.pop("SAXIS")
+                moment = details["final_magnetization"]
+                values = moment["spinor_moment_mu_b"]
+                norm = math.hypot(*values)
+                if norm < axes["minimum_moment_mu_b"]:
+                    raise ValueError("mae_final_moment_too_small:" + row["label"])
+                angle = math.degrees(math.atan2(math.hypot(*values[:2]), abs(values[2])))
+                if angle > axes["maximum_axis_deviation_deg"]:
+                    raise ValueError("mae_final_moment_off_requested_axis:" + row["label"])
+                magnetic_rows[row["label"]] = {
+                    **moment, "requested_axis_cartesian": vector.tolist(),
+                    "moment_magnitude_mu_b": norm, "axis_deviation_deg": angle,
+                }
         hashes = [hashlib.sha256((root / name).read_bytes()).hexdigest()
                   for name in ("POSCAR", "KPOINTS", "POTCAR")]
-        signature = tags, hashes, observed
+        signature = tags, hashes, observed, seed if axes else None
         if reference is not None and signature != reference:
             raise ValueError("static_settings_or_geometry_mismatch:" + row["label"])
         reference = signature
@@ -271,9 +305,14 @@ def _static_comparison(rows):
         raise ValueError("two_static_runs_required")
     if not energies:
         return dict(status="preflight")
+    if axes:
+        norms = [value["moment_magnitude_mu_b"] for value in magnetic_rows.values()]
+        if (max(norms) - min(norms)) / max(norms) > axes["maximum_relative_moment_difference"]:
+            raise ValueError("mae_moment_magnitudes_incomparable")
     minimum = min(energies.values())
     return dict(status="review", energy_kind="TOTEN", final_spin_identity_verified=False,
-                relative_mev_per_cell={k: (e-minimum)*1000 for k,e in energies.items()})
+                relative_mev_per_cell={k: (e-minimum)*1000 for k,e in energies.items()},
+                **({"magnetic_axis_review": magnetic_rows, "scope": "net moment axis and magnitude only"} if axes else {}))
 
 
 def _family_cache(request):
@@ -281,7 +320,12 @@ def _family_cache(request):
     import os
     from importlib.metadata import version
 
-    from chem_compute_vasp import calculation_analysis, text_output
+    from chem_compute_vasp import (
+        aimd_trajectory,
+        calculation_analysis,
+        magnetic_observation,
+        text_output,
+    )
 
     if not request.get("reuse_observations") or not os.getenv("CHEM_COMPUTE_EVIDENCE_ROOT"):
         return None
@@ -297,6 +341,7 @@ def _family_cache(request):
             return None
         digest = hashlib.sha256()
         for source in (Path(__file__), Path(calculation_analysis.__file__), Path(text_output.__file__),
+                       Path(magnetic_observation.__file__), Path(aimd_trajectory.__file__),
                        *(Path(__file__).with_name(name) for name in (
                            "vasp_output_routes.py", "vasp_convergence.py", "vasp_input_checks.py",
                            "vasp_incar_profiles.py", "vasp_input_contracts.py"))):
@@ -340,6 +385,9 @@ def vasp_task_family_check(arguments: JsonDict) -> JsonDict:
         shared = dict(arguments)
         scan = shared.pop("charge_scan", None)
         compare = shared.pop("compare_static", False)
+        axes = shared.get("compare_magnetic_axes")
+        if axes and (normalize_task_family(shared["task_family"]) != "soc_magnetism" or compare):
+            raise ValueError("magnetic_axes_require_soc_series_without_compare_static")
         if scan and (shared["task_family"] != "defect" or "formation" not in shared
                      or set(scan["states"]) != set(shared["series_directories"])):
             raise ValueError("charge_scan_requires_matching_defect_formation_series")
@@ -388,9 +436,9 @@ def vasp_task_family_check(arguments: JsonDict) -> JsonDict:
                 batch["charge_envelope"] = _charge_envelope(rows, scan, shared["formation"])
             except (KeyError, ValueError, TypeError) as exc:
                 batch.update(status="needs_attention", blockers=[str(exc)])
-        if compare and not retry:
+        if (compare or axes) and not retry:
             try:
-                batch["comparison"] = _static_comparison(rows)
+                batch["comparison"] = _static_comparison(rows, axes)
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 batch.update(status="needs_attention", blockers=[str(exc)])
         return batch
@@ -554,6 +602,14 @@ def vasp_family_result(
     if (mode != "preflight" and family in SPECIAL_METHODS | {"soc_magnetism", "phonon", "hybrid", "defect"}
             and (workdir / "OUTCAR").is_file()):
         _compare_method_settings(workdir / "OUTCAR", incar, result)
+        if family == "soc_magnetism" and options and options.get("compare_magnetic_axes"):
+            from chem_compute_vasp.magnetic_observation import final_spinor_moment
+
+            try:
+                result["details"]["final_magnetization"] = final_spinor_moment(
+                    out, ions=summary["nions"] or 0, expected_sha256=summary["source_sha256"])
+            except ValueError as exc:
+                result["blockers"].append(str(exc))
         if family == "defect":
             details["outcar_sha256"] = summary["source_sha256"]
             details["correction_verified"] = False
@@ -960,7 +1016,7 @@ def _formation_pair(root: Path, params: JsonDict) -> JsonDict:
 
     import numpy as np
     from ase.io.vasp import read_vasp
-    from chem_compute_vasp.input_validation import parse_potcar_metadata_bytes
+    from chem_compute_vasp.input_validation import potcar_dataset_identities
     from chem_compute_vasp.modeling.formation_energy import (
         DefectFormationEnergyRequest,
         calculate_defect_formation_energy,
@@ -973,21 +1029,15 @@ def _formation_pair(root: Path, params: JsonDict) -> JsonDict:
         raise ValueError("distinct_pristine_child_required")
     if not args["chemical_potential_set_ref"].strip():
         raise ValueError("chemical_potential_reference_missing")
-    potcar = (root / "POTCAR").read_bytes()
-    symbols = parse_potcar_metadata_bytes(potcar)["symbols"]
-    zvals = re.findall(rb"\bZVAL\s*=\s*(\S+)", potcar)
-    if len(set(symbols)) != len(symbols) or len(symbols) != len(zvals):
-        raise ValueError("missing_or_ambiguous_zval")
-    valence = dict(zip(symbols, map(float, zvals), strict=True))
     sources, counts = {}, []
+    potential_signatures = {}
     settings = cell = None
     for role, path, charge in (("defect", root, args["charge_state"]), ("pristine", pristine, 0)):
         tags = parse_incar(path / "INCAR")
         nelect = tags.pop("NELECT", None)
         tags.pop("SYSTEM", None)
         signature = tags, (path / "KPOINTS").read_bytes()
-        if (not tags or int(tags.get("NSW", "0")) != 0 or (path / "POTCAR").read_bytes() != potcar
-                or (settings is not None and settings != signature)):
+        if not tags or int(tags.get("NSW", "0")) != 0 or (settings is not None and settings != signature):
             raise ValueError("defect_reference_settings_mismatch")
         settings = signature
         atoms = read_vasp(path / "POSCAR")
@@ -995,10 +1045,13 @@ def _formation_pair(root: Path, params: JsonDict) -> JsonDict:
             raise ValueError("defect_reference_cell_mismatch")
         cell = atoms.cell
         composition = Counter(atoms.get_chemical_symbols())
+        datasets = potcar_dataset_identities((path / "POTCAR").read_bytes())
+        symbols = [dataset["symbol"] for dataset in datasets]
         if list(composition) != symbols:
             raise ValueError("defect_species_order_mismatch")
+        potential_signatures[role] = {dataset["symbol"]: dataset for dataset in datasets}
         counts.append(composition)
-        expected = sum(valence[s] * n for s, n in composition.items()) - charge
+        expected = sum(dataset["zval"] * composition[dataset["symbol"]] for dataset in datasets) - charge
         out = path / "OUTCAR"
         summary = stream_outcar_summary(out)
         if (not summary["completed"] or summary["truncated"] or summary["error_markers"]
@@ -1014,7 +1067,14 @@ def _formation_pair(root: Path, params: JsonDict) -> JsonDict:
                 or (nelect is not None and not math.isclose(float(nelect), actual, abs_tol=1e-6))):
             raise ValueError("charge_state_nelect_mismatch")
         sources[role] = dict(outcar_sha256=summary["source_sha256"], nelect=actual,
-                             toten_ev=summary["total_energy_ev"], warnings=review["warnings"])
+                             toten_ev=summary["total_energy_ev"], warnings=review["warnings"],
+                             potential_datasets=datasets)
+    defect_potentials, pristine_potentials = (potential_signatures[role] for role in ("defect", "pristine"))
+    families = {dataset["potential_family"] for entries in potential_signatures.values()
+                for dataset in entries.values()}
+    if len(families) != 1 or any(defect_potentials[symbol] != pristine_potentials[symbol]
+                                 for symbol in defect_potentials.keys() & pristine_potentials.keys()):
+        raise ValueError("defect_reference_potential_dataset_mismatch")
     counts[0].subtract(counts[1])
     deltas = {k: n for k, n in counts[0].items() if n or k in args["chemical_potentials_ev"]}
     request = DefectFormationEnergyRequest(
@@ -1047,7 +1107,9 @@ def _formation_pair(root: Path, params: JsonDict) -> JsonDict:
         reservoir = -sum(n*shifts[k] for k,n in deltas.items())
         report.update(thermal_states=states, thermal_reference=thermal, vibrational_difference_ev=delta,
                       reservoir_shift_ev=reservoir, free_energy_ev=report["formation_energy_ev"]+delta+reservoir)
-    digest = hashlib.sha256(potcar + settings[1] + repr(sorted(settings[0].items())).encode())
+    identity = [(role, sorted((s, dataset["sha256"]) for s, dataset in entries.items()))
+                for role, entries in sorted(potential_signatures.items())]
+    digest = hashlib.sha256(settings[1] + repr((sorted(settings[0].items()), identity)).encode())
     return dict(report, sources=sources, atom_count_deltas=deltas, reference_inputs=args,
                 method_sha256=digest.hexdigest(),
                 correction_verified=False, normalization="per_defect_supercell")
@@ -1186,45 +1248,8 @@ SPECIAL_METHODS = {
 
 
 def _compare_method_settings(path: Path, incar: dict[str, str], result: JsonDict) -> None:
-    keys = {"ENCUT", "ISPIN", "LSORBIT", "LNONCOLLINEAR", "LDAU", "LDAUTYPE",
-            "LHFCALC", "HFSCREEN", "AEXX", "LSOL", "EFIELD", "EFERMI_REF", "ISIF", "IBRION", "NELECT",
-            "LDIPOL", "IDIPOL", "EB_K", "ISOL", "LAMBDA_D_K", "TAU"}
-    arrays = {"LDAUL", "LDAUU", "LDAUJ", "DIPOL", "SAXIS"}
-    observed = {}
-    with path.open(errors="replace") as handle:
-        for line in handle:
-            if re.match(r"\s*vasp\.\d", line):
-                observed.clear()
-            if "=" in line:
-                if m := re.match(r"\s*(LDAUL|LDAUU|LDAUJ|DIPOL|SAXIS)\s*=\s*([^;!#]+)", line):
-                    observed[m[1]] = m[2].strip()
-                for key, raw in re.findall(r"\b([A-Z][A-Z0-9_]*)\s*=\s*([^\s;]+)", line):
-                    if key in keys:
-                        observed[key] = raw
-    result["details"]["effective_settings"] = observed
-    for key in arrays.intersection(incar, observed):
-        try:
-            left = list(map(float, incar[key].split()))
-            right = list(map(float, observed[key].split()))
-            if len(left) != len(right) or not all(
-                math.isclose(a, b, abs_tol=1e-6) for a, b in zip(left, right, strict=True)
-            ):
-                result["blockers"].append("effective_setting_mismatch:" + key)
-        except ValueError:
-            result["warnings"].append("settings_not_echoed:" + key)
-    for key in keys.intersection(incar, observed):
-        requested, actual = incar[key], observed[key]
-        try:
-            matches = math.isclose(float(requested), float(actual), rel_tol=1e-6, abs_tol=1e-8)
-        except ValueError:
-            flags = {"TRUE": "T", "FALSE": "F"}
-            left, right = requested.strip(".").upper(), actual.strip(".").upper()
-            matches = flags.get(left, left) == flags.get(right, right)
-        if not matches:
-            result["blockers"].append("effective_setting_mismatch:" + key)
-    missing = sorted((keys | arrays).intersection(incar) - set(observed))
-    if missing:
-        result["warnings"].append("settings_not_echoed:" + ",".join(missing))
+    with path.open(errors="replace") as stream:
+        compare_outcar_method(stream, incar, result)
 
 
 def positive_number(value: str) -> bool:

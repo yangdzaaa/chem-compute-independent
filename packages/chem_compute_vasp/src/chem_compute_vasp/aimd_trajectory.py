@@ -1,0 +1,214 @@
+"""Common AIMD trajectory observations for standalone and collected project runs."""
+
+from __future__ import annotations
+
+import math
+import re
+from io import BytesIO, TextIOWrapper
+from pathlib import Path
+from typing import Any, TextIO
+
+from chem_compute_core.runtime_support import JsonDict
+
+from chem_compute_vasp.calculation_analysis import incar_values
+from chem_compute_vasp.diagnostic_trends import analyze_md_temperature
+from chem_compute_vasp.input_validation import int_or_none, last_finite_record_float
+from chem_compute_vasp.text_output import stream_outcar_summary
+
+
+def parse_poscar_counts(line: str) -> list[int] | None:
+    fields = line.split()
+    if not fields or any(not re.fullmatch(r"\d+", field) for field in fields):
+        return None
+    counts = [int(field) for field in fields]
+    return counts if sum(counts) > 0 else None
+
+
+def _number(value: str | None) -> float | None:
+    try:
+        parsed = float((value or "").split()[0])
+    except (ValueError, IndexError):
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
+def parse_aimd_result(workdir: Path, *, window: int | None = None) -> JsonDict:
+    xdatcar = workdir / "XDATCAR"
+    oszicar = workdir / "OSZICAR"
+    outcar = workdir / "OUTCAR"
+    input_path = workdir / "INCAR"
+    incar = incar_values(input_path.read_text()) if input_path.is_file() else {}
+    frame_evidence = (0, True)
+    steps = []
+    if xdatcar.is_file():
+        with xdatcar.open(errors="replace") as stream:
+            frame_evidence = _trajectory_frames(stream)
+    if oszicar.is_file():
+        with oszicar.open(errors="replace") as stream:
+            steps = _oszicar_steps(stream)
+    summary = stream_outcar_summary(outcar) if window and outcar.is_file() else None
+    return _review(workdir, incar, frame_evidence, steps, window, summary)
+
+
+def analyze_collected_aimd(workdir: Path, incar: dict[str, Any], contents: dict[str, bytes],
+                           outcar: JsonDict) -> JsonDict:
+    """Use only sealed inputs and output bytes verified by the project runtime."""
+    with (TextIOWrapper(BytesIO(contents.get("XDATCAR", b"")), errors="replace") as trajectory,
+          TextIOWrapper(BytesIO(contents.get("OSZICAR", b"")), errors="replace") as energies):
+        tags = {name: str(value) for name, value in incar.items()}
+        nsw = int_or_none(tags.get("NSW"))
+        return _review(workdir, tags, _trajectory_frames(trajectory), _oszicar_steps(energies),
+                       nsw if nsw and nsw > 0 else None, outcar)
+
+
+def _review(workdir: Path, incar: dict[str, str], frame_evidence: tuple[int, bool],
+            md_steps: list[JsonDict], window: int | None, outcar: JsonDict | None) -> JsonDict:
+    xdat_steps, broken = frame_evidence
+    temperatures = [step["temperature"] for step in md_steps if step.get("temperature") is not None]
+    energies = [step["energy"] for step in md_steps if step.get("energy") is not None]
+    blockers = []
+    if not md_steps or any(step["step"] != i for i, step in enumerate(md_steps, 1)):
+        blockers.append("md_step_discontinuity")
+    if len(temperatures) != len(md_steps) or len(energies) != len(md_steps):
+        blockers.append("md_temperature_or_energy_missing")
+    if len(md_steps) != int_or_none(incar.get("NSW")):
+        blockers.append("md_step_count_unverified")
+    stride = int_or_none(incar.get("NBLOCK", "1"))
+    trajectory_broken = broken or not stride or stride < 1 or xdat_steps != len(md_steps) // stride
+    if trajectory_broken:
+        blockers.append("incomplete_trajectory")
+    dt = _number(incar.get("POTIM"))
+    segments = {}
+    continuous = "md_step_discontinuity" not in blockers
+    if window:
+        if dt is None or not 0 < dt < math.inf or incar.get("IBRION") != "0":
+            blockers.append("aimd_requires_ibrion_zero_and_positive_timestep")
+        else:
+            segments = dict(
+                timestep_fs=dt, segments=_drift_segments(md_steps, dt / 1000, window),
+                conditions={k: incar.get(k) for k in ("MDALGO", "SMASS", "TEBEG", "TEEND", "NBLOCK")},
+                scope="OSZICAR.E trend only; thermostat work and equilibration not verified",
+            )
+            if outcar is not None:
+                history = outcar["aimd_temperature_history"]
+                cross = dict(status="unavailable", observations=len(history), tolerance_k=0.1)
+                if history and len(history) == len(temperatures) == len(md_steps):
+                    delta = max(abs(r["temperature_k"] - t) for r,t in zip(history, temperatures, strict=True))
+                    cross.update(max_difference_k=delta, status="consistent" if delta <= 0.1 else "conflict")
+                    if delta > 0.1:
+                        blockers.append("temperature_source_conflict")
+                elif history:
+                    blockers.append("temperature_history_length_mismatch")
+                segments["temperature_crosscheck"] = cross
+    return {
+        **segments,
+        "status": "partial" if blockers else "ok",
+        "blockers": blockers,
+        "ensemble_equilibration_verified": False,
+        "energy_kind": "OSZICAR.E_eV",
+        "workdir": str(workdir),
+        "xdatcar_steps": xdat_steps,
+        "oszicar_steps": len(md_steps),
+        "temperature_first": temperatures[0] if temperatures else None,
+        "temperature_last": temperatures[-1] if temperatures else None,
+        "temperature_drift": temperatures[-1] - temperatures[0]
+        if continuous and len(temperatures) == len(md_steps) >= 2 else None,
+        "temperature_trend": analyze_md_temperature(
+            temperatures,
+            tebeg=_number(incar.get("TEBEG")),
+        ),
+        "energy_first": energies[0] if energies else None,
+        "energy_last": energies[-1] if energies else None,
+        "energy_drift": energies[-1] - energies[0]
+        if continuous and len(energies) == len(md_steps) >= 2 else None,
+        "trajectory_broken": trajectory_broken,
+    }
+
+
+def _drift_segments(steps: list[JsonDict], dt: float, window: int) -> list[JsonDict]:
+    from statistics import linear_regression, stdev
+
+    rows = []
+    start = 0
+    for end in range(1, len(steps) + 1):
+        if (end < len(steps) and end - start < window
+                and steps[end]["step"] == steps[end - 1]["step"] + 1):
+            continue
+        group = steps[start:end]
+        row = dict(first_record=start + 1, last_record=end, first_step=group[0]["step"],
+                   last_step=group[-1]["step"], sample_span_ps=(len(group) - 1) * dt,
+                   samples=len(group), blockers=[])
+        if len(group) < 2:
+            row["blockers"].append("insufficient_samples")
+        else:
+            times = [i * dt for i in range(len(group))]
+            for key, unit in (("temperature", "k"), ("energy", "ev"), ("magnetization", "mu_b")):
+                values = [step[key] for step in group]
+                if key == "magnetization" and all(v is None for v in values):
+                    continue
+                if None in values:
+                    row["blockers"].append(key + "_missing")
+                    continue
+                slope, intercept = linear_regression(times, values)
+                residuals = [v - intercept - slope*t for t, v in zip(times, values, strict=True)]
+                row[f"{key}_slope_{unit}_ps"] = slope
+                row[f"{key}_rmse_{unit}"] = math.sqrt(sum(x*x for x in residuals) / len(group))
+                row[f"{key}_mean_{unit}"] = sum(values) / len(group)
+                row[f"{key}_sample_sd_{unit}"] = stdev(values)
+        rows.append(row)
+        start = end
+    return rows
+
+
+def _trajectory_frames(handle: TextIO) -> tuple[int, bool]:
+    header = [handle.readline() for _ in range(6)]
+    counts = parse_poscar_counts(header[5]) or parse_poscar_counts(handle.readline())
+    if not counts:
+        return 0, True
+    atoms = sum(counts)
+    count = 0
+    last_configuration = 0
+    for line in handle:
+        match = re.fullmatch(r"\s*Direct\s+configuration=\s*(\d+)\s*", line, re.I)
+        if not match:
+            continue
+        configuration = int(match[1])
+        if configuration <= last_configuration:
+            return count, True
+        last_configuration = configuration
+        for _ in range(atoms):
+            tokens = handle.readline().split()
+            try:
+                if len(tokens) < 3 or not all(math.isfinite(float(x)) for x in tokens[:3]):
+                    return count, True
+            except ValueError:
+                return count, True
+        count += 1
+    return count, not count
+
+
+def _oszicar_steps(stream: TextIO) -> list[JsonDict]:
+    steps = []
+    for line in stream:
+        if not re.search(r"\bT\s*=", line):
+            continue
+        step_match = re.match(r"\s*(\d+)", line)
+        if step_match:
+            steps.append({
+                "step": int(step_match.group(1)),
+                "temperature": last_finite_record_float(line, r"\bT\s*="),
+                "energy": last_finite_record_float(line, r"\bE\s*="),
+                "magnetization": last_finite_record_float(line, r"\bmag\s*=")
+                if re.search(r"\bmag\s*=\s*\S+\s*$", line, re.I) else None,
+            })
+    return steps
+
+
+def parse_oszicar_md(path: Path) -> list[JsonDict]:
+    with path.open(errors="replace") as stream:
+        return _oszicar_steps(stream)
+
+
+def parse_xdatcar_steps(path: Path) -> int:
+    with path.open(errors="replace") as stream:
+        return sum(1 for line in stream if re.search(r"Direct configuration=", line, flags=re.I))

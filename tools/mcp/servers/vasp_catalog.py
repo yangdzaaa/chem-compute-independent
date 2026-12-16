@@ -344,6 +344,16 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                         "type": "boolean",
                         "description": "Review static series at identical geometry and settings except MAGMOM seeds. Require matching electron counts and method echoes.",
                     },
+                    "compare_magnetic_axes": {
+                        "type": "object", "additionalProperties": False,
+                        "description": "SOC series_directories. Compare same-method TOTEN by distinct SAXIS after verifying final spinor-frame net moments.",
+                        "properties": {
+                            "minimum_moment_mu_b": {"type": "number", "exclusiveMinimum": 0},
+                            "maximum_axis_deviation_deg": {"type": "number", "exclusiveMinimum": 0, "maximum": 45},
+                            "maximum_relative_moment_difference": {"type": "number", "minimum": 0, "maximum": 1},
+                        },
+                        "required": ["minimum_moment_mu_b", "maximum_axis_deviation_deg", "maximum_relative_moment_difference"],
+                    },
                     "charge_scan": {
                         "type": "object", "additionalProperties": False,
                         "description": "Defect batch. Shared formation references, per-directory charge_state and optional correction_terms_ev/correction_evidence_refs. Chemical bounds [minimum,maximum] per species.",
@@ -417,12 +427,13 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                     },
                     "modeling_request": {
                         "type": "object",
-                        "description": "For task_family=convergence, supply source_structure, increasing values and axis encut, kpoints, vacuum, layers (repeat unit without vacuum, add vacuum_angstrom), or supercell. Preflight previews bundles. Acceptance reads point-000 onward under workdir.",
+                        "description": "For task_family=convergence, supply source_structure, increasing values and axis encut, kpoints, vacuum, layers (repeat unit without vacuum, add vacuum_angstrom), supercell, or volume (five or more cell volumes in angstrom^3 for EOS). Preflight previews bundles. Acceptance reads point-000 onward under workdir.",
                     },
                     "analysis_parameters": {
                         "type": "object",
                         "description": (
-                            "Use policy=static-specialized-series.v1 and tolerance_ev_per_atom. For a surface "
+                            "Use policy=static-specialized-series.v1 and tolerance_ev_per_atom. For axis=volume "
+                            "replace the tolerance with max_fit_residual_ev and select eos_model: birchmurnaghan, vinet or murnaghan. For a surface "
                             "observable replace that tolerance and supply reference_structure and reference_kpoints. "
                             "Excess species require reservoirs with anchor element, reference_ref, chemical_potentials_ev, bounds_ev "
                             "and integer 2x2 in_plane_matrix mapping bulk to source. Thermal review needs reservoir_ref and reservoir_temperature_k. "
