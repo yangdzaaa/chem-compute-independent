@@ -333,9 +333,11 @@ def run_openmm(arguments):
     max_segments = arguments.get("max_segments", 1)
     if type(max_segments) is not int or not 1 <= max_segments <= 8:
         raise ValueError("max_segments must be between 1 and 8")
-    stamps = [path.stat() for path in (coordinate, topology)]
-    topology_info, gro, top = _inspect_topology(
-        str(coordinate), str(topology), cutoff_nm=protocol.cutoff_nm
+    topology_info, prepared = _inspect_topology(
+        str(coordinate),
+        str(topology),
+        cutoff_nm=protocol.cutoff_nm,
+        prepare_run=arguments.get("execute") is True,
     )
     if topology_info["particles"] * protocol.segment_steps // protocol.output_stride > 2_000_000:
         raise ValueError("segment exceeds two million saved particle positions")
@@ -355,20 +357,6 @@ def run_openmm(arguments):
     output = Path(arguments["output_dir"]).resolve()
     if not output.is_relative_to(root) or output == root:
         raise ValueError("output_dir must be an isolated child of CHEM_COMPUTE_EVIDENCE_ROOT")
-    from openmm import XmlSerializer, app
-
-    template = top.createSystem(
-        nonbondedMethod=app.CutoffPeriodic, nonbondedCutoff=protocol.cutoff_nm, rigidWater=False
-    )
-    prepared = gro, top, XmlSerializer.serialize(template)
-    for path, before in zip((coordinate, topology), stamps, strict=True):
-        now = path.stat()
-        if (now.st_ino, now.st_dev, now.st_ctime_ns) != (
-            before.st_ino,
-            before.st_dev,
-            before.st_ctime_ns,
-        ):
-            raise ValueError(f"OpenMM input changed during preparation: {path.name}")
     output.mkdir(exist_ok=True)
     runs = []
     for seed in seeds:
@@ -378,7 +366,10 @@ def run_openmm(arguments):
         seed_dir.mkdir(exist_ok=True)
         fd = os.open(seed_dir, os.O_RDONLY | os.O_NOFOLLOW)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise ValueError(f"OpenMM seed {seed} is active in another process") from exc
             runs.append(
                 _advance(
                     seed_dir, coordinate, prepared, topology_info, protocol, seed, max_segments
@@ -393,5 +384,6 @@ def run_openmm(arguments):
         status="ok" if complete else "partial",
         execution_performed=True,
         scientific_qualification_passed=False,
+        topology_sources=topology_info["topology_sources"],
         replicas=runs,
     )

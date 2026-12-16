@@ -382,6 +382,34 @@ def test_forcefield_rejects_swapped_residues_with_identical_atom_names(tmp_path,
     assert "residue identity at atom index 0" in result["solution_diagnostic"]
 
 
+def test_forcefield_does_not_attest_an_include_changed_during_parse(tmp_path, monkeypatch):
+    pytest.importorskip("openmm")
+    from openmm.app import GromacsTopFile
+
+    monkeypatch.chdir(tmp_path)
+    include = tmp_path / "params.itp"
+    contents = "[ atomtypes ]\nAR 18 39.95 0.0 A 0.34 0.99\n"
+    include.write_text(contents)
+    (tmp_path / "system.top").write_text(ARGON_TOP.replace(contents, '#include "params.itp"\n'))
+    (tmp_path / "input.gro").write_text(
+        "test\n2\n    1ARG     AR    1   0.100   0.100   0.100\n"
+        "    2ARG     AR    2   0.800   0.800   0.800\n 2 2 2\n"
+    )
+    process_file = GromacsTopFile._processFile
+
+    def parse_and_change(self, path):
+        process_file(self, path)
+        if Path(path).name == include.name:
+            include.write_text(contents + "; modified during parse\n")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(GromacsTopFile, "_processFile", parse_and_change)
+        blocked = check(openmm_check=True)
+    assert blocked["status"] == "BLOCK"
+    assert "input changed during preparation: params.itp" in blocked["solution_diagnostic"]
+    assert check(openmm_check=True)["status"] == "PASS"
+
+
 def test_salt_rounds_formula_units_before_expanding_ions():
     from chem_compute_md.solution import packing
 
