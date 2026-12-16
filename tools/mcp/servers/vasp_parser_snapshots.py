@@ -219,14 +219,29 @@ def live_parser_result(arguments: JsonDict, logical_name: str) -> JsonDict:
             "scientific_qualification_status": "not_evaluated", "can_promote_to_success": False,
         }
     raw_path = str(arguments["path"])
-    path, blocker = local_vasp_parser_input(raw_path, logical_name=logical_name)
-    if blocker is not None:
-        return blocker
-    assert path is not None
-    data = observe_log(
-        path, logical_name, int(arguments.get("max_bytes") or 262_144),
-        if_observation_version=arguments.get("if_observation_version"),
-    )
+    try:
+        path, blocker = local_vasp_parser_input(raw_path, logical_name=logical_name)
+        if blocker is not None:
+            return blocker
+        assert path is not None
+        data = observe_log(
+            path, logical_name, int(arguments.get("max_bytes") or 262_144),
+            if_observation_version=arguments.get("if_observation_version"),
+            persistent_cursor=arguments.get("persistent_cursor", False),
+            parse_timeout_seconds=arguments.get("parse_timeout_seconds"),
+            requested_path=Path(raw_path),
+        )
+    except (OSError, ValueError, RuntimeError) as exc:
+        if isinstance(exc, TimeoutError):
+            reason = "incremental_parser_timeout"
+        elif isinstance(exc, FileNotFoundError):
+            reason = "incremental_source_missing"
+        else:
+            reason = "incremental_source_unreadable" if isinstance(exc, (OSError, RuntimeError)) else str(exc)
+        return {
+            "status": "BLOCK", "blockers": [reason], "path": raw_path,
+            "scientific_qualification_status": "not_evaluated", "can_promote_to_success": False,
+        }
     return project_local_vasp_parser_result(
         dict(data, path=str(path)), raw_path=raw_path, path=path, logical_name=logical_name
     )
@@ -377,7 +392,7 @@ def project_local_vasp_parser_result(
         missing_policy=TransportMissingPolicy.REQUIRED,
         status=TransportPathStatus.OBSERVED,
         exists=True,
-        byte_size=path.stat().st_size,
+        byte_size=payload["source_bytes"] if "source_bytes" in payload else path.stat().st_size,
     )
     return project_transport_receipt(
         payload,

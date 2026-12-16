@@ -1,16 +1,21 @@
-"""Bounded, process-local observations of growing VASP text logs."""
+"""Bounded observations of growing VASP text logs."""
 
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import os
 import re
+import stat
 from collections.abc import Iterable
+from contextlib import contextmanager
 from copy import deepcopy
 from functools import lru_cache
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from threading import Lock
+from time import monotonic, time_ns
 from typing import Any, BinaryIO
 
 from chem_compute_vasp.input_validation import last_finite_record_float
@@ -18,6 +23,8 @@ from chem_compute_vasp.text_output import outcar_collector
 
 _HISTORY = 12
 _CACHE_LOCK = Lock()
+_CHECKPOINT_LIMIT = 4 * 1024 * 1024
+_CHECKPOINT_VERSION = "vasp-live-log-v3"
 _MARKERS = re.compile(
     r"(?im)^[ \t]*(?P<header>vasp\.\d)"
     r"|^.*?\bIteration[ \t]+(?P<ionic>\d+)\([ \t]*1\)"
@@ -117,6 +124,89 @@ def _sample(file: BinaryIO, size: int) -> tuple[bytes, int]:
     return digest.digest(), total
 
 
+def _checkpoint_file(path: Path, kind: str) -> Path | None:
+    if not (root := os.environ.get("CHEM_COMPUTE_EVIDENCE_ROOT")):
+        return None
+    folder = Path(root).resolve() / _CHECKPOINT_VERSION
+    try:
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not folder.is_symlink():
+            key = hashlib.sha256(os.fsencode(path) + b"\0" + kind.encode()).hexdigest()
+            return folder / (key + ".json")
+    except OSError:
+        pass
+    return None
+
+
+def _read_checkpoint(path: Path) -> tuple[dict, int]:
+    size = 0
+    try:
+        if not path.is_file() or path.is_symlink():
+            return {}, size
+        with path.open("rb") as stream:
+            encoded = stream.read(_CHECKPOINT_LIMIT + 1)
+        size = len(encoded)
+        if size <= _CHECKPOINT_LIMIT:
+            record = json.loads(encoded)
+            body = record["state"].encode()
+            if record["sha256"] == hashlib.sha256(path.name.encode() + body).hexdigest():
+                return json.loads(body), size
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        pass
+    return {}, size
+
+
+def _write_checkpoint(path: Path, state: dict) -> int:
+    temp = None
+    try:
+        body = json.dumps(state, allow_nan=False, separators=(",", ":"))
+        checksum = hashlib.sha256(path.name.encode() + body.encode()).hexdigest()
+        encoded = json.dumps({"state": body, "sha256": checksum}).encode()
+        if len(encoded) > _CHECKPOINT_LIMIT:
+            return 0
+        with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+            temp = Path(stream.name)
+            stream.write(encoded)
+        temp.replace(path)
+        return len(encoded)
+    except (OSError, ValueError, TypeError):
+        return 0
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
+
+
+def _check_deadline(deadline: float | None) -> None:
+    if deadline is not None and monotonic() >= deadline:
+        raise TimeoutError("incremental_parser_timeout")
+
+
+@contextmanager
+def _read_lock(lock, deadline):
+    if deadline is None:
+        with lock:
+            yield
+        return
+    if not lock.acquire(timeout=max(0., deadline - monotonic())):
+        raise TimeoutError("incremental_parser_timeout")
+    try:
+        _check_deadline(deadline)
+        yield
+    finally:
+        lock.release()
+
+
+def _open_regular(path: Path):
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("incremental_requires_regular_file")
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 class _Cursor:
     def __init__(self):
         self.lock = Lock()
@@ -126,18 +216,51 @@ class _Cursor:
         self.segment = 1
         self.signature = b""
         self.saved_summary: dict[str, Any] = {}
+        self.checkpoint_target: Path | None = None
 
-    def reset(self, path: Path, kind: str) -> None:
+    def reset(self, path: Path, kind: str, state: dict | None = None) -> None:
         self.offset = 0
         self.segment = 1
         self.header_seen = False
         self.ionic = 0
         self.settings: dict[str, float] = {}
+        self.parser_state = state if state is not None else {}
         if kind == "OUTCAR":
-            self.consume, self.snapshot = outcar_collector(path, history_limit=_HISTORY)
+            self.consume, self.snapshot = outcar_collector(path, history_limit=_HISTORY, checkpoint=self.parser_state)
         else:
             self.steps = OszicarSteps(live=True)
+            vars(self.steps).update(self.parser_state)
             self.snapshot = self.steps.result
+
+    def restore(self, source: dict, structure: Path, kind: str, poscar, before) -> bool:
+        try:
+            stamp = tuple(source["stamp"])
+            recorded_poscar = tuple(source["poscar"]) if source["poscar"] is not None else None
+            if (len(stamp) != len(before) or stamp[:2] != before[:2] or stamp[2] > before[2]
+                    or not 0 <= source["offset"] <= stamp[2] or poscar != recorded_poscar):
+                return False
+            self.reset(structure, kind, source["parser"])
+            self.offset, self.segment = source["offset"], source["segment"]
+            self.header_seen, self.ionic, self.settings = source["header_seen"], source["ionic"], source["settings"]
+            self.signature = bytes.fromhex(source["signature"])
+            self.save_summary(kind)
+            self.stamp, self.poscar = stamp, recorded_poscar
+            return True
+        except (KeyError, ValueError, TypeError):
+            return False
+
+    def export(self) -> dict:
+        return {
+            "stamp": self.stamp, "poscar": self.poscar, "offset": self.offset, "segment": self.segment,
+            "header_seen": self.header_seen, "ionic": self.ionic, "settings": self.settings,
+            "signature": self.signature.hex(),
+            "parser": vars(self.steps) if hasattr(self, "steps") else self.parser_state,
+        }
+
+    def save_summary(self, kind: str) -> None:
+        self.saved_summary = deepcopy(self.snapshot())
+        if kind == "OUTCAR":
+            self.saved_summary["executed_optimization_settings"] = self.settings.copy()
 
     def feed(self, chunk: str, structure: Path, kind: str) -> None:
         if kind == "OSZICAR":
@@ -163,7 +286,10 @@ class _Cursor:
                 or (self.ionic and tag in self.settings and value != self.settings[tag])
             )
             if restart:
-                self.consume, self.snapshot = outcar_collector(structure, history_limit=_HISTORY)
+                self.parser_state = {}
+                self.consume, self.snapshot = outcar_collector(
+                    structure, history_limit=_HISTORY, checkpoint=self.parser_state,
+                )
                 self.segment += 1
                 self.ionic = 0
                 self.settings.clear()
@@ -184,16 +310,31 @@ def _cursor(path: Path, kind: str) -> _Cursor:
 
 def observe_log(
     path: Path, kind: str, buffer_bytes: int = 262_144, *, if_observation_version: str | None = None,
+    persistent_cursor: bool = False, parse_timeout_seconds: float | None = None,
+    requested_path: Path | None = None,
 ) -> dict[str, Any]:
     """Read only new complete lines. A monitoring observation cannot attest a file hash."""
     if buffer_bytes < 128:
         raise ValueError("buffer_bytes must be at least 128")
+    if parse_timeout_seconds is not None and (
+        not math.isfinite(parse_timeout_seconds) or not 0 < parse_timeout_seconds <= 300
+    ):
+        raise ValueError("incremental_timeout_out_of_range")
+    deadline = monotonic() + parse_timeout_seconds if parse_timeout_seconds is not None else None
     with _CACHE_LOCK:
         cursor = _cursor(path, kind)
     structure = path.parent / "POSCAR"
-    with cursor.lock, path.open("rb") as stream:
+    with _read_lock(cursor.lock, deadline), _open_regular(path) as stream:
         before = _stamp(os.fstat(stream.fileno()))
         poscar = _structure(structure) if kind == "OUTCAR" else None
+        target = _checkpoint_file(path, kind) if persistent_cursor else None
+        restored = False
+        checkpoint_bytes_read = checkpoint_bytes_written = 0
+        if target and cursor.stamp is None:
+            saved, checkpoint_bytes_read = _read_checkpoint(target)
+            restored = bool(saved and cursor.restore(saved, structure, kind, poscar, before))
+        if restored:
+            cursor.checkpoint_target = target
         previous = cursor.stamp
         # Do not reuse partially advanced state after an exception or racing writer.
         cursor.stamp = None
@@ -227,6 +368,7 @@ def observe_log(
                     cursor.feed(block.decode("utf-8", errors="replace"), structure, kind)
                     cursor.offset += len(block)
                     block.clear()
+                    _check_deadline(deadline)
             if block:
                 cursor.feed(block.decode("utf-8", errors="replace"), structure, kind)
                 cursor.offset += len(block)
@@ -240,20 +382,32 @@ def observe_log(
             "observation_scope": "local_progress_only", "history_limit": _HISTORY,
             "prefix_verification": "sampled_on_growth",
         }
-        if (before != _stamp(os.fstat(stream.fileno())) or before != _stamp(path.stat())
-                or (kind == "OUTCAR" and _structure(structure) != poscar)):
+        _check_deadline(deadline)
+        if (before != _stamp(os.fstat(stream.fileno())) or before != _structure(path)
+                or (kind == "OUTCAR" and _structure(structure) != poscar)
+                or (requested_path is not None and requested_path.resolve() != path)):
             return dict(metadata, status="partial", source_unchanged=False, truncated=True,
                         warnings=["source_changed_during_read"])
         cursor.stamp, cursor.poscar = before, poscar
         if strategy != "reuse":
-            cursor.saved_summary = deepcopy(cursor.snapshot())
-            if kind == "OUTCAR":
-                cursor.saved_summary["executed_optimization_settings"] = cursor.settings.copy()
+            cursor.save_summary(kind)
+        if target and (strategy != "reuse" or cursor.checkpoint_target != target):
+            checkpoint_bytes_written = _write_checkpoint(target, cursor.export())
+            cursor.checkpoint_target = target if checkpoint_bytes_written else None
+        elif strategy != "reuse":
+            cursor.checkpoint_target = None
         pending = size - cursor.offset
         incomplete = bool(pending or cursor.saved_summary.get("force_table_pending"))
-        version = hashlib.sha256(repr(("vasp-live-log-v2", str(path), kind, before, poscar)).encode()).hexdigest()
+        version = hashlib.sha256(repr((_CHECKPOINT_VERSION, str(path), kind, before, poscar)).encode()).hexdigest()
         unchanged = version == if_observation_version
         summary = {} if unchanged else deepcopy(cursor.saved_summary)
         return dict(summary, **metadata, status="partial" if incomplete else "ok", source_unchanged=True,
                     truncated=incomplete, segment=cursor.segment, pending_bytes=pending,
-                    complete_line_offset=cursor.offset, observation_version=version, not_modified=unchanged)
+                    complete_line_offset=cursor.offset, observation_version=version, not_modified=unchanged,
+                    observed_at_unix_ns=time_ns(), source_modified_at_unix_ns=before[3],
+                    structure_modified_at_unix_ns=poscar[3] if poscar else None,
+                    **({"cursor_restored": restored and strategy in {"reuse", "append"},
+                        "cursor_persisted": cursor.checkpoint_target == target and bool(target),
+                        "checkpoint_bytes_read": checkpoint_bytes_read,
+                        "checkpoint_bytes_written": checkpoint_bytes_written}
+                       if persistent_cursor else {}))
