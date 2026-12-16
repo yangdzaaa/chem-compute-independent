@@ -350,9 +350,14 @@ class ProjectAnalysisService:
                 "wavefunction": {key: value for key, value in inspected.items() if key != "sourcePath"},
                 "artifact": self._binary(output_path, expected.read_bytes())}
 
-    def _wavefunction(self, request):
+    def _wavefunction(self, request, *, source_snapshot=None):
         # Keep all native inputs in a private snapshot. Native code never reads a mutable project path.
-        raw, digest = self._source(request["source_path"]) if request.get("source_path") else (None, None)
+        if source_snapshot is not None:
+            raw, digest = source_snapshot
+        elif request.get("source_path"):
+            raw, digest = self._source(request["source_path"])
+        else:
+            raw, digest = None, None
         work_root = self.files.evidence_root / "molecular-native" / self.files.project_identity
         work_root.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="operation-", dir=work_root) as name:
