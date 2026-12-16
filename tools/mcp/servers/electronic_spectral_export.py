@@ -9,7 +9,7 @@ from collections import defaultdict
 def observations(record, source, dos, quality):
     sha = source["source_sha256"]
     for row in dos:
-        if not row["spin"]:
+        if not row["spin"] or row.get("projection_error"):
             quality["pdos"] = row["missing"][0]
             continue
         for energy, value in zip(source["energy_ev"], row["density_states_per_ev"], strict=True):

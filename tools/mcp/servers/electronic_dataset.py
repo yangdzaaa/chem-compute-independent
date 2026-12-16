@@ -92,33 +92,46 @@ def slab(path, source, options, sites=None):
     height = float(normal @ lattice[2])
     x = ((np.arange(len(profile)) / len(profile) - origin) * sign) % 1
     ions = ((structure.frac_coords[:, 2] - origin) * sign) % 1
-    clearance = min(float(ions.min()) - b, c - float(ions.max())) * height
-    if surface and clearance < surface["clearance_angstrom"] - 1e-8:
-        raise ValueError("surface_windows_overlap_or_too_close")
+    clearances = {"lower": (float(ions.min()) - b) * height, "upper": (c - float(ions.max())) * height}
+    params = source.get("output_parameters", {})
+    dipole = {name: params.get(name) for name in ("LDIPOL", "IDIPOL", "DIPOL")}
     values = {}
     details = {}
     for side, (lo, hi) in windows.items():
         points = profile[(x >= lo) & (x < hi)]
-        if len(points) < 2 or not np.isfinite(points).all():
-            raise ValueError("insufficient_vacuum_planes")
-        span = float(np.ptp(points))
-        vacuum = float(points.mean())
+        span = None
+        vacuum = None
+        reason = None
+        if surface and clearances[side] < surface["clearance_angstrom"] - 1e-8:
+            reason = "surface_windows_overlap_or_too_close"
+        elif dipole["LDIPOL"] is True and dipole["IDIPOL"] != 3:
+            reason = "slab_dipole_axis_unverified"
+        elif len(points) < 2 or not np.isfinite(points).all():
+            reason = "insufficient_vacuum_planes"
+        else:
+            span = float(np.ptp(points))
+            vacuum = float(points.mean())
+            if span > options["max_range_ev"]:
+                reason = "nonflat_vacuum_window"
         details[side] = {
             "normal": (normal * sign * (1 if side == "upper" else -1)).tolist(),
             "origin_c": origin,
             "axis_sign": sign,
             "surface_checked": bool(surface),
-            "minimum_clearance_angstrom": clearance,
+            "minimum_clearance_angstrom": min(clearances.values()),
+            "side_clearance_angstrom": clearances[side],
             "normal_height_angstrom": height,
             "fermi_ev": source["fermi_ev"],
             "window": [lo, hi],
             "planes": len(points),
             "span_ev": span,
             "vacuum_ev": vacuum,
-            "plateau_flat": span <= options["max_range_ev"],
+            "plateau_flat": reason is None,
+            "reason": reason,
+            "dipole_correction": dipole,
         }
         values["work_function." + side] = (
-            vacuum - source["fermi_ev"] if span <= options["max_range_ev"] else None
+            vacuum - source["fermi_ev"] if reason is None else None
         )
     if options.get("local_potential"):
         local = reduced["sites"]
@@ -260,15 +273,20 @@ def bond(directory, source, spec, sites, kind="cohp"):
     integrals = {}
     for channel, data in result["channels"].items():
         spin = channel if result["spin_polarized"] else "unpolarized"
-        values["i" + kind + "." + spin] = data["list_value_raw"]
+        listed = data["list_value_raw"]
+        list_residual = float(np.interp(0, energies, data["integrated_raw"]) - listed)
+        if not math.isfinite(listed) or (
+            "integral_tolerance" in spec and abs(list_residual) > spec["integral_tolerance"]
+        ):
+            raise ValueError("integral_mismatch:" + spin)
+        values["i" + kind + "." + spin] = listed
         values[kind + "_at_ef." + spin] = float(np.interp(0, energies, data["raw"]))
         if "bond_window_ev" in spec:
             check = integrate_bond(energies, data, spec["bond_window_ev"], kind)
             integrals[spin] = check
             if (
                 "integral_tolerance" in spec
-                and max(abs(check["residual"]), abs(check["list_residual"]))
-                > spec["integral_tolerance"]
+                and abs(check["residual"]) > spec["integral_tolerance"]
             ):
                 raise ValueError("integral_mismatch:" + spin)
             values[kind + "_window." + spin] = check["raw"]
@@ -336,9 +354,9 @@ def static_receipt(
 
 @lru_cache(maxsize=16)
 def static_grid_stats(path, stamp, digest):
-    from chem_compute_vasp.electronic_field import read_grid_header, reduce_grid
+    from chem_compute_vasp.electronic_field import open_grid, read_grid_header, reduce_grid
 
-    with path.open("rb") as stream:
+    with open_grid(path) as stream:
         structure, shape = read_grid_header(stream)
         result = reduce_grid([stream], shape)
     unchanged([(path, stamp)])
@@ -365,14 +383,14 @@ def check_static_evidence(root, directory, source, evidence, components, increme
         if params["LAECHG"] is not True:
             raise ValueError("all_electron_density_write_unverified")
         names.extend(["AECCAR0", "AECCAR2"])
-    digests, stamps = hashes(directory, names, incremental)
+    filenames = [grid_filename(directory, name) for name in names]
+    digests, stamps = hashes(directory, filenames, incremental)
     grids = {}
     tolerance = evidence["electron_tolerance_e"]
     if not math.isfinite(tolerance) or tolerance <= 0:
         raise ValueError("positive_electron_tolerance_required")
-    for path, stamp in stamps:
-        name = path.name
-        digest = digests[name]
+    for name, (path, stamp) in zip(names, stamps, strict=True):
+        digest = digests[path.name]
         static_receipt(root, source, path, digest, receipts, raw_run=run)
 
         def inspect(path=path, stamp=stamp, digest=digest):
@@ -393,6 +411,8 @@ def check_static_evidence(root, directory, source, evidence, components, increme
         ):
             raise ValueError("chgcar_electron_balance_mismatch")
         grids[name] = {"shape": list(shape), "components": count, "integral_e": integral, "sha256": digest}
+        if path.name != name:
+            grids[name]["file"] = path.name
     potential = "ionic_hartree" if params["LVHAR"] is True else (
         "total_local" if params["LVTOT"] is True else None
     )
@@ -401,7 +421,7 @@ def check_static_evidence(root, directory, source, evidence, components, increme
     return {
         "status": "matched", "run_ref": run, "grids": grids,
         "charge_reference": reference, "local_potential": potential,
-        "artifact_names": ["vasprun.xml", *names],
+        "artifact_names": ["vasprun.xml", *filenames],
     }, stamps
 
 
@@ -545,14 +565,12 @@ def aligned_bands(bands, platforms):
     """Shift the same projected states to both measured vacuum references."""
     if bands.get("reference_warning") or bands.get("projection_error"):
         raise ValueError(bands.get("reference_warning") or bands["projection_error"])
-    if (
-        not bands.get("channels")
-        or any(not p["surface_checked"] for p in platforms.values())
-        or len(platforms) != 2
-    ):
+    if not bands.get("channels"):
         raise ValueError("checked_surface_and_bands_required")
     alignment = {}
     for side, p in platforms.items():
+        if not p["surface_checked"] or not p["plateau_flat"]:
+            continue
         if not math.isclose(p["fermi_ev"], bands["fermi_ev"], abs_tol=1e-6, rel_tol=0):
             raise ValueError("band_fermi_mismatch")
         phi = p["vacuum_ev"] - bands["fermi_ev"]
@@ -560,6 +578,8 @@ def aligned_bands(bands, platforms):
             s: [[e - phi for e in row] for row in ch["energy_ev"]]
             for s, ch in bands["channels"].items()
         }
+    if not alignment:
+        raise ValueError("checked_surface_and_bands_required")
     return dict(
         reference="E-E_F",
         channels=bands["channels"],
@@ -686,7 +706,9 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                     config.get("incremental", False), cache,
                 )
                 record["static_evidence"] = static
-                record["hashes"].update({name: grid["sha256"] for name, grid in static["grids"].items()})
+                record["hashes"].update(
+                    {grid.get("file", name): grid["sha256"] for name, grid in static["grids"].items()}
+                )
             except (KeyError, OSError, ValueError) as exc:
                 record["issues"]["static_evidence"] = str(exc)[:120]
         sites = {
@@ -765,7 +787,7 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                     continue
                 if component == "occupied":
                     for r in base["rows"]:
-                        if r["id"] != key or not r["spin"]:
+                        if r["id"] != key or not r["spin"] or r.get("projection_error"):
                             continue
                         spin = r["spin"]
                         if batch.get("matrix_spin") == "combined":
@@ -790,7 +812,7 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                     from servers.electronic_survey import grid_names
 
                     names = grid_names(spec)
-                if component in {"locpot", "elf", "chgdiff"} and not static:
+                if component in {"locpot", "elf", "chgdiff"}:
                     names = [grid_filename(directory, name) for name in names]
                 if component == "chgdiff" and "density_parts" in spec:
                     record["density_files"] = names
@@ -808,10 +830,13 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                     postprocess_runs = set()
                     for path, _ in stamps:
                         derived = component in {"bader", "ddec", "cohp", "coop", "chgdiff"}
-                        if path.name == "CHGCAR":
+                        if path.name.removesuffix(".gz") == "CHGCAR":
                             derived = False
                         partition_inputs = (
-                            {name: grid["sha256"] for name, grid in static["grids"].items()}
+                            {
+                                grid.get("file", name): grid["sha256"]
+                                for name, grid in static["grids"].items()
+                            }
                             if component in {"bader", "ddec"} else None
                         )
                         run = static_receipt(
@@ -860,6 +885,7 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                                 "fermi_ev",
                                 "source_sha256",
                                 "method",
+                                "output_parameters",
                             )
                         },
                         sites,
@@ -882,7 +908,7 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                     )
 
                 values, extra = json.loads(
-                    cache.get(["companion.v9", component, before, context], compute)
+                    cache.get(["companion.v10", component, before, context], compute)
                     if cache
                     else compute()
                 )
@@ -909,12 +935,12 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                     record[component + "_residual_e"] = residual
                     if abs(residual) > tolerance:
                         raise ValueError("charge_partition_residual_exceeded")
-                if any(v is None for v in values.values()):
-                    record["issues"][component] = (
-                        "charge_residual_exceeds_tolerance"
-                        if component == "chgdiff"
-                        else "nonflat_vacuum_window"
-                    )
+                if component == "locpot":
+                    record["vacuum_issues"] = {
+                        side: p["reason"] for side, p in extra["platforms"].items() if p["reason"]
+                    }
+                elif any(v is None for v in values.values()):
+                    record["issues"][component] = "charge_residual_exceeds_tolerance"
                 row.update(values)
             except Exception as exc:
                 record["issues"][component] = (
@@ -922,8 +948,6 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                 )
         if projected is not None:
             try:
-                if "locpot" in record["issues"]:
-                    raise ValueError("invalid_vacuum")
                 if sites and not any(
                     spec["band_projection"]["atom"] in ids for ids in sites.values()
                 ):
@@ -992,7 +1016,11 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
             if row.setdefault(feature, None) is None:
                 blockers.append("missing_features")
                 cells.setdefault(
-                    feature, audit[key]["issues"].get(feature_source[feature], "not_available")
+                    feature,
+                    audit[key].get("vacuum_issues", {}).get(
+                        feature.removeprefix("work_function."),
+                        audit[key]["issues"].get(feature_source[feature], "not_available"),
+                    ),
                 )
         missing.append([cells.get(name) for name in units])
     content = None
@@ -1052,8 +1080,8 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
             material_dataset,
             survey,
             {
-                key: dict(zip(export["feature_columns"], reasons, strict=True))
-                for key, reasons in zip(matrix["samples"], matrix["missing_reasons"], strict=True)
+                key: dict(zip(units, reasons, strict=True))
+                for key, reasons in zip(matrix["samples"], missing, strict=True)
             },
         )
         summary["pairs"] = paired["summary"]

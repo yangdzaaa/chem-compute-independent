@@ -324,10 +324,12 @@ def test_spin_moment_volume_and_periodic_bond_pair(tmp_path):
             + "---\n"
         )
         (folder / "lobsterout").write_text("finished successfully\nTotal spilling: 1 %\n")
+        orbitals = ("3d_z^2", "4s") if extra else ("4s", "3d_z^2")
         (folder / "COHPCAR.lobster").write_text(
-            "title\n2 2 2 -1 0 0\naverage\nNo.1:Fe1->Fe1(4.0)\n"
-            f"-1 0 0 -{number} 0 0 0 -{number} 0\n"
-            f"0 0 0 -{number} -{number} 0 0 -{number} -{number}\n"
+            "title\n3 2 2 -1 0 0\naverage\nNo.1:Fe1->Fe1(4.0)\n"
+            f"No.1:Fe1[{orbitals[0]}]->Fe1[{orbitals[1]}](4.0)\n"
+            f"-1 0 0 -{number} 0 -{number} 0 0 0 -{number} 0 -{number} 0\n"
+            f"0 0 0 -{number} -{number} -{number} -{number} 0 0 -{number} -{number} -{number} -{number}\n"
         )
         translation = -1 if extra else 1
         (folder / "ICOHPLIST.lobster").write_text(
@@ -343,6 +345,7 @@ def test_spin_moment_volume_and_periodic_bond_pair(tmp_path):
     assert changes["metal.chgdiff"]["delta"] == pytest.approx(1 / 64)
     assert changes["cohp_window.up"]["delta"] == pytest.approx(quad(lambda x: 1, -1, 0)[0])
     assert changes["cohp_window.down"]["delta"] == pytest.approx(changes["cohp_window.up"]["delta"])
+    assert changes["cohp_window.up"]["orbital_pairs"] == ["4s-3dz2"]
     assert changes["pdos_window.1.metal.s.down.states"]["delta"] == pytest.approx(1)
     assert changes["pdos_window.1.metal.s.up.states"]["delta"] == pytest.approx(-1)
     charge = tmp_path / "1" / "CHGDIFF"
@@ -533,6 +536,16 @@ def test_pair_training_and_explanation_through_mcp(tmp_path):
             (tmp_path / ref["path"]).write_bytes(contents)
             ref["source_sha256"] = digest
         config["paired_training"]["features"] = [signal, "work_function.upper"]
+        near_copy = tmp_path / "2" / "ACF.dat"
+        original_acf = near_copy.read_bytes()
+        near_copy.write_text(
+            "1 0 0 0 7.470000001 0 0\n2 2 2 2 1.529999999 0 0\nVACUUM CHARGE: 0\n"
+        )
+        duplicate = run()["paired_changes"]["training_handoff"]
+        assert "1:2:cross_group_near_duplicate_features" in duplicate["blockers"]
+        assert duplicate["regression"] is None
+        near_copy.write_bytes(original_acf)
+        assert run()["paired_changes"] == paired
     finally:
         server.kill()
         server.wait()
@@ -568,7 +581,9 @@ def test_pair_group_skill_example_stdio(tmp_path):
     config = args["dataset"]
     config.pop("study")
     config["components"] = ["locpot", "bader"]
-    example = skill_example("chem-vasp-real-compute-runbook", "sumo_band_dos_render")
+    example = skill_example(
+        "chem-vasp-real-compute-runbook", "sumo_band_dos_render", case="paired_descriptors"
+    )
     args["parse_only"] = example["parse_only"]
     config.update(example["dataset"])
     config["dos_windows"].append({"reference": "vacuum_upper", "window_ev": [-5.8, -5.2]})
@@ -685,6 +700,28 @@ def test_pair_group_skill_example_stdio(tmp_path):
         assert by_sample["2"]["recipe"]["features"] == by_sample["1"]["recipe"]["features"]
         assert by_sample["2"]["recipe_sha256"] != by_sample["1"]["recipe_sha256"]
         assert by_sample["2"]["samples"] == ["2"]
+
+        config["windows"]["lower"] = [0, 0.05]
+        narrower = run(9)["paired_changes"]["records"]["1"]["changes"]
+        assert narrower["work_function.lower"]["reason"] == "insufficient_vacuum_planes"
+        assert narrower["work_function.upper"]["delta"] == pytest.approx(-1)
+        config["windows"]["lower"] = [0, 0.2]
+        config["local_potential"] = True
+        for ref in (
+            args["dos_batch"]["samples"][0],
+            config["files"]["1"]["energy"]["clean"],
+        ):
+            path = tmp_path / ref["path"]
+            root = ET.parse(path).getroot()
+            params = root.find(".//parameters")
+            ET.SubElement(params, "i", {"name": "LDIPOL", "type": "logical"}).text = "T"
+            ET.SubElement(params, "i", {"name": "IDIPOL", "type": "int"}).text = "3"
+            path.write_bytes(ET.tostring(root))
+            ref["source_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        dipole = run(10)
+        site_potential = dipole["paired_changes"]["records"]["1"]["changes"]["metal.potential_minus_ef"]
+        assert site_potential["delta"] == pytest.approx(0)
+        assert dipole["dataset"]["sources"]["1"]["platforms"]["upper"]["dipole_correction"]["IDIPOL"] == 3
     finally:
         server.kill()
         server.wait()
