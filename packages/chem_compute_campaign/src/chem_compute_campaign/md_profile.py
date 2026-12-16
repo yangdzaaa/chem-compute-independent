@@ -5,6 +5,7 @@ import json
 import math
 import os
 import stat
+from collections import Counter
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -604,6 +605,41 @@ class Analysis(Input):
     def elapsed_molecules(self, layer):
         return None if self._elapsed_molecules is None else self._elapsed_molecules[:, :, layer]
 
+    def marker_molecules(self, label, composition, charge):
+        markers = set(self.carbon if label == "C" else self.nitrogen)
+        other_markers = set(self.nitrogen if label == "C" else self.carbon)
+        seen = set()
+        mapped_atoms = set()
+        for row in self.result.molecules:
+            atoms = row.atom_indices
+            covered = markers.intersection(atoms)
+            if not covered:
+                continue
+            if (
+                len(covered) != 1
+                or covered & seen
+                or len(set(atoms)) != len(atoms)
+                or mapped_atoms.intersection(atoms)
+                or other_markers.intersection(atoms)
+                or any(not 0 <= i < len(self.symbols) or i in self.surface for i in atoms)
+                or Counter(self.symbols[i] for i in atoms) != composition
+            ):
+                raise ValueError(f"MD_marker_molecule_composition_mismatch:{label}")
+            if self.charge_mapping is not None:
+                mapped = math.fsum(self.charge_mapping.charges_e[i] for i in atoms)
+                if not math.isclose(mapped, charge, rel_tol=0, abs_tol=1e-6):
+                    raise ValueError(f"MD_marker_molecule_charge_mismatch:{label}")
+            elif charge:
+                raise ValueError(f"MD_charged_marker_requires_atom_charge_mapping:{label}")
+            seen.update(covered)
+            mapped_atoms.update(atoms)
+        if seen != markers:
+            raise ValueError(f"MD_marker_molecule_mapping_incomplete:{label}")
+        return dict(
+            count=len(seen),
+            charge_source=self.charge_mapping.source_ref if self.charge_mapping else None,
+        )
+
     @property
     def elapsed_blocks(self):
         return self._elapsed_blocks
@@ -687,8 +723,64 @@ def checked_runs(data, **checks):
     return runs, source
 
 
-def verify_md_files(expected):
+def md_replica(data, seed):
+    """Project one explicitly selected replica from the producer's ensemble receipt."""
+    result = data.get("result") or {}
+    rows = result.get("replicas")
+    if (
+        type(seed) is not int
+        or seed < 1
+        or result.get("status") != "ok"
+        or result.get("blockers")
+        or (result.get("readiness") or {}).get("blockers")
+        or not isinstance(rows, list)
+        or not all(isinstance(row, dict) for row in rows)
+    ):
+        raise ValueError("replica_seed_requires_a_complete_ensemble_receipt")
+    indices = [i for i, row in enumerate(rows) if row.get("seed") == seed]
+    if len(indices) != 1:
+        raise ValueError("replica_seed_must_identify_one_MD_member")
+    i = indices[0]
+    selected = rows[i]
+    if selected.get("status", "ok") != "ok" or selected["edges_nm"] != result["edges_nm"]:
+        raise ValueError("invalid_selected_MD_replica")
+    snapshots = [
+        {k: v for k, v in frame.items() if k != "concentration_replica_sem_mol_L"}
+        for frame in selected["snapshots"]
+    ]
+    repeated = data.get("replica_paths")
+    if repeated is None:
+        paths = list(dict.fromkeys(row["source_path"] for row in snapshots))
+    elif isinstance(repeated, list) and len(repeated) == len(rows):
+        paths = repeated[i]
+    else:
+        raise ValueError("replica_paths_mismatch")
+    if not isinstance(paths, list) or not paths or any(not isinstance(path, str) for path in paths):
+        raise ValueError("selected_MD_replica_requires_source_paths")
+    projection = {
+        k: v for k, v in data.items() if k not in {"replica_paths", "independent_replicas_ref"}
+    }
+    projection.update(result={"status": "ok", **selected, "snapshots": snapshots}, paths=paths)
+    if selected.get("source_format") in {"extxyz", "vasp-xdatcar"}:
+        if len(paths) != 1:
+            raise ValueError("AIMD_requires_one_embedded_topology_per_replica")
+        projection["topology"] = paths[0]
+    if "input_sha256" in projection:
+        projection["input_sha256"] = {
+            key: data["input_sha256"][key]
+            for key in dict.fromkeys([projection["topology"], *paths])
+        }
+    return projection
+
+
+def verify_md_files(expected, *, digests=None):
     seen, resolved = set(), {}
+    if digests is None:
+        digests = {}
+
+    def stamp(info):
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
     for name, expected_digest in expected.items():
         try:
             path = Path(name)
@@ -700,23 +792,23 @@ def verify_md_files(expected):
                 before = os.fstat(stream.fileno())
                 if not stat.S_ISREG(before.st_mode):
                     raise ValueError("missing_md_input")
-                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                key = (target, stamp(before))
+                digest = digests.get(key)
+                if digest is None:
+                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
                 after = os.fstat(stream.fileno())
             current = target.stat()
             if (
                 path.resolve(strict=True) != target
-                or not os.path.samestat(after, current)
-                or any(
-                    getattr(before, field) != getattr(after, field)
-                    or getattr(after, field) != getattr(current, field)
-                    for field in ("st_size", "st_mtime_ns", "st_ctime_ns")
-                )
+                or key[1] != stamp(after)
+                or key[1] != stamp(current)
             ):
                 raise ValueError("changed_or_duplicated_md_input")
         except OSError as exc:
             raise ValueError("unreadable_md_input") from exc
         if digest != expected_digest or digest in seen:
             raise ValueError("changed_or_duplicated_md_input")
+        digests[key] = digest
         seen.add(digest)
         resolved[name] = str(target)
     return resolved

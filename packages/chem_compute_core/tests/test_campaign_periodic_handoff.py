@@ -6,6 +6,7 @@ from test_md_replica_handoff import multi as multi
 
 def request(md, target="dft"):
     symbols = md["symbols"]
+    elements = list(dict.fromkeys(symbols))
     tags = {"ENCUT": 400, "NSW": 0}
     if target == "aimd":
         tags.update(NSW=2, IBRION=0, TEBEG=300.0, POTIM=1.0)
@@ -34,9 +35,9 @@ def request(md, target="dft"):
             kpoints=dict(mode="gamma", mesh=[1, 1, 1], shift=[0, 0, 0]),
             potcar_policy=dict(
                 policy_ref="fixture",
-                element_order=symbols,
-                potential_refs=["potential." + s for s in symbols],
-                content_hashes=["sha256:" + sha256(s.encode()).hexdigest() for s in symbols],
+                element_order=elements,
+                potential_refs=["potential." + s for s in elements],
+                content_hashes=["sha256:" + sha256(s.encode()).hexdigest() for s in elements],
             ),
             potcar_content_sha256="a" * 64,
             potcar_byte_length=100,

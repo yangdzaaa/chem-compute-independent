@@ -246,6 +246,7 @@ class LocalActivity(Input):
     independent_groups_ref: Name | None = None
     weighting: Literal["sampled_frames", "elapsed_time"] = "sampled_frames"
     support_window: MDSupportWindow | None = None
+    verify_marker_molecules: bool = False
     products: list[Name] = Field(min_length=2)
     activity_scenarios: dict[Name, dict[Literal["C", "N"], ActivityCoefficient]] = Field(
         default_factory=dict, max_length=8
@@ -421,6 +422,12 @@ def _profile_transient(data):
         multi = len(runs) > 1
     if streamed and cfg.replica_groups is not None:
         raise ValueError("replica_groups_require_full_MD_analysis")
+    if cfg.verify_marker_molecules and (
+        streamed
+        or not source.get("input_identity_checked")
+        or any(len(run.result.snapshots) != run.result.frames for run in runs)
+    ):
+        raise ValueError("MD_marker_verification_requires_full_bound_coordinates")
     groups = _replica_groups(source, cfg, multi)
     raw = {
         k: v
@@ -457,6 +464,7 @@ def _profile_transient(data):
         for name, coefficients in cfg.activity_scenarios.items()
     }
     columns = []
+    marker_identity = {}
     for label, key in cfg.markers.items():
         s = net.species[key]
         if (
@@ -467,6 +475,17 @@ def _profile_transient(data):
             or Formula(s.formula, strict=True).count().get(label) != 1
         ):
             raise ValueError(f"incompatible_marker_or_standard:{key}")
+        if cfg.verify_marker_molecules:
+            marker_identity[key] = [
+                dict(
+                    seed=run.result.seed,
+                    formula=s.formula,
+                    **run.marker_molecules(
+                        label, Formula(s.formula, strict=True).count(), s.charge
+                    ),
+                )
+                for run in runs
+            ]
         if streamed:
             for run in source["replicas"]:
                 cfg.check_range(label, *run["block_bounds_mol_L"][label])
@@ -499,7 +518,10 @@ def _profile_transient(data):
             raise ValueError("use_exposure_windows_without_static_sensitivity")
         if any(len(run.result.snapshots) != run.result.frames for run in runs):
             raise ValueError("exposure_windows_require_complete_coordinates")
-        return propagate(runs, source, cfg, net, open_transient)
+        prediction = propagate(runs, source, cfg, net, open_transient)
+        if marker_identity:
+            prediction["marker_molecule_identity"] = marker_identity
+        return prediction
 
     def evaluate(mean, ts=None, shift=0.0, *, activity=cfg):
         request = net.model_dump()
@@ -549,6 +571,8 @@ def _profile_transient(data):
         local_activity=cfg.model_dump(),
         selectivity_basis="molar_net_production_of_listed_products",
     )
+    if marker_identity:
+        result["marker_molecule_identity"] = marker_identity
     if source.get("joint_blocks"):
         layer = bins[0]
         pairs = []

@@ -133,6 +133,120 @@ def test_neb():
     assert step["neb_evidence"]["status"] == "review"
 
 
+def test_direction_and_electrode_scope_stdio():
+    from math import exp
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+    from scipy.constants import Boltzmann, Planck, electron_volt
+
+    call = "chem_compute_campaign_plan_followups"
+    process = start_mcp_server("compute")
+    try:
+        initialize_mcp(process)
+        assert call_mcp_tool(process, "chem_compute_list_servers", {}, 1)["status"] == "ok"
+        schema = call_mcp_tool(
+            process,
+            "chem_compute_list_tools",
+            dict(server="chem-compute", tool=call, detail="full"),
+            2,
+        )
+        assert schema["tools"][0]["inputSchema"]
+        report = receipt()
+        data = network(report)
+        update = skill_example("chem-reaction-kinetics", call, case="strict-neb-directions")
+        data["steps"][-1]["neb"].update(update["task"]["handoff"]["steps"][0]["neb"])
+        request = dict(
+            task=dict(
+                task_id="saddle",
+                task_family="microkinetics",
+                gate_status="PASS",
+                handoff=dict(data, model="open"),
+            )
+        )
+        reject = call_mcp_tool(process, call, request, 3)
+        assert reject["caveats"] == ["neb_downhill_handoffs_not_verified"]
+        direction = dict(
+            status="review",
+            downhill_relaxations_verified=True,
+            downhill={
+                side: dict(status="review", segments=[dict(outcar_sha256=char * 64)])
+                for side, char in (("forward", "a"), ("reverse", "b"))
+            },
+        )
+        harmonic = report["harmonic_barriers"]
+        harmonic["direction"] = direction
+        thermal = Boltzmann * 300
+        from math import log
+
+        tst = dict(
+            status="review",
+            scope="unimolecular_harmonic",
+            transmission_coefficient=1,
+            mode_direction_verified=True,
+            direction=direction,
+        )
+        for side in ("forward", "reverse"):
+            log_rate = (
+                log(thermal / Planck)
+                - harmonic[side]["harmonic_free_energy_barrier_ev"] * electron_volt / thermal
+            )
+            tst[side + "_log_s_inv"] = log_rate
+            tst[side + "_s_inv"] = exp(log_rate)
+        report["endpoint_comparison"]["tst"] = tst
+        passed = call_mcp_tool(process, call, request, 4)
+        assert passed["status"] == "ok", passed
+        rate = passed["required_followups"][0]["rates"][-1]
+        assert rate["neb_evidence"]["downhill_relaxations_verified"]
+        assert rate["forward_s_inv"] / rate["reverse_s_inv"] == pytest.approx(
+            exp(-0.2 * electron_volt / thermal)
+        )
+        segments = direction["downhill"]["reverse"]["segments"]
+        segments[0]["outcar_sha256"] = "a" * 64
+        assert call_mcp_tool(process, call, request, 5)["caveats"] == [
+            "neb_downhill_receipt_source_mismatch"
+        ]
+        segments[0]["outcar_sha256"] = "b" * 64
+        report["endpoint_comparison"]["constant_potential_barrier"] = True
+        assert call_mcp_tool(process, call, request, 6)["caveats"] == [
+            "neb_context_or_direction_mismatch"
+        ]
+        report["endpoint_comparison"]["constant_potential_barrier"] = False
+        assert call_mcp_tool(process, call, request, 7) == passed
+        simple = competition.__wrapped__()
+        grid = simple["potential_response"] = dict(
+            model="linear_grand_free_energy_interpolation",
+            potential_v=0.2,
+            reference_potential_v=0,
+            potential_scale="SHE",
+            temperature_k=300,
+            method_profile="test",
+            reference_state="fixture-1bar",
+            points=[
+                dict(
+                    potential_v=potential,
+                    evidence="synthetic grand-energy array",
+                    surface_ev=dict.fromkeys(simple["initial"], 0.0),
+                    transition_ev={
+                        step["ts"]: step["forward_barrier_ev"] for step in simple["steps"]
+                    },
+                )
+                for potential in (0.0, 0.5)
+            ],
+        )
+        constant = skill_example("chem-reaction-kinetics", call, case="require-constant-potential")
+        grid.update(constant["task"]["handoff"]["potential_response"])
+        request["task"]["handoff"] = dict(simple, model="open")
+        assert call_mcp_tool(process, call, request, 8)["caveats"] == [
+            "caller_potential_grid_has_no_verified_constant_potential_evidence"
+        ]
+        grid.pop("require_verified_constant_potential")
+        exploratory = call_mcp_tool(process, call, request, 9)["required_followups"][0]
+        assert exploratory["potential_response"]["constant_potential_verified"] is False
+    finally:
+        process.terminate()
+        process.communicate(timeout=10)
+
+
 @pytest.mark.parametrize(
     "key", ["thermal", "blocked", "closure", "reference", "temperature", "missing"]
 )

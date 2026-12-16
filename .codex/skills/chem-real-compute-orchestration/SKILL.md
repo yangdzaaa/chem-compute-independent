@@ -296,6 +296,25 @@ Set `compare_to_token` to the original baseline to page changes only. Keep both 
 
 Pass `next_cursor` back as `snapshot_page.cursor`, keeping the snapshot and comparison tokens and the view fixed. Read `removed_ids` from the first page when using this cursor. A new publication leaves earlier tokens readable. Restart an unavailable-records view from its first page if a shard was repaired or became unavailable between pages.
 
+Add `snapshot_page.md_source_path` to scope the recorded status or change view to a declared MD trajectory or topology path and its dependent tasks. Use the exact path string from the original handoff. A comparison includes both snapshots so a removed dependency remains visible. This view reports recorded dependencies and reads no trajectory data. Send the corrected source receipt to replay; use the resulting task IDs to filter matching cost receipts.
+
+```json mcp=chem_compute_campaign_plan_followups case=md-source-changes
+{
+  "task": {
+    "task_family": "bridge_batch",
+    "batch_ref": "md-inspection",
+    "project_id": "isolated-example",
+    "source_ref": "synthetic",
+    "changes_only": true,
+    "since_token": "replace-with-recovered-token",
+    "snapshot_page": {
+      "limit": 1, "compare_to_token": "replace-with-original-token",
+      "md_source_path": "replace-with-recorded-trajectory-path"
+    }
+  }
+}
+```
+
 Use `snapshot_page.inspect` with a single `task_id` to retrieve the recorded status, caveats and parent fingerprints in one call. Add `input=true` to retrieve the submitted item for replay. The returned input retains evidence references and can depend on input files and parent items. A damaged record returns `detail_status=shard_unavailable` alongside its recorded status.
 
 ```json mcp=chem_compute_campaign_plan_followups case=inspect-attempt
@@ -334,6 +353,20 @@ For a completed MD-backed MKM item, add `md_elapsed` to the inspection. This exa
 ```
 
 Persistent replay rechecks MD source hashes and resolved paths for reusable open networks. Conditions with unchanged submitted inputs, sources and dependencies reuse their recorded result. Use changed task IDs as `efficiency.focus_system_ids` in `chem_compute_campaign_evidence_matrix` only when the receipt `system_id` refers to the same condition. The focused view counts observed attempts and distinguishes missing receipts from measured costs. Solver calls and cache hits describe local replay work.
+
+For an open network bound through a passing MD-to-periodic parent, the bridge can reuse its recorded prediction after that parent is rechecked and the parent fingerprints match. Check `solver_invocations` for the parent-render and solver evaluations in the current call. A changed parent, a separate inline artifact, or an unavailable parent blocks this reuse.
+
+Set `handoff.replica_seed` on an MD interface parent when the condition consumes one specific trajectory from a multi-replica receipt. Keep the full source receipt in the request and choose the seed explicitly. Its frame and downstream open-network exposure use that replica only. The ensemble uncertainty and other replicas' evidence are outside that condition. Use a whole-ensemble parent to estimate a replica-level uncertainty. A changed or missing selected trajectory requires a refreshed receipt for its seed before retry.
+
+```json mcp=chem_compute_campaign_plan_followups case=select-md-replica
+{
+  "task": {
+    "task_family": "md_interface",
+    "gate_status": "PASS",
+    "handoff": {"replica_seed": 2}
+  }
+}
+```
 
 For conformer thermochemistry, supply `gibbs_entropy_evidence` alongside `enthalpy_evidence` using the same digest and segment keys. Each pair contains `gibbs` in kJ/mol and `entropy` in J/mol/K at the enthalpy temperature and reference state. The bridge checks both the individual and ensemble H−TS closures and applies conformer degeneracy to the mixing entropy once. For periodic frequencies, pass the producer's harmonic `temperature_rows` unchanged in the NEB receipt. The grid is an audit of the fixed-geometry vibrational contribution. Kinetic inputs remain tied to the independently checked endpoint temperature.
 
@@ -383,6 +416,10 @@ Spatial comparisons use the difference of cumulative MKM production at the reque
 For isotopic molecular thermal alignment, supply the electronic source's mapped `isotope_masses_amu` in the stationary receipt's atom order. Inspect both IRC directions and the matched endpoint records before accepting forward and reverse Eyring rates. The composite single-point isotope check is recorded by the molecular producer.
 
 For molecular enthalpy, pass `enthalpy_evidence` keyed by stationary SHA-256 and then by segment index as a string. Each entry declares `kind=standard_enthalpy`, `temperature_k`, `reference_state`, `source_sha256`, `evidence_ref`, `unit` and either `value` or `components`. Components use `electronic`, `zero_point` and `thermal_enthalpy_excluding_zpe` on the same energy basis. With rotor or quasi-harmonic corrections, supply independent total H consistent with the corrected model. For periodic NEB supply independently established total H under `steps[].neb.enthalpy_evidence`, keyed by initial, transition and final and bound to the frequency receipts. Use the same electronic zero, standard state and thermodynamic basis across all three states. Check that the activation enthalpy difference closes to reaction enthalpy. Eyring continues to use activation Gibbs free energies.
+
+With a molecular parent, attach independent H/G/S evidence to that parent and reference it through `molecular_from_task_id`. Keep the child's alignment and stationary digest. The bridge transfers the verified H and G onto the same aligned electronic zero and records entropy in eV/K for the mapped molecule. Missing independent H or S remains null in the open-network receipt. Reusing a correction at a different temperature or standard state requires new source evidence.
+
+For a periodic channel, optional `steps[].neb.gibbs_entropy_evidence` contains initial, transition and final pairs alongside the matched H evidence. Supply G in kJ/mol on the network's free-energy zero and S in J/mol/K. Compare the checked activation entropies under `thermal_closure`. A source, temperature, standard-state or H−TS mismatch blocks that channel. Supply new evidence for the same states before retry.
 
 To pair fit and kMC draws, select a converged draw with `fit_from_task.bootstrap_index` for each forward item and give its spatial item separate replica seeds. A batch item with `spatial_bootstrap=true`, `handoff.model=lattice_kmc` and those spatial items as dependencies groups results by condition. Within each condition, use the same spatial design and at least three eligible draw indices. Inspect conditional simulation variance and between-draw variation before interpreting the estimated parameter contribution. The Fieller interval applies to the ratio of ensemble production rates and can be unbounded near a zero denominator. A paused kMC draw can be resumed through `resume_ids` before repeating aggregation.
 

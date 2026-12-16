@@ -45,7 +45,7 @@ def bind_spatial(item, prediction):
     sites = lattice["sites"]
     particles = binding["site_particle_ids"]
     md = (source.get("replicas") or [source])[0]
-    surface = {md["particle_ids"][i] for i in md["surface"]}
+    surface = {md["particle_ids"][i] for i in md["surface"]} & set(periodic["particle_ids"])
     if (
         len(sites) != len(particles)
         or {site["id"] for site in sites} != particles.keys()
@@ -169,6 +169,11 @@ def compare_spatial(result, evidence):
         kmc_window_selectivity=net_product_selectivity(
             spatial_mean, products, dict.fromkeys(products, 0.0)
         ),
+        **(
+            {"kmc_event_exposure": production["event_exposure"]}
+            if "event_exposure" in production
+            else {}
+        ),
         marginal_interval_comparison=interval_comparison,
         difference_uncertainty={
             "status": "joint_covariance_unavailable",
@@ -178,14 +183,39 @@ def compare_spatial(result, evidence):
     )
 
 
-def compare_bootstrap_conditions(parents):
+def compare_bootstrap_conditions(parents, options=None):
     """Aggregate paired forward predictions and completed kMC draws per condition."""
+    options = {} if options is None else options
+    if not isinstance(options, dict) or options.keys() - {
+        "group_by_design",
+        "first_passage_rules",
+        "contrast_designs",
+    }:
+        raise ValueError("invalid_spatial_bootstrap_options")
+    by_design = options.get("group_by_design", False)
+    contrast = options.get("contrast_designs", False)
+    rules = options.get("first_passage_rules", [])
+    if (
+        type(by_design) is not bool
+        or type(contrast) is not bool
+        or (contrast and not by_design)
+        or not isinstance(rules, list)
+        or any(not isinstance(rule, str) or not rule for rule in rules)
+        or len(set(rules)) != len(rules)
+    ):
+        raise ValueError("invalid_spatial_bootstrap_options")
     groups = {}
+    condition_sources = {}
+    condition_seeds = {}
     for key, result in parents.items():
         comparison = result["mean_field_comparison"]
         fit = comparison["mean_field_fit_evidence"]
         index = fit["bootstrap_index"]
         condition = fit["condition_id"]
+        design = comparison["spatial_design_sha256"]
+        source = fit["problem_sha256"], fit["task_id"]
+        if condition_sources.setdefault(condition, source) != source:
+            raise ValueError("paired_spatial_draw_condition_design_index_or_seed_mismatch")
         signature = (
             fit["problem_sha256"],
             fit["task_id"],
@@ -193,6 +223,7 @@ def compare_bootstrap_conditions(parents):
             comparison["frame_ref"],
             comparison["particle_ids"],
             comparison["mapping_ref"],
+            comparison.get("site_count"),
             comparison["window_s"],
             comparison["products"],
         )
@@ -202,23 +233,29 @@ def compare_bootstrap_conditions(parents):
         errors = [means[name]["standard_error"] for name in products]
         if len(seeds) < 2 or any(value is None for value in errors):
             raise ValueError("paired_spatial_draw_requires_completed_independent_replica_outputs")
-        group = groups.setdefault(condition, (signature, {}, set()))
-        _, draws, used = group
+        group = groups.setdefault((condition, design if by_design else None), (signature, {}))
+        _, draws = group
+        used = condition_seeds.setdefault(condition, set())
         if signature != group[0] or index in draws or seeds & used:
             raise ValueError("paired_spatial_draw_condition_design_index_or_seed_mismatch")
+        exposure = {row["rule_id"]: row for row in comparison.get("kmc_event_exposure", [])}
+        if set(rules) - exposure.keys():
+            raise ValueError("paired_spatial_first_passage_requires_tracked_rules")
         draws[index] = (
             key,
             [comparison["mean_field_flux_per_site_s"][name] for name in products],
             [means[name]["mean"] for name in products],
             errors,
+            {rule: exposure[rule] for rule in rules},
         )
         used.update(seeds)
 
     reports = {}
-    for condition, (signature, draws, _) in groups.items():
+    comparables = {}
+    for (condition, design), (signature, draws) in groups.items():
         if len(draws) < 3:
             raise ValueError("paired_spatial_condition_requires_three_distinct_draws")
-        ids, mean, spatial, errors = zip(*[draws[i] for i in sorted(draws)], strict=True)
+        ids, mean, spatial, errors, exposure = zip(*[draws[i] for i in sorted(draws)], strict=True)
         mean, spatial, errors = map(np.asarray, (mean, spatial, errors))
         products = signature[-1]
         delta = spatial - mean
@@ -230,7 +267,7 @@ def compare_bootstrap_conditions(parents):
             dict.fromkeys(products, 0.0),
         )
         ratio = selection["values"]
-        reports[condition] = dict(
+        report = dict(
             draw_indices=sorted(draws),
             spatial_task_ids=ids,
             window_s=signature[-2],
@@ -250,9 +287,76 @@ def compare_bootstrap_conditions(parents):
                 spatial.tolist(), [1.0] * len(products), list(ratio.values()) if ratio else None
             ),
         )
+        if rules:
+            report["first_passage_by_draw"] = [
+                {"draw_index": index, "rules": rows}
+                for index, rows in zip(sorted(draws), exposure, strict=True)
+            ]
+        if by_design:
+            report["site_count"] = signature[-3]
+            reports.setdefault(condition, {})[design] = report
+            if contrast:
+                comparables.setdefault(condition, {})[design] = (
+                    signature[-3:],
+                    tuple(sorted(draws)),
+                    mean,
+                    spatial,
+                    errors,
+                )
+        else:
+            reports[condition] = report
     return dict(
         kind="prediction",
         type="paired_spatial_bootstrap",
         conditions=reports,
         variance_scope="paired_draw_and_conditional_simulation_at_fixed_activity",
+        **({"grouping": "condition_and_spatial_design"} if by_design else {}),
+        **({"design_contrasts": _contrast_designs(comparables)} if contrast else {}),
     )
+
+
+def _contrast_designs(groups):
+    from itertools import combinations
+
+    result = {}
+    for condition, designs in groups.items():
+        if not 2 <= len(designs) <= 8:
+            raise ValueError("design_contrast_requires_two_to_eight_designs")
+        rows = []
+        result[condition] = rows
+        for before, after in combinations(sorted(designs), 2):
+            (sites_a, window, products), indices, mkm, a, err_a = designs[before]
+            (sites_b, other_window, other_products), other_indices, other_mkm, b, err_b = designs[
+                after
+            ]
+            if (
+                not sites_a
+                or not sites_b
+                or window != other_window
+                or products != other_products
+                or indices != other_indices
+                or not np.array_equal(mkm, other_mkm)
+            ):
+                raise ValueError("design_contrast_requires_identical_draws_products_MKM_and_window")
+            delta = b - a
+            conditional_var = np.mean(err_a**2 + err_b**2, axis=0)
+            observed_var = delta.var(0, ddof=1)
+            rows.append(
+                dict(
+                    designs=[before, after],
+                    site_counts=[sites_a, sites_b],
+                    draw_indices=list(indices),
+                    window_s=window,
+                    products=products,
+                    mean_delta_per_site_s=delta.mean(0).tolist(),
+                    paired_draw_covariance_per_site_s2=np.cov(delta.T, ddof=1).tolist(),
+                    observed_draw_variance_per_site_s2=observed_var.tolist(),
+                    mean_conditional_simulation_variance_per_site_s2=conditional_var.tolist(),
+                    estimated_parameter_variance_per_site_s2=[
+                        float(v - noise) if v > noise else None
+                        for v, noise in zip(observed_var, conditional_var, strict=True)
+                    ],
+                    inference="descriptive_paired_draws_disjoint_simulation_streams",
+                )
+            )
+    return result

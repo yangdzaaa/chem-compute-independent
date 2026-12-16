@@ -192,13 +192,19 @@ def _shell(md, frame, center, radius):
 
 def select_snapshot(data):
     if isinstance(data, dict) and "md_analysis" in data:
-        from .md_profile import checked_runs, snapshot_input
+        from .md_profile import checked_runs, md_replica, snapshot_input
 
+        if "replica_seed" in data:
+            data = dict(data)
+            seed = data.pop("replica_seed")
+            if "shell_seed" in data:
+                raise ValueError("choose_replica_seed_or_shell_seed")
+            data["md_analysis"] = md_replica(data["md_analysis"], seed)
         runs, source = checked_runs(data["md_analysis"])
         if "shell_seed" in data:
             from .shell_handoff import select_shell
 
-            return select_shell(data,runs,source)
+            return select_shell(data, runs, source)
         samples = [_scan(snapshot_input(data, md)) for md in runs]
         probabilities = Counter()
         for _, _, counts, joint, _ in samples:
