@@ -379,6 +379,7 @@ def _workflow_cost(spec, rows, reuse):
         if all(r.get(k) is True for k in ("verified", "eligible", "replaced")) and r.get("result_id")
     }
     missing, reused, billed, ends = [], [], [], []
+    pending = []
     retries = 0
     for key in stages:
         group = sorted(attempts[key], key=lambda r: r["attempt"])
@@ -388,6 +389,7 @@ def _workflow_cost(spec, rows, reuse):
             if (any(r["attempt"] != i for i, r in enumerate(group, 1))
                     or any(_decision(r) is None for r in group)):
                 missing.append(key)
+                pending.extend(r for r in group if _decision(r) is None)
                 continue
         if key in history:
             if any(_decision(r) is True for r in group):
@@ -402,12 +404,19 @@ def _workflow_cost(spec, rows, reuse):
             continue
         ends.append(final.get("accepted_s"))
     starts = [r.get("prepared_s") for r in billed]
-    observed = [v for v in starts + ends if v is not None]
+    pending_observations = [row["observed_s"] for row in pending if row.get("observed_s") is not None]
+    observed = [v for v in starts + ends + pending_observations if v is not None]
     if any(not isfinite(v) for v in observed) or any(
         r["accepted_s"] < r["prepared_s"] for r in billed
         if r.get("accepted_s") is not None and r.get("prepared_s") is not None
     ):
         raise ValueError("invalid_workflow_times")
+    if any(
+        row["observed_s"] < row["prepared_s"]
+        for row in pending
+        if row.get("observed_s") is not None and row.get("prepared_s") is not None
+    ):
+        raise ValueError("workflow_observation_precedes_preparation")
     span = max(observed) - min(observed) if observed else 0
     elapsed = None
     if not missing and None not in starts + ends:
