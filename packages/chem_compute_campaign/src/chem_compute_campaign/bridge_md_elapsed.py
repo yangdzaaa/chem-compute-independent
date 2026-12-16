@@ -1,0 +1,193 @@
+"""Validate time-aligned MD observations supplied to the campaign."""
+
+import math
+
+import numpy as np
+
+
+def matching_values(supplied, expected, reason):
+    if np.shape(supplied) != np.shape(expected) or not np.allclose(
+        supplied, expected, atol=1e-12, rtol=1e-8
+    ):
+        raise ValueError(reason)
+
+
+def residence_entries(times, boundaries, occupied):
+    counts = np.zeros((len(boundaries) - 1, 3, occupied.shape[1]))
+    summaries = []
+    for layer, flags in enumerate(occupied.T):
+        change = np.diff(flags.astype(int), prepend=0, append=0)
+        starts, stops = np.flatnonzero(change == 1), np.flatnonzero(change == -1)
+        complete = (starts > 0) & (stops < len(times))
+        censored = (starts > 0) & (stops == len(times))
+        durations = times[stops[complete]] - times[starts[complete]]
+        blocks = np.searchsorted(boundaries[1:-1], times[starts[complete]], side="right")
+        np.add.at(counts[:, 0, layer], blocks, 1)
+        np.add.at(counts[:, 2, layer], blocks, durations)
+        blocks = np.searchsorted(boundaries[1:-1], times[starts[censored]], side="right")
+        np.add.at(counts[:, 1, layer], blocks, 1)
+        summaries.append(
+            dict(
+                complete_events=int(complete.sum()),
+                left_censored=bool(flags[0]),
+                right_censored=bool(flags[-1]),
+                mean_complete_residence_ps=float(durations.mean()) if len(durations) else None,
+            )
+        )
+    return counts, summaries
+
+
+def block_evidence(elapsed, boundaries, bins, *, geometry=None, moments=None, entries=None):
+    rows = elapsed.get("blocks")
+    if not isinstance(rows, list) or len(rows) != len(boundaries) - 1:
+        raise ValueError("elapsed_block_count_mismatch")
+    fields = (
+        "C_mean_count",
+        "N_mean_count",
+        "mean_volume_nm3",
+        "joint_occupied_time_fraction",
+        "CN_covariance_mol_L2",
+        "joint_residence_completed_entries",
+        "joint_residence_censored_entries",
+        "joint_residence_completed_duration_ps",
+    )
+    for i, row in enumerate(rows):
+        if (
+            not isinstance(row, dict)
+            or [row.get("start_ps"), row.get("end_ps")] != boundaries[i : i + 2].tolist()
+        ):
+            raise ValueError("elapsed_block_window_mismatch")
+        for name in fields:
+            values = row[name]
+            if (
+                not isinstance(values, list)
+                or len(values) != bins
+                or any(
+                    type(value) not in (float, int) or not math.isfinite(value) for value in values
+                )
+                or (name.endswith("_entries") and any(type(value) is not int for value in values))
+                or (name != "CN_covariance_mol_L2" and min(values) < 0)
+                or (name == "mean_volume_nm3" and min(values) <= 0)
+                or (name == "joint_occupied_time_fraction" and max(values) > 1 + 1e-12)
+            ):
+                raise ValueError(f"invalid_elapsed_block_field:{name}")
+        if moments is not None:
+            carbon, nitrogen, product, occupied = moments[i]
+            expected = (*geometry[i], occupied, product - carbon * nitrogen, *entries[i])
+            for name, value in zip(fields, expected, strict=True):
+                matching_values(row[name], value, f"elapsed_block_recomputation_mismatch:{name}")
+    matching_values(
+        np.mean([row["joint_occupied_time_fraction"] for row in rows], axis=0),
+        elapsed["joint_occupied_time_fraction"],
+        "elapsed_block_occupancy_summary_mismatch",
+    )
+    for layer, residence in enumerate(elapsed["joint_residence"]):
+        completed = sum(row["joint_residence_completed_entries"][layer] for row in rows)
+        right_entries = sum(row["joint_residence_censored_entries"][layer] for row in rows)
+        duration_sum = math.fsum(
+            row["joint_residence_completed_duration_ps"][layer] for row in rows
+        )
+        complete_mean = residence["mean_complete_residence_ps"]
+        if (
+            completed != residence["complete_events"]
+            or right_entries > int(residence["right_censored"])
+            or (
+                completed
+                and (
+                    complete_mean is None
+                    or not math.isclose(duration_sum / completed, complete_mean, abs_tol=1e-12)
+                )
+            )
+            or (not completed and (duration_sum or complete_mean is not None))
+        ):
+            raise ValueError("elapsed_block_residence_summary_mismatch")
+    return rows
+
+
+def charge_evidence(profile, elapsed, edges, mapping, observation):
+    rows = elapsed["blocks"]
+    keys = {"charge_density_e_nm3", "cumulative_charge_e_nm2", "mean_charge_in_range_e"}
+    if profile is None:
+        if (
+            mapping is not None
+            or "charge_source_ref" in elapsed
+            or any(keys & row.keys() for row in rows)
+        ):
+            raise ValueError("elapsed_charge_profile_missing")
+        return dict(status="missing")
+    source = profile.get("source_ref")
+    summary = profile.get("elapsed")
+    expected_normal = "a cross b, relative to the selected compact surface"
+    if (
+        not isinstance(source, str)
+        or not source.strip()
+        or source != elapsed.get("charge_source_ref")
+        or not isinstance(summary, dict)
+        or any(
+            row.get("source_ref") != source
+            or row.get("integration_edges_nm") != edges
+            or row.get("normal_definition") != expected_normal
+            for row in (profile, summary)
+        )
+        or (mapping is not None and mapping.source_ref != source)
+    ):
+        raise ValueError("elapsed_charge_source_edges_or_normal_mismatch")
+    values = []
+    for row in rows:
+        if not keys <= row.keys():
+            raise ValueError("elapsed_charge_block_missing")
+        density = np.asarray(row["charge_density_e_nm3"], dtype=float)
+        cumulative = np.asarray(row["cumulative_charge_e_nm2"], dtype=float)
+        inside = row["mean_charge_in_range_e"]
+        if (
+            density.shape != (len(edges) - 1,)
+            or cumulative.shape != (len(edges),)
+            or not np.isfinite(density).all()
+            or not np.isfinite(cumulative).all()
+            or type(inside) not in (int, float)
+            or not math.isfinite(inside)
+        ):
+            raise ValueError("invalid_elapsed_charge_block")
+        matching_values(
+            cumulative,
+            np.r_[0, np.cumsum(density * np.diff(edges))],
+            "elapsed_charge_integration_mismatch",
+        )
+        values.append((density, cumulative, inside))
+    total = summary["net_cell_charge_e"]
+    if type(total) not in (int, float) or not math.isfinite(total):
+        raise ValueError("invalid_elapsed_charge_summary")
+    if any(
+        row.get("neutrality_tolerance_e") != 1e-6
+        or row.get("cell_neutral") is not (abs(total) <= 1e-6)
+        for row in (profile, summary)
+    ):
+        raise ValueError("elapsed_charge_neutrality_mismatch")
+    inside = float(np.mean([row[2] for row in values]))
+    for actual, expected in (
+        (profile["net_cell_charge_e"], total),
+        (summary["mean_charge_in_range_e"], inside),
+        (summary["mean_charge_outside_range_e"], total - inside),
+        (summary["density_e_nm3"], np.mean([row[0] for row in values], axis=0)),
+        (summary["cumulative_e_nm2"], np.mean([row[1] for row in values], axis=0)),
+    ):
+        if not np.isfinite(actual).all() or not np.isfinite(expected).all():
+            raise ValueError("invalid_elapsed_charge_summary")
+        matching_values(actual, expected, "elapsed_charge_summary_mismatch")
+    if mapping is not None:
+        matching_values(total, math.fsum(mapping.charges_e), "charge_mapping_net_cell_mismatch")
+    if observation is not None:
+        density, cumulative, charge = observation.transpose(1, 0, 2)
+        for i, (actual_density, actual_cumulative, actual_inside) in enumerate(values):
+            matching_values(actual_density, density[i], "elapsed_charge_coordinate_mismatch")
+            matching_values(
+                actual_cumulative, np.r_[0, cumulative[i]], "elapsed_charge_coordinate_mismatch"
+            )
+            matching_values(actual_inside, charge[i].sum(), "elapsed_charge_coordinate_mismatch")
+    return dict(
+        status="recomputed" if observation is not None else "summary_consistent",
+        source_ref=source,
+        net_cell_charge_e=total,
+        normal_definition=expected_normal,
+        integration_edges_nm=edges,
+    )

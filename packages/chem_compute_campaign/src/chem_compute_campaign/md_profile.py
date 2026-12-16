@@ -11,6 +11,7 @@ from ase.data import atomic_numbers
 from pydantic import ConfigDict, Field, PrivateAttr
 from scipy.signal import correlate
 
+from .bridge_md_elapsed import block_evidence, charge_evidence, matching_values, residence_entries
 from .kinetic_handoff import Input, Name
 
 Vector = Annotated[list[float], Field(min_length=3, max_length=3)]
@@ -67,6 +68,11 @@ class Molecule(Input):
     atom_indices: Indices
 
 
+class ChargeMapping(Input):
+    source_ref: Name
+    charges_e: list[float]
+
+
 def _correlation(series):
     """Positive-lag truncation diagnostic, never proof of independent blocks."""
     x = series - series.mean()
@@ -114,6 +120,7 @@ class Result(Input):
     equilibration: dict | None = None
     duplicates_removed: int = Field(default=0, ge=0)
     joint_blocks: dict | None = None
+    charge_profile: dict | None = None
     source_format: str | None = None
     declared_time_grid: dict | None = None
 
@@ -130,6 +137,7 @@ class Analysis(Input):
     _joint_residence: list | None = PrivateAttr(default=None)
     _elapsed_conditional: np.ndarray | None = PrivateAttr(default=None)
     _elapsed_blocks_share_samples: bool = PrivateAttr(default=False)
+    _elapsed_evidence: dict | None = PrivateAttr(default=None)
     result: Result
     paths: list[Name] = Field(min_length=1)
     topology: Name
@@ -140,8 +148,9 @@ class Analysis(Input):
     surface: Indices
     carbon: Indices
     nitrogen: Indices
+    charge_mapping: ChargeMapping | None = None
 
-    def checked(self):
+    def checked(self, *, allow_partial_elapsed=False):
         r = self.result
         ids = self.particle_ids
         selected = self.surface + self.carbon + self.nitrogen
@@ -183,7 +192,14 @@ class Analysis(Input):
                     actual, expected, rtol=1e-8, atol=1e-12
                 ):
                     raise ValueError("inconsistent_atomic_density_or_sem")
-        if r.snapshots:
+        if self.charge_mapping is not None and (
+            len(self.charge_mapping.charges_e) != len(ids)
+            or not np.isfinite(self.charge_mapping.charges_e).all()
+        ):
+            raise ValueError("charge_mapping_requires_one_finite_charge_per_topology_atom")
+        if has_elapsed and len(r.snapshots) != r.frames and not allow_partial_elapsed:
+            raise ValueError("elapsed_joint_blocks_require_complete_coordinates")
+        if len(r.snapshots) == r.frames or (r.snapshots and not has_elapsed):
             self._verify_frames(edges)
         elif r.joint_blocks is not None:
             self._verify_joint()
@@ -289,6 +305,7 @@ class Analysis(Input):
             ):
                 raise ValueError("inconsistent_cell_observables")
         counts = []
+        charges = []
         molecule_counts = []
         molecule_owner = {}
         if r.joint_blocks is not None and "elapsed" in r.joint_blocks:
@@ -319,6 +336,8 @@ class Analysis(Input):
             z -= plane.mean()
             z -= h * np.rint(z / h)
             counts.append([np.histogram(z[idx], edges)[0] for idx in (self.carbon, self.nitrogen)])
+            if self.charge_mapping is not None:
+                charges.append(np.histogram(z, edges, weights=self.charge_mapping.charges_e)[0])
             if mapped:
                 frame_counts = np.zeros((2, len(edges) - 1))
                 for marker, indices in enumerate((self.carbon, self.nitrogen)):
@@ -347,15 +366,21 @@ class Analysis(Input):
             if not np.allclose(blocks[:, i], p.block_means_mol_L, rtol=1e-8, atol=1e-12):
                 raise ValueError("snapshot_density_mismatch")
         if r.joint_blocks is not None:
-            self._verify_joint(paired)
-            if self._elapsed_blocks is not None:
+            if "elapsed" in r.joint_blocks:
                 self._elapsed_geometry = self._elapsed_integrals(
                     np.stack((counts[:, 0], counts[:, 1], bins), axis=1)
                 )
                 if mapped:
                     self._elapsed_molecules = self._elapsed_integrals(np.asarray(molecule_counts))
+            charge = None
+            if charges and self._elapsed_geometry is not None:
+                areal = np.asarray(charges) / areas[:, None]
+                charge = self._elapsed_integrals(
+                    np.stack((areal / np.diff(edges), np.cumsum(areal, axis=1), charges), axis=1)
+                )
+            self._verify_joint(paired, charge)
 
-    def _verify_joint(self, paired=None):
+    def _verify_joint(self, paired=None, charge=None):
         r = self.result
         joint = r.joint_blocks
         width = r.frames // r.blocks
@@ -410,11 +435,9 @@ class Analysis(Input):
                 ):
                     raise ValueError("joint_block_snapshot_mismatch")
         if "elapsed" in joint:
-            self._verify_elapsed(joint["elapsed"], paired)
+            self._verify_elapsed(joint["elapsed"], paired, charge)
 
-    def _verify_elapsed(self, elapsed, paired):
-        if paired is None:
-            raise ValueError("elapsed_joint_blocks_require_complete_coordinates")
+    def _verify_elapsed(self, elapsed, paired, charge):
         result = self.result
         times = np.asarray(result.time_ps)
         duration = (times[-1] - times[0]) / result.blocks
@@ -425,11 +448,24 @@ class Analysis(Input):
             or not math.isclose(elapsed["block_duration_ps"], duration, rel_tol=1e-10)
         ):
             raise ValueError("elapsed_joint_window_mismatch")
+        boundaries = np.linspace(times[0], times[-1], result.blocks + 1)
+        bins = len(result.edges_nm) - 1
+        summaries = elapsed["joint_residence"]
+        if not isinstance(summaries, list) or len(summaries) != bins:
+            raise ValueError("joint_residence_layer_count_mismatch")
+        if paired is None:
+            self._elapsed_evidence = dict(
+                verification="summary_consistent",
+                blocks=block_evidence(elapsed, boundaries, bins),
+                charge=charge_evidence(
+                    result.charge_profile, elapsed, result.edges_nm, self.charge_mapping, None
+                ),
+            )
+            return
         carbon, nitrogen = paired.reshape(result.frames, 2, -1).transpose(1, 0, 2)
         occupied = (carbon > 0) & (nitrogen > 0)
         raw = np.stack((carbon, nitrogen, carbon * nitrogen, occupied), axis=1)
         blocks = self._elapsed_integrals(raw)
-        boundaries = np.linspace(times[0], times[-1], result.blocks + 1)
         idx = np.searchsorted(times, boundaries[1:-1])
         distance = np.minimum(
             abs(times[idx] - boundaries[1:-1]), abs(times[idx - 1] - boundaries[1:-1])
@@ -454,37 +490,49 @@ class Analysis(Input):
                 )
             ):
                 raise ValueError("elapsed_joint_statistics_mismatch")
+        c, n, cn, _ = blocks.transpose(1, 0, 2)
+        difference = c - n
+        excluded = [(values.sum(0) - values) / (result.blocks - 1) for values in (c, n, cn)]
+        covariance = excluded[2] - excluded[0] * excluded[1]
+        for key, expected in (
+            ("C_minus_N_mean_mol_L", difference.mean(0)),
+            ("C_minus_N_block_sem_mol_L", difference.std(0, ddof=1) / np.sqrt(result.blocks)),
+            ("CN_covariance_mol_L2", cn.mean(0) - c.mean(0) * n.mean(0)),
+            (
+                "CN_covariance_block_jackknife_sem_mol_L2",
+                covariance.std(0) * np.sqrt(result.blocks - 1),
+            ),
+        ):
+            matching_values(elapsed[key], expected, "elapsed_joint_statistics_mismatch")
         self._elapsed_blocks = blocks
         self._elapsed_conditional = self._elapsed_integrals(
             np.stack((carbon * occupied, nitrogen * occupied), axis=1)
         )
-        if "joint_residence" in elapsed:
-            summaries = elapsed["joint_residence"]
-            if not isinstance(summaries, list) or len(summaries) != occupied.shape[1]:
-                raise ValueError("joint_residence_layer_count_mismatch")
-            self._joint_residence = []
-            for flags, supplied in zip(occupied.T, summaries, strict=True):
-                starts = np.flatnonzero(np.diff(flags.astype(int), prepend=0) == 1)
-                stops = np.flatnonzero(np.diff(flags.astype(int), append=0) == -1) + 1
-                complete = (starts > 0) & (stops < len(times))
-                expected = dict(
-                    complete_events=int(complete.sum()),
-                    left_censored=bool(flags[0]),
-                    right_censored=bool(flags[-1]),
-                )
-                durations = times[stops[complete]] - times[starts[complete]]
-                mean = float(durations.mean()) if len(durations) else None
-                if any(supplied.get(key) != value for key, value in expected.items()) or (
-                    mean != supplied.get("mean_complete_residence_ps")
-                    and (
-                        mean is None
-                        or supplied.get("mean_complete_residence_ps") is None
-                        or not math.isclose(mean, supplied["mean_complete_residence_ps"])
-                    )
+        entries, self._joint_residence = residence_entries(times, boundaries, occupied)
+        for expected, supplied in zip(self._joint_residence, summaries, strict=True):
+            for key, value in expected.items():
+                actual = supplied.get(key)
+                if actual != value and (
+                    key != "mean_complete_residence_ps"
+                    or value is None
+                    or actual is None
+                    or not math.isclose(actual, value)
                 ):
                     raise ValueError("joint_residence_censoring_mismatch")
-                expected["mean_complete_residence_ps"] = mean
-                self._joint_residence.append(expected)
+        self._elapsed_evidence = dict(
+            verification="recomputed",
+            blocks=block_evidence(
+                elapsed,
+                boundaries,
+                bins,
+                geometry=self._elapsed_geometry,
+                moments=blocks,
+                entries=entries,
+            ),
+            charge=charge_evidence(
+                result.charge_profile, elapsed, result.edges_nm, self.charge_mapping, charge
+            ),
+        )
 
     def _elapsed_integrals(self, values):
         times = np.asarray(self.result.time_ps)
@@ -541,16 +589,16 @@ class Analysis(Input):
             "blocks": r.blocks,
             "time_range_ps": [r.time_ps[0], r.time_ps[-1]],
             "weighting": "uniform_frames",
-            "snapshot_checked": bool(r.snapshots),
+            "snapshot_checked": len(r.snapshots) == r.frames,
             "correlation": self._correlation,
             "precision": r.precision,
         }
 
 
-def checked_runs(data):
+def checked_runs(data, *, allow_partial_elapsed=False):
     request = dict(data)
     expected = request.pop("input_sha256", None)
-    runs, source = _checked_runs(request)
+    runs, source = _checked_runs(request, allow_partial_elapsed=allow_partial_elapsed)
     joint_runs = [run for run in runs if run.result.joint_blocks is not None]
     if joint_runs:
         if len(joint_runs) != len(runs):
@@ -566,9 +614,10 @@ def checked_runs(data):
         source["joint_blocks"] = [
             dict(
                 seed=run.result.seed,
-                coordinates_verified=bool(run.result.snapshots),
+                coordinates_verified=len(run.result.snapshots) == run.result.frames,
                 elapsed_blocks_share_samples=run.elapsed_blocks_share_samples,
                 residence=run._joint_residence,
+                elapsed=run._elapsed_evidence,
                 moments=run.result.joint_blocks["blocks"],
             )
             for run in joint_runs
@@ -614,14 +663,14 @@ def _replica_observation(values, supplied, mean_key, sem_key, independent, error
     }
 
 
-def _checked_runs(data):
+def _checked_runs(data, *, allow_partial_elapsed=False):
     """Keep the common topology and independent trajectory origins separate."""
     if (
         not isinstance(data, dict)
         or not isinstance(data.get("result"), dict)
         or "replicas" not in data["result"]
     ):
-        md = Analysis.model_validate(data).checked()
+        md = Analysis.model_validate(data).checked(allow_partial_elapsed=allow_partial_elapsed)
         return [md], md.provenance()
     common = dict(data)
     result = common.pop("result")
@@ -674,7 +723,9 @@ def _checked_runs(data):
             if len(files) != 1 or (i == 0 and common["topology"] != files[0]):
                 raise ValueError("AIMD_requires_one_embedded_topology_per_replica")
             context = dict(common, topology=files[0])
-        md = Analysis(**context, paths=files, result=r).checked()
+        md = Analysis(**context, paths=files, result=r).checked(
+            allow_partial_elapsed=allow_partial_elapsed
+        )
         for path in md.paths:
             try:
                 canonical = Path(path).resolve()
@@ -703,7 +754,7 @@ def _checked_runs(data):
     ):
         raise ValueError("inconsistent_replica_identity_or_paths")
     ensemble = {}
-    elapsed_count = sum(run.elapsed_blocks is not None for run in checked)
+    elapsed_count = sum(run._elapsed_evidence is not None for run in checked)
     joint_elapsed = result.get("joint_elapsed")
     if joint_elapsed is not None and elapsed_count != len(checked):
         raise ValueError("incomplete_elapsed_replica_statistics")
@@ -740,7 +791,7 @@ def _checked_runs(data):
                 "inconsistent_elapsed_replica_statistics",
             )
     elapsed_ensemble = {}
-    if joint_elapsed is not None:
+    if joint_elapsed is not None and all(run.elapsed_blocks is not None for run in checked):
         carbon, nitrogen, product, occupancy = np.asarray(
             [run.elapsed_blocks.mean(0) for run in checked]
         ).transpose(1, 0, 2)
@@ -771,7 +822,7 @@ def _checked_runs(data):
 
 
 def snapshot_input(data, md):
-    if not md.result.snapshots or data.get("center") not in [
+    if len(md.result.snapshots) != md.result.frames or data.get("center") not in [
         md.particle_ids[i] for i in md.surface
     ]:
         raise ValueError("surface_center_and_complete_extract_required")
