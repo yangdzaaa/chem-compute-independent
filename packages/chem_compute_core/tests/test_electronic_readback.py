@@ -280,6 +280,84 @@ def test_nonuniform_cross_fermi():
         )
 
 
+def test_partial_collinear_projection_and_soc_through_mcp(tmp_path):
+    from xml.etree import ElementTree as ET
+
+    import numpy as np
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+    from scipy.integrate import quad
+
+    args = joined_inputs(tmp_path)
+    args["dataset"].pop("study")
+    args["dataset"].update(
+        components=["occupied"],
+        dos_windows=[{"reference": "fermi", "window_ev": [-0.63, 0.42]}],
+        spectra={"limit": 100},
+    )
+    args["dos_batch"].update(window_ev=[-0.63, 0.42], near_fermi_ev=0.25)
+    samples = args["dos_batch"]["samples"]
+    absolute_x = [-0.4, 0.37, 0.88, 1.6]
+    y = [1.1, 3.2, 1.4, 2.3]
+    for sample in samples[:2]:
+        path = tmp_path / sample["path"]
+        root = ET.parse(path).getroot()
+        params = root.find(".//parameters")
+        params.find("i[@name='ISPIN']").text = "2"
+        if sample["id"] == "2":
+            params.find("i[@name='LSORBIT']").text = "T"
+        root.find(".//dos/i[@name='efermi']").text = "0.6"
+        total = root.find(".//dos/total/array/set")
+        partial = root.findall(".//dos/partial/array/set/set")
+        for site in partial:
+            site[0].clear()
+            site[0].set("comment", "spin 1")
+            for energy, density in zip(absolute_x, y, strict=True):
+                ET.SubElement(site[0], "r").text = f"{energy} {density}"
+        del total[:]
+        for spin in (1, 2):
+            table = ET.SubElement(total, "set", {"comment": f"spin {spin}"})
+            for energy, density in zip(absolute_x, y, strict=True):
+                ET.SubElement(table, "r").text = f"{energy} {density} 0"
+        path.write_bytes(ET.tostring(root))
+        sample["source_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+
+    server = start_mcp_server("compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path)})
+    try:
+        initialize_mcp(server)
+        assert "electronic-post" in call_mcp_tool(server, "chem_compute_list_servers", {"compact": True}, 2)["servers"]
+        schemas = call_mcp_tool(server, "chem_compute_list_tools", {
+            "server": "electronic-post", "tool": "sumo_band_dos_render", "detail": "full",
+        }, 3)
+        assert schemas["tools"][0]["inputSchema"]["properties"]["dataset"]
+        call = call_mcp_tool(server, "chem_compute_call_tool", {
+            "server": "electronic-post", "tool": "sumo_band_dos_render", "arguments": args,
+        }, 4)
+        assert call["handler_executed"], call.get("error")
+        report = call["result"]
+    finally:
+        server.kill()
+        server.wait()
+    x = np.asarray(absolute_x) - 0.6
+    a, b, c = [
+        quad(lambda t, k=k: t**k * np.interp(t, x, y), -0.63, 0.42, points=x)[0]
+        for k in range(3)
+    ]
+    rows = {r["spin"]: r for r in report["rows"] if r["id"] == "1" and r["site"] == "metal"}
+    assert tuple(rows["up"][name] for name in ("states", "center_ev", "width_ev")) == pytest.approx(
+        (a, b / a, (c / a - (b / a) ** 2) ** 0.5)
+    )
+    assert rows["up"]["near_fermi_states"] == pytest.approx(
+        quad(lambda t: np.interp(t, x, y), -0.25, 0.25, points=x)[0]
+    )
+    assert rows["down"]["projection_error"] == "orbital_or_spin_missing"
+    assert rows["sum"]["projection_error"] == "incomplete_spin_projection"
+    assert report["errors"][0]["reason"] == "noncollinear_not_supported"
+    matrix = report["feature_matrix"]
+    col = matrix["columns"].index(dict(site="metal", orbital="s", spin="down", metric="states", unit="states"))
+    assert matrix["values"][0][col] is None
+    assert matrix["missing_reasons"][0][col] == "orbital_or_spin_missing"
+
+
 @pytest.mark.parametrize("stream", [True, False])
 def test_duplicate_spins(tmp_path, stream):
     args = joined_inputs(tmp_path)

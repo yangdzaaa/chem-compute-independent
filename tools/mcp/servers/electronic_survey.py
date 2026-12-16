@@ -9,7 +9,7 @@ from chem_compute_vasp.electronic_descriptors import moments
 def grid_names(spec):
     parts = spec["density_parts"]
     names = ["CHGCAR", *(p["file"] for p in parts)]
-    if len(set(names)) != len(names) or any(
+    if len({name.removesuffix(".gz") for name in names}) != len(names) or any(
         "/" in n or "\\" in n or n.startswith(".") or n.upper().startswith("POTCAR") for n in names
     ):
         raise ValueError("invalid_fragment_names")
@@ -214,7 +214,7 @@ def survey_windows(root, config, batch, base, sources, audit, files):
                         zero = None
                     else:
                         zero = platform["vacuum_ev"]
-                if not row["spin"]:
+                if row.get("projection_error") or not row["spin"]:
                     reason = row["missing"][0]
                 if not all(map(math.isfinite, window)) or window[0] >= window[1]:
                     reason = "invalid_window"
@@ -244,7 +244,7 @@ def survey_windows(root, config, batch, base, sources, audit, files):
                 row.pop("density_states_per_ev", None)
         if not batch.get("curves"):
             src.pop("energy_ev", None)
-        if any(r["spin"] is None for r in by_id[key]):
+        if any(r.get("projection_error") or r["spin"] is None for r in by_id[key]):
             issues.append("check_site_indices_and_recover_xml_with_pdos")
         if issues:
             recovery[key] = dict(issues=issues, missing_files=missing)

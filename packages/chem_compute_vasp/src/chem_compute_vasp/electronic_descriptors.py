@@ -8,7 +8,6 @@ from pathlib import Path
 from threading import local
 from typing import Any
 
-from chem_compute_vasp import dos
 from chem_compute_vasp.electronic_compatibility import compare_methods, method_evidence
 from chem_compute_vasp.electronic_sources import check_sources
 
@@ -132,15 +131,12 @@ def projected(run, selection, spin):
 def sample_rows(root, sample, options, *, verified=None):
     import numpy as np
 
+    from chem_compute_vasp.electronic_bands import read_site_dos
+
     path, stamp = verified or verified_file(root, sample)
     if path.suffix.lower() != ".xml":
         raise ValueError("vasprun_xml_required")
-    if options.get("survey"):
-        from chem_compute_vasp.electronic_bands import read_site_dos
-
-        run = read_site_dos(path, sample, options["selections"])
-    else:
-        run = dos._load_vasprun(path)
+    run = read_site_dos(path, sample, options["selections"])
     unchanged([(path, stamp)])
     params = run.parameters
     if params.get("LSORBIT") or params.get("LNONCOLLINEAR"):
@@ -168,7 +164,8 @@ def sample_rows(root, sample, options, *, verified=None):
         "electronic_converged": getattr(run, "converged_electronic", None),
         "ionic_converged": getattr(run, "converged_ionic", None),
         "output_parameters": {
-            key: params.get(key) for key in ("NSW", "ICHARG", "LAECHG", "LVHAR", "LVTOT", "LELF")
+            key: params.get(key)
+            for key in ("NSW", "ICHARG", "LAECHG", "LVHAR", "LVTOT", "LELF", "LDIPOL", "IDIPOL", "DIPOL")
         },
         **method_evidence(run),
         "symbols": run.atomic_symbols,
@@ -191,30 +188,42 @@ def sample_rows(root, sample, options, *, verified=None):
                 if not mapped:
                     raise ValueError("site_map_missing")
                 selection = {**selection, "atoms": mapped}
-            curves = {}
-            for spin in spins:
-                ids, y = projected(run, selection, spin)
-                if y.shape != x.shape or not np.isfinite(y).all():
-                    raise ValueError("invalid_density")
-                if len(spins) == 2:
-                    curves["up" if int(spin) == 1 else "down"] = y
-                else:
-                    curves["unpolarized"] = y
-            if len(spins) == 2:
-                curves["sum"] = curves["up"] + curves["down"]
         except ValueError as exc:
+            spin_errors = {None: str(exc)}
+            curves = {}
+        else:
+            curves = {}
+            spin_errors = {}
+            for spin in spins:
+                name = ("up" if int(spin) == 1 else "down") if len(spins) == 2 else "unpolarized"
+                try:
+                    ids, y = projected(run, selection, spin)
+                    if y.shape != x.shape or not np.isfinite(y).all():
+                        raise ValueError("invalid_density")
+                except ValueError as exc:
+                    spin_errors[name] = str(exc)
+                else:
+                    curves[name] = y
+            if not curves:
+                spin_errors = {None: next(iter(spin_errors.values()))}
+            elif len(spins) == 2:
+                if spin_errors:
+                    spin_errors["sum"] = "incomplete_spin_projection"
+                else:
+                    curves["sum"] = curves["up"] + curves["down"]
+        for name, error in spin_errors.items():
             rows.append(
                 {
                     **base,
-                    "spin": None,
-                    "missing": [str(exc)],
+                    "spin": name,
+                    "projection_error": error,
+                    "missing": [error],
                     "states": None,
                     "center_ev": None,
                     "width_ev": None,
                     "near_fermi_states": None,
                 }
             )
-            continue
         for name, y in curves.items():
             area, center, width = moments(x, y, options["window_ev"])
             near = moments(x, y, [-radius, radius])[0]
@@ -422,16 +431,16 @@ def feature_matrix(samples, rows, selections, sources, errors, combined):
     for src in sources:
         key = src["id"]
         channel[key] = src["spin_channels"][-1]
-        resolved[key] = [
-            {
+        resolved[key] = list({
+            (r["site"], r["orbital"]): {
                 "site": r["site"],
                 "orbital": r["orbital"],
                 "atoms": r["atoms"],
                 "species": r["species"],
             }
             for r in rows
-            if r["id"] == key and r["spin"] == channel[key]
-        ]
+            if r["id"] == key and r["spin"] and not r.get("projection_error")
+        }.values())
     if combined:
         spins = ["combined"]
         for r in rows:
@@ -447,6 +456,8 @@ def feature_matrix(samples, rows, selections, sources, errors, combined):
         row = lookup.get((key, a, b, c))
         if row is None:
             return lookup[key, a, b, None]["missing"][0]
+        if row.get("projection_error"):
+            return row["projection_error"]
         if row[d] is not None:
             return None
         return "near_fermi_outside_grid" if d == "near_fermi_states" else row["missing"][0]
@@ -613,7 +624,7 @@ def dos_batch(root: Path, options: dict, *, reuse=None, cache=None) -> dict[str,
                     )
 
                 info, records = json.loads(
-                    cache.get(["dos.v4", sample, recipe], compute) if cache else compute()
+                    cache.get(["dos.v6", sample, recipe], compute) if cache else compute()
                 )
                 unchanged([verified])
                 if reuse is not None and cache_activity.dos_hit:

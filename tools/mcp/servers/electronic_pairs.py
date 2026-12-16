@@ -7,6 +7,9 @@ import json
 import math
 from urllib.parse import quote
 
+PAIR_DUPLICATE_REL_TOL = 1e-10
+PAIR_DUPLICATE_ABS_TOL = 1e-8
+
 
 def cell_geometry(ads, clean, allow_rotation):
     import numpy as np
@@ -220,11 +223,6 @@ def one(
         original = data["rows"][0].get(name)
         clean_reason = clean_missing.get(name) or old["issues"].get(kind)
         ads_reason = ads_missing.get(name) or audit["issues"].get(kind)
-        if kind == "locpot":
-            if original is not None and clean_reason == "nonflat_vacuum_window":
-                clean_reason = None
-            if value is not None and ads_reason == "nonflat_vacuum_window":
-                ads_reason = None
         reason = ads_reason or clean_reason
         feature_reference = {}
         if kind in {"dos", "occupied"}:
@@ -279,11 +277,15 @@ def one(
             ]
             endpoints = [ids[a - 1], ids[b - 1]]
             actual = [current["indices"], current["translation"]]
-            if actual not in ([endpoints, image], [endpoints[::-1], [-value for value in image]]):
+            reverse = actual == [endpoints[::-1], [-value for value in image]]
+            if actual != [endpoints, image] and not reverse:
                 reason = "bond_identity_mismatch"
-            elif prev["orbital_pairs"] != current["orbital_pairs"]:
+            orbitals = current["orbital_pairs"]
+            if reverse and actual != [endpoints, image]:
+                orbitals = sorted("-".join(pair.split("-")[::-1]) for pair in orbitals)
+            if not reason and prev["orbital_pairs"] != orbitals:
                 reason = "bond_orbital_basis_mismatch"
-            elif rotated and prev["orbital_pairs"]:
+            elif not reason and rotated and prev["orbital_pairs"]:
                 reason = "bond_orbital_frame_rotated"
             feature_reference = {
                 "reference": "lobster_fermi",
@@ -659,6 +661,7 @@ def training_handoff(paired, analysis, options, config, batch):
     if len(labels["labels"]) < 2:
         blockers.append("paired_labels_unavailable")
     rows = []
+    observations = {obs["sample_id"]: obs for obs in analysis["observations"] if not obs["reason"]}
     conventions = {}
     contexts = set()
     for label in labels["labels"]:
@@ -666,6 +669,14 @@ def training_handoff(paired, analysis, options, config, batch):
         pair = records.get(key)
         if not pair or pair["adsorbed_sha256"] != label["source_sha256"]:
             blockers.append(f"{key}:pair_source_unavailable")
+            continue
+        observation = observations[key]
+        if (
+            pair["clean_sha256"].lower() != observation["clean"]["source_sha256"].lower()
+            or pair["material_id"] != label["material_id"]
+            or pair["parent_id"] != label["parent_id"]
+        ):
+            blockers.append(f"{key}:pair_label_identity_mismatch")
             continue
         if pair["clean_structure_status"] != "matched":
             blockers.append(f"{key}:clean_structure_evidence_required")
@@ -723,6 +734,18 @@ def training_handoff(paired, analysis, options, config, batch):
         blockers.append("mixed_pair_facet_adsorbate_or_site")
     materials = {row["material_id"] for row in rows}
     leave_material = options.get("leave_out_by") == "material_id"
+    group_key = "material_id" if leave_material else "parent_id"
+    for i, row in enumerate(rows):
+        for other in rows[:i]:
+            if row[group_key] == other[group_key]:
+                continue
+            if all(
+                math.isclose(a, b, rel_tol=PAIR_DUPLICATE_REL_TOL, abs_tol=PAIR_DUPLICATE_ABS_TOL)
+                for a, b in zip(row["values"], other["values"], strict=True)
+            ):
+                blockers.append(
+                    f'{other["sample_id"]}:{row["sample_id"]}:cross_group_near_duplicate_features'
+                )
     if leave_material and (len(materials) < 3 or len(materials) != options["folds"]):
         blockers.append("leave_material_out_requires_at_least_three_matching_folds")
     if len({tuple(row["values"]) for row in rows}) < 2 or len(materials) < options["folds"]:
@@ -739,6 +762,7 @@ def training_handoff(paired, analysis, options, config, batch):
         "near_fermi_ev": batch["near_fermi_ev"],
         "matrix_spin": batch.get("matrix_spin"),
         "moment_threshold_mu_b": config.get("moment_threshold_mu_b", 0.001),
+        "paired_duplicate_tolerance": {"absolute": PAIR_DUPLICATE_ABS_TOL, "relative": PAIR_DUPLICATE_REL_TOL},
     }
     target = labels["target"]
     return {

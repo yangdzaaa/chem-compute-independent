@@ -235,6 +235,9 @@ def test_static_receipts_source_mismatch_and_recovery(tmp_path):
 
 def test_static_dataset_to_feature_explanation_mcp(tmp_path):
     import copy
+    import gzip
+    import hashlib
+    import json
 
     from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
 
@@ -355,6 +358,51 @@ def test_static_dataset_to_feature_explanation_mcp(tmp_path):
     assert rejected["dataset"]["rows"][0] == warm["dataset"]["rows"][0]
     density.write_bytes(original)
     assert pipeline()["dataset"] == warm["dataset"]
+
+    refs = args["dataset"]["files"]["2"]["static_evidence"]["receipts"]
+    gz_path = density.with_suffix(".gz")
+    compressed = gzip.compress(original, mtime=0)
+    gz_path.write_bytes(compressed)
+    density.unlink()
+    refs[gz_path.name] = refs.pop(density.name)
+
+    def update_receipt(name, **updates):
+        ref = refs[name]
+        receipt_path = tmp_path / ref["path"]
+        receipt = json.loads(receipt_path.read_bytes())
+        receipt.update(updates)
+        receipt_path.write_text(json.dumps(receipt))
+        ref["source_sha256"] = hashlib.sha256(receipt_path.read_bytes()).hexdigest()
+
+    def bind_grid():
+        digest = hashlib.sha256(gz_path.read_bytes()).hexdigest()
+        update_receipt(gz_path.name, uri=gz_path.as_uri(), byte_size=gz_path.stat().st_size, sha256=digest)
+        return digest
+
+    digest = bind_grid()
+    stale_partition = pipeline()["dataset"]["sources"]["2"]
+    assert stale_partition["static_evidence"]["grids"]["CHGCAR"]["integral_e"] == 9
+    assert stale_partition["issues"]["bader"] == "partition_input_digest_mismatch:ACF.dat"
+    for name in ("ACF.dat", "DDEC6_even_tempered_net_atomic_charges.xyz"):
+        receipt = json.loads((tmp_path / refs[name]["path"]).read_bytes())
+        inputs = receipt["metadata"]["input_sha256"]
+        inputs.pop(density.name)
+        inputs[gz_path.name] = digest
+        update_receipt(name, metadata=receipt["metadata"])
+    compacted = pipeline()["dataset"]
+    source = compacted["sources"]["2"]
+    assert source["hashes"][gz_path.name] == digest
+    assert source["static_evidence"]["grids"]["CHGCAR"]["file"] == gz_path.name
+    assert source["bader_residual_e"] == 0 and source["ddec_residual_e"] == 0
+    assert compacted["csv"] == warm["dataset"]["csv"]
+    gz_path.write_bytes(compressed[:-4])
+    bind_grid()
+    broken = pipeline()["dataset"]
+    assert broken["sources"]["2"]["issues"]["static_evidence"] == "compressed_grid_corrupt_or_truncated"
+    assert broken["rows"][0] == compacted["rows"][0]
+    gz_path.write_bytes(compressed)
+    bind_grid()
+    assert pipeline()["dataset"] == compacted
 
 
 def optical_inputs(root):

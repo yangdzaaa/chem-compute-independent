@@ -197,7 +197,7 @@ def test_alignment():
         kpoints_fractional=[[0, 0, 0]],
     )
     platforms = {
-        side: dict(surface_checked=True, vacuum_ev=vac, fermi_ev=-1)
+        side: dict(surface_checked=True, plateau_flat=True, vacuum_ev=vac, fermi_ev=-1)
         for side, vac in zip(["lower", "upper"], [3, 4], strict=True)
     }
     aligned = d.aligned_bands(bands, platforms)
@@ -205,6 +205,8 @@ def test_alignment():
         "lower": {"up": [[-6, -1]]},
         "upper": {"up": [[-7, -2]]},
     }
+    platforms["lower"]["plateau_flat"] = False
+    assert d.aligned_bands(bands, platforms)["relative_to_vacuum_ev"] == {"upper": {"up": [[-7, -2]]}}
     bands["fermi_ev"] = 1
     with pytest.raises(ValueError, match="fermi_mismatch"):
         d.aligned_bands(bands, platforms)
@@ -230,8 +232,15 @@ def test_surface(tmp_path):
     assert values["work_function.lower"] == 4
     assert meta["upper"]["normal"] == [0, 0, 1]
     config["surface"]["origin_c"] = 0
-    with pytest.raises(ValueError, match="surface"):
-        d.slab(path, src, config)
+    values, meta = d.slab(path, src, config)
+    assert values["work_function.upper"] is None
+    assert meta["upper"]["reason"] == "surface_windows_overlap_or_too_close"
+    assert values["work_function.lower"] == 5
+    src["output_parameters"] = dict(LDIPOL=True, IDIPOL=1, DIPOL=[0.0, 0.0, 0.75])
+    config["surface"]["origin_c"] = 0.25
+    values, meta = d.slab(path, src, config)
+    assert values["work_function.lower"] is None
+    assert meta["lower"]["reason"] == "slab_dipole_axis_unverified"
     path.write_text(header + "1 1 1 1 1 1 1 1\n")
     values, details = d.site_grid(path, src, {"a": [1]}, "chgdiff", 0.01)
     assert details["integral_e"] == 1 and values["a.chgdiff"] is None

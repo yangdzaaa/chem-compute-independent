@@ -238,7 +238,7 @@ def dataset_schema():
             "receipts": {
                 "type": "object",
                 "additionalProperties": source_schema(),
-                "description": "Local artifact receipts by basename, including vasprun.xml. VASP outputs share its run_ref. Derived metadata carries parent_xml_sha256. Bader/DDEC receipts also carry input_sha256 keyed by density basename.",
+                "description": "Local artifact receipts by actual basename (including .gz), with vasprun.xml as the XML receipt key. Raw VASP outputs share the XML run_ref. Derived metadata carries parent_xml_sha256. Bader/DDEC receipts also carry input_sha256 keyed by the actual density basename.",
             },
             "charge_reference": {"type": "string", "enum": ["valence", "paw_all_electron"]},
             "electron_tolerance_e": {"type": "number", "exclusiveMinimum": 0},
