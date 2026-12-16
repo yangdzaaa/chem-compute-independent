@@ -71,7 +71,7 @@ Multiwfn 先用 `operation="capabilities"` 核对后端。小样例使用 `opera
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"spectra_batch","parameters":{"sources":[{"engine":"orca","path":"run.out","method":"B3LYP","basis":"def2-SVP","kind":"uv_vis","fwhm":0.1,"expected_roots":[1,2]}]}}}
 ```
 
-确定振动或磁谱的线数时，可用 `expected_stick_count` 复核实际返回的线数。需要同时复核 IRC 和极小值的方法时，在 `irc_endpoints` 加 `parameters.electronic_model`，显式给出 `method`、`basis` 和 `environment`。检查每个 `IRC STEP` 至下一点或收敛标志间的坐标。缺向或缺帧时按 `recovery` 定位角色，使用该角色的输入或输出恢复。两向都满足方可比较端点。
+确定振动或磁谱的线数时，可用 `expected_stick_count` 复核实际返回的线数。需要同时复核 IRC 和极小值的方法时，在 `irc_endpoints` 加 `parameters.electronic_model`，显式给出 `method`、`basis` 和 `environment`。逐点核对 `IRC STEP n` 或 `IRC POINT n` 到下一点或收敛标志之间的坐标，并确认首个点之前有起始几何。缺向或缺帧时按 `recovery` 定位角色，使用该角色的输入或输出恢复。两向都满足方可比较端点。
 
 ```json mcp=visualization_molecular_analysis case=poll
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"output_summaries","parameters":{"detail":"compact","sources":[{"engine":"orca","path":"poll.out","level":"FINAL","include_evidence":true}]}}}
@@ -81,7 +81,7 @@ Multiwfn 先用 `operation="capabilities"` 核对后端。小样例使用 `opera
 
 用 `export_data` 导出完整摘要到 XLSX，可在 Geometry 和 Vibrations 页按 `output` 行号回查坐标、频率与 IR 强度。振动行号相对于所选段，频率和末帧分别取各自最后可读的记录。Multiwfn 自动产物目录在缓存重建时保留已有版本。若原生日志内容改变，新的路径包含内容摘要，按返回的路径和 SHA-256 回查。
 
-用 `io.read_bytes` 和 `io.final_review_bytes` 区分总源读取与审查重读。`io.inline_review_bytes` 统计随源读取一并审查的字节，包含随后被重启替换的旧段。正常结束后出现新能量而无作业边界时，确认是否拼接了另一份输出再重查。混合引擎分页、失败重试和变化行导出沿用[分子轮询示例](../chem-gaussian-real-compute-runbook/SKILL.md#末段失败与逐步复核)。
+用 `io.read_bytes` 和 `io.final_review_bytes` 区分总源读取与审查重读。`io.inline_review_bytes` 统计随源读取一并审查的字节，包含随后被重启替换的旧段。正常结束后出现新的 IRC 点或能量、且无作业边界时，确认是否拼接了另一份输出再重查。收到 `compressed_log_requires_plain_text` 时，给该行改填同一日志的解压文本，单独重跑。混合引擎分页、失败重试和变化行导出沿用[分子轮询示例](../chem-gaussian-real-compute-runbook/SKILL.md#末段失败与逐步复核)。
 
 `evidence.thermochemistry` 保留当段打印的 K、atm 及 Eh。温度、压力、焓或 Gibbs 自由能缺项时检查 `partial`。出现多套热化学块或同一字段有冲突时检查 `ambiguous_printed_thermochemistry`。扫描只在进度中显示已收敛点，整段 FINAL 仍需独立能量的证据。
 

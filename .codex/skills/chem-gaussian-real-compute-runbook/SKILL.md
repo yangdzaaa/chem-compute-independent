@@ -214,6 +214,8 @@ Report the requested operation and useful result, applicable technical checks, a
 
 同一 Gaussian 段若依次打印两组相反方向的点号、各自起点与完成标志，可给两方向填写相同段号。返回的 `path_direction` 标明所用方向。缺完成标志或第二方向缺起点时，回查原输出，必要时准备独立方向的运行。
 
+Gaussian 也会在每个已计算点之后打印 `Point Number: n` 和 `Path Number: 1/2`。仅有这类进度行时，每向需要第 0 点起始几何、至少两个连续完整步，以及同向的 `Calculation of FORWARD/REVERSE path complete`。同一个示例可读取两向均在同一段的输出，令两向 `path` 和零基 `segment_index` 相同，保留各自的 `atom_map`。若达到第 100 点时日志打印 `Point Number100 in FORWARD path direction`，可继续识别该点。若末向缺完成标志，按 `recovery` 复查源段或准备独立方向重跑。[进度格式](https://theochem.cc/software/gaussian/irc/output/) · [Gaussian 09 公开输出](https://github.com/cclib/cclib-data/blob/master/Gaussian/Gaussian09/ansaBPFP2_acetylene_ircf_LQA.out)
+
 QST3 依次提供反应物、产物和 TS 猜测。后两个结构各给一个零基 `atom_maps`，让三段遵循反应物原子顺序。若路由同时指定 TS、另一种 QST 或检查点几何，修正路由后重跑本地输入准备。下例只生成输入。
 
 ```json mcp=gaussian_render_qst3 case=mapped_cartesian
@@ -262,7 +264,9 @@ Multiwfn 的 `analysis_reused=true` 表示复核了输入、附属文件、已�
 
 `evidence.thermochemistry` 显示该段最后打印的温度、压力及热化学值，缺项时为 `partial` 或 `unavailable`。只读观察量，生成标准态自由能或速率前另走驻点证据和热化学流程。完整 Gaussian 扫描表按点号回读坐标、打印能量、Hartree 偏置及加回偏置后的能量。完整回包可导出 Scan points 页。对优化扫描，`progress.last_confirmed_scan_point` 需要完整表和每点收敛记录。坐标名称和数值沿用输出，单位由对应内坐标定义决定。
 
-同尺寸改写后可用 `io.mode` 确认重新核验。若已缓存前一版，`io.changed_window` 给出检测到变化的 1 MiB 块范围，起点含、终点不含。追加或截断改变长度的尾块无法按同长度比较。必要时以 `refresh=true` 冷读复核。设置 `reaction_free_energies` 的 `spin_tolerance` 时，高级别单点与双向 IRC 默认继承此阈值。需要覆盖时，在对应的 `single_point_model` 或 `irc` 明确给出阈值。
+同尺寸改写或改写后追加时，可用 `io.mode` 确认重新核验。已缓存的前缀块首次出现摘要差异时，从源文件起点重建证据。只有完整前缀吻合才会复用。 `io.changed_window` 给出检测到变化的 1 MiB 块范围，起点含、终点不含。追加或截断改变长度的尾块无法按同长度比较。必要时以 `refresh=true` 冷读复核。若返回 `compressed_log_requires_plain_text`，先在项目测试路径保留一份解压后的文本，再使用该文件回查。
+
+设置 `reaction_free_energies` 的 `spin_tolerance` 时，高级别单点与双向 IRC 默认继承此阈值。需要覆盖时，在对应的 `single_point_model` 或 `irc` 明确给出阈值。
 
 在 `reaction_free_energies` 用同温度的构象 Gibbs 能和简并度计算配分权重。`h_hartree` 是这些权重下的集合焓，`s_j_mol_k` 由同一标准态的 H 与 G 得出。焓证据不足时，集合 H、S 和反应 ΔH 留空，检查 `enthalpy_status` 与构象的 `enthalpy_reason`。绝对 pKa 或还原电位缺少对应质子或电子化学势时结果留空。提供 `proton_sigma_ev` 或 `electron_sigma_ev` 后，可在循环批次中与独立物种误差合成。
 

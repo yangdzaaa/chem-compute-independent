@@ -244,6 +244,42 @@ def test_same_size_early_rewrite_cold_parity_without_a_second_prefix_read(poll):
     assert current["progress"]["energy_trend_hartree"] == [-2.0]
 
 
+def test_growth_with_early_rewrite_stops_at_first_divergent_block(poll, monkeypatch):
+    from chem_compute_ops import molecular_polling
+
+    block_size = 1024
+    monkeypatch.setattr(molecular_polling, "REVISION_BLOCK_BYTES", block_size)
+    path, run, _ = poll
+    path.write_bytes(b"SCF Done: E(RHF) = -2.0\n" + b" comment\n" * 800)
+    assert run()["progress"]["energy_trend_hartree"] == [-2.0]
+    with path.open("r+b") as output:
+        output.seek(len(b"SCF Done: E(RHF) = -"))
+        output.write(b"9")
+        output.seek(0, 2)
+        output.write(b"Normal termination of Gaussian\n")
+    replay = run(source={"read_budget_bytes": path.stat().st_size + block_size})
+    assert replay["io"]["mode"] == "prefix_changed"
+    assert replay["io"]["read_bytes"] == path.stat().st_size + block_size
+    assert replay["io"]["changed_window"] == {"start_byte": 0, "end_byte_exclusive": block_size}
+    assert replay["energy_hartree"] == -9.0
+    cold = run(refresh=True)
+    for field in ("sha256", "reviewed_segment", "progress"):
+        assert replay[field] == cold[field]
+
+
+def test_gzip_requires_a_plain_text_source_for_polling(poll):
+    from gzip import compress
+
+    path, run, _ = poll
+    text = b"SCF Done: E(RHF) = -1.0\nNormal termination of Gaussian\n"
+    path.write_bytes(compress(text))
+    blocked = run()
+    assert blocked["status"] == "blocked"
+    assert blocked["reason"] == "compressed_log_requires_plain_text"
+    path.write_bytes(text)
+    assert run()["energy_hartree"] == -1
+
+
 def test_revision_window_bounds_a_mid_file_edit(poll, monkeypatch):
     from chem_compute_ops import molecular_polling
 
@@ -518,3 +554,29 @@ def test_running_step_delta_and_restart(poll):
     with path.open("a") as f:
         f.write("Normal termination of Gaussian\nSCF Done: E(RHF) = -2\n")
     assert run()["status"] == "blocked"
+
+
+@pytest.mark.parametrize(("engine", "prefix", "point", "continuation", "termination", "key"), [
+    ("gaussian", "SCF Done: E(RHF) = -2\n", "Point Number: 100\n", "Path Number: 2\n",
+     "Normal termination of Gaussian\n", "irc_reverse_point"),
+    ("orca", "FINAL SINGLE POINT ENERGY -2\n", "IRC POINT #10", "0\n",
+     "****ORCA TERMINATED NORMALLY****\n", "irc_point"),
+])
+def test_irc_progress_across_reads_and_ambiguous_restart(
+    poll, engine, prefix, point, continuation, termination, key,
+):
+    path, run, _ = poll
+    path.write_text(prefix + point)
+    assert key not in run(engine)["progress"]
+    with path.open("a") as output:
+        output.write(continuation + termination)
+    latest = run(engine)
+    assert latest["progress"][key] == 100
+    assert latest["progress"] == run(engine, refresh=True)["progress"]
+    with path.open("a") as output:
+        output.write(point + continuation)
+    stale = run(engine)
+    assert stale["status"] == "blocked"
+    assert stale["reason"] == "ambiguous_restart_after_termination"
+    path.write_text(prefix + termination)
+    assert run(engine)["energy_hartree"] == -2

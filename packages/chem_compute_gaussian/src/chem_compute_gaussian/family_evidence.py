@@ -7,6 +7,35 @@ import re
 from typing import Any
 
 NUMBER = r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[DEde][+-]?\d+)?"
+IRC_STEP = re.compile(
+    r"(?im)^[ \t]*Point Number[ \t]*(\d+)[ \t]+in[ \t]+(FORWARD|REVERSE)\b"
+)
+_IRC_POINT_LABEL = r"^[ \t]*Point Number[ \t]*:[ \t]*(\d+)"
+_IRC_PATH_LABEL = r"Path Number[ \t]*:[ \t]*([12])\b"
+IRC_POINT = re.compile(_IRC_POINT_LABEL, re.I | re.M)
+IRC_PATH = re.compile(_IRC_PATH_LABEL, re.I)
+IRC_PROGRESS_PAIR = re.compile(
+    _IRC_POINT_LABEL + r"(?:[ \t]+|[ \t]*\r?\n[ \t]*)" + _IRC_PATH_LABEL + r"[ \t\r]*$",
+    re.I | re.M,
+)
+IRC_COMPLETION = re.compile(
+    r"(?im)^[ \t]*(?:Reaction path calculation complete|"
+    r"Calculation of[ \t]+(?:the[ \t]+)?(FORWARD|REVERSE)[ \t]+path complete)\b"
+)
+IRC_DIRECTIONS = {"1": "forward", "2": "reverse"}
+
+
+def irc_progress_line(line: str, previous_point: int | None):
+    """Return a point and its direction, or a point awaiting its path line."""
+    if point := IRC_POINT.match(line):
+        rest = line[point.end():].strip()
+        if path := IRC_PATH.fullmatch(rest):
+            return int(point[1]), IRC_DIRECTIONS[path[1]]
+        if not rest:
+            return int(point[1]), None
+    elif previous_point is not None and (path := IRC_PATH.fullmatch(line.strip())):
+        return previous_point, IRC_DIRECTIONS[path[1]]
+    return None
 
 
 def finite_numbers(text: str) -> list[float]:
@@ -25,7 +54,7 @@ def _extract_chunk_evidence(text: str) -> dict[str, Any]:
     tensor_components = re.findall(rf"\b(?:XX|YX|ZX|XY|YY|ZY|XZ|YZ|ZZ)\s*=\s*({NUMBER})", text)
     multiplicity = re.findall(r"Multiplicity\s*=\s*(\d+)", text, re.I)
     return {
-        "irc_completion_count": len(re.findall(r"reaction path calculation complete", lower)),
+        "irc_completion_count": len(IRC_COMPLETION.findall(text)),
         "excited_state_count": len(excited),
         "invalid_excited_state_count": sum(
             not math.isfinite(float(e.replace("D", "E").replace("d", "e")))
@@ -101,6 +130,9 @@ class FamilyEvidenceScanner:
         self._extrapolated = None
         self._irc_points: dict[str, set[int]] = {"forward": set(), "reverse": set()}
         self._irc_pending: set[str] = set()
+        self._irc_progress_point: int | None = None
+        self._irc_progress_points: dict[str, set[int]] = {}
+        self._irc_explicit_step = False
         self._cp_energy: float | None = None
         self._bsse: float | None = None
         self._fragment_sum: float | None = None
@@ -114,13 +146,11 @@ class FamilyEvidenceScanner:
         part = _extract_chunk_evidence(text)
         for line in text.splitlines():
             lower = line.lower()
-            if "point number" in lower:
-                match = re.search(r"point number\s+(\d+)\s+in\s+(forward|reverse)\b", lower)
-                if match:
-                    self._irc_points[match[2]].add(int(match[1]))
-                    self._irc_pending.add(match[2])
-            if "reaction path calculation complete" in lower:
-                self._irc_pending.clear()
+            if (
+                self._irc_progress_point is not None or "point number" in lower
+                or "path complete" in lower or "path calculation complete" in lower
+            ):
+                self._irc_line(line)
             if "oniom:" in lower:
                 point = re.search(r"oniom:\s*gridpoint\s+(\d+)", lower)
                 if point:
@@ -171,6 +201,33 @@ class FamilyEvidenceScanner:
                         self._tensor_invalid = True
                     self._tensor.add(name)
         merge_family_evidence(self.evidence, part)
+
+    def _irc_line(self, line: str) -> None:
+        previous_point = self._irc_progress_point
+        self._irc_progress_point = None
+        if step := IRC_STEP.match(line):
+            direction = step[2].lower()
+            self._irc_points[direction].add(int(step[1]))
+            self._irc_pending.add(direction)
+            self._irc_explicit_step = True
+        elif progress := irc_progress_line(line, previous_point):
+            point, direction = progress
+            if direction is None:
+                self._irc_progress_point = point
+            else:
+                points = self._irc_progress_points.setdefault(direction, set())
+                if point:
+                    points.add(point)
+        elif complete := IRC_COMPLETION.match(line):
+            if complete[1]:
+                direction = complete[1].lower()
+                if not self._irc_explicit_step and self._irc_progress_points.keys() == {direction}:
+                    self._irc_points[direction].update(self._irc_progress_points[direction])
+                self._irc_pending.discard(direction)
+            else:
+                self._irc_pending.clear()
+            self._irc_progress_points.clear()
+            self._irc_explicit_step = False
 
     def _scan_line(self, line: str) -> None:
         if "on scan point" in line and (
@@ -331,10 +388,15 @@ class FamilyEvidenceScanner:
                 result["oniom_layers_complete"] = (
                     abs(result["oniom_residual_hartree"]) <= result["oniom_tolerance_hartree"]
                 )
+        pending = set(self._irc_pending)
+        if not self._irc_explicit_step:
+            pending.update(self._irc_progress_points)
         for direction, points in self._irc_points.items():
+            if not self._irc_explicit_step:
+                points = points | self._irc_progress_points.get(direction, set())
             result[f"irc_{direction}_points"] = len(points)
             result[f"irc_{direction}_point_numbers"] = sorted(points)
-        result["irc_unfinished_directions"] = sorted(self._irc_pending)
+        result["irc_unfinished_directions"] = sorted(pending)
         result["counterpoise_corrected_energy_hartree"] = self._cp_energy
         result["bsse_energy_hartree"] = self._bsse
         if self._cp_energy is not None and self._fragment_sum is not None:

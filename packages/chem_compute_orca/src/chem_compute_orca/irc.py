@@ -6,7 +6,7 @@ import re
 from ase.data import atomic_numbers
 from chem_compute_core.molecular_irc import printed_path_frames
 
-from .results import NUMBER, printed_vibrations, without_credits
+from .results import IRC_POINT, NUMBER, printed_vibrations, without_credits
 
 
 def _printed_masses(segment, numbers):
@@ -43,8 +43,15 @@ def _printed_masses(segment, numbers):
 
 def endpoint_record(segment, role):
     segment = without_credits(segment)
-    if not re.search(r"\*+\s*ORCA TERMINATED NORMALLY\s*\*+", segment) or re.search(
+    termination = re.search(r"(?im)^[ \t]*\*+[ \t]*ORCA TERMINATED NORMALLY[ \t]*\*+", segment)
+    if termination is None or re.search(
         r"error termination|NOT CONVERGED|QMMM|QM/MM", segment, re.I
+    ):
+        raise ValueError(role + "_orca_termination_or_layer_invalid")
+    if role in ("forward", "reverse") and re.search(
+        r"(?im)^[ \t*-]*(?:IRC\b|ORCA TERMINATED NORMALLY|FINAL SINGLE POINT ENERGY|"
+        r"CARTESIAN COORDINATES \(ANGSTROEM\))",
+        segment[termination.end():],
     ):
         raise ValueError(role + "_orca_termination_or_layer_invalid")
     state = []
@@ -111,7 +118,7 @@ def endpoint_record(segment, role):
             segment,
         ):
             raise ValueError(role + "_unconstrained_irc_required")
-        steps = list(re.finditer(r"(?im)^[ *-]*IRC STEP\s+(\d+)", segment))
+        steps = list(IRC_POINT.finditer(segment))
         completions = list(re.finditer(r"(?im)^[ *-]*IRC (?:HAS )?CONVERGED\b", segment))
         points = [int(m[1]) for m in steps]
         if (

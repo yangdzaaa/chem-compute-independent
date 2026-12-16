@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import pytest
+from chem_compute_gaussian.family_evidence import FamilyEvidenceScanner
 from chem_compute_gaussian.toolkit import gate_gaussian_result, parse_gaussian_file
 
 END = "\nSCF Done: E(UHF) = -1.2\nNormal termination of Gaussian\n"
@@ -48,6 +49,52 @@ def test_irc_distinct_points_and_completion_after_last_requested_direction():
     assert gate_gaussian_result("irc", {"log_text": partial, "irc_directions": ["forward"]})[
         "blockers"
     ] == ["irc_endpoint_identity_requires_irc_endpoints"]
+
+
+def test_irc_path_number_format_tracks_forward_and_reverse_completion(tmp_path):
+    log = (
+        "Point Number: 0  Path Number: 1\n"
+        "Point Number: 1\nPath Number: 1\nPoint Number: 2\nPath Number: 1\n"
+        "Calculation of FORWARD path complete.\n"
+        "Point Number: 0  Path Number: 2\n"
+        "Point Number: 1  Path Number: 2\nPoint Number: 2  Path Number: 2\n"
+        "Calculation of REVERSE path complete.\n"
+    )
+    path = tmp_path / "irc.log"
+    path.write_text(log + END)
+    parsed = parse_gaussian_file({"path": str(path), "use_cclib": False})[
+        "parsed"
+    ]
+    evidence = parsed["family_evidence"]
+    assert evidence["irc_forward_point_numbers"] == [1, 2]
+    assert evidence["irc_reverse_point_numbers"] == [1, 2]
+    assert evidence["irc_unfinished_directions"] == []
+    assert gate_gaussian_result("irc", {"parsed": parsed})["status"] == "BLOCK"
+    chunked = FamilyEvidenceScanner()
+    for i in range(0, len(log), 7):
+        chunked.consume(log[i : i + 7])
+    assert chunked.result() == evidence
+    log = log.removesuffix("Calculation of REVERSE path complete.\n")
+    path.write_text(log + END)
+    evidence = parse_gaussian_file({"path": str(path), "use_cclib": False})["parsed"][
+        "family_evidence"
+    ]
+    assert evidence["irc_unfinished_directions"] == ["reverse"]
+
+
+def test_irc_fixed_width_step_overflow_counts_three_digits():
+    # Gaussian 09 leaves no padding between the label and point 100.
+    scanner = FamilyEvidenceScanner()
+    scanner.consume(
+        "Point Number 99 in FORWARD path direction.\n"
+        "Point Number: 99        Path Number: 1\n"
+        "Point Number100 in FORWARD path direction.\n"
+        "Point Number: 100       Path Number: 1\n"
+        "Point Number101 in FORWARD path direction.\n",
+    )
+    evidence = scanner.result()
+    assert evidence["irc_forward_point_numbers"] == [99, 100, 101]
+    assert evidence["irc_unfinished_directions"] == ["forward"]
 
 
 def test_repeated_oniom_gridpoint_does_not_supply_missing_layers():

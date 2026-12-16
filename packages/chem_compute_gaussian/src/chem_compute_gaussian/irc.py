@@ -1,11 +1,67 @@
 """Read one Gaussian path direction or a minimum in one output segment."""
 
 import re
-from itertools import groupby, pairwise
+from bisect import bisect_left
+from itertools import pairwise
 
 from chem_compute_core.molecular_irc import printed_path_frames
 
-from .family_evidence import NUMBER, extract_family_evidence, finite_numbers
+from .family_evidence import (
+    IRC_COMPLETION,
+    IRC_DIRECTIONS,
+    IRC_POINT,
+    IRC_PROGRESS_PAIR,
+    IRC_STEP,
+    NUMBER,
+    extract_family_evidence,
+    finite_numbers,
+)
+
+_RESULT_AFTER_END = re.compile(
+    r"(?im)^[ \t]*(?:Normal termination of Gaussian|SCF Done:|(?:Standard|Input) orientation:)",
+)
+
+
+def _printed_directions(segment, role):
+    """Split at each completion and preserve whether point labels open or close frames."""
+    directions = {}
+    start = 0
+    blocker = role + "_incomplete_or_mixed_path"
+    for end in IRC_COMPLETION.finditer(segment):
+        steps = list(IRC_STEP.finditer(segment, start, end.start()))
+        named_direction = end[1].lower() if end[1] else None
+        if steps:
+            step_directions = {step[2].lower() for step in steps}
+            if len(step_directions) != 1:
+                raise ValueError(blocker)
+            direction = step_directions.pop()
+            if named_direction is not None and direction != named_direction:
+                raise ValueError(blocker)
+            points = [int(step[1]) for step in steps]
+            closes_point = False
+        else:
+            steps = list(IRC_PROGRESS_PAIR.finditer(segment, start, end.start()))
+            if (
+                not named_direction
+                or {IRC_DIRECTIONS[step[2]] for step in steps} != {named_direction}
+                or len(steps) != len(IRC_POINT.findall(segment, start, end.start()))
+            ):
+                raise ValueError(blocker)
+            direction = named_direction
+            points = [int(step[1]) for step in steps]
+            closes_point = True
+        if (
+            direction in directions
+            or len(points) < (3 if closes_point else 2)
+            or (closes_point and points[0] != 0)
+            or any(b != a + 1 for a, b in pairwise(points))
+        ):
+            raise ValueError(blocker)
+        directions[direction] = (start, end.start(), steps, points, closes_point)
+        start = end.end()
+    if role not in directions or IRC_STEP.search(segment, start) or IRC_POINT.search(segment, start):
+        raise ValueError(blocker)
+    return directions
 
 
 def _printed_masses(segment, numbers):
@@ -45,9 +101,15 @@ def _printed_masses(segment, numbers):
     return None
 
 
-def endpoint_record(segment, role):
-    if not re.search(r"(?m)^\s*Normal termination of Gaussian", segment) or re.search(
+def endpoint_record(segment, role, *, family_evidence=None):
+    termination = re.search(r"(?im)^[ \t]*Normal termination of Gaussian\b[^\r\n]*", segment)
+    if termination is None or re.search(
         r"Error termination|Optimization stopped|Convergence failure", segment, re.I
+    ):
+        raise ValueError(role + "_gaussian_termination_invalid")
+    if role in ("forward", "reverse") and any(
+        pattern.search(segment, termination.end())
+        for pattern in (IRC_STEP, IRC_POINT, IRC_COMPLETION, _RESULT_AFTER_END)
     ):
         raise ValueError(role + "_gaussian_termination_invalid")
     states = set(re.findall(r"Charge\s*=\s*(-?\d+)\s+Multiplicity\s*=\s*(\d+)", segment))
@@ -80,7 +142,7 @@ def endpoint_record(segment, role):
         record["isotope_masses_amu"] = masses
     if role == "observation":
         return record
-    evidence = extract_family_evidence(segment)
+    evidence = family_evidence if family_evidence is not None else extract_family_evidence(segment)
     route = " ".join(re.findall(r"(?m)^[ \t]*#.*$", segment))
     if role in ("optimization", "frequency"):
         if (
@@ -115,36 +177,25 @@ def endpoint_record(segment, role):
     if role in ("forward", "reverse"):
         if re.search(r"\bModRedundant\b|\bReadFreeze\b", route, re.I):
             raise ValueError(role + "_unconstrained_irc_required")
-        marks = list(re.finditer(r"(?i)Point Number\s+(\d+)\s+in\s+(FORWARD|REVERSE)", segment))
-        completions = list(re.finditer(r"reaction path calculation complete", segment, re.I))
-        groups = [(direction, list(group)) for direction, group in groupby(marks, lambda m: m[2].lower())]
-        directions = [direction for direction, _ in groups]
-        if (
-            role not in directions
-            or len(directions) != len(set(directions))
-            or evidence["irc_unfinished_directions"]
-            or len(completions) != len(groups)
-        ):
-            raise ValueError(role + "_incomplete_or_mixed_path")
-        start = 0
-        for (direction, group), end in zip(groups, completions, strict=True):
-            points = [int(mark[1]) for mark in group]
-            if (
-                len(points) < 2 or start > group[0].start() or end.start() < group[-1].end()
-                or any(b != a + 1 for a, b in pairwise(points))
-            ):
-                raise ValueError(role + "_incomplete_or_mixed_path")
-            if direction == role:
-                selected = [(frame, header.start()) for frame, header in zip(frames, headers, strict=True)
-                            if start <= header.start() < end.start()]
-                record["frames"] = printed_path_frames(
-                    [frame for frame, _ in selected], [offset for _, offset in selected],
-                    [mark.end() for mark in group], end.start(), role,
-                )
-                record["points"] = points
-                if len(groups) == 2:
-                    record["path_direction"] = direction
-            start = end.end()
+        directions = _printed_directions(segment, role)
+        start, end, steps, points, closes_point = directions[role]
+        selected = [(frame, header.start()) for frame, header in zip(frames, headers, strict=True)
+                    if start <= header.start() < end]
+        path_frames = [frame for frame, _ in selected]
+        offsets = [offset for _, offset in selected]
+        if closes_point:
+            bounds = [bisect_left(offsets, step.start()) for step in steps]
+            if bounds[0] == 0 or any(a == b for a, b in pairwise(bounds)):
+                raise ValueError(role + "_point_geometry_missing")
+            record["frames"] = [path_frames[bound - 1] for bound in bounds]
+            record["points"] = points[1:]
+        else:
+            record["frames"] = printed_path_frames(
+                path_frames, offsets, [step.end() for step in steps], end, role,
+            )
+            record["points"] = points
+        if len(directions) == 2:
+            record["path_direction"] = role
     else:
         opt = 0 if role == "frequency" else segment.rfind("Optimization completed.")
         if role != "frequency" and (

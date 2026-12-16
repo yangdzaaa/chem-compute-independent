@@ -3,7 +3,14 @@
 import re
 
 from .electronic_summary import ElectronicSummary
-from .family_evidence import NUMBER, FamilyEvidenceScanner, finite_numbers
+from .family_evidence import (
+    IRC_COMPLETION,
+    IRC_STEP,
+    NUMBER,
+    FamilyEvidenceScanner,
+    finite_numbers,
+    irc_progress_line,
+)
 from .geometry_convergence import GaussianGeometryScanner
 from .log_segments import GaussianLogBoundary
 from .toolkit import frequency_values
@@ -38,6 +45,7 @@ def advance(state, raw):
             scan = FamilyEvidenceScanner()
             electronic = ElectronicSummary()
             p = state["progress"] = {"termination": "pending"}
+            state.pop("irc_progress_point", None)
             state["start"] = offset
             state.setdefault("starts", [0]).append(offset)
         offset += len(data)
@@ -62,10 +70,22 @@ def advance(state, raw):
             values = frequency_values(line)
             p["frequency_count"] = p.get("frequency_count", 0) + len(values)
             p["imaginary_count"] = p.get("imaginary_count", 0) + sum(v < 0 for v in values)
-        if "point number" in lower and (
-            m := re.search(r"point number\s+(\d+)\s+in\s+(forward|reverse)", lower)
-        ):
-            p["irc_" + m[2] + "_point"] = int(m[1])
+        if "point number" in lower or "irc_progress_point" in state:
+            previous_point = state.pop("irc_progress_point", None)
+            if step := IRC_STEP.match(line):
+                p["irc_" + step[2].lower() + "_point"] = int(step[1])
+            elif progress := irc_progress_line(line, previous_point):
+                point, direction = progress
+                if direction is None:
+                    state["irc_progress_point"] = point
+                else:
+                    # The older explicit step label may already record the same or a later step.
+                    key = "irc_" + direction + "_point"
+                    p[key] = max(p.get(key, 0), point)
+            if p["termination"] == "normal" and "point number" in lower:
+                p.update(termination="error", reason="ambiguous_restart_after_termination")
+        elif p["termination"] == "normal" and "path" in lower and IRC_COMPLETION.match(line):
+            p.update(termination="error", reason="ambiguous_restart_after_termination")
         if lower.startswith("error termination") or "convergence failure" in lower:
             p.update(termination="error", reason=line.strip()[:180])
         elif lower.startswith("normal termination of gaussian") and p["termination"] != "error":

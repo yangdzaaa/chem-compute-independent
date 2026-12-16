@@ -529,6 +529,8 @@ OPTIMIZATION HAS NOT CONVERGED
 
 
 def test_mixed_output_pages_retry_and_export_through_source_stdio(tmp_path):
+    from gzip import compress
+
     from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
     from jsonschema import validate
     from openpyxl import load_workbook
@@ -542,6 +544,7 @@ def test_mixed_output_pages_retry_and_export_through_source_stdio(tmp_path):
     p["sources"].append(p["sources"][0].copy())
     (project / "poll.log").write_text("SCF Done: E(RHF) = -2\nNormal termination of Gaussian\n")
     (project / "poll.out").write_text("FINAL SINGLE POINT ENERGY -3\n****ORCA TERMINATED NORMALLY****\n")
+    (project / "broken.log").write_bytes(compress(b"SCF Done: E(RHF) = -4\nNormal termination of Gaussian\n"))
     env = dict(CHEM_COMPUTE_PROJECT_ROOT=str(project), CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path / "evidence"))
     prior = {}
     for phase in (0, 1):
@@ -564,6 +567,7 @@ def test_mixed_output_pages_retry_and_export_through_source_stdio(tmp_path):
                 last = call(5)
                 assert last["page"]["next"] is None
                 assert [row["status"] for row in last["rows"]] == ["blocked", "available"]
+                assert last["rows"][0]["reason"] == "compressed_log_requires_plain_text"
                 assert last["rows"][1]["io"]["read_bytes"] == 0
                 rows = first["rows"] + last["rows"]
                 prior = {row["row_id"]: row["row_revision"] for row in rows}
@@ -606,6 +610,7 @@ def test_mixed_output_pages_retry_and_export_through_source_stdio(tmp_path):
 @pytest.mark.parametrize("engine", ["gaussian", "orca"])
 def test_irc_identity_skill_through_source_stdio(tmp_path, engine):
     import hashlib
+    import re
 
     from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
     from jsonschema import validate
@@ -697,6 +702,56 @@ def test_irc_identity_skill_through_source_stdio(tmp_path, engine):
             assert run(13)["status"] == "blocked"
             combined.write_text(first_path + prior.decode())
             assert run(14) == selected
+
+            def progress_path(legacy, direction, path_number):
+                mark = rf"Point Number \d+ in {direction} path direction\.\n"
+                sections = re.split(mark, legacy.split("Reaction path calculation complete.")[0])
+                progress = "".join(
+                    section + f"Point Number: {i}  Path Number: {path_number}\n"
+                    for i, section in enumerate(sections)
+                )
+                return progress + f"Calculation of {direction} path complete.\n"
+
+            forward_progress = progress_path(first_path, "FORWARD", 1)
+            reverse_progress = progress_path(
+                prior.decode().removeprefix("Charge = 0 Multiplicity = 2\n"), "REVERSE", 2,
+            )
+            ending = "SCF Done:" + prior.decode().split("SCF Done:", 1)[1]
+            numbered = forward_progress + reverse_progress + ending
+            combined.write_text(numbered)
+            selected = run(15)
+            assert selected["status"] == "matched", selected
+            assert selected["assignment"] == accepted["assignment"]
+            for role in ("forward", "reverse"):
+                record = selected["records"][role]
+                assert record["path_direction"] == role
+                assert record["points"] == [1, 2]
+                assert record["frame_count"] == 3
+                for field in ("first_angstrom", "last_angstrom"):
+                    assert record[field] == accepted["records"][role][field]
+            combined.write_text(numbered.replace("Calculation of REVERSE path complete.\n", ""))
+            assert run(16)["blockers"] == ["forward_incomplete_or_mixed_path"]
+            _, reverse_without_origin = reverse_progress.split("Point Number: 0", 1)
+            combined.write_text(forward_progress + "Point Number: 0" + reverse_without_origin + ending)
+            assert run(17)["blockers"] == ["reverse_point_geometry_missing"]
+            combined.write_text(numbered)
+            assert run(18) == selected
+            late_completion = "Calculation of REVERSE path complete.\n"
+            combined.write_text(numbered.replace(late_completion, "") + late_completion)
+            assert run(19)["blockers"] == ["forward_gaussian_termination_invalid"]
+            combined.write_text(numbered)
+            assert run(20) == selected
+        else:
+            path.write_bytes(prior.replace(b"IRC STEP ", b"IRC POINT "))
+            changed = run(12)
+            assert changed["status"] == "matched", changed
+            assert changed["assignment"] == accepted["assignment"]
+            assert changed["records"]["reverse"]["points"] == [1, 2]
+            late_completion = b"IRC HAS CONVERGED\n"
+            path.write_bytes(prior.replace(late_completion, b"") + late_completion)
+            assert run(13)["blockers"] == ["reverse_orca_termination_or_layer_invalid"]
+            path.write_bytes(prior)
+            assert run(14) == accepted
     finally:
         process.terminate()
         process.wait(timeout=10)
