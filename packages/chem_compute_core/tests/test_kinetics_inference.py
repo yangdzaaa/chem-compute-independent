@@ -1540,9 +1540,9 @@ def test_sample_replay_selectivity_and_extrapolation_through_source_mcp(problem,
             assert guarded["conditions"]["high"]["sample_count"] > 0
             compact = deepcopy(strict)
             compact["document"]["output"]["detail"] = "summary"
-            summary = call_mcp_tool(
-                process, tool, {"task": dict(task, handoff=compact)}, 8
-            )["required_followups"][0]["sample_replay"]
+            summary = call_mcp_tool(process, tool, {"task": dict(task, handoff=compact)}, 8)[
+                "required_followups"
+            ][0]["sample_replay"]
             assert "samples" not in summary["conditions"]["withheld"]
             assert summary["conditions"]["withheld"]["status"] == (
                 "withheld_outside_or_unassessed_training_support"
