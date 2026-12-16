@@ -241,6 +241,25 @@ def _integrate_density(bins, area, widths, split, times, elapsed):
         elapsed["first_time"] = float(times[0])
 
 
+def _integrate_joint(bins, area, widths, split, times, state):
+    """Integrate simultaneous C/N moments with one carried observation at each join."""
+    layers = len(widths)
+    populations = []
+    for group in (bins[:, :split], bins[:, split:]):
+        rows, cols = np.where((group >= 0) & (group < layers))
+        index = rows * layers + group[rows, cols]
+        populations.append(np.bincount(index, minlength=len(times) * layers).reshape(-1, layers))
+    carbon, nitrogen = populations
+    product = carbon * nitrogen / (area[:, None] * widths) ** 2
+    occupied = (carbon > 0) & (nitrogen > 0)
+    values = np.stack((product, occupied), axis=1)
+    integral = np.einsum("f,fdb->db", np.diff(times), values[:-1])
+    if state:
+        integral += np.asarray(state["integral"])
+        integral += (times[0] - state["last_time"]) * np.asarray(state["last"])
+    state.update(integral=integral.tolist(), last_time=float(times[-1]), last=values[-1].tolist())
+
+
 def density(paths, topology, atoms, discard, stride, seed, state, options, project):
     """Resume over closed segments. Welford moments require storage only per bin."""
     import hashlib
@@ -269,10 +288,14 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         "rdf_edges_nm",
         "sampling_tick_ps",
         "max_interval_ps",
+        "joint_blocks",
     }:
         raise ValueError("density detail accepts selections and sampling only")
     tick = options.get("sampling_tick_ps")
     max_interval = options.get("max_interval_ps")
+    joint = options.get("joint_blocks", False)
+    if joint and tick is None:
+        raise ValueError("streamed joint exposure requires sampling_tick_ps and max_interval_ps")
     if (tick is not None or max_interval is not None) and (
         not tick
         or not max_interval
@@ -289,6 +312,8 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     edges = options["edges_nm"]
     if width < 1 or len(edges) < 2:
         raise ValueError("invalid block or grid")
+    if joint:
+        chunk = min(chunk, max(1, 250_000 // (len(edges) - 1)))
     config = hashlib.sha256(
         json.dumps([_identity(topology), discard, stride, seed, options], sort_keys=True).encode()
     ).hexdigest()
@@ -344,6 +369,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     cursor = {}
     stats = dict(state.get("observables", {}))
     elapsed = dict(state.get("elapsed", {}))
+    joint_state = dict(state.get("joint", {}))
     if tick and not elapsed:
         elapsed = dict(
             integral=np.zeros(shape).tolist(), first_time=None, last_time=None, last_density=None
@@ -410,7 +436,10 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         bins = np.searchsorted(e, mobile, side="right") - 1
         bins[mobile == e[-1]] = len(e) - 2
         if tick:
-            _integrate_density(bins, area, np.diff(e) * 0.602214076, len(c), t[take], elapsed)
+            widths = np.diff(e) * 0.602214076
+            _integrate_density(bins, area, widths, len(c), t[take], elapsed)
+            if joint:
+                _integrate_joint(bins, area, widths, len(c), t[take], joint_state)
         offset = 0
         while offset < len(area):
             stop = min(len(area), offset + width - selected % width)
@@ -451,6 +480,8 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     )
     if tick:
         summary["elapsed"] = elapsed
+    if joint:
+        summary["joint"] = joint_state
     summary["state_sha256"] = hashlib.sha256(
         json.dumps(summary, sort_keys=True).encode()
     ).hexdigest()
@@ -485,6 +516,24 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
             result[key]["time_mean_mol_L"] = (
                 (np.asarray(elapsed["integral"][i]) / duration).tolist() if duration else None
             )
+        if joint:
+            result["joint_elapsed"] = dict(
+                observed_duration_ps=duration,
+                weighting="left-held observations over the observed span",
+                CN_mean_product_mol_L2=None,
+                joint_occupied_time_fraction=None,
+                CN_covariance_mol_L2=None,
+            )
+            if duration:
+                product, occupied = np.asarray(joint_state["integral"]) / duration
+                carbon, nitrogen = (
+                    np.asarray(result[key]["time_mean_mol_L"]) for key in ("C", "N")
+                )
+                result["joint_elapsed"].update(
+                    CN_mean_product_mol_L2=product.tolist(),
+                    joint_occupied_time_fraction=occupied.tolist(),
+                    CN_covariance_mol_L2=(product - carbon * nitrogen).tolist(),
+                )
     if growing:
         result["pending_bytes"] = cursor["pending_bytes"]
     report(stats, options, result)
