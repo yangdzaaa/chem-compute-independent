@@ -5,11 +5,105 @@ import json
 from collections import defaultdict
 from math import isfinite
 
-from chem_compute_ml.dft_validation import compare_frame, screening
+from chem_compute_ml.dft_validation import compare_frame, reference_energy_convention, screening
 
 
 def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
+def _scan_receipts(item, start, geo, mask, atoms, conflicts):
+    import numpy as np
+
+    from chem_compute_ml.adsorption_scan import scan_positions
+
+    names, fingerprints = set(), set()
+    for receipt in item["scored_scans"]:
+        if receipt.get("status") != "ok":
+            yield dict(status="pending" if receipt.get("status") == "partial" else "failed",
+                       reason="scan_receipt_incomplete")
+            continue
+        scan = receipt["height_scan"]
+        weight = scan["weight_ref"]
+        fingerprint = scan["weights_sha256"]
+        if (
+            scan.get("status") != "evaluated"
+            or scan["origin_sha256"] != start
+            or scan["recipe_sha256"] != digest([item["adsorption"], item["height_scan"]])
+            or not isinstance(weight, str) or not weight
+            or not isinstance(fingerprint, str) or len(fingerprint) != 64
+            or any(c not in "0123456789abcdef" for c in fingerprint)
+            or weight in names
+            or fingerprint in fingerprints
+        ):
+            raise ValueError("scored_scan_source_mismatch")
+        names.add(weight)
+        fingerprints.add(fingerprint)
+        records = {row["candidate_id"]: row for row in receipt["records"]}
+        points = scan["points"] + scan["perturbations"]
+        if (
+            len(records) != len(receipt["records"])
+            or len(points) != len(records)
+            or {point["candidate_id"] for point in points} != records.keys()
+        ):
+            raise ValueError("scored_scan_candidate_set_mismatch")
+        offsets = [point["offset_A"] for point in scan["points"]]
+        specification = item["height_scan"]
+        requested = specification["offsets_A"]
+        perturbations = [
+            {key: point[key] for key in ("z_A", "lateral_A", "angle_deg") if key in point}
+            for point in scan["perturbations"]
+        ]
+        initial_perturbations = specification.get("perturbations", [])
+        if (
+            not set(requested) <= set(offsets)
+            or min(offsets) != min(requested)
+            or max(offsets) != max(requested)
+            or perturbations[:len(initial_perturbations)] != initial_perturbations
+            or (
+                not specification.get("adaptive")
+                and (offsets != requested or perturbations != initial_perturbations)
+            )
+        ):
+            raise ValueError("scored_scan_grid_mismatch")
+        expected_positions = scan_positions(
+            atoms, item["adsorption"],
+            {**specification, "offsets_A": offsets, "perturbations": perturbations, "surface_steps": 0},
+        )
+        extrema = {scan["points"][row["index"]]["candidate_id"]: row for row in scan["local_minima"]}
+        for point, expected in zip(points, expected_positions, strict=True):
+            key = point["candidate_id"]
+            row = records[key]
+            geometry = row["geometry"]
+            energy = row["energy_ev"]
+            if (
+                row["weight_ref"] != weight or row["weights_sha256"] != fingerprint
+                or digest(geometry) != row["geometry_sha256"]
+                or row["active_mask"] != mask
+                or any(geometry[k] != geo[k] for k in ("species", "cell_angstrom", "pbc"))
+                or not np.allclose(geometry["positions_angstrom"], expected, rtol=0, atol=1e-8)
+                or type(energy) not in (int, float) or not isfinite(energy)
+                or ("energy_eV" in point and point["energy_eV"] != energy)
+            ):
+                raise ValueError("scored_scan_frame_binding_mismatch")
+            minimum = extrema.get(key)
+            retain = key in scan["retain_alternatives"] or bool(
+                minimum and minimum.get("candidate_for_review")
+            )
+            if conflicts(geometry["positions_angstrom"]):
+                yield dict(status="incompatible", reason="constraint_conflict",
+                           candidate_id=key, weight_ref=weight)
+                continue
+            frame = dict(geometry=geometry, active_mask=mask)
+            yield dict(
+                **frame, structure_sha256=digest(frame), status="proposal", candidate_id=key,
+                weight_ref=weight, weights_sha256=fingerprint,
+                screening=dict(
+                    energy_ev=energy, point=point, minimum=minimum,
+                    retain_for_review=retain, geometry_sha256=row["geometry_sha256"],
+                    evidence_scope="model_observation",
+                ),
+            )
 
 
 def plan_branches(plan):
@@ -93,7 +187,12 @@ def plan_branches(plan):
             )
         )
         try:
-            positions = scan_positions(atoms, item["adsorption"], item["height_scan"])
+            if "scored_scans" in item:
+                evidence = list(_scan_receipts(item, start, geo, mask, atoms, conflicts))
+                structures.extend(dict(base, arm="B", index=i, **row) for i, row in enumerate(evidence))
+                positions = []
+            else:
+                positions = scan_positions(atoms, item["adsorption"], item["height_scan"])
             for i, pos in enumerate(positions):
                 frame = dict(geometry=dict(geo, positions_angstrom=pos), active_mask=mask)
                 if conflicts(pos):
@@ -143,13 +242,44 @@ def plan_branches(plan):
                 out.update(status="incompatible", reason="constraint_conflict")
                 continue
             frame = dict(geometry=end, active_mask=mask)
+            health = r.get("trajectory") or {}
+            summary = r.get("adsorption_summary") or {}
+            trajectory_summary = summary.get("trajectory", {})
+            identity = health.get("identity", trajectory_summary.get("identity", "unknown"))
+            label_retained = health.get(
+                "retain_original_label", trajectory_summary.get("retain_original_label")
+            )
+            initial_metrics = health.get("initial", summary.get("initial", {}))
+            final_metrics = health.get("final", summary.get("final", {}))
+            initial_denticity = initial_metrics.get("denticity")
+            final_denticity = final_metrics.get("denticity")
+            review = health.get("review", trajectory_summary.get("review")) or {}
+            changes = review.get("changes", trajectory_summary.get("changes")) or []
+            contact_loss = "contact_loss_check_desorption" in changes
+            denticity_changed = (
+                initial_denticity is not None and final_denticity is not None
+                and initial_denticity != final_denticity
+            )
             out.update(
                 frame,
                 status="proposal",
                 structure_sha256=digest(frame),
                 identity="dissociated"
                 if r.get("dissociated")
-                else r.get("trajectory", {}).get("identity", "unknown"),
+                else identity,
+                endpoint_evidence=dict(
+                    events=health.get("events"),
+                    review=review,
+                    original_label_retained=label_retained,
+                    retain_as_alternative=bool(
+                        r.get("dissociated") or label_retained is not True or contact_loss
+                        or denticity_changed or "anchor_switch" in changes
+                    ),
+                    contact_loss_observed=contact_loss if changes or health.get("events") is not None else None,
+                    denticity_initial=initial_denticity,
+                    denticity_final=final_denticity,
+                    weights_sha256=r.get("weights_sha256"),
+                ),
             )
     paired = dict(origins=origins, holdout_metals=held, runs=[])
     from collections import Counter
@@ -693,6 +823,8 @@ def paired_export(args, comparisons, aligned):
     import re
 
     plan = args["pair_plan"]
+    energy_options = {field: plan[field] for field in ("energy_kind", "energy_reference") if field in plan}
+    expected_energy = reference_energy_convention([energy_options])
     arms = plan["arms"]
     held = plan["holdout_metals"]
     expected = plan.get("expected_design_sha256", {})
@@ -729,6 +861,10 @@ def paired_export(args, comparisons, aligned):
         if check.get("status") != "compared" and not pending_mode:
             continue
         settings = check.get("settings_hash")
+        available_references = [r["dft"] for r in indexed[group] if r.get("dft") is not None]
+        actual_energy = reference_energy_convention(available_references)
+        if energy_options and available_references and actual_energy != expected_energy:
+            raise ValueError("paired_energy_convention_mismatch")
         if pending_mode:
             settings = plan.get("dft_settings_hash")
             if not isinstance(settings, str) or not settings.strip():
@@ -781,6 +917,7 @@ def paired_export(args, comparisons, aligned):
                     composition=sorted(rows[0]["ml"]["geometry"]["species"]),
                     model_version=model,
                     dft_settings_hash=settings,
+                **energy_options,
                     **{k: plan[k] for k in ("sampling", "draw") if k in plan},
             )
             if arm in expected.get(group, {}):
@@ -799,6 +936,21 @@ def paired_export(args, comparisons, aligned):
                 weight_ref=model,
                 parent_count=len({r["parent_id"] for r in rows}),
             )
+            parents = defaultdict(list)
+            for row in rows:
+                parents[row["metal"], row["facet"], row["adsorbate"], row["parent_id"]].append(row)
+            audit["parent_support"] = [
+                dict(
+                    metal=metal,
+                    facet=facet,
+                    adsorbate=adsorbate,
+                    parent_id=parent,
+                    candidates=len(observations),
+                    retained=sum(r["candidate_id"] in kept for r in observations),
+                    labelled=sum(type((r.get("dft") or {}).get("valid")) is bool for r in observations),
+                )
+                for (metal, facet, adsorbate, parent), observations in sorted(parents.items())
+            ]
             screens.append(audit)
             for row in rows:
                 origin = {

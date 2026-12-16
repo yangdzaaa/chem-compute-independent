@@ -232,6 +232,56 @@ def test_all_arms(call):
     assert rows[1]["geometry"]["positions_angstrom"][1][2] == 1.9
 
 
+def test_scored_scan_handoff_preserves_extrema_and_rejects_geometry_drift(call):
+    request = plan()
+    origin = request["abc_plan"]["origins"][0]
+    proposed = call(request)["abc"]["structures"][1:4]
+    records = [
+        dict(
+            candidate_id=f"frame-{i}", geometry=row["geometry"], active_mask=row["active_mask"],
+            geometry_sha256=digest(row["geometry"]), energy_ev=abs(i - 1),
+            weight_ref="w", weights_sha256="a" * 64,
+        )
+        for i, row in enumerate(proposed)
+    ]
+    scan = dict(
+        status="evaluated", origin_sha256=digest(origin["initial"]),
+        recipe_sha256=digest([origin["adsorption"], origin["height_scan"]]),
+        weight_ref="w", weights_sha256="a" * 64, perturbations=[],
+        local_minima=[dict(index=1, candidate_for_review=True, well_depth_eV=None)],
+        retain_alternatives=["frame-0"],
+        points=[
+            dict(candidate_id=r["candidate_id"], energy_eV=r["energy_ev"], offset_A=z)
+            for r, z in zip(records, origin["height_scan"]["offsets_A"], strict=True)
+        ],
+    )
+    origin["scored_scans"] = [dict(status="ok", height_scan=scan, records=records)]
+    structures = call(request)["abc"]["structures"]
+    assert [r["screening"]["retain_for_review"] for r in structures[1:4]] == [True, True, False]
+    assert structures[2]["screening"]["minimum"]["candidate_for_review"]
+    assert structures[-1]["endpoint_evidence"]["retain_as_alternative"]
+    records[0]["geometry"]["positions_angstrom"][1][2] += 0.2
+    records[0]["geometry_sha256"] = digest(records[0]["geometry"])
+    assert call(request)["abc"]["structures"][1]["reason"] == "scored_scan_frame_binding_mismatch"
+
+
+def test_endpoint_keeps_intact_graph_after_contact_loss(call):
+    request = plan()
+    row = request["abc_plan"]["origins"][0]["relaxed"][0]
+    row["dissociated"] = False
+    row["trajectory"].update(
+        identity="graph_preserved", retain_original_label=True,
+        initial={"denticity": 2}, final={"denticity": 0},
+        events=[{"changes": ["contact_loss_check_desorption"]}],
+        review={"changes": ["contact_loss_check_desorption"]},
+    )
+    endpoint = call(request)["abc"]["structures"][-1]
+    evidence = endpoint["endpoint_evidence"]
+    assert evidence["original_label_retained"]
+    assert evidence["contact_loss_observed"] and evidence["retain_as_alternative"]
+    assert (evidence["denticity_initial"], evidence["denticity_final"]) == (2, 0)
+
+
 def test_attempt_history(call):
     req = plan()
     start = call(req)["abc"]["paired"]["origins"][0]["initial_hash"]
@@ -414,6 +464,8 @@ def test_rigid_group(call):
     result = call(args)["aligned"]
     f = result["frames"][0]
     assert f["rigid"]["raw"]["torque_error_ev"] > 0
+    assert f["rigid"]["raw"]["ml"]["normal_ev_per_angstrom"] == -1
+    assert f["rigid"]["raw"]["dft"]["normal_ev_per_angstrom"] == 1
     assert f["groups"]["surface_local"]["active"]["net_normal_sign_correct"] is None
     assert f["height_review"] == "retain_alternatives"
 
@@ -450,6 +502,34 @@ def test_paired_export(call):
     assert len(matrix["paired"]["missing"]) == 3
     args["aligned_frames"][0]["ml"]["magnetic_state"] = "uncontrolled"
     assert not call(args)["aligned"]["paired"]["runs"]
+
+
+def test_near_degeneracy_uses_kth_energy_in_both_screen_and_comparison(call):
+    args = paired_case()
+    args.update(top_k=2, tie_tolerance_ev=0.1)
+    for row in args["aligned_frames"]:
+        energy = [0.0, 0.08, 0.16][int(row["candidate_id"])]
+        row["ml"]["energy_ev"] = row["dft"]["energy_ev"] = energy
+    result = call(args)
+    comparison = result["comparisons"][0]
+    assert comparison["dft_check"]["dft_top_k"] == ["0", "1", "2"]
+    assert comparison["model_comparisons"]["m1"]["top_k_candidate_ids_including_boundary_ties"] == [
+        "0", "1", "2",
+    ]
+    audit = result["aligned"]["screening"][0]
+    assert audit["target_ids"] == ["0", "1", "2"] and audit["top_k_recall"] == 1
+
+
+def test_dft_energy_conventions_cannot_mix(call):
+    args = paired_case()
+    for row in args["aligned_frames"]:
+        row["dft"].update(
+            energy_kind="free_energy" if row["candidate_id"] == "1" else "sigma_zero_energy",
+            energy_reference="within_cell",
+        )
+    result = call(args)
+    assert result["comparisons"][0]["dft_check"]["reason"] == "mixed_dft_energy_conventions"
+    assert not result["aligned"]["screening"]
 
 
 def test_paired_retains_unsampled_reject_and_replays_design(call):
