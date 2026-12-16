@@ -298,6 +298,12 @@ NMR 的 `experimental` 数组每项给来源、数值、ppm 单位、零基原�
 
 用 `gaussian_prepare_conformers` 执行本地构象准备时，超时或原生程序失败仍返回已执行步骤的 `stages` 与日志摘要。若 CREST 超时，先核对同次 xTB 是否完成及对应输入摘要，再为重跑选择新的工作目录。超时的 CREST 步没有退出码，其日志可包含部分输出。
 
+只需优化初始几何时可用 `search=false`，只发现和运行 xTB。先预览电荷、多重度和命令，再向项目内的新目录运行。中间几何的元素顺序或源文件在读取中变化时，核对源结构后重新预览。CREST 构象去重按固定原子次序进行刚体旋转对齐，镜像不会作为旋转合并。若需验证键连通性和 SMILES 立体化学，把输出交给 `conformer_inputs`。
+
+```json mcp=gaussian_prepare_conformers case=xtb_only_preview
+{"structure":"/path/to/project/methanol.xyz","project_root":"/path/to/project","workdir":"/path/to/project/xtb-prepared","charge":0,"multiplicity":1,"search":false,"dry_run":true,"timeout_seconds":30,"export_molden":true}
+```
+
 在 `reaction_free_energies` 确认 `rrho_confirmed=true` 后可替换一个正频率模式。构象的 `rotor` 指定 `stationary_sha256`、`segment_index`、`temperature_k`、零基 `mode_index`、`frequency_cm1`、`scan_path`、`scan_sha256` 和 `method`。CSV 表头为 `degree,kj_mol`，首点对应该驻点，角度递增并覆盖整圈。外部修正填 `replacement_minus_rrho_kj_mol`。从势能曲线积分则填 `model="classical_1d_v1"`、同级别的 `basis` 和 `environment`、`moment_amu_angstrom2`、`symmetry_number` 及 `separate_conformer_wells=false`。最大步长 30°，闭合偏差和首点相对最低点均须在 0.5 kJ/mol 内。核对转子模态和惯量来源，避免把同一势阱同时计入构象配分。模型采用经典一维转子，并替换含零点能的谐振子贡献。准谐修正与转子修正互斥。
 
 用 `gaussian_freq_from_chk` 生成续算输入，提供项目内新 `output_path`、`old_checkpoint`、`checkpoint`、`method`、`basis`、`memory` 和 `nprocshared`。源检查点放在输入旁，新检查点使用输入主名。默认 `Geom=AllCheck` 继承标题和电荷自旋。自定义 `Geom=Check` 时明确填 `charge` 和 `multiplicity`。用 `chem_compute_project_prepare` 检查来源摘要，实际电子态与新方法用输出复核。

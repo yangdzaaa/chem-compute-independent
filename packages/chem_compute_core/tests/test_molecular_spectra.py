@@ -796,6 +796,62 @@ def test_gaussian_qst_skill_through_source_stdio(tmp_path):
         process.wait(timeout=10)
 
 
+def test_xtb_only_skill_previews_without_crest_through_source_stdio(tmp_path):
+    import hashlib
+    import json
+    import sys
+    from pathlib import Path
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+    from jsonschema import validate
+
+    project = tmp_path / "project"
+    project.mkdir()
+    xyz = project / "water.xyz"
+    xyz.write_text("3\nwater\nO 0 0 0\nH 0 0 .95\nH .93 0 -.22\n")
+    executable = Path(sys.executable)
+    with executable.open("rb") as stream:
+        executable_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
+    handoff = tmp_path / "native.json"
+    handoff.write_text(json.dumps({"native_tools": [{
+        "name": "xtb", "launcher": str(executable), "binary_path": str(executable),
+        "binary_sha256": executable_sha256, "version": "fixture",
+    }]}))
+    config = tmp_path / "local-models.json"
+    config.write_text(json.dumps({"handoff_path": str(handoff)}))
+    tool = "gaussian_prepare_conformers"
+    args = skill_example("chem-gaussian-real-compute-runbook", tool, case="xtb_only_preview")
+    target = project / "preview"
+    args.update(structure=str(xyz), project_root=str(project), workdir=str(target))
+    process = start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_PROJECT_ROOT": str(project),
+        "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence"),
+        "CHEM_LOCAL_MODELS_CONFIG": str(config),
+    })
+    try:
+        initialize_mcp(process)
+        assert "gaussian" in call_mcp_tool(process, "chem_compute_list_servers", {}, 2)["servers"]
+        schema = call_mcp_tool(process, "chem_compute_list_tools", {
+            "server": "gaussian", "tool": tool, "detail": "full",
+        }, 3)["tools"][0]["inputSchema"]
+        for number, request in enumerate(({**args, "multiplicity": 2}, args), 4):
+            validate(request, schema)
+            result = call_mcp_tool(process, "chem_compute_call_tool", {
+                "server": "gaussian", "tool": tool, "arguments": request,
+            }, number)["result"]
+            if number == 4:
+                assert result["blockers"] == ["charge_multiplicity_electron_parity_mismatch"]
+            else:
+                assert result["status"] == "preview"
+                assert not result["execution_performed"]
+                assert len(result["commands"]) == 1 and "--molden" in result["commands"][0]
+                assert result["input_sha256"] == hashlib.sha256(xyz.read_bytes()).hexdigest()
+            assert not target.exists()
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+
 def test_weighted_spectrum_skill_through_source_stdio(tmp_path):
     import copy
     import hashlib

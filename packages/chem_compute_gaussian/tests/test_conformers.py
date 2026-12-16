@@ -80,6 +80,96 @@ def test_native_search_deduplicates_rotations_and_preserves_gaussian_state(nativ
     assert len(calls) == 2
 
 
+def test_xtb_only_does_not_require_a_crest_installation(native_installation, monkeypatch):
+    request, atoms = native_installation
+    _, _, facts = conformers.read_local_installation()
+    facts["native_tools"] = facts["native_tools"][:1]
+    monkeypatch.setattr(conformers, "read_local_installation", lambda: (None, {}, facts))
+
+    def run(command, *, cwd, **kwargs):
+        assert "--opt" in command
+        write(cwd / "xtbopt.xyz", atoms)
+        return subprocess.CompletedProcess(command, 0, "GEOMETRY OPTIMIZATION CONVERGED", "")
+
+    monkeypatch.setattr(conformers, "run_local_process", run)
+    args = {**request, "search": False}
+    preview = conformers.prepare_conformers(args)
+    assert preview["status"] == "preview"
+    assert len(preview["commands"]) == 1
+    result = conformers.prepare_conformers({**args, "dry_run": False})
+    assert result["status"] == "ok" and result["retained_count"] == 1
+    assert [stage["tool"] for stage in result["stages"]] == ["xtb"]
+
+
+def test_bad_intermediate_atom_order_blocks_crest(native_installation, monkeypatch):
+    request, atoms = native_installation
+
+    def run(command, *, cwd, **kwargs):
+        assert "--opt" in command
+        write(cwd / "xtbopt.xyz", atoms[[1, 0, 2]])
+        return subprocess.CompletedProcess(command, 0, "GEOMETRY OPTIMIZATION CONVERGED", "")
+
+    monkeypatch.setattr(conformers, "run_local_process", run)
+    result = conformers.prepare_conformers({**request, "dry_run": False})
+    assert result["blockers"] == ["native_conformer_changed_atom_order_or_composition"]
+    assert [stage["tool"] for stage in result["stages"]] == ["xtb"]
+
+
+def test_source_replacement_during_read_blocks_conformer_preview(native_installation, monkeypatch):
+    from pathlib import Path
+
+    import ase.io
+
+    request, atoms = native_installation
+    original = ase.io.read
+    source = Path(request["structure"])
+    revised = source.with_name("replacement.xyz")
+    moved = atoms.copy()
+    moved.translate([1, 0, 0])
+    write(revised, moved)
+
+    def replace_after_read(path):
+        parsed = original(path)
+        revised.replace(source)
+        return parsed
+
+    monkeypatch.setattr(ase.io, "read", replace_after_read)
+    result = conformers.prepare_conformers(request)
+    assert result["blockers"] == ["conformer_source_changed_during_read"]
+    assert not Path(request["workdir"]).exists()
+
+
+@pytest.mark.parametrize(("symbols", "count"), [("CH4", 1), ("CHBrClF", 2)])
+def test_conformer_search_combines_rotations_but_preserves_fixed_order_mirror(
+    native_installation, monkeypatch, symbols, count,
+):
+    request, _ = native_installation
+    atoms = Atoms(symbols, positions=[[0, 0, 0], [1, 1, 1], [1, -1, -1], [-1, 1, -1], [-1, -1, 1]])
+    write(request["structure"], atoms)
+    rotated = atoms.copy()
+    rotated.rotate(43, [1, 2, 3])
+    rotated.translate([1.2, 0.1, 0.8])
+    candidates = [atoms, rotated]
+    if symbols != "CH4":
+        reflected = atoms.copy()
+        reflected.positions[:, 0] *= -1
+        candidates.append(reflected)
+
+    def run(command, *, cwd, **kwargs):
+        if "--opt" in command:
+            write(cwd / "xtbopt.xyz", atoms)
+            stdout = "GEOMETRY OPTIMIZATION CONVERGED"
+        else:
+            write(cwd / "crest_conformers.xyz", candidates)
+            stdout = "CREST terminated normally."
+        return subprocess.CompletedProcess(command, 0, stdout, "")
+
+    monkeypatch.setattr(conformers, "run_local_process", run)
+    result = conformers.prepare_conformers({**request, "dry_run": False, "rmsd_angstrom": 0.05})
+    assert result["status"] == "ok"
+    assert result["retained_count"] == count
+
+
 def test_native_zero_exit_without_convergence_is_failed(native_installation, monkeypatch):
     request, atoms = native_installation
 

@@ -52,6 +52,11 @@ def _digest(path: Any) -> Any:
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
+def _revision(path: Path) -> tuple[int, ...]:
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
 def prepare_conformers(arguments: Any) -> Any:
     receipt = {}
     try:
@@ -61,8 +66,9 @@ def prepare_conformers(arguments: Any) -> Any:
 
 
 def _prepare_conformers(arguments: Any, result: dict) -> Any:
+    import numpy as np
     from ase import Atoms
-    from ase.geometry import distance
+    from ase.build import minimize_rotation_and_translation
     from ase.io import read, write
 
     root = Path(arguments["project_root"]).expanduser().resolve(strict=True)
@@ -72,9 +78,15 @@ def _prepare_conformers(arguments: Any, result: dict) -> Any:
         raise ValueError("conformer_paths_must_be_within_project")
     if workdir.exists() or not workdir.parent.is_dir():
         raise ValueError("conformer_workdir_must_be_new_with_existing_parent")
+    revision = _revision(source)
     molecule = cast(Atoms, read(source))
+    input_sha256 = _digest(source)
+    if _revision(source) != revision:
+        raise ValueError("conformer_source_changed_during_read")
     if any(molecule.pbc) or not 1 <= len(molecule) <= 128:
         raise ValueError("conformer_preparation_requires_nonperiodic_1_to_128_atoms")
+    if not np.isfinite(molecule.positions).all():
+        raise ValueError("conformer_nonfinite_input_geometry")
     charge, multiplicity = arguments["charge"], arguments["multiplicity"]
     if type(charge) is not int or type(multiplicity) is not int or multiplicity < 1:
         raise ValueError("invalid_charge_or_multiplicity")
@@ -113,34 +125,36 @@ def _prepare_conformers(arguments: Any, result: dict) -> Any:
     ]
     if arguments.get("export_molden"):
         xtb_command.append("--molden")
-    crest_command = [
-        native["crest"]["launcher"],
-        "input.xyz",
-        "--gfn2",
-        "--mquick",
-        "--mdlen",
-        str(md_length),
-        "--mddump",
-        "10",
-        "--norotmd",
-        "--nocross",
-        "--chrg",
-        str(charge),
-        "--uhf",
-        str(multiplicity - 1),
-        "-T",
-        "2",
-        "-xnam",
-        native["xtb"]["launcher"],
-    ]
+    commands = [xtb_command]
+    if search:
+        commands.append([
+            native["crest"]["launcher"],
+            "input.xyz",
+            "--gfn2",
+            "--mquick",
+            "--mdlen",
+            str(md_length),
+            "--mddump",
+            "10",
+            "--norotmd",
+            "--nocross",
+            "--chrg",
+            str(charge),
+            "--uhf",
+            str(multiplicity - 1),
+            "-T",
+            "2",
+            "-xnam",
+            native["xtb"]["launcher"],
+        ])
     result.update({
         "status": "preview",
         "protocol_version": "chem.conformer-preparation.v1",
-        "input_sha256": _digest(source),
+        "input_sha256": input_sha256,
         "workdir": str(workdir),
         "charge": charge,
         "multiplicity": multiplicity,
-        "commands": [xtb_command] + ([crest_command] if search else []),
+        "commands": commands,
         "resource_limits": {"cpu_threads": 2, "timeout_per_stage_seconds": timeout},
         "publication_ready": False,
         "stages": [],
@@ -191,10 +205,26 @@ def _prepare_conformers(arguments: Any, result: dict) -> Any:
             }
         )
 
+    def require_ordered_geometry(frame):
+        if not np.array_equal(frame.numbers, molecule.numbers):
+            raise ValueError("native_conformer_changed_atom_order_or_composition")
+        if any(frame.pbc):
+            raise ValueError("native_conformer_periodic_geometry")
+        if not np.isfinite(frame.positions).all():
+            raise ValueError("native_conformer_nonfinite_geometry")
+
+    def distinct_from(frame, previous):
+        aligned = frame.copy()
+        minimize_rotation_and_translation(previous, aligned)
+        rmsd = np.linalg.norm(aligned.positions - previous.positions) / math.sqrt(len(frame))
+        return rmsd >= threshold
+
     xtb_stdout = execute("xtb", xtb_command, xtb_dir)
     if "GEOMETRY OPTIMIZATION CONVERGED" not in xtb_stdout.upper():
         raise ValueError("xtb_optimization_not_converged")
     best = xtb_dir / "xtbopt.xyz"
+    optimized = cast(Atoms, read(best))
+    require_ordered_geometry(optimized)
     if arguments.get("export_molden"):
         wave = xtb_dir / "molden.input"
         if not wave.is_file() or not wave.stat().st_size:
@@ -203,7 +233,6 @@ def _prepare_conformers(arguments: Any, result: dict) -> Any:
         from chem_compute_core.multiwfn_backend import inspect_wavefunction
 
         meta = inspect_wavefunction(wave)
-        optimized = read(best)
         if [a["atomicNumber"] for a in meta["atoms"]] != optimized.numbers.tolist():
             raise ValueError("xtb_molden_atom_order_mismatch")
         distances = [
@@ -224,29 +253,25 @@ def _prepare_conformers(arguments: Any, result: dict) -> Any:
             "scope": "xtb_before_crest",
             "method": "GFN2-xTB",
         }
+    frames = [optimized]
     if search:
         crest_dir = workdir / "crest"
         crest_dir.mkdir()
-        write(crest_dir / "input.xyz", read(best), format="xyz")
-        crest_stdout = execute("crest", crest_command, crest_dir)
+        write(crest_dir / "input.xyz", optimized, format="xyz")
+        crest_stdout = execute("crest", commands[1], crest_dir)
         if "CREST TERMINATED NORMALLY" not in crest_stdout.upper():
             raise ValueError("crest_normal_termination_not_found")
-        best = crest_dir / "crest_conformers.xyz"
-    frames = cast(list[Atoms], read(best, index=":"))
+        frames = cast(list[Atoms], read(crest_dir / "crest_conformers.xyz", index=":"))
     retained: list[Atoms] = []
     for frame in frames:
-        if list(frame.symbols) != list(molecule.symbols):
-            raise ValueError("native_conformer_changed_atom_order_or_composition")
-        if any(not math.isfinite(float(value)) for row in frame.positions for value in row):
-            raise ValueError("native_conformer_nonfinite_geometry")
-        if all(
-            cast(Any, distance)(frame, other, permute=False) / math.sqrt(len(frame)) >= threshold
-            for other in retained
-        ):
+        require_ordered_geometry(frame)
+        if all(distinct_from(frame, other) for other in retained):
             frame.info.update({"charge": charge, "spin": multiplicity})
             retained.append(frame)
         if len(retained) == top_k:
             break
+    if not retained:
+        raise ValueError("native_conformer_frames_missing")
     output = workdir / "candidates.extxyz"
     write(output, retained, format="extxyz")
     gaussian_inputs = []
