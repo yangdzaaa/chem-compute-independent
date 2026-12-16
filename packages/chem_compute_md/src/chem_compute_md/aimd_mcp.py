@@ -43,7 +43,7 @@ class Ingest(Request):
     segments: list[Segment] = Field(
         min_length=1,
         max_length=128,
-        description="Complete ordered prefix plus new closed segments. Timing is in fs.",
+        description="Complete ordered prefix plus new segments. Only the final segment can be open. Timing is in fs.",
     )
 
 
@@ -51,6 +51,10 @@ class Inspect(Request):
     operation: Literal["inspect"]
     segment_offset: int = Field(default=0, ge=0)
     segment_limit: int = Field(default=8, ge=1, le=32)
+    report_stale_segments: bool = Field(
+        default=False,
+        description="Report per-segment source verification without reading stale frames.",
+    )
 
 
 class Frame(Request):
@@ -91,6 +95,7 @@ class Label(Request, LabelLocation):
 
 class BoundLabel(LabelLocation):
     label_store_path: PathText
+    expected_artifact_sha256: Digest | None = None
 
 
 class Bind(Request):
@@ -100,6 +105,7 @@ class Bind(Request):
     labels: list[BoundLabel] = Field(min_length=1, max_length=128)
     method_ref: Annotated[str, Field(min_length=1, max_length=256)]
     energy_kind: Energy
+    max_export_bytes: int | None = Field(default=None, ge=1)
     destination: PathText | None = Field(
         default=None, description="New project-local training bundle directory."
     )
@@ -233,23 +239,47 @@ def _bind(paths, store, request, destination):
     for label in request.labels:
         groups[paths.store(label.label_store_path)].append(label)
     labels = []
+    rejected = []
     for label_store, entries in groups.items():
         with trajectory_snapshot(label_store, check_source=paths.file) as connection:
+            count = connection.execute(
+                "SELECT COUNT(*) FROM (SELECT 1 FROM frames LIMIT 2)"
+            ).fetchone()[0]
             for item in entries:
-                labels.append(
-                    aimd_dft_label_from_frame(
-                        read_aimd_frame(connection, item.label_step),
-                        item.frame_id,
-                        request.energy_kind,
-                        item.source_to_label_atom_index,
+                try:
+                    if count != 1:
+                        raise ValueError("DFT label cache must contain exactly one observed frame")
+                    frame = read_aimd_frame(connection, item.label_step)
+                    expected = item.expected_artifact_sha256
+                    if expected and frame["artifacts"]["path"]["sha256"] != expected:
+                        raise ValueError(
+                            "DFT source artifact hash differs from the requested receipt"
+                        )
+                    if frame["source"]["source_kind"] == "unknown":
+                        raise ValueError("DFT label source kind is unknown")
+                    mode = frame["source_calculation_mode"]
+                    if mode not in {"single_point", "unknown"} or (
+                        mode == "unknown" and frame["source"]["source_kind"] == "native_output"
+                    ):
+                        raise ValueError("DFT label requires verified single-point output")
+                    labels.append(
+                        aimd_dft_label_from_frame(
+                            frame,
+                            item.frame_id,
+                            request.energy_kind,
+                            item.source_to_label_atom_index,
+                        )
                     )
-                )
+                except ValueError as exc:
+                    rejected.append({"frame_id": item.frame_id, "reason": str(exc)})
     return bind_aimd_dft_labels(
         manifest,
         labels,
         method_ref=request.method_ref,
         energy_kind=request.energy_kind,
         destination=destination,
+        max_export_bytes=request.max_export_bytes,
+        source_rejections=rejected,
     )
 
 
@@ -389,6 +419,7 @@ def _execute(operation, paths, store):
         ingest_aimd_trajectory,
         trajectory_metadata,
         trajectory_snapshot,
+        verify_aimd_sources,
     )
 
     if isinstance(operation, Ingest):
@@ -399,10 +430,27 @@ def _execute(operation, paths, store):
         existed = store.exists()
         result, _ = _summary_metadata(ingest_aimd_trajectory(store, segments))
         result["files_written"] = bool(
-            (not existed and store.exists()) or result["committed_segments_added"]
+            (not existed and store.exists())
+            or result["committed_segments_added"]
+            or result["committed_segments_updated"]
         )
         return result
     if isinstance(operation, Inspect):
+        if operation.report_stale_segments:
+            with trajectory_snapshot(store) as connection:
+                result, segments = _summary_metadata(trajectory_metadata(connection))
+                verification = verify_aimd_sources(connection, paths.file, report=True)
+            for segment, evidence in zip(segments, verification, strict=True):
+                segment["source_verification"] = evidence
+            result["stale_segment_indices"] = [
+                item["index"] for item in verification if not item["verified"]
+            ]
+            result["status"] = "partial" if result["stale_segment_indices"] else "ok"
+            result["frames_available_for_analysis"] = not result["stale_segment_indices"]
+            result["segments"] = _window(
+                segments, operation.segment_offset, operation.segment_limit
+            )
+            return result
         with trajectory_snapshot(store, check_source=paths.file) as connection:
             result, segments = _summary_metadata(trajectory_metadata(connection))
         result["segments"] = _window(segments, operation.segment_offset, operation.segment_limit)
