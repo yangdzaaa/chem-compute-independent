@@ -300,6 +300,23 @@ def test_router(tmp_path):
             )["result"]
             assert changed_pmf["probability_mass"] == uncached["probability_mass"]
             assert changed_pmf["path_contrast"] == uncached["path_contrast"]
+            center = tmp_path / "center.colvar"
+            center.write_text(header + "".join(f"{t} {90 if t % 2 else -90}\n" for t in range(64)))
+            window_added = warmed | dict(
+                colvar_segment_state=changed_pmf["colvar_segment_state"],
+                colvar_windows=[
+                    warmed["colvar_windows"][0],
+                    dict(warmed["colvar_windows"][0], path=str(center), center=0, continuations=[]),
+                    warmed["colvar_windows"][1],
+                ],
+            )
+            expanded = (await run_cached(window_added))["result"]
+            assert [s["reused_segments"] for s in expanded["sources"]] == [2, 0, 2]
+            full_windows = (await run_cached(window_added | dict(colvar_segment_state={})))[
+                "result"
+            ]
+            assert expanded["path_contrast"] == full_windows["path_contrast"]
+            assert expanded["probability_mass"] == full_windows["probability_mass"]
             assert pmf["path_contrast"]["barrier_kj_mol"] == pytest.approx(0)
             assert pmf["replica_uncertainty"]["path_contrast"]["difference"]["ci95_kj_mol"] == (
                 pytest.approx([0, 0])
