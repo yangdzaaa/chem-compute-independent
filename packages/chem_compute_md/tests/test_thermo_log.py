@@ -2,6 +2,24 @@ import pytest
 from chem_compute_md.thermo_log import thermo_runs
 
 
+@pytest.mark.parametrize("style,energy", [("real", -4.184), ("metal", -96.48533212331)])
+def test_energy_restart(tmp_path, style, energy):
+    path = tmp_path / "log.lammps"
+    head = "Per MPI rank memory allocation (min/avg/max) = 1 | 1 | 1\nStep Temp TotEng\n"
+    end = "Loop time of 1 on 1 procs for 10 steps with 2 atoms\n"
+    first = f"units {style}\n" + head + "0 300 -1\n10 301 -1\n" + end
+    path.write_text(first + head + "10 301 -1\n20 302 -2\n" + end)
+    runs = thermo_runs(path, "TotEng", 20, style, True)
+    assert runs[0]["converted"]["mean"] == pytest.approx(energy)
+    assert runs[1]["converted"]["last"] == pytest.approx(2 * energy)
+    assert runs[1]["shared_boundary"]
+    path.write_text(first + head + "10 301 -4\n20 302 -2\n" + end)
+    with pytest.raises(ValueError, match="boundary"):
+        thermo_runs(path, "TotEng", 20, style, True)
+    with pytest.raises(ValueError, match="unit"):
+        thermo_runs(path, "TotEng", 20, "metal" if style == "real" else "real")
+
+
 def test_thermo(tmp_path):
     pytest.importorskip("pymatgen.io.lammps.outputs")
     path = tmp_path / "log.lammps"

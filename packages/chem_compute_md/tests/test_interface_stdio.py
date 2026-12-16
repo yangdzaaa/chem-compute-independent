@@ -226,6 +226,38 @@ def test_router(tmp_path):
             assert bias.structuredContent["result"]["relative_ci95_kj_mol"][1] == pytest.approx(
                 [-2, -2]
             )
+            log = tmp_path / "log.lammps"
+            head = "Per MPI rank memory allocation (min/avg/max) = 1 | 1 | 1\nStep Press Temp\n"
+            end = "Loop time of 1 on 1 procs for 10 steps with 2 atoms\n"
+            log.write_text(
+                "units real\n"
+                + head
+                + "0 1 300\n10 2 300\n"
+                + end
+                + head
+                + "10 2 300\n20 1 300\n"
+                + end
+            )
+            for style in ("real", "metal"):
+                energy = await session.call_tool(
+                    "chem_compute_call_tool",
+                    dict(
+                        server="md-analysis",
+                        tool="md_analysis_energy_table",
+                        arguments=dict(
+                            path=str(log),
+                            column="Press",
+                            lammps_final_step=20,
+                            lammps_units=style,
+                            continuous_restart=True,
+                        ),
+                    ),
+                )
+                if style == "real":
+                    runs = energy.structuredContent["result"]["runs"]
+                    assert runs[1]["converted"]["last"] == pytest.approx(1.01325)
+                else:
+                    assert "unit declaration conflicts" in str(energy.structuredContent)
             return schema.structuredContent, response.structuredContent
 
     schema, reply = asyncio.run(invoke())

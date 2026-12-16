@@ -157,6 +157,8 @@ def tools() -> list[ToolSpec]:
                     "column": {"type": "string"},
                     "delimiter": {"type": "string"},
                     "lammps_final_step": {"type": "integer", "minimum": 0},
+                    "lammps_units": {"enum":["real","metal"],"description":"Convert common energy columns to kJ/mol, Press to bar, Time to ps, Temp to K. Assumes declared units and preserves native extensive or per-atom basis."},
+                    "continuous_restart":{"type":"boolean","description":"Require equal step and matching selected value at each adjacent thermo boundary."},
                     "topology_ref": {"type": "string"},
                     "force_field_ref": {"type": "string"},
                     "method_profile_ref": {"type": "string"},
@@ -317,10 +319,10 @@ def md_analysis_energy_table(arguments: JsonDict) -> JsonDict:
     if "lammps_final_step" in arguments:
         from chem_compute_md.thermo_log import thermo_runs
 
-        runs = thermo_runs(path, column, arguments["lammps_final_step"])
+        runs = thermo_runs(path, column, arguments["lammps_final_step"],arguments.get("lammps_units"),arguments.get("continuous_restart",False))
         return md_boundary_payload({
             "status": "ok", "readiness": readiness, "column": column,
-            "runs": runs, "units_validated": False, "scientific_qualification_passed": False,
+            "runs": runs, "declared_units":arguments.get("lammps_units"), "units_validated": False, "scientific_qualification_passed": False,
         })
     if path.suffix.lower() == ".xvg":
         from chem_compute_core.contracts import ArtifactBundle, ArtifactReceipt
