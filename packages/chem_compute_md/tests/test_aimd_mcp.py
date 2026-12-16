@@ -8,6 +8,7 @@ import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+import pytest
 from mcp.client.stdio import stdio_client
 
 from mcp import ClientSession, StdioServerParameters
@@ -105,7 +106,7 @@ def _ok(response):
 
 
 def test_aimd_tool_selection_to_mlp_and_project_scope(tmp_path):
-    from chem_compute_ml.mlp_fitting_data import labeled_frames_from_extxyz
+    from chem_compute_ml.mlp_fitting_data import MlpError, labeled_frames_from_extxyz
 
     project = (tmp_path / "project").resolve()
     project.mkdir()
@@ -262,7 +263,12 @@ def test_aimd_tool_selection_to_mlp_and_project_scope(tmp_path):
                 method_ref="vasp-pbe-v1",
                 energy_kind="electronic_free_energy_ev",
             )
-            loc = dict(frame_id=frame_id, label_step=1, label_store_path="label.db")
+            loc = dict(
+                frame_id=frame_id,
+                label_step=1,
+                label_store_path="label.db",
+                expected_artifact_sha256=raw_label["artifact_sha256"],
+            )
             bad = await _call(
                 client,
                 project,
@@ -271,6 +277,16 @@ def test_aimd_tool_selection_to_mlp_and_project_scope(tmp_path):
                 labels=[dict(loc, source_to_label_atom_index=[1])],
             )
             assert bad["result"]["rejected"][0]["reason"].endswith("permutation")
+            wrong_source = await _call(
+                client,
+                project,
+                "bind",
+                **spec,
+                labels=[
+                    dict(loc, expected_artifact_sha256="0" * 64, source_to_label_atom_index=[0])
+                ],
+            )
+            assert "artifact hash differs" in wrong_source["result"]["rejected"][0]["reason"]
             trained = _ok(
                 await _call(
                     client,
@@ -296,21 +312,27 @@ def test_aimd_tool_selection_to_mlp_and_project_scope(tmp_path):
                 energy_kind="free_energy",
                 electronic_converged=True,
             )
-            loaded = labeled_frames_from_extxyz(
-                (project / "training" / filename).read_text(),
-                source["source_sha256"],
-                [
-                    dict(
-                        frame_id=frame_id,
-                        parent_id="native-parent-1",
-                        trajectory_id="aimd-task",
-                        split="train",
-                        source=source,
-                    )
-                ],
+            binding = dict(
+                frame_id=frame_id,
+                parent_id="native-parent-1",
+                trajectory_id="aimd-task",
+                split="train",
+                source=source,
             )
+            trained_text = (project / "training" / filename).read_text()
+            loaded = labeled_frames_from_extxyz(trained_text, source["source_sha256"], [binding])
             assert loaded[0]["energy"] == -2
             assert loaded[0]["forces"] == [[0.1, -0.2, 0.3]]
+            with pytest.raises(MlpError, match="extxyz_digest_mismatch"):
+                labeled_frames_from_extxyz(trained_text + "\n", source["source_sha256"], [binding])
+            unlabeled = (project / "selected" / filename).read_text()
+            digest = hashlib.sha256(unlabeled.encode()).hexdigest()
+            with pytest.raises(MlpError, match="extxyz_energy_or_raw_forces_missing"):
+                labeled_frames_from_extxyz(
+                    unlabeled,
+                    digest,
+                    [dict(binding, source=dict(source, source_sha256=digest))],
+                )
             tampered = project / "tampered.json"
             document = json.loads((project / "selected" / "manifest.json").read_bytes())
             document["frames"][0]["filename"] = "../outside.xyz"
@@ -447,5 +469,149 @@ def test_aimd_long_mcp_reply_and_warm_hash_check(tmp_path):
             os.utime(source, ns=(old.st_atime_ns, old.st_mtime_ns))
             stale = await _call(client, project, "analyze", store_path="long.db")
             assert stale["result"]["blockers"] == ["committed_source_changed"]
+
+    asyncio.run(run())
+
+
+def test_aimd_open_cp2k_tail_repair_and_concurrent_seal(tmp_path):
+    project = tmp_path.resolve()
+    source = project / "cp2k-pos.xyz"
+    _cp2k(source, [0, 1])
+    with source.open("a") as handle:
+        handle.write("1\ni=2, time=2, E=-2\n")
+    spec = _segment(source, last=2, allow_partial_tail=True)
+
+    async def ingest(client, segment):
+        return await _call(
+            client, project, "ingest", execute=True, store_path="tail.db", segments=[segment]
+        )
+
+    async def seal():
+        async with _router(project) as client:
+            return _ok(await ingest(client, dict(spec, allow_partial_tail=False)))
+
+    async def run():
+        async with _router(project) as client:
+            first = await ingest(client, spec)
+            assert first["status"] == "partial"
+            assert first["result"]["frame_count"] == 2
+            assert first["result"]["pending_tail"]["code"] == "truncated_frame"
+            assert (
+                _ok(await _call(client, project, "frame", store_path="tail.db", step=1))["time_fs"]
+                == 1
+            )
+            original = source.read_text()
+            source.write_text(original.replace("H 3 0 0", "H 4 0 0", 1) + "H 3 0 0\n")
+            rejected = await ingest(client, spec)
+            assert rejected["result"]["error"]["code"] == "tail_prefix_changed"
+            stale = await _call(client, project, "inspect", store_path="tail.db")
+            assert stale["result"]["blockers"] == ["committed_source_changed"]
+            source.write_text(original + "H 3 0 0\n")
+            sealed = await asyncio.gather(seal(), seal())
+            assert sorted(item["committed_segments_updated"] for item in sealed) == [0, 1]
+            assert all(item["frame_count"] == 3 and not item["open_segment"] for item in sealed)
+            inspected = _ok(await _call(client, project, "inspect", store_path="tail.db"))
+            assert inspected["segments"]["items"][0]["expected_end_verified"]
+
+    asyncio.run(run())
+
+
+def test_aimd_mcp_fills_anchored_gap_and_budgeted_species_selection(tmp_path):
+    project = tmp_path.resolve()
+    main, repair = project / "main.xyz", project / "repair.xyz"
+
+    def frames(path, steps):
+        with path.open("w") as handle:
+            for step in steps:
+                hydrogen = "5.9 0 0" if step % 2 else "2.5 0 0"
+                handle.write(f"3\ni={step}, time={step}, E=-2\nPt 0 0 0\nO 0.7 0 0\nH {hydrogen}\n")
+
+    frames(main, [0, 2, 3])
+    frames(repair, [0, 1])
+    base, patch = _segment(main, last=3), _segment(repair, last=None, fill_missing_steps=True)
+    interface = dict(
+        surface_atoms=[0], oxygen_atoms=[1], hydrogen_atoms=[2], coordination_cutoff_angstrom=1
+    )
+    options = dict(
+        first_step=0,
+        minimum_spacing_fs=1,
+        observable="interface_oxygen_count",
+        interface=interface,
+        local_environment=dict(centers=[1, 2], neighbors=[0, 1, 2], cutoff_angstrom=1),
+        max_frames=2,
+        max_export_bytes=32000,
+    )
+
+    async def run():
+        async with _router(project) as client:
+            cold = _ok(
+                await _call(
+                    client, project, "ingest", execute=True, store_path="gap.db", segments=[base]
+                )
+            )
+            assert cold["discontinuities"] == 1
+            invalid = await _call(
+                client, project, "ingest", execute=True, store_path="gap.db", segments=[base, patch]
+            )
+            assert invalid["result"]["error"]["code"] == "gap_repair_anchor_missing"
+            frames(repair, [0, 1, 2])
+            fixed = _ok(
+                await _call(
+                    client,
+                    project,
+                    "ingest",
+                    execute=True,
+                    store_path="gap.db",
+                    segments=[base, patch],
+                )
+            )
+            assert (fixed["frame_count"], fixed["discontinuities"]) == (4, 0)
+            inspect = _ok(await _call(client, project, "inspect", store_path="gap.db"))
+            assert inspect["segments"]["items"][1]["recovered_frames"] == 1
+            too_small = await _call(
+                client,
+                project,
+                "select",
+                execute=True,
+                store_path="gap.db",
+                destination="small",
+                options=dict(options, max_export_bytes=1),
+            )
+            assert too_small["result"]["message"] == "export_byte_budget_exceeded"
+            assert not (project / "small").exists()
+            selected = _ok(
+                await _call(
+                    client,
+                    project,
+                    "select",
+                    execute=True,
+                    store_path="gap.db",
+                    destination="selection",
+                    options=options,
+                )
+            )
+            assert selected["selected_frame_count"] == 2
+            classes = {
+                (row["central_species"], tuple(sorted(row["neighbor_counts"].items())))
+                for row in selected["strata"]
+            }
+            assert ("O", (("H", 1), ("Pt", 1))) in classes
+            assert ("O", (("Pt", 1),)) in classes
+            assert abs(selected["frames"][0]["time_fs"] - selected["frames"][1]["time_fs"]) >= 1
+            frames(repair, [0, 1])
+            stale = await _call(
+                client,
+                project,
+                "inspect",
+                store_path="gap.db",
+                report_stale_segments=True,
+            )
+            assert stale["status"] == "partial"
+            evidence = stale["result"]
+            assert evidence["stale_segment_indices"] == [1]
+            assert evidence["frames_available_for_analysis"] is False
+            assert [
+                row["source_verification"]["verified"] for row in evidence["segments"]["items"]
+            ] == [True, False]
 
     asyncio.run(run())

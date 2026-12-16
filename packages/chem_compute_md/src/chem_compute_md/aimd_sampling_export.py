@@ -20,7 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .aimd_models import EXPORT_SCHEMA, SamplingOptions, SelectionOptions
 from .aimd_sampling import _analyze, frame_observables
-from .aimd_sampling_interface import InterfaceAnalysis
+from .aimd_sampling_interface import InterfaceAnalysis, _distances, _indices
 from .aimd_trajectory import (
     _json,
     get_aimd_frame,
@@ -31,7 +31,11 @@ from .aimd_trajectory import (
 
 
 def _selection(connection, metadata, request):
-    varying = request.observable == "volume_angstrom3" or request.interface is not None
+    varying = (
+        request.observable == "volume_angstrom3"
+        or request.interface is not None
+        or request.local_environment is not None
+    )
     fields = "step, time_fs, gap_before, thermo, scf, forces IS NOT NULL AS has_forces"
     if varying:
         fields += ", structure"
@@ -67,6 +71,10 @@ def _selection(connection, metadata, request):
     potential, eligible, omitted = Counter(), Counter(), Counter()
     rng = random.Random(request.seed)
     previous_time = None
+    environment = request.local_environment
+    if environment:
+        centers = _indices(environment.centers, metadata["symbols"])
+        neighbors = _indices(environment.neighbors, metadata["symbols"])
     for row in connection.execute(query, request.sql_args()):
         time = row["time_fs"]
         step = row["step"]
@@ -102,21 +110,62 @@ def _selection(connection, metadata, request):
             stratum = min(
                 int(np.searchsorted(request.edges, value, side="right")) - 1, len(request.edges) - 2
             )
-        potential[stratum] += 1
+        keys = [(stratum, "", ())]
+        if environment:
+            symbols = metadata["symbols"]
+            positions = np.asarray(structure["positions_angstrom"])
+            keys = set()
+            for center, distances in _distances(
+                positions, cell, metadata["pbc"], centers, neighbors
+            ):
+                matched = neighbors[
+                    (neighbors != center) & (distances <= environment.cutoff_angstrom)
+                ]
+                coordination = tuple(sorted(Counter(symbols[i] for i in matched).items()))
+                keys.add((stratum, symbols[center], coordination))
+            keys = sorted(keys)
+        potential.update(keys)
+        if len(potential) > 2048:
+            raise ValueError("too_many_local_environment_strata_narrow_the_selection")
         if previous_time is not None and time - previous_time + 1e-8 < spacing:
             omitted["spacing"] += 1
             continue
         previous_time = time
-        eligible[stratum] += 1
-        sample = dict(step=step, time_fs=time, stratum=stratum, observable_value=value)
-        bucket = proposals[stratum]
-        if len(bucket) < request.per_stratum:
-            bucket.append(sample)
-        elif (index := rng.randrange(eligible[stratum])) < len(bucket):
-            bucket[index] = sample
-    selected = sorted(
-        (sample for bucket in proposals.values() for sample in bucket), key=lambda row: row["step"]
+        for key in keys:
+            eligible[key] += 1
+            sample = dict(step=step, time_fs=time, stratum=stratum, observable_value=value)
+            bucket = proposals[key]
+            if len(bucket) < request.per_stratum:
+                bucket.append(sample)
+            elif (index := rng.randrange(eligible[key])) < len(bucket):
+                bucket[index] = sample
+    strata = (
+        sorted(potential)
+        if environment
+        else [(i, "", ()) for i in range(max(1, len(request.edges) - 1))]
     )
+    indices = {key: index for index, key in enumerate(strata)}
+    ranked = sorted(proposals, key=lambda key: (eligible[key], key))
+    picked = {}
+    represented = Counter()
+    for ordinal in range(request.per_stratum):
+        for key in ranked:
+            if ordinal >= len(proposals[key]):
+                continue
+            sample = proposals[key][ordinal]
+            step = sample["step"]
+            if (
+                step not in picked
+                and request.max_frames is not None
+                and len(picked) >= request.max_frames
+            ):
+                omitted["frame_budget"] += 1
+                continue
+            entry = picked.setdefault(step, {**sample, "environment_strata": []})
+            if environment:
+                entry["environment_strata"].append(indices[key])
+            represented[key] += 1
+    selected = [picked[step] for step in sorted(picked)]
     return dict(
         status="ok" if selected else "empty",
         selection_basis="global_chronological_spacing_then_seeded_uniform_reservoir_per_stratum",
@@ -128,12 +177,14 @@ def _selection(connection, metadata, request):
         strata=[
             dict(
                 index=i,
-                edges=request.edges[i : i + 2] if request.edges else None,
-                in_bin=potential[i],
-                after_spacing=eligible[i],
-                selected=len(proposals[i]),
+                edges=request.edges[key[0] : key[0] + 2] if request.edges else None,
+                central_species=key[1] or None,
+                neighbor_counts=dict(key[2]) if environment else None,
+                in_bin=potential[key],
+                after_spacing=eligible[key],
+                selected=represented[key],
             )
-            for i in range(max(1, len(request.edges) - 1))
+            for i, key in enumerate(strata)
         ],
     )
 
@@ -142,10 +193,11 @@ def _digest(value) -> str:
     return hashlib.sha256(_json(value).encode()).hexdigest()
 
 
-def _write_new_bundle(destination: Path, files, manifest) -> str:
+def _write_new_bundle(destination: Path, files, manifest, *, max_bytes=None) -> str:
     """Stage all artifacts, then publish the manifest last. Readers use it as commit marker."""
     destination.mkdir()
     created = []
+    total_bytes = 0
     try:
         for filename, atoms in files:
             path = destination / filename
@@ -156,11 +208,16 @@ def _write_new_bundle(destination: Path, files, manifest) -> str:
                 manifest["file_sha256"][filename] = hashlib.file_digest(
                     handle, "sha256"
                 ).hexdigest()
+            total_bytes += path.stat().st_size
+            if max_bytes is not None and total_bytes > max_bytes:
+                raise ValueError("export_byte_budget_exceeded")
         path = destination / "manifest.json"
         staged = destination / ".manifest.json"
         with staged.open("x") as handle:
             created.append(staged)
             handle.write(_json(manifest) + "\n")
+        if max_bytes is not None and total_bytes + staged.stat().st_size > max_bytes:
+            raise ValueError("export_byte_budget_exceeded")
         os.link(staged, path)
         created.append(path)
         staged.unlink()
@@ -208,7 +265,9 @@ def export_aimd_frames(
             (frame["filename"], _atoms(frame["geometry"], frame["frame_id"]))
             for frame in manifest["frames"]
         )
-        manifest["manifest_path"] = _write_new_bundle(Path(destination).resolve(), files, manifest)
+        manifest["manifest_path"] = _write_new_bundle(
+            Path(destination).resolve(), files, manifest, max_bytes=request.max_export_bytes
+        )
     return manifest
 
 
@@ -341,6 +400,8 @@ def bind_aimd_dft_labels(
     method_ref: str,
     energy_kind: str,
     destination: str | Path | None = None,
+    max_export_bytes: int | None = None,
+    source_rejections: list[dict] | None = None,
 ) -> dict:
     """Join already parsed eV / eV Å⁻¹ single-point results to the original frame order."""
     if manifest.get("schema_version") != EXPORT_SCHEMA or not method_ref or not energy_kind:
@@ -357,9 +418,11 @@ def bind_aimd_dft_labels(
         ):
             raise ValueError("selection manifest geometry or source digest disagrees")
     parsed = [DFTLabel.model_validate(raw) for raw in labels]
-    if len({label.frame_id for label in parsed}) != len(parsed):
+    rejected = list(source_rejections or [])
+    present = [label.frame_id for label in parsed] + [item["frame_id"] for item in rejected]
+    if len(set(present)) != len(present):
         raise ValueError("duplicate DFT labels for one frame")
-    accepted, rejected = [], []
+    accepted = []
     for label in sorted(parsed, key=lambda item: item.frame_id):
         frame = frames.get(label.frame_id)
         try:
@@ -385,7 +448,7 @@ def bind_aimd_dft_labels(
         accepted=accepted,
         rejected=rejected,
         file_sha256={},
-        missing_frame_ids=sorted(set(frames) - {label.frame_id for label in parsed}),
+        missing_frame_ids=sorted(set(frames) - set(present)),
         scientific_qualification="not_evaluated",
         force_units="eV/angstrom",
         energy_units="eV",
@@ -396,7 +459,10 @@ def bind_aimd_dft_labels(
     )
     if destination is not None and accepted:
         result["manifest_path"] = _write_new_bundle(
-            Path(destination).resolve(), _training_files(accepted), result
+            Path(destination).resolve(),
+            _training_files(accepted),
+            result,
+            max_bytes=max_export_bytes,
         )
     return result
 

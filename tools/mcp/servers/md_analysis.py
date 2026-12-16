@@ -243,7 +243,8 @@ def _aimd_tool() -> ToolSpec:
         description=(
             "Read local VASP and CP2K AIMD outputs into a project-local resumable cache. "
             "Operations: ingest, inspect, frame, analyze, select, label, bind. "
-            "Use execute=true to ingest closed segments or publish a new bundle. "
+            "Use execute=true to ingest segments or publish a new bundle. "
+            "Opt in to open-tail recovery on the final segment or bracketed gap filling on a closed segment. "
             "Reads verify source SHA-256. Timing uses fs, geometry Å, energies eV and forces eV/Å. "
             "Steps are global after restart offsets, and atom maps are zero based."
         ),
