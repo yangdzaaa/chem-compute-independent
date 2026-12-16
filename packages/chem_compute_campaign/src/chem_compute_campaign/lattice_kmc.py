@@ -1,0 +1,400 @@
+"""Rejection-free spatial continuous-time Monte Carlo with resumable replicas."""
+
+import math
+from collections import Counter
+from typing import Annotated, Literal
+
+import numpy as np
+from pydantic import Field
+
+from .kinetic_handoff import Input
+from .lattice_kmc_model import Model, Positive, Seconds, Seed, compile_model, digest
+from .lattice_kmc_observables import (
+    Layout,
+    Residence,
+    aggregate_window,
+    window_durations,
+    window_values,
+)
+
+CHECKPOINT_VERSION = "chem.compute.lattice-kmc-checkpoint.v1"
+RESULT_VERSION = "chem.compute.lattice-kmc-result.v1"
+SOLVER = "direct-ssa.binary-sum-tree.v1"
+WINDOWS = ("equilibration", "production")
+Count = Annotated[int, Field(ge=0)]
+
+
+class Options(Input):
+    event_budget: Annotated[int, Field(ge=1, le=10_000_000)]
+    stop_time_s: Positive | None = None
+    rate_update: Literal["local", "full"] = "local"
+    detail: Literal["summary", "replicas"] = "summary"
+    include_checkpoint: bool = False
+
+
+class ReplicaCheckpoint(Input):
+    seed: Seed
+    time_s: Seconds
+    last_event_time_s: Seconds
+    pending_hazard: Positive | None
+    state: list[str]
+    residence: list[list[Seconds]] = Field(min_length=2, max_length=2)
+    counts: list[list[Count]] = Field(min_length=2, max_length=2)
+    event_count: Count
+    rng_state: str
+    rng_increment: str
+
+
+class Checkpoint(Input):
+    contract_version: Literal[CHECKPOINT_VERSION]
+    solver: Literal[SOLVER]
+    input_sha256: str
+    replicas: list[ReplicaCheckpoint]
+    payload_sha256: str
+
+
+def lattice_kmc_schema() -> dict:
+    """Serialisable schemas for the model, run options and checkpoint."""
+    return {
+        "document": Model.model_json_schema(),
+        "options": Options.model_json_schema(),
+        "checkpoint": Checkpoint.model_json_schema(),
+        "result_contract_version": RESULT_VERSION,
+    }
+
+
+class _PropensityTree:
+    """Fixed reduction order, so a local update yields the full rebuild's sums."""
+
+    def __init__(self, compiled, state, update):
+        self.compiled = compiled
+        self.state = state
+        self.update = update
+        self.base = 1 << (len(compiled.instances) - 1).bit_length()
+        self.sums = [0.0] * (2 * self.base)
+        self.evaluations = 0
+        self.rebuild()
+
+    def forward(self, instance):
+        return all(
+            self.state[site] == state
+            for site, state in zip(instance.sites, instance.before, strict=True)
+        )
+
+    def evaluate(self, index):
+        self.evaluations += 1
+        instance = self.compiled.instances[index]
+        rate = self.compiled.rates[instance.rule_index]
+        if self.forward(instance):
+            return rate.forward
+        if all(
+            self.state[site] == state
+            for site, state in zip(instance.sites, instance.after, strict=True)
+        ):
+            return rate.reverse
+        return 0.0
+
+    @property
+    def total(self):
+        total = self.sums[1]
+        if not math.isfinite(total):
+            raise ValueError("total_lattice_propensity_overflow")
+        return total
+
+    def rebuild(self):
+        for index in range(len(self.compiled.instances)):
+            self.sums[self.base + index] = self.evaluate(index)
+        for parent in range(self.base - 1, 0, -1):
+            self.sums[parent] = self.sums[parent * 2] + self.sums[parent * 2 + 1]
+
+    def refresh(self, sites):
+        if self.update == "full":
+            self.rebuild()
+            return
+        indices = {event for site in sites for event in self.compiled.incident_instances[site]}
+        nodes = set()
+        for index in indices:
+            node = self.base + index
+            self.sums[node] = self.evaluate(index)
+            if node > 1:
+                nodes.add(node // 2)
+        while nodes:
+            for node in nodes:
+                self.sums[node] = self.sums[node * 2] + self.sums[node * 2 + 1]
+            nodes = {node // 2 for node in nodes if node > 1}
+
+    def choose(self, uniform):
+        node = 1
+        threshold = uniform * self.total
+        while node < self.base:
+            threshold = min(threshold, math.nextafter(self.sums[node], 0))
+            node *= 2
+            left = self.sums[node]
+            if threshold >= left:
+                node += 1
+                threshold -= left
+        return self.compiled.instances[node - self.base]
+
+
+def _bit_generator(seed, record):
+    generator = np.random.PCG64(seed)
+    if record is not None:
+        values = {}
+        for key, value in (("state", record.rng_state), ("inc", record.rng_increment)):
+            if len(value) != 32 or any(char not in "0123456789abcdef" for char in value):
+                raise ValueError("invalid_lattice_checkpoint_rng")
+            values[key] = int(value, 16)
+        if values["inc"] % 2 != 1:
+            raise ValueError("invalid_lattice_checkpoint_rng")
+        generator.state = {
+            "bit_generator": "PCG64",
+            "state": values,
+            "has_uint32": 0,
+            "uinteger": 0,
+        }
+    return generator
+
+
+def _initial_record(seed, compiled, layout):
+    bits = _bit_generator(seed, None).state["state"]
+    return ReplicaCheckpoint(
+        seed=seed,
+        time_s=0.0,
+        last_event_time_s=0.0,
+        pending_hazard=None,
+        state=[site.initial for site in compiled.sites],
+        residence=[[0.0] * layout.size for _ in WINDOWS],
+        counts=[[0] * (2 * len(compiled.rates)) for _ in WINDOWS],
+        event_count=0,
+        rng_state=format(bits["state"], "032x"),
+        rng_increment=format(bits["inc"], "032x"),
+    )
+
+
+def _load_checkpoint(value, fingerprint, model, compiled, layout):
+    checkpoint = Checkpoint.model_validate(value)
+    if checkpoint.payload_sha256 != digest(checkpoint.model_dump(exclude={"payload_sha256"})):
+        raise ValueError("lattice_checkpoint_integrity_mismatch")
+    if checkpoint.input_sha256 != fingerprint:
+        raise ValueError("lattice_checkpoint_model_mismatch")
+    if [record.seed for record in checkpoint.replicas] != model.seeds:
+        raise ValueError("lattice_checkpoint_replica_mismatch")
+    for record in checkpoint.replicas:
+        if not record.last_event_time_s <= record.time_s <= model.end_time_s:
+            raise ValueError("invalid_lattice_checkpoint_time")
+        if not (
+            len(record.state) == len(compiled.sites)
+            and all(
+                state in model.site_types[site.site_type]
+                for state, site in zip(record.state, compiled.sites, strict=True)
+            )
+            and all(len(row) == layout.size for row in record.residence)
+            and all(len(row) == 2 * len(compiled.rates) for row in record.counts)
+            and record.event_count == sum(map(sum, record.counts))
+        ):
+            raise ValueError("invalid_lattice_checkpoint_observables")
+    return checkpoint.replicas
+
+
+def _advance(model, compiled, layout, options, record, horizon):
+    generator = np.random.Generator(_bit_generator(record.seed, record))
+    residence = Residence(layout, compiled, record.state)
+    propensities = _PropensityTree(compiled, record.state, options.rate_update)
+    start_total = propensities.total
+    if horizon < record.time_s:
+        raise ValueError("stop_time_precedes_lattice_checkpoint")
+    used = 0
+    while record.time_s < horizon:
+        total = propensities.total
+        if not total:
+            if record.pending_hazard is not None:
+                raise ValueError("lattice_checkpoint_hazard_in_absorbing_state")
+            record.time_s = horizon
+            break
+        if record.pending_hazard is None:
+            hazard = 0.0
+            while not hazard:
+                hazard = -math.log1p(-generator.random())
+            record.pending_hazard = hazard
+        event_time = record.last_event_time_s + record.pending_hazard / total
+        if event_time <= record.last_event_time_s:
+            raise ValueError("lattice_clock_precision_exhausted")
+        if event_time < record.time_s:
+            raise ValueError("lattice_checkpoint_skipped_pending_event")
+        if event_time >= horizon:
+            record.time_s = horizon
+            break
+        if used == options.event_budget:
+            break
+        instance = propensities.choose(generator.random())
+        forward = propensities.forward(instance)
+        durations = window_durations(model.equilibration_s, record.last_event_time_s, event_time)
+        for storage, duration in zip(record.residence, durations, strict=True):
+            residence.accumulate(storage, duration)
+        index = int(event_time >= model.equilibration_s)
+        record.counts[index][2 * instance.rule_index + int(not forward)] += 1
+        residence.update(instance.sites, instance.after if forward else instance.before)
+        propensities.refresh(instance.sites)
+        record.time_s = record.last_event_time_s = event_time
+        record.pending_hazard = None
+        used += 1
+    record.event_count += used
+    bits = generator.bit_generator.state["state"]
+    record.rng_state = format(bits["state"], "032x")
+    record.rng_increment = format(bits["inc"], "032x")
+    total = propensities.total
+    checkpoint_durations = window_durations(
+        model.equilibration_s, record.last_event_time_s, record.time_s
+    )
+    duration = window_durations(model.equilibration_s, 0.0, record.time_s)
+    values = []
+    for old, counts, extra, elapsed in zip(
+        record.residence, record.counts, checkpoint_durations, duration, strict=True
+    ):
+        integrated = old.copy()
+        residence.accumulate(integrated, extra)
+        values.append(window_values(layout, compiled, elapsed, integrated, counts))
+    return values, {
+        "seed": record.seed,
+        "trajectory_time_s": record.time_s,
+        "events_total": record.event_count,
+        "events_this_call": used,
+        "propensity_evaluations_this_call": propensities.evaluations,
+        "starting_total_propensity_s_inv": start_total,
+        "final_total_propensity_s_inv": total,
+        "absorbed_at_s": None if total else record.last_event_time_s,
+        "stop_reason": (
+            "event_budget"
+            if record.time_s < horizon
+            else "end_time"
+            if horizon == model.end_time_s
+            else "stop_time"
+        ),
+    }
+
+
+def run_lattice_kmc(document: dict, *, options: dict, checkpoint: dict | None = None) -> dict:
+    """Run a bounded segment from scratch or from a JSON-roundtripped checkpoint.
+
+    Event budgets apply independently on each call to each trajectory. The absolute
+    equilibration and production windows live in the model; endpoint events at the
+    stop time belong to the next segment, if any. Partial windows are visible in
+    replica detail, while ensemble statistics require complete prescribed windows.
+    """
+    model = Model.model_validate(document)
+    controls = Options.model_validate(options)
+    horizon = controls.stop_time_s if controls.stop_time_s is not None else model.end_time_s
+    if horizon > model.end_time_s:
+        raise ValueError("stop_time_exceeds_lattice_end_time")
+    fingerprint = digest(model.model_dump(mode="json"))
+    compiled = compile_model(model)
+    layout = Layout.build(model, compiled)
+    records = (
+        [_initial_record(seed, compiled, layout) for seed in model.seeds]
+        if checkpoint is None
+        else _load_checkpoint(checkpoint, fingerprint, model, compiled, layout)
+    )
+    observations = [
+        _advance(model, compiled, layout, controls, record, horizon) for record in records
+    ]
+    complete = all(record.time_s == model.end_time_s for record in records)
+    instances_by_rule = Counter(instance.rule_index for instance in compiled.instances)
+    required_durations = window_durations(model.equilibration_s, 0.0, model.end_time_s)
+    windows = {}
+    for index, (window, duration, end) in enumerate(
+        zip(WINDOWS, required_durations, (model.equilibration_s, model.end_time_s), strict=True)
+    ):
+        eligible = [
+            values[index]
+            for record, (values, _) in zip(records, observations, strict=True)
+            if duration and record.time_s >= end
+        ]
+        # Event-budget stops depend on the trajectory. Finalising just the faster
+        # replicas would condition the ensemble on their elapsed physical time.
+        usable = eligible if len(eligible) == len(records) else []
+        windows[window] = aggregate_window(model, compiled, layout, duration, usable)
+        windows[window]["completed_replica_count"] = len(eligible)
+    summary = {
+        "contract_version": RESULT_VERSION,
+        "status": "complete" if complete else "partial",
+        "scientific_qualification": "not_evaluated",
+        "input_sha256": fingerprint,
+        "solver": SOLVER,
+        "source_mode": "native_execution",
+        "rng": "numpy.PCG64",
+        "numpy_version": np.__version__,
+        "rate_update": controls.rate_update,
+        "lattice": {
+            "source": model.lattice.source,
+            "mode": model.lattice.mode,
+            "site_count": len(compiled.sites),
+            "edge_count": len(compiled.edges),
+            "site_counts": compiled.site_counts,
+            "event_instances": len(compiled.instances),
+        },
+        "normalization": {
+            "time_unit": "s",
+            "rate_unit": "s^-1 per matching assignment",
+            "coverage": "residence-time fraction of sites of the same type",
+            "pair": "residence-time fraction of directed edges of the declared kind and endpoint types",
+            "correlation": "P(a,b) - P_left(a) P_right(b), with edge-endpoint marginals",
+            "correlation_uncertainty": "independent-replica marginal products and delete-one jackknife (three or more replicas)",
+            "reservoir_sign": "positive into reservoir",
+            "tof_site_count": compiled.tof_site_count,
+            "tof_site_types": model.tof_site_types or sorted(compiled.site_counts),
+            "window_endpoint_convention": "[start, end)",
+        },
+        "rates": [
+            {
+                "rule_id": rule.id,
+                "instance_count": instances_by_rule[index],
+                "forward_s_inv": rate.forward,
+                "reverse_s_inv": rate.reverse,
+                "reservoir_change_forward": rate.reservoir_change,
+                "provenance": rate.provenance,
+            }
+            for index, (rule, rate) in enumerate(zip(model.rules, compiled.rates, strict=True))
+        ],
+        "windows": windows,
+        "replicas": [metadata for _, metadata in observations],
+    }
+    if model.network is not None:
+        summary["open_network"] = {
+            "input_sha256": digest(model.network.document.model_dump(mode="json")),
+            "site_type_pools": model.network.site_type_pools,
+            "upstream_pool_capacities": model.network.document.pools,
+            "lattice_site_counts_by_pool": dict(
+                sorted(
+                    (
+                        pool,
+                        sum(
+                            compiled.site_counts[kind]
+                            for kind, mapped in model.network.site_type_pools.items()
+                            if mapped == pool
+                        ),
+                    )
+                    for pool in model.network.document.pools
+                )
+            ),
+        }
+    if controls.detail == "replicas":
+        for record, (values, metadata) in zip(records, observations, strict=True):
+            metadata["site_state"] = dict(
+                zip((site.id for site in compiled.sites), record.state, strict=True)
+            )
+            durations = window_durations(model.equilibration_s, 0.0, record.time_s)
+            metadata["windows"] = {
+                window: aggregate_window(
+                    model, compiled, layout, elapsed, [value] if value is not None else []
+                )
+                for window, elapsed, value in zip(WINDOWS, durations, values, strict=True)
+            }
+    if controls.include_checkpoint or not complete:
+        payload = {
+            "contract_version": CHECKPOINT_VERSION,
+            "solver": SOLVER,
+            "input_sha256": fingerprint,
+            "replicas": [row.model_dump() for row in records],
+        }
+        summary["checkpoint"] = {**payload, "payload_sha256": digest(payload)}
+    return summary
