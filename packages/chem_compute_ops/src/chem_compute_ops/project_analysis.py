@@ -309,7 +309,14 @@ class ProjectAnalysisService:
         else:
             if existing.get("hash") == digest:
                 return {"path": path, "sha256": digest, "bytes": len(raw), "reused": True}
-        result = self.files.save(path, {"format": "base64", "type": "file", "content": base64.b64encode(raw).decode("ascii")})
+        try:
+            result = self.files.save(
+                path, {"format": "base64", "type": "file", "content": base64.b64encode(raw).decode("ascii")}
+            )
+        except ProjectFileError as exc:
+            if exc.status_code != 409 or self.files.get(path, content=False).get("hash") != digest:
+                raise
+            return {"path": path, "sha256": digest, "bytes": len(raw), "reused": True}
         return {"path": path, "sha256": result["hash"], "bytes": len(raw), "reused": False}
 
     def _convert_wavefunction(self, request):
@@ -444,7 +451,14 @@ class ProjectAnalysisService:
                     except ProjectFileError as exc:
                         if exc.status_code != 404:
                             raise
-                        self.files.save(current, {"type": "directory"})
+                        try:
+                            self.files.save(current, {"type": "directory"})
+                        except ProjectFileError as conflict:
+                            if (
+                                conflict.status_code != 409
+                                or self.files.get(current, content=False).get("type") != "directory"
+                            ):
+                                raise
                 outcome["artifacts"] = [self._binary(directory + "/" + Path(path).name, Path(path).read_bytes())
                     for path in outcome.pop("native_artifact_paths")]
             if outcome["status"] != "blocked":

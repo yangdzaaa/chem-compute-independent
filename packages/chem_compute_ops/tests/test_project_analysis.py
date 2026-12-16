@@ -147,3 +147,23 @@ def test_native_reference_content_invalidates_cache_in_fresh_service(application
     assert not changed["result"]["analysis_reused"]
     assert changed["result"]["result"]["value"] == "replacement"
     assert execute()["analysis_reused"]
+
+
+@pytest.mark.parametrize("other, reused", [(b"same", True), (b"different", False)])
+def test_concurrent_binary_export_requires_identical_content(application, monkeypatch, other, reused):
+    app, _, root, evidence = application
+    files = ProjectFileStore(root, evidence, durable_store=app.durable_store)
+    service = ProjectAnalysisService(files)
+    save = files.save
+
+    def competing_save(path, model):
+        (root / path).write_bytes(other)
+        return save(path, model)
+
+    monkeypatch.setattr(files, "save", competing_save)
+    if reused:
+        assert service._binary("field.cube", b"same")["reused"]
+    else:
+        with pytest.raises(ProjectFileError, match="file_revision_conflict"):
+            service._binary("field.cube", b"same")
+    assert (root / "field.cube").read_bytes() == other
