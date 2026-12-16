@@ -31,10 +31,11 @@ def _overlap(md, prior, current, t, atoms, chunk, step_interval):
             previous.seek(lo)
             for i in range(lo, offset + count, chunk):
                 size = min(chunk, offset + count - i)
-                if matched + size > len(current):
-                    raise ValueError("conflicting overlap or truncated restart")
                 a = _read(previous, size, atoms)
-                b = _read(current, size, atoms)
+                try:
+                    b = _read(current, size, atoms)
+                except (ValueError, OSError, EOFError, RuntimeError) as exc:
+                    raise ValueError("conflicting overlap or truncated restart") from exc
                 if any(
                     not np.array_equal(a[k], b[k])
                     for k in ((0, 1, 2, 3) if step_interval else (0, 1, 3))
@@ -241,7 +242,7 @@ def _integrate_density(bins, area, widths, split, times, elapsed):
         elapsed["first_time"] = float(times[0])
 
 
-def _integrate_joint(bins, area, widths, split, times, state):
+def _integrate_joint(bins, area, widths, split, times, state, residence=None):
     """Integrate simultaneous C/N moments with one carried observation at each join."""
     layers = len(widths)
     populations = []
@@ -252,6 +253,10 @@ def _integrate_joint(bins, area, widths, split, times, state):
     carbon, nitrogen = populations
     product = carbon * nitrogen / (area[:, None] * widths) ** 2
     occupied = (carbon > 0) & (nitrogen > 0)
+    if residence is not None:
+        from chem_compute_md.stream_residence import observe_joint_residence
+
+        observe_joint_residence(residence, occupied, times)
     values = np.stack((product, occupied), axis=1)
     integral = np.einsum("f,fdb->db", np.diff(times), values[:-1])
     if state:
@@ -264,6 +269,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     """Resume over closed segments. Welford moments require storage only per bin."""
     import hashlib
     import json
+    from copy import deepcopy
 
     chunk = options.pop("chunk_frames", 256)
     rebuild_changed = options.pop("rebuild_changed", False)
@@ -289,13 +295,57 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         "sampling_tick_ps",
         "max_interval_ps",
         "joint_blocks",
+        "stream_joint_residence",
         "charge_profile",
+        "species",
+        "hbonds",
+        "shell",
+        "_shell_groups",
     }:
         raise ValueError("density detail accepts selections and sampling only")
     tick = options.get("sampling_tick_ps")
     max_interval = options.get("max_interval_ps")
     joint = options.get("joint_blocks", False)
+    joint_residence = options.get("stream_joint_residence", False)
+    if joint_residence and not joint:
+        raise ValueError("stream_joint_residence requires joint_blocks")
     charge_spec = options.get("charge_profile")
+    species = options.get("species") or []
+    hbonds = options.get("hbonds")
+    shell = options.get("shell")
+    solvent = bool(species or hbonds or shell)
+    if solvent:
+        from chem_compute_md.stream_residence import observe_shell, observe_solvent, report_solvent
+
+        if not tick or any("condition" not in row or "tips" not in row for row in species):
+            raise ValueError(
+                "density solvent analysis requires a time grid and conditioned species"
+            )
+        if hbonds and "dynamics_max_lag_frames" in hbonds:
+            raise ValueError("hydrogen lag correlations require full analysis")
+        names = [row["name"] for row in species]
+        if any(not name for name in names) or len(set(names)) != len(names):
+            raise ValueError("require unique species names")
+        if hbonds:
+            triples = hbonds["triples"]
+            if not triples or len({tuple(row) for row in triples}) != len(triples):
+                raise ValueError("require nonempty, distinct hydrogen bond triples")
+
+        def indices(values):
+            if (
+                not values
+                or len(set(values)) != len(values)
+                or any(type(i) is not int or not 0 <= i < atoms for i in values)
+            ):
+                raise ValueError("invalid solvent atom indices")
+            return values
+
+        pairs = max(
+            (len(row["sites"]) * len(row["condition"]["neighbors"]) for row in species), default=1
+        )
+        if pairs > 2_000_000:
+            raise ValueError("conditional coordination exceeds the per-frame pair budget")
+        chunk = min(chunk, max(1, 2_000_000 // pairs))
     if charge_spec is not None:
         from chem_compute_md.charge_profile import (
             charge_moments,
@@ -381,7 +431,9 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     stats = dict(state.get("observables", {}))
     elapsed = dict(state.get("elapsed", {}))
     joint_state = dict(state.get("joint", {}))
+    joint_spell_state = deepcopy(state.get("joint_residence", {}))
     charge_state = dict(state.get("charge", {}))
+    solvent_state = deepcopy(state.get("solvent", {}))
     if charge_spec is not None:
         charge_shape = (2, shape[1])
         charge_mean, charge_m2, charge_pending = [
@@ -431,7 +483,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
             continue
         cell = box[take].astype(float)
         coords = xyz[take]
-        if charge_spec is None:
+        if charge_spec is None and not solvent:
             coords = coords[:, ids]
         coords = coords.astype(float, copy=False)
         if (
@@ -440,10 +492,17 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
             or np.any(np.linalg.det(cell) <= 0)
         ):
             raise ValueError("invalid trajectory or cell")
-        if charge_spec is not None:
-            z, e, area, *_ = project(coords, cell, surface, edges)
-            values = charge_moments(z, e, area, charges)
-            integrate_charge(charge_state, values, t[take])
+        if charge_spec is not None or solvent:
+            z, e, area, normal, *_ = project(coords, cell, surface, edges)
+            if charge_spec is not None:
+                values = charge_moments(z, e, area, charges)
+                integrate_charge(charge_state, values, t[take])
+            if solvent:
+                observe_solvent(
+                    solvent_state, options, coords, cell, z, e, normal, t[take], vectors, indices
+                )
+            if shell:
+                observe_shell(solvent_state, options, coords, cell, t[take], vectors)
             mobile = z[:, c + n]
         else:
             z, e, area, *_ = project(coords, cell, list(range(len(surface))), edges)
@@ -466,7 +525,15 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
             widths = np.diff(e) * 0.602214076
             _integrate_density(bins, area, widths, len(c), t[take], elapsed)
             if joint:
-                _integrate_joint(bins, area, widths, len(c), t[take], joint_state)
+                _integrate_joint(
+                    bins,
+                    area,
+                    widths,
+                    len(c),
+                    t[take],
+                    joint_state,
+                    joint_spell_state if joint_residence else None,
+                )
         offset = 0
         while offset < len(area):
             stop = min(len(area), offset + width - selected % width)
@@ -517,6 +584,10 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         summary["elapsed"] = elapsed
     if joint:
         summary["joint"] = joint_state
+    if joint_residence:
+        summary["joint_residence"] = joint_spell_state
+    if solvent:
+        summary["solvent"] = solvent_state
     if charge_spec is not None:
         charge_state.update(
             block_mean=charge_mean.tolist(),
@@ -576,8 +647,16 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
                     joint_occupied_time_fraction=occupied.tolist(),
                     CN_covariance_mol_L2=(product - carbon * nitrogen).tolist(),
                 )
+            if joint_residence:
+                from chem_compute_md.stream_residence import report_joint_residence
+
+                result["joint_elapsed"]["joint_residence"] = report_joint_residence(
+                    joint_spell_state, len(edges) - 1
+                )
     if growing:
         result["pending_bytes"] = cursor["pending_bytes"]
+    if solvent:
+        report_solvent(solvent_state, options, result)
     if charge_spec is not None:
         profile = describe_charge(
             charge_spec, charges, edges, np.asarray(charge_state["sum"]) / selected

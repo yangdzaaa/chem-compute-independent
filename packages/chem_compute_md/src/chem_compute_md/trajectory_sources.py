@@ -1,9 +1,12 @@
 """Unit-explicit conversion of PLUMED scalar records and periodic ASE frames."""
 
 import hashlib
+import json
 from pathlib import Path
 
 import numpy as np
+
+COLVAR_CACHE_ROWS = 100_000
 
 
 def _colvar_segment(spec, path, columns):
@@ -64,22 +67,64 @@ def _same_colvar_records(a, b, period):
     )
 
 
-def _colvar_series(spec, time_range_ps, bias=None, period=None):
+def _segment_identity(path):
+    stat = path.stat()
+    return [
+        str(path.resolve()),
+        *map(
+            str,
+            (
+                stat.st_dev,
+                stat.st_ino,
+                stat.st_size,
+                stat.st_mtime_ns,
+                stat.st_ctime_ns,
+            ),
+        ),
+    ]
+
+
+def _cached_colvar_segment(spec, path, columns, cache):
+    identity = _segment_identity(path)
+    key = json.dumps([identity[0], columns, spec["time_unit"]])
+    entry = cache["previous"].get(key)
+    reused = entry is not None and entry["identity"] == identity
+    if reused:
+        data, digest = np.asarray(entry["rows"], float), entry["sha256"]
+    else:
+        data, digest = _colvar_segment(spec, path, columns)
+    if identity != _segment_identity(path):
+        raise ValueError(f"COLVAR changed during read: {path.name}")
+    if cache["remaining"] >= 0 and key not in cache["entries"]:
+        cache["remaining"] -= len(data)
+        if cache["remaining"] < 0:
+            cache["entries"].clear()
+        else:
+            cache["entries"][key] = (
+                entry if reused else dict(identity=identity, rows=data.tolist(), sha256=digest)
+            )
+    return data, digest, reused
+
+
+def _colvar_series(spec, time_range_ps, bias=None, period=None, cache=None):
     paths = [Path(spec["path"]), *map(Path, spec.get("continuations", []))]
     if sum(p.stat().st_size for p in paths) > 32 * 1024**2:
         raise ValueError("combined COLVAR exceeds 32 MiB")
     parts = []
     hashes = []
     removed = 0
+    reused = 0
+    columns = ["time", spec["cv"], *([bias] if bias else [])]
     for path in paths:
-        columns = ["time", spec["cv"]]
-        if bias:
-            columns.append(bias)
-        segment, digest = _colvar_segment(spec, path, columns)
+        if cache is None:
+            segment, digest = _colvar_segment(spec, path, columns)
+        else:
+            segment, digest, hit = _cached_colvar_segment(spec, path, columns, cache)
+            reused += int(hit)
         if digest in hashes:
             raise ValueError("reused COLVAR segment")
         hashes.append(digest)
-        if parts:
+        if parts and segment[0, 0] <= parts[-1][-1, 0]:
             prior = np.concatenate(parts)
             start = np.searchsorted(prior[:, 0], segment[0, 0])
             overlap = len(prior) - int(start)
@@ -111,6 +156,7 @@ def _colvar_series(spec, time_range_ps, bias=None, period=None):
         cv_unit=spec.get("cv_unit"),
         time_range_ps=[float(t[0]), float(t[-1])],
         samples=len(t),
+        **({"reused_segments": reused} if cache is not None else {}),
     )
 
 
@@ -145,12 +191,12 @@ def _colvar_sampling(times, values, digest, period):
     )
 
 
-def colvar_restraint_windows(specs, time_range_ps, cv_unit, period=None):
+def colvar_restraint_windows(specs, time_range_ps, cv_unit, period=None, cache=None):
     if not cv_unit or time_range_ps is None:
         raise ValueError("COLVAR windows require CV units and a common equilibrated time range")
     rows, sources, seen = [], [], set()
     for spec in specs:
-        data, source = _colvar_series(spec, time_range_ps, period=period)
+        data, source = _colvar_series(spec, time_range_ps, period=period, cache=cache)
         if seen.intersection(source["segment_sha256"]):
             raise ValueError("reused COLVAR segment across umbrella windows")
         seen.update(source["segment_sha256"])
@@ -158,6 +204,25 @@ def colvar_restraint_windows(specs, time_range_ps, cv_unit, period=None):
         rows.append({"center": spec["center"], "k": spec["k"], "samples": data[:, 1].tolist()})
         sources.append({**source, "path": spec["path"], "cv_unit": cv_unit})
     return rows, sources
+
+
+def colvar_segment_cache(state):
+    """Validate a caller-carried cache, or rebuild an absent/corrupt copy."""
+    entries = state.get("entries", {})
+    if not isinstance(entries, dict) or state.get("sha256") != _cache_digest(entries):
+        entries = {}
+    return dict(previous=entries, entries={}, remaining=COLVAR_CACHE_ROWS)
+
+
+def _cache_digest(entries):
+    return hashlib.sha256(json.dumps(entries, sort_keys=True).encode()).hexdigest()
+
+
+def export_colvar_segment_cache(cache):
+    if cache["remaining"] < 0:
+        return dict(status="sample_limit_exceeded")
+    entries = cache["entries"]
+    return dict(entries=entries, sha256=_cache_digest(entries))
 
 
 def distance_windows(specs, topology, pair, time_range):

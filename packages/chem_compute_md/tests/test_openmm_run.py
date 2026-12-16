@@ -355,10 +355,73 @@ def test_packed_water_mixed_salt_checkpoint(tmp_path):
 
             oxygen = np.arange(sites["SOL"], sites["SOL"] + 36, 3)
             for surface in (0, 1):
-                observed = await call(
-                    "md-analysis", "md_analysis_interface", args | dict(surface=[surface])
+                probe = int(oxygen[0])
+                solvent = dict(
+                    sampling_tick_ps=0.002,
+                    max_interval_ps=0.0021,
+                    species=[
+                        dict(
+                            name="probe water",
+                            sites=[probe],
+                            tips=[[probe + 1, probe + 2]],
+                            condition=dict(neighbors=[sites["NA"], sites["MG"]], cutoff_nm=0.45),
+                        )
+                    ],
+                    hbonds=dict(
+                        triples=[[probe, probe + 1, sites["CL"]]], min_angle_deg=150, max_da_nm=0.35
+                    ),
                 )
-                for replica, source in zip(observed["replicas"], (a, b), strict=True):
+                complete = args | solvent | dict(surface=[surface])
+                observed = await call("md-analysis", "md_analysis_interface", complete)
+                stream = {
+                    key: value
+                    for key, value in complete.items()
+                    if key not in {"extract", "expected_last_step"}
+                } | dict(
+                    detail="density",
+                    stream_joint_residence=True,
+                    growing=True,
+                    chunk_frames=2,
+                )
+                prefix = await call(
+                    "md-analysis",
+                    "md_analysis_interface",
+                    stream
+                    | dict(
+                        paths=a["paths"][:1],
+                        replicas=[dict(seed=b["seed"], paths=b["paths"][:1])],
+                    ),
+                )
+                streamed = await call(
+                    "md-analysis",
+                    "md_analysis_interface",
+                    stream
+                    | dict(
+                        resume_state=prefix["resume_state"],
+                    ),
+                )
+                assert [row["new_frames"] for row in streamed["replicas"]] == [4, 4]
+                for replica, online, source in zip(
+                    observed["replicas"], streamed["replicas"], (a, b), strict=True
+                ):
+                    full_layers = replica["species"][0]["conditioned"]["layers"]
+                    for observed_layer, streamed_layer in zip(
+                        full_layers, online["conditioned_species"][0]["layers"], strict=True
+                    ):
+                        assert len(observed_layer) == len(streamed_layer)
+                        for left, right in zip(observed_layer, streamed_layer, strict=True):
+                            for key in (
+                                "coordination",
+                                "hydrogen_bonded",
+                                "right_censored",
+                                "left_censored",
+                                "residence_survival",
+                            ):
+                                assert left[key] == right[key]
+                            assert left["site_time_ps"] == pytest.approx(right["site_time_ps"])
+                            assert left["mean_cos_normal"] == pytest.approx(
+                                right["mean_cos_normal"]
+                            )
                     universe = mda.Universe(str(gro), source["paths"])
                     times, concentration, density, integrated = [], [], [], []
                     for frame in universe.trajectory:

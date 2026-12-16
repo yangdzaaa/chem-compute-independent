@@ -105,12 +105,10 @@ def _profile(z, edges, area, block, times=None, elapsed_times=None):
     )
 
 
-def _molecules(specs, x, cell, unfolded, stride):
+def _molecule_graphs(specs, atoms):
     import networkx as nx
 
-    whole = unfolded.copy()
     used = set()
-    results = []
     for spec in specs:
         graph = nx.Graph()
         if ("atom_index" in spec) == ("bonds" in spec):
@@ -124,7 +122,7 @@ def _molecules(specs, x, cell, unfolded, stride):
         if (
             not ids
             or ids[0] < 0
-            or ids[-1] >= x.shape[1]
+            or ids[-1] >= atoms
             or used.intersection(ids)
             or not nx.is_connected(graph)
             or nx.number_of_selfloops(graph)
@@ -136,6 +134,15 @@ def _molecules(specs, x, cell, unfolded, stride):
                 "require disjoint connected molecules with positive masses in sorted index order"
             )
         used.update(ids)
+        yield ids, masses, graph
+
+
+def _molecules(specs, x, cell, unfolded, stride):
+    import networkx as nx
+
+    whole = unfolded.copy()
+    results = []
+    for ids, masses, graph in _molecule_graphs(specs, x.shape[1]):
         for a, b in nx.bfs_edges(graph, ids[0]):
             whole[:, b] = whole[:, a] + _vectors(x[:, b] - x[:, a], cell)
         for a, b in graph.edges:
@@ -381,7 +388,13 @@ def analyze_frames(
         from chem_compute_md.charge_profile import analyze_charge
 
         result["charge_profile"] = analyze_charge(
-            charge_profile, z, edges, area, block_frames, t if tick else None
+            charge_profile,
+            z,
+            edges,
+            area,
+            block_frames,
+            t if tick else None,
+            joint=result.get("joint_blocks"),
         )
     if orientation:
         a, b = zip(*(indices(pair) for pair in orientation), strict=True)
@@ -495,6 +508,8 @@ def analyze_frames(
     if hbonds:
         import networkx as nx
 
+        from chem_compute_md.hbond_dynamics import bond_present
+
         if hlag is None:
             hx, hbox = x, box
         else:
@@ -508,16 +523,7 @@ def analyze_frames(
             )
         result["hydrogen_bonds"] = []
         for donor, h, acceptor in map(indices, hbonds["triples"]):
-            dh = _vectors(hx[:, donor] - hx[:, h], hbox)
-            ah = _vectors(hx[:, acceptor] - hx[:, h], hbox)
-            scale = np.linalg.norm(dh, axis=1) * np.linalg.norm(ah, axis=1)
-            if np.any(scale == 0):
-                raise ValueError("zero bond length")
-            cosine = (dh * ah).sum(axis=1) / scale
-            present = (cosine <= np.cos(np.deg2rad(hbonds["min_angle_deg"]))) & (
-                np.linalg.norm(_vectors(hx[:, donor] - hx[:, acceptor], hbox), axis=1)
-                <= hbonds["max_da_nm"]
-            )
+            present = bond_present(hx, hbox, (donor, h, acceptor), hbonds, _vectors)
             edge = tuple(sorted((donor, acceptor)))
             details = {}
             if hlag is not None:
@@ -638,6 +644,8 @@ def analyze_frames(
 def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=None, **options):
     import mdtraj as md
 
+    if options.get("detail", "full") != "density" and options.pop("stream_joint_residence", False):
+        raise ValueError("stream_joint_residence requires density detail")
     isolate = options.pop("isolate_failures", False)
     if replicas:
         groups = [dict(paths=paths, seed=seed, thermo=options.pop("thermo", None)), *replicas]
@@ -849,7 +857,6 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         )
     from chem_compute_md.joint_blocks import bind_block_sources, observe_block_sources
 
-    sources = observe_block_sources(topology, paths) if options.get("joint_blocks") else None
     top = md.load_topology(str(topology))
     from chem_compute_md.trajectory_stream import blocks
 
@@ -857,6 +864,10 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
     state = options.pop("resume_state", None)
     if detail == "density":
         options.update(_vectors=_vectors, _bins=_bins)
+        if "shell" in options:
+            options["_shell_groups"] = [
+                ids for ids, _, _ in _molecule_graphs(options.pop("molecules", []), top.n_atoms)
+            ]
         from chem_compute_md.trajectory_stream import density
 
         return density(
@@ -866,6 +877,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         raise ValueError("growing requires density detail")
     if state:
         raise ValueError("resume_state requires density detail")
+    sources = observe_block_sources(topology, paths) if options.get("joint_blocks") else None
     history = []
     reader = blocks(
         paths,

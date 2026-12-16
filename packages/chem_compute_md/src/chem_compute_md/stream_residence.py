@@ -1,0 +1,201 @@
+"""Resumable observed spells and their time-weighted state populations."""
+
+import numpy as np
+
+from chem_compute_md.double_layer import _bins, condition_values, water_cosines
+from chem_compute_md.hbond_dynamics import bond_present
+from chem_compute_md.time_statistics import survival_from_follow_up
+
+COS_EDGES = np.linspace(-1, 1, 5)
+
+
+def _observe(trace, labels, times, cosine=None):
+    """Carry the last observed state and close spells only at observed transitions."""
+    rows = trace.setdefault("rows", {})
+    previous = trace.get("last")
+    for i, (time, current) in enumerate(zip(times, labels, strict=True)):
+        time = float(time)
+        values = None if cosine is None else cosine[i].tolist()
+        if previous is None:
+            starts = [None] * len(current)
+        else:
+            interval = time - previous["time"]
+            starts = previous["starts"]
+            for j, key in enumerate(previous["labels"]):
+                if key is not None:
+                    row = rows[key]
+                    row["time"] += interval
+                    if cosine is not None:
+                        value = previous["values"][j]
+                        row["cosine"] += value * interval
+                        bin_index = min(int((value + 1) * 2), 3)
+                        row["histogram"][bin_index] += interval
+                    if key != current[j] and starts[j] is not None:
+                        duration = str(time - starts[j])
+                        exits = row["exits"]
+                        exits[duration] = exits.get(duration, 0) + 1
+                if key != current[j]:
+                    starts[j] = time if current[j] is not None else None
+        for key in current:
+            if key is None:
+                continue
+            if key not in rows:
+                rows[key] = dict(time=0.0, cosine=0.0, histogram=[0.0] * 4, left=0, exits={})
+            if previous is None:
+                rows[key]["left"] += 1
+        previous = dict(time=time, labels=current, starts=starts, values=values)
+    trace["last"] = previous
+    if sum(len(row["exits"]) for row in rows.values()) > 100_000:
+        raise ValueError("residence state exceeds 100,000 distinct completed durations")
+
+
+def _report(trace):
+    last = trace["last"]
+    right = {}
+    for key, start in zip(last["labels"], last["starts"], strict=True):
+        if key is not None:
+            right.setdefault(key, []).append(None if start is None else last["time"] - start)
+    for key, row in trace["rows"].items():
+        current = right.get(key, [])
+        exits = [float(value) for value in row["exits"]]
+        counts = list(row["exits"].values())
+        result = dict(
+            site_time_ps=row["time"],
+            left_censored=row["left"],
+            right_censored=len(current),
+            residence_survival=survival_from_follow_up(
+                exits, [duration for duration in current if duration is not None], counts
+            ),
+        )
+        yield key, row, result
+
+
+def observe_joint_residence(trace, occupied, times):
+    labels = [
+        [str(layer) if value else None for layer, value in enumerate(frame)] for frame in occupied
+    ]
+    _observe(trace, labels, times)
+
+
+def report_joint_residence(trace, layers):
+    entries = {int(key): result for key, _, result in _report(trace)}
+    return [
+        entries.get(layer)
+        or dict(
+            site_time_ps=0.0,
+            left_censored=0,
+            right_censored=0,
+            residence_survival=survival_from_follow_up([], []),
+        )
+        for layer in range(layers)
+    ]
+
+
+def observe_shell(state, options, x, cell, times, vectors):
+    from chem_compute_md.solvent_shell import shell_membership
+
+    membership = shell_membership(
+        options["shell"], x, cell, options["_shell_groups"], options["surface"], vectors
+    )
+    observe_joint_residence(state.setdefault("shell", {}), membership, times)
+
+
+def observe_solvent(state, options, x, cell, z, edges, normal, times, vectors, indices):
+    contacts = {}
+    hbonds = options.get("hbonds")
+    if hbonds:
+        traces = state.setdefault("hydrogen", {})
+        for triple in hbonds["triples"]:
+            donor, hydrogen, acceptor = indices(triple)
+            present = bond_present(x, cell, triple, hbonds, vectors)
+            edge = tuple(sorted((donor, acceptor)))
+            contacts[edge] = contacts.get(edge, False) | present
+            key = f"{donor},{hydrogen},{acceptor}"
+            _observe(
+                traces.setdefault(key, {}), [["on" if value else None] for value in present], times
+            )
+    if options.get("species"):
+        traces = state.setdefault("species", {})
+        for spec in options["species"]:
+            sites = indices(spec["sites"])
+            layers = _bins(z[:, sites], edges)
+            coords, bonded = condition_values(
+                spec["condition"], x, cell, sites, contacts, indices, vectors
+            )
+            cosine = water_cosines(x, cell, normal, sites, spec["tips"], indices, vectors)
+            labels = [
+                [
+                    f"{layer},{coord},{int(bond)}" if 0 <= layer < len(edges) - 1 else None
+                    for layer, coord, bond in zip(layer_row, coord_row, bond_row, strict=True)
+                ]
+                for layer_row, coord_row, bond_row in zip(layers, coords, bonded, strict=True)
+            ]
+            _observe(traces.setdefault(spec["name"], {}), labels, times, np.clip(cosine, -1, 1))
+
+
+def report_solvent(state, options, result):
+    if "shell" in state:
+        groups = options["_shell_groups"]
+        residence = report_joint_residence(state["shell"], len(groups))
+        for group, row in zip(groups, residence, strict=True):
+            row["atom_indices"] = group
+        duration = result["observed_duration_ps"]
+        result["shell_residence"] = dict(
+            **options["shell"],
+            residence=residence,
+            observed_duration_ps=duration,
+            elapsed_mean_coordination=sum(row["site_time_ps"] for row in residence) / duration
+            if duration
+            else None,
+        )
+    if "hydrogen" in state:
+        bonds = []
+        for triple in options["hbonds"]["triples"]:
+            key = ",".join(map(str, triple))
+            trace = state["hydrogen"][key]
+            row = next((entry for _, _, entry in _report(trace)), None)
+            if row is None:
+                row = dict(
+                    site_time_ps=0.0,
+                    left_censored=0,
+                    right_censored=0,
+                    residence_survival=survival_from_follow_up([], []),
+                )
+            row["triple"] = triple
+            duration = result["observed_duration_ps"]
+            row["time_occupancy"] = row["site_time_ps"] / duration if duration else None
+            bonds.append(row)
+        result["hydrogen_residence"] = bonds
+    if "species" not in state:
+        return
+    result["conditioned_species"] = []
+    for spec in options["species"]:
+        layers = [[] for _ in range(len(result["edges_nm"]) - 1)]
+        trace = state["species"][spec["name"]]
+        for key, observations, row in _report(trace):
+            layer, coord, bonded = map(int, key.split(","))
+            time = row["site_time_ps"]
+            row.update(
+                coordination=coord,
+                hydrogen_bonded=bool(bonded),
+                mean_cos_normal=observations["cosine"] / time if time else None,
+                orientation_probability=(np.asarray(observations["histogram"]) / time).tolist()
+                if time
+                else None,
+            )
+            layers[layer].append(row)
+        for rows in layers:
+            rows.sort(key=lambda row: (row["coordination"], row["hydrogen_bonded"]))
+            total = sum(row["site_time_ps"] for row in rows)
+            for row in rows:
+                row["layer_site_time_fraction"] = row["site_time_ps"] / total if total else None
+        result["conditioned_species"].append(
+            dict(
+                name=spec["name"],
+                sites=spec["sites"],
+                layers=layers,
+                orientation_cos_edges=COS_EDGES.tolist(),
+                neighbor_indices=spec["condition"]["neighbors"],
+                cutoff_nm=spec["condition"]["cutoff_nm"],
+            )
+        )
