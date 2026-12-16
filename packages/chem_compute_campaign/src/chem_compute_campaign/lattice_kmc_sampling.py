@@ -9,6 +9,7 @@ from statistics import stdev
 from .kinetic_handoff import Input
 from .lattice_kmc_model import Positive
 from .lattice_kmc_observables import window_durations
+from .lattice_kmc_products import selectivity_block_series
 
 
 @dataclass(frozen=True)
@@ -75,7 +76,7 @@ def _combine_block_errors(series):
     }
 
 
-def block_errors(window, observations, compiled):
+def block_errors(window, observations, compiled, definition=None):
     """Per-replica batch means combined over independent trajectories."""
     for index, row in enumerate(window.get("coverage", [])):
         row["blocks"] = _combine_block_errors(
@@ -86,9 +87,12 @@ def block_errors(window, observations, compiled):
             [[block[1][index][0] for block in replica] for replica in observations]
         )
     for index, row in enumerate(window.get("event_fluxes", [])):
-        row["net_events_per_s"]["blocks"] = _combine_block_errors(
-            [[block[2][index][4] for block in replica] for replica in observations]
-        )
+        for column, key in enumerate(
+            ("forward_events_per_s", "reverse_events_per_s", "net_events_per_s"), 2
+        ):
+            row[key]["blocks"] = _combine_block_errors(
+                [[block[2][index][column] for block in replica] for replica in observations]
+            )
     for row in window.get("reservoir_fluxes", []):
         name = row["reservoir"]
         row["tof_per_site_s"]["blocks"] = _combine_block_errors(
@@ -97,6 +101,20 @@ def block_errors(window, observations, compiled):
                 for replica in observations
             ]
         )
+        for direction, key in enumerate(("produced_molecules_per_s", "consumed_molecules_per_s")):
+            row[key]["blocks"] = _combine_block_errors(
+                [[block[4][direction][name] for block in replica] for replica in observations]
+            )
+    if definition is not None:
+        blocks = selectivity_block_series(definition, observations)
+        report = window["selectivity"]
+        report["defined_block_count"] = sum(block is not None for block in blocks)
+        for index, row in enumerate(report["products"]):
+            row["blocks"] = (
+                _combine_block_errors([[block[index] for block in blocks]])
+                if all(block is not None for block in blocks)
+                else None
+            )
 
 
 class ReviewTolerance(Input):
