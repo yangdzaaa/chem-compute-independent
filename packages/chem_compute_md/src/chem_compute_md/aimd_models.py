@@ -291,6 +291,9 @@ class VibrationOptions(SamplingWindow):
     spectral_block_offset: int = Field(default=0, ge=0)
     spectral_block_limit: int = Field(default=0, ge=0, le=32)
     analysis_max_frequency_thz: float | None = Field(default=None, gt=0)
+    spectral_uncertainty: bool = Field(
+        default=False, description="Estimate per-bin standard errors across complete blocks."
+    )
     grouping: Literal["all", "element", "molecule", "interface_layer"] = "all"
     molecule_groups: dict[str, list[int]] = Field(default_factory=dict, max_length=128)
     interface_surface_atoms: list[int] = Field(default_factory=list, max_length=2048)
@@ -298,6 +301,8 @@ class VibrationOptions(SamplingWindow):
 
     @model_validator(mode="after")
     def check_velocity_source(self) -> VibrationOptions:
+        if self.spectral_uncertainty and self.sampling_interval_fs is None:
+            raise ValueError("spectral_uncertainty requires a sampling interval")
         if self.velocity_source == "coordinate_difference":
             if self.displacement_bound_angstrom is None:
                 raise ValueError("coordinate differentiation requires a displacement bound")
@@ -379,12 +384,20 @@ class PairEvent(BaseModel):
 class InterfaceEvent(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
-    kind: Literal["coadsorption", "hydrogen_bond", "proton_transfer", "dissociation"]
+    kind: Literal[
+        "coadsorption", "hydrogen_bond", "proton_transfer", "dissociation", "multicenter_binding"
+    ]
     atoms: tuple[int, ...] | None = Field(
         default=None,
         min_length=2,
         max_length=32,
-        description="Surface/adsorbate/adsorbate, donor/hydrogen/acceptor, or departing atom followed by its original coordination centers.",
+        description="Surface/adsorbate/adsorbate, donor/hydrogen/acceptor, or mobile atom followed by its coordination centers.",
+    )
+    coordination_pairs: list[tuple[int, int]] | None = Field(
+        default=None,
+        min_length=2,
+        max_length=16,
+        description="Explicit donor-site contacts for multicenter binding, in place of atoms.",
     )
     enter_angstrom: float = Field(default=3.0, gt=0)
     leave_angstrom: float = Field(default=3.5, gt=0)
@@ -396,15 +409,30 @@ class InterfaceEvent(BaseModel):
 
     @model_validator(mode="after")
     def check_event(self) -> InterfaceEvent:
+        pairs = self.coordination_pairs
+        if pairs is not None and (
+            self.kind != "multicenter_binding"
+            or self.atoms is not None
+            or any(min(pair) < 0 or pair[0] == pair[1] for pair in pairs)
+            or len({tuple(sorted(pair)) for pair in pairs}) != len(pairs)
+        ):
+            raise ValueError(
+                "coordination_pairs requires multicenter_binding and unique atom pairs"
+            )
         if self.kind == "proton_transfer" and self.atoms is not None:
             raise ValueError(
                 "proton transfer uses interface.oxygen_atoms and interface.hydrogen_atoms"
             )
-        if self.kind != "proton_transfer" and (
-            self.atoms is None
-            or min(self.atoms) < 0
-            or len(set(self.atoms)) != len(self.atoms)
-            or (self.kind != "dissociation" and len(self.atoms) != 3)
+        if (
+            pairs is None
+            and self.kind != "proton_transfer"
+            and (
+                self.atoms is None
+                or min(self.atoms) < 0
+                or len(set(self.atoms)) != len(self.atoms)
+                or (self.kind in {"coadsorption", "hydrogen_bond"} and len(self.atoms) != 3)
+                or (self.kind == "multicenter_binding" and len(self.atoms) < 3)
+            )
         ):
             raise ValueError(
                 "contact event requires distinct zero-based atom indices with matching arity"

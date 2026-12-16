@@ -27,6 +27,11 @@ def _native_float(value):
 
 
 def _log_lines(path, cursor, growing):
+    if cursor is None and not growing:
+        with path.open(encoding="utf-8", newline="") as handle:
+            for line in handle:
+                yield line, 0, 0
+        return
     with path.open("rb") as handle:
         offset = cursor.get("offset", 0) if cursor else 0
         handle.seek(offset)

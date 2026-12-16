@@ -419,7 +419,19 @@ GROMACS 跨阶段使用绝对步号时，设 `require_contiguous_time=true` 并�
 
 Discover the full `md_analysis_aimd` schema on `md-analysis`. In `ingest`, give each restart segment its own paths, a consistent mother `trajectory_id`, and its step and time offsets. Use `time_path` for explicit variable-step timing. With `report_stale_segments=true`, `inspect` identifies changed artifacts. To recover an open tail, send the suffix from `start_segment` and use `replace_open_tail_paths=true` when replacement paths are needed. A closed repair segment with `fill_missing_steps=true` requires matching overlap on both sides. On `gap_repair_anchor_missing`, obtain both anchors. Check the discontinuities, pending tail and recovered frames before sampling.
 
-VASP `force_path` accepts a step-indexed force XYZ with `i=`, `time=` in fs, ordered elements and explicit `vasp_force_unit`. Any matched XML or OUTCAR force provides a cross-check. Declare the force stream sparse when it is written less often than coordinates. Energy labels still need a verified single point, and `bind` can require the exact role-to-hash map in `expected_artifact_hashes`.
+Use `export_window` to hand a contiguous uniform window to `md_analysis_interface`. The returned `interface_inputs` carries the verified frame interval, step increment and time origin. Supply the downstream atom selections and, if needed, independently mapped charges in the same atom order. The export rejects gaps and nonuniform cadence because the shared AIMD reader reconstructs time from a constant interval. Choose a uniform continuous window or use the native time-aware AIMD analysis for mixed cadence. The manifest pins the source files, native step references and exported EXTXYZ.
+
+```json mcp=md_analysis_aimd case=interface-window
+{
+  "project_root": "/absolute/project", "execute": true,
+  "request": {
+    "operation": "export_window", "store_path": "native.db", "destination": "interface-window",
+    "first_step": 0, "last_step": 7
+  }
+}
+```
+
+VASP `force_path` accepts a step-indexed force XYZ with `i=`, `time=` in fs, ordered elements and explicit `vasp_force_unit`. Any matched XML or OUTCAR force provides a cross-check. Declare the force stream sparse when it is written less often than coordinates. On freshly parsed frames, `force_source` identifies which evidence provided the stored vector. Energy labels still need a verified single point, and `bind` can require the exact role-to-hash map in `expected_artifact_hashes`.
 
 ```json mcp=md_analysis_aimd case=indexed-vasp-forces
 {
@@ -443,7 +455,7 @@ VASP `force_path` accepts a step-indexed force XYZ with `i=`, `time=` in fs, ord
 
 For different output cadences, put only intentionally sparse streams in `sparse_companions`. Their absent rows remain unknown. A truncated mandatory stream pauses an open segment at `complete_frame_watermark`, which records the pending native step and the file to recover. Inspect per-stream parsed and matched counts under the segment's `companions.stream_watermarks`. Repeat the request when the matching file advances, then seal with the expected final step. `source_bytes_hashed` counts artifact bytes hashed for that ingest. The local writer can reuse digests for files with unchanged filesystem fingerprints. Analysis reads still check SHA-256. Seekable inputs resume after verification of the committed byte prefix. A sparse row arriving at or before the committed step triggers a replay to backfill evidence while checking the committed frames.
 
-VASP XML checkpoints follow fully closed top-level calculation elements. CP2K log checkpoints follow the step-keyed MD energy footer. A growing OUTCAR confirms an ionic record when the next ionic iteration begins. The last record can be read when sealing. With `pause_on_companion_conflict=true`, a supplied native log must cover each saved frame. Match the physical time and energy where those fields are available. A log match by itself provides no convergence conclusion. If optional log evidence arrives for committed frames, ingest replays and checks the earlier evidence. The reported byte count includes the prefix hashes, even when only one frame is decoded. The parser uses the calculation records also consumed by ASE 3.29.0. Format and print-cadence references include the [VASP output-file index](https://vasp.at/wiki/Category:Output_files) and [CP2K MOTION/PRINT](https://manual.cp2k.org/trunk/CP2K_INPUT/MOTION/PRINT.html).
+VASP XML checkpoints follow fully closed top-level calculation elements. CP2K log checkpoints follow the step-keyed MD energy footer. A growing OUTCAR confirms an ionic record when the next ionic iteration begins. The last record can be read when sealing. With `pause_on_companion_conflict=true`, a supplied native log must cover each saved frame. Match the physical time and energy where those fields are available. A log match by itself provides no convergence conclusion. If optional log evidence arrives for committed frames, ingest replays and checks the earlier evidence. The reported byte count includes source and prefix verification, even when only one frame is decoded. A verified prefix digest can be retained when a late companion leaves its boundary unchanged. XML ionic kinetic energy is used where reported and cross-checked against matched OSZICAR kinetic energy. The parser uses the calculation records also consumed by ASE 3.29.0. [VASP XML](https://vasp.at/wiki/Vasprun.xml) · [CP2K MOTION/PRINT](https://manual.cp2k.org/trunk/CP2K_INPUT/MOTION/PRINT.html)
 
 ```json mcp=md_analysis_aimd case=xml-log-watermark
 {
@@ -542,6 +554,8 @@ Use `frozen_atoms` with zero-based indices when computing kinetic energy from th
 
 Use `uncertainty_block_frames` for a conditional standard error and 95% Student t interval for the selected observable. Use a stationary, uniform-cadence production window and compare several block lengths against the estimated correlation time. Each block has the same number of observations. Gaps, missing records and velocity origin changes end the current block. Partial blocks are counted and excluded. Check the number of complete blocks and the returned applicability status before relying on the interval. [Flyvbjerg and Petersen, 1989](https://doi.org/10.1063/1.457480)
 
+With four or more compatible blocks, the uncertainty result also reports the early and late block means and their difference. This comparison describes the requested window. Use it alongside physical equilibration evidence when choosing a production window.
+
 ```json mcp=md_analysis_aimd case=pressure-block-uncertainty
 {
   "project_root": "/absolute/project",
@@ -595,13 +609,15 @@ Use `vibrations` to compare reported and coordinate-derived velocity series in s
     "options": {
       "velocity_source": "coordinate_difference", "displacement_bound_angstrom": 0.1,
       "sampling_interval_fs": 1, "block_frames": 64, "window": "hann", "sample_limit": 2,
-      "grouping": "element", "spectral_block_limit": 1
+      "grouping": "element", "spectral_block_limit": 1, "spectral_uncertainty": true
     }
   }
 }
 ```
 
 VACF uses rectangular contiguous blocks and normalizes by the zero lag. The spectrum uses the declared taper and a one-sided periodogram, normalized by the discrete integral over THz. Check the number of completed blocks, discarded samples, Nyquist and frequency-bin width. A different observed cadence starts a fresh block and shorter blocks remain unused. Use the velocity preview to inspect irregular time grids, then choose a verified sampling interval or a contiguous window. Declare frozen atoms, isotope masses and kinetic degrees of freedom where applicable. General constraints and center-of-mass removal require the corresponding source coordinates or velocities and a justified DOF. Spectral assignment and convergence require separate evidence.
+
+With `spectral_uncertainty=true` and at least three complete blocks, the total spectrum includes per-bin standard errors. The delta method propagates the covariance between each bin's power and the integrated power used to normalize it. Errors share the frequency page and are conditional on independent, stationary block spectra. Increase the block length and compare estimates before interpreting peak variability.
 
 Group densities sum bin-by-bin to the total spectrum when all group pages are read. Molecule groups partition the active atoms by explicit zero-based membership and sum atomic power within each molecule. For `interface_layer`, exclude the surface indices from active atoms, and provide `interface_surface_atoms` and the nearest-image distance cutoff. An atom that changes membership within a completed spectral block contributes that block to `crossing`. Compare group power fractions and atom-block counts before assigning modes. Group and frequency pages share the global normalization.
 
@@ -643,7 +659,7 @@ This example previews a second batch after binding the first. Replace the projec
 
 Set the physical spacing, frame limit and export byte budget for the intended sampling window. Use `local_environment` and `minimum_environment_distance_angstrom` when novelty relative to accepted labels matters. Feedback excludes accepted and previously proposed steps in the pinned mother trajectory. Use `retry_steps` for unaccepted proposals and check `retry_evidence` for the pinned rejection reason, missing label or unknown prior outcome. Correct the specific label artifact or use the existing split for that mother trajectory before binding again. Review `unavailable_steps` when a requested retry or accepted anchor is missing.
 
-Use caller-supplied `force_disagreement` to rank retry steps by eV/Å scores computed on the same geometry and atom order. Provide the reference for the score calculation. Spacing from accepted anchors and the new batch still applies. The ranked score guides sampling and provides no DFT error estimate on its own.
+Use caller-supplied `force_disagreement` to rank retry steps by eV/Å scores computed on the same geometry and atom order. Provide the reference and the score definition, for example the maximum atomic force disagreement across an ensemble. Spacing from accepted anchors and the new batch still applies. The ranked score guides sampling and provides no DFT error estimate on its own. [DeePMD-kit model deviation](https://docs.deepmodeling.com/projects/deepmd/en/r2/test/model-deviation.html)
 
 ```json mcp=md_analysis_aimd case=feedback-disagreement
 {
@@ -689,6 +705,21 @@ Use `interface_event` to filter coadsorption, a donor–H–acceptor hydrogen bo
 Use `interface_event_witnesses` when a primary event requires earlier confirmations of other kinds. Each witness shares the requested number of primary atoms, lies inside `lookback_fs`, and comes from the same contiguous observation block. The event carries each matched witness and its periodic images. Set `include_event_background=true` to place frames outside confirmed event windows in separate strata and share the same physical spacing and frame budget. The selected strata represent the sampling design. Their counts cannot estimate equilibrium populations. A causal interpretation requires separate evidence.
 
 `dissociation` takes the departing atom followed by its original coordination centers. It requires a prior observation within the entry distance of any nominated center and persistent separation from all centers past the exit distance. Verify the site list and periodic images. An event-derived selection pins the trajectory source manifest that established its context. If that evidence changes, regenerate the selection before binding or feedback.
+
+`multicenter_binding` takes the mobile atom and at least two centers, or explicit donor–site `coordination_pairs` for several donor atoms. It confirms a return within the entry distance of every listed contact after an observation outside the exit threshold of at least one contact. To restrict it to rebinding after full dissociation, supply `dissociation` as an earlier witness. These are geometric criteria. Electronic evidence and connectivity analysis are needed for chemical bond assignments.
+
+For a read-only representative selection, set `frame_page` and pass the returned `evidence_sha256` as `expected_evidence_sha256` on the next page. Keep the options, seed and any feedback manifest pins fixed. The service reruns the selection and expands only the requested page. If source verification or the evidence pin fails, refresh the cache as needed and start at offset zero.
+
+```json mcp=md_analysis_aimd case=representative-frame-page
+{
+  "project_root": "/absolute/project",
+  "request": {
+    "operation": "select", "store_path": "long.db",
+    "options": {"first_step": 0, "last_step": 9999, "minimum_spacing_fs": 1, "per_stratum": 5},
+    "frame_page": {"offset": 0, "limit": 2}
+  }
+}
+```
 
 For static relabelling, `static_geometry_format="vasp"` publishes POSCAR-format geometries with original atom order. `"cp2k"` publishes Cartesian XYZ in Å and includes the cell and boundary conditions in the manifest. Use the original geometry and an explicit method for the static calculation. Resolve the functional, basis or pseudopotentials, charge, spin and electronic convergence separately.
 
@@ -804,6 +835,8 @@ Use `normalized_source_frames_read` to distinguish ingest work from committed fr
 When one label needs repair in the same selection, submit just that label and list the accepted IDs from the pinned previous bundle in `mlp_backfill.reuse_frame_ids`. The response includes the verified original EXTXYZ paths and bindings under `reused_labels`, while `mlp_bindings` lists the new files. A changed prior artifact or split blocks reuse. Inspect `label_stores_read` to see how many requested label caches were opened.
 
 For subsequent repairs, pin the latest manifest. Its inherited `reused_labels` entries can be carried forward again when their files, frame identity, mother split and training contract still match. Each inherited entry retains the SHA-256 of the manifest that originally accepted the label.
+
+Use `mlp_backfill.retract_frame_ids` to withdraw a known accepted label in the next manifest. Existing source, geometry and split assignments stay reserved. A replacement in the same request needs a distinct verified DFT task, and any rejection of that replacement blocks publication. For a withdrawal without replacement, consume the returned `retracted_frame_ids` when assembling the next training dataset. Prior bundles remain historical artifacts.
 
 ```json mcp=md_analysis_aimd case=carry-forward-labels
 {

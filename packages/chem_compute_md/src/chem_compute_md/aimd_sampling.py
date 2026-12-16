@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+from array import array
 from collections import Counter
 from pathlib import Path
 
@@ -181,12 +182,14 @@ class _BlockMeans:
         self.length = length
         self.pending = _Moments()
         self.completed = _Moments()
+        self.means = array("d")
         self.discarded = 0
 
     def add(self, value):
         self.pending.add(value)
         if self.pending.n == self.length:
             self.completed.add(self.pending.mean)
+            self.means.append(self.pending.mean)
             self.pending = _Moments()
 
     def end(self):
@@ -196,6 +199,19 @@ class _BlockMeans:
     def report(self, interval, compatible):
         self.end()
         count = self.completed.n
+        split = None
+        if compatible and interval is not None and count >= 4:
+            midpoint = count // 2
+            means = np.frombuffer(self.means, dtype=np.float64)
+            first, second = means[:midpoint], means[midpoint:]
+            split = dict(
+                status="descriptive_split_half",
+                first_mean=float(first.mean()),
+                second_mean=float(second.mean()),
+                mean_difference=float(second.mean() - first.mean()),
+                first_blocks=int(first.size),
+                second_blocks=int(second.size),
+            )
         report = dict(
             method="nonoverlapping_equal_frame_block_means",
             block_frames=self.length,
@@ -206,6 +222,7 @@ class _BlockMeans:
             mean=None,
             standard_error=None,
             interval_95=None,
+            equilibration=split,
         )
         if not compatible or interval is None:
             return report
