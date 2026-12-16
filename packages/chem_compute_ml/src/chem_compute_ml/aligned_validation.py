@@ -51,7 +51,7 @@ def _scan_receipts(item, start, geo, mask, atoms, conflicts):
         specification = item["height_scan"]
         requested = specification["offsets_A"]
         perturbations = [
-            {key: point[key] for key in ("z_A", "lateral_A", "angle_deg") if key in point}
+            {key: point[key] for key in ("z_A", "lateral_A", "angle_deg", "rotation_vector_deg") if key in point}
             for point in scan["perturbations"]
         ]
         initial_perturbations = specification.get("perturbations", [])
@@ -321,6 +321,11 @@ def plan_branches(plan):
             for k in ("accepted", "identity_retained", "intact_target")
         ):
             raise ValueError("invalid_attempt_observation")
+        if "endpoint_identity" in event and (
+            state != "COMPLETED" or not isinstance(event["endpoint_identity"], str)
+            or not event["endpoint_identity"].strip()
+        ):
+            raise ValueError("invalid_attempt_endpoint_identity")
         if (
             event.get("accepted") is not None
             and state != "COMPLETED"
@@ -335,6 +340,7 @@ def plan_branches(plan):
             raise ValueError("contradictory_attempt_acceptance")
         history[pid, arm].append(dict(origin, **event))
     pending = []
+    observed_outcomes = []
     costs = {arm: dict(observed_core_hours=0.0, known_attempts=0, missing_attempts=0) for arm in "ABC"}
     cost_strata = defaultdict(
         lambda: dict(observed_core_hours=0.0, known_attempts=0, missing_attempts=0,
@@ -375,17 +381,21 @@ def plan_branches(plan):
                     raise ValueError("invalid_pair_attempt_cost")
             if not events:
                 pending.append(dict(pair_id=pid, arm=arm, reason="missing_attempt"))
-            elif (
-                events[-1]["state"].upper() not in failed_states
-                and type(events[-1].get("accepted")) is not bool
-            ):
-                state = events[-1]["state"].upper()
-                reason = (
-                    "in_progress"
-                    if state in {"RUNNING", "PENDING", "SUBMITTED", "QUEUED", "CONFIGURING"}
-                    else "missing_label"
-                )
+                continue
+            latest = events[-1]
+            state = latest["state"].upper()
+            active = state in {"RUNNING", "PENDING", "SUBMITTED", "QUEUED", "CONFIGURING"}
+            if state not in failed_states and type(latest.get("accepted")) is not bool:
+                reason = "in_progress" if active else "missing_label"
                 pending.append(dict(pair_id=pid, arm=arm, reason=reason))
+            observed_outcomes.append(dict(
+                pair_id=pid, arm=arm, metal=lookup[pid]["metal"], state=state,
+                final_attempt=latest["attempt"], right_censored=active,
+                endpoint_identity=latest.get("endpoint_identity"),
+                identity_retained=latest.get("identity_retained"), accepted=latest.get("accepted"),
+                cost_complete=(state == "COMPLETED" or state in failed_states)
+                and all(e.get("dft_core_hours") is not None for e in events),
+            ))
 
     return dict(
         paired=paired,
@@ -404,6 +414,7 @@ def plan_branches(plan):
             dict(metal=metal, arm=arm, hardware=hardware, **values)
             for (metal, arm, hardware), values in sorted(cost_strata.items(), key=lambda pair: repr(pair[0]))
         ],
+        observed_outcomes=observed_outcomes,
         closed=False,
         status_counts={
             arm: dict(Counter(r["status"] for r in structures if r["arm"] == arm)) for arm in "ABC"

@@ -250,8 +250,21 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
     root = Path(arguments.get("project_root") or source.parent).expanduser().resolve(strict=True)
     if not source.is_relative_to(root):
         raise ValueError("local_structure_outside_project")
-    source_hash = hashlib.sha256(source.read_bytes()).hexdigest()
-    frames = read(source, index=":" if arguments.get("all_frames") else -1)
+    with source.open("rb") as stream:
+        source_hash = hashlib.file_digest(stream, "sha256").hexdigest()
+    frame_range = arguments.get("frame_range")
+    frame_offset = 0
+    frame_index = ":" if arguments.get("all_frames") else -1
+    if frame_range is not None:
+        frame_offset, count = frame_range["offset"], frame_range["limit"]
+        if (
+            relax or arguments.get("height_scan") or arguments.get("all_frames")
+            or type(frame_offset) is not int or frame_offset < 0
+            or type(count) is not int or not 1 <= count <= 128
+        ):
+            raise ValueError("invalid_local_score_frame_range")
+        frame_index = slice(frame_offset, frame_offset + count)
+    frames = read(source, index=frame_index)
     if not isinstance(frames, list):
         frames = [frames]
     policy = arguments.get("adsorption")
@@ -366,7 +379,7 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
         "fmax_ev_per_angstrom": fmax,
         "candidates": [
             {
-                "candidate_id": f"frame-{index}",
+                "candidate_id": f"frame-{index + frame_offset}",
                 "path": str(source),
                 "frame": index if arguments.get("all_frames") else -1,
                 **({"positions": positions[index]} if scan else {}),
@@ -374,6 +387,14 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
             for index in range(len(frames))
         ],
     }
+    if frame_range is not None:
+        from ase.io.jsonio import encode
+
+        for candidate, frame in zip(payload["candidates"], frames, strict=True):
+            encoded = encode(frame)
+            candidate["encoded_frame"] = encoded
+            candidate["frame_sha256"] = hashlib.sha256(encoded.encode()).hexdigest()
+        result["frame_range"] = {"offset": frame_offset, "count": len(frames)}
     if scan and scan.get("surface_steps"):
         from chem_compute_ml.adsorption import groups
 
@@ -390,7 +411,7 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
         key = hashlib.sha256(
             json.dumps(
                 [
-                    "ase_frames_v1" if arguments.get("all_frames") else source_hash,
+                    "ase_frames_v1" if arguments.get("all_frames") or frame_range is not None else source_hash,
                     {
                         k: v
                         for k, v in payload.items()
@@ -431,9 +452,9 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
         computed = json.loads(completed.stdout)
     except ValueError as exc:
         raise ValueError("local_worker_invalid_json:" + completed.stderr[-1000:]) from exc
-    if source_hash != hashlib.sha256(source.read_bytes()).hexdigest() or identity != verify_recipe(
-        recipe
-    ):
+    with source.open("rb") as stream:
+        final_hash = hashlib.file_digest(stream, "sha256").hexdigest()
+    if source_hash != final_hash or identity != verify_recipe(recipe):
         raise ValueError("local_inference_inputs_changed")
     if computed.get("status") == "budget_exhausted" and not completed.returncode:
         return {
@@ -460,7 +481,7 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
         result["frame_count"] = len(rows)
         frames.extend(frames[0].copy() for _ in range(len(rows) - len(frames)))
     if len(rows) != len(frames) or [row["candidate_id"] for row in rows] != [
-        f"frame-{i}" for i in range(len(frames))
+        f"frame-{i + frame_offset}" for i in range(len(frames))
     ]:
         raise ValueError("local_worker_candidate_set_mismatch")
     energies = []

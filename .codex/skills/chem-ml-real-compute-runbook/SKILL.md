@@ -77,7 +77,7 @@ Run the example with the fixture's aligned frames and original A/B/C plan. Repla
 }
 ```
 
-For coadsorbates, supply `rigid_groups` as a partition of `adsorbate_indices` in DFT atom order. Compare the net force and torque of each molecule. Use `force_error_limit_ev_per_angstrom` when there is a declared outlier threshold. Compare `paired_parent_force_differences` within metal, facet and species. Each mother structure contributes once, with a descriptive t interval when there is more than one parent. Keep `rotation_group` with the mother structure when declaring held-out metals. In `abc.observed_cost_strata`, inspect hardware, observed core-hours, retries, terminal states and missing costs before interpreting efficiency.
+For coadsorbates, supply `rigid_groups` as a partition of `adsorbate_indices` in DFT atom order. Compare the net force and torque of each molecule. Use `force_error_limit_ev_per_angstrom` when there is a declared outlier threshold. Compare `paired_parent_force_differences` within metal, facet and species. Each mother structure contributes once, with a descriptive t interval when there is more than one parent. Keep `rotation_group` with the mother structure when declaring held-out metals. In `abc.observed_cost_strata`, inspect hardware, observed core-hours, retries, terminal states and missing costs before interpreting efficiency. Supply `endpoint_identity` only for completed attempts with identity evidence. `abc.observed_outcomes` keeps each arm's latest observed endpoint, acceptance and right-censoring together.
 
 Use the paged example with the fixture candidate pool. An ordered `selection_stages` list and each rejected row's `first_rejected_stage` split the sample design at the first rejection. A zero inclusion probability in an incomplete pool leaves finite-pool bounds available and blocks the weighted estimate. Set `detail_page.limit=0` for counts and a snapshot hash. Request finite pages with its SHA-256 as `expected_sha256`. After a label changes, refresh the snapshot hash and reuse the unchanged design hash when the original selection and draw still apply. The caller resupplies the pool on each read.
 
@@ -105,11 +105,84 @@ Use the paged example with the fixture candidate pool. An ordered `selection_sta
 
 Freeze the pool, validity rule and near-degeneracy tolerance before reading DFT labels. With `sampling="stratified_srswor"`, preserve the seeded draw, candidate IDs, inclusion probabilities and `design_sha256`. For a recorded independent Bernoulli draw use `sampling="independent_bernoulli"` and give each candidate its declared inclusion probability and actual `sampled` flag. Inspect the ratio of Horvitz–Thompson totals and the conservative interval separately. The raw weighted estimate can fall outside the logical bounds from already observed labels. An empty realized stratum has no direct DFT support. Unknown minimum-energy targets still limit recall to bounds. Keep failed and missing labels in the pool with no validity value, and inspect `missing_planned_validation_ids` before estimating. A zero-probability row blocks inference from an incomplete pool.
 
-For a tilted surface, declare its outward Cartesian normal in the adsorption policy. Inspect the residual of the energy derivative plus normal force in eV/Å, interval work residuals in eV, and perturbation work including lateral force and torque. `route_counts` identifies height, orientation, lateral and combined perturbations on the same origin. Pass the scored scan receipts to the A/B/C plan to preserve conflicting points and separate minima from each weight. Inspect `scan_review.weights` for incomplete evidence. A missing plateau or unknown far-field connectivity leaves the well depth unqualified. Refined grids can reuse previously scored geometries with `checkpoint=true`.
+Use `budget_comparison` to replay a fixed priority order and declared candidate costs against the same DFT panel. A budget stops at the first unaffordable candidate. Define the order, costs and recall target before reading labels, then pin the returned design hash. The paired risk reduction bounds count candidates added between budgets using the same unresolved labels for both. Check per-stratum label coverage before interpreting the result. `first_target_budget` requires a fully observed Top-k reference.
+
+```json mcp=mlip_compare_model_agreement case=budget
+{
+  "server": "mlip",
+  "tool": "mlip_compare_model_agreement",
+  "arguments": {
+    "result_rows": [],
+    "screens": [{
+      "composition": "CuNO",
+      "model_version": "fixture-score",
+      "dft_settings_hash": "fixture-pbe",
+      "validity_rule": "intact",
+      "k": 1,
+      "degeneracy_ev": 0.006,
+      "candidates": [
+        {"candidate_id": "a", "kept": true, "valid": true, "dft_ev": -0.009, "cost": 1},
+        {"candidate_id": "b", "kept": false, "valid": true, "dft_ev": -0.015, "cost": 2},
+        {"candidate_id": "c", "kept": false, "valid": null, "cost": 3, "stratum": "uncovered"}
+      ],
+      "budget_comparison": {
+        "priority": ["a", "b", "c"], "budgets": [1, 3],
+        "cost_unit": "core-hour", "target_recall": 0.5
+      }
+    }]
+  }
+}
+```
+
+For a tilted surface, declare its outward Cartesian normal in the adsorption policy. Use `rotation_vector_deg` for a Cartesian axis times angle about the adsorbate center of mass, or `angle_deg` for rotation about the normal. The same point may also include a lateral shift in Å. Inspect the residual of the energy derivative plus normal force in eV/Å, interval work residuals in eV, and perturbation work including lateral force and torque projected along the rotation vector. `route_counts` identifies height, orientation, lateral and combined perturbations on the same origin. Pass the scored scan receipts to the A/B/C plan to preserve conflicting points and separate minima from each weight. Inspect `scan_review.weights` for incomplete evidence. A missing plateau or unknown far-field connectivity leaves the well depth unqualified. Refined grids can reuse previously scored geometries with `checkpoint=true`.
+
+```json mcp=mlip_score_structure case=pose
+{
+  "server": "mlip",
+  "tool": "mlip_score_structure",
+  "arguments": {
+    "structure": "candidate.vasp",
+    "execution_site": "local",
+    "weight_refs": ["chgnet-0.3.0", "7net-0-11jul2024"],
+    "dry_run": false,
+    "threads": 1,
+    "checkpoint": true,
+    "compact": true,
+    "adsorption": {"adsorbate_indices": [0, 1], "normal": [0, 0, 1]},
+    "height_scan": {
+      "offsets_A": [-0.1, 0, 0.1], "budget": 8, "adaptive": true, "surface_steps": 2,
+      "perturbations": [
+        {"z_A": 0, "rotation_vector_deg": [8, 3, 11], "lateral_A": [0.05, 0.02, 0]},
+        {"z_A": 0, "rotation_vector_deg": [0, 14, 0]}
+      ]
+    }
+  }
+}
+```
 
 Pass the group and arm design hash back as `expected_design_sha256[group][arm]` when labels arrive. Inspect metal, facet, species and parent support before interpreting differences. Send the paired digest and observed task attempts to `chem_compute_campaign_evidence_matrix` for costs and outcomes. Accuracy and cost gains require independent DFT evidence.
 
-For local scores use `compact=true, atomic_archive=true` and keep the returned archive SHA-256 and per-frame offsets. Read a bounded page of ordered Cartesian positions in Å and raw/active forces in eV/Å with the same evidence root. A digest error requires regenerating the archive from verified scores. A page verifies the full on-disk digest with bounded memory.
+For local scores use `compact=true, atomic_archive=true` and keep the returned archive SHA-256, index SHA-256 and per-frame offsets. With `frame_range={offset,limit}`, use disjoint windows of up to 128 frames for a large trajectory. Candidate IDs keep the source frame indices. Rankings in each receipt apply to its window. Verify the source and weight fingerprints before comparing across windows. A matching checkpoint reuses unchanged geometries.
+
+```json mcp=mlip_score_structure case=frame_window
+{
+  "server": "mlip",
+  "tool": "mlip_score_structure",
+  "arguments": {
+    "structure": "trajectory.extxyz",
+    "execution_site": "local",
+    "weight_ref": "chgnet-0.3.0",
+    "dry_run": false,
+    "threads": 1,
+    "checkpoint": true,
+    "compact": true,
+    "atomic_archive": true,
+    "frame_range": {"offset": 0, "limit": 128}
+  }
+}
+```
+
+Read a bounded page of ordered Cartesian positions in Å and raw/active forces in eV/Å with the same evidence root. Passing the index hash verifies the requested blocks and checks the total archive size. Omit the index hash for a whole-file digest check. After a digest error, rescore with the same checkpoint to regenerate the archive.
 
 ```json mcp=mlip_compare_model_agreement case=atomic_page
 {
@@ -117,7 +190,11 @@ For local scores use `compact=true, atomic_archive=true` and keep the returned a
   "tool": "mlip_compare_model_agreement",
   "arguments": {
     "result_rows": [],
-    "atomic_detail_page": {"sha256": "0000000000000000000000000000000000000000000000000000000000000000", "offset": 0, "limit": 2}
+    "atomic_detail_page": {
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "index_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "offset": 0, "limit": 2
+    }
   }
 }
 ```

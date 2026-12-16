@@ -214,14 +214,19 @@ def _surface_points(payload, records, scan, candidates):
         base = candidates[grid[0.0]]
         positions = np.array(base["positions"], float)
         center = np.average(positions[ids], axis=0, weights=rigid["masses"])
-        angle = t * p.get("angle_deg", 0)
         lateral = t * np.array(p.get("lateral_A", [0.0, 0.0, 0.0]))
-        rotation = Rotation.from_rotvec(angle * np.array(rigid["normal"]), degrees=True)
-        positions[ids] = rotation.apply(positions[ids] - center) + center + lateral
+        if "rotation_vector_deg" in p:
+            rotvec = t * np.asarray(p["rotation_vector_deg"], float)
+            angle_fields = {"rotation_vector_deg": rotvec.tolist()}
+        else:
+            angle = t * p.get("angle_deg", 0)
+            rotvec = angle * np.asarray(rigid["normal"])
+            angle_fields = {"angle_deg": angle}
+        positions[ids] = Rotation.from_rotvec(rotvec, degrees=True).apply(positions[ids] - center) + center + lateral
         grid[t] = len(records)
         payload["refined"].append(
             dict(
-                z_A=p["z_A"], angle_deg=angle, lateral_A=lateral.tolist(), path_index=j, fraction=t
+                z_A=p["z_A"], **angle_fields, lateral_A=lateral.tolist(), path_index=j, fraction=t
             )
         )
         yield {**base, "candidate_id": f"frame-{len(records)}", "positions": positions.tolist()}
@@ -382,6 +387,13 @@ def _evaluate(payload: Any) -> Any:
             fixed = sorted({index for group in structure["constraints"] for index in group})
             if fixed:
                 cast(Any, atoms.set_constraint)(cast(Any, FixAtoms)(indices=fixed))
+        elif "encoded_frame" in candidate:
+            from ase.io.jsonio import decode
+
+            encoded = candidate["encoded_frame"]
+            if hashlib.sha256(encoded.encode()).hexdigest() != candidate["frame_sha256"]:
+                raise ValueError("source_frame_changed")
+            atoms = decode(encoded)
         else:
             path = candidate["path"]
             if path not in frames:
