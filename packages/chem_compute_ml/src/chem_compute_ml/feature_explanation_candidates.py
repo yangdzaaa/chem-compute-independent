@@ -15,6 +15,7 @@ from chem_compute_ml.matrix_regression import digest
 class CandidateContext(_Record):
     material_id: str
     parent_id: str
+    rotation_group: str | None = Field(default=None, min_length=1)
     composition: str
     species: str
     coverage_ml: float = Field(gt=0)

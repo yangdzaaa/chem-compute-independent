@@ -702,6 +702,10 @@ def test_multibatch_candidate_skill_example_and_restart(tmp_path, monkeypatch):
         duplicate = dict(
             request, candidate_explanation=dict(feature_matrices=[regression["feature_matrix"]])
         )
+        rotated_alias = deepcopy(request)
+        rotated_alias["candidate_explanation"]["contexts"]["s10"]["rotation_group"] = (
+            trained["artifact"]["seen"]["rotation_group"][0]
+        )
         contaminated = deepcopy(regression)
         contaminated["additional_batches"][0]["labels"][-1]["parent_id"] = regression["labels"][0][
             "parent_id"
@@ -713,6 +717,7 @@ def test_multibatch_candidate_skill_example_and_restart(tmp_path, monkeypatch):
             (dict(request, candidate_explanation=dict(feature_matrices=bad_columns)), ""),
             (dict(request, candidate_explanation=dict(feature_matrices=missing_columns)), ""),
             (duplicate, "candidate_overlaps_regression_evidence"),
+            (rotated_alias, "candidate_overlaps_regression_evidence"),
             (dict(request, regression=contaminated), ""),
             (
                 dict(
