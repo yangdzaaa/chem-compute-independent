@@ -324,6 +324,8 @@ def test_concurrent_incremental_hash_checks_revision_once(tmp_path, monkeypatch)
 
 
 def test_persistent_dos_selection_reuses_existing_atoms(tmp_path, monkeypatch):
+    import gzip
+
     from chem_compute_vasp.electronic_descriptors import dos_batch
 
     from chem_compute_vasp import electronic_bands
@@ -331,6 +333,12 @@ def test_persistent_dos_selection_reuses_existing_atoms(tmp_path, monkeypatch):
     monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "cache"))
     args = joined_inputs(tmp_path)["dos_batch"]
     args["samples"] = args["samples"][:1]
+    sample = args["samples"][0]
+    path = tmp_path / sample["path"]
+    compressed = path.with_suffix(".xml.gz")
+    original = gzip.compress(path.read_bytes(), mtime=0)
+    compressed.write_bytes(original)
+    sample.update(path=compressed.name, source_sha256=hashlib.sha256(original).hexdigest())
     seen = []
     read = electronic_bands.read_site_dos
 
@@ -359,6 +367,18 @@ def test_persistent_dos_selection_reuses_existing_atoms(tmp_path, monkeypatch):
     assert seen == [[("second", [2])]]
     assert extended["rows"][:-1] == result["rows"]
     assert extended == dos_batch(tmp_path, args)
+    seen.clear()
+    args.update(window_ev=[-0.25, 0.25], curves=True)
+    remapped = dos_batch(tmp_path, args, cache=cache_type())
+    assert seen == []
+    assert remapped == dos_batch(tmp_path, args)
+    compressed.write_bytes(original + gzip.compress(b"<modeling>", mtime=0))
+    assert dos_batch(tmp_path, args, cache=cache_type())["errors"][0]["reason"] == "source_hash_mismatch"
+    sample["source_sha256"] = hashlib.sha256(compressed.read_bytes()).hexdigest()
+    assert dos_batch(tmp_path, args, cache=cache_type())["status"] == "blocked"
+    compressed.write_bytes(original)
+    sample["source_sha256"] = hashlib.sha256(original).hexdigest()
+    assert dos_batch(tmp_path, args, cache=cache_type()) == remapped
 
 
 def test_partial_collinear_projection_and_soc_through_mcp(tmp_path):

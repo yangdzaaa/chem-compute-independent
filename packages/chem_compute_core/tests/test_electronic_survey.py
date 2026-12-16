@@ -198,6 +198,136 @@ def static_inputs(root):
     return args
 
 
+def test_bond_window_skill_example_stdio(tmp_path):
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    args = joined_inputs(tmp_path)
+    config = args["dataset"]
+    config.pop("study")
+    example = skill_example("chem-vasp-real-compute-runbook", "sumo_band_dos_render", case="bond_window")
+    args["parse_only"] = example["parse_only"]
+    config.update(example["dataset"])
+    for key, spec in config["files"].items():
+        directory = tmp_path / key
+        metal = spec["energy"]["material_id"]
+        (directory / "lobsterout").write_text(
+            f"setting up local basis functions...\n{metal} (pbeVaspFit2015) 3d 4s\n"
+            "H (pbeVaspFit2015) 1s\nINFO: projected\n"
+            "finished successfully\nTotal spilling: 1 %\n"
+        )
+        for kind in ("COHP", "COOP"):
+            (directory / f"{kind}CAR.lobster").write_text(
+                f"title\n2 1 3 -1 1 0\naverage\nNo.1:{metal}1->H2(3.4641)\n"
+                "-1 0 0 -1 0\n0 0 0 1 0\n1 0 0 3 2\n"
+            )
+            (directory / f"I{kind}LIST.lobster").write_text(
+                f"label atom1 atom2 distance translation value\n1 {metal}1 H2 3.4641 0 0 0 0\n"
+            )
+    server = start_mcp_server("compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path)})
+    try:
+        initialize_mcp(server)
+        assert "electronic-post" in call_mcp_tool(server, "chem_compute_list_servers", {"compact": True}, 2)["servers"]
+        schema = call_mcp_tool(server, "chem_compute_list_tools", {
+            "server": "electronic-post", "tool": "sumo_band_dos_render", "detail": "full",
+        }, 3)
+        assert "bond_window_ev" in schema["tools"][0]["inputSchema"]["properties"]["dataset"]["properties"]
+
+        def run(index):
+            response = call_mcp_tool(server, "chem_compute_call_tool", {
+                "server": "electronic-post", "tool": "sumo_band_dos_render", "arguments": args,
+            }, index)
+            assert response["handler_executed"], response.get("error")
+            return response["result"]["dataset"]
+
+        good = run(4)
+        row = good["rows"][0]
+        assert row["cohp_window.unpolarized"] == pytest.approx(1)
+        assert row["coop_window.unpolarized"] == pytest.approx(1)
+        assert good["sources"]["1"]["cohp"]["endpoint_basis"]["H"]["orbitals"] == ["1s"]
+        path = tmp_path / "1" / "ICOHPLIST.lobster"
+        content = path.read_text()
+        path.write_text(content.removesuffix(" 0\n") + " 2\n")
+        bad = run(5)
+        assert bad["rows"][0]["icohp.unpolarized"] is None
+        assert bad["rows"][0]["cohp_window.unpolarized"] == row["cohp_window.unpolarized"]
+        assert bad["sources"]["1"]["cohp"]["feature_issues"]["icohp.unpolarized"] == "integral_mismatch:unpolarized"
+        assert bad["rows"][1:] == good["rows"][1:]
+        path.write_text(content)
+        assert run(6) == good
+    finally:
+        server.kill()
+        server.wait()
+
+
+def test_grid_slice_skill_example_stdio(tmp_path):
+    import gzip
+    import hashlib
+
+    import numpy as np
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    shape = (3, 4, 2)
+    lattice = np.array([[2, 1, 0], [0, 4, 1], [1, 0, 3]])
+    volume = np.linalg.det(lattice)
+    a, b, c = np.indices(shape)
+    charge = a + 3 * b + 7 * c
+    spin = 0.25 * charge - 1
+    header = "tilted\n1\n2 1 0\n0 4 1\n1 0 3\nAg\n1\nDirect\n0 0 0\n\n3 4 2\n"
+    data = header + " ".join(map(str, charge.ravel(order="F"))) + "\n3 4 2\n"
+    data += " ".join(map(str, spin.ravel(order="F"))) + "\n"
+    payload = gzip.compress(data.encode(), mtime=0)
+    args = skill_example("chem-vasp-real-compute-runbook", "critic2_run_and_parse", case="grid_slice")
+    args["workdir"] = str(tmp_path)
+    path = tmp_path / "CHGCAR.gz"
+
+    def write(content):
+        path.write_bytes(content)
+        args["observation"]["source"] = {
+            "id": "tilted-charge", "path": path.name,
+            "source_sha256": hashlib.sha256(content).hexdigest(),
+        }
+
+    write(payload)
+    server = start_mcp_server("compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path)})
+    try:
+        initialize_mcp(server)
+        assert "electronic-post" in call_mcp_tool(server, "chem_compute_list_servers", {"compact": True}, 2)["servers"]
+        schema = call_mcp_tool(server, "chem_compute_list_tools", {
+            "server": "electronic-post", "tool": "critic2_run_and_parse", "detail": "full",
+        }, 3)
+        assert "slice_index_0based" in schema["tools"][0]["inputSchema"]["properties"]["observation"]["properties"]
+
+        def run(index):
+            response = call_mcp_tool(server, "chem_compute_call_tool", {
+                "server": "electronic-post", "tool": "critic2_run_and_parse", "arguments": args,
+            }, index)
+            assert response["handler_executed"], response.get("error")
+            return response["result"]
+
+        total = run(4)
+        normal = np.cross(lattice[1], lattice[2])
+        normal = normal / np.linalg.norm(normal)
+        assert np.allclose(total["normal_cartesian"], normal)
+        assert total["period_normal_angstrom"] == pytest.approx(normal @ lattice[0])
+        assert total["slice"]["axes"] == ["b", "c"]
+        assert np.allclose(total["slice"]["values"], charge[1] / volume)
+        assert np.allclose(total["planar_average"], charge.mean(axis=(1, 2)) / volume)
+        assert total["integral_e"] == pytest.approx(charge.mean())
+        args["observation"].update(axis="b", component="diff")
+        selected = run(5)
+        assert np.allclose(selected["slice"]["values"], spin[:, 1] / volume)
+        assert selected["integral_e"] == pytest.approx(spin.mean())
+        write(gzip.compress(data.replace("\n3 4 2\n", "\n3 4 1\n", 2).encode(), mtime=0))
+        assert run(6)["status"] == "blocked"
+        write(payload[:-4])
+        assert run(7)["reason"] == "compressed_grid_corrupt_or_truncated"
+        write(payload)
+        assert run(8) == selected
+    finally:
+        server.kill()
+        server.wait()
+
+
 def test_static_receipts_source_mismatch_and_recovery(tmp_path):
     import hashlib
     import json
@@ -587,6 +717,85 @@ def test_observation_page_skill_example_through_mcp(tmp_path):
         for source, content in zip(sources, original_xml, strict=True):
             source.write_bytes(content)
         assert read(10)["observations_page"] == second
+    finally:
+        server.kill()
+        server.wait()
+
+
+def test_observation_shard_skill_example_stdio(tmp_path):
+    import csv
+    import hashlib
+    import io
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    args = joined_inputs(tmp_path)
+    config = args["dataset"]
+    config.pop("study")
+    config["components"] = ["bader"]
+    example = skill_example("chem-vasp-real-compute-runbook", "sumo_band_dos_render", case="observation_shard")
+    args["parse_only"] = example["parse_only"]
+    args["dos_batch"].update(example["dos_batch"])
+    config.update(example["dataset"])
+    page = config["observation_page"]
+    shard = page["shard"]
+    shard["size"] = 2
+    options = args["dos_batch"]
+    samples = options["samples"]
+    # The unselected files are absent. Reading the entire layout would see these failures.
+    samples.extend({
+        "id": f"candidate-{i}", "path": f"material-{i}/vasprun.xml", "source_sha256": "0" * 64,
+    } for i in range(1020))
+    page["features"] = ["dos.cell.total.unpolarized.states", "metal.bader_net"]
+    env = {"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path), "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence")}
+    server = start_mcp_server("compute", env_overrides=env)
+    try:
+        initialize_mcp(server)
+        assert "electronic-post" in call_mcp_tool(server, "chem_compute_list_servers", {"compact": True}, 2)["servers"]
+        schema = call_mcp_tool(server, "chem_compute_list_tools", {
+            "server": "electronic-post", "tool": "sumo_band_dos_render", "detail": "full",
+        }, 3)
+        properties = schema["tools"][0]["inputSchema"]["properties"]
+        assert properties["dos_batch"]["properties"]["samples"]["maxItems"] == 1024
+        assert "shard" in properties["dataset"]["properties"]["observation_page"]["properties"]
+
+        def run(index):
+            response = call_mcp_tool(server, "chem_compute_call_tool", {
+                "server": "electronic-post", "tool": "sumo_band_dos_render", "arguments": args,
+            }, index)
+            assert response["handler_executed"], response.get("error")
+            return response["result"]
+
+        first = run(4)
+        assert first["observation_shard"]["samples"] == ["1", "2"]
+        assert first["observation_shard"]["total_samples"] == 1024
+        assert first["dataset_summary"]["samples"] == 2
+        assert first["dataset_summary"]["reused_dos"] == 0
+        records = first["observations_page"]["records"]
+        assert len(records) == 4
+        page.update(encoding="csv", expected_manifest_sha256=first["observations_page"]["manifest_sha256"])
+        warm = run(5)
+        parsed = list(csv.DictReader(io.StringIO(warm["observations_page"]["csv"])))
+        assert [(r["sample_id"], r["feature"], float(r["value"])) for r in parsed] == [
+            (r["sample_id"], r["feature"], r["value"]) for r in records
+        ]
+        assert warm["dataset_summary"]["reused_dos"] == 2
+        page.pop("expected_manifest_sha256")
+        path = tmp_path / samples[2]["path"]
+        payload = path.read_bytes()
+        path.write_bytes(payload[:100])
+        shard.update(index=1, expected_layout_sha256=first["observation_shard"]["layout_sha256"])
+        failed = run(6)
+        assert failed["observation_shard"]["samples"] == ["3", "4"]
+        assert failed["dataset_summary"]["recovery"]["3"]["source_error"] == "source_hash_mismatch"
+        path.write_bytes(payload)
+        assert "3" not in run(7)["dataset_summary"]["recovery"]
+        samples[2], samples[3] = samples[3], samples[2]
+        assert run(8)["reason"] == "observation_shard_layout_changed"
+        samples[2], samples[3] = samples[3], samples[2]
+        samples[2]["source_sha256"] = hashlib.sha256(payload).hexdigest()
+        shard["index"] = 0
+        assert run(9)["observations_page"] == warm["observations_page"]
     finally:
         server.kill()
         server.wait()

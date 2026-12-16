@@ -237,6 +237,35 @@ def test_chon_mcp_grouped_training_reload_and_refusal(tmp_path):
             assert explained["evaluation_executed"] and explained["receipt"]["report_sha256"]
             assert not explained["independent_validation"]
             assert "receipt" not in ml(dict(explanation, feature_preparation="global_prefit"))
+            if element == "H":
+                sample = params["dos_batch"]["samples"][1]
+                files = params["dataset"]["files"]
+                references = [sample, files["2"]["energy"]["clean"]]
+                position_path = folder / sample["evidence"]["structure"]["path"]
+                original_pos = position_path.read_text()
+                originals = []
+                for ref in references:
+                    path = folder / ref["path"]
+                    original = path.read_text()
+                    originals.append((path, original, ref["source_sha256"]))
+                    path.write_text(original.replace("Co", "Fe").replace(
+                        "<v>4 0 0</v><v>0 4 0</v>", "<v>0 4 0</v><v>-4 0 0</v>",
+                    ))
+                    ref["source_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+                position_path.write_text(original_pos.replace("Co", "Fe").replace(
+                    "4 0 0\n0 4 0\n", "0 4 0\n-4 0 0\n",
+                ))
+                leak = invoke("electronic-post", "sumo_band_dos_render", params)
+                study = leak["adsorption_study"]
+                assert study["observations"][1]["delta_e_ev"] == -2
+                assert study["observations"][0]["structure_fingerprint"] == study["observations"][1]["structure_fingerprint"]
+                assert "2:cross_group_same_adsorbed_geometry" in study["ml_handoff"]["blockers"]
+                assert "receipt" not in ml(dict(request, adsorption_study=study))
+                for ref, (path, original, digest) in zip(references, originals, strict=True):
+                    path.write_text(original)
+                    ref["source_sha256"] = digest
+                position_path.write_text(original_pos)
+                assert invoke("electronic-post", "sumo_band_dos_render", params)["adsorption_study"] == paired["adsorption_study"]
             params["dataset"]["files"]["1"]["energy"]["clean"] = params["dataset"]["files"]["2"][
                 "energy"
             ]["clean"]

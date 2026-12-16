@@ -246,10 +246,13 @@ def paired_bond_set(clean, adsorbed, ids, images, geometry, orbital_mismatch):
         return "bond_set_orbital_basis_mismatch", {}
     if orbital_mismatch and any(previous.values()):
         return "bond_set_orbital_frame_rotated", {}
+    if clean["endpoint_basis"] != adsorbed["endpoint_basis"]:
+        return "bond_set_lobster_basis_mismatch", {}
     return None, {
         "reference": "lobster_fermi",
         "member_count": len(previous),
         "orbital_pairs": sorted(previous.values()),
+        "endpoint_basis": clean["endpoint_basis"],
     }
 
 
@@ -496,9 +499,12 @@ def one(
                 reason = "bond_orbital_basis_mismatch"
             elif not reason and orbital_mismatch and prev["orbital_pairs"]:
                 reason = "bond_orbital_frame_rotated"
+            elif not reason and prev["endpoint_basis"] != current["endpoint_basis"]:
+                reason = "bond_lobster_basis_mismatch"
             feature_reference = {
                 "reference": "lobster_fermi",
                 "orbital_pairs": prev["orbital_pairs"],
+                "endpoint_basis": prev["endpoint_basis"],
             }
             if "_window." in name:
                 feature_reference["window_ev"] = config.get("bond_window_ev")
@@ -883,7 +889,7 @@ def grouped_exports(records, config, batch):
                         field: changes[name][field]
                         for field in (
                             "reference", "window_ev", "orbital_pairs", "surface_frames",
-                            "member_count", "spin_axis", "orbital_axes",
+                            "member_count", "spin_axis", "orbital_axes", "endpoint_basis",
                         )
                         if field in changes[name]
                     },
@@ -999,11 +1005,16 @@ def training_handoff(paired, analysis, options, config, batch):
                 for k in (
                     "unit", "reference", "window_ev", "orbital_pairs", "family",
                     "source_component", "surface_frames", "member_count", "spin_axis", "orbital_axes",
+                    "endpoint_basis",
                 )
                 if k in change
             }
             if name.endswith((".bader_net", ".bader_basin", ".ddec_net")):
                 definitions[name]["charge_reference"] = evidence.get("charge_reference")
+            if change["source_component"] in {"cohp", "coop"}:
+                basis = change.get("endpoint_basis", {})
+                if not basis or any(value is None for value in basis.values()):
+                    blockers.append(f"{key}:{name}:lobster_basis_unverified")
             if uses_local_potential(name, change):
                 potentials = pair["potential_definitions"]
                 definitions[name]["local_potential"] = potentials
