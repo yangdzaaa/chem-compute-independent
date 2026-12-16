@@ -546,7 +546,7 @@ For an explicit multi-file collection, pass `files` with up to 10,000 unique rel
 
 For a partial plan, `artifacts` contains the verified paths, sizes in bytes and SHA-256 hashes. `parser_inputs` gives parser-ready logical names, paths, byte sizes and digests for those same files. Inspect `failures` for affected files and `deferred` for files awaiting an attempt. Repeat the same plan to reuse complete files and continue partial files. Pass a verified path and digest to the parser and check that all inputs it needs appear in `parser_inputs`. If the source changed, use a fresh destination for the new revision. Each artifact is a separately verified snapshot. For a consistent set of final outputs, collect after the producer has finished. The receipt establishes file integrity.
 
-Use `report="changes"` to return newly verified parser inputs, failures and counts. Source and local bytes are still checked. For a complete list, use `report="full"` and follow `file_page.next_offset` with the same ordered list and page limit. Each page verifies the source as observed during that call. Match `plan_sha256` across pages to check plan identity. Compare `page_sha256` for the same page to identify changes in verified file content or coverage. Optional `collection_identity` binds the supplied project, task, input SHA-256 and source version to the plan identity. A changed source digest appears as a destination conflict when the path already holds verified bytes.
+Use `report="changes"` to return newly verified parser inputs, failures and counts. Supply the previous `page_sha256` as `if_page_sha256` when polling the same plan and slice. A fresh match returns `not_modified: true` and omits repeated failure details. A partial page still has `status: "partial"`. Omit the comparison digest to retrieve its current failures again. For a complete list, use `report="full"` and follow `file_page.next_offset` with the same ordered list and page limit. Each page checks source and local bytes during that call. Match `plan_sha256` across pages to check plan identity. Optional `collection_identity` binds the supplied project, task, input SHA-256 and source version to the plan identity. A changed source digest appears as a destination conflict when the path already holds verified bytes.
 
 Use `file_sha256` to pin named files to independently established digests, such as an output manifest bound to the task. A mismatch blocks that file before transfer. Without a pin, the receipt verifies bytes against the source snapshot observed during collection. The project VASP collector reuses verified transfer results while the local file identity still matches. When a source grows during project collection, the collector keeps the staged bytes and leaves the final path available for a retry.
 
@@ -554,7 +554,31 @@ When a large private staging file is corrupt or belongs to an older revision, th
 
 Set `batch_small_files=true` to group read-only source requests for files through 3,072 bytes. The source needs Python with zlib and the destination needs a filesystem that supports pinned atomic publication. An explicit `file_timeout_seconds` uses individual transfers. Use `repair_ranges=true` for large staged regular files with random access. Recovery checks existing blocks against the observed source revision, reads damaged blocks and verifies the assembled SHA-256 before publication. Files with standard gzip, bzip2, xz, Zstandard or ZIP extensions use the normal resume path. The transfer summary reports logical payload bytes and the encoded response size for the small-file batches. For a destination conflict, compare `source_sha256` with `local_sha256` and choose a new destination for the new version. `page_sha256` binds the verified files, reported failures and deferred names on that page.
 
-For project VASP collection, each transfer receipt reports its requested `timeout_seconds` budget and measured `transfer_seconds`. On timeout, keep verified artifacts and resume only the incomplete transfers. A partial XML file cannot establish convergence.
+For project VASP collection, `timeout_seconds` covers path probes, transfers and checksum reads across the request. Each started transfer retains its measured `transfer_seconds`. On timeout, keep verified artifacts and inspect `deferred` for files that have yet to be attempted. A partial XML file cannot establish convergence.
+
+The transfer call shares one private SSH connection across source probes, SFTP and guarded range reads on POSIX. The transfer budget reserves time for closing this connection. If the MCP process exits abruptly, OpenSSH closes the private master after its five-second idle limit.
+
+This conditional page example uses a placeholder digest. Replace it with the previous response's `page_sha256`.
+
+```json mcp=remote_transfer_get case=conditional_collection_page
+{
+  "server": "remote-transfer",
+  "tool": "remote_transfer_get",
+  "arguments": {
+    "target": "fixture",
+    "remote_root": "/authorized/project",
+    "remote_path": "/authorized/project",
+    "allowed_local_root": "/local/collection",
+    "local_path": ".",
+    "files": ["OSZICAR", "vasprun.xml"],
+    "file_page": {"offset": 0, "limit": 1},
+    "report": "changes",
+    "if_page_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "method": "sftp",
+    "batch_small_files": true
+  }
+}
+```
 
 ```json mcp=remote_transfer_get case=batched_file_recovery
 {

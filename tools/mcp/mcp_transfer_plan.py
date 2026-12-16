@@ -20,7 +20,7 @@ from chem_mcp_shared import (
     remote_read_path_blocker,
 )
 from mcp_operation_values import normalize_remote_target, optional_string, quote_linux
-from mcp_transfer import _download_lock, remote_transfer_get
+from mcp_transfer import _download_lock, _resume_output, remote_transfer_get
 from mcp_transfer_paths import (
     guarded_transfer_source_script,
     resolve_remote_transfer_source,
@@ -364,6 +364,11 @@ def _repair_staged_ranges(stage, target, root, snapshot, advertised, executor, r
                 )
                 data = response.get("_stdout_bytes", b"")
                 received += len(data)
+                if response.get("failure_class") == "permission":
+                    raise PermissionError("range_transfer_permission_denied")
+                if response.get("failure_class") == "timeout":
+                    # Keep untouched suffix blocks for the next verified repair.
+                    raise TimeoutError("range_transfer_deadline_exceeded")
                 if response["status"] != "completed" or len(data) != length:
                     # Preserve authoritative blocks up to this point and let SFTP resume.
                     stream.truncate(start)
@@ -378,10 +383,13 @@ def _repair_staged_ranges(stage, target, root, snapshot, advertised, executor, r
     return received
 
 
-def collect_transfer_plan(arguments, *, process_executor, remote_executor, range_executor=None):
+def collect_transfer_plan(
+    arguments, *, process_executor, remote_executor, range_executor=None, deadline=None
+):
     start = time.monotonic()
     timeout = int(arguments.get("timeout_seconds") or 600)
-    deadline = start + timeout
+    if deadline is None:
+        deadline = start + timeout
 
     def remaining():
         left = deadline - time.monotonic()
@@ -403,6 +411,14 @@ def collect_transfer_plan(arguments, *, process_executor, remote_executor, range
     file_offset, file_limit = page.get("offset", 0), page.get("limit", len(names))
     if not 0 <= file_offset < len(names) or not 1 <= file_limit <= MAX_FILES:
         return _block("invalid_transfer_plan_page")
+    previous_page = arguments.get("if_page_sha256")
+    changes_only = arguments.get("report") == "changes"
+    if previous_page is not None and (
+        not changes_only
+        or not isinstance(previous_page, str)
+        or re.fullmatch(r"[a-f0-9]{64}", previous_page) is None
+    ):
+        return _block("if_page_sha256_requires_changes_report")
     if any(
         arguments.get(key) is not None
         for key in ("expected_sha256", "previous_local_path", "incremental", "expected_outputs")
@@ -471,7 +487,7 @@ def collect_transfer_plan(arguments, *, process_executor, remote_executor, range
                 start,
                 process_executor,
                 remote_executor,
-                changes_only=arguments.get("report") == "changes",
+                changes_only=changes_only,
                 file_timeout=arguments.get("file_timeout_seconds"),
                 pins=pins,
                 batch_small_files=arguments.get("batch_small_files", False),
@@ -484,8 +500,21 @@ def collect_transfer_plan(arguments, *, process_executor, remote_executor, range
                 "total": len(names),
                 "next_offset": page_end if page_end < len(names) else None,
             }
-            if arguments.get("report") == "changes":
+            if "page_sha256" in result:
+                result["page_sha256"] = hashlib.sha256(
+                    f"{identity}:{file_offset}:{page_end}:{result['page_sha256']}".encode()
+                ).hexdigest()
+            if changes_only:
                 result.pop("artifacts", None)
+            if previous_page is not None:
+                unchanged = (
+                    previous_page == result.get("page_sha256")
+                    and not result.get("parser_inputs")
+                    and not result.get("deferred")
+                )
+                result["not_modified"] = unchanged
+                if unchanged:
+                    result["failures"] = []
             return result
     except BlockingIOError:
         return {
@@ -598,9 +627,9 @@ def _collect(
                 and row["snapshot_size"] <= INLINE_MAX_FILE
                 and row["path"] == posixpath.join(root_path, name)
                 and (name not in pins or pins[name] == row["snapshot_sha256"])
+                and not (destination / name).exists()
                 and (destination / name).parent.is_dir()
                 and (destination / name).resolve() == destination / name
-                and not (destination / name).exists()
             ]
             inline, attempts, wire_bytes = _collect_small_files(
                 target,
@@ -683,33 +712,64 @@ def _collect(
                     )
 
                 try:
-                    result = remote_transfer_get(
-                        {
-                            "target": target,
-                            "remote_root": root_path,
-                            "remote_path": posixpath.join(root_path, name),
-                            "local_path": str(local),
-                            "allowed_local_root": str(destination),
-                            "method": method,
-                            "incremental": True,
-                            "create_parents": True,
-                            "timeout_seconds": timeout,
-                            "_preserve_vasp_runtime_name": True,
-                        },
-                        process_executor=process_executor,
-                        remote_executor=remote_executor,
-                        deadline=file_deadline,
-                        source_snapshot=snapshot,
-                        atomic_only=True,
-                        verified_segments=segments,
-                        repair_ranges=(
-                            repair
-                            if range_executor is not None
-                            and snapshot["snapshot_size"] >= (4 << 20)
-                            and not name.lower().endswith((".gz", ".bz2", ".xz", ".zst", ".zip"))
-                            else None
-                        ),
-                    )
+                    result = None
+                    if local.is_file():
+                        result = _resume_output(
+                            target=target,
+                            remote_path=snapshot["path"],
+                            destination=local,
+                            digest=snapshot["snapshot_sha256"],
+                            timeout=timeout,
+                            method=method,
+                            snapshot=snapshot,
+                            deadline=file_deadline,
+                            process_executor=process_executor,
+                            max_bytes=None,
+                            reuse_only=True,
+                        )
+                    if result is None:
+                        result = remote_transfer_get(
+                            {
+                                "target": target,
+                                "remote_root": root_path,
+                                "remote_path": posixpath.join(root_path, name),
+                                "local_path": str(local),
+                                "allowed_local_root": str(destination),
+                                "method": method,
+                                "incremental": True,
+                                "create_parents": True,
+                                "timeout_seconds": timeout,
+                                "_preserve_vasp_runtime_name": True,
+                            },
+                            process_executor=process_executor,
+                            remote_executor=remote_executor,
+                            deadline=file_deadline,
+                            source_snapshot=snapshot,
+                            atomic_only=True,
+                            verified_segments=segments,
+                            repair_ranges=(
+                                repair
+                                if range_executor is not None
+                                and snapshot["snapshot_size"] >= (4 << 20)
+                                and not name.lower().endswith(
+                                    (".gz", ".bz2", ".xz", ".zst", ".zip")
+                                )
+                                else None
+                            ),
+                        )
+                except TimeoutError:
+                    result = {
+                        "status": "timeout",
+                        "failure_class": "timeout",
+                        "retryable": True,
+                        "next_action": "resume_download",
+                    }
+                except PermissionError:
+                    result = {
+                        "status": "blocked",
+                        "failure_class": "permission",
+                        "retryable": False,
+                    }
                 except (OSError, ValueError) as exc:
                     result = {
                         "status": "blocked",
