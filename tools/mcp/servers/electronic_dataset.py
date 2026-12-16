@@ -278,7 +278,7 @@ def integrate_bond(energy, channel, window, kind):
     )
 
 
-def bond(directory, source, spec, sites, kind="cohp", *, population=None, quality=None, strict=True):
+def bond(directory, source, spec, sites, kind="cohp", *, population=None, quality=None, spectrum=None, strict=True):
     import re
 
     import numpy as np
@@ -295,7 +295,7 @@ def bond(directory, source, spec, sites, kind="cohp", *, population=None, qualit
     if "max_spilling_percent" in spec and max(spilling) > spec["max_spilling_percent"]:
         raise ValueError("projection_insufficient")
     label = spec["bond_label"]
-    result = parse_lobster_cohp(directory, label, kind, population=population)
+    result = spectrum if spectrum is not None else parse_lobster_cohp(directory, label, kind, population=population)
     if "fermi_ev" in source and abs(result["fermi_ev"] - source["fermi_ev"]) > 1e-3:
         raise ValueError("lobster_fermi_mismatch")
     if result["spin_polarized"] != (source["method"]["ISPIN"] == 2):
@@ -387,7 +387,7 @@ def bond_key(indices, image):
     return min(forward, reverse)
 
 
-def bond_set(directory, source, spec, sites, kind):
+def bond_set(directory, source, spec, sites, kind, *, parsed=None):
     from statistics import fmean, pstdev
 
     from servers.electronic_post import parse_lobster_output, read_lobster_population
@@ -395,14 +395,19 @@ def bond_set(directory, source, spec, sites, kind):
     labels = spec["bond_labels"]
     if "bond_label" in spec:
         raise ValueError("choose_single_bond_or_bond_set")
-    population = read_lobster_population(directory, kind)
-    quality = parse_lobster_output(directory / "lobsterout")
+    population = read_lobster_population(directory, kind) if parsed is None else None
+    quality = parse_lobster_output(directory / "lobsterout") if parsed is None else parsed["quality"]
     records, rows, errors, seen = [], [], {}, set()
     for label in labels:
         try:
+            spectrum = None
+            if parsed is not None:
+                if label in parsed["errors"]:
+                    raise ValueError(parsed["errors"][label])
+                spectrum = parsed["curves"][label]
             row, info = bond(
                 directory, source, dict(spec, bond_label=label), sites, kind,
-                population=population, quality=quality, strict=False,
+                population=population, quality=quality, spectrum=spectrum, strict=False,
             )
             key = bond_key(info["indices"], info["translation"])
             if key in seen:
@@ -441,6 +446,42 @@ def bond_set(directory, source, spec, sites, kind):
             for symbol, basis in member["endpoint_basis"].items()
         },
     }
+
+
+def bond_component(directory, component, before, context, stamps, cache):
+    from servers.electronic_post import (
+        parse_lobster_cohp,
+        parse_lobster_output,
+        read_lobster_population,
+    )
+
+    source, sites, spec = json.loads(context)
+    labels = sorted(spec["bond_labels"]) if "bond_labels" in spec else [spec["bond_label"]]
+
+    def read():
+        quality = parse_lobster_output(directory / "lobsterout")
+        population = read_lobster_population(directory, component)
+        parsed = {"quality": quality, "curves": {}, "errors": {}}
+        for label in labels:
+            try:
+                parsed["curves"][label] = parse_lobster_cohp(directory, label, component, population=population)
+            except ValueError as exc:
+                parsed["errors"][label] = str(exc)
+        unchanged(stamps)
+        return json.dumps(parsed, allow_nan=False)
+
+    parsed = json.loads(cache.get(["lobster_curves.v1", str(directory), component, before, labels], read))
+    if "bond_labels" in spec:
+        values, detail = bond_set(directory, source, spec, sites, component, parsed=parsed)
+    else:
+        label = labels[0]
+        if label in parsed["errors"]:
+            raise ValueError(parsed["errors"][label])
+        values, detail = bond(
+            directory, source, spec, sites, component,
+            quality=parsed["quality"], spectrum=parsed["curves"][label], strict=False,
+        )
+    return json.dumps([values, {component: detail}], allow_nan=False)
 
 
 def verify_grid_structure(structure, source):
@@ -817,6 +858,58 @@ def aligned_bands(bands, platforms):
     )
 
 
+_SHARD_MANIFEST_LIMIT = 16_000_000
+
+
+@lru_cache(maxsize=1)
+def _shard_manifest(path, stamp, expected_sha256):
+    with path.open("rb") as stream:
+        payload = stream.read(_SHARD_MANIFEST_LIMIT + 1)
+    unchanged([(path, stamp)])
+    if len(payload) > _SHARD_MANIFEST_LIMIT:
+        raise ValueError("observation_shard_manifest_size_limit")
+    if hashlib.sha256(payload).hexdigest() != expected_sha256:
+        raise ValueError("source_hash_mismatch")
+    try:
+        samples = json.loads(payload)
+    except (UnicodeError, json.JSONDecodeError, RecursionError) as exc:
+        raise ValueError("observation_shard_manifest_invalid_json") from exc
+    if not isinstance(samples, list) or not samples:
+        raise ValueError("observation_shard_manifest_sample_count")
+    if any(
+        not isinstance(sample, dict)
+        or not isinstance(sample.get("id"), str) or not sample["id"]
+        or not isinstance(sample.get("path"), str) or not sample["path"]
+        for sample in samples
+    ):
+        raise ValueError("observation_shard_manifest_invalid_layout")
+    return samples
+
+
+def read_shard_manifest(root, reference, shard, schema):
+    from jsonschema import Draft202012Validator
+
+    path = (root / reference["path"]).resolve()
+    try:
+        if not path.is_relative_to(root) or not path.is_file():
+            raise ValueError("missing_or_oversized_local_file")
+        stamp = file_stamp(path)
+        if not 0 < stamp[2] <= _SHARD_MANIFEST_LIMIT:
+            raise ValueError("observation_shard_manifest_size_limit")
+        samples = _shard_manifest(path, stamp, reference["source_sha256"].lower())
+        unchanged([(path, stamp)])
+    except OSError as exc:
+        raise ValueError("observation_shard_manifest_unreadable") from exc
+    if len(samples) > schema["maxItems"]:
+        raise ValueError("observation_shard_manifest_sample_count")
+    size = shard["size"]
+    start = shard["index"] * size
+    validator = Draft202012Validator(schema["items"])
+    if any(not validator.is_valid(sample) for sample in samples[start:start + size]):
+        raise ValueError("observation_shard_manifest_invalid_sample")
+    return samples
+
+
 def observation_shard(root, batch, config, shard, *, cache=None):
     """Limit source evaluation to one slice of the ordered request."""
     samples = batch["samples"]
@@ -837,8 +930,9 @@ def observation_shard(root, batch, config, shard, *, cache=None):
     if expected and expected.lower() != layout:
         return {"status": "blocked", "reason": "observation_shard_layout_changed", "layout_sha256": layout}
     selected = samples[start:start + size]
-    keys = {sample["id"] for sample in selected}
-    config = dict(config, files={key: value for key, value in config["files"].items() if key in keys})
+    keys = [sample["id"] for sample in selected]
+    files = config["files"]
+    config = dict(config, files={key: files[key] for key in keys if key in files})
     page = config["observation_page"]
     if "samples" in page and set(page["samples"]).difference(keys):
         raise ValueError("observation_page_samples_outside_shard")
@@ -1202,6 +1296,9 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                     context=context,
                     stamps=stamps,
                 ):
+                    if cache and component in {"cohp", "coop"}:
+                        cache_activity.component_hit = False
+                        return bond_component(directory, component, before, context, stamps, cache)
                     if cache and component == "locpot":
                         cache_activity.component_hit = False
                         source_geometry, atom_sites, controls = json.loads(context)

@@ -225,18 +225,83 @@ def structure_context(source):
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
-def cross_group_geometry_conflicts(observations, group_field):
-    owners = defaultdict(list)
+GEOMETRY_SITE_TOLERANCE_ANGSTROM = 1e-4
+
+
+def same_periodic_geometry(left, right):
+    """Match ordered lattice vectors and species after a shared origin shift."""
+    import numpy as np
+    from pymatgen.core import Lattice
+    from scipy.optimize import linear_sum_assignment
+
+    left_basis = np.asarray(left["lattice_angstrom"])
+    right_basis = np.asarray(right["lattice_angstrom"])
+    if not np.allclose(left_basis @ left_basis.T, right_basis @ right_basis.T, atol=1e-5, rtol=1e-8):
+        return False
+    if np.linalg.det(left_basis) * np.linalg.det(right_basis) <= 0:
+        return False
+    lattice = Lattice(left_basis)
+    a, b = np.asarray(left["fractional"]), np.asarray(right["fractional"])
+    left_symbols, right_symbols = (np.asarray(source["symbols"]) for source in (left, right))
+    composition = Counter(left["symbols"])
+    if composition != Counter(right["symbols"]):
+        return False
+    species = sorted(composition, key=lambda element: (composition[element], element))
+    a_sites = {element: a[left_symbols == element] for element in species}
+    b_sites = {element: b[right_symbols == element] for element in species}
+    anchor = species[0]
+    tolerance = GEOMETRY_SITE_TOLERANCE_ANGSTROM
+    for position in b_sites[anchor]:
+        shift = a_sites[anchor][0] - position
+        for element in species:
+            out_of_range = lattice.get_all_distances(a_sites[element], b_sites[element] + shift) > tolerance
+            rows, columns = linear_sum_assignment(out_of_range)
+            if out_of_range[rows, columns].any():
+                break
+        else:
+            return True
+    return False
+
+
+def cross_group_geometry_conflicts(observations, group_fields, sources):
+    source_owners = defaultdict(list)
+    candidates = defaultdict(list)
     for observation in observations:
-        fingerprint = observation.get("structure_fingerprint")
-        if fingerprint and not observation.get("reason") and observation.get(group_field) is not None:
-            owners[fingerprint].append(observation)
-    return [
-        f'{observation["sample_id"]}:cross_group_same_adsorbed_geometry'
-        for group in owners.values()
-        if len({item[group_field] for item in group}) > 1
-        for observation in group
-    ]
+        if all(observation.get(field) is None for field in group_fields):
+            continue
+        source_owners[observation["source_sha256"].lower()].append(observation)
+        if observation.get("reason") or not observation.get("structure_fingerprint"):
+            continue
+        source = sources[observation["sample_id"]]
+        method = {key: value for key, value in source["method"].items() if key != "species_order"}
+        if source["method"].get("species_order") and source["method"].get("LDAU"):
+            method["species_order"] = source["method"]["species_order"]
+        signature = json.dumps(
+            [Counter(source["symbols"]), method, source["corrections"], source["potential_titles"]],
+            sort_keys=True,
+        )
+        candidates[signature].append(observation)
+    def crosses_groups(group):
+        return any(
+            len({item[field] for item in group if item.get(field) is not None}) > 1
+            for field in group_fields
+        )
+
+    conflicts = {
+        f'{item["sample_id"]}:cross_group_same_adsorbed_source'
+        for group in source_owners.values()
+        if crosses_groups(group)
+        for item in group
+    }
+    for group in candidates.values():
+        for index, left in enumerate(group):
+            for right in group[:index]:
+                if not crosses_groups((left, right)):
+                    continue
+                if same_periodic_geometry(sources[left["sample_id"]], sources[right["sample_id"]]):
+                    for item in (left, right):
+                        conflicts.add(f'{item["sample_id"]}:cross_group_same_adsorbed_geometry')
+    return sorted(conflicts)
 
 
 def metal_fit(fit, group, tolerance):
@@ -418,7 +483,8 @@ def study(root, config, base, metadata, audit, rows, units, dataset_blockers):
     labels = []
     ml_blockers = blockers + dataset_blockers
     paired_group = config.get("paired_training", {}).get("leave_out_by")
-    ml_blockers.extend(cross_group_geometry_conflicts(observations, paired_group or "parent_id"))
+    group_fields = ("parent_id", paired_group) if paired_group else ("parent_id",)
+    ml_blockers.extend(cross_group_geometry_conflicts(observations, group_fields, sources))
     vectors = set()
     for src, values in zip(matrix["provenance"], matrix["values"], strict=True):
         identity = (tuple(values), tuple(tuple(s["species"]) for s in src["resolved_sites"]))
