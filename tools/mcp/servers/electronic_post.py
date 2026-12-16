@@ -494,6 +494,15 @@ def dataset_schema():
                 "type": "boolean",
                 "description": "Group pairs by method, reference and available features. With detail=true return a CSV for each group.",
             },
+            "observation_page": object_schema({
+                "samples": {"type": "array", "minItems": 1, "uniqueItems": True, "items": identity},
+                "features": {"type": "array", "minItems": 1, "uniqueItems": True, "items": identity},
+                "offset": {"type": "integer", "minimum": 0},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 2000},
+                "expected_manifest_sha256": {
+                    "type": "string", "pattern": "^[a-fA-F0-9]{64}$",
+                },
+            }),
             "cell_dos_normalization": {
                 "type": "string", "enum": ["per_cell", "per_area"],
                 "description": "Normalize paired total DOS state counts by the a-b area when set to per_area.",
@@ -697,6 +706,7 @@ def tools() -> list[ToolSpec]:
                 "Use electronic_prepare_followup to prepare verified local inputs. "
                 "For DOS use dos_batch with one-based atoms, window_ev relative to each Fermi level and a positive near_fermi_ev radius. "
                 "Set dataset.detail=true and provide evidence.structure per sample for verified CSV. "
+                "Use dataset.observation_page to select observations in order and locate missing sources. "
                 "For example, dataset.dos_windows=[{\"reference\":\"vacuum_upper\",\"window_ev\":[-6,-4]}] requires locpot, "
                 "lower/upper fractional c windows, max_range_ev and surface orientation. "
                 "Keep feature_matrix, dataset and adsorption_study together for ML. Check blockers and use dataset_subsets separately. "

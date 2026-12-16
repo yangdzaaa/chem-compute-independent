@@ -1004,6 +1004,23 @@ def test_pair_group_skill_example_stdio(tmp_path):
             summary["dataset_summary"]["pairs"]["groups"][0]["recipe_sha256"]
             == groups[0]["recipe_sha256"]
         )
+        observation = skill_example(
+            "chem-vasp-real-compute-runbook", "sumo_band_dos_render", case="observation_page"
+        )
+        config.update(observation["dataset"])
+        clean_path = tmp_path / config["files"]["2"]["energy"]["clean"]["path"]
+        original_clean = clean_path.read_bytes()
+        clean_path.unlink()
+        failed = run(70)["dataset_summary"]["pairs"]
+        assert failed["recovery"]["2"]["clean_xml_path"] == clean_path.name
+        assert failed["recovery"]["2"]["adsorbed_xml_path"] == "2.xml"
+        clean_path.write_bytes(original_clean)
+        restored = run(71)["dataset_summary"]["pairs"]
+        assert "recovery" not in restored
+        assert restored["groups"][0]["features"] == [
+            item["name"] for item in groups[0]["recipe"]["features"]
+        ]
+        config.pop("observation_page")
         # Identical feature availability does not merge different cutoffs.
         for ref in (
             args["dos_batch"]["samples"][1],

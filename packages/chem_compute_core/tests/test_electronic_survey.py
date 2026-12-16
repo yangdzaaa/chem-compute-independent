@@ -517,6 +517,128 @@ def test_selected_pdos_skill_example_through_mcp(tmp_path):
         server.wait()
 
 
+def test_observation_page_skill_example_through_mcp(tmp_path):
+    import csv
+    import hashlib
+    import io
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    args = optical_inputs(tmp_path)
+    args["dataset"].pop("spectra")
+    example = skill_example(
+        "chem-vasp-real-compute-runbook", "sumo_band_dos_render", case="observation_page",
+    )
+    args["dos_batch"].update(example["dos_batch"])
+    args["parse_only"] = example["parse_only"]
+    server = start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path),
+        "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence"),
+    })
+    try:
+        initialize_mcp(server)
+        routes = call_mcp_tool(server, "chem_compute_list_servers", {"compact": True}, 2)
+        assert "electronic-post" in routes["servers"]
+        schema = call_mcp_tool(server, "chem_compute_list_tools", {
+            "server": "electronic-post", "tool": "sumo_band_dos_render", "detail": "full",
+        }, 3)
+        assert "observation_page" in str(schema["tools"][0]["inputSchema"])
+
+        def read(request_id):
+            reply = call_mcp_tool(server, "chem_compute_call_tool", {
+                "server": "electronic-post", "tool": "sumo_band_dos_render", "arguments": args,
+            }, request_id)
+            assert reply["handler_executed"], reply.get("error")
+            return reply["result"]
+
+        detailed = read(4)
+        args["dataset"].update(example["dataset"])
+        options = args["dataset"]["observation_page"]
+        expected_rows = [
+            row for row in csv.DictReader(io.StringIO(detailed["dataset"]["observations_csv"]))
+            if row["feature"] in options["features"]
+        ]
+        first = read(5)["observations_page"]
+        assert first["total"] == len(expected_rows) == 8
+        assert hashlib.sha256(first["csv"].encode()).hexdigest() == first["sha256"]
+        assert list(csv.DictReader(io.StringIO(first["csv"]))) == expected_rows[:2]
+        options.update(offset=first["next_offset"], expected_manifest_sha256=first["manifest_sha256"])
+        second = read(6)["observations_page"]
+        assert list(csv.DictReader(io.StringIO(second["csv"]))) == expected_rows[2:4]
+        path = tmp_path / "2" / "ACF.dat"
+        original = path.read_bytes()
+        path.unlink()
+        stale = read(7)
+        assert stale["reason"] == "observation_manifest_changed"
+        recovery = stale["dataset_summary"]["recovery"]["2"]
+        assert recovery["xml_path"] == "2.xml"
+        assert recovery["component_files"]["bader"] == ["ACF.dat"]
+        assert recovery["missing_features"]["metal.bader_net"]
+        path.write_bytes(original)
+        assert read(8)["observations_page"] == second
+        sources = [tmp_path / item["path"] for item in args["dos_batch"]["samples"]]
+        original_xml = [source.read_bytes() for source in sources]
+        for source in sources:
+            source.unlink()
+        no_spin_basis = read(9)
+        assert no_spin_basis["reason"] == "observation_manifest_changed"
+        assert "dos.cell.total.unpolarized.states" in no_spin_basis["unavailable_features"]
+        assert no_spin_basis["dataset_summary"]["recovery"]["2"]["source_error"]
+        for source, content in zip(sources, original_xml, strict=True):
+            source.write_bytes(content)
+        assert read(10)["observations_page"] == second
+    finally:
+        server.kill()
+        server.wait()
+
+
+def test_locpot_reduction_survives_window_revision(tmp_path, monkeypatch):
+    import gzip
+
+    from test_electronic_paired import paired_inputs
+
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "cache"))
+    args = paired_inputs(tmp_path)
+    args["dos_batch"]["persistent_cache"] = True
+    args["dos_batch"]["samples"] = args["dos_batch"]["samples"][:1]
+    config = args["dataset"]
+    config["components"] = ["locpot"]
+    config["files"] = {"1": config["files"]["1"]}
+    config.pop("study", None)
+    path = tmp_path / "1" / "LOCPOT"
+    compressed = path.with_suffix(".gz")
+    original_grid = path.read_bytes()
+    compressed.write_bytes(gzip.compress(original_grid, mtime=0))
+    path.unlink()
+    module = load_mcp_module("servers.electronic_dataset")
+    render = load_mcp_module("servers.electronic_post").sumo_band_dos_render
+    calls = []
+    original = module.reduce_slab
+
+    def capture(path, *args):
+        calls.append(path)
+        return original(path, *args)
+
+    monkeypatch.setattr(module, "reduce_slab", capture)
+    first = render(args)
+    assert len(calls) == 2
+    assert first["paired_changes"]["records"]["1"]["changes"]["work_function.upper"]["delta"] == -1
+    config["windows"]["lower"] = [0, 0.05]
+    second = render(args)
+    assert len(calls) == 2
+    delta = second["paired_changes"]["records"]["1"]["changes"]
+    assert delta["work_function.lower"]["reason"] == "insufficient_vacuum_planes"
+    assert delta["work_function.upper"]["delta"] == -1
+    valid_gzip = compressed.read_bytes()
+    compressed.write_bytes(valid_gzip[:-4])
+    damaged = render(args)["paired_changes"]["records"]["1"]["changes"]
+    assert damaged["work_function.upper"]["reason"] == "compressed_grid_corrupt_or_truncated"
+    assert calls[-1] == compressed and len(calls) == 3
+    compressed.write_bytes(valid_gzip)
+    assert render(args)["paired_changes"] == second["paired_changes"]
+    assert len(calls) == 3
+
+
 def test_fragment_name_isolation(tmp_path):
     args = density_inputs(tmp_path)
     args["dataset"]["files"]["2"]["density_parts"][1]["file"] = "slab"
