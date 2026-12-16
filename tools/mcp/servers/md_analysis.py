@@ -141,11 +141,12 @@ def tools() -> list[ToolSpec]:
                     "residence_events": {
                         "type": "object",
                         "properties": {
-                            "kind": {"enum": ["joint", "hydrogen", "shell"]},
+                            "kind": {"enum": ["joint", "hydrogen", "shell", "species"]},
                             "index": {"type": "integer", "minimum": 0},
+                            "site_index": {"type": "integer", "minimum": 0},
                         },
                         "required": ["kind", "index"],
-                        "description": "Density residence transition selection. Hydrogen index follows hbonds.triples, shell index follows molecules, and joint index follows spatial bins.",
+                        "description": "Density residence transition selection. Index follows hydrogen triples, shell molecules, spatial bins, or conditioned species. For species, site_index selects within its sites array.",
                     },
                     "residence_event_page": object_schema(
                         {

@@ -187,6 +187,29 @@ def test_router(tmp_path):
             event_retry = await stream(event_args | dict(resume_state=events["resume_state"]))
             assert event_retry["residence_event_page"] == events["residence_event_page"]
             assert event_retry["recovery"]["decoded_frames"] == 0
+            species_events = event_args | dict(
+                residence_events={"kind": "species", "index": 0, "site_index": 0}
+            )
+            early_events = await stream(species_events | dict(paths=species_events["paths"][:1]))
+            assert early_events["residence_event_page"]["events"][0]["right_censored"]
+            late_events = await stream(
+                species_events | dict(resume_state=early_events["resume_state"])
+            )
+            first = late_events["residence_event_page"]["events"][0]
+            assert first["left_censored"] and not first["right_censored"]
+            assert first["layer"] == 0 and first["coordination"] == 1
+            page2 = await stream(
+                species_events
+                | dict(
+                    resume_state=late_events["resume_state"],
+                    residence_event_page={
+                        "offset": late_events["residence_event_page"]["next_offset"],
+                        "limit": 1,
+                    },
+                )
+            )
+            assert page2["residence_event_page"]["events"][0]["right_censored"]
+            assert page2["recovery"]["decoded_frames"] == 0
             msd_args = {
                 key: value
                 for key, value in online_example.items()

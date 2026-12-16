@@ -41,7 +41,7 @@ def _observe(trace, labels, times, cosine=None):
                     if j == recorded_index and key != current[j]:
                         events = trace.setdefault("events", [])
                         if len(events) < MAX_RECORDED_EVENTS:
-                            events.append([starts[j], time])
+                            events.append([starts[j], time, key])
                         else:
                             trace["unrecorded"] = trace.get("unrecorded", 0) + 1
                 if key != current[j]:
@@ -68,7 +68,11 @@ def read_event_page(trace, selection, offset, limit):
     records = []
     for number in range(offset, min(offset + limit, len(closed) + int(ongoing))):
         right_censored = number == len(closed)
-        start, end = (last["starts"][index], last["time"]) if right_censored else closed[number]
+        start, end, label = (
+            (last["starts"][index], last["time"], last["labels"][index])
+            if right_censored
+            else closed[number]
+        )
         observed_start = trace["first_time"] if start is None else start
         records.append(
             dict(
@@ -79,6 +83,9 @@ def read_event_page(trace, selection, offset, limit):
                 right_censored=right_censored,
             )
         )
+        if selection["kind"] == "species":
+            layer, coordination, bonded = map(int, label.split(","))
+            records[-1].update(layer=layer, coordination=coordination, hydrogen_bonded=bool(bonded))
     next_index = offset + len(records)
     return dict(
         selection=selection,
@@ -176,7 +183,8 @@ def observe_solvent(state, options, x, cell, z, edges, normal, times, vectors, i
         )
     if options.get("species"):
         traces = state.setdefault("species", {})
-        for spec in options["species"]:
+        requested = options.get("residence_events")
+        for i, spec in enumerate(options["species"]):
             sites = indices(spec["sites"])
             layers = _bins(z[:, sites], edges)
             coords, bonded = condition_values(
@@ -190,7 +198,10 @@ def observe_solvent(state, options, x, cell, z, edges, normal, times, vectors, i
                 ]
                 for layer_row, coord_row, bond_row in zip(layers, coords, bonded, strict=True)
             ]
-            _observe(traces.setdefault(spec["name"], {}), labels, times, np.clip(cosine, -1, 1))
+            trace = traces.setdefault(spec["name"], {})
+            if requested and requested["kind"] == "species" and requested["index"] == i:
+                trace["record_index"] = requested["site_index"]
+            _observe(trace, labels, times, np.clip(cosine, -1, 1))
 
 
 def report_solvent(state, options, result):

@@ -614,9 +614,16 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
             "joint": len(options["edges_nm"]) - 1 if joint_residence else 0,
             "hydrogen": len(hbonds["triples"]) if hbonds else 0,
             "shell": len(options["_shell_groups"]) if shell else 0,
+            "species": len(species),
         }
         if not 0 <= index < available.get(kind, 0):
             raise ValueError("residence_events index is outside the enabled observable")
+        site_index = event_selection.get("site_index")
+        if kind == "species":
+            if site_index is None or not 0 <= site_index < len(species[index]["sites"]):
+                raise ValueError("species residence_events requires a valid site_index")
+        elif site_index is not None:
+            raise ValueError("site_index is only valid for species residence_events")
     solvent = bool(species or hbonds or shell)
     if solvent:
         from chem_compute_md.stream_residence import observe_shell, observe_solvent, report_solvent
@@ -1049,6 +1056,8 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         if kind == "hydrogen":
             key = ",".join(map(str, hbonds["triples"][index]))
             traces[kind] = solvent_state["hydrogen"][key]
+        elif kind == "species":
+            traces[kind] = solvent_state["species"][species[index]["name"]]
         result["residence_event_page"] = read_event_page(
             traces[kind], event_selection, **event_page
         )
