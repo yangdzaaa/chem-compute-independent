@@ -37,7 +37,7 @@ class Snapshot:
         if not all(isinstance(v, str) and v.strip() for v in refs):
             raise ValueError("project_source_and_batch_required")
         project = Path(os.environ.get("CHEM_COMPUTE_PROJECT_ROOT") or Path.cwd()).resolve()
-        self.scope = ["bridge.v9", uid, str(project), *refs, task.get("system_ref")]
+        self.scope = ["bridge.v10", uid, str(project), *refs, task.get("system_ref")]
         self.previous = None
         self.bytes_read = self.bytes_written = 0
         token = task.get("since_token")
@@ -79,21 +79,17 @@ class Snapshot:
         items.update(updates)
         return list(items.values())
 
-    def evaluate(self, item, invoke, refresh):
+    def evaluate(self, item, bound, invoke, refresh):
         old = (self.previous or {}).get(item["task_id"])
         if (
             old
             and not refresh
             and old["result"]["status"] == "ok"
-            and item.get("_parent_digests", {}) == old["parents"]
-            and (
-                item is old["item"]
-                or _encode({k: v for k, v in item.items() if k != "_parent_digests"})
-                == _encode(old["item"])
-            )
+            and bound.get("_parent_digests", {}) == old["parents"]
+            and (item is old["item"] or _encode(item) == _encode(old["item"]))
         ):
             return old["result"], True
-        return invoke({"task": item}), False
+        return invoke({"task": bound}), False
 
     def checkpoint_record(self, task_id):
         old = (self.previous or {}).get(task_id)
@@ -146,6 +142,8 @@ class Snapshot:
             and all(
                 row["item"] is self.previous[k]["item"]
                 and row["result"] is self.previous[k]["result"]
+                and row["parents"] == self.previous[k]["parents"]
+                and row.get("saved_checkpoint") == self.previous[k].get("saved_checkpoint")
                 for k, row in self.records.items()
             )
         ):

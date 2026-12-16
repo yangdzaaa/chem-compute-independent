@@ -78,7 +78,18 @@ def _check_windows(rows, temperature_k, unit):
             raise ValueError("window CV unit mismatch")
 
 
-def _replica_wham(windows, edges, rt, period, reference, min_overlap):
+def _row_block(row, index, count):
+    size, remainder = divmod(len(row["samples"]), count)
+    if not size or remainder:
+        raise ValueError("require complete equal blocks for each series")
+    selection = slice(index * size, (index + 1) * size)
+    return {
+        key: value[selection] if key in ("samples", "rbias_kj_mol") else value
+        for key, value in row.items()
+    }
+
+
+def _replica_wham(windows, edges, rt, period, reference, min_overlap, blocks):
     """Solve complete, equally weighted replica grids and also pool window counts."""
     first_center = windows[0]["center"]
     starts = [i for i, row in enumerate(windows) if row["center"] == first_center]
@@ -97,28 +108,55 @@ def _replica_wham(windows, edges, rt, period, reference, min_overlap):
         )
     from scipy.stats import t
 
+    if blocks is not None and (type(blocks) is not int or not 2 <= blocks <= 32):
+        raise ValueError("provide 2-32 time blocks per replica")
+
+    def solve(group):
+        logp, details = _wham(group, edges, rt, period)
+        if min(details["neighbor_overlap"]) < min_overlap:
+            raise ValueError("neighbor overlap below requested threshold")
+        free_energy = -rt * (logp - np.log(np.diff(edges)))
+        if not np.isfinite(free_energy[reference]):
+            raise ValueError("reference bin has no observations")
+        return free_energy - free_energy[reference], details["neighbor_overlap"]
+
     relative = []
     summaries = []
     for i, group in enumerate(replicas):
         try:
-            logp, details = _wham(group, edges, rt, period)
-            if min(details["neighbor_overlap"]) < min_overlap:
-                raise ValueError("neighbor overlap below requested threshold")
-            free_energy = -rt * (logp - np.log(np.diff(edges)))
-            if not np.isfinite(free_energy[reference]):
-                raise ValueError("reference bin has no observations")
+            delta, overlap = solve(group)
         except ValueError as exc:
             raise ValueError(f"WHAM replicate {i + 1}: {exc}") from exc
-        delta = free_energy - free_energy[reference]
         relative.append(delta)
-        summaries.append(
-            dict(
-                window_indices=list(range(starts[i], starts[i + 1])),
-                samples_per_window=[len(row["samples"]) for row in group],
-                neighbor_overlap=details["neighbor_overlap"],
-                relative_pmf_kj_mol=[float(v) if np.isfinite(v) else None for v in delta],
-            )
+        summary = dict(
+            window_indices=list(range(starts[i], starts[i + 1])),
+            samples_per_window=[len(row["samples"]) for row in group],
+            neighbor_overlap=overlap,
+            relative_pmf_kj_mol=[float(v) if np.isfinite(v) else None for v in delta],
         )
+        if blocks is not None:
+            estimates = []
+            for j in range(blocks):
+                try:
+                    samples = [_row_block(row, j, blocks) for row in group]
+                    estimates.append(solve(samples)[0])
+                except ValueError as exc:
+                    raise ValueError(f"WHAM replicate {i + 1} block {j + 1}: {exc}") from exc
+            matrix = np.asarray(estimates)
+            supported = np.isfinite(matrix).all(axis=0)
+            mean, sem = np.full((2, len(edges) - 1), np.nan)
+            mean[supported] = matrix[:, supported].mean(axis=0)
+            sem[supported] = matrix[:, supported].std(axis=0, ddof=1) / np.sqrt(blocks)
+            radius = sem * t.ppf(0.975, blocks - 1)
+            summary["time_blocks"] = dict(
+                count=blocks,
+                relative_sem_kj_mol=[float(v) if np.isfinite(v) else None for v in sem],
+                relative_ci95_kj_mol=[
+                    [float(v - w), float(v + w)] if np.isfinite(w) else None
+                    for v, w in zip(mean, radius, strict=True)
+                ],
+            )
+        summaries.append(summary)
     differences = np.array(relative)
     shared = np.isfinite(differences).all(axis=0)
     mean = np.full(differences.shape[1], np.nan)
@@ -256,16 +294,10 @@ def profile(
     if windows is not None:
         _check_windows(windows, temperature_k, cv_unit)
         if len({row["center"] for row in windows}) < len(windows):
-            if (
-                blocks is not None
-                or type(reference_bin) is not int
-                or not 0 <= reference_bin < len(e) - 1
-            ):
-                raise ValueError(
-                    "replicate WHAM requires a common reference_bin and no time blocks"
-                )
+            if type(reference_bin) is not int or not 0 <= reference_bin < len(e) - 1:
+                raise ValueError("replicate WHAM requires a common reference_bin")
             windows, replica_uncertainty = _replica_wham(
-                windows, e, rt, period, reference_bin, min_overlap
+                windows, e, rt, period, reference_bin, min_overlap, blocks
             )
         logp, details = _wham(windows, e, rt, period)
         if min(details["neighbor_overlap"]) < min_overlap:
@@ -296,21 +328,12 @@ def profile(
         ):
             raise ValueError("provide 2-32 blocks and a common zero-based reference bin")
 
-        def part(row, i):
-            size, rem = divmod(len(row["samples"]), blocks)
-            if not size or rem:
-                raise ValueError("require complete equal blocks for each series")
-            return {
-                k: v[i * size : (i + 1) * size] if k in ("samples", "rbias_kj_mol") else v
-                for k, v in row.items()
-            }
-
         estimates = []
         for i in range(blocks):
             options = (
-                dict(windows=[part(w, i) for w in windows])
+                dict(windows=[_row_block(w, i, blocks) for w in windows])
                 if windows is not None
-                else dict(metadynamics=part(metadynamics, i))
+                else dict(metadynamics=_row_block(metadynamics, i, blocks))
             )
             pmf = np.asarray(
                 profile(

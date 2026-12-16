@@ -1,5 +1,6 @@
 from _mcp_router_helpers import load_mcp_module
 from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+from pytest import approx
 
 
 def test_cross_stage_retry_and_reuse():
@@ -77,7 +78,9 @@ def test_orchestration_skill_examples_source_stdio(tmp_path, monkeypatch):
         )
         assert {row["name"] for row in arguments["tools"]} == {lifecycle, costs}
         assert all(row["inputSchema"] for row in arguments["tools"])
-        result = call_mcp_tool(process, lifecycle, skill_example(skill, lifecycle), 3)
+        result = call_mcp_tool(
+            process, lifecycle, skill_example(skill, lifecycle, case="static-observation"), 3
+        )
         assert result["status"] == "ok" and result["can_promote_to_success"] is False
         (observed,) = result["required_followups"]
         assert observed["energy_sigma0_ev"] == -1.0
@@ -86,12 +89,34 @@ def test_orchestration_skill_examples_source_stdio(tmp_path, monkeypatch):
         result = call_mcp_tool(process, costs, cost_request, 4)
         (workflow,) = result["efficiency"]["workflows"]
         assert workflow["dft_core_hours_bounds"] == [1, 3]
-        assert workflow["upper_bound_sources"] == {"dft_core_hours": "synthetic-allocation-ceiling"}
+        assert workflow["gpu_hours_bounds"] == [0.5, 2]
+        assert workflow["upper_bound_sources"] == {
+            "dft_core_hours": "synthetic-allocation-ceiling",
+            "gpu_hours": "synthetic-gpu-ceiling",
+        }
         assert workflow["elapsed_s_bounds"] == [4, None]
         assert workflow["total_fee"] is None
         cap = cost_request["efficiency"]["workflows"][0]["upper_bounds"]["dft_core_hours"]
         cap["value"] = 0.5
         assert call_mcp_tool(process, costs, cost_request, 5)["status"] == "BLOCK"
+        baseline = skill_example(skill, lifecycle, case="retry-baseline")
+        blocked = call_mcp_tool(process, lifecycle, baseline, 6)
+        assert blocked["status"] == "BLOCK" and blocked["failed"] == 2
+        task = baseline["task"]
+        parent = task.pop("items")[0]
+        recovery = dict(
+            task=dict(
+                task,
+                changes=[dict(parent, gate_status="PASS")],
+                retry_ids=["parent"],
+                detail_ids=["dependent"],
+            )
+        )
+        assert call_mcp_tool(process, lifecycle, recovery, 7)["status"] == "BLOCK"
+        recovery["task"]["since_token"] = blocked["snapshot_token"]
+        recovered = call_mcp_tool(process, lifecycle, recovery, 8)
+        assert recovered["status"] == "ok" and recovered["solver_invocations"] == 2
+        assert recovered["details"]["dependent"]["required_followups"][0]["energy_sigma0_ev"] == -2
     finally:
         process.terminate()
         process.communicate(timeout=10)
@@ -149,3 +174,202 @@ def test_timeout_cost_survives_retry_and_stays_open_without_accounting():
     assert evaluate()["dft_core_hours_bounds"] == [1, None]
     running["job_id"] = running["scheduler_receipt"]["JobId"] = "1"
     assert fn(dict(tasks=[failed, running], efficiency=options))["status"] == "BLOCK"
+
+
+def test_cancelled_allocation_and_retry_before_reuse():
+    fn = load_mcp_module("mcp_campaign_tools").chem_compute_campaign_evidence_matrix
+    rows = [
+        dict(
+            system_id="frame",
+            attempt=1,
+            state="CANCELLED",
+            job_id="31",
+            remote_workdir="/fixture/one",
+            prepared_s=1,
+            observed_s=1801,
+            dft_core_hours=0,
+            scheduler_receipt=dict(
+                JobId="31",
+                WorkDir="/fixture/one",
+                JobState="CANCELLED",
+                AllocTRES="cpu=2,mem=8G,gres/gpu=2,gres/gpu:a100=2",
+                ElapsedRaw=1800,
+            ),
+        ),
+        dict(
+            system_id="frame",
+            attempt=2,
+            state="TIMEOUT",
+            job_id="32",
+            remote_workdir="/fixture/two",
+            prepared_s=1802,
+            observed_s=3002,
+            dft_core_hours=0,
+            scheduler_receipt=dict(
+                JobId="32",
+                WorkDir="/fixture/two",
+                JobState="TIMEOUT",
+                AllocTRES="cpu=2,gres/gpu=3",
+                ElapsedRaw=1200,
+            ),
+        ),
+    ]
+    reuse = dict(
+        demand_id="frame",
+        verified=True,
+        replaced=True,
+        eligible=True,
+        result_id="frame-digest",
+        prepared_s=3003,
+        accepted_s=3010,
+        gpu_hours=0,
+        dft_core_hours=0,
+        fee=0,
+        currency="CNY",
+    )
+    workflow = dict(id="delivery", stages=["frame"], currency="CNY")
+
+    def evaluate():
+        result = fn(dict(tasks=rows, efficiency=dict(reuse=[reuse], workflows=[workflow])))
+        assert result["status"] == "ok", result
+        return result["efficiency"]["workflows"][0]
+
+    exact = evaluate()
+    assert exact["gpu_hours_bounds"] == [2, 2]
+    assert exact["elapsed_s_bounds"] == [3009, 3009]
+    assert exact["reused"] == ["frame"] and exact["retries"] == 1
+    assert exact["fee_bounds"] == [0, None]
+    workflow.update(
+        window_complete=False,
+        upper_bounds={
+            "gpu_hours": dict(value=4, source_ref="allocation-budget"),
+        },
+    )
+    limited = evaluate()
+    assert limited["gpu_hours_bounds"] == [2, 4]
+    assert limited["upper_bound_sources"] == {"gpu_hours": "allocation-budget"}
+    assert limited["elapsed_s_bounds"] == [3009, None]
+    rows[1]["scheduler_receipt"]["AllocTRES"] = "cpu=2"
+    dropped = evaluate()
+    assert dropped["gpu_hours_bounds"] == [1, 4]
+    assert dropped["observed_gpu_hours"]["unknown"] == 1
+    rows[1]["scheduler_receipt"]["AllocTRES"] = "gres/gpu=3,gres/gpu=4"
+    ambiguous = fn(dict(tasks=rows, efficiency=dict(reuse=[reuse], workflows=[workflow])))
+    assert ambiguous["status"] == "BLOCK"
+    assert ambiguous["reason"] == "ambiguous_scheduler_gpu_allocation"
+
+
+def test_stdio_1079_delivery_cost_and_paired_screening(tmp_path, monkeypatch):
+    from time import perf_counter
+
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(tmp_path))
+    origins, tasks, workflows = [], [], []
+    for i in range(1079):
+        origin = dict(
+            pair_id=str(i),
+            parent_id=f"parent-{i}",
+            initial_hash=f"frame-{i}",
+            metal=("Cu", "Ag")[i % 2],
+            facet="111",
+            adsorbate=("N", "NO")[i % 2],
+            dft_settings_hash="fixture-profile",
+            acceptance_rule="same-rule",
+            environment="fixture",
+            hardware="same-host",
+        )
+        origins.append(origin)
+        for arm in "ABC":
+            if arm == "C" and i == 0:
+                continue
+            key = f"{i}.{arm}"
+            success = dict(
+                origin,
+                system_id=key,
+                arm=arm,
+                attempt=1,
+                state="DONE",
+                accepted=True,
+                result_id=key,
+                dft_core_hours=2.0,
+                gpu_hours=0.0,
+                elapsed_s=60.0,
+                prepared_s=1,
+                accepted_s=61,
+                fee=2,
+                currency="CNY",
+            )
+            if arm == "B" and i % 2 == 0:
+                first = dict(
+                    origin,
+                    system_id=key,
+                    arm=arm,
+                    attempt=1,
+                    state="CANCELLED",
+                    dft_core_hours=1,
+                    gpu_hours=0.25,
+                    prepared_s=1,
+                    elapsed_s=30,
+                    fee=1,
+                    currency="CNY",
+                )
+                tasks.append(first)
+                success.update(attempt=2, prepared_s=31, accepted_s=91)
+            if i == 0 and arm == "B":
+                success.update(state="RUNNING", accepted=None, accepted_s=None, observed_s=65)
+                success.pop("fee")
+            tasks.append(success)
+        workflows.append(
+            dict(
+                id=str(i),
+                stages=[f"{i}.A", f"{i}.B", f"{i}.C"],
+                currency="CNY",
+                window_complete=i != 0,
+            )
+        )
+    args = dict(
+        tasks=tasks,
+        efficiency=dict(closed=False, workflows=workflows),
+        paired=dict(origins=origins, from_tasks=True, holdout_metals=["Cu"]),
+    )
+    process = start_mcp_server("compute")
+    name = "chem_compute_campaign_evidence_matrix"
+    try:
+        initialize_mcp(process)
+        assert call_mcp_tool(process, "chem_compute_list_servers", {}, 1)["status"] == "ok"
+        assert call_mcp_tool(
+            process,
+            "chem_compute_list_tools",
+            dict(
+                server="chem-compute",
+                tool=name,
+                detail="full",
+            ),
+            2,
+        )["tools"][0]["inputSchema"]
+        start = perf_counter()
+        result = call_mcp_tool(process, name, args, 3)
+        print("1079 cost and ABC", round(perf_counter() - start, 4), "s", flush=True)
+        assert result["status"] == "ok", result.get("reason")
+        report = result["efficiency"]
+        assert report["systems"] == 1079 * 3 - 1 and report["attempts"] == len(tasks)
+        assert report["costs"]["gpu_hours"]["sum"] == approx(540 / 4)
+        outstanding, control, retried = report["workflows"][:3]
+        assert outstanding["incomplete"] == ["0.B", "0.C"]
+        assert outstanding["elapsed_s_bounds"] == [64, None]
+        assert outstanding["fee_bounds"] == [3, None]
+        assert outstanding["dft_core_hours_bounds"] == [5, None]
+        assert control["elapsed_s_bounds"] == [60, 60]
+        assert retried["gpu_hours_bounds"] == [0.25, 0.25] and retried["retries"] == 1
+        assert retried["elapsed_s_bounds"] == [90, 90]
+        assert result["paired"]["missing"] == [["0", "C"]]
+        assert all(
+            row["decision"] == "insufficient_evidence" for row in result["paired"]["comparisons"]
+        )
+        bad = next(row for row in tasks if row["system_id"] == "1.C")
+        bad["hardware"] = "incomparable"
+        rejected = call_mcp_tool(process, name, args, 4)
+        assert rejected["status"] == "BLOCK" and rejected["reason"] == "unmatched_hardware"
+    finally:
+        process.terminate()
+        process.communicate(timeout=10)

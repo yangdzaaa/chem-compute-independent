@@ -169,6 +169,38 @@ def _check_image_geometry(initial: str, final: str, step: dict[str, Any]) -> lis
     return _check_relaxation_geometry(step, initial, final, allow_cell_change=False)
 
 
+def read_imaginary_mode(path: Path, atom_count: int, *, expected_sha256: str) -> Any:
+    """Read one complete Cartesian eigenvector from the authenticated frequency output."""
+    import numpy as np
+
+    rows: list[list[float]] = []
+    found = needs_header = False
+
+    def consume(chunk: str) -> None:
+        nonlocal found, needs_header
+        for line in chunk.splitlines():
+            if re.search(r"\bf/i\s*=", line):
+                if found:
+                    raise ValueError("multiple_imaginary_mode_vectors")
+                found = needs_header = True
+            elif needs_header:
+                if line.split()[-3:] != ["dx", "dy", "dz"]:
+                    raise ValueError("mode_vector_header_missing")
+                needs_header = False
+            elif found and len(rows) < atom_count:
+                fields = line.split()
+                if len(fields) != 6:
+                    raise ValueError("mode_vector_incomplete")
+                rows.append([float(field) for field in fields])
+
+    source = scan_text_log(path, consume)
+    if not source["source_unchanged"] or source["truncated"] or source["source_sha256"] != expected_sha256:
+        raise ValueError("frequency_file_changed_or_truncated")
+    if len(rows) != atom_count or not np.isfinite(rows).all():
+        raise ValueError("mode_vector_incomplete")
+    return np.asarray(rows, dtype=float)
+
+
 def assert_periodic_atom_mapping(previous, current, cell, species) -> None:
     """Reject a path segment whose same-element permutation has shorter displacement."""
     import numpy as np

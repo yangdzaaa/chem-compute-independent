@@ -453,6 +453,16 @@ def test_neb_thermal_endpoint_closure_stdio(tmp_path, monkeypatch):
         rates = report["endpoint_comparison"]["tst"]
         assert rates["mode_direction_verified"]
         assert rates["direction"]["forward_displacement_angstrom"][0] == pytest.approx([.05,0,0])
+        for state in ("initial", "final"):
+            endpoint = binding[state]
+            endpoint["neb_reference"] = {"energy_convention": "toten", "energy_ev": endpoint["energy_ev"]}
+            endpoint["energy_convention"] = "sigma_to_zero"
+        assert run()["endpoint_comparison"]["status"] == "review"
+        del binding["final"]["neb_reference"]
+        assert "endpoint_energy_convention_mismatch:final" in run()["endpoint_comparison"]["blockers"]
+        for state in ("initial", "final"):
+            binding[state].pop("neb_reference", None)
+            del binding[state]["energy_convention"]
         assert report["harmonic_barriers"]["forward"]["closure_error_ev"] == pytest.approx(0)
         correction["direction"]["image_structures"] = structures[::-1]
         assert run()["endpoint_comparison"]["status"] == "blocked"

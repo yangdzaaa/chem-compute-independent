@@ -3,7 +3,7 @@
 import math
 from collections import Counter
 
-from .open_kinetics import resolved_open_network
+from .open_kinetics import net_product_selectivity, resolved_open_network, window_production
 
 
 def _same(left, right):
@@ -78,16 +78,8 @@ def bind_spatial(item, prediction):
     start, end = document["equilibration_s"], document["end_time_s"]
     if not 0 <= start < end or not _same(end, prediction["time_s"]):
         raise ValueError("spatial_bridge_requires_matching_time_window")
-    rates = prediction["reservoir_activities"]
-    y0 = dict.fromkeys(rates, 0.0)
-    if start:
-        matches = [row["yield_per_site"] for row in prediction["history"] if row["time_s"] == start]
-        if len(matches) != 1:
-            raise ValueError("spatial_bridge_requires_MKM_sample_at_window_start")
-        y0 = matches[0]
-    window = {
-        name: (prediction["yield_per_site"][name] - y0[name]) / (end - start) for name in rates
-    }
+    window, resolution = window_production(prediction, start)
+    products = prediction["local_activity"]["products"]
     network = resolved_open_network(prediction)
     mapped = dict(document, network=dict(context, document=network, source=binding["mapping_ref"]))
     evidence = dict(
@@ -97,7 +89,8 @@ def bind_spatial(item, prediction):
         window_s=[start, end],
         mean_field_flux_per_site_s=window,
         site_count=size,
-        products=prediction["local_activity"]["products"],
+        products=products,
+        mean_field_window_selectivity=net_product_selectivity(window, products, resolution),
         joint_exposure=prediction["joint_exposure_observation"],
         periodic_outcar_sha256=periodic["observation"]["outcar_sha256"],
         neb_qualifications={
@@ -116,6 +109,15 @@ def bind_spatial(item, prediction):
     )
     if "fit_evidence" in prediction:
         evidence["mean_field_fit_evidence"] = prediction["fit_evidence"]
+        uncertainty = prediction["fit_evidence"].get("forward_uncertainty", {})
+        evidence["mean_field_fit_window_uncertainty"] = next(
+            (
+                row
+                for row in uncertainty.get("production_windows", [])
+                if row["window_s"] == [start, end]
+            ),
+            None,
+        )
         evidence["fit_reference_neb_qualifications"] = {
             row["ts"]: row["fit_reference_neb_evidence"]["qualification_id"]
             for row in prediction["rates"]
@@ -134,10 +136,27 @@ def compare_spatial(result, evidence):
     for name in products:
         if name not in spatial or name not in mean:
             raise ValueError("spatial_bridge_requires_matching_reservoir_products")
+    spatial_mean = {name: spatial[name]["mean"] for name in products}
+    fit_window = evidence.get("mean_field_fit_window_uncertainty")
+    interval_comparison = {}
+    if fit_window:
+        for name in products:
+            kmc_interval = spatial[name].get("ci95")
+            if kmc_interval is None:
+                interval_comparison[name] = "insufficient_spatial_sampling"
+            else:
+                low, high = fit_window["production_per_site_s"][name]
+                interval_comparison[name] = (
+                    "disjoint" if high < kmc_interval[0] or kmc_interval[1] < low else "overlap"
+                )
     return dict(
         evidence,
         kmc_flux_per_site_s={name: spatial[name] for name in products},
-        kmc_minus_mkm_per_site_s={name: spatial[name]["mean"] - mean[name] for name in products},
+        kmc_minus_mkm_per_site_s={name: spatial_mean[name] - mean[name] for name in products},
+        kmc_window_selectivity=net_product_selectivity(
+            spatial_mean, products, dict.fromkeys(products, 0.0)
+        ),
+        marginal_interval_comparison=interval_comparison,
         difference_uncertainty={
             "status": "joint_covariance_unavailable",
             "standard_error": None,

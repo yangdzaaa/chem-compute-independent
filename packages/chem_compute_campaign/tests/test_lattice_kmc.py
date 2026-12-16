@@ -1,13 +1,14 @@
 import copy
 import json
 import math
+from concurrent.futures import ThreadPoolExecutor
 from itertools import product
 
 import numpy as np
 import pytest
 from chem_compute_campaign.lattice_kmc import _prepare, lattice_kmc_schema, run_lattice_kmc
 from chem_compute_campaign.lattice_kmc_model import Model, compile_model, digest
-from chem_compute_campaign.lattice_kmc_products import _fractions
+from chem_compute_campaign.lattice_kmc_products import _fractions, paired_ratio_evidence
 from chem_compute_campaign.lattice_kmc_sampling import ReviewTolerance, compare_windows
 from chem_compute_campaign.open_kinetics import open_transient
 from scipy.constants import Boltzmann, elementary_charge
@@ -807,7 +808,7 @@ def test_selectivity_before_first_event_stays_undefined_despite_available_exposu
     assert summary["replicas"][0]["absorbed_at_s"] is None
 
 
-def test_v3_multisize_unequal_replica_count_checkpoint_partition_and_budgets():
+def test_multisize_unequal_replica_count_checkpoint_partition_and_budgets():
     document = model(5, neighbours=True, seeds=[2, 7], end=3.0, equilibrate=0.5)
     document["production_blocks"] = 5
     document["track_exposure"] = ["adsorb"]
@@ -920,6 +921,144 @@ def test_rare_reaction_hit_interval_covers_killed_master_equation_probability():
     probability = production["event_exposure"][0]["window_event_probability"]
     assert 0 < probability["hit_replicas"] < 128
     assert probability["ci95"][0] < 1 - p_no_hit < probability["ci95"][1]
+    passage = production["event_exposure"][0]["first_passage"]
+    for sample in passage["checkpoints"]:
+        expected = 1 - (expm(0.5 * full) @ expm(sample["elapsed_s"] * killed))[0].sum()
+        assert sample["probability"] == pytest.approx(expected, abs=0.06)
+
+
+def test_waiting_times_track_absorption_and_survive_a_censored_restart():
+    document = model(seeds=[1, 3, 7], end=3.0)
+    document.update(production_blocks=6, track_exposure=["adsorb", "trap"])
+    document["site_types"]["A"].append("T")
+    document["rules"] = [
+        supplied("adsorb", [role("*", "C")], 1.0, 0.0),
+        supplied("trap", [role("*", "T")], 2.0, 0.0),
+    ]
+    partial = run(document, stop_time_s=0.05, detail="replicas")
+    row = partial["replicas"][0]["windows"]["production"]["event_exposure"][0]
+    assert row["first_passage"]["observation"] == {"status": "incomplete", "observed_s": 0.05}
+    assert row["window_event_probability"]["estimate"] is None
+    resumed = run(
+        document, checkpoint=partial["checkpoint"], include_checkpoint=True, detail="replicas"
+    )
+    direct = run(document, include_checkpoint=True, detail="replicas")
+    assert resumed["checkpoint"] == direct["checkpoint"]
+    assert resumed["windows"] == direct["windows"]
+    for replica in resumed["replicas"]:
+        observations = [
+            rule["first_passage"]["observation"]
+            for rule in replica["windows"]["production"]["event_exposure"]
+        ]
+        assert {row["status"] for row in observations} == {"hit", "absorbed_without_hit"}
+        assert (
+            next(row["wait_s"] for row in observations if row["status"] == "hit")
+            == replica["absorbed_at_s"]
+        )
+    invalid = copy.deepcopy(direct["checkpoint"])
+    invalid["replicas"][0]["first_hits"][1][0] = 99.0
+    invalid["payload_sha256"] = digest({k: v for k, v in invalid.items() if k != "payload_sha256"})
+    with pytest.raises(ValueError, match="checkpoint_first_hit"):
+        run(document, checkpoint=invalid)
+
+
+def test_concurrent_checkpoint_failure_does_not_change_valid_replay():
+    document = model(32, seeds=[1, 11], end=10.0)
+    document.update(track_exposure=["adsorb"], production_blocks=4)
+    good = run(document, budget=5)["checkpoint"]
+    bad = copy.deepcopy(good)
+    bad["replicas"][0]["first_hits"][1][0] = None
+    bad["payload_sha256"] = digest({k: v for k, v in bad.items() if k != "payload_sha256"})
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        valid = pool.submit(run, document, checkpoint=good, include_checkpoint=True)
+        invalid = pool.submit(run, document, checkpoint=bad)
+        with pytest.raises(ValueError, match="checkpoint_first_hit"):
+            invalid.result()
+        finished = valid.result()
+    direct = run(document, include_checkpoint=True)
+    assert finished["checkpoint"] == direct["checkpoint"]
+    assert finished["windows"] == direct["windows"]
+
+
+def test_paired_selectivity_accounts_for_shared_flux_and_withholds_unresolved_denominator():
+    rows = [[value, 2 * value] for value in (1.0, 4.0, 8.0, 16.0, 32.0, 64.0, 90.0, 120.0)]
+    evidence = paired_ratio_evidence(rows, [1, 1], [1 / 3, 2 / 3])
+    assert evidence[0]["status"] == "bounded"
+    assert evidence[0]["standard_error_ignoring_product_covariance"] > 0.1
+    assert evidence[0]["paired_standard_error"] < 1e-14
+    assert evidence[0]["ci95"] == pytest.approx([1 / 3, 1 / 3], abs=1e-7)
+    unresolved = paired_ratio_evidence(
+        [[0.0, 0.0], [3e-260, 9e-260], [0.0, 0.0]], [1, 1], [0.25, 0.75]
+    )
+    assert unresolved[0]["status"] == "denominator_unresolved"
+    assert unresolved[0]["ci95"] is None
+    assert paired_ratio_evidence([[1, 2]], [1, 1], [1 / 3, 2 / 3]) is None
+
+
+def test_selectivity_across_periodic_sizes_retains_paired_replica_evidence():
+    document = model(12, seeds=range(8), end=27, equilibrate=3)
+    document["production_blocks"] = 4
+    document["rules"] = [
+        supplied("adsorb", [role("*", "C")], 4, 0, {"feed": -1}),
+        supplied("p", [role("C", "*")], 2, 0, {"P": 1}),
+        supplied("q", [role("C", "*")], 1, 0, {"Q": 1}),
+    ]
+    selectivity = {
+        "products": {"P": 1, "Q": 1},
+        "basis": "gross_production",
+        "source": "branching competition",
+    }
+    study = {
+        "larger": [{"shape": [24], "seeds": list(range(8, 16))}, {"shape": [30], "seeds": [17]}],
+        "tolerance": {
+            "coverage": 0.2,
+            "pair_probability": 0.2,
+            "tof_per_site_s": 0.5,
+            "selectivity": 0.15,
+        },
+    }
+    result = run(document, size_study=study, selectivity=selectivity, include_checkpoint=True)
+    phase = result["windows"]["production"]["selectivity"]["products"][0]
+    assert phase["fraction"] == pytest.approx(2 / 3, abs=0.035)
+    assert phase["paired_flux_uncertainty"]["ci95"] is not None
+    assert phase["paired_block_flux_uncertainty"]["ci95"] is not None
+    sufficient, missing = result["finite_size"]["adjacent_comparisons"]
+    assert (
+        sufficient["observables"]["selectivity"]["uncertainty_evidence"]["status"]
+        == "within_tolerance"
+    )
+    assert (
+        missing["observables"]["selectivity"]["uncertainty_evidence"]["status"]
+        == "insufficient_replicas"
+    )
+
+
+def test_competing_absorbing_products_match_small_master_equation():
+    document = model(8, seeds=range(32), end=1.6)
+    document["site_types"]["A"].extend(["P", "Q"])
+    document["rules"] = [
+        supplied("load", [role("*", "C")], 1.3, 0.3),
+        supplied("p", [role("C", "P")], 0.7, 0, {"p": 1}),
+        supplied("q", [role("C", "Q")], 0.35, 0, {"q": 1}),
+    ]
+    document["track_exposure"] = ["p", "q"]
+    selection = {
+        "products": {"p": 1, "q": 1},
+        "basis": "net_production",
+        "source": "branching test",
+    }
+    generator = np.array([[-1.3, 1.3, 0, 0], [0.3, -1.35, 0.7, 0.35], [0, 0, 0, 0], [0, 0, 0, 0]])
+    quadrature = np.block([[generator, np.eye(4)], [np.zeros((4, 4)), np.zeros((4, 4))]])
+    exact = expm(quadrature * 1.6)[0, 4:] / 1.6
+    result = run(document, selectivity=selection)
+    output = result["windows"]["production"]
+    for state, target in zip(("*", "C", "P", "Q"), exact, strict=True):
+        assert find_coverage(output, state)["mean"] == pytest.approx(target, abs=0.045)
+    assert output["selectivity"]["products"][0]["fraction"] == pytest.approx(2 / 3, abs=0.09)
+    assert expm(generator * 100)[0, 2:] == pytest.approx([2 / 3, 1 / 3])
+    single_no_hit = 1 - expm(generator * 1.6)[0, 2]
+    actual = output["event_exposure"][0]["window_event_probability"]["estimate"]
+    assert actual == pytest.approx(1 - single_no_hit**8, abs=0.12)
 
 
 @pytest.mark.parametrize("pair_ev", [0.0, -0.018])

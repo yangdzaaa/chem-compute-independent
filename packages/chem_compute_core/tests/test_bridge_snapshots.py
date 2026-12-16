@@ -48,6 +48,117 @@ def test_cross_process(batch, tmp_path):
     assert batch(since_token=token, changes=[])["reused"] == 2
 
 
+@pytest.mark.parametrize("size", [1079, 4096])
+def test_stdio_delta_scale(size, tmp_path, monkeypatch):
+    import json
+    from concurrent.futures import ThreadPoolExecutor
+    from time import perf_counter
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(tmp_path))
+    name = "chem_compute_campaign_plan_followups"
+    envelope = dict(
+        task_family="bridge_batch",
+        changes_only=True,
+        batch_ref="protocol",
+        project_id="fixture",
+        source_ref=f"synthetic-{size}",
+    )
+    items = [item(str(i)) for i in range(size)]
+    items[0]["handoff"]["engine"] = "vasp"
+    items[1]["depends_on"] = ["0"]
+    items[2]["depends_on"] = ["1"]
+
+    def call(label, **fields):
+        process = start_mcp_server("compute")
+        try:
+            initialize_mcp(process)
+            assert call_mcp_tool(process, "chem_compute_list_servers", {}, 2)["status"] == "ok"
+            schemas = call_mcp_tool(
+                process,
+                "chem_compute_list_tools",
+                dict(
+                    server="chem-compute",
+                    tool=name,
+                    detail="full",
+                ),
+                3,
+            )
+            assert schemas["tools"][0]["inputSchema"]
+            message = {
+                "jsonrpc": "2.0",
+                "method": "tools/call",
+                "id": 4,
+                "params": {"name": name, "arguments": {"task": envelope | fields}},
+            }
+            raw = (json.dumps(message, ensure_ascii=False) + "\n").encode()
+            start = perf_counter()
+            process.stdin.write(raw)
+            process.stdin.flush()
+            reply = process.stdout.readline()
+            elapsed = perf_counter() - start
+            response = json.loads(reply)
+            result = json.loads(response["result"]["content"][0]["text"])
+            print(
+                size,
+                label,
+                round(elapsed, 4),
+                len(raw),
+                len(reply),
+                result["snapshot_io"],
+                result["solver_invocations"],
+                result["snapshot_token"][:12],
+                flush=True,
+            )
+            return result, len(raw), len(reply)
+        finally:
+            process.terminate()
+            process.communicate(timeout=10)
+
+    cold, cold_request, cold_reply = call("cold", items=items)
+    baseline = cold["snapshot_token"]
+    assert cold["solver_invocations"] == size
+    hot, hot_request, hot_reply = call("warm", since_token=baseline, changes=[])
+    assert hot["reused"] == size and hot["solver_invocations"] == 0
+    assert hot["snapshot_token"] == baseline and hot["rows"] == []
+    assert hot_request < cold_request / 50 and hot_reply < cold_reply / 50
+    assert hot["snapshot_io"] == dict(
+        read_bytes=cold["snapshot_io"]["written_bytes"], written_bytes=0
+    )
+    new = item("0", 2.0)
+    if size == 1079:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            requests = [
+                pool.submit(call, label, since_token=baseline, changes=[new], detail_ids=["0"])
+                for label in ("one", "concurrent")
+            ]
+            (changed, *_), (concurrent, *_) = [future.result() for future in requests]
+        assert concurrent["details"] == changed["details"]
+        assert concurrent["snapshot_token"] == changed["snapshot_token"]
+    else:
+        changed, *_ = call("one", since_token=baseline, changes=[new], detail_ids=["0"])
+    assert changed["reused"] == size - 3 and changed["solver_invocations"] == 3
+    assert {row["task_id"] for row in changed["rows"]} == {"0", "1", "2"}
+    token = changed["snapshot_token"]
+    assert token != baseline
+    full, *_ = call("full-reference", items=[new, *items[1:]], detail_ids=["0"])
+    assert full["details"] == changed["details"] and full["snapshot_token"] == token
+    reordered, *_ = call("reorder", since_token=token, items=[*items[:0:-1], new])
+    assert reordered["solver_invocations"] == 0 and reordered["snapshot_token"] == token
+    assert reordered["rows"] == [] and reordered["snapshot_io"]["written_bytes"] == 0
+    paused, *_ = call("deadline", since_token=token, changes=[items[0]], timeout_s=1e-12)
+    assert (paused["pending"], paused["failed"], paused["solver_invocations"]) == (1, 2, 0)
+    fixed, *_ = call("recover", since_token=paused["snapshot_token"], changes=[])
+    assert fixed["snapshot_token"] == baseline and fixed["solver_invocations"] == 3
+    lost, *_ = call("remove", since_token=token, changes=[], removed_ids=["0"])
+    assert lost["removed_ids"] == ["0"] and lost["failed"] == 2
+    assert lost["solver_invocations"] == 0
+    recovered, *_ = call("reinsert", since_token=lost["snapshot_token"], changes=[new])
+    assert recovered["snapshot_token"] == token and recovered["solver_invocations"] == 3
+
+
 def test_concurrent_branches(batch):
     from concurrent.futures import ThreadPoolExecutor
 
@@ -84,12 +195,14 @@ def test_reorder_and_deadline_recovery(batch):
 
 def test_recheck_external(batch, tmp_path):
     import hashlib
+    import os
 
     from test_campaign_handoffs import interface, plan
 
     data = dict(interface.__wrapped__(), exports=["qe"])
     path = tmp_path / "qe.log"
-    path.write_text("!    total energy              =   -2.0 Ry\nJOB DONE.\n")
+    original = "!    total energy              =   -2.0 Ry\nJOB DONE.\n"
+    path.write_text(original)
     fragment = plan(data)["required_followups"][0]["fragment_sha256"]["qe"]
     data["output_files"] = {
         "qe": dict(
@@ -102,9 +215,20 @@ def test_recheck_external(batch, tmp_path):
     task = dict(task_id="file", gate_status="PASS", task_family="md_interface", handoff=data)
     a = batch(items=[task])
     assert a["status"] == "ok"
-    path.write_text("changed")
-    out = batch(since_token=a["snapshot_token"], changes=[])
+    previous = path.stat()
+    path.write_text(original.replace("-2.0", "-3.0"))
+    os.utime(path, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+    assert (path.stat().st_mtime_ns, path.stat().st_size) == (
+        previous.st_mtime_ns,
+        previous.st_size,
+    )
+    out = batch(since_token=a["snapshot_token"], changes=[], detail_ids=["file"])
     assert out["failed"] == 1 and out["reused"] == 0
+    assert out["snapshot_token"] != a["snapshot_token"]
+    path.write_text(original)
+    restored = batch(since_token=out["snapshot_token"], changes=[], retry_ids=["file"])
+    assert restored["status"] == "ok" and restored["solver_invocations"] == 1
+    assert restored["snapshot_token"] == a["snapshot_token"]
 
 
 def test_interrupted_publication_retains_baseline(batch, tmp_path, monkeypatch):

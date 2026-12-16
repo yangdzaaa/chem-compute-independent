@@ -218,9 +218,15 @@ Multiwfn 先用 `operation="capabilities"` 核对后端。小样例使用 `opera
 
 在 `spectra_batch` 按 `sample_index` 选步，检查起止行。下例读取已正常终止的首个计算段，随后核对 `historical_segment` 和振动强度单位。若重启段仍在写入，省略 `segment_index` 会返回 `blocked`，待当前段正常终止后重试。回查旧段时保留原文件摘要。
 
-```json mcp=visualization_molecular_analysis
-{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"spectra_batch","parameters":{"sources":[{"engine":"gaussian","path":"run.log","segment_index":0,"method":"HF","basis":"STO-3G","kind":"ir","fwhm":10}]}}}
+```json mcp=visualization_molecular_analysis case=ir
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"spectra_batch","parameters":{"sources":[{"engine":"gaussian","path":"run.log","segment_index":0,"method":"HF","basis":"STO-3G","kind":"ir","fwhm":10,"expected_stick_count":1}]}}}
 ```
+
+```json mcp=visualization_molecular_analysis case=poll
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"output_summaries","parameters":{"detail":"compact","sources":[{"engine":"gaussian","path":"poll.log","level":"SCF"}]}}}
+```
+
+同尺寸改写后可用 `io.mode` 确认重新核验，必要时以 `refresh=true` 冷读复核。设置 `reaction_free_energies` 的 `spin_tolerance` 时，高级别单点与双向 IRC 默认继承此阈值。需要覆盖时，在对应的 `single_point_model` 或 `irc` 明确给出阈值。
 
 NMR 的 `experimental` 数组每项给来源、数值、ppm 单位、零基原子索引、元素和参考物名称。核对 Sticks 中主值均值和各向同性屏蔽值。`residual` 为计算值减参照值。QST2/3 的 `coordinates` 给反应物，`sections` 给产物及可选猜测，`atom_maps` 每段按目标顺序列出零基源行。xTB 的 `export_molden=true` 绑定 CREST 前的 `xtbopt.xyz`。
 

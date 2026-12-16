@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections import defaultdict
 from math import isfinite, sqrt
 from random import Random
@@ -154,33 +156,34 @@ def compare_frame(row):
         result["groups"][key]["active"] = _group_metrics(
             active_ml[indices], active_dft[indices], normal, threshold
         )
+    error_limit = row.get("force_error_limit_ev_per_angstrom")
+    if error_limit is not None:
+        if type(error_limit) not in (float, int) or not isfinite(error_limit) or error_limit < 0:
+            raise ValueError("invalid_force_error_limit")
+        result["force_outliers"] = dict(
+            limit_ev_per_angstrom=error_limit,
+            dft_indices=np.flatnonzero(np.linalg.norm(mapped - b, axis=1) > error_limit).tolist(),
+        )
+    rigid_groups = row.get("rigid_groups", {})
+    if rigid_groups:
+        participating = []
+        for name, ids in rigid_groups.items():
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError("invalid_rigid_group")
+            participating.extend(_indices(ids, n).tolist())
+        if not ads or len(participating) != len(set(participating)) or set(participating) != set(ads):
+            raise ValueError("rigid_groups_must_partition_adsorbate")
     if ads:
         from ase import Atoms
 
-        from chem_compute_ml.adsorption import force_metrics
-
         atoms = Atoms(dg["species"], positions=dg["positions_angstrom"], cell=cell, pbc=pbc)
-        policy = dict(adsorbate_indices=ads, normal=normal)
-        if row.get("surface_indices"):
-            policy["surface_indices"] = row["surface_indices"]
-        result["rigid"] = {}
-        for basis, x, y in (("raw", mapped, b), ("active", active_ml, active_dft)):
-            lhs, rhs = [force_metrics(atoms, policy, f)["raw"] for f in (x, y)]
-            result["rigid"][basis] = dict(
-                ml=dict(normal_ev_per_angstrom=lhs["normal"], lateral_ev_per_angstrom=lhs["parallel"],
-                        torque_ev=lhs["torque_eV"], internal_max_ev_per_angstrom=lhs["internal_max"]),
-                dft=dict(normal_ev_per_angstrom=rhs["normal"], lateral_ev_per_angstrom=rhs["parallel"],
-                         torque_ev=rhs["torque_eV"], internal_max_ev_per_angstrom=rhs["internal_max"]),
-                torque_error_ev=float(
-                    np.linalg.norm(np.subtract(lhs["torque_eV"], rhs["torque_eV"]))
-                ),
-                lateral_error_ev_A=float(
-                    np.linalg.norm(np.subtract(lhs["parallel"], rhs["parallel"]))
-                ),
-                internal_max_error_ev_A=float(
-                    np.linalg.norm(np.subtract(lhs["internal"], rhs["internal"]), axis=1).max()
-                ),
-            )
+        forces = dict(raw=(mapped, b), active=(active_ml, active_dft))
+        result["rigid"] = _rigid_comparison(atoms, ads, normal, forces, row.get("surface_indices"))
+        if rigid_groups:
+            result["rigid_groups"] = {
+                name: _rigid_comparison(atoms, ids, normal, forces, row.get("surface_indices"))
+                for name, ids in rigid_groups.items()
+            }
         part = result["groups"]["adsorbate"]
         signs = [v["net_normal_sign_correct"] for v in (part, part["active"])]
         result["height_review"] = (
@@ -189,6 +192,33 @@ def compare_frame(row):
             else "near_zero_or_constrained"
             if None in signs
             else "scan_required"
+        )
+    return result
+
+
+def _rigid_comparison(atoms, indices, normal, forces, surface):
+    from chem_compute_ml.adsorption import force_metrics
+
+    policy = dict(adsorbate_indices=indices, normal=normal)
+    if surface:
+        policy["surface_indices"] = surface
+
+    def summary(values):
+        return dict(
+            normal_ev_per_angstrom=values["normal"], lateral_ev_per_angstrom=values["parallel"],
+            torque_ev=values["torque_eV"], internal_max_ev_per_angstrom=values["internal_max"],
+        )
+
+    result = {}
+    for basis, vectors in forces.items():
+        lhs, rhs = [force_metrics(atoms, policy, vector)["raw"] for vector in vectors]
+        result[basis] = dict(
+            ml=summary(lhs), dft=summary(rhs),
+            torque_error_ev=float(np.linalg.norm(np.subtract(lhs["torque_eV"], rhs["torque_eV"]))),
+            lateral_error_ev_A=float(np.linalg.norm(np.subtract(lhs["parallel"], rhs["parallel"]))),
+            internal_max_error_ev_A=float(
+                np.linalg.norm(np.subtract(lhs["internal"], rhs["internal"]), axis=1).max()
+            ),
         )
     return result
 
@@ -354,6 +384,14 @@ def screening(data):
     ):
         raise ValueError("invalid_screening_design")
     strata = defaultdict(list)
+    stages = data.get("selection_stages")
+    if stages is not None and (
+        not isinstance(stages, list) or not stages
+        or not all(isinstance(stage, str) and stage.strip() for stage in stages)
+        or len(set(stages)) != len(stages)
+    ):
+        raise ValueError("invalid_screening_stages")
+    zero_probability = []
     for r in rows:
         if (
             type(r["kept"]) is not bool
@@ -364,11 +402,17 @@ def screening(data):
             )
         ):
             raise ValueError("incomparable_screening_rows")
-        strata[(r["kept"], r.get("stratum"))].append(r)
+        stage = r.get("first_rejected_stage")
+        if stages is not None and (stage is not None if r["kept"] else stage not in stages):
+            raise ValueError("invalid_first_rejected_stage")
+        probability = r.get("inclusion_probability")
+        if probability is not None:
+            if type(probability) not in (int, float) or not isfinite(probability) or not 0 <= probability <= 1:
+                raise ValueError("invalid_screening_probability")
+            if probability == 0:
+                zero_probability.append(r["candidate_id"])
+        strata[(r["kept"], r.get("stratum"), stage if stages is not None else None)].append(r)
     valid = [r for r in rows if r.get("valid") is True]
-    import hashlib
-    import json
-
     design = {
         k: data.get(k)
         for k in (
@@ -392,6 +436,11 @@ def screening(data):
         ],
         key=lambda r: str(r["candidate_id"]),
     )
+    if stages is not None:
+        design["selection_stages"] = stages
+        stage_by_id = {r["candidate_id"]: r.get("first_rejected_stage") for r in rows}
+        for row in design["pool"]:
+            row["first_rejected_stage"] = stage_by_id[row["candidate_id"]]
     binding = hashlib.sha256(
         json.dumps(design, sort_keys=True, allow_nan=False).encode()
     ).hexdigest()
@@ -431,8 +480,29 @@ def screening(data):
         "generalization_verified": False,
         "unvalidated_ids": [r["candidate_id"] for r in rows if type(r.get("valid")) is not bool],
     }
+    page = data.get("detail_page")
+    if page is not None:
+        ordered = sorted(rows, key=lambda row: str(row["candidate_id"]))
+        digest = hashlib.sha256(json.dumps(
+            [binding, ordered], sort_keys=True, allow_nan=False
+        ).encode()).hexdigest()
+        offset, limit = page.get("offset", 0), page["limit"]
+        if type(offset) is not int or offset < 0 or type(limit) is not int or not 0 <= limit <= 250:
+            raise ValueError("invalid_screen_detail_page")
+        if page.get("expected_sha256", digest) != digest:
+            raise ValueError("screen_detail_population_changed")
+        result["detail_page"] = dict(
+            sha256=digest, offset=offset, limit=limit, total=len(rows),
+            next_offset=offset + limit if limit and offset + limit < len(rows) else None,
+            candidates=ordered[offset:offset + limit],
+        )
     if bounds := _partial_recall_bounds(rows, k, tol):
         result["top_k_recall_bounds"] = bounds
+    if stages is not None:
+        result["stage_counts"] = {stage: 0 for stage in stages}
+        for row in rows:
+            if not row["kept"]:
+                result["stage_counts"][row["first_rejected_stage"]] += 1
     unknown_kept = sum(r["kept"] and type(r.get("valid")) is not bool for r in rows)
     unknown_rejected = len(rows) - result["validated"] - unknown_kept
     known_kept = sum(r["kept"] for r in valid)
@@ -453,6 +523,11 @@ def screening(data):
         result["limitations"].append("no_valid_reference")
     elif len(valid) < k or any(r.get("dft_ev") is None for r in valid):
         result["limitations"].append("insufficient_dft_top_k_references")
+    if zero_probability:
+        result["zero_probability_ids"] = zero_probability
+        if not complete:
+            result["limitations"].append("zero_inclusion_probability")
+            return _screen_view(result, page)
     if "draw" in data:
         plan = data["draw"]
         size = plan["rejected_per_stratum"]
@@ -466,9 +541,17 @@ def screening(data):
         rng = Random(plan["seed"])
         result["draw"] = []
         missing_planned = []
-        for (kept, stratum), group in sorted(strata.items(), key=lambda item: repr(item[0])):
+        page_rows = {
+            r["candidate_id"]: dict(r) for r in result.get("detail_page", {}).get("candidates", [])
+        }
+        for (kept, stratum, stage), group in sorted(strata.items(), key=lambda item: repr(item[0])):
             if kept:
                 missing_planned.extend(r["candidate_id"] for r in group if type(r.get("valid")) is not bool)
+                for row in group:
+                    if row["candidate_id"] in page_rows:
+                        page_rows[row["candidate_id"]].update(
+                            planned_for_validation=True, design_inclusion_probability=1.0
+                        )
                 continue
             n = min(size, len(group))
             sample = rng.sample(sorted(group, key=lambda r: repr(r["candidate_id"])), n)
@@ -478,6 +561,7 @@ def screening(data):
                     candidate_id=r["candidate_id"],
                     stratum=stratum,
                     inclusion_probability=probability,
+                    **({"first_rejected_stage": stage} if stages is not None else {}),
                 )
                 for r in sample
             )
@@ -485,14 +569,25 @@ def screening(data):
             for r in sample:
                 if r.get("inclusion_probability", probability) != probability:
                     raise ValueError("draw_probability_mismatch")
-            strata[kept, stratum] = [
-                dict(r, inclusion_probability=probability) if r in sample else dict(r, valid=None)
+            selected_ids = {r["candidate_id"] for r in sample}
+            for row in group:
+                key = row["candidate_id"]
+                if key in page_rows:
+                    page_rows[key].update(
+                        planned_for_validation=key in selected_ids,
+                        design_inclusion_probability=probability,
+                    )
+            strata[kept, stratum, stage] = [
+                dict(r, inclusion_probability=probability)
+                if r["candidate_id"] in selected_ids else dict(r, valid=None)
                 for r in group
             ]
+        if page is not None:
+            result["detail_page"]["candidates"] = list(page_rows.values())
         result["missing_planned_validation_ids"] = sorted(missing_planned)
         if not complete and missing_planned:
             result["limitations"].append("missing_planned_validation")
-            return result
+            return _screen_view(result, page)
     if complete and valid:
         result.update(
             status="census", false_elimination_rate=sum(not r["kept"] for r in valid) / len(valid)
@@ -513,7 +608,7 @@ def screening(data):
     elif not complete and data.get("sampling") == "stratified_srswor":
         totals = []
         result["strata"] = []
-        for (kept, stratum), group in strata.items():
+        for (kept, stratum, stage), group in strata.items():
             sample = [r for r in group if type(r.get("valid")) is bool]
             n, N = len(sample), len(group)
             if n == 0 or (
@@ -529,13 +624,14 @@ def screening(data):
                 )
             ):
                 result["limitations"].append("insufficient_stratum_or_invalid_probability")
-                return result
+                return _screen_view(result, page)
             outcomes = [int(r["valid"]) for r in sample]
             se = sqrt((1 - n / N) * variance(outcomes) / n) if n < N else 0.0
             result["strata"].append(
                 dict(
                     kept=kept,
                     stratum=stratum,
+                    **({"first_rejected_stage": stage} if stages is not None else {}),
                     population=N,
                     sampled=n,
                     weight=N / n,
@@ -563,6 +659,19 @@ def screening(data):
                 standard_error=sqrt(var) if var > 0 else None,
                 uncertainty_method="linearization; zero estimated variance unresolved",
             )
+        else:
+            result["limitations"].append("no_observed_valid_denominator")
+    return _screen_view(result, page)
+
+
+def _screen_view(result, page):
+    if page is not None:
+        for field in (
+            "unvalidated_ids", "target_ids", "missed_ids", "zero_probability_ids",
+            "missing_planned_validation_ids", "draw",
+        ):
+            if field in result:
+                result[field.removesuffix("_ids") + "_count"] = len(result.pop(field))
     return result
 
 

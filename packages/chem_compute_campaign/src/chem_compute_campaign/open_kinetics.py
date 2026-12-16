@@ -107,6 +107,50 @@ def resolved_open_network(prediction):
     )
 
 
+def net_product_selectivity(production, products, resolution):
+    """Use the sum of the listed molar net production rates as the denominator."""
+    rates = {name: production[name] for name in products}
+    total = math.fsum(rates.values())
+    floor = math.fsum(resolution[name] for name in products)
+    if any(rate < 0 for rate in rates.values()):
+        status = "negative_net_product"
+    elif total <= floor:
+        status = "unresolved_denominator"
+    else:
+        status = "resolved"
+    return {
+        "status": status,
+        "denominator_per_site_s": total,
+        "values": {name: rate / total for name, rate in rates.items()}
+        if status == "resolved"
+        else None,
+    }
+
+
+def window_production(prediction, start):
+    end = prediction["time_s"]
+    amounts = prediction["yield_per_site"]
+    if not 0 <= start < end:
+        raise ValueError("invalid_production_window")
+    initial = dict.fromkeys(amounts, 0.0)
+    if start:
+        rows = [row["yield_per_site"] for row in prediction["history"] if row["time_s"] == start]
+        if len(rows) != 1:
+            raise ValueError("spatial_bridge_requires_MKM_sample_at_window_start")
+        initial = rows[0]
+    span = end - start
+    production = {name: (value - initial[name]) / span for name, value in amounts.items()}
+    # A late window can subtract nearly equal large cumulative amounts.
+    resolution = {
+        name: max(
+            prediction["flux_resolution_per_site_s"][name],
+            (math.ulp(value) + math.ulp(initial[name])) / span,
+        )
+        for name, value in amounts.items()
+    }
+    return production, resolution
+
+
 def _compile(net):
     names = list(net.species)
     active = list(net.initial)
@@ -399,14 +443,11 @@ def _profile_transient(data):
         for (label, key), concentration in zip(cfg.markers.items(), mean, strict=True):
             request["species"][key]["activity"] = cfg.activity(label, float(concentration))
         out = open_transient(request)
-        rates = {k: out["reservoir_production_per_site_s"][k] for k in cfg.products}
-        total = sum(rates.values())
-        out["selectivity"] = (
-            {k: v / total for k, v in rates.items()}
-            if total > sum(out["flux_resolution_per_site_s"][k] for k in cfg.products)
-            and min(rates.values()) >= 0
-            else None
+        selection = net_product_selectivity(
+            out["reservoir_production_per_site_s"], cfg.products, out["flux_resolution_per_site_s"]
         )
+        out["selectivity"] = selection["values"]
+        out["selectivity_evidence"] = selection
         return out
 
     mean = blocks.mean(axis=0)

@@ -6,7 +6,12 @@ import numpy as np
 
 from .kinetics_inference import bind_inference_document
 from .kinetics_inference_forward import prepare
-from .open_kinetics import open_transient, resolved_open_network
+from .open_kinetics import (
+    net_product_selectivity,
+    open_transient,
+    resolved_open_network,
+    window_production,
+)
 
 
 def bind_condition_networks(item, predictions):
@@ -51,9 +56,19 @@ def carry_fit_condition_evidence(prediction, source):
     for row in prediction["rates"]:
         if row["ts"] in barriers:
             row["fit_reference_neb_evidence"] = barriers[row["ts"]]
+    products = source.get("local_activity", {}).get("products")
+    if products:
+        selection = net_product_selectivity(
+            prediction["reservoir_production_per_site_s"],
+            products,
+            prediction["flux_resolution_per_site_s"],
+        )
+        prediction["selectivity"] = selection["values"]
+        prediction["selectivity_evidence"] = selection
+        prediction["selectivity_basis"] = "molar_net_production_of_listed_products"
 
 
-def bind_fit(child, parent_item, fit):
+def bind_fit(child, parent_item, fit, *, products=()):
     binding = child["fit_from_task"]
     keys = {"task_id", "condition_id", "max_validation_weighted_rmse"}
     if not keys <= binding.keys() or binding.keys() - keys - {"propagate_bootstrap"}:
@@ -102,7 +117,7 @@ def bind_fit(child, parent_item, fit):
     )
     if propagate:
         evidence["forward_uncertainty"] = _propagate(
-            prepared, spec.parameters, handoff, uncertainty
+            prepared, spec.parameters, handoff, uncertainty, products
         )
     return network, evidence
 
@@ -140,7 +155,7 @@ def _fitted_network(prepared, parameters, values, handoff):
     return network
 
 
-def _propagate(prepared, parameters, handoff, uncertainty):
+def _propagate(prepared, parameters, handoff, uncertainty, products):
     if uncertainty.get("status") != "estimated":
         return {"status": "insufficient_fit_samples", "fit_status": uncertainty.get("status")}
     rows = [
@@ -152,10 +167,29 @@ def _propagate(prepared, parameters, handoff, uncertainty):
         raise ValueError("fit_replay_requires_10_to_256_usable_bootstrap_samples")
     tail = (1 - uncertainty["level"]) / 2
     outputs = []
+    unusable = {}
     for row in rows:
         values = dict(zip((p.id for p in parameters), row, strict=True))
         network = _fitted_network(prepared, parameters, values, handoff)
-        outputs.append(open_transient(dict(network, sample_times_s=[])))
+        if not products:
+            network["sample_times_s"] = []
+        try:
+            outputs.append(open_transient(network))
+        except ValueError as exc:
+            reason = str(exc)
+            if reason not in {"negative_free_energy_barrier", "rate_out_of_range"}:
+                raise
+            unusable[reason] = unusable.get(reason, 0) + 1
+    scope = "conditional_on_fit_bootstrap_at_fixed_condition"
+    if unusable:
+        return dict(
+            status="unusable_fit_samples",
+            samples=len(rows),
+            level=uncertainty["level"],
+            scope=scope,
+            unusable_samples=unusable,
+            intervals=None,
+        )
     fields = ("coverage", "reservoir_production_per_site_s", "yield_per_site")
     intervals = {
         field: {
@@ -164,10 +198,61 @@ def _propagate(prepared, parameters, handoff, uncertainty):
         }
         for field in fields
     }
-    return dict(
+    result = dict(
         status="estimated",
         samples=len(rows),
         level=uncertainty["level"],
-        scope="conditional_on_fit_bootstrap_at_fixed_condition",
+        scope=scope,
         intervals=intervals,
+    )
+    if products:
+        result["selectivity"] = _selectivity_intervals(
+            [
+                (row["reservoir_production_per_site_s"], row["flux_resolution_per_site_s"])
+                for row in outputs
+            ],
+            products,
+            tail,
+        )
+        end = outputs[0]["time_s"]
+        starts = sorted({0.0, *(row["time_s"] for row in outputs[0]["history"])} - {end})
+        result["production_windows"] = []
+        for start in starts:
+            windows = [window_production(row, start) for row in outputs]
+            result["production_windows"].append(
+                dict(
+                    window_s=[start, end],
+                    level=uncertainty["level"],
+                    production_per_site_s={
+                        name: np.quantile(
+                            [rates[name] for rates, _ in windows], [tail, 1 - tail]
+                        ).tolist()
+                        for name in products
+                    },
+                    selectivity=_selectivity_intervals(windows, products, tail),
+                )
+            )
+    return result
+
+
+def _selectivity_intervals(samples, products, tail):
+    selections = [
+        net_product_selectivity(rates, products, resolution) for rates, resolution in samples
+    ]
+    unusable = {}
+    for sample in selections:
+        if sample["values"] is None:
+            status = sample["status"]
+            unusable[status] = unusable.get(status, 0) + 1
+    return dict(
+        status="unresolved_samples" if unusable else "estimated",
+        unresolved_samples=unusable,
+        intervals=None
+        if unusable
+        else {
+            name: np.quantile(
+                [sample["values"][name] for sample in selections], [tail, 1 - tail]
+            ).tolist()
+            for name in products
+        },
     )

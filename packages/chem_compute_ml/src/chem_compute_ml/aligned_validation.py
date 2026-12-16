@@ -135,6 +135,11 @@ def plan_branches(plan):
             )
         }
         pid = origin["pair_id"]
+        if "rotation_group" in item:
+            rotation = item["rotation_group"]
+            if not isinstance(rotation, str) or not rotation.strip():
+                raise ValueError("invalid_rotation_group")
+            origin["rotation_group"] = rotation
         if "source_sha256" in item:
             import re
 
@@ -150,7 +155,10 @@ def plan_branches(plan):
         start = digest(dict(geometry=geo, active_mask=mask))
         if item.get("initial_hash", start) != start:
             raise ValueError("origin_hash_mismatch")
-        for field, key in (("geometry", digest(geo)), ("parent", origin["parent_id"])):
+        isolation = [("geometry", digest(geo)), ("parent", origin["parent_id"])]
+        if "rotation_group" in origin:
+            isolation.append(("rotation_group", origin["rotation_group"]))
+        for field, key in isolation:
             test = origin["metal"] in held
             if partitions.setdefault((field, key), test) != test:
                 raise ValueError("parent_or_geometry_leakage")
@@ -328,6 +336,10 @@ def plan_branches(plan):
         history[pid, arm].append(dict(origin, **event))
     pending = []
     costs = {arm: dict(observed_core_hours=0.0, known_attempts=0, missing_attempts=0) for arm in "ABC"}
+    cost_strata = defaultdict(
+        lambda: dict(observed_core_hours=0.0, known_attempts=0, missing_attempts=0,
+                     retries=0, final_states=Counter())
+    )
     for pid in lookup:
         for arm in "ABC":
             events = sorted(history[pid, arm], key=lambda e: e["attempt"])
@@ -344,11 +356,21 @@ def plan_branches(plan):
                     raise ValueError("retry_requires_resolved_failure")
                 attempts.append(event)
                 cost = event.get("dft_core_hours")
+                hardware = event.get("hardware")
+                if hardware is not None and (not isinstance(hardware, str) or not hardware.strip()):
+                    raise ValueError("invalid_pair_attempt_hardware")
+                stratum = cost_strata[lookup[pid]["metal"], arm, hardware]
+                stratum["retries"] += i > 1
+                if i == len(events):
+                    stratum["final_states"][event["state"].upper()] += 1
                 if cost is None:
                     costs[arm]["missing_attempts"] += 1
+                    stratum["missing_attempts"] += 1
                 elif type(cost) in (int, float) and isfinite(cost) and cost >= 0:
                     costs[arm]["known_attempts"] += 1
                     costs[arm]["observed_core_hours"] += cost
+                    stratum["known_attempts"] += 1
+                    stratum["observed_core_hours"] += cost
                 else:
                     raise ValueError("invalid_pair_attempt_cost")
             if not events:
@@ -378,6 +400,10 @@ def plan_branches(plan):
             arm: dict(values, unresolved_pairs=sum(row["arm"] == arm for row in pending))
             for arm, values in costs.items()
         },
+        observed_cost_strata=[
+            dict(metal=metal, arm=arm, hardware=hardware, **values)
+            for (metal, arm, hardware), values in sorted(cost_strata.items(), key=lambda pair: repr(pair[0]))
+        ],
         closed=False,
         status_counts={
             arm: dict(Counter(r["status"] for r in structures if r["arm"] == arm)) for arm in "ABC"
@@ -385,6 +411,26 @@ def plan_branches(plan):
         endpoint_counts=dict(Counter(r["identity"] for r in structures if "identity" in r)),
         generalization_verified=False,
     )
+
+
+def _electronic_checks(ml, dft):
+    unknown = (None, "", "unknown", "uncontrolled")
+    left_charge, right_charge = ml.get("charge"), dft.get("charge")
+    left_spin, right_spin = ml.get("magnetic_state"), dft.get("magnetic_state")
+    charge = (
+        "unverified" if left_charge in unknown or right_charge in unknown
+        else "invalid" if any(type(v) not in (int, float) or not isfinite(v)
+                              for v in (left_charge, right_charge))
+        else "matched" if left_charge == right_charge else "mismatched"
+    )
+    applicability = ml.get("applicability") or {}
+    spin = (
+        "uncontrolled" if "magnetic_state_uncontrolled" in applicability.get("limitations", ())
+        else "unverified" if left_spin in unknown or right_spin in unknown
+        else "matched" if left_spin == right_spin else "mismatched"
+    )
+    return dict(charge=charge, magnetic_state=spin,
+                dft_convergence="reported" if dft.get("converged") is True else "unverified")
 
 
 def _state(ml, dft):
@@ -419,7 +465,7 @@ def _state(ml, dft):
 def align(rows, *, allow_pending_references=False):
     reports = []
     grouped = defaultdict(list)
-    references = {}
+    references = defaultdict(dict)
     failed = set()
     seen = set()
     fingerprints = {}
@@ -494,6 +540,7 @@ def align(rows, *, allow_pending_references=False):
             report["input_sha256"] = digest(row)
             metrics = compare_frame(row)
             report["geometry_checked"] = not row.get("endpoint")
+            report["electronic_checks"] = _electronic_checks(ml, dft)
             try:
                 _state(ml, dft)
             except ValueError as exc:
@@ -528,7 +575,7 @@ def align(rows, *, allow_pending_references=False):
             )
             metadata = {k: row[k] for k in ("parent_id", "metal", "adsorbate", "facet") if k in row}
             ref = {**dft, **common, **metadata}
-            if references.setdefault((name, key), ref) != ref:
+            if references[name].setdefault(key, ref) != ref:
                 raise ValueError("inconsistent_reference_across_weights")
             grouped[name].append(
                 dict(
@@ -548,7 +595,7 @@ def align(rows, *, allow_pending_references=False):
     accepted = []
     refs = []
     for name, items in grouped.items():
-        pool = [v for (group, _), v in references.items() if group == name]
+        pool = list(references[name].values())
         if len({(v["charge"], digest(v["magnetic_state"]), v["settings_hash"]) for v in pool}) > 1:
             failed.add(name)
         if name not in failed:
@@ -815,7 +862,7 @@ def summarize(aligned, rows, compact):
     )
     if compact:
         aligned["frames"] = [
-            {k: v for k, v in r.items() if k not in ("groups", "atom_map", "rigid")}
+            {k: v for k, v in r.items() if k not in ("groups", "atom_map", "rigid", "rigid_groups")}
             for r in reports
         ]
 
@@ -843,6 +890,8 @@ def _paired_branch(index, row, arm, settings):
                       "acceptance_rule", "environment")
     ):
         raise ValueError("paired_abc_origin_mismatch")
+    if row.get("rotation_group") != origin.get("rotation_group"):
+        raise ValueError("paired_abc_rotation_mismatch")
     ml = row["ml"]
     signature = digest(dict(geometry=ml["geometry"], active_mask=ml["active_mask"]))
     matches = structures.get((row["pair_id"], arm, signature, ml["weight_ref"]), [])
@@ -958,6 +1007,8 @@ def paired_export(args, comparisons, aligned, abc=None):
                             if branch_index is not None and plan.get("sampling") == "stratified_srswor"
                             else None
                         ),
+                        **({"first_rejected_stage": r.get("first_rejected_stage")}
+                           if "selection_stages" in plan else {}),
                         source_sha256=digest([
                             r["initial_hash"], r.get("source_sha256"), r["ml"]["geometry"],
                             r["ml"]["active_mask"], r["ml"].get("weights_sha256"),
@@ -979,7 +1030,7 @@ def paired_export(args, comparisons, aligned, abc=None):
                     model_version=model,
                     dft_settings_hash=settings,
                 **energy_options,
-                    **{k: plan[k] for k in ("sampling", "draw") if k in plan},
+                    **{k: plan[k] for k in ("sampling", "draw", "selection_stages") if k in plan},
             )
             if arm in expected.get(group, {}):
                 design["expected_design_sha256"] = expected[group][arm]
@@ -1034,12 +1085,19 @@ def paired_export(args, comparisons, aligned, abc=None):
                 ) or not re.fullmatch("[0-9a-f]{64}", origin["initial_hash"]):
                     raise ValueError("invalid_pair_identity")
                 origin["dft_settings_hash"] = settings
+                if "rotation_group" in row:
+                    rotation = row["rotation_group"]
+                    if not isinstance(rotation, str) or not rotation.strip():
+                        raise ValueError("invalid_rotation_group")
+                    origin["rotation_group"] = rotation
                 pid = origin["pair_id"]
                 if paired_ids.setdefault((group, row["candidate_id"]), pid) != pid:
                     raise ValueError("conflicting_pair_id")
                 if origins.setdefault(pid, origin) != origin:
                     raise ValueError("unmatched_pair")
-                for field in ("parent_id", "initial_hash"):
+                for field in ("parent_id", "initial_hash", "rotation_group"):
+                    if field not in origin:
+                        continue
                     test = origin["metal"] in held
                     if splits.setdefault((field, origin[field]), test) != test:
                         raise ValueError("pair_holdout_leakage")

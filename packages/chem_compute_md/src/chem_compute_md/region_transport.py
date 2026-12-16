@@ -18,32 +18,48 @@ def _region(mask, t, disp, normal, params, lags, tick, entry_block=None):
     alive = mask
     msd = []
     counts = []
+    origin_counts = []
+    reentries = []
+    cohort_msd = []
+
+    def observe(start, stop, survived):
+        row, col = np.where(mask[start])
+        retained = survived[row, col]
+        counts.append(int(retained.sum()))
+        origin_counts.append(len(row))
+        reentries.append(int((mask[stop[row], col] & ~retained).sum()))
+        delta = disp[stop[row], col] - disp[start[row], col]
+        squared = (np.cross(delta, normal[start[row]]) ** 2).sum(axis=1)
+        msd.append(float(squared[retained].mean()) if retained.any() else None)
+        cohort_msd.append(float(squared.mean()) if len(squared) else None)
+
     if tick is not None:
         from chem_compute_md.hbond_dynamics import observed_pairs
 
         for start, stop, survived in observed_pairs(mask, t, tick, len(lags) - 1):
-            row, col = np.where(survived)
-            counts.append(len(row))
-            delta = disp[stop[row], col] - disp[start[row], col]
-            msd.append(
-                float((np.cross(delta, normal[start[row]]) ** 2).sum(axis=1).mean())
-                if len(row)
-                else None
-            )
+            observe(start, stop, survived)
     for lag in range(len(lags) if tick is None else 0):
         if lag:
             alive = alive[:-1] & mask[lag:]
-        row, col = np.where(alive)
-        counts.append(len(row))
-        delta = disp[row + lag, col] - disp[row, col]
-        msd.append(
-            float((np.cross(delta, normal[row]) ** 2).sum(axis=1).mean()) if len(row) else None
-        )
-    if tick is not None:
-        points = [(lag, v) for lag, v in zip(lags, msd, strict=True) if v is not None]
+        start = np.arange(len(alive))
+        observe(start, start + lag, alive)
+
+    def estimate(values):
+        if tick is None and None in values:
+            return {"reason": "no_continuous_origins"}
+        points = [(lag, v) for lag, v in zip(lags, values, strict=True) if v is not None]
         fit = fit_msd([p[0] for p in points], [p[1] for p in points], params)
-    else:
-        fit = fit_msd(lags, msd, params) if None not in msd else {"reason": "no_continuous_origins"}
+        return fit
+
+    fit = estimate(msd)
+    cohort_fit = estimate(cohort_msd)
+    survivor_diffusion = fit.get("candidate_diffusion_cm2_s")
+    cohort_diffusion = cohort_fit.get("candidate_diffusion_cm2_s")
+    paired_difference = (
+        survivor_diffusion - cohort_diffusion
+        if survivor_diffusion is not None and cohort_diffusion is not None
+        else None
+    )
     return dict(
         events=len(ids),
         complete_events=len(durations),
@@ -62,8 +78,16 @@ def _region(mask, t, disp, normal, params, lags, tick, entry_block=None):
             else {}
         ),
         surviving_origins=counts,
+        initially_occupied_origins=origin_counts,
+        reentered_origins=reentries,
+        retained_origin_fraction=[
+            k / n if n else None for k, n in zip(counts, origin_counts, strict=True)
+        ],
         lateral_msd_nm2=msd,
-        candidate_diffusion_cm2_s=fit.get("candidate_diffusion_cm2_s"),
+        initial_cohort_lateral_msd_nm2=cohort_msd,
+        candidate_diffusion_cm2_s=survivor_diffusion,
+        initial_cohort_diffusion_cm2_s=cohort_diffusion,
+        survivor_minus_cohort_cm2_s=paired_difference,
         status=fit.get("reason") or fit.get("status"),
         log_log_exponent=fit.get("log_log_exponent"),
     )
@@ -117,10 +141,22 @@ def transport(z, edges, t, disp, normal, selections, window, block, tick=None):
 
 
 def aggregate(parts):
-    return {
+    result = {
         key: _summary([row[key] for row in parts])
-        for key in ("candidate_diffusion_cm2_s", "mean_complete_residence_ps")
+        for key in (
+            "candidate_diffusion_cm2_s",
+            "mean_complete_residence_ps",
+            "survivor_minus_cohort_cm2_s",
+        )
     }
+    paired = result["survivor_minus_cohort_cm2_s"]
+    paired["ci95_cm2_s"] = None
+    if paired["sem"] is not None:
+        from scipy.stats import t
+
+        radius = paired["sem"] * t.ppf(0.975, paired["contributing_replicas"] - 1)
+        paired["ci95_cm2_s"] = [float(paired["mean"] - radius), float(paired["mean"] + radius)]
+    return result
 
 
 def ensemble(runs):

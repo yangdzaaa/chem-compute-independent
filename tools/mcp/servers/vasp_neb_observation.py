@@ -713,7 +713,7 @@ def _direction(request, result, corrections):
     from ase.geometry import find_mic
     from ase.io.vasp import read_vasp
     from chem_compute_vasp.force_metrics import poscar_mask_text
-    from chem_compute_vasp.neb_image_review import assert_periodic_atom_mapping
+    from chem_compute_vasp.neb_image_review import assert_periodic_atom_mapping, read_imaginary_mode
 
     spec = corrections["direction"]
     geometries = []
@@ -737,18 +737,9 @@ def _direction(request, result, corrections):
     peak = [im.image_id for im in request.observation.images].index(result["transition_image_id"])
     ts = geometries[peak]
     path = Path(corrections["transition_outcar"])
-    raw = path.read_bytes()
-    if hashlib.sha256(raw).hexdigest() != result["harmonic_barriers"]["states"]["transition"]["outcar_sha256"]:
-        raise ValueError("frequency_file_changed")
-    stream = iter(raw.decode(errors="replace").splitlines())
-    for line in stream:
-        if re.search(r"\bf/i\s*=", line):
-            if next(stream).split()[-3:] != ["dx", "dy", "dz"]:
-                raise ValueError("mode_header_missing")
-            values = np.array([next(stream).split() for _ in ts], dtype=float)
-            break
-    else:
-        raise ValueError("mode_missing")
+    values = read_imaginary_mode(
+        path, len(ts), expected_sha256=result["harmonic_barriers"]["states"]["transition"]["outcar_sha256"],
+    )
     if (values.shape != (len(ts),6) or not np.isfinite(values).all()
             or max(find_mic(values[:,:3]-ts.positions, ts.cell)[1]) > 1e-4):
         raise ValueError("mode_position_mismatch")
@@ -1041,6 +1032,9 @@ def _compare_endpoints(request: VaspNebBarrierQualificationRequest, result: Json
         for field in ("conditions", "fixed_settings", "clean_reference", "reference_states"):
             if not initial[field] or initial[field] != final[field]:
                 blockers.append("endpoint_mismatch:" + field)
+        energy_convention = initial.get("energy_convention")
+        if energy_convention != final.get("energy_convention"):
+            blockers.append("endpoint_mismatch:energy_convention")
         for name, endpoint, index in (("initial", initial, 0), ("final", final, -1)):
             if direction_check and direction_check.get("downhill_relaxations_verified"):
                 side = "reverse" if index == 0 else "forward"
@@ -1057,7 +1051,11 @@ def _compare_endpoints(request: VaspNebBarrierQualificationRequest, result: Json
                 blockers.append("endpoint_frequency_geometry_mismatch:" + name)
             if endpoint["conditions"]["temperature_k"] != harmonic["temperature_k"]:
                 blockers.append("endpoint_temperature_mismatch:" + name)
-            if not math.isclose(endpoint["energy_ev"], result["absolute_energies_ev"][index], abs_tol=tolerance, rel_tol=0):
+            reference = endpoint.get("neb_reference", endpoint)
+            if reference.get("energy_convention") not in {None, "toten"}:
+                blockers.append("endpoint_energy_convention_mismatch:" + name)
+            elif not math.isclose(reference["energy_ev"], result["absolute_energies_ev"][index],
+                                  abs_tol=tolerance, rel_tol=0):
                 blockers.append("endpoint_energy_mismatch:" + name)
         delta = final["adsorption_free_energy_ev_per_cell"] - initial["adsorption_free_energy_ev_per_cell"]
         residual = harmonic["reaction_harmonic_free_energy_ev"] - delta

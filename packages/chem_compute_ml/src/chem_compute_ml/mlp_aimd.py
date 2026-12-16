@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+from collections import Counter, defaultdict
 from decimal import Decimal
 from typing import Annotated, Literal
 
@@ -63,6 +64,7 @@ class RelabelBudget(MlpInput):
     cost_per_label: Annotated[FiniteFloat, Field(gt=0, le=1e12)]
     cost_unit: Name
     minimum_spacing_fs: Annotated[FiniteFloat, Field(ge=0)] = 0
+    max_scored_candidates: Annotated[int, Field(strict=True, ge=1, le=64)] = 32
 
 
 def _geometry(raw):
@@ -187,6 +189,8 @@ def import_aimd_labels(
                 "source_version": AIMD_SCHEMA,
                 "energy_reference": energy_reference,
                 "energy_kind": energy_kind,
+                "upstream_energy_kind": label["energy_kind"],
+                "upstream_source_to_label_atom_index": label["source_to_label_atom_index"],
                 "electronic_converged": True,
                 "electronic_state": binding.electronic_state,
                 "origin_trajectory_ref": source["task_ref"],
@@ -223,6 +227,8 @@ def import_aimd_labels(
             if (
                 prior_source["method_ref"] != report["method_ref"]
                 or prior_source["energy_kind"] != energy_kind
+                or prior_source.get("upstream_energy_kind", report["energy_kind"])
+                != report["energy_kind"]
                 or prior_source["energy_reference"] != energy_reference
             ):
                 raise MlpError("aimd_previous_label_reference_mismatch")
@@ -248,7 +254,12 @@ def import_aimd_labels(
 
 
 def plan_relabel_candidates(
-    segments, budget, prior_manifests=(), known_frames=(), protected_models=()
+    segments,
+    budget,
+    prior_manifests=(),
+    known_frames=(),
+    protected_models=(),
+    comparison_models=(),
 ):
     """Use chronological spacing and the exact simulation geometry for AIMD label binding."""
     candidates = {}
@@ -270,7 +281,7 @@ def plan_relabel_candidates(
             candidates[key] = row
     cost = Decimal(str(budget.cost_per_label))
     limit = min(budget.max_candidates, int(Decimal(str(budget.budget)) // cost))
-    frames, seen, previous = [], set(), {}
+    frames, eligible, seen, previous = [], [], set(), {}
     protected_groups = {group for model in protected_models for group in model.held_out_groups}
     protected_geometries = {
         key for model in protected_models for key in model.held_out_geometry_sha256
@@ -297,7 +308,7 @@ def plan_relabel_candidates(
     for (run, _), (segment, candidate) in sorted(
         candidates.items(), key=lambda item: (item[0][1], item[0][0])
     ):
-        if len(frames) == limit:
+        if not comparison_models and len(frames) == limit:
             break
         state = segment["electronic_state"]
         if state is None:
@@ -324,7 +335,10 @@ def plan_relabel_candidates(
         ):
             excluded_previous += 1
             continue
-        if candidate["time_fs"] - previous.get(run, -float("inf")) < budget.minimum_spacing_fs:
+        if (
+            not comparison_models
+            and candidate["time_fs"] - previous.get(run, -float("inf")) < budget.minimum_spacing_fs
+        ):
             continue
         source = {
             "task_ref": run,
@@ -334,30 +348,40 @@ def plan_relabel_candidates(
             "step": candidate["step"],
         }
         frame_id = _aimd_digest({"geometry": geometry, "source": source})
-        frames.append(
-            {
-                "frame_id": frame_id,
-                "geometry": geometry,
-                "source": source,
-                "geometry_sha256": _aimd_digest(geometry),
-                "atom_index_base": 0,
-                "step": candidate["step"],
-                "time_fs": candidate["time_fs"],
-                "parent_id": candidate["parent_id"],
-                "trajectory_id": candidate["trajectory_id"],
-                "electronic_state": state,
-                "filename": f"{frame_id}.extxyz",
-                "import_status": "needs_dft_label",
-            }
-        )
+        proposal = {
+            "frame_id": frame_id,
+            "geometry": geometry,
+            "source": source,
+            "geometry_sha256": _aimd_digest(geometry),
+            "atom_index_base": 0,
+            "step": candidate["step"],
+            "time_fs": candidate["time_fs"],
+            "parent_id": candidate["parent_id"],
+            "trajectory_id": candidate["trajectory_id"],
+            "electronic_state": state,
+            "filename": f"{frame_id}.extxyz",
+            "import_status": "needs_dft_label",
+        }
+        if comparison_models:
+            eligible.append(proposal)
+        else:
+            frames.append(proposal)
         seen.add(dedup_key)
         previous[run] = candidate["time_fs"]
+    comparison = None
+    if comparison_models:
+        frames, comparison = _select_by_disagreement(eligible, comparison_models, budget, limit)
     return {
         "status": "ok" if frames else "empty",
         "schema_version": AIMD_SCHEMA,
         "frames": frames,
         "file_sha256": {},
-        "selection_basis": "geometry_deduplication_and_chronological_spacing",
+        "selection_basis": (
+            "force_disagreement_and_trajectory_coverage"
+            if comparison_models
+            else "geometry_deduplication_and_chronological_spacing"
+        ),
+        **({"comparison": comparison} if comparison is not None else {}),
         "pool_count": len(candidates),
         "excluded_duplicate_or_previously_planned": excluded_previous,
         "excluded_protected_holdout": excluded_holdout,
@@ -365,6 +389,80 @@ def plan_relabel_candidates(
         "cost_unit": budget.cost_unit,
         "budget": budget.budget,
     }
+
+
+def _coverage_order(rows):
+    """Take one candidate per trajectory before taking a second from any trajectory."""
+    groups = Counter()
+    ranked = []
+    for row in rows:
+        trajectory = row["trajectory_id"]
+        ranked.append((groups[trajectory], row))
+        groups[trajectory] += 1
+    return [row for _, row in sorted(ranked, key=lambda item: item[0])]
+
+
+def _select_by_disagreement(eligible, models, budget, limit):
+    import numpy as np
+
+    from chem_compute_ml.mlp_fitting import score_mlp_frames
+
+    shas = [sha for _, sha in models]
+    states = [model.get("electronic_state") for model, _ in models]
+    if len(set(shas)) != len(shas) or any(state != states[0] for state in states):
+        raise MlpError("relabel_comparison_models_must_be_distinct_and_match_state")
+    if not states[0] or any(row["electronic_state"] != states[0] for row in eligible):
+        raise MlpError("relabel_comparison_state_mismatch")
+    pool = _coverage_order(eligible)[: budget.max_scored_candidates] if limit else []
+    diagnostics = {
+        "model_sha256": shas,
+        "eligible": len(eligible),
+        "attempted_candidates": len(pool),
+        "model_loads": 0,
+        "predictions_attempted": 0,
+        "predictions_evaluated": 0,
+        "candidates_with_full_comparison": 0,
+        "failures": {},
+    }
+    if not pool:
+        return [], diagnostics
+    geometries = [_geometry(row["geometry"]) for row in pool]
+    by_model = []
+    for model, sha in models:
+        result = score_mlp_frames(model, sha, geometries)
+        if "records" not in result:
+            raise MlpError(result.get("code", "relabel_model_load_failed"), sha)
+        diagnostics["model_loads"] += result["loads"]
+        by_model.append(result["records"])
+    ranked = []
+    for row, predictions in zip(pool, zip(*by_model, strict=True), strict=True):
+        diagnostics["predictions_attempted"] += len(predictions)
+        errors = Counter(item["code"] for item in predictions if item["status"] != "ok")
+        diagnostics["predictions_evaluated"] += len(predictions) - sum(errors.values())
+        if errors:
+            for code, count in errors.items():
+                diagnostics["failures"][code] = diagnostics["failures"].get(code, 0) + count
+            continue
+        forces = np.asarray([prediction["forces_ev_per_angstrom"] for prediction in predictions])
+        disagreement = float(np.sqrt(np.mean(np.var(forces, axis=0))))
+        ranked.append({**row, "force_disagreement_ev_per_angstrom": disagreement})
+    diagnostics["candidates_with_full_comparison"] = len(ranked)
+    ordered = _coverage_order(
+        sorted(ranked, key=lambda row: -row["force_disagreement_ev_per_angstrom"])
+    )
+    selected = []
+    times = defaultdict(list)
+    for row in ordered:
+        run = row["source"]["task_ref"]
+        time = row["time_fs"]
+        if any(abs(time - old) < budget.minimum_spacing_fs for old in times[run]):
+            continue
+        selected.append(row)
+        times[run].append(time)
+        if len(selected) == limit:
+            break
+    diagnostics["uncertainty_calibration"] = "not_assessed"
+    return selected, diagnostics
 
 
 def relabel_extxyz(frames):

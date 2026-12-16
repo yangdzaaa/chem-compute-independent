@@ -15,7 +15,7 @@ from chem_compute_orca.results import (
     without_credits,
 )
 
-VERSION = "orca.scientific-reader.v10"
+VERSION = "orca.scientific-reader.v11"
 
 
 def _candidate_title(segment):
@@ -47,6 +47,8 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
         if summary_level!="FINAL" and summary_level not in route.upper().split():
             raise ValueError("orca_method_not_confirmed")
         segment = without_credits(segment)
+        if re.search(r"(?im)^[ \t*=-]*RELAXED SURFACE SCAN\s+(?:STEP|POINT)\b", segment):
+            raise ValueError("orca_relaxed_scan_requires_point_qualification")
         stationary = "FINAL ENERGY EVALUATION AT THE STATIONARY POINT"
         converged = "THE OPTIMIZATION HAS CONVERGED"
         done = "OPTIMIZATION RUN DONE"

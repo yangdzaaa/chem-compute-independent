@@ -142,7 +142,7 @@ def compare_methods(samples, sources, errors, rows):
         for el, title in source["potential_titles"].items():
             by_field["potential." + el][key] = title
     for row in rows:
-        if row["spin"] is None:
+        if row["spin"] is None or row.get("projection_error"):
             issues[row["id"]].append("projection_unavailable")
         else:
             count = (

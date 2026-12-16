@@ -492,3 +492,37 @@ def test_suffix_window_replacement_preserves_prefix_across_processes(tmp_path, m
     source.write_text("changed")
     with pytest.raises(ValueError, match="cached source bytes have changed"):
         get_aimd_frame(store, 3, check_source=lambda path: path)
+
+
+def test_velocity_restarts_match_units_and_reject_conflicting_overlap(tmp_path):
+    coord_a, coord_b, vel_a, vel_b = (
+        tmp_path / name for name in ("a.xyz", "b.xyz", "a.vel", "b.vel")
+    )
+    atoms = [("H", [1, 0, 0])]
+    for coord in (coord_a, coord_b):
+        _positions(coord, [(0, 0, -2, atoms), (1, 0.5, -2, atoms)])
+    _positions(vel_a, [(0, 0, -2, [("H", [0.01, 0, 0])]), (1, 0.5, -2, [("H", [0.01, 0, 0])])])
+    velocity_au = 0.01 * (units.AUT / units.fs) / units.Bohr
+    _positions(
+        vel_b,
+        [(0, 0, -2, [("H", [velocity_au * 2, 0, 0])]), (1, 0.5, -2, [("H", [velocity_au, 0, 0])])],
+    )
+    first = _cp2k(coord_a, last=1, velocity_path=str(vel_a), velocity_unit="angstrom/fs")
+    second = _cp2k(
+        coord_b,
+        last=1,
+        velocity_path=str(vel_b),
+        velocity_unit="bohr/atomic_time",
+        step_offset=1,
+        time_offset_fs=0.5,
+    )
+    store = tmp_path / "velocities.db"
+    denied = ingest_aimd_trajectory(store, [first, second])
+    assert denied["frame_count"] == 2 and "velocities differ" in denied["error"]["message"]
+    _positions(
+        vel_b,
+        [(0, 0, -2, [("H", [velocity_au, 0, 0])]), (1, 0.5, -2, [("H", [velocity_au, 0, 0])])],
+    )
+    resumed = ingest_aimd_trajectory(store, [second], start_segment=1)
+    assert resumed["frame_count"] == 3 and resumed["discontinuities"] == 0
+    assert get_aimd_frame(store, 2)["velocities_angstrom_per_fs"][0] == pytest.approx([0.01, 0, 0])

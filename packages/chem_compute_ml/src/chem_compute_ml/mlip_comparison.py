@@ -413,6 +413,39 @@ def _parent_strata(refs, errors, force_errors, predicted_ev, reference_ev):
     )
 
 
+def _paired_parent_errors(refs, model_force_errors):
+    from statistics import mean, stdev
+
+    from scipy.stats import t
+
+    reports = []
+    for left, right in combinations(model_force_errors, 2):
+        first, second = model_force_errors[left], model_force_errors[right]
+        grouped = {}
+        for key in sorted(first.keys() & second.keys()):
+            ref = refs[key]
+            fields = (ref.get("metal"), ref.get("facet"), ref.get("adsorbate") or ref.get("species_label"))
+            parent = ref.get("parent_id")
+            if not all(isinstance(v, str) and v.strip() for v in (*fields, parent)):
+                continue
+            grouped.setdefault(fields, {}).setdefault(parent, []).append(second[key] - first[key])
+        for (metal, facet, species), parents in sorted(grouped.items()):
+            differences = [mean(candidates) for candidates in parents.values()]
+            center = mean(differences)
+            width = (
+                float(t.ppf(0.975, len(differences) - 1)) * stdev(differences) / len(differences)**0.5
+                if len(differences) > 1 else None
+            )
+            reports.append(dict(
+                weights=[left, right], metal=metal, facet=facet, species=species,
+                parents=len(parents), candidates=sum(map(len, parents.values())),
+                mean_difference_ev_per_angstrom=center,
+                parent_mean_t95=[center - width, center + width] if width is not None else None,
+                reason=None if width is not None else "one_parent",
+            ))
+    return reports
+
+
 def _check_reference(comparison, candidates, rows, tolerance):
     import numpy as np
 
@@ -441,6 +474,7 @@ def _check_reference(comparison, candidates, rows, tolerance):
     relative = {k: v - minimum for k, v in energies.items()}
     best = top_k_with_ties(relative, comparison["top_k"], tolerance)
     models = {}
+    force_by_model = {}
     predictions = comparison["model_comparisons"]
     for model, data in predictions.items():
         if data["missing_candidates"]:
@@ -486,6 +520,7 @@ def _check_reference(comparison, candidates, rows, tolerance):
                 force_errors[key] = math.sqrt(float(np.mean(residuals)))
                 covered.append(key)
         kept = set(data["top_k_candidate_ids_including_boundary_ties"])
+        force_by_model[model] = force_errors
         models[model] = dict(
             **_parent_strata(
                 refs, errors, force_errors,
@@ -505,6 +540,7 @@ def _check_reference(comparison, candidates, rows, tolerance):
         energy_kind=kind,
         energy_reference=reference,
         models=models,
+        paired_parent_force_differences=_paired_parent_errors(refs, force_by_model),
         dft_relative_ev=relative,
         dft_top_k=sorted(best),
         independence_verified=False,

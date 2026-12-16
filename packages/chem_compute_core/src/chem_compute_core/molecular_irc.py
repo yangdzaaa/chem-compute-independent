@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 import numpy as np
 from ase import Atoms
 from ase.build import minimize_rotation_and_translation
@@ -40,6 +42,21 @@ def check_spin(record, tolerance):
     ):
         raise ValueError("spin_missing_or_outside_tolerance")
     return dict(expected=target, observed=value, tolerance=tolerance)
+
+
+def check_model(route, model):
+    def has(word):
+        return re.search(r"(?<![\w+-])" + re.escape(word) + r"(?![\w+-])", route, re.I)
+
+    if not all(isinstance(model[k], str) and model[k].strip() for k in ("method", "basis", "environment")):
+        raise ValueError("explicit_electronic_model_required")
+    if not has(model["method"]) or not has(model["basis"]):
+        raise ValueError("method_or_basis_not_confirmed")
+    if model["environment"] == "gas":
+        if re.search(r"scrf|cpcm|smd|cosmo|solvent", route, re.I):
+            raise ValueError("unexpected_solvation")
+    elif not has(model["environment"]):
+        raise ValueError("solvation_keywords_not_confirmed")
 
 
 def stereo_sign(numbers, record, center):
@@ -95,12 +112,20 @@ def _match(params, read, result):
         max_rmsd_angstrom=limit,
     )
     records = result["records"]
+    model = params.get("electronic_model")
+    if model is not None:
+        result["electronic_model"] = model
     for role in ROLES:
         spec = sources[role]
         mapping = spec["atom_map"]
         if any(type(i) is not int for i in mapping) or sorted(mapping) != list(range(n)):
             raise ValueError(role + "_atom_map_not_bijective")
         data = read(spec, role)
+        if model is not None:
+            try:
+                check_model(data["route"], model)
+            except ValueError as exc:
+                raise ValueError(f"{role}_{exc}") from exc
         if data["state"] != state:
             raise ValueError(role + "_state_mismatch")
         data["spin_check"] = check_spin(data, params.get("spin_tolerance"))

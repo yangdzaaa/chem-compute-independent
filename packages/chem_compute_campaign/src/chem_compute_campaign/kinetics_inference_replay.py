@@ -1,0 +1,199 @@
+"""Propagate qualified fitted samples to open and optional lattice predictions."""
+
+import math
+from inspect import getsource
+from itertools import combinations
+
+import numpy as np
+from scipy.constants import Boltzmann, elementary_charge
+
+from . import lattice_kmc, lattice_kmc_model, lattice_kmc_products
+from .kinetics_inference_forward import PredictionError, digest, fitted_network, predict
+
+
+def lattice_source_sha256():
+    return digest(
+        {
+            module.__name__: getsource(module)
+            for module in (lattice_kmc, lattice_kmc_model, lattice_kmc_products)
+        }
+    )
+
+
+def condition_coordinates(entry):
+    network = entry.network
+    values = {
+        "temperature_k": network["steps"][0]["temperature_k"],
+        "observation_end_s": max(row.time.end_s for row in entry.specification.observations),
+    }
+    values.update(
+        {
+            f"activity/{name}": row["activity"]
+            if "activity" in row
+            else row["pressure_bar"] / row["standard_pressure_bar"]
+            for name, row in network["species"].items()
+            if not row["sites"]
+        }
+    )
+    che = entry.che_evidence
+    if che is not None:
+        nernst = Boltzmann * che["temperature_k"] / elementary_charge * math.log(10)
+        values["potential_SHE_v"] = che["potential_v"] - (
+            nernst * che["ph"] if che["convention"]["potential_scale"] == "RHE" else 0
+        )
+        values["pH"] = che["ph"]
+    grid = entry.potential_evidence
+    if grid is not None:
+        values[f"potential_v/{grid['potential_scale']}"] = grid["potential_v"]
+    return values
+
+
+def extrapolation(entry, training):
+    coordinates = condition_coordinates(entry)
+    reference = [condition_coordinates(row) for row in training]
+    outside, unavailable = {}, []
+    for key, value in coordinates.items():
+        if any(key not in row for row in reference):
+            unavailable.append(key)
+            continue
+        axis = [row[key] for row in reference]
+        lo, hi = min(axis), max(axis)
+        if (value < lo and not math.isclose(value, lo, abs_tol=1e-12)) or (
+            value > hi and not math.isclose(value, hi, abs_tol=1e-12)
+        ):
+            outside[key] = dict(value=value, training_range=[lo, hi])
+    return dict(
+        status="outside_marginal_training_range"
+        if outside
+        else ("partially_unassessed" if unavailable else "within_marginal_training_ranges"),
+        outside=outside,
+        unassessed=unavailable,
+        joint_support_assessed=False,
+    )
+
+
+def forward_sample(entry, parameters, values, budget):
+    try:
+        result = predict(entry, parameters, values, budget.solve)
+    except PredictionError as exc:
+        return dict(status="prediction_failed", error=exc.diagnostic)
+    network = fitted_network(entry, parameters, values)
+    observations, unresolved = [], []
+    for row, prediction in zip(
+        entry.specification.observations, result["observations"], strict=True
+    ):
+        if (
+            prediction["steady_check"]
+            and prediction["steady_check"]["status"] != "within_tolerance"
+        ):
+            unresolved.append(dict(id=row.id, steady_check=prediction["steady_check"]))
+            continue
+        observations.append(
+            dict(
+                prediction,
+                unit=row.conversion.unit if row.conversion else row.observable.unit,
+                time=row.time.model_dump(mode="json", exclude_none=True),
+            )
+        )
+    return dict(
+        status="evaluated",
+        network=network,
+        network_sha256=digest(network),
+        observations=observations,
+        unresolved_steady_observations=unresolved,
+    )
+
+
+def lattice_sample(mapping, forward, sample_id):
+    document = mapping.document.model_dump(mode="json", exclude_none=True)
+    document["network"] = dict(
+        document=forward["network"],
+        site_type_pools=mapping.site_type_pools,
+        evidence_kind="replay",
+        source=f"kinetics_inference/{sample_id}/{forward['network_sha256']}",
+    )
+    options = dict(
+        event_budget=mapping.event_budget,
+        detail="compact",
+        selectivity=mapping.selectivity.model_dump(mode="json"),
+    )
+    try:
+        sampled = lattice_kmc.run_lattice_kmc(document, options=options)
+    except (ValueError, ArithmeticError) as exc:
+        return dict(status="lattice_mapping_or_rate_rejected", reason=str(exc))
+    production = sampled["windows"]["production"]
+    sel = production.get("selectivity") or {}
+    receipt = dict(
+        status=sampled["status"],
+        production_window_s=[document["equilibration_s"], document["end_time_s"]],
+        selectivity=sel,
+        chemistry=sampled["chemical_balance"],
+        sampling_status=production["sampling_status"],
+        scientific_qualification=sampled["scientific_qualification"],
+    )
+    if sampled["status"] == "partial":
+        receipt["resume_handoff"] = dict(
+            model="lattice_kmc",
+            document=document,
+            options=options,
+            checkpoint=sampled["checkpoint"],
+        )
+    return receipt
+
+
+def ranking(fractions):
+    maxima = [
+        tuple(
+            sorted(k for k, v in row.items() if math.isclose(v, max(row.values()), abs_tol=1e-12))
+        )
+        for row in fractions
+    ]
+    winners = sorted({tie[0] for tie in maxima if len(tie) == 1})
+    comparisons = []
+    if fractions:
+        for first, second in combinations(sorted(fractions[0]), 2):
+            differences = [row[first] - row[second] for row in fractions]
+            greater = sum(value > 1e-12 for value in differences)
+            less = sum(value < -1e-12 for value in differences)
+            comparisons.append(
+                dict(
+                    products=[first, second],
+                    first_higher=greater,
+                    second_higher=less,
+                    ties=len(fractions) - greater - less,
+                    reversal_observed=bool(greater and less),
+                )
+            )
+    return dict(
+        unique_winner_counts={winner: maxima.count((winner,)) for winner in winners},
+        ties=sum(len(tie) > 1 for tie in maxima),
+        reversal_observed=len(winners) > 1,
+        pairwise_order=comparisons,
+    )
+
+
+def summarize_samples(rows, level):
+    series = {}
+    selections = {}
+    spatial = []
+    for row in rows:
+        for obs in row["forward"].get("observations", ()):
+            series.setdefault(obs["id"], []).append(obs["predicted"])
+            if "product_fractions" in obs:
+                selections.setdefault(obs["id"], []).append(obs["product_fractions"])
+        lattice = row.get("lattice", {})
+        sel = lattice.get("selectivity", {})
+        if lattice.get("status") == "complete" and sel.get("status") == "defined":
+            spatial.append({p["reservoir"]: p["fraction"] for p in sel["products"]})
+    tail = (1 - level) / 2
+    return dict(
+        observables={
+            key: dict(
+                n_samples=len(values),
+                empirical_quantiles=np.quantile(values, [tail, 1 - tail]).tolist(),
+            )
+            for key, values in series.items()
+        },
+        forward_product_rankings={key: ranking(rows) for key, rows in selections.items()},
+        lattice_product_ranking=ranking(spatial) if spatial else None,
+    )

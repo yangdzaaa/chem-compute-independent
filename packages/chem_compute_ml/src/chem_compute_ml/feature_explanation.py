@@ -11,6 +11,7 @@ from typing import Annotated, Literal
 from pydantic import Field, model_validator
 
 from chem_compute_ml.feature_explanation_model import (
+    CandidateExplanation,
     check_held_labels,
     check_portable,
     check_reference,
@@ -27,13 +28,14 @@ from chem_compute_ml.feature_explanation_statistics import (
     error_summary,
     group_means,
     paired_effect,
+    rank_stability,
 )
 from chem_compute_ml.grouped_regression import _Record
 from chem_compute_ml.matrix_regression import digest
 from chem_compute_ml.portable_forest import versions
 
 _METHOD = "chem.compute.ml.feature_explanation.v1"
-_REVISION = 5
+_REVISION = 6
 _VIEW_FIELDS = {
     "compact",
     "detail_fold",
@@ -103,6 +105,7 @@ class FeatureExplanation(_Record):
     bootstrap_repeats: int = Field(default=200, ge=0, le=2000)
     interval_level: float = Field(default=0.95, gt=0, lt=1)
     local_sample_ids: list[str] = Field(default_factory=list, max_length=64)
+    candidate_explanation: CandidateExplanation | None = None
     replay_model: bool = False
     compact: bool = True
     detail_fold: int | Literal["train", "test"] | None = Field(
@@ -166,6 +169,8 @@ class FeatureExplanation(_Record):
             not self.replay_model or not (self.regression_receipt or {}).get("artifact")
         ):
             raise ValueError("missing_pinned_portable_artifact")
+        if self.candidate_explanation and not (self.replay_model and self.expected_artifact_sha256):
+            raise ValueError("candidate_explanation_requires_pinned_final_forest")
         return self
 
 
@@ -331,6 +336,13 @@ def _work_budget(batch, request, plans, count, columns):
     )
     if request.replay_model:
         estimated += len(batch.rows) * batch.trees * 4
+    if candidate := request.candidate_explanation:
+        count = (
+            len(candidate.candidates)
+            if candidate.candidates
+            else sum(len(m.samples) for m in candidate.feature_matrices)
+        )
+        estimated += count * batch.trees * 4
     return dict(
         estimated_work=estimated, max_work=request.max_work, max_fit_count=len(plans) * fits
     )
@@ -392,6 +404,7 @@ def _analyse(request, runtime, input_sha):
         if category != batch.leave_out_by:
             local_comparisons[category] = section["local"]
     _compare_local(result["local"], local_comparisons, blocked)
+    result["ranking_stability"] = rank_stability(result["effects"], blocked)
     result.update(
         runtime=runtime,
         analysis_request_sha256=input_sha,
@@ -601,6 +614,7 @@ def _evaluate(request, plans, inputs, *, leave_out_by, matrix):
                 model.predict(values[:, selected]),
                 expected_pin=request.expected_artifact_sha256,
                 local=local,
+                candidates=request.candidate_explanation,
             )
 
     elements = np.array([row.element if atomic_numbers.get(row.element) else "" for row in rows])
@@ -664,6 +678,9 @@ def _evaluate(request, plans, inputs, *, leave_out_by, matrix):
             model_baseline="median of training labels",
             permutation="cycle matched whole groups together for every affected column",
             permutation_donors=request.permutation_donors,
+            permutation_estimand="within-element reliance"
+            if request.permutation_donors == "within_element"
+            else "reliance allowing exchange across elements",
             permutation_repeats=request.permutation_repeats,
             correlation="training-only connected absolute Pearson components",
             correlation_threshold=request.correlation_threshold,
@@ -675,6 +692,8 @@ def _evaluate(request, plans, inputs, *, leave_out_by, matrix):
             domain="marginal training ranges; joint support and perturbation validity unevaluated",
             interval="paired connected-group resampling conditional on fitted models and realized donors",
             cross_element="descriptive sign agreement across supported evaluation elements",
+            ranking="Spearman on shared supported contrasts within the same perturbation method",
+            multiplicity="Pointwise exploratory intervals. Familywise error and false discovery rate are unassessed. Correlated and overlapping contrasts can share signal.",
         ),
         metrics=dict(
             model=error_summary(errors, eval_groups, weights[evaluated]),

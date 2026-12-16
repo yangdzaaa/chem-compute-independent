@@ -12,6 +12,8 @@ def test_lattice_kmc_blocks_restart_between_stdio_processes():
     document["production_blocks"] = 4
     document["track_exposure"] = ["adsorb"]
     document["equilibration_s"] = 1.0
+    document["lattice"]["shape"] = [64]
+    document["end_time_s"] = 100.0
     document["lattice"]["bonds"] = [{"basis": ["a", "a"], "offset": [1], "directed": True}]
     handoff["options"].update(event_budget=1000, stop_time_s=2.13, detail="compact", row_limit=1)
     tool = "chem_compute_campaign_plan_followups"
@@ -35,9 +37,9 @@ def test_lattice_kmc_blocks_restart_between_stdio_processes():
     try:
         initialize_mcp(second)
         handoff["options"].pop("stop_time_s")
-        handoff["options"].update(detail="replicas", include_checkpoint=True)
+        handoff["options"].update(detail="replicas", include_checkpoint=True, event_budget=20_000)
         handoff["checkpoint"] = dict(
-            checkpoint, contract_version="chem.compute.lattice-kmc-checkpoint.v2"
+            checkpoint, contract_version="chem.compute.lattice-kmc-checkpoint.v3"
         )
         obsolete = call_mcp_tool(second, tool, {"task": task}, 10)
         assert obsolete["status"] == "BLOCK" and not obsolete["required_followups"]
@@ -51,6 +53,7 @@ def test_lattice_kmc_blocks_restart_between_stdio_processes():
         handoff.pop("checkpoint")
         whole = call_mcp_tool(second, tool, {"task": task}, 2)["required_followups"][0]
         assert resumed["checkpoint"] == whole["checkpoint"]
+        assert resumed["replicas"][0]["events_total"] > 8_000
         assert resumed["windows"] == whole["windows"]
         assert resumed["windows"]["production"]["event_exposure"][0]["status"] == "observed"
         assert (
@@ -146,6 +149,11 @@ def test_mkm_network_to_lattice_via_mcp_mass_and_rate_provenance():
         )
         assert abs(c_coverage["mean"] - mkm["coverage"]["C"]) < 0.03
         assert kmc["rates"][0]["forward_s_inv"] == 0.7 * mkm["rates"][0]["forward_s_inv"]
+        assert kmc["rates"][0]["reverse_s_inv"] == mkm["rates"][0]["reverse_s_inv"]
+        assert kmc["rates"][0]["provenance"]["reservoir_activity_exponents"] == {
+            "forward": {"C(g)": 1},
+            "reverse": {},
+        }
         assert kmc["chemical_balance"]["status"] == "checked"
         assert kmc["windows"]["production"]["event_exposure"][0]["observed_events"] > 0
         doc["rules"][0]["roles"][0]["after"] = "*"

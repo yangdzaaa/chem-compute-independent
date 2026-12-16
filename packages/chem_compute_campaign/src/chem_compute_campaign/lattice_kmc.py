@@ -29,7 +29,7 @@ from .lattice_kmc_sampling import (
 )
 from .lattice_kmc_size import SizeCheckpoint, SizeStudy, run_size_study
 
-CHECKPOINT_VERSION = "chem.compute.lattice-kmc-checkpoint.v3"
+CHECKPOINT_VERSION = "chem.compute.lattice-kmc-checkpoint.v4"
 RESULT_VERSION = "chem.compute.lattice-kmc-result.v1"
 SOLVER = "direct-ssa.binary-sum-tree.v1"
 WINDOWS = ("equilibration", "production")
@@ -57,6 +57,7 @@ class ReplicaCheckpoint(Input):
     residence: list[list[Seconds]] = Field(min_length=2, max_length=66)
     counts: list[list[Count]] = Field(min_length=2, max_length=66)
     exposure: list[list[Seconds]] = Field(min_length=2, max_length=66)
+    first_hits: list[list[Seconds | None]] = Field(min_length=2, max_length=66)
     event_count: Count
     rng_state: str
     rng_increment: str
@@ -212,6 +213,7 @@ def _initial_record(seed, compiled, layout, sampling, tracked):
         residence=[[0.0] * layout.size for _ in range(sampling.row_count)],
         counts=[[0] * (2 * len(compiled.rates)) for _ in range(sampling.row_count)],
         exposure=[[0.0] * len(tracked) for _ in range(sampling.row_count)],
+        first_hits=[[None] * len(tracked) for _ in range(sampling.row_count)],
         event_count=0,
         rng_state=format(bits["state"], "032x"),
         rng_increment=format(bits["inc"], "032x"),
@@ -249,8 +251,10 @@ def _load_checkpoint(value, fingerprint, model, compiled, layout, sampling, trac
             and len(record.residence)
             == len(record.counts)
             == len(record.exposure)
+            == len(record.first_hits)
             == sampling.row_count
             and all(len(row) == len(tracked) for row in record.exposure)
+            and all(len(row) == len(tracked) for row in record.first_hits)
             and all(len(row) == layout.size for row in record.residence)
             and all(len(row) == 2 * len(compiled.rates) for row in record.counts)
             and record.event_count == sum(map(sum, record.counts[:2]))
@@ -264,6 +268,20 @@ def _load_checkpoint(value, fingerprint, model, compiled, layout, sampling, trac
         ):
             raise ValueError("invalid_lattice_checkpoint_observables")
         _check_checkpoint_history(record, model, compiled, sampling, groups)
+        for index, (start_s, end_s) in enumerate(sampling.windows()):
+            for column, (rule, _, _) in enumerate(tracked):
+                time = record.first_hits[index][column]
+                counts = record.counts[index]
+                occurred = bool(counts[2 * rule] or counts[2 * rule + 1])
+                if occurred != (time is not None) or (
+                    time is not None
+                    and not (start_s <= time < end_s and time <= record.last_event_time_s)
+                ):
+                    raise ValueError("lattice_checkpoint_first_hit_mismatch")
+        if sampling.boundaries:
+            for total, *blocks in zip(record.first_hits[1], *record.first_hits[2:], strict=True):
+                if total != min((value for value in blocks if value is not None), default=None):
+                    raise ValueError("lattice_checkpoint_first_hit_block_partition_mismatch")
     return checkpoint.replicas
 
 
@@ -331,6 +349,7 @@ def _advance(model, compiled, layout, sampling, interactions, tracked, options, 
     if start_total and record.time_s > record.last_event_time_s and record.pending_hazard is None:
         raise ValueError("lattice_checkpoint_missing_pending_hazard")
     used = 0
+    tracked_columns = {rule: column for column, (rule, _, _) in enumerate(tracked)}
     while record.time_s < horizon:
         total = propensities.total
         if not total:
@@ -357,8 +376,11 @@ def _advance(model, compiled, layout, sampling, interactions, tracked, options, 
         for index, duration in sampling.spans(record.last_event_time_s, event_time):
             residence.accumulate(record.residence[index], duration)
             _accumulate_exposure(record.exposure[index], tracked_rates, duration)
+        tracked_column = tracked_columns.get(instance.rule_index)
         for index in sampling.count_rows(event_time):
             record.counts[index][2 * instance.rule_index + int(not forward)] += 1
+            if tracked_column is not None and record.first_hits[index][tracked_column] is None:
+                record.first_hits[index][tracked_column] = event_time
         residence.update(instance.sites, instance.after if forward else instance.before)
         propensities.refresh(instance.changed_sites)
         record.time_s = record.last_event_time_s = event_time
@@ -420,7 +442,7 @@ def _prepare(canonical_document):
     if (
         len(model.seeds)
         * sampling.row_count
-        * (layout.size + 2 * len(compiled.rates) + len(tracked))
+        * (layout.size + 2 * len(compiled.rates) + 2 * len(tracked))
         > 4_000_000
     ):
         raise ValueError("lattice_replica_observation_storage_limit_exceeded")
@@ -471,6 +493,17 @@ def _run_single(model, controls, checkpoint):
         )
         for record in records
     ]
+
+    def exposure_data(record, observation, index):
+        _, exposure, metadata = observation
+        return (
+            exposure[index],
+            record.counts[index],
+            record.first_hits[index],
+            record.time_s,
+            metadata["absorbed_at_s"],
+        )
+
     complete = all(record.time_s == model.end_time_s for record in records)
     required_durations = [duration for _, duration in sampling.spans(0.0, model.end_time_s)][:2]
     windows = {}
@@ -499,9 +532,11 @@ def _run_single(model, controls, checkpoint):
                 model,
                 tracked,
                 [
-                    (exposure[index], record.counts[index])
-                    for record, (_, exposure, _) in zip(records, observations, strict=True)
+                    exposure_data(record, observation, index)
+                    for record, observation in zip(records, observations, strict=True)
                 ],
+                start,
+                end,
                 row_limit,
             )
         windows[window]["completed_replica_count"] = len(eligible)
@@ -616,7 +651,8 @@ def _run_single(model, controls, checkpoint):
             ),
         }
     if controls.detail == "replicas":
-        for record, (values, exposure, metadata) in zip(records, observations, strict=True):
+        for record, observation in zip(records, observations, strict=True):
+            values, _, metadata = observation
             metadata["site_state"] = dict(
                 zip((site.id for site in compiled.sites), record.state, strict=True)
             )
@@ -639,9 +675,10 @@ def _run_single(model, controls, checkpoint):
                         )
             if tracked:
                 for index, window in enumerate(WINDOWS):
-                    if values[index] is not None:
+                    start, end = sampling.windows()[index]
+                    if start < end:
                         metadata["windows"][window]["event_exposure"] = exposure_report(
-                            model, tracked, [(exposure[index], record.counts[index])]
+                            model, tracked, [exposure_data(record, observation, index)], start, end
                         )
             if sampling.boundaries:
                 metadata["production_blocks"] = [
@@ -660,10 +697,13 @@ def _run_single(model, controls, checkpoint):
                 ]
                 if tracked:
                     for index, block in enumerate(metadata["production_blocks"], 2):
-                        if values[index] is not None:
-                            block["event_exposure"] = exposure_report(
-                                model, tracked, [(exposure[index], record.counts[index])]
-                            )
+                        block["event_exposure"] = exposure_report(
+                            model,
+                            tracked,
+                            [exposure_data(record, observation, index)],
+                            block["start_s"],
+                            block["end_s"],
+                        )
                 if definition is not None:
                     for index, block in enumerate(metadata["production_blocks"], 2):
                         if values[index] is not None:

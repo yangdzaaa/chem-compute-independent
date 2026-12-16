@@ -57,7 +57,7 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
 
 模式示例使用本地隔离夹具。用实际轨迹和拓扑替换路径，按照文件中的步号与时间核对两段的重复边界。
 
-```json mcp=md_analysis_interface
+```json mcp=md_analysis_interface case=joined
 {
   "paths": ["run0.xtc", "run1.xtc"],
   "topology": "top.gro",
@@ -79,11 +79,35 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
 }
 ```
 
-先查 `duplicates_removed` 和快照的 `step`。截断输出可用 `expected_last_step` 识别。恢复后保留新的轨迹和来源哈希。对非均匀采样，`transport_fit_ps` 使用实际存在的滞后端点并按等时长区间分块。检查 `block_frame_counts`、各滞后的 `surviving_origins` 和成功拟合块数。`layer_CN.time_coordination` 以观测时长加权配对数和 C 位点暴露量，缺暴露层留空。`time_rdf` 同时按每帧有效几何体积加权参考计数。配位须声明层厚、截断半径和面内或薄层体积归一化。
+增量调用保留首轮 `resume_state`。先用首段计算，再用有序的完整段列表和旧状态调用。新增数据按实际 ps 加权，跨段时用上一观测值积分到下一有效观测点。
 
-`residence_survival` 对已观测进入的事件估计驻留。左删失事件排除，右删失随访截止末帧。把 `restricted_mean_ps` 连同 `horizon_ps`、事件数和状态读取。只有共同截断时间才可比较不同副本的受限均值。记录间的瞬时退出与重入需要更密采样。
+```json mcp=md_analysis_interface case=joint_density
+{
+  "paths": ["run0.xtc", "run1.xtc"],
+  "topology": "top.gro",
+  "surface": [0],
+  "carbon": [1],
+  "nitrogen": [2],
+  "edges_nm": [0, 0.5],
+  "discard_ps": 0,
+  "stride": 1,
+  "block_frames": 2,
+  "sampling_tick_ps": 1,
+  "max_interval_ps": 1,
+  "detail": "density",
+  "joint_blocks": true
+}
+```
 
-多副本 WHAM 使用现有 `windows`、`trajectory_windows` 或 `colvar_windows`。按副本连续输入完全相同的有序窗中心和力常数，每副本内中心递增。声明共同的 `reference_bin`，省略时间分块 `blocks`。以下合成占据数用两个副本说明参考箱和区间。
+核对 `new_frames`、`duplicates_removed` 和 `joint_elapsed` 的浓度乘积、协方差与联合时间比例。已关闭的中间段变更时先核对来源，再用 `rebuild_changed=true` 重算受影响副本。桥接核验使用完整坐标和来源哈希。
+
+先查 `duplicates_removed` 和快照的 `step`。截断输出可用 `expected_last_step` 识别。恢复后保留新的轨迹和来源哈希。对非均匀采样，`transport_fit_ps` 使用实际存在的滞后端点并按等时长区间分块。检查 `block_frame_counts`、各滞后的 `surviving_origins` 和成功拟合块数。`image_sampling` 标记接近晶胞最小半高的跳跃，长间隔的实际跨盒次数仍需更密记录。用 `response_detail=full` 读队列随滞后的变化。`layer_CN.time_coordination` 以观测时长加权配对数和 C 位点暴露量，缺暴露层留空。`time_rdf` 同时按每帧有效几何体积加权参考计数。配位须声明层厚、截断半径和面内或薄层体积归一化。
+
+`residence_survival` 对已观测进入的事件估计驻留。左删失事件排除，右删失随访截止末帧。把 `restricted_mean_ps` 连同 `horizon_ps`、事件数和状态读取。只有共同截断时间才可比较不同副本的受限均值。读取 `initially_occupied_origins`、`reentered_origins` 和 `retained_origin_fraction` 检查离层偏差。两种拟合都有支持时，`survivor_minus_cohort_cm2_s` 给出同块配对差及其区间。记录间的瞬时退出与重入需要更密采样。
+
+双界面按电极分别传 `surface`，保留两侧法向和分箱。NaCl 与 MgCl₂ 分区共用 Cl⁻ 时核对 `packing_regions`、拓扑电荷、约束和生产段步号。声明了时间格的氢键网络提供 `hydrogen_network.elapsed`，多副本按副本等权汇总。块误差以块独立为前提。
+
+多副本 WHAM 使用现有 `windows`、`trajectory_windows` 或 `colvar_windows`。按副本连续输入完全相同的有序窗中心和力常数，每副本内中心递增。声明共同的 `reference_bin`。可选的 `blocks` 在每副本分别分块，块内覆盖也须连通。以下合成占据数用两个副本说明参考箱和区间。
 
 ```json mcp=md_analysis_bias
 {
@@ -91,16 +115,17 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
   "cv_unit": "nm",
   "temperature_k": 300,
   "reference_bin": 0,
+  "blocks": 2,
   "windows": [
-    {"center": 0.5, "k": 1, "samples": [0.5, 0.5, 1.5]},
-    {"center": 1.5, "k": 1, "samples": [0.5, 1.5, 1.5]},
-    {"center": 0.5, "k": 1, "samples": [0.5, 0.5, 1.5]},
-    {"center": 1.5, "k": 1, "samples": [0.5, 1.5, 1.5]}
+    {"center": 0.5, "k": 1, "samples": [0.5, 0.5, 1.5, 0.5, 0.5, 1.5]},
+    {"center": 1.5, "k": 1, "samples": [0.5, 1.5, 1.5, 0.5, 1.5, 1.5]},
+    {"center": 0.5, "k": 1, "samples": [0.5, 0.5, 1.5, 0.5, 0.5, 1.5]},
+    {"center": 1.5, "k": 1, "samples": [0.5, 1.5, 1.5, 0.5, 1.5, 1.5]}
   ]
 }
 ```
 
-主 `pmf_kj_mol` 合并同窗样本。查看 `replica_uncertainty` 获取等权副本估计、逐箱贡献数和 Student t 区间。区间以副本独立为前提。缺箱时相应区间留空。窗覆盖不连通、参考箱缺失或数值未收敛时查看报错副本，核对对应来源、单位、重叠与选定的平衡后区间。相同合成占据数仅用于验收调用。
+主 `pmf_kj_mol` 合并同窗样本。查看 `replica_uncertainty` 获取等权副本估计、逐箱贡献数和 Student t 区间。副本内的 `time_blocks` 给出分块区间。检查文件输入的 `effective_samples` 与自相关，并评估块长敏感性。缺箱时相应区间留空。窗覆盖不连通、参考箱缺失或数值未收敛时查看报错副本和块，核对对应来源、单位、重叠与选定的平衡后区间。相同合成占据数仅用于验收调用。
 
 ### 界面复验和恢复
 
@@ -116,11 +141,49 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
 
 Discover the full `md_analysis_aimd` schema on `md-analysis`. In `ingest`, give each restart segment its own paths, a consistent mother `trajectory_id`, and its step and time offsets. Use `time_path` for explicit variable-step timing. With `report_stale_segments=true`, `inspect` identifies changed artifacts. To recover an open tail, send the suffix from `start_segment` and use `replace_open_tail_paths=true` when replacement paths are needed. A closed repair segment with `fill_missing_steps=true` requires matching overlap on both sides. On `gap_repair_anchor_missing`, obtain both anchors. Check the discontinuities, pending tail and recovered frames before sampling.
 
+Use `velocity_path` for either engine when an ordered XYZ series provides the native step via `i=` and the physical time via `time=` in fs. Declare the source velocity units and use aligned positions, species and timestamps from the same run. Here the input is a three-frame CP2K segment with a thermodynamic pressure side table.
+
+```json mcp=md_analysis_aimd case=ingest-velocity
+{
+  "project_root": "/absolute/project",
+  "execute": true,
+  "request": {
+    "operation": "ingest",
+    "store_path": "run.db",
+    "segments": [{
+      "format": "cp2k_xyz", "path": "run-pos.xyz",
+      "velocity_path": "run-vel.xyz", "velocity_unit": "angstrom/ps",
+      "pressure_path": "pressure.csv", "pressure_kind": "thermodynamic", "pressure_unit": "bar",
+      "fixed_cell_angstrom": [[8, 0, 0], [0, 8, 0], [0, 0, 8]],
+      "trajectory_id": "mother-example", "first_native_step": 0, "expected_last_step": 2
+    }]
+  }
+}
+```
+
 `frame` reports stress as tensile-positive eV/Å³ in xx, yy, zz, yz, xz, xy order. A matching VASP OUTCAR ionic force block can supply stress, alongside vasprun.xml, CP2K stress or a declared stress CSV. Supply `pressure_path`, `pressure_unit` and `pressure_kind` together for a step-indexed scalar CSV. In GPa, hydrostatic pressure from a stress tensor is minus one third of its trace. A scalar declared as `hydrostatic_stress` is checked against that trace when available. `thermodynamic` pressure may include kinetic or other contributions. Missing tensor evidence leaves stress unavailable, and the presence of pressure samples alone leaves ensemble equilibration unassessed.
+
+With `analyze`, use the equilibrated window and the ensemble actually run. The following example checks an arithmetic pressure mean in a declared NPT window and reports a velocity-derived temperature for three kinetic degrees of freedom.
+
+```json mcp=md_analysis_aimd case=npt-health
+{
+  "project_root": "/absolute/project",
+  "request": {
+    "operation": "analyze", "store_path": "run.db",
+    "options": {
+      "ensemble": "NPT", "first_step": 0, "last_step": 2,
+      "kinetic_degrees_of_freedom": 3,
+      "target_pressure_gpa": 0.1, "pressure_tolerance_gpa": 0.005
+    }
+  }
+}
+```
+
+Velocity-derived temperature uses Cartesian lab-frame velocities and the declared DOF. Provide isotope mass overrides and account for constrained atoms and removed center-of-mass motion in the source velocities and DOF. For NVE, select reported kinetic energy or velocities as a consistent basis. For NVT or NPT, set `extended_energy_applicable` only when the reported extended conserved term matches the integrator and coupling terms. Known failed or ambiguous SCF frames break the statistics. Use `scf_policy="converged_only"` when convergence must be documented. Pressure targets require thermodynamic pressure evidence, and density uses total mass over the periodic cell volume. Effective sample size is conditional on the observed uniform cadence and selected window.
 
 This example previews a second batch after binding the first. Replace the project path and both hashes with the verified artifacts returned by the preceding `select` and `bind` calls.
 
-```json mcp=md_analysis_aimd
+```json mcp=md_analysis_aimd case=feedback
 {
   "project_root": "/absolute/project",
   "request": {
@@ -140,7 +203,27 @@ This example previews a second batch after binding the first. Replace the projec
 
 Set the physical spacing, frame limit and export byte budget for the intended sampling window. Use `local_environment` and `minimum_environment_distance_angstrom` when novelty relative to accepted labels matters. Feedback excludes accepted and previously proposed steps in the pinned mother trajectory. An explicit `retry_steps` entry allows a prior proposal without an accepted label to be considered again under the current filters. Review `unavailable_steps` when a requested retry or accepted anchor is missing. Repair the source gap or choose a different window before relying on its coverage. A change in mother ID, partition or anchored geometry requires the correct store or manifests.
 
+Use `pair_event` with two zero-based atom indices, entry and exit distance thresholds, and a time window in fs. Crossings and context stay inside contiguous observed blocks. Review the bracket steps and the integer lattice image added to the second atom. This is a geometric event filter for rare-frame selection. Kinetic or mechanistic interpretation requires separate evidence.
+
+```json mcp=md_analysis_aimd case=pair-neighborhood
+{
+  "project_root": "/absolute/project",
+  "request": {
+    "operation": "select", "store_path": "interface.db",
+    "options": {
+      "minimum_spacing_fs": 1, "per_stratum": 5, "max_frames": 5,
+      "pair_event": {
+        "atoms": [0, 1], "enter_angstrom": 0.5, "leave_angstrom": 1.0,
+        "before_fs": 1, "after_fs": 1
+      }
+    }
+  }
+}
+```
+
 Set `execute=true` and a new project-local destination to publish. Keep the frame digest, cell, atom order, energy convention, force units and stress sign through `label` and `bind`. When extending a training set, pin the previous training manifest in `mlp_backfill` and use the same split for that mother trajectory. Review rejected single points before using the resulting EXTXYZ and bindings for [MLP feedback](../chem-ml-real-compute-runbook/SKILL.md).
+
+With `inspect.check_integrity=true`, a damaged SQLite structure or index returns an explicit failed integrity check. Reingest the verified ordered sources into a new store path and check the new index and source receipts before switching to it.
 
 For large growing trajectories use `md_analysis_interface` with `detail="density"` and `growing=true` when applicable. Inspect each replica's `new_frames`. With nonuniform times, use the elapsed-time exposure from the downstream handoff. Shared block endpoints can prevent a valid independent uncertainty estimate. For `md_analysis_bias`, check window overlap, duplicate segments, units and convergence. If WHAM fails, inspect sampling and periodic boundaries before retrying. Do not interpret a partial profile.
 

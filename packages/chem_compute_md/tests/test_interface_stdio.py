@@ -97,7 +97,9 @@ def test_router(tmp_path):
                 )[:900]
                 return answer.structuredContent["result"]
 
-            example = skill_example("chem-md-real-compute-runbook", "md_analysis_interface")
+            example = skill_example(
+                "chem-md-real-compute-runbook", "md_analysis_interface", case="joined"
+            )
             example["paths"] = [str(tmp_path / name) for name in example["paths"]]
             example["topology"] = str(tmp_path / example["topology"])
             documented = await stream(example)
@@ -114,6 +116,22 @@ def test_router(tmp_path):
             )
             assert documented["scientific_qualification_passed"] is False
             await stream(example | dict(expected_last_step=600), expected="error")
+            online_example = skill_example(
+                "chem-md-real-compute-runbook", "md_analysis_interface", case="joint_density"
+            )
+            online_example["paths"] = [str(tmp_path / name) for name in online_example["paths"]]
+            online_example["topology"] = str(tmp_path / online_example["topology"])
+            prefix = await stream(online_example | dict(paths=online_example["paths"][:1]))
+            continued = await stream(online_example | dict(resume_state=prefix["resume_state"]))
+            assert continued["new_frames"] == continued["duplicates_removed"] == 2
+            for field in (
+                "CN_mean_product_mol_L2",
+                "CN_covariance_mol_L2",
+                "joint_occupied_time_fraction",
+            ):
+                assert continued["joint_elapsed"][field] == pytest.approx(
+                    documented["joint_blocks"]["elapsed"][field], abs=1e-12
+                )
 
             bias_schema = await session.call_tool(
                 "chem_compute_list_tools",
@@ -129,6 +147,7 @@ def test_router(tmp_path):
             assert pmf["probability_mass"] == pytest.approx([0.5, 0.5])
             assert pmf["replica_uncertainty"]["contributing_replicas"] == [2, 2]
             assert pmf["replica_uncertainty"]["relative_sem_kj_mol"] == [0, 0]
+            assert pmf["replica_uncertainty"]["replicas"][0]["time_blocks"]["count"] == 2
             assert pmf["scientific_qualification_passed"] is False
 
             thermo = dict(
@@ -208,6 +227,10 @@ def test_router(tmp_path):
             assert timed_result["joint_elapsed"]["joint_occupied_time_fraction"]["mean"] == (
                 pytest.approx([(1 / 7 + 0.5) / 2])
             )
+            for run in timed_result["replicas"]:
+                network = run["hydrogen_network"]["elapsed"]
+                assert 0 <= network["mean_edges"] <= 1
+                assert network["mean_largest_component"] == pytest.approx(2 * network["mean_edges"])
             rejected = await stream(timed | dict(max_interval_ps=1), expected="error")
             assert rejected is None
             streamed_timing = {

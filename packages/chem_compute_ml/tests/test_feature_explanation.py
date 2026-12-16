@@ -13,11 +13,72 @@ from chem_compute_ml.feature_explanation_statistics import (
     block_exchange,
     conditioning_strata,
     paired_effect,
+    rank_stability,
 )
 from chem_compute_ml.grouped_regression import grouped_regression
 from chem_compute_ml.matrix_regression import convert, digest
 
 from chem_compute_ml import feature_explanation as explanation
+
+
+def test_ranking_agreement_reports_reversal_and_sparse_overlap():
+    def effect_(feature, first, second):
+        return dict(
+            kind="permutation",
+            features=[feature],
+            status="descriptive",
+            delta_group_mae=first,
+            by_fold=[
+                dict(fold=0, status="descriptive", delta_group_mae=first),
+                dict(fold=1, status="descriptive", delta_group_mae=second),
+            ],
+        )
+
+    effects = [effect_(name, rank, -rank) for rank, name in enumerate("abc", 1)]
+    opposite = [effect_(name, -rank, rank) for rank, name in enumerate("abc", 1)]
+    result = rank_stability(
+        effects, {"element": {"effects": opposite}, "parent_id": {"effects": opposite[:2]}}
+    )["permutation"]
+    assert result["spearman_range"] == [-1.0, -1.0]
+    assert result["holdout_comparisons"]["element"] == dict(shared_effects=3, spearman=-1.0)
+    assert result["holdout_comparisons"]["parent_id"] == dict(shared_effects=2, spearman=None)
+
+
+def test_metal_donor_scope_distinguishes_between_element_signal():
+    batch = regression()
+    for row in batch["rows"]:
+        metal = 1.0 if row["element"] == "Fe" else 0.0
+        row["values"][0] = metal
+        row["values"][1] = metal
+        row["label"] = 4.0 * metal + 2.0
+    opts = request(
+        batch, ablate=False, single_features=[], joint_features=[["signal", "collinear"]]
+    )
+    across = explanation.explain_grouped_regression(opts)
+    within = explanation.explain_grouped_regression(dict(opts, permutation_donors="within_element"))
+    assert effect(across, "permutation", "signal", "collinear")["delta_group_mae"] > 1
+    assert (
+        effect(within, "permutation", "signal", "collinear")["status"]
+        == "no_perturbation_variation"
+    )
+    assert across["methods"]["permutation_estimand"] != within["methods"]["permutation_estimand"]
+
+
+def test_reversed_independent_response_exposes_failure_of_learned_signal():
+    batch = regression()
+    batch["trees"] = 32
+    for row in batch["rows"]:
+        signal = row["values"][0]
+        direction = -1.0 if row["split"] == "test" else 1.0
+        row["label"] = 5.0 + 4.0 * direction * signal
+        row["values"][2:] = [0.0, 1.0]
+    options = request(batch, negative_control_repeats=12, negative_control_donors="all_groups")
+    report = explanation.explain_grouped_regression(options)
+    control = report["negative_control"]
+    assert control["signal_check"] == "review_signal_or_leakage"
+    assert control["interval"]["status"] == "conditional_group_bootstrap"
+    assert control["delta_group_mae"] < 0
+    assert effect(report, "permutation", "noise")["status"] == "no_perturbation_variation"
 
 
 def regression(*, explicit=True):

@@ -63,7 +63,7 @@ def test_local_evidence(tmp_path, monkeypatch):
     from pymatgen.core import Lattice, Structure
     from pymatgen.electronic_structure.core import Orbital, Spin
 
-    from chem_compute_vasp import dos
+    from chem_compute_vasp import electronic_bands
 
     structure = Structure(Lattice.cubic(4), ["Ag", "O"], [[0, 0, 0], [0.5, 0.5, 0.5]])
     channels = {Spin.up: [1, 1, 1]}
@@ -75,7 +75,7 @@ def test_local_evidence(tmp_path, monkeypatch):
         tdos=SimpleNamespace(energies=[-1, 0, 1], densities=channels),
         pdos=[{Orbital.s: channels}] * 2,
     )
-    monkeypatch.setattr(dos, "_load_vasprun", lambda _: run)
+    monkeypatch.setattr(electronic_bands, "read_site_dos", lambda *_: run)
 
     def local(name, content):
         (tmp_path / name).write_text(content)
@@ -157,7 +157,7 @@ def test_mixed_materials(tmp_path, monkeypatch):
     from pymatgen.core import Lattice, Structure
     from pymatgen.electronic_structure.core import Orbital, Spin
 
-    from chem_compute_vasp import dos
+    from chem_compute_vasp import electronic_bands
 
     runs = {}
     samples = []
@@ -184,7 +184,7 @@ def test_mixed_materials(tmp_path, monkeypatch):
             tdos=SimpleNamespace(energies=[ef - 1, ef, ef + 1], densities=channels),
             pdos=[{Orbital.s: channels} if i == n else {} for i in (1, 2)],
         )
-    monkeypatch.setattr(dos, "_load_vasprun", runs.__getitem__)
+    monkeypatch.setattr(electronic_bands, "read_site_dos", lambda path, *_: runs[path])
     router = load_chem_mcp_server()
     options = dict(
         samples=samples,
@@ -387,9 +387,9 @@ def test_descriptor_batch(tmp_path, monkeypatch):
     from pymatgen.core import Lattice, Structure
     from pymatgen.electronic_structure.core import Orbital, Spin
 
-    from chem_compute_vasp import dos
+    from chem_compute_vasp import electronic_bands
 
-    assert Path(dos.__file__).resolve().is_relative_to(Path.cwd())
+    assert Path(electronic_bands.__file__).resolve().is_relative_to(Path.cwd())
     module = load_mcp_module("servers.electronic_post")
     spec = next(t for t in module.tools() if t.name == "sumo_band_dos_render")
     assert "dos_batch" in spec.input_schema["properties"]
@@ -405,7 +405,7 @@ def test_descriptor_batch(tmp_path, monkeypatch):
         tdos=SimpleNamespace(energies=[3, 4, 5], densities=channels),
         pdos=[{o: channels for o in Orbital if o.name.startswith("d")}, {Orbital.px: channels}],
     )
-    monkeypatch.setattr(dos, "_load_vasprun", lambda _: run)
+    monkeypatch.setattr(electronic_bands, "read_site_dos", lambda *_: run)
     sample = {
         "id": "A",
         "path": "vasprun.xml",
@@ -541,6 +541,12 @@ def test_bond_curve(tmp_path, kind):
         )
         values, _ = dataset.bond(tmp_path, source, {"bond_label": "1"}, {"metal": [1]})
         assert values == {"cohp_at_ef.unpolarized": -1, "icohp.unpolarized": -3}
+        with pytest.raises(ValueError, match=r"^integral_mismatch:unpolarized$"):
+            listed = tmp_path / "ICOHPLIST.lobster"
+            listed.write_text(listed.read_text().replace("0 -3", "0 -4"))
+            dataset.bond(
+                tmp_path, source, {"bond_label": "1", "integral_tolerance": 0.01}, {"metal": [1]}
+            )
         source["method"]["ISPIN"] = 2
         with pytest.raises(ValueError, match="bond_spin"):
             dataset.bond(tmp_path, source, {"bond_label": "1"}, {"metal": [1]})

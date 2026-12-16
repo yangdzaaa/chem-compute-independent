@@ -51,7 +51,7 @@ def tools() -> list[ToolSpec]:
                     "cv":{"type":"string"},"time_unit":{"enum":["fs","ps","ns"]},
                     "center":{"type":"number"},"k":{"type":"number","exclusiveMinimum":0},
                 },required=["path","cv","time_unit","center","k"])},
-                "blocks":{"type":"integer","minimum":2,"maximum":32,"description":"Equal contiguous blocks per series. SEM assumes independent blocks."},
+                "blocks":{"type":"integer","minimum":2,"maximum":32,"description":"Equal contiguous blocks per series. For repeated WHAM grids, apply within each replica. SEM assumes independent blocks."},
                 "reference_bin":{"type":"integer","minimum":0,"description":"Required with blocks. Estimate SEM of each PMF difference to this zero-based bin."},
                 "windows":{"type":"array","items":object_schema({"temperature_k":{"type":"number","exclusiveMinimum":0},"cv_unit":{"type":"string"},"center":{"type":"number"},"k":{"type":"number"},"samples":samples},required=["center","k","samples"])},
                 "metadynamics":object_schema({"samples":samples,"rbias_kj_mol":samples},required=["samples","rbias_kj_mol"]),
@@ -85,7 +85,7 @@ def tools() -> list[ToolSpec]:
                     "step_interval": {"type":"integer","minimum":1,"description":"Validate saved integrator step spacing including restart overlaps."},
                     "expected_last_step": {"type":"integer","description":"Reject an incomplete production trajectory."},
                     "block_frames": {"type": "integer", "minimum": 1},
-                    "joint_blocks": {"type": "boolean", "description": "Opt-in contiguous C/N block moments, occupancy counts and source identities. Requires full analysis with stride 1."},
+                    "joint_blocks": {"type": "boolean", "description": "Full with stride 1 returns C/N block moments and source identities. Density with a declared tick grid returns resumable elapsed joint moments."},
                     "surface": indices,
                     "carbon": indices,
                     "species":{"type":"array","minItems":1,"description":"Full, stride 1. One site per ion or molecule. Optional paired tips give oxygen to H midpoint direction. Also report simultaneous C and N presence per layer.","items":object_schema({"name":{"type":"string"},"sites":indices,"tips":{"type":"array","items":{**indices,"minItems":2,"maxItems":2}}},required=["name","sites"])},
@@ -248,6 +248,8 @@ def _aimd_tool() -> ToolSpec:
             "Reads verify source SHA-256. Timing uses fs, geometry Å, energies eV and forces eV/Å. "
             "Stress is tensile-positive eV/Å³ in xx, yy, zz, yz, xz, xy order. "
             "Hydrostatic stress traces and declared scalar thermodynamic pressure remain distinguishable in GPa. "
+            "Step-indexed velocity companions use declared units and frames return Å/fs. "
+            "Analyze declared thermodynamic ensembles and select image-resolved pair-event neighborhoods. "
             "MLP handoff uses a declared mother trajectory and may pin the previous iteration manifest. "
             "Selection feedback pins the previous selection and its training manifest to propose the next batch. "
             "Steps are global after restart offsets, and atom maps are zero based."
@@ -333,6 +335,15 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
                              ("hydrogen_network",["edges_per_frame","largest_component"])):
             for key in keys:
                 run.get(section,{}).pop(key,None)
+        for label in ("C", "N"):
+            for layer in run.get("transport", {}).get(label, []):
+                for field in (
+                    "initially_occupied_origins",
+                    "reentered_origins",
+                    "retained_origin_fraction",
+                    "initial_cohort_lateral_msd_nm2",
+                ):
+                    layer.pop(field, None)
         if not options.get("extract"):
             run.pop("snapshots",None)
     return md_boundary_payload({"status": "ok", "readiness": readiness, **result})

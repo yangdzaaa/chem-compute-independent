@@ -300,6 +300,12 @@ def test_formation_pair_stdio(tmp_path, route):
     report = run()
     assert not report["blockers"]
     assert report["details"]["formation"]["formation_energy_ev"] == pytest.approx(1.8)
+    evidence = refs.pop("correction_evidence_refs")
+    missing_correction = run()
+    assert missing_correction["status"] == "needs_attention"
+    assert "formation" not in missing_correction["details"]
+    assert any("correction evidence" in blocker for blocker in missing_correction["blockers"])
+    refs["correction_evidence_refs"] = evidence
     pristine_outcar = path / "OUTCAR"
     original_pristine = pristine_outcar.read_text()
     pristine_outcar.write_text("EFERMI_REF = -4.5\n" + original_pristine)
@@ -523,6 +529,18 @@ def test_saddle_path_stdio(tmp_path, public_vasp_route):
     final.write_text(correct_final)
     assert "endpoint_ionic_geometry_mismatch:02" in run()["blockers"]
     final_output.write_text(correct_final_output)
+    final.write_text(correct_final.replace("0.2 0 0", "0.2 0.08 0"))
+    final_output.write_text(correct_final_output.replace("0.2 0 0", "0.2 0.08 0"))
+    curved = run()
+    assert curved["status"] == "review"
+    assert curved["signed_neighbor_projections"] == pytest.approx([-1, -1 / (1 + .4**2)**.5])
+    final.write_text(correct_final)
+    final_output.write_text(correct_final_output)
+    (vib / "OUTCAR").write_text(mode.replace(end, mode[len(start):-len(end)] + end))
+    assert "multiple_imaginary_mode_vectors" in run()["blockers"]
+    (vib / "OUTCAR").write_text(mode.replace(end, "2 f/i= 2 THz 66.7 cm-1 8.3 meV\n" + end))
+    assert "single_imaginary_and_complete_modes_required" in run()["blockers"]
+    (vib / "OUTCAR").write_text(mode)
     final.write_text(correct_final.replace("Cartesian\n0.2 0 0", "Selective dynamics\nCartesian\n0.2 0 0 T F T"))
     assert "path_fixed_dof_mismatch:02" in run()["blockers"]
     final.write_text(correct_final)

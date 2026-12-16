@@ -241,12 +241,27 @@ def observed_attempt(task):
                 value = str(job.get(source))
                 if value.isdecimal() and (source != "AllocCPUS" or int(value) > 0):
                     bind(target, int(value))
+            allocation = job.get("AllocTRES")
+            if isinstance(allocation, str):
+                gpu_counts = []
+                for field in allocation.split(","):
+                    key, _, value = field.strip().partition("=")
+                    if key == "gres/gpu":
+                        gpu_counts.append(value.strip())
+                if len(gpu_counts) > 1:
+                    raise ValueError("ambiguous_scheduler_gpu_allocation")
+                if gpu_counts and gpu_counts[0].isdecimal():
+                    bind("allocated_gpus", int(gpu_counts[0]))
     if (
         row.get("engine") in {"vasp", "dft"}
         and row.get("allocated_cpus") is not None
         and row.get("elapsed_s") is not None
     ):
         bind("dft_core_hours", row["allocated_cpus"] * row["elapsed_s"] / 3600)
+    if row.get("allocated_gpus") is not None and row.get("elapsed_s") is not None:
+        if row["allocated_gpus"] < 0 or row["elapsed_s"] < 0:
+            raise ValueError("negative_resource_consumption")
+        bind("gpu_hours", row["allocated_gpus"] * row["elapsed_s"] / 3600)
     return row
 
 
@@ -366,7 +381,7 @@ def _repair_summary(records, closed):
     }
 
 
-def _workflow_cost(spec, rows, reuse):
+def _workflow_cost(spec, attempts, history):
     stages = spec["stages"]
     currency = spec["currency"]
     window_complete = spec.get("window_complete", True)
@@ -374,23 +389,17 @@ def _workflow_cost(spec, rows, reuse):
         raise ValueError("workflow_window_complete_must_be_boolean")
     if not stages or len(stages) != len(set(stages)) or not currency:
         raise ValueError("unique_workflow_stages_and_currency_required")
-    attempts = defaultdict(list)
-    for row in rows:
-        attempts[row["system_id"]].append(row)
-    history = {
-        r["demand_id"]: r for r in reuse
-        if all(r.get(k) is True for k in ("verified", "eligible", "replaced")) and r.get("result_id")
-    }
     missing, reused, billed, ends = [], [], [], []
     pending = []
     retries = 0
     for key in stages:
-        group = sorted(attempts[key], key=lambda r: r["attempt"])
+        group = sorted(attempts.get(key, []), key=lambda r: r["attempt"])
         if group:
             retries += len(group) - 1
             billed.extend(group)
-            if (any(r["attempt"] != i for i, r in enumerate(group, 1))
-                    or any(_decision(r) is None for r in group)):
+            if any(r["attempt"] != i for i, r in enumerate(group, 1)) or any(
+                _decision(r) is None for r in group
+            ):
                 missing.append(key)
                 pending.extend(r for r in group if _decision(r) is None)
                 continue
@@ -407,10 +416,13 @@ def _workflow_cost(spec, rows, reuse):
             continue
         ends.append(final.get("accepted_s"))
     starts = [r.get("prepared_s") for r in billed]
-    pending_observations = [row["observed_s"] for row in pending if row.get("observed_s") is not None]
+    pending_observations = [
+        row["observed_s"] for row in pending if row.get("observed_s") is not None
+    ]
     observed = [v for v in starts + ends + pending_observations if v is not None]
     if any(not isfinite(v) for v in observed) or any(
-        r["accepted_s"] < r["prepared_s"] for r in billed
+        r["accepted_s"] < r["prepared_s"]
+        for r in billed
         if r.get("accepted_s") is not None and r.get("prepared_s") is not None
     ):
         raise ValueError("invalid_workflow_times")
@@ -431,11 +443,20 @@ def _workflow_cost(spec, rows, reuse):
     fees = _stats(billed, "fee")
     total = None if not window_complete or missing or fees["unknown"] else fees["sum"]
     cpu_hours = _stats(billed, "dft_core_hours")
-    final_cpu_hours = (
-        None if not window_complete or missing or cpu_hours["unknown"] else cpu_hours["sum"]
-    )
-    bounds = {"elapsed_s": [span, elapsed], "fee": [fees["sum"] or 0, total],
-              "dft_core_hours": [cpu_hours["sum"] or 0, final_cpu_hours]}
+    gpu_hours = _stats(billed, "gpu_hours")
+    complete = window_complete and not missing
+    bounds = {
+        "elapsed_s": [span, elapsed],
+        "fee": [fees["sum"] or 0, total],
+        "dft_core_hours": [
+            cpu_hours["sum"] or 0,
+            cpu_hours["sum"] if complete and not cpu_hours["unknown"] else None,
+        ],
+        "gpu_hours": [
+            gpu_hours["sum"] or 0,
+            gpu_hours["sum"] if complete and not gpu_hours["unknown"] else None,
+        ],
+    }
     caps = spec.get("upper_bounds", {})
     if not isinstance(caps, dict) or caps.keys() - bounds.keys():
         raise ValueError("invalid_workflow_upper_bounds")
@@ -445,21 +466,34 @@ def _workflow_cost(spec, rows, reuse):
         observed, exact = bounds[metric]
         if (
             set(cap) != {"value", "source_ref"}
-            or type(value) not in (int, float) or not isfinite(value)
+            or type(value) not in (int, float)
+            or not isfinite(value)
             or value < (exact if exact is not None else observed)
-            or not isinstance(evidence, str) or not evidence.strip()
+            or not isinstance(evidence, str)
+            or not evidence.strip()
         ):
             raise ValueError(f"invalid_workflow_upper_bound:{metric}")
         if exact is None:
             bounds[metric][1] = value
             caps_used[metric] = evidence
-    return dict(id=spec["id"], incomplete=missing, window_complete=window_complete,
-                reused=reused, retries=retries,
-                elapsed_s=elapsed, currency=currency, observed_fees=fees,
-                elapsed_s_bounds=bounds["elapsed_s"], fee_bounds=bounds["fee"],
-                total_fee=total, observed_dft_core_hours=cpu_hours,
-                dft_core_hours_bounds=bounds["dft_core_hours"],
-                upper_bound_sources=caps_used)
+    return dict(
+        id=spec["id"],
+        incomplete=missing,
+        window_complete=window_complete,
+        reused=reused,
+        retries=retries,
+        elapsed_s=elapsed,
+        currency=currency,
+        observed_fees=fees,
+        elapsed_s_bounds=bounds["elapsed_s"],
+        fee_bounds=bounds["fee"],
+        total_fee=total,
+        observed_dft_core_hours=cpu_hours,
+        dft_core_hours_bounds=bounds["dft_core_hours"],
+        observed_gpu_hours=gpu_hours,
+        gpu_hours_bounds=bounds["gpu_hours"],
+        upper_bound_sources=caps_used,
+    )
 
 
 def evaluate_efficiency(tasks, options):
@@ -477,22 +511,12 @@ def evaluate_efficiency(tasks, options):
             raise ValueError("scheduler_allocation_reused_across_attempts")
         allocations.add(identity)
     for row in rows:
-        for resource, key in (
-            ("allocated_cpus", "dft_core_hours"),
-            ("allocated_gpus", "gpu_hours"),
-        ):
-            if row.get(resource) is None or row.get("elapsed_s") is None:
-                continue
-            if row[resource] < 0 or row["elapsed_s"] < 0:
+        cpus, elapsed = row.get("allocated_cpus"), row.get("elapsed_s")
+        if cpus is not None and elapsed is not None:
+            if cpus < 0 or elapsed < 0:
                 raise ValueError("negative_resource_consumption")
-            if resource == "allocated_cpus":
-                if row.get("engine") == "mlip":
-                    key = "mlip_cpu_hours"
-                elif row.get("engine") not in {"vasp", "dft"}:
-                    continue
-            actual = row[resource] * row["elapsed_s"] / 3600
-            if row.get(key) is None:
-                row[key] = actual
+            if row.get("engine") == "mlip" and row.get("mlip_cpu_hours") is None:
+                row["mlip_cpu_hours"] = cpus * elapsed / 3600
         if "queue_episodes" in row:
             episodes = _unique(row["queue_episodes"], ("episode_id",))
             row["queue_count"] = len(episodes)
@@ -528,6 +552,12 @@ def evaluate_efficiency(tasks, options):
     queue = defaultdict(list)
     for r in rows:
         queue[r["system_id"]].append(r)
+    replacements = {
+        r["demand_id"]: r
+        for r in reuse
+        if all(r.get(k) is True for k in ("verified", "eligible", "replaced"))
+        and r.get("result_id")
+    }
     queue_totals = [
         {
             k: sum(r[k] for r in g) if all(r.get(k) is not None for r in g) else None
@@ -542,9 +572,16 @@ def evaluate_efficiency(tasks, options):
         "version": "observed-cost.v1",
         "recoveries": recoveries(rows),
         **({"history": history(options["history"])} if "history" in options else {}),
-        **({"workflows": [_workflow_cost(w, rows, reuse)
-                          for w in _unique(options["workflows"], ("id",))]}
-           if "workflows" in options else {}),
+        **(
+            {
+                "workflows": [
+                    _workflow_cost(w, queue, replacements)
+                    for w in _unique(options["workflows"], ("id",))
+                ]
+            }
+            if "workflows" in options
+            else {}
+        ),
         **summarize(rows, closed),
         "by": strata,
         "resource_breakdown": [

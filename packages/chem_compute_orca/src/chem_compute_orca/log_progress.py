@@ -6,6 +6,13 @@ import re
 from .results import NUMBER, starts_job
 
 
+def _finish_scan_point(state, progress):
+    point = state.pop("scan_step", None)
+    if point and point.pop("converged", False) and "energy_hartree" in point:
+        progress["last_confirmed_scan_point"] = point
+        progress["scan_energy_count"] += 1
+
+
 def advance(state, raw):
     p = state.setdefault("progress", dict(segment=0, termination="pending"))
     offset = state.get("offset", 0)
@@ -17,6 +24,7 @@ def advance(state, raw):
             state.setdefault("starts", [0]).append(offset)
             state.pop("frequencies", None)
             state.pop("table", None)
+            state.pop("scan_step", None)
         offset += len(data)
         if m := re.fullmatch(rf"FINAL SINGLE POINT ENERGY\s+({NUMBER})", line):
             value = float(m[1].replace("D", "E").replace("d", "e"))
@@ -25,6 +33,8 @@ def advance(state, raw):
                 trend.append(value)
                 del trend[:-5]
                 p["energy_count"] = p.get("energy_count", 0) + 1
+                if "scan_step" in state:
+                    state["scan_step"]["energy_hartree"] = value
         if "NORMAL MODES" in line:
             state.pop("frequencies", None)
         if "VIBRATIONAL FREQUENCIES" in line:
@@ -36,9 +46,24 @@ def advance(state, raw):
         if m := re.search(
             r"\b(IRC|RELAXED SURFACE SCAN)\s+(?:STEP|POINT)\s*[:#]?\s*(\d+)", line, re.I
         ):
-            p["irc_point" if m[1].upper() == "IRC" else "scan_point"] = int(m[2])
+            if m[1].upper() == "IRC":
+                p["irc_point"] = int(m[2])
+            else:
+                _finish_scan_point(state, p)
+                p.setdefault("scan_energy_count", 0)
+                p["scan_point"] = int(m[2])
+                state["scan_step"] = {"point": p["scan_point"]}
         if "THE OPTIMIZATION HAS CONVERGED" in line:
             p["optimization_converged"] = True
+            if "scan_step" in state:
+                state["scan_step"]["converged"] = True
+        if "scan_step" in state and re.search(
+            r"OPTIMIZATION (?:DID NOT CONVERGE|HAS NOT CONVERGED)|MAXIMUM NUMBER OF OPTIMIZATION CYCLES REACHED",
+            line,
+            re.I,
+        ):
+            p["scan_failure"] = line[:180]
+            state.pop("scan_step")
         if "Geometry convergence" in line:
             state["table"] = {}
         if "table" in state and (
@@ -77,6 +102,7 @@ def advance(state, raw):
         ):
             p.update(termination="error", reason=line[:180])
         elif "ORCA TERMINATED NORMALLY" in line and p["termination"] != "error":
+            _finish_scan_point(state, p)
             p["termination"] = "normal"
     state["offset"] = offset
     return state

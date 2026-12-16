@@ -110,6 +110,31 @@ def test_tracking():
     assert "previous_candidate_root" not in repeated["rows"][1]["sticks"][0]
 
 
+def test_tracking_checks_expected_roots_and_keeps_electronic_settings_separate():
+    from chem_compute_core.molecular_spectra import batch
+    from chem_compute_gaussian.scientific_reader import VERSION, read_scientific
+
+    near = GAUSS.replace("4.0000 eV  309.96 nm", "3.0001 eV  413.27 nm")
+    logs = {
+        "first": near,
+        "other_env": near.replace("TD", "TD SCRF=(SMD,Solvent=Water)"),
+        "replica": near.replace("State   2", "State   1"),
+        "missing": near.split(" Excited State   3:")[0] + "Normal termination of Gaussian\n",
+    }
+    spec = dict(engine="gaussian", kind="uv_vis", method="B3LYP", basis="def2-SVP",
+                series="tracking", fwhm=0.1, expected_roots=[2, 3])
+    sources = [dict(spec, path=key) for key in logs]
+    sources[2]["expected_roots"] = [1, 3]
+    a, b, c, d = batch(
+        {"sources": sources}, lambda path: (logs[path].encode(), path),
+        {"gaussian": (VERSION, read_scientific)},
+    )["rows"]
+    assert [row["status"] for row in (a, b, c, d)] == ["available", "available", "available", "blocked"]
+    assert "previous_candidate_root" not in b["sticks"][0]
+    assert c["sticks"][0]["previous_case"] == 0
+    assert d["missing_roots"] == [3]
+
+
 def test_epr_directions():
     from chem_compute_core.molecular_spectra import magnetic
 
@@ -282,8 +307,9 @@ def test_molecular_skill_spectrum_examples_through_source_stdio(tmp_path):
             {"server": "visualization", "tool": tool, "detail": "full"},
             3,
         )["tools"][0]["inputSchema"]
-        for number, skill in enumerate(("chem-orca", "chem-gaussian-real-compute-runbook"), 4):
-            request = skill_example(skill, tool)
+        examples = (("chem-orca", "uv_vis"), ("chem-gaussian-real-compute-runbook", "ir"))
+        for number, (skill, case) in enumerate(examples, 4):
+            request = skill_example(skill, tool, case=case)
             assert (request["server"], request["tool"]) == ("visualization", tool)
             arguments = request["arguments"]
             assert arguments["operation"] == "spectra_batch"
@@ -319,6 +345,28 @@ def test_molecular_skill_spectrum_examples_through_source_stdio(tmp_path):
         )
         rows = list(load_workbook(project / "spectrum.xlsx")["Sticks"].values)
         assert rows[1][rows[0].index("initial_state")] == "0-1A"
+        for number, (skill, case) in enumerate(examples, 8):
+            request = skill_example(skill, tool, case="poll")
+            arguments = request["arguments"]
+            arguments["project_root"] = str(project)
+            validate(arguments, schema)
+            sample = arguments["parameters"]["sources"][0]
+            complete = (
+                "Program Version 6.1\nFINAL SINGLE POINT ENERGY -1.0\n****ORCA TERMINATED NORMALLY****\n"
+                if case == "uv_vis"
+                else "SCF Done: E(RHF) = -1.0\nNormal termination of Gaussian\n"
+            )
+            log = project / sample["path"]
+            half, end = complete.rsplit("\n", 2)[:2]
+            log.write_text(half + "\n", encoding="utf-8")
+            blocked = call_mcp_tool(process, "chem_compute_call_tool", request, number * 2)
+            assert blocked["result"]["result"]["rows"][0]["status"] == "blocked"
+            with log.open("a", encoding="utf-8") as append:
+                append.write(end + "\n")
+            available = call_mcp_tool(process, "chem_compute_call_tool", request, number * 2 + 1)
+            row = available["result"]["result"]["rows"][0]
+            assert row["status"] == "available" and row["energy_hartree"] == -1
+            assert row["io"]["mode"] == "append"
     finally:
         process.terminate()
         process.wait(timeout=10)
