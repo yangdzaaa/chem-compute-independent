@@ -254,12 +254,14 @@ def stream_outcar_summary(
     *,
     poscar_path: Path | None = None,
     capture_relaxation_step: bool = False,
+    capture_initial_geometry: bool = False,
     health_options: JsonDict | None = None,
     contents: bytes | None = None,
 ) -> JsonDict:
     consume, snapshot = outcar_collector(
         poscar_path or path.parent / "POSCAR",
         capture_relaxation_step=capture_relaxation_step,
+        capture_initial_geometry=capture_initial_geometry,
         health_options=health_options,
     )
     identity = scan_text_log(path, consume, buffer_bytes=buffer_bytes, contents=contents)
@@ -270,6 +272,7 @@ def outcar_collector(
     structure: Path,
     *,
     capture_relaxation_step: bool = False,
+    capture_initial_geometry: bool = False,
     health_options: JsonDict | None = None,
     history_limit: int | None = None,
 ):
@@ -318,7 +321,7 @@ def outcar_collector(
 
     health = IonicHealth(health_options) if health_options is not None else None
     forces.track_positions = capture_relaxation_step or health is not None
-    relaxation = RelaxationStep() if forces.track_positions else None
+    relaxation = RelaxationStep() if forces.track_positions or capture_initial_geometry else None
 
     def consume(text: str) -> None:
         nonlocal tail, temperatures
@@ -417,6 +420,11 @@ def outcar_collector(
         if relaxation is not None and capture_relaxation_step:
             summary["force_history_scope"] = "last_complete_block"
             summary["final_ionic_step"] = relaxation.result(forces)
+        if relaxation is not None and capture_initial_geometry:
+            summary["initial_geometry"] = {
+                "cell_ang": relaxation.input_cell,
+                "positions_direct": relaxation.input_positions,
+            }
         if any(loop_counts.values()) or any(value is not None for value in timing.values()):
             timing.update(
                 electronic_samples=loop_counts["LOOP"],
