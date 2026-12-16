@@ -35,6 +35,17 @@ def _colvar_segment(spec, path):
     return np.column_stack([t, x, w]), hashlib.sha256(data).hexdigest()
 
 
+def _time_limits(request, first, last, name, dtype):
+    lo, hi = request
+    if not np.isfinite([lo, hi]).all() or lo >= hi:
+        raise ValueError("invalid requested time range")
+    if first > dtype(lo) or last < dtype(hi):
+        raise ValueError(
+            f"{name} covers [{first:g}, {last:g}] ps, outside requested time range "
+            f"[{lo:g}, {hi:g}] ps"
+        )
+
+
 def colvar_data(spec, time_range_ps=None):
     paths = [Path(spec["path"]), *map(Path, spec.get("continuations", []))]
     if sum(p.stat().st_size for p in paths) > 32 * 1024**2:
@@ -61,6 +72,7 @@ def colvar_data(spec, time_range_ps=None):
         raise ValueError("gap in COLVAR restart")
     w *= {"kJ/mol": 1.0, "kcal/mol": 4.184}[spec["energy_unit"]]
     if time_range_ps is not None:
+        _time_limits(time_range_ps, t[0], t[-1], "COLVAR", float)
         keep = (t >= time_range_ps[0]) & (t <= time_range_ps[1])
         if keep.sum() < 2:
             raise ValueError("insufficient equilibrated samples")
@@ -100,20 +112,30 @@ def distance_windows(specs, topology, pair, time_range):
     rows = []
     seen = set()
     for spec in specs:
-        path = Path(spec["path"]).resolve()
-        with path.open("rb") as stream:
-            digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        if digest in seen:
-            raise ValueError("reused umbrella trajectory")
-        seen.add(digest)
+        paths = [Path(v).resolve() for v in [spec["path"], *spec.get("continuations", [])]]
+        hashes = []
+        for path in paths:
+            with path.open("rb") as stream:
+                part = hashlib.file_digest(stream, "sha256").hexdigest()
+            if part in seen:
+                raise ValueError("reused umbrella trajectory")
+            seen.add(part)
+            hashes.append(part)
+        digest = (
+            hashes[0] if len(hashes) == 1 else hashlib.sha256("".join(hashes).encode()).hexdigest()
+        )
         points = []
-        for xyz, t, _, box in blocks([path], natoms, 256, None, None, []):
-            keep = (t >= time_range[0]) & (t <= time_range[1])
+        history = []
+        for xyz, t, _, box in blocks(
+            paths, natoms, 256, spec.get("step_interval"), spec.get("expected_last_step"), history
+        ):
+            keep = (t >= np.float32(time_range[0])) & (t <= np.float32(time_range[1]))
             if not keep.any():
                 continue
             disp = xyz[keep, pair[0]] - xyz[keep, pair[1]]
             distance = np.linalg.norm(_vectors(disp, box[keep]), axis=1)
             points.extend(np.column_stack([t[keep], distance]).tolist())
+        _time_limits(time_range, history[0][-2], history[-1][-1], paths[0].name, np.float32)
         if len(points) < 2:
             raise ValueError("insufficient equilibrated window")
         diag = sampling_diagnostics(
@@ -129,6 +151,8 @@ def distance_windows(specs, topology, pair, time_range):
             dict(
                 **spec,
                 sha256=digest,
+                segment_sha256=hashes,
+                duplicates_removed=sum(row[1] for row in history),
                 samples=len(points),
                 time_range_ps=[points[0][0], points[-1][0]],
                 effective_samples=stats.get("effective_sample_count"),
@@ -232,20 +256,23 @@ def native_frames(path, topology, spec, discard, stride, seed, options, analyze)
     result = analyze(
         times_ps=time[start:], boxes_nm=cells[start:], xyz_nm=x[start:], stride=stride, **options
     )
-    for snap in result.get("snapshots", []):
+    crop = result.get("shell", {}).get("representative")
+    for snap in [*result.get("snapshots", []), *([crop] if crop else [])]:
         i = start + snap["frame"] * stride
         snap.update(
             source_frame=i,
             joined_frame=i,
             source_path=str(path),
             topology=str(topology),
-            atom_names=[a.name for a in top.atoms],
-            atom_serials=[a.serial for a in top.atoms],
+            atom_names=[top.atom(j).name for j in snap["atom_indices"]],
+            atom_serials=[top.atom(j).serial for j in snap["atom_indices"]],
             step=first + i * step,
             seed=seed,
         )
     if engine.startswith("lammps"):
         result["lammps_ids"] = identity
+        if crop:
+            crop["lammps_ids"] = [identity[j] for j in crop["atom_indices"]]
     return dict(seed=seed, duplicates_removed=0, declared_time_grid=spec, **result)
 
 
@@ -276,15 +303,16 @@ def aimd_frames(path, spec, discard, stride, seed, options, analyze):
     result = analyze(
         times_ps=times[start:], xyz_nm=xyz[start:], boxes_nm=cells[start:], stride=stride, **options
     )
-    for snap in result.get("snapshots", []):
+    crop = result.get("shell", {}).get("representative")
+    for snap in [*result.get("snapshots", []), *([crop] if crop else [])]:
         i = start + snap["frame"] * stride
         snap.update(
             source_frame=i,
             joined_frame=i,
             source_path=str(path),
             topology=str(path),
-            atom_names=symbols,
-            atom_serials=[None] * len(symbols),
+            atom_names=[symbols[j] for j in snap["atom_indices"]],
+            atom_serials=[None] * len(snap["atom_indices"]),
             step=first + i * step,
             seed=seed,
         )

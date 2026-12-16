@@ -207,6 +207,22 @@ def test_new_process_resume(series, tmp_path, ext):
     )
 
 
+@pytest.mark.parametrize("suffix", ["xtc", "trr"])
+def test_bad_frame_header(series, tmp_path, suffix):
+    args, write = series
+    path = tmp_path / ("corrupt." + suffix)
+    write(path.name, range(16))
+    raw = path.read_bytes()
+    k = len(raw) // 2
+    path.write_bytes(raw[:k] + b"fail" + raw[k + 4 :])
+    with pytest.raises(ValueError, match="frame header"):
+        analyze_segments([str(path)], detail="density", growing=True, **args)
+    with pytest.raises((ValueError, RuntimeError)):
+        analyze_segments([str(path)], **args)
+    path.write_bytes(raw)
+    assert analyze_segments([str(path)], detail="density", growing=True, **args)["frames"] == 16
+
+
 def test_correlated_trace(series):
     args, write = series
     data = analyze_segments([write("trace.trr", range(128))], sampling_diagnostics=True, **args)
@@ -255,8 +271,28 @@ def test_window_pairs(series):
     )
     result = profile(**data)
     assert result["sources"][0]["samples"] == 56
+    with pytest.raises(ValueError, match="requested time range"):
+        profile(**(data | dict(time_range_ps=[2, 16.25])))
     assert sum(result["probability_mass"]) == pytest.approx(1)
     assert result["relative_ci95_kj_mol"][0] == [0, 0]
+    split = windows[0] | dict(
+        path=write("u1.xtc", range(36)), continuations=[write("u2.trr", range(32, 64))]
+    )
+    replay = profile(**(data | dict(trajectory_windows=[split, windows[1]])))
+    assert replay["sources"][0]["duplicates_removed"] == 4
+    assert replay["probability_mass"] == pytest.approx(result["probability_mass"])
+    with pytest.raises(ValueError, match="reused"):
+        profile(
+            **(
+                data
+                | dict(
+                    trajectory_windows=[
+                        split,
+                        windows[1] | dict(continuations=split["continuations"]),
+                    ]
+                )
+            )
+        )
     with pytest.raises(ValueError, match="reused"):
         profile(**(data | dict(trajectory_windows=[windows[0], windows[0]])))
 

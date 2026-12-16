@@ -14,6 +14,25 @@ def _bins(z, edges):
     return ids
 
 
+def _residence_error(start, duration, nblocks, width):
+    """Delete one entry-time block at a time without splitting dwell events."""
+    ids = start // width
+    counts = np.bincount(ids, minlength=nblocks)
+    sums = np.bincount(ids, weights=duration, minlength=nblocks)
+    support = int(np.count_nonzero(counts))
+    result = dict(entry_blocks=support, residence_jackknife_sem_ps=None)
+    if not support:
+        return dict(**result, residence_status="no_complete_events")
+    if support < 2 or nblocks < 4:
+        return dict(**result, residence_status="insufficient_entry_blocks")
+    estimates = (duration.sum() - sums) / (len(duration) - counts)
+    result.update(
+        residence_status="conditional_on_independent_entry_blocks",
+        residence_jackknife_sem_ps=float(np.sqrt(nblocks - 1) * estimates.std()),
+    )
+    return result
+
+
 def observables(
     specs, x, box, t, z, edges, area, normal, c, n, block, diagnostics, indices, vectors, profile
 ):
@@ -54,6 +73,7 @@ def observables(
             row["layers"].append(
                 dict(
                     complete_events=len(duration),
+                    **_residence_error(start[ok], duration, len(t) // block, block),
                     left_censored=int(mask[0].sum()),
                     right_censored=int(mask[-1].sum()),
                     mean_complete_residence_ps=float(duration.mean()) if len(duration) else None,
@@ -69,6 +89,9 @@ def observables(
         means = event.reshape(-1, block).mean(1)
         item = dict(
             probability=float(event.mean()),
+            time_fraction=float(np.average(event[:-1], weights=np.diff(t))),
+            transitions=int(np.count_nonzero(np.diff(event))),
+            sampling_status="constant" if event.all() or not event.any() else "observed_changes",
             block_sem=float(means.std(ddof=1) / np.sqrt(len(means))),
         )
         if diagnostics:
@@ -97,4 +120,7 @@ def ensemble(runs):
     return dict(
         species=rows,
         joint_exposure=combine([[v["probability"] for v in r["joint_exposure"]] for r in runs]),
+        joint_time_fraction=combine(
+            [[v["time_fraction"] for v in r["joint_exposure"]] for r in runs]
+        ),
     )
