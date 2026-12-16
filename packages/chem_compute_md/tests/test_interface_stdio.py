@@ -337,6 +337,14 @@ def test_router(tmp_path):
                     )
                 )
             first_pmf = (await run_cached(cached_example))["result"]
+            invalid_temperatures = cached_example | dict(
+                colvar_windows=[
+                    cached_example["colvar_windows"][0] | dict(temperature_k=315),
+                    cached_example["colvar_windows"][1],
+                ]
+            )
+            mismatch = await run_cached(invalid_temperatures, expected="error")
+            assert "temperature mismatch" in str(mismatch["error"])
             warmed = cached_example | dict(
                 time_range_ps=[0, 63],
                 colvar_segment_state=first_pmf["colvar_segment_state"],
@@ -391,6 +399,7 @@ def test_router(tmp_path):
                 expected="error",
             )
             assert "overlap" in str(strict_overlap["error"])
+            assert "centers" in str(strict_overlap["error"])
             full_windows = (await run_cached(window_added | dict(colvar_segment_state={})))[
                 "result"
             ]

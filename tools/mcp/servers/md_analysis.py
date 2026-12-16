@@ -50,6 +50,8 @@ def tools() -> list[ToolSpec]:
                     "path":{"type":"string"},"continuations":{"type":"array","maxItems":31,"items":{"type":"string"}},
                     "cv":{"type":"string"},"time_unit":{"enum":["fs","ps","ns"]},
                     "center":{"type":"number"},"k":{"type":"number","exclusiveMinimum":0},
+                    "temperature_k": {"type": "number", "exclusiveMinimum": 0},
+                    "cv_unit": {"type": "string"},
                 },required=["path","cv","time_unit","center","k"])},
                 "colvar_segment_state": {
                     "type": "object",

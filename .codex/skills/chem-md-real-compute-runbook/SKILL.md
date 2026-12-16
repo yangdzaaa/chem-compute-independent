@@ -179,13 +179,13 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
   "time_range_ps": [0, 31],
   "colvar_segment_state": {},
   "colvar_windows": [
-    {"path": "left.colvar", "center": -90, "k": 0.0001, "cv": "phi", "time_unit": "ps"},
+    {"path": "left.colvar", "center": -90, "k": 0.0001, "cv": "phi", "time_unit": "ps", "temperature_k": 300, "cv_unit": "deg"},
     {"path": "right.colvar", "center": 90, "k": 0.0001, "cv": "phi", "time_unit": "ps"}
   ]
 }
 ```
 
-同一 CV、时间窗、分箱和分块设置下，`sources[].histograms_reused` 标记已复用的窗直方图。改变数据的窗重新分箱。全部窗仍一起检查重叠并求解 WHAM。提高 `min_overlap` 后若报重叠不足，核查窗间覆盖并用完整的窗列表重试。
+同一 CV、时间窗、分箱和分块设置下，`sources[].histograms_reused` 标记已复用的窗直方图。改变数据的窗重新分箱。在窗口中声明实际温度和 CV 单位，有差异的数据用独立分析。若低于 `min_overlap`，按回执中的窗中心及实测重叠定位缺口。断开时回执给出各连通组的窗中心。补齐采样后带完整窗列表重试。
 
 ### 界面复验和恢复
 

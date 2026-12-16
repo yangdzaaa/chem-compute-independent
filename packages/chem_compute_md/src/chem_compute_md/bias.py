@@ -18,7 +18,7 @@ def _samples(row, e, period):
     return x
 
 
-def _wham(windows, e, rt, period):
+def _wham(windows, e, rt, period, min_overlap=0.0):
     if not 2 <= len(windows) <= 128 or len(e) * len(windows) > 100000:
         raise ValueError("require 2-128 windows and at most 100000 grid entries")
     centers = np.asarray([w["center"] for w in windows])
@@ -39,9 +39,19 @@ def _wham(windows, e, rt, period):
             raise ValueError("periodic centers must lie in the half-open grid")
         overlap = np.append(overlap, np.minimum(norm[-1], norm[0]).sum())
     support = (hist > 0).astype(np.int32)
-    components = connected_components((support @ support.T) > 0, directed=False)[0]
+    components, labels = connected_components((support @ support.T) > 0, directed=False)
     if components > 1:
-        raise ValueError(f"disconnected histogram overlap: {components} window groups")
+        groups = [centers[labels == group].tolist() for group in range(components)]
+        raise ValueError(
+            f"disconnected histogram overlap: {components} window groups with centers {groups}"
+        )
+    weakest = int(np.argmin(overlap))
+    if overlap[weakest] < min_overlap:
+        pair = centers[[weakest, (weakest + 1) % len(centers)]]
+        raise ValueError(
+            f"neighbor overlap below requested threshold at centers {pair.tolist()}: "
+            f"{overlap[weakest]:.6g} < {min_overlap:g}"
+        )
     grid = (e[1:] + e[:-1]) / 2
     displacement = grid - centers[:, None]
     if period:
@@ -184,9 +194,7 @@ def _replica_wham(windows, edges, rt, period, reference, min_overlap, blocks, pa
         raise ValueError("provide 2-32 time blocks per replica")
 
     def solve(group):
-        logp, details = _wham(group, edges, rt, period)
-        if min(details["neighbor_overlap"]) < min_overlap:
-            raise ValueError("neighbor overlap below requested threshold")
+        logp, details = _wham(group, edges, rt, period, min_overlap)
         free_energy = -rt * (logp - np.log(np.diff(edges)))
         if not np.isfinite(free_energy[reference]):
             raise ValueError("reference bin has no observations")
@@ -419,9 +427,7 @@ def profile(
             windows, replica_uncertainty = _replica_wham(
                 windows, e, rt, period, reference_bin, min_overlap, blocks, path
             )
-        logp, details = _wham(windows, e, rt, period)
-        if min(details["neighbor_overlap"]) < min_overlap:
-            raise ValueError("neighbor overlap below requested threshold")
+        logp, details = _wham(windows, e, rt, period, min_overlap)
     else:
         x = _samples(metadynamics, e, period)
         logw = np.asarray(metadynamics["rbias_kj_mol"], float) / rt
