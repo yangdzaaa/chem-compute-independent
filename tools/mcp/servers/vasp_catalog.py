@@ -211,6 +211,10 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                         "type": "boolean",
                         "description": "Local monitoring only. Resume complete lines in this process, sample the prefix on growth, retain 12 recent steps. Omit for full electronic history.",
                     },
+                    "if_observation_version": {
+                        "type": "string", "pattern": "^[a-f0-9]{64}$",
+                        "description": "For incremental reads, return change metadata only when this version is current.",
+                    },
                     "backend": {"type": "string"},
                     "target": {"type": "string"},
                     "remote_fixture_mode": {"type": "string"},
@@ -229,6 +233,10 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                     "incremental": {
                         "type": "boolean",
                         "description": "Local monitoring only. Resume complete lines in this process, sample the prefix on growth, retain 12 recent steps. Omit for a complete SHA-256 scan.",
+                    },
+                    "if_observation_version": {
+                        "type": "string", "pattern": "^[a-f0-9]{64}$",
+                        "description": "For incremental reads, return change metadata only when this version is current.",
                     },
                     "max_bytes": {"type": "integer"},
                     "backend": {"type": "string"},
@@ -438,7 +446,19 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                     },
                     "axis_checks": {
                         "type": "object",
-                        "description": "Other independent scans under workdir/<axis>/point-*. Each requires values and tolerance in the primary observable unit. Optionally override expected_settings and max_additional_values per axis. Supply vacuum_angstrom for layers and matching relaxed_clean_references for paired scans.",
+                        "description": "Other independent scans under workdir/<axis>/point-*. Each requires values and tolerance in the primary observable unit. Optionally override expected_settings, max_additional_values and input_sha256_by_point per axis. Supply vacuum_angstrom for layers and matching relaxed_clean_references for paired scans.",
+                    },
+                    "input_sha256_by_point": {
+                        "type": "object",
+                        "description": "Bind every point in the primary convergence scan, including reference roles, to reviewed SHA-256 values for the four input files.",
+                        "additionalProperties": {
+                            "type": "object", "additionalProperties": False,
+                            "required": ["POSCAR", "INCAR", "KPOINTS", "POTCAR"],
+                            "properties": {
+                                name: {"type": "string", "pattern": "^[a-f0-9]{64}$"}
+                                for name in ("POSCAR", "INCAR", "KPOINTS", "POTCAR")
+                            },
+                        },
                     },
                     "free_energy": {
                         "type": "object",
@@ -662,6 +682,26 @@ def neb_tools(_handlers) -> list[ToolSpec]:
                             },
                             "minimum_frequency_cm1": {"type": "number", "exclusiveMinimum": 0},
                             "expected_mode_count": {"type": "integer", "minimum": 2},
+                            "reuse_frequency_observations": {
+                                "type": "boolean",
+                                "description": "Reuse validated local frequency spectra and mode vectors across temperature grids and processes under CHEM_COMPUTE_EVIDENCE_ROOT.",
+                            },
+                            "frequency_input_sha256": {
+                                "type": "object", "additionalProperties": False,
+                                "description": "Bind each collected frequency INCAR, KPOINTS and POTCAR to a reviewed digest. Requires frequency_structures and the matching POSCAR beside each OUTCAR.",
+                                "required": ["initial", "transition", "final"],
+                                "properties": {
+                                    role: {
+                                        "type": "object", "additionalProperties": False,
+                                        "required": ["INCAR", "KPOINTS", "POTCAR"],
+                                        "properties": {
+                                            name: {"type": "string", "pattern": "^[a-f0-9]{64}$"}
+                                            for name in ("INCAR", "KPOINTS", "POTCAR")
+                                        },
+                                    }
+                                    for role in ("initial", "transition", "final")
+                                },
+                            },
                             "initial_outcar": {"type": "string"},
                             "transition_outcar": {"type": "string"},
                             "direction": {

@@ -72,6 +72,17 @@ def test_incremental_oszicar_partial_restarts_and_replacements(tmp_path):
     result = probe("oszicar", path)
     assert result["segment"] == 2 and result["ionic_step_count"] == 1
     assert result["electronic_step_count"] == 1
+    assert result["first_ionic_step"]["free_energy"] == -1
+    with path.open("a") as handle:
+        handle.write("DAV: 1 -2 1e999 1e-4\n")
+    growing = probe("oszicar", path, if_observation_version=result["observation_version"])
+    assert growing["last_electronic_step"] is None and growing["pending_electronic_steps"] == 1
+    with path.open("a") as handle:
+        handle.write("DAV: 2 -2 1e-6 1e-5\n2 F= -2 E0= -2\n")
+    complete = probe("oszicar", path, if_observation_version=growing["observation_version"])
+    assert complete["read_strategy"] == "append" and complete["pending_electronic_steps"] == 0
+    assert complete["last_electronic_step"]["iteration"] == 2
+    assert complete["first_ionic_step"] == result["first_ionic_step"] and complete["last_free_energy"] == -2
 
 
 @pytest.mark.parametrize("kind", ["oszicar", "outcar_summary"])
@@ -124,3 +135,99 @@ def test_mutation_during_read_discards_uncommitted_state(tmp_path, monkeypatch):
     live_log._cursor.cache_clear()
     cold = live_log.observe_log(path, "OSZICAR")
     assert cold["read_strategy"] == "initial" and cold["ionic_steps"] == results[0]["ionic_steps"]
+
+
+def test_incremental_outcar_no_header_restart_and_observation_version(tmp_path):
+    path = tmp_path / "OUTCAR"
+    path.write_text("vasp.6.4\n NIONS=1\n NELM=60\n IBRION=2\n EDIFFG=-.03\n"
+                    "Iteration 1( 1)\n EDIFF is reached\n"
+                    "TOTAL-FORCE\n-----\n0 0 0 0 0 2\n-----\n"
+                    "Iteration 2( 1)\n")
+    initial = probe("outcar_summary", path)
+    assert initial["first_force_block"]["max_force_ev_per_ang"] == 2
+    assert not initial["electronic_cycles"]["last_cycle_converged"]
+    assert initial["executed_optimization_settings"]["IBRION"] == 2
+    same = probe("outcar_summary", path, if_observation_version=initial["observation_version"])
+    assert same["not_modified"] and same["bytes_read"] == 0 and "force_history" not in same
+    with path.open("a") as output:
+        output.write(" EDIFF is reached\n IBRION=1\n EDIFFG=-.02\nIteration 1( 1)\n"
+                     "TOTAL-FORCE\n-----\n0 0 0 0 0 .025\n-----\n")
+    updated = probe("outcar_summary", path, if_observation_version=initial["observation_version"])
+    assert not updated["not_modified"] and updated["segment"] == 2
+    assert updated["executed_optimization_settings"] == {"IBRION": 1, "EDIFFG": -.02}
+    assert updated["electronic_cycles"]["cycles"] == 1
+    assert not updated["electronic_cycles"]["last_cycle_converged"]
+    assert updated["first_force_block"]["max_force_ev_per_ang"] == .025
+
+
+def test_thousand_directory_progress_stdio(tmp_path, record_property):
+    import json
+    from time import perf_counter
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    example = skill_example("chem-vasp-real-compute-runbook", "vasp_parse_outcar_summary", case="local_progress")
+    small = " NIONS=1\nIteration 1( 1)\n EDIFF is reached\nTOTAL-FORCE\n-----\n0 0 0 0 0 2\n-----\n"
+    paths = []
+    for i in range(1000):
+        directory = tmp_path / str(i)
+        directory.mkdir()
+        path = directory / "OUTCAR"
+        path.write_text(small + (" filler\n" * 500_000 if i == 0 else ""))
+        paths.append(path)
+    process = start_mcp_server("compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path)})
+    try:
+        initialize_mcp(process)
+        assert "vasp" in call_mcp_tool(process, "chem_compute_list_servers", {})["servers"]
+        schema = call_mcp_tool(process, "chem_compute_list_tools", {
+            "server": "vasp", "tool": example["tool"], "detail": "full",
+        })["tools"][0]
+        assert schema["local_batch"] is True
+        assert "if_observation_version" in schema["inputSchema"]["properties"]
+        selected = ["observation_version", "not_modified", "bytes_read", "read_strategy",
+                    "max_force_ev_per_ang", "complete_force_blocks"]
+
+        def poll(phase, prior=None):
+            rows, sizes = [], []
+            started = perf_counter()
+            for start in range(0, 1000, 100):
+                batch = []
+                for i in range(start, start + 100):
+                    arguments = dict(example["arguments"], path=str(paths[i]))
+                    if prior:
+                        arguments["if_observation_version"] = prior[i]["observation_version"]
+                    batch.append({"id": str(i), "arguments": arguments})
+                reply = call_mcp_tool(process, "chem_compute_call_tool", {
+                    "server": example["server"], "tool": example["tool"], "batch": batch,
+                    "max_workers": 2,
+                })
+                assert reply["call_status"] == "ok", reply["error"]
+                sizes.append(len(json.dumps(reply).encode()))
+                rows.extend(item["result"] for item in reply["result"]["items"])
+            record_property(f"{phase}_seconds", perf_counter() - started)
+            record_property(f"{phase}_source_bytes", sum(row["bytes_read"] for row in rows))
+            record_property(f"{phase}_json_bytes", sum(sizes))
+            return rows
+
+        cold = poll("cold")
+        assert all(row["complete_force_blocks"] == 1 for row in cold)
+        warm = poll("warm", cold)
+        assert all(row["not_modified"] and row["bytes_read"] == 0 for row in warm)
+        with paths[0].open("a") as output:
+            output.write("Iteration 2( 1)\nTOTAL-FORCE\n-----\n0 0 0 0 0 1.25")
+        partial = poll("partial", cold)
+        assert [i for i, row in enumerate(partial) if not row["not_modified"]] == [0]
+        assert partial[0]["complete_force_blocks"] == 1
+        with paths[0].open("a") as output:
+            output.write("\n-----\n EDIFF is reached\n")
+        updated = poll("one_change", partial)
+        assert updated[0]["read_strategy"] == "append" and updated[0]["bytes_read"] < 4000
+        assert updated[0]["max_force_ev_per_ang"] == 1.25
+        assert all(row["not_modified"] for row in updated[1:])
+        full = call_mcp_tool(process, "chem_compute_call_tool", {
+            **example, "arguments": {"path": str(paths[0])}, "fields": selected[-2:],
+        })["result"]
+        assert all(full[key] == updated[0][key] for key in selected[-2:])
+    finally:
+        process.kill()
+        process.wait()

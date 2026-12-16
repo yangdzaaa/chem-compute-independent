@@ -223,7 +223,10 @@ def live_parser_result(arguments: JsonDict, logical_name: str) -> JsonDict:
     if blocker is not None:
         return blocker
     assert path is not None
-    data = observe_log(path, logical_name, int(arguments.get("max_bytes") or 262_144))
+    data = observe_log(
+        path, logical_name, int(arguments.get("max_bytes") or 262_144),
+        if_observation_version=arguments.get("if_observation_version"),
+    )
     return project_local_vasp_parser_result(
         dict(data, path=str(path)), raw_path=raw_path, path=path, logical_name=logical_name
     )

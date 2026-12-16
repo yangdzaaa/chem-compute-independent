@@ -28,6 +28,7 @@ class ForceMetrics:
         self.atom_count = len(self.mask) if self.mask else None
         self.latest_complete = False
         self.history: list[dict[str, float | int | None]] = []
+        self.first: dict[str, float | int | None] | None = None
         self.capture_final_step = capture_final_step
         self.lattice = lattice
         self.track_positions = capture_final_step
@@ -60,6 +61,8 @@ class ForceMetrics:
                     else None,
                 }
             )
+            if self.first is None:
+                self.first = self.history[-1]
 
     def consume(self, text: str) -> None:
         for line in text.splitlines():

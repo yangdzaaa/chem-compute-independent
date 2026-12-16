@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import re
 from collections.abc import Iterable
@@ -16,7 +17,12 @@ from chem_compute_vasp.input_validation import last_finite_record_float
 from chem_compute_vasp.text_output import outcar_collector
 
 _HISTORY = 12
-_HEADER = re.compile(r"(?im)^[ \t]*vasp\.\d")
+_CACHE_LOCK = Lock()
+_MARKERS = re.compile(
+    r"(?im)^[ \t]*(?P<header>vasp\.\d)"
+    r"|^.*?\bIteration[ \t]+(?P<ionic>\d+)\([ \t]*1\)"
+    r"|^[ \t]*(?P<tag>NELM|IBRION|POTIM|EDIFFG?|ISIF|ENCUT)[ \t]*=[ \t]*(?P<value>[^;\s]+)"
+)
 
 
 class OszicarSteps:
@@ -25,6 +31,7 @@ class OszicarSteps:
     def __init__(self, *, live: bool = False):
         self.live = live
         self.steps: list[dict] = []
+        self.first: dict | None = None
         self.count = self.electronic = self.pending = 0
         self.last: dict | None = None
         self.segment = 1
@@ -37,6 +44,7 @@ class OszicarSteps:
                 if self.live and self.steps and index <= self.steps[-1]["step"]:
                     self.segment += 1
                     self.steps.clear()
+                    self.first = None
                     self.count = 0
                     self.electronic = self.pending
                     if not self.pending:
@@ -49,6 +57,8 @@ class OszicarSteps:
                     "raw": line.strip(),
                 })
                 self.count += 1
+                if self.first is None:
+                    self.first = self.steps[-1]
                 self.pending = 0
                 if self.live:
                     del self.steps[:-_HISTORY]
@@ -62,23 +72,26 @@ class OszicarSteps:
                     line,
                 )
                 if match:
-                    self.last = {
-                        "iteration": int(match[1]),
-                        "delta_energy_ev": float(match[2]),
-                        "delta_eigenvalue_ev": float(match[3]),
-                        "raw": line.strip(),
-                    }
+                    delta_e, delta_eps = float(match[2]), float(match[3])
+                    self.last = ({
+                        "iteration": int(match[1]), "delta_energy_ev": delta_e,
+                        "delta_eigenvalue_ev": delta_eps, "raw": line.strip(),
+                    } if math.isfinite(delta_e) and math.isfinite(delta_eps) else None)
                 elif self.live:
                     self.last = None
 
     def result(self) -> dict:
-        return {
+        result = {
             "ionic_steps": self.steps,
             "ionic_step_count": self.count,
             "electronic_step_count": self.electronic,
             "last_electronic_step": self.last,
             "last_free_energy": self.steps[-1]["free_energy"] if self.steps else None,
         }
+        if self.live:
+            result["first_ionic_step"] = self.first
+            result["pending_electronic_steps"] = self.pending
+        return result
 
 
 def _stamp(stat: os.stat_result) -> tuple[int, ...]:
@@ -112,11 +125,14 @@ class _Cursor:
         self.offset = 0
         self.segment = 1
         self.signature = b""
+        self.saved_summary: dict[str, Any] = {}
 
     def reset(self, path: Path, kind: str) -> None:
         self.offset = 0
         self.segment = 1
         self.header_seen = False
+        self.ionic = 0
+        self.settings: dict[str, float] = {}
         if kind == "OUTCAR":
             self.consume, self.snapshot = outcar_collector(path, history_limit=_HISTORY)
         else:
@@ -129,25 +145,51 @@ class _Cursor:
             self.segment = self.steps.segment
             return
         start = 0
-        for match in _HEADER.finditer(chunk):
-            if self.header_seen or self.offset or chunk[:match.start()].strip():
+        for match in _MARKERS.finditer(chunk):
+            tag = match["tag"]
+            value = None
+            if tag:
+                try:
+                    value = float(match["value"])
+                except ValueError:
+                    continue
+                if not math.isfinite(value):
+                    continue
+                tag = tag.upper()
+            ionic = int(match["ionic"]) if match["ionic"] else None
+            restart = (
+                (match["header"] and (self.header_seen or self.ionic))
+                or (ionic is not None and ionic < self.ionic)
+                or (self.ionic and tag in self.settings and value != self.settings[tag])
+            )
+            if restart:
                 self.consume, self.snapshot = outcar_collector(structure, history_limit=_HISTORY)
                 self.segment += 1
-            self.header_seen = True
-            start = match.start()
+                self.ionic = 0
+                self.settings.clear()
+                start = match.start()
+            if match["header"]:
+                self.header_seen = True
+            if tag:
+                self.settings[tag] = value
+            if ionic is not None:
+                self.ionic = ionic
         self.consume(chunk[start:])
 
 
-@lru_cache(maxsize=128)
+@lru_cache(maxsize=2048)
 def _cursor(path: Path, kind: str) -> _Cursor:
     return _Cursor()
 
 
-def observe_log(path: Path, kind: str, buffer_bytes: int = 262_144) -> dict[str, Any]:
+def observe_log(
+    path: Path, kind: str, buffer_bytes: int = 262_144, *, if_observation_version: str | None = None,
+) -> dict[str, Any]:
     """Read only new complete lines. A monitoring observation cannot attest a file hash."""
     if buffer_bytes < 128:
         raise ValueError("buffer_bytes must be at least 128")
-    cursor = _cursor(path, kind)
+    with _CACHE_LOCK:
+        cursor = _cursor(path, kind)
     structure = path.parent / "POSCAR"
     with cursor.lock, path.open("rb") as stream:
         before = _stamp(os.fstat(stream.fileno()))
@@ -203,9 +245,15 @@ def observe_log(path: Path, kind: str, buffer_bytes: int = 262_144) -> dict[str,
             return dict(metadata, status="partial", source_unchanged=False, truncated=True,
                         warnings=["source_changed_during_read"])
         cursor.stamp, cursor.poscar = before, poscar
-        result = deepcopy(cursor.snapshot())
+        if strategy != "reuse":
+            cursor.saved_summary = deepcopy(cursor.snapshot())
+            if kind == "OUTCAR":
+                cursor.saved_summary["executed_optimization_settings"] = cursor.settings.copy()
         pending = size - cursor.offset
-        incomplete = bool(pending or result.get("force_table_pending"))
-        return dict(result, **metadata, status="partial" if incomplete else "ok",
-                    source_unchanged=True, truncated=incomplete, segment=cursor.segment,
-                    pending_bytes=pending, complete_line_offset=cursor.offset)
+        incomplete = bool(pending or cursor.saved_summary.get("force_table_pending"))
+        version = hashlib.sha256(repr(("vasp-live-log-v2", str(path), kind, before, poscar)).encode()).hexdigest()
+        unchanged = version == if_observation_version
+        summary = {} if unchanged else deepcopy(cursor.saved_summary)
+        return dict(summary, **metadata, status="partial" if incomplete else "ok", source_unchanged=True,
+                    truncated=incomplete, segment=cursor.segment, pending_bytes=pending,
+                    complete_line_offset=cursor.offset, observation_version=version, not_modified=unchanged)

@@ -23,6 +23,12 @@ Use the database task reference returned by MCP for continuation and audit. Quer
 
 For monitoring a growing local OUTCAR or OSZICAR, use `vasp_parse_outcar_summary` or `vasp_parse_oszicar` with `incremental=true`. Check `read_strategy`, pending lines and the latest complete frame. Prefix checks are sampled on growth and history is bounded to 12 steps. Use full verified parsing for qualification. To collect a new snapshot via `remote_transfer_get`, set `incremental=true` and optionally pass `previous_local_path` under the allowed local root. Use a new destination with the same filename. Check `snapshot_current` and source changes before interpreting the result.
 
+```json mcp=vasp_parse_outcar_summary case=local_progress
+{"server":"vasp","tool":"vasp_parse_outcar_summary","arguments":{"path":"/path/to/OUTCAR","incremental":true}}
+```
+
+Keep `observation_version` per path. Supply it as `if_observation_version` on the next call and reuse the preceding metrics when `not_modified=true`. Local router batches accept up to 100 items per call, each with its own path and version. Use the same stdio session for cursor reuse across batches. A new process or eviction starts a fresh parse. Inspect `first_force_block`, `force_history`, `executed_optimization_settings`, and `electronic_cycles` within the reported segment. A partial final line or force block remains pending until it is complete. Recover replaced or truncated files through the bound task and recheck the new observation.
+
 For a single input check call `vasp_validate_input_set` with `compact=true` and the planned `expected_kpoints` including mesh, centering and shift. Read `input_settings` for INCAR, geometry constraints, observed mesh and POTCAR evidence. The remote check requests only four inputs and uses a POTCAR symbol proxy. Verify actual running parameters separately in OUTCAR.
 
 Use `chem_compute_project_*` or the applicable domain tool first for every VASP operation, including read-only probes. For an unfamiliar domain tool, inspect its live schema through `chem_compute_list_tools` and invoke it through `chem_compute_call_tool`. Refresh discovery on schema errors or profile changes. Follow the same-operation SSH fallback rule in `chem-real-compute-orchestration` when the applicable call cannot complete the task.
@@ -155,6 +161,8 @@ For a cutoff–mesh interaction check at fixed geometry, supply the structure sn
 Archived local convergence points can use `vasprun.xml.gz` in place of the plain XML. The reported SHA-256 covers the compressed bytes. The XML framing check hashes those bytes in the same pass. A cold point separately reads XML for Pymatgen interpretation. `replay.artifact_hash_bytes_read` measures bytes from provenance hashing, including the framing pass. Check the returned artifact name when collecting a damaged archive. Keep OUTCAR plain for live monitoring and final review.
 
 An `encut_kpoints` scan can be the primary review alongside independent `axis_checks` such as cutoff and vacuum. Supply each check's own `values` and `tolerance` and optionally its `max_additional_values`. Use the returned `missing_steps` to find the unresolved axis, then recover the listed points under its subdirectory.
+
+For receipt-bound acceptance, add `input_sha256_by_point` to the convergence arguments or to an individual `axis_checks` entry. For that scan, map every point key, including reference keys when present, to prepared hashes for POSCAR, INCAR, KPOINTS and POTCAR. A digest mismatch identifies the input to recover under `review_artifacts`. Successful points retain the input binding alongside XML readback.
 
 Use the area of the two exposed faces for surface energy and the number of reference molecules for adsorption energy. For paired clean references, carry the ordered atom map and the independently relaxed structure into the review. Use the frozen and relaxed results with their deformation term. Check comparable spin constraints, solvent and field settings before applying thermal or reservoir shifts. The surface and adsorption formulas here use fixed-charge energies. For adsorption CHE, supply the actual temperature, voltage scale, standard-state reference and stoichiometry. The path handoff carries the static sigma-to-zero energy and a separately named TOTEN reference for NEB comparison.
 
@@ -311,6 +319,8 @@ For fixed-cell activation enthalpies, populate this request with the qualified N
 ```
 
 The enthalpy uses absolute NEB TOTEN, harmonic vibrational internal energy and the declared common `pV`. At fixed cell the pressure term cancels from activation and reaction differences. This scope covers the supplied fixed geometry and vibrational subspace. For the periodic kinetics handoff, use the `enthalpy_evidence` map at the matching temperature and reference state. It already includes ZPE. A TST estimate with `downhill_evidence_status="unavailable"` carries endpoint closure and any independently reported mode-direction evidence. Review both downhill trajectories for connected-path evidence and inspect the executed cell status.
+
+Set `harmonic_correction.reuse_frequency_observations=true` to reuse validated spectra and the transition mode across temperatures and processes. Read the per-state `frequency_replay` counters. Add `frequency_input_sha256` from the reviewed preparation receipt to require matching collected INCAR, KPOINTS and POTCAR for every state. A mismatch identifies the role and file to recover. This binding checks collected inputs against the supplied digests. Review executed method echoes separately if needed.
 
 ## Monitoring Rule
 

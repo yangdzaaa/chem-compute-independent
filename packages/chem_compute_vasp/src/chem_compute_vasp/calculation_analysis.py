@@ -128,8 +128,25 @@ def harmonic_frequency_correction(energies: list[float], temperature: float) -> 
     }
 
 
-def outcar_harmonic_thermochemistry(
-    outcar: Path, *, temperature: float, expected_mode_count: int, transition_state: bool = False,
+def read_outcar_spectrum(outcar: Path) -> dict[str, Any]:
+    """Parse frequency records and validate the execution envelope once."""
+    consume_summary, get_summary = outcar_collector(outcar.parent / "POSCAR", history_limit=1)
+    parsed = electronic_and_modes(outcar, observe=consume_summary)
+    summary = get_summary()
+    digest = parsed["source"]["source_sha256"]
+    if (not summary["completed"] or summary["error_markers"] or summary["nelm_reached"]
+            or summary["run_header_count"] > 1 or not parsed["source"]["source_unchanged"]
+            or parsed["source"]["truncated"] or not parsed["all_cycles_converged"]):
+        raise ValueError("frequency_outcar_incomplete_changed_or_unconverged")
+    return {"outcar": str(outcar), "outcar_sha256": digest, "modes": parsed["modes"]}
+
+
+def outcar_harmonic_thermochemistry(outcar: Path, **settings: Any) -> dict[str, Any]:
+    return evaluate_outcar_spectrum(read_outcar_spectrum(outcar), **settings)
+
+
+def evaluate_outcar_spectrum(
+    spectrum: dict[str, Any], *, temperature: float, expected_mode_count: int, transition_state: bool = False,
     temperatures: list[float] | None = None, minimum_frequency_cm1: float | None = None,
     pressure_volume_ev: float | None = None,
 ) -> dict[str, Any]:
@@ -145,15 +162,7 @@ def outcar_harmonic_thermochemistry(
         not math.isfinite(minimum_frequency_cm1) or minimum_frequency_cm1 <= 0
     ):
         raise ValueError("positive_soft_mode_threshold_required")
-    consume_summary, get_summary = outcar_collector(outcar.parent / "POSCAR", history_limit=1)
-    parsed = electronic_and_modes(outcar, observe=consume_summary)
-    summary = get_summary()
-    digest = parsed["source"]["source_sha256"]
-    if (not summary["completed"] or summary["error_markers"] or summary["nelm_reached"]
-            or summary["run_header_count"] > 1 or not parsed["source"]["source_unchanged"]
-            or parsed["source"]["truncated"] or not parsed["all_cycles_converged"]):
-        raise ValueError("frequency_outcar_incomplete_changed_or_unconverged")
-    modes = parsed["modes"]
+    modes, digest = spectrum["modes"], spectrum["outcar_sha256"]
     if not modes or [m["index"] for m in modes] != list(range(1, expected_mode_count + 1)):
         raise ValueError("frequency_mode_count_mismatch")
     if any(not math.isfinite(mode["energy_ev"]) or mode["energy_ev"] <= 0 for mode in modes):
@@ -182,7 +191,7 @@ def outcar_harmonic_thermochemistry(
         "status": "computed",
         "model": "ASE.HarmonicThermo.fixed_geometry.v1",
         "temperature_k": temperature,
-        "outcar": str(outcar),
+        "outcar": spectrum["outcar"],
         "outcar_sha256": digest,
         "correction_term": {
             "correction_kind": "thermal",

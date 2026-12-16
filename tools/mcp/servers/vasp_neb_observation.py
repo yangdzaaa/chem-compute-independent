@@ -9,6 +9,7 @@ import os
 import re
 from collections.abc import Callable
 from datetime import UTC, datetime
+from functools import partial
 from itertools import pairwise
 from pathlib import Path, PurePosixPath
 from typing import Literal
@@ -25,7 +26,7 @@ from chem_compute_core.transport_observation import (
     TransportPathStatus,
     TransportReceiptStatus,
 )
-from chem_compute_vasp.calculation_analysis import outcar_harmonic_thermochemistry
+from chem_compute_vasp.calculation_analysis import evaluate_outcar_spectrum, read_outcar_spectrum
 from chem_compute_vasp.input_validation import (
     parse_potcar_metadata_bytes as parse_potcar_metadata_bytes,
 )
@@ -675,6 +676,8 @@ def vasp_neb_qualify_barrier(arguments: JsonDict) -> JsonDict:
             result["harmonic_barriers"] = _neb_harmonic_barriers(result, corrections)
             if "frequency_structures" in corrections:
                 _bind_frequency_structures(request, result, corrections["frequency_structures"])
+            if "frequency_input_sha256" in corrections:
+                _check_frequency_inputs(result["harmonic_barriers"], corrections["frequency_input_sha256"])
             if "fixed_cell_enthalpy" in corrections:
                 _bind_neb_enthalpy(result, corrections)
             if "direction" in corrections:
@@ -706,6 +709,58 @@ def _bind_frequency_structures(request, result, locations):
             raise ValueError("frequency_geometry_mismatch:" + state)
         harmonic["states"][state]["frequency_poscar_sha256"] = hashlib.sha256(raw).hexdigest()
     harmonic["state_frequency_binding"] = "observed_frequency_poscar"
+
+
+def _check_frequency_inputs(harmonic, expected):
+    if harmonic["state_frequency_binding"] != "observed_frequency_poscar":
+        raise ValueError("frequency_inputs_require_bound_geometry")
+    for role, state in harmonic["states"].items():
+        for name, digest in {
+            **expected[role], "POSCAR": state["frequency_poscar_sha256"],
+        }.items():
+            path = Path(state["outcar"]).with_name(name)
+            if path.is_symlink() or not path.is_file():
+                raise ValueError(f"frequency_input_missing:{role}:{name}")
+            with path.open("rb") as stream:
+                if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                    raise ValueError(f"frequency_input_mismatch:{role}:{name}")
+    harmonic["frequency_input_binding"] = "collected_files_match_declared_sha256"
+
+
+def _frequency_replay(path, reuse, identity, compute):
+    from importlib.metadata import version
+
+    from chem_compute_vasp.modeling.specialized import replay_observation
+
+    from chem_compute_vasp import calculation_analysis, neb_image_review, text_output
+
+    cache = None
+    if reuse and (root := os.environ.get("CHEM_COMPUTE_EVIDENCE_ROOT")):
+        folder = Path(root) / "vasp-neb-frequency"
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            if not folder.is_symlink():
+                digest = hashlib.sha256()
+                for module in (calculation_analysis, neb_image_review, text_output):
+                    digest.update(Path(module.__file__).read_bytes())
+                digest.update(version("scipy").encode())
+                cache = folder, digest.hexdigest()
+        except OSError:
+            pass
+    stamps, devices = {}, {}
+    for file in (path, path.with_name("POSCAR")):
+        try:
+            stat = file.stat()
+        except FileNotFoundError:
+            if file == path:
+                raise
+            continue
+        stamps[file.name] = (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+        devices[file.name] = stat.st_dev
+    data, reused = replay_observation(path.parent, [str(path), identity, devices, stamps], cache, stamps, compute)
+    if path.name != "POSCAR" and "POSCAR" not in stamps and path.with_name("POSCAR").exists():
+        raise ValueError("frequency_poscar_appeared_during_review")
+    return data, reused, 0 if reused else stamps[path.name][1]
 
 
 def _direction(request, result, corrections):
@@ -741,10 +796,16 @@ def _direction(request, result, corrections):
         assert_periodic_atom_mapping(left.positions, right.positions, left.cell, left.numbers)
     peak = [im.image_id for im in request.observation.images].index(result["transition_image_id"])
     ts = geometries[peak]
-    path = Path(corrections["transition_outcar"])
-    values = read_imaginary_mode(
-        path, len(ts), expected_sha256=result["harmonic_barriers"]["states"]["transition"]["outcar_sha256"],
+    path = Path(corrections["transition_outcar"]).resolve()
+    harmonic = result["harmonic_barriers"]
+    expected = harmonic["states"]["transition"]["outcar_sha256"]
+    observed, reused, bytes_read = _frequency_replay(
+        path, corrections.get("reuse_frequency_observations"), ["mode_vector", len(ts), expected],
+        lambda: {"vector": read_imaginary_mode(path, len(ts), expected_sha256=expected).tolist()},
     )
+    values = np.asarray(observed["vector"], dtype=float)
+    if "frequency_replay" in harmonic:
+        harmonic["frequency_replay"]["transition_mode"] = {"reused": reused, "outcar_bytes_read": bytes_read}
     if (values.shape != (len(ts),6) or not np.isfinite(values).all()
             or max(find_mic(values[:,:3]-ts.positions, ts.cell)[1]) > 1e-4):
         raise ValueError("mode_position_mismatch")
@@ -893,7 +954,6 @@ def _parse_relaxation(out, ts, check_frame):
 
 def _downhill(report, spec, images, peak, mask, energies):
     import os
-    from functools import partial
 
     import numpy as np
     from ase.geometry import find_mic
@@ -1212,17 +1272,20 @@ def _neb_harmonic_barriers(result: JsonDict, settings: JsonDict) -> JsonDict:
     }
     if len({(path.stat().st_dev, path.stat().st_ino) for path in paths.values()}) != len(paths):
         raise ValueError("distinct_state_frequency_outcars_required")
-    states = {
-        state: outcar_harmonic_thermochemistry(
-            path,
+    states, replay = {}, {}
+    for state, path in paths.items():
+        spectrum, reused, bytes_read = _frequency_replay(
+            path, settings.get("reuse_frequency_observations"), "spectrum", partial(read_outcar_spectrum, path),
+        )
+        replay[state] = {"reused": reused, "outcar_bytes_read": bytes_read}
+        states[state] = evaluate_outcar_spectrum(
+            spectrum,
             temperature=settings["temperature_k"],
             expected_mode_count=settings["expected_mode_count"],
             transition_state=(state == "transition"),
             temperatures=settings.get("temperatures_k"),
             minimum_frequency_cm1=settings.get("minimum_frequency_cm1"),
         )
-        for state, path in paths.items()
-    }
     barriers = {}
     for direction, endpoint in (("forward", "initial"), ("reverse", "final")):
         electronic = result[f"{direction}_barrier_ev"]
@@ -1258,6 +1321,8 @@ def _neb_harmonic_barriers(result: JsonDict, settings: JsonDict) -> JsonDict:
         "states": states,
         **barriers,
     }
+    if settings.get("reuse_frequency_observations"):
+        result_payload["frequency_replay"] = replay
     if "temperatures_k" in settings:
         rows = []
         for i, t in enumerate(settings["temperatures_k"]):

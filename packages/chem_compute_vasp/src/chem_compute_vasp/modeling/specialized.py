@@ -668,16 +668,29 @@ def replay_observation(directory, identity_parts, cache, stamps, compute):
 
 
 def inspect_convergence(root: Path, request: dict[str, Any], parameters: dict[str, Any],
-                        preflight: bool, *, workers: int = 1, reuse: bool = False) -> dict[str, Any]:
+                        preflight: bool, *, workers: int = 1, reuse: bool = False,
+                        input_sha256_by_point: dict[str, Any] | None = None) -> dict[str, Any]:
     import gzip
     import hashlib
     import os
+    import re
     from concurrent.futures import ThreadPoolExecutor
     from importlib.metadata import version
     from xml.etree.ElementTree import ParseError
 
     try:
         series = build_specialized_series("convergence", request, parameters)
+        if input_sha256_by_point is not None and (
+            not isinstance(input_sha256_by_point, dict)
+            or input_sha256_by_point.keys() != {entry["key"] for entry in series}
+            or any(
+                not isinstance(files, dict) or files.keys() != {"POSCAR", "INCAR", "KPOINTS", "POTCAR"}
+                or any(not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest)
+                       for digest in files.values())
+                for files in input_sha256_by_point.values()
+            )
+        ):
+            raise ValueError("input_sha256_requires_all_planned_points_and_four_inputs")
     except (ValueError, TypeError, KeyError, IndexError) as exc:
         return {"task_family": "convergence", "status": "needs_attention", "blockers": [str(exc)],
                 "details": {}, "points": [], "can_promote_to_success": False,
@@ -718,7 +731,11 @@ def inspect_convergence(root: Path, request: dict[str, Any], parameters: dict[st
             xml_name = _static_xml_name(directory)
             stamps = {}
             devices = {}
-            for name in ("POSCAR", "CONTCAR", "OUTCAR", xml_name, "INCAR", "KPOINTS"):
+            expected_inputs = input_sha256_by_point[key] if input_sha256_by_point is not None else {}
+            files = ("POSCAR", "INCAR", "KPOINTS", "CONTCAR", "OUTCAR", xml_name)
+            if expected_inputs:
+                files = (*files, "POTCAR")
+            for name in files:
                 path = directory / name
                 if path.is_symlink() or not path.resolve().is_relative_to(root) or not path.is_file() or not path.stat().st_size:
                     raise ValueError("missing_or_invalid:" + name)
@@ -739,6 +756,8 @@ def inspect_convergence(root: Path, request: dict[str, Any], parameters: dict[st
                             raise ValueError("changed_during_point_review:" + name)
                         digests[name] = hashlib.file_digest(stream, "sha256").hexdigest()
                         hashed_bytes += stamp[1]
+                    if name in expected_inputs and digests[name] != expected_inputs[name]:
+                        raise ValueError("convergence_input_sha256_mismatch:" + name)
                 hashed_bytes += stamps["OUTCAR"][1]
                 def count_xml_bytes(count):
                     nonlocal hashed_bytes
@@ -750,7 +769,7 @@ def inspect_convergence(root: Path, request: dict[str, Any], parameters: dict[st
                 return {"artifact_sha256": digests, "observation": observation}
 
             record, hit = replay_observation(
-                directory, [str(directory), entry, devices, stamps], cache, stamps, measure,
+                directory, [str(directory), entry, devices, stamps, expected_inputs], cache, stamps, measure,
             )
             observed = record["observation"]
             point.update(artifact_sha256=record["artifact_sha256"], energy_ev=observed["energy_ev"],
@@ -758,19 +777,23 @@ def inspect_convergence(root: Path, request: dict[str, Any], parameters: dict[st
                          reciprocal_mesh_spacing_inv_angstrom=observed["reciprocal_mesh_spacing_inv_angstrom"],
                          executed_scan_settings=observed["executed_scan_settings"],
                          fixed_settings=observed["fixed_settings"])
+            if expected_inputs:
+                point["input_binding"] = "collected_files_match_declared_sha256"
             return point, observed, hit, None, hashed_bytes
         except (OSError, EOFError, ValueError, KeyError, TypeError, IndexError, ParseError) as exc:
             reason = str(exc) or type(exc).__name__
-            if reason.startswith(("missing_or_invalid:", "changed_during_point_review:")):
+            if reason.startswith(("missing_or_invalid:", "changed_during_point_review:", "convergence_input_sha256_mismatch:")):
                 review_artifacts = [reason.split(":", 1)[1]]
             elif isinstance(exc, (ParseError, EOFError, gzip.BadGzipFile)):
                 review_artifacts = [xml_name]
             elif reason in {"specialized_outcar_xml_sigma0_mismatch", "specialized_outcar_xml_toten_mismatch"}:
                 review_artifacts = ["OUTCAR", xml_name]
-            elif reason.startswith("convergence_collected_kpoints_mismatch"):
+            elif reason.startswith("convergence_collected_kpoints_mismatch") or reason == "convergence_actual_mesh_mismatch":
                 review_artifacts = ["KPOINTS", xml_name]
-            elif reason.startswith("convergence_collected_incar_mismatch"):
+            elif reason.startswith("convergence_collected_incar_mismatch") or reason == "convergence_actual_encut_mismatch":
                 review_artifacts = ["INCAR", xml_name]
+            elif reason.startswith("specialized_output_") and reason.endswith("mismatch"):
+                review_artifacts = ["POSCAR", "CONTCAR", xml_name]
             else:
                 review_artifacts = []
             point.update(blocker=reason, review_artifacts=review_artifacts,
@@ -823,9 +846,11 @@ def inspect_convergence(root: Path, request: dict[str, Any], parameters: dict[st
 
 def inspect_periodic_workflow(root: Path, request: dict[str, Any], parameters: dict[str, Any],
                               preflight: bool, checks: dict[str, Any],
-                              thermal: dict[str, Any] | None, *, workers: int = 1, reuse: bool = False) -> dict[str, Any]:
+                              thermal: dict[str, Any] | None, *, workers: int = 1, reuse: bool = False,
+                              input_sha256_by_point: dict[str, Any] | None = None) -> dict[str, Any]:
     """Replay independent scans without silently combining their settings."""
-    result = inspect_convergence(root, request, parameters, preflight, workers=workers, reuse=reuse)
+    result = inspect_convergence(root, request, parameters, preflight, workers=workers, reuse=reuse,
+                                input_sha256_by_point=input_sha256_by_point)
     if not checks and thermal is None:
         return result
     missing = [] if result["status"] == "ok" else [request.get("axis", "primary")]
@@ -857,7 +882,8 @@ def inspect_periodic_workflow(root: Path, request: dict[str, Any], parameters: d
                 params["max_additional_values"] = spec["max_additional_values"]
             if "relaxed_clean_references" in params:
                 params["relaxed_clean_references"] = spec["relaxed_clean_references"]
-            scan = inspect_convergence(directory, model, params, preflight, workers=workers, reuse=reuse)
+            scan = inspect_convergence(directory, model, params, preflight, workers=workers, reuse=reuse,
+                                       input_sha256_by_point=spec.get("input_sha256_by_point"))
         except (ValueError, KeyError, TypeError, StopIteration) as exc:
             scan = {"status": "needs_attention", "blockers": [str(exc)]}
         result["axis_checks"][axis] = scan
