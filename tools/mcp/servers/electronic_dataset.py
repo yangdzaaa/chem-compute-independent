@@ -80,36 +80,56 @@ def match_positions(source, coords):
             raise ValueError("ordered_positions_mismatch")
 
 
-def slab(path, source, options, sites=None):
-    import numpy as np
+def reduce_slab(path, source, coordinates):
     from chem_compute_vasp.electronic_field import open_grid, read_grid_header, reduce_grid
 
-    coordinates, slots = sampled_sites(source, sites if options.get("local_potential") else None)
     with open_grid(path) as stream:
         structure, shape = read_grid_header(stream)
         verify_grid_structure(structure, source)
-        reduced = reduce_grid(
-            [stream], shape, coordinates
-        )
+        reduced = reduce_grid([stream], shape, coordinates)
     if reduced["component_counts"] != [1]:
         raise ValueError("scalar_grid_required")
+    return {
+        "profile": reduced["profile"].tolist(),
+        "sites": reduced["sites"].tolist(),
+        "lattice": structure.lattice.matrix.tolist(),
+        "ion_c": structure.frac_coords[:, 2].tolist(),
+    }
+
+
+def slab(path, source, options, sites=None, *, cache=None, stamp=None):
+    import numpy as np
+
+    coordinates, slots = sampled_sites(source, sites if options.get("local_potential") else None)
+    if cache is None:
+        reduced = reduce_slab(path, source, coordinates)
+    else:
+        def compute():
+            result = reduce_slab(path, source, coordinates)
+            unchanged([stamp])
+            return json.dumps(result, allow_nan=False)
+
+        reduced = json.loads(cache.get(
+            ["locpot_grid.v1", stamp[0].name, options["grid_sha256"], source["source_sha256"], coordinates],
+            compute, count=False,
+        ))
     windows = options["windows"]
     a, b = windows["lower"]
     c, d = windows["upper"]
     if not 0 <= a < b <= c < d <= 1:
         raise ValueError("ordered_disjoint_windows_required")
-    profile = reduced["profile"]
+    profile = np.asarray(reduced["profile"])
     surface = options.get("surface", {})
     origin = surface.get("origin_c", 0)
     sign = surface.get("axis_sign", 1)
-    lattice = structure.lattice.matrix
+    lattice = np.asarray(reduced["lattice"])
     normal = np.cross(*lattice[:2])
     normal /= np.linalg.norm(normal)
     if normal @ lattice[2] < 0:
         normal = -normal
     height = float(normal @ lattice[2])
     x = ((np.arange(len(profile)) / len(profile) - origin) * sign) % 1
-    ions = ((structure.frac_coords[:, 2] - origin) * sign) % 1
+    ions = ((np.asarray(reduced["ion_c"]) - origin) * sign) % 1
     clearances = {"lower": (float(ions.min()) - b) * height, "upper": (c - float(ions.max())) * height}
     params = source.get("output_parameters", {})
     dipole = {name: params.get(name) for name in ("LDIPOL", "IDIPOL", "DIPOL")}
@@ -152,7 +172,7 @@ def slab(path, source, options, sites=None):
             vacuum - source["fermi_ev"] if reason is None else None
         )
     if options.get("local_potential"):
-        local = reduced["sites"]
+        local = np.asarray(reduced["sites"])
         for site, ids in slots.items():
             values[site + ".potential_minus_ef"] = float(
                 local[ids].mean() - source["fermi_ev"]
@@ -767,6 +787,7 @@ def aligned_bands(bands, platforms):
 
 
 def material_dataset(root, batch, config, *, cache=None, clean_run=False):
+    page = None if clean_run else config.get("observation_page")
     pairing = any("pair" in spec for spec in config["files"].values())
     spectral = "spectra" in config and not clean_run
     quantities = set()
@@ -1104,7 +1125,7 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                     ],
                     sort_keys=True,
                 )
-                cache_activity.component_hit = False
+                cache_activity.component_hit = True
 
                 def compute(
                     directory=directory,
@@ -1113,7 +1134,15 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                     context=context,
                     stamps=stamps,
                 ):
-                    cache_activity.component_hit = True
+                    if cache and component == "locpot":
+                        cache_activity.component_hit = False
+                        source_geometry, atom_sites, controls = json.loads(context)
+                        controls["grid_sha256"] = next(iter(before.values()))
+                        values, platforms = slab(
+                            stamps[0][0], source_geometry, controls, atom_sites,
+                            cache=cache, stamp=stamps[0],
+                        )
+                        return json.dumps([values, {"platforms": platforms}], allow_nan=False)
                     return component_result(
                         directory, component, tuple(before.items()), context, stamps
                     )
@@ -1275,6 +1304,22 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
         "training_ready": False,
         "csv_available": bool(content),
     }
+    if page is not None:
+        summary["recovery"] = {
+            key: {
+                "xml_path": provenance["path"],
+                "xml_sha256": provenance["source_sha256"],
+                "directory": record["directory"],
+                "component_files": record.get("component_files", {}),
+                "source_error": provenance.get("source_error"),
+                "missing_features": {name: reason for name, reason in zip(units, reasons, strict=True) if reason},
+                "issues": record["issues"],
+            }
+            for key, provenance, reasons in zip(
+                matrix["samples"], matrix["provenance"], missing, strict=True
+            )
+            if (record := audit[key]) and (any(reasons) or record["issues"] or provenance.get("source_error"))
+        }
     extra = {}
     if spectrum is not None:
         extra["spectra"] = spectrum
@@ -1305,6 +1350,20 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
             },
         )
         summary["pairs"] = paired["summary"]
+        if page is not None and paired["errors"]:
+            summary["pairs"]["recovery"] = {}
+            for key in paired["errors"]:
+                spec = config["files"][key]
+                pair = spec["pair"]
+                clean = pair.get("clean") or spec.get("energy", {}).get("clean") or {}
+                summary["pairs"]["recovery"][key] = {
+                    "clean_xml_path": clean.get("path"),
+                    "clean_xml_sha256": clean.get("source_sha256"),
+                    "clean_directory": pair.get("directory"),
+                    "adsorbed_xml_path": next(
+                        item["path"] for item in matrix["provenance"] if item["id"] == key
+                    ),
+                }
         if config.get("paired_groups"):
             groups, excluded = grouped_exports(paired["records"], config, batch)
             paired["groups"] = groups
@@ -1314,6 +1373,9 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                 {key: group[key] for key in ("recipe_sha256", "samples", "materials")}
                 for group in groups
             ]
+            if page is not None:
+                for entry, group in zip(summary["pairs"]["groups"], groups, strict=True):
+                    entry["features"] = [feature["name"] for feature in group["recipe"]["features"]]
             summary["pairs"]["excluded"] = paired["errors"] | excluded
         summary["disk_hits"] = cache.hits if cache else 0
         extra["paired_changes"] = paired
@@ -1339,8 +1401,45 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
         summary["paired_training"] = {"status": "blocked", "blockers": ["pair_and_study_required"]}
         if status == "ok":
             status = "partial"
-    if not config.get("detail"):
+    if not config.get("detail") and page is None:
         return {"status": status, "dataset_summary": summary}
+    wanted_samples = set(matrix["samples"])
+    wanted_features = set(units)
+    offset, limit = 0, None
+    if page is not None:
+        wanted_samples = set(page.get("samples", wanted_samples))
+        wanted_features = set(page.get("features", wanted_features))
+        unavailable_samples = wanted_samples.difference(matrix["samples"])
+        unavailable_features = wanted_features.difference(units)
+        expected = page.get("expected_manifest_sha256")
+        if unavailable_samples or unavailable_features:
+            if expected:
+                return {
+                    "status": "blocked", "reason": "observation_manifest_changed",
+                    "unavailable_samples": sorted(unavailable_samples),
+                    "unavailable_features": sorted(unavailable_features),
+                    "dataset_summary": summary,
+                }
+            raise ValueError("observation_page_unknown_sample_or_feature")
+        offset, limit = page.get("offset", 0), page.get("limit", 500)
+        # Hash one record at a time to bound temporary memory during pagination.
+        digest = hashlib.sha256(json.dumps(
+            ["electronic.observations.v1", [key for key in matrix["samples"] if key in wanted_samples],
+             [(name, units[name], feature_source[name]) for name in units if name in wanted_features],
+             export["recipe_sha256"]],
+            sort_keys=True, allow_nan=False,
+        ).encode())
+        for source, row, reasons in zip(matrix["provenance"], rows, missing, strict=True):
+            key = source["id"]
+            digest.update(json.dumps(
+                [source, audit[key], metadata[key], row, reasons], sort_keys=True, allow_nan=False,
+            ).encode())
+        manifest = digest.hexdigest()
+        if expected and expected.lower() != manifest:
+            return {
+                "status": "blocked", "reason": "observation_manifest_changed",
+                "observations_manifest_sha256": manifest, "dataset_summary": summary,
+            }
     table = io.StringIO(newline="")
     writer = csv.writer(table)
     writer.writerow(
@@ -1367,18 +1466,35 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
             "xml_sha256",
             "companion_hashes",
             "fermi_ev",
+            "reference",
         ]
     )
+    written = 0
+    start = offset
     for key, row, reasons in zip(matrix["samples"], rows, missing, strict=True):
+        if written == limit:
+            break
+        if key not in wanted_samples:
+            continue
+        if start >= len(wanted_features):
+            start -= len(wanted_features)
+            continue
         meta = metadata[key]
         for name, reason in zip(units, reasons, strict=True):
+            if name not in wanted_features:
+                continue
+            if start:
+                start -= 1
+                continue
+            if limit is not None and written >= limit:
+                break
             component = feature_source[name]
             sites = audit[key]["resolved_sites"]
             parts = name.split(".")
             bond_data = audit[key].get(component, {}) if component in ("cohp", "coop") else {}
             dos_column = component in ("dos", "occupied")
             site = unquote(parts[1] if dos_column else parts[0])
-            orbital = parts[2] if dos_column else ""
+            orbital = unquote(parts[2]) if dos_column else ""
             resolved = [
                 r for r in sites if r["site"] == site and (not orbital or r["orbital"] == orbital)
             ]
@@ -1405,7 +1521,7 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                     reason,
                     component,
                     source_hash,
-                    json.dumps(audit[key]["issues"]),
+                    json.dumps(audit[key]["issues"], sort_keys=True),
                     json.dumps(bond_data.get("sites", sorted({r["site"] for r in resolved}))),
                     json.dumps(indices),
                     orbital,
@@ -1424,8 +1540,27 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                         sort_keys=True,
                     ),
                     audit[key]["fermi_ev"],
+                    (
+                        "E-E_F" if dos_column
+                        else "E-E_F (LOBSTER)" if component in ("cohp", "coop")
+                        else "vacuum_minus_fermi" if name.startswith("work_function.")
+                        else "local_potential_minus_fermi" if name.endswith(".potential_minus_ef")
+                        else None
+                    ),
                 ]
             )
+            written += 1
+    if page is not None:
+        content_page = table.getvalue()
+        total = len(wanted_samples) * len(wanted_features)
+        return {
+            "status": status, "dataset_summary": summary,
+            "observations_page": {
+                "manifest_sha256": manifest, "offset": offset, "rows": written, "total": total,
+                "next_offset": offset + written if offset + written < total else None,
+                "csv": content_page, "sha256": hashlib.sha256(content_page.encode()).hexdigest(),
+            },
+        }
     dataset = {
         "observations_csv": table.getvalue(),
         "observations_sha256": hashlib.sha256(table.getvalue().encode()).hexdigest(),

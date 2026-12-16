@@ -323,6 +323,44 @@ def test_concurrent_incremental_hash_checks_revision_once(tmp_path, monkeypatch)
     assert checks == [str(source)] * 2
 
 
+def test_persistent_dos_selection_reuses_existing_atoms(tmp_path, monkeypatch):
+    from chem_compute_vasp.electronic_descriptors import dos_batch
+
+    from chem_compute_vasp import electronic_bands
+
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "cache"))
+    args = joined_inputs(tmp_path)["dos_batch"]
+    args["samples"] = args["samples"][:1]
+    seen = []
+    read = electronic_bands.read_site_dos
+
+    def record(path, sample, selections):
+        seen.append([(selection["site"], selection.get("atoms")) for selection in selections])
+        return read(path, sample, selections)
+
+    monkeypatch.setattr(electronic_bands, "read_site_dos", record)
+    cache_type = load_mcp_module("servers.electronic_cache").ElectronicCache
+    reused = []
+    first = dos_batch(tmp_path, args, cache=cache_type(), reuse=reused)
+    assert len(seen) == 1
+    assert reused == []
+    assert dos_batch(tmp_path, args, cache=cache_type(), reuse=reused) == first
+    assert reused == [args["samples"][0]["id"]]
+    seen.clear()
+    new_selection = {"site": "second", "orbital": "s", "atoms": [2]}
+    args["selections"] = [new_selection, *args["selections"]]
+    result = dos_batch(tmp_path, args, cache=cache_type())
+    assert seen == [[("second", [2])]]
+    assert result["rows"][1:] == first["rows"]
+    assert result == dos_batch(tmp_path, args)
+    seen.clear()
+    args["selections"].append({"site": "second", "orbital": "d", "atoms": [2]})
+    extended = dos_batch(tmp_path, args, cache=cache_type())
+    assert seen == [[("second", [2])]]
+    assert extended["rows"][:-1] == result["rows"]
+    assert extended == dos_batch(tmp_path, args)
+
+
 def test_partial_collinear_projection_and_soc_through_mcp(tmp_path):
     from xml.etree import ElementTree as ET
 

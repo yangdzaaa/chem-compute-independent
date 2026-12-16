@@ -391,6 +391,24 @@ Use `dataset.spectra.selection` to page observations in one energy reference. Th
 
 LOBSTER curves use `E-E_F (LOBSTER)` and optical spectra use `photon`. Run separate selections for those references. A reference mismatch blocks the selection. Use the feature matrix and paired descriptor recipe for training, and use spectral pages to inspect their source curves.
 
+Use `observation_page` to inspect a bounded page of feature observations. Optional `samples` and `features` narrow the page in batch and matrix order. Use the returned `next_offset` and `manifest_sha256` as `offset` and `expected_manifest_sha256` for continuation. If the manifest changes, restart at the first page after checking the paths and missing columns in `dataset_summary.recovery`. For a failed pair, `dataset_summary.pairs.recovery` locates its clean and adsorbed XML inputs. With `paired_groups=true`, the summary also lists eligible columns within each group. Missing values stay empty and carry their reason. Omit `observation_page` and set `detail=true` to retrieve the strict feature matrix for training.
+
+```json mcp=sumo_band_dos_render case=observation_page
+{
+  "parse_only": true,
+  "dos_batch": {"persistent_cache": true},
+  "dataset": {
+    "detail": false,
+    "observation_page": {
+      "features": ["dos.cell.total.unpolarized.states", "metal.bader_net"],
+      "limit": 2
+    }
+  }
+}
+```
+
+Add the usual work directory, samples, selections, energy windows and companion paths to these options. With persistent caching, adding a DOS selection at fixed integration settings parses the ions needed for the added selection. Each cache miss still scans the XML sequentially. Adjusting a vacuum window reuses the reduction while the LOCPOT, structure and sampled coordinates match.
+
 Use `dos_window_diagnostics` for the portions below and around the Fermi level inside each requested window. Vacuum-aligned samples can have different clipped integration limits, recorded for each side. Decimation sensitivity measures dependence on the tabulated knots. Test grid convergence with independent calculations at different resolutions.
 
 For restructured slabs, set `pair.mapping_analysis` with an ambiguity tolerance and a neighbor cutoff in Å. The result reports alternative complete bijections within the declared displacement envelope, periodic coordination, elements and oriented layer heights. If plausible mappings change the selected atom set, the affected site deltas have an explicit ambiguity reason. To recover a site-level comparison, verify the correspondence or select a complete invariant group of equivalent atoms.
