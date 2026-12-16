@@ -126,6 +126,33 @@ def test_molecular_batch(application, engine):
     result = service.execute(args)["result"]
     assert result["status"] == "complete", result["conformers"]
     assert result["parse_count"] == 6
+    import hashlib
+
+    scan = root / "torsion.csv"
+    scan.write_text("degree,kj_mol\n0,0\n90,2\n180,4\n270,2\n360,0\n")
+    params = args["parameters"]
+    params["rrho_confirmed"] = True
+    member = params["species"]["product"]["conformers"][0]
+    member["rotor"] = dict(
+        mode_index=0,
+        frequency_cm1=100,
+        stationary_sha256=hashlib.sha256((root / member["path"]).read_bytes()).hexdigest(),
+        segment_index=0,
+        temperature_k=298.15,
+        scan_path=scan.name,
+        scan_sha256=hashlib.sha256(scan.read_bytes()).hexdigest(),
+        method="fixture",
+        replacement_minus_rrho_kj_mol=2,
+    )
+    assert service.execute(args)["result"]["reactions"][0]["delta_g_kj_mol"] == pytest.approx(
+        result["reactions"][0]["delta_g_kj_mol"] + 2
+    )
+    scan.write_text("changed")
+    assert service.execute(args)["result"]["status"] == "blocked"
+    member["rotor"]["scan_sha256"] = hashlib.sha256(scan.read_bytes()).hexdigest()
+    assert service.execute(args)["result"]["status"] == "blocked"
+    member.pop("rotor")
+    params.pop("rrho_confirmed")
     import copy
 
     model = copy.deepcopy(args["parameters"])
