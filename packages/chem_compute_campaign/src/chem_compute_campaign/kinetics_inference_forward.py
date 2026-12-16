@@ -350,7 +350,21 @@ def predict(prepared, parameters, values, solve: Callable, *, with_endpoints=Fal
     network = fitted_network(prepared, parameters, values)
     item = prepared.specification
     outputs = {}
-    for time, samples in prepared.solves.items():
+    plan = prepared.solves
+    coverage_times = ()
+    if (
+        not with_endpoints
+        and len(plan) > 1
+        and all(
+            isinstance(row.observable, Coverage) and row.time.mode == "instantaneous"
+            for row in item.observations
+        )
+    ):
+        # The forward solver already provides a dense BDF trajectory. Flux and
+        # rate receipts use their own endpoint solves and resolution checks.
+        coverage_times = tuple(plan)
+        plan = {coverage_times[-1]: coverage_times}
+    for time, samples in plan.items():
         try:
             request = dict(network, time_s=time, sample_times_s=list(samples))
             key = digest([prepared.forward_key, values.tolist(), time, samples, with_endpoints])
@@ -372,6 +386,8 @@ def predict(prepared, parameters, values, solve: Callable, *, with_endpoints=Fal
             outputs[time] = solve(key, integrate)
         except (ValueError, ArithmeticError, RuntimeError) as exc:
             raise PredictionError(item.id, "forward_solver", str(exc), time_s=time) from exc
+    if coverage_times:
+        outputs = {row["time_s"]: row for row in outputs[coverage_times[-1]]["history"]}
 
     observations = []
     for row in item.observations:
