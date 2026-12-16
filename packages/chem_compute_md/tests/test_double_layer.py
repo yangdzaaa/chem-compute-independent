@@ -111,3 +111,9 @@ def test_elapsed_time_profiles_in_variable_triclinic_cell():
     assert elapsed["joint_occupied_time_fraction"] == pytest.approx([0.5])
     assert elapsed["CN_mean_product_mol_L2"] == pytest.approx([5 * c**2 / 16])
     assert elapsed["CN_product_block_sem_mol_L2"] == pytest.approx([3 * c**2 / 16])
+    assert elapsed["CN_covariance_mol_L2"] == pytest.approx([-(c**2) / 64])
+    assert elapsed["C_minus_N_block_sem_mol_L"] == pytest.approx([0], abs=1e-15)
+    joint = elapsed["joint_residence"][0]
+    assert joint["mean_complete_residence_ps"] == 1
+    assert joint["mean_complete_residence_bounds_ps"] == [0, 3]
+    assert joint["left_censored"] and not joint["right_censored"]

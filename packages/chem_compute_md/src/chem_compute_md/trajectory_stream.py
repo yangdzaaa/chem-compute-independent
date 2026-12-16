@@ -124,7 +124,18 @@ def blocks(
         raise ValueError("trajectory final step differs from requested step")
 
 
-def _rolling(paths, atoms, chunk, interval, target, state, cursor, history, terminal_unchanged):
+def _rolling(
+    paths,
+    atoms,
+    chunk,
+    interval,
+    target,
+    state,
+    cursor,
+    history,
+    terminal_unchanged,
+    max_interval_ps=None,
+):
     import mdtraj as md
 
     from chem_compute_md.online import growing_blocks
@@ -157,18 +168,23 @@ def _rolling(paths, atoms, chunk, interval, target, state, cursor, history, term
                         offset = skip
             prior = {"interval": dt, "last_step": last}
         cursor.clear()
-        for batch in growing_blocks(path, atoms, chunk, interval, None, prior, cursor, skip):
+        for batch in growing_blocks(
+            path, atoms, chunk, interval, None, prior, cursor, skip, max_interval_ps
+        ):
             times = batch[1]
             if first is None:
                 first = float(times[0])
             if previous is not None:
+                delta = float(times[0]) - previous
                 if dt is None:
-                    dt = float(times[0]) - previous
-                if dt <= 0 or not np.isclose(
-                    times[0] - previous,
-                    dt,
-                    atol=max(1e-7, 2 * float(np.spacing(np.float32(abs(times[0]))))),
-                ):
+                    dt = delta
+                tolerance = max(1e-7, 2 * float(np.spacing(np.float32(abs(times[0])))))
+                valid = (
+                    delta <= max_interval_ps + tolerance
+                    if max_interval_ps is not None
+                    else np.isclose(delta, dt, atol=tolerance)
+                )
+                if delta <= 0 or not valid:
                     raise ValueError("time gap in growing segments")
                 if interval and batch[2][0] - last != interval:
                     raise ValueError("step gap in growing segments")
@@ -198,6 +214,33 @@ def _identity(path):
     ]
 
 
+def _integrate_density(bins, area, widths, split, times, elapsed):
+    """Integrate left-held densities, including the interval crossing the reader boundary."""
+    integral = np.asarray(elapsed["integral"])
+    if elapsed["last_time"] is not None:
+        integral += (times[0] - elapsed["last_time"]) * np.asarray(elapsed["last_density"])
+    dt = np.diff(times, append=times[-1])
+    terminal = []
+    for group, selected_bins in enumerate((bins[:, :split], bins[:, split:])):
+        rows, cols = np.where((selected_bins >= 0) & (selected_bins < len(widths)))
+        integral[group] += (
+            np.bincount(
+                selected_bins[rows, cols], weights=dt[rows] / area[rows], minlength=len(widths)
+            )
+            / widths
+        )
+        last = selected_bins[-1]
+        terminal.append(
+            (
+                np.bincount(last[(last >= 0) & (last < len(widths))], minlength=len(widths))
+                / (area[-1] * widths)
+            ).tolist()
+        )
+    elapsed.update(integral=integral.tolist(), last_density=terminal, last_time=float(times[-1]))
+    if elapsed["first_time"] is None:
+        elapsed["first_time"] = float(times[0])
+
+
 def density(paths, topology, atoms, discard, stride, seed, state, options, project):
     """Resume over closed segments. Welford moments require storage only per bin."""
     import hashlib
@@ -206,6 +249,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     chunk = options.pop("chunk_frames", 256)
     rebuild_changed = options.pop("rebuild_changed", False)
     from chem_compute_md.online import observe, report
+    from chem_compute_md.time_statistics import tick_indices
 
     vectors = options.pop("_vectors")
     validate_bins = options.pop("_bins")
@@ -223,8 +267,20 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         "growing",
         "orientation",
         "rdf_edges_nm",
+        "sampling_tick_ps",
+        "max_interval_ps",
     }:
         raise ValueError("density detail accepts selections and sampling only")
+    tick = options.get("sampling_tick_ps")
+    max_interval = options.get("max_interval_ps")
+    if (tick is not None or max_interval is not None) and (
+        not tick
+        or not max_interval
+        or not np.isfinite([tick, max_interval]).all()
+        or not 0 < tick <= max_interval
+        or stride != 1
+    ):
+        raise ValueError("irregular density requires a positive tick and gap bound and stride=1")
     surface, c, n = [options[key] for key in ("surface", "carbon", "nitrogen")]
     ids = surface + c + n
     if not all((surface, c, n)) or len(set(ids)) != len(ids) or min(ids) < 0 or max(ids) >= atoms:
@@ -287,18 +343,40 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     total = sum(row[2] for row in history)
     cursor = {}
     stats = dict(state.get("observables", {}))
+    elapsed = dict(state.get("elapsed", {}))
+    if tick and not elapsed:
+        elapsed = dict(
+            integral=np.zeros(shape).tolist(), first_time=None, last_time=None, last_density=None
+        )
+    last_observed = history[-1][-1] if history else None
     if growing:
         total = state.get("total", 0)
     terminal_unchanged = growing and done > 0 and files[done - 1] == state["files"][-1]
     reader = (
-        _rolling(paths, atoms, chunk, interval, target, state, cursor, history, terminal_unchanged)
+        _rolling(
+            paths,
+            atoms,
+            chunk,
+            interval,
+            target,
+            state,
+            cursor,
+            history,
+            terminal_unchanged,
+            max_interval,
+        )
         if growing
-        else blocks(paths[done:], atoms, chunk, interval, target, history, state)
+        else blocks(paths[done:], atoms, chunk, interval, target, history, state, max_interval)
     )
     for xyz, t, s, box in reader:
         last = int(s[-1])
         if first is None:
             first = float(t[0])
+        if tick:
+            tick_indices(
+                t if last_observed is None else np.r_[last_observed, t], first, tick, max_interval
+            )
+            last_observed = float(t[-1])
         total += len(t)
         if total > 1:
             dt = (float(t[-1]) - first) / (total - 1)
@@ -331,6 +409,8 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         mobile = z[:, len(surface) :]
         bins = np.searchsorted(e, mobile, side="right") - 1
         bins[mobile == e[-1]] = len(e) - 2
+        if tick:
+            _integrate_density(bins, area, np.diff(e) * 0.602214076, len(c), t[take], elapsed)
         offset = 0
         while offset < len(area):
             stop = min(len(area), offset + width - selected % width)
@@ -369,6 +449,8 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         m2=m2.tolist(),
         pending=pending.tolist(),
     )
+    if tick:
+        summary["elapsed"] = elapsed
     summary["state_sha256"] = hashlib.sha256(
         json.dumps(summary, sort_keys=True).encode()
     ).hexdigest()
@@ -392,6 +474,17 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
             number_nm3=(mean[i] * 0.602214076).tolist(),
             block_sem_mol_L=np.sqrt(m2[i] / (count * (count - 1))).tolist() if count > 1 else None,
         )
+    if tick:
+        duration = elapsed["last_time"] - elapsed["first_time"]
+        result.update(
+            sampling_tick_ps=tick,
+            observed_duration_ps=duration,
+            time_weighting="Left-held samples over the observed span. Equal-duration block SEM requires full analysis.",
+        )
+        for i, key in enumerate(("C", "N")):
+            result[key]["time_mean_mol_L"] = (
+                (np.asarray(elapsed["integral"][i]) / duration).tolist() if duration else None
+            )
     if growing:
         result["pending_bytes"] = cursor["pending_bytes"]
     report(stats, options, result)

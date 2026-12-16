@@ -78,6 +78,35 @@ def test_colvar_interval_after_unit_conversion(tmp_path):
         profile([0, 1, 2], 300, colvar=source, time_range_ps=[0, 2])
 
 
+def test_periodic_colvar_restart_matches_wrapped_cv_and_rejects_changed_bias(tmp_path):
+    first, second = (tmp_path / name for name in ("first", "second"))
+    header = "#! FIELDS time phi rbias\n"
+    first.write_text(header + "0 -135 0\n1 180 1\n2 135 0\n")
+    second.write_text(header + "1 -180 1\n2 -225 0\n3 45 0\n")
+    options = dict(
+        edges=[-180, -90, 0, 90, 180],
+        temperature_k=300,
+        period=360,
+        cv_unit="deg",
+        colvar=dict(
+            path=str(first),
+            continuations=[str(second)],
+            time_unit="ps",
+            cv_unit="deg",
+            cv="phi",
+            bias="rbias",
+            energy_unit="kJ/mol",
+        ),
+    )
+    result = profile(**options)
+    assert result["source"]["duplicates_removed"] == 2
+    assert result["source"]["samples"] == 4
+    assert result["empty_bins"] == [1]
+    second.write_text(header + "1 -180 2\n2 -225 0\n3 45 0\n")
+    with pytest.raises(ValueError, match="conflicting"):
+        profile(**options)
+
+
 def test_wham():
     options = dict(edges=[0, 1, 2], temperature_k=300)
     left = dict(center=0.5, k=10, samples=[0.5] * 8 + [1.5])
@@ -87,6 +116,44 @@ def test_wham():
     assert result["neighbor_overlap"] == pytest.approx([2 / 9])
     with pytest.raises(ValueError, match="overlap"):
         profile(**options, windows=[dict(left, samples=[0.5]), dict(right, samples=[1.5])])
+
+
+def test_wham_uses_connected_support_when_neighbor_is_missing():
+    args = dict(edges=[0, 1, 2, 3, 4], temperature_k=300)
+    windows = [
+        dict(center=0.5, k=1, samples=[0.5, 1.5] * 16),
+        dict(center=1.5, k=1, samples=[2.5, 3.5] * 16),
+        dict(center=2.5, k=1, samples=[0.5, 2.5] * 16),
+    ]
+    result = profile(**args, windows=windows)
+    assert result["neighbor_overlap"] == [0.0, 0.5]
+    assert result["coverage"]["occupied_bins"] == 4
+    assert result["coverage"]["connected_windows"] == 3
+    assert sum(result["probability_mass"]) == pytest.approx(1)
+    with pytest.raises(ValueError, match="overlap below"):
+        profile(**args, windows=windows, min_overlap=0.1)
+
+
+def test_colvar_effective_samples_for_wrapped_correlated_trace(tmp_path):
+    import math
+
+    first = tmp_path / "COLVAR"
+    series = [179 + math.sin(i / 10) * 8 for i in range(192)]
+    first.write_text(
+        "#! FIELDS time phi rbias\n"
+        + "".join(f"{i} {(value + 180) % 360 - 180:.12g} 0\n" for i, value in enumerate(series))
+    )
+    source = dict(
+        path=str(first),
+        cv="phi",
+        bias="rbias",
+        cv_unit="deg",
+        time_unit="ps",
+        energy_unit="kJ/mol",
+    )
+    result = profile([-180, 0, 180], 300, colvar=source, period=360)
+    assert result["weight_ess"] == pytest.approx(192)
+    assert 1 < result["source"]["effective_samples"] < 96
 
 
 def test_meta():

@@ -5,7 +5,29 @@ from pathlib import Path
 
 import numpy as np
 
-from chem_compute_md.time_statistics import elapsed_blocks
+from chem_compute_md.time_statistics import elapsed_blocks, residence_bounds, residence_error
+
+
+def _joint_residence(times, occupied, width):
+    changes = np.diff(occupied.astype(np.int8), axis=0, prepend=0, append=0)
+    rows = []
+    for layer, transitions in enumerate(changes.T):
+        entries = np.flatnonzero(transitions == 1)
+        exits = np.flatnonzero(transitions == -1)
+        complete = (entries > 0) & (exits < len(times))
+        entries, exits = entries[complete], exits[complete]
+        durations = times[exits] - times[entries]
+        rows.append(
+            dict(
+                complete_events=len(entries),
+                left_censored=bool(occupied[0, layer]),
+                right_censored=bool(occupied[-1, layer]),
+                mean_complete_residence_ps=float(durations.mean()) if len(entries) else None,
+                mean_complete_residence_bounds_ps=residence_bounds(times, entries, exits),
+                **residence_error(times, entries, durations, width, elapsed=True),
+            )
+        )
+    return rows
 
 
 def exposure_blocks(t, z, edges, area, carbon, nitrogen, width, *, elapsed=False):
@@ -45,19 +67,33 @@ def exposure_blocks(t, z, edges, area, carbon, nitrogen, width, *, elapsed=False
         "blocks": rows,
     }
     if elapsed:
-        moments = elapsed_blocks(t, product, len(rows))
-        fractions = elapsed_blocks(t, occupied, len(rows))
+        size = len(rows)
+        c_blocks, n_blocks, moments, fractions = (
+            elapsed_blocks(t, values, size) for values in (c, n, product, occupied)
+        )
+        mean_c, mean_n, mean_product = (v.mean(axis=0) for v in (c_blocks, n_blocks, moments))
+        omit_c, omit_n, omit_product = (
+            (v.sum(axis=0) - v) / (size - 1) for v in (c_blocks, n_blocks, moments)
+        )
+        omit_covariance = omit_product - omit_c * omit_n
+        difference = c_blocks - n_blocks
         result["elapsed"] = dict(
             weighting="left-held samples in equal-duration blocks over the observed time span",
             first_time_ps=float(t[0]),
             last_time_ps=float(t[-1]),
             block_duration_ps=float((t[-1] - t[0]) / len(rows)),
-            CN_mean_product_mol_L2=moments.mean(axis=0).tolist(),
+            CN_mean_product_mol_L2=mean_product.tolist(),
             CN_product_block_sem_mol_L2=(moments.std(axis=0, ddof=1) / np.sqrt(len(rows))).tolist(),
             joint_occupied_time_fraction=fractions.mean(axis=0).tolist(),
-            joint_occupied_time_block_sem=(
-                fractions.std(axis=0, ddof=1) / np.sqrt(len(rows))
+            joint_occupied_time_block_sem=(fractions.std(axis=0, ddof=1) / np.sqrt(size)).tolist(),
+            C_minus_N_mean_mol_L=difference.mean(axis=0).tolist(),
+            C_minus_N_block_sem_mol_L=(difference.std(axis=0, ddof=1) / np.sqrt(size)).tolist(),
+            CN_covariance_mol_L2=(mean_product - mean_c * mean_n).tolist(),
+            CN_covariance_block_jackknife_sem_mol_L2=(
+                np.sqrt(size - 1) * omit_covariance.std(axis=0)
             ).tolist(),
+            joint_residence=_joint_residence(t, occupied, width),
+            joint_residence_definition="Consecutive observed co-occupancy in a layer by any selected C and N. Bounds assume single transitions between saved frames. Boundary-censored events are excluded from means.",
         )
     return result
 

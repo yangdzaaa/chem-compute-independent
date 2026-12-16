@@ -174,6 +174,16 @@ def test_router(tmp_path):
             )
             rejected = await stream(timed | dict(max_interval_ps=1), expected="error")
             assert rejected is None
+            streamed_timing = {
+                key: value
+                for key, value in timed.items()
+                if key not in {"hbonds", "molecules", "joint_blocks"}
+            } | dict(detail="density", growing=True, chunk_frames=1)
+            streamed = await stream(streamed_timing)
+            for key, expected in timed_result["ensemble"]["C"].items():
+                assert streamed["ensemble"]["C"][key] == pytest.approx(expected, rel=1e-12)
+            unchanged = await stream(streamed_timing | dict(resume_state=streamed["resume_state"]))
+            assert [replica["new_frames"] for replica in unchanged["replicas"]] == [0, 0]
             for run in layered["replicas"]:
                 assert run["shell"]["representative"]["atom_indices"] == [0, 1, 2]
             partial = await stream(
@@ -190,6 +200,10 @@ def test_router(tmp_path):
             assert compact["ensemble"] == response.structuredContent["result"]["ensemble"]
             assert "time_ps" not in compact["replicas"][0]
             assert compact["replicas"][0]["snapshots"][2]["step"] == 500
+            for page in ([0, 1], [2]):
+                chunk = await stream(request | dict(response_detail="compact", extract=page))
+                for a, b in zip(chunk["replicas"], compact["replicas"], strict=True):
+                    assert a["snapshots"] == [b["snapshots"][i] for i in page]
             resumed = await stream(
                 density | {"resume_state": initial["resume_state"], "expected_last_step": 500}
             )
@@ -269,6 +283,23 @@ def test_router(tmp_path):
             assert bias.structuredContent["result"]["relative_ci95_kj_mol"][1] == pytest.approx(
                 [-2, -2]
             )
+            failed_fit = await session.call_tool(
+                "chem_compute_call_tool",
+                dict(
+                    server="md-analysis",
+                    tool="md_analysis_bias",
+                    arguments=dict(
+                        edges=[0, 1, 2],
+                        temperature_k=300,
+                        windows=[
+                            dict(center=0.5, k=300, samples=[0.5] * 999 + [1.5]),
+                            dict(center=1.5, k=300, samples=[1.5] * 1000),
+                        ],
+                    ),
+                ),
+            )
+            assert failed_fit.structuredContent["result"] is None
+            assert "WHAM did not converge" in str(failed_fit.structuredContent["error"])
             protocol = dict(
                 cv="distance",
                 atoms=[1, 2],

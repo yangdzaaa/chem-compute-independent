@@ -15,7 +15,9 @@ def validate_header(raw, pos, suffix, remaining):
         raise ValueError(f"invalid {suffix} frame header at byte {pos}")
 
 
-def growing_blocks(path, atoms, chunk, interval, target, state, cursor, overlap=0):
+def growing_blocks(
+    path, atoms, chunk, interval, target, state, cursor, overlap=0, max_interval_ps=None
+):
     from MDAnalysis.lib.formats.libmdaxdr import TRRFile, XTCFile
 
     p = Path(path)
@@ -65,11 +67,13 @@ def growing_blocks(path, atoms, chunk, interval, target, state, cursor, overlap=
                     delta = frame.time - previous
                     if dt is None:
                         dt = delta
-                    if delta <= 0 or not np.isclose(
-                        delta,
-                        dt,
-                        atol=max(1e-7, 2 * float(np.spacing(np.float32(abs(frame.time))))),
-                    ):
+                    tolerance = max(1e-7, 2 * float(np.spacing(np.float32(abs(frame.time)))))
+                    valid = (
+                        delta <= max_interval_ps + tolerance
+                        if max_interval_ps is not None
+                        else np.isclose(delta, dt, atol=tolerance)
+                    )
+                    if delta <= 0 or not valid:
                         raise ValueError("time gap in growing trajectory")
                     if interval and frame.step - last != interval:
                         raise ValueError("step gap in growing trajectory")
