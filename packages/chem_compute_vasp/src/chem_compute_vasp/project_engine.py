@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+from io import BytesIO, TextIOWrapper
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, ClassVar
@@ -15,11 +16,88 @@ from chem_compute_core.runtime_support import quote_linux
 from chem_compute_vasp.input_validation import (
     check_relax,
     check_static,
+    normalize_task_family,
     parse_potcar_metadata_bytes,
     render_vasp_slurm_script,
 )
 from chem_compute_vasp.parse import VaspRealOutputDirectoryRequest, parse_vasp_real_output_directory
 from chem_compute_vasp.text_output import stream_outcar_summary
+
+_BASE_OUTPUTS = ("OUTCAR", "OSZICAR", "CONTCAR", "vasprun.xml", "vasp.out", "vasp.err", "DOSCAR", "EIGENVAL")
+_ELECTRONIC_OUTPUTS = ("CHGCAR", "WAVECAR", "PROCAR", "LOCPOT", "AECCAR0", "AECCAR1", "AECCAR2",
+                       "ELFCAR", "WAVEDER", "vaspwave.h5", "vaspout.h5")
+_ELECTRONIC_INPUTS = {"CHGCAR", "WAVECAR"}
+
+
+def _project_family(arguments: Any) -> str:
+    family = str(arguments.get("task_family") or "default").lower()
+    if family in {"band", "dos", "hse", "gw", "bader", "elf", "locpot"}:
+        return family
+    if family in {"default", "sp", "single_point"}:
+        return "static"
+    if family in {"opt", "optimization"}:
+        return "relax"
+    return normalize_task_family(family)
+
+
+def _electronic_inputs(contents: dict[str, bytes], arguments: Any, incar: Any, structure: Any,
+                       kpoints: Any, family: str) -> dict[str, Any]:
+    spec = arguments.get("scientific_spec") or {}
+    if not isinstance(spec, dict):
+        raise ValueError("vasp_scientific_spec_must_be_an_object")
+    expected = spec.get("vasp_parent_artifacts", {})
+    if not isinstance(expected, dict) or expected.keys() - _ELECTRONIC_INPUTS:
+        raise ValueError("vasp_parent_artifacts_must_map_chgcar_or_wavecar_to_sha256")
+    selected = _ELECTRONIC_INPUTS & contents.keys()
+    istart = incar.get("ISTART", 0)
+    icharg = incar.get("ICHARG", 2)
+    required = set()
+    if istart in {1, 2, 3}:
+        required.add("WAVECAR")
+    if icharg in {1, 11}:
+        required.add("CHGCAR")
+    if istart == 3:
+        raise ValueError("vasp_istart3_requires_specialized_tmpcar_restart")
+    line_mode = kpoints.style.name.lower() == "line_mode"
+    if family == "band" and (icharg != 11 or not line_mode):
+        raise ValueError("vasp_band_requires_icharg11_and_line_mode_kpoints")
+    if family == "dos" and line_mode:
+        raise ValueError("vasp_dos_requires_brillouin_zone_sampling")
+    if required - selected:
+        raise ValueError("vasp_electronic_input_missing:" + ",".join(sorted(required - selected)))
+    if selected != expected.keys() or selected != required:
+        raise ValueError("vasp_electronic_inputs_require_matching_parent_hashes_and_incar")
+    observed = {}
+    for name in sorted(selected):
+        raw = contents[name]
+        digest = hashlib.sha256(raw).hexdigest()
+        if not raw or expected[name] != digest:
+            raise ValueError("vasp_parent_artifact_hash_mismatch:" + name)
+        write_tag = {"CHGCAR": "LCHARG", "WAVECAR": "LWAVE"}[name]
+        if incar.get(write_tag) is not False:
+            raise ValueError("vasp_parent_input_requires_explicit_no_overwrite:" + write_tag)
+        observed[name] = {"sha256": digest, "bytes": len(raw)}
+    if "CHGCAR" in selected:
+        import numpy as np
+        from ase.io.vasp import read_vasp_configuration
+
+        try:
+            with TextIOWrapper(BytesIO(contents["CHGCAR"]), encoding="utf-8") as stream:
+                parent = read_vasp_configuration(stream)
+                grid = next(line.split() for line in stream if line.strip())
+                if len(grid) != 3 or any(int(size) <= 0 for size in grid):
+                    raise ValueError("invalid_grid")
+                if not next(line for line in stream if line.strip()).split():
+                    raise ValueError("empty_grid")
+        except (IndexError, StopIteration, ValueError) as exc:
+            raise ValueError("vasp_chgcar_geometry_or_grid_header_invalid") from exc
+        if (list(parent.symbols) != [site.specie.symbol for site in structure.structure]
+                or not np.allclose(parent.cell.array, structure.structure.lattice.matrix, rtol=0, atol=1e-6)):
+            raise ValueError("vasp_chgcar_cell_or_species_mismatch")
+        delta = parent.get_scaled_positions(wrap=False) - structure.structure.frac_coords
+        if np.any(abs(delta - np.rint(delta)) > 1e-5):
+            raise ValueError("vasp_chgcar_geometry_mismatch")
+    return observed
 
 
 class VaspProjectEngine(NativeProjectEngine):
@@ -30,12 +108,22 @@ class VaspProjectEngine(NativeProjectEngine):
     analysis_input_files = ("POSCAR",)
     capabilities: ClassVar[dict[str, Any]] = {
         "input_mode": "complete_local_native_bundle",
-        "supported_task_families": ["static", "single_point", "relax", "optimization"],
+        "supported_task_families": ["static", "single_point", "relax", "optimization", "band", "dos"],
         "recovery_modes": ["original", "final_geometry"],
         "limitations": ["Requires local POSCAR, INCAR, KPOINTS and POTCAR; POTCAR content is never returned.",
             "Remote VASPKIT POTCAR generation and specialized NEB/restart workflows retain the existing MCP adapter.",
             "Engine software availability is not established by registration."],
     }
+
+    def call(self, action: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        plan = (arguments.get("_project_preparation_plan") or {}).get("check", {})
+        if action in {"submit", "collect", "analyze"} and plan.get("prepared_task_family") not in {
+            None, _project_family(arguments)
+        }:
+            return {"status": "blocked", "blockers": ["vasp_task_family_changed_check_stale"], "can_submit": False}
+        if action == "collect" and not arguments.get("artifact_names"):
+            arguments = {**arguments, "artifact_names": list(_BASE_OUTPUTS)}
+        return super().call(action, arguments)
 
     def sources(self, arguments: Any) -> Any:
         source = arguments.get("source_directory")
@@ -76,10 +164,14 @@ class VaspProjectEngine(NativeProjectEngine):
             blockers.append("potcar_order_or_dataset_count_mismatch")
         if int(incar.get("IMAGES", 0)):
             blockers.append("neb_requires_existing_specialized_project_handler")
-        family = str(arguments.get("task_family") or "").lower()
-        if family and family not in {"default", "static", "single_point", "sp", "relax", "opt", "optimization"}:
+        family = _project_family(arguments)
+        if family not in {"static", "relax", "band", "dos"}:
             blockers.append("native_vasp_project_task_family_not_connected")
-        task_family_check = (check_relax if family in {"relax", "opt", "optimization"} else check_static)(
+        conflicts = contents.keys() & ((set(_BASE_OUTPUTS) | set(_ELECTRONIC_OUTPUTS)) - _ELECTRONIC_INPUTS)
+        if conflicts:
+            blockers.append("vasp_prepared_input_conflicts_with_output:" + ",".join(sorted(conflicts)))
+        parent_inputs = _electronic_inputs(contents, arguments, incar, structure, kpoints, family)
+        task_family_check = (check_relax if family == "relax" else check_static)(
             Path(arguments["workdir"]), {key: str(value) for key, value in incar.items()}, {},
             {"failure_class": "not_enough_output"}, "preflight")
         blockers.extend(task_family_check.get("blockers") or [])
@@ -89,6 +181,8 @@ class VaspProjectEngine(NativeProjectEngine):
                 "configuration_blockers": resources, "engine_adapter_version": self.adapter_version,
                 "input_file": "POSCAR", "atom_count": len(structure.structure),
                 "task_family_check": task_family_check,
+                "prepared_task_family": family,
+                "parent_artifact_inputs": parent_inputs,
                 "species": structure.site_symbols, "incar_tags": dict(incar),
                 "kpoints_style": str(kpoints.style),
                 "potential_metadata": {key: potential[key] for key in ("symbols", "dataset_end_count", "potential_family")},
@@ -122,7 +216,9 @@ class VaspProjectEngine(NativeProjectEngine):
         return script
 
     def output_names(self, arguments: Any) -> Any:
-        return ["OUTCAR", "OSZICAR", "CONTCAR", "vasprun.xml", "vasp.out", "vasp.err", "DOSCAR", "EIGENVAL"]
+        plan = (arguments.get("_project_preparation_plan") or {}).get("check", {})
+        parent_inputs = plan.get("parent_artifact_inputs", {})
+        return [name for name in (*_BASE_OUTPUTS, *_ELECTRONIC_OUTPUTS) if name not in parent_inputs]
 
     def log_names(self, arguments: Any) -> Any:
         return ["OSZICAR", "OUTCAR", "vasp.out", "vasp.err"]
