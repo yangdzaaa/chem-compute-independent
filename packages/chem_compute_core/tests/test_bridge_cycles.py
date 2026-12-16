@@ -68,6 +68,115 @@ def test_tst_direction():
     assert plan(network(r), "microkinetics")["status"] == "BLOCK"
 
 
+def test_periodic_frequency_receipt_to_directional_rates_stdio(tmp_path, monkeypatch):
+    import hashlib
+    import math
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+    from chem_compute_vasp.neb_observation import parse_neb_structure_fingerprint
+    from packages.chem_compute_vasp.tests.test_neb_barrier_qualification import (
+        _observation,
+        _request,
+    )
+    from scipy.constants import Boltzmann, Planck, elementary_charge
+
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(tmp_path))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "evidence"))
+    obs = _observation()
+    correction = dict(temperature_k=300, expected_mode_count=2)
+    images, structures, endpoints = [], [], {}
+    for state, image, x in zip(
+        ("initial", "transition", "final"), obs.images, (9.8, 0, 0.2), strict=True
+    ):
+        geometry = f"H\n1\n10 0 0\n0 10 0\n0 0 10\nH\n2\nCartesian\n{x} 0 0\n5 5 5\n"
+        structure = tmp_path / (state + ".vasp")
+        structure.write_text(geometry)
+        structures.append(str(structure))
+        fingerprint = parse_neb_structure_fingerprint(
+            geometry, source_file=image.structure.source_file
+        )
+        images.append(image.model_copy(update={"structure": fingerprint}))
+        path = tmp_path / (state + ".OUTCAR")
+        label = "f/i" if state == "transition" else "f"
+        path.write_text(
+            "Iteration 1( 1)\naborting loop because EDIFF is reached\n"
+            f"1 {label} = 2 THz 66.7 cm-1 8.3 meV\n X Y Z dx dy dz\n"
+            "0 0 0 -1 0 0\n5 5 5 0 0 0\n2 f = 3 THz 100 cm-1 12.4 meV\n"
+            "General timing and accounting informations\n"
+        )
+        correction[state + "_outcar"] = str(path)
+        if state != "transition":
+            endpoints[state] = dict(
+                structure_representation_sha256=fingerprint.structure_representation_sha256,
+                frequency_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+                frequency_poscar_sha256=hashlib.sha256(structure.read_bytes()).hexdigest(),
+                energy_ev=image.final_energy_ev,
+                adsorption_free_energy_ev_per_cell=image.final_energy_ev + 9,
+                conditions={"temperature_k": 300},
+                fixed_settings={"ENCUT": 500},
+                clean_reference="relaxed_clean",
+                reference_states={"clean": "same"},
+            )
+    correction.update(
+        direction=dict(image_structures=structures, min_overlap=0.9, displacement_angstrom=0.05),
+        frequency_structures=dict(zip(("initial", "transition", "final"), structures, strict=True)),
+        endpoint_comparison=dict(endpoints, tolerance_ev=1e-5),
+    )
+    qualification = _request(observation=obs.model_copy(update={"images": tuple(images)}))
+    domain = dict(server="vasp", tool="vasp_neb_qualify_barrier")
+    campaign = "chem_compute_campaign_plan_followups"
+    process = start_mcp_server("compute")
+    try:
+        initialize_mcp(process)
+        assert call_mcp_tool(process, "chem_compute_list_servers", {}, 2)["status"] == "ok"
+        listing = call_mcp_tool(
+            process,
+            "chem_compute_list_tools",
+            dict(
+                detail="full",
+                selections={"vasp": [domain["tool"]], "chem-compute": [campaign]},
+            ),
+            3,
+        )
+        assert listing["status"] == "ok", listing
+        args = dict(request=qualification.model_dump(mode="json"), harmonic_correction=correction)
+        report = call_mcp_tool(process, "chem_compute_call_tool", dict(domain, arguments=args), 4)[
+            "result"
+        ]
+        assert report["gate"]["status"] == "pass", report
+        assert report["endpoint_comparison"]["tst"]["mode_direction_verified"] is True
+        data = network(report)
+        call = dict(
+            task=dict(
+                task_id="hydrogen-hop",
+                task_family="microkinetics",
+                gate_status="PASS",
+                handoff=data,
+            )
+        )
+        reply = call_mcp_tool(process, campaign, call, 5)
+        assert reply["status"] == "ok", reply
+        step = reply["required_followups"][0]["rates"][-1]
+        assert step["neb_evidence"]["qualification_id"] == report["qualification_id"]
+        assert step["forward_barrier_ev"] - step["reverse_barrier_ev"] == pytest.approx(0.2)
+        thermal = Boltzmann * 300
+        for direction in ("forward", "reverse"):
+            terms = report["harmonic_barriers"][direction]
+            expected = (
+                thermal
+                / Planck
+                * math.exp(-terms["harmonic_free_energy_barrier_ev"] * elementary_charge / thermal)
+            )
+            assert step[direction + "_s_inv"] == pytest.approx(expected, rel=1e-10)
+        data["species"]["H_bridge"]["g_ev"] += 0.02
+        assert call_mcp_tool(process, campaign, call, 6)["caveats"] == [
+            "network_neb_free_energy_mismatch"
+        ]
+    finally:
+        process.terminate()
+        process.communicate(timeout=10)
+
+
 def test_no_repeated_correction():
     from test_kinetic_conditions import thermal
     from test_open_kinetics import competition
@@ -77,6 +186,149 @@ def test_no_repeated_correction():
     assert sum(out["components_ev"].values()) == pytest.approx(out["correction_ev"])
     data["molecular_thermal"]["applied_corrections"] = ["standard_state"]
     assert plan(data, "microkinetics")["status"] == "BLOCK"
+
+
+def test_molecular_thermal_requires_matching_isotope_alignment():
+    from test_kinetic_conditions import thermal
+    from test_open_kinetics import competition
+
+    data = thermal(competition.__wrapped__())
+    binding = data["molecular_thermal"]
+    masses = [13.003, 15.995]
+    reactant, product, saddle = binding["report"]["conformers"]
+    for row in (reactant, product, saddle):
+        row["isotope_masses_amu"] = masses
+    path = saddle["irc"]
+    path["atomnos"] = [6, 8]
+    for role in ("forward", "reverse", "reactant", "product"):
+        path["records"].setdefault(role, {}).update(isotope_masses_amu=masses, atom_map=[0, 1])
+    assert plan(data, "microkinetics")["status"] == "BLOCK"
+    binding["isotope_masses_amu"] = [12, 15.995]
+    assert plan(data, "microkinetics")["caveats"] == [
+        "molecular_thermal_isotope_alignment_mismatch"
+    ]
+    binding["isotope_masses_amu"] = masses
+    out = plan(data, "microkinetics")
+    assert out["status"] == "ok", out
+    assert out["required_followups"][0]["molecular_thermal"]["isotope_masses_amu"] == masses
+
+
+def test_source_isotopic_rotor_and_composite_rates(tmp_path, monkeypatch):
+    import hashlib
+    import math
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+    from packages.chem_compute_ops.tests.test_molecular_reactions import batch
+    from scipy.constants import Boltzmann, Planck, R, physical_constants
+
+    root = tmp_path / "project"
+    root.mkdir()
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(root))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "evidence"))
+    args = dict(batch(root, "gaussian"), project_root=str(root))
+    params = args["parameters"]
+    params.update(
+        rrho_confirmed=True,
+        single_point_model=dict(
+            method="MP2", basis="def2-TZVP", environment="gas", max_rmsd_angstrom=1e-4
+        ),
+    )
+    for source in root.glob("*.out"):
+        source.write_text(" AtmWgt= 12.0000000 15.9949146 2.0141018\n" + source.read_text())
+    for species in params["species"].values():
+        species["isotope_masses_amu"] = [12.0, 15.995, 2.014]
+        for conformer in species["conformers"]:
+            path = root / conformer["path"]
+            point = path.with_name("sp-" + path.name)
+            text = path.read_text().split("Optimization completed")[0]
+            point.write_text(
+                text.replace("HF", "MP2").replace("def2-SVP", "def2-TZVP")
+                + "EUMP2 = -112.7\nNormal termination of Gaussian\n"
+            )
+            conformer["single_point"] = {"path": point.name}
+    params["species"]["ts"]["conformers"][0]["degeneracy"] = 3
+    params["species"]["product"]["conformers"][0]["degeneracy"] = 2
+    scan = root / "torsion.csv"
+    scan.write_text("degree,kj_mol\n0,0\n90,2\n180,4\n270,2\n360,0\n")
+    product = root / "product.out"
+    params["species"]["product"]["conformers"][0]["rotor"] = dict(
+        mode_index=0,
+        frequency_cm1=100,
+        segment_index=0,
+        temperature_k=298.15,
+        stationary_sha256=hashlib.sha256(product.read_bytes()).hexdigest(),
+        scan_path=scan.name,
+        scan_sha256=hashlib.sha256(scan.read_bytes()).hexdigest(),
+        method="fixture",
+        replacement_minus_rrho_kj_mol=2,
+    )
+    process = start_mcp_server("compute")
+    campaign = "chem_compute_campaign_plan_followups"
+    target = dict(server="visualization", tool="visualization_molecular_analysis")
+    try:
+        initialize_mcp(process)
+        assert call_mcp_tool(process, "chem_compute_list_servers", {}, 2)["status"] == "ok"
+        schemas = call_mcp_tool(
+            process,
+            "chem_compute_list_tools",
+            dict(
+                detail="full",
+                selections={"visualization": [target["tool"]], "chem-compute": [campaign]},
+            ),
+            3,
+        )
+        assert schemas["status"] == "ok", schemas
+        reply = call_mcp_tool(process, "chem_compute_call_tool", dict(target, arguments=args), 4)
+        report = reply["result"]["result"]
+        assert report["status"] == "complete", report["conformers"]
+        transient = dict(molecular=report, time_s=0.25, initial=dict(reactant=0, product=1))
+        request = dict(
+            task=dict(
+                task_id="isotopic",
+                task_family="microkinetics",
+                gate_status="PASS",
+                handoff=transient,
+            )
+        )
+        out = call_mcp_tool(process, campaign, request, 5)
+        assert out["status"] == "ok", out
+        result = out["required_followups"][0]
+        (rates,) = result["rates"]
+        assert rates["isotope_evidence"] == "mapped_stationary_and_bidirectional_irc"
+        assert rates["reaction_enthalpy_kj_mol"] is None
+        assert rates["reaction_enthalpy_status"] == "independent_enthalpy_evidence_unavailable"
+        t = params["temperature_k"]
+        eh = physical_constants["Hartree energy"][0]
+        rt = Boltzmann * t
+        # All single points have the same electronic energy. The reactant has
+        # two identical thermal corrections with weights 1 and 3.
+        expected_forward = (3 / 4) * (rt / Planck) * math.exp(-0.02 * eh / rt)
+        expected_reverse = (3 / 2) * (rt / Planck) * math.exp(-0.03 * eh / rt + 2000 / (R * t))
+        assert rates["forward_s_inv"] == pytest.approx(expected_forward, rel=1e-8)
+        assert rates["reverse_s_inv"] == pytest.approx(expected_reverse, rel=1e-8)
+        total = expected_forward + expected_reverse
+        assert result["fractions"]["reactant"] == pytest.approx(
+            expected_reverse / total * -math.expm1(-total * transient["time_s"])
+        )
+        ts = report["conformers"][-1]
+        reverse = ts["irc"]["records"]["reverse"]
+        reverse["isotope_masses_amu"][-1] = 1.008
+        assert call_mcp_tool(process, campaign, request, 6)["caveats"] == [
+            "molecular_irc_isotope_mismatch:reverse"
+        ]
+        reverse["isotope_masses_amu"][-1] = 2.0141
+        ts["observed_pressure_atm"] = 2.0
+        assert call_mcp_tool(process, campaign, request, 7)["caveats"] == [
+            "molecular_observed_standard_state_mismatch"
+        ]
+        ts["observed_pressure_atm"] = 1.0
+        ts["g_hartree"] += ts["standard_shift_hartree"]
+        assert call_mcp_tool(process, campaign, request, 8)["caveats"] == [
+            "inconsistent_thermal_components"
+        ]
+    finally:
+        process.terminate()
+        process.communicate(timeout=10)
 
 
 @pytest.mark.parametrize("integrated", [False, True])
