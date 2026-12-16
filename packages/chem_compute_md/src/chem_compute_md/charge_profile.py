@@ -43,7 +43,7 @@ def describe_charge(spec, charges, edges, mean):
     )
 
 
-def analyze_charge(spec, z, edges, area, block, times=None):
+def analyze_charge(spec, z, edges, area, block, times=None, joint=None):
     charges = charge_vector(spec, z.shape[1])
     frames = charge_moments(z, edges, area, charges)
     blocks = frames.reshape(-1, block, *frames.shape[1:]).mean(axis=1)
@@ -55,6 +55,17 @@ def analyze_charge(spec, z, edges, area, block, times=None):
         integral = elapsed_blocks(times, frames.reshape(len(frames), -1), len(blocks))
         mean = integral.mean(axis=0).reshape(frames.shape[1:])
         result["elapsed"] = describe_charge(spec, charges, edges, mean)
+        if joint is not None:
+            joint["elapsed"]["charge_source_ref"] = spec["source_ref"]
+            for row, moments in zip(
+                joint["elapsed"]["blocks"], integral.reshape(blocks.shape), strict=True
+            ):
+                density, cumulative, charge = moments
+                row.update(
+                    charge_density_e_nm3=density.tolist(),
+                    cumulative_charge_e_nm2=np.r_[0, cumulative].tolist(),
+                    mean_charge_in_range_e=float(charge.sum()),
+                )
     return result
 
 

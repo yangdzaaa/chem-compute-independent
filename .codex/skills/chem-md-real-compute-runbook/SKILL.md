@@ -102,11 +102,26 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
   "max_interval_ps": 1,
   "detail": "density",
   "charge_profile": {"charges_e": [0, 1, -1], "source_ref": "signed three-site fixture"},
-  "joint_blocks": true
+  "joint_blocks": true,
+  "stream_joint_residence": true,
+  "shell": {"center": 0, "radius_nm": 0.3},
+  "molecules": [
+    {"atom_index": 1, "masses_da": [12]},
+    {"atom_index": 2, "masses_da": [14]}
+  ],
+  "species": [
+    {"name": "orientation probe", "sites": [1], "tips": [[0, 2]],
+     "condition": {"neighbors": [2], "cutoff_nm": 0.3}}
+  ],
+  "hbonds": {"triples": [[1, 2, 0]], "max_da_nm": 0.3, "min_angle_deg": 0}
 }
 ```
 
 核对 `new_frames`、`duplicates_removed` 和 `joint_elapsed` 的浓度乘积、协方差与联合时间比例。已关闭的中间段变更时先核对来源，再用 `rebuild_changed=true` 重算受影响副本。桥接核验使用完整坐标和来源哈希。
+
+密度模式在 `conditioned_species` 返回条件取向、驻留和删失，在 `hydrogen_residence` 返回逐供氢体–氢–受体三元组的占据和驻留。`shell_residence` 使用和整读一样的全分子壳层定义，需提供完整的分子划分。`stream_joint_residence` 将 C/N 同时占据的驻留写入 `joint_elapsed.joint_residence`。续读保存未结束事件的进入时间，末帧右删失随新增观测更新。跨源区间以前一观测加权，短暂离开仍受保存间隔限制。不同长度副本各自报告随访截断时间。若需滞后相关、等时长桥接块或校验坐标，使用完整分析。增长轨迹须保留原始前缀，前缀或闭段修改后核对来源再重建相应状态。
+
+完整分析同时指定 `charge_profile`、`joint_blocks` 和时间格时，`joint_blocks.elapsed.blocks` 带同一时间窗的电荷密度与累计面电荷。每块还记录从该块进入的完整与右删失联合驻留事件数，以及完整事件时长之和。事件可跨块并随访至离开或轨迹终点。桥接读取同窗 C/N 及全轨联合驻留，新增逐块电荷和驻留字段可随结果保留供独立复核。
 
 `charge_profile.charges_e` 按拓扑原子顺序给出整盒力场部分电荷，`source_ref` 记录参数来源。核对 `net_cell_charge_e`、`cell_neutral` 和积分范围外电荷。以 `a×b` 为法向，每帧按瞬时分箱体积计算 `density_e_nm3`，`cumulative_e_nm2` 从第一个箱边界置零。计算电势还需要独立的电静力模型和边界条件。密度模式的电荷均值纳入所有已选帧，标准误采用已完成的帧块。启用时间格时还返回观测时长加权的电荷均值。
 
@@ -120,7 +135,7 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
 
 多副本 WHAM 使用现有 `windows`、`trajectory_windows` 或 `colvar_windows`。按副本连续输入完全相同的有序窗中心和力常数，每副本内中心递增。声明共同的 `reference_bin`。可选的 `blocks` 在每副本分别分块，块内覆盖也须连通。以下合成占据数用两个副本说明参考箱和区间。
 
-```json mcp=md_analysis_bias
+```json mcp=md_analysis_bias case=replica_counts
 {
   "edges": [0, 1, 2],
   "cv_unit": "nm",

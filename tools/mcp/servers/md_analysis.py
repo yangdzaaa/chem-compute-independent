@@ -87,13 +87,17 @@ def tools() -> list[ToolSpec]:
                     "expected_last_step": {"type":"integer","description":"Reject an incomplete production trajectory."},
                     "block_frames": {"type": "integer", "minimum": 1},
                     "joint_blocks": {"type": "boolean", "description": "Full with stride 1 returns C/N block moments and source identities. Density with a declared tick grid returns resumable elapsed joint moments."},
+                    "stream_joint_residence": {
+                        "type": "boolean",
+                        "description": "Density only. With joint_blocks and a tick grid, retain continuous jointly occupied spells across segments.",
+                    },
                     "charge_profile": object_schema(
                         {"charges_e": samples, "source_ref": {"type": "string", "minLength": 1}},
                         required=["charges_e", "source_ref"],
                     ),
                     "surface": indices,
                     "carbon": indices,
-                    "species":{"type":"array","minItems":1,"description":"Full, stride 1. Optional tips define water orientation. Add condition with neighbor indices and cutoff to resolve orientation and residence by coordination and incident supplied hydrogen bonds.","items":object_schema({"name":{"type":"string"},"sites":indices,"tips":{"type":"array","items":{**indices,"minItems":2,"maxItems":2}},"condition":object_schema({"neighbors":indices,"cutoff_nm":{"type":"number","exclusiveMinimum":0}},required=["neighbors","cutoff_nm"])},required=["name","sites"])},
+                    "species":{"type":"array","minItems":1,"description":"Stride 1. Optional tips define water orientation. Condition resolves orientation and residence by coordination and supplied hydrogen bonds. In density mode supply condition, tips and a time grid.","items":object_schema({"name":{"type":"string"},"sites":indices,"tips":{"type":"array","items":{**indices,"minItems":2,"maxItems":2}},"condition":object_schema({"neighbors":indices,"cutoff_nm":{"type":"number","exclusiveMinimum":0}},required=["neighbors","cutoff_nm"])},required=["name","sites"])},
                     "nitrogen": indices,
                     "alignment": indices,
                     "extract": indices,

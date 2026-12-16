@@ -85,9 +85,7 @@ def equilibrium(spec, time):
     return result
 
 
-def shell_summary(
-    spec, x, cell, time, whole, groups, surface, carbon, nitrogen, vectors, eligible, block
-):
+def shell_membership(spec, x, cell, groups, surface, vectors):
     center = spec["center"]
     radius = spec["radius_nm"]
     if (
@@ -97,20 +95,30 @@ def shell_summary(
         raise ValueError(
             "shell center must be a surface atom and radius within half the minimum cell height"
         )
-    ids = [group["atom_indices"] for group in groups]
-    if sorted(surface + [i for g in ids for i in g]) != list(range(x.shape[1])):
+    if not groups or sorted(surface + [i for g in groups for i in g]) != list(range(x.shape[1])):
         raise ValueError("complete nonoverlapping solvent partition required")
-    masks = []
+    return np.stack(
+        [
+            np.min(np.linalg.norm(vectors(x[:, g] - x[:, [center]], cell), axis=2), axis=1)
+            <= radius
+            for g in groups
+        ],
+        axis=1,
+    )
+
+
+def shell_summary(
+    spec, x, cell, time, whole, groups, surface, carbon, nitrogen, vectors, eligible, block
+):
+    center, radius = spec["center"], spec["radius_nm"]
+    ids = [group["atom_indices"] for group in groups]
+    active = shell_membership(spec, x, cell, ids, surface, vectors)
     residence = []
-    for g in ids:
-        d = vectors(x[:, g] - x[:, [center]], cell)
-        present = np.min(np.linalg.norm(d, axis=2), axis=1) <= radius
-        masks.append(present)
+    for g, present in zip(ids, active.T, strict=True):
         events = dynamics(present, time, 0)
         residence.append(
             dict(atom_indices=g, **{k: v for k, v in events.items() if not isinstance(v, list)})
         )
-    active = np.stack(masks, axis=1)
     changes = np.diff(active.astype(int), axis=0)
     counts = active.sum(axis=1)
     composition = np.array([[len(set(g) & set(carbon)), len(set(g) & set(nitrogen))] for g in ids])
@@ -165,4 +173,5 @@ def shell_summary(
         exits=int((changes == -1).sum()),
         residence=residence,
         representative=selected,
+        elapsed_mean_coordination=float(np.average(counts[:-1], weights=np.diff(time))),
     )

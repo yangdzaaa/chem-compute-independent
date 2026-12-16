@@ -98,7 +98,7 @@ def test_joint_density_changed_middle_segment_reconciles_to_full(series, tmp_pat
     args, write = series
     paths = [write(f"joint-{i}.xtc", range(i * 4, i * 4 + 4)) for i in range(3)]
     config = args | dict(sampling_tick_ps=0.25, max_interval_ps=0.25, joint_blocks=True)
-    density = config | dict(detail="density")
+    density = config | dict(detail="density", stream_joint_residence=True)
     before = analyze_segments(paths, **density)
     with md.open(paths[1]) as stream:
         xyz, times, steps, boxes = stream.read()
@@ -122,6 +122,99 @@ def test_joint_density_changed_middle_segment_reconciles_to_full(series, tmp_pat
         assert refreshed["joint_elapsed"][field] == pytest.approx(
             full["joint_blocks"]["elapsed"][field], abs=1e-12
         )
+    assert [row["residence_survival"] for row in refreshed["joint_elapsed"]["joint_residence"]] == [
+        row["residence_survival"] for row in full["joint_blocks"]["elapsed"]["joint_residence"]
+    ]
+
+
+def test_triclinic_replica_residence_at_nonuniform_times(series, tmp_path):
+    from pathlib import Path
+
+    md = pytest.importorskip("mdtraj")
+    mda = pytest.importorskip("MDAnalysis")
+    args, _ = series
+    options = args | dict(
+        edges_nm=[-0.6, 0, 0.6],
+        sampling_tick_ps=1,
+        max_interval_ps=4,
+        joint_blocks=True,
+        charge_profile=dict(charges_e=[0, 1, -1, 0], source_ref="analytic neutral cell"),
+        isolate_failures=True,
+    )
+    density = options | dict(detail="density", growing=True, stream_joint_residence=True)
+    replicas = []
+    for seed, times, active, side, ext in (
+        (17, [0, 1, 3, 6, 7, 11], [1, 0, 1, 0, 1, 1], 1, "xtc"),
+        (31, [0, 1, 2, 4, 5, 6, 8, 10], [0, 1, 1, 0, 0, 1, 0, 1], -1, "trr"),
+    ):
+        base = np.arange(len(times), dtype=np.float32)
+        boxes = np.tile(np.array([[2, 0, 0], [0.3, 2, 0], [0.25, 0.21, 3]]), (len(times), 1, 1))
+        boxes[:, 0, 0] += 0.15 * base
+        boxes[:, 2, 2] += 0.1 * base
+        coordinates = np.zeros((len(times), 4, 3), dtype=np.float32)
+        coordinates[:, 1, 2] = side * 0.2
+        coordinates[:, 2, 2] = side * np.where(active, 0.4, 0.85)
+        coordinates[::2, 2] += boxes[::2, 2]
+        paths = []
+        for part, sl in enumerate((slice(0, 4), slice(2, None))):
+            path = str(tmp_path / f"seed-{seed}-{part}.{ext}")
+            with md.open(path, "w") as handle:
+                handle.write(
+                    coordinates[sl],
+                    time=np.asarray(times, np.float32)[sl],
+                    step=np.asarray(times, np.int32)[sl],
+                    box=boxes[sl],
+                )
+            paths.append(path)
+        replicas.append(dict(seed=seed, paths=paths))
+        universe = mda.Universe(args["topology"], paths)
+        for index, frame in enumerate(universe.trajectory):
+            j = index if index < 4 else index - 2
+            cell = frame.triclinic_dimensions
+            signed_z = frame.positions[2, 2]
+            signed_z -= cell[2, 2] * np.rint(signed_z / cell[2, 2])
+            assert (abs(signed_z) < 6) == bool(active[j])
+
+    a, b = replicas
+    old = analyze_segments(
+        **(a | dict(paths=a["paths"][:1])),
+        replicas=[b | dict(paths=b["paths"][:1])],
+        **density,
+    )["resume_state"]
+    tail = Path(b["paths"][-1])
+    data = tail.read_bytes()
+    tail.write_bytes(data[: len(data) // 6 + 7])
+    partial = analyze_segments(**a, replicas=[b], resume_state=old, **density)
+    assert partial["status"] == "partial"
+    assert [failure["seed"] for failure in partial["failed_replicas"]] == [31]
+    assert partial["replicas"][0]["observed_duration_ps"] == 11
+    tail.write_bytes(data)
+    restored = analyze_segments(
+        **a, replicas=[b], resume_state=old | partial["resume_state"], **density
+    )
+    full = analyze_segments(**a, replicas=[b], **options)
+    assert [row["new_frames"] for row in restored["replicas"]] == [0, 4]
+    for online, reference, layer, occupied in zip(
+        restored["replicas"], full["replicas"], (1, 0), (8 / 11, 0.5), strict=True
+    ):
+        elapsed = online["joint_elapsed"]
+        assert elapsed["joint_occupied_time_fraction"][layer] == pytest.approx(occupied)
+        assert elapsed["CN_covariance_mol_L2"] == pytest.approx(
+            reference["joint_blocks"]["elapsed"]["CN_covariance_mol_L2"], abs=1e-12
+        )
+        assert (
+            elapsed["joint_residence"][layer]["residence_survival"]
+            == (
+                reference["joint_blocks"]["elapsed"]["joint_residence"][layer]["residence_survival"]
+            )
+        )
+    first = restored["replicas"][0]["joint_elapsed"]["joint_residence"][1]
+    assert first["left_censored"] == first["right_censored"] == 1
+    assert first["residence_survival"]["restricted_mean_ps"] == pytest.approx(3.5)
+    blocks = full["replicas"][0]["joint_blocks"]["elapsed"]["blocks"]
+    assert [row["joint_residence_completed_entries"][1] for row in blocks] == [1, 0, 0]
+    assert [row["joint_residence_censored_entries"][1] for row in blocks] == [0, 1, 0]
+    assert [row["joint_residence_completed_duration_ps"][1] for row in blocks] == [3, 0, 0]
 
 
 def test_irregular_join(series):

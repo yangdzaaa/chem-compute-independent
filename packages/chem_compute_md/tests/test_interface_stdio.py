@@ -129,14 +129,45 @@ def test_router(tmp_path):
                 expected="error",
             )
             await stream(example | dict(expected_last_step=600), expected="error")
+            await stream(example | dict(stream_joint_residence=True), expected="error")
             online_example = skill_example(
                 "chem-md-real-compute-runbook", "md_analysis_interface", case="joint_density"
             )
             online_example["paths"] = [str(tmp_path / name) for name in online_example["paths"]]
             online_example["topology"] = str(tmp_path / online_example["topology"])
+            full_shell = await stream(
+                example
+                | dict(
+                    shell=online_example["shell"],
+                    molecules=online_example["molecules"],
+                )
+            )
             prefix = await stream(online_example | dict(paths=online_example["paths"][:1]))
             continued = await stream(online_example | dict(resume_state=prefix["resume_state"]))
             assert continued["new_frames"] == continued["duplicates_removed"] == 2
+            assert (
+                continued["conditioned_species"][0]["layers"]
+                == (documented["species"][0]["conditioned"]["layers"])
+            )
+            assert (
+                continued["joint_elapsed"]["joint_residence"][0]["residence_survival"]
+                == (
+                    documented["joint_blocks"]["elapsed"]["joint_residence"][0][
+                        "residence_survival"
+                    ]
+                )
+            )
+            assert continued["hydrogen_residence"][0]["time_occupancy"] == pytest.approx(0.8)
+            assert continued["shell_residence"]["elapsed_mean_coordination"] == pytest.approx(
+                full_shell["shell"]["elapsed_mean_coordination"]
+            )
+            assert [
+                row["residence_survival"] for row in continued["shell_residence"]["residence"]
+            ] == [row["residence_survival"] for row in full_shell["shell"]["residence"]]
+            assert documented["joint_blocks"]["elapsed"]["blocks"][0]["charge_density_e_nm3"] == [0]
+            restored = await stream(online_example | dict(resume_state={"sha256": "corrupt"}))
+            assert restored["rebuilt_corrupt_state"]
+            assert restored["conditioned_species"] == continued["conditioned_species"]
             assert (
                 continued["charge_profile"]["elapsed"]["density_e_nm3"]
                 == (documented["charge_profile"]["elapsed"]["density_e_nm3"])
@@ -155,7 +186,9 @@ def test_router(tmp_path):
                 dict(server="md-analysis", detail="full", tool="md_analysis_bias"),
             )
             assert "inputSchema" in bias_schema.structuredContent["tools"][0]
-            wham_example = skill_example("chem-md-real-compute-runbook", "md_analysis_bias")
+            wham_example = skill_example(
+                "chem-md-real-compute-runbook", "md_analysis_bias", case="replica_counts"
+            )
             documented_bias = await session.call_tool(
                 "chem_compute_call_tool",
                 dict(server="md-analysis", tool="md_analysis_bias", arguments=wham_example),
