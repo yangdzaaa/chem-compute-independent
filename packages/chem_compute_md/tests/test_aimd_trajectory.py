@@ -1,0 +1,273 @@
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import ase
+import numpy as np
+import pytest
+from ase import units
+from ase.io import read
+from chem_compute_md.aimd_trajectory import (
+    decode_frame,
+    get_aimd_frame,
+    ingest_aimd_trajectory,
+    trajectory_snapshot,
+)
+
+from chem_compute_md import aimd_trajectory
+
+CELL = [[5.0, 0, 0], [2.4, 3, 0], [0.1, 0.3, 9]]
+
+
+def _positions(path, rows):
+    with path.open("w") as handle:
+        for step, time, energy, positions in rows:
+            handle.write(f"{len(positions)}\n i = {step}, time = {time}, E = {energy}\n")
+            for symbol, xyz in positions:
+                handle.write(f"{symbol} {' '.join(map(str, xyz))}\n")
+
+
+def _cp2k(path, *, last=None, **updates):
+    return dict(
+        path=str(path),
+        format="cp2k_xyz",
+        expected_last_step=last,
+        source_kind="synthetic",
+        fixed_cell_angstrom=CELL,
+        **updates,
+    )
+
+
+def test_cp2k_stream_aligned_thermo_geometry_and_forces(tmp_path):
+    xyz, forces, thermo, cell = (tmp_path / name for name in ("a.xyz", "f.xyz", "a.ener", "a.cell"))
+    _positions(xyz, [(0, 0, -2, [("H", [1, 2, 3])]), (2, 1, -3, [("H", [1, 2, 4])])])
+    _positions(forces, [(2, 1, -3, [("H", [0.01, -0.02, 0])])])
+    thermo.write_text(
+        "# Step Nr. Time[fs] Kin.[a.u.] Temp[K] Pot.[a.u.] Cons Qty[a.u.] UsedTime[s]\n"
+        "0 0 0.1 300 -2 -1.9 0.1\n1 0.5 0.1 300 -2.5 -2.4 0.1\n2 1 0.2 301 -3 -2.8 0.1\n"
+    )
+    cell.write_text(
+        "# Step Time [fs] Ax [angstrom] Ay Az Bx By Bz Cx Cy Cz Volume\n"
+        "0 0 5 0 0 2.4 3 0 0.1 0.3 9 135\n2 1 6 0 0 2.4 3 0 0.1 0.3 9 162\n"
+    )
+    store = tmp_path / "aimd.db"
+    spec = dict(
+        format="cp2k_xyz",
+        path=str(xyz),
+        force_path=str(forces),
+        thermo_path=str(thermo),
+        cell_path=str(cell),
+        step_interval=2,
+        expected_last_step=2,
+        source_kind="synthetic",
+    )
+    result = ingest_aimd_trajectory(store, [spec])
+    assert result["status"] == "ok", result
+    assert result["variable_cell"] is True
+    assert result["segments"][0]["companions"]["thermo"] == dict(matched_rows=2, unmatched_rows=1)
+    with trajectory_snapshot(store) as connection:
+        rows = [
+            decode_frame(row, 1) for row in connection.execute("SELECT * FROM frames ORDER BY step")
+        ]
+    assert rows[0]["forces"] is None
+    item = rows[1]
+    assert item["thermo"]["potential_ev"] == pytest.approx(-3 * units.Hartree)
+    assert item["forces"][0] == pytest.approx(
+        [0.01 * units.Hartree / units.Bohr, -0.02 * units.Hartree / units.Bohr, 0]
+    )
+    assert item["cell_angstrom"][0][0] == 6
+    assert item["time_fs"] == 1
+    assert item["scf"] == "unknown"
+    assert item["positions_angstrom"] == read(xyz, index=1).positions.tolist()
+    json.dumps(result, allow_nan=False)
+    thermo.write_text(thermo.read_text().replace("-3 -2.8", "-4 -2.8"))
+    conflict = ingest_aimd_trajectory(tmp_path / "conflict.db", [spec])
+    assert conflict["frame_count"] == 0
+    assert "aligned energy" in conflict["error"]["message"]
+
+
+def test_resume_cross_process_restart_overlap_and_failed_segment_rollback(tmp_path):
+    first, second, third = (tmp_path / name for name in ("first.xyz", "second.xyz", "third.xyz"))
+    _positions(first, [(0, 0, -2, [("H", [1, 0, 0])]), (1, 1, -2, [("H", [2, 0, 0])])])
+    _positions(second, [(0, 0, -2, [("H", [7, 0, 0])]), (2, 2, -2, [("H", [4, 0, 0])])])
+    third.write_text("1\ni=0, time=0, E=-2\n")
+    base, restart, bad = (
+        _cp2k(first, last=1),
+        _cp2k(second, last=2, step_offset=1, time_offset_fs=1),
+        _cp2k(third, last=0, step_offset=4, time_offset_fs=4),
+    )
+    store = tmp_path / "trajectory.db"
+    assert ingest_aimd_trajectory(store, [base])["frame_count"] == 2
+    executable = """
+import json, sys
+from chem_compute_md.aimd_trajectory import ingest_aimd_trajectory
+print(json.dumps(ingest_aimd_trajectory(sys.argv[1], json.loads(sys.argv[2]))))
+"""
+    import chem_compute_md
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join(
+        [
+            str(Path(chem_compute_md.__file__).parents[1]),
+            env.get("PYTHONPATH", ""),
+        ]
+    )
+    result = json.loads(
+        subprocess.check_output(
+            [sys.executable, "-c", executable, str(store), json.dumps([base, restart, bad])],
+            env=env,
+            text=True,
+            timeout=30,
+        )
+    )
+    assert result["frame_count"] == 3
+    assert result["cached_segments"] == 1
+    assert result["segments"][1]["overlap_frames"] == 1
+    assert result["discontinuities"] == 1
+    assert result["error"]["code"] == "truncated_frame"
+    _positions(third, [(0, 0, -2, [("O", [3, 0, 0])])])
+    assert (
+        ingest_aimd_trajectory(store, [base, restart, bad])["error"]["code"]
+        == "atom_identity_changed"
+    )
+    _positions(third, [(0, 0, -2, [("H", [3, 0, 0])])])
+    assert ingest_aimd_trajectory(store, [base, restart, bad])["frame_count"] == 4
+    first.write_text(first.read_text().replace("H 1 0 0", "H 4 0 0"))
+    assert (
+        ingest_aimd_trajectory(store, [base, restart, bad])["error"]["code"]
+        == "committed_source_changed"
+    )
+
+
+def test_vasp_xml_complete_documents_match_ase_replay(tmp_path):
+    source = Path(ase.__file__).parent / "test/testdata/vasp/vasprun_pstress.xml"
+    if not source.is_file():
+        pytest.skip("ASE installation excludes native VASP test data")
+    store = tmp_path / "trajectory.db"
+    result = ingest_aimd_trajectory(
+        store, [dict(path=str(source), format="vasprun_xml", source_kind="replay")]
+    )
+    original = read(source, index=":")
+    assert result["status"] == "ok", result
+    assert result["frame_count"] == len(original)
+    with trajectory_snapshot(store) as connection:
+        for row, atoms in zip(
+            connection.execute("SELECT * FROM frames ORDER BY step"), original, strict=True
+        ):
+            frame = decode_frame(row, len(atoms))
+            assert frame["cell_angstrom"] == pytest.approx(atoms.cell.array)
+            assert frame["positions_angstrom"] == pytest.approx(atoms.positions)
+            assert frame["forces"] == pytest.approx(atoms.get_forces())
+            assert frame["thermo"]["electronic_free_energy_ev"] == pytest.approx(
+                atoms.get_potential_energy(force_consistent=True), rel=0, abs=2e-6
+            )
+    cut = tmp_path / "partial.xml"
+    cut.write_bytes(source.read_bytes()[:-20])
+    failure = ingest_aimd_trajectory(
+        tmp_path / "partial.db", [dict(path=str(cut), format="vasprun_xml")]
+    )
+    assert failure["error"]["code"] == "invalid_or_truncated_xml"
+    assert failure["frame_count"] == 0
+
+
+def test_vasp_xdatcar_variable_cell_oszicar_and_truncation(tmp_path):
+    path, log = tmp_path / "XDATCAR", tmp_path / "OSZICAR"
+    path.write_text(
+        "AIMD\n2\n2 0 0\n1 3 0\n0 0 4\nH\n1\nDirect configuration= 1\n0.5 0 0\n"
+        "Direct configuration= 2\n0.25 0 0\n"
+        "AIMD\n1\n5 0 0\n1 3 0\n0 0 4\nH\n1\nDirect configuration= 3\n0.5 0 0\n"
+    )
+    log.write_text(
+        " 1 T= 300 E= -1 F= -2 E0= -2.1 EK= 1 SP= 0 SK= 0\n"
+        " 3 T= 310 E= -1.1 F= -2.1 E0= -2.2 EK= 1 SP= 0 SK= 0\n"
+    )
+    spec = dict(path=str(path), thermo_path=str(log), format="vasp_xdatcar", timestep_fs=0.5)
+    store = tmp_path / "vasp.db"
+    report = ingest_aimd_trajectory(store, [spec])
+    assert report["frame_count"] == 3, report
+    with trajectory_snapshot(store) as connection:
+        frames = [
+            decode_frame(row, 1) for row in connection.execute("SELECT * FROM frames ORDER BY step")
+        ]
+    assert [frame["positions_angstrom"][0][0] for frame in frames] == [2, 1, 2.5]
+    assert [frame["time_fs"] for frame in frames] == [0.5, 1, 1.5]
+    assert frames[0]["thermo"]["kinetic_ev"] == 1
+    assert frames[1]["thermo"] == {}
+    assert np.linalg.det(frames[2]["cell_angstrom"]) == pytest.approx(60)
+    decimated = tmp_path / "decimated.db"
+    mapping = dict(spec, xdatcar_step_scale=2, xdatcar_step_offset=-1, step_interval=2)
+    result = ingest_aimd_trajectory(decimated, [mapping])
+    assert (result["first_step"], result["last_step"], result["discontinuities"]) == (1, 5, 0)
+    assert get_aimd_frame(decimated, 3)["thermo"]["temperature_k"] == 310
+    path.write_text(path.read_text() + "Direct configuration= 4\n")
+    report = ingest_aimd_trajectory(tmp_path / "broken.db", [spec])
+    assert report["error"]["code"] == "truncated_frame"
+    assert report["frame_count"] == 0
+
+
+def test_cp2k_native_log_scf_and_indexed_forces_are_step_bound(tmp_path):
+    xyz, log = tmp_path / "first.xyz", tmp_path / "md.log"
+    atoms = [("H", [1, 0, 0])]
+    _positions(xyz, [(0, 0, -2, atoms), (1, 1, -2.1, atoms), (2, 2, -2.2, atoms)])
+    log.write_text(
+        " *** SCF run converged in 8 steps ***\n"
+        " ENERGY| Total FORCE_EVAL ( QS ) energy (a.u.): -2\n"
+        " ATOMIC FORCES in [a.u.]\n 1 1 H 0.01 0 0\n SUM OF ATOMIC FORCES\n"
+        " INITIAL POTENTIAL ENERGY[hartree] = -2\n"
+        " *** SCF run NOT converged ***\n"
+        " ENERGY| Total FORCE_EVAL ( QS ) energy [hartree] -2.1\n"
+        " MD| Step number 1\n MD| Time [fs] 1\n MD| Potential energy [hartree] -2.1\n"
+        " *** SCF run converged in 8 steps ***\n"
+        " ENERGY| Total FORCE_EVAL ( QS ) energy [hartree] -2.3\n"
+        " MD| Step number 2\n MD| Time [fs] 2\n MD| Potential energy [hartree] -2.2\n"
+    )
+    spec = _cp2k(xyz, last=2, log_path=str(log))
+    store = tmp_path / "log.db"
+    result = ingest_aimd_trajectory(store, [spec])
+    assert result["status"] == "ok", result
+    with trajectory_snapshot(store) as connection:
+        frames = [
+            decode_frame(row, 1) for row in connection.execute("SELECT * FROM frames ORDER BY step")
+        ]
+    assert [frame["scf"] for frame in frames] == ["converged", "failed", "unknown"]
+    assert frames[0]["forces"][0, 0] == pytest.approx(0.01 * units.Hartree / units.Bohr)
+    assert frames[1]["forces"] is None
+
+
+def test_vasp_outcar_convergence_needs_aligned_energy(tmp_path):
+    path, thermo, log = (tmp_path / name for name in ("XDATCAR", "OSZICAR", "OUTCAR"))
+    path.write_text("AIMD\n1\n3 0 0\n0 3 0\n0 0 3\nH\n1\nDirect configuration= 1\n0.5 0 0\n")
+    thermo.write_text("1 T= 300 E= -1 F= -2 E0= -2.1 EK= 1 SP= 0 SK= 0\n")
+    log.write_text(
+        "Iteration 1(1)\nIteration 1(2)\naborting loop because EDIFF is reached\nfree energy TOTEN = -2\n"
+    )
+    spec = dict(path=str(path), thermo_path=str(thermo), log_path=str(log), format="vasp_xdatcar")
+    store = tmp_path / "aligned.db"
+    assert ingest_aimd_trajectory(store, [spec])["status"] == "ok"
+    with trajectory_snapshot(store) as connection:
+        assert connection.execute("SELECT scf FROM frames").fetchone()[0] == "converged"
+    log.write_text(log.read_text().replace("-2", "-6"))
+    result = ingest_aimd_trajectory(tmp_path / "conflict.db", [spec])
+    assert result["status"] == "failed"
+    assert "aligned energy" in result["error"]["message"]
+
+
+def test_mid_ingest_source_mutation_does_not_commit_frames_or_identity(tmp_path, monkeypatch):
+    source = tmp_path / "run.xyz"
+    _positions(source, [(0, 0, -2, [("H", [1, 0, 0])])])
+    original = aimd_trajectory.read_frames
+
+    def mutate_after_parse(segment, audit):
+        yield from original(segment, audit)
+        with source.open("a") as handle:
+            handle.write("\n")
+
+    database = tmp_path / "cache.db"
+    with monkeypatch.context() as patch:
+        patch.setattr(aimd_trajectory, "read_frames", mutate_after_parse)
+        result = ingest_aimd_trajectory(database, [_cp2k(source)])
+    assert result["error"]["code"] == "source_changed"
+    assert (result["frame_count"], result["symbols"], result["segments"]) == (0, [], [])
+    assert ingest_aimd_trajectory(database, [_cp2k(source)])["frame_count"] == 1
