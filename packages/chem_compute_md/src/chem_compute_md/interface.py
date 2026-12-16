@@ -691,6 +691,11 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                     **(
                         options
                         | g.get("time_grid", {})
+                        | (
+                            {"expected_last_step": g["expected_last_step"]}
+                            if "expected_last_step" in g
+                            else {}
+                        )
                         | ({"thermo": g["thermo"]} if g.get("thermo") else {})
                     ),
                 )
@@ -713,8 +718,11 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             partial_state = {
                 str(run["seed"]): run.pop("resume_state") for run in runs if "resume_state" in run
             }
+            carried = [run["seed"] for run in failures if states.get(str(run["seed"]))]
+            partial_state.update({str(failed): states[str(failed)] for failed in carried})
             return dict(
                 **({"resume_state": partial_state} if partial_state else {}),
+                **({"carried_prior_state_seeds": carried} if carried else {}),
                 status="partial" if runs else "failed",
                 replicas=runs,
                 failed_replicas=failures,

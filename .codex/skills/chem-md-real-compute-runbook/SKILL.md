@@ -123,13 +123,15 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
 
 密度分析可用 `replica_workers=2` 并行读取两个独立副本，默认 1，最多 4，回包按请求种子顺序。配合 `isolate_failures=true` 保留其他副本的结果。声明 `expected_last_step` 严格拒绝不完整的副本。用 `extract` 从已校验的分段索引按页回读原始周期坐标。`indexed_snapshots` 保留原文件、源帧号、步号、时间和晶胞，帧号按去重、丢弃和 stride 后的序列解释。增长尾沿已验证的字节位置跳转，再解码目标附近的完整帧。达到位置缓存上限后会从最近保留的位置顺读，见 `indexed_anchor_seeks` 和 `indexed_frames_decoded`。桥接和连续解包坐标使用完整分析。氢键网络的真实时长均值见 `hydrogen_network.elapsed`。
 
+各副本的生产终点不同时，其他副本在 `replicas[].expected_last_step` 声明各自末步。失败副本可能在 `carried_prior_state_seeds` 中出现，其 `resume_state` 条目仅供修复输入后重试，仍须通过来源核验。仅以 `replicas` 中本次成功处理的记录解释结果。
+
 增长轨迹的短重启重叠可与可信前段最后八帧的坐标和晶胞摘要核对，声明步长时也核对源步号。从核对完的新段字节位置继续解码，`overlap_fingerprint_frames` 给出摘要核对的重复帧数。重叠超出该范围时回读旧轨迹并记录 `overlap_reread_frames`。时间、坐标、晶胞或已声明步号冲突时，核对来源后重新提交正确的有序路径。文件变更仍按路径身份和增长前缀校验。
 
 电荷分页用 `charge_segment_page` 指定零基 `offset` 和 1–32 的 `limit`。同一组路径及状态可以直接用返回的 `next_offset` 取下页。每段按去重后选帧等权，累计面电荷仍从第一个空间箱边界积分。缺少相邻检查点时该段标为 `checkpoint_unavailable`。全轨真实时长加权量继续由 `charge_profile.elapsed` 给出。
 
 要比较不同时窗，在同一密度请求和旧状态上加 `elapsed_window_ps=[3,5]`。两端须位于该副本实际观测区间，时间单位为 ps。返回 `elapsed_window` 中的 C/N 均值、已启用的联合矩和电荷。区间内按前一完整观测积分，区间端点跨越的采样间隔按实际重叠时长裁切。已有检查点间的积分直接相减，交界重读量见 `decoded_frames` 和 `replayed_segments`。需要重算的重叠边界仍按原轨迹验证。桥接使用完整分析的原始逐块输出。
 
-多区间用 `elapsed_windows_ps=[[3.3,4.9],[3,5]]`，一次最多 16 个。工具按端点合并同一检查点后的读取，`elapsed_windows.windows` 按请求顺序返回。多个副本比较同一时窗时，先从 `common_observed_time_range_ps` 取交集，随后显式提交选定区间。没有正长度交集时该字段留空。超出任一副本观测范围的区间会报错。
+多区间用 `elapsed_windows_ps=[[3.3,4.9],[3,5]]`，一次最多 16 个。短窗可按段分别定位，包括延伸到下一段开头的边界窗口。较宽窗口继续利用检查点，`elapsed_windows.windows` 按请求顺序返回。多个副本比较同一时窗时，先从 `common_observed_time_range_ps` 取交集，随后显式提交选定区间。没有正长度交集时该字段留空。超出任一副本观测范围的区间会报错。
 
 已封闭段的时窗回读按原生连续批读取，`native_batch_reads` 是批次数。若所有端点同处一个足够长的段且离段首较远，封闭段直接对时间记录做二分定位，开放段在已核对字节水位内利用稀疏位置二分定位，再从相邻观测开始积分。`time_search_reads` 和后续读取的帧都计入 `decoded_frames`。文件格式索引的字节扫描有额外成本，跨段查询继续利用边界检查点。`extract` 可重复指定相同帧号，同一页内只读取一次，回包仍保留请求的顺序和重复项。
 

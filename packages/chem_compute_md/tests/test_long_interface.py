@@ -303,6 +303,41 @@ def test_late_elapsed_windows_skip_weight_before_the_first_query(series, suffix,
         assert row["elapsed_rdf"]["coordination"] == pytest.approx([1 - fraction, 1])
 
 
+@pytest.mark.parametrize("growing", [False, True])
+def test_batch_windows_seek_to_each_local_segment(series, growing):
+    args, write = series
+    paths = [
+        write("multi-window-a.xtc", range(4096)),
+        write("multi-window-b.trr", range(4094, 8192)),
+    ]
+    settings = args | dict(
+        detail="density",
+        growing=growing,
+        sampling_tick_ps=0.25,
+        max_interval_ps=0.25,
+        joint_blocks=True,
+        step_interval=20,
+        charge_profile=dict(charges_e=[0, 1, -1, 0], source_ref="signed fixture"),
+    )
+    cold = analyze_segments(paths, **settings)
+    windows = [[1850.11, 1853.51], [900.23, 905.128], [1023.7, 1024.6], [1850.11, 1853.51]]
+    query = analyze_segments(
+        paths,
+        **settings,
+        resume_state=cold["resume_state"],
+        elapsed_windows_ps=windows,
+    )["elapsed_windows"]
+    assert query["decoded_frames"] < 900
+    assert query["replayed_segments"] == [0, 1]
+    assert query["windows"][0] == query["windows"][-1]
+    times = np.arange(8192) * 0.25
+    for (low, high), result in zip(windows, query["windows"], strict=True):
+        weights = np.maximum(0, np.minimum(high, times[1:]) - np.maximum(low, times[:-1]))
+        fraction = weights @ (np.arange(8191) % 4 != 0) / (high - low)
+        assert result["C_mean_mol_L"][0] == pytest.approx(fraction / (4 * 0.3 * 0.602214076))
+        assert result["charge_profile"]["cumulative_e_nm2"] == pytest.approx([0, fraction / 4, 0])
+
+
 def test_elapsed_rdf_uses_observed_time_and_instantaneous_volume(series, tmp_path):
     import mdtraj as md
     from MDAnalysis.lib.distances import calc_bonds

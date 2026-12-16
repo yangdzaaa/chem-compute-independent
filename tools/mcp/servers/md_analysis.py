@@ -87,12 +87,13 @@ def tools() -> list[ToolSpec]:
                     "shell":object_schema({"center":{"type":"integer","minimum":0,"description":"Surface atom index. Requires complete molecules and stride=1. Any atom within radius includes the whole molecule. Density mode reports exchange between saved observations and time-weighted C/N shell exposure."},"radius_nm":{"type":"number","exclusiveMinimum":0}},required=["center","radius_nm"]),
                     "replicas": {
                         "type": "array", "maxItems": 63,
-                        "description": "Independent repeats with common topology and selections, optionally with separate observation grids.",
+                        "description": "Independent repeats with common topology and selections, optionally with separate observation grids and final steps.",
                         "items": object_schema(
                             {
                                 "paths": {"type": "array", "items": {"type": "string"}, "minItems": 1},
                                 "seed": {"type": "integer", "minimum": 1},
                                 "thermo": thermo,
+                                "expected_last_step": {"type": "integer", "description": "Override the requested final integrator step for this replica."},
                                 "time_grid": object_schema(
                                     {
                                         "sampling_tick_ps": {"type": "number", "exclusiveMinimum": 0},
@@ -114,7 +115,7 @@ def tools() -> list[ToolSpec]:
                     "topology": {"type": "string"},
                     "discard_ps": {"type": "number"},
                     "stride": {"type": "integer", "minimum": 1},
-                    "isolate_failures":{"type":"boolean","description":"Retain valid per-seed results after input errors. Incomplete ensembles have no aggregate."},
+                    "isolate_failures":{"type":"boolean","description":"Retain valid per-seed results after input errors. Keep earlier retry state separately marked for failed replicas; incomplete ensembles have no aggregate."},
                     "native":object_schema({"check_header":{"type":"boolean","description":"Check DCD header frame spacing against dt times step_interval."},"engine":{"enum":["openmm","lammps_real","lammps_metal"]},"dt":{"type":"number","exclusiveMinimum":0,"description":"Integrator timestep in ps for OpenMM DCD or LAMMPS metal, fs for LAMMPS real."},"topology_symbols":{"type":"array","items":{"type":"string"},"description":"LAMMPS only. Explicit element sequence in topology order when GRO names are ambiguous."},"type_symbols":{"type":"array","items":{"type":"string"},"description":"LAMMPS elements in type order starting with type 1."},"step_interval":{"type":"integer","minimum":1},"first_step":{"type":"integer"}},required=["engine","dt","step_interval","first_step"]),
                     "sampling_diagnostics":{"type":"boolean","description":"Full mode only. Estimate per-bin autocorrelation, effective samples, correlated SEM and block-size sensitivity."},
                     "aimd":object_schema({"frame_interval_fs":{"type":"number","exclusiveMinimum":0,"description":"One ASE periodic extxyz or XDATCAR per replica, embedded topology, Angstrom. Declare physical frame spacing."},"step_interval":{"type":"integer","minimum":1},"first_step":{"type":"integer"},"first_time_ps":{"type":"number"}},required=["frame_interval_fs","first_step","step_interval"]),

@@ -854,6 +854,15 @@ def test_router(tmp_path):
                 ),
             )
             assert partial["failed_replicas"][0]["seed"] == 34 and "ensemble" not in partial
+            recoverable = streamed_timing | dict(
+                isolate_failures=True, resume_state=unchanged["resume_state"],
+                replicas=[dict(seed=34, paths=irregular[1:], expected_last_step=999)],
+            )
+            previous = await stream(recoverable, expected="partial")
+            assert previous["carried_prior_state_seeds"] == [34]
+            assert previous["resume_state"]["34"] == unchanged["resume_state"]["34"]
+            fixed = await stream(streamed_timing | dict(resume_state=previous["resume_state"]))
+            assert [r["recovery"]["decoded_frames"] for r in fixed["replicas"]] == [0, 0]
             initial = await stream(density | {"paths": paths[:1]})
             compact = await stream(request | dict(response_detail="compact"))
             assert compact["ensemble"] == response.structuredContent["result"]["ensemble"]

@@ -571,7 +571,7 @@ def _elapsed_query(windows, summary, history, atoms, options, project, charges, 
     boundary_times = [history[i - 1][-1] for i in boundary_indices]
     replayed = set()
 
-    def prefix(start, stops, left_time=None):
+    def prefix(start, stops, integrals, left_time=None):
         carried = (
             json.loads(summary["checkpoints"][str(start)]) if start and left_time is None else {}
         )
@@ -618,7 +618,7 @@ def _elapsed_query(windows, summary, history, atoms, options, project, charges, 
                 atoms,
                 cursor,
                 counters,
-                left_time,
+                left_time if i == start else None,
             )
             replayed.add(i)
             try:
@@ -666,31 +666,49 @@ def _elapsed_query(windows, summary, history, atoms, options, project, charges, 
 
     keys = ["elapsed", *(["joint"] if joint else []), *(["charge"] if charges is not None else [])]
     integrals = {}
-    stops = sorted({v for window in windows for v in window})
     segment_ends = [row[-1] for row in history]
-    local = bisect_left(segment_ends, stops[0])
-    _, _, size, first, end = history[local]
-    # Within one long segment the earlier integral cancels, even on an irregular grid.
-    if size >= 512 and first + (end - first) / 8 <= stops[0] < stops[-1] <= end:
-        prefix(local, stops, left_time=stops[0])
-    else:
-        queries = {}
+    queries = {}
+    origins = []
+    for left, right in windows:
+        segment = bisect_left(segment_ends, left)
+        _, _, size, first, end = history[segment]
+        limit = end
+        if segment + 1 < len(history):
+            _, _, _, next_first, next_end = history[segment + 1]
+            limit = next_first + (next_end - next_first) / 8
+        # A nearby endpoint can cancel the earlier integral cheaply. Keep wider
+        # intervals on global checkpoint differences.
+        origin = (
+            segment
+            if size >= 512 and first + (end - first) / 8 <= left and right <= limit
+            else None
+        )
+        origins.append(origin)
+        queries.setdefault(origin, set()).update((left, right))
+    for origin, points in queries.items():
+        target = integrals[origin] = {}
+        stops = sorted(points)
+        if origin is not None:
+            prefix(origin, stops, target, left_time=stops[0])
+            continue
+        by_checkpoint = {}
         for stop in stops:
             if stop == full["last_time"]:
-                integrals[stop] = [summary[key]["integral"] for key in keys]
+                target[stop] = [summary[key]["integral"] for key in keys]
                 if rdf:
-                    integrals[stop].append(summary["observables"]["rdf_elapsed"]["integral"])
+                    target[stop].append(summary["observables"]["rdf_elapsed"]["integral"])
                 continue
             nearest = bisect_right(boundary_times, stop) - 1
             start = boundary_indices[nearest] if nearest >= 0 else 0
-            queries.setdefault(start, []).append(stop)
-        for start, query in queries.items():
-            prefix(start, query)
+            by_checkpoint.setdefault(start, []).append(stop)
+        for start, query in by_checkpoint.items():
+            prefix(start, query, target)
     results = []
-    for left, right in windows:
+    for (left, right), origin in zip(windows, origins, strict=True):
+        bounds = integrals[origin]
         averages = [
             (np.asarray(end) - np.asarray(start)) / (right - left)
-            for start, end in zip(integrals[left], integrals[right], strict=True)
+            for start, end in zip(bounds[left], bounds[right], strict=True)
         ]
         carbon_mean, nitrogen_mean = averages[0]
         result = dict(
