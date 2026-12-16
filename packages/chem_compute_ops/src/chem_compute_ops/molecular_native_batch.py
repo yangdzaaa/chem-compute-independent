@@ -232,6 +232,12 @@ def batch(service, request):
                         atoms = data["atoms"]
                         if any(not finite(atom["value"]) for atom in atoms):
                             raise ValueError("nonfinite_atomic_charge")
+                        if [atom["sourceIndex"] for atom in atoms] != list(range(1, len(atoms) + 1)):
+                            raise ValueError("charge_atom_indices_not_in_source_order")
+                        if path in metadata and [atom["element"] for atom in atoms] != [
+                            chemical_symbols[atom["atomicNumber"]] for atom in metadata[path]["atoms"]
+                        ]:
+                            raise ValueError("charge_elements_do_not_match_wavefunction")
                         total = math.fsum(a["value"] for a in atoms)
                         check.update(total_e=total, method=method, atoms=atoms)
                         if (
@@ -260,7 +266,7 @@ def batch(service, request):
                         if rdg["grid"] != mapping["grid"] or rdg["atoms"] != mapping["atoms"]:
                             raise ValueError("rdg_mapping_mismatch")
                         charges = checks[0]
-                        if "atoms" not in charges:
+                        if charges["status"] != "consistent":
                             raise ValueError("charge_atoms_required_for_rdg_atom_mapping")
                         if [
                             (a["sourceIndex"], chemical_symbols[a["atomicNumber"]])
