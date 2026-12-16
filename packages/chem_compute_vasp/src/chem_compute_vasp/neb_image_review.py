@@ -44,7 +44,7 @@ def image_review_cache(reuse: bool) -> tuple[Path, str] | None:
         folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     except OSError:
         return None
-    return None if folder.is_symlink() else (folder, "neb-image-review.v3")
+    return None if folder.is_symlink() else (folder, "neb-image-review.v4")
 
 
 def review_image(directory: Path, *, cache: tuple[Path, str] | None) -> dict[str, Any]:
@@ -138,6 +138,8 @@ def _measure_image(directory: Path, *, has_contcar: bool) -> dict[str, Any]:
         "outcar_sha256": source["source_sha256"], "final_ionic_step": step.get("ionic_iteration"),
         "final_toten_ev": summary["total_energy_ev"] if cycle_start < last_toten else None,
         "max_force_ev_per_ang": summary["max_force_ev_per_ang"] if step.get("force_table_is_final") else None,
+        "active_max_force_ev_per_ang": summary["active_max_force_ev_per_ang"]
+        if step.get("force_table_is_final") else None,
         "verified_contcar_sha256": verified_contcar,
         "outcar_size_bytes": source["consumed_bytes"],
         "effective_settings": settings,

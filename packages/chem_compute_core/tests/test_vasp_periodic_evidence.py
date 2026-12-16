@@ -267,6 +267,15 @@ def test_formation_pair_stdio(tmp_path, route):
     report = run()
     assert not report["blockers"]
     assert report["details"]["formation"]["formation_energy_ev"] == pytest.approx(1.8)
+    pristine_outcar = path / "OUTCAR"
+    original_pristine = pristine_outcar.read_text()
+    pristine_outcar.write_text("EFERMI_REF = -4.5\n" + original_pristine)
+    assert "defect_formation_requires_fixed_charge_energy" in run()["blockers"]
+    (tmp_path / "OUTCAR").write_text("ISPIN = 2\n" + (tmp_path / "OUTCAR").read_text())
+    pristine_outcar.write_text("ISPIN = 1\n" + original_pristine)
+    assert "defect_reference_executed_settings_mismatch:ISPIN" in run()["blockers"]
+    (tmp_path / "OUTCAR").write_text((tmp_path / "OUTCAR").read_text().removeprefix("ISPIN = 2\n"))
+    pristine_outcar.write_text(original_pristine)
     for state in (tmp_path,path):
         vib = state / "vib"
         vib.mkdir()
@@ -278,6 +287,12 @@ def test_formation_pair_stdio(tmp_path, route):
     refs["thermal"] = dict(temperature_k=300, defect_modes=1, pristine_modes=1,
                            reservoir_adjustments_ev={"H": .03}, reference_ref="gas:300")
     assert run()["details"]["formation"]["free_energy_ev"] == pytest.approx(1.83)
+    vib_output = path / "vib/OUTCAR"
+    complete_vibration = vib_output.read_text()
+    vib_output.write_text("vasp.6.4\n" + complete_vibration.replace("1 f = 3 THz 100 cm-1 12.4 meV\n", "")
+                          + "vasp.6.4\n" + complete_vibration)
+    assert "frequency_outcar_incomplete_changed_or_unconverged" in run()["blockers"]
+    vib_output.write_text(complete_vibration)
     refs["thermal"].update(pressure_gpa=2, reservoir_reference_pressure_gpa=1)
     assert "defect_reservoir_reference_pressure_mismatch" in run()["blockers"]
     refs["thermal"]["reservoir_reference_pressure_gpa"] = 2
@@ -463,6 +478,23 @@ def test_saddle_path_stdio(tmp_path, route):
     assert result["status"] == "review", result["image_observations"]["01"]
     assert result["absolute_overlap"] == pytest.approx(1)
     assert result["reverse_ev"] == pytest.approx(.8)
+    final = tmp_path / "02/POSCAR"
+    final_output = tmp_path / "02/OUTCAR"
+    correct_final = final.read_text()
+    correct_final_output = final_output.read_text()
+    final.write_text(correct_final.replace("0.2 0 0", "9.9 0 0"))
+    final_output.write_text(correct_final_output.replace("0.2 0 0", "9.9 0 0"))
+    assert "mode_does_not_connect_neighbors" in run()["blockers"]
+    final.write_text(correct_final)
+    assert "endpoint_ionic_geometry_mismatch:02" in run()["blockers"]
+    final_output.write_text(correct_final_output)
+    final.write_text(correct_final.replace("Cartesian\n0.2 0 0", "Selective dynamics\nCartesian\n0.2 0 0 T F T"))
+    assert "path_fixed_dof_mismatch:02" in run()["blockers"]
+    final.write_text(correct_final)
+    (vib / "POSCAR").write_text((vib / "POSCAR").read_text().replace(
+        "Cartesian\n0 0 0", "Selective dynamics\nCartesian\n0 0 0 T F T"))
+    assert "saddle_frequency_reference_mismatch" in run()["blockers"]
+    (vib / "POSCAR").write_text((tmp_path / "01/CONTCAR").read_text())
     terminal = tmp_path / "01/CONTCAR"
     correct_geometry = terminal.read_text()
     terminal.write_text(correct_geometry.replace("Cartesian\n0 0 0", "Cartesian\n0.01 0 0"))
