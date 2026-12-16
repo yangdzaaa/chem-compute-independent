@@ -121,7 +121,10 @@ def test_noninteger_or_nonzero_nsw_does_not_invent_static_or_crash(classify, val
         ("NSW=40\nNSW=0\n", "static"),
         ("NSW=0\nNSW=40\n", "generic"),
         ("NSW=0\nNSW=bad\n", "generic"),
-        ("NSW=0; IBRION=-1\n", "generic"),
+        ("NSW=0; IBRION=-1\n", "static"),
+        ("IBRION=-1; NSW=0 ! static\n", "static"),
+        ("NSW=40 ! comment; NSW=0\n", "generic"),
+        ("NSW=0; NSW=40\n", "generic"),
         ("NSWW=0\n", "generic"),
     ],
 )

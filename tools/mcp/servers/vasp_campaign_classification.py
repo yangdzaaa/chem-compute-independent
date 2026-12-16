@@ -698,8 +698,11 @@ def read_campaign_family_inputs(workdir: Path) -> JsonDict:
     nsw_lines = []
     for raw_line in text.splitlines():
         line = raw_line.split("#", 1)[0].split("!", 1)[0].strip()
-        if "=" in line and line.split("=", 1)[0].strip().upper() == "NSW":
-            nsw_lines.append(raw_line)
+        for assignment in line.split(";"):
+            key, separator, _ = assignment.partition("=")
+            if separator and key.strip().upper() == "NSW":
+                nsw_lines.append(raw_line)
+                break
     return {"metadata": metadata, "incar_text": "\n".join(nsw_lines)}
 
 

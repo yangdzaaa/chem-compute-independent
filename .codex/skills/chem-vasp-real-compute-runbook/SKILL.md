@@ -271,6 +271,10 @@ Do not report `scientifically_successful` unless product evidence and claim gate
 
 ## Check the executed input and first force frame
 
+For campaign snapshots, read the effective `NSW` even after a semicolon. Ignore commented assignments. A zero value can identify a static calculation in an otherwise unclassified directory. Verify the final electronic and termination evidence separately. For a constrained relaxation, compare the allowed displacement subspace in the actual lattice with the force projection before interpreting the maximum. For NEB require matching images, constraints, endpoints and frequency references before promoting a saddle. Do not infer a constant potential from a fixed-charge run.
+
+For matched clean and adsorbed surfaces use `electronic-post` → `sumo_band_dos_render` with `parse_only=true`. Bind each clean reference and atom map through the dataset, use a common energy reference and declare DOS windows in eV. Read `paired_changes.records` and inspect missing-feature reasons. Total DOS can be usable when site projections or charge grids are missing. Keep those features unknown. Use `paired_changes.training_handoff` only with compatible methods and independent material groups. On source changes recheck the affected pair and its export digest before training.
+
 For a Gamma-centered grid pass the explicit mesh and shift through preparation. Compare the generated and staged KPOINTS and inspect `trajectory_health.kpoints` in OUTCAR. When analyzing a relaxation use `receipt_detail="full"`, one-based `adsorbate_indices_1based` and an outward `surface_normal`. Request `include_force_reference=true` only for a same-frame comparison. A null reference leaves the comparison unresolved. Never substitute a later step. The mask uses VASP direct-coordinate flags. The force vectors are raw Cartesian eV/Å.
 
 Check the first and last SCF separately from NELM contact, count only complete ionic blocks, and retain restart segments. `parse_reused` records a verified snapshot cache hit. Set `reuse_parsed=false` for an independent reparse. Verify completeness of each source file before diagnosing input errors.
