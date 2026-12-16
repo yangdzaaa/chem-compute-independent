@@ -98,6 +98,10 @@ def inspect_input(text: str) -> dict[str, Any]:
         dependencies.append(match[1])
     hessians = re.findall(r'(?i)\b(?:InHessName|Hess_Filename)\s+"([^"\r\n]+)"', visible)
     dependencies.extend(hessians)
+    if geometry_source is not None and any(
+        geometry_source.casefold() == filename.casefold() for filename in (*moinp, *hessians)
+    ):
+        blockers.append("orca_geometry_dependency_has_conflicting_role")
     solvents = re.findall(r"(?i)\b(CPCM|SMD)\(([^)]+)\)", words)
     solvents.extend(("SMD", m[1]) for m in re.finditer(r'(?i)\bSMDsolvent\s+"([^"]+)"', visible))
     task_words = set(words.lower().split())
