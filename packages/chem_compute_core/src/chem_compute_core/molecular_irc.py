@@ -57,6 +57,11 @@ def check_model(route, model):
             raise ValueError("unexpected_solvation")
     elif not has(model["environment"]):
         raise ValueError("solvation_keywords_not_confirmed")
+    if "solvation_model" in model:
+        solvation = model["solvation_model"]
+        if (model["environment"] == "gas" or not isinstance(solvation, str)
+            or not solvation.strip() or not has(solvation)):
+            raise ValueError("solvation_model_not_confirmed")
 
 
 def stereo_sign(numbers, record, center):
@@ -147,6 +152,8 @@ def _match(params, read, result):
         }
         if role in ROLES[:2]:
             records[role]["first_angstrom"] = xyz[0, mapping].tolist()
+            if params.get("check_initial_direction"):
+                records[role]["second_angstrom"] = xyz[1, mapping].tolist()
         else:
             modes = data["frequencies_cm1"]
             linear = np.linalg.matrix_rank(last - last.mean(axis=0), tol=1e-5) == 1
@@ -207,3 +214,39 @@ def _match(params, read, result):
     if len(set(assignment.values())) != 2:
         raise ValueError("same_endpoint")
     result.update(status="matched", assignment=assignment)
+
+
+def check_initial_direction(data, mode_cm1, frame, order, path, limit):
+    """Compare the signed change in pair distances, independent of rigid orientation."""
+    if not finite(limit) or not 0 < limit <= 1:
+        raise ValueError("invalid_irc_mode_overlap_threshold")
+    matches = [i for i, f in enumerate(data.get("vibfreqs", [])) if abs(f - mode_cm1) <= 0.1]
+    if len(matches) != 1 or not data.get("vibdisps") or not data.get("atomcoords"):
+        raise ValueError("printed_imaginary_displacement_unavailable")
+    numbers, xyz = frame
+    parsed = np.asarray(data["atomcoords"][-1], dtype=float)
+    vector = np.asarray(data["vibdisps"][matches[0]], dtype=float)
+    if (
+        vector.shape != parsed.shape or parsed.shape != np.shape(xyz)
+        or [data["atomnos"][i] for i in order] != numbers
+        or not np.isfinite(vector).all()
+        or not np.allclose(parsed[order], xyz, rtol=0, atol=2e-5)
+    ):
+        raise ValueError("imaginary_displacement_frame_mismatch")
+    norm = np.linalg.norm(vector)
+    if norm <= 1e-12:
+        raise ValueError("imaginary_displacement_direction_unavailable")
+    step = 1e-4 * vector / norm
+    direction = pdist((parsed + step)[order]) - pdist((parsed - step)[order])
+    overlap = {}
+    for role in ROLES[:2]:
+        rec = path["records"][role]
+        tangent = pdist(rec["second_angstrom"]) - pdist(rec["first_angstrom"])
+        length = np.linalg.norm(direction) * np.linalg.norm(tangent)
+        if length <= 1e-13:
+            raise ValueError("irc_initial_pair_distance_direction_unavailable:" + role)
+        overlap[role] = float(direction @ tangent / length)
+    if overlap["forward"] * overlap["reverse"] > -(limit * limit) or min(map(abs, overlap.values())) < limit:
+        raise ValueError("irc_initial_displacements_off_imaginary_mode")
+    return {"signed_overlap": overlap, "min_abs_overlap": limit, "coordinates": "pair_distances",
+            "frequency_cm1": mode_cm1}

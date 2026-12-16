@@ -52,7 +52,8 @@ def classical_rotor(points, frequency_cm1, temperature_k, rotor):
     # Integrate each piecewise-linear interval analytically, including flat intervals.
     interval_average = np.ones_like(steps)
     np.divide(-np.expm1(-steps), steps, out=interval_average, where=steps > 0)
-    log_angle_average = logsumexp(np.log(widths / 360) + np.log(interval_average) - low)
+    log_intervals = np.log(widths / 360) + np.log(interval_average) - low
+    log_angle_average = logsumexp(log_intervals)
     log_inertia = math.log(rotor["moment_amu_angstrom2"]) + math.log(atomic_mass * 1e-20)
     log_rotor = (
         0.5 * (math.log(8 * math.pi**3 * Boltzmann * temperature_k) + log_inertia)
@@ -63,6 +64,15 @@ def classical_rotor(points, frequency_cm1, temperature_k, rotor):
     x = Planck * c * 100 * frequency_cm1 / (Boltzmann * temperature_k)
     log_rrho = -0.5 * x - math.log(-math.expm1(-x))
     correction = -rt_kj_mol * (log_rotor - log_rrho)
+    # Mean energy of the piecewise-linear Boltzmann potential relative to the reference.
+    mean_offset = steps / 2
+    resolved = steps > 1e-4
+    moderate = resolved & (steps < 50)
+    mean_offset[resolved] = 1
+    mean_offset[moderate] -= steps[moderate] / np.expm1(steps[moderate])
+    mean_potential = float(np.exp(log_intervals - log_angle_average) @ (low + mean_offset))
+    rrho_thermal = x * math.exp(-x) / -math.expm1(-x)
+    enthalpy = Boltzmann * temperature_k / EH * (0.5 + mean_potential - 0.5 * x - rrho_thermal)
     if not finite(correction):
         raise ValueError("finite_rotor_correction_required")
     return dict(
@@ -72,6 +82,7 @@ def classical_rotor(points, frequency_cm1, temperature_k, rotor):
         reference_offset_kj_mol=float(reference_offset),
         replacement_minus_rrho_kj_mol=correction,
         replacement_minus_rrho_hartree=correction * 1000 / (EH * Avogadro),
+        replacement_minus_rrho_enthalpy_hartree=enthalpy,
     )
 
 
@@ -138,8 +149,10 @@ def reservoir_exchange(
         or final["charge"] - initial["charge"] != protons - electrons
     ):
         raise ValueError("exchange_atom_or_charge_imbalance")
-    mu_e = reference["electron_ev_at_zero_v"] if electrons else 0
-    mu_h = reference["proton_ev_at_ph_zero"] if protons else 0
+    mu_e = reference.get("electron_ev_at_zero_v") if electrons else 0
+    mu_h = reference.get("proton_ev_at_ph_zero") if protons else 0
+    if mu_e is None or mu_h is None:
+        raise ValueError("required_reservoir_chemical_potential_unavailable")
     if not all(finite(v) for v in (mu_e, mu_h, final["freeenergy"], initial["freeenergy"])):
         raise ValueError("finite_chemical_potentials_required")
     slope = Boltzmann * temperature_k * math.log(10) / electron_volt
@@ -158,9 +171,25 @@ def reservoir_exchange(
         protons=protons,
         reference_label=reference["label"],
         reference=reference,
+        solvent=solvent,
+        standard_state="1M",
+        temperature_k=temperature_k,
         cycle_delta_g_ev=dg,
         reference_mode="absolute",
     )
+    uncertainties = {
+        "electron_sigma_ev": abs(electrons),
+        "proton_sigma_ev": abs(protons),
+    }
+    active = {key: count for key, count in uncertainties.items() if count}
+    if all(reference.get(key) is not None for key in active):
+        if any(not finite(reference[key]) or reference[key] < 0 for key in active):
+            raise ValueError("invalid_reservoir_uncertainty")
+        result["reference_sigma_ev"] = math.hypot(
+            *(count * reference[key] for key, count in active.items())
+        )
+    else:
+        result["reference_sigma_ev"] = None
     if kind == "pka":
         result["pka"] = dg / slope
     else:

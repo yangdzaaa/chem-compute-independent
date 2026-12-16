@@ -341,6 +341,39 @@ def test_composite_barrier(application, engine):
 
 
 @pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_parallel_molecular_paths_reject_uncovered_conformers(application, engine):
+    from chem_compute_campaign.molecular_kinetics import molecular_transient
+
+    app, _, root, evidence = application
+    reader = importlib.import_module("chem_compute_" + engine + ".scientific_reader")
+    service = ProjectAnalysisService(
+        ProjectFileStore(root, evidence, durable_store=app.durable_store),
+        readers={engine: (reader.VERSION, reader.read_scientific)},
+    )
+    args = batch(root, engine)
+    p = args["parameters"]
+    original = p["species"]["ts"]
+    candidate = {**original["conformers"][0], "path": "ts-parallel.out"}
+    p["species"]["ts-parallel"] = {**original, "conformers": [candidate]}
+    p["reactions"].append({**p["reactions"][0], "label": "parallel", "ts": "ts-parallel"})
+    (root / candidate["path"]).write_text((root / "ts.out").read_text().replace("-112.44", "-112.439"))
+    report = service.execute(args)["result"]
+    task = dict(molecular=report, initial={"reactant": 1, "product": 0}, time_s=1e-6)
+    result = molecular_transient(task)
+    forward = sum(rate["forward_s_inv"] for rate in result["rates"])
+    reverse = sum(rate["reverse_s_inv"] for rate in result["rates"])
+    assert len(result["rates"]) == 2
+    assert result["fractions"]["product"] == pytest.approx(
+        -forward / (forward + reverse) * math.expm1(-(forward + reverse) * task["time_s"])
+    )
+    p["species"]["reactant"]["conformers"].append(dict(path="missing.out", degeneracy=1))
+    partial = service.execute(args)["result"]
+    assert all(row["status"] == "partial" for row in partial["reactions"])
+    with pytest.raises(ValueError, match="complete_molecular_analysis_required"):
+        molecular_transient({**task, "molecular": partial})
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
 def test_molecular_batch(application, engine):
     app, _, root, evidence = application
     reader = importlib.import_module("chem_compute_" + engine + ".scientific_reader")
@@ -511,6 +544,49 @@ ONIOM: extrapolated energy = -112.5
 
 
 @pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_conformer_ensemble_enthalpy_and_entropy(application, engine):
+    app, _, root, evidence = application
+    reader = importlib.import_module("chem_compute_" + engine + ".scientific_reader")
+    service = ProjectAnalysisService(
+        ProjectFileStore(root, evidence, durable_store=app.durable_store),
+        readers={engine: (reader.VERSION, reader.read_scientific)},
+    )
+    args = batch(root, engine)
+    args["parameters"].update(qh_cutoff_cm1=150, rrho_confirmed=True)
+    for name, enthalpy in (("reactant", -112.43), ("second", -112.42), ("product", -112.41)):
+        source = root / (name + ".out")
+        marker, line = (
+            ("Normal termination", f"Sum of electronic and thermal Enthalpies= {enthalpy}\n")
+            if engine == "gaussian"
+            else ("****ORCA TERMINATED", f"Total Enthalpy ... {enthalpy} Eh\n")
+        )
+        source.write_text(source.read_text().replace(marker, line + marker))
+    report = service.execute(args)["result"]
+    result = report["ensembles"]["reactant"]
+    from chem_compute_core.molecular_reactions import KJ
+    from scipy.constants import physical_constants
+
+    rt = Boltzmann * 298.15 / physical_constants["Hartree energy"][0]
+    a, b = report["conformers"][:2]
+    assert result["g_hartree"] == pytest.approx(a["g_hartree"] - rt * math.log(4), abs=1e-10)
+    assert result["h_hartree"] == pytest.approx(0.25 * -112.43 + 0.75 * -112.42, abs=1e-10)
+    assert result["s_j_mol_k"] == pytest.approx(
+        (result["h_hartree"] - result["g_hartree"]) * KJ * 1000 / 298.15
+    )
+    assert (a["weight"], b["weight"]) == pytest.approx((0.25, 0.75))
+    assert report["reactions"][0]["delta_h_kj_mol"] == pytest.approx(
+        (-112.41 - result["h_hartree"]) * KJ
+    )
+    source = root / "second.out"
+    before = source.read_text()
+    source.write_text("".join(line for line in before.splitlines(keepends=True) if "nthalp" not in line))
+    missing = service.execute(args)["result"]
+    assert missing["ensembles"]["reactant"]["g_hartree"] == result["g_hartree"]
+    assert missing["ensembles"]["reactant"]["h_hartree"] is None
+    assert missing["reactions"][0]["delta_h_kj_mol"] is None
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
 def test_model_and_frequency_failures(application, engine):
     app, _, root, evidence = application
     reader = importlib.import_module("chem_compute_" + engine + ".scientific_reader")
@@ -622,6 +698,54 @@ def test_solution_ensemble_reduction(application, engine):
     assert service.execute(args)["result"]["reactions"][1]["status"] == "blocked"
     p["target"] = "1atm"
     assert service.execute(args)["result"]["status"] == "blocked"
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_proton_reservoir_uncertainty_and_missing_reference(application, engine):
+    app, _, root, evidence = application
+    reader = importlib.import_module("chem_compute_" + engine + ".scientific_reader")
+    service = ProjectAnalysisService(
+        ProjectFileStore(root, evidence, durable_store=app.durable_store),
+        readers={engine: (reader.VERSION, reader.read_scientific)},
+    )
+    params = batch(root, engine)["parameters"]
+    params.update(environment="water")
+    acid = params["species"]["reactant"]
+    acid["conformers"] = acid["conformers"][:1]
+    source = root / "reactant.out"
+    text = source.read_text()
+    if engine == "gaussian":
+        text = text.replace("#p HF/def2-SVP", "#p HF/def2-SVP SCRF=(SMD,Solvent=Water)")
+        base = text.replace("Charge = 0", "Charge = -1").replace(" 3 1 0 1.08 0 0\n", "")
+        base = base.replace(" Frequencies -- 100 200 300\n Frequencies -- 400", " Frequencies -- 100")
+    else:
+        text = text.replace("! HF def2-SVP", "! HF def2-SVP CPCM(water)")
+        base = text.replace("Charge .... 0", "Charge .... -1").replace(" H 1.08 0 0\n", "")
+        base = "".join(line for line in base.splitlines(keepends=True) if not line.startswith(("6:", "7:", "8:")))
+    source.write_text(text)
+    (root / "base.out").write_text(base)
+    params["species"] = dict(acid=acid, base={**acid, "atomnos": [6, 8], "charge": -1,
+                                               "conformers": [dict(path="base.out", degeneracy=1)]})
+    ref = dict(label="fixture proton reservoir", source="analytic fixture", standard_state="1M",
+               temperature_k=298.15, solvent="water", proton_ev_at_ph_zero=0.4, proton_sigma_ev=0.02)
+    params["reactions"] = [dict(label="deprotonation", exchange=dict(
+        kind="pka", electrons=0, protons=-1, initial="acid", final="base", reference=ref,
+    ))]
+    case = dict(id="pka", engine=engine, parameters=params, independent_sigma_kj_mol={"acid": 3, "base": 4})
+    request = dict(operation="reaction_free_energies", parameters=dict(cases=[case]))
+    report = service.execute(request)["result"]["runs"][0]["reactions"][0]
+    from scipy.constants import elementary_charge, physical_constants
+
+    slope = Boltzmann * 298.15 * math.log(10) / elementary_charge
+    faraday = physical_constants["Faraday constant"][0] / 1000
+    assert report["pka"] == pytest.approx(0.4 / slope)
+    assert report["combined_sigma_pka"] == pytest.approx(math.hypot(5 / faraday, 0.02) / slope)
+    ref.pop("proton_sigma_ev")
+    report = service.execute(request)["result"]["runs"][0]["reactions"][0]
+    assert report["reference_sigma_ev"] is None and "combined_sigma_pka" not in report
+    ref.pop("proton_ev_at_ph_zero")
+    report = service.execute(request)["result"]["runs"][0]["reactions"][0]
+    assert report["pka"] is None and report["reason"] == "required_reservoir_chemical_potential_unavailable"
 
 
 def fragment_example():

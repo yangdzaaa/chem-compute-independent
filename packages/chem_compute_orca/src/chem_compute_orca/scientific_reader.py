@@ -15,7 +15,7 @@ from chem_compute_orca.results import (
     without_credits,
 )
 
-VERSION = "orca.scientific-reader.v11"
+VERSION = "orca.scientific-reader.v12"
 
 
 def _candidate_title(segment):
