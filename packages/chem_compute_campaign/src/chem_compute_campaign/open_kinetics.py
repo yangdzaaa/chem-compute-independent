@@ -311,6 +311,35 @@ def _profile_transient(data):
         local_activity=cfg.model_dump(),
         selectivity_basis="molar_net_production_of_listed_products",
     )
+    if source.get("joint_blocks"):
+        layer = bins[0]
+        pairs = []
+        for replica in source["joint_blocks"]:
+            rows = replica["moments"]
+            count = sum(row["frames"] for row in rows)
+            averages = {
+                key: math.fsum(row[key][layer] * row["frames"] for row in rows) / count
+                for key in ("C_mean_mol_L", "N_mean_mol_L", "CN_mean_product_mol_L2")
+            }
+            pairs.append(
+                dict(
+                    seed=replica["seed"],
+                    frames=count,
+                    coordinates_verified=replica["coordinates_verified"],
+                    occupied_fraction=sum(row["joint_occupied_frames"][layer] for row in rows)
+                    / count,
+                    covariance_mol_L2=averages["CN_mean_product_mol_L2"]
+                    - averages["C_mean_mol_L"] * averages["N_mean_mol_L"],
+                    **averages,
+                )
+            )
+        result["joint_exposure_observation"] = dict(
+            bin_nm=cfg.bin_nm,
+            weighting="equal_replica",
+            replicas=pairs,
+            occupied_fraction=math.fsum(row["occupied_fraction"] for row in pairs) / len(pairs),
+            activity_basis="mean_marginal_concentrations",
+        )
     n = len(blocks)
     unit = "replica" if multi or (streamed and not source["paired_blocks"]) else "block"
     independent = source["independent_replicas_ref"] if multi else cfg.independent_blocks_ref
@@ -476,7 +505,8 @@ def open_transient(data, *, integrate_flux=False):
     residual = float(max(abs(change[: len(x)])))
     history = []
     for time in sorted(set([*times, net.time_s])) if times else []:
-        amounts = solution.sol(time)[: len(x0)]
+        sampled = solution.sol(time)
+        amounts = sampled[: len(x0)]
         if min(amounts) < -1e-10 or not np.allclose(
             weights @ amounts, capacity, rtol=1e-8, atol=1e-11
         ):
@@ -490,6 +520,9 @@ def open_transient(data, *, integrate_flux=False):
                 residual_s_inv=float(max(abs(derivative[: len(x0)]))),
                 production_per_site_s=dict(
                     zip(external, derivative[len(x0) :].tolist(), strict=True)
+                ),
+                yield_per_site=dict(
+                    zip(external, sampled[len(x0) : len(x0) + len(fixed)].tolist(), strict=True)
                 ),
             )
         )
