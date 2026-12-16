@@ -270,7 +270,7 @@ class DosStream(BandStream):
 
 
 def read_site_dos(path, sample, selections):
-    from pymatgen.io.vasp.outputs import Vasprun
+    from chem_compute_vasp.dos import dos_reader
 
     ions = set()
     for selection in selections:
@@ -284,7 +284,7 @@ def read_site_dos(path, sample, selections):
             ions = None
             break
 
-    class SelectedDos(Vasprun):
+    class SelectedDos(dos_reader()):
         def _parse(self, stream, **kwargs):
             super()._parse(DosStream(stream, ions), **kwargs)
 
