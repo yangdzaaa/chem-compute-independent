@@ -449,6 +449,25 @@ Use `observation_page` to inspect a bounded page of feature observations. Option
 
 Add the usual work directory, samples, selections, energy windows and companion paths to these options. DOS accepts vasprun.xml and vasprun.xml.gz. Persistent caching reuses the selected curves when the integration window changes. Adding a selection scans the XML once and parses the ions for each newly requested selection. Restore a complete XML and update the digest after truncation or replacement. Adjusting a vacuum window reuses the reduction while the LOCPOT, structure and sampled coordinates match.
 
+For up to 1,024 candidates, pass the ordered source list and inspect one shard at a time. Use unique sample IDs, including when source basenames match. Pass the returned `next_index` and `layout_sha256` as the next shard index and expected layout digest. A page manifest binds the evidence within its own shard. Update a changed sample's digest and regenerate its shard. If a file fails, inspect `dataset_summary.recovery` for its source and missing columns. Retry the same index after recovery. Use a separate full study with verified labels and material groups for training.
+
+```json mcp=sumo_band_dos_render case=observation_shard
+{
+  "parse_only": true,
+  "dos_batch": {"persistent_cache": true},
+  "dataset": {
+    "detail": false,
+    "observation_page": {
+      "shard": {"index": 0, "size": 32},
+      "encoding": "json",
+      "limit": 32
+    }
+  }
+}
+```
+
+JSON pages return typed `records`, including numeric values and an explicit null for missing observations. CSV pages use the same column and row order with empty cells for missing values. Continue within a shard using the page offset and manifest before requesting the next shard. A changed layout requires starting over at the first shard.
+
 Use `dos_window_diagnostics` for the portions below and around the Fermi level inside each requested window. Vacuum-aligned samples can have different clipped integration limits, recorded for each side. Decimation sensitivity measures dependence on the tabulated knots. Test grid convergence with independent calculations at different resolutions.
 
 For restructured slabs, set `pair.mapping_analysis` with an ambiguity tolerance and a neighbor cutoff in Å. The result reports alternative complete bijections within the declared displacement envelope, periodic coordination, elements and oriented layer heights. If plausible mappings change the selected atom set, the affected site deltas have an explicit ambiguity reason. To recover a site-level comparison, verify the correspondence or select a complete invariant group of equivalent atoms.
@@ -506,7 +525,7 @@ Add each sample's bond label and companion directory. The window uses the LOBSTE
 
 Each entry of `paired_changes.groups` contains one method, reference and set of available features. Use its `recipe_sha256`, `samples`, `materials` and CSV SHA-256 to track the export. The CSV header carries both XML digests and the feature columns, with units and reference windows in the recipe. Groups are descriptive, including single-material groups and records with incomplete companion evidence. Use `paired_changes.training_handoff` only after its blockers clear and the selected features have independent material groups. Work functions, local potentials and vacuum-referenced DOS require matching reported potential definitions across all training samples. Total DOS may remain usable when PDOS or volumetric files are absent. Keep missing values empty. Recover the matching source for a missing projection, damaged gzip, incompatible reference or stale digest, then rerun and recheck the affected features and group digest.
 
-Before training, check that the adsorption-energy label and feature pair share their clean reference, adsorbate source and material/parent identity. Use `paired_changes.columns` to check feature families, sources and sample-specific gaps. For holdout by metal element use `study.metal_site` with `paired_training.leave_out_by="element"` and at least two independent material/parent groups per element. Resolve `cross_group_near_duplicate_features` by reviewing samples with effectively identical selected vectors across holdout groups. With strict static evidence, a compressed grid receipt names the actual file and records its compressed-byte digest. Check the CHGCAR integral in electrons, charge partition residuals in electrons, and raw LOBSTER ICOHP signs against the cumulative Fermi integral. Enable `dos_batch.persistent_cache` with a shared local evidence root for independent MCP processes. A failed calculation of a cache entry leaves it retryable, and a content change requires validation of the current file.
+Before training, check that the adsorption-energy label and feature pair share their clean reference, adsorbate source and material/parent identity. Use `paired_changes.columns` to check feature families, sources and sample-specific gaps. The adsorption study fingerprints adsorbed, clean and isolated geometries using the cell metric and sorted wrapped fractional sites. The same adsorbed fingerprint across holdout groups blocks labels even if the XML digests differ. Review the group assignments and the source structures before retrying. This check covers rigid rotations in a fixed lattice basis. For holdout by metal element use `study.metal_site` with `paired_training.leave_out_by="element"` and at least two independent material/parent groups per element. Resolve `cross_group_near_duplicate_features` by reviewing samples with effectively identical selected vectors across holdout groups. With strict static evidence, a compressed grid receipt names the actual file and records its compressed-byte digest. Check the CHGCAR integral in electrons, charge partition residuals in electrons, and raw LOBSTER ICOHP signs against the cumulative Fermi integral. Enable `dos_batch.persistent_cache` with a shared local evidence root for independent MCP processes. A failed calculation of a cache entry leaves it retryable, and a content change requires validation of the current file.
 
 For a Gamma-centered grid pass the explicit mesh and shift through preparation. Compare the generated and staged KPOINTS and inspect `trajectory_health.kpoints` in OUTCAR. When analyzing a relaxation use `receipt_detail="full"`, one-based `adsorbate_indices_1based` and an outward `surface_normal`. Request `include_force_reference=true` only for a same-frame comparison. A null reference leaves the comparison unresolved. Never substitute a later step. The mask uses VASP direct-coordinate flags. The force vectors are raw Cartesian eV/Å.
 

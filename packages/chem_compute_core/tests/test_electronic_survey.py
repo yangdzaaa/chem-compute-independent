@@ -722,6 +722,85 @@ def test_observation_page_skill_example_through_mcp(tmp_path):
         server.wait()
 
 
+def test_observation_shard_skill_example_stdio(tmp_path):
+    import csv
+    import hashlib
+    import io
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    args = joined_inputs(tmp_path)
+    config = args["dataset"]
+    config.pop("study")
+    config["components"] = ["bader"]
+    example = skill_example("chem-vasp-real-compute-runbook", "sumo_band_dos_render", case="observation_shard")
+    args["parse_only"] = example["parse_only"]
+    args["dos_batch"].update(example["dos_batch"])
+    config.update(example["dataset"])
+    page = config["observation_page"]
+    shard = page["shard"]
+    shard["size"] = 2
+    options = args["dos_batch"]
+    samples = options["samples"]
+    # The unselected files are absent. Reading the entire layout would see these failures.
+    samples.extend({
+        "id": f"candidate-{i}", "path": f"material-{i}/vasprun.xml", "source_sha256": "0" * 64,
+    } for i in range(1020))
+    page["features"] = ["dos.cell.total.unpolarized.states", "metal.bader_net"]
+    env = {"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path), "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence")}
+    server = start_mcp_server("compute", env_overrides=env)
+    try:
+        initialize_mcp(server)
+        assert "electronic-post" in call_mcp_tool(server, "chem_compute_list_servers", {"compact": True}, 2)["servers"]
+        schema = call_mcp_tool(server, "chem_compute_list_tools", {
+            "server": "electronic-post", "tool": "sumo_band_dos_render", "detail": "full",
+        }, 3)
+        properties = schema["tools"][0]["inputSchema"]["properties"]
+        assert properties["dos_batch"]["properties"]["samples"]["maxItems"] == 1024
+        assert "shard" in properties["dataset"]["properties"]["observation_page"]["properties"]
+
+        def run(index):
+            response = call_mcp_tool(server, "chem_compute_call_tool", {
+                "server": "electronic-post", "tool": "sumo_band_dos_render", "arguments": args,
+            }, index)
+            assert response["handler_executed"], response.get("error")
+            return response["result"]
+
+        first = run(4)
+        assert first["observation_shard"]["samples"] == ["1", "2"]
+        assert first["observation_shard"]["total_samples"] == 1024
+        assert first["dataset_summary"]["samples"] == 2
+        assert first["dataset_summary"]["reused_dos"] == 0
+        records = first["observations_page"]["records"]
+        assert len(records) == 4
+        page.update(encoding="csv", expected_manifest_sha256=first["observations_page"]["manifest_sha256"])
+        warm = run(5)
+        parsed = list(csv.DictReader(io.StringIO(warm["observations_page"]["csv"])))
+        assert [(r["sample_id"], r["feature"], float(r["value"])) for r in parsed] == [
+            (r["sample_id"], r["feature"], r["value"]) for r in records
+        ]
+        assert warm["dataset_summary"]["reused_dos"] == 2
+        page.pop("expected_manifest_sha256")
+        path = tmp_path / samples[2]["path"]
+        payload = path.read_bytes()
+        path.write_bytes(payload[:100])
+        shard.update(index=1, expected_layout_sha256=first["observation_shard"]["layout_sha256"])
+        failed = run(6)
+        assert failed["observation_shard"]["samples"] == ["3", "4"]
+        assert failed["dataset_summary"]["recovery"]["3"]["source_error"] == "source_hash_mismatch"
+        path.write_bytes(payload)
+        assert "3" not in run(7)["dataset_summary"]["recovery"]
+        samples[2], samples[3] = samples[3], samples[2]
+        assert run(8)["reason"] == "observation_shard_layout_changed"
+        samples[2], samples[3] = samples[3], samples[2]
+        samples[2]["source_sha256"] = hashlib.sha256(payload).hexdigest()
+        shard["index"] = 0
+        assert run(9)["observations_page"] == warm["observations_page"]
+    finally:
+        server.kill()
+        server.wait()
+
+
 def test_locpot_reduction_survives_window_revision(tmp_path, monkeypatch):
     import gzip
 

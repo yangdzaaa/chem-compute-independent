@@ -817,8 +817,45 @@ def aligned_bands(bands, platforms):
     )
 
 
+def observation_shard(root, batch, config, shard, *, cache=None):
+    """Limit source evaluation to one slice of the ordered request."""
+    samples = batch["samples"]
+    ids = [sample["id"] for sample in samples]
+    if len(set(ids)) != len(ids):
+        raise ValueError("duplicate_sample_in_shard_layout")
+    index, size = shard["index"], shard["size"]
+    start = index * size
+    if start >= len(ids):
+        raise ValueError("observation_shard_index_outside_layout")
+    if "study" in config or "paired_training" in config:
+        raise ValueError("observation_shards_require_separate_study_and_training")
+    layout = hashlib.sha256(json.dumps(
+        ["electronic.shards.v1", size, [(sample["id"], sample["path"]) for sample in samples]],
+        ensure_ascii=True, separators=(",", ":"),
+    ).encode()).hexdigest()
+    expected = shard.get("expected_layout_sha256")
+    if expected and expected.lower() != layout:
+        return {"status": "blocked", "reason": "observation_shard_layout_changed", "layout_sha256": layout}
+    selected = samples[start:start + size]
+    keys = {sample["id"] for sample in selected}
+    config = dict(config, files={key: value for key, value in config["files"].items() if key in keys})
+    page = config["observation_page"]
+    if "samples" in page and set(page["samples"]).difference(keys):
+        raise ValueError("observation_page_samples_outside_shard")
+    result = material_dataset(root, dict(batch, samples=selected), config, cache=cache)
+    result["observation_shard"] = {
+        "index": index, "size": size, "total_samples": len(samples),
+        "samples": [sample["id"] for sample in selected],
+        "next_index": index + 1 if start + size < len(samples) else None,
+        "layout_sha256": layout,
+    }
+    return result
+
+
 def material_dataset(root, batch, config, *, cache=None, clean_run=False):
     page = None if clean_run else config.get("observation_page")
+    if page is not None and config.get("detail"):
+        config = dict(config, detail=False)
     pairing = any("pair" in spec for spec in config["files"].values())
     spectral = "spectra" in config and not clean_run
     quantities = set()
@@ -1445,14 +1482,13 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
         unavailable_features = wanted_features.difference(units)
         expected = page.get("expected_manifest_sha256")
         if unavailable_samples or unavailable_features:
-            if expected:
-                return {
-                    "status": "blocked", "reason": "observation_manifest_changed",
-                    "unavailable_samples": sorted(unavailable_samples),
-                    "unavailable_features": sorted(unavailable_features),
-                    "dataset_summary": summary,
-                }
-            raise ValueError("observation_page_unknown_sample_or_feature")
+            return {
+                "status": "blocked",
+                "reason": "observation_manifest_changed" if expected else "observation_page_unknown_sample_or_feature",
+                "unavailable_samples": sorted(unavailable_samples),
+                "unavailable_features": sorted(unavailable_features),
+                "dataset_summary": summary,
+            }
         offset, limit = page.get("offset", 0), page.get("limit", 500)
         # Hash one record at a time to bound temporary memory during pagination.
         digest = hashlib.sha256(json.dumps(
@@ -1474,8 +1510,7 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
             }
     table = io.StringIO(newline="")
     writer = csv.writer(table)
-    writer.writerow(
-        [
+    columns = [
             "sample_id",
             "task_id",
             "parent_id",
@@ -1499,8 +1534,14 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
             "companion_hashes",
             "fermi_ev",
             "reference",
-        ]
-    )
+    ]
+    json_columns = {
+        "adsorbate_atoms", "issues", "resolved_sites", "atom_indices_1based", "translation",
+        "companion_hashes",
+    }
+    json_records = [] if page is not None and page.get("encoding") == "json" else None
+    if json_records is None:
+        writer.writerow(columns)
     written = 0
     start = offset
     for key, row, reasons in zip(matrix["samples"], rows, missing, strict=True):
@@ -1538,14 +1579,13 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                     audit[key].get("component_files", {}).get(component, FILES[component])[0]
                 )
             )
-            writer.writerow(
-                [
+            values = [
                     key,
                     meta.get("task_id"),
                     meta.get("parent_id"),
                     meta.get("substrate_id"),
                     meta.get("site_label"),
-                    json.dumps(meta.get("atoms", [])),
+                    meta.get("atoms", []),
                     ",".join(meta.get("species", [])),
                     name,
                     units[name],
@@ -1553,24 +1593,21 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                     reason,
                     component,
                     source_hash,
-                    json.dumps(audit[key]["issues"], sort_keys=True),
-                    json.dumps(bond_data.get("sites", sorted({r["site"] for r in resolved}))),
-                    json.dumps(indices),
+                    audit[key]["issues"],
+                    bond_data.get("sites", sorted({r["site"] for r in resolved})),
+                    indices,
                     orbital,
                     parts[3] if dos_column else parts[-1] if bond_data else "",
-                    json.dumps(bond_data.get("translation")),
+                    bond_data.get("translation"),
                     audit[key]["source_sha256"],
-                    json.dumps(
-                        {
+                    {
                             f: audit[key]["hashes"].get(f)
                             for f in (
                                 audit[key].get("density_files", FILES["chgdiff"])
                                 if component == "chgdiff"
                                 else audit[key].get("component_files", {}).get(component, FILES.get(component, ()))
                             )
-                        },
-                        sort_keys=True,
-                    ),
+                    },
                     audit[key]["fermi_ev"],
                     (
                         "E-E_F" if dos_column
@@ -1579,18 +1616,29 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                         else "local_potential_minus_fermi" if name.endswith(".potential_minus_ef")
                         else None
                     ),
-                ]
-            )
+            ]
+            if json_records is None:
+                writer.writerow([
+                    json.dumps(value, sort_keys=True) if column in json_columns else value
+                    for column, value in zip(columns, values, strict=True)
+                ])
+            else:
+                json_records.append(dict(zip(columns, values, strict=True)))
             written += 1
     if page is not None:
-        content_page = table.getvalue()
+        if json_records is None:
+            content_page = table.getvalue()
+            payload = {"csv": content_page}
+        else:
+            content_page = json.dumps(json_records, sort_keys=True, separators=(",", ":"), allow_nan=False)
+            payload = {"records": json_records}
         total = len(wanted_samples) * len(wanted_features)
         return {
             "status": status, "dataset_summary": summary,
             "observations_page": {
                 "manifest_sha256": manifest, "offset": offset, "rows": written, "total": total,
                 "next_offset": offset + written if offset + written < total else None,
-                "csv": content_page, "sha256": hashlib.sha256(content_page.encode()).hexdigest(),
+                "sha256": hashlib.sha256(content_page.encode()).hexdigest(), **payload,
             },
         }
     dataset = {

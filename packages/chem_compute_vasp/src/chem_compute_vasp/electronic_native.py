@@ -96,7 +96,8 @@ def _doscar_table(lines, options, structure):
     if projection is not None:
         if count != atoms:
             raise ValueError("doscar_projection_empty_spheres_unsupported")
-        chosen = sorted(selected_ions(projection, structure, atoms))
+        selected = selected_ions(projection, structure, atoms)
+        chosen = sorted(selected)
         mode = projection["spin_mode"]
         basis = projection["orbital_columns"]
         if (mode == "collinear") != (width == 5):
@@ -110,11 +111,11 @@ def _doscar_table(lines, options, structure):
         }[mode]
         sums = np.zeros((nedos, len(labels)))
         offsets = [1 + len(labels) * basis.index(orbital) for orbital in orbitals]
-        ion_set = set(chosen)
         for ion in range(1, atoms + 1):
             block = next(lines)
             if int(block[2]) != nedos or abs(numbers(block[:4])[3] - fermi) > 1e-6:
                 raise ValueError("doscar_projection_reference_mismatch")
+            keep_ion = ion in selected
             for i in range(nedos):
                 fields = next(lines)
                 if len(fields) != 1 + len(labels) * len(basis):
@@ -123,7 +124,7 @@ def _doscar_table(lines, options, structure):
                 row = numbers(fields)
                 if abs(row[0] - axis[i]) > 1e-6:
                     raise ValueError("doscar_projection_energy_grid_mismatch")
-                if ion in ion_set:
+                if keep_ion:
                     for start in offsets:
                         sums[i] += row[start : start + len(labels)]
         channels = {label: sums[:, i] for i, label in enumerate(labels)}

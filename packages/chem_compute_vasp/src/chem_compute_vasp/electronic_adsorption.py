@@ -37,6 +37,7 @@ def reference_data(verified, digest):
         **energy_fields(run),
         **method_evidence(run),
         symbols=run.atomic_symbols,
+        fractional=run.final_structure.frac_coords.tolist(),
         lattice_angstrom=run.final_structure.lattice.matrix.tolist(),
         electronic_converged=bool(run.converged_electronic),
         ionic_converged=bool(run.converged_ionic),
@@ -203,6 +204,41 @@ def identities(observations):
     return sorted({field + "_conflict" for (field, _), values in owners.items() if len(values) > 1})
 
 
+def structure_context(source):
+    """Hash geometry in the declared lattice basis, invariant under rigid rotation."""
+    import numpy as np
+
+    symbols = source.get("symbols", [])
+    lattice = np.asarray(source.get("lattice_angstrom", []), dtype=float)
+    fractional = np.asarray(source.get("fractional", []), dtype=float)
+    if (
+        not symbols or lattice.shape != (3, 3)
+        or fractional.shape != (len(symbols), 3)
+        or not np.isfinite(lattice).all() or not np.isfinite(fractional).all()
+    ):
+        return None
+    wrapped = np.mod(np.round(np.mod(fractional, 1), 8), 1)
+    payload = {
+        "cell_metric": (np.round(lattice @ lattice.T, 8) + 0.0).tolist(),
+        "sites": sorted((symbol, *position) for symbol, position in zip(symbols, wrapped, strict=True)),
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
+def cross_group_geometry_conflicts(observations, group_field):
+    owners = defaultdict(list)
+    for observation in observations:
+        fingerprint = observation.get("structure_fingerprint")
+        if fingerprint and not observation.get("reason") and observation.get(group_field) is not None:
+            owners[fingerprint].append(observation)
+    return [
+        f'{observation["sample_id"]}:cross_group_same_adsorbed_geometry'
+        for group in owners.values()
+        if len({item[group_field] for item in group}) > 1
+        for observation in group
+    ]
+
+
 def metal_fit(fit, group, tolerance):
     from itertools import combinations, permutations
 
@@ -306,6 +342,9 @@ def study(root, config, base, metadata, audit, rows, units, dataset_blockers):
                 obs["element"] = symbols.pop()
             clean = reference(root, spec["clean"], cache, config.get("incremental", False))
             gas = reference(root, spec["isolated"], cache, config.get("incremental", False))
+            obs["structure_fingerprint"] = structure_context(ads)
+            obs["clean_structure_fingerprint"] = structure_context(clean)
+            obs["isolated_structure_fingerprint"] = structure_context(gas)
             obs["terms_ev"] = [r["total_ev"] for r in (ads, clean, gas)]
             obs["delta_e_ev"] = difference(ads, clean, gas, meta)
         except Exception as exc:
@@ -378,6 +417,8 @@ def study(root, config, base, metadata, audit, rows, units, dataset_blockers):
                 blockers.append(feature + ":" + fit["reason"])
     labels = []
     ml_blockers = blockers + dataset_blockers
+    paired_group = config.get("paired_training", {}).get("leave_out_by")
+    ml_blockers.extend(cross_group_geometry_conflicts(observations, paired_group or "parent_id"))
     vectors = set()
     for src, values in zip(matrix["provenance"], matrix["values"], strict=True):
         identity = (tuple(values), tuple(tuple(s["species"]) for s in src["resolved_sites"]))

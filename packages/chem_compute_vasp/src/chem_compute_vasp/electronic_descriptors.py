@@ -388,6 +388,10 @@ def doscar_observation(root, options, *, cache=None):
 def projected_bands(path, options, *, stamp, cache=None):
     from chem_compute_vasp.electronic_native import procar_table
 
+    fermi = options["fermi_ev"]
+    if not math.isfinite(fermi):
+        raise ValueError("procar_fermi_required")
+
     def read():
         data = procar_table(path, options)
         unchanged([(path, stamp)])
@@ -406,9 +410,7 @@ def projected_bands(path, options, *, stamp, cache=None):
             raise ValueError("procar_spin_unavailable")
         data["channels"] = channels = {spin: channels[spin]}
     for channel in channels.values():
-        channel["energy_ev"] = [
-            [energy - options["fermi_ev"] for energy in row] for row in channel["energy_ev"]
-        ]
+        channel["energy_ev"] = [[energy - fermi for energy in row] for row in channel["energy_ev"]]
     data.update(reference="E minus supplied Fermi level", axes=["kpoint", "band"])
     if cache:
         data["disk_hits"] = cache.hits
@@ -738,7 +740,7 @@ def dos_batch(root: Path, options: dict, *, reuse=None, cache=None) -> dict[str,
                             return source, by_selection
 
                         source, records = cache.selections(
-                            ["dos_curves.v1", sample, context], recipe["selections"], read_missing
+                            ["dos_curves.v2", sample, context], recipe["selections"], read_missing
                         )
                         return json.dumps(summarize_dos(source, records, recipe), allow_nan=False)
                     return cached_rows(

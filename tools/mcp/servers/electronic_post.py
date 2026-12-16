@@ -99,7 +99,7 @@ def dos_schema():
     )
     return object_schema(
         {
-            "samples": {"type": "array", "minItems": 1, "maxItems": 32, "items": sample},
+            "samples": {"type": "array", "minItems": 1, "maxItems": 1024, "items": sample},
             "selections": {"type": "array", "minItems": 1, "maxItems": 32, "items": selection},
             "window_ev": {
                 "type": "array",
@@ -536,6 +536,12 @@ def dataset_schema():
                 "expected_manifest_sha256": {
                     "type": "string", "pattern": "^[a-fA-F0-9]{64}$",
                 },
+                "encoding": {"type": "string", "enum": ["csv", "json"]},
+                "shard": object_schema({
+                    "index": {"type": "integer", "minimum": 0},
+                    "size": {"type": "integer", "minimum": 1, "maximum": 32},
+                    "expected_layout_sha256": {"type": "string", "pattern": "^[a-fA-F0-9]{64}$"},
+                }, ["index", "size"]),
             }),
             "cell_dos_normalization": {
                 "type": "string", "enum": ["per_cell", "per_area"],
@@ -1545,11 +1551,19 @@ def sumo_band_dos_render(arguments: JsonDict, *, handoff=False, prepare_inputs=F
             return {"status": "blocked", "reason": "parse_only_required"}
         try:
             if "dataset" in arguments:
-                from servers.electronic_dataset import material_dataset
+                from servers.electronic_dataset import material_dataset, observation_shard
 
+                batch_options, config = arguments["dos_batch"], arguments["dataset"]
+                shard = config.get("observation_page", {}).get("shard")
+                if shard is not None:
+                    return observation_shard(workdir, batch_options, config, shard, cache=cache)
+                if len(batch_options["samples"]) > 32:
+                    raise ValueError("batch_requires_observation_shard")
                 return material_dataset(
-                    workdir, arguments["dos_batch"], arguments["dataset"], cache=cache
+                    workdir, batch_options, config, cache=cache,
                 )
+            if len(arguments["dos_batch"]["samples"]) > 32:
+                raise ValueError("batch_requires_observation_shard")
             result = dos_batch(workdir, arguments["dos_batch"], cache=cache)
             if cache:
                 result["disk_hits"] = cache.hits
