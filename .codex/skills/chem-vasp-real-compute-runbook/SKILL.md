@@ -448,6 +448,15 @@ For native DOSCAR inspection, bind the source by its SHA-256. Use its own Fermi 
 
 Supply `workdir`, `doscar.source` and `doscar.structure` for the files being read. With `occupied=true`, `below_fermi_window_states` integrates the reported DOS in the portion of the requested window below the Fermi level. It uses a zero-temperature cutoff. Smearing occupations and the tabulated VASP integrated DOS can differ. Change integration limits without re-reading the verified selected spectra. A mismatched projection grid, truncated block or changed file digest blocks the read. Recover the complete matching files and verify their digests before retrying. [VASP DOSCAR format](https://vasp.at/wiki/index.php/DOSCAR)
 
+```json mcp=sumo_band_dos_render case=doscar_xml_comparison
+{
+  "parse_only": true,
+  "doscar": {"window_ev": [-0.5, 0.5], "persistent_cache": true}
+}
+```
+
+Add `doscar.compare_xml.source` with the XML path and digest. Compare the integrated states in the same Fermi-relative window on each native grid. The tool checks ion count, Fermi level, and collinear spin layout. For projected comparisons, also supply `doscar.structure` and the explicit orbital selection so the XML can resolve the same atoms and orbitals. Missing XML projections leave the comparison unavailable while preserving the DOSCAR measurement. An agreement only verifies the compared observations. Bind the original task receipts before treating both files as one run.
+
 ```json mcp=pyprocar_band_dos_render case=native_procar_selection
 {
   "parse_only": true,
@@ -482,6 +491,31 @@ Supply `workdir` and `observation.source` for PROCAR or PROCAR.gz. The tool retu
 
 For the native noncollinear layout, `projected_magnetization` contains the signed `mx`, `my`, and `mz` projections in the calculation's frame. Verify `SAXIS` from the matching run before comparing directions across samples. An incomplete component table or phase-resolved layout blocks this read. [VASP PROCAR format](https://vasp.at/wiki/index.php?title=PROCAR&oldid=35404)
 
+```json mcp=pyprocar_band_dos_render case=procar_xml_spinor_comparison
+{
+  "parse_only": true,
+  "observation": {
+    "atom": 1,
+    "orbital": "d",
+    "fermi_ev": 2.0,
+    "noncollinear": true,
+    "kpoints_1based": [2],
+    "bands_1based": [1],
+    "persistent_cache": true,
+    "compare_xml": {
+      "source": {"id": "xml", "path": "vasprun.xml", "source_sha256": "0000000000000000000000000000000000000000000000000000000000000000"},
+      "include_cartesian_magnetization": true
+    }
+  }
+}
+```
+
+Use the current digests for `observation.source` and `compare_xml.source`. The comparison checks dimensions, k-points and weights, spin layout and Fermi reference, then reports agreement of energies, occupations and projection components at the selected states. `saxis_xml` is the XML's recorded spinor axis. A match establishes numerical agreement for the selected states. Use task receipts to bind the files, and compare spin projections from different calculations only with a verified common frame. A missing XML projection leaves the corresponding native values available. Restore the matching XML after a reference or checksum failure. [VASP SAXIS](https://vasp.at/wiki/SAXIS)
+
+With `include_cartesian_magnetization`, all three signed XML components and its explicit `SAXIS` yield one Cartesian vector per selected k-point and band. Missing components or axis leave the conversion unavailable. The native PROCAR projections retain their reported frame.
+
+The band read uses the main XML Fermi value and skips DOS tables. `KPOINTS_OPT` results have a separate grid and reference. If the main block gives conflicting Fermi values, recover the original XML before retrying. For fixed-density bands, retain the corresponding static SCF reference in the band analysis input.
+
 Use `dataset.spectra.selection` to page observations in one energy reference. The atom filter matches the exact one-based atom set of a curve and keeps site sums intact. Set `dos_batch.selections` to the needed atoms, elements and orbitals before parsing. The export energy window keeps native points at both inclusive boundaries. The resulting CSV carries the reference, unit and source digest for each row.
 
 ```json mcp=sumo_band_dos_render case=selected_pdos
@@ -503,6 +537,33 @@ Use `dataset.spectra.selection` to page observations in one energy reference. Th
 ```
 
 LOBSTER curves use `E-E_F (LOBSTER)` and optical spectra use `photon`. Run separate selections for those references. A reference mismatch blocks the selection. Use the feature matrix and paired descriptor recipe for training, and use spectral pages to inspect their source curves.
+
+```json mcp=sumo_band_dos_render case=optical_window
+{
+  "parse_only": true,
+  "analysis_batch": {
+    "detail": true,
+    "persistent_cache": true,
+    "samples": [{
+      "kind": "optics",
+      "response": "density",
+      "polarization": [1, 1, 0],
+      "photon_window_ev": [0.25, 1.5]
+    }]
+  }
+}
+```
+
+Supply the hash-bound XML source fields and use the dielectric comment and Cartesian polarization from the run. The loss integral uses piecewise-linear interpolation at the requested bounds. The detail arrays retain native frequencies inside the interval. The six components describe a symmetric tensor. Use the absorption estimate for transverse principal polarization in a nonmagnetic bulk medium. `method_evidence` reports the recognized algorithm family and recorded optical flags. A GW run alone leaves the response model unspecified. When static and independent-particle flags coexist, inspect the dielectric comment before assigning the tensor's method. A window or polarization change can reuse the verified tensor across local processes with a shared evidence root. A window outside the grid, conflicting declarations, or mismatched real and imaginary grids requires correcting the request or recovering the complete XML. [VASP frequency-dependent dielectric response](https://vasp.at/wiki/LOPTICS) · [VASP ALGO](https://vasp.at/wiki/ALGO)
+
+```json mcp=sumo_band_dos_render case=gw_bse_readback
+{
+  "parse_only": true,
+  "analysis_batch": {"detail": true, "samples": [{"kind": "bse"}, {"kind": "gw"}]}
+}
+```
+
+Bind the BSE output XML and GW OUTCAR to their own source paths and digests. The BSE result returns reported transition energies and oscillator strengths. The GW detail reports the printed k-point blocks, KS and quasiparticle energies and available occupation and renormalization columns. Algorithm and iteration evidence come from the output. If tables are repeated or span iterations, provide the complete output for a single iteration. A lowest reported transition and a sampled quasiparticle correction leave the optical gap and exciton binding energy undetermined. [VASP GW output](https://vasp.at/wiki/Practical_guide_to_GW_calculations)
 
 Use `observation_page` to inspect a bounded page of feature observations. Optional `samples` and `features` narrow the page in batch and matrix order. Use the returned `next_offset` and `manifest_sha256` as `offset` and `expected_manifest_sha256` for continuation. If the manifest changes, restart at the first page after checking the paths and missing columns in `dataset_summary.recovery`. For a failed pair, `dataset_summary.pairs.recovery` locates its clean and adsorbed XML inputs. With `paired_groups=true`, the summary also lists eligible columns within each group. Missing values stay empty and carry their reason. Omit `observation_page` and set `detail=true` to retrieve the strict feature matrix for training.
 

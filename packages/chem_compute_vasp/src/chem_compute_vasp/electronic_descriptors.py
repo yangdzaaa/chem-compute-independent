@@ -10,6 +10,7 @@ from functools import lru_cache
 from pathlib import Path
 from threading import Lock, local
 from typing import Any
+from xml.etree.ElementTree import ParseError
 
 from chem_compute_vasp.electronic_compatibility import compare_methods, method_evidence
 from chem_compute_vasp.electronic_sources import check_sources
@@ -109,23 +110,28 @@ def moments(x, y, window):
     return area, center, math.sqrt(variance) if variance >= 0 else None
 
 
-def projected(run, selection, spin):
-    import numpy as np
-
-    symbols = run.atomic_symbols
+def selected_atom_indices(symbols, selection):
     element = selection.get("element")
-    ids = selection.get(
-        "atoms", [i for i, s in enumerate(symbols, 1) if not element or s == element]
-    )
+    ids = selection.get("atoms")
+    if ids is None:
+        ids = [i for i, s in enumerate(symbols, 1) if not element or s == element]
     if (
         not ids
         or len(ids) != len(set(ids))
         or any(i < 1 or i > len(symbols) or (element and symbols[i - 1] != element) for i in ids)
     ):
         raise ValueError("site_selection_mismatch")
+    return ids
+
+
+def projected(run, selection, spin):
+    import numpy as np
+
+    symbols = run.atomic_symbols
+    ids = selected_atom_indices(symbols, selection)
     orbital = selection["orbital"]
     if orbital == "total":
-        if element or "atoms" in selection:
+        if selection.get("element") or "atoms" in selection:
             raise ValueError("total_is_cell_only")
         return [], np.asarray(run.tdos.densities[spin], float)
     if not run.pdos or len(run.pdos) != len(symbols):
@@ -199,6 +205,8 @@ def site_dos_curves(root, sample, options, *, verified=None):
         },
         **method_evidence(run),
         "symbols": run.atomic_symbols,
+        "atom_valence_e": getattr(run, "atom_valence_e", None),
+        "atom_valence_issue": getattr(run, "atom_valence_issue", None),
         "fractional": run.final_structure.frac_coords.tolist(),
         "lattice_angstrom": run.final_structure.lattice.matrix.tolist(),
         "grid_ev": [float(x[0]), float(x[-1]), len(x)],
@@ -318,6 +326,49 @@ def sample_rows(root, sample, options, *, verified=None):
     return summarize_dos(info, rows, options)
 
 
+def compare_doscar_xml(root, request, structure, table, options, *, cache):
+    """Compare corresponding collinear observations on their native energy grids."""
+    from pymatgen.io.vasp.inputs import Poscar
+
+    from chem_compute_vasp.electronic_sources import structure_check
+
+    reference = request["source"]
+    projection = options.get("projection")
+    if projection and projection["spin_mode"] == "noncollinear":
+        raise ValueError("doscar_xml_comparison_requires_collinear")
+    if projection and structure is None:
+        raise ValueError("doscar_xml_projection_comparison_requires_structure")
+    selectors = (
+        [{"site": "comparison", "orbital": orbital, "atoms": table["atoms_1based"]}
+         for orbital in projection["orbitals"]]
+        if projection else [{"site": "comparison", "orbital": "total"}]
+    )
+    verified = verified_file(root, reference, incremental=cache is not None)
+
+    def compute():
+        try:
+            info, rows = site_dos_curves(root, reference, {"selections": selectors}, verified=verified)
+        except ParseError as exc:
+            raise ValueError("doscar_comparison_xml_invalid") from exc
+        return json.dumps([info, rows], allow_nan=False)
+
+    key = ["doscar_xml.v1", reference, selectors]
+    info, rows = json.loads(cache.get(key, compute) if cache else compute())
+    unchanged([verified])
+    if len(info["symbols"]) != table["ion_count"]:
+        raise ValueError("doscar_xml_atom_count_mismatch")
+    if structure is not None:
+        check = structure_check(Poscar(structure).get_str().encode(), info, [])
+        if check["status"] != "matched":
+            raise ValueError("doscar_xml_structure_mismatch")
+    if abs(info["fermi_ev"] - table["fermi_ev"]) > 1e-3:
+        raise ValueError("doscar_xml_fermi_mismatch")
+    channels = ["up", "down", "sum"] if "up" in table["density_states_per_ev"] else ["unpolarized"]
+    if channels != info["spin_channels"]:
+        raise ValueError("doscar_xml_spin_mismatch")
+    return info, rows
+
+
 def doscar_observation(root, options, *, cache=None):
     import numpy as np
 
@@ -350,8 +401,17 @@ def doscar_observation(root, options, *, cache=None):
             unchanged(stamps)
             return json.dumps(table, allow_nan=False)
 
-        key = ["doscar.v2", path.name, source["source_sha256"].lower(), options.get("projection"), structure_ref]
+        key = ["doscar.v3", path.name, source["source_sha256"].lower(), options.get("projection"), structure_ref]
         table = json.loads(cache.get(key, read) if cache else read())
+        check = None
+        if "compare_xml" in options:
+            comparison = options["compare_xml"]
+            check_info, check_rows = compare_doscar_xml(root, comparison, structure, table, options, cache=cache)
+            xml_axis = np.asarray(check_info["energy_ev"])
+            check = {
+                "source": comparison["source"], "fermi_ev": check_info["fermi_ev"],
+                "method_issues": check_info["method_issues"], "channels": {},
+            }
         unchanged(stamps)
         axis = np.asarray(table.pop("energy_ev"))
         curves = table.pop("density_states_per_ev")
@@ -376,6 +436,21 @@ def doscar_observation(root, options, *, cache=None):
                 result[spin]["below_fermi_window_states"] = (
                     moments(axis, density, [lo, min(hi, 0)])[0] if lo < 0 else 0.0
                 ) if not magnetic and area is not None else None
+            if check is not None:
+                xml_spin = "unpolarized" if spin == "scalar" else spin
+                matches = [row for row in check_rows if row["spin"] == xml_spin and "density_states_per_ev" in row]
+                needed = len(options.get("projection", {}).get("orbitals", ["total"]))
+                if len(matches) != needed:
+                    check["channels"][spin] = {"status": "unavailable", "reason": "xml_projection_unavailable"}
+                    continue
+                xml_density = np.sum([row["density_states_per_ev"] for row in matches], axis=0)
+                xml_states = moments(xml_axis, xml_density, [lo, hi])[0]
+                check["channels"][spin] = {
+                    "status": "compared" if area is not None and xml_states is not None else "unavailable",
+                    "reason": None if area is not None and xml_states is not None else "common_window_uncovered",
+                    "xml_states": xml_states, "doscar_states": area,
+                    "doscar_minus_xml_states": area - xml_states if area is not None and xml_states is not None else None,
+                }
     except (IndexError, KeyError, OSError, TypeError, ValueError) as exc:
         return {"status": "blocked", "reason": str(exc)[:180], "source": source}
     output = {
@@ -387,10 +462,140 @@ def doscar_observation(root, options, *, cache=None):
     }
     if options.get("curves"):
         output.update(energy_ev=axis.tolist(), density_states_per_ev=curves)
+    if check is not None:
+        output["xml_comparison"] = check
+        if any(channel["status"] == "unavailable" for channel in check["channels"].values()):
+            output["status"] = "partial"
     return output
 
 
-def projected_bands(path, options, *, stamp, cache=None):
+def procar_xml_comparison(root, options, native, *, cache=None):
+    import numpy as np
+
+    from chem_compute_vasp.electronic_bands import read_band_run
+
+    reference = options["compare_xml"]["source"]
+    include_cartesian = options["compare_xml"].get("include_cartesian_magnetization", False)
+    if include_cartesian and not options.get("noncollinear"):
+        raise ValueError("cartesian_magnetization_requires_noncollinear")
+    path, stamp = verified_file(root, reference, incremental=cache is not None)
+    if not path.name.lower().removesuffix(".gz").endswith(".xml"):
+        raise ValueError("vasprun_xml_required")
+    selection = {
+        "atom": options["atom"], "orbital": options["orbital"],
+        "kpoints_1based": native["kpoints_1based"], "bands_1based": native["bands_1based"],
+    }
+
+    def read():
+        request = {**selection, **{k: set(selection[k]) for k in ("kpoints_1based", "bands_1based")}}
+        try:
+            run = read_band_run(path, request, fermi_only=True)
+        except (gzip.BadGzipFile, EOFError, zlib.error) as exc:
+            raise ValueError("compressed_xml_corrupt_or_truncated") from exc
+        except ParseError as exc:
+            raise ValueError("procar_comparison_xml_invalid") from exc
+        params = run.parameters
+        nk, nb, ni = len(run.actual_kpoints), params.get("NBANDS"), len(run.atomic_symbols)
+        if native["dimensions"] != {"kpoints": nk, "bands": nb, "ions": ni}:
+            raise ValueError("procar_xml_dimension_mismatch")
+        spinor = bool(params.get("LSORBIT") or params.get("LNONCOLLINEAR"))
+        if spinor != bool(options.get("noncollinear")):
+            raise ValueError("procar_xml_spin_mismatch")
+        spin_ids = [1, -1] if not spinor and params.get("ISPIN") == 2 else [1]
+        values = sorted((run.eigenvalues or {}).items(), key=lambda item: -int(item[0]))
+        if [int(spin) for spin, _ in values] != spin_ids:
+            raise ValueError("procar_xml_eigenvalues_unavailable")
+        labels = ["up", "down"] if len(spin_ids) == 2 else ["noncollinear" if spinor else "unpolarized"]
+        kp, bp = selection["kpoints_1based"], selection["bands_1based"]
+        k = np.asarray(kp) - 1
+        b = np.asarray(bp) - 1
+        channels = {}
+        for s, (label, (_, table)) in enumerate(zip(labels, values, strict=True), 1):
+            if table.shape != (nk, nb, 2):
+                raise ValueError("procar_xml_eigenvalues_unavailable")
+            states = table[np.ix_(k, b)]
+            if not np.isfinite(states).all():
+                raise ValueError("procar_xml_eigenvalues_unavailable")
+            evidence = {"energy_ev": states[:, :, 0].tolist(), "occupation": states[:, :, 1].tolist()}
+            if not run.projection_error:
+                axes = ("weight", "mx", "my", "mz") if spinor else ("weight",)
+                for projection, axis in enumerate(axes, s):
+                    part = [[run.weights.get((projection, ki, bi)) for bi in bp] for ki in kp]
+                    if all(v is not None for row in part for v in row):
+                        evidence[axis] = part
+            channels[label] = evidence
+        saxis = params.get("SAXIS") if spinor else None
+        if saxis is not None:
+            axis = np.asarray(saxis, dtype=float)
+            if axis.shape != (3,) or not np.isfinite(axis).all() or not np.any(axis):
+                raise ValueError("procar_xml_invalid_saxis")
+            saxis = axis.tolist()
+        unchanged([(path, stamp)])
+        return json.dumps({
+            "channels": channels, "kpoints": np.asarray(run.actual_kpoints)[k].tolist(),
+            "k_weights": np.asarray(run.actual_kpoints_weights)[k].tolist(),
+            "fermi_ev": run.efermi, "projection_error": run.projection_error,
+            "saxis": saxis, "fixed_density": params.get("ICHARG", 0) >= 10,
+        }, allow_nan=False)
+
+    key = ["procar_xml.v1", reference["source_sha256"].lower(), selection, native["dimensions"], options.get("noncollinear", False)]
+    xml = json.loads(cache.get(key, read) if cache else read())
+    unchanged([(path, stamp)])
+    if xml["fermi_ev"] is None or abs(xml["fermi_ev"] - options["fermi_ev"]) > 1e-3:
+        raise ValueError("procar_xml_fermi_mismatch")
+    delta = np.asarray(native["kpoints_fractional"]) - np.asarray(xml["kpoints"])
+    if not np.allclose(delta, np.rint(delta), atol=1e-6, rtol=0):
+        raise ValueError("procar_xml_kpoint_mismatch")
+    if not np.allclose(native["k_weights"], xml["k_weights"], atol=1e-6, rtol=0):
+        raise ValueError("procar_xml_kpoint_weight_mismatch")
+    if native["channels"].keys() != xml["channels"].keys():
+        raise ValueError("procar_xml_spin_mismatch")
+    comparisons = {}
+    tolerance = {"energy_ev": 1e-5, "occupation": 1e-5, "weight": 5.1e-4}
+    for spin in (options["spin"],) if "spin" in options else native["channels"]:
+        observed = dict(native["channels"][spin])
+        observed.update(observed.pop("projected_magnetization", {}))
+        rows = xml["channels"][spin]
+        comparisons[spin] = {}
+        for name, values in observed.items():
+            error = None if name not in rows else float(np.max(np.abs(np.asarray(values) - rows[name])))
+            limit = tolerance.get(name, tolerance["weight"])
+            comparisons[spin][name] = {
+                "status": "unavailable" if error is None else "matched" if error <= limit else "mismatch",
+                "maximum_absolute_difference": error, "tolerance": limit,
+                **({"reason": xml["projection_error"] or "xml_projection_unavailable"} if error is None else {}),
+            }
+    result = {
+        "source": reference, "channels": comparisons, "fermi_ev": xml["fermi_ev"],
+        "saxis_xml": xml["saxis"], "fixed_density": xml["fixed_density"],
+        "same_run_verified": False,
+    }
+    if include_cartesian:
+        from scipy.spatial.transform import Rotation
+
+        channel = xml["channels"]["noncollinear"]
+        axes = ("mx", "my", "mz")
+        if xml["saxis"] is None:
+            result["cartesian_magnetization"] = {"status": "unavailable", "reason": "xml_saxis_missing"}
+        elif not all(name in channel for name in axes):
+            result["cartesian_magnetization"] = {"status": "unavailable", "reason": "xml_spinor_components_missing"}
+        else:
+            scale = max(map(abs, xml["saxis"]))
+            sx, sy, sz = (value / scale for value in xml["saxis"])
+            xy = math.hypot(sx, sy)
+            alpha = math.atan2(sy, sx) if xy else 0
+            beta = math.atan2(xy, sz)
+            rotation = Rotation.from_euler("ZY", [alpha, beta])
+            vectors = np.stack([channel[name] for name in axes], axis=-1)
+            converted = rotation.apply(vectors.reshape(-1, 3)).reshape(vectors.shape)
+            result["cartesian_magnetization"] = {
+                "status": "converted", "source": "vasprun.xml",
+                "axis_order": ["kpoint", "band", "cartesian_component"], "values": converted.tolist(),
+            }
+    return result
+
+
+def projected_bands(path, options, *, stamp, cache=None, root=None):
     from chem_compute_vasp.electronic_native import procar_table
 
     fermi = options["fermi_ev"]
@@ -406,7 +611,7 @@ def projected_bands(path, options, *, stamp, cache=None):
         name: options[name] for name in ("atom", "orbital", "kpoints_1based", "bands_1based", "noncollinear")
         if name in options
     }
-    key = ["procar.v1", path.name, options["source"]["source_sha256"], selection]
+    key = ["procar.v2", path.name, options["source"]["source_sha256"], selection]
     data = json.loads(cache.get(key, read) if cache else read())
     channels = data["channels"]
     if "spin" in options:
@@ -415,6 +620,14 @@ def projected_bands(path, options, *, stamp, cache=None):
         spin = options["spin"]
         if spin not in channels:
             raise ValueError("procar_spin_unavailable")
+    if "compare_xml" in options:
+        comparison = procar_xml_comparison(root, options, data, cache=cache)
+        data["xml_comparison"] = comparison
+        if comparison.get("cartesian_magnetization", {}).get("status") == "unavailable" or any(
+            value["status"] != "matched" for channel in comparison["channels"].values() for value in channel.values()
+        ):
+            data["status"] = "partial"
+    if "spin" in options:
         data["channels"] = channels = {spin: channels[spin]}
     for channel in channels.values():
         channel["energy_ev"] = [[energy - fermi for energy in row] for row in channel["energy_ev"]]
@@ -545,7 +758,7 @@ def observation(root, options, *, bands, cache=None):
             root, sample, 512_000_000 if not bands else 128_000_000, incremental=cache is not None,
         )
         result = (
-            projected_bands(path, options, stamp=stamp, cache=cache)
+            projected_bands(path, options, stamp=stamp, cache=cache, root=root)
             if bands else field_observation(path, options, stamp=stamp, cache=cache)
         )
         unchanged([(path, stamp)])
@@ -741,7 +954,7 @@ def dos_batch(root: Path, options: dict, *, reuse=None, cache=None) -> dict[str,
                 info, records = sample_rows(root, sample, options)
             else:
                 verified = verified_file(
-                    root, sample, incremental=options.get("incremental", False)
+                    root, sample, incremental=cache is not None or options.get("incremental", False)
                 )
                 recipe = {k: options[k] for k in ("window_ev", "near_fermi_ev", "selections")}
                 recipe["occupied"] = options.get("occupied", False)
@@ -753,15 +966,22 @@ def dos_batch(root: Path, options: dict, *, reuse=None, cache=None) -> dict[str,
                 if options.get("energy"):
                     recipe["energy"] = True
                 cache_activity.dos_hit = True
+                physical = {
+                    "id": "", "path": verified[0].name,
+                    "source_sha256": sample["source_sha256"].lower(),
+                    **({"site_atoms": sample["site_atoms"]} if "site_atoms" in sample else {}),
+                }
+                format_name = "xml.gz" if physical["path"].lower().endswith(".xml.gz") else verified[0].suffix.lower()
+                physical_key = [format_name, physical["source_sha256"], physical.get("site_atoms")]
 
-                def compute(sample=sample, recipe=recipe, verified=verified):
+                def compute():
                     if cache:
                         context = {"energy": bool(recipe.get("energy"))}
 
                         def read_missing(selections):
                             cache_activity.dos_hit = False
                             source, records = site_dos_curves(
-                                root, sample, dict(context, selections=selections), verified=verified
+                                root, physical, dict(context, selections=selections), verified=verified
                             )
                             by_selection = defaultdict(list)
                             for record in records:
@@ -769,7 +989,7 @@ def dos_batch(root: Path, options: dict, *, reuse=None, cache=None) -> dict[str,
                             return source, by_selection
 
                         source, records = cache.selections(
-                            ["dos_curves.v2", sample, context], recipe["selections"], read_missing
+                            ["dos_curves.v4", physical_key, context], recipe["selections"], read_missing
                         )
                         return json.dumps(summarize_dos(source, records, recipe), allow_nan=False)
                     return cached_rows(
@@ -780,9 +1000,13 @@ def dos_batch(root: Path, options: dict, *, reuse=None, cache=None) -> dict[str,
                     )
 
                 info, records = json.loads(
-                    cache.get(["dos.v9", sample, recipe], compute) if cache else compute()
+                    cache.get(["dos.v11", physical_key, recipe], compute) if cache else compute()
                 )
                 unchanged([verified])
+                if cache:
+                    info.update(sample)
+                    for record in records:
+                        record.update(id=sample["id"], source_sha256=sample["source_sha256"])
                 if reuse is not None and cache_activity.dos_hit:
                     reuse.append(sample["id"])
             return info, records, None

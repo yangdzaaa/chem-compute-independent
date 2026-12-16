@@ -161,6 +161,11 @@ def analysis_schema():
             "maxItems": 3,
             "description": "Required Cartesian direction for optics.",
         },
+        photon_window_ev={
+            "type": "array", "minItems": 2, "maxItems": 2,
+            "items": {"type": "number", "minimum": 0},
+            "description": "Optics only. Integrate projected dielectric loss inside a covered interval and retain native points in that interval.",
+        },
         kpath={
             "type": "string",
             "description": "Optional reciprocal line-mode KPOINTS text to verify against XML.",
@@ -229,6 +234,7 @@ def doscar_schema():
         {
             "source": source_schema(),
             "structure": source_schema(),
+            "compare_xml": object_schema({"source": source_schema()}, ["source"]),
             "projection": object_schema(
                 {
                     "atoms": {
@@ -813,6 +819,13 @@ def tools() -> list[ToolSpec]:
                             "atom": {"type": "integer", "minimum": 1},
                             "orbital": {"type": "string"},
                             "fermi_ev": {"type": "number"},
+                            "compare_xml": object_schema({
+                                "source": source_schema(),
+                                "include_cartesian_magnetization": {
+                                    "type": "boolean",
+                                    "description": "Rotate XML spinor projections using its explicit SAXIS.",
+                                },
+                            }, ["source"]),
                             "spin": {"type": "string", "enum": ["up", "down", "unpolarized"]},
                             "noncollinear": {
                                 "type": "boolean",
