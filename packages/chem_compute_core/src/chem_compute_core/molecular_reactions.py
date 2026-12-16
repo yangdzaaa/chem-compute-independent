@@ -762,10 +762,14 @@ def reaction_batch(engine, version, p, source, reader):
                         raw, _ = snapshots[record["path"]]
                         frame = record["frames"][-1]
                         order = row.get("atom_map", list(range(len(frame[0]))))
-                        parsed = reader(record["path"], raw, segment_index=row["segment_index"])
+                        try:
+                            parsed = reader(record["path"], raw, segment_index=row["segment_index"])
+                        except ERRORS:
+                            row["irc_mode_recovery"] = mode_recovery("printed_imaginary_displacement_unavailable")
+                            raise
                         try:
                             row["irc_mode_alignment"] = check_initial_direction(
-                                parsed["data"], row["imaginary_cm1"][0], frame, order, path, overlap_limit
+                                parsed.get("data") or {}, row["imaginary_cm1"][0], frame, order, path, overlap_limit
                             )
                         except ValueError as exc:
                             row["irc_mode_recovery"] = mode_recovery(str(exc))

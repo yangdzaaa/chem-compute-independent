@@ -282,14 +282,18 @@ def check_initial_direction(data, mode_cm1, frame, order, path, limit):
     if not finite(limit) or not 0 < limit <= 1:
         raise ValueError("invalid_irc_mode_overlap_threshold")
     matches = [i for i, f in enumerate(data.get("vibfreqs", [])) if abs(f - mode_cm1) <= 0.1]
-    if len(matches) != 1 or not data.get("vibdisps") or not data.get("atomcoords"):
+    displacements = data.get("vibdisps") or []
+    coordinates = data.get("atomcoords") or []
+    if len(matches) != 1 or matches[0] >= len(displacements) or not coordinates:
         raise ValueError("printed_imaginary_displacement_unavailable")
     numbers, xyz = frame
-    parsed = np.asarray(data["atomcoords"][-1], dtype=float)
-    vector = np.asarray(data["vibdisps"][matches[0]], dtype=float)
+    parsed = np.asarray(coordinates[-1], dtype=float)
+    vector = np.asarray(displacements[matches[0]], dtype=float)
+    observed_elements = data.get("atomnos") or []
     if (
         vector.shape != parsed.shape or parsed.shape != np.shape(xyz)
-        or [data["atomnos"][i] for i in order] != numbers
+        or len(observed_elements) != len(numbers)
+        or [observed_elements[i] for i in order] != numbers
         or not np.isfinite(vector).all()
         or not np.allclose(parsed[order], xyz, rtol=0, atol=2e-5)
     ):
