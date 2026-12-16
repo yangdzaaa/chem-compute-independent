@@ -109,6 +109,8 @@ Freeze the pool, validity rule and near-degeneracy tolerance before reading DFT 
 
 Use `budget_comparison` to replay a fixed priority order and declared candidate costs against the same DFT panel. A budget stops at the first unaffordable candidate. Define the order, costs and recall target before reading labels, then pin the returned design hash. The paired risk reduction bounds count candidates added between budgets using the same unresolved labels for both. Check per-stratum label coverage before interpreting the result. `first_target_budget` requires a fully observed Top-k reference.
 
+With incomplete references, `top_k_recall_gain_bounds` bounds the share of the same near-degenerate target set added by the higher budget. The bounds condition on enough valid references to define Top-k.
+
 ```json mcp=mlip_compare_model_agreement case=budget
 {
   "server": "mlip",
@@ -166,6 +168,8 @@ Pass the group and arm design hash back as `expected_design_sha256[group][arm]` 
 
 In an A/B/C comparison, include the zero-offset rigid score and the full relaxation record. `endpoint_evidence.initial_comparison` checks the shared starting geometry, weight, raw force and energy. Conflicts and divergent trajectory identities keep the endpoint alternatives for review. With full aligned results, `force_partition_comparisons` reports raw and active vector errors and net normal forces per weight on a common geometry, reference and partition. Check `incompatible_force_panels` for mismatches.
 
+For orientation or site-displacement decisions, each A/B/C origin can declare `endpoint_pose_limits` with `orientation_change_deg` and/or `site_migration_A`. A measured change above the limit or an unavailable measurement keeps the endpoint for review. The molecular identity and original-label eligibility remain available in the receipt.
+
 For local scores use `compact=true, atomic_archive=true` and keep the returned archive SHA-256, index SHA-256 and per-frame offsets. With `frame_range={offset,limit}`, use disjoint windows of up to 128 frames for a large trajectory. Candidate IDs keep the source frame indices. Rankings in each receipt apply to its window. Verify the source and weight fingerprints before comparing across windows. A matching checkpoint reuses unchanged geometries.
 
 ```json mcp=mlip_score_structure case=frame_window
@@ -189,6 +193,31 @@ For local scores use `compact=true, atomic_archive=true` and keep the returned a
 Read a bounded page of ordered Cartesian positions in Å and raw/active forces in eV/Å with the same evidence root. Passing the index hash verifies the requested blocks and checks the total archive size. Omit the index hash for a whole-file digest check. After a digest error, rescore with the same checkpoint to regenerate the archive.
 
 Add `candidate_id` and the archive index hash for a page relative to one frame. The page stops at that frame's end. `evaluated_thread_counts` describes the actual Torch thread counts for the underlying evaluations, including reused frames. A fully cached worker leaves its current Torch thread count unknown because it does not load a calculator.
+
+Use the same weight, electronic state and thread count with `checkpoint=true` to share exact ordered inputs between a scan and a short relaxation. The relaxation reports `initial_scores_reused` and the number of native `calculator_evaluations`. If the first score is missing, stale or damaged, the calculator evaluates the starting geometry. Subsequent steps use the requested optimizer and forces.
+
+Use `atomic_delta_page` for two receipts with the same scoring scope and candidate IDs. Supply both archive and index hashes. A change means positions, raw forces or projected forces differ in the stored Cartesian vectors. Use the reported candidate ID with `atomic_detail_page` to verify and read the underlying block. `limit=0` returns just the count.
+
+```json mcp=mlip_compare_model_agreement case=atomic_delta
+{
+  "server": "mlip",
+  "tool": "mlip_compare_model_agreement",
+  "arguments": {
+    "result_rows": [],
+    "atomic_delta_page": {
+      "previous": {
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        "index_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "current": {
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        "index_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "offset": 0, "limit": 4
+    }
+  }
+}
+```
 
 ```json mcp=mlip_compare_model_agreement case=atomic_page
 {

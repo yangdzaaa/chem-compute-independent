@@ -306,11 +306,37 @@ def _read_checkpoint(checkpoint, key):
     return previous
 
 
+def _checkpoint_key(identity):
+    return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+
+
+def _use_initial_score(calculator, atoms, values):
+    """Serve initial ASE properties without replacing the native calculator's state."""
+    from ase.calculators.calculator import compare_atoms
+
+    initial = atoms.copy()
+    native = calculator.get_property
+    available = True
+
+    def get_property(name, atoms=None, allow_calculation=True):
+        nonlocal available
+        if available and atoms is not None and compare_atoms(initial, atoms, tol=0):
+            available = False
+        if available and name in values and name in calculator.implemented_properties:
+            value = values[name]
+            return value.copy() if hasattr(value, "copy") else value
+        return native(name, atoms, allow_calculation)
+
+    calculator.get_property = get_property
+    return native
+
+
 def _evaluate(payload: Any) -> Any:
     import numpy as np
     from ase import Atoms
     from ase.constraints import FixAtoms
     from ase.io import read
+    from ase.io.jsonio import decode, encode
     from ase.optimize import BFGS, FIRE
 
     calculator = None
@@ -321,23 +347,53 @@ def _evaluate(payload: Any) -> Any:
     )
     frames = {}
     records = []
+    current_scores = {}
     fresh = 0
     rejected_checkpoints = []
+    optimizer_id = payload["optimizer_id"]
+    state = {
+        name: value for name, value in (
+            ("charge", payload.get("charge")),
+            ("spin", payload.get("multiplicity")),
+            ("external_field", payload.get("external_field")),
+        ) if value is not None
+    }
     for candidate in _candidates(payload, records):
         started = time.monotonic()
         cpu_start = time.process_time()
         checkpoint = None
+        score_checkpoint = None
+        atoms: Any = None
+        if payload.get("content_identity"):
+            atoms = decode(candidate["encoded_frame"])
+            if "positions" in candidate:
+                atoms.positions[:] = candidate["positions"]
+            atoms.info.update(state)
+            identity = hashlib.sha256(encode(atoms).encode()).hexdigest()
+            if optimizer_id == "none" and identity in current_scores:
+                records.append(dict(
+                    current_scores[identity], candidate_id=candidate["candidate_id"], reused=True,
+                    calculator_evaluations=0, wall_seconds=time.monotonic() - started,
+                    cpu_seconds=time.process_time() - cpu_start,
+                ))
+                continue
         if payload.get("checkpoint_dir"):
-            identity = candidate
-            if candidate.get("frame_sha256"):
-                identity = {"frame_sha256": candidate["frame_sha256"]}
-            elif "positions" in candidate:
-                # The namespace already includes the source bytes and calculator settings.
-                # The same rigid geometry can move to a different scan index on refinement.
-                identity = {"scan_positions_angstrom": candidate["positions"]}
-            key = hashlib.sha256(
-                json.dumps([package_version, identity], sort_keys=True).encode()
-            ).hexdigest()
+            if payload.get("content_identity"):
+                # The native calculator sees this exact ordered geometry, arrays and state.
+                score_key = _checkpoint_key([package_version, identity, "score"])
+                score_checkpoint = Path(payload["checkpoint_dir"]) / score_key
+                mode = "score" if optimizer_id == "none" else [
+                    optimizer_id, payload["max_steps"], payload["fmax_ev_per_angstrom"],
+                    payload.get("capture_trajectory", False),
+                ]
+                key = _checkpoint_key([package_version, identity, mode])
+            else:
+                legacy_identity = candidate
+                if candidate.get("frame_sha256"):
+                    legacy_identity = {"frame_sha256": candidate["frame_sha256"]}
+                elif "positions" in candidate:
+                    legacy_identity = {"scan_positions_angstrom": candidate["positions"]}
+                key = _checkpoint_key([package_version, legacy_identity])
             checkpoint = Path(payload["checkpoint_dir"]) / key
             if checkpoint.exists():
                 try:
@@ -352,6 +408,7 @@ def _evaluate(payload: Any) -> Any:
                             "reused": True,
                             "original_wall_seconds": previous["wall_seconds"],
                             "calculator_evaluations": 0,
+                            "initial_score_reused": False,
                             "wall_seconds": time.monotonic() - started,
                             "cpu_seconds": time.process_time() - cpu_start,
                         }
@@ -366,6 +423,7 @@ def _evaluate(payload: Any) -> Any:
                 model_loaded=calculator is not None,
                 next_candidate=candidate["candidate_id"],
                 rejected_checkpoint_ids=rejected_checkpoints,
+                calculator_evaluations=sum(row["calculator_evaluations"] for row in records),
             )
         fresh += 1
         if calculator is None:
@@ -380,7 +438,7 @@ def _evaluate(payload: Any) -> Any:
             cpu_start = time.process_time()
         structure = candidate.get("structure")
         if structure is not None:
-            atoms: Any = Atoms(
+            atoms = Atoms(
                 symbols=structure["species"],
                 scaled_positions=structure["fractional_coordinates"],
                 cell=structure["lattice_angstrom"],
@@ -389,14 +447,12 @@ def _evaluate(payload: Any) -> Any:
             fixed = sorted({index for group in structure["constraints"] for index in group})
             if fixed:
                 cast(Any, atoms.set_constraint)(cast(Any, FixAtoms)(indices=fixed))
-        elif "encoded_frame" in candidate:
-            from ase.io.jsonio import decode
-
+        elif atoms is None and "encoded_frame" in candidate:
             encoded = candidate["encoded_frame"]
             if hashlib.sha256(encoded.encode()).hexdigest() != candidate["frame_sha256"]:
                 raise ValueError("source_frame_changed")
             atoms = decode(encoded)
-        else:
+        elif atoms is None:
             path = candidate["path"]
             if path not in frames:
                 frames[path] = (
@@ -405,42 +461,63 @@ def _evaluate(payload: Any) -> Any:
                     else [read(path, index=-1)]
                 )
             atoms = frames[path][candidate.get("frame", -1)].copy()
-            if candidate.get("frame_sha256"):
-                from ase.io.jsonio import encode
-
-                if hashlib.sha256(encode(atoms).encode()).hexdigest() != candidate["frame_sha256"]:
-                    raise ValueError("source_frame_changed")
+            if candidate.get("frame_sha256") and (
+                hashlib.sha256(encode(atoms).encode()).hexdigest() != candidate["frame_sha256"]
+            ):
+                raise ValueError("source_frame_changed")
             if "positions" in candidate:
                 atoms.positions[:] = candidate["positions"]
-        for field, value in (
-            ("charge", payload.get("charge")),
-            ("spin", payload.get("multiplicity")),
-            ("external_field", payload.get("external_field")),
-        ):
-            if value is not None:
-                atoms.info[field] = value
+        atoms.info.update(state)
         # Different candidates and electronic states cannot reuse ASE result caches.
         calculator.reset()
         atoms.calc = calculator
-        optimizer_id = payload["optimizer_id"]
+        seeded = False
+        native_property = None
+        initial_values = {}
+        if optimizer_id != "none" and score_checkpoint is not None and score_checkpoint.is_file():
+            try:
+                previous = _read_checkpoint(score_checkpoint, score_key)
+                energy = float(previous["energy_ev"])
+                dtype = previous["force_dtype"]
+                if dtype not in ("float32", "float64"):
+                    raise ValueError("invalid_initial_score_dtype")
+                forces = np.asarray(previous["forces_ev_per_angstrom"], dtype=dtype)
+                props = {"energy": energy, "forces": forces}
+                if previous.get("free_energy_ev") is not None:
+                    props["free_energy"] = float(previous["free_energy_ev"])
+                if (
+                    forces.shape != (len(atoms), 3) or not np.isfinite(forces).all()
+                    or not all(np.isfinite(v) for k, v in props.items() if k != "forces")
+                ):
+                    raise ValueError("invalid_initial_score")
+            except (OSError, ValueError, TypeError, KeyError):
+                rejected_checkpoints.append(candidate["candidate_id"])
+            else:
+                initial_values = props
+                native_property = _use_initial_score(calculator, atoms, initial_values)
+                seeded = True
         optimizer_converged = None
         optimizer_steps = None
         snapshots = []
-        evaluations = 0
+        calls = []
+        first_step = []
         calculate = calculator.calculate
 
-        def counted(*args, calculate=calculate, **kwargs):
-            nonlocal evaluations
-            evaluations += 1
+        def counted(*args, calculate=calculate, calls=calls, **kwargs):
+            calls.append(None)
             return calculate(*args, **kwargs)
 
         calculator.calculate = counted
         if optimizer_id != "none":
             optimizer_type = {"BFGS": BFGS, "FIRE": FIRE}[optimizer_id]
             optimizer = optimizer_type(atoms, logfile=None)
-            if payload.get("capture_trajectory"):
-
-                def capture(snapshots=snapshots, atoms=atoms):
+            if payload.get("capture_trajectory") or seeded:
+                def capture(snapshots=snapshots, atoms=atoms, calls=calls, first_step=first_step,
+                            initial_values=initial_values):
+                    if not first_step:
+                        first_step.append(len(calls))
+                    if not payload.get("capture_trajectory"):
+                        return
                     active = atoms.get_forces()
                     snapshots.append(
                         {
@@ -451,10 +528,11 @@ def _evaluate(payload: Any) -> Any:
                     # ASE applies constraints to a copy, leaving the raw vector
                     # in the calculator. Never request a separate initial score.
                     if len(snapshots) == 1:
-                        raw = getattr(atoms.calc, "results", {}).get("forces")
+                        values = initial_values if not calls and initial_values else atoms.calc.results
+                        raw = values.get("forces")
                         if raw is not None:
                             snapshots[0]["raw_forces"] = np.asarray(raw).tolist()
-                            value = atoms.calc.results.get("energy")
+                            value = values.get("energy")
                             if value is not None:
                                 snapshots[0]["energy_ev"] = float(value)
 
@@ -467,16 +545,19 @@ def _evaluate(payload: Any) -> Any:
             )
             optimizer_steps = int(getattr(optimizer, "nsteps", 0))
         energy = float(cast(Any, atoms.get_potential_energy)())
-        forces = cast(Any, atoms.get_forces)(apply_constraint=False).tolist()
+        forces = np.asarray(cast(Any, atoms.get_forces)(apply_constraint=False))
         calculator.calculate = calculate
+        if native_property is not None:
+            calculator.get_property = native_property
         record = {
-            "calculator_evaluations": evaluations,
+            "calculator_evaluations": len(calls),
             "wall_seconds": time.monotonic() - started,
             "cpu_seconds": time.process_time() - cpu_start,
             "evaluated_threads": (resources or {}).get("torch_num_threads"),
             "candidate_id": candidate["candidate_id"],
             "energy_ev": energy,
-            "forces_ev_per_angstrom": forces,
+            "forces_ev_per_angstrom": forces.tolist(),
+            "force_dtype": str(forces.dtype),
             "geometry": {
                 "species": cast(Any, atoms.get_chemical_symbols)(),
                 "positions_angstrom": atoms.positions.tolist(),
@@ -484,6 +565,8 @@ def _evaluate(payload: Any) -> Any:
                 "pbc": atoms.pbc.tolist(),
             },
         }
+        if optimizer_id == "none" and calculator.results.get("free_energy") is not None:
+            record["free_energy_ev"] = float(calculator.results["free_energy"])
         if optimizer_id != "none":
             record.update(
                 {
@@ -492,6 +575,7 @@ def _evaluate(payload: Any) -> Any:
                     ).tolist(),
                     "optimizer_converged": optimizer_converged,
                     "optimizer_steps": optimizer_steps,
+                    "initial_score_reused": seeded and first_step == [0],
                 }
             )
         if snapshots:
@@ -510,6 +594,8 @@ def _evaluate(payload: Any) -> Any:
                 )
             os.replace(partial, checkpoint)
         records.append(record)
+        if payload.get("content_identity") and not checkpoint and optimizer_id == "none":
+            current_scores[identity] = record
     return {
         "status": "ok",
         "package_version": package_version,
