@@ -124,7 +124,8 @@ def tools() -> list[ToolSpec]:
                     "precision":object_schema({"min_blocks":{"type":"integer","minimum":2},"max_sem_mol_L":{"type":"number","minimum":0},"max_half_drift_mol_L":{"type":"number","minimum":0}},required=["min_blocks","max_sem_mol_L","max_half_drift_mol_L"]),
                     "transport_fit_ps":{**edges,"maxItems":2,"description":"Start/end lag ps for continuous residence and descriptive survivor-conditioned lateral MSD slopes. Paired slope differences require matching observed lag support. Uses saved frames before stride."},
                     "detail":{"type":"string","enum":["full","density"],"description":"Default full. Density streams only C/N profiles with complete-block SEM, pending counts and resume_state."},
-                    "resume_state":{"type":"object","description":"For density only. Pass the prior state with the complete ordered path list. Multi-replica states are keyed by seed."},
+                    "resume_state":{"type":"object","description":"Density only. Pass the prior state with the ordered paths, either unpacked or as the prior packed receipt."},
+                    "resume_encoding":{"enum":["json","gzip_base64"],"description":"Density only. Set to gzip_base64 to pack the outgoing resume state for transport. Default json."},
                     "chunk_frames": {"type":"integer","minimum":1,"maximum":65536,"description":"Maximum raw XTC/TRR frames per read, default 256."},
                     "step_interval": {"type":"integer","minimum":1,"description":"Validate saved integrator step spacing including restart overlaps."},
                     "expected_last_step": {"type":"integer","description":"Reject an incomplete production trajectory."},
@@ -436,7 +437,18 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
 
     options={k: v for k, v in arguments.items() if not k.endswith("_ref")}
     response=options.pop("response_detail","auto")
+    encoding = options.pop("resume_encoding", "json")
+    state = options.get("resume_state") or {}
+    if encoding != "json" or "encoding" in state:
+        from chem_compute_md.trajectory_state import ENCODING, pack_state, unpack_state
+
+        if options.get("detail") != "density" or encoding not in ("json", ENCODING):
+            raise ValueError("packed resume_state requires density detail")
+        if "encoding" in state:
+            options["resume_state"] = unpack_state(state)
     result = analyze_segments(**options)
+    if encoding != "json" and "resume_state" in result:
+        result["resume_state"] = pack_state(result["resume_state"])
     for run in result.get("replicas",[result]):
         if "time_ps" not in run or response=="full" or (
             response=="auto" and (run["frames"]<=1024 or run.get("snapshots"))

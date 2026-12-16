@@ -137,6 +137,8 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
 
 已经保留状态并只需要回查结果时，`chem_compute_call_tool` 可用 `fields=["elapsed_windows.windows","elapsed_windows.decoded_frames"]` 缩小回包。检查 `selection.missing`，续读仍应使用上次完整保存的 `resume_state`。
 
+跨会话传递密度续读状态时，可为 `joint_density` 加 `resume_encoding="gzip_base64"`，保留完整 `resume_state` 对象，包括 SHA-256 和压缩内容。新进程直接回传该对象，已验证的观察量和源身份按原规则复用。解包上限为 32 MiB，损坏时恢复上次回执或省略状态从有序原轨迹重建。需要继续传输压缩结果时，每次明确指定该选项。
+
 需要同一时间窗内的 C/N 径向配位时，首轮加 `elapsed_rdf=true` 和 `rdf_edges_nm=[0,0.15,0.35]`。按帧间实际时长积分配对数和瞬时逆体积。配位用选定 C 的暴露时间归一，RDF 用整个周期盒的理想配对数归一。区间回包的 `atom_indices` 标记对应物种。此量采用三维最短镜像，分层薄片分析仍使用 `layer_rdf_edges_nm`。[MDAnalysis InterRDF](https://docs.mdanalysis.org/stable/documentation_pages/analysis/rdf.html)
 
 首轮分析即声明 `residence_events={"kind":"hydrogen","index":0}`、`joint` 或 `shell`，随后可加 `residence_event_page={"offset":0,"limit":64}` 读取记录。更换记录对象时从原文件重建状态。结果保留观测起止 ps、首帧和末帧删失，以及 `next_offset`。事件最多记录 4096 个，超出部分的数量写在 `omitted_closed_events`，占有时间和生存曲线仍统计全部事件。不同副本和不同时间网格分别分页。

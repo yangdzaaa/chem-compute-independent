@@ -865,7 +865,8 @@ def test_restart_beyond_short_fingerprints_rereads_validated_previous_frames(ser
 
 
 @pytest.mark.parametrize("ext", ["xtc", "trr"])
-def test_new_process_resume(series, tmp_path, ext):
+@pytest.mark.parametrize("encoding", ["json", "gzip_base64"])
+def test_new_process_resume(series, tmp_path, ext, encoding):
     import json
     import os
     import subprocess
@@ -876,7 +877,14 @@ def test_new_process_resume(series, tmp_path, ext):
     path = Path(write("live." + ext, range(512)))
     data = path.read_bytes()
     path.write_bytes(data[: len(data) // 2 + 15])
-    options = dict(**args, paths=[str(path)], growing=True, detail="density", chunk_frames=17)
+    options = dict(
+        **args,
+        paths=[str(path)],
+        growing=True,
+        detail="density",
+        chunk_frames=17,
+        resume_encoding=encoding,
+    )
     root = Path(__file__).resolve().parents[3]
     env = dict(
         os.environ,

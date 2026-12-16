@@ -190,6 +190,23 @@ def test_router(tmp_path):
             prefix = await stream(online_example | dict(paths=online_example["paths"][:1]))
             continued = await stream(online_example | dict(resume_state=prefix["resume_state"]))
             assert continued["new_frames"] == continued["duplicates_removed"] == 2
+            packed = await stream(online_example | dict(resume_encoding="gzip_base64"))
+            receipt = packed["resume_state"]
+            import json
+
+            assert receipt["encoding"] == "gzip_base64"
+            assert len(receipt["payload"]) < len(json.dumps(continued["resume_state"])) / 2
+            replay = await stream(online_example | dict(resume_state=receipt))
+            assert replay["recovery"]["decoded_frames"] == 0
+            assert replay["joint_elapsed"] == packed["joint_elapsed"]
+            damaged = receipt | dict(sha256="0" * 64)
+            await stream(online_example | dict(resume_state=damaged), expected="error")
+            await stream(
+                online_example | dict(resume_state=receipt | dict(bytes_uncompressed=1)),
+                expected="error",
+            )
+            retry = await stream(online_example | dict(resume_state=receipt))
+            assert retry["joint_elapsed"] == replay["joint_elapsed"]
             assert [row["step"] for row in continued["indexed_snapshots"]] == [0, 300]
             assert continued["charge_segment_page"]["next_offset"] == 1
             assert continued["charge_segment_page"]["segments"][0]["frames"] == 4
