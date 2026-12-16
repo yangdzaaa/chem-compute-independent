@@ -409,6 +409,7 @@ def plan_relabel_candidates(
     previous_scoring=None,
     isolate_model_failures=False,
     retry_frames=(),
+    dataset_identities=(),
 ):
     """Use chronological spacing and the exact simulation geometry for AIMD label binding."""
     candidates = {}
@@ -462,6 +463,10 @@ def plan_relabel_candidates(
     protected_geometries = {
         key for model in protected_models for key in model.held_out_geometry_sha256
     }
+    for known, groups, geometries in dataset_identities:
+        seen.update(known)
+        protected_groups.update(groups)
+        protected_geometries.update(geometries)
     for row in known_frames:
         frame = MlpLabeledFrame.model_validate(row)
         state = frame.source.electronic_state

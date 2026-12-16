@@ -470,6 +470,7 @@ async def _wire_flow(project, evidence, import_req):
             filename="calibration.json",
             base_index=520,
         )
+        calibration_input["bindings"][0]["metal_group"] = "dataset-only-metal"
         calibration_labels = await call(calibration_input)
         calibration_call = helper["skill_example"](
             "chem-ml-real-compute-runbook", "ml_train_mlp", case="force_calibration"
@@ -998,6 +999,21 @@ async def _wire_flow(project, evidence, import_req):
         )
         assert same_metal["manifest"]["excluded_protected_holdout"] >= 3
         assert same_metal["manifest"]["comparison"]["selected_event_frames"] == 0
+        calibration_revision = await call(
+            {**revision, "frames": {"imports": [calibration_labels["receipt"]]}}
+        )
+        dataset_protected = await call(
+            {
+                **event_request,
+                "known_datasets": [calibration_revision["receipt"]],
+                "aimd_events": [
+                    {**row, "metal_group": "dataset-only-metal"}
+                    for row in event_request["aimd_events"]
+                ],
+            }
+        )
+        assert dataset_protected["manifest"]["excluded_protected_holdout"] >= 3
+        assert dataset_protected["manifest"]["comparison"]["selected_event_frames"] == 0
         mixed = {"schema_version": AIMD_SCHEMA, "frames": merging}
         partial = _import(
             project,

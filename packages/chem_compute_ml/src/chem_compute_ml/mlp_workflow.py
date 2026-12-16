@@ -29,7 +29,7 @@ from chem_compute_ml.mlp_aimd import (
     relabel_extxyz,
 )
 from chem_compute_ml.mlp_calibration import ForceCalibration
-from chem_compute_ml.mlp_dataset import revise_dataset
+from chem_compute_ml.mlp_dataset import relabel_dataset_identity, revise_dataset
 from chem_compute_ml.mlp_dynamics import (
     DynamicsRequest,
     run_mlp_dynamics,
@@ -203,6 +203,7 @@ class PlanOperation(MlpInput):
     budget: RelabelBudget
     previous_plans: tuple[FileRef, ...] = Field(default=(), max_length=8)
     known_labels: tuple[FileRef, ...] = Field(default=(), max_length=8)
+    known_datasets: tuple[FileRef, ...] = Field(default=(), max_length=2)
     protected_models: tuple[ModelRef, ...] = Field(default=(), max_length=8)
     comparison_models: tuple[ModelRef, ...] | None = Field(default=None, min_length=2, max_length=4)
     local: LocalRelabel | None = None
@@ -386,6 +387,7 @@ def _source_refs(operation):
     yield from getattr(operation, "previous_plans", ())
     yield from getattr(operation, "independent_holdouts", ())
     yield from getattr(operation, "known_labels", ())
+    yield from getattr(operation, "known_datasets", ())
     yield from getattr(operation, "scoring_sources", ())
     yield from (model.receipt for model in getattr(operation, "protected_models", ()))
     yield from (model.receipt for model in (getattr(operation, "comparison_models", None) or ()))
@@ -784,6 +786,10 @@ def _perform(operation, receipts, *, runtime=None, trained=None, on_trained=None
                 previous_scoring=previous_scoring,
                 isolate_model_failures=operation.isolate_model_failures,
                 retry_frames=retry_frames,
+                dataset_identities=[
+                    relabel_dataset_identity(_result_envelope(receipts[ref], "revise_dataset"))
+                    for ref in dict.fromkeys(operation.known_datasets)
+                ],
             )
             return {"status": manifest["status"], "manifest": manifest}
     raise MlpError("unsupported_mlp_operation")

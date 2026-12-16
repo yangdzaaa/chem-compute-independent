@@ -22,8 +22,29 @@ def _entry(row):
         "geometry_sha256": split_geometry_key(atoms),
         "groups": [list(group) for group in frame_groups(frame)],
         "lineage_sha256": digest(label_lineage(frame.source)),
+        "electronic_state_sha256": (
+            digest(frame.source.electronic_state.model_dump(mode="json"))
+            if frame.source.electronic_state is not None
+            else None
+        ),
         "frame": row,
     }
+
+
+def relabel_dataset_identity(dataset):
+    """Read already-checked geometry and split identities without rebuilding atoms."""
+    if dataset.get("dataset_version") != DATASET_VERSION:
+        raise MlpError("mlp_dataset_revision_required")
+    known, holdout_groups, holdout_geometries = set(), set(), set()
+    for entry in dataset["entries"].values():
+        geometry = entry["geometry_sha256"]
+        state = entry["electronic_state_sha256"]
+        if state is not None:
+            known.add((geometry, state))
+        if entry["frame"]["split"] != "train":
+            holdout_groups.update(map(tuple, entry["groups"]))
+            holdout_geometries.add(geometry)
+    return known, holdout_groups, holdout_geometries
 
 
 def revise_dataset(rows, previous, expected, removals):
