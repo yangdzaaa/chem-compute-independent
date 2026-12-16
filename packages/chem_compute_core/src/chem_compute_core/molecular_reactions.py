@@ -125,6 +125,8 @@ def _read_energy(row, record, spec, conf, p, shift, engine, summary):
     row.update(
         qh_shift_hartree=qh, bsse_hartree=cp, g_hartree=record["freeenergy"] + shift + qh + cp
     )
+    if record.get("quasi_rrho_printed"):
+        row["quasi_rrho_printed"] = True
     if finite(record.get("enthalpy")):
         row.update(printed_h_hartree=record["enthalpy"], h_hartree=record["enthalpy"] + cp)
     else:

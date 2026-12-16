@@ -19,3 +19,31 @@ def test_relaxed_scan_requires_each_requested_point(tmp_path):
         result = parse_output(path, use_cclib=False)
         assert result["scan_points"][0]["energy_hartree"] == -1.2
         assert (assess_output(result, request)["status"] == "pass") == (ids == [1, 2, 3])
+
+
+def test_relaxed_scan_printed_coordinate_and_failed_point_agree_with_progress(tmp_path):
+    from chem_compute_orca.log_progress import advance
+
+    data = b""" * RELAXED SURFACE SCAN STEP 1 *
+ *
+ *   Dihedral ( 11, 10, 3, 4) : 1.80000000D+02 *
+FINAL SINGLE POINT ENERGY -1.2D+00
+THE OPTIMIZATION HAS CONVERGED
+ * RELAXED SURFACE SCAN STEP 2 *
+FINAL SINGLE POINT ENERGY -1.1D+00
+THE OPTIMIZATION HAS CONVERGED
+MAXIMUM NUMBER OF OPTIMIZATION CYCLES REACHED
+****ORCA TERMINATED NORMALLY****
+"""
+    path = tmp_path / "scan.out"
+    path.write_bytes(data)
+    result = parse_output(path, use_cclib=False)
+    first, second = result["scan_points"]
+    assert first["coordinates"] == [{
+        "kind": "dihedral", "printed_atom_indices": [11, 10, 3, 4], "value": 180, "unit": "degree",
+    }]
+    assert first["converged"] and not second["converged"]
+    progress = advance({}, data)["progress"]
+    assert progress["scan_energy_count"] == 1
+    assert progress["last_confirmed_scan_point"] == {k: v for k, v in first.items() if k != "converged"}
+    assert "MAXIMUM NUMBER" in progress["scan_failure"]

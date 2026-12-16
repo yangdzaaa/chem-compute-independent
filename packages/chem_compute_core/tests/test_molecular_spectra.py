@@ -436,6 +436,26 @@ def test_molecular_skill_spectrum_examples_through_source_stdio(tmp_path):
                 )["result"]["result"]["rows"][0]
                 assert conflicting["evidence"]["thermochemistry"]["reason"] == "ambiguous_printed_thermochemistry"
                 assert conflicting["energy_hartree"] == -112.5
+                scan = """ * RELAXED SURFACE SCAN STEP 1 *
+ *
+ *   Dihedral ( 11, 10, 3, 4) : 1.80000000D+02 *
+FINAL SINGLE POINT ENERGY -1.2D+00
+THE OPTIMIZATION HAS CONVERGED
+ * RELAXED SURFACE SCAN STEP 2 *
+FINAL SINGLE POINT ENERGY -1.1
+OPTIMIZATION HAS NOT CONVERGED
+****ORCA TERMINATED NORMALLY****
+"""
+                log.write_text(scan)
+                failed = call_mcp_tool(
+                    process, "chem_compute_call_tool", request, 298
+                )["result"]["result"]["rows"][0]
+                assert failed["reason"] == "optimization_or_scan_failed"
+                assert failed["progress"]["last_confirmed_scan_point"]["coordinates"] == [{
+                    "kind": "dihedral", "printed_atom_indices": [11, 10, 3, 4],
+                    "value": 180, "unit": "degree",
+                }]
+                assert failed["progress"]["last_confirmed_scan_point"]["energy_hartree"] == -1.2
                 log.write_text(complete)
             if case == "ir":
                 with log.open("a", encoding="utf-8") as append:
@@ -654,6 +674,45 @@ def test_irc_identity_skill_through_source_stdio(tmp_path, engine):
         assert run(10)["blockers"] == ["reverse_point_geometry_missing"]
         path.write_bytes(prior)
         assert run(11) == accepted
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+
+def test_gaussian_qst_skill_through_source_stdio(tmp_path):
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+    from jsonschema import validate
+
+    project = tmp_path / "project"
+    project.mkdir()
+    tool = "gaussian_render_qst3"
+    arguments = skill_example("chem-gaussian-real-compute-runbook", tool, case="mapped_cartesian")
+    output = project / "qst3.gjf"
+    arguments["output_path"] = str(output)
+    process = start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_PROJECT_ROOT": str(project),
+        "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence"),
+    })
+    try:
+        initialize_mcp(process)
+        assert "gaussian" in call_mcp_tool(process, "chem_compute_list_servers", {}, 2)["servers"]
+        schema = call_mcp_tool(process, "chem_compute_list_tools", {
+            "server": "gaussian", "tool": tool, "detail": "full",
+        }, 3)["tools"][0]["inputSchema"]
+        invalid = {**arguments, "route": "#p HF/STO-3G Opt=(QST3,TS)"}
+        for number, payload in enumerate((invalid, arguments), 4):
+            validate(payload, schema)
+            reply = call_mcp_tool(process, "chem_compute_call_tool", {
+                "server": "gaussian", "tool": tool, "arguments": payload,
+            }, number)
+            if number == 4:
+                assert "qst_route_requires_matching_cartesian_optimization" in str(reply)
+                assert not output.exists()
+            else:
+                assert reply["handler_executed"] and output.is_file(), reply
+        text = output.read_text()
+        assert text.count("\n0 2\n") == 3
+        assert "C 0 0 0\nO 2.8 0 0\nH 1.85 0 0" in text
     finally:
         process.terminate()
         process.wait(timeout=10)
@@ -891,6 +950,8 @@ def test_five_spectra_skill_checks_source_and_reuses_projections(tmp_path):
 
 @pytest.mark.parametrize("engine", ["gaussian", "orca"])
 def test_molecular_cycle_handoff_from_printed_enthalpies(tmp_path, engine):
+    import copy
+    import hashlib
     import math
 
     from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
@@ -965,6 +1026,9 @@ def test_molecular_cycle_handoff_from_printed_enthalpies(tmp_path, engine):
             assert rates[prefix + "_s_inv"] == pytest.approx(
                 Boltzmann * t / Planck * math.exp(-barrier * 1000 / (R * t))
             )
+        assert rates["forward_s_inv"] / rates["reverse_s_inv"] == pytest.approx(
+            math.exp(-run["reactions"][0]["delta_g_kj_mol"] * 1000 / (R * t))
+        )
         export = dict(project_root=str(project), operation="export_data", format="xlsx",
                       output_path="rates.xlsx", document=followup)
         validate(export, schemas[tool])
@@ -998,6 +1062,28 @@ def test_molecular_cycle_handoff_from_printed_enthalpies(tmp_path, engine):
             assert refused["caveats"] == ["one_complete_molecular_case_required"], refused
             path.write_text(original)
         assert cycle(10)["analysis_id"] == report["analysis_id"]
+
+        parameters["rrho_confirmed"] = True
+        alternate = copy.deepcopy(parameters)
+        scan = project / "hindered.csv"
+        scan.write_text("degree,kj_mol\n0,0\n90,2\n180,4\n270,2\n360,0\n")
+        product = project / "product.out"
+        member = alternate["species"]["product"]["conformers"][0]
+        member["rotor"] = dict(
+            stationary_sha256=hashlib.sha256(product.read_bytes()).hexdigest(),
+            scan_sha256=hashlib.sha256(scan.read_bytes()).hexdigest(),
+            scan_path=scan.name, method="fixture", segment_index=0, mode_index=0, frequency_cm1=100,
+            temperature_k=298.15, replacement_minus_rrho_kj_mol=2.0,
+        )
+        args["parameters"]["cases"].append(dict(id="rotor", engine=engine, parameters=alternate))
+        args["parameters"]["compare"] = [["ambient", "rotor"]]
+        separate = cycle(12)
+        base, corrected = separate["runs"]
+        assert base["status"] == corrected["status"] == "complete"
+        assert corrected["reactions"][0]["delta_g_kj_mol"] - base["reactions"][0]["delta_g_kj_mol"] == pytest.approx(2.0)
+        assert separate["comparisons"][0]["reason"] == "incompatible_ensemble_models"
+        member.pop("rotor")
+        assert cycle(13)["comparisons"][0]["status"] == "compared"
     finally:
         process.terminate()
         process.wait(timeout=10)

@@ -128,6 +128,15 @@ def test_native_reference_content_invalidates_cache_in_fresh_service(application
         }
 
     monkeypatch.setattr(multiwfn_backend, "run", run)
+    write_bytes = Path.write_bytes
+    staged = []
+
+    def capture_staging(path, content):
+        if path.parent.name.startswith("operation-"):
+            staged.append((path.name, len(content)))
+        return write_bytes(path, content)
+
+    monkeypatch.setattr(Path, "write_bytes", capture_staging)
     request = {
         "operation": "multiwfn",
         "source_path": "source.fchk",
@@ -141,12 +150,16 @@ def test_native_reference_content_invalidates_cache_in_fresh_service(application
         return ProjectAnalysisService(files).execute(request)
 
     assert execute()["result"]["result"]["value"] == "first reference"
+    assert len(staged) == 2
     assert execute()["analysis_reused"]
+    assert len(staged) == 2
     attachment.write_text("replacement")
     changed = execute()
     assert not changed["result"]["analysis_reused"]
     assert changed["result"]["result"]["value"] == "replacement"
+    assert len(staged) == 4
     assert execute()["analysis_reused"]
+    assert len(staged) == 4
 
 
 @pytest.mark.parametrize("other, reused", [(b"same", True), (b"different", False)])

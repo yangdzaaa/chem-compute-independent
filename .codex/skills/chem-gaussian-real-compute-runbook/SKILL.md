@@ -212,6 +212,12 @@ Report the requested operation and useful result, applicable technical checks, a
 
 同文件两向 IRC 在 `irc_endpoints` 的 `parameters.sources.forward` 和 `reverse` 填同一路径及各自零基 `segment_index`、`atom_map`。另给反应物和产物极小值、预期键、电荷、自旋、键长倍率和 RMSD 容差。把同一参数对象传给 `reaction_free_energies` 的 TS 构象 `irc`，复核一个虚频及路径起点。
 
+QST3 依次提供反应物、产物和 TS 猜测。后两个结构各给一个零基 `atom_maps`，让三段遵循反应物原子顺序。若路由同时指定 TS、另一种 QST 或检查点几何，修正路由后重跑本地输入准备。下例只生成输入。
+
+```json mcp=gaussian_render_qst3 case=mapped_cartesian
+{"output_path":"/path/to/project/qst3.gjf","method":"HF","basis":"STO-3G","charge":0,"multiplicity":2,"coordinates":"C 0 0 0\nO 2.8 0 0\nH 1.08 0 0","sections":["O 2.8 0 0\nH 1.85 0 0\nC 0 0 0","C 0 0 0\nO 2.8 0 0\nH 1.4 0 0"],"atom_maps":[[2,0,1],[0,1,2]]}
+```
+
 用 `expected_assignment` 指定两个方向应对应的极小值。用各项的 `expected_sha256` 锁定回收文件。方向证据要求连续点号、起始几何，以及每个点从点号到下一点或完成标志之间至少一帧坐标，取区间末帧。失败时按 `recovery` 的角色及 `failed_source` 的路径和段号回查。若 `reaction_free_energies` 返回 `irc_mode_recovery`，先按建议回查 TS 位移或原子映射，再决定是否用现有引擎入口准备两向路径。
 
 ```json mcp=visualization_molecular_analysis case=irc_identity
@@ -240,6 +246,8 @@ Multiwfn 先用 `operation="capabilities"` 核对后端。小样例使用 `opera
 
 `io.read_bytes` 记录读取的源字节。`inline_review_bytes` 统计随源读取一并审查的字节，包含随后被重启替换的旧段。证据需要额外从源文件回读时，`final_review_bytes` 给出这部分读量。普通文件增长仍核对完整前缀。正在写入的文件出现 `source_changed_during_analysis_read` 时，待本次写入结束后单独重试。
 
+Multiwfn 的 `analysis_reused=true` 表示复核了输入、附属文件、已配置后端和产物摘要，直接复用完整结果。若外置 launcher 依赖独立的 settings 目录，本地隔离 MCP 启动时需要让同一目录通过 `Multiwfnpath` 可见，尤其是需要验证实际密度截断的 RDG。原子电荷用 `family="wavefunction"`、`native_operation="run"` 及 `parameters={"kind":"charges","method":"hirshfeld"}`。
+
 ```json mcp=visualization_molecular_analysis case=poll_page
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"output_summaries","parameters":{"detail":"compact","workers":2,"page":{"limit":2},"sources":[{"engine":"gaussian","path":"poll.log","level":"SCF"},{"engine":"orca","path":"poll.out","level":"FINAL"},{"engine":"gaussian","path":"broken.log","level":"SCF"}]}}}
 ```
@@ -261,6 +269,8 @@ Multiwfn 先用 `operation="capabilities"` 核对后端。小样例使用 `opera
 多温度时用 `reaction_free_energies` 的 `cases` 保存一份报告，每案使用该温度的完整频率输出。在 `weighted` 的每项填写 `case_id` 选布居，`spectral_case_id` 选谱线来源。复用要求同一引擎和电子模型，以及逐构象一致的打印坐标、频率、电子态、简并度和已有同位素证据。未打印质量时保留同位素未知。`temperature_k` 表示布居温度。Raman 强度的 `options.temperature_k` 须与目标布居温度一致。温度或构象证据变化时核对目标案，再按新报告摘要重试。
 
 多案热化学可设 `workers=2` 并行核对。同批共享同路径快照与同引擎解析结果，串并行保持案件顺序与分析标识。分子循环闭合可核对 `residual_kj_mol`、`residual_h_kj_mol` 和 `residual_s_j_mol_k`。物种缺打印焓时 H 和 S 残差留空。相对 pKa、电位或 PCET 的 `reference_conditions` 可明确给出参考的 `temperature_k`、`solvent` 和 `standard_state`，有冲突时按失败字段复核参照。
+
+`compare` 要求两案使用可比的构象修正。某个成员的受阻转子模型、模式或对称数不一致时，各案保留结果，差值返回 `incompatible_ensemble_models`。核对转子修正后可单独重试比较。
 
 `cases` 重跑会核对来源摘要并复用未变更的解析项。`reused_sources` 给出本次复用数量，冷热解析保存的科学报告摘要可直接比较。恢复损坏的缓存时重算受影响项。用新报告摘要重算目标温度的布居并导出光谱，原谱线可继续复用。交给动力学时选择已完成的 `case_id`，焓证据取自对应的 run。将返回的单项预测交给 `export_data`，Rates 页给出正逆速率 s⁻¹、势垒 eV 和有证据的焓 kJ/mol。Rate conditions 页保留温度、标准态和原分析标识。
 

@@ -27,6 +27,12 @@ description: Use for ORCA-specific molecular input review, geometry optimization
 
 使用本机 Multiwfn 比较两份波函数的原子电荷时，先查已注册的分析入口及其能力。在支持 `operation="multiwfn"` 的分析服务中选 `family="crosscheck"`，提供 `parameters.sources`、相同电荷定义和 `charge_comparisons`。每对用从零开始的 `left`、`right` 标识来源，用 `right_atom_map` 指定左侧原子在右侧的对应索引。仅解释 `status="compared"` 的逐原子 `delta_e`，总差为零仍可能发生局部电荷重排。映射重复、元素不符或来源变更时，先重新核对坐标与摘要。
 
+使用 `source_descriptor.sourceRevision` 绑定单份波函数。相同输入和有效产物可通过 `analysis_reused` 确认复用。计算 Mayer 键级可用 `family="wavefunction"`、`native_operation="run"` 和 `parameters={"kind":"bond-orders","method":"mayer"}`，并验证来源的电子布居和原子顺序。
+
+```json mcp=visualization_molecular_analysis case=native_charges
+{"project_root":"/path/to/project","operation":"multiwfn","family":"wavefunction","native_operation":"run","source_path":"water.fchk","resources":{"threads":1,"memoryBudgetBytes":536870912},"parameters":{"kind":"charges","method":"hirshfeld"}}
+```
+
 先查 `chem_compute_list_tools(server="visualization", tool="visualization_molecular_analysis", detail="full")`。在 `chem_compute_call_tool` 使用同一 server 和 tool，将项目绝对路径填入下列 arguments。
 
 ```json
@@ -47,7 +53,7 @@ Multiwfn 先用 `operation="capabilities"` 核对后端。小样例使用 `opera
 
 用 `visualization_molecular_analysis` 的 `output_summaries`，传 `parameters={"sources":[{"engine":"orca","path":"water.out","level":"FINAL"}]}`。批量时追加 sources。末段失败可在单项加 `segment_index=0` 回查首段，历史成功不代表重启成功。文件替换后可在 parameters 加 `refresh=true` 强制复核。
 
-约束扫描先看 `progress.scan_energy_count` 与 `last_confirmed_scan_point`。扫描段返回 `orca_relaxed_scan_requires_point_qualification` 时，结合项目设定的网格核对每点的收敛与能量。
+约束扫描先看 `progress.scan_energy_count` 与 `last_confirmed_scan_point`。若该点的标题附有坐标，`coordinates` 保留打印原子序号及单位，键长为 Å，角度和二面角为度。扫描段返回 `orca_relaxed_scan_requires_point_qualification` 时，结合项目设定的网格核对每点的收敛与能量。
 
 在 `spectra_batch` 按 `sample_index` 选步，检查起止行。下例读取项目内 ORCA 6 电偶极吸收表，保留初态和根编号。eV 与 cm⁻¹ 相互冲突、初态混合或谱线行不完整时，核对对应日志段后重试。展宽为 0.1 eV。
 

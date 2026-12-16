@@ -12,7 +12,7 @@ from chem_compute_core.molecular_analysis import scientific_json
 
 from chem_compute_gaussian.toolkit import parse_gaussian_text
 
-VERSION = "gaussian.scientific-reader.v13"
+VERSION = "gaussian.scientific-reader.v14"
 
 
 def _summary_thermochemistry(parsed):
