@@ -618,6 +618,7 @@ def neb_tools(_handlers) -> list[ToolSpec]:
                                             "forward":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"string"}},
                                             "reverse":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"string"}},
                                             "energy_kind":{"enum":["TOTEN"]},
+                                            "reuse_observations":{"type":"boolean"},
                                             "distance_tolerance_angstrom":{"type":"number","exclusiveMinimum":0},
                                             "energy_tolerance_ev":{"type":"number","exclusiveMinimum":0},
                                         },

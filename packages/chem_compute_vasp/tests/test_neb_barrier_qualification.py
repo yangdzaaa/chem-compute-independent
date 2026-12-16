@@ -432,7 +432,7 @@ def test_neb_thermal_endpoint_closure_stdio(tmp_path, monkeypatch):
                 clean_reference="relaxed_clean", reference_states={"clean": "same"},
             )
     args = {"request": req.model_dump(mode="json"), "harmonic_correction": correction}
-    process = start_mcp_server("vasp")
+    process = start_mcp_server("vasp", env_overrides={"CHEM_COMPUTE_EVIDENCE_ROOT":str(tmp_path/"cache")})
     try:
         initialize_mcp(process)
         def run():
@@ -473,7 +473,20 @@ def test_neb_thermal_endpoint_closure_stdio(tmp_path, monkeypatch):
         def review():
             return run()["harmonic_barriers"]["direction"]
         assert review()["downhill_relaxations_verified"]
+        correction["direction"]["downhill"]["reuse_observations"] = True
+        assert review()["downhill_relaxations_verified"]
+        process.kill()
+        process.wait()
+        process = start_mcp_server("vasp", env_overrides={"CHEM_COMPUTE_EVIDENCE_ROOT":str(tmp_path/"cache")})
+        initialize_mcp(process)
+        assert review()["downhill"]["forward"]["segments"][0]["reused"]
+        next((tmp_path/"cache"/"neb-relaxations").glob("*.json")).unlink()
+        assert sum(row["segments"][0]["reused"] for row in review()["downhill"].values()) == 1
         original = (directory/"OUTCAR").read_text()
+        (directory/"OUTCAR").write_text(original+"\n")
+        changed = review()["downhill"]
+        assert changed["forward"]["segments"][0]["reused"]
+        assert not changed["reverse"]["segments"][0]["reused"]
         for invalid in (original+"vasp.6.4\n", original.replace("-10.00000000 eV","-9.5 eV"),
                         original.replace("5 5 5 0 0 0\n","")):
             assert invalid != original

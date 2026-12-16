@@ -723,13 +723,58 @@ def _direction(request, result, corrections):
     return report
 
 
+def _parse_relaxation(out, raw, digest, ts, check_frame):
+    import numpy as np
+    from chem_compute_vasp.text_output import stream_outcar_summary
+
+    summary = stream_outcar_summary(out)
+    if (not summary["completed"] or summary["truncated"] or summary["error_markers"]
+            or not summary["electronic_cycles"]["all_cycles_converged"]):
+        raise ValueError("incomplete_relaxation")
+    text = raw.decode(errors="replace")
+    if (digest != summary["source_sha256"]
+            or len(re.findall(r"(?im)^\s*vasp\.\d",text)) > 1
+            or re.search(r"(?im)^\s*vasp\.\d", text[text.find("POSITION"):])):
+        raise ValueError("changed_or_concatenated_outcar")
+    frames = re.split(r"POSITION\s+TOTAL-FORCE[^\n]*\n", text)[1:]
+    if not frames or len(frames) != len(re.findall(r"Iteration\s+\d+\(\s*1\)",text)):
+        raise ValueError("missing_ionic_frame")
+    for j, frame in enumerate(frames):
+        values = np.array([line.split() for line in frame.splitlines()[1:len(ts)+1]],float)
+        if values.shape != (len(ts),6) or not np.isfinite(values).all():
+            raise ValueError("incomplete_force_table")
+        xyz = values[:,:3]
+        if not j:
+            start = xyz.tolist()
+        check_frame(xyz, xyz)
+        records = re.findall(r"free\s+energy\s+TOTEN\s*=\s*(\S+)",frame)
+        if len(records) != 1 or not math.isfinite(float(records[0])):
+            raise ValueError("invalid_frame_energy")
+        energy = float(records[0])
+        if not j:
+            initial = energy
+    return dict(start=start, end=xyz.tolist(), initial=initial, final=energy,
+                forces=values[:,3:].tolist(), frames=len(frames),
+                converged="reached required accuracy" in frame.lower())
+
+
 def _downhill(report, spec, images, peak, mask, energies):
+    import os
+    from functools import partial
+
     import numpy as np
     from ase.geometry import find_mic
     from ase.io.vasp import read_vasp
     from chem_compute_vasp.daily_science import incar_values
     from chem_compute_vasp.force_metrics import poscar_free_mask
-    from chem_compute_vasp.text_output import stream_outcar_summary
+    from chem_compute_vasp.modeling.specialized import replay_observation
+
+    cache = None
+    root = os.environ.get("CHEM_COMPUTE_EVIDENCE_ROOT")
+    if spec.get("reuse_observations") and root:
+        folder = Path(root)/"neb-relaxations"
+        folder.mkdir(parents=True, exist_ok=True)
+        cache = folder, "downhill-v1"
 
     ts = images[peak]
     tol = spec["distance_tolerance_angstrom"]
@@ -786,38 +831,26 @@ def _downhill(report, spec, images, peak, mask, energies):
                     if file == "POSCAR":
                         check_frame(atoms.positions, previous)
                 out = directory/"OUTCAR"
-                summary = stream_outcar_summary(out)
-                if (not summary["completed"] or summary["truncated"] or summary["error_markers"]
-                        or not summary["electronic_cycles"]["all_cycles_converged"]):
-                    raise ValueError("incomplete_relaxation")
-                text = out.read_text(errors="replace")
-                if (hashlib.sha256(out.read_bytes()).hexdigest() != summary["source_sha256"]
-                        or len(re.findall(r"(?im)^\s*vasp\.\d",text)) > 1
-                        or re.search(r"(?im)^\s*vasp\.\d", text[text.find("POSITION"):])):
-                    raise ValueError("changed_or_concatenated_outcar")
-                frames = re.split(r"POSITION\s+TOTAL-FORCE[^\n]*\n", text)[1:]
-                if not frames or len(frames) != len(re.findall(r"Iteration\s+\d+\(\s*1\)",text)):
-                    raise ValueError("missing_ionic_frame")
-                for j, frame in enumerate(frames):
-                    values = np.array([line.split() for line in frame.splitlines()[1:len(ts)+1]],float)
-                    if values.shape != (len(ts),6) or not np.isfinite(values).all():
-                        raise ValueError("incomplete_force_table")
-                    xyz = values[:,:3]
-                    check_frame(xyz, previous if not j else xyz)
-                    records = re.findall(r"free\s+energy\s+TOTEN\s*=\s*(\S+)",frame)
-                    if len(records) != 1 or not math.isfinite(float(records[0])):
-                        raise ValueError("invalid_frame_energy")
-                    energy = float(records[0])
-                    if not j and previous_energy is not None and abs(energy-previous_energy) > etol:
-                        raise ValueError("restart_energy_mismatch")
-                    if not j and not index and energy > energies[peak]+etol:
-                        raise ValueError("initial_energy_above_saddle")
-                check_frame(xyz, atoms.positions)
+                stat = out.stat()
+                stamps = {"OUTCAR": (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)}
+                raw = out.read_bytes()
+                digest = hashlib.sha256(raw).hexdigest()
+                key = [digest, ts.positions.tolist(), ts.cell.array.tolist(), mask]
+                data, reused = replay_observation(
+                    directory, key, cache, stamps,
+                    partial(_parse_relaxation, out, raw, digest, ts, check_frame))
+                check_frame(np.asarray(data["start"]), previous)
+                check_frame(np.asarray(data["end"]), atoms.positions)
+                if index and abs(data["initial"]-previous_energy) > etol:
+                    raise ValueError("restart_energy_mismatch")
+                if not index and data["initial"] > energies[peak]+etol:
+                    raise ValueError("initial_energy_above_saddle")
+                energy = data["final"]
                 previous, previous_energy = atoms.positions, energy
-                force = float(max(np.linalg.norm(values[:,3:]*mask,axis=1)))
-                rows.append(dict(outcar_sha256=summary["source_sha256"], frames=len(frames),
+                force = float(max(np.linalg.norm(np.asarray(data["forces"])*mask,axis=1)))
+                rows.append(dict(outcar_sha256=digest, frames=data["frames"], reused=reused,
                                  final_toten_ev=energy, max_force_ev_ang=force, threshold_ev_ang=threshold))
-            if force >= threshold or "reached required accuracy" not in frames[-1].lower():
+            if force >= threshold or not data["converged"]:
                 raise ValueError("final_force_unconverged")
             check_frame(previous, images[endpoint].positions)
             if energy >= energies[peak] or abs(energy-energies[endpoint]) > etol:
