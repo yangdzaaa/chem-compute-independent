@@ -115,7 +115,11 @@ def plan_branches(plan):
     import numpy as np
     from ase import Atoms
 
-    from chem_compute_ml.adsorption_scan import scan_positions
+    from chem_compute_ml.adsorption_scan import (
+        FIXED_COORDINATE_TOLERANCE,
+        frozen_fractional_shift,
+        scan_positions,
+    )
 
     origins = []
     structures = []
@@ -180,10 +184,8 @@ def plan_branches(plan):
         if partial and initial.get("mask_basis") != "direct":
             raise ValueError("partial_mask_requires_direct_basis")
 
-        def conflicts(positions, atoms=atoms, frozen=frozen):
-            delta = atoms.cell.scaled_positions(np.asarray(positions, float) - atoms.positions)
-            delta[:, atoms.pbc] -= np.rint(delta[:, atoms.pbc])
-            return bool(np.any(np.abs(delta[frozen]) > 1e-8))
+        def conflicts(positions, atoms=atoms, mask=mask):
+            return frozen_fractional_shift(atoms, positions, mask) > FIXED_COORDINATE_TOLERANCE
 
         base = dict(pair_id=pid, initial_hash=start)
         if partial:
@@ -267,6 +269,19 @@ def plan_branches(plan):
             summary = r.get("adsorption_summary") or {}
             trajectory_summary = summary.get("trajectory", {})
             identity = health.get("identity", trajectory_summary.get("identity", "unknown"))
+            endpoint_path = {
+                field: health.get(field, trajectory_summary.get(field))
+                for field in ("endpoint_contact_state", "endpoint_graph_matches_initial", "endpoint_has_more_fragments")
+                if field in health or field in trajectory_summary
+            }
+            if endpoint_path.get("endpoint_has_more_fragments") is True:
+                identity = "dissociated"
+            elif r.get("dissociated"):
+                identity = (
+                    "recombined" if endpoint_path.get("endpoint_graph_matches_initial") is True
+                    else "dissociated" if endpoint_path.get("endpoint_has_more_fragments") is None
+                    else identity
+                )
             label_retained = health.get(
                 "retain_original_label", trajectory_summary.get("retain_original_label")
             )
@@ -295,10 +310,9 @@ def plan_branches(plan):
                 status="proposal",
                 structure_sha256=digest(frame),
                 weights_sha256=r.get("weights_sha256"),
-                identity="dissociated"
-                if r.get("dissociated")
-                else identity,
+                identity=identity,
                 endpoint_evidence=dict(
+                    **endpoint_path,
                     events=health.get("events"),
                     review=review,
                     original_label_retained=label_retained,
@@ -610,11 +624,6 @@ def align(rows, *, allow_pending_references=False):
             for field in ("parent_id", "metal", "facet", "adsorbate"):
                 if len({v[field] for v in (row, ml, dft) if field in v}) > 1:
                     raise ValueError("conflicting_" + field)
-            if (
-                row.get("endpoint")
-                and [ml["active_mask"][i] for i in row["atom_map"]] != dft["active_mask"]
-            ):
-                raise ValueError("endpoint_constraint_mismatch")
             report["input_sha256"] = digest(row)
             metrics = compare_frame(row)
             report["geometry_checked"] = not row.get("endpoint")
@@ -631,6 +640,10 @@ def align(rows, *, allow_pending_references=False):
                     "unverified_magnetic_state", "unverified_charge", "reference_observation_only"
                 ):
                     raise
+                if row.get("endpoint"):
+                    metrics["dft_relaxation_drop_ev"] = None
+                    for field in ("site", "dissociated", "coordination", "identity"):
+                        metrics[field + "_correct"] = None
                 report.update(metrics, status="geometry_only", reason=reason)
                 failed.add(name)
                 continue
@@ -1051,12 +1064,14 @@ def paired_export(args, comparisons, aligned, abc=None):
     arms = plan["arms"]
     held = plan["holdout_metals"]
     expected = plan.get("expected_design_sha256", {})
+    budgets = plan.get("budget_comparisons", {})
     if (
         not isinstance(arms, dict)
         or not arms
         or not set(arms) <= {"B", "C"}
         or not isinstance(held, list)
         or not isinstance(expected, dict)
+        or not isinstance(budgets, dict)
         or any(
             not isinstance(by_arm, dict)
             or not by_arm.keys() <= arms.keys()
@@ -1065,6 +1080,9 @@ def paired_export(args, comparisons, aligned, abc=None):
         )
     ):
         raise ValueError("invalid_arm_or_holdout_plan")
+    if any(not isinstance(by_arm, dict) or not by_arm.keys() <= arms.keys()
+           for by_arm in budgets.values()):
+        raise ValueError("invalid_paired_budget_groups_or_arms")
     branch_index = (
         _branch_index(abc, plan["abc_structures_sha256"], held)
         if "abc_structures_sha256" in plan else None
@@ -1075,6 +1093,7 @@ def paired_export(args, comparisons, aligned, abc=None):
     runs = []
     screens = []
     checked_designs = set()
+    checked_budgets = set()
     indexed = defaultdict(list)
     for row in args["aligned_frames"]:
         if not row.get("endpoint"):
@@ -1164,6 +1183,18 @@ def paired_export(args, comparisons, aligned, abc=None):
             if arm in expected.get(group, {}):
                 design["expected_design_sha256"] = expected[group][arm]
                 checked_designs.add((group, arm))
+            if arm in budgets.get(group, {}):
+                budget = budgets[group][arm]
+                fields = {"priority", "budgets", "cost_unit", "target_recall", "candidate_costs"}
+                if not isinstance(budget, dict) or budget.keys() != fields:
+                    raise ValueError("invalid_paired_screening_budget")
+                costs = budget["candidate_costs"]
+                if not isinstance(costs, dict) or costs.keys() != {r["candidate_id"] for r in candidates}:
+                    raise ValueError("paired_budget_candidate_mismatch")
+                for candidate in candidates:
+                    candidate["cost"] = costs[candidate["candidate_id"]]
+                design["budget_comparison"] = {k: v for k, v in budget.items() if k != "candidate_costs"}
+                checked_budgets.add((group, arm))
             audit = screening(design)
             audit.update(
                 missed_ids=sorted(set(audit["target_ids"]) - kept)
@@ -1195,6 +1226,8 @@ def paired_export(args, comparisons, aligned, abc=None):
             if links:
                 audit["branch_links"] = links
             screens.append(audit)
+            screen_sha = digest(audit)
+            targets = set(audit.get("target_ids", ()))
             for row in rows:
                 origin = {
                     field: row[field]
@@ -1231,14 +1264,14 @@ def paired_export(args, comparisons, aligned, abc=None):
                     if splits.setdefault((field, origin[field]), test) != test:
                         raise ValueError("pair_holdout_leakage")
                 candidate = row["candidate_id"]
-                is_target = candidate in audit.get("target_ids", ())
+                is_target = candidate in targets
                 valid = bool((row.get("dft") or {}).get("valid") is True)
                 run = dict(
                     origin,
                     arm=arm,
                     weight_ref=model,
                     frame_sha256=digest(row),
-                    screen_sha256=digest(audit),
+                    screen_sha256=screen_sha,
                     batch_sha256=aligned["batch_sha256"],
                     top_k_recall=int(candidate in kept) if is_target else None,
                     false_elimination_rate=int(candidate not in kept)
@@ -1259,6 +1292,8 @@ def paired_export(args, comparisons, aligned, abc=None):
                 runs.append(dict(run, evidence_sha256=digest(run)))
     if checked_designs != {(group, arm) for group, values in expected.items() for arm in values}:
         raise ValueError("expected_screening_group_or_arm_missing")
+    if checked_budgets != {(group, arm) for group, values in budgets.items() for arm in values}:
+        raise ValueError("paired_budget_group_or_arm_missing")
     if len({(r["pair_id"], r["arm"]) for r in runs}) != len(runs):
         raise ValueError("duplicate_pair_arm")
     aligned["screening"] = screens

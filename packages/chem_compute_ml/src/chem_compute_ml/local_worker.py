@@ -8,6 +8,7 @@ import importlib.metadata
 import json
 import os
 import sys
+import tempfile
 import time
 import traceback
 from pathlib import Path
@@ -587,17 +588,21 @@ def _evaluate(payload: Any) -> Any:
             record["snapshots"] = snapshots
         if checkpoint:
             data = json.dumps(record, allow_nan=False)
-            partial = checkpoint.with_suffix(f".{os.getpid()}.tmp")
-            with partial.open("x") as stream:
-                json.dump(
-                    {
-                        "record": data,
-                        "key": key,
-                        "sha256": hashlib.sha256((key + data).encode()).hexdigest(),
-                    },
-                    stream,
-                )
-            os.replace(partial, checkpoint)
+            partial = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="w", encoding="utf-8", dir=checkpoint.parent, prefix=".frame-", suffix=".tmp",
+                    delete=False,
+                ) as stream:
+                    partial = Path(stream.name)
+                    json.dump(
+                        dict(record=data, key=key, sha256=hashlib.sha256((key + data).encode()).hexdigest()),
+                        stream,
+                    )
+                os.replace(partial, checkpoint)
+            finally:
+                if partial is not None:
+                    partial.unlink(missing_ok=True)
         records.append(record)
         if payload.get("content_identity") and optimizer_id == "none":
             current_scores[identity] = len(records) - 1

@@ -664,13 +664,10 @@ def _agreement(rows, arguments):
             flags["net_normal_sign"] = True if len(signs) == len(rows) else None
         metrics = [row.get("force_metrics") for row in rows]
         if all(part is not None for part in metrics):
-            rigid = {}
-            for basis in ("raw", "active"):
-                parts = [metric[basis] for metric in metrics]
+            def compare_rigid(parts):
                 values = [part["normal"] for part in parts]
-                opposite = min(values) < -floor and max(values) > floor
-                rigid[basis] = dict(
-                    opposite_normal_signs=opposite,
+                return dict(
+                    opposite_normal_signs=min(values) < -floor and max(values) > floor,
                     near_zero_models=[row["model"] for row, v in zip(rows, values, strict=True)
                                       if abs(v) <= floor],
                     values=[
@@ -680,9 +677,34 @@ def _agreement(rows, arguments):
                         for row, part in zip(rows, parts, strict=True)
                     ],
                 )
-                if opposite:
+
+            rigid = {}
+            for basis in ("raw", "active"):
+                rigid[basis] = compare_rigid([metric[basis] for metric in metrics])
+                if rigid[basis]["opposite_normal_signs"]:
                     data["advice"] = "retain_alternatives_for_dft"
             data["rigid"] = rigid
+            partitions = [
+                {tuple(fragment["indices"]): fragment for fragment in metric.get("fragments", [])}
+                for metric in metrics
+            ]
+            if any(partitions):
+                if any(parts.keys() != partitions[0].keys() for parts in partitions):
+                    data["fragment_force_comparison"] = "fragment_partition_mismatch"
+                    data["advice"] = "retain_alternatives_for_dft"
+                else:
+                    fragment_reports = [
+                        dict(indices=list(ids), **{
+                            basis: compare_rigid([parts[ids][basis] for parts in partitions])
+                            for basis in ("raw", "active")
+                        })
+                        for ids in partitions[0]
+                    ]
+                    data["fragment_force_comparison"] = "compared"
+                    data["rigid_fragments"] = fragment_reports
+                    if any(report[basis]["opposite_normal_signs"]
+                           for report in fragment_reports for basis in ("raw", "active")):
+                        data["advice"] = "retain_alternatives_for_dft"
     pairs = []
     for i, j in combinations(range(len(rows)), 2):
         norms = np.linalg.norm(f[[i, j]], axis=2)
@@ -803,6 +825,8 @@ def joint_score_agreement(models: list[JsonDict], arguments: JsonDict) -> JsonDi
         for r in report["physical_agreement"]
         if r.get("agreement", {}).get("net_normal_sign") is False
         or r.get("rigid", {}).get("active", {}).get("opposite_normal_signs") is True
+        or any(part[basis]["opposite_normal_signs"]
+               for part in r.get("rigid_fragments", []) for basis in ("raw", "active"))
     }
     report["opposite_normal_ids"] = sorted(conflicts)
     conflicting_geometries = {

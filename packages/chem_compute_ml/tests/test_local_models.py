@@ -354,10 +354,22 @@ def test_checkpoint_partial_hit_and_package_change(local_models, monkeypatch):
     partial = local_worker._run_payload({**payload, "max_new_frames": 0})
     assert partial["status"] == "budget_exhausted" and partial["reused_frames"] == 1
     assert partial["rejected_checkpoint_ids"] == ["frame-1"]
+    stale = (local_models / key).with_suffix(f".{local_worker.os.getpid()}.tmp")
+    stale.write_text("interrupted publication")
+    with monkeypatch.context() as failure:
+        def interrupted_publish(*args):
+            raise OSError("injected replace failure")
+
+        failure.setattr(local_worker.os, "replace", interrupted_publish)
+        with pytest.raises(OSError, match="injected replace failure"):
+            local_worker._run_payload({**payload, "max_new_frames": 1})
+    assert not list(local_models.glob(".frame-*.tmp"))
+    assert (local_models / key).read_text() == '{"record":'
     repaired = local_worker._run_payload({**payload, "max_new_frames": 1})
     assert repaired["rejected_checkpoint_ids"] == ["frame-1"]
     assert [bool(r.get("reused")) for r in repaired["records"]] == [True, False, True]
-    assert len(loads) == 4
+    assert len(loads) == 5
+    assert stale.read_text() == "interrupted publication"
 
 
 def test_scan_checkpoint_tracks_geometry_when_indices_move(local_models, monkeypatch):
@@ -609,7 +621,7 @@ def test_grouped_summary_skill_schema_and_recovery(local_models, monkeypatch):
     from pathlib import Path
 
     from ase import Atoms
-    from ase.io import write
+    from ase.io import read, write
 
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "chem_compute_core/tests"))
     from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
@@ -628,7 +640,7 @@ def test_grouped_summary_skill_schema_and_recovery(local_models, monkeypatch):
         catalog = call_mcp_tool(process, "chem_compute_list_tools",
             dict(server=request["server"], tool=request["tool"], detail="full"), 3)
         properties = catalog["tools"][0]["inputSchema"]["properties"]
-        assert {"result_view", "candidate_groups"} <= properties.keys()
+        assert {"result_view", "candidate_groups", "expected_input_sha256"} <= properties.keys()
         arguments["candidate_groups"] = ["Cu-slab"] * 3
         invalid = call_mcp_tool(process, "chem_compute_call_tool", request, 4)["result"]
         assert invalid["status"] == "failed"
@@ -638,9 +650,123 @@ def test_grouped_summary_skill_schema_and_recovery(local_models, monkeypatch):
         recovered = call_mcp_tool(process, "chem_compute_call_tool", request, 5)["result"]
         assert recovered["status"] == "preview" and not recovered["process_started"]
         assert all(m["frame_count"] == 3 for m in recovered["models"])
+        arguments["expected_input_sha256"] = recovered["input_hash"]
+        source.write_bytes(source.read_bytes() + b"\n")
+        stale = call_mcp_tool(process, "chem_compute_call_tool", request, 6)["result"]
+        assert stale["status"] == "failed" and not stale["process_started"]
+        assert all(m["blockers"] == ["local_structure_fingerprint_mismatch"] for m in stale["models"])
+        arguments["expected_input_sha256"] = hashlib.sha256(source.read_bytes()).hexdigest()
+        assert call_mcp_tool(process, "chem_compute_call_tool", request, 7)["result"]["status"] == "preview"
+        frames = read(source, index=":")
+        frames[-1].info["spin"] = 2
+        write(source, frames)
+        arguments["expected_input_sha256"] = hashlib.sha256(source.read_bytes()).hexdigest()
+        conflict = call_mcp_tool(process, "chem_compute_call_tool", request, 8)["result"]
+        assert all(m["blockers"] == ["declare_structure_electronic_state_explicitly:spin"]
+                   for m in conflict["models"])
     finally:
         process.terminate()
         process.communicate(timeout=10)
+
+
+def test_indexed_extxyz_window_matches_ase_and_invalidates_on_rewrite(tmp_path):
+    from ase import Atoms
+    from ase.constraints import FixAtoms
+    from ase.io import read, write
+    from ase.io.jsonio import encode
+    from chem_compute_ml.local_runtime import _extxyz_offsets, _read_frames
+
+    path = tmp_path / "frames.extxyz"
+    frames = [
+        Atoms("CuN", positions=[[0, 0, 0], [1, 0, z]], cell=[6, 5, 7], pbc=True)
+        for z in range(1, 5)
+    ]
+    frames[2].set_constraint(FixAtoms([0]))
+    index = slice(2, 4)
+
+    def compare():
+        with path.open("rb") as stream:
+            pin = hashlib.file_digest(stream, "sha256").hexdigest()
+        expected = list(map(encode, read(path, index=index)))
+        assert list(map(encode, _read_frames(path, index, pin))) == expected
+        assert _extxyz_offsets(path, pin)
+        return pin, expected
+
+    write(path, frames)
+    old_pin, expected = compare()
+    frames[-1].positions[1, 2] += 0.02
+    write(path, frames)
+    new_pin, actual = compare()
+    assert old_pin != new_pin and actual[0] == expected[0] and actual[1] != expected[1]
+    path.write_bytes(path.read_bytes() + b"\n")
+    pin = hashlib.sha256(path.read_bytes()).hexdigest()
+    assert not _extxyz_offsets(path, pin)
+    assert list(map(encode, _read_frames(path, index, pin))) == actual
+
+
+def test_oversized_all_frames_stops_before_model_selection(local_models, monkeypatch):
+    import chem_compute_ml.local_runtime as runtime
+    from ase import Atoms
+    from ase.io import write
+
+    path = local_models / "too-many.traj"
+    write(path, [Atoms("Cu", cell=[5, 5, 5], pbc=True)] * 140)
+    observed = []
+    read_frames = runtime._read_frames
+
+    def bounded_read(*args):
+        records = read_frames(*args)
+        observed.append(len(records))
+        return records
+
+    monkeypatch.setattr(runtime, "_read_frames", bounded_read)
+    monkeypatch.setattr(runtime, "select_local_model", lambda *a, **k: pytest.fail("started model selection"))
+    result = local_inference(dict(structure=str(path), all_frames=True))
+    assert observed == [129]
+    assert result["blockers"] == ["local_inference_requires_1_to_128_frames_of_1_to_512_atoms"]
+
+
+def test_embedded_electronic_conditions_do_not_bypass_model_selection(local_models):
+    from ase import Atoms
+    from ase.io import write
+
+    path = local_models / "states.extxyz"
+    neutral = Atoms("Cu", cell=[5, 5, 5], pbc=True)
+    edited = neutral.copy()
+    edited.info["charge"] = 1
+    write(path, [neutral, edited])
+    opts = dict(structure=str(path), all_frames=True, weight_ref="chgnet-0.3.0", dry_run=True)
+    assert local_inference(opts)["blockers"] == ["declare_structure_electronic_state_explicitly:charge"]
+    assert local_inference(dict(opts, charge=0))["blockers"] == ["structure_electronic_state_conflict:charge"]
+    assert local_inference(dict(opts, charge=1))["blockers"] == [
+        "periodic_worker_cannot_condition_on_charge_spin_or_field",
+    ]
+    edited.info["charge"] = 0
+    write(path, [neutral, edited])
+    assert local_inference(dict(opts, charge=0))["status"] == "preview"
+
+
+def test_preview_rejects_source_replacement_during_window_read(local_models, monkeypatch):
+    import chem_compute_ml.local_runtime as runtime
+    from ase import Atoms
+    from ase.io import write
+
+    path = local_models / "changed.extxyz"
+    atoms = Atoms("Cu", cell=[5, 5, 5], pbc=True)
+    write(path, atoms)
+    read_frames = runtime._read_frames
+
+    def replace_before_parse(*args):
+        edited = atoms.copy()
+        edited.positions[0, 0] = 0.1
+        replacement = path.with_name("replacement.extxyz")
+        write(replacement, edited)
+        replacement.replace(path)
+        return read_frames(*args)
+
+    monkeypatch.setattr(runtime, "_read_frames", replace_before_parse)
+    result = local_inference(dict(structure=str(path), weight_ref="chgnet-0.3.0", dry_run=True))
+    assert result["blockers"] == ["local_inference_inputs_changed"]
 
 
 def test_pending_weights_are_resumable(monkeypatch):

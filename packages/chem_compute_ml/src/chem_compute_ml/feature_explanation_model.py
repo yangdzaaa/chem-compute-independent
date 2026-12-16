@@ -489,17 +489,21 @@ def _explain_candidates(request, artifact, names, replay_query, ranking_fit):
     seen = artifact["seen"]
     seen_ids = set(seen["sample_id"])
     seen_links = {
-        key: set(seen[key]) for key in ("source_sha256", "task_id", "material_id", "parent_id")
+        key: set(seen[key])
+        for key in ("source_sha256", "task_id", "material_id", "parent_id", "rotation_group")
     }
     if set(request.contexts) - vectors.keys() or any(
         {pair.left, pair.right} - vectors.keys() for pair in request.pairs
     ):
         raise ValueError("candidate_context_or_pair_sample_missing")
     parent_material = {}
+    rotation_parent = {}
     for sample_id, context in request.contexts.items():
         source = sources.setdefault(sample_id, {})
-        for key in ("material_id", "parent_id"):
+        for key in ("material_id", "parent_id", "rotation_group"):
             supplied = getattr(context, key)
+            if supplied is None:
+                continue
             if source.get(key) and source[key] != supplied:
                 raise ValueError(f"candidate_context_source_mismatch: {sample_id}:{key}")
             source[key] = supplied
@@ -524,6 +528,10 @@ def _explain_candidates(request, artifact, names, replay_query, ranking_fit):
             != context.material_id
         ):
             raise ValueError("candidate_parent_spans_materials")
+        if context.rotation_group and (
+            rotation_parent.setdefault(context.rotation_group, context.parent_id) != context.parent_id
+        ):
+            raise ValueError("candidate_rotation_spans_parents")
     for sample_id in vectors:
         if sample_id in seen_ids or any(
             (value.lower() if key == "source_sha256" else value) in seen_links[key]

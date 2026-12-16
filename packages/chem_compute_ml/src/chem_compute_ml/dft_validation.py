@@ -88,6 +88,16 @@ def compare_frame(row):
         "max_distance_angstrom": float(dist.max()),
     }
     if row.get("endpoint"):
+        ml_mask = _array(ml["active_mask"], (n, 3))[order]
+        ref_mask = _array(dft["active_mask"], (n, 3))
+        if not np.isin(ref_mask, [0, 1]).all() or not np.array_equal(ml_mask, ref_mask):
+            raise ValueError("endpoint_constraint_mismatch")
+        if np.any(ref_mask != ref_mask[:, :1]):
+            mask_basis = row.get("mask_basis")
+            if mask_basis not in ("cartesian", "direct") or any(
+                f.get("mask_basis", mask_basis) != mask_basis for f in (ml, dft)
+            ):
+                raise ValueError("endpoint_partial_constraint_basis_mismatch")
         result["rmsd_angstrom"] = {
             k: float(np.sqrt(np.mean(dist[g] ** 2))) for k, g in groups.items()
         }
@@ -105,8 +115,10 @@ def compare_frame(row):
         if (
             dft.get("settings_hash")
             and dft["settings_hash"] == ml.get("dft_settings_hash")
-            and ml.get("dft_single_point_ev") is not None
-            and dft.get("energy_ev") is not None
+            and all(
+                type(value) in (int, float) and isfinite(value)
+                for value in (ml.get("dft_single_point_ev"), dft.get("energy_ev"))
+            )
         ):
             result["dft_relaxation_drop_ev"] = ml["dft_single_point_ev"] - dft["energy_ev"]
         return result
@@ -334,7 +346,7 @@ def top_k_with_ties(energies, k, tolerance):
     return {key for key, energy in energies.items() if energy <= bound}
 
 
-def _partial_recall_bounds(rows, k, tolerance):
+def _partial_recall_targets(rows, k, tolerance):
     known = sorted(
         [
             row
@@ -366,17 +378,27 @@ def _partial_recall_bounds(rows, k, tolerance):
         if len(known) >= k
         else known
     )
-    kept_min = sum(row["kept"] for row in guaranteed)
-    rejected_min = len(guaranteed) - kept_min
-    kept_max = sum(row["kept"] for row in possible)
-    rejected_max = len(possible) - kept_max
+    return tuple({row["candidate_id"] for row in items} for items in (guaranteed, possible))
+
+
+def _recall_bounds(guaranteed, possible, kept_min, kept_max):
+    rejected_min = guaranteed - kept_min
+    rejected_max = possible - kept_max
     return dict(
         lower=kept_min / (kept_min + rejected_max) if kept_min + rejected_max else 1.0,
         upper=kept_max / (kept_max + rejected_min) if kept_max + rejected_min else 0.0,
-        guaranteed_targets=len(guaranteed),
-        possible_targets=len(possible),
+        guaranteed_targets=guaranteed,
+        possible_targets=possible,
         scope="Finite-pool bounds conditional on at least k valid candidates with finite reference energies.",
     )
+
+
+def _partial_recall_bounds(rows, k, tolerance):
+    if targets := _partial_recall_targets(rows, k, tolerance):
+        certain, possible = targets
+        retained = {row["candidate_id"] for row in rows if row["kept"]}
+        return _recall_bounds(len(certain), len(possible), len(retained & certain), len(retained & possible))
+    return None
 
 
 def screening(data):
@@ -738,11 +760,8 @@ def _screening_duplicates(rows, data):
     return duplicates
 
 
-def _valid_fraction(rows, numerator):
-    valid = sum(row.get("valid") is True for row in rows)
-    confirmed = sum(row.get("valid") is True and row["candidate_id"] in numerator for row in rows)
-    unknown_in = sum(row.get("valid") is None and row["candidate_id"] in numerator for row in rows)
-    unknown_out = sum(row.get("valid") is None for row in rows) - unknown_in
+def _valid_fraction(valid, unknown, confirmed, unknown_in):
+    unknown_out = unknown - unknown_in
     if valid + unknown_in + unknown_out == 0:
         return None, None
     if not (unknown_in or unknown_out):
@@ -779,27 +798,39 @@ def _compare_budgets(rows, plan, k, tolerance):
         row.get("dft_ev") is not None and isfinite(row["dft_ev"]) for row in valid
     ):
         target_ids = top_k_with_ties({row["candidate_id"]: row["dft_ev"] for row in valid}, k, tolerance)
+    partial = _partial_recall_targets(rows, k, tolerance) if target_ids is None else None
+    valid_prefix = list(accumulate((index[key].get("valid") is True for key in priority), initial=0))
+    unknown_prefix = list(accumulate((index[key].get("valid") is None for key in priority), initial=0))
+    if partial is not None:
+        certain, possible = partial
+        certain_prefix = list(accumulate((key in certain for key in priority), initial=0))
+        possible_prefix = list(accumulate((key in possible for key in priority), initial=0))
+    if target_ids is not None:
+        target_prefix = list(accumulate((key in target_ids for key in priority), initial=0))
     strata = defaultdict(lambda: dict(total=0, labelled=0))
     for row in rows:
         stratum = strata[row.get("stratum") or "unassigned"]
         stratum["total"] += 1
         stratum["labelled"] += type(row.get("valid")) is bool
     strategies, changes = [], []
-    previous = set()
+    previous = 0
     for budget in budgets:
         limit = bisect_right(cumulative, Decimal(str(budget)))
-        retained = set(priority[:limit])
-        risk, risk_bounds = _valid_fraction(rows, index.keys() - retained)
-        recall = len(retained & target_ids) / len(target_ids) if target_ids else None
-        bounds = _partial_recall_bounds(
-            [dict(row, kept=row["candidate_id"] in retained) for row in rows], k, tolerance
-        ) if recall is None else None
+        total_valid, total_unknown = valid_prefix[-1], unknown_prefix[-1]
+        risk, risk_bounds = _valid_fraction(
+            total_valid, total_unknown, total_valid - valid_prefix[limit], total_unknown - unknown_prefix[limit]
+        )
+        recall = target_prefix[limit] / len(target_ids) if target_ids else None
+        bounds = _recall_bounds(len(certain), len(possible), certain_prefix[limit], possible_prefix[limit]) if partial else None
         if strategies:
-            added = retained - previous
-            reduction, interval = _valid_fraction(rows, added)
-            gain_bounds = _partial_recall_bounds(
-                [dict(row, kept=row["candidate_id"] in added) for row in rows], k, tolerance
-            ) if recall is None else None
+            reduction, interval = _valid_fraction(
+                total_valid, total_unknown, valid_prefix[limit] - valid_prefix[previous],
+                unknown_prefix[limit] - unknown_prefix[previous],
+            )
+            gain_bounds = _recall_bounds(
+                len(certain), len(possible), certain_prefix[limit] - certain_prefix[previous],
+                possible_prefix[limit] - possible_prefix[previous],
+            ) if partial else None
             changes.append(dict(
                 from_budget=strategies[-1]["budget"], to_budget=budget,
                 false_elimination_reduction=reduction, false_elimination_reduction_bounds=interval,
@@ -811,7 +842,7 @@ def _compare_budgets(rows, plan, k, tolerance):
             retained_count=limit, false_elimination_rate=risk, false_elimination_bounds=risk_bounds,
             top_k_recall=recall, top_k_recall_bounds=bounds,
         ))
-        previous = retained
+        previous = limit
     return dict(
         cost_unit=unit, target_recall=target, budgets=strategies, paired_changes=changes,
         strata=dict(strata),

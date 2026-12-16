@@ -59,12 +59,15 @@ def unwrap(a, ads):
 
 
 def _image(a, ads, xyz):
+    pbc = np.asarray(a.pbc) & [True, True, False]
+    if not pbc.any():
+        return None
     b = a[ads]
     b.set_constraint()
     b.positions[:] = xyz
-    b.pbc = [True, True, False]
+    b.pbc = pbc
     # An image of the same atom supplies an upper bound, including for skew slabs.
-    bound = min(np.linalg.norm(b.cell[:2], axis=1))
+    bound = min(np.linalg.norm(b.cell[pbc], axis=1))
     d, s = neighbor_list("dS", b, bound)
     return float(np.min(d[s.any(axis=1)], initial=bound))
 
@@ -79,7 +82,7 @@ def fragment_clearance(a, ads, fragments):
     for i, j in combinations(range(len(groups)), 2):
         left, right = groups[i], groups[j]
         delta = a.positions[left, None] - a.positions[right]
-        _, distances = find_mic(delta.reshape(-1, 3), a.cell, pbc=[True, True, False])
+        _, distances = find_mic(delta.reshape(-1, 3), a.cell, pbc=np.asarray(a.pbc) & [True, True, False])
         row, col = divmod(int(np.argmin(distances)), len(right))
         pairs.append(
             {"fragments": [i, j], "atoms": [left[row], right[col]], "mic_A": float(distances.min())}
@@ -159,7 +162,8 @@ def describe(a, p):
     offset = None
     if "site_A" in p:
         origin = np.mean(xyz[[ads.index(i) for i in anchors]], axis=0) if anchors else com
-        delta = find_mic(origin - np.asarray(p["site_A"]), a.cell, pbc=[True, True, False])[0]
+        delta = find_mic(origin - np.asarray(p["site_A"]), a.cell,
+                         pbc=np.asarray(a.pbc) & [True, True, False])[0]
         offset = float(np.linalg.norm(delta - (delta @ n) * n))
     axis = p.get("axis")
     direction = _unit(xyz[ads.index(axis[1])] - xyz[ads.index(axis[0])]) if axis else None
@@ -207,8 +211,15 @@ def describe(a, p):
         "anchor_heights_A": {str(i): float(xyz[ads.index(i)] @ n - height) for i in anchors},
         "nearest": nearest,
         "min_distance_A": min(x["distance_A"] for x in nearest),
-        "image_min_A": min(clearance["self_image_A"]),
+        "image_min_A": min((x for x in clearance["self_image_A"] if x is not None), default=None),
         "fragment_clearance": clearance,
+        "fragment_contacts": [
+            dict(
+                indices=ids,
+                coordination=sum(i in ids for i, _ in contacts) if "contacts" not in missing else None,
+            )
+            for ids in fragments
+        ],
         "area_A2": area,
         "coverage_per_A2": count / area,
         "contacts": contacts,
@@ -230,7 +241,7 @@ def describe(a, p):
         "axis": direction.tolist() if axis is not None else None,
         "tilt_deg": float(np.degrees(np.arccos(np.clip(direction @ n, -1, 1)))) if axis else None,
         "constraints": [c.todict()["name"] for c in a.constraints],
-        "free_dof": a.get_number_of_degrees_of_freedom(),
+        "free_dof": int(a.get_number_of_degrees_of_freedom()),
         "layers": layers,
         "internal_coordinates": internal,
     }
@@ -381,11 +392,7 @@ def _stats(f, ids):
 
 def force_metrics(a, p, forces, *, active_forces=None):
     ads, slab, top, n = groups(a, p)
-    m = a.get_masses()[ads, None]
-    xyz = unwrap(a, ads)
-    rho = xyz - np.sum(m * xyz, axis=0) / m.sum()
-    inertia = (m * rho).T @ rho
-    inertia = np.eye(3) * np.trace(inertia) - inertia
+    masses = a.get_masses()
     raw = np.asarray(forces, float)
     if raw.shape != (len(a), 3) or not np.isfinite(raw).all():
         raise ValueError("invalid_atomic_forces")
@@ -413,21 +420,24 @@ def force_metrics(a, p, forces, *, active_forces=None):
         if active.shape != raw.shape or not np.isfinite(active).all():
             raise ValueError("invalid_active_atomic_forces")
 
-    def split(f):
-        net = f[ads].sum(axis=0)
-        torque = np.cross(rho, f[ads]).sum(axis=0)
-        alpha = np.linalg.pinv(inertia, hermitian=True) @ torque
+    def decomposition(ids):
+        m = masses[ids, None]
+        xyz = unwrap(a, ids)
+        rho = xyz - np.sum(m * xyz, axis=0) / m.sum()
+        inertia = (m * rho).T @ rho
+        inverse_inertia = np.linalg.pinv(np.eye(3) * np.trace(inertia) - inertia, hermitian=True)
+        return rho, m, inverse_inertia
+
+    def split(vectors, geometry):
+        rho, m, inverse_inertia = geometry
+        net = vectors.sum(axis=0)
+        torque = np.cross(rho, vectors).sum(axis=0)
+        alpha = inverse_inertia @ torque
         translation = m * net / m.sum()
         rotation = m * np.cross(alpha, rho)
-        internal = f[ads] - translation - rotation
+        internal = vectors - translation - rotation
         tangent = net - (net @ n) * n
         return {
-            "forces": f.tolist(),
-            "all": _stats(f, list(range(len(a)))),
-            "adsorbate": _stats(f, ads),
-            "slab": _stats(f, slab),
-            "surface": _stats(f, top),
-            "layers": [_stats(f, ids) for ids in p.get("layers", [])],
             "net": net.tolist(),
             "normal": float(net @ n),
             "parallel": tangent.tolist(),
@@ -438,10 +448,23 @@ def force_metrics(a, p, forces, *, active_forces=None):
             "internal_max": float(np.linalg.norm(internal, axis=1).max()),
             "residual_force": float(np.linalg.norm(internal.sum(axis=0))),
             "residual_torque": float(np.linalg.norm(np.cross(rho, internal).sum(axis=0))),
-            "reconstruction_max": float(abs(internal + rotation + translation - f[ads]).max()),
+            "reconstruction_max": float(abs(internal + rotation + translation - vectors).max()),
         }
 
-    r = split(raw)
+    geometry = decomposition(ads)
+
+    def summarize(f):
+        return dict(
+            **split(f[ads], geometry),
+            forces=f.tolist(),
+            all=_stats(f, list(range(len(a)))),
+            adsorbate=_stats(f, ads),
+            slab=_stats(f, slab),
+            surface=_stats(f, top),
+            layers=[_stats(f, ids) for ids in p.get("layers", [])],
+        )
+
+    r = summarize(raw)
     actions = []
     for k, value, action in [
         ("normal", r["normal"], "increase_height" if r["normal"] > 0 else "scan_before_lowering"),
@@ -461,13 +484,23 @@ def force_metrics(a, p, forces, *, active_forces=None):
                     "needs_dft": True,
                 }
             )
-    return {
+    result = {
         "force_unit": "eV/A",
         "normal": n.tolist(),
         "raw": r,
-        "active": split(active),
+        "active": summarize(active),
         "advice": actions,
     }
+    if "fragments" in p:
+        fragments = [_group(ids, len(a)) for ids in p["fragments"]]
+        if sorted(i for ids in fragments for i in ids) != sorted(ads):
+            raise ValueError("fragments_must_partition_adsorbate_indices")
+        result["fragments"] = []
+        for ids in fragments:
+            frame = decomposition(ids)
+            result["fragments"].append(dict(indices=ids, raw=split(raw[ids], frame),
+                                           active=split(active[ids], frame)))
+    return result
 
 
 def trajectory(initial, final, p, snapshots):
@@ -485,6 +518,7 @@ def trajectory(initial, final, p, snapshots):
     displacement = np.zeros_like(prev)
     fmax = []
     changed = False
+    separated = False
     identity_incomplete = "bonds" in ref["incomplete"]
     samples = list(snapshots)
     if not samples or not np.array_equal(samples[-1]["positions"], final.positions):
@@ -513,21 +547,25 @@ def trajectory(initial, final, p, snapshots):
                 a[i].symbol == "H" for pair in broken for i in pair if any(i in e for e in formed)
             ):
                 changes.append("possible_proton_transfer")
-            changes.append(
-                "dissociation"
-                if current["components"] is not None
-                and previous["components"] is not None
-                and current["components"] > previous["components"]
-                else "connectivity_change"
-            )
-        if current["substrate_edges"] != previous["substrate_edges"]:
+            if current["components"] > previous["components"]:
+                separated = True
+                changes.append("dissociation")
+            elif separated and current["components"] < previous["components"]:
+                changes.append("recombination")
+            else:
+                changes.append("connectivity_change")
+        if (
+            all("substrate" not in row["incomplete"] for row in (previous, current))
+            and current["substrate_edges"] != previous["substrate_edges"]
+        ):
             changes.append("possible_reconstruction")
-        if previous["contacts"] and not current["contacts"]:
-            changes.append("contact_loss_check_desorption")
-        elif previous["anchors"] != current["anchors"]:
-            changes.append("anchor_switch")
-        elif previous["contacts"] != current["contacts"]:
-            changes.append("site_migration")
+        if all("contacts" not in row["incomplete"] for row in (previous, current)):
+            if previous["contacts"] and not current["contacts"]:
+                changes.append("contact_loss_check_desorption")
+            elif previous["anchors"] != current["anchors"]:
+                changes.append("anchor_switch")
+            elif previous["contacts"] != current["contacts"]:
+                changes.append("site_migration")
         if current["short"]:
             changes.append("possible_collapse")
         if changes:
@@ -557,6 +595,18 @@ def trajectory(initial, final, p, snapshots):
         "initial": ref,
         "final": previous,
         "events": events,
+        "endpoint_graph_matches_initial": (
+            previous["bonds"] == ref["bonds"]
+            if all("bonds" not in row["incomplete"] for row in (ref, previous)) else None
+        ),
+        "endpoint_has_more_fragments": (
+            previous["components"] > ref["components"]
+            if None not in (previous["components"], ref["components"]) else None
+        ),
+        "endpoint_contact_state": (
+            "unknown" if "contacts" in previous["incomplete"]
+            else "contacted" if previous["contacts"] else "no_contact"
+        ),
         "retain_original_label": not (
             changed or identity_incomplete or previous["short"]
         ),
