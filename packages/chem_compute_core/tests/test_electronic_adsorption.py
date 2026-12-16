@@ -153,6 +153,92 @@ def test_handoff(tmp_path):
     assert "rotation_group_conflict" in render(args)["adsorption_study"]["summary"]["blockers"]
 
 
+def test_chon_mcp_grouped_training_reload_and_refusal(tmp_path):
+    import json
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+
+    server = start_mcp_server("compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path)})
+    request_id = 2
+
+    def call(name, arguments):
+        nonlocal request_id
+        request_id += 1
+        return call_mcp_tool(server, name, arguments, request_id)
+
+    def invoke(route, tool, arguments):
+        response = call(
+            "chem_compute_call_tool", dict(server=route, tool=tool, arguments=arguments)
+        )
+        assert response["handler_executed"], repr(response.get("error"))
+        return response["result"]
+
+    def ml(request):
+        return invoke(
+            "ml-train",
+            "ml_train_evaluate_predictions",
+            dict(project_root=str(tmp_path), request=request),
+        )
+
+    try:
+        initialize_mcp(server)
+        catalog = call(
+            "chem_compute_list_tools",
+            {
+                "selections": {
+                    "electronic-post": ["sumo_band_dos_render"],
+                    "ml-train": ["ml_train_evaluate_predictions"],
+                },
+                "detail": "full",
+            },
+        )
+        assert catalog["tool_count"] == 2
+        for element in "CHON":
+            folder = tmp_path / element
+            folder.mkdir()
+            params = inputs(folder, element)
+            dataset = invoke("electronic-post", "sumo_band_dos_render", params)
+            paired = {
+                field: dataset[field] for field in ("feature_matrix", "dataset", "adsorption_study")
+            }
+            request = dict(
+                operation="matrix_regression_v1",
+                **paired,
+                trees=8,
+                folds=2,
+                seed=3,
+                export_model=True,
+                select_k=2,
+            )
+            training = ml(request)
+            assert "receipt" in training, training
+            receipt = training["receipt"]
+            assert len(receipt["predictions"]) == 4
+            assert all(
+                fold["train_groups"] == fold["test_groups"] == 2 for fold in receipt["folds"]
+            )
+            assert len({row["group"] for row in receipt["predictions"]}) == 4
+            restored = ml(
+                dict(
+                    operation="predict_grouped_v1",
+                    feature_matrix=paired["feature_matrix"],
+                    dataset=paired["dataset"],
+                    artifact=json.loads(json.dumps(receipt["artifact"])),
+                    expected_sha256=receipt["artifact_sha256"],
+                )
+            )
+            assert restored["receipt"]["predictions"] == receipt["export_check"]
+            params["dataset"]["files"]["1"]["energy"]["clean"] = params["dataset"]["files"]["2"][
+                "energy"
+            ]["clean"]
+            refusal = invoke("electronic-post", "sumo_band_dos_render", params)
+            blocked = ml(dict(request, adsorption_study=refusal["adsorption_study"]))
+            assert "receipt" not in blocked
+    finally:
+        server.kill()
+        server.wait()
+
+
 def test_replicates_and_leverage():
     from chem_compute_vasp.electronic_adsorption import association, estimate
 

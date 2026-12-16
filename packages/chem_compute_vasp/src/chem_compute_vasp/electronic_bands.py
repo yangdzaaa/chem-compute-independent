@@ -172,6 +172,13 @@ def preview(run, request):
     if target == "bands" and (params.get("LHFCALC") or params.get("LMETAGGA")):
         limits.append("specialized_band_workflow_required")
     incar = Incar(dict(run.incar))
+    # VASP writes the active plane-wave cutoff as ENMAX in many XML versions.
+    cutoff = params.get("ENCUT") or params.get("ENMAX") or incar.get("ENCUT")
+    if cutoff is not None and math.isfinite(cutoff) and cutoff > 0:
+        incar["ENCUT"] = cutoff
+    for key in ("EDIFF", "NELECT", "ISPIN", "LSORBIT", "LNONCOLLINEAR", "ISMEAR", "SIGMA", "LMAXMIX"):
+        if key in params:
+            incar[key] = params[key]
     for key in (
         "EDIFFG",
         "POTIM",
@@ -188,6 +195,24 @@ def preview(run, request):
     incar.update(
         NSW=0, IBRION=-1, ISTART=0, ICHARG=11 if target == "bands" else 2, LCHARG=target == "scf"
     )
+    outputs = ["vasprun.xml", "OUTCAR", "OSZICAR"]
+    requested = set(request.get("scf_outputs", []))
+    if requested and target != "scf":
+        raise ValueError("scf_outputs_require_scf_target")
+    if target == "scf":
+        outputs.append("CHGCAR")
+        if "all_electron_density" in requested:
+            incar["LAECHG"] = True
+            outputs.extend(["AECCAR0", "AECCAR2"])
+        if "local_potential" in requested:
+            incar.update(LVHAR=True, LVTOT=False)
+            outputs.append("LOCPOT")
+        if "elf" in requested:
+            incar["LELF"] = True
+            outputs.append("ELFCAR")
+        if "lobster" in requested:
+            incar["LWAVE"] = True
+            outputs.append("WAVECAR")
     if target == "bands":
         kp = Kpoints.from_str(request["kpath"])
         if (
@@ -201,19 +226,23 @@ def preview(run, request):
         if any(a == b for a, b in zip(kp.kpts[::2], kp.kpts[1::2], strict=True)):
             raise ValueError("zero_length_segment")
         incar.update(ISMEAR=0, LORBIT=11)
+        outputs.append("PROCAR")
     else:
         kp = Kpoints.gamma_automatic(request["mesh"])
         if target == "dos":
             incar.update(LORBIT=11, NEDOS=request["nedos"])
+            outputs.append("DOSCAR")
     return {
         "target": target,
         "blockers": limits,
         "requires_matching_chgcar": target == "bands",
-        "required_artifacts": ["POSCAR", "INCAR", "KPOINTS"]
+        "expected_artifacts": outputs,
+        "potcar_titles": list(getattr(run, "potcar_symbols", [])),
+        "required_artifacts": ["POSCAR", "INCAR", "KPOINTS", "POTCAR"]
         + (["CHGCAR"] if target == "bands" else []),
         "parent_parameters": {
             k: params.get(k)
-            for k in ("ISPIN", "LSORBIT", "LNONCOLLINEAR", "NELECT", "ENMAX", "LDAU", "LMAXMIX")
+            for k in ("ISPIN", "LSORBIT", "LNONCOLLINEAR", "NELECT", "ENCUT", "ENMAX", "LDAU", "LMAXMIX")
         },
         "write_policy": "preview_only_existing_directory_unchanged",
         "inputs": None
@@ -526,10 +555,10 @@ def bands(path, item):
 
 @lru_cache(maxsize=8)
 def parsed(path, digest, recipe, stamps):
-    from chem_compute_vasp.electronic_spectra import gw, optics, wannier
+    from chem_compute_vasp.electronic_spectra import bse, gw, optics, wannier
 
     item = json.loads(recipe)
-    reader = {"bands": bands, "optics": optics, "gw": gw, "wannier_eig": wannier}[
+    reader = {"bands": bands, "optics": optics, "gw": gw, "bse": bse, "wannier_eig": wannier}[
         item.get("kind", "bands")
     ]
     data = reader(path, item)
@@ -568,7 +597,7 @@ def batch(root, options, *, cache=None):
                 return parsed(path, item["source_sha256"], recipe, stamps)
 
             raw = (
-                cache.get(["analysis.v3", item["source_sha256"], recipe], compute)
+                cache.get(["analysis.v5", item["source_sha256"], recipe], compute)
                 if cache
                 else compute()
             )
@@ -584,6 +613,7 @@ def batch(root, options, *, cache=None):
                 data.pop("path_distance_inverse_angstrom", None)
                 for field in (
                     "quasiparticles",
+                    "transitions",
                     "photon_ev",
                     "real",
                     "imag",
