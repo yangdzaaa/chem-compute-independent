@@ -555,6 +555,24 @@ def _explain_candidates(request, artifact, names, replay_query, ranking_fit):
         vector_sha = digest(vectors[sample_id])
         if input_hashes and input_hashes[sample_id] != vector_sha:
             raise ValueError(f"candidate_prediction_vector_mismatch: {sample_id}")
+        calibrated = "lower" in row and "upper" in row
+        in_support = domain["status"] == "inside"
+        context = request.contexts.get(sample_id)
+        reference = artifact["label_context"]
+        same_reference = (
+            context is not None and reference is not None
+            and context.reference == reference["reference"]
+            and context.settings_hash == reference["settings_hash"]
+        )
+        show_interval = calibrated and in_support and same_reference
+        interval = dict(
+            status="empirical" if show_interval
+            else "descriptor_support_incomplete" if not in_support
+            else "candidate_calibration_reference_unverified" if calibrated
+            else "calibration_unavailable",
+            lower=row["lower"] if show_interval else None,
+            upper=row["upper"] if show_interval else None,
+        )
         records.append(
             dict(
                 sample_id=sample_id,
@@ -563,6 +581,7 @@ def _explain_candidates(request, artifact, names, replay_query, ranking_fit):
                 source=source,
                 material_identity="declared_unseen" if source.get("material_id") else "unverified",
                 domain=domain,
+                prediction_interval=interval,
                 label_evidence="unavailable",
                 feature_vector_sha256=vector_sha,
             )
