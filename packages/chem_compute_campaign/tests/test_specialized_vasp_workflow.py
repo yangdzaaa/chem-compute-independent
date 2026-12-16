@@ -694,6 +694,7 @@ def test_eos_volume_series_via_router_with_cache_and_mixed_settings(tmp_path, mo
         corner.write_text(fixture)
         complete = review("acceptance", **coupled_args)
         assert complete["details"]["interaction_ev_per_atom"] == pytest.approx(0, abs=1e-12)
+        assert complete["points"][3]["executed_scan_settings"] == {"ENCUT": 500.0, "mesh": [4, 4, 1]}
         assert complete["details"]["mesh_shifts_ev_per_atom"] == pytest.approx([-.00025] * 2)
         assert complete["points"][1]["reciprocal_mesh_spacing_inv_angstrom"] == pytest.approx(
             2*np.pi / (5.43 * np.asarray([4, 4, 1])))
@@ -702,6 +703,19 @@ def test_eos_volume_series_via_router_with_cache_and_mixed_settings(tmp_path, mo
         assert interaction["details"]["status"] == "extend_series"
         assert interaction["details"]["interaction_ev_per_atom"] == pytest.approx(-.00125)
         assert interaction["details"]["completion"]["minimum_missing_observations"] is None
+        corner.write_text(fixture.replace("</parameters>", '<i name="SIGMA">0.2</i></parameters>'))
+        mixed_method = review("acceptance", **coupled_args)
+        assert mixed_method["details"]["differing_settings"] == ["SIGMA"]
+        assert mixed_method["details"]["comparable_point_groups"] == [
+            ["point-000", "point-001", "point-002"], ["point-003"],
+        ]
+        corner.write_text(fixture)
+        with (corner.parent / "INCAR").open("a") as stream:
+            stream.write("LSOL = .TRUE.\n")
+        wrong_input = review("acceptance", **coupled_args)
+        assert wrong_input["retry_points"] == ["point-003"]
+        assert wrong_input["points"][3]["blocker"] == "convergence_collected_incar_mismatch:LSOL"
+        assert wrong_input["points"][3]["review_artifacts"] == ["INCAR", "vasprun.xml"]
 
         axes = {
             "encut": [400, 500, 600], "kpoints": [[1, 1, 1], [3, 3, 1], [5, 5, 1]],

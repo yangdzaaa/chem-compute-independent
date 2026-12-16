@@ -468,6 +468,7 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                             "mesh, scheme or shift; omit the scanned setting. For plateau scans, max_additional_values "
                             "bounds the budget in distinct values. Read details.refinement for the conditional minimum. "
                             "For encut_kpoints add interaction_tolerance_ev_per_atom and use both tolerances. "
+                            "Read executed_scan_settings on each successful point and differing_settings when methods split. "
                             "Optional surface_terminations identifies the two faces; give surface_reference_in_plane_matrix "
                             "for labeled stoichiometric faces. For extra adsorption species supply "
                             "adsorption_reservoirs with molecules_in_source, reference_ref, chemical_potentials_ev and bounds_ev."

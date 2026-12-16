@@ -22,6 +22,12 @@ from chem_compute_vasp.modeling.phonon import PhononDisplacementRequest, build_p
 from chem_compute_vasp.modeling.structures import LocalStructureSnapshot
 
 SPECIALIZED_POLICY = "static-specialized-series.v1"
+_METHOD_TAGS = (
+    "ENCUT", "PREC", "ISMEAR", "SIGMA", "EDIFF", "ISPIN", "GGA", "METAGGA",
+    "LHFCALC", "HFSCREEN", "LSOL", "LDAU", "LDAUL", "LDAUU", "LDAUJ", "IVDW",
+    "LASPH", "LREAL", "AEXX", "LDIPOL", "IDIPOL", "EFIELD", "LSORBIT",
+    "LNONCOLLINEAR", "EB_K", "TAU", "LAMBDA_D_K", "DIPOL", "ISOL", "EFERMI_REF", "NUPDOWN",
+)
 
 
 def _positive(value: Any) -> bool:
@@ -522,10 +528,8 @@ def _refinement(spans: list[float], tolerance: float, parameters: dict[str, Any]
 
 
 def _cutoff_mesh_report(rows: list[dict[str, Any]], parameters: dict[str, Any]) -> dict[str, Any]:
-    if not rows[0]["fixed_settings"].get("potcar") or any(
-        row["fixed_settings"] != rows[0]["fixed_settings"] for row in rows
-    ):
-        return {"status": "incomparable_settings", "axis": "encut_kpoints"}
+    if not rows[0]["fixed_settings"].get("potcar"):
+        return {"status": "incomparable_settings", "axis": "encut_kpoints", "reason": "missing_potential_readback"}
     e00, e01, e10, e11 = [row["energy_ev"] / len(row["forces"]) for row in rows]
     cutoff_shifts = [e10 - e00, e11 - e01]
     mesh_shifts = [e01 - e00, e11 - e10]
@@ -544,6 +548,25 @@ def _cutoff_mesh_report(rows: list[dict[str, Any]], parameters: dict[str, Any]) 
     }
 
 
+def _comparable_point_groups(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    settings_sets = []
+    point_groups = []
+    for row in rows:
+        settings = row.get("fixed_settings") or {}
+        if settings not in settings_sets:
+            settings_sets.append(settings)
+            point_groups.append([])
+        point_groups[settings_sets.index(settings)].append(row["key"])
+    if len(settings_sets) < 2:
+        return {}
+    first = settings_sets[0]
+    differing = {
+        key for other in settings_sets[1:] for key in first.keys() | other.keys()
+        if key not in first or key not in other or first[key] != other[key]
+    }
+    return {"comparable_point_groups": point_groups, "differing_settings": sorted(differing)}
+
+
 def convergence_report(observations: list[dict[str, Any]], tolerance: float | dict[str, Any],
                        series: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """Require two refinements and bound the entire remaining energy range."""
@@ -559,6 +582,10 @@ def convergence_report(observations: list[dict[str, Any]], tolerance: float | di
                 mismatches[row["key"]] = keys
         if mismatches:
             return {"status": "incomparable_settings", "recommended_value": None, "settings_mismatches": mismatches}
+    if not parameters.get("observable") and (groups := _comparable_point_groups(observations)):
+        return {"status": "incomparable_settings", "recommended_value": None,
+                "axis": observations[0]["metadata"]["axis"], **groups,
+                "fixed_settings": [row.get("fixed_settings") for row in observations]}
     if isinstance(tolerance, dict):
         if observations[0]["metadata"]["axis"] == "volume":
             return _volume_report(observations, tolerance)
@@ -570,9 +597,6 @@ def convergence_report(observations: list[dict[str, Any]], tolerance: float | di
                 result["refinement"] = _refinement(result["remaining_range"], result["tolerance"], parameters)
             return result
         tolerance = float(tolerance["tolerance_ev_per_atom"])
-    if any(row.get("fixed_settings") != observations[0].get("fixed_settings") for row in observations):
-        return {"status": "incomparable_settings", "recommended_value": None,
-                "fixed_settings": [row.get("fixed_settings") for row in observations]}
     energies = [item["energy_ev"] / len(item["forces"]) for item in observations]
     spans = [max(energies[i:]) - min(energies[i:]) for i in range(len(energies))]
     values = [item["metadata"]["value"] for item in observations]
@@ -723,6 +747,7 @@ def inspect_convergence(root: Path, request: dict[str, Any], parameters: dict[st
             point.update(artifact_sha256=record["artifact_sha256"], energy_ev=observed["energy_ev"],
                          electronic_free_energy_ev=observed["electronic_free_energy_ev"],
                          reciprocal_mesh_spacing_inv_angstrom=observed["reciprocal_mesh_spacing_inv_angstrom"],
+                         executed_scan_settings=observed["executed_scan_settings"],
                          fixed_settings=observed["fixed_settings"])
             return point, observed, hit, None, hashed_bytes
         except (OSError, EOFError, ValueError, KeyError, TypeError, IndexError, ParseError) as exc:
@@ -763,6 +788,14 @@ def inspect_convergence(root: Path, request: dict[str, Any], parameters: dict[st
         report = convergence_report(observations, parameters, series)
         if report["status"] not in {"plateau", "review"}:
             blockers.append(report["status"])
+    elif blockers and not parameters.get("observable"):
+        report.update(_comparable_point_groups(observations))
+    if retry_points and request["axis"] != "encut_kpoints":
+        values_to_recover = []
+        for point in points:
+            if "blocker" in point and point["value"] not in values_to_recover:
+                values_to_recover.append(point["value"])
+        report["recovery"] = {"planned_values": values_to_recover, "required_artifact_sets": len(retry_points)}
     if request["axis"] == "encut_kpoints" and not preflight:
         budget = parameters.get("max_additional_values")
         # A mixed finite difference needs every corner. A complete rectangle
@@ -1211,8 +1244,8 @@ def read_specialized_observation(directory: str, entry: dict[str, Any]) -> dict[
         raise ValueError("convergence_actual_mesh_mismatch")
     if "axis" in metadata:
         written = Incar.from_file(root / "INCAR")
-        for tag in ("NSW", "IBRION", "ENCUT"):
-            if tag in written and written[tag] != run.parameters.get(tag):
+        for tag in ("NSW", "IBRION", *_METHOD_TAGS):
+            if tag in written and written[tag] != run.parameters.get(tag, run.incar.get(tag)):
                 raise ValueError("convergence_collected_incar_mismatch:" + tag)
         planned_mesh = Kpoints.from_file(root / "KPOINTS")
         if (planned_mesh.style.name not in {"Gamma", "Monkhorst"}
@@ -1267,12 +1300,8 @@ def read_specialized_observation(directory: str, entry: dict[str, Any]) -> dict[
             raise ValueError("relaxed_clean_residual_force_too_large")
         evidence["active_max_force_ev_per_ang"] = maximum
     if "axis" in metadata:
-        fixed = {key: run.parameters.get(key, run.incar.get(key)) for key in (
-            "ENCUT", "PREC", "ISMEAR", "SIGMA", "EDIFF", "ISPIN", "GGA", "METAGGA",
-            "LHFCALC", "HFSCREEN", "LSOL", "LDAU", "LDAUL", "LDAUU", "LDAUJ", "IVDW",
-            "LASPH", "LREAL", "AEXX", "LDIPOL", "IDIPOL", "EFIELD", "LSORBIT",
-            "LNONCOLLINEAR", "EB_K", "TAU", "LAMBDA_D_K", "DIPOL", "ISOL", "EFERMI_REF", "NUPDOWN",
-        )}
+        fixed = {key: run.parameters.get(key, run.incar.get(key)) for key in _METHOD_TAGS}
+        evidence["executed_scan_settings"] = {"ENCUT": fixed["ENCUT"], "mesh": list(run.kpoints.kpts[0])}
         fixed["potcar"] = list(run.potcar_symbols or [])
         if axis in {"encut", "encut_kpoints"} and "reference_coefficient" not in metadata:
             fixed.pop("ENCUT")
