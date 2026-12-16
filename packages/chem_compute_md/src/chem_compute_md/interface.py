@@ -328,6 +328,17 @@ def analyze_frames(
             block_frames * stride,
             tick,
         )
+        increments = np.diff(raw_disp[:, mobile], axis=0)
+        shortest_height = 1 / np.linalg.norm(np.linalg.inv(raw_box[1:]), axis=1).max(axis=1)
+        ratios = np.linalg.norm(increments, axis=2) / (0.5 * shortest_height[:, None])
+        risky = np.flatnonzero(np.any(ratios >= 0.9, axis=1))
+        result["transport"]["image_sampling"] = dict(
+            max_displacement_over_half_min_height=float(ratios.max()),
+            flagged_intervals=len(risky),
+            first_flagged_destination_frame=int(risky[0] + 1) if len(risky) else None,
+            longest_saved_interval_ps=float(np.diff(raw_t).max()),
+            interpretation="A ratio at least 0.9 flags an increment near the conservative half-height bound. Wrapped endpoints can hide additional image crossings at any ratio.",
+        )
     if fixed:
         result["mobile_msd_nm2"] = (disp[:, mobile] ** 2).sum(axis=2).mean(axis=1).tolist()
     else:
@@ -556,6 +567,19 @@ def analyze_frames(
             edges_per_frame=edge_counts,
             definition="Undirected donor-acceptor atom graph over supplied triples; excludes isolated atoms",
         )
+        if tick:
+            from chem_compute_md.time_statistics import elapsed_blocks
+
+            counts = elapsed_blocks(t, np.column_stack((edge_counts, largest)), n // block_frames)
+            means = counts.mean(axis=0)
+            errors = counts.std(axis=0, ddof=1) / np.sqrt(len(counts))
+            result["hydrogen_network"]["elapsed"] = dict(
+                mean_edges=float(means[0]),
+                mean_largest_component=float(means[1]),
+                edges_block_sem=float(errors[0]),
+                largest_component_block_sem=float(errors[1]),
+                observed_duration_ps=float(t[-1] - t[0]),
+            )
     if thermo:
         result["equilibration"] = balance
     if shell:
@@ -708,6 +732,17 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                 _summary([layer["mean_complete_residence_ps"] for layer in layers])
                 for layers in zip(*(row["joint_residence"] for row in elapsed_runs), strict=True)
             ]
+        if "joint_elapsed" in runs[0]:
+            empty = [None] * (len(runs[0]["edges_nm"]) - 1)
+            extra["joint_elapsed"] = {}
+            for field in (
+                "CN_mean_product_mol_L2",
+                "joint_occupied_time_fraction",
+                "CN_covariance_mol_L2",
+            ):
+                extra["joint_elapsed"][field] = combine_values(
+                    [run["joint_elapsed"][field] or empty for run in runs]
+                )
 
         for field in ("layer_CN", "CN"):
             if field in runs[0]:
@@ -740,6 +775,13 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             from chem_compute_md.region_transport import ensemble as combine_transport
 
             extra["transport"] = combine_transport(runs)
+        if "elapsed" in runs[0].get("hydrogen_network", {}):
+            from chem_compute_md.hbond_dynamics import _summary
+
+            extra["hydrogen_network_elapsed"] = {
+                key: _summary([run["hydrogen_network"]["elapsed"][key] for run in runs])
+                for key in ("mean_edges", "mean_largest_component")
+            }
         if "resume_state" in runs[0]:
             extra["resume_state"] = {str(r["seed"]): r.pop("resume_state") for r in runs}
         if "hydrogen_dynamics" in runs[0]:

@@ -65,6 +65,40 @@ def test_closed_segment_replaced(series):
         analyze_segments(paths, detail="density", resume_state=state, **args)
 
 
+def test_joint_density_changed_middle_segment_reconciles_to_full(series, tmp_path):
+    import os
+
+    import mdtraj as md
+
+    args, write = series
+    paths = [write(f"joint-{i}.xtc", range(i * 4, i * 4 + 4)) for i in range(3)]
+    config = args | dict(sampling_tick_ps=0.25, max_interval_ps=0.25, joint_blocks=True)
+    density = config | dict(detail="density")
+    before = analyze_segments(paths, **density)
+    with md.open(paths[1]) as stream:
+        xyz, times, steps, boxes = stream.read()
+    xyz[:, 2, 2] = 0.9
+    replacement = tmp_path / "replacement.xtc"
+    with md.open(str(replacement), "w") as stream:
+        stream.write(xyz, time=times, step=steps, box=boxes)
+    os.replace(replacement, paths[1])
+    with pytest.raises(ValueError, match="closed segments"):
+        analyze_segments(paths, resume_state=before["resume_state"], **density)
+    refreshed = analyze_segments(
+        paths, resume_state=before["resume_state"], rebuild_changed=True, **density
+    )
+    full = analyze_segments(paths, **config)
+    assert refreshed["rebuilt_changed_segments"]
+    assert (
+        refreshed["joint_elapsed"]["joint_occupied_time_fraction"]
+        != (before["joint_elapsed"]["joint_occupied_time_fraction"])
+    )
+    for field in ("CN_mean_product_mol_L2", "joint_occupied_time_fraction", "CN_covariance_mol_L2"):
+        assert refreshed["joint_elapsed"][field] == pytest.approx(
+            full["joint_blocks"]["elapsed"][field], abs=1e-12
+        )
+
+
 def test_irregular_join(series):
     args, write = series
     paths = [write("a.trr", [0, 1, 3, 4]), write("b.xtc", [3, 4, 6, 7, 9, 10])]
@@ -90,6 +124,57 @@ def test_irregular_join(series):
     assert run["C"]["time_mean_mol_L"] == pytest.approx(run["C"]["mol_L"])
     with pytest.raises(ValueError, match="missing"):
         analyze_segments(paths, **(args | dict(max_interval_ps=0.4)))
+
+
+def test_transport_reports_reentry_but_excludes_it_from_survivors(series):
+    args, write = series
+    result = analyze_segments(
+        [write("reentry.trr", range(16))],
+        **(args | dict(edges_nm=[0, 0.3], block_frames=8, transport_fit_ps=[0, 0.5])),
+    )
+    carbon = result["transport"]["C"][0]
+    assert carbon["reentered_origins"][2] > 0
+    assert carbon["initially_occupied_origins"][2] > carbon["surviving_origins"][2]
+    assert carbon["retained_origin_fraction"][2] < 1
+    assert carbon["initial_cohort_lateral_msd_nm2"][2] == pytest.approx(0.04)
+
+
+def test_transport_flags_displacement_near_half_height(series):
+    import mdtraj as md
+
+    args, write = series
+    source = write("wrapped.trr", range(8))
+    with md.open(source) as stream:
+        xyz, times, steps, boxes = stream.read()[:4]
+    xyz[4:, 1, 0] += 1.2
+    with md.open(source, "w") as stream:
+        stream.write(xyz, time=times, step=steps, box=boxes)
+    result = analyze_segments(
+        [source],
+        **(
+            args
+            | dict(
+                block_frames=4,
+                transport_fit_ps=[0, 0.5],
+            )
+        ),
+    )
+    sampling = result["transport"]["image_sampling"]
+    assert sampling["flagged_intervals"] == 0
+    xyz[4:, 1, 0] -= 0.35
+    with md.open(source, "w") as stream:
+        stream.write(xyz, time=times, step=steps, box=boxes)
+    result = analyze_segments(
+        [source],
+        **(
+            args
+            | dict(
+                block_frames=4,
+                transport_fit_ps=[0, 0.5],
+            )
+        ),
+    )
+    assert result["transport"]["image_sampling"]["first_flagged_destination_frame"] == 4
 
 
 def test_transport_blocks_follow_elapsed_time(series):

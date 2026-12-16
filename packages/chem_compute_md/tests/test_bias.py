@@ -178,6 +178,42 @@ def test_periodic_replicate_wham_reports_partial_bin_support():
         profile(**args, reference_bin=1)
 
 
+def test_periodic_block_wham_matches_exact_two_state_weights_and_diagnoses_block():
+    import math
+
+    import numpy as np
+
+    rt = 300 * 0.00831446261815324
+    k = 2 * rt * math.log(2) / 90**2
+    left = dict(center=-135, k=k, samples=([225] * 6 + [135]) * 2)
+    right = dict(center=135, k=k, samples=([-135] * 3 + [-225] * 2) * 2)
+    options = dict(
+        edges=[-180, -90, 0, 90, 180],
+        temperature_k=300,
+        period=360,
+        cv_unit="deg",
+        reference_bin=0,
+        blocks=2,
+    )
+    result = profile(**options, windows=[left, right, left, right])
+    assert result["probability_mass"] == pytest.approx([0.75, 0, 0, 0.25])
+    pymbar = pytest.importorskip("pymbar")
+    samples = np.array(left["samples"] + right["samples"])
+    centers = np.array([-135, 135])[:, None]
+    displacement = (samples - centers + 180) % 360 - 180
+    energies = np.vstack((k * displacement**2 / (2 * rt), np.zeros(len(samples))))
+    model = pymbar.MBAR(energies, [len(left["samples"]), len(right["samples"]), 0])
+    weights = model.weights()[:, -1]
+    reference_mass = weights[(samples + 180) % 360 - 180 == -135].sum()
+    assert result["probability_mass"][0] == pytest.approx(reference_mass)
+    first = result["replica_uncertainty"]["replicas"][0]["time_blocks"]
+    assert first["relative_ci95_kj_mol"][-1] == pytest.approx([rt * math.log(3)] * 2)
+    left_bad = dict(left, samples=[225] * 7 + [225] * 5 + [135] * 2)
+    right_bad = dict(right, samples=[135] * 5 + [-135] * 5)
+    with pytest.raises(ValueError, match="replicate 2 block 1: disconnected"):
+        profile(**options, windows=[left, right, left_bad, right_bad])
+
+
 def test_colvar_effective_samples_for_wrapped_correlated_trace(tmp_path):
     import math
 
