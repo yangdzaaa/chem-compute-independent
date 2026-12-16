@@ -228,6 +228,15 @@ def test_chon_mcp_grouped_training_reload_and_refusal(tmp_path):
                 )
             )
             assert restored["receipt"]["predictions"] == receipt["export_check"]
+            explanation = dict(
+                operation="feature_explanation_v1", scope="out_of_fold", regression=request,
+                regression_receipt=receipt, source_kind="synthetic", permutation_repeats=2,
+                bootstrap_repeats=0, ablate=False,
+            )
+            explained = ml(explanation)
+            assert explained["evaluation_executed"] and explained["receipt"]["report_sha256"]
+            assert not explained["independent_validation"]
+            assert "receipt" not in ml(dict(explanation, feature_preparation="global_prefit"))
             params["dataset"]["files"]["1"]["energy"]["clean"] = params["dataset"]["files"]["2"][
                 "energy"
             ]["clean"]

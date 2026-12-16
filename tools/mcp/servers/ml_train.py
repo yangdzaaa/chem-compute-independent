@@ -19,6 +19,7 @@ from chem_compute_ml.candidate_predictions import (
     MlCandidatePredictionRequest,
     import_ml_candidate_predictions,
 )
+from chem_compute_ml.feature_explanation import FeatureExplanation, explain_grouped_regression
 from chem_compute_ml.grouped_regression import GroupedRegression, grouped_regression
 from chem_compute_ml.input_objects import (
     MlInputObjectPreviewRequest,
@@ -140,6 +141,8 @@ def tools() -> list[ToolSpec]:
                 " For independent intervals set coverage and specify split=train/calibration/test,"
                 " rotation_group, element and species per row. verify_reload checks local skops roundtrip."
                 " matrix_regression_v1 accepts DOS feature_matrix and labels joined by sample_id and source_sha256."
+                " feature_explanation_v1 explains an inline regression with an optional regression_receipt"
+                " and explicit scope (training, out_of_fold or independent_test)."
                 " Supply adsorption_study alongside the electronic dataset to verify energy differences and infer target and labels from ml_handoff."
                 " Element handoff defaults to element holdout. predict_grouped_v1 accepts optional grid_rows from electronic grid_check to replay coarser DOS moments."
                 " Both regressions support leave_out_by=parent_id, material_id, element or material_class, optional select_k by training-fold absolute Pearson correlation and permutation_repeats (0-100) on equal-size held-out groups. Reload reports feature-range and nearest-neighbor support."
@@ -291,7 +294,7 @@ def _evaluation_schema() -> JsonDict:
     schema = _artifact_scope_schema(_dataset_schema("request", MlPredictionEvaluationRequest))
     props = schema["properties"]
     variants = [props["request"]]
-    for model in (GroupedRegression, MatrixRegression, StudyRegression, PredictGrouped):
+    for model in (GroupedRegression, MatrixRegression, StudyRegression, PredictGrouped, FeatureExplanation):
         regression = _dataset_schema("request", model)
         schema["$defs"].update(regression["$defs"])
         variants.append(regression["properties"]["request"])
@@ -482,11 +485,18 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
             "grouped_regression_v1",
             "matrix_regression_v1",
             "predict_grouped_v1",
+            "feature_explanation_v1",
         ):
             if scope is not None:
                 raise ValueError("inline_regression_does_not_read_artifacts")
             try:
                 operation = raw["operation"]
+                if operation == "feature_explanation_v1":
+                    return _preview_result(
+                        operation, mode, receipt=explain_grouped_regression(raw),
+                        evaluation_executed=True, independent_validation=False,
+                        metric_origin=raw["scope"],
+                    )
                 if operation == "predict_grouped_v1":
                     return _preview_result(
                         operation,
