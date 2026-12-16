@@ -145,6 +145,32 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
 
 密度模式的 `hbonds.dynamics_max_lag_frames` 按声明的时间刻度累计连续存活及间歇相关，结果见各三元组的 `lag_correlations`。每对端点仅在后端点首次读到时计入，跨检查点保留有限时间尾巴。缺失采样刻度不插值，滞后无占据原点时留空。连续性仅针对中间已保存的观测。声明主副本的时间格后，其他副本可在 `replicas[].time_grid` 单独声明 `sampling_tick_ps` 和 `max_interval_ps`。不同副本分别保留物理滞后轴。
 
+按研究定义从 `max_da_nm` 或 `max_ha_nm` 至少选一个，两个同传时取交集。可加 `max_dh_nm` 核对指定供氢对。距离限值和以 H 为顶点的最小夹角均包含边界。比较寿命时保留 `hydrogen_network.geometry` 和解析用的供体、氢、受体三元组。改变截断条件后从原轨迹重建对应状态。D–A 定义用显式三元组与 MDAnalysis 的几何量对照。[MDAnalysis HydrogenBondAnalysis](https://docs.mdanalysis.org/stable/documentation_pages/analysis/hydrogenbonds.html)
+
+```json mcp=md_analysis_interface case=hydrogen_acceptor
+{
+  "paths": ["bond0.xtc", "bond1.trr"],
+  "topology": "top.gro",
+  "surface": [0],
+  "carbon": [1],
+  "nitrogen": [2],
+  "edges_nm": [-0.5, 0.5],
+  "discard_ps": 0,
+  "stride": 1,
+  "block_frames": 2,
+  "detail": "density",
+  "sampling_tick_ps": 1,
+  "max_interval_ps": 2,
+  "hbonds": {
+    "triples": [[0, 1, 2]],
+    "max_ha_nm": 0.15,
+    "max_dh_nm": 0.12,
+    "min_angle_deg": 150,
+    "dynamics_max_lag_frames": 4
+  }
+}
+```
+
 等间隔密度轨迹可用 `msd_block_max_lag_frames=1` 生成 `block_msd`。省略不均匀时间网格参数，声明 `block_frames` 大于所需滞后。每块内的时间原点单独统计，跨段保留尚未凑满的块。实验室 MSD 含变盒仿射运动，去仿射 MSD 累积到达晶胞中的最短镜像位移。查看 `image_sampling` 的近半盒跳跃和 `adjacent_block_dependence` 的相邻块相关。后者少于八对或序列恒定时留空，误差仍依赖块独立假设。扩散状态为未评估。启用 `rdf_edges_nm` 或 `orientation` 后，用 `observable_segment_page={"offset":0,"limit":1}` 从相邻检查点回查该段 RDF、累计配位或取向均值。RDF 使用逐帧逆体积，取向以该层命中次数归一。
 
 上面的 `joined` 示例以 `transport_fit_ps` 检查层内横向 MSD。逐层查看 `fit_support` 中的拟合窗内滞后覆盖和最少原点数。始终留层与起始在层内的两组可各自产生描述性拟合，当两者有效滞后不一致时，差值及对应块区间留空或仅汇总有配对证据的块。缺少共同滞后时可缩短到共同覆盖的拟合窗，并核对是否仍有足够时长和原点支持扩散判断。`diffusion_status` 保留未评估，保存帧之间的未观测离层仍不可辨识。

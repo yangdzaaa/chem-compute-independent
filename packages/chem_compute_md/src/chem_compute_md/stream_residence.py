@@ -3,7 +3,7 @@
 import numpy as np
 
 from chem_compute_md.double_layer import _bins, condition_values, water_cosines
-from chem_compute_md.hbond_dynamics import bond_present, network_counts
+from chem_compute_md.hbond_dynamics import bond_present, geometry, network_counts
 from chem_compute_md.time_statistics import survival_from_follow_up
 
 COS_EDGES = np.linspace(-1, 1, 5)
@@ -363,6 +363,7 @@ def report_solvent(state, options, result):
         result["hydrogen_network"] = dict(
             mean_edges=float(mean_edges),
             mean_largest_component=float(mean_largest),
+            geometry=geometry(options["hbonds"]),
             definition="Undirected donor-acceptor atom graph over supplied triples; excludes isolated atoms",
         )
         duration = result["observed_duration_ps"]

@@ -857,6 +857,9 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         if any(not name for name in names) or len(set(names)) != len(names):
             raise ValueError("require unique species names")
         if hbonds:
+            from chem_compute_md.hbond_dynamics import geometry
+
+            geometry(hbonds)
             triples = hbonds["triples"]
             if not triples or len({tuple(row) for row in triples}) != len(triples):
                 raise ValueError("require nonempty, distinct hydrogen bond triples")
@@ -865,6 +868,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
                 raise ValueError(
                     "density hydrogen correlations support 1-128 tick lags and 16384 triple-lags"
                 )
+            chunk = min(chunk, max(1, 2_000_000 // len(triples)))
 
         def indices(values):
             if (

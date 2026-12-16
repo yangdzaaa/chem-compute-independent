@@ -285,6 +285,57 @@ def test_router(tmp_path):
                     lag_tail["hydrogen_residence"][0][key]
                     == lag_full["hydrogen_bonds"][0]["dynamics"][key]
                 )
+            hb_example = skill_example(
+                "chem-md-real-compute-runbook", "md_analysis_interface", case="hydrogen_acceptor"
+            )
+            hb_example["topology"] = str(top)
+            hb_example["paths"] = [str(tmp_path / name) for name in hb_example["paths"]]
+            hb_t = np.array([0, 1, 3, 4, 6, 7, 9, 10], dtype=np.float32)
+            hb_x = np.zeros((len(hb_t), 3, 3), dtype=np.float32)
+            hb_x[:, 0, 0] = 1.9
+            hb_x[:, 2, 0] = [0.12, 0.12, 0.18, 0.12, 0.32, 0.18, 0.12, 0.12]
+            for path, part in zip(hb_example["paths"], [slice(0, 4), slice(3, None)], strict=True):
+                with md.open(path, "w") as sink:
+                    sink.write(
+                        hb_x[part],
+                        time=hb_t[part],
+                        step=hb_t[part].astype(np.int32),
+                        box=np.tile(2 * np.eye(3), (len(hb_t[part]), 1, 1)),
+                    )
+            hb_head = await stream(hb_example | dict(paths=hb_example["paths"][:1]))
+            hb_tail = await stream(hb_example | dict(resume_state=hb_head["resume_state"]))
+            hb_spec = hb_example["hbonds"]
+            original = hb_spec.copy()
+            original.pop("max_ha_nm")
+            original["max_da_nm"] = 0.32
+            hb_da = await stream(hb_example | dict(hbonds=original))
+            from MDAnalysis.lib.distances import calc_angles, calc_bonds
+
+            pbc = np.array([20, 20, 20, 90, 90, 90], dtype=np.float32)
+            d, h, a = (position * 10 for position in hb_x.transpose(1, 0, 2))
+            angle = np.rad2deg(calc_angles(d, h, a, box=pbc))
+            assert np.all(angle > 150)
+            weights = np.diff(hb_t) / (hb_t[-1] - hb_t[0])
+            for output, left, cutoff in ((hb_tail, h, 0.15), (hb_da, d, 0.32)):
+                active = calc_bonds(left, a, box=pbc) < 10 * cutoff
+                assert output["hydrogen_residence"][0]["time_occupancy"] == pytest.approx(
+                    weights @ active[:-1]
+                )
+                assert output["hydrogen_network"]["elapsed"]["mean_edges"] == pytest.approx(
+                    weights @ active[:-1]
+                )
+            assert (
+                hb_tail["hydrogen_residence"][0]["time_occupancy"]
+                < hb_da["hydrogen_residence"][0]["time_occupancy"]
+            )
+            actual_lags = hb_tail["hydrogen_residence"][0]["lag_correlations"]
+            assert (
+                actual_lags["continuous_survival"][4] < actual_lags["intermittent_correlation"][4]
+            )
+            await stream(
+                hb_example | dict(hbonds=dict(triples=[[0, 1, 2]], min_angle_deg=150)),
+                expected="error",
+            )
             species_events = event_args | dict(
                 residence_events={"kind": "species", "index": 0, "site_index": 0}
             )

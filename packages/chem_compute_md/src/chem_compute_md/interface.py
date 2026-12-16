@@ -506,8 +506,9 @@ def analyze_frames(
         )
     contacts = {}
     if hbonds:
-        from chem_compute_md.hbond_dynamics import bond_present, network_counts
+        from chem_compute_md.hbond_dynamics import bond_present, geometry, network_counts
 
+        definition = geometry(hbonds)
         if hlag is None:
             hx, hbox = x, box
         else:
@@ -545,6 +546,7 @@ def analyze_frames(
         result["hydrogen_network"] = dict(
             largest_component=counts[:, 1].tolist(),
             edges_per_frame=counts[:, 0].tolist(),
+            geometry=definition,
             definition="Undirected donor-acceptor atom graph over supplied triples; excludes isolated atoms",
         )
         if tick:

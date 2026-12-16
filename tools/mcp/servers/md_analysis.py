@@ -218,11 +218,16 @@ def tools() -> list[ToolSpec]:
                                 "items": {**indices, "minItems": 3, "maxItems": 3},
                             },
                             "max_da_nm": {"type": "number", "exclusiveMinimum": 0},
+                            "max_ha_nm": {"type": "number", "exclusiveMinimum": 0, "description": "Optional H-A limit in nm; specify D-A, H-A or both."},
+                            "max_dh_nm": {"type": "number", "exclusiveMinimum": 0, "description": "Optional D-H integrity limit in nm for the supplied triples."},
                             "min_angle_deg": {"type": "number", "minimum": 0, "maximum": 180},
                             "dynamics_max_lag_frames": {"type":"integer","minimum":1,"description":"Opt in to continuous survival and intermittent correlations. With an explicit time grid, lags use time ticks. Density supports at most 128 ticks and 16384 triple-lags."},
                         },
-                        required=["triples", "max_da_nm", "min_angle_deg"],
-                    ) | {"description": "Hydrogen bond detection. Density detail reports complete-spell residence bounds from observed entry and exit intervals."},
+                        required=["triples", "min_angle_deg"],
+                    ) | {
+                        "anyOf": [{"required": ["max_da_nm"]}, {"required": ["max_ha_nm"]}],
+                        "description": "Hydrogen bond geometry with inclusive cutoffs. Density detail reports complete-spell residence bounds from observed entry and exit intervals.",
+                    },
                     **{
                         k: {"type": "string"}
                         for k in (
