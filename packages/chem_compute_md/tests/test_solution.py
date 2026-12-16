@@ -205,7 +205,8 @@ def test_target_and_ionic_strength():
 
 
 @pytest.mark.skipif(not shutil.which("packmol"), reason="Packmol unavailable")
-def test_electrode_layers(tmp_path):
+@pytest.mark.parametrize("mixed", [False, True])
+def test_electrode_layers(tmp_path, mixed):
     from mcp.client.stdio import stdio_client
 
     from mcp import ClientSession, StdioServerParameters
@@ -220,6 +221,20 @@ def test_electrode_layers(tmp_path):
             dict(name="CL", target_mol_L=0.4, charge_e=-1, z_nm=[2.6, 3.6]),
         ],
     )
+    if mixed:
+        spec["components"] = spec["components"][:1]
+        sodium = dict(name="NA", charge_e=1, coefficient=1)
+        magnesium = dict(name="MG", charge_e=2, coefficient=1)
+        chloride = dict(name="CL", charge_e=-1, coefficient=1)
+        spec["salts"] = [
+            dict(name="NaCl", target_mol_L=0.4, z_nm=[0.4, 1.4], ions=[sodium, chloride]),
+            dict(
+                name="MgCl2",
+                target_mol_L=0.4,
+                z_nm=[2.6, 3.6],
+                ions=[magnesium, chloride | {"coefficient": 2}],
+            ),
+        ]
 
     async def preflight():
         repo = Path(__file__).resolve().parents[3]
@@ -261,7 +276,9 @@ def test_electrode_layers(tmp_path):
     planned = asyncio.run(preflight())
     assert planned["status"] == "PASS"
     plan = planned["packing"]
-    assert plan["counts"] == {"AU": 1, "NA": 1, "CL": 1}
+    assert plan["counts"] == (
+        {"AU": 1, "NA": 1, "CL": 3, "MG": 1} if mixed else {"AU": 1, "NA": 1, "CL": 1}
+    )
     assert plan["region_mol_L"]["NA"] == pytest.approx(1 / 4 / 0.602214076)
     for name in plan["counts"]:
         (tmp_path / f"{name}.pdb").write_text(
@@ -271,13 +288,24 @@ def test_electrode_layers(tmp_path):
     deck.write_text(plan["input"])
     with deck.open() as source:
         subprocess.run(["packmol"], stdin=source, cwd=tmp_path, timeout=15, check=True)
-    z = [
-        float(line[46:54]) / 10
+    packed = [
+        (line[12:16].strip(), float(line[46:54]) / 10)
         for line in (tmp_path / "packed.pdb").read_text().splitlines()
         if line.startswith(("ATOM", "HETATM"))
     ]
-    assert z[0] == 2 and 0.4 <= z[1] <= 1.4 and 2.6 <= z[2] <= 3.6
-    spec["components"][1]["z_nm"] = [1, 1.05]
+    assert [name for name, _ in packed] == [
+        name for name, count in plan["counts"].items() for _ in range(count)
+    ]
+    assert packed[0][1] == 2
+    ordered_regions = [
+        row["z_nm"]
+        for name in list(plan["counts"])[1:]
+        for row in plan["packing_regions"][name]
+        for _ in range(row["count"])
+    ]
+    assert all(lo <= z <= hi for (_, z), (lo, hi) in zip(packed[1:], ordered_regions, strict=True))
+    regions = spec["salts"] if mixed else spec["components"][1:]
+    regions[0]["z_nm"] = [1, 1.05]
     assert check(packmol=spec)["status"] == "BLOCK"
 
 
