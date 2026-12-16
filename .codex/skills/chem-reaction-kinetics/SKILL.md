@@ -153,6 +153,25 @@ For forward replay use a `bridge_batch` with the fit as a dependency and the chi
 
 For an MD interface handoff, preserve the source selection and time grid. Check `temporal_weighting` when using `occupied_fraction`. If `elapsed_blocks_share_samples` is reported, retain the point estimate and withhold independent error bars. Do not convert exposure to activity without an explicit physical model.
 
+To compare unequal-duration replicas over common support, add this fragment to a complete MD-backed open network. Choose a common window in the reported native ps coordinate and justify the maximum interval over which a snapshot may be carried forward. Every replica needs verified elapsed coordinates and valid input digests. A gap above the bound or a replica that does not cover both endpoints blocks the calculation. Check the window-specific residence and charge in `joint_exposure_observation.replicas`. Full-source block inspections retain their original windows. Kinetic uncertainty continues to require independent replicas or declared independent groups.
+
+```json mcp=chem_compute_campaign_plan_followups case=common-md-support
+{
+  "task": {
+    "handoff": {
+      "local_activity": {
+        "weighting": "elapsed_time",
+        "support_window": {
+          "time_ps": [1.5, 6.5],
+          "max_sample_gap_ps": 2.0,
+          "evidence": "synthetic trajectory sampling"
+        }
+      }
+    }
+  }
+}
+```
+
 ## Method references and other interfaces
 
 The names below refer to other software versions and workbench operations. Use live MCP discovery for callable names.

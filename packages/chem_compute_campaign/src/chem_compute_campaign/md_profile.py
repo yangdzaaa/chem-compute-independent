@@ -138,6 +138,8 @@ class Analysis(Input):
     _elapsed_molecules: np.ndarray | None = PrivateAttr(default=None)
     _joint_residence: list | None = PrivateAttr(default=None)
     _elapsed_conditional: np.ndarray | None = PrivateAttr(default=None)
+    _elapsed_frame_data: dict = PrivateAttr(default_factory=dict)
+    _retain_elapsed_frames: bool = PrivateAttr(default=False)
     _elapsed_blocks_share_samples: bool = PrivateAttr(default=False)
     _elapsed_evidence: dict | None = PrivateAttr(default=None)
     result: Result
@@ -152,7 +154,8 @@ class Analysis(Input):
     nitrogen: Indices
     charge_mapping: ChargeMapping | None = None
 
-    def checked(self, *, allow_partial_elapsed=False):
+    def checked(self, *, allow_partial_elapsed=False, retain_elapsed_frames=False):
+        self._retain_elapsed_frames = retain_elapsed_frames
         r = self.result
         ids = self.particle_ids
         selected = self.surface + self.carbon + self.nitrogen
@@ -369,16 +372,23 @@ class Analysis(Input):
                 raise ValueError("snapshot_density_mismatch")
         if r.joint_blocks is not None:
             if "elapsed" in r.joint_blocks:
-                self._elapsed_geometry = self._elapsed_integrals(
-                    np.stack((counts[:, 0], counts[:, 1], bins), axis=1)
-                )
+                geometry = np.stack((counts[:, 0], counts[:, 1], bins), axis=1)
+                self._elapsed_geometry = self._elapsed_integrals(geometry)
+                if self._retain_elapsed_frames:
+                    self._elapsed_frame_data["geometry"] = geometry
                 if mapped:
-                    self._elapsed_molecules = self._elapsed_integrals(np.asarray(molecule_counts))
+                    molecules = np.asarray(molecule_counts)
+                    self._elapsed_molecules = self._elapsed_integrals(molecules)
+                    if self._retain_elapsed_frames:
+                        self._elapsed_frame_data["molecules"] = molecules
             charge = None
             if charges and self._elapsed_geometry is not None:
                 areal = np.asarray(charges) / areas[:, None]
+                charge_density = areal / np.diff(edges)
+                if self._retain_elapsed_frames:
+                    self._elapsed_frame_data["charge"] = charge_density[:, None, :]
                 charge = self._elapsed_integrals(
-                    np.stack((areal / np.diff(edges), np.cumsum(areal, axis=1), charges), axis=1)
+                    np.stack((charge_density, np.cumsum(areal, axis=1), charges), axis=1)
                 )
             self._verify_joint(paired, charge)
 
@@ -507,9 +517,10 @@ class Analysis(Input):
         ):
             matching_values(elapsed[key], expected, "elapsed_joint_statistics_mismatch")
         self._elapsed_blocks = blocks
-        self._elapsed_conditional = self._elapsed_integrals(
-            np.stack((carbon * occupied, nitrogen * occupied), axis=1)
-        )
+        conditional = np.stack((carbon * occupied, nitrogen * occupied), axis=1)
+        self._elapsed_conditional = self._elapsed_integrals(conditional)
+        if self._retain_elapsed_frames:
+            self._elapsed_frame_data.update(moments=raw, conditional=conditional)
         entries, self._joint_residence = residence_entries(times, boundaries, occupied)
         for expected, supplied in zip(self._joint_residence, summaries, strict=True):
             for key, value in expected.items():
@@ -558,6 +569,35 @@ class Analysis(Input):
     def elapsed_geometry(self, layer):
         return self._elapsed_geometry[:, :, layer]
 
+    def elapsed_window(self, layer, window, max_gap):
+        """Integrate one layer over a supported segment of the native time axis."""
+        times = np.asarray(self.result.time_ps)
+        start, end = window
+        if start < times[0] or end > times[-1]:
+            raise ValueError("MD_window_outside_replica_support")
+        overlap = np.maximum(0, np.minimum(times[1:], end) - np.maximum(times[:-1], start))
+        if np.any((overlap > 0) & (np.diff(times) > max_gap)):
+            raise ValueError("MD_window_contains_unresolved_gap")
+        weight = overlap / (end - start)
+        values = {
+            name: (weight @ rows[:-1, :, layer])[None, :]
+            for name, rows in self._elapsed_frame_data.items()
+        }
+        grid = np.r_[start, times[(times > start) & (times < end)], end]
+        held = np.searchsorted(times, grid, side="right") - 1
+        occupied = self._elapsed_frame_data["moments"][held, 3, layer, None].astype(bool)
+        occupied[-1] &= occupied[-2]
+        entries, summaries = residence_entries(grid, [start, end], occupied)
+        return dict(
+            values,
+            residence=dict(
+                summaries[0],
+                observed_entries=int(entries[0, :2, 0].sum()),
+                right_censored_entries=int(entries[0, 1, 0]),
+                fragment_intervals=int(np.count_nonzero(overlap)),
+            ),
+        )
+
     def elapsed_conditional(self, layer):
         return self._elapsed_conditional[:, :, layer]
 
@@ -604,10 +644,10 @@ class Analysis(Input):
         }
 
 
-def checked_runs(data, *, allow_partial_elapsed=False):
+def checked_runs(data, **checks):
     request = dict(data)
     expected = request.pop("input_sha256", None)
-    runs, source = _checked_runs(request, allow_partial_elapsed=allow_partial_elapsed)
+    runs, source = _checked_runs(request, **checks)
     joint_runs = [run for run in runs if run.result.joint_blocks is not None]
     if joint_runs:
         if len(joint_runs) != len(runs):
@@ -697,14 +737,14 @@ def _replica_observation(values, supplied, mean_key, sem_key, independent, error
     }
 
 
-def _checked_runs(data, *, allow_partial_elapsed=False):
+def _checked_runs(data, **checks):
     """Keep the common topology and independent trajectory origins separate."""
     if (
         not isinstance(data, dict)
         or not isinstance(data.get("result"), dict)
         or "replicas" not in data["result"]
     ):
-        md = Analysis.model_validate(data).checked(allow_partial_elapsed=allow_partial_elapsed)
+        md = Analysis.model_validate(data).checked(**checks)
         return [md], md.provenance()
     common = dict(data)
     result = common.pop("result")
@@ -757,9 +797,7 @@ def _checked_runs(data, *, allow_partial_elapsed=False):
             if len(files) != 1 or (i == 0 and common["topology"] != files[0]):
                 raise ValueError("AIMD_requires_one_embedded_topology_per_replica")
             context = dict(common, topology=files[0])
-        md = Analysis(**context, paths=files, result=r).checked(
-            allow_partial_elapsed=allow_partial_elapsed
-        )
+        md = Analysis(**context, paths=files, result=r).checked(**checks)
         for path in md.paths:
             try:
                 canonical = Path(path).resolve()

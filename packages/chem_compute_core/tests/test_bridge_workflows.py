@@ -199,7 +199,9 @@ def test_paired_spatial_interval_withholds_near_zero_flux_denominator():
     )
 
 
-def _md_receipt(process, workdir, aimd=False, irregular=False, double=False, revised=False):
+def _md_receipt(
+    process, workdir, aimd=False, irregular=False, double=False, revised=False, changing_cell=False
+):
     top = workdir / "top.gro"
     top.write_text(
         "sample\n3\n    1ELE     PT    1   0.000   0.000   0.000\n"
@@ -231,12 +233,15 @@ def _md_receipt(process, workdir, aimd=False, irregular=False, double=False, rev
         mdtraj = pytest.importorskip("mdtraj")
 
         def save(file, coordinates, grid):
+            boxes = np.repeat((5 * np.eye(3, dtype=np.float32))[None], len(grid), axis=0)
+            if changing_cell:
+                boxes[2, 0, 0] = 4.0
             with mdtraj.open(str(file), "w") as stream:
                 stream.write(
                     coordinates,
                     time=grid,
                     step=(100 * np.arange(6, dtype=np.int32) if double else grid.astype(np.int32)),
-                    box=np.repeat((5 * np.eye(3, dtype=np.float32))[None], len(grid), axis=0),
+                    box=boxes,
                 )
 
         save(path, coords, times)
@@ -388,6 +393,59 @@ def test_elapsed_joint_profile_matches_left_held_integral(tmp_path, monkeypatch)
         md["result"]["joint_blocks"]["elapsed"]["joint_occupied_time_fraction"][0] = 0.7
         rejected = call_mcp_tool(process, call, dict(task=item), 7)
         assert rejected["caveats"] == ["elapsed_joint_statistics_mismatch"]
+    finally:
+        process.terminate()
+        process.communicate(timeout=10)
+
+
+def test_common_elapsed_support_with_variable_cells(tmp_path, monkeypatch):
+    from test_md_profile_handoff import coupled
+
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    process = start_mcp_server("compute")
+    call = "chem_compute_campaign_plan_followups"
+    try:
+        initialize_mcp(process)
+        assert call_mcp_tool(process, "chem_compute_list_servers", {}, 1)["status"] == "ok"
+        assert call_mcp_tool(
+            process,
+            "chem_compute_list_tools",
+            dict(server="chem-compute", tool=call, detail="full"),
+            2,
+        )["tools"][0]["inputSchema"]
+        md = _md_receipt(process, tmp_path, irregular=True, double=True, changing_cell=True)
+        network = coupled(md)
+        options = skill_example("chem-reaction-kinetics", call, case="common-md-support")
+        local = network["local_activity"]
+        local.update(options["task"]["handoff"]["local_activity"])
+        arguments = dict(task=task("common-support", network))
+        result = call_mcp_tool(process, call, arguments, 5)
+        assert result["status"] == "ok", result
+        solved = result["required_followups"][0]
+        obs = solved["joint_exposure_observation"]
+        first, second = obs["replicas"]
+        assert obs["occupied_fraction"] == pytest.approx(0.45)
+        assert first["occupied_fraction"] == pytest.approx(0.6)
+        assert second["occupied_fraction"] == pytest.approx(0.3)
+        expected_c = (2 / 6.25 + 1 / 5) / (5 * 0.602214076)
+        assert [first["C_mean_mol_L"], second["C_mean_mol_L"]] == pytest.approx([expected_c] * 2)
+        assert first["elapsed_evidence"]["residence"]["left_censored"]
+        assert first["elapsed_evidence"]["residence"]["right_censored"]
+        assert second["elapsed_evidence"]["residence"]["complete_events"] == 1
+        assert first["elapsed_evidence"]["window_ps"] == [1.5, 6.5]
+        assert first["elapsed_evidence"]["charge"]["status"] == "recomputed"
+        assert solved["uncertainty"]["paired_observations"]["covariance"] is None
+        support = local["support_window"]
+        support["max_sample_gap_ps"] = 1.9
+        assert call_mcp_tool(process, call, arguments, 6)["caveats"] == [
+            "MD_window_contains_unresolved_gap"
+        ]
+        support.update(max_sample_gap_ps=2, time_ps=[1.5, 8.5])
+        assert call_mcp_tool(process, call, arguments, 7)["caveats"] == [
+            "MD_window_outside_replica_support"
+        ]
+        support["time_ps"] = [1.5, 6.5]
+        assert call_mcp_tool(process, call, arguments, 8) == result
     finally:
         process.terminate()
         process.communicate(timeout=10)
