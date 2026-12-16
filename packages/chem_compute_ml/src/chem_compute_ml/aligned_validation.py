@@ -1004,7 +1004,8 @@ def paired_export(args, comparisons, aligned, abc=None):
                         ml_ev=r["ml"]["energy_ev"],
                         stratum=r.get("stratum") if r.get("stratum") is not None else (
                             "/".join(r[field] for field in ("metal", "facet", "adsorbate"))
-                            if branch_index is not None and plan.get("sampling") == "stratified_srswor"
+                            if branch_index is not None
+                            and plan.get("sampling") in ("stratified_srswor", "independent_bernoulli")
                             else None
                         ),
                         **({"first_rejected_stage": r.get("first_rejected_stage")}
@@ -1019,6 +1020,7 @@ def paired_export(args, comparisons, aligned, abc=None):
                             if "inclusion_probability" in r
                             else {}
                         ),
+                        **({"sampled": r["sampled"]} if "sampled" in r else {}),
                     )
                 )
             design = dict(

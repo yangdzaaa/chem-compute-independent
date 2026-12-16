@@ -103,7 +103,24 @@ Use the paged example with the fixture candidate pool. An ordered `selection_sta
 }
 ```
 
-Freeze the pool, validity rule and near-degeneracy tolerance before reading DFT labels. With `sampling="stratified_srswor"`, preserve the seeded draw, candidate IDs, inclusion probabilities and `design_sha256`. Linked branches default to metal, facet and adsorbate strata unless rows declare `stratum`. Pass the design hash back as `expected_design_sha256[group][arm]` when the labels arrive. Keep missing and failed labels in the pool with no validity value. Inspect `missing_planned_validation_ids` and finite-pool bounds when DFT coverage is incomplete. Use the weighted rate and sampling interval only when the stated sampling design and denominator are supported. Inspect group counts and missing evidence by metal, facet, species and parent before interpreting differences. Refined scan grids can reuse previously scored geometries with `checkpoint=true`. Send the paired digest and observed task attempts to `chem_compute_campaign_evidence_matrix` for costs and outcomes. Opposing forces and changed endpoints justify reviewing alternatives. Accuracy and cost gains require independent DFT evidence.
+Freeze the pool, validity rule and near-degeneracy tolerance before reading DFT labels. With `sampling="stratified_srswor"`, preserve the seeded draw, candidate IDs, inclusion probabilities and `design_sha256`. For a recorded independent Bernoulli draw use `sampling="independent_bernoulli"` and give each candidate its declared inclusion probability and actual `sampled` flag. Inspect the ratio of Horvitz–Thompson totals and the conservative interval separately. The raw weighted estimate can fall outside the logical bounds from already observed labels. An empty realized stratum has no direct DFT support. Unknown minimum-energy targets still limit recall to bounds. Keep failed and missing labels in the pool with no validity value, and inspect `missing_planned_validation_ids` before estimating. A zero-probability row blocks inference from an incomplete pool.
+
+For a tilted surface, declare its outward Cartesian normal in the adsorption policy. Inspect the residual of the energy derivative plus normal force in eV/Å, interval work residuals in eV, and perturbation work including lateral force and torque. `route_counts` identifies height, orientation, lateral and combined perturbations on the same origin. Pass the scored scan receipts to the A/B/C plan to preserve conflicting points and separate minima from each weight. Inspect `scan_review.weights` for incomplete evidence. A missing plateau or unknown far-field connectivity leaves the well depth unqualified. Refined grids can reuse previously scored geometries with `checkpoint=true`.
+
+Pass the group and arm design hash back as `expected_design_sha256[group][arm]` when labels arrive. Inspect metal, facet, species and parent support before interpreting differences. Send the paired digest and observed task attempts to `chem_compute_campaign_evidence_matrix` for costs and outcomes. Accuracy and cost gains require independent DFT evidence.
+
+For local scores use `compact=true, atomic_archive=true` and keep the returned archive SHA-256 and per-frame offsets. Read a bounded page of ordered Cartesian positions in Å and raw/active forces in eV/Å with the same evidence root. A digest error requires regenerating the archive from verified scores. A page verifies the full on-disk digest with bounded memory.
+
+```json mcp=mlip_compare_model_agreement case=atomic_page
+{
+  "server": "mlip",
+  "tool": "mlip_compare_model_agreement",
+  "arguments": {
+    "result_rows": [],
+    "atomic_detail_page": {"sha256": "0000000000000000000000000000000000000000000000000000000000000000", "offset": 0, "limit": 2}
+  }
+}
+```
 
 ## Preoptimization Handoff
 

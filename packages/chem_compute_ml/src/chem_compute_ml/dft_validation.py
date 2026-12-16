@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import defaultdict
-from math import isfinite, sqrt
+from math import hypot, isfinite, log, sqrt
 from random import Random
 from statistics import variance
 
@@ -385,6 +385,9 @@ def screening(data):
         raise ValueError("invalid_screening_design")
     strata = defaultdict(list)
     stages = data.get("selection_stages")
+    independent_draw = data.get("sampling") == "independent_bernoulli"
+    if independent_draw and "draw" in data:
+        raise ValueError("independent_bernoulli_requires_recorded_inclusions")
     if stages is not None and (
         not isinstance(stages, list) or not stages
         or not all(isinstance(stage, str) and stage.strip() for stage in stages)
@@ -406,11 +409,17 @@ def screening(data):
         if stages is not None and (stage is not None if r["kept"] else stage not in stages):
             raise ValueError("invalid_first_rejected_stage")
         probability = r.get("inclusion_probability")
+        if independent_draw and (probability is None or type(r.get("sampled")) is not bool):
+            raise ValueError("independent_bernoulli_requires_probability_and_sampled")
         if probability is not None:
             if type(probability) not in (int, float) or not isfinite(probability) or not 0 <= probability <= 1:
                 raise ValueError("invalid_screening_probability")
             if probability == 0:
                 zero_probability.append(r["candidate_id"])
+            if independent_draw and (
+                (probability == 0 and r["sampled"]) or (probability == 1 and not r["sampled"])
+            ):
+                raise ValueError("impossible_sampling_outcome")
         strata[(r["kept"], r.get("stratum"), stage if stages is not None else None)].append(r)
     valid = [r for r in rows if r.get("valid") is True]
     design = {
@@ -441,6 +450,10 @@ def screening(data):
         stage_by_id = {r["candidate_id"]: r.get("first_rejected_stage") for r in rows}
         for row in design["pool"]:
             row["first_rejected_stage"] = stage_by_id[row["candidate_id"]]
+    if independent_draw:
+        inclusion = {r["candidate_id"]: (r["inclusion_probability"], r["sampled"]) for r in rows}
+        for row in design["pool"]:
+            row["inclusion_probability"], row["sampled"] = inclusion[row["candidate_id"]]
     binding = hashlib.sha256(
         json.dumps(design, sort_keys=True, allow_nan=False).encode()
     ).hexdigest()
@@ -465,6 +478,8 @@ def screening(data):
             if "draw" in data
             else "declared_inclusion_probabilities"
             if data.get("sampling") == "stratified_srswor"
+            else "recorded_independent_bernoulli_draw"
+            if independent_draw
             else "selection_mechanism_unverified"
         ),
         "design_pinned": "expected_design_sha256" in data,
@@ -605,6 +620,8 @@ def screening(data):
                 x, y = [r["ml_ev"] for r in valid], [r["dft_ev"] for r in valid]
                 if len(set(x)) > 1 and len(set(y)) > 1:
                     result["spearman"] = float(spearmanr(x, y).statistic)
+    elif not complete and independent_draw:
+        _bernoulli_estimate(result, strata)
     elif not complete and data.get("sampling") == "stratified_srswor":
         totals = []
         result["strata"] = []
@@ -662,6 +679,61 @@ def screening(data):
         else:
             result["limitations"].append("no_observed_valid_denominator")
     return _screen_view(result, page)
+
+
+def _bernoulli_estimate(result, strata):
+    missing = [
+        row["candidate_id"] for group in strata.values() for row in group
+        if row["sampled"] and type(row.get("valid")) is not bool
+    ]
+    if missing:
+        result["missing_planned_validation_ids"] = sorted(missing)
+        result["limitations"].append("missing_planned_validation")
+        return
+    totals = {True: 0.0, False: 0.0}
+    bounds = {True: [0.0, 0.0], False: [0.0, 0.0]}
+    result["strata"] = []
+    for (kept, stratum, stage), group in strata.items():
+        observed = [row for row in group if row["sampled"]]
+        successes = sum(row["valid"] for row in observed)
+        estimate = sum(1 / row["inclusion_probability"] for row in observed if row["valid"])
+        radius = sqrt(log(40 * len(strata)) / 2) * hypot(*(
+            1 / row["inclusion_probability"] for row in group if row["inclusion_probability"] < 1
+        ))
+        if not isfinite(estimate) or not isfinite(radius):
+            result["limitations"].append("probability_weights_not_finite")
+            return
+        lower = max(successes, min(len(group), estimate - radius))
+        upper = min(successes + len(group) - len(observed), max(successes, estimate + radius))
+        if lower > upper:
+            lower, upper = successes, successes + len(group) - len(observed)
+        totals[kept] += estimate
+        bounds[kept][0] += lower
+        bounds[kept][1] += upper
+        result["strata"].append(dict(
+            kept=kept, stratum=stratum, first_rejected_stage=stage,
+            population=len(group), sampled=len(observed),
+            sampled_valid=successes, estimated_valid=estimate,
+            valid_total_interval=[lower, upper],
+        ))
+    if any(not row["sampled"] for row in result["strata"]):
+        result["limitations"].append("some_strata_have_no_observed_draw")
+    retained_low, retained_high = bounds[True]
+    rejected_low, rejected_high = bounds[False]
+    if rejected_high + retained_high:
+        result["false_elimination_interval"] = dict(
+            lower=rejected_low / (rejected_low + retained_high) if rejected_low + retained_high else 1.0,
+            upper=rejected_high / (rejected_high + retained_low) if rejected_high + retained_low else 0.0,
+            confidence=0.95, method="Hoeffding bounds for independent Bernoulli draws with Bonferroni correction",
+        )
+    denominator = sum(totals.values())
+    if not isfinite(denominator):
+        result["limitations"].append("probability_weights_not_finite")
+    elif denominator:
+        result.update(status="bernoulli_estimate", false_elimination_rate=totals[False] / denominator,
+                      uncertainty_method="Ratio of Horvitz-Thompson totals. Interval conditions on a nonzero valid population.")
+    else:
+        result["limitations"].append("no_observed_valid_denominator")
 
 
 def _screen_view(result, page):

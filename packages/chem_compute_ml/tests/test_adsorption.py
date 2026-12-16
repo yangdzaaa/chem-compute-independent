@@ -111,6 +111,57 @@ def test_scan_curvature_contact_and_budget():
     assert evaluate_scan(rows, scan)["minima_count"] == 0
 
 
+def test_tilted_scan_keeps_disjoint_minima_and_unknown_plateau():
+    from chem_compute_ml.adsorption_scan import evaluate_scan, scan_positions
+
+    a = sample()
+    a.rotate(27, "y", rotate_cell=True)
+    angle = np.deg2rad(27)
+    normal = np.array([np.sin(angle), 0.0, np.cos(angle)])
+    tangent = np.array([np.cos(angle), 0.0, -np.sin(angle)])
+    local = dict(policy, normal=normal.tolist())
+    heights = [-2, -1, 0, 1, 2]
+    scan = dict(
+        offsets_A=heights, budget=7, derivative_tolerance_eV_A=0.01,
+        plateau=dict(points=2, spread_eV=0.01, max_force_eV_A=0.05),
+        perturbations=[dict(z_A=0, angle_deg=5), dict(z_A=0, lateral_A=(0.03 * tangent).tolist())],
+    )
+    positions = scan_positions(a, local, scan)
+    ids = local["adsorbate_indices"]
+    assert np.asarray(positions[0])[ids] - np.asarray(positions[2])[ids] == pytest.approx(
+        np.broadcast_to(-2 * normal, (len(ids), 3))
+    )
+    rows = []
+    for index, height in enumerate([*heights, 0, 0]):
+        geometry = describe(a, local)
+        if index == 4:
+            geometry["incomplete"] = ["contacts"]
+        elif index == 5:
+            geometry["incomplete"] = ["bonds"]
+        elif index == 6:
+            geometry.update(bonds=[], denticity=1, incomplete=[])
+        rows.append(dict(
+            candidate_id=str(index), energy_ev=(height**2 - 1) ** 2, adsorption=geometry,
+            force_metrics=dict(normal=normal.tolist(),
+                               raw=dict(normal=-4 * height * (height**2 - 1),
+                                        parallel=[0.0] * 3, torque_eV=[0.0] * 3)),
+        ))
+    result = evaluate_scan(rows, scan)
+    assert result["minimum_status"] == "multiple"
+    assert {"1", "3"} <= set(result["retain_alternatives"])
+    assert result["plateau"]["status"] == "unknown"
+    assert result["route_counts"] == {"height": 5, "orientation": 1, "lateral": 1, "coupled": 0}
+    assert result["height_interval_work_residual_eV"] == pytest.approx([3, 1, -1, -3])
+    orientation, lateral = result["perturbations"]
+    assert orientation["connectivity_changed"] is None and orientation["retain_for_review"]
+    assert orientation["identity"]["bonds_changed"] is None
+    assert lateral["identity"] == dict(
+        anchor_denticity=2, candidate_denticity=1, bonds_changed=True,
+        contacts_changed=False, evidence_complete=False,
+    )
+    assert lateral["retain_for_review"]
+
+
 def test_scan_plateau_and_alternatives():
     from chem_compute_ml.adsorption_scan import evaluate_scan
 

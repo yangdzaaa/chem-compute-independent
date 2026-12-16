@@ -114,6 +114,8 @@ def local_score_many(arguments: dict[str, Any]) -> dict[str, Any]:
     from chem_compute_ml.mlip_comparison import _invalid_ranking_option, joint_score_agreement
 
     refs = arguments["weight_refs"]
+    if arguments.get("atomic_archive") and not arguments.get("compact"):
+        return {"status": "blocked", "blockers": ["atomic_archive_requires_compact"]}
     if (
         not isinstance(refs, list)
         or len(refs) < 2
@@ -148,6 +150,7 @@ def local_score_many(arguments: dict[str, Any]) -> dict[str, Any]:
             "weight_refs",
             "max_new_frames_total",
             "expected_weight_sha256",
+            "atomic_archive",
             "compact",
             "force_floor_eV_A",
             "top_k",
@@ -187,7 +190,8 @@ def local_score_many(arguments: dict[str, Any]) -> dict[str, Any]:
             if model["status"] == "ok":
                 try:
                     _compact_records(
-                        model, Path(os.environ["CHEM_COMPUTE_EVIDENCE_ROOT"]).expanduser().resolve()
+                        model, Path(os.environ["CHEM_COMPUTE_EVIDENCE_ROOT"]).expanduser().resolve(),
+                        atomic_archive=arguments.get("atomic_archive", False),
                     )
                 except (OSError, ValueError) as exc:
                     # Preserve parsed scores if saving the optional detail file failed.
@@ -240,6 +244,8 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
     from ase.constraints import FixAtoms, FixScaled
     from ase.io import read, write
 
+    if arguments.get("atomic_archive") and not arguments.get("compact"):
+        raise ValueError("atomic_archive_requires_compact")
     source = Path(arguments["structure"]).expanduser().resolve(strict=True)
     root = Path(arguments.get("project_root") or source.parent).expanduser().resolve(strict=True)
     if not source.is_relative_to(root):
@@ -631,7 +637,7 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
         }
     )
     if arguments.get("compact"):
-        _compact_records(result, evidence)
+        _compact_records(result, evidence, atomic_archive=arguments.get("atomic_archive", False))
     return result
 
 
@@ -693,18 +699,33 @@ def _adsorption_summary(row):
     }
 
 
-def _compact_records(result: dict[str, Any], evidence: Path) -> None:
+def _compact_records(result: dict[str, Any], evidence: Path, *, atomic_archive=False) -> None:
     rows = result["records"]
     evidence.mkdir(exist_ok=True, parents=True)
-    data = json.dumps(rows, allow_nan=False).encode()
+    if atomic_archive:
+        from chem_compute_ml.atomic_results import write_atomic_results
+
+        result["atomic_archive"] = write_atomic_results(rows, evidence)
+    digest = hashlib.sha256()
     with tempfile.NamedTemporaryFile(
         dir=evidence, prefix="mlip-", suffix=".json", delete=False
     ) as stream:
-        stream.write(data)
+        try:
+            stream.write(b"[")
+            digest.update(b"[")
+            for index, row in enumerate(rows):
+                payload = (b", " if index else b"") + json.dumps(row, allow_nan=False).encode()
+                stream.write(payload)
+                digest.update(payload)
+            stream.write(b"]")
+            digest.update(b"]")
+        except (OSError, ValueError, TypeError):
+            Path(stream.name).unlink(missing_ok=True)
+            raise
     result.update(
         {
             "details_path": stream.name,
-            "details_sha256": hashlib.sha256(data).hexdigest(),
+            "details_sha256": digest.hexdigest(),
             "files_written": True,
         }
     )
