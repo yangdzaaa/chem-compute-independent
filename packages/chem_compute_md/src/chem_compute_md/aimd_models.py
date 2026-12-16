@@ -85,10 +85,12 @@ class Segment(BaseModel):
         default=False,
         description="Pause an open segment before a mandatory missing row or time conflict.",
     )
-    sparse_companions: list[Literal["velocity", "pressure", "stress", "force", "thermo"]] = Field(
-        default_factory=list,
-        max_length=5,
-        description="Declared slower streams. A missing row contributes unknown evidence.",
+    sparse_companions: list[Literal["velocity", "pressure", "stress", "force", "thermo", "log"]] = (
+        Field(
+            default_factory=list,
+            max_length=6,
+            description="Declared slower streams. A missing row contributes unknown evidence.",
+        )
     )
     fill_missing_steps: bool = Field(
         default=False,

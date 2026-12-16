@@ -26,66 +26,76 @@ def _native_float(value):
     return float(value.replace("D", "E").replace("d", "e"))
 
 
-def cp2k_log(path, initial_step):
+def _log_lines(path, cursor, growing):
+    with path.open("rb") as handle:
+        offset = cursor.get("offset", 0) if cursor else 0
+        handle.seek(offset)
+        for raw in handle:
+            if growing and not raw.endswith(b"\n"):
+                break
+            start, offset = offset, offset + len(raw)
+            yield raw.decode("utf-8"), start, offset
+
+
+def cp2k_log(path, initial_step, *, cursor=None, growing=False):
     """Use a single QS evaluation whose energy independently agrees with the MD footer."""
     step, time, status, evaluation, forces, in_forces = None, None, None, None, [], False
-    run_type = None
+    run_type = cursor.get("run_type") if cursor else None
     stress = {}
     reading_stress = False
-    with path.open() as handle:
-        for line in handle:
-            if match := _CP_RUN_TYPE.match(line):
-                run_type = match[1].upper()
-            elif match := _CP_STEP.match(line):
-                step, time = int(match[1]), None
-            elif match := _CP_TIME.match(line):
-                time = _native_float(match[1])
-            elif "SCF run NOT converged" in line:
-                status = "failed"
-            elif "SCF run converged" in line:
-                status = "converged"
-            elif match := _CP_FORCE_EVAL.match(line):
-                evaluation = (_native_float(match[1]), status or "unknown")
-                status, forces, in_forces = None, [], False
-                stress, reading_stress = {}, False
-            elif "stress tensor [GPa]" in line and line.lstrip().startswith("STRESS|"):
-                stress, reading_stress = {}, True
-            elif reading_stress and line.lstrip().startswith("STRESS|"):
-                tokens = line.split()
-                if len(tokens) == 5 and tokens[1].lower() in {"x", "y", "z"}:
-                    stress[tokens[1].lower()] = [_native_float(value) for value in tokens[2:]]
-                    reading_stress = len(stress) < 3
-            elif line.lstrip().startswith("ATOMIC FORCES in [a.u.]"):
-                in_forces = True
-                forces = []
-            elif line.lstrip().startswith("SUM OF ATOMIC FORCES"):
-                in_forces = False
-            elif in_forces and (match := _CP_FORCE_ROW.match(line)):
-                forces.append(
-                    (int(match[1]), match[2], [_native_float(v) for v in match.groups()[2:]])
+    for line, _, end in _log_lines(path, cursor, growing):
+        if match := _CP_RUN_TYPE.match(line):
+            run_type = match[1].upper()
+        elif match := _CP_STEP.match(line):
+            step, time = int(match[1]), None
+        elif match := _CP_TIME.match(line):
+            time = _native_float(match[1])
+        elif "SCF run NOT converged" in line:
+            status = "failed"
+        elif "SCF run converged" in line:
+            status = "converged"
+        elif match := _CP_FORCE_EVAL.match(line):
+            evaluation = (_native_float(match[1]), status or "unknown")
+            status, forces, in_forces = None, [], False
+            stress, reading_stress = {}, False
+        elif "stress tensor [GPa]" in line and line.lstrip().startswith("STRESS|"):
+            stress, reading_stress = {}, True
+        elif reading_stress and line.lstrip().startswith("STRESS|"):
+            tokens = line.split()
+            if len(tokens) == 5 and tokens[1].lower() in {"x", "y", "z"}:
+                stress[tokens[1].lower()] = [_native_float(value) for value in tokens[2:]]
+                reading_stress = len(stress) < 3
+        elif line.lstrip().startswith("ATOMIC FORCES in [a.u.]"):
+            in_forces = True
+            forces = []
+        elif line.lstrip().startswith("SUM OF ATOMIC FORCES"):
+            in_forces = False
+        elif in_forces and (match := _CP_FORCE_ROW.match(line)):
+            forces.append((int(match[1]), match[2], [_native_float(v) for v in match.groups()[2:]]))
+        elif match := _CP_POT.match(line):
+            if "INITIAL" in line or "MD_INI|" in line:
+                step = initial_step
+            potential = _native_float(match[1])
+            matches = evaluation is not None and abs(evaluation[0] - potential) <= 1e-7
+            if step is not None:
+                if cursor is not None:
+                    cursor.update(offset=end, run_type=run_type)
+                yield (
+                    step,
+                    dict(
+                        time_fs=time,
+                        potential_hartree=potential,
+                        scf_status=evaluation[1] if matches else "unknown",
+                        indexed_forces=forces if matches and not in_forces else [],
+                        calculation_mode="md",
+                        pressure_stress_gpa=[stress[key] for key in "xyz"]
+                        if matches and len(stress) == 3
+                        else None,
+                    ),
                 )
-            elif match := _CP_POT.match(line):
-                if "INITIAL" in line or "MD_INI|" in line:
-                    step = initial_step
-                potential = _native_float(match[1])
-                matches = evaluation is not None and abs(evaluation[0] - potential) <= 1e-7
-                if step is not None:
-                    yield (
-                        step,
-                        dict(
-                            time_fs=time,
-                            potential_hartree=potential,
-                            scf_status=evaluation[1] if matches else "unknown",
-                            indexed_forces=forces if matches and not in_forces else [],
-                            calculation_mode="md",
-                            pressure_stress_gpa=[stress[key] for key in "xyz"]
-                            if matches and len(stress) == 3
-                            else None,
-                        ),
-                    )
-                step, evaluation, time, forces, in_forces = None, None, None, [], False
-                stress, reading_stress = {}, False
-    if run_type in {"ENERGY", "ENERGY_FORCE"} and evaluation is not None:
+            step, evaluation, time, forces, in_forces = None, None, None, [], False
+            stress, reading_stress = {}, False
+    if not growing and run_type in {"ENERGY", "ENERGY_FORCE"} and evaluation is not None:
         yield (
             initial_step,
             dict(
@@ -99,7 +109,7 @@ def cp2k_log(path, initial_step):
         )
 
 
-def vasp_log(path):
+def vasp_log(path, *, cursor=None, growing=False):
     """Bind the native EDIFF exit marker to the ionic step and final electronic TOTEN."""
     step, electronic_step, energy, converged = None, None, None, False
     force_rows = []
@@ -114,36 +124,37 @@ def vasp_log(path):
             stress_kbar=stress_kbar,
         )
 
-    with path.open() as handle:
-        for line in handle:
-            if match := _VASP_ITER.search(line):
-                current, substep = int(match[1]), int(match[2])
-                if step is not None and (current != step or substep < electronic_step):
-                    yield step, record()
-                    energy, converged = None, False
-                    force_rows, force_state = [], "absent"
-                    stress_kbar = None
-                step, electronic_step = current, substep
-            elif step is not None and "TOTAL-FORCE (eV/Angst)" in line:
-                force_rows, force_state = [], "reading"
-            elif force_state == "reading":
-                stripped = line.strip()
-                if stripped and set(stripped) == {"-"}:
-                    if force_rows:
-                        force_state = "complete"
-                elif len(stripped.split()) == 6:
-                    try:
-                        force_rows.append([_native_float(value) for value in stripped.split()])
-                    except ValueError:
-                        force_state = "invalid"
-                elif stripped:
+    for line, start, _ in _log_lines(path, cursor, growing):
+        if match := _VASP_ITER.search(line):
+            current, substep = int(match[1]), int(match[2])
+            if step is not None and (current != step or substep < electronic_step):
+                if cursor is not None:
+                    cursor["offset"] = start
+                yield step, record()
+                energy, converged = None, False
+                force_rows, force_state = [], "absent"
+                stress_kbar = None
+            step, electronic_step = current, substep
+        elif step is not None and "TOTAL-FORCE (eV/Angst)" in line:
+            force_rows, force_state = [], "reading"
+        elif force_state == "reading":
+            stripped = line.strip()
+            if stripped and set(stripped) == {"-"}:
+                if force_rows:
+                    force_state = "complete"
+            elif len(stripped.split()) == 6:
+                try:
+                    force_rows.append([_native_float(value) for value in stripped.split()])
+                except ValueError:
                     force_state = "invalid"
-            elif step is not None and "aborting loop because EDIFF is reached" in line:
-                converged = True
-            elif step is not None and (match := _VASP_TOTEN.match(line)):
-                energy = _native_float(match[1])
-            elif step is not None and (match := _VASP_STRESS_KBAR.match(line)):
-                xx, yy, zz, xy, yz, xz = map(_native_float, match.groups())
-                stress_kbar = [xx, yy, zz, yz, xz, xy]
-    if step is not None:
+            elif stripped:
+                force_state = "invalid"
+        elif step is not None and "aborting loop because EDIFF is reached" in line:
+            converged = True
+        elif step is not None and (match := _VASP_TOTEN.match(line)):
+            energy = _native_float(match[1])
+        elif step is not None and (match := _VASP_STRESS_KBAR.match(line)):
+            xx, yy, zz, xy, yz, xz = map(_native_float, match.groups())
+            stress_kbar = [xx, yy, zz, yz, xz, xy]
+    if step is not None and not growing:
         yield step, record()

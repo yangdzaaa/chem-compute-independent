@@ -2319,6 +2319,89 @@ def test_aimd_compound_event_and_background_keep_periodic_source_identity(tmp_pa
     asyncio.run(run())
 
 
+def test_xml_and_outcar_resume_across_replaced_partial_records(tmp_path):
+    from packages.chem_compute_core.tests._mcp_test_helpers import skill_example
+
+    project = tmp_path.resolve()
+    fixture = _vasp(project)
+    template = (project / fixture["path"]).read_text().replace("-1</i>", "0</i>", 1)
+    header, child = template.split("<calculation>", 1)
+    record = "<calculation>" + child.split("</calculation>", 1)[0] + "</calculation >"
+    xml, log = project / "vasprun.xml", project / "OUTCAR"
+    xml.write_text(header + record * 2 + "<calculation><str")
+
+    def ionic(step):
+        return (
+            f"Iteration {step}(1)\naborting loop because EDIFF is reached\nfree energy TOTEN = -2\n"
+        )
+
+    # Step two is complete in the log and its following iteration begins.
+    log.write_text(ionic(1) + ionic(2) + "Iteration 3(1)\nfree energy TOT")
+    example = skill_example("chem-md-real-compute-runbook", TOOL, case="xml-log-watermark")
+    example["project_root"] = str(project)
+    spec = example["request"]["segments"][0]
+
+    async def run():
+        async with _router(project) as left, _router(project) as right:
+            servers = await left.call_tool("chem_compute_list_servers", {"compact": True})
+            assert "md-analysis" in servers.structuredContent["servers"]
+            full = await left.call_tool(
+                "chem_compute_list_tools", dict(server="md-analysis", tool=TOOL, detail="full")
+            )
+            assert (
+                "log_path"
+                in full.structuredContent["tools"][0]["inputSchema"]["$defs"]["Segment"][
+                    "properties"
+                ]
+            )
+
+            async def submit(client):
+                return (
+                    await client.call_tool(
+                        "chem_compute_call_tool",
+                        dict(server="md-analysis", tool=TOOL, arguments=example),
+                    )
+                ).structuredContent
+
+            first = await submit(left)
+            assert first["status"] == "partial"
+            assert first["result"]["frame_count"] == 2
+            assert first["result"]["pending_tail"]["native_step"] == 3
+            xml.write_text(header + record * 4 + "</modeling>")
+            second = await submit(right)
+            assert second["status"] == "partial" and second["result"]["frame_count"] == 2
+            assert second["result"]["pending_tail"]["path"] == str(log)
+            log.write_text("".join(ionic(i) for i in range(1, 5)))
+            spec["allow_partial_tail"] = False
+            responses = [_ok(reply) for reply in await asyncio.gather(submit(left), submit(right))]
+            assert sorted(item["normalized_source_frames_read"] for item in responses) == [0, 2]
+            assert all(item["frame_count"] == 4 for item in responses)
+            assert (
+                _ok(
+                    await _call(
+                        right,
+                        project,
+                        "ingest",
+                        store_path="reference.db",
+                        execute=True,
+                        segments=[spec],
+                    )
+                )["frame_count"]
+                == 4
+            )
+            for step in (2, 3, 4):
+                resumed = _ok(
+                    await _call(left, project, "frame", store_path="xml-tail.db", step=step)
+                )
+                complete = _ok(
+                    await _call(right, project, "frame", store_path="reference.db", step=step)
+                )
+                assert resumed == dict(complete, store_path=resumed["store_path"])
+                assert resumed["scf"] == "converged"
+
+    asyncio.run(run())
+
+
 def test_aimd_open_cp2k_tail_repair_and_concurrent_seal(tmp_path):
     project = tmp_path.resolve()
     source = project / "cp2k-pos.xyz"

@@ -229,7 +229,23 @@ VASP `force_path` accepts a step-indexed force XYZ with `i=`, `time=` in fs, ord
 }
 ```
 
-For different output cadences, put only intentionally sparse streams in `sparse_companions`. Their absent rows remain unknown. A truncated mandatory stream pauses an open segment at `complete_frame_watermark`, which records the pending native step and the file to recover. Inspect per-stream parsed and matched counts under the segment's `companions.stream_watermarks`. Repeat the request when the matching file advances, then seal with the expected final step. `source_bytes_hashed` counts artifact bytes hashed for that ingest. The local writer can reuse digests for files with unchanged filesystem fingerprints. Analysis reads still check SHA-256. Append-only CP2K XYZ and VASP XDATCAR with seekable companions resume after verifying each changed file's committed byte prefix. A sparse row arriving at or before the committed step triggers a replay to backfill evidence while checking the committed frames. XML and log-backed segments also replay.
+For different output cadences, put only intentionally sparse streams in `sparse_companions`. Their absent rows remain unknown. A truncated mandatory stream pauses an open segment at `complete_frame_watermark`, which records the pending native step and the file to recover. Inspect per-stream parsed and matched counts under the segment's `companions.stream_watermarks`. Repeat the request when the matching file advances, then seal with the expected final step. `source_bytes_hashed` counts artifact bytes hashed for that ingest. The local writer can reuse digests for files with unchanged filesystem fingerprints. Analysis reads still check SHA-256. Seekable inputs resume after verification of the committed byte prefix. A sparse row arriving at or before the committed step triggers a replay to backfill evidence while checking the committed frames.
+
+VASP XML checkpoints follow fully closed top-level calculation elements. CP2K log checkpoints follow the step-keyed MD energy footer. A growing OUTCAR confirms an ionic record when the next ionic iteration begins. The last record can be read when sealing. With `pause_on_companion_conflict=true`, a supplied native log must cover each saved frame. Match the physical time and energy where those fields are available. A log match by itself provides no convergence conclusion. If optional log evidence arrives for committed frames, ingest replays and checks the earlier evidence. The reported byte count includes the prefix hashes, even when only one frame is decoded. The parser uses the calculation records also consumed by ASE 3.29.0. Format and print-cadence references include the [VASP output-file index](https://vasp.at/wiki/Category:Output_files) and [CP2K MOTION/PRINT](https://manual.cp2k.org/trunk/CP2K_INPUT/MOTION/PRINT.html).
+
+```json mcp=md_analysis_aimd case=xml-log-watermark
+{
+  "project_root": "/absolute/project", "execute": true,
+  "request": {
+    "operation": "ingest", "store_path": "xml-tail.db",
+    "segments": [{
+      "format": "vasprun_xml", "path": "vasprun.xml", "log_path": "OUTCAR",
+      "first_native_step": 1, "expected_last_step": 4, "trajectory_id": "xml-example",
+      "allow_partial_tail": true, "pause_on_companion_conflict": true
+    }]
+  }
+}
+```
 
 ```json mcp=md_analysis_aimd case=asynchronous-watermark
 {
