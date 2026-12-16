@@ -1,4 +1,5 @@
 from _mcp_router_helpers import load_mcp_module
+from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
 
 
 def test_cross_stage_retry_and_reuse():
@@ -53,6 +54,47 @@ def test_cross_stage_retry_and_reuse():
     assert out["retries"] == 1 and out["reused"] == ["rates"]
     options["reuse"][0]["verified"] = False
     assert chain()["incomplete"] == ["rates"]
+
+
+def test_orchestration_skill_examples_source_stdio(tmp_path, monkeypatch):
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    process = start_mcp_server("compute")
+    try:
+        initialize_mcp(process)
+        assert call_mcp_tool(process, "chem_compute_list_servers", {}, 1)["status"] == "ok"
+        lifecycle = "chem_compute_campaign_plan_followups"
+        costs = "chem_compute_campaign_evidence_matrix"
+        skill = "chem-real-compute-orchestration"
+        arguments = call_mcp_tool(
+            process,
+            "chem_compute_list_tools",
+            dict(
+                server="chem-compute",
+                tools=[lifecycle, costs],
+                detail="full",
+            ),
+            2,
+        )
+        assert {row["name"] for row in arguments["tools"]} == {lifecycle, costs}
+        assert all(row["inputSchema"] for row in arguments["tools"])
+        result = call_mcp_tool(process, lifecycle, skill_example(skill, lifecycle), 3)
+        assert result["status"] == "ok" and result["can_promote_to_success"] is False
+        (observed,) = result["required_followups"]
+        assert observed["energy_sigma0_ev"] == -1.0
+        assert observed["scientific_qualification_passed"] is False
+        cost_request = skill_example(skill, costs)
+        result = call_mcp_tool(process, costs, cost_request, 4)
+        (workflow,) = result["efficiency"]["workflows"]
+        assert workflow["dft_core_hours_bounds"] == [1, 3]
+        assert workflow["upper_bound_sources"] == {"dft_core_hours": "synthetic-allocation-ceiling"}
+        assert workflow["elapsed_s_bounds"] == [4, None]
+        assert workflow["total_fee"] is None
+        cap = cost_request["efficiency"]["workflows"][0]["upper_bounds"]["dft_core_hours"]
+        cap["value"] = 0.5
+        assert call_mcp_tool(process, costs, cost_request, 5)["status"] == "BLOCK"
+    finally:
+        process.terminate()
+        process.communicate(timeout=10)
 
 
 def test_timeout_cost_survives_retry_and_stays_open_without_accounting():

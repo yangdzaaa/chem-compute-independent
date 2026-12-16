@@ -278,6 +278,124 @@ def test_elapsed_joint_profile_matches_left_held_integral(tmp_path, monkeypatch)
         process.communicate(timeout=10)
 
 
+def test_grouped_irregular_replicas_propagate_correlated_outputs(tmp_path, monkeypatch):
+    from test_md_profile_handoff import coupled
+
+    mdtraj = pytest.importorskip("mdtraj")
+    dim = (
+        ([0, 1, 3, 4, 6, 8], [0, 1, 1, 0, 1, 1], [1, 1, 1, 1, 1, 1]),
+        ([0, 2, 4, 6, 7, 9], [1, 0, 1, 1, 0, 1], [1, 1, 0, 1, 1, 1]),
+        ([0, 1, 2, 4, 5, 7], [1, 1, 0, 0, 1, 0], [0, 1, 1, 0, 1, 1]),
+        ([0, 2, 3, 5, 6, 7], [0, 1, 0, 1, 1, 0], [1, 0, 1, 1, 0, 1]),
+    )
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    process = start_mcp_server("compute")
+    try:
+        initialize_mcp(process)
+        assert call_mcp_tool(process, "chem_compute_list_servers", {}, 1)["status"] == "ok"
+        call = "chem_compute_campaign_plan_followups"
+        assert call_mcp_tool(
+            process,
+            "chem_compute_list_tools",
+            dict(
+                server="chem-compute",
+                tool=call,
+                detail="full",
+            ),
+            2,
+        )["tools"][0]["inputSchema"]
+        profile = _md_receipt(process, tmp_path, irregular=True)
+        specs = []
+        for seed, (times, carbon, nitrogen) in enumerate(dim, 1):
+            file = tmp_path / f"run-{seed}.xtc"
+            coordinates = np.zeros((len(times), 3, 3), np.float32)
+            coordinates[:, 1, 2] = np.where(carbon, 0.1, 0.4)
+            coordinates[:, 2, 2] = np.where(nitrogen, 0.1, 0.4)
+            with mdtraj.open(str(file), "w") as stream:
+                stream.write(
+                    coordinates,
+                    time=np.asarray(times, np.float32),
+                    step=np.arange(6, dtype=np.int32),
+                    box=np.repeat((5 * np.eye(3, dtype=np.float32))[None], 6, axis=0),
+                )
+            specs.append(dict(seed=seed, paths=[str(file)]))
+        named = dict(server="md-analysis", tool="md_analysis_interface")
+        result = call_mcp_tool(
+            process,
+            "chem_compute_call_tool",
+            dict(
+                named,
+                arguments=dict(
+                    **specs[0],
+                    replicas=specs[1:],
+                    topology=profile["topology"],
+                    discard_ps=0,
+                    stride=1,
+                    block_frames=2,
+                    extract=list(range(6)),
+                    surface=[0],
+                    carbon=[1],
+                    nitrogen=[2],
+                    edges_nm=[0.0, 0.25, 0.5],
+                    joint_blocks=True,
+                    sampling_tick_ps=1.0,
+                    max_interval_ps=2.0,
+                ),
+            ),
+            5,
+        )
+        assert result["status"] == "ok", result
+        profile.update(
+            result=result["result"],
+            paths=specs[0]["paths"],
+            replica_paths=[spec["paths"] for spec in specs],
+        )
+        network = coupled(profile)
+        cfg = network["local_activity"]
+        cfg.pop("independent_blocks_ref")
+        cfg.update(
+            weighting="elapsed_time",
+            replica_groups=[[1, 2], [3], [4]],
+            independent_groups_ref="independent synthetic groups",
+        )
+        task_request = dict(task=task("groups", network))
+        reply = call_mcp_tool(process, call, task_request, 6)
+        assert reply["status"] == "ok", reply
+        prediction = reply["required_followups"][0]
+        pairs = np.asarray([[5 / 8, 1], [5 / 9, 7 / 9], [4 / 7, 5 / 7], [3 / 7, 5 / 7]])
+        grouped = np.vstack((pairs[:2].mean(0), pairs[2:]))
+        group_mean = grouped.mean(0)
+        expected_joint = ((5 / 8 + 3 / 9) / 2 + 3 / 7 + 1 / 7) / 3
+        assert prediction["joint_exposure_observation"]["occupied_fraction"] == pytest.approx(
+            expected_joint
+        )
+        assert prediction["selectivity"]["COout"] == pytest.approx(
+            group_mean[0] / group_mean.sum(), rel=1e-8
+        )
+        error = prediction["uncertainty"]
+        assert error["status"] == "paired_delete_one_group"
+        removed = grouped.sum(0) - grouped
+        leave_one = removed[:, 0] / removed.sum(1)
+        variance = 2 * leave_one.var()
+        assert error["selectivity_covariance"] == pytest.approx(
+            np.array([[variance, -variance], [-variance, variance]])
+        )
+        assert error["production_covariance_per_site_s_squared"][0][0] == pytest.approx(
+            error["production_sem"]["COout"] ** 2
+        )
+        cfg.pop("independent_groups_ref")
+        no_evidence = call_mcp_tool(process, call, task_request, 7)["required_followups"][0]
+        assert no_evidence["uncertainty"]["status"] == "insufficient_evidence"
+        assert "selectivity_covariance" not in no_evidence["uncertainty"]
+        cfg["replica_groups"] = [[1, 2], [2], [4]]
+        assert call_mcp_tool(process, call, task_request, 8)["caveats"] == [
+            "replica_groups_must_partition_seeds"
+        ]
+    finally:
+        process.terminate()
+        process.communicate(timeout=10)
+
+
 def test_energy_parents_withhold_conflicting_evidence(multi, tmp_path, monkeypatch):
     from _mcp_router_helpers import load_mcp_module
     from test_campaign_molecular_kinetics import model

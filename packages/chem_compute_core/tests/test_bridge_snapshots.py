@@ -140,6 +140,30 @@ def test_dependencies(batch):
     assert batch(items=[mid, dict(item("a"), depends_on=["b"])])["status"] == "BLOCK"
 
 
+def test_retry_only_selected_failure_and_dependencies(batch):
+    first = dict(item("a"), gate_status="PENDING")
+    unrelated = dict(item("unrelated"), gate_status="PENDING")
+    child = dict(item("b"), depends_on=["a"])
+    start = batch(items=[child, unrelated, first, item("unaffected")])
+    assert start["failed"] == 3
+    repaired = batch(
+        since_token=start["snapshot_token"],
+        changes=[item("a")],
+        retry_ids=["a"],
+        detail_ids=["b", "unrelated"],
+    )
+    assert repaired["status"] == "partial"
+    assert repaired["failed"] == 1 and repaired["solver_invocations"] == 2
+    assert repaired["reused"] == 2
+    assert repaired["details"]["unrelated"]["status"] == "BLOCK"
+    assert repaired["details"]["b"]["status"] == "ok"
+    assert {row["task_id"] for row in repaired["rows"]} == {"a", "b"}
+    assert (
+        batch(since_token=repaired["snapshot_token"], changes=[], retry_ids=["b"])["status"]
+        == "BLOCK"
+    )
+
+
 def test_checkpoint_survives_multiple_failed_retries(tmp_path, monkeypatch):
     from chem_compute_campaign.handoff_batch import replay
 
