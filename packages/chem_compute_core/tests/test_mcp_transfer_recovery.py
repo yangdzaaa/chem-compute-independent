@@ -4,6 +4,8 @@ import errno
 import hashlib
 import json
 import os
+import shlex
+import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -153,7 +155,7 @@ def transfer_stdio_fixture(tmp_path):
         "assert source.is_relative_to(home / 'remote') and destination.is_relative_to(home / 'local')\n"
         "size = destination.stat().st_size if destination.exists() else 0\n"
         "data = source.read_bytes()[size:]\n"
-        "if not size:\n"
+        "if not size and (not (home / 'plan').exists() or destination.name == 'OSZICAR'):\n"
         "    destination.write_bytes(data[:7]); sys.exit(0)\n"
         "if (home / 'hold').exists() and destination.name == 'OUTCAR':\n"
         "    (home / 'ready').touch()\n"
@@ -250,3 +252,266 @@ def test_skill_transfer_stdio_recovers_across_processes(tmp_path, transfer_stdio
         for process in (first, second):
             process.kill()
             process.wait()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="local Bash and executable fixture")
+def test_multifile_skill_transfer_isolates_and_resumes_middle_member(
+    tmp_path, transfer_stdio_fixture
+):
+    remote, local, _, env = transfer_stdio_fixture
+    (tmp_path / "plan").touch()
+    (remote / "OSZICAR").write_bytes(b"  1 F= -.12345E+02 E0= -.12340E+02 d E =-.10000E-03\n")
+    (remote / "vasprun.xml").write_bytes(b"<modeling>example</modeling>")
+    (tmp_path / "outside").mkdir()
+    (tmp_path / "outside" / "private.txt").write_text("outside fixture scope")
+    (remote / "alias").symlink_to(tmp_path / "outside", target_is_directory=True)
+    request = skill_example(
+        "chem-real-compute-orchestration", "remote_transfer_get", case="resumable_file_plan"
+    )
+    request["arguments"].update(
+        remote_root=str(remote), remote_path=str(remote), allowed_local_root=str(local)
+    )
+    first = start_mcp_server("compute", env_overrides=env)
+    second = start_mcp_server("compute", env_overrides=env)
+    hold = tmp_path / "hold"
+    tool = "chem_compute_call_tool"
+    try:
+        initialize_mcp(first)
+        initialize_mcp(second)
+        discovery = call_mcp_tool(
+            first,
+            "chem_compute_list_tools",
+            {
+                "server": "remote-transfer",
+                "tool": "remote_transfer_get",
+                "detail": "full",
+            },
+            1,
+        )
+        assert discovery["tools"][0]["inputSchema"]["properties"]["files"]["maxItems"] == 2000
+        denied = {
+            **request,
+            "arguments": {**request["arguments"], "remote_path": str(tmp_path / "outside")},
+        }
+        assert (
+            call_mcp_tool(first, tool, denied, 2)["result"]["failure_class"] == "remote_path_policy"
+        )
+        alias = {**request, "arguments": {**request["arguments"], "files": ["alias/private.txt"]}}
+        rejected = call_mcp_tool(first, tool, alias, 3)["result"]
+        assert rejected["failures"][0]["failure_class"] == "remote_read_policy"
+        assert not rejected["artifacts"]
+        hold.touch()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            collecting = pool.submit(call_mcp_tool, first, tool, request, 4)
+            try:
+                for _ in range(500):
+                    if (tmp_path / "ready").exists():
+                        break
+                    time.sleep(0.01)
+                assert (tmp_path / "ready").exists()
+                assert call_mcp_tool(second, tool, request, 1)["result"]["status"] == "in_progress"
+            finally:
+                hold.unlink(missing_ok=True)
+            partial = collecting.result(timeout=10)["result"]
+        assert partial["status"] == "partial"
+        assert [entry["name"] for entry in partial["artifacts"]] == ["OUTCAR", "vasprun.xml"]
+        assert [entry["logical_name"] for entry in partial["parser_inputs"]] == [
+            "OUTCAR",
+            "vasprun.xml",
+        ]
+        assert partial["failures"][0]["bytes_present"] == 7
+        assert not (local / "run-results" / "OSZICAR").exists()
+        complete = call_mcp_tool(second, tool, request, 2)["result"]
+        assert complete["status"] == "completed"
+        assert complete["transfer_summary"]["reused_files"] == 2
+        assert complete["transfer_summary"]["transport_attempts"] == 1
+        assert (
+            complete["transfer_summary"]["bytes_received"]
+            == (remote / "OSZICAR").stat().st_size - 7
+        )
+        for item, parser_input in zip(
+            complete["artifacts"], complete["parser_inputs"], strict=True
+        ):
+            assert (
+                item["sha256"]
+                == item["remote_sha256"]
+                == hashlib.sha256(Path(item["path"]).read_bytes()).hexdigest()
+            )
+            assert parser_input == {
+                "logical_name": item["name"],
+                "path": item["path"],
+                "sha256": item["sha256"],
+                "byte_size": item["size"],
+                "status": "verified",
+            }
+        parser_input = complete["parser_inputs"][1]
+        parsed = call_mcp_tool(
+            second,
+            tool,
+            {
+                "server": "vasp",
+                "tool": "vasp_parse_oszicar",
+                "arguments": {"path": parser_input["path"], "backend": "local"},
+            },
+            3,
+        )["result"]
+        assert parsed["ionic_step_count"] == 1
+        assert parsed["last_free_energy"] == pytest.approx(-12.345)
+        assert (
+            call_mcp_tool(first, tool, request, 5)["result"]["transfer_summary"][
+                "transport_attempts"
+            ]
+            == 0
+        )
+    finally:
+        hold.unlink(missing_ok=True)
+        for process in (first, second):
+            process.kill()
+            process.wait()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="local Bash guard")
+def test_transfer_plan_shared_budget_defers_later_files(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    plan = load_mcp_module("mcp_transfer_plan")
+    transfer = load_mcp_module("mcp_transfer")
+    retry = load_mcp_module("mcp_transfer_retry")
+    remote = (tmp_path / "source").resolve()
+    local = (tmp_path / "destination").resolve()
+    remote.mkdir()
+    local.mkdir()
+    names = ["done", "proxy-interrupted", "deferred"]
+    for name in names:
+        (remote / name).write_bytes(b"verified bytes")
+    monkeypatch.setenv("CHEM_REMOTE_PROJECT_ROOTS", json.dumps({"fixture": str(remote)}))
+    clock = [0.0]
+    timing = SimpleNamespace(
+        monotonic=lambda: clock[0], sleep=lambda delay: clock.__setitem__(0, clock[0] + delay)
+    )
+    for module in (plan, transfer, retry):
+        monkeypatch.setattr(module, "time", timing)
+    budgets = []
+
+    def probe(**kwargs):
+        budgets.append(kwargs["timeout_seconds"])
+        process = subprocess.run(
+            shlex.split(kwargs["remote_command"]), check=False, capture_output=True, text=True
+        )
+        clock[0] += 0.04
+        return {
+            "status": "completed" if not process.returncode else "failed",
+            "stdout": process.stdout,
+            "stderr": process.stderr,
+        }
+
+    attempts = []
+
+    def download(**kwargs):
+        budgets.append(kwargs["timeout_seconds"])
+        staged = Path(kwargs["expected_outputs"][0])
+        attempts.append(staged.name)
+        if staged.name == "done":
+            staged.write_bytes((remote / "done").read_bytes())
+            return {"status": "completed"}
+        if attempts.count(staged.name) == 1:
+            staged.write_bytes(b"verified")
+            raise ConnectionResetError
+        clock[0] += kwargs["timeout_seconds"]
+        raise TimeoutError
+
+    args = {
+        "target": "fixture",
+        "remote_root": str(remote),
+        "remote_path": str(remote),
+        "allowed_local_root": str(local),
+        "local_path": ".",
+        "files": names,
+        "timeout_seconds": 1,
+    }
+    result = plan.collect_transfer_plan(args, process_executor=download, remote_executor=probe)
+    assert result["status"] == "partial"
+    assert [row["logical_name"] for row in result["parser_inputs"]] == ["done"]
+    assert result["failures"][0]["failure_class"] == "timeout"
+    assert result["failures"][0]["retryable"]
+    assert result["deferred"] == ["deferred"]
+    assert attempts == ["done", "proxy-interrupted", "proxy-interrupted"]
+    assert result["transfer_summary"]["elapsed_seconds"] == pytest.approx(1)
+    assert budgets == sorted(budgets, reverse=True)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="local Bash guard")
+def test_transfer_plan_append_replacement_and_single_segment_corruption(tmp_path, monkeypatch):
+    plan = load_mcp_module("mcp_transfer_plan")
+    remote, local = [tmp_path.resolve() / name for name in ("src", "dst")]
+    remote.mkdir()
+    local.mkdir()
+    monkeypatch.setenv("CHEM_REMOTE_PROJECT_ROOTS", json.dumps({"fixture": str(remote)}))
+    original = b"a" * (3 * 1024 * 1024)
+    names = ["growing", "corrupt", "replaced"]
+    for name in names:
+        (remote / name).write_bytes(original)
+
+    def probe(**kwargs):
+        command = subprocess.run(
+            shlex.split(kwargs["remote_command"]),
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=kwargs["timeout_seconds"],
+        )
+        return {
+            "status": "failed" if command.returncode else "completed",
+            "stdout": command.stdout,
+            "stderr": command.stderr,
+        }
+
+    enabled = True
+    downloads = []
+
+    def fetch(**kwargs):
+        destination = Path(kwargs["expected_outputs"][0])
+        source = remote / destination.name
+        downloads.append(destination.name)
+        payload = source.read_bytes()
+        if enabled:
+            if source.name == "growing":
+                payload += b"append"
+                source.write_bytes(payload)
+            elif source.name == "corrupt":
+                payload = payload[:1048576] + b"b" * 1048576 + payload[2097152:]
+            else:
+                replacement = source.with_suffix(".new")
+                payload = b"b" + payload[1:]
+                replacement.write_bytes(payload)
+                replacement.replace(source)
+        destination.write_bytes(payload)
+        return {"status": "completed"}
+
+    args = {
+        "target": "fixture",
+        "remote_root": str(remote),
+        "remote_path": str(remote),
+        "allowed_local_root": str(local),
+        "local_path": ".",
+        "files": names,
+    }
+    partial = plan.collect_transfer_plan(args, process_executor=fetch, remote_executor=probe)
+    assert partial["status"] == "partial"
+    [artifact] = partial["artifacts"]
+    assert artifact["source_change"] == "appended_during_transfer"
+    assert artifact["snapshot_current"] is False
+    assert Path(artifact["path"]).read_bytes() == original
+    assert {row["name"]: row["failure_class"] for row in partial["failures"]} == {
+        "corrupt": "checksum_mismatch",
+        "replaced": "source_changed",
+    }
+    assert not any((local / name).exists() for name in names[1:])
+    enabled = False
+    recovered = plan.collect_transfer_plan(
+        {**args, "files": names[1:]}, process_executor=fetch, remote_executor=probe
+    )
+    assert recovered["status"] == "completed"
+    assert downloads == [*names, *names[1:]]
+    assert recovered["transfer_summary"]["local_hash_reads"] == 2
+    assert (local / "growing").read_bytes() == original

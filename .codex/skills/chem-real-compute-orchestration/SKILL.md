@@ -424,6 +424,28 @@ For resumable downloads, discover `remote_transfer_get` on `remote-transfer` and
 
 Replace the example target and roots with those of the authorized collection. Inspect `bytes_present`, `expected_bytes`, `resume_offset`, and `next_action` on partial responses. Use `resolve_result` for probe failures. Permission or source-policy failures need their cause resolved before repeating the read. If the source grew, `snapshot_current: false` and `observed_source_size` describe the newer source. The resulting artifact covers the verified prefix only. Before parsing, check that the transfer completed and that the receipt's artifact SHA-256 matches `local_sha256` and `source_sha256`. Resolve uncertain writes before retrying them.
 
+For an explicit multi-file collection, pass `files` with up to 2,000 unique relative names. The source and destination are directories. Each file uses the snapshot verification and resume procedure under one common timeout. Use a destination filesystem that supports atomic publication without replacement.
+
+```json mcp=remote_transfer_get case=resumable_file_plan
+{
+  "server": "remote-transfer",
+  "tool": "remote_transfer_get",
+  "arguments": {
+    "target": "fixture",
+    "remote_root": "/authorized/project",
+    "remote_path": "/authorized/project",
+    "allowed_local_root": "/local/collection",
+    "local_path": "run-results",
+    "files": ["OUTCAR", "OSZICAR", "vasprun.xml"],
+    "method": "sftp",
+    "create_parents": true,
+    "timeout_seconds": 30
+  }
+}
+```
+
+For a partial plan, `artifacts` contains the verified paths, sizes in bytes and SHA-256 hashes. `parser_inputs` gives parser-ready logical names, paths, byte sizes and digests for those same files. Inspect `failures` for affected files and `deferred` for files awaiting an attempt. Repeat the same plan to reuse complete files and continue partial files. Pass a verified path and digest to the parser and check that all inputs it needs appear in `parser_inputs`. If the source changed, use a fresh destination for the new revision. Each artifact is a separately verified snapshot. For a consistent set of final outputs, collect after the producer has finished. The receipt establishes file integrity.
+
 For multiple SSH targets, resolve project roots with `CHEM_REMOTE_PROJECT_ROOTS` (a JSON object keyed by SSH alias or normalized destination); unmatched targets use the legacy `CHEM_REMOTE_PROJECT_ROOT`. A per-call `remote_root` overrides only that call, and the remote profile/layout/path-plan, VASP progress, monitor snapshot, and `remote_tail_file` routes enforce the chosen root. A `remote_slurm_queue` call with `user` runs `squeue -u <user>` remotely, avoiding transfer of unrelated account queues. `remote_vasp_monitor_snapshot` can request parser files and, independently, stable bounded `POSCAR`/`CONTCAR` reads for multiple workdirs; structure reads follow command-size-bounded batches, while parser reads remain one workdir per batch. Missing or rejected files are reported against their own paths, preserving other readable workdirs and shared scheduler observations.
 
 For active Slurm step usage, call `remote_scheduler` with `scheduler_command="sstat"` and one job or step ID. The response reports each step's AllocCPUS, MaxRSS, AveRSS and AveCPU with raw values, units, observation time, and an explicit `available`, `partial`, or `no_statistics` status. Missing metrics remain missing; these step measurements are not node capacity or requested memory.

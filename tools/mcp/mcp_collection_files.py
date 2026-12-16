@@ -174,7 +174,7 @@ def _project_collection_transfer_summary(artifacts):
     }
 
 
-def _project_facade_readback_file_facts(path: Path) -> tuple[int, str]:
+def _project_facade_readback_file_facts(path: Path, *, remaining=None, with_identity=False):
     """Hash one regular file and refuse replacement or mutation during readback."""
 
     before = path.lstat()
@@ -184,6 +184,8 @@ def _project_facade_readback_file_facts(path: Path) -> tuple[int, str]:
     with path.open("rb") as handle:
         opened_before = os.fstat(handle.fileno())
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            if remaining is not None:
+                remaining()
             digest.update(chunk)
         opened_after = os.fstat(handle.fileno())
     after = path.lstat()
@@ -205,4 +207,5 @@ def _project_facade_readback_file_facts(path: Path) -> tuple[int, str]:
         or any(getattr(opened_after, key) != getattr(after, key) for key in identities)
     ):
         raise ValueError("collection file changed during readback")
-    return opened_after.st_size, digest.hexdigest()
+    facts = opened_after.st_size, digest.hexdigest()
+    return (*facts, opened_after) if with_identity else facts

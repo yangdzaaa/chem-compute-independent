@@ -14,6 +14,7 @@ from mcp_artifact_collection import (
 from mcp_gaussian_staging import remote_stage_gaussian_bundle as remote_stage_gaussian_bundle
 from mcp_remote_catalog import remote_transfer_tools as catalog_remote_transfer_tools
 from mcp_remote_profile import remote_transfer_profile as remote_transfer_profile
+from mcp_transfer_plan import MAX_FILES
 from mcp_transfer_ports import remote_checksum as remote_checksum
 from mcp_transfer_ports import remote_gaussian_hash_check as remote_gaussian_hash_check
 from mcp_transfer_ports import remote_pack as remote_pack
@@ -53,9 +54,17 @@ def remote_transfer_tools() -> list[ToolSpec]:
         for field, description in {
             "expected_sha256": "Known source SHA-256 for a resumable regular-file download.",
             "incremental": "Probe and verify a regular-file snapshot using SCP or SFTP. Use a fresh local_path for each source revision.",
-            "timeout_seconds": "Total read budget in seconds, including source probes and retry backoff.",
+            "timeout_seconds": "Total read budget in seconds, including source probes, file verification and retry backoff.",
         }.items():
             properties[field] = {**properties[field], "description": description}
+        properties["files"] = {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": MAX_FILES,
+            "uniqueItems": True,
+            "items": {"type": "string", "minLength": 1, "maxLength": 512},
+            "description": "Verified regular files by relative name. remote_path and local_path are directories. Files resume independently under a shared deadline.",
+        }
         specs[index] = replace(spec, input_schema={**schema, "properties": properties})
         break
     return specs

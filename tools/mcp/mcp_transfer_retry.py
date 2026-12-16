@@ -69,7 +69,7 @@ def attempt_read(run, remaining, *, retry_timeouts=False):
                 **result,
                 "status": status,
                 "failure_class": failure,
-                "retryable": can_retry,
+                "retryable": can_retry or failure == "timeout",
                 "attempts": count,
             }
         time.sleep(delay)
