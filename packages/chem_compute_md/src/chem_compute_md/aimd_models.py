@@ -85,10 +85,12 @@ class Segment(BaseModel):
         default=False,
         description="Pause an open segment before a mandatory missing row or time conflict.",
     )
-    sparse_companions: list[Literal["velocity", "pressure", "stress", "force", "thermo"]] = Field(
-        default_factory=list,
-        max_length=5,
-        description="Declared slower streams. A missing row contributes unknown evidence.",
+    sparse_companions: list[Literal["velocity", "pressure", "stress", "force", "thermo", "log"]] = (
+        Field(
+            default_factory=list,
+            max_length=6,
+            description="Declared slower streams. A missing row contributes unknown evidence.",
+        )
     )
     fill_missing_steps: bool = Field(
         default=False,
@@ -226,6 +228,12 @@ class SamplingOptions(SamplingWindow):
     mass_overrides_amu: dict[int, float] = Field(default_factory=dict)
     frozen_atoms: list[int] = Field(default_factory=list, max_length=2048)
     pressure_tensor_statistics: bool = False
+    uncertainty_block_frames: int | None = Field(
+        default=None,
+        ge=2,
+        le=100000,
+        description="Nonoverlapping block length for the selected observable on a uniform time grid.",
+    )
     target_pressure_gpa: float | None = None
     pressure_tolerance_gpa: float | None = Field(default=None, ge=0)
     target_density_g_cm3: float | None = Field(default=None, gt=0)
@@ -371,9 +379,12 @@ class PairEvent(BaseModel):
 class InterfaceEvent(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
-    kind: Literal["coadsorption", "hydrogen_bond", "proton_transfer"]
-    atoms: tuple[int, int, int] | None = Field(
-        default=None, description="Surface/adsorbate/adsorbate or donor/hydrogen/acceptor."
+    kind: Literal["coadsorption", "hydrogen_bond", "proton_transfer", "dissociation"]
+    atoms: tuple[int, ...] | None = Field(
+        default=None,
+        min_length=2,
+        max_length=32,
+        description="Surface/adsorbate/adsorbate, donor/hydrogen/acceptor, or departing atom followed by its original coordination centers.",
     )
     enter_angstrom: float = Field(default=3.0, gt=0)
     leave_angstrom: float = Field(default=3.5, gt=0)
@@ -385,13 +396,18 @@ class InterfaceEvent(BaseModel):
 
     @model_validator(mode="after")
     def check_event(self) -> InterfaceEvent:
-        if self.kind != "proton_transfer" and (
-            self.atoms is None or min(self.atoms) < 0 or len(set(self.atoms)) != 3
-        ):
-            raise ValueError("contact event requires three distinct zero-based atom indices")
         if self.kind == "proton_transfer" and self.atoms is not None:
             raise ValueError(
                 "proton transfer uses interface.oxygen_atoms and interface.hydrogen_atoms"
+            )
+        if self.kind != "proton_transfer" and (
+            self.atoms is None
+            or min(self.atoms) < 0
+            or len(set(self.atoms)) != len(self.atoms)
+            or (self.kind != "dissociation" and len(self.atoms) != 3)
+        ):
+            raise ValueError(
+                "contact event requires distinct zero-based atom indices with matching arity"
             )
         if self.enter_angstrom >= self.leave_angstrom:
             raise ValueError("contact exit distance must exceed entry distance")
@@ -434,6 +450,10 @@ class SelectionOptions(SamplingWindow):
     interface_event: InterfaceEvent | None = None
     interface_event_witnesses: InterfaceEventWitnesses | None = None
     include_event_background: bool = False
+    static_geometry_format: Literal["vasp", "cp2k"] | None = Field(
+        default=None,
+        description="Additionally publish engine-ready static geometry with the selected frames.",
+    )
     event_clip_max_frames: int | None = Field(
         default=None,
         ge=2,

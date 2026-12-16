@@ -151,21 +151,75 @@ To propagate converged bootstrap samples, set `settings.sample_replay` with know
 
 For forward replay use a `bridge_batch` with the fit as a dependency and the child `fit_from_task` binding the exact fit task, condition and validation error limit. Check the returned condition identity, forward and reverse rates, and site balance. Spatial kMC inference additionally requires a supported site mapping, event rules and a sampling assessment.
 
+To replay an evaluated experiment design, bind its `design_id` and set `condition_id` to its original fixed-network training template. The bridge rebuilds the evaluated candidate and checks its coordinates against the fit receipt. This is a prospective prediction under the design assumptions, with template free energies held fixed. Candidate replay is unavailable for an MD-bound template whose activity and thermal evidence would need rebinding. With `propagate_bootstrap=true`, set `joint_outputs=true` to obtain the parameter, coverage and product-flux covariance in a named order from the same fitted draws. It is conditional on the specified design and excludes new measurement error.
+
+```json mcp=chem_compute_campaign_plan_followups case=fit-design-forward
+{
+  "task": {
+    "task_family": "microkinetics", "gate_status": "PASS", "depends_on": ["fit"],
+    "handoff": {"model": "open"},
+    "fit_from_task": {
+      "task_id": "fit", "condition_id": "low", "design_id": "transient-plan",
+      "max_validation_weighted_rmse": 0.0001, "propagate_bootstrap": true, "joint_outputs": true
+    }
+  }
+}
+```
+
 Use this fragment on a spatial bootstrap reducer to keep different lattice designs separate and retain first-passage observations for tracked rules. Every design needs at least three matched parameter draws from the same fit. Use disjoint replica seeds across draws and designs at a condition. With two to eight designs, `contrast_designs` requires identical draw indices, products, time windows and MKM predictions. It reports per-site flux differences and separates known conditional simulation noise from the observed variation between paired draws. Read the per-draw hit probability, exposure and censoring before comparing designs. First-passage intervals remain conditional on the parameter draw and its production window. No pooled first-passage interval is estimated from mismatched designs or incomplete windows.
 
 ```json mcp=chem_compute_campaign_plan_followups case=spatial-bootstrap-exposure
 {
   "task": {
     "spatial_bootstrap": {
-      "group_by_design": true, "contrast_designs": true, "first_passage_rules": ["C_hop"]
+      "group_by_design": true, "contrast_designs": true, "first_passage_rules": ["C_hop"],
+      "competition_channels": ["forward_hop", "reverse_hop"],
+      "joint_simulation_covariance": true
     }
   }
 }
 ```
 
+For `competition_channels`, enable the same `options.diagnostics.competition` definition on every spatial item in the comparison. Each draw retains risk set, censoring, directional event counts and cumulative incidences. Forward and reverse paths remain explicit. A diagnostic definition or window mismatch blocks the joint report even when the flux estimates share units.
+
+With `joint_simulation_covariance=true`, use `options.detail="replicas"` for each kMC draw. The reducer estimates the covariance of the mean product flux across independent seeds within each draw. It reports the remaining parameter covariance only when subtracting the mean simulation covariance leaves a positive-semidefinite matrix within numerical tolerance. Missing paired replica fluxes or insufficient separation from simulation noise withholds the parameter covariance.
+
 For an MD interface handoff, preserve the source selection and time grid. Check `temporal_weighting` when using `occupied_fraction`. If `elapsed_blocks_share_samples` is reported, retain the point estimate and withhold independent error bars. Do not convert exposure to activity without an explicit physical model.
 
 To compare unequal-duration replicas over common support, add this fragment to a complete MD-backed open network. Choose a common window in the reported native ps coordinate and justify the maximum interval over which a snapshot may be carried forward. Every replica needs verified elapsed coordinates and valid input digests. A gap above the bound or a replica that does not cover both endpoints blocks the calculation. Check the window-specific residence and charge in `joint_exposure_observation.replicas`. Full-source block inspections retain their original windows. Kinetic uncertainty continues to require independent replicas or declared independent groups.
+
+For delayed or differently indexed observations, optionally supply one clock offset per seed, with evidence for each origin. The native time is the requested common time plus the offset, in ps. The bridge checks each translated window against its own native coverage and reports both windows. A translated endpoint within floating-point roundoff of a sample time uses that sample time. A boundary entry counts as observed when the preceding sample supports the transition within the gap bound. Episodes already underway at the window start are left-censored.
+
+To compare distinct classical MD and AIMD sources, evaluate each with the same `local_activity.support_window`, physical network and activity model. Give the open conditions and comparison item the same explicit `system_ref`. The comparison returns activity, net flux and selectivity differences with their original per-source uncertainties. Check `native_trajectory_windows` for the native ranges, seeds and digests. The difference reports shared trajectory digests and withholds the joint covariance. A withdrawn or blocked condition withholds the comparison.
+
+```json mcp=chem_compute_campaign_plan_followups case=compare-md-aimd
+{
+  "task": {
+    "task_id": "compare", "system_ref": "fixture",
+    "task_family": "microkinetics", "gate_status": "PASS",
+    "depends_on": ["md", "aimd"], "handoff": {"model": "open"},
+    "md_condition_comparison": {"reference": "md", "comparison": "aimd"}
+  }
+}
+```
+
+```json mcp=chem_compute_campaign_plan_followups case=md-clock-alignment
+{
+  "task": {
+    "handoff": {
+      "local_activity": {
+        "support_window": {
+          "time_ps": [1, 6],
+          "clock_offsets": [
+            {"seed": 1, "native_minus_common_ps": 0, "evidence": "synthetic origin 1"},
+            {"seed": 2, "native_minus_common_ps": 1, "evidence": "synthetic origin 2"}
+          ]
+        }
+      }
+    }
+  }
+}
+```
 
 Set `local_activity.verify_marker_molecules=true` when each marker must represent one chemically assigned molecule. Supply the upstream molecule partition, complete checked coordinates and signed atom charges for ionic markers. The bridge checks one marker per mapped molecule, elemental composition and mapped charge against the kinetic reservoir. This identifies composition and charge at the supplied topology, with molecular connectivity and isomer assignment still tied to the producer evidence. Correct the upstream molecule or species mapping on a mismatch.
 

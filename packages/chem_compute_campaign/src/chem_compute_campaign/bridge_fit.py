@@ -5,6 +5,7 @@ import math
 import numpy as np
 
 from .kinetics_inference import bind_inference_document
+from .kinetics_inference_design import prepare_candidate
 from .kinetics_inference_forward import prepare
 from .open_kinetics import (
     net_product_selectivity,
@@ -75,11 +76,16 @@ def bind_fit(child, parent_item, fit, *, products=()):
     if not keys <= binding.keys() or binding.keys() - keys - {
         "propagate_bootstrap",
         "bootstrap_index",
+        "design_id",
+        "joint_outputs",
     }:
         raise ValueError("fit_replay_requires_condition_and_validation_limit")
     propagate = binding.get("propagate_bootstrap", False)
     if type(propagate) is not bool:
         raise ValueError("propagate_bootstrap_must_be_boolean")
+    joint = binding.get("joint_outputs", False)
+    if type(joint) is not bool or (joint and not propagate):
+        raise ValueError("joint_outputs_requires_bootstrap_propagation")
     handoff = child["handoff"]
     if handoff.get("model") != "open" or set(handoff) - {"model", "time_s", "sample_times_s"}:
         raise ValueError("fit_replay_uses_bound_condition_with_only_time_overrides")
@@ -105,7 +111,38 @@ def bind_fit(child, parent_item, fit, *, products=()):
     spec, problem_hash = bind_inference_document(parent_item["handoff"]["document"])
     if problem_hash != fit["problem_sha256"]:
         raise ValueError("fit_replay_problem_digest_mismatch")
-    prepared = prepare(spec)[binding["condition_id"]]
+    prepared = prepare(spec)
+    design_evidence = None
+    design_id = binding.get("design_id")
+    if "design_id" in binding:
+        design = spec.settings.experiment_design
+        rows = (fit.get("experiment_design") or {}).get("candidates", [])
+        candidates = [row for row in design.candidates if row.id == design_id] if design else []
+        evaluated = [row for row in rows if row["id"] == design_id and row["status"] == "evaluated"]
+        if (
+            len(candidates) != 1
+            or len(evaluated) != 1
+            or candidates[0].training_template != binding["condition_id"]
+            or binding["condition_id"] in parent_item.get("condition_network_from", {})
+        ):
+            raise ValueError("fit_replay_design_requires_evaluated_fixed_network_training_template")
+        prepared, coordinates = prepare_candidate(
+            candidates[0],
+            design,
+            spec,
+            {key: value.specification for key, value in prepared.items()},
+        )
+        if evaluated[0].get("coordinates") != coordinates:
+            raise ValueError("fit_replay_design_coordinates_mismatch")
+        design_evidence = dict(
+            id=design_id,
+            training_template=binding["condition_id"],
+            conditions=coordinates,
+            interpretation="prospective_template_energies_held_fixed",
+            validation_at_design=False,
+        )
+    else:
+        prepared = prepared[binding["condition_id"]]
     values = fit["parameter_values_ev"]
     uncertainty = fit.get("uncertainty") or {}
     index = binding.get("bootstrap_index")
@@ -133,9 +170,11 @@ def bind_fit(child, parent_item, fit, *, products=()):
     )
     if index is not None:
         evidence["bootstrap_index"] = index
+    if design_evidence is not None:
+        evidence["experiment_design"] = design_evidence
     if propagate:
         evidence["forward_uncertainty"] = _propagate(
-            prepared, spec.parameters, handoff, uncertainty, products
+            prepared, spec.parameters, handoff, uncertainty, products, joint=joint
         )
     return network, evidence
 
@@ -173,14 +212,11 @@ def _fitted_network(prepared, parameters, values, handoff):
     return network
 
 
-def _propagate(prepared, parameters, handoff, uncertainty, products):
+def _propagate(prepared, parameters, handoff, uncertainty, products, *, joint=False):
     if uncertainty.get("status") != "estimated":
         return {"status": "insufficient_fit_samples", "fit_status": uncertainty.get("status")}
-    rows = [
-        row["estimate"]["values_ev"]
-        for row in uncertainty["replicates"]
-        if row["estimate"]["status"] == "converged"
-    ]
+    members = [row for row in uncertainty["replicates"] if row["estimate"]["status"] == "converged"]
+    rows = [row["estimate"]["values_ev"] for row in members]
     if not 10 <= len(rows) <= 256 or uncertainty["usable"] != len(rows):
         raise ValueError("fit_replay_requires_10_to_256_usable_bootstrap_samples")
     tail = (1 - uncertainty["level"]) / 2
@@ -250,6 +286,29 @@ def _propagate(prepared, parameters, handoff, uncertainty, products):
                     selectivity=_selectivity_intervals(windows, products, tail),
                 )
             )
+    if joint:
+        identifiers = [row["index"] for row in members]
+        if len(set(identifiers)) != len(identifiers):
+            raise ValueError("fit_replay_duplicate_bootstrap_indices")
+        product_columns = np.array(
+            [[row["reservoir_production_per_site_s"][key] for key in products] for row in outputs]
+        )
+        coverage_names = list(outputs[0]["coverage"])
+        coverages = [[row["coverage"][key] for key in coverage_names] for row in outputs]
+        name_order = [
+            *(f"parameter_ev:{row.id}" for row in parameters),
+            *(f"coverage_per_site:{name}" for name in coverage_names),
+            *(f"net_production_per_site_s:{name}" for name in products),
+        ]
+        joint_values = np.column_stack((rows, coverages, product_columns))
+        if len(name_order) > 128:
+            raise ValueError("fit_replay_joint_output_limit")
+        result["joint_parameter_output"] = dict(
+            draw_indices=identifiers,
+            fields=name_order,
+            covariance=np.cov(joint_values, rowvar=False, ddof=1).tolist(),
+            scope="empirical_matched_fit_draws_at_one_condition",
+        )
     return result
 
 

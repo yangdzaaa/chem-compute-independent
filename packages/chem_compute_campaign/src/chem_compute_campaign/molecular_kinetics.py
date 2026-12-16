@@ -112,6 +112,12 @@ def bind_thermal(data):
     if receipt["schema_version"] == "molecular.cycles.v1":
         receipt, cycle = _cycle(receipt, binding["case_id"])
     conditions = receipt["conditions"]
+    if "required_environment" in binding and (
+        not isinstance(binding["required_environment"], str)
+        or not binding["required_environment"].strip()
+        or binding["required_environment"] != conditions.get("environment")
+    ):
+        raise ValueError("molecular_environment_missing_or_mismatched")
     name = binding["species"]
     row = request["species"][name]
     targets = [r for r in receipt["conformers"] if r["species"] == name]
@@ -418,12 +424,23 @@ def molecular_transient(data, *, validate_only=False):
     energies = {}
     sources = {}
     seen = set()
-    input_enthalpies = data.get("enthalpy_evidence")
+    producer_enthalpies = report.get("enthalpy_evidence")
+    if producer_enthalpies is not None and report.get("enthalpy_evidence_status") != "complete":
+        raise ValueError("invalid_molecular_producer_enthalpy_status")
+    if (
+        producer_enthalpies is not None
+        and "enthalpy_evidence" in data
+        and data["enthalpy_evidence"] != producer_enthalpies
+    ):
+        raise ValueError("conflicting_molecular_enthalpy_sources")
+    input_enthalpies = data.get("enthalpy_evidence", producer_enthalpies)
     input_thermal = data.get("gibbs_entropy_evidence")
     enthalpies = {}
     entropies = {}
     thermal_sources = {}
-    if "enthalpy_evidence" in data and not isinstance(input_enthalpies, dict):
+    if (input_enthalpies is not None or "enthalpy_evidence" in data) and not isinstance(
+        input_enthalpies, dict
+    ):
         raise ValueError("enthalpy_evidence_by_conformer_source_required")
     if "gibbs_entropy_evidence" in data and (
         not isinstance(input_thermal, dict) or input_enthalpies is None

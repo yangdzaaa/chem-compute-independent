@@ -71,9 +71,10 @@ def read_catalog() -> dict[str, Any]:
 
 
 def select_local_model(
-    arguments: dict[str, Any], *, symbols: Any = None, pbc: Any = None
+    arguments: dict[str, Any], *, symbols: Any = None, pbc: Any = None, catalog=None,
 ) -> dict[str, Any]:
-    catalog = read_catalog()
+    if catalog is None:
+        catalog = read_catalog()
     reference = arguments.get("weight_ref")
     model = arguments.get("model") or arguments.get("model_id")
     model = {"aimnet": "aimnet2", "m3gnet": "matgl"}.get(str(model), model)

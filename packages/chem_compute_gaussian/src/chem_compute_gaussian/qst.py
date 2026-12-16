@@ -5,13 +5,26 @@ import re
 
 from ase.data import atomic_numbers
 
+OPTIMIZATION = re.compile(r"(?<![\w/])opt\b\s*=?\s*(?:\(([^()]*)\)|([\w-]+))?", re.I)
+CHECKPOINT_GEOMETRY = re.compile(
+    r"\bgeom\s*=?\s*(?:\([^()]*\b(?:allcheck|check)\b[^()]*\)|(?:allcheck|check)\b)",
+    re.I,
+)
+
 
 def mapped_sections(kind, reactant, sections, maps, charge, multiplicity, route):
     n = int(kind[-1])
     if len(sections) != n - 1 or not maps or len(maps) != n - 1:
         raise ValueError("qst_requires_product_then_optional_guess_and_explicit_maps")
-    if not re.search(rf"\bopt\s*=?\s*\(?[^)\n]*\b{kind}\b", route, re.I) or re.search(
-        r"\b(?:modredundant|geom\s*=\s*\(?check)\b", route, re.I
+    optimizations = OPTIMIZATION.findall(route)
+    if len(optimizations) != 1:
+        raise ValueError("qst_route_requires_matching_cartesian_optimization")
+    options = re.findall(r"[\w-]+", "".join(optimizations[0]).lower())
+    if (
+        options.count(kind) != 1
+        or ("qst3" if kind == "qst2" else "qst2") in options
+        or {"ts", "restart", "modredundant"}.intersection(options)
+        or CHECKPOINT_GEOMETRY.search(route)
     ):
         raise ValueError("qst_route_requires_matching_cartesian_optimization")
 
@@ -31,6 +44,8 @@ def mapped_sections(kind, reactant, sections, maps, charge, multiplicity, route)
         return elements, lines
 
     z, _ = parse(reactant)
+    if type(charge) is not int or type(multiplicity) is not int:
+        raise ValueError("qst_electronic_state_incompatible")
     electrons = sum(z) - charge
     if not 1 <= multiplicity <= electrons + 1 or (electrons - multiplicity + 1) % 2:
         raise ValueError("qst_electronic_state_incompatible")

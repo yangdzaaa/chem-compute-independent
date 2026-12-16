@@ -179,7 +179,10 @@ def render_gaussian_input(kind: str, arguments: JsonDict) -> RenderedInput:
     sections = [str(section).strip() for section in arguments.get("sections") or []]
     if kind in {"qst2","qst3"}:
         from .qst import mapped_sections
-        blocks=mapped_sections(kind,coordinates,sections,arguments.get("atom_maps"),charge,multiplicity,route)
+        blocks = mapped_sections(
+            kind, coordinates, sections, arguments.get("atom_maps"),
+            arguments.get("charge", 0), arguments.get("multiplicity", 1), route,
+        )
         lines=[*header,route,""]
         for name,block in zip([title,"Product","Transition state guess"],blocks,strict=False):
             lines.extend([name,"",f"{charge} {multiplicity}",block,""])
@@ -500,6 +503,20 @@ class GaussianLogScanner:
             self.electronic.consume(line)
             offset += len(line)
         self._consume_part(text[start:])
+
+    def consume_scoped(self, text: str) -> None:
+        """Consume a segment already delimited by the progress reader."""
+        lines = text.splitlines(keepends=True)
+        self.boundary.line_number += len(lines)
+        if self.electronic.section or any(
+            marker in text for marker in (
+                "SCF Done:", "MP2", "CCSD", "Summary of Natural Population Analysis",
+                "Wiberg bond index matrix",
+            )
+        ):
+            for line in lines:
+                self.electronic.consume(line)
+        self._consume_part(text)
 
     def _consume_part(self, text: str) -> None:
         if not text:

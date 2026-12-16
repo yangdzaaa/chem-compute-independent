@@ -38,38 +38,67 @@ def outcar_scalar_setting_matches(requested: str, actual: str) -> bool:
         return flags.get(left, left) == flags.get(right, right)
 
 
-def compare_outcar_method(handle: Iterable[str], incar: dict[str, str], result: JsonDict) -> None:
-    keys = {"ENCUT", "ISPIN", "LSORBIT", "LNONCOLLINEAR", "LDAU", "LDAUTYPE",
-            "LHFCALC", "HFSCREEN", "AEXX", "LSOL", "EFIELD", "EFERMI_REF", "ISIF", "IBRION", "NELECT",
-            "LDIPOL", "IDIPOL", "EB_K", "ISOL", "LAMBDA_D_K", "TAU", "MDALGO", "POTIM", "TEBEG", "TEEND", "NSW"}
-    arrays = {"LDAUL", "LDAUU", "LDAUJ", "DIPOL", "SAXIS"}
-    observed = {}
+OUTCAR_METHOD_SCALARS = frozenset({
+    "ENCUT", "ISPIN", "LSORBIT", "LNONCOLLINEAR", "LDAU", "LDAUTYPE", "LHFCALC", "HFSCREEN", "AEXX",
+    "LSOL", "EFIELD", "EFERMI_REF", "ISIF", "IBRION", "NELECT", "LDIPOL", "IDIPOL", "EB_K", "ISOL",
+    "LAMBDA_D_K", "TAU", "MDALGO", "POTIM", "TEBEG", "TEEND", "NSW", "NELM", "EDIFF", "EDIFFG", "ICHARG",
+})
+OUTCAR_METHOD_ARRAYS = frozenset({"LDAUL", "LDAUU", "LDAUJ", "DIPOL", "SAXIS"})
+
+
+def outcar_method_setting_matches(key: str, requested: str, actual: str) -> bool:
+    if key not in OUTCAR_METHOD_ARRAYS:
+        return outcar_scalar_setting_matches(requested, actual)
+
+    def numeric_array(value: str) -> list[float]:
+        result = []
+        for token in value.split():
+            count, separator, number = token.partition("*")
+            repeat = int(count) if separator else 1
+            if not 0 < repeat <= 4096 - len(result):
+                raise ValueError("unsupported_method_array_size")
+            number = float(number if separator else token)
+            if not math.isfinite(number):
+                raise ValueError("nonfinite_method_array")
+            result.extend([number] * repeat)
+        return result
+
+    try:
+        left, right = numeric_array(requested), numeric_array(actual)
+    except ValueError:
+        return False
+    return bool(left) and len(left) == len(right) and all(
+        math.isclose(a, b, rel_tol=1e-6, abs_tol=1e-6) for a, b in zip(left, right, strict=True)
+    )
+
+
+def collect_outcar_method(handle: Iterable[str], observed: dict[str, str]) -> None:
+    keys, arrays = OUTCAR_METHOD_SCALARS, OUTCAR_METHOD_ARRAYS
     for line in handle:
         if re.match(r"\s*vasp\.\d", line):
             observed.clear()
         if "=" in line:
-            if m := re.match(r"\s*(LDAUL|LDAUU|LDAUJ|DIPOL|SAXIS)\s*=\s*([^;!#]+)", line):
+            if (m := re.match(r"\s*([A-Z][A-Z0-9_]*)\s*=\s*([^;!#]+)", line)) and m[1] in arrays:
                 observed[m[1]] = m[2].strip()
             for key, raw in re.findall(r"\b([A-Z][A-Z0-9_]*)\s*=\s*([^\s;]+)", line):
                 if key in keys:
                     observed[key] = raw
+
+def review_outcar_method(observed: dict[str, str], incar: dict[str, str], result: JsonDict) -> None:
+    keys = OUTCAR_METHOD_SCALARS | OUTCAR_METHOD_ARRAYS
     result["details"]["effective_settings"] = observed
-    for key in arrays.intersection(incar, observed):
-        try:
-            left = list(map(float, incar[key].split()))
-            right = list(map(float, observed[key].split()))
-            if len(left) != len(right) or not all(
-                math.isclose(a, b, abs_tol=1e-6) for a, b in zip(left, right, strict=True)
-            ):
-                result["blockers"].append("effective_setting_mismatch:" + key)
-        except ValueError:
-            result["warnings"].append("settings_not_echoed:" + key)
-    for key in keys.intersection(incar, observed):
-        if not outcar_scalar_setting_matches(incar[key], observed[key]):
+    for key in sorted(keys.intersection(incar, observed)):
+        if not outcar_method_setting_matches(key, incar[key], observed[key]):
             result["blockers"].append("effective_setting_mismatch:" + key)
-    missing = sorted((keys | arrays).intersection(incar) - set(observed))
+    missing = sorted(keys.intersection(incar) - set(observed))
     if missing:
         result["warnings"].append("settings_not_echoed:" + ",".join(missing))
+
+
+def compare_outcar_method(handle: Iterable[str], incar: dict[str, str], result: JsonDict) -> None:
+    observed: dict[str, str] = {}
+    collect_outcar_method(handle, observed)
+    review_outcar_method(observed, incar, result)
 
 
 def parse_slow_growth_report(

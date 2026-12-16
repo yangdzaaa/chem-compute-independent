@@ -3,6 +3,7 @@
 import hashlib
 import importlib.util
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -35,6 +36,11 @@ def installer():
     return module
 
 
+def copy_assets(source, bundle):
+    module = installer()
+    module._copy_workbench(source, bundle, module._workbench_assets(source), shutil.copy2)
+
+
 def test_workbench_payload_copies_only_owned_runtime_assets(tmp_path):
     source = tmp_path / "source"
     app = source / "apps/research_workbench"
@@ -46,7 +52,7 @@ def test_workbench_payload_copies_only_owned_runtime_assets(tmp_path):
     (app / "tests").mkdir()
     (app / "tests/test.js").write_text("development test")
     bundle = tmp_path / "bundle"
-    installer()._copy_workbench(source, bundle)
+    copy_assets(source, bundle)
     output = bundle / "apps/research_workbench"
     assert {p.relative_to(output).as_posix() for p in output.rglob("*") if p.is_file()} == set(
         ASSETS
@@ -61,7 +67,7 @@ def test_missing_workbench_asset_refuses_before_creating_payload(tmp_path):
     app.mkdir(parents=True)
     (app / "index.html").write_text("incomplete app")
     with pytest.raises(ValueError, match="workbench_asset_missing_or_unsafe"):
-        installer()._copy_workbench(source, tmp_path / "bundle")
+        copy_assets(source, tmp_path / "bundle")
     assert not (tmp_path / "bundle").exists()
 
 
@@ -78,7 +84,7 @@ def test_offline_editor_bundle_is_copied_from_explicit_manifest(tmp_path):
     (app / "node_modules").mkdir()
     (app / "node_modules/private.txt").write_text("build only")
     bundle = tmp_path / "bundle"
-    installer()._copy_workbench(source, bundle)
+    copy_assets(source, bundle)
     assert (bundle / "apps/research_workbench/workbench-assets/workbench.js").is_file()
     assert not (bundle / "apps/research_workbench/node_modules").exists()
     (app / "workbench-assets/asset-manifest.json").write_text(json.dumps({
@@ -91,7 +97,10 @@ def test_offline_editor_bundle_is_copied_from_explicit_manifest(tmp_path):
 def fixture_bundle(tmp_path):
     module = installer()
     bundle = tmp_path / "bundle with spaces"
-    module._copy_workbench(ROOT, bundle)
+    copy_assets(ROOT, bundle)
+    runtime = bundle / "tools/mcp"
+    runtime.mkdir(parents=True)
+    shutil.copy2(ROOT / "tools/mcp/runtime_parity.py", runtime)
     package = bundle / "packages/stub/src/chem_compute_ops"
     package.mkdir(parents=True)
     (package / "__init__.py").write_text("")

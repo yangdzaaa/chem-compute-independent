@@ -83,6 +83,49 @@ def _unchanged_parent(source: Any, parent: Any, input_identity: Any, output_name
             raise ValueError(code)
 
 
+def _check_destination(child: Path, identity: dict[str, Any], *, unpublished: bool = False) -> None:
+    if (
+        child.is_symlink() or not child.is_dir()
+        or (unpublished and {path.name for path in child.iterdir()} != identity.keys())
+        or any(
+            (child / name).is_symlink() or not (child / name).is_file()
+            or file_identity(child / name) != expected
+            for name, expected in identity.items()
+        )
+    ):
+        raise ValueError("recovery_destination_content_mismatch")
+
+
+def _reuse_recovery(
+    existing: dict[str, Any], child: Path, remote: str | None, lineage: dict[str, Any]
+) -> dict[str, Any]:
+    previous = existing.get("lineage") or {}
+    context = existing.get("context") or {}
+    fields = (
+        "parent_task_id", "parent_calculation_id", "parent_input_revision", "recovery_mode",
+        "reason", "parent_input_identity", "source_artifact", "child_input_identity",
+    )
+    report = previous.get("recovery_report") or {}
+    expected_report = lineage.get("recovery_report") or {}
+    if (
+        any(previous.get(key) != lineage[key] for key in fields)
+        or context.get("workdir") != str(child) or context.get("remote_workdir") != remote
+        or report.get("incar_changes") != expected_report.get("incar_changes")
+        or (expected_report and report.get("readback_verified") is not True)
+    ):
+        raise ValueError("recovery_child_task_already_exists")
+    identity = lineage["child_input_identity"]
+    _check_destination(child, identity)
+    return {
+        "status": "prepared", "task_id": existing["task_id"], "workdir": str(child),
+        "remote_workdir": remote, "input_identity": identity, "lineage": previous,
+        "calculation_id": _calculation_id(existing), "task_card": task_recovery_card(existing),
+        "event_id": existing["event_id"], **task_record_receipt(task_record_ref(existing)),
+        **({"recovery_report": report} if report else {}),
+        "recovery_reused": True, "submission_performed": False,
+    }
+
+
 def recover_final_geometry(runtime: Any, arguments: dict[str, Any], source: Any, record: Any, engine: Any) -> Any:
     if arguments.get("recovery_mode") != "final_geometry":
         raise ValueError("native_recovery_mode_not_supported")
@@ -96,8 +139,11 @@ def recover_final_geometry(runtime: Any, arguments: dict[str, Any], source: Any,
     child = Path(arguments["_recovery_workdir"]).resolve()
     assert_no_reparse_path(project, parent)
     assert_no_reparse_path(project, child)
-    if (not parent.resolve().is_relative_to(project) or not child.is_relative_to(project)
-        or child == parent.resolve()):
+    parent = parent.resolve()
+    if (
+        not parent.is_relative_to(project) or not child.is_relative_to(project)
+        or child.is_relative_to(parent) or parent.is_relative_to(child)
+    ):
         raise ValueError("new_recovery_directory_required_inside_project")
     remote = arguments.get("new_remote_workdir")
     if source.get("backend", "remote") != "local":
@@ -113,8 +159,6 @@ def recover_final_geometry(runtime: Any, arguments: dict[str, Any], source: Any,
     next_args.update(project_root=str(project), task_id=new_id, workdir=str(child), local_bundle_dir=str(child),
         remote_workdir=remote, logical_task_id=source.get("logical_task_id") or record["task_id"],
         execute=arguments.get("execute") is True, recovery_mode="final_geometry")
-    if latest_task(next_args):
-        raise ValueError("recovery_child_task_already_exists")
     original_identity = record.get("input_identity") or {}
     output_name = engine.recovery_artifact_name(source)
     output_identity = (record.get("output_identity") or {}).get(output_name)
@@ -171,18 +215,17 @@ def recover_final_geometry(runtime: Any, arguments: dict[str, Any], source: Any,
             report["configuration_blockers"] = checks.get("configuration_blockers", [])
             lineage["recovery_report"] = report
         _unchanged_parent(source, record, original_identity, output_name, output_identity, stamps)
+        existing = latest_task(next_args)
+        if existing:
+            return _reuse_recovery(existing, child, remote, lineage)
         if arguments.get("execute") is not True:
             return {"status": "planned", "task_id": new_id, "new_workdir": str(child),
                     "new_remote_workdir": remote, "input_identity": identity, "lineage": lineage,
                     **({"recovery_report": report} if report else {}),
                     "can_submit": False, "submission_performed": False}
         child.parent.mkdir(parents=True, exist_ok=True)
-        if child.exists():
-            if child.is_symlink() or not child.is_dir() or set(path.name for path in child.iterdir()) != set(contents) or any(
-                not (child / item).is_file() or (child / item).is_symlink() or file_identity(child / item) != expected
-                for item, expected in identity.items()
-            ):
-                raise ValueError("recovery_destination_content_mismatch")
+        if child.exists() or child.is_symlink():
+            _check_destination(child, identity, unpublished=True)
         else:
             staging = Path(tempfile.mkdtemp(prefix=".chem-recovery-", dir=child.parent))
             try:
@@ -207,6 +250,9 @@ def recover_final_geometry(runtime: Any, arguments: dict[str, Any], source: Any,
     prepared["preparation_plan"]["lineage"] = lineage
     with project_file_lock(project_files_lock(source)):
         _unchanged_parent(source, record, original_identity, output_name, output_identity, stamps)
+        existing = latest_task(next_args)
+        if existing:
+            return _reuse_recovery(existing, child, remote, lineage)
         reference = save_task_event(next_args, action="prepare", result=prepared, expected_record={})
     saved = read_task_record(reference, next_args)
     result = {**prepared, "task_id": new_id, "calculation_id": _calculation_id(saved),

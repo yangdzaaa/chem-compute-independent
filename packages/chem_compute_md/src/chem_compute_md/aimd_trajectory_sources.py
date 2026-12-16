@@ -63,69 +63,156 @@ def _matrix(element, rows: int) -> np.ndarray:
     return matrix
 
 
-def _vasp_xml(segment: Segment) -> Iterator[SourceFrame]:
-    symbols = ()
-    count = 0
-    nelm, ediff, potim, pstress, ibrion = None, None, None, 0.0, None
-    try:
-        with segment.path.open("rb") as handle:
-            events = iter(ET.iterparse(handle, events=("start", "end")))
-            _, root = next(events)
-            if root.tag != "modeling":
-                raise ValueError("expected a VASP modeling document")
-            stack = [root]
-            for event, node in events:
-                if event == "start":
-                    stack.append(node)
-                    continue
-                stack.pop()
-                if len(stack) != 1:
-                    continue
-                if node.tag == "atominfo":
-                    symbols = tuple(
-                        entry[0].text.strip()
-                        for entry in node.findall("array[@name='atoms']/set/rc")
-                    )
-                if node.tag in {"incar", "parameters"}:
-                    values = {
-                        entry.get("name"): entry.text
-                        for entry in node.iter("i")
-                        if entry.get("name") in {"NELM", "EDIFF", "POTIM", "PSTRESS", "IBRION"}
-                    }
-                    if "NELM" in values:
-                        nelm = int(values["NELM"])
-                    if "EDIFF" in values:
-                        ediff = _number(values["EDIFF"])
-                    if "POTIM" in values:
-                        potim = _number(values["POTIM"])
-                    if "PSTRESS" in values:
-                        pstress = _number(values["PSTRESS"])
-                    if "IBRION" in values:
-                        ibrion = int(values["IBRION"])
-                if node.tag == "calculation":
-                    first = (
-                        segment.first_native_step if segment.first_native_step is not None else 1
-                    )
-                    step = first + count * segment.step_interval
-                    dt = segment.timestep_fs or (
-                        potim if ibrion == 0 and potim and potim > 0 else None
-                    )
-                    if segment.timestep_fs and potim and not np.isclose(segment.timestep_fs, potim):
-                        raise ValueError("declared VASP timestep disagrees with XML POTIM")
-                    frame = _vasp_xml_frame(node, symbols, step, count, nelm, ediff, pstress)
-                    frame.calculation_mode = (
-                        {-1: "single_point", 0: "md"}.get(ibrion, "ionic_steps")
-                        if ibrion is not None
-                        else "unknown"
-                    )
-                    frame.time_fs = step * dt if dt is not None else None
-                    if segment.time_path is not None:
-                        frame.time_fs = None
-                    count += 1
-                    yield frame
-                # Removing completed root children bounds the tree to one ionic step.
+def _vasp_xml_children(path, offset, encoding):
+    """Stream complete VASP root children and their physical byte boundaries."""
+    parser = expat.ParserCreate(encoding)
+    context = b"<modeling>" if offset else b""
+    depth = 0
+    tree = None
+    complete = []
+    chunk = b""
+    chunk_offset = len(context)
+
+    def start(tag, attributes):
+        nonlocal depth, tree
+        if depth == 0 and tag != "modeling":
+            raise ValueError("expected a VASP modeling document")
+        if depth == 1 and tag in {"atominfo", "incar", "parameters", "calculation"}:
+            tree = ET.TreeBuilder()
+        if tree is not None:
+            tree.start(tag, attributes)
+        depth += 1
+
+    def end(tag):
+        nonlocal depth, tree
+        depth -= 1
+        if tree is None:
+            return
+        tree.end(tag)
+        if depth == 1:
+            node = tree.close()
+            boundary = None
+            if tag == "calculation":
+                # Expat points to the start of a closing tag, including one split over chunks.
+                start = parser.CurrentByteIndex
+                relative = start - chunk_offset
+                if relative >= 0 and chunk.startswith(b"</calculation>", relative):
+                    boundary = offset + start + len(b"</calculation>") - len(context)
+                else:
+                    token = parser.GetInputContext() or b""
+                    if token.startswith(b"</calculation") and (end := token.find(b">")) >= 0:
+                        boundary = offset + start + end + 1 - len(context)
+            complete.append((node, boundary, encoding))
+            tree = None
+
+    def declaration(_version, declared_encoding, _standalone):
+        nonlocal encoding
+        encoding = declared_encoding
+
+    def doctype(*_):
+        raise ValueError("unexpected document type in VASP XML")
+
+    parser.StartElementHandler = start
+    parser.EndElementHandler = end
+    parser.CharacterDataHandler = lambda data: tree.data(data) if tree is not None else None
+    parser.XmlDeclHandler = declaration
+    parser.StartDoctypeDeclHandler = doctype
+    if context:
+        parser.Parse(context, False)
+    with path.open("rb") as handle:
+        handle.seek(offset)
+        while chunk := handle.read(1 << 16):
+            failure = None
+            try:
+                parser.Parse(chunk, False)
+            except expat.ExpatError as exc:
+                failure = exc
+            yield from complete
+            complete.clear()
+            if failure is not None:
+                raise failure
+            chunk_offset += len(chunk)
+        parser.Parse(b"", True)
+        yield from complete
+
+
+def _closed_xml_children(path):
+    with path.open("rb") as handle:
+        events = iter(ET.iterparse(handle, events=("start", "end")))
+        _, root = next(events)
+        if root.tag != "modeling":
+            raise ValueError("expected a VASP modeling document")
+        depth = 1
+        for event, node in events:
+            if event == "start":
+                depth += 1
+                continue
+            depth -= 1
+            if depth == 1:
+                if node.tag in {"atominfo", "incar", "parameters", "calculation"}:
+                    yield node, None, None
                 root.remove(node)
-    except ET.ParseError as exc:
+
+
+def _vasp_xml(segment: Segment, cursor=None) -> Iterator[SourceFrame]:
+    state = cursor or {}
+    symbols = tuple(state.get("symbols", ()))
+    count = state.get("index", 0)
+    parameters = state.get("parameters", {}).copy()
+    first = segment.first_native_step if segment.first_native_step is not None else 1
+    try:
+        children = (
+            _closed_xml_children(segment.path)
+            if cursor is None
+            else _vasp_xml_children(segment.path, state.get("offset", 0), state.get("encoding"))
+        )
+        for node, offset, encoding in children:
+            if node.tag == "atominfo":
+                symbols = tuple(
+                    entry[0].text.strip() for entry in node.findall("array[@name='atoms']/set/rc")
+                )
+            elif node.tag in {"incar", "parameters"}:
+                parameters = parameters.copy()
+                for entry in node.iter("i"):
+                    name = entry.get("name")
+                    if name in {"NELM", "IBRION"}:
+                        parameters[name] = int(entry.text)
+                    elif name in {"EDIFF", "POTIM", "PSTRESS"}:
+                        parameters[name] = _number(entry.text)
+            else:
+                step = first + count * segment.step_interval
+                potim, ibrion = parameters.get("POTIM"), parameters.get("IBRION")
+                dt = segment.timestep_fs or (potim if ibrion == 0 and potim and potim > 0 else None)
+                if segment.timestep_fs and potim and not np.isclose(segment.timestep_fs, potim):
+                    raise ValueError("declared VASP timestep disagrees with XML POTIM")
+                frame = _vasp_xml_frame(
+                    node,
+                    symbols,
+                    step,
+                    count,
+                    parameters.get("NELM"),
+                    parameters.get("EDIFF"),
+                    parameters.get("PSTRESS", 0.0),
+                )
+                if ibrion is not None:
+                    frame.calculation_mode = {-1: "single_point", 0: "md"}.get(
+                        ibrion, "ionic_steps"
+                    )
+                if dt is not None and segment.time_path is None:
+                    frame.time_fs = step * dt
+                count += 1
+                if cursor is not None and offset is None:
+                    cursor.clear()
+                elif cursor is not None:
+                    cursor.update(
+                        offset=offset,
+                        index=count,
+                        symbols=symbols,
+                        parameters=parameters,
+                        encoding=encoding,
+                    )
+                yield frame
+    except (ET.ParseError, expat.ExpatError) as exc:
         truncated = exc.code in {
             expat.errors.codes[name]
             for name in (
@@ -141,6 +228,7 @@ def _vasp_xml(segment: Segment) -> Iterator[SourceFrame]:
             else "invalid_or_truncated_xml",
             str(exc),
             path=segment.path,
+            step=first + count * segment.step_interval,
         ) from exc
 
 
@@ -247,6 +335,14 @@ def _companion_at(companions, segment, role, step, *, required=False):
             step=step,
         )
     return row
+
+
+def _log_at(companions, segment, step):
+    if "log" not in companions:
+        return None
+    if segment.pause_on_companion_conflict:
+        return _companion_at(companions, segment, "log", step, required=True)
+    return companions["log"].at(step)
 
 
 def _attach_indexed_evidence(frame, segment, companions):
@@ -623,7 +719,7 @@ def _cp2k_frames(segment: Segment, companions, cursor=None) -> Iterator[SourceFr
         status = "unknown"
         stress = None
         calculation_mode = "md" if energy_row is not None else "unknown"
-        log_row = companions["log"].at(step) if "log" in companions else None
+        log_row = _log_at(companions, segment, step)
         if log_row:
             time = _check_time(time, log_row["time_fs"], companions["log"].path, step)
             log_energy = log_row["potential_hartree"] * units.Hartree
@@ -729,21 +825,17 @@ def _contcar_velocities(path):
 
 def read_frames(segment: Segment, audit: dict, *, resume=None) -> Iterator[SourceFrame]:
     """Yield complete ordered frames and update companion counts after exhaustion."""
-    track = (
-        (segment.allow_partial_tail or resume is not None)
-        and segment.format in {"cp2k_xyz", "vasp_xdatcar"}
-        and segment.paths().keys()
-        <= {
-            "path",
-            "time_path",
-            "stress_path",
-            "pressure_path",
-            "velocity_path",
-            "force_path",
-            "cell_path",
-            "thermo_path",
-        }
-    )
+    track = (segment.allow_partial_tail or resume is not None) and segment.paths().keys() <= {
+        "path",
+        "time_path",
+        "stress_path",
+        "pressure_path",
+        "velocity_path",
+        "force_path",
+        "cell_path",
+        "thermo_path",
+        "log_path",
+    }
     previous = resume["last_native_step"] if resume else None
     cursors = {role.removesuffix("_path"): {} for role in segment.paths()} if track else {}
     if resume:
@@ -791,7 +883,13 @@ def read_frames(segment: Segment, audit: dict, *, resume=None) -> Iterator[Sourc
                     )
                 if name == "log_path":
                     companions["log"] = _Companion(
-                        cp2k_log(path, segment.first_native_step or 0), path
+                        cp2k_log(
+                            path,
+                            segment.first_native_step or 0,
+                            cursor=cursors.get("log"),
+                            growing=growing,
+                        ),
+                        path,
                     )
             frames = _cp2k_frames(segment, companions, cursors.get("path"))
         else:
@@ -808,9 +906,12 @@ def read_frames(segment: Segment, audit: dict, *, resume=None) -> Iterator[Sourc
                     segment.thermo_path,
                 )
             if segment.log_path is not None:
-                companions["log"] = _Companion(vasp_log(segment.log_path), segment.log_path)
+                companions["log"] = _Companion(
+                    vasp_log(segment.log_path, cursor=cursors.get("log"), growing=growing),
+                    segment.log_path,
+                )
             frames = (
-                _vasp_xml(segment)
+                _vasp_xml(segment, cursors.get("path"))
                 if segment.format == "vasprun_xml"
                 else _xdatcar(segment, cursors.get("path"))
             )
@@ -822,7 +923,7 @@ def read_frames(segment: Segment, audit: dict, *, resume=None) -> Iterator[Sourc
                 companion.previous = state["last_consumed_step"]
                 companion.matched = state["matched"]
                 companion.skipped = state["skipped"]
-                if name in segment.sparse_companions:
+                if name in segment.sparse_companions or name == "log":
                     companion.consumed = False
                     try:
                         companion.advance()
@@ -877,8 +978,8 @@ def read_frames(segment: Segment, audit: dict, *, resume=None) -> Iterator[Sourc
                     frame.thermo.update(row)
                     if segment.format == "vasp_xdatcar":
                         frame.calculation_mode = "md"
-            if segment.format != "cp2k_xyz" and "log" in companions:
-                log = companions["log"].at(step)
+            if segment.format != "cp2k_xyz":
+                log = _log_at(companions, segment, step)
                 if log:
                     _vasp_log_alignment(frame, log, segment)
             _attach_indexed_evidence(frame, segment, companions)
@@ -923,12 +1024,14 @@ def read_frames(segment: Segment, audit: dict, *, resume=None) -> Iterator[Sourc
             if not math.isfinite(determinant) or determinant <= 1e-8:
                 raise ValueError("expected right-handed, nonsingular cell in Å")
             previous = step
-            if track:
+            if track and cursors["path"].get("offset") is not None:
                 streams = {"path": cursors["path"].copy()}
                 streams.update(
                     {name: item.checkpoint(cursors[name]) for name, item in companions.items()}
                 )
                 audit["_resume_cursor"] = dict(last_native_step=step, streams=streams)
+            elif track:
+                audit.pop("_resume_cursor", None)
             yield frame
         if snapshot is not None and not snapshot_matched:
             raise ValueError("VASP velocity snapshot step is absent from the trajectory")

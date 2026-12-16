@@ -117,7 +117,14 @@ def shell_summary(
     for g, present in zip(ids, active.T, strict=True):
         events = dynamics(present, time, 0)
         residence.append(
-            dict(atom_indices=g, **{k: v for k, v in events.items() if not isinstance(v, list)})
+            dict(
+                atom_indices=g,
+                **{
+                    k: v
+                    for k, v in events.items()
+                    if not isinstance(v, list) or k == "mean_complete_residence_bounds_ps"
+                },
+            )
         )
     changes = np.diff(active.astype(int), axis=0)
     counts = active.sum(axis=1)

@@ -409,9 +409,9 @@ class ProjectAnalysisService:
         with tempfile.TemporaryDirectory(prefix="operation-", dir=work_root) as name:
             work = Path(name)
             source = work / ("source" + Path(request["source_path"]).suffix) if raw is not None else None
-            if source is not None:
-                source.write_bytes(raw)
             if request["operation"] == "wavefunction":
+                if source is not None:
+                    source.write_bytes(raw)
                 result = multiwfn_backend.inspect_wavefunction(source)
                 result["sourcePath"] = request["source_path"]
                 return self._finish(request, result)
@@ -422,14 +422,22 @@ class ProjectAnalysisService:
                 raise ValueError("wavefunction_source_path_required")
             else:
                 source_descriptor["sourceRevision"] = molecular.identity(source_descriptor)
-            snapshots = {}
+            snapshots = {request["source_path"]: (str(source), digest)} if source is not None else {}
+            staged = {source: raw} if source is not None else {}
+            remaining_stage_bytes = max(0, (8 << 20) - len(raw or b""))
 
             def snapshot(project_path):
+                nonlocal remaining_stage_bytes
                 if project_path not in snapshots:
                     content, revision = self._source(project_path)
                     target = work / ("material-" + revision + Path(project_path).suffix)
-                    if not target.exists():
-                        target.write_bytes(content)
+                    if target not in staged and not target.exists():
+                        # Bound pending companion bytes even for a batch of grids.
+                        if len(content) <= remaining_stage_bytes:
+                            staged[target] = content
+                            remaining_stage_bytes -= len(content)
+                        else:
+                            target.write_bytes(content)
                     snapshots[project_path] = (str(target), revision)
                 return snapshots[project_path]
 
@@ -485,6 +493,8 @@ class ProjectAnalysisService:
                 if valid:
                     response = self._finish(request, {**saved, "analysis_reused": True})
                     return {**response, "analysis_reused": True}
+            for target, content in staged.items():
+                target.write_bytes(content)
             outcome = multiwfn_backend.run({**request, "operation": request.get("native_operation", "run"),
                 "source": source_descriptor, "companions": companions, "parameters": parameters,
                 "analysis_parameters": analysis_parameters,

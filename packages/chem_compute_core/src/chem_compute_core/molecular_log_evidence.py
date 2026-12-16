@@ -13,6 +13,11 @@ ORCA_STATE = re.compile(
 )
 GAUSSIAN_FREQUENCY = re.compile(r"Frequencies\s+--", re.I)
 ORCA_FREQUENCY = "VIBRATIONAL FREQUENCIES"
+GAUSSIAN_OBSERVATIONS = (
+    "charge", "normal termination", "error termination", "optimization stopped",
+    "convergence failure", "counterpoise", "orientation:", "atmwgt=",
+    "has atomic number", "scf done:", "frequencies", "ir inten",
+)
 
 
 class LogObservations:
@@ -34,6 +39,15 @@ class LogObservations:
         self.vibration_table = None
         self.vibration_table_count = 0
         self.line_number = 0
+
+    def consume_block(self, text):
+        if self.gaussian and not self.frame_open:
+            lower = text.lower()
+            if not any(marker in lower for marker in GAUSSIAN_OBSERVATIONS):
+                self.line_number += len(text.splitlines())
+                return
+        for line in text.splitlines(keepends=True):
+            self.consume(line)
 
     def consume(self, line):
         self.line_number += 1

@@ -30,6 +30,15 @@ def record_context(record, job, engine):
     if not record:
         return {}
     result = {}
+    if engine in {"gaussian", "orca", "md", "gromacs"}:
+        context = record.get("context") or {}
+        selector = (
+            ("input_file", "gaussian_log_name")
+            if engine == "gaussian"
+            else ("input_file", "deffnm", "tpr_path")
+        )
+        if values := {key: context[key] for key in selector if isinstance(context.get(key), str)}:
+            result["output_selector"] = values
     if record.get("project_root_sha256"):
         result["task_record_ref"] = task_record_ref(record, current=True)
     attempt = record.get("last_observation_attempt") or {}

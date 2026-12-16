@@ -573,8 +573,16 @@ class Analysis(Input):
     def elapsed_window(self, layer, window, max_gap):
         """Integrate one layer over a supported segment of the native time axis."""
         times = np.asarray(self.result.time_ps)
-        start, end = window
-        if start < times[0] or end > times[-1]:
+        bounds = []
+        for value in window:
+            index = times.searchsorted(value)
+            neighbours = times[max(index - 1, 0) : min(index + 1, len(times))]
+            nearest = float(min(neighbours, key=lambda sample: abs(sample - value)))
+            # A translated clock boundary can land a few representable values
+            # from the sample it names.
+            bounds.append(nearest if abs(nearest - value) <= 2 * math.ulp(nearest) else value)
+        start, end = bounds
+        if not times[0] <= start < end <= times[-1]:
             raise ValueError("MD_window_outside_replica_support")
         overlap = np.maximum(0, np.minimum(times[1:], end) - np.maximum(times[:-1], start))
         if np.any((overlap > 0) & (np.diff(times) > max_gap)):
@@ -588,9 +596,19 @@ class Analysis(Input):
         held = np.searchsorted(times, grid, side="right") - 1
         occupied = self._elapsed_frame_data["moments"][held, 3, layer, None].astype(bool)
         occupied[-1] &= occupied[-2]
-        entries, summaries = residence_entries(grid, [start, end], occupied)
+        first = held[0]
+        observed_at_start = bool(
+            first
+            and times[first] == start
+            and times[first] - times[first - 1] <= max_gap
+            and not self._elapsed_frame_data["moments"][first - 1, 3, layer]
+        )
+        entries, summaries = residence_entries(
+            grid, [start, end], occupied, observed_at_start=observed_at_start
+        )
         return dict(
             values,
+            native_window_ps=bounds,
             residence=dict(
                 summaries[0],
                 observed_entries=int(entries[0, :2, 0].sum()),
@@ -727,11 +745,13 @@ def md_replica(data, seed):
     """Project one explicitly selected replica from the producer's ensemble receipt."""
     result = data.get("result") or {}
     rows = result.get("replicas")
+    partial = result.get("status") == "partial" and result.get("blockers") == [
+        "incomplete_replicas"
+    ]
     if (
         type(seed) is not int
         or seed < 1
-        or result.get("status") != "ok"
-        or result.get("blockers")
+        or (not partial and (result.get("status") != "ok" or result.get("blockers")))
         or (result.get("readiness") or {}).get("blockers")
         or not isinstance(rows, list)
         or not all(isinstance(row, dict) for row in rows)
@@ -742,14 +762,28 @@ def md_replica(data, seed):
         raise ValueError("replica_seed_must_identify_one_MD_member")
     i = indices[0]
     selected = rows[i]
-    if selected.get("status", "ok") != "ok" or selected["edges_nm"] != result["edges_nm"]:
+    if selected.get("status", "ok") != "ok" or (
+        not partial and selected["edges_nm"] != result["edges_nm"]
+    ):
         raise ValueError("invalid_selected_MD_replica")
     snapshots = [
         {k: v for k, v in frame.items() if k != "concentration_replica_sem_mol_L"}
         for frame in selected["snapshots"]
     ]
     repeated = data.get("replica_paths")
-    if repeated is None:
+    if partial:
+        failures = result.get("failed_replicas")
+        if (
+            not isinstance(failures, list)
+            or not failures
+            or set(r["seed"] for r in failures) & {r["seed"] for r in rows}
+            or selected.get("joint_blocks") is None
+        ):
+            raise ValueError("partial_MD_requires_bound_successful_replica")
+        # A partial ensemble has no order linking its successful rows to
+        # caller-declared paths. Coverage and digests belong to the member.
+        paths = [segment["path"] for segment in selected["joint_blocks"]["segments"]]
+    elif repeated is None:
         paths = list(dict.fromkeys(row["source_path"] for row in snapshots))
     elif isinstance(repeated, list) and len(repeated) == len(rows):
         paths = repeated[i]

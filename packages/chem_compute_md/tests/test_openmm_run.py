@@ -1,5 +1,7 @@
 import asyncio
 import csv
+import fcntl
+import hashlib
 import os
 import shutil
 import subprocess
@@ -7,6 +9,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from packages.chem_compute_core.tests._mcp_test_helpers import skill_example
 
 
 def test_openmm_engine_stdio(tmp_path):
@@ -22,31 +25,22 @@ def test_openmm_engine_stdio(tmp_path):
         "test\n3\n    1ARG     AR    1   0.100   0.100   0.100\n    2ARG     AR    2   0.900   0.900   0.900\n    3ARG     AR    3   1.500   1.500   1.500\n 2 2 2\n"
     )
     top = tmp_path / "test.top"
+    ff_dir = tmp_path / "params"
+    ff_dir.mkdir()
+    main_parameters = ff_dir / "main.itp"
+    main_parameters.write_text('#include "argon.itp"\n')
+    force_field = ff_dir / "argon.itp"
+    field = "[ atomtypes ]\nAR 18 39.95 0.0 A 0.34 0.99\n"
+    force_field.write_text(field)
     top.write_text(
-        "[ defaults ]\n1 2 yes 0.5 0.5\n[ atomtypes ]\nAR 18 39.95 0.0 A 0.34 0.99\n[ moleculetype ]\nARG 1\n[ atoms ]\n1 AR 1 ARG AR 1 0 39.95\n[ system ]\nArgon test\n[ molecules ]\nARG 3\n"
+        '[ defaults ]\n1 2 yes 0.5 0.5\n#include "params/main.itp"\n[ moleculetype ]\nARG 1\n[ atoms ]\n1 AR 1 ARG AR 1 0 39.95\n[ system ]\nArgon test\n[ molecules ]\nARG 3\n'
     )
-    run = tmp_path / "output"
-    arguments = dict(
-        coordinate=str(gro),
-        topology=str(top),
-        output_dir=str(run),
-        seeds=[11, 19],
-        protocol=dict(
-            temperature_k=300.0,
-            pressure_bar=1.0,
-            dt_ps=0.001,
-            friction_per_ps=1.0,
-            cutoff_nm=0.8,
-            max_force_kj_mol_nm=10.0,
-            em_iterations=30,
-            nvt_steps=4,
-            npt_steps=4,
-            barostat_interval=2,
-            production_steps=16,
-            segment_steps=8,
-            output_stride=2,
-        ),
+    arguments = skill_example(
+        "chem-md-real-compute-runbook", "md_engine_openmm_run", case="local_checkpoint"
     )
+    for key in ("coordinate", "topology", "output_dir"):
+        arguments[key] = str(tmp_path / arguments[key])
+    run = Path(arguments["output_dir"])
     root = Path(__file__).resolve().parents[3]
 
     async def invoke():
@@ -76,14 +70,30 @@ def test_openmm_engine_stdio(tmp_path):
                 assert reply.structuredContent["result"] is not None, str(reply.structuredContent)
                 return reply.structuredContent["result"]
 
-            preview = await engine(arguments)
+            preview = await engine(arguments | dict(execute=False))
             assert preview["status"] == "planned", str(preview)
             assert not run.exists()
-            started = await engine(dict(arguments, execute=True))
+            assert preview["topology"]["topology_sources"] == [
+                dict(path=str(path.resolve()), sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+                for path in (top, main_parameters, force_field)
+            ]
+            locked_seed = run / "seed-11"
+            locked_seed.mkdir(parents=True)
+            fd = os.open(locked_seed, os.O_RDONLY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = await engine(arguments | dict(seeds=[11]))
+                assert locked["status"] == "partial"
+                assert "OpenMM seed 11 is active" in locked["replicas"][0]["error"]
+                assert not list(locked_seed.iterdir())
+            finally:
+                os.close(fd)
+            started = await engine(arguments)
             assert started["status"] == "partial", str(started)
             assert [r["last_step"] for r in started["replicas"]] == [16, 16]
             result = await engine(dict(arguments, execute=True))
             assert result["status"] == "ok", str(result)
+            assert result["topology_sources"] == preview["topology"]["topology_sources"]
             for row in result["replicas"]:
                 assert row["last_step"] == 24
                 assert row["new_segments"] == row["reused_segments"] == 1
@@ -144,6 +154,19 @@ def test_openmm_engine_stdio(tmp_path):
             assert observed["replicas"][0]["time_ps"] == pytest.approx(
                 [0.010, 0.012, 0.014, 0.016, 0.018, 0.020, 0.022, 0.024]
             )
+            force_field.write_text(field.replace("0.99", "0.98"))
+            incompatible = await engine(arguments)
+            assert incompatible["status"] == "partial"
+            assert [row["complete"] for row in incompatible["replicas"]] == [False, False]
+            assert all("checkpoint identity" in row["error"] for row in incompatible["replicas"])
+            force_field.write_text(field + "; provenance only\n")
+            compatible = await engine(arguments)
+            assert compatible["status"] == "ok"
+            assert (
+                compatible["topology_sources"][-1]["sha256"]
+                != result["topology_sources"][-1]["sha256"]
+            )
+            assert [row["new_segments"] for row in compatible["replicas"]] == [0, 0]
             Path(segments[0][-1]).write_bytes(b"truncated")
             retry = await engine(dict(arguments, execute=True))
             assert retry["status"] == "partial"
@@ -337,6 +360,13 @@ def test_packed_water_mixed_salt_checkpoint(tmp_path, monkeypatch):
             assert resumed["status"] == "ok", resumed
             a, b = [row["interface_inputs"] for row in resumed["replicas"]]
             assert [r["reused_segments"] for r in resumed["replicas"]] == [2, 2]
+            for replica in resumed["replicas"]:
+                warmup = replica["equilibration"]
+                assert warmup["thermalization_status"] == "unassessed_from_endpoints"
+                for phase, step in (("NVT", 4), ("NPT", 8)):
+                    evidence = warmup["endpoint_evidence"][phase]
+                    assert evidence["step"] == step
+                    assert evidence["temperature_k"] > 0 and evidence["volume_nm3"] > 0
             current_checkpoint = Path(resumed["replicas"][0]["segments"][-1]["checkpoint_path"])
             saved_checkpoint = current_checkpoint.read_bytes()
             current_checkpoint.write_bytes(saved_checkpoint[: len(saved_checkpoint) // 2])

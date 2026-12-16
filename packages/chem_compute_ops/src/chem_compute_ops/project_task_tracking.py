@@ -87,7 +87,7 @@ def _early_failure(action: Any, arguments: dict[str, Any], execute: Any, error: 
             stage="connect",
             configuration_source="CHEM_COMPUTE_TASK_AUTHORITY_DSN",
         )
-    return {
+    result = {
         "contract_version": "chem.mcp.project-facade.v1",
         "status": "blocked",
         "action": action,
@@ -119,6 +119,24 @@ def _early_failure(action: Any, arguments: dict[str, Any], execute: Any, error: 
         "scientific_qualification_passed": False,
         "claim_release_allowed": False,
     }
+    if action == "submit" and execute and str(error).startswith("durable state "):
+        try:
+            directory, _ = tasks.task_directory(arguments)
+            reservation = directory / "submit-reservation"
+            if reservation.is_file() and not reservation.is_symlink():
+                with reservation.open(encoding="utf-8") as stream:
+                    receipt = re.fullmatch(r"JOB_ID=(\d+(?:_\d+)?)\n", stream.read(128))
+                result.update(
+                    status="uncertain", submission_uncertain=True, next_action="reconcile",
+                    retry_permitted=False, persistence_status="unknown",
+                    scheduler_accepted=True if receipt else None,
+                    scheduler_request_sent=True if receipt else None,
+                    next_step="恢复任务库连接后按原项目和任务对账。",
+                    **({"job_id": receipt[1], "job_ids": [receipt[1]]} if receipt else {}),
+                )
+        except (OSError, ValueError):
+            pass
+    return result
 
 
 
@@ -327,12 +345,24 @@ def _commit_execution_result(action: Any, hydrated: Any, result: dict[str, Any],
             or result.get("status") == "uncertain"
             or (submission.get("submission_attempted") and not result.get("job_id"))
         )
-        if (
+        if outcome["submission_uncertain"] and not result.get("job_id"):
+            result["scheduler_accepted"] = None
+            outcome["scheduler_accepted"] = None
+        rejected_before_dispatch = (
             not result.get("job_id")
             and not outcome["submission_uncertain"]
             and str(result.get("status", "")).lower() in {"block", "blocked", "denied"}
+        )
+        if reservation and hydrated.get("backend") != "local" and re.fullmatch(
+            r"\d+(?:_\d+)?", str(result.get("job_id"))
         ):
-            reservation.unlink(missing_ok=True)
+            # The receipt can outlive both the queue entry and the remote submit lock.
+            from chem_compute_ops.project_layout import replace_text
+
+            try:
+                replace_text(reservation, f"JOB_ID={result['job_id']}\n")
+            except OSError:
+                result.setdefault("warnings", []).append("submit_recovery_receipt_not_saved")
     try:
         reference = tasks.save_task_event(
             hydrated,
@@ -363,9 +393,13 @@ def _commit_execution_result(action: Any, hydrated: Any, result: dict[str, Any],
             result[key] = saved.get(key)
         result["event_id"] = saved.get("event_id")
         result["task_event_recorded_at_ns"] = saved["recorded_at_ns"]
-        if action == "submit" and (saved.get("mlip_batch") or tasks._completed_local_mlip(
-            result, tasks._submission_request_arguments(hydrated)
-        )):
+        if (
+            action == "submit" and not saved.get("submission_uncertain")
+            and (
+                rejected_before_dispatch or saved.get("mlip_batch")
+                or tasks._completed_local_mlip(result, tasks._submission_request_arguments(hydrated))
+            )
+        ):
             reservation.unlink(missing_ok=True)
     except Exception as exc:
         if action != "submit" and not isinstance(exc, (ValueError, OSError)):
@@ -392,15 +426,6 @@ def _commit_execution_result(action: Any, hydrated: Any, result: dict[str, Any],
         )
         if failed or outcome["submission_uncertain"]:
             result.update(next_action="reconcile", retry_permitted=False)
-        if failed and reservation and re.fullmatch(r"\d+(?:_\d+)?", str(result.get("job_id"))):
-            # The queue entry and remote lock can both disappear before the
-            # database recovers. Retain an accounting lookup hint, never proof.
-            from chem_compute_ops.project_layout import replace_text
-
-            try:
-                replace_text(reservation, f"JOB_ID={result['job_id']}\n")
-            except OSError:
-                result.setdefault("warnings", []).append("submit_recovery_receipt_not_saved")
     return result
 
 

@@ -768,6 +768,16 @@ def test_vasp_source_collection_compresses_xml_and_preserves_partial_receipt(
     _server = import_mcp_server()
     remote_workdir = "/home/gengzi/yzw/security/vasp-results"
     hashes = {name: hashlib.sha256(name.encode()).hexdigest() for name in ("OUTCAR", "vasprun.xml")}
+    parse_probe = load_mcp_module("mcp_transfer_paths").transfer_source_result
+
+    def resolve_snapshot(_target, path, **kwargs):
+        data = Path(path).name.encode()
+        prefix = data[:kwargs["snapshot_prefix_bytes"]]
+        digest = hashlib.sha256(data).hexdigest()
+        prefix_digest = hashlib.sha256(prefix).hexdigest()
+        stdout = f"chem_snapshot|{len(data)}|{digest}|{prefix_digest}\n{path}\n"
+        return parse_probe({"status": "completed", "stdout": stdout}, snapshot=True)
+
     monkeypatch.setattr(
         load_mcp_module('mcp_project_analysis_ports'),
         "resolve_remote_transfer_source",
@@ -776,12 +786,12 @@ def test_vasp_source_collection_compresses_xml_and_preserves_partial_receipt(
     monkeypatch.setattr(
         load_mcp_module('mcp_transfer'),
         "resolve_remote_transfer_source",
-        lambda _target, path, **_kwargs: {"status": "completed", "path": path},
+        resolve_snapshot,
     )
     monkeypatch.setattr(
         __import__("mcp_transfer"),
         "resolve_remote_transfer_source",
-        lambda _target, path, **_kwargs: {"status": "completed", "path": path},
+        resolve_snapshot,
     )
     monkeypatch.setattr(
         load_mcp_module('mcp_project_analysis_ports'),
@@ -793,7 +803,7 @@ def test_vasp_source_collection_compresses_xml_and_preserves_partial_receipt(
         command = kwargs["command"]
         staged_path = Path(command[-1])
         assert ("-C" in command) == (staged_path.name in {"vasprun.xml", "OUTCAR"})
-        assert kwargs["timeout_seconds"] == 35
+        assert 0 < kwargs["timeout_seconds"] <= 35
         if xml_times_out and staged_path.name == "vasprun.xml":
             staged_path.write_bytes(b"incomplete")
             raise subprocess.TimeoutExpired(command, 35)

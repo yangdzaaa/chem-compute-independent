@@ -2,13 +2,14 @@
 
 import hashlib
 import json
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from functools import partial
 from pathlib import Path
 
 import numpy as np
 
 CHECKPOINT_BYTES = 2 * 1024**2
+JOIN_TAIL_FRAMES = 8
 
 
 def _read(stream, count, atoms, read_stats=None):
@@ -51,6 +52,45 @@ def _overlap(md, prior, current, t, atoms, chunk, step_interval, read=_read):
                     raise ValueError("conflicting overlap")
                 matched += size
     return matched
+
+
+def _frame_digest(xyz, box):
+    digest = hashlib.sha256()
+    for array in (xyz, box):
+        if not np.isfinite(array).all():
+            return None
+        canonical = array.copy()
+        canonical[(array == 0) & np.signbit(array)] = 0
+        digest.update(canonical.astype("<f4", copy=False).tobytes())
+    return digest.hexdigest()
+
+
+def _overlap_from_tail(path, start, trail, atoms, interval, read_stats):
+    from MDAnalysis.lib.formats.libmdaxdr import TRRFile, XTCFile
+
+    reader = {".xtc": XTCFile, ".trr": TRRFile}.get(Path(path).suffix.lower())
+    if reader is None:
+        raise ValueError("require XTC/TRR")
+    pending = [row for row in trail if row[0] >= start]
+    with reader(path) as stream:
+        if stream.n_atoms != atoms:
+            raise ValueError("atom count mismatch in restart overlap")
+        for expected_time, expected_step, expected_digest in pending:
+            try:
+                frame = stream.read()
+            except (EOFError, OSError, StopIteration) as exc:
+                raise ValueError("conflicting overlap or truncated restart") from exc
+            if read_stats is not None:
+                read_stats["decoded_frames"] += 1
+            if (
+                frame.time != expected_time
+                or (interval and frame.step != expected_step)
+                or not getattr(frame, "hasx", True)
+                or expected_digest is None
+                or _frame_digest(frame.x, frame.box) != expected_digest
+            ):
+                raise ValueError("conflicting overlap")
+        return len(pending), stream._bytes_tell()
 
 
 def _check_tail(path, offset, read_stats=None):
@@ -108,6 +148,8 @@ def blocks(
             overlap = 0
             if previous is not None and first <= previous:
                 overlap = _overlap(md, history, f, first, atoms, chunk, step_interval, read)
+                if read_stats is not None:
+                    read_stats["overlap_reread_frames"] += overlap
             if overlap >= count:
                 raise ValueError("segment contributes no new frames")
             for i in range(overlap, count, chunk):
@@ -152,12 +194,14 @@ def _rolling(
     max_interval_ps=None,
     read_stats=None,
     prefix_digest=None,
+    join_tail=None,
 ):
     import mdtraj as md
 
     from chem_compute_md.online import growing_blocks
 
     prior = state
+    trail = join_tail if join_tail is not None else []
     read = partial(_read, read_stats=read_stats)
     dt = state.get("interval")
     previous = state.get("cursor", {}).get("time")
@@ -171,6 +215,7 @@ def _rolling(
     for i in range(begin, len(paths)):
         path = str(paths[i])
         offset = count = 0
+        overlap_end = 0
         first = None
         if i < len(history):
             _, offset, count, first, _ = history.pop()
@@ -183,8 +228,19 @@ def _rolling(
                 if start <= previous:
                     # A forward read can validate overlap before a torn tail
                     # even when the XDR index cannot enumerate that file.
-                    with md.open(path, "r") as stream:
-                        skip = _overlap(md, history, stream, start, atoms, chunk, interval, read)
+                    if trail and start >= trail[0][0] and trail[-1][0] == previous:
+                        skip, overlap_end = _overlap_from_tail(
+                            path, start, trail, atoms, interval, read_stats
+                        )
+                        if read_stats is not None:
+                            read_stats["overlap_fingerprint_frames"] += skip
+                    else:
+                        with md.open(path, "r") as stream:
+                            skip = _overlap(
+                                md, history, stream, start, atoms, chunk, interval, read
+                            )
+                        if read_stats is not None:
+                            read_stats["overlap_reread_frames"] += skip
                     offset = skip
             prior = {"interval": dt, "last_step": last}
             prefix_digest = None
@@ -197,11 +253,12 @@ def _rolling(
             None,
             prior,
             cursor,
-            skip,
+            skip if not overlap_end else 0,
             max_interval_ps,
             read_stats,
             frame_offset=offset + count,
             prefix_digest=prefix_digest,
+            start_at=overlap_end,
         ):
             times = batch[1]
             if first is None:
@@ -225,6 +282,13 @@ def _rolling(
             last = int(batch[2][-1])
             previous = float(times[-1])
             count += len(times)
+            trail.extend(
+                [float(time), int(step), _frame_digest(xyz, box)]
+                for xyz, time, step, box in zip(
+                    *(values[-JOIN_TAIL_FRAMES:] for values in batch), strict=True
+                )
+            )
+            del trail[:-JOIN_TAIL_FRAMES]
             yield batch
         if not count or (cursor["pending_bytes"] and i < len(paths) - 1):
             raise ValueError("empty segment or incomplete nonterminal frame")
@@ -332,7 +396,7 @@ def _segment_page(page, state, summarize):
     )
 
 
-def _read_indices(path, indices, atoms, open_cursor, counters):
+def _read_indices(path, indices, atoms, open_cursor, counters, left_time=None):
     if open_cursor:
         # Byte anchors are located only while decoding complete records.
         from MDAnalysis.lib.formats.libmdaxdr import TRRFile, XTCFile
@@ -343,6 +407,25 @@ def _read_indices(path, indices, atoms, open_cursor, counters):
         with reader(path) as stream:
             current = -1
             try:
+                if left_time is not None:
+
+                    def time_at(anchor):
+                        stream._bytes_seek(anchors[anchor])
+                        frame = stream.read()
+                        counters["indexed_anchor_seeks"] += 1
+                        counters["time_search_reads"] += 1
+                        counters["indexed_frames_decoded"] += 1
+                        if stream._bytes_tell() > open_cursor["bytes"] or not np.isfinite(
+                            frame.time
+                        ):
+                            raise ValueError("time anchor lies outside the validated XDR prefix")
+                        return frame.time
+
+                    previous = bisect_right(keys, left_time, key=time_at) - 1
+                    if previous >= 0:
+                        indices = range(max(indices.start, keys[previous]), indices.stop)
+                    elif keys:
+                        stream._bytes_seek(0)
                 for index in indices:
                     anchor_pos = bisect_right(keys, index) - 1
                     if anchor_pos >= 0 and keys[anchor_pos] > current:
@@ -378,8 +461,47 @@ def _read_indices(path, indices, atoms, open_cursor, counters):
             yield xyz[0], time[0], step[0], box[0]
 
 
+def _read_span(path, start, stop, atoms, open_cursor, counters, left_time=None):
+    """Stream consecutive records in native batches where file length is validated."""
+    from itertools import batched
+
+    size = min(128, max(1, 100000 // atoms))
+    if open_cursor:
+        source = _read_indices(path, range(start, stop), atoms, open_cursor, counters, left_time)
+        try:
+            for batch in batched(source, size):
+                yield tuple(map(np.asarray, zip(*batch, strict=True)))
+        finally:
+            source.close()
+        return
+
+    import mdtraj as md
+
+    with md.open(path, "r") as stream:
+        if left_time is not None:
+
+            def time_at(index):
+                stream.seek(index)
+                _, time, _, _ = _read(stream, 1, atoms)
+                counters["time_search_reads"] += 1
+                counters["indexed_frames_decoded"] += 1
+                return time[0]
+
+            start += bisect_right(range(start, stop), left_time, key=time_at) - 1
+        if start or left_time is not None:
+            stream.seek(start)
+        for offset in range(start, stop, size):
+            batch = _read(stream, min(size, stop - offset), atoms)
+            counters["native_batch_reads"] += 1
+            counters["indexed_frames_decoded"] += len(batch[1])
+            yield batch
+
+
 def _indexed_frames(history, frames, topology, atoms, selected, discard_count, stride, cursor):
     """Use the validated frame map to reopen only the requested segments."""
+    from itertools import groupby
+    from operator import itemgetter
+
     if len(frames) * atoms > 50000 or any(not 0 <= i < selected for i in frames):
         raise ValueError("invalid frame index or extract exceeds 50000 atom positions")
     ends = np.cumsum([row[2] for row in history])
@@ -394,16 +516,15 @@ def _indexed_frames(history, frames, topology, atoms, selected, discard_count, s
     for segment, requests in reads.items():
         path = history[segment][0]
         ordered = sorted(requests, key=lambda row: row[-1])
+        grouped = {local: list(rows) for local, rows in groupby(ordered, key=itemgetter(3))}
         source = _read_indices(
             path,
-            (row[-1] for row in ordered),
+            grouped,
             atoms,
             cursor if segment == len(history) - 1 else None,
             counters,
         )
-        for (position, frame, joined, local), (xyz, time, step, box) in zip(
-            ordered, source, strict=True
-        ):
+        for local, (xyz, time, step, box) in zip(grouped, source, strict=True):
             if (
                 not np.isfinite(time)
                 or xyz.shape != (atoms, 3)
@@ -412,9 +533,7 @@ def _indexed_frames(history, frames, topology, atoms, selected, discard_count, s
                 or np.linalg.det(box) <= 0
             ):
                 raise ValueError("invalid coordinate or cell in indexed frame")
-            result[position] = dict(
-                frame=frame,
-                joined_frame=joined,
+            record = dict(
                 source_segment=segment,
                 source_frame=local,
                 source_path=path,
@@ -424,120 +543,184 @@ def _indexed_frames(history, frames, topology, atoms, selected, discard_count, s
                 xyz_nm=xyz.tolist(),
                 cell_nm=box.tolist(),
             )
+            for position, frame, joined, _ in grouped[local]:
+                result[position] = record | dict(frame=frame, joined_frame=joined)
     return result, counters
 
 
-def _elapsed_query(window, summary, history, atoms, options, project, charges):
+def _elapsed_query(windows, summary, history, atoms, options, project, charges, vectors):
     """Subtract cumulative integrals, replaying only from the nearest saved boundaries."""
-    from itertools import batched
-
     from chem_compute_md.charge_profile import charge_moments, describe_charge, integrate_charge
+    from chem_compute_md.online import elapsed_rdf_report, integrate_rdf, pair_counts
 
-    left, right = window
     full = summary["elapsed"]
-    if not full["first_time"] <= left < right <= full["last_time"]:
-        raise ValueError("elapsed_window_ps must be within the observed time span")
+    for left, right in windows:
+        if not full["first_time"] <= left < right <= full["last_time"]:
+            raise ValueError(
+                f"elapsed window [{left}, {right}] must be within the observed time span"
+            )
     edges = np.asarray(options["edges_nm"])
     widths = np.diff(edges) * 0.602214076
     joint = options.get("joint_blocks", False)
+    rdf = options.get("elapsed_rdf", False)
     surface, carbon, nitrogen = (options[key] for key in ("surface", "carbon", "nitrogen"))
-    counters = dict(indexed_frames_decoded=0, indexed_anchor_seeks=0)
+    counters = dict(
+        indexed_frames_decoded=0, indexed_anchor_seeks=0, native_batch_reads=0, time_search_reads=0
+    )
     boundary_indices = sorted(map(int, summary["checkpoints"]))
     boundary_times = [history[i - 1][-1] for i in boundary_indices]
     replayed = set()
 
-    def prefix(stop):
-        if stop == full["last_time"]:
-            return [summary[key]["integral"] for key in keys]
-        nearest = bisect_right(boundary_times, stop) - 1
-        start = boundary_indices[nearest] if nearest >= 0 else 0
-        carried = json.loads(summary["checkpoints"][str(start)]) if start else {}
+    def prefix(start, stops, left_time=None):
+        carried = (
+            json.loads(summary["checkpoints"][str(start)]) if start and left_time is None else {}
+        )
         density = carried.get(
             "elapsed",
             dict(integral=np.zeros((2, len(widths))).tolist(), first_time=None, last_time=None),
         )
         joint_state = carried.get("joint", {})
         charge_state = carried.get("charge", {})
+        radial = carried.get("observables", {}).get("rdf_elapsed", {})
+        current = iter(stops)
+        stop = next(current)
+
+        def capture(time):
+            dt = time - density["last_time"]
+            return [
+                np.asarray(row["integral"]) + dt * np.asarray(row[last])
+                for row, last in (
+                    (density, "last_density"),
+                    (joint_state, "last"),
+                    (charge_state, "last"),
+                    (radial, "last"),
+                )
+                if row
+            ]
+
         discard_count = summary["total"] - summary["raw"]
         offset = sum(row[2] for row in history[:start])
         for i in range(start, len(history)):
-            path, skip, count, first, last = history[i]
+            path, skip, count, first, _ = history[i]
             if offset + count <= discard_count:
                 offset += count
                 continue
-            if density["last_time"] is not None and stop <= first:
-                break
+            while stop is not None and density["last_time"] is not None and stop <= first:
+                integrals[stop] = capture(stop)
+                stop = next(current, None)
+            if stop is None:
+                return
             cursor = summary["cursor"] if i == len(history) - 1 else None
-            source = _read_indices(
+            source = _read_span(
                 path,
-                range(skip + max(0, discard_count - offset), skip + count),
+                skip + max(0, discard_count - offset),
+                skip + count,
                 atoms,
                 cursor,
                 counters,
+                left_time,
             )
             replayed.add(i)
             try:
-                for batch in batched(source, min(128, max(1, 100000 // atoms))):
-                    xyz, times, _, cell = map(np.asarray, zip(*batch, strict=True))
-                    take = int(np.searchsorted(times, stop, side="right"))
-                    if take:
-                        coords, times, cell = xyz[:take], times[:take], cell[:take]
-                        z, e, area, *_ = project(coords, cell, surface, edges)
-                        mobile = z[:, carbon + nitrogen]
-                        bins = np.searchsorted(e, mobile, side="right") - 1
-                        bins[mobile == e[-1]] = len(e) - 2
-                        _integrate_density(bins, area, widths, len(carbon), times, density)
-                        if joint:
-                            _integrate_joint(bins, area, widths, len(carbon), times, joint_state)
-                        if charges is not None:
-                            integrate_charge(
-                                charge_state, charge_moments(z, e, area, charges), times
-                            )
-                    if take < len(batch) or (stop <= last and density["last_time"] == stop):
-                        break
+                for xyz, times, _, cell in source:
+                    pos = 0
+                    while pos < len(times) and stop is not None:
+                        take = int(np.searchsorted(times, stop, side="right"))
+                        sl = slice(pos, take)
+                        pos = take
+                        step_times = times[sl]
+                        if len(step_times):
+                            coords, boxes = xyz[sl], cell[sl]
+                            z, e, area, *_ = project(coords, boxes, surface, edges)
+                            mobile = z[:, carbon + nitrogen]
+                            bins = np.searchsorted(e, mobile, side="right") - 1
+                            bins[mobile == e[-1]] = len(e) - 2
+                            _integrate_density(bins, area, widths, len(carbon), step_times, density)
+                            if joint:
+                                _integrate_joint(
+                                    bins, area, widths, len(carbon), step_times, joint_state
+                                )
+                            if charges is not None:
+                                integrate_charge(
+                                    charge_state, charge_moments(z, e, area, charges), step_times
+                                )
+                            if rdf:
+                                samples = pair_counts(
+                                    coords,
+                                    boxes,
+                                    carbon,
+                                    nitrogen,
+                                    options["rdf_edges_nm"],
+                                    vectors,
+                                    per_frame=True,
+                                )
+                                integrate_rdf(radial, step_times, samples, 1 / np.linalg.det(boxes))
+                        if stop <= times[-1]:
+                            integrals[stop] = capture(stop)
+                            stop = next(current, None)
+                    if stop is None:
+                        return
             finally:
                 source.close()
-            if stop <= last:
-                break
             offset += count
-        dt = stop - density["last_time"]
-        values = [np.asarray(density["integral"]) + dt * np.asarray(density["last_density"])]
-        if joint:
-            values.append(
-                np.asarray(joint_state["integral"]) + dt * np.asarray(joint_state["last"])
-            )
-        if charges is not None:
-            values.append(
-                np.asarray(charge_state["integral"]) + dt * np.asarray(charge_state["last"])
-            )
-        return values
 
     keys = ["elapsed", *(["joint"] if joint else []), *(["charge"] if charges is not None else [])]
-    averages = [
-        (np.asarray(end) - np.asarray(start)) / (right - left)
-        for start, end in zip(prefix(left), prefix(right), strict=True)
-    ]
-    carbon_mean, nitrogen_mean = averages[0]
-    result = dict(
-        time_range_ps=window,
-        C_mean_mol_L=carbon_mean.tolist(),
-        N_mean_mol_L=nitrogen_mean.tolist(),
+    integrals = {}
+    stops = sorted({v for window in windows for v in window})
+    segment_ends = [row[-1] for row in history]
+    local = bisect_left(segment_ends, stops[0])
+    _, _, size, first, end = history[local]
+    # Within one long segment the earlier integral cancels, even on an irregular grid.
+    if size >= 512 and first + (end - first) / 8 <= stops[0] < stops[-1] <= end:
+        prefix(local, stops, left_time=stops[0])
+    else:
+        queries = {}
+        for stop in stops:
+            if stop == full["last_time"]:
+                integrals[stop] = [summary[key]["integral"] for key in keys]
+                if rdf:
+                    integrals[stop].append(summary["observables"]["rdf_elapsed"]["integral"])
+                continue
+            nearest = bisect_right(boundary_times, stop) - 1
+            start = boundary_indices[nearest] if nearest >= 0 else 0
+            queries.setdefault(start, []).append(stop)
+        for start, query in queries.items():
+            prefix(start, query)
+    results = []
+    for left, right in windows:
+        averages = [
+            (np.asarray(end) - np.asarray(start)) / (right - left)
+            for start, end in zip(integrals[left], integrals[right], strict=True)
+        ]
+        carbon_mean, nitrogen_mean = averages[0]
+        result = dict(
+            time_range_ps=[left, right],
+            C_mean_mol_L=carbon_mean.tolist(),
+            N_mean_mol_L=nitrogen_mean.tolist(),
+        )
+        if joint:
+            product, occupied = averages[1]
+            result.update(
+                CN_mean_product_mol_L2=product.tolist(),
+                joint_occupied_time_fraction=occupied.tolist(),
+                CN_covariance_mol_L2=(product - carbon_mean * nitrogen_mean).tolist(),
+            )
+        if charges is not None:
+            result["charge_profile"] = describe_charge(
+                options["charge_profile"], charges, edges, averages[2 if joint else 1]
+            )
+        if rdf:
+            result["elapsed_rdf"] = elapsed_rdf_report(averages[-1], 1, options)
+        results.append(result)
+    return dict(
+        windows=results,
         replayed_segments=sorted(replayed),
         decoded_frames=counters["indexed_frames_decoded"],
+        native_batch_reads=counters["native_batch_reads"],
+        time_search_reads=counters["time_search_reads"],
         weighting="left-held observations clipped to the explicit time interval",
+        atom_indices={"C": carbon, "N": nitrogen, "surface": surface},
     )
-    if joint:
-        product, occupied = averages[1]
-        result.update(
-            CN_mean_product_mol_L2=product.tolist(),
-            joint_occupied_time_fraction=occupied.tolist(),
-            CN_covariance_mol_L2=(product - carbon_mean * nitrogen_mean).tolist(),
-        )
-    if charges is not None:
-        result["charge_profile"] = describe_charge(
-            options["charge_profile"], charges, edges, averages[-1]
-        )
-    return result
 
 
 def density(paths, topology, atoms, discard, stride, seed, state, options, project):
@@ -550,6 +733,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     observable_page = options.pop("observable_segment_page", None)
     extract = options.pop("extract", None)
     window = options.pop("elapsed_window_ps", None)
+    windows = options.pop("elapsed_windows_ps", None)
     event_page = options.pop("residence_event_page", None)
     from chem_compute_md.online import advance_digest, observe, report
     from chem_compute_md.time_statistics import tick_indices
@@ -582,11 +766,24 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         "_shell_groups",
         "residence_events",
         "msd_block_max_lag_frames",
+        "elapsed_rdf",
     }:
         raise ValueError("density detail accepts selections and sampling only")
     tick = options.get("sampling_tick_ps")
-    if window is not None and (not tick or len(window) != 2 or not np.isfinite(window).all()):
-        raise ValueError("elapsed_window_ps requires two finite times and an explicit time grid")
+    elapsed_rdf = options.get("elapsed_rdf", False)
+    if elapsed_rdf and (not tick or "rdf_edges_nm" not in options):
+        raise ValueError("elapsed_rdf requires an explicit time grid and rdf_edges_nm")
+    if window is not None and windows is not None:
+        raise ValueError("choose a single elapsed_window_ps or an elapsed_windows_ps list")
+    requested_windows = [window] if window is not None else windows
+    if requested_windows is not None and (
+        not tick
+        or not 1 <= len(requested_windows) <= 16
+        or any(len(row) != 2 or not np.isfinite(row).all() for row in requested_windows)
+    ):
+        raise ValueError(
+            "elapsed windows require two finite times per interval and an explicit time grid"
+        )
     max_interval = options.get("max_interval_ps")
     joint = options.get("joint_blocks", False)
     joint_residence = options.get("stream_joint_residence", False)
@@ -701,9 +898,13 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         raise ValueError("invalid block or grid")
     if joint or charge_spec is not None:
         chunk = min(chunk, max(1, 250_000 // (len(edges) - 1)))
+    if elapsed_rdf:
+        chunk = min(chunk, max(1, 250_000 // max(1, len(options["rdf_edges_nm"]) - 1)))
     settings = [_identity(topology), discard, stride, seed, options]
     if hbonds:
-        settings.append("hydrogen_network_v1")
+        settings.append("hydrogen_residence_bounds_v2")
+    if shell:
+        settings.append("shell_exchange_bounds_v2")
     config = hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()
     files = [_identity(p) for p in paths]
     state = dict(state or {})
@@ -808,10 +1009,16 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     last_observed = history[-1][-1] if history else None
     if growing:
         total = state.get("total", 0)
-    read_stats = dict(decoded_frames=0, hashed_prefix_bytes=prechecked_bytes)
+    read_stats = dict(
+        decoded_frames=0,
+        hashed_prefix_bytes=prechecked_bytes,
+        overlap_fingerprint_frames=0,
+        overlap_reread_frames=0,
+    )
     segment_reads = []
-    read_totals = dict(decoded_frames=0, hashed_prefix_bytes=0)
+    read_totals = dict.fromkeys(read_stats, 0)
     checkpoint_size = sum(len(row) for row in checkpoints.values())
+    join_tail = list(state.get("join_tail", []))
 
     def snapshot():
         summary = dict(
@@ -830,6 +1037,8 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         )
         if tick:
             summary["elapsed"] = elapsed
+        if join_tail:
+            summary["join_tail"] = join_tail
         if lag is not None:
             summary["block_msd"] = msd_state
         if joint:
@@ -884,6 +1093,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
             max_interval,
             read_stats,
             prefix_digest,
+            join_tail,
         )
         if growing
         else blocks(
@@ -955,6 +1165,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
                 project,
                 vectors,
                 validate_bins,
+                times=t[take] if elapsed_rdf else None,
             )
         if lag is not None:
             from chem_compute_md.online import observe_msd
@@ -1025,9 +1236,16 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     summary = dict(**snapshot(), config=config, files=files, checkpoints=checkpoints)
     queried = (
         _elapsed_query(
-            window, summary, history, atoms, options, project, charges if charge_spec else None
+            requested_windows,
+            summary,
+            history,
+            atoms,
+            options,
+            project,
+            charges if charge_spec else None,
+            vectors,
         )
-        if window is not None
+        if requested_windows is not None
         else None
     )
     if queried is not None and files != [_identity(p) for p in paths]:
@@ -1071,7 +1289,10 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         result["indexed_snapshots"] = snapshots
         result["recovery"].update(index_counters)
     if queried is not None:
-        result["elapsed_window"] = queried
+        if window is not None:
+            result["elapsed_window"] = queried.pop("windows")[0] | queried
+        else:
+            result["elapsed_windows"] = queried
     if event_page is not None:
         from chem_compute_md.stream_residence import read_event_page
 
@@ -1095,6 +1316,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         result.update(
             sampling_tick_ps=tick,
             observed_duration_ps=duration,
+            observed_time_range_ps=[elapsed["first_time"], elapsed["last_time"]],
             time_weighting="Left-held samples over the observed span. Equal-duration block SEM requires full analysis.",
         )
         for i, key in enumerate(("C", "N")):
@@ -1166,6 +1388,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
             difference = {
                 key: np.asarray(value) - np.asarray(start.get(key, 0))
                 for key, value in after["observables"].items()
+                if key != "rdf_elapsed"
             }
             values = {"frames": count}
             report(difference, options, values)
@@ -1178,4 +1401,12 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         from chem_compute_md.online import report_msd
 
         result["block_msd"] = report_msd(msd_state, width, lag)
+    if elapsed_rdf:
+        from chem_compute_md.online import elapsed_rdf_report
+
+        result["elapsed_rdf"] = elapsed_rdf_report(
+            stats["rdf_elapsed"]["integral"],
+            result["observed_duration_ps"],
+            options,
+        )
     return result

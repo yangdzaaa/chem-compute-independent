@@ -6,7 +6,11 @@ import os
 import sys
 from pathlib import Path
 
-from chem_compute_core.runtime_support import _snapshot_socket, snapshot_connection_scope
+from chem_compute_core.runtime_support import (
+    _snapshot_socket,
+    run_remote_snapshot_process,
+    snapshot_connection_scope,
+)
 from chem_compute_core.runtime_support import run_process as run_process_group
 from chem_mcp_shared import JsonDict
 from mcp_execution_ports import run_remote_process as execute_remote_process
@@ -34,6 +38,9 @@ from mcp_transfer_paths import (
     resolve_remote_transfer_source as implementation_resolve_remote_transfer_source,
 )
 from mcp_transfer_plan import collect_transfer_plan
+
+_TRANSFER_CLIENT_TOOLS = {"remote-transfer-small-file-read", "scp", "sftp"}
+_GUARDED_READ_TOOLS = {"remote-transfer-source-guard", "remote-transfer-small-file-read"}
 
 _WATCH_CLIENT = """\
 import os, signal, subprocess, sys
@@ -92,12 +99,10 @@ def resolve_remote_transfer_source(
 
 
 def run_process(**kwargs):
-    if _snapshot_socket.get() is not None and kwargs["tool_id"] in {
-        "remote-transfer-source-guard",
-        "scp",
-        "sftp",
-    }:
-        if os.name == "posix" and kwargs["tool_id"] in {"scp", "sftp"}:
+    if _snapshot_socket.get() is not None and kwargs["tool_id"] in (
+        _GUARDED_READ_TOOLS | _TRANSFER_CLIENT_TOOLS
+    ):
+        if os.name == "posix" and kwargs["tool_id"] in _TRANSFER_CLIENT_TOOLS:
             command = kwargs["command"]
             kwargs["command"] = [
                 sys.executable,
@@ -114,7 +119,7 @@ def run_process(**kwargs):
 def _transfer_process(**kwargs):
     scope = _snapshot_socket.get()
     command = kwargs["command"]
-    if scope is not None and kwargs["tool_id"] in {"remote-transfer-source-guard", "scp", "sftp"}:
+    if scope is not None and kwargs["tool_id"] in (_GUARDED_READ_TOOLS | _TRANSFER_CLIENT_TOOLS):
         kwargs["command"] = [
             command[0],
             "-oBatchMode=yes",
@@ -134,7 +139,7 @@ def run_remote_process(**kwargs):
     scope = _snapshot_socket.get()
     if (
         scope is not None
-        and kwargs["tool_id"] == "remote-transfer-source-guard"
+        and kwargs["tool_id"] in _GUARDED_READ_TOOLS
         and scope[0] == normalize_remote_target(kwargs["target"])
     ):
         return run_bound_remote_process(**kwargs, process_executor=_transfer_process)
@@ -144,7 +149,14 @@ def run_remote_process(**kwargs):
 def remote_transfer_get(arguments: JsonDict) -> JsonDict:
     if "files" not in arguments and (
         arguments.keys()
-        & {"file_page", "file_timeout_seconds", "file_sha256", "collection_identity"}
+        & {
+            "file_page",
+            "file_timeout_seconds",
+            "file_sha256",
+            "collection_identity",
+            "batch_small_files",
+            "repair_ranges",
+        }
         or arguments.get("report") == "changes"
     ):
         return {
@@ -155,10 +167,14 @@ def remote_transfer_get(arguments: JsonDict) -> JsonDict:
         }
     target = normalize_remote_target(arguments.get("target"))
     with snapshot_connection_scope(target):
-        receive = (
-            collect_transfer_plan if "files" in arguments else implementation_remote_transfer_get
-        )
-        return receive(
+        if "files" in arguments:
+            return collect_transfer_plan(
+                arguments,
+                process_executor=_transfer_process,
+                remote_executor=run_remote_process,
+                range_executor=run_remote_snapshot_process,
+            )
+        return implementation_remote_transfer_get(
             arguments, process_executor=_transfer_process, remote_executor=run_remote_process
         )
 

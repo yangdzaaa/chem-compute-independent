@@ -1,8 +1,10 @@
 """Observed attempt costs, with explicit open cohorts and independent labels."""
 
 from collections import Counter, defaultdict
-from math import isclose, isfinite
+from itertools import pairwise
+from math import isclose
 from statistics import mean
+from sys import float_info
 
 DIMENSIONS = (
     "metal",
@@ -11,9 +13,11 @@ DIMENSIONS = (
     "anchor",
     "site",
     "model_version",
+    "weights_sha256",
     "generator",
     "dft_settings_hash",
     "environment",
+    "hardware",
 )
 COSTS = (
     "dft_core_hours",
@@ -38,22 +42,74 @@ PROVENANCE = (
     "artifact_hash",
     "accepted",
 )
+FAILED_STATES = frozenset(
+    {
+        "FAILED",
+        "CANCELLED",
+        "CANCELED",
+        "TIMEOUT",
+        "OUT_OF_MEMORY",
+        "NODE_FAIL",
+        "BOOT_FAIL",
+        "PREEMPTED",
+        "DEADLINE",
+        "REVOKED",
+        "SPECIAL_EXIT",
+    }
+)
+ACTIVE_STATES = frozenset(
+    {
+        "PENDING",
+        "RUNNING",
+        "SUBMITTED",
+        "QUEUED",
+        "CONFIGURING",
+        "SUSPENDED",
+        "COMPLETING",
+        "RESIZING",
+        "REQUEUED",
+        "REQUEUE_FED",
+        "REQUEUE_HOLD",
+        "SIGNALING",
+        "STAGE_OUT",
+        "UNKNOWN",
+    }
+)
+INPUT_ONLY_STATES = frozenset({"DRAFTED", "PLANNED", "PREPARED", "VALIDATED", "STAGED"})
+OPEN_STATES = (
+    ACTIVE_STATES
+    | INPUT_ONLY_STATES
+    | {
+        "UNCOLLECTED",
+        "AWAITING_REVIEW",
+        "PARSED",
+        "COLLECTED",
+        "OBSERVED",
+        "SUBMISSION_UNCERTAIN",
+    }
+)
 
 
 def _rate(n, d):
     return n / d if d else None
 
 
+def _number(value):
+    return type(value) in (int, float) and -float_info.max <= value <= float_info.max
+
+
 def _outcomes(values, closed):
-    known = [v for v in values if type(v) is bool]
-    yes = sum(known)
-    n = len(values)
-    pending = n - len(known)
+    n = yes = no = 0
+    for v in values:
+        n += 1
+        yes += v is True
+        no += v is False
+    pending = n - yes - no
     return {
         "n": n,
         "yes": yes,
         "pending": pending,
-        "known_rate": _rate(yes, len(known)),
+        "known_rate": _rate(yes, yes + no),
         "final_rate": _rate(yes, n) if closed and not pending else None,
         "bounds": [_rate(yes, n), _rate(yes + pending, n)],
     }
@@ -73,9 +129,9 @@ def _unique(rows, fields):
 def check_distinct_allocations(rows):
     places = defaultdict(set)
     for row in rows:
-        if not row.get("job_id") or not row.get("remote_workdir"):
+        if not row.get("job_id"):
             continue
-        identity = str(row["job_id"]), row["remote_workdir"]
+        identity = str(row["job_id"])
         target = row.get("target") or None
         seen = places[identity]
         if target in seen or None in seen or (target is None and seen):
@@ -83,15 +139,19 @@ def check_distinct_allocations(rows):
         seen.add(target)
 
 
-def _stats(rows, key):
-    values = [r[key] for r in rows if r.get(key) is not None]
-    if any(type(v) not in (float, int) or not isfinite(v) or v < 0 for v in values):
+def _stats(rows, key, *, validate=True):
+    values = [value for row in rows if (value := row.get(key)) is not None]
+    if validate and any(not _number(value) or value < 0 for value in values):
         raise ValueError(f"invalid_cost_or_count: {key}")
+    n = len(values)
+    total = sum(values)
+    if not _number(total):
+        raise ValueError(f"cost_sum_overflow: {key}")
     return {
-        "n": len(values),
-        "unknown": len(rows) - len(values),
-        "sum": sum(values) if values else None,
-        "mean": mean(values) if values else None,
+        "n": n,
+        "unknown": len(rows) - n,
+        "sum": total if n else None,
+        "mean": _rate(total, n),
     }
 
 
@@ -129,15 +189,15 @@ def _timeline(intervals):
     edge = ordered[0][0]
     union = 0
     for a, b in ordered:
-        if b < a or not isfinite(a) or not isfinite(b):
+        if b < a or not _number(a) or not _number(b):
             raise ValueError("invalid_time_window")
         union += max(0, b - max(a, edge))
         edge = max(edge, b)
-    return {
-        "elapsed_s": edge - ordered[0][0],
-        "busy_union_s": union,
-        "cumulative_s": sum(b - a for a, b in ordered),
-    }
+    elapsed = edge - ordered[0][0]
+    cumulative = sum(b - a for a, b in ordered)
+    if not all(map(_number, (elapsed, union, cumulative))):
+        raise ValueError("time_window_overflow")
+    return {"elapsed_s": elapsed, "busy_union_s": union, "cumulative_s": cumulative}
 
 
 def execution_wall_time(rows, *, window_complete):
@@ -158,14 +218,7 @@ def execution_wall_time(rows, *, window_complete):
                 raise ValueError("execution_stop_requires_start")
             continue
         end = row.get("observed_s") if stop is None else stop
-        if (
-            type(start) not in (int, float)
-            or not isfinite(start)
-            or (
-                end is not None
-                and (type(end) not in (int, float) or not isfinite(end) or end < start)
-            )
-        ):
+        if not _number(start) or (end is not None and (not _number(end) or end < start)):
             raise ValueError("invalid_execution_interval")
         if row.get("prepared_s") is not None and start < row["prepared_s"]:
             raise ValueError("execution_precedes_task_preparation")
@@ -185,23 +238,15 @@ def execution_wall_time(rows, *, window_complete):
 
 
 def _decision(row):
-    state = str(row.get("state") or "unknown").upper()
-    if state in {
-        "PENDING",
-        "RUNNING",
-        "UNKNOWN",
-        "UNCOLLECTED",
-        "AWAITING_REVIEW",
-        "SUBMITTED",
-        "QUEUED",
-        "CONFIGURING",
-        "PARSED",
-        "COLLECTED",
-    }:
+    state = str(row.get("state") or "unknown").strip().upper()
+    scheduler = row.get("scheduler_state")
+    if scheduler in ACTIVE_STATES:
+        return None
+    if state in FAILED_STATES or scheduler in FAILED_STATES:
+        return False
+    if state in OPEN_STATES:
         return None
     if row.get("identity_retained") is False and row.get("intact_target") is True:
-        return False
-    if state in {"FAILED", "CANCELLED", "CANCELED", "TIMEOUT", "OUT_OF_MEMORY"}:
         return False
     return row.get("accepted") if type(row.get("accepted")) is bool else None
 
@@ -216,10 +261,8 @@ def observed_attempt(task):
         old = row.get(key)
         if (
             old is not None
-            and old != value
-            and not (
-                type(old) in (float, int) and type(value) in (float, int) and isclose(old, value)
-            )
+            and (old != value or (type(old) is bool) != (type(value) is bool))
+            and not (_number(old) and _number(value) and isclose(old, value))
         ):
             raise ValueError(f"receipt_conflict:{key}")
         row[key] = value
@@ -228,7 +271,7 @@ def observed_attempt(task):
         record = row.pop("task_record")
         if not isinstance(record, dict) or not record.get("task_id"):
             raise ValueError("invalid_task_record")
-        for key in ("task_id", "job_id", "remote_workdir", "engine", "state"):
+        for key in ("task_id", "job_id", "remote_workdir", "target", "engine", "state"):
             bind(key, record.get(key))
     if "analysis_receipt" in row:
         receipt = row.pop("analysis_receipt")
@@ -256,20 +299,17 @@ def observed_attempt(task):
         analysis = receipt["analysis_result"]
         health = analysis.get("trajectory_health") or {}
         segments = health.get("segments", [])
-        frames = [f for segment in segments for f in segment["frames"]]
+        frame_count = sum(len(segment["frames"]) for segment in segments)
+        first_frame = next((segment["frames"][0] for segment in segments if segment["frames"]), {})
+        if first_frame.get("ionic_iteration") == 1 and first_frame.get("scf_converged") is True:
+            bind("first_force", first_frame.get("active_max_force_ev_per_ang"))
         if (
-            frames
-            and frames[0].get("ionic_iteration") == 1
-            and frames[0].get("scf_converged") is True
-        ):
-            bind("first_force", frames[0].get("active_max_force_ev_per_ang"))
-        if (
-            frames
-            and len(frames) == health.get("complete_steps")
+            frame_count
+            and frame_count == health.get("complete_steps")
             and health.get("latest_frame_confirmed") is True
             and analysis.get("outcar_summary", {}).get("completed") is True
         ):
-            bind("ionic_steps", len(frames))
+            bind("ionic_steps", frame_count)
             totals = [s.get("total_scf_iterations") for s in segments]
             if None not in totals:
                 bind("scf_iterations", sum(totals))
@@ -278,6 +318,7 @@ def observed_attempt(task):
         if (
             not isinstance(job, dict)
             or job.get("record_scope") == "step"
+            or "." in str(job.get("JobId"))
             or not row.get("job_id")
             or str(job.get("JobId")) != str(row["job_id"])
             or not row.get("remote_workdir")
@@ -285,15 +326,25 @@ def observed_attempt(task):
         ):
             raise ValueError("scheduler_receipt_mismatch")
         state = (str(job.get("JobState") or "").strip().upper() or "UNKNOWN").split()[0]
+        bind("target", job.get("target"))
         bind("scheduler_state", state)
+        bind("submitted", True)
+        bind("scheduler_accepted", True)
         if (state != "COMPLETED" and row.get("accepted") is True) or (
-            state in {"PENDING", "RUNNING", "UNKNOWN", "CONFIGURING"}
-            and row.get("accepted") is not None
+            state in OPEN_STATES and row.get("accepted") is not None
         ):
             raise ValueError("receipt_outcome_conflict")
-        if not row.get("state"):
+        if not row.get("state") or str(row["state"]).strip().upper() in {
+            "UNKNOWN",
+            "PENDING",
+            "RUNNING",
+            "CONFIGURING",
+            "SUBMITTED",
+            "QUEUED",
+            "SUBMISSION_UNCERTAIN",
+        }:
             row["state"] = state
-        if state in {"COMPLETED", "FAILED", "CANCELLED", "TIMEOUT", "OUT_OF_MEMORY", "RUNNING"}:
+        if state in {"COMPLETED", "RUNNING"} or state in FAILED_STATES:
             for source, target in (("AllocCPUS", "allocated_cpus"), ("ElapsedRaw", "elapsed_s")):
                 value = str(job.get(source))
                 if value.isdecimal() and (source != "AllocCPUS" or int(value) > 0):
@@ -309,31 +360,46 @@ def observed_attempt(task):
                     raise ValueError("ambiguous_scheduler_gpu_allocation")
                 if gpu_counts and gpu_counts[0].isdecimal():
                     bind("allocated_gpus", int(gpu_counts[0]))
-    if (
-        row.get("engine") in {"vasp", "dft"}
-        and row.get("allocated_cpus") is not None
-        and row.get("elapsed_s") is not None
-    ):
-        bind("dft_core_hours", row["allocated_cpus"] * row["elapsed_s"] / 3600)
-    if row.get("allocated_gpus") is not None and row.get("elapsed_s") is not None:
-        if row["allocated_gpus"] < 0 or row["elapsed_s"] < 0:
-            raise ValueError("negative_resource_consumption")
-        bind("gpu_hours", row["allocated_gpus"] * row["elapsed_s"] / 3600)
+    for key in ("allocated_cpus", "allocated_gpus", "elapsed_s"):
+        if row.get(key) is not None and (not _number(row[key]) or row[key] < 0):
+            raise ValueError(f"invalid_resource_consumption:{key}")
+    elapsed = row.get("elapsed_s")
+    cpus = row.get("allocated_cpus")
+    gpus = row.get("allocated_gpus")
+    engine = row.get("engine")
+    if elapsed is not None:
+        hours = elapsed / 3600
+        if engine in {"vasp", "dft"} and cpus is not None:
+            bind("dft_core_hours", cpus * hours)
+        if engine == "mlip" and cpus is not None and row.get("mlip_cpu_hours") is None:
+            bind("mlip_cpu_hours", cpus * hours)
+        if gpus is not None:
+            bind("gpu_hours", gpus * hours)
     return row
 
 
-def summarize(rows, closed):
+def summarize(rows, closed, attempts, gaps, costs):
     first = [r for r in rows if r["attempt"] == 1 and r.get("submitted") is True]
-    outcomes = _outcomes([_decision(r) for r in first], closed)
-    received = _outcomes([r.get("scheduler_accepted") for r in first], closed)
-    passed = [r for r in rows if _decision(r) is True]
+    outcomes = _outcomes((r["_scientific_decision"] for r in first), closed)
+    received = _outcomes((r.get("scheduler_accepted") for r in first), closed)
+    passed = [r for r in rows if r["_scientific_decision"] is True]
     results = {r["result_id"] for r in passed if r.get("result_id")}
-    pending = [r for r in rows if _decision(r) is None]
-    costs = {k: _stats(rows, k) for k in COSTS}
+    pending = [r for r in rows if r["_scientific_decision"] is None]
     total = costs["dft_core_hours"]
-    complete = (
-        closed and not pending and len(passed) == sum(bool(r.get("result_id")) for r in passed)
-    )
+    delivered_systems = {
+        r["system_id"] for r in passed if r.get("result_id") and r.get("accepted_s") is not None
+    }
+    prepared_by_attempt = {}
+    for system in delivered_systems - gaps:
+        earliest = None
+        for r in sorted(attempts[system], key=lambda r: r["attempt"]):
+            stamp = r.get("prepared_s")
+            if stamp is None:
+                break
+            earliest = stamp if earliest is None else min(earliest, stamp)
+            prepared_by_attempt[system, r["attempt"]] = earliest
+    unidentified = sum(not r.get("result_id") for r in passed)
+    complete = closed and not gaps and not pending and not unidentified
     core = total["sum"] if complete and not total["unknown"] else None
     discarded = [r for r in rows if r.get("invalid_cost") is True]
     traced = {
@@ -342,40 +408,55 @@ def summarize(rows, closed):
         if r.get("result_id") and all(r.get(k) not in (None, "") for k in PROVENANCE)
     }
     submitted = [r for r in rows if r.get("submitted") is True]
-    finished = [r for r in rows if r.get("result_id") and _decision(r) is not None]
-    per_result = {}
-    for r in finished:
-        if r.get("prepared_s") is not None and r.get("accepted_s") is not None and _decision(r):
-            elapsed = r["accepted_s"] - r["prepared_s"]
-            if elapsed < 0:
+    delivery = defaultdict(list)
+    for r in passed:
+        if r.get("result_id"):
+            delivery[r["result_id"]].append(r)
+    spans = []
+    for observations in delivery.values():
+        delivered = [r.get("accepted_s") for r in observations]
+        prepared = [prepared_by_attempt.get((r["system_id"], r["attempt"])) for r in observations]
+        if None not in delivered and None not in prepared:
+            elapsed = min(delivered) - min(prepared)
+            if not _number(elapsed) or elapsed < 0:
                 raise ValueError("invalid_result_time")
-            per_result[r["result_id"]] = min(elapsed, per_result.get(r["result_id"], elapsed))
+            spans.append(elapsed)
+    maximum_results = len(results) + len(pending) + unidentified if closed and not gaps else None
     return {
         "attempts": len(rows),
-        "systems": len({r["system_id"] for r in rows}),
+        "systems": len(attempts),
         "states": dict(Counter(r.get("state") or "unknown" for r in rows)),
         "first_scheduler_acceptance": received,
         "first_scientific_acceptance": outcomes,
         "pending_outcomes": len(pending),
         "unique_valid": len(results),
+        "unique_valid_bounds": [len(results), maximum_results],
+        "accepted_without_result_id": unidentified,
+        "systems_with_attempt_gaps": len(gaps),
+        "dft_core_hours_per_valid_bounds": [
+            _rate(total["sum"] or 0, maximum_results),
+            _rate(core, len(results)) if core is not None else None,
+        ],
         "traceability": {
             "complete": len(traced),
             "total": len(results),
             "rate": _rate(len(traced), len(results)),
         },
         "costs": costs,
-        "pending_costs": {k: _stats(pending, k) for k in COSTS},
+        "pending_costs": {k: _stats(pending, k, validate=False) for k in COSTS},
         "dft_core_hours_per_valid": _rate(core, len(results)) if core is not None else None,
         "invalid_core_fraction": _rate(sum(r["dft_core_hours"] for r in discarded), core)
         if core and all(type(r.get("invalid_cost")) is bool for r in rows)
         else None,
-        "delivery_s_per_valid": mean(per_result.values())
-        if per_result and len(per_result) == len(results)
+        "delivery_s_per_valid": mean(spans)
+        if complete and spans and len(spans) == len(results)
         else None,
         "observations": {
             key: _stats(rows, key)
             for key in (
                 "queue_count",
+                "queue_cancelled_episodes",
+                "queue_open_episodes",
                 "open_wait_s",
                 "first_force",
                 "ionic_steps",
@@ -406,12 +487,12 @@ def _repair_summary(records, closed):
         complete = last.get("followup_complete") is True
         if last.get("followup_until_s") is not None:
             end, observed = last["followup_until_s"], last.get("observed_s")
-            if not isfinite(end) or (observed is not None and not isfinite(observed)):
+            if not _number(end) or (observed is not None and not _number(observed)):
                 raise ValueError("invalid_repair_followup")
             complete = complete and observed is not None and observed >= end
         # A later successful repair does not erase a documented recurrence.
         recurred = None
-        if complete and any(r.get("recurred") is True for r in history):
+        if any(r.get("recurred") is True for r in history):
             recurred = True
         elif complete and all(r.get("recurred") is False for r in history):
             recurred = False
@@ -447,10 +528,11 @@ def _workflow_cost(spec, attempts, history):
     if not stages or len(stages) != len(set(stages)) or not currency:
         raise ValueError("unique_workflow_stages_and_currency_required")
     missing, reused, billed, ends = [], [], [], []
-    pending = []
+    unresolved_endpoints = []
     retries = 0
     executions = []
     execution_coverage_complete = True
+    active = False
     for key in stages:
         group = sorted(attempts.get(key, []), key=lambda r: r["attempt"])
         gaps = any(row["attempt"] != i for i, row in enumerate(group, 1))
@@ -460,28 +542,35 @@ def _workflow_cost(spec, attempts, history):
             retries += len(group) - 1
             billed.extend(group)
             executions.extend(group)
-            if gaps or any(_decision(r) is None for r in group):
-                missing.append(key)
-                pending.extend(r for r in group if _decision(r) is None)
-                continue
+            active |= any(
+                (r.get("scheduler_state") or str(r.get("state") or "").upper())
+                in (ACTIVE_STATES | {"SUBMISSION_UNCERTAIN"})
+                for r in group
+            )
+        accepted = [r for r in group if r["_scientific_decision"] is True]
+        pending_attempts = [r for r in group if r["_scientific_decision"] is None]
         if key in history:
-            if any(_decision(r) is True for r in group):
+            if accepted:
                 raise ValueError("ambiguous_reuse_and_accepted_execution")
             reused.append(key)
             billed.append(history[key])
-            final = history[key]
-        elif group and _decision(group[-1]) is True:
-            final = group[-1]
+            accepted = [history[key]]
+        if accepted:
+            completion_times = [r.get("accepted_s") for r in accepted]
+            ends.append(None if None in completion_times else min(completion_times))
         else:
+            unresolved_endpoints.extend(
+                row[key]
+                for row in group
+                for key in ("prepared_s", "execution_stopped_s", "observed_s")
+                if row.get(key) is not None
+            )
+        if gaps or pending_attempts or not accepted:
             missing.append(key)
-            continue
-        ends.append(final.get("accepted_s"))
     starts = [r.get("prepared_s") for r in billed]
-    pending_observations = [
-        row["observed_s"] for row in pending if row.get("observed_s") is not None
-    ]
-    observed = [v for v in starts + ends + pending_observations if v is not None]
-    if any(not isfinite(v) for v in observed) or any(
+    endpoints = [v for v in ends + unresolved_endpoints if v is not None]
+    observed = [v for v in starts + endpoints if v is not None]
+    if any(not _number(v) for v in observed) or any(
         r["accepted_s"] < r["prepared_s"]
         for r in billed
         if r.get("accepted_s") is not None and r.get("prepared_s") is not None
@@ -489,23 +578,25 @@ def _workflow_cost(spec, attempts, history):
         raise ValueError("invalid_workflow_times")
     if any(
         row["observed_s"] < row["prepared_s"]
-        for row in pending
+        for row in billed
         if row.get("observed_s") is not None and row.get("prepared_s") is not None
     ):
         raise ValueError("workflow_observation_precedes_preparation")
-    span = max(observed) - min(observed) if observed else 0
+    span = max(0, max(endpoints) - min(observed)) if endpoints else 0
+    if not _number(span):
+        raise ValueError("workflow_time_overflow")
     elapsed = None
     if window_complete and not missing and None not in starts + ends:
-        if not all(isfinite(v) for v in starts + ends) or max(ends) < max(starts):
-            raise ValueError("invalid_workflow_times")
         elapsed = max(ends) - min(starts)
+        span = elapsed
     if any(r.get("currency") != currency for r in billed if r.get("fee") is not None):
         raise ValueError("workflow_currency_mismatch")
     fees = _stats(billed, "fee")
-    total = None if not window_complete or missing or fees["unknown"] else fees["sum"]
+    complete = window_complete and execution_coverage_complete and not active
+    total = fees["sum"] if complete and not fees["unknown"] else None
     cpu_hours = _stats(billed, "dft_core_hours")
     gpu_hours = _stats(billed, "gpu_hours")
-    complete = window_complete and not missing
+    mlip_hours = _stats(billed, "mlip_cpu_hours")
     bounds = {
         "elapsed_s": [span, elapsed],
         "fee": [fees["sum"] or 0, total],
@@ -517,6 +608,10 @@ def _workflow_cost(spec, attempts, history):
             gpu_hours["sum"] or 0,
             gpu_hours["sum"] if complete and not gpu_hours["unknown"] else None,
         ],
+        "mlip_cpu_hours": [
+            mlip_hours["sum"] or 0,
+            mlip_hours["sum"] if complete and not mlip_hours["unknown"] else None,
+        ],
     }
     caps = spec.get("upper_bounds", {})
     if not isinstance(caps, dict) or caps.keys() - bounds.keys():
@@ -527,8 +622,7 @@ def _workflow_cost(spec, attempts, history):
         observed, exact = bounds[metric]
         if (
             set(cap) != {"value", "source_ref"}
-            or type(value) not in (int, float)
-            or not isfinite(value)
+            or not _number(value)
             or value < (exact if exact is not None else observed)
             or not isinstance(evidence, str)
             or not evidence.strip()
@@ -557,15 +651,19 @@ def _workflow_cost(spec, attempts, history):
         dft_core_hours_bounds=bounds["dft_core_hours"],
         observed_gpu_hours=gpu_hours,
         gpu_hours_bounds=bounds["gpu_hours"],
+        observed_mlip_cpu_hours=mlip_hours,
+        mlip_cpu_hours_bounds=bounds["mlip_cpu_hours"],
         upper_bound_sources=caps_used,
         **(
             dict(
                 execution_wall_time=execution_wall_time(
-                    executions, window_complete=window_complete and execution_coverage_complete
+                    executions,
+                    window_complete=complete,
                 ),
                 execution_cost_by_hardware={
                     key: {
-                        metric: _stats(group, metric) for metric in ("dft_core_hours", "gpu_hours")
+                        metric: _stats(group, metric)
+                        for metric in ("dft_core_hours", "mlip_cpu_hours", "gpu_hours")
                     }
                     for key, group in hardware.items()
                 },
@@ -576,35 +674,91 @@ def _workflow_cost(spec, attempts, history):
     )
 
 
+def _queue_episode_cost(row):
+    episodes = _unique(row["queue_episodes"], ("episode_id",))
+    waits, ongoing, intervals = [], [], []
+    cancelled = 0
+    for event in episodes:
+        start = event["queued_s"]
+        end = event.get("started_s")
+        cancelled_at = event.get("cancelled_s")
+        if end is not None and cancelled_at is not None:
+            raise ValueError("conflicting_queue_episode_end")
+        if cancelled_at is not None:
+            end = cancelled_at
+            cancelled += 1
+        observed = event.get("observed_s")
+        stop = observed if end is None else end
+        if (
+            not _number(start)
+            or not _number(stop)
+            or (observed is not None and (not _number(observed) or observed < stop))
+        ):
+            raise ValueError("invalid_queue_episode_time")
+        if stop < start:
+            raise ValueError("queue_time_reversed")
+        intervals.append((start, stop))
+        (ongoing if end is None else waits).append(stop - start)
+    ordered = sorted(intervals)
+    if len(ongoing) > 1 or any(right[0] < left[1] for left, right in pairwise(ordered)):
+        raise ValueError("overlapping_queue_episodes")
+    if row.get("queue_s") is not None and row["queue_s"] != sum(waits):
+        raise ValueError("receipt_conflict:queue_s")
+    if row.get("queue_count") is not None and row["queue_count"] != len(episodes):
+        raise ValueError("receipt_conflict:queue_count")
+    row.update(
+        queue_count=len(episodes),
+        queue_s=sum(waits) if waits or not episodes else None,
+        queue_observed_s=sum(waits) + sum(ongoing),
+        open_wait_s=sum(ongoing) if ongoing else None,
+        queue_cancelled_episodes=cancelled,
+        queue_open_episodes=len(ongoing),
+        queue_episodes=episodes,
+    )
+
+
+def _stratum(rows, closed):
+    states = Counter(r.get("state") or "unknown" for r in rows)
+    return {
+        "attempts": len(rows),
+        "states": dict(states),
+        "input_only": sum(
+            count for state, count in states.items() if str(state).upper() in INPUT_ONLY_STATES
+        ),
+        "accepted": _outcomes((r["_scientific_decision"] for r in rows), closed),
+        **{
+            k: _stats(rows, k, validate=False)
+            for k in ("dft_core_hours", "mlip_cpu_hours", "gpu_hours")
+        },
+    }
+
+
 def evaluate_efficiency(tasks, options):
     from .historical_cost import history, recoveries
 
     rows = _unique(
-        [observed_attempt(t) for t in tasks if not t.get("preview")], ("system_id", "attempt")
+        (observed_attempt(t) for t in tasks if not t.get("preview")), ("system_id", "attempt")
     )
     check_distinct_allocations(rows)
+    queue = defaultdict(list)
     for row in rows:
-        cpus, elapsed = row.get("allocated_cpus"), row.get("elapsed_s")
-        if cpus is not None and elapsed is not None:
-            if cpus < 0 or elapsed < 0:
-                raise ValueError("negative_resource_consumption")
-            if row.get("engine") == "mlip" and row.get("mlip_cpu_hours") is None:
-                row["mlip_cpu_hours"] = cpus * elapsed / 3600
+        for stamp in ("prepared_s", "accepted_s", "observed_s"):
+            if row.get(stamp) is not None and not _number(row[stamp]):
+                raise ValueError(f"invalid_attempt_time:{stamp}")
+        if (
+            row.get("prepared_s") is not None
+            and row.get("accepted_s") is not None
+            and (row["accepted_s"] < row["prepared_s"])
+        ):
+            raise ValueError("invalid_result_time")
         if "queue_episodes" in row:
-            episodes = _unique(row["queue_episodes"], ("episode_id",))
-            row["queue_count"] = len(episodes)
-            waits, ongoing = [], []
-            for event in episodes:
-                end = event.get("started_s")
-                stop = event["observed_s"] if end is None else end
-                if stop < event["queued_s"]:
-                    raise ValueError("queue_time_reversed")
-                (ongoing if end is None else waits).append(stop - event["queued_s"])
-            row["queue_s"] = sum(waits) if waits or not episodes else None
-            row["open_wait_s"] = sum(ongoing) if ongoing else None
-    if any(type(r["attempt"]) is not int or r["attempt"] < 1 for r in rows):
-        raise ValueError("invalid_attempt_number")
+            _queue_episode_cost(row)
+        if type(row["attempt"]) is not int or row["attempt"] < 1:
+            raise ValueError("invalid_attempt_number")
+        row["_scientific_decision"] = _decision(row)
+        queue[row["system_id"]].append(row)
     closed = options.get("closed") is True
+    costs = {k: _stats(rows, k) for k in COSTS}
     strata = {}
     for field in options.get("group_by", DIMENSIONS):
         if field not in (*DIMENSIONS, "phase", "arm"):
@@ -612,32 +766,36 @@ def evaluate_efficiency(tasks, options):
         groups = defaultdict(list)
         for r in rows:
             groups[str(r.get(field) or "unknown")].append(r)
-        strata[field] = {
-            k: {
-                "attempts": len(g),
-                "states": dict(Counter(t.get("state", "unknown") for t in g)),
-                "accepted": _outcomes([_decision(t) for t in g], closed),
-                "dft_core_hours": _stats(g, "dft_core_hours"),
-            }
-            for k, g in groups.items()
-        }
+        strata[field] = {key: _stratum(group, closed) for key, group in groups.items()}
     reuse = _unique(options.get("reuse", []), ("demand_id",))
-    queue = defaultdict(list)
-    for r in rows:
-        queue[r["system_id"]].append(r)
     replacements = {
         r["demand_id"]: r
         for r in reuse
         if all(r.get(k) is True for k in ("verified", "eligible", "replaced"))
         and r.get("result_id")
     }
-    queue_totals = [
-        {
-            k: sum(r[k] for r in g) if all(r.get(k) is not None for r in g) else None
-            for k in ("queue_count", "queue_s")
-        }
-        for g in queue.values()
-    ]
+    queue_totals = []
+    gaps = {
+        system for system, group in queue.items() if max(r["attempt"] for r in group) != len(group)
+    }
+    for system, group in queue.items():
+        queue_totals.append(
+            {
+                k: sum(r[k] for r in group)
+                if system not in gaps and all(r.get(k) is not None for r in group)
+                else None
+                for k in ("queue_count", "queue_s")
+            }
+        )
+    observed_queue = _stats(
+        [{"seconds": r.get("queue_observed_s", r.get("queue_s"))} for r in rows],
+        "seconds",
+    )
+    exact_queue = (
+        closed
+        and not any(r.get("queue_open_episodes") or r.get("open_wait_s") for r in rows)
+        and all(r["queue_s"] is not None for r in queue_totals)
+    )
     buckets = defaultdict(list)
     for r in rows:
         buckets[(r.get("phase", "unknown"), "retry" if r["attempt"] > 1 else "initial")].append(r)
@@ -651,22 +809,25 @@ def evaluate_efficiency(tasks, options):
             or len(ids) != len(set(ids))
         ):
             raise ValueError("focus_system_ids_requires_unique_nonempty_ids")
-        selected["focused_attempts"] = {
-            key: {
-                "attempts": len(queue.get(key, [])),
-                "cost_status": "observed" if key in queue else "missing_receipts",
-                "costs": {
-                    metric: _stats(queue.get(key, []), metric)
-                    for metric in ("dft_core_hours", "gpu_hours", "mcp_s")
-                },
-                "states": dict(
-                    Counter(row.get("state") or "unknown" for row in queue.get(key, []))
-                ),
+        focused = {}
+        for key in ids:
+            group = queue.get(key, [])
+            measured = {
+                metric: _stats(group, metric, validate=False)
+                for metric in ("dft_core_hours", "mlip_cpu_hours", "gpu_hours", "mcp_s")
             }
-            for key in ids
-        }
+            status = "missing_receipts"
+            if group:
+                status = "observed" if any(r["n"] for r in measured.values()) else "missing_costs"
+            focused[key] = dict(
+                attempts=len(group),
+                cost_status=status,
+                costs=measured,
+                states=dict(Counter(row.get("state") or "unknown" for row in group)),
+            )
+        selected["focused_attempts"] = focused
     return {
-        "version": "observed-cost.v1",
+        "version": "observed-cost.v2",
         "recoveries": recoveries(rows),
         **({"history": history(options["history"])} if "history" in options else {}),
         **(
@@ -679,14 +840,22 @@ def evaluate_efficiency(tasks, options):
             if "workflows" in options
             else {}
         ),
-        **summarize(rows, closed),
+        **summarize(rows, closed, queue, gaps, costs),
         **selected,
         "by": strata,
         "resource_breakdown": [
-            {"phase": phase, "kind": kind, "costs": {k: _stats(g, k) for k in COSTS}}
+            {
+                "phase": phase,
+                "kind": kind,
+                "costs": {k: _stats(g, k, validate=False) for k in COSTS},
+            }
             for (phase, kind), g in buckets.items()
         ],
         "queue_per_system": {k: _stats(queue_totals, k) for k in ("queue_count", "queue_s")},
+        "queue_s_bounds": [
+            observed_queue["sum"] or 0,
+            observed_queue["sum"] if exact_queue else None,
+        ],
         "queue_history": [
             {"system_id": r["system_id"], "attempt": r["attempt"], "episodes": r["queue_episodes"]}
             for r in rows
@@ -695,6 +864,7 @@ def evaluate_efficiency(tasks, options):
         "timeline": _timeline(options.get("intervals", [])),
         "diagnostics": _anomalies(options.get("events", [])),
         "repairs": _repair_summary(options.get("repairs", []), closed),
+        "verified_reuse_with_result_id": len(replacements),
         "reuse": _outcomes(
             [
                 r.get("replaced")

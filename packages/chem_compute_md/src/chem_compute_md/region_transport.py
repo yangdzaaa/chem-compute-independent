@@ -53,11 +53,15 @@ def _region(mask, t, disp, normal, params, lags, tick, entry_block=None):
 
     fit = estimate(msd)
     cohort_fit = estimate(cohort_msd)
+    fit_indices = [i for i, lag in enumerate(lags) if params.fit_start <= lag <= params.fit_end]
+    survivor_support = [i for i in fit_indices if counts[i]]
+    cohort_support = [i for i in fit_indices if origin_counts[i]]
+    same_support = survivor_support == cohort_support
     survivor_diffusion = fit.get("candidate_diffusion_cm2_s")
     cohort_diffusion = cohort_fit.get("candidate_diffusion_cm2_s")
     paired_difference = (
         survivor_diffusion - cohort_diffusion
-        if survivor_diffusion is not None and cohort_diffusion is not None
+        if same_support and survivor_diffusion is not None and cohort_diffusion is not None
         else None
     )
     return dict(
@@ -88,6 +92,18 @@ def _region(mask, t, disp, normal, params, lags, tick, entry_block=None):
         candidate_diffusion_cm2_s=survivor_diffusion,
         initial_cohort_diffusion_cm2_s=cohort_diffusion,
         survivor_minus_cohort_cm2_s=paired_difference,
+        fit_support=dict(
+            requested_lag_points=len(fit_indices),
+            survivor_lag_points=len(survivor_support),
+            cohort_lag_points=len(cohort_support),
+            minimum_surviving_origins=min(counts[i] for i in fit_indices),
+            minimum_initial_origins=min(origin_counts[i] for i in fit_indices),
+            same_lag_support=same_support,
+            paired_difference_status="different_lag_support"
+            if not same_support
+            else ("fits_unavailable" if paired_difference is None else "descriptive"),
+        ),
+        diffusion_status="unassessed",
         status=fit.get("reason") or fit.get("status"),
         log_log_exponent=fit.get("log_log_exponent"),
     )

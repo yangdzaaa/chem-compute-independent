@@ -83,6 +83,23 @@ def close_cycle(cycle, labels, temperature, ensembles):
     return result
 
 
+def _ensemble_models(run):
+    def rotor_signature(conformer):
+        rotor = conformer.get("integrated_rotor") or conformer.get("external_rotor")
+        if rotor is None:
+            return None
+        return (
+            rotor.get("model", "external"), rotor["method"], rotor["mode_index"],
+            rotor.get("symmetry_number"),
+        )
+
+    return [
+        (c["species"], c["degeneracy"], c["energy_scope"], c.get("layer_model"),
+         "fragments" in c, c.get("quasi_rrho_printed", False), rotor_signature(c))
+        for c in run["conformers"]
+    ]
+
+
 def evaluate(p, source, readers, *, cached_parse=None):
     snapshots = {}
     parsed = {}
@@ -207,13 +224,7 @@ def evaluate(p, source, readers, *, cached_parse=None):
             if a["status"] != "complete" or b["status"] != "complete" or context(x) != context(y):
                 raise ValueError("incompatible_conditions_or_incomplete")
 
-            def levels(run):
-                return [
-                    (c["species"], c["degeneracy"], c["energy_scope"], "fragments" in c)
-                    for c in run["conformers"]
-                ]
-
-            if levels(a) != levels(b):
+            if _ensemble_models(a) != _ensemble_models(b):
                 raise ValueError("incompatible_ensemble_models")
             item.update(
                 status="compared",

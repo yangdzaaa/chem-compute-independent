@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import math
-import re
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from chem_compute_vasp.calculation_analysis import incar_values
+from chem_compute_vasp.calculation_analysis import (
+    collect_outcar_method,
+    incar_values,
+    review_outcar_method,
+)
 from chem_compute_vasp.charge_difference import (
     charge_difference_fragment_inputs,
     charge_difference_fragment_plan,
@@ -37,7 +40,6 @@ def _axis(value: str) -> tuple[float, ...]:
 def _compare_soc(root: Path, labels: list[str]) -> JsonDict:
     from chem_compute_vasp.text_output import stream_outcar_summary
 
-    from servers.vasp_family_checks import _compare_method_settings
     from servers.vasp_output_routes import truthy
 
     rows = []
@@ -58,29 +60,26 @@ def _compare_soc(root: Path, labels: list[str]) -> JsonDict:
             signature = (tags, *(hashlib.sha256((directory / name).read_bytes()).hexdigest()
                                  for name in ("POSCAR", "KPOINTS", "POTCAR")))
             outcar = directory / "OUTCAR"
-            summary = stream_outcar_summary(outcar)
+            actual: dict[str, str] = {}
+            summary = stream_outcar_summary(
+                outcar, observe=lambda block, settings=actual: collect_outcar_method(block.splitlines(), settings)
+            )
             row.update(axis=axis, outcar_sha256=summary["source_sha256"])
+            if not summary.get("source_unchanged") or summary.get("run_header_count", 0) > 1:
+                raise ValueError("soc_output_changed_or_restarted")
             if (not summary["completed"] or summary["truncated"] or summary["error_markers"]
                     or not summary["electronic_cycles"]["all_cycles_converged"]
                     or summary["total_energy_ev"] is None):
                 raise ValueError("incomplete_soc_output")
-            actual = {}
-            with outcar.open(errors="replace") as handle:
-                for line in handle:
-                    if re.match(r"\s*vasp\.\d", line):
-                        actual.clear()
-                    if match := re.match(r"\s*(LSORBIT|SAXIS)\s*=\s*(.*)", line):
-                        actual[match[1]] = match[2].split()
-            observed = _axis(" ".join(actual.get("SAXIS", [])[:3]))
+            observed = _axis(" ".join(actual.pop("SAXIS", "").split()[:3]))
             audit = {"details": {}, "blockers": [], "warnings": []}
-            _compare_method_settings(outcar, tags, audit)
+            review_outcar_method(actual, tags, audit)
             if audit["blockers"]:
                 raise ValueError(audit["blockers"][0])
             echo = audit["details"]["effective_settings"]
-            echo.pop("SAXIS", None)
             row.update(method_readback=echo, warnings=audit["warnings"])
             signature = (*signature, echo)
-            if not truthy(actual.get("LSORBIT", [""])[0]) or math.dist(axis, observed) > 1e-5:
+            if not truthy(actual.get("LSORBIT", "")) or math.dist(axis, observed) > 1e-5:
                 raise ValueError("soc_axis_readback_mismatch")
             if settings is not None and signature != settings:
                 raise ValueError("soc_inputs_differ_beyond_saxis")

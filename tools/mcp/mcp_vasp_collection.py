@@ -332,6 +332,7 @@ def _project_facade_collect_vasp_read_only_outputs(*, arguments: JsonDict, proje
         )
         transfer_results.append(transfer)
         transfer["name"] = name
+        transfer.setdefault("timeout_seconds", timeout_seconds)
         transfer.setdefault("transfer_seconds", time.monotonic() - transfer_start)
         transfer_status = str(transfer.get("status") or "").lower()
         if transfer_status == "in_progress":

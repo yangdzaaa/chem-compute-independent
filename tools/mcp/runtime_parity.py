@@ -17,23 +17,35 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+_verified_digests: dict[tuple[Path, Path], str] = {}
+
+
+def _hash_inventory(hashes: dict[str, str]) -> str:
+    return hashlib.sha256(
+        json.dumps(hashes, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+def remember_verified_runtime(
+    runtime_root: Path, packages_root: Path, hashes: dict[str, str]
+) -> None:
+    """Reuse file hashes already checked by the portable launcher in this process."""
+    _verified_digests[(runtime_root, packages_root)] = _hash_inventory(hashes)
+
 
 def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
     with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+        return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
-def file_hashes(root: Path) -> dict[str, str]:
+def file_hashes(root: Path, pattern: str = "*") -> dict[str, str]:
     """Return normalized relative file hashes for a runtime subtree."""
     root = root.resolve()
     if not root.is_dir():
         return {}
     return {
         path.relative_to(root).as_posix(): _sha256(path)
-        for path in sorted(root.rglob("*"))
+        for path in sorted(root.rglob(pattern))
         if path.is_file()
         and path.name != "install-manifest.json"
         and not path.name.startswith("._")
@@ -50,13 +62,14 @@ def runtime_content_sha256(runtime_root: Path, packages_root: Path) -> str:
     entrypoint must not hide a changed implementation from the fallback version.
     The existing parity manifest hashing rules also exclude filesystem metadata.
     """
-    hashes = {"tools/mcp/" + name: digest for name, digest in file_hashes(runtime_root).items()
-              if name.endswith(".py")}
+    verified = _verified_digests.get((runtime_root, packages_root))
+    if verified is not None:
+        return verified
+    hashes = {"tools/mcp/" + name: digest for name, digest in file_hashes(runtime_root, "*.py").items()}
     for source in sorted(packages_root.glob("*/src")):
         prefix = source.relative_to(packages_root).as_posix() + "/"
-        hashes.update({prefix + name: digest for name, digest in file_hashes(source).items()
-                       if name.endswith(".py")})
-    return hashlib.sha256(json.dumps(hashes, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        hashes.update({prefix + name: digest for name, digest in file_hashes(source, "*.py").items()})
+    return _hash_inventory(hashes)
 
 
 def compare_runtime_files(source_root: Path, installed_root: Path) -> dict[str, Any]:
@@ -87,30 +100,42 @@ def compare_runtime_files(source_root: Path, installed_root: Path) -> dict[str, 
 def probe_new_process(installed_root: Path, python_executable: str | None = None) -> dict[str, Any]:
     """Import the installed router in a fresh process and return its metadata."""
     installed_root = installed_root.resolve()
-    environment = os.environ.copy()
-    extra_paths = [str(installed_root)]
-    packages_root = installed_root.resolve().parents[1] / "packages"
-    if packages_root.is_dir():
-        extra_paths.extend(
-            str(path) for path in sorted(packages_root.glob("*/src")) if path.is_dir()
+    runtime = (
+        installed_root / "tools" / "mcp"
+        if (installed_root / "tools" / "mcp").is_dir()
+        else installed_root
+    )
+    if runtime.name != "mcp" or runtime.parent.name != "tools":
+        return {"status": "error", "error_code": "runtime_layout_invalid"}
+    project = runtime.parents[1]
+    environment = {
+        name: value for name, value in os.environ.items()
+        if name != "PYTHONPATH" and not name.startswith("CHEM_")
+    }
+    bootstrap = (
+        "import runpy, sys; from pathlib import Path; runtime, root = map(Path, sys.argv[1:]); "
+        "sys.path[:0] = [str(runtime), str(root), "
+        "*map(str, sorted((root / 'packages').glob('*/src')))]; "
+        "sys.dont_write_bytecode = True; "
+        "runpy.run_path(str(runtime / 'runtime_probe.py'), run_name='__main__')"
+    )
+    launcher = project / "launch.py"
+    try:
+        launch_probe = [str(launcher), "--runtime-probe"] if (
+            launcher.is_file() and (project / "install-manifest.json").is_file()
+            and "--runtime-probe" in launcher.read_text(encoding="utf-8")
+        ) else ["-c", bootstrap, str(runtime), str(project)]
+        completed = subprocess.run(
+            [python_executable or sys.executable, "-I", *launch_probe],
+            cwd=installed_root,
+            env=environment,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=120,
         )
-    environment["PYTHONPATH"] = os.pathsep.join(
-        [
-            *extra_paths,
-            *(part for part in environment.get("PYTHONPATH", "").split(os.pathsep) if part),
-        ]
-    )
-    probe_path = installed_root / "runtime_probe.py"
-    if not probe_path.is_file() and (installed_root / "tools" / "mcp" / "runtime_probe.py").is_file():
-        probe_path = installed_root / "tools" / "mcp" / "runtime_probe.py"
-    completed = subprocess.run(
-        [python_executable or sys.executable, str(probe_path)],
-        cwd=installed_root,
-        env=environment,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"status": "error", "error_code": type(exc).__name__}
     if completed.returncode:
         return {
             "status": "error",
@@ -125,6 +150,8 @@ def probe_new_process(installed_root: Path, python_executable: str | None = None
             "returncode": completed.returncode,
             "stdout": completed.stdout[-2000:],
         }
+    if not isinstance(payload, dict):
+        return {"status": "error", "error_code": "runtime_probe_invalid_response"}
     payload["status"] = "ok"
     return payload
 

@@ -44,6 +44,10 @@ def tools() -> list[ToolSpec]:
                 "topology":{"type":"string"},"distance_pair":{**indices,"minItems":2,"maxItems":2},
                 "time_range_ps":{**edges,"maxItems":2,"description":"Inclusive analysis interval after equilibration."},
                 "min_overlap":{"type":"number","minimum":0,"maximum":1},
+                "overlap_only": {
+                    "type": "boolean",
+                    "description": "Harmonic WHAM preflight. Return per-replica overlap gaps, zero-based input window indices and candidate centers without solving a PMF.",
+                },
                 "trajectory_windows":{"type":"array","minItems":2,"maxItems":128,"description":"One XTC/TRR path per harmonic center (nm), k in kJ/mol/nm². Supply common topology, zero-based distance_pair and time_range_ps.","items":object_schema({"path":{"type":"string"},"continuations":{"type":"array","maxItems":31,"items":{"type":"string"}},"step_interval":{"type":"integer","minimum":1},"expected_last_step":{"type":"integer"},"temperature_k":{"type":"number","exclusiveMinimum":0},"cv_unit":{"type":"string"},"center":{"type":"number"},"k":{"type":"number"}},required=["path","center","k"])},
                 "colvar":object_schema({"path":{"type":"string"},"continuations":{"type":"array","maxItems":31,"items":{"type":"string"},"description":"Ordered restart files with matching time, CV and rbias over any overlap."},"cv":{"type":"string"},"cv_unit":{"type":"string"},"bias":{"type":"string","description":"PLUMED rbias column"},"energy_unit":{"enum":["kJ/mol","kcal/mol"]},"time_unit":{"enum":["fs","ps","ns"]}},required=["path","cv","cv_unit","bias","energy_unit","time_unit"]),
                 "colvar_windows":{"type":"array","minItems":2,"maxItems":64,"items":object_schema({
@@ -55,7 +59,7 @@ def tools() -> list[ToolSpec]:
                 },required=["path","cv","time_unit","center","k"])},
                 "colvar_segment_state": {
                     "type": "object",
-                    "description": "Opt-in reuse of closed COLVAR segments and compatible window histograms. Pass {} initially, then the returned state when updating windows or the time interval.",
+                    "description": "Opt-in reuse of closed COLVAR segments, sampling diagnostics and compatible WHAM histograms. Pass {} initially.",
                 },
                 "blocks":{"type":"integer","minimum":2,"maximum":32,"description":"Equal contiguous blocks per series. For repeated WHAM grids, apply within each replica. SEM assumes independent blocks."},
                 "reference_bin":{"type":"integer","minimum":0,"description":"Required with blocks. Estimate SEM of each PMF difference to this zero-based bin."},
@@ -80,7 +84,7 @@ def tools() -> list[ToolSpec]:
                     "paths": {"type": "array", "items": {"type": "string"}, "minItems": 1},
                     "seed": {"type":"integer","minimum":1,"description":"First replica seed, required with replicas."},
                     "thermo":thermo,
-                    "shell":object_schema({"center":{"type":"integer","minimum":0,"description":"Surface atom index. Requires complete molecules, stride=1. Any atom within radius includes the whole molecule."},"radius_nm":{"type":"number","exclusiveMinimum":0}},required=["center","radius_nm"]),
+                    "shell":object_schema({"center":{"type":"integer","minimum":0,"description":"Surface atom index. Requires complete molecules and stride=1. Any atom within radius includes the whole molecule. Density mode reports exchange between saved observations and time-weighted C/N shell exposure."},"radius_nm":{"type":"number","exclusiveMinimum":0}},required=["center","radius_nm"]),
                     "replicas": {
                         "type": "array", "maxItems": 63,
                         "description": "Independent repeats with common topology and selections, optionally with separate observation grids.",
@@ -116,7 +120,7 @@ def tools() -> list[ToolSpec]:
                     "aimd":object_schema({"frame_interval_fs":{"type":"number","exclusiveMinimum":0,"description":"One ASE periodic extxyz or XDATCAR per replica, embedded topology, Angstrom. Declare physical frame spacing."},"step_interval":{"type":"integer","minimum":1},"first_step":{"type":"integer"},"first_time_ps":{"type":"number"}},required=["frame_interval_fs","first_step","step_interval"]),
                     "growing":{"type":"boolean","description":"For density, append ordered XTC/TRR segments per replica. Only the last may grow. Its consumed prefix is verified by SHA-256. Omit missing state to rebuild."},
                     "precision":object_schema({"min_blocks":{"type":"integer","minimum":2},"max_sem_mol_L":{"type":"number","minimum":0},"max_half_drift_mol_L":{"type":"number","minimum":0}},required=["min_blocks","max_sem_mol_L","max_half_drift_mol_L"]),
-                    "transport_fit_ps":{**edges,"maxItems":2,"description":"Start/end lag ps for per-bin continuous residence and survivor-conditioned lateral diffusion. Uses saved frames before stride and complete blocks."},
+                    "transport_fit_ps":{**edges,"maxItems":2,"description":"Start/end lag ps for continuous residence and descriptive survivor-conditioned lateral MSD slopes. Paired slope differences require matching observed lag support. Uses saved frames before stride."},
                     "detail":{"type":"string","enum":["full","density"],"description":"Default full. Density streams only C/N profiles with complete-block SEM, pending counts and resume_state."},
                     "resume_state":{"type":"object","description":"For density only. Pass the prior state with the complete ordered path list. Multi-replica states are keyed by seed."},
                     "chunk_frames": {"type":"integer","minimum":1,"maximum":65536,"description":"Maximum raw XTC/TRR frames per read, default 256."},
@@ -151,6 +155,15 @@ def tools() -> list[ToolSpec]:
                     "elapsed_window_ps": {
                         "type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "number"},
                         "description": "Density with explicit sampling grid. Return left-held moments clipped to these observed start/end times in ps.",
+                    },
+                    "elapsed_windows_ps": {
+                        "type": "array", "minItems": 1, "maxItems": 16,
+                        "items": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "number"}},
+                        "description": "Density. Query multiple left-held intervals on the explicit sampling grid. Reports replayed segments, decoded frames, closed-segment batch reads and time searches.",
+                    },
+                    "elapsed_rdf": {
+                        "type": "boolean",
+                        "description": "Density. Accumulate real-time weighted radial pair counts and coordination with the explicit sampling grid.",
                     },
                     "msd_block_max_lag_frames": {
                         "type": "integer", "minimum": 1, "maximum": 64,
@@ -203,7 +216,7 @@ def tools() -> list[ToolSpec]:
                             "dynamics_max_lag_frames": {"type":"integer","minimum":1,"description":"Opt in to continuous survival and intermittent correlations. With an explicit time grid, lags use time ticks. Density supports at most 128 ticks and 16384 triple-lags."},
                         },
                         required=["triples", "max_da_nm", "min_angle_deg"],
-                    ),
+                    ) | {"description": "Hydrogen bond detection. Density detail reports complete-spell residence bounds from observed entry and exit intervals."},
                     **{
                         k: {"type": "string"}
                         for k in (
@@ -334,10 +347,12 @@ def _aimd_tool() -> ToolSpec:
             "Opt in to open-tail recovery on the final segment or bracketed gap filling on a closed segment. "
             "Sealed suffix replacement replays from the first changed segment in one transaction. "
             "Open ingest reports complete-frame watermarks and can pause on mandatory companion conflicts. "
+            "Verified VASP XML and native log prefixes can resume at commit boundaries. "
             "Indexed force and velocity streams can carry explicit units and sparse evidence. "
             "Reads verify source SHA-256. Timing uses fs, geometry Å, energies eV and forces eV/Å. "
             "Stress is tensile-positive eV/Å³ in xx, yy, zz, yz, xz, xy order. "
             "Analyze can report compression-positive tensor statistics and account for frozen atoms. "
+            "Analyze supports conditional block-mean uncertainty on a uniform time grid. "
             "Hydrostatic stress traces and declared scalar thermodynamic pressure remain distinguishable in GPa. "
             "Step-indexed velocity companions use declared units and frames return Å/fs. "
             "Vibrations provides block VACF and grouped VDOS from reported or derived velocities. "
@@ -348,6 +363,7 @@ def _aimd_tool() -> ToolSpec:
             "Vibration, displacement and event evidence supports independent pages and snapshot pinning. "
             "MLP handoff uses a declared mother trajectory and may pin the previous iteration manifest. "
             "Bind can check tensor stress and carry forward previously accepted labels. "
+            "Select can prepare static geometries and rank retries by supplied force disagreement. "
             "Selection feedback pins the previous selection and its training manifest to propose the next batch. "
             "Steps are global after restart offsets, and atom maps are zero based."
         ),

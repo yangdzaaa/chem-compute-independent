@@ -381,7 +381,7 @@ def canonical_labels(frame):
     return atoms, energy, forces, stress
 
 
-def check_dataset(frames, *, require_train=True):
+def check_dataset(frames, *, require_train=True, geometries_in_order=None):
     """Enforce independent parent, trajectory, and source artifacts across splits."""
     splits = {frame.split for frame in frames}
     if require_train and not {"train", "test"} <= splits:
@@ -391,7 +391,12 @@ def check_dataset(frames, *, require_train=True):
         raise MlpError("incompatible_method_or_energy_reference")
     groups = {}
     frame_ids, source_frames, geometries = set(), set(), {}
-    for frame in frames:
+    structures = (
+        (frame.geometry.to_ase() for frame in frames)
+        if geometries_in_order is None
+        else geometries_in_order
+    )
+    for frame, atoms in zip(frames, structures, strict=True):
         if frame.frame_id in frame_ids:
             raise MlpError("duplicate_frame_id", frame.frame_id)
         frame_ids.add(frame.frame_id)
@@ -402,7 +407,6 @@ def check_dataset(frames, *, require_train=True):
         for kind, key in frame_groups(frame):
             if groups.setdefault((kind, key), frame.split) != frame.split:
                 raise MlpError(f"cross_split_{kind}_leakage", key)
-        atoms = frame.geometry.to_ase()
         for key in (geometry_key(atoms), split_geometry_key(atoms)):
             if geometries.setdefault(key, frame.split) != frame.split:
                 raise MlpError("cross_split_duplicate_geometry", frame.frame_id)

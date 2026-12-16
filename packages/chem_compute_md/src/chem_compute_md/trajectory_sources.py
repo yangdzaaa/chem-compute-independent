@@ -14,6 +14,7 @@ def _colvar_segment(spec, path, columns):
         raise ValueError("COLVAR exceeds 32 MiB")
     data = path.read_bytes()
     fields = None
+    indices = []
     rows = []
     for line in data.decode().splitlines():
         words = line.split()
@@ -21,10 +22,13 @@ def _colvar_segment(spec, path, columns):
             if (fields and fields != words[2:]) or len(set(words[2:])) != len(words[2:]):
                 raise ValueError("invalid or changing COLVAR header")
             fields = words[2:]
+            if any(key not in fields for key in columns):
+                raise ValueError("COLVAR header does not declare all requested columns")
+            indices = [fields.index(key) for key in columns]
         elif words and not words[0].startswith("#"):
             if not fields or len(words) != len(fields):
                 raise ValueError("missing COLVAR header or incomplete record")
-            rows.append([float(words[fields.index(key)]) for key in columns])
+            rows.append([float(words[i]) for i in indices])
     if len(rows) < 2 or not np.isfinite(rows).all():
         raise ValueError("invalid COLVAR values")
     data_matrix = np.array(rows)
@@ -46,11 +50,13 @@ def _time_limits(request, first, last, name, dtype):
         )
 
 
-def colvar_data(spec, time_range_ps=None, period=None):
+def colvar_data(spec, time_range_ps=None, period=None, cache=None):
     if spec["bias"].split(".")[-1] != "rbias":
         raise ValueError("need rbias = V-c(t), not instantaneous bias")
-    data, identity = _colvar_series(spec, time_range_ps, bias=spec["bias"], period=period)
-    identity.update(_colvar_sampling(data[:, 0], data[:, 1], identity["sha256"], period))
+    data, identity = _colvar_series(
+        spec, time_range_ps, bias=spec["bias"], period=period, cache=cache
+    )
+    _attach_colvar_sampling(data, identity, period, cache)
     w = data[:, 2] * {"kJ/mol": 1.0, "kcal/mol": 4.184}[spec["energy_unit"]]
     return dict(samples=data[:, 1].tolist(), rbias_kj_mol=w.tolist()), identity
 
@@ -65,6 +71,23 @@ def _same_colvar_records(a, b, period):
         and np.array_equal(a[:, 0], b[:, 0])
         and np.array_equal(a[:, 2:], b[:, 2:])
     )
+
+
+def _colvar_overlap(parts, segment, period):
+    """Compare only the retained suffix that the restart claims to reproduce."""
+    suffix = []
+    start = segment[0, 0]
+    for prior in reversed(parts):
+        if prior[-1, 0] < start:
+            break
+        suffix.append(prior[np.searchsorted(prior[:, 0], start) :])
+    offset = 0
+    for prior in reversed(suffix):
+        stop = offset + len(prior)
+        if stop >= len(segment) or not _same_colvar_records(prior, segment[offset:stop], period):
+            raise ValueError("conflicting or redundant COLVAR restart")
+        offset = stop
+    return offset
 
 
 def _segment_identity(path):
@@ -84,8 +107,7 @@ def _segment_identity(path):
     ]
 
 
-def _cached_colvar_segment(spec, path, columns, cache):
-    identity = _segment_identity(path)
+def _cached_colvar_segment(spec, path, columns, cache, identity):
     key = json.dumps([identity[0], columns, spec["time_unit"]])
     entry = cache["previous"].get(key)
     reused = entry is not None and entry["identity"] == identity
@@ -93,8 +115,6 @@ def _cached_colvar_segment(spec, path, columns, cache):
         data, digest = np.asarray(entry["rows"], float), entry["sha256"]
     else:
         data, digest = _colvar_segment(spec, path, columns)
-    if identity != _segment_identity(path):
-        raise ValueError(f"COLVAR changed during read: {path.name}")
     if cache["remaining"] >= 0 and key not in cache["entries"]:
         cache["remaining"] -= len(data)
         if cache["remaining"] < 0:
@@ -108,33 +128,31 @@ def _cached_colvar_segment(spec, path, columns, cache):
 
 def _colvar_series(spec, time_range_ps, bias=None, period=None, cache=None):
     paths = [Path(spec["path"]), *map(Path, spec.get("continuations", []))]
+    identities = [_segment_identity(path) for path in paths]
     if sum(p.stat().st_size for p in paths) > 32 * 1024**2:
         raise ValueError("combined COLVAR exceeds 32 MiB")
     parts = []
-    hashes = []
+    hashes = {}
     removed = 0
     reused = 0
     columns = ["time", spec["cv"], *([bias] if bias else [])]
-    for path in paths:
+    for path, identity in zip(paths, identities, strict=True):
         if cache is None:
             segment, digest = _colvar_segment(spec, path, columns)
         else:
-            segment, digest, hit = _cached_colvar_segment(spec, path, columns, cache)
+            segment, digest, hit = _cached_colvar_segment(spec, path, columns, cache, identity)
             reused += int(hit)
         if digest in hashes:
             raise ValueError("reused COLVAR segment")
-        hashes.append(digest)
+        hashes[digest] = None
         if parts and segment[0, 0] <= parts[-1][-1, 0]:
-            prior = np.concatenate(parts)
-            start = np.searchsorted(prior[:, 0], segment[0, 0])
-            overlap = len(prior) - int(start)
-            if overlap >= len(segment) or not _same_colvar_records(
-                prior[start:], segment[:overlap], period
-            ):
-                raise ValueError("conflicting or redundant COLVAR restart")
+            overlap = _colvar_overlap(parts, segment, period)
             segment = segment[overlap:]
             removed += overlap
         parts.append(segment)
+    for path, identity in zip(paths, identities, strict=True):
+        if identity != _segment_identity(path):
+            raise ValueError(f"COLVAR changed during read: {path.name}")
     data = np.concatenate(parts)
     t = data[:, 0]
     if not np.allclose(np.diff(t), t[1] - t[0], atol=0):
@@ -147,10 +165,10 @@ def _colvar_series(spec, time_range_ps, bias=None, period=None, cache=None):
         data = data[keep]
         t = data[:, 0]
     return data, dict(
-        sha256=hashes[0]
+        sha256=next(iter(hashes))
         if len(hashes) == 1
         else hashlib.sha256("".join(hashes).encode()).hexdigest(),
-        segment_sha256=hashes,
+        segment_sha256=list(hashes),
         duplicates_removed=removed,
         cv=spec["cv"],
         cv_unit=spec.get("cv_unit"),
@@ -201,20 +219,22 @@ def colvar_restraint_windows(specs, time_range_ps, cv_unit, period=None, cache=N
         if seen.intersection(source["segment_sha256"]):
             raise ValueError("reused COLVAR segment across umbrella windows")
         seen.update(source["segment_sha256"])
-        key = json.dumps(
-            [source[k] for k in ("sha256", "time_range_ps", "cv", "time_unit")] + [period]
-        )
-        diagnostic = cache["previous_sampling"].get(key) if cache is not None else None
-        if cache is not None:
-            source["sampling_reused"] = diagnostic is not None
-        if diagnostic is None:
-            diagnostic = _colvar_sampling(data[:, 0], data[:, 1], source["sha256"], period)
-        if cache is not None:
-            cache["sampling"][key] = diagnostic
-        source.update(diagnostic)
+        _attach_colvar_sampling(data, source, period, cache)
         rows.append({"center": spec["center"], "k": spec["k"], "samples": data[:, 1].tolist()})
         sources.append({**source, "path": spec["path"], "cv_unit": cv_unit})
     return rows, sources
+
+
+def _attach_colvar_sampling(data, source, period, cache):
+    key = json.dumps([source[k] for k in ("sha256", "time_range_ps", "cv", "time_unit")] + [period])
+    diagnostic = cache["previous_sampling"].get(key) if cache is not None else None
+    if cache is not None:
+        source["sampling_reused"] = diagnostic is not None
+    if diagnostic is None:
+        diagnostic = _colvar_sampling(data[:, 0], data[:, 1], source["sha256"], period)
+    if cache is not None:
+        cache["sampling"][key] = diagnostic
+    source.update(diagnostic)
 
 
 def colvar_segment_cache(state):

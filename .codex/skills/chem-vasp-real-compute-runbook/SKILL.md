@@ -21,6 +21,12 @@ Use the database task reference returned by MCP for continuation and audit. Quer
 
 ## Core Rule
 
+For static SOC comparisons, provide a common parent and subdirectories with the same structure, k mesh, potentials and method. Only SAXIS may vary. Inspect `retry_labels` and each row's blocker. Recover a single complete, stable OUTCAR per direction and correct any method mismatch before repeating. The relative TOTEN values in meV/cell describe the requested axes. Confirm final moment directions independently before interpreting magnetic anisotropy.
+
+```json mcp=vasp_soc_magnetism_check case=static_axes
+{"server":"vasp","tool":"vasp_soc_magnetism_check","arguments":{"workdir":"/path/to/soc","anisotropy_directories":["z","x"]}}
+```
+
 For monitoring a growing local OUTCAR or OSZICAR, use `vasp_parse_outcar_summary` or `vasp_parse_oszicar` with `incremental=true`. Check `read_strategy`, pending lines and the latest complete frame. Prefix checks are sampled on growth and history is bounded to 12 steps. Use full verified parsing for qualification. To collect a new snapshot via `remote_transfer_get`, set `incremental=true` and optionally pass `previous_local_path` under the allowed local root. Use a new destination with the same filename. Check `snapshot_current` and source changes before interpreting the result.
 
 ```json mcp=vasp_parse_outcar_summary case=local_progress
@@ -37,10 +43,26 @@ Use the active force from the last complete frame. With mixed selective-dynamics
 {"server":"vasp","tool":"vasp_parse_outcar_summary","arguments":{"path":"/path/to/OUTCAR","incremental":true,"persistent_cursor":true,"prefix_verification":"full","changes_only":true}}
 ```
 
+Use `prefix_verification="append_only"` for a trusted local writer when the filesystem reports append-only protection throughout the cursor lifetime. The reader resumes on the same inode without reading the old prefix. Loss of protection blocks this mode. Use full verification for ordinary mutable snapshots.
+If the reader observes protection cleared, it discards the append-only cursor and checkpoint. Re-enabling the flag after that observation starts a complete read. The reader can only observe the flag at read time. Use full verification when an owner or privileged writer may clear and restore protection between reads.
+
+```json mcp=vasp_parse_outcar_summary case=append_only_progress
+{"server":"vasp","tool":"vasp_parse_outcar_summary","arguments":{"path":"/path/to/OUTCAR","incremental":true,"persistent_cursor":true,"prefix_verification":"append_only"}}
+```
+
+For many local OUTCARs use `observation_page` with stable item IDs, exact paths, and the prior `observation_version` per item. Continue with `next_offset` and `page_token` from the same ordered request. Start a new page sequence if entries or previous versions change. `changes` includes changed, incomplete and error-marked items. Use the single-path tool for full evidence. The I/O counters cover source payload and cursor payload separately.
+Each page request carries the ordered manifest. For mostly unchanged polls, use up to 500 items per page to reduce repeated request bytes, or send independent groups with offset zero. Use small pages for the initial poll when every item returns a receipt.
+The change row includes the raw peak force. The active peak is available when the corresponding POSCAR supplies the constraint mask.
+
+```json mcp=vasp_parse_outcar_summary case=progress_page
+{"server":"vasp","tool":"vasp_parse_outcar_summary","arguments":{"incremental":true,"persistent_cursor":true,"observation_page":{"entries":[{"id":"relax-1","path":"/path/to/relax-1/OUTCAR"}],"limit":100,"workers":2}}}
+```
+
 Use `ionic_steps=[]` on `vasp_parse_vasprun` for the last closed ionic frame or list up to 20 one-based frame numbers to retain earlier frames. Forces are in eV/Å and positions are fractional. For a complete local directory, enable `compare_local_outputs` to check the last XML frame against OUTCAR, OSZICAR, POSCAR and CONTCAR. Check `output_crosscheck.issues` for source disagreements. If XML is half-written, its last closed calculation remains available for review while final acceptance stays blocked.
+Supply `force_groups` as named sets of one-based atom indices to read constraint-projected maxima by group. Check `final_electronic_review` separately for SCF agreement, explicit convergence and NELM contact. If a newer OSZICAR cycle is pending or the cell or forces disagree, collect matching files from the same completed attempt and repeat the cross-check.
 
 ```json mcp=vasp_parse_vasprun case=ionic_frames
-{"server":"vasp","tool":"vasp_parse_vasprun","arguments":{"path":"/path/to/vasprun.xml","ionic_steps":[1],"compare_local_outputs":true}}
+{"server":"vasp","tool":"vasp_parse_vasprun","arguments":{"path":"/path/to/vasprun.xml","ionic_steps":[1],"compare_local_outputs":true,"force_groups":{"active_region":[1]}}}
 ```
 
 For a single input check call `vasp_validate_input_set` with `compact=true` and the planned `expected_kpoints` including mesh, centering and shift. Read `input_settings` for INCAR, geometry constraints, observed mesh and POTCAR evidence. The remote check requests only four inputs and uses a POTCAR symbol proxy. Verify actual running parameters separately in OUTCAR.
@@ -150,6 +172,13 @@ Before handing an MLIP candidate to VASP, run `vasp_validate_input_set` on the e
 
 ## Local Modeling Tools
 
+Use `method_readback` to compare explicit reviewed tags to INCAR at preflight and OUTCAR at acceptance. A missing echo remains a blocker for a requested tag. Recover the matching input and output of the specific attempt. Review each restart directory separately if the log contains more than one run.
+In a static defect pair, check the executed settings for both defect and pristine energies before interpreting formation energy. Hubbard arrays, spin axes and other supported method echoes must agree where both logs report them. A charged defect still needs a documented correction and the corresponding band-edge reference.
+
+```json mcp=vasp_task_family_check case=planned_method
+{"server":"vasp","tool":"vasp_task_family_check","arguments":{"workdir":"/path/to/collected-hse","task_family":"hse","method_readback":{"LHFCALC":"T","HFSCREEN":"0.2","AEXX":"0.25"}}}
+```
+
 For a convergence series, discover `vasp_task_family_check` and pass the following example through `chem_compute_call_tool`. Replace the workdir and supply a complete `source_structure` snapshot under `modeling_request`. This EOS example uses cell volumes in Å³ and an energy residual tolerance in eV per cell. Choose study-specific volumes and tolerance.
 
 ```json mcp=vasp_task_family_check case=convergence
@@ -159,6 +188,7 @@ For a convergence series, discover `vasp_task_family_check` and pass the followi
 Preflight returns the planned `points` with each point's `input_bundle_arguments` and structure hash. Supply the remaining method settings from the study when preparing those inputs. For a workdir containing collected outputs, use `mode="acceptance"` with the same request. The static reader uses Pymatgen's corrected XML sigma-to-zero energy and compares the same energy from OUTCAR when present. Check `ready_points` and `retry_points`. A retry row carries its blocker and planned input. Reconcile the affected task, recover its missing or invalid artifacts through the bound task, then repeat acceptance with `reuse_observations=true` to reuse eligible unchanged points. Check the EOS fit residual, bracketed volume and bulk modulus in GPa. For cutoff and mesh scans, review the plateau against the requested observable and its units. Keep the outcome at its reported scientific qualification ceiling.
 
 The public `chem_compute_research_orchestrate` recipe `vasp.convergence-lifecycle.v1` accepts the same modeling and analysis inputs plus execution settings. Use `execute=false` to inspect the generated stage graph. For a bound authorized workflow, reconcile an interrupted stage with its saved receipt before advancing. The final stage requires a plateau or an acceptable EOS fit. If the result calls for more points or reports incomparable settings, retain the analysis receipt and resolve the science or method before proceeding.
+Use `analysis_parameters.expected_settings` for supported fixed settings in a convergence series. If points use different Hubbard formalisms or spin axes, review `differing_settings` and `comparable_point_groups`. Recover or recompute the affected point under the reviewed settings before interpreting the plateau or EOS fit.
 
 Use `expected_settings` in `analysis_parameters` to check fixed settings against the actual readback. Leave the scanned ENCUT or mesh out of that map. For vacuum or layer scans give lengths in Å. Build a layer scan from the repeat unit without vacuum. For cutoff, mesh, vacuum, thickness and supercell scans, the minimum number in `details.refinement` assumes that added values stay within the measured trailing range and the tolerance. `max_additional_values` sets the budget in distinct scan values. Surface and adsorption references can require several calculations per value. The review leaves the choice of refinement values and any execution with the caller.
 
@@ -326,6 +356,12 @@ Read `details.retry_internal_images` and the individual `image_observations` bef
 
 Use minimum-image displacements for paths that cross the cell. For a bent path, check the projections on both segments adjacent to the saddle. The mode vector must be complete and belong to the same frequency OUTCAR used for the barrier review. If the vector is repeated, incomplete or comes from a changed log, recover the complete frequency output. Thermal endpoint comparison requires a common energy convention. For a sigma-to-zero adsorption record, pass its bound TOTEN in `neb_reference` and check reaction-energy closure in eV per cell.
 
+For Dimer, pair the final structure with a frequency calculation in `vib/` using the same declared electronic method, k-point mesh and PAW datasets. Set the expected mode count of the actual active subspace. A changed INCAR method or a spectrum with more than one imaginary mode blocks this check. Recover the matching inputs and output in `vib/` before retrying. Direction still needs a path or downhill review.
+
+```json mcp=vasp_task_family_check case=dimer_frequency
+{"server":"vasp","tool":"vasp_task_family_check","arguments":{"workdir":"/path/to/collected-dimer","task_family":"dimer","expected_frequency_modes":2,"temperature_k":300}}
+```
+
 Use `review_artifacts_by_image` to locate the specific files to inspect or collect for a failed image. Direction review binds the ordered image identities and rejects reuse of a downhill OUTCAR across segments. With `harmonic_correction.temperatures_k`, each NEB temperature row reports the forward and reverse vibrational internal-energy and entropy changes and the corrected activation free energies.
 
 For fixed-cell activation enthalpies, populate this request with the qualified NEB request, three bound frequency POSCARs beside their corresponding OUTCARs, and the mode count for the common vibrational subspace.
@@ -341,6 +377,7 @@ Set `harmonic_correction.reuse_frequency_observations=true` to reuse validated s
 When a frequency OUTCAR is missing or incomplete, use `harmonic_barriers.retry_frequency_states` to identify its role, resolved path and reason. Recover that output through the bound task and repeat the request with frequency reuse enabled. The report lists the other parsed roles in `ready_frequency_states` and defers barrier evaluation until all three spectra are available.
 
 For an incomplete downhill trajectory, read the failed direction's `retry_directory` and `review_artifacts`. Verify the task and segment at that directory before recollecting. A method disagreement may require checking INCAR, KPOINTS, POTCAR and the executed OUTCAR together. The TST response includes the temperature used for both directional rates.
+For each downhill segment, `effective_settings` lists supported INCAR tags echoed in OUTCAR, including SOC, Hubbard U, and hybrid settings when printed. A differing echo for an explicit segment setting blocks the affected direction. Recover that segment's matching inputs and log, then retry with `reuse_observations=true` to retain unchanged segment observations.
 
 ## Monitoring Rule
 
@@ -397,6 +434,7 @@ For native DOSCAR inspection, bind the source by its SHA-256. Use its own Fermi 
   "doscar": {
     "window_ev": [-0.5, 0.5],
     "near_fermi_ev": 0.25,
+    "occupied": true,
     "persistent_cache": true,
     "projection": {
       "element": "Ag",
@@ -408,7 +446,7 @@ For native DOSCAR inspection, bind the source by its SHA-256. Use its own Fermi 
 }
 ```
 
-Supply `workdir`, `doscar.source` and `doscar.structure` for the files being read. Change integration limits without re-reading the verified selected spectra. A mismatched projection grid, truncated block or changed file digest blocks the read. Recover the complete matching files and verify their digests before retrying.
+Supply `workdir`, `doscar.source` and `doscar.structure` for the files being read. With `occupied=true`, `below_fermi_window_states` integrates the reported DOS in the portion of the requested window below the Fermi level. It uses a zero-temperature cutoff. Smearing occupations and the tabulated VASP integrated DOS can differ. Change integration limits without re-reading the verified selected spectra. A mismatched projection grid, truncated block or changed file digest blocks the read. Recover the complete matching files and verify their digests before retrying. [VASP DOSCAR format](https://vasp.at/wiki/index.php/DOSCAR)
 
 ```json mcp=pyprocar_band_dos_render case=native_procar_selection
 {
@@ -425,7 +463,24 @@ Supply `workdir`, `doscar.source` and `doscar.structure` for the files being rea
 }
 ```
 
-Supply `workdir` and `observation.source` for PROCAR or PROCAR.gz. The tool returns energies in eV relative to the supplied Fermi energy and the dimensionless orbital weights on the requested indices, in file order. Use a Fermi value from the matching run. The reader checks both collinear tables and rejects incomplete, phase and noncollinear tables. Restore the matching file and retry with the current digest if the source changes.
+Supply `workdir` and `observation.source` for PROCAR or PROCAR.gz. The tool returns energies in eV relative to the supplied Fermi energy and the dimensionless orbital weights on the requested indices, in file order. Use a Fermi value from the matching run. The reader validates complete projection tables. Restore the matching file and retry with the current digest if the source changes.
+
+```json mcp=pyprocar_band_dos_render case=native_procar_noncollinear
+{
+  "parse_only": true,
+  "observation": {
+    "atom": 1,
+    "orbital": "d",
+    "fermi_ev": 2.0,
+    "noncollinear": true,
+    "kpoints_1based": [2],
+    "bands_1based": [1],
+    "persistent_cache": true
+  }
+}
+```
+
+For the native noncollinear layout, `projected_magnetization` contains the signed `mx`, `my`, and `mz` projections in the calculation's frame. Verify `SAXIS` from the matching run before comparing directions across samples. An incomplete component table or phase-resolved layout blocks this read. [VASP PROCAR format](https://vasp.at/wiki/index.php?title=PROCAR&oldid=35404)
 
 Use `dataset.spectra.selection` to page observations in one energy reference. The atom filter matches the exact one-based atom set of a curve and keeps site sums intact. Set `dos_batch.selections` to the needed atoms, elements and orbitals before parsing. The export energy window keeps native points at both inclusive boundaries. The resulting CSV carries the reference, unit and source digest for each row.
 
@@ -467,7 +522,7 @@ Use `observation_page` to inspect a bounded page of feature observations. Option
 
 Add the usual work directory, samples, selections, energy windows and companion paths to these options. DOS accepts vasprun.xml and vasprun.xml.gz. Persistent caching reuses the selected curves when the integration window changes. Adding a selection scans the XML once and parses the ions for each newly requested selection. Restore a complete XML and update the digest after truncation or replacement. Adjusting a vacuum window reuses the reduction while the LOCPOT, structure and sampled coordinates match.
 
-For up to 1,024 candidates, pass the ordered source list and inspect one shard at a time. Use unique sample IDs, including when source basenames match. Pass the returned `next_index` and `layout_sha256` as the next shard index and expected layout digest. A page manifest binds the evidence within its own shard. Update a changed sample's digest and regenerate its shard. If a file fails, inspect `dataset_summary.recovery` for its source and missing columns. Retry the same index after recovery. Use a separate full study with verified labels and material groups for training.
+For up to 10,000 candidates, inspect one shard at a time. Supply an ordered `dos_batch.samples` array or a `dos_batch.sample_manifest` reference with `id`, `path`, and `source_sha256`. The local JSON manifest contains the same sample array and keeps the request small when paging. Use unique sample IDs, including when source basenames match. Pass the returned `next_index` and `layout_sha256` as the next shard index and expected layout digest. A page manifest binds the evidence within its own shard. Update a changed sample's digest and regenerate its shard. If a file fails, inspect `dataset_summary.recovery` for its source and missing columns. Retry the same index after recovery. Start with the current layout when candidates are added, withdrawn, or reordered. Use a separate full study with verified labels and material groups for training.
 
 ```json mcp=sumo_band_dos_render case=observation_shard
 {
@@ -497,11 +552,11 @@ Use the native grid observation for a plane at a specified fractional coordinate
 ```json mcp=critic2_run_and_parse case=grid_slice
 {
   "parse_only": true,
-  "observation": {"axis": "a", "slice_index_0based": 1, "component": "total"}
+  "observation": {"axis": "a", "slice_index_0based": 1, "component": "total", "persistent_cache": true}
 }
 ```
 
-Supply `workdir` and the grid's `observation.source`. Slices use native samples and are capped at 65,536 points. Omit the slice index for planar averages alone. The reader checks all component blocks before returning. If truncation or component shape mismatch blocks the read, recover a complete grid and verify its new digest.
+Supply `workdir` and the grid's `observation.source`. Slices use native samples and are capped at 65,536 points. Omit the slice index for planar averages alone. The reader checks all component blocks before returning. Use the same evidence root to reuse the reduction across processes. A scalar LOCPOT reduction along `c` also supports changes to the vacuum window and Fermi energy without rereading its voxels. If truncation or component shape mismatch blocks the read, recover a complete grid and verify its new digest.
 
 With `chgdiff` and `charge_dipole`, provide an explicit surface orientation, charge neutrality tolerance in electrons, and maximum planar charge density at the slab cut in e/Å³. Read the signed first moment along the oriented slab normal in e·Å. Its sign uses physical charge, the negative of the VASP electron population difference. A missing grid, charged difference or cut through appreciable charge leaves the dipole unavailable. Check the selected branch before comparing different slab orientations.
 
@@ -539,11 +594,11 @@ Use `bond_labels` in the sample and its clean pair to compare sets of periodic b
 }
 ```
 
-Add each sample's bond label and companion directory. The window uses the LOBSTER Fermi reference in eV. Compare the raw integral with the tabulated cumulative integral, using the native raw curve between tabulated energies. A failed ICOHP or ICOOP comparison leaves its column empty and keeps independently valid energy-window and other spin results. Inspect `endpoint_basis` for the elements in the selected bond. Paired training requires reported basis evidence for those elements.
+Add each sample's bond label and companion directory. The window uses the LOBSTER Fermi reference in eV. Compare the raw integral with the tabulated cumulative integral, using the native raw curve between tabulated energies. A failed ICOHP or ICOOP comparison leaves its column empty and keeps independently valid energy-window and other spin results. Persistent caching reuses verified curves across window changes for the same companions and labels. Inspect `endpoint_basis` and the reported spilling before interpreting the projections. Paired training requires reported basis evidence for the endpoint elements. [LOBSTER projection method](https://doi.org/10.1002/jcc.24300)
 
 Each entry of `paired_changes.groups` contains one method, reference and set of available features. Use its `recipe_sha256`, `samples`, `materials` and CSV SHA-256 to track the export. The CSV header carries both XML digests and the feature columns, with units and reference windows in the recipe. Groups are descriptive, including single-material groups and records with incomplete companion evidence. Use `paired_changes.training_handoff` only after its blockers clear and the selected features have independent material groups. Work functions, local potentials and vacuum-referenced DOS require matching reported potential definitions across all training samples. Total DOS may remain usable when PDOS or volumetric files are absent. Keep missing values empty. Recover the matching source for a missing projection, damaged gzip, incompatible reference or stale digest, then rerun and recheck the affected features and group digest.
 
-Before training, check that the adsorption-energy label and feature pair share their clean reference, adsorbate source and material/parent identity. Use `paired_changes.columns` to check feature families, sources and sample-specific gaps. The adsorption study fingerprints adsorbed, clean and isolated geometries using the cell metric and sorted wrapped fractional sites. The same adsorbed fingerprint across holdout groups blocks labels even if the XML digests differ. Review the group assignments and the source structures before retrying. This check covers rigid rotations in a fixed lattice basis. For holdout by metal element use `study.metal_site` with `paired_training.leave_out_by="element"` and at least two independent material/parent groups per element. Resolve `cross_group_near_duplicate_features` by reviewing samples with effectively identical selected vectors across holdout groups. With strict static evidence, a compressed grid receipt names the actual file and records its compressed-byte digest. Check the CHGCAR integral in electrons, charge partition residuals in electrons, and raw LOBSTER ICOHP signs against the cumulative Fermi integral. Enable `dos_batch.persistent_cache` with a shared local evidence root for independent MCP processes. A failed calculation of a cache entry leaves it retryable, and a content change requires validation of the current file.
+Before training, check that the adsorption-energy label and feature pair share their clean reference, adsorbate source and material/parent identity. Use `paired_changes.columns` to check feature families, sources and sample-specific gaps. The study flags identical adsorbed source bytes across groups. Within the same composition and calculation method it also checks geometry under a shared periodic origin shift, atom reordering and rigid rotation in the declared lattice basis. The comparison uses a per-atom distance tolerance of 0.0001 Å to absorb coordinate roundoff. A distinct site beyond this tolerance remains a separate geometry. Review sample groups and source structures after a conflict. For holdout by metal element use `study.metal_site` with `paired_training.leave_out_by="element"` and at least two independent material/parent groups per element. Resolve `cross_group_near_duplicate_features` by reviewing samples with effectively identical selected vectors across holdout groups. With strict static evidence, a compressed grid receipt names the actual file and records its compressed-byte digest. Check the CHGCAR integral in electrons, charge partition residuals in electrons, and raw LOBSTER ICOHP signs against the cumulative Fermi integral. Enable `dos_batch.persistent_cache` with a shared local evidence root for independent MCP processes. A failed calculation of a cache entry leaves it retryable, and a content change requires validation of the current file.
 
 For a Gamma-centered grid pass the explicit mesh and shift through preparation. Compare the generated and staged KPOINTS and inspect `trajectory_health.kpoints` in OUTCAR. When analyzing a relaxation use `receipt_detail="full"`, one-based `adsorbate_indices_1based` and an outward `surface_normal`. Request `include_force_reference=true` only for a same-frame comparison. A null reference leaves the comparison unresolved. Never substitute a later step. The mask uses VASP direct-coordinate flags. The force vectors are raw Cartesian eV/Å.
 

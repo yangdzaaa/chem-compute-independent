@@ -265,6 +265,54 @@ def test_cp2k_native_log_scf_and_indexed_forces_are_step_bound(tmp_path):
     assert frames[1]["forces"] is None
 
 
+def test_cp2k_log_recovers_rewritten_footer_after_step_gap(tmp_path):
+    xyz, log = tmp_path / "cp-pos.xyz", tmp_path / "cp.out"
+    atoms = [("H", [1, 0, 0])]
+    _positions(xyz, [(0, 0, -2, atoms), (1, 0.5, -2, atoms), (3, 2, -2, atoms)])
+
+    def footer(step, time):
+        return (
+            " SCF run converged\n ENERGY| Total FORCE_EVAL ( QS ) energy [hartree] -2\n"
+            f" MD| Step number {step}\n MD| Time [fs] {time}\n MD| Potential energy [hartree] -2\n"
+        )
+
+    prefix = footer(0, 0) + footer(1, 0.5)
+    log.write_text(prefix + footer(3, 1.5))
+    spec = _cp2k(
+        xyz, last=3, log_path=str(log), allow_partial_tail=True, pause_on_companion_conflict=True
+    )
+    store = tmp_path / "log-tail.db"
+    waiting = ingest_aimd_trajectory(store, [spec])
+    assert waiting["pending_tail"]["code"] == "companion_time_conflict"
+    assert waiting["frame_count"] == 2
+    log.write_text(prefix + footer(3, 2))
+    closed = dict(spec, allow_partial_tail=False)
+    recovered = ingest_aimd_trajectory(store, [closed])
+    assert recovered["status"] == "ok"
+    assert recovered["normalized_source_frames_read"] == 1
+    assert recovered["discontinuities"] == 1
+    assert recovered["source_bytes_hashed"] == log.stat().st_size
+    fresh = tmp_path / "log-fresh.db"
+    ingest_aimd_trajectory(fresh, [closed])
+    assert get_aimd_frame(store, 3) == get_aimd_frame(fresh, 3)
+    assert get_aimd_frame(store, 3)["scf"] == "converged"
+
+    # Optional electronic evidence may arrive for a frame already committed without it.
+    late = tmp_path / "late.out"
+    late.write_text(prefix)
+    optional = dict(spec, log_path=late, sparse_companions=["log"])
+    sparse_store = tmp_path / "optional.db"
+    assert ingest_aimd_trajectory(sparse_store, [optional])["frame_count"] == 3
+    assert get_aimd_frame(sparse_store, 3)["scf"] == "unknown"
+    with late.open("a") as handle:
+        handle.write(footer(3, 2))
+    report = ingest_aimd_trajectory(sparse_store, [dict(optional, allow_partial_tail=False)])
+    assert report["status"] == "ok"
+    assert report["frame_count"] == 3
+    assert report["normalized_source_frames_read"] == 3
+    assert get_aimd_frame(sparse_store, 3)["scf"] == "converged"
+
+
 def test_vasp_outcar_convergence_needs_aligned_energy(tmp_path):
     path, thermo, log = (tmp_path / name for name in ("XDATCAR", "OSZICAR", "OUTCAR"))
     path.write_text("AIMD\n1\n3 0 0\n0 3 0\n0 0 3\nH\n1\nDirect configuration= 1\n0.5 0 0\n")

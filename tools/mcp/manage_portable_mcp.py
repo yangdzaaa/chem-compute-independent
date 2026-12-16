@@ -6,10 +6,11 @@ import argparse
 import hashlib
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
-from functools import wraps
+from functools import cache, wraps
 from pathlib import Path
 from typing import Any
 
@@ -52,6 +53,13 @@ def _manager_failure(error_code: str, repair_hint: str, **fields: Any) -> Manage
 
 def _load_manifest(manifest_path: Path, release_label: str) -> dict[str, Any]:
     try:
+        if manifest_path.is_symlink() or manifest_path.is_junction():
+            raise _manager_failure(
+                "manifest_unsafe_path",
+                "重新安装 release, 使用发行目录内的常规清单文件。",
+                release=release_label,
+                release_path_redacted=True,
+            )
         raw = manifest_path.read_text(encoding="utf-8")
     except FileNotFoundError as exc:
         raise _manager_failure(
@@ -214,6 +222,10 @@ def diagnose(release: Path, python: Path) -> dict[str, Any]:
     except ManagerFailure as failure:
         return _error_payload("diagnose", failure)
 
+    @cache
+    def safe_parent(path: Path) -> bool:
+        return path.resolve(strict=True) == path
+
     failures = []
     for relative, expected in manifest["files"].items():
         if not isinstance(relative, str) or not relative or not isinstance(expected, dict):
@@ -231,15 +243,19 @@ def diagnose(release: Path, python: Path) -> dict[str, Any]:
         path = release / relative
         try:
             safe = (
-                not Path(relative).is_absolute()
-                and path.resolve() == path.absolute()
-                and path.resolve().is_relative_to(release)
-                and not path.is_symlink()
-                and path.is_file()
+                path.is_relative_to(release)
+                and path.relative_to(release).as_posix() == relative
+                and ".." not in path.parts
+                and stat.S_ISREG(path.lstat().st_mode)
+                and safe_parent(path.parent)
             )
-            matches = safe and hashlib.sha256(path.read_bytes()).hexdigest() == expected.get(
-                "sha256"
-            )
+            matches = False
+            if safe:
+                with path.open("rb") as stream:
+                    size = os.fstat(stream.fileno()).st_size
+                    matches = size == expected.get("bytes", size) and (
+                        hashlib.file_digest(stream, "sha256").hexdigest() == expected.get("sha256")
+                    )
         except PermissionError:
             return _error_payload(
                 "diagnose",
@@ -250,7 +266,7 @@ def diagnose(release: Path, python: Path) -> dict[str, Any]:
                     release_path_redacted=True,
                 ),
             )
-        except OSError:
+        except (OSError, RuntimeError, ValueError):
             matches = False
         if not matches:
             failures.append(relative)
@@ -315,7 +331,11 @@ def diagnose(release: Path, python: Path) -> dict[str, Any]:
             probe_payload = decoded
     except json.JSONDecodeError:
         pass
-    successful = probe.returncode == 0 and probe_payload.get("status") == "ok"
+    launcher_integrity = probe_payload.get("installed_integrity_verified")
+    successful = (
+        probe.returncode == 0 and probe_payload.get("status") == "ok"
+        and launcher_integrity is not False
+    )
     return {
         "schema_version": "chem.compute.portable_manager_diagnose.v1",
         "status": "ok" if successful else "invalid",
@@ -333,8 +353,8 @@ def diagnose(release: Path, python: Path) -> dict[str, Any]:
         "probe_error": None if successful else "release verification process failed",
         "source_integrity_verified": False,
         "source_integrity_status": "not_checked",
-        "manifest_integrity_verified": True,
-        "installed_integrity_verified": True,
+        "manifest_integrity_verified": probe_payload.get("manifest_integrity_verified", True) is True,
+        "installed_integrity_verified": launcher_integrity is not False,
         "runtime_handshake_verified": False,
         "runtime_handshake_status": "not_checked",
     }
@@ -414,6 +434,18 @@ def activate(root: Path, release: Path, python: Path) -> dict:
     return _activate(root, release, python)
 
 
+def _replace_text(path: Path, text: str, *, prefix: str) -> None:
+    fd, name = tempfile.mkstemp(prefix=prefix, dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
 def _activate(root: Path, release: Path, python: Path) -> dict:
     path = state_path(root)
     verification = diagnose(release, python)
@@ -449,8 +481,7 @@ launch=Path(state["release"])/"launch.py"
             'raise SystemExit(subprocess.run(args, check=False).returncode)\n'
         )
     if not launcher.exists():
-        with launcher.open("x", encoding="utf-8") as handle:
-            handle.write(source)
+        _replace_text(launcher, source, prefix=".launcher-")
     else:
         installed_source = launcher.read_text(encoding="utf-8")
         if installed_source != source:
@@ -459,13 +490,7 @@ launch=Path(state["release"])/"launch.py"
                     "active_launcher_modified",
                     "恢复 manager launch_active.py, 或使用新的隔离 manager root.",
                 )
-            fd, name = tempfile.mkstemp(prefix=".launcher-", dir=root)
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                    handle.write(source)
-                os.replace(name, launcher)
-            finally:
-                Path(name).unlink(missing_ok=True)
+            _replace_text(launcher, source, prefix=".launcher-")
 
     if previous.get("current") == current:
         return _success_state(previous)
@@ -474,12 +499,7 @@ launch=Path(state["release"])/"launch.py"
         "current": current,
         "previous": previous.get("current"),
     }
-    fd, name = tempfile.mkstemp(prefix=".activate-", dir=root)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        json.dump(state, handle, indent=2)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(name, path)
+    _replace_text(path, json.dumps(state, indent=2), prefix=".activate-")
     return _success_state(state)
 
 

@@ -2,6 +2,8 @@
 
 import re
 
+from chem_compute_core.molecular_irc import printed_path_frames
+
 from .family_evidence import NUMBER, extract_family_evidence, finite_numbers
 
 
@@ -114,19 +116,23 @@ def endpoint_record(segment, role):
             raise ValueError(role + "_unconstrained_irc_required")
         points = evidence[f"irc_{role}_point_numbers"]
         marks = list(re.finditer(r"(?i)Point Number\s+(\d+)\s+in\s+(?:FORWARD|REVERSE)", segment))
+        completions = list(re.finditer(r"reaction path calculation complete", segment, re.I))
         other = "reverse" if role == "forward" else "forward"
         if (
             len(points) < 2
             or evidence[f"irc_{other}_points"]
             or evidence["irc_unfinished_directions"]
-            or not evidence["irc_completion_count"]
+            or len(completions) != 1
             or len(frames) < len(points)
             or points != [int(m[1]) for m in marks]
             or points[-1] - points[0] + 1 != len(points)
-            or headers[-1].start() < marks[-1].end()
-            or "reaction path calculation complete" not in segment[headers[-1].end() :].lower()
+            or completions[0].start() < marks[-1].end()
         ):
             raise ValueError(role + "_incomplete_or_mixed_path")
+        record["frames"] = printed_path_frames(
+            frames, [header.start() for header in headers], [mark.end() for mark in marks],
+            completions[0].start(), role,
+        )
         record["points"] = points
     else:
         opt = 0 if role == "frequency" else segment.rfind("Optimization completed.")

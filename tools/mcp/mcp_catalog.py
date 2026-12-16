@@ -166,14 +166,12 @@ def compute_router_tools(_handlers: dict[str, Any]) -> list[ToolSpec]:
 
     native_output_schema = SubmissionOutputsRequest.model_json_schema()
     native_output_definitions = native_output_schema.pop("$defs", {})
-    project_source_attestation_schema = remote_collection_source_attestation_schema()
-    project_source_attestation_definitions = project_source_attestation_schema.pop("$defs", {})
     source_attestation_schema = remote_collection_source_attestation_schema()
     source_attestation_definitions = source_attestation_schema.pop("$defs", {})
     return [
         *router_discovery_tools(_handlers),
         *project_prepare_tools(_handlers, StructureScreeningWorkflowRequest),
-        *project_action_tools(_handlers, native_output_definitions, native_output_schema, project_source_attestation_definitions, project_source_attestation_schema),
+        *project_action_tools(_handlers, native_output_definitions, native_output_schema, source_attestation_definitions, source_attestation_schema),
         *real_run_tools(_handlers, native_output_definitions, native_output_schema, source_attestation_definitions, source_attestation_schema),
         *campaign_tools(_handlers),
         *research_tools(_handlers),
@@ -219,7 +217,7 @@ def router_discovery_tools(_handlers) -> list[ToolSpec]:
                     "search_servers": {
                         "type": "array", "minItems": 1, "maxItems": 8, "uniqueItems": True,
                         "items": {"type": "string", "minLength": 1},
-                        "description": "Search these domains in order. Combine with query and stage. Omit server and named selections.",
+                        "description": "Search these domains in order. With stage=analyze, md means md-analysis. Omit server and named selections.",
                     },
                     "limit": {"type": "integer", "minimum": 1, "maximum": 32,
                               "description": "Bound a catalog page. A paged search defaults to 16 results."},
@@ -335,13 +333,27 @@ def router_discovery_tools(_handlers) -> list[ToolSpec]:
                     },
                     "max_workers": {"type": "integer", "minimum": 1, "maximum": 8, "default": 1,
                                     "description": "Concurrent local batch reads. Results stay in request order."},
+                    "text_mode": {
+                        "type": "string", "enum": ["full", "summary"], "default": "full",
+                        "description": "Use summary with structuredContent clients for eligible local reads. Mixed batches retain full text for failed items.",
+                    },
+                    "result_versions": {
+                        "type": "boolean", "default": False,
+                        "description": "Return content versions for successful items in an eligible local read batch.",
+                    },
+                    "known_result_versions": {
+                        "type": "object", "maxProperties": 100,
+                        "propertyNames": {"minLength": 1, "maxLength": 128},
+                        "additionalProperties": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+                        "description": "Map batch IDs to versions of result bodies you retain. Each item is executed again. Matching bodies are omitted with result_reused=true.",
+                    },
                     "batch": {
                         "type": "array", "minItems": 1, "maxItems": 100,
                         "items": object_schema({
                             "id": {"type": "string", "minLength": 1, "maxLength": 128},
                             "arguments": {"type": "object"},
                         }, required=["id", "arguments"]),
-                        "description": "For local_batch=true in named discovery. One tool, unique IDs, per-item arguments override shared arguments. No remote actions or writes.",
+                        "description": "For local_batch=true in named discovery. One tool, unique IDs, per-item arguments override shared arguments. No remote actions or output writes. VASP persistent parser cursors use per-item if_observation_version and exclude result_versions and known_result_versions.",
                     },
                     "execution_mode": {
                         "type": "string",
@@ -567,15 +579,19 @@ def project_prepare_tools(_handlers, StructureScreeningWorkflowRequest) -> list[
 
 
 def project_action_tools(_handlers, native_output_definitions, native_output_schema, project_source_attestation_definitions, project_source_attestation_schema) -> list[ToolSpec]:
+    from project_status_overview_anomalies import ANOMALY_REASONS
+
     return [
         ToolSpec(
             name="chem_compute_project_status",
             description=(
                 "Check a task by task_id with bounded live progress, or use include_progress=false "
-                "for scheduler only. One VASP overview call accepts task_ids, expected_jobs, "
+                "for scheduler only. One overview call accepts task_ids, expected_jobs, "
                 "status_scope=project (recorded jobs or TSV manifest_path), or monitor_id "
                 "for a saved observation and worker health. Use execute=false for preview. "
-                "include_intermediate=true is only for a single running task."
+                "Use anomalies_only or anomaly_reasons to filter an overview. "
+                "Use include_intermediate=true and an explicit timeout for native VASP evidence or "
+                "bounded Gaussian, ORCA and GROMACS log observations in an overview."
             ),
             input_schema=object_schema(
                 {
@@ -601,9 +617,9 @@ def project_action_tools(_handlers, native_output_definitions, native_output_sch
                     "include_scheduler": {"type": "boolean"},
                     "include_progress": {"type": "boolean", "default": True},
                     "status_scope": {"type": "string", "enum": ["project"],
-                        "description": "VASP jobs in project_root, optionally supply a project-local TSV manifest_path with job_id and workdir. Saved states are ignored."},
+                        "description": "Recorded jobs in project_root for the selected engine or engine=all. For one engine, a project-local TSV may supply job_id and workdir."},
                     "task_ids": {"type":"array", "minItems":1, "uniqueItems":True,
-                        "items":{"type":"string","minLength":1}, "description":"VASP task bindings in one project and target."},
+                        "items":{"type":"string","minLength":1}, "description":"Task bindings in one project. Use engine=all to include multiple engines or targets."},
                     "expected_jobs": {"type":"object","minProperties":1, "additionalProperties":{"type":"string","minLength":1},
                         "description":"Exact Slurm ID to workdir (absolute or relative to remote_root)."},
                     "monitor_id": {"type":"string", "minLength":1,
@@ -616,12 +632,18 @@ def project_action_tools(_handlers, native_output_definitions, native_output_sch
                         "description":"On failure or busy refresh, permit a prior complete batch up to this age. Stale results are partial historical evidence."},
                     "changes_only": {"type":"boolean","default":False,
                         "description":"Only show changed jobs since the last matching batch read, always return counts."},
+                    "anomalies_only": {"type":"boolean",
+                        "description":"Show only anomalous jobs in the overview. Counts and total still cover the full cohort. A change query also returns newly cleared anomalies."},
+                    "anomaly_reasons": {"type":"array","minItems":1,"uniqueItems":True,
+                        "items":{"type":"string","enum":list(ANOMALY_REASONS)},
+                        "description":"Show jobs matching any selected anomaly reason, including cleared reasons in a change query. Repeat the filter when paging."},
                     "offset": {"type":"integer","minimum":0,"default":0},
                     "page_token": {"type":"string","pattern":"^[a-f0-9]{64}$",
                         "description":"With next_offset, read a page from exactly the same overview without contacting Slurm. Repeat the original selectors."},
                     "limit": {"type":"integer","minimum":1,"maximum":1000,"default":50,
                         "description":"Overview page size. receipt_detail=full also lists unchanged pending jobs."},
-                    "include_intermediate": {"type": "boolean", "default": False},
+                    "include_intermediate": {"type": "boolean", "default": False,
+                        "description": "In overviews, use the explicit timeout to obtain native VASP evidence or bounded logs from matched Gaussian, ORCA or GROMACS jobs."},
                     "require_authenticated_source": {"type": "boolean"},
                     "manifest_path": {"type": "string"},
                     "execute": {"type": "boolean", "default": True},
@@ -1399,7 +1421,78 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
             description="Inspect task gates, observed costs, same-frame MLIP vs DFT errors and paired A/B/C outcomes.",
             input_schema=object_schema({
                 "tasks": {"type": "array", "items": {"type": "object"}},
-                "efficiency": {"type": "object", "description": "Attempts keyed by system_id and attempt in tasks. Optional analysis_receipt with matching task_id, scheduler_receipt with matching job_id and remote_workdir. Options: closed, group_by, events, repairs, reuse, intervals. Repairs use fault_id and attempt, per-attempt core_hours, accepted, recurred, followup_complete and optional followup_until_s with observed_s."},
+                "efficiency": {
+                    "type": "object",
+                    "description": (
+                        "Attempts keyed by system_id and attempt in tasks with optional "
+                        "analysis_receipt (matching task_id) and scheduler_receipt (matching job_id "
+                        "and remote_workdir). Queue episodes use episode_id, queued_s and one of "
+                        "started_s, cancelled_s or observed_s."
+                    ),
+                    "properties": {
+                        "closed": {"type": "boolean"},
+                        "group_by": {"type": "array", "items": {"type": "string"}},
+                        "events": {"type": "array", "items": {"type": "object"}},
+                        "repairs": {
+                            "type": "array", "items": {"type": "object"},
+                            "description": (
+                                "fault_id, attempt, core_hours, accepted, recurred, "
+                                "followup_complete and optional followup_until_s and observed_s."
+                            ),
+                        },
+                        "reuse": {"type": "array", "items": {"type": "object"}},
+                        "intervals": {"type": "array", "items": {"type": "object"}},
+                        "workflows": {
+                            "type": "array", "items": {"type": "object"},
+                            "description": (
+                                "id, stages, currency, optional window_complete, report_execution "
+                                "and evidence-backed upper_bounds."
+                            ),
+                        },
+                        "focus_system_ids": {
+                            "type": "array", "items": {"type": "string"}, "uniqueItems": True,
+                        },
+                        "history": {
+                            "type": "object",
+                            "description": "Read-only archive replay using caller-supplied records.",
+                            "required": ["inputs", "receipts"],
+                            "properties": {
+                                "inputs": {
+                                    "type": "array", "items": {"type": "object", "required": ["rel"]},
+                                    "description": "Relative path, optional hashes, observed_hashes and strata.",
+                                },
+                                "receipts": {
+                                    "type": "array", "items": {
+                                        "type": "object", "required": ["job_id", "workdir"],
+                                    },
+                                },
+                                "remote_root": {"type": ["string", "null"]},
+                                "snapshot": {"type": "array", "items": {"type": "object"}},
+                                "snapshot_observed_s": {"type": ["number", "null"], "minimum": 0},
+                                "snapshot_error": {"type": ["string", "null"]},
+                                "allocations": {"type": "array", "items": {"type": "object"}},
+                                "reviews": {
+                                    "type": "array", "items": {"type": "object"},
+                                    "description": (
+                                        "job_id, workdir, status, poscar_sha256 and source_ref. "
+                                        "Resolved reviews also include artifact_sha256."
+                                    ),
+                                },
+                                "detail_ids": {
+                                    "type": "array", "items": {"type": ["string", "integer"]},
+                                },
+                                "group_by": {
+                                    "type": "array", "items": {"type": "string"}, "uniqueItems": True,
+                                },
+                                "group_limit": {"type": ["integer", "null"], "minimum": 1},
+                                "group_cursor": {
+                                    "type": ["string", "null"],
+                                    "description": "Returned next_group_cursor for unchanged evidence.",
+                                },
+                            },
+                        },
+                    },
+                },
                 "validation": {"type": "object", "description": "frames: candidate_id, ml, dft, zero-based atom_map, geometry_tolerance_angstrom, normal, near_zero_ev_per_angstrom, groups. calibration: edges, holdout_metals, group, optional rule_id, max_component_rmse and min_parents. screens: composition, model_version, dft_settings_hash, k, degeneracy_ev, validity_rule, candidates. For stratified_srswor sampling, optional draw: seed, rejected_per_stratum."},
                 "paired": {"type": "object", "description": "origins, holdout_metals, optional per_stratum and seed, matched runs A/B/C, limits. Runs accept project analysis_receipt and scheduler_receipt as in efficiency. Supply result_id for accepted runs to compare cost per unique result. See MCP_USAGE."},
             }),

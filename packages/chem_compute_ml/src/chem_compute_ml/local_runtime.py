@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import math
 import os
 import subprocess
 import tempfile
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, cast
 
@@ -254,10 +256,89 @@ def local_score_many(arguments: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+@lru_cache(maxsize=4)
+def _extxyz_offsets(path: Path, source_hash: str) -> tuple[int, ...]:
+    """Index standard ExtXYZ records, binding offsets to the same bytes as the receipt."""
+    digest = hashlib.sha256()
+    offsets = [0]
+    with path.open("rb") as stream:
+        while header := stream.readline():
+            try:
+                atoms = int(header)
+            except ValueError:
+                # ASE handles variants such as VEC records and trailing whitespace.
+                return ()
+            if not 1 <= atoms <= 512 or len(offsets) > 65_536:
+                return ()
+            digest.update(header)
+            for _ in range(atoms + 1):
+                line = stream.readline()
+                if not line:
+                    return ()
+                digest.update(line)
+            offsets.append(stream.tell())
+    if digest.hexdigest() != source_hash:
+        raise ValueError("local_inference_inputs_changed")
+    return tuple(offsets)
+
+
+def _read_frames(source, index, source_hash):
+    from ase.io import read
+
+    if isinstance(index, slice) and source.suffix.lower() == ".extxyz":
+        offsets = _extxyz_offsets(source, source_hash)
+        if offsets:
+            start = min(index.start, len(offsets) - 1)
+            stop = min(index.stop, len(offsets) - 1)
+            if start == stop:
+                return []
+            size = offsets[stop] - offsets[start]
+            if size <= 32 * 1024**2:
+                with source.open("rb") as stream:
+                    stream.seek(offsets[start])
+                    content = stream.read(size)
+                if len(content) != size:
+                    raise ValueError("local_inference_inputs_changed")
+                return read(io.StringIO(content.decode()), index=":", format="extxyz")
+    return read(source, index=index)
+
+
+def _check_frame_state(frames, arguments):
+    """Validate electronic metadata forwarded to the calculator through ASE Atoms.info."""
+    import numpy as np
+
+    fields = {
+        "charge": arguments.get("charge"),
+        "spin": arguments.get("multiplicity"),
+        "external_field": arguments.get("external_field"),
+    }
+    for frame in frames:
+        for field, declared in fields.items():
+            if field not in frame.info:
+                continue
+            observed = frame.info[field]
+            try:
+                value = np.asarray(observed, dtype=float)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"invalid_structure_electronic_state:{field}") from exc
+            shape = (3,) if field == "external_field" else ()
+            if value.shape != shape or not np.isfinite(value).all():
+                raise ValueError(f"invalid_structure_electronic_state:{field}")
+            if declared is not None and not np.array_equal(value, declared):
+                raise ValueError(f"structure_electronic_state_conflict:{field}")
+            if declared is None and (field == "spin" or value.any()):
+                raise ValueError(f"declare_structure_electronic_state_explicitly:{field}")
+
+
+def _source_stat(path):
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
 def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any]:
     import numpy as np
     from ase.constraints import FixAtoms, FixScaled
-    from ase.io import read, write
+    from ase.io import write
     from ase.io.jsonio import encode
 
     summary = arguments.get("result_view") == "summary"
@@ -271,7 +352,8 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
         raise ValueError("local_structure_outside_project")
     frame_range = arguments.get("frame_range")
     frame_offset = 0
-    frame_index = ":" if arguments.get("all_frames") else -1
+    # Inspect one frame past the supported limit so oversized inputs fail with bounded parsing.
+    frame_index = slice(0, 129) if arguments.get("all_frames") else -1
     if frame_range is not None:
         frame_offset, count = frame_range["offset"], frame_range["limit"]
         if (
@@ -282,25 +364,34 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
             raise ValueError("invalid_local_score_frame_range")
         frame_index = slice(frame_offset, frame_offset + count)
     snapshot = arguments.get("_source_snapshot")
-    if snapshot:
+    source_stat = _source_stat(source)
+    if snapshot and "frames" in snapshot:
+        if snapshot["stat"] != source_stat:
+            raise ValueError("local_inference_inputs_changed")
         source_hash = snapshot["sha256"]
         frames = [frame.copy() for frame in snapshot["frames"]]
     else:
         with source.open("rb") as stream:
             source_hash = hashlib.file_digest(stream, "sha256").hexdigest()
-        frames = read(source, index=frame_index)
+        if arguments.get("expected_input_sha256", source_hash) != source_hash:
+            raise ValueError("local_structure_fingerprint_mismatch")
+        frames = _read_frames(source, frame_index, source_hash)
+        if _source_stat(source) != source_stat:
+            raise ValueError("local_inference_inputs_changed")
         if not isinstance(frames, list):
             frames = [frames]
         if snapshot is not None and 1 <= len(frames) <= 128:
-            snapshot.update(sha256=source_hash, frames=[frame.copy() for frame in frames])
+            snapshot.update(sha256=source_hash, stat=source_stat, frames=[frame.copy() for frame in frames])
     policy = arguments.get("adsorption")
     scan = arguments.get("height_scan")
-    scan_origin = frames[0].copy() if scan else None
     limit = arguments.get("max_new_frames")
     if limit is not None and (
         relax or not arguments.get("checkpoint") or type(limit) is not int or not 0 <= limit <= 128
     ):
         raise ValueError("max_new_frames_requires_checkpointed_score")
+    if not 1 <= len(frames) <= 128 or any(not 1 <= len(atoms) <= 512 for atoms in frames):
+        raise ValueError("local_inference_requires_1_to_128_frames_of_1_to_512_atoms")
+    scan_origin = frames[0].copy() if scan else None
     if scan is not None:
         from chem_compute_ml.adsorption_scan import scan_positions
 
@@ -310,8 +401,6 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
         frames = [frames[0].copy() for _ in positions]
         for atoms, pos in zip(frames, positions, strict=True):
             atoms.positions[:] = pos
-    if not 1 <= len(frames) <= 128 or any(not 1 <= len(atoms) <= 512 for atoms in frames):
-        raise ValueError("local_inference_requires_1_to_128_frames_of_1_to_512_atoms")
     symbols, pbc = cast(Any, frames[0].get_chemical_symbols)(), frames[0].pbc.tolist()
     candidate_groups = arguments.get("candidate_groups")
 
@@ -343,11 +432,21 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
         raise ValueError("charge_must_be_integer")
     if multiplicity is not None and (type(multiplicity) is not int or multiplicity < 1):
         raise ValueError("multiplicity_must_be_positive_integer")
+    _check_frame_state(frames, arguments)
     if not any(pbc) and charge is not None and multiplicity is not None:
         electrons = int(frames[0].numbers.sum()) - charge
         if electrons < multiplicity - 1 or (electrons - multiplicity + 1) % 2:
             raise ValueError("charge_multiplicity_electron_parity_mismatch")
-    recipe = select_local_model(arguments, symbols=symbols, pbc=pbc)
+    if candidate_groups is not None:
+        if snapshot is None:
+            catalog = read_catalog()
+        else:
+            if "catalog" not in snapshot:
+                snapshot["catalog"] = read_catalog()
+            catalog = snapshot["catalog"]
+    else:
+        catalog = None
+    recipe = select_local_model(arguments, symbols=symbols, pbc=pbc, catalog=catalog)
     group_applicability = {}
     if candidate_groups is not None:
         compositions = {}
@@ -369,7 +468,7 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
                 electrons = sum(atomic_numbers[element] for element in elements) - charge
                 if electrons < multiplicity - 1 or (electrons - multiplicity + 1) % 2:
                     raise ValueError("charge_multiplicity_electron_parity_mismatch")
-            selection = select_local_model(arguments, symbols=elements, pbc=boundary)
+            selection = select_local_model(arguments, symbols=elements, pbc=boundary, catalog=catalog)
             if {k: v for k, v in selection.items() if k != "applicability"} != worker_recipe:
                 raise ValueError("candidate_groups_require_same_calculator_recipe")
             group_applicability[group] = selection["applicability"]
@@ -662,7 +761,11 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
             if not row.get("excluded_from_target") else None
         )
     if scan:
-        from chem_compute_ml.adsorption_scan import evaluate_scan
+        from chem_compute_ml.adsorption_scan import (
+            FIXED_COORDINATE_TOLERANCE,
+            evaluate_scan,
+            frozen_fractional_shift,
+        )
         from chem_compute_ml.aligned_validation import digest
 
         scan_rows = rows
@@ -672,6 +775,14 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
                 r for i, r in enumerate(rows) if i not in offsets
             ]
             scan = {**scan, "offsets_A": [offsets[i] for i in order]}
+        if scan_origin is not None:
+            for row in scan_rows:
+                if "active_mask" in row:
+                    shift = frozen_fractional_shift(
+                        scan_origin, row["geometry"]["positions_angstrom"], row["active_mask"]
+                    )
+                    row.update(scan_fixed_fractional_shift=shift,
+                               scan_constraint_compatible=shift <= FIXED_COORDINATE_TOLERANCE)
         reviewed = evaluate_scan(scan_rows, scan)
         if scan_origin is not None and all("active_mask" in row for row in scan_rows):
             origin_geometry = dict(
@@ -787,6 +898,9 @@ def _adsorption_summary(row):
                     "needs_dft",
                     "height_change_A",
                     "force_drop_fraction",
+                    "endpoint_contact_state",
+                    "endpoint_graph_matches_initial",
+                    "endpoint_has_more_fragments",
                     "site_migration_A",
                     "orientation_change_deg",
                     "substrate_rmsd_A",
@@ -840,7 +954,9 @@ def _compact_records(result: dict[str, Any], evidence: Path, *, atomic_archive=F
             stream.write(b"[")
             digest.update(b"[")
             for index, row in enumerate(rows):
-                payload = (b", " if index else b"") + json.dumps(row, allow_nan=False).encode()
+                payload = (b"," if index else b"") + json.dumps(
+                    row, allow_nan=False, separators=(",", ":")
+                ).encode()
                 stream.write(payload)
                 digest.update(payload)
             stream.write(b"]")

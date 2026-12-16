@@ -351,6 +351,12 @@ def tools() -> list[ToolSpec]:
                         "description":"Set result_rows=[] for mapped batches. Each row needs comparison_group, candidate_id, ml with weight_ref, dft with settings_hash and converged, atom_map (DFT to ML zero-based), geometry_tolerance_angstrom, normal, near_zero_ev_per_angstrom and optional groups. Both frames need charge, magnetic_state, geometry (species, cell_angstrom, positions_angstrom, pbc), active_mask, force_basis=raw, forces_ev_per_angstrom and energy_ev. For coadsorbates, rigid_groups partitions adsorbate_indices. Optional force_error_limit_ev_per_angstrom reports observed exceedances. A trajectory_reference can replace dft with candidate from MLP dynamics, a matching MLP label, state with active_mask/charge/magnetic_state and a pinned expected_sha256. Include score={model_sha256,record} from MLP scoring to derive the ml observation directly. For endpoint=true give stable_substrate indices."},
                     "calibration": _calibration_schema(),
                     "pair_plan":{"type":"object","required":["arms","validity_rule","holdout_metals"],
+                        "properties": {
+                            "budget_comparisons": {
+                                "type": "object",
+                                "description": "Optional {comparison_group:{arm:{priority,budgets,cost_unit,target_recall,candidate_costs}}}. candidate_costs maps every candidate ID to a positive forecast cost in cost_unit. Each ordered budget is audited against the same labels. Measured costs remain downstream.",
+                            },
+                        },
                         "description":"For aligned_frames map arms B (scan) and/or C (preoptimization) to exact weight_ref. Include pair_id, initial_hash (sha256), parent_id, metal, facet, adsorbate, acceptance_rule and environment on each frame. With abc_structures_sha256, replay abc_plan in the same call and bind each prediction to its matching branch and weight. Branch review flags augment top-k retention before sampling. Supply dft.valid for a full census. To include missing references, set allow_pending_references=true, pin dft_settings_hash and mark pending rows reference_pending=true. Replay a fixed pool with expected_design_sha256={comparison_group:{arm:sha256}}. Add direct DFT and measured outcomes downstream."},
                     "screens": {
                         "type": "array", "minItems": 1, "items": {"type": "object"},
@@ -396,7 +402,11 @@ def tools() -> list[ToolSpec]:
             specification.input_schema["properties"].update(LOCAL_FIELDS)
         if specification.name in {"mlip_score_structure", "mlip_relax_short"}:
             specification.input_schema["properties"].update({
-                "adsorption": {"type": "object", "required":["adsorbate_indices"], "description": "Local ASE zero-based adsorbate_indices, surface_indices, normal, layers, axis, site_A, ranges by sorted element pair (distance/radii sum), required_contacts, reference_coordinates, force limits."},
+                "adsorption": {"type": "object", "required":["adsorbate_indices"], "description": "Local ASE zero-based adsorbate_indices, optional fragments partition for coadsorption, surface_indices, normal, layers, axis, site_A, ranges by sorted element pair (distance/radii sum), required_contacts, reference_coordinates, force limits."},
+                "expected_input_sha256": {
+                    "type": "string", "pattern": "^[a-f0-9]{64}$",
+                    "description": "Pin the complete local structure file, including frames outside the selected window.",
+                },
                 "threads": {"type":"integer","minimum":1},
                 "checkpoint": {"type":"boolean","description":"Reuse matching per-frame checkpoints under the local evidence root."},
                 "atomic_archive": {"type": "boolean", "description": "With compact=true, write local ordered Cartesian vectors for atomic_detail_page reads."},
@@ -506,7 +516,7 @@ def mlip_score_structure(arguments: JsonDict) -> JsonDict:
         from chem_compute_ml.local_runtime import local_inference
 
         return local_inference(arguments)
-    if {"adsorption","threads","checkpoint","compact","atomic_archive","height_scan","frame_range","candidate_groups","max_new_frames","expected_weight_sha256","result_view"} & arguments.keys():
+    if {"adsorption","threads","checkpoint","compact","atomic_archive","height_scan","frame_range","candidate_groups","max_new_frames","expected_input_sha256","expected_weight_sha256","result_view"} & arguments.keys():
         return {"status":"blocked","blockers":["local_options_require_execution_site_local"]}
     selection = mlip_select_model_weight(arguments)
     if selection["status"] != "ok":
@@ -538,7 +548,7 @@ def mlip_relax_short(arguments: JsonDict) -> JsonDict:
         from chem_compute_ml.local_runtime import local_inference
 
         return local_inference(arguments, relax=True)
-    if {"adsorption","threads","checkpoint","compact","atomic_archive","expected_weight_sha256"} & arguments.keys():
+    if {"adsorption","threads","checkpoint","compact","atomic_archive","expected_input_sha256","expected_weight_sha256"} & arguments.keys():
         return {"status":"blocked","blockers":["local_options_require_execution_site_local"]}
     selection = mlip_select_model_weight(arguments)
     if selection["status"] != "ok":

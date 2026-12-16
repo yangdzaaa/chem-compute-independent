@@ -8,10 +8,14 @@ from itertools import pairwise
 from pathlib import Path
 
 from chem_compute_vasp.calculation_analysis import (
-    compare_outcar_method,
+    OUTCAR_METHOD_ARRAYS,
+    OUTCAR_METHOD_SCALARS,
+    collect_outcar_method,
     incar_values,
     outcar_harmonic_thermochemistry,
+    outcar_method_setting_matches,
     outcar_scalar_setting_matches,
+    review_outcar_method,
 )
 from chem_compute_vasp.input_validation import check_relax as check_relax
 from chem_compute_vasp.input_validation import check_static as check_static
@@ -451,6 +455,8 @@ def vasp_task_family_check(arguments: JsonDict) -> JsonDict:
 
         if is_remote_backend(arguments.get("backend")):
             raise ValueError("convergence_requires_local_collected_point_directories")
+        if "method_readback" in arguments:
+            raise ValueError("convergence_use_analysis_parameters_expected_settings")
         return inspect_periodic_workflow(
             Path(arguments["workdir"]).resolve(), arguments["modeling_request"],
             arguments["analysis_parameters"], arguments.get("mode") in {"preflight", "prepare"},
@@ -554,11 +560,23 @@ def vasp_family_result(
     if remote_file_metadata is not None:
         input_arguments["remote_file_metadata"] = remote_file_metadata
     input_summary = vasp_validate_input_set(input_arguments)
-    diagnosis = vasp_diagnose_convergence({"workdir": str(workdir)})
+    review_method = mode != "preflight" and (
+        family in SPECIAL_METHODS | {"soc_magnetism", "phonon", "hybrid", "defect"}
+        or bool(options and "method_readback" in options)
+    )
+    effective_settings: dict[str, str] = {}
+
+    def collect_method(block: str) -> None:
+        collect_outcar_method(block.splitlines(), effective_settings)
+
     incar = parse_incar(workdir / "INCAR")
+    diagnosis = vasp_diagnose_convergence(
+        {"workdir": str(workdir)}, observe_outcar=collect_method if review_method else None,
+    )
+    observed_outcar = diagnosis.get("outcar_summary") or {}
     files = {path.name: path for path in workdir.iterdir()} if workdir.exists() else {}
     if requested in SPECIAL_METHODS:
-        result = method_evidence(requested, incar, files, mode, options or {})
+        result = method_evidence(requested, incar, files, mode, options or {}, observed_outcar)
     elif family == "neb":
         result = check_neb(workdir, incar, files, diagnosis, mode, options=options)
     else:
@@ -579,7 +597,7 @@ def vasp_family_result(
         "hybrid", "soc_magnetism", "defect", "phonon", "aimd", "elastic_eos"
     }:
         out = workdir / "OUTCAR"
-        summary = stream_outcar_summary(out) if out.is_file() else {}
+        summary = observed_outcar
         details = result["details"]
         details["electronic_cycles"] = summary.get("electronic_cycles")
         details["energy_ev"] = summary.get("total_energy_ev")
@@ -607,9 +625,8 @@ def vasp_family_result(
         if check.get("criterion") == "EDIFFG":
             result["details"]["ionic_stop"] = check["evidence"]
             result["blockers"].extend(check["evidence"]["blockers"])
-    if (mode != "preflight" and family in SPECIAL_METHODS | {"soc_magnetism", "phonon", "hybrid", "defect"}
-            and (workdir / "OUTCAR").is_file()):
-        _compare_method_settings(workdir / "OUTCAR", incar, result)
+    if review_method and observed_outcar.get("source_sha256"):
+        review_outcar_method(effective_settings, incar, result)
         if options and "interface_readback" in options:
             from chem_compute_vasp.interface_readback import interface_readback
 
@@ -641,6 +658,11 @@ def vasp_family_result(
                 result["blockers"].append("defect_toten_missing")
             if not result["blockers"]:
                 details["defect_total_energy_ev"] = details["energy_ev"]
+    if options and "method_readback" in options:
+        result["blockers"].extend(_review_planned_method(
+            options["method_readback"], incar, result["details"], observed_outcar, mode,
+            incar_changed=review_method and incar != parse_incar(workdir / "INCAR"),
+        ))
     effective_profile = normalize_profile(profile or family)
     require_runbook_profile = False
     profile_summary = (
@@ -721,9 +743,7 @@ def _review_saddle(root, family, tags, mode, options, report, *, image_observati
     from servers.vasp_campaign_snapshot import read_campaign_outcar_tail
 
     config = options["saddle_review"]
-    method = {"ENCUT", "ISPIN", "NELECT", "GGA", "METAGGA", "LDAU", "LDAUL", "LDAUU", "LDAUJ",
-              "LHFCALC", "HFSCREEN", "AEXX", "IVDW", "LSOL", "EB_K", "EFIELD", "LDIPOL", "IDIPOL",
-              "DIPOL", "LSORBIT", "SAXIS", "LNONCOLLINEAR", "ISMEAR", "SIGMA"}
+    method = SADDLE_FREQUENCY_METHOD_TAGS
     if family == "neb":
         indexed, missing, unexpected = image_sequence(root, tags.get("IMAGES"))
         if missing or unexpected:
@@ -737,7 +757,8 @@ def _review_saddle(root, family, tags, mode, options, report, *, image_observati
     for i, directory in enumerate(directories):
         label = directory.name
         local_tags = parse_incar(directory / "INCAR")
-        if any(local_tags[k] != tags[k] for k in method.intersection(local_tags, tags)):
+        if any(not outcar_method_setting_matches(k, tags[k], local_tags[k])
+               for k in method.intersection(local_tags, tags)):
             raise ValueError("path_method_mismatch:" + label)
         internal = 0 < i < len(directories) - 1
         filename = "CONTCAR" if internal and mode != "preflight" else "POSCAR"
@@ -828,7 +849,7 @@ def _review_saddle(root, family, tags, mode, options, report, *, image_observati
     vib_tags = parse_incar(vib / "INCAR")
     if vib_tags.get("IBRION") not in {"5", "6", "7", "8"}:
         raise ValueError("saddle_frequency_method_missing")
-    if any(tags.get(k) != vib_tags.get(k) for k in method):
+    if mismatched_saddle_method(tags, vib_tags):
         raise ValueError("saddle_frequency_method_mismatch")
     freq = stream_outcar_summary(vib / "OUTCAR")
     if (not freq["completed"] or not freq["source_unchanged"] or freq["truncated"] or freq["error_markers"]
@@ -1149,15 +1170,19 @@ def _formation_pair(root: Path, params: JsonDict) -> JsonDict:
         counts.append(composition)
         expected = sum(dataset["zval"] * composition[dataset["symbol"]] for dataset in datasets) - charge
         out = path / "OUTCAR"
-        summary = stream_outcar_summary(out)
+        readback: dict[str, str] = {}
+
+        def collect_method(block: str, observed=readback) -> None:
+            collect_outcar_method(block.splitlines(), observed)
+
+        summary = stream_outcar_summary(out, observe=collect_method)
         if (not summary["completed"] or summary["truncated"] or not summary["source_unchanged"]
                 or summary["run_header_count"] > 1 or summary["error_markers"]
                 or not summary["electronic_cycles"]["all_cycles_converged"]
                 or summary["total_energy_ev"] is None):
             raise ValueError(role + "_static_energy_incomplete")
         review = {"details": {}, "blockers": [], "warnings": []}
-        _compare_method_settings(out, tags, review)
-        readback = review["details"]["effective_settings"]
+        review_outcar_method(readback, tags, review)
         if review["blockers"]:
             raise ValueError(role + "_effective_settings_mismatch")
         if ("EFERMI_REF" in tags
@@ -1165,11 +1190,12 @@ def _formation_pair(root: Path, params: JsonDict) -> JsonDict:
             raise ValueError("defect_formation_requires_fixed_charge_energy")
         if "NSW" in readback and not outcar_scalar_setting_matches("0", readback["NSW"]):
             raise ValueError(role + "_executed_ionic_relaxation")
-        comparable = {"ENCUT", "ISPIN", "LDAU", "LDAUTYPE", "LSORBIT", "LNONCOLLINEAR", "LHFCALC",
+        comparable = {"ENCUT", "ISPIN", "LDAU", "LDAUTYPE", "LDAUL", "LDAUU", "LDAUJ",
+                      "LSORBIT", "SAXIS", "LNONCOLLINEAR", "LHFCALC",
                       "HFSCREEN", "AEXX", "LSOL", "ISOL", "EB_K", "LAMBDA_D_K", "TAU",
                       "EFIELD", "LDIPOL", "IDIPOL", "ISIF", "IBRION"}
         for key in sorted(comparable & reference_readback.keys() & readback.keys()):
-            if not outcar_scalar_setting_matches(reference_readback[key], readback[key]):
+            if not outcar_method_setting_matches(key, reference_readback[key], readback[key]):
                 raise ValueError("defect_reference_executed_settings_mismatch:" + key)
         reference_readback = readback
         actual = float(readback.get("NELECT", "nan"))
@@ -1372,10 +1398,50 @@ SPECIAL_METHODS = {
     "explicit_water",
 }
 
+SADDLE_FREQUENCY_METHOD_TAGS = {
+    "ENCUT", "PREC", "ISMEAR", "SIGMA", "EDIFF", "ISPIN", "GGA", "METAGGA", "LHFCALC", "HFSCREEN",
+    "LDAU", "LDAUTYPE", "LDAUL", "LDAUU", "LDAUJ", "IVDW", "LASPH", "LREAL", "AEXX", "LDIPOL",
+    "IDIPOL", "EFIELD", "NELECT", "LSORBIT", "LNONCOLLINEAR", "SAXIS", "EB_K", "TAU", "LAMBDA_D_K",
+    "DIPOL", "LSOL", "ISOL", "EFERMI_REF", "NUPDOWN",
+}
 
-def _compare_method_settings(path: Path, incar: dict[str, str], result: JsonDict) -> None:
-    with path.open(errors="replace") as stream:
-        compare_outcar_method(stream, incar, result)
+
+def mismatched_saddle_method(parent: dict[str, str], frequency: dict[str, str]) -> list[str]:
+    return sorted(
+        key for key in SADDLE_FREQUENCY_METHOD_TAGS & (parent.keys() | frequency.keys())
+        if key not in parent or key not in frequency
+        or not outcar_method_setting_matches(key, parent[key], frequency[key])
+    )
+
+
+def _review_planned_method(planned, incar, details, summary, mode, *, incar_changed):
+    observed = details.get("effective_settings", {})
+    evidence = {}
+    blockers = []
+    for key, value in sorted(planned.items()):
+        if key not in OUTCAR_METHOD_SCALARS | OUTCAR_METHOD_ARRAYS:
+            blockers.append("unsupported_method_readback_setting:" + key)
+            continue
+        record = {"planned": value, "incar": incar.get(key), "outcar": observed.get(key)}
+        evidence[key] = record
+        if key not in incar or not outcar_method_setting_matches(key, value, incar[key]):
+            blockers.append("planned_incar_setting_mismatch:" + key)
+        if mode != "preflight":
+            if key not in observed:
+                blockers.append("planned_executed_setting_missing:" + key)
+            elif not outcar_method_setting_matches(key, value, observed[key]):
+                blockers.append("planned_executed_setting_mismatch:" + key)
+    if mode != "preflight" and (
+        not summary.get("source_unchanged") or summary.get("run_header_count", 0) > 1
+    ):
+        blockers.append("planned_method_output_unbound_or_restarted")
+    if incar_changed:
+        blockers.append("planned_incar_changed_during_readback")
+    details["method_readback"] = {
+        "status": "blocked" if blockers else "planned" if mode == "preflight" else "matched",
+        "settings": evidence, "outcar_sha256": summary.get("source_sha256") if mode != "preflight" else None,
+    }
+    return blockers
 
 
 def positive_number(value: str) -> bool:
@@ -1387,7 +1453,7 @@ def positive_number(value: str) -> bool:
 
 
 def method_evidence(
-    family: str, incar: dict[str, str], files: dict[str, Path], mode: str, options: JsonDict
+    family: str, incar: dict[str, str], files: dict[str, Path], mode: str, options: JsonDict, summary: JsonDict,
 ) -> JsonDict:
     from servers.vasp_output_routes import truthy
 
@@ -1475,7 +1541,6 @@ def method_evidence(
     if not out or not out.is_file():
         blockers.append("method_outcar_missing")
         return result
-    summary = stream_outcar_summary(out)
     details.update(normal_termination=summary.get("completed"), energy_ev=summary.get("total_energy_ev"),
                    source_sha256=summary["source_sha256"])
     if (not summary.get("completed") or summary.get("error_markers") or summary.get("nelm_reached")
@@ -1505,9 +1570,18 @@ def method_evidence(
                          (vib / key).read_bytes() != files[key].read_bytes() for key in ("POTCAR", "KPOINTS")):
                     blockers.append("dimer_ts_reference_inputs_mismatch")
                 else:
-                    followup = vasp_family_result(vib, "ts_frequency", "acceptance", options=options)
-                    details["ts_frequency"] = followup["details"]
-                    blockers.extend(followup["blockers"])
+                    vib_incar = parse_incar(vib / "INCAR")
+                    changed = mismatched_saddle_method(incar, vib_incar)
+                    if changed:
+                        blockers.append("dimer_ts_method_reference_mismatch")
+                        details["dimer_ts_method_mismatch"] = changed
+                        details["next_step"] = "Recover the frequency files for the same Hamiltonian and geometry."
+                    else:
+                        thermal_keys = {"expected_frequency_modes", "temperature_k", "harmonic_grid"}
+                        followup = vasp_family_result(vib, "ts_frequency", "acceptance",
+                                                     options={k: options[k] for k in thermal_keys & options.keys()})
+                        details["ts_frequency"] = followup["details"]
+                        blockers.extend(followup["blockers"])
     elif family in {"frequency", "ts_frequency"}:
         expected = options.get("expected_frequency_modes")
         details.update(mode_count=summary["frequency_mode_count"], imaginary_count=summary["frequency_imaginary_mode_count"])

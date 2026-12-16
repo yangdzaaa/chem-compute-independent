@@ -78,16 +78,21 @@ def time_in_window(time, event_time, before, after):
 
 
 def event_at(events, times, time, block, before, after):
-    # Bound search to the configured window, then use the nearest available event.
-    lo_edge, hi_edge = time - after, time + before
-    padding = 4 * max(math.ulp(time), math.ulp(lo_edge), math.ulp(hi_edge))
-    lo = bisect_left(times, lo_edge - padding)
-    hi = bisect_right(times, hi_edge + padding)
+    # Blocks and their timestamps increase in traversal order.
+    lo = bisect_left(events, block, key=lambda event: event["block"])
+    hi = bisect_right(events, block, lo=lo, key=lambda event: event["block"])
+    index = bisect_left(times, time, lo, hi)
+    candidates = []
+    if index < hi:
+        candidates.append(events[index])
+    if index > lo:
+        first_at_time = bisect_left(times, times[index - 1], lo, index)
+        candidates.append(events[first_at_time])
     return min(
         (
             event
-            for event in events[lo:hi]
-            if event["block"] == block and time_in_window(time, event["time_fs"], before, after)
+            for event in candidates
+            if time_in_window(time, event["time_fs"], before, after)
         ),
         key=lambda event: (abs(event["time_fs"] - time), event["step"]),
         default=None,
@@ -122,6 +127,17 @@ def attach_interface_witnesses(primary, observations, settings):
 
 
 def _contact_geometry(structure, event, pbc):
+    if event.kind == "dissociation":
+        departing, *sites = event.atoms
+        pairs = [(departing, site) for site in sites]
+        distances, images = zip(
+            *(pair_geometry(structure, pair, pbc) for pair in pairs), strict=True
+        )
+        return (
+            min(distances),
+            True,
+            dict(pair_atoms=pairs, distances_angstrom=distances, images=images),
+        )
     a, b, c = event.atoms
     pairs = [(a, b), (a, c)] if event.kind == "coadsorption" else [(b, a), (b, c)]
     distances, images = zip(*(pair_geometry(structure, pair, pbc) for pair in pairs), strict=True)
@@ -250,9 +266,14 @@ class _InterfaceEvents:
     def _contact(self, source, structure):
         event = self.event
         distance, geometry_ok, geometry = _contact_geometry(structure, event, self.pbc)
-        if not geometry_ok or distance >= event.leave_angstrom:
+        if event.kind == "dissociation":
+            reset, observation = distance <= event.enter_angstrom, distance >= event.leave_angstrom
+        else:
+            reset = not geometry_ok or distance >= event.leave_angstrom
+            observation = geometry_ok and distance <= event.enter_angstrom
+        if reset:
             self.outside, self.start, self.count = source, None, 0
-        elif self.outside is not None and distance <= event.enter_angstrom:
+        elif self.outside is not None and observation:
             self.start = self.start or source
             self.count += 1
             if self.count == event.persistence_frames:

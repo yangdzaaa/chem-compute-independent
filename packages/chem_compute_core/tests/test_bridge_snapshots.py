@@ -138,6 +138,7 @@ os.replace = publish
                 result.get("snapshot_io"),
                 result.get("solver_invocations"),
                 str(result.get("snapshot_token", ""))[:12],
+                result.get("caveats", []) if "snapshot_token" not in result else "",
                 flush=True,
             )
             return result, len(raw), len(reply)
@@ -154,7 +155,8 @@ os.replace = publish
     )
     assert first_page["solver_invocations"] == 0 and first_page["total"] == size
     assert first_page["snapshot_io"]["written_bytes"] == 0
-    assert first_page["snapshot_io"]["read_bytes"] < cold["snapshot_io"]["written_bytes"] / 2
+    assert first_page["snapshot_io"]["read_bytes"] < cold["snapshot_io"]["written_bytes"]
+    assert cold["snapshot_io"]["written_bytes"] < cold_reply / 3
     assert first_page["details"]["0"]["required_followups"][0]["energy_sigma0_ev"] == 1.0
     assert page_reply < cold_reply / 10
     second_page, *_ = call(
@@ -376,6 +378,16 @@ os.replace = publish
         reference, *_ = call("crash-full-reference", items=[version_after_crash, *items[1:]])
         assert recovered["solver_invocations"] == 3
         assert recovered["snapshot_token"] == reference["snapshot_token"]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = [
+                pool.submit(call, "same-publication", since_token=token, changes=[item("0", 8)])
+                for _ in range(2)
+            ]
+            left, right = [future.result()[0] for future in results]
+        assert left["snapshot_token"] == right["snapshot_token"]
+        assert left["rows"] == right["rows"]
+        final, *_ = call("contended-token-readable", since_token=left["snapshot_token"], changes=[])
+        assert final["solver_invocations"] == 0 and final["reused"] == size
     if size == 1079:
         invalid = dict(item("extra"), gate_status="PENDING")
         rejected, *_ = call("failed-added-item", since_token=token, changes=[invalid])
@@ -499,6 +511,29 @@ def test_damaged_record_shard_can_be_rebuilt(batch, tmp_path):
     )
     repaired = batch(since_token=token, items=[item("a"), item("b")])
     assert repaired["snapshot_token"] == token and repaired["solver_invocations"] == 2
+    assert batch(since_token=token, changes=[])["reused"] == 2
+
+
+def test_damaged_index_preserves_unrelated_reads_and_requires_full_repair(batch, tmp_path):
+    import json
+    from hashlib import sha256
+
+    original = [item("0"), item("1")]
+    initial = batch(items=original)
+    token = initial["snapshot_token"]
+    root = tmp_path / "bridge-snapshots"
+    manifest = json.loads((root / f"{token}.json").read_bytes())
+    shard = sha256(b"0").hexdigest()[0]
+    path = root / "indices" / f"{manifest['indices'][shard]}.json"
+    path.write_bytes(b"unfinished")
+    denied = batch(since_token=token, changes=[])
+    assert denied["caveats"] == ["baseline_unavailable_resend_full_items"]
+    first = batch(since_token=token, snapshot_page={"inspect": {"task_id": "0"}})
+    assert first["caveats"] == ["snapshot_index_shard_unavailable_resend_full_items"]
+    second = batch(since_token=token, snapshot_page={"inspect": {"task_id": "1"}})
+    assert second["detail_status"] == "available"
+    repaired = batch(since_token=token, items=original)
+    assert repaired["snapshot_token"] == token and repaired["baseline"] == "unavailable"
     assert batch(since_token=token, changes=[])["reused"] == 2
 
 

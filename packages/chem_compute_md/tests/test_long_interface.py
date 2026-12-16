@@ -241,6 +241,113 @@ def test_elapsed_window_reuses_middle_integral_and_clips_nonuniform_ends(series)
     assert window["charge_profile"]["cumulative_e_nm2"] == pytest.approx([0, fraction / 4, 0])
 
 
+def test_elapsed_window_in_one_segment_decodes_each_frame_once(series):
+    args, write = series
+    paths = [write("window-head.trr", range(8)), write("window-tail.trr", range(8, 24))]
+    settings = args | dict(
+        detail="density",
+        sampling_tick_ps=0.25,
+        max_interval_ps=0.25,
+        joint_blocks=True,
+    )
+    cold = analyze_segments(paths, **settings)
+    window = analyze_segments(
+        paths, **settings, resume_state=cold["resume_state"], elapsed_window_ps=[2.6, 4.65]
+    )["elapsed_window"]
+    assert window["replayed_segments"] == [1]
+    assert window["decoded_frames"] == 16
+    spans = np.arange(24) * 0.25
+    weights = np.maximum(0, np.minimum(4.65, spans[1:]) - np.maximum(2.6, spans[:-1]))
+    same_layer = np.arange(23) % 4 == 0
+    assert window["joint_occupied_time_fraction"] == pytest.approx(
+        [0, weights @ same_layer / (4.65 - 2.6)]
+    )
+
+
+@pytest.mark.parametrize("suffix", ["xtc", "trr"])
+@pytest.mark.parametrize("growing", [False, True])
+def test_late_elapsed_windows_skip_weight_before_the_first_query(series, suffix, growing):
+    args, write = series
+    ids = np.delete(np.arange(1700), np.arange(4, 1700, 9))
+    first = write(f"local-prefix.{suffix}", ids[:16])
+    last = write(f"local-tail.{suffix}", ids[14:])
+    settings = args | dict(
+        detail="density",
+        growing=growing,
+        sampling_tick_ps=0.25,
+        max_interval_ps=0.5,
+        joint_blocks=True,
+        discard_ps=4.25,
+        rdf_edges_nm=[0, 0.2, 0.4],
+        elapsed_rdf=True,
+        charge_profile=dict(charges_e=[0, 1, -1, 0], source_ref="signed fixture"),
+    )
+    state = analyze_segments([first, last], **settings)["resume_state"]
+    intervals = [[417.11, 420.62], [420.6, float(ids[-1]) * 0.25], [417.11, 420.62]]
+    bounded = analyze_segments(
+        [first, last],
+        **settings,
+        resume_state=state,
+        elapsed_windows_ps=intervals,
+    )["elapsed_windows"]
+    assert bounded["decoded_frames"] < 100
+    assert bounded["time_search_reads"] <= 11
+    assert bounded["replayed_segments"] == [1]
+    t = ids * 0.25
+    for (low, high), row in zip(intervals, bounded["windows"], strict=True):
+        weights = np.maximum(0, np.minimum(high, t[1:]) - np.maximum(low, t[:-1]))
+        fraction = weights @ (ids[:-1] % 4 != 0) / (high - low)
+        assert row["C_mean_mol_L"][0] == pytest.approx(fraction / (4 * 0.3 * 0.602214076))
+        assert row["joint_occupied_time_fraction"] == pytest.approx([0, 1 - fraction])
+        assert row["charge_profile"]["cumulative_e_nm2"] == pytest.approx([0, fraction / 4, 0])
+        assert row["elapsed_rdf"]["coordination"] == pytest.approx([1 - fraction, 1])
+
+
+def test_elapsed_rdf_uses_observed_time_and_instantaneous_volume(series, tmp_path):
+    import mdtraj as md
+    from MDAnalysis.lib.distances import calc_bonds
+
+    args, _ = series
+    times = np.array([0, 0.25, 0.75, 1, 1.5, 1.75, 2.25, 2.5])
+    coords = np.zeros((len(times), 4, 3), dtype=np.float32)
+    coords[:, 1, 2] = 0.2
+    coords[:, 2, 2] = np.where(np.arange(len(times)) % 2, 0.6, 0.35)
+    boxes = np.tile(np.array([[2, 0, 0], [0.2, 2, 0], [0.12, 0.25, 3]]), (len(times), 1, 1))
+    boxes[:, 0, 0] += np.arange(len(times)) * 0.15
+    paths = []
+    for i, sl in enumerate((slice(0, 4), slice(3, None))):
+        path = str(tmp_path / f"rdf-time-{i}.trr")
+        with md.open(path, "w") as stream:
+            stream.write(coords[sl], time=times[sl], step=np.arange(len(times))[sl], box=boxes[sl])
+        paths.append(path)
+    settings = args | dict(
+        detail="density",
+        sampling_tick_ps=0.25,
+        max_interval_ps=0.5,
+        rdf_edges_nm=[0, 0.25, 0.55],
+        elapsed_rdf=True,
+        joint_blocks=True,
+        charge_profile=dict(charges_e=[0, 1, -1, 0], source_ref="signed analytic"),
+    )
+    initial = analyze_segments(paths[:1], **settings)
+    low, high = 0.37, 2.4
+    observed = analyze_segments(
+        paths, **settings, resume_state=initial["resume_state"], elapsed_window_ps=[low, high]
+    )
+    distances = calc_bonds(10 * coords[:, 1], 10 * coords[:, 2]) / 10
+    for a, b, radial in (
+        (0, 2.5, observed["elapsed_rdf"]),
+        (low, high, observed["elapsed_window"]["elapsed_rdf"]),
+    ):
+        weights = np.maximum(0, np.minimum(b, times[1:]) - np.maximum(a, times[:-1]))
+        counts = np.histogram(distances[:-1], settings["rdf_edges_nm"], weights=weights)[0]
+        expected = 4 * np.pi / 3 * np.diff(np.asarray(settings["rdf_edges_nm"]) ** 3)
+        expected *= weights @ (1 / np.linalg.det(boxes[:-1]))
+        np.testing.assert_allclose(radial["rdf"], counts / expected, rtol=1e-6)
+        np.testing.assert_allclose(radial["coordination"], counts.cumsum() / (b - a))
+    assert observed["elapsed_window"]["atom_indices"]["C"] == [1]
+
+
 def test_stream_hydrogen_lags_with_missing_tick_and_rebinding(series):
     from chem_compute_md.hbond_dynamics import dynamics
     from chem_compute_md.stream_residence import _bond_lags, _observe_bond_lags
@@ -258,6 +365,33 @@ def test_stream_hydrogen_lags_with_missing_tick_and_rebinding(series):
     counts = {}
     _observe_bond_lags(counts, np.zeros(len(time), dtype=bool), time, 1, 6)
     assert _bond_lags(counts, 1)["continuous_survival"] == [None] * 7
+
+
+def test_stream_residence_bounds_after_checkpoint_pending_spell():
+    import json
+
+    from chem_compute_md.hbond_dynamics import dynamics
+    from chem_compute_md.stream_residence import _observe, _report
+
+    times = np.array([0.0, 1.0, 3.0, 5.0, 8.0, 9.0, 13.0, 15.0])
+    mask = np.array([True, False, True, True, False, False, True, True])
+    labels = [["on" if value else None] for value in mask]
+    trace = {}
+    _observe(trace, labels[:4], times[:4], resolution=True)
+    before = next(_report(trace))[2]
+    assert before["mean_complete_residence_bounds_ps"] is None
+    assert before["residence_survival"]["known_entry_right_censored"] == 1
+    resumed = json.loads(json.dumps(trace))
+    _observe(resumed, labels[4:], times[4:], resolution=True)
+    row = next(_report(resumed))[2]
+    full = dynamics(mask, times, limit=3, tick=1)
+    for key in (
+        "residence_survival",
+        "mean_complete_residence_ps",
+        "mean_complete_residence_bounds_ps",
+    ):
+        assert row[key] == full[key]
+    assert row["mean_complete_residence_bounds_ps"] == [2, 7]
 
 
 @pytest.mark.parametrize("random_walk", [False, True])
@@ -648,7 +782,8 @@ def test_growing_tail_repair_falls_back_when_same_inode_prefix_was_rewritten(ser
 
 
 @pytest.mark.parametrize("suffix", ["xtc", "trr"])
-def test_fragmented_restart_overlap_checks_step_before_selecting_tail(series, tmp_path, suffix):
+@pytest.mark.parametrize("changed", ["step", "coordinate", "cell"])
+def test_fragmented_restart_overlap_checks_identity(series, tmp_path, suffix, changed):
     from pathlib import Path
 
     import mdtraj as md
@@ -662,15 +797,36 @@ def test_fragmented_restart_overlap_checks_step_before_selecting_tail(series, tm
     state = analyze_segments([head], **opts)["resume_state"]
     joined = analyze_segments([head, str(partial)], **opts, resume_state=state, extract=[12])
     assert joined["duplicates_removed"] == 2
+    assert joined["recovery"]["overlap_fingerprint_frames"] == 2
+    assert joined["recovery"]["overlap_reread_frames"] == 0
+    assert joined["recovery"]["decoded_frames"] == 8  # first probe, overlap, five new frames
     assert joined["pending_bytes"] == len(correct.read_bytes()) // 8 - 9
     assert joined["indexed_snapshots"][0]["source_frame"] == 6
     with md.open(str(correct)) as source:
         xyz, time, step, box = source.read()[:4]
-    step[1] += 1
+    if changed == "step":
+        step[1] += 1
+    elif changed == "coordinate":
+        xyz[1, 1, 0] += 0.01
+    else:
+        box[1, 0, 0] += 0.01
     with md.open(str(partial), "w") as stream:
         stream.write(xyz, time=time, step=step, box=box)
     with pytest.raises(ValueError, match="conflicting overlap"):
         analyze_segments([head, str(partial)], **opts, resume_state=state)
+
+
+@pytest.mark.parametrize("suffix", ["xtc", "trr"])
+def test_restart_beyond_short_fingerprints_rereads_validated_previous_frames(series, suffix):
+    args, write = series
+    head = write(f"long-overlap-head.{suffix}", range(24))
+    tail = write(f"long-overlap-tail.{suffix}", range(12, 32))
+    options = args | dict(detail="density", growing=True, step_interval=20)
+    first = analyze_segments([head], **options)
+    joined = analyze_segments([head, tail], **options, resume_state=first["resume_state"])
+    assert joined["new_frames"] == 8 and joined["duplicates_removed"] == 12
+    assert joined["recovery"]["overlap_reread_frames"] == 12
+    assert joined["recovery"]["overlap_fingerprint_frames"] == 0
 
 
 @pytest.mark.parametrize("ext", ["xtc", "trr"])

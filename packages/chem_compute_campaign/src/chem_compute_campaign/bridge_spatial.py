@@ -150,6 +150,20 @@ def compare_spatial(result, evidence):
         if name not in spatial or name not in mean:
             raise ValueError("spatial_bridge_requires_matching_reservoir_products")
     spatial_mean = {name: spatial[name]["mean"] for name in products}
+    samples = []
+    for replica in result["replicas"]:
+        rows = replica.get("windows", {}).get("production", {}).get("reservoir_fluxes")
+        if rows is None:
+            break
+        flux = {row["reservoir"]: row["tof_per_site_s"]["mean"] for row in rows}
+        if set(products) - flux.keys():
+            break
+        samples.append([flux[name] for name in products])
+    simulation_covariance = None
+    if 2 <= len(samples) == len(result["replicas"]):
+        simulation_covariance = (
+            np.atleast_2d(np.cov(np.asarray(samples).T, ddof=1)) / len(samples)
+        ).tolist()
     fit_window = evidence.get("mean_field_fit_window_uncertainty")
     interval_comparison = {}
     if fit_window:
@@ -166,12 +180,24 @@ def compare_spatial(result, evidence):
         evidence,
         kmc_flux_per_site_s={name: spatial[name] for name in products},
         kmc_minus_mkm_per_site_s={name: spatial_mean[name] - mean[name] for name in products},
+        kmc_simulation_mean_covariance_per_site_s2=simulation_covariance,
         kmc_window_selectivity=net_product_selectivity(
             spatial_mean, products, dict.fromkeys(products, 0.0)
         ),
         **(
             {"kmc_event_exposure": production["event_exposure"]}
             if "event_exposure" in production
+            else {}
+        ),
+        **(
+            {
+                "kmc_competition": {
+                    key: value
+                    for key, value in production["competition"].items()
+                    if key != "replicas"
+                }
+            }
+            if "competition" in production
             else {}
         ),
         marginal_interval_comparison=interval_comparison,
@@ -190,23 +216,32 @@ def compare_bootstrap_conditions(parents, options=None):
         "group_by_design",
         "first_passage_rules",
         "contrast_designs",
+        "competition_channels",
+        "joint_simulation_covariance",
     }:
         raise ValueError("invalid_spatial_bootstrap_options")
     by_design = options.get("group_by_design", False)
     contrast = options.get("contrast_designs", False)
     rules = options.get("first_passage_rules", [])
+    channels = options.get("competition_channels", [])
+    joint_simulation = options.get("joint_simulation_covariance", False)
     if (
         type(by_design) is not bool
         or type(contrast) is not bool
+        or type(joint_simulation) is not bool
         or (contrast and not by_design)
-        or not isinstance(rules, list)
-        or any(not isinstance(rule, str) or not rule for rule in rules)
-        or len(set(rules)) != len(rules)
+        or any(
+            not isinstance(names, list)
+            or any(not isinstance(name, str) or not name for name in names)
+            or len(set(names)) != len(names)
+            for names in (rules, channels)
+        )
     ):
         raise ValueError("invalid_spatial_bootstrap_options")
     groups = {}
     condition_sources = {}
     condition_seeds = {}
+    competition_designs = {}
     for key, result in parents.items():
         comparison = result["mean_field_comparison"]
         fit = comparison["mean_field_fit_evidence"]
@@ -241,12 +276,41 @@ def compare_bootstrap_conditions(parents, options=None):
         exposure = {row["rule_id"]: row for row in comparison.get("kmc_event_exposure", [])}
         if set(rules) - exposure.keys():
             raise ValueError("paired_spatial_first_passage_requires_tracked_rules")
+        competition = None
+        if channels:
+            observed = comparison.get("kmc_competition") or {}
+            entries = {row["id"]: row for row in observed.get("channels", [])}
+            if observed.get("status") != "complete" or set(channels) - entries.keys():
+                raise ValueError("paired_spatial_competition_requires_completed_named_channels")
+            competition_signature = (
+                observed["origin"],
+                observed["start_s"],
+                observed["end_s"],
+                sorted(
+                    (name, [(path["rule_id"], path["direction"]) for path in row["paths"]])
+                    for name, row in entries.items()
+                ),
+            )
+            group_key = condition if contrast else (condition, design)
+            if (
+                competition_designs.setdefault(group_key, competition_signature)
+                != competition_signature
+            ):
+                raise ValueError("paired_spatial_competition_definition_mismatch")
+            competition = dict(
+                origin=observed["origin"],
+                outcomes=observed["outcomes"],
+                risk_set_at_start=observed["risk_set_at_start"],
+                channels={name: entries[name] for name in channels},
+            )
         draws[index] = (
             key,
             [comparison["mean_field_flux_per_site_s"][name] for name in products],
             [means[name]["mean"] for name in products],
             errors,
             {rule: exposure[rule] for rule in rules},
+            competition,
+            comparison.get("kmc_simulation_mean_covariance_per_site_s2"),
         )
         used.update(seeds)
 
@@ -255,7 +319,9 @@ def compare_bootstrap_conditions(parents, options=None):
     for (condition, design), (signature, draws) in groups.items():
         if len(draws) < 3:
             raise ValueError("paired_spatial_condition_requires_three_distinct_draws")
-        ids, mean, spatial, errors, exposure = zip(*[draws[i] for i in sorted(draws)], strict=True)
+        ids, mean, spatial, errors, exposure, competition, conditional_cov = zip(
+            *[draws[i] for i in sorted(draws)], strict=True
+        )
         mean, spatial, errors = map(np.asarray, (mean, spatial, errors))
         products = signature[-1]
         delta = spatial - mean
@@ -292,6 +358,29 @@ def compare_bootstrap_conditions(parents, options=None):
                 {"draw_index": index, "rules": rows}
                 for index, rows in zip(sorted(draws), exposure, strict=True)
             ]
+        if channels:
+            report["competition_by_draw"] = [
+                dict(draw_index=index, **row)
+                for index, row in zip(sorted(draws), competition, strict=True)
+            ]
+        if joint_simulation:
+            if any(value is None for value in conditional_cov):
+                report["joint_variance"] = dict(status="requires_paired_replica_fluxes")
+            else:
+                observed_covariance = np.atleast_2d(np.cov(delta.T, ddof=1))
+                noise_covariance = np.asarray(conditional_cov).mean(0)
+                remainder = observed_covariance - noise_covariance
+                scale = max(np.abs(observed_covariance).max(), np.abs(noise_covariance).max())
+                eigenvalues, vectors = np.linalg.eigh(remainder)
+                resolved = eigenvalues[0] >= -scale * 1e-10
+                if resolved and eigenvalues[0] < 0:
+                    remainder = (vectors * eigenvalues.clip(min=0.0)) @ vectors.T
+                report["joint_variance"] = dict(
+                    status="estimated" if resolved else "unresolved_below_simulation_noise",
+                    observed_difference_covariance_per_site_s2=observed_covariance.tolist(),
+                    conditional_simulation_covariance_per_site_s2=noise_covariance.tolist(),
+                    estimated_parameter_covariance_per_site_s2=remainder.tolist() if resolved else None,
+                )
         if by_design:
             report["site_count"] = signature[-3]
             reports.setdefault(condition, {})[design] = report

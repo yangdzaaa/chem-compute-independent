@@ -6,6 +6,7 @@ import os
 import re
 import stat
 import tempfile
+import zlib
 from collections import defaultdict
 from pathlib import Path
 
@@ -49,35 +50,111 @@ class Snapshot:
         self.shards = self.path / "records"
         self.shards.mkdir(mode=0o700, exist_ok=True)
         self._check_directory(self.shards, uid)
+        self.indices = self.path / "indices"
+        self.indices.mkdir(mode=0o700, exist_ok=True)
+        self._check_directory(self.indices, uid)
         refs = [task[k] for k in ("project_id", "source_ref", "batch_ref")]
         if not all(isinstance(v, str) and v.strip() for v in refs):
             raise ValueError("project_source_and_batch_required")
         project = Path(os.environ.get("CHEM_COMPUTE_PROJECT_ROOT") or Path.cwd()).resolve()
-        self.scope = ["bridge.v16", uid, str(project), *refs, task.get("system_ref")]
+        self.scope = ["bridge.v17", uid, str(project), *refs, task.get("system_ref")]
         self.scope_digest = _digest(_encode(self.scope))
         self.previous = None
         self.unavailable_ids = set()
         self._verified_shards = set()
+        self._index_cache = {}
+        self._record_cache = None
+        self.untouched = set()
         self.bytes_read = self.bytes_written = 0
         self.token = task.get("since_token")
-        self.manifest = self._read_manifest(self.token)
+        self.manifest = self._read_manifest(self.token, with_index=not index_only)
         self.records = {}
         if self.manifest is not None and not index_only:
             self.load_previous()
 
     def load_previous(self):
         if self.manifest is not None:
+            if self._with_index(self.manifest) is None:
+                self.manifest = None
+                return
             self.previous = self._load_records(self.manifest["rows"], recover=True)
             self.unavailable_ids = self.manifest["rows"].keys() - self.previous.keys()
+
+    def try_scoped_delta(self, task):
+        manifest = self.manifest
+        if (
+            manifest is None
+            or task.keys() & {"items", "resume_ids", "retry_ids", "timeout_s"}
+            or task.get("refresh", False) is not False
+        ):
+            return False
+        changed, removed, details = (
+            task.get(key, []) for key in ("changes", "removed_ids", "detail_ids")
+        )
+        if (
+            "changes" not in task
+            or not all(isinstance(value, list) for value in (changed, removed, details))
+            or not all(isinstance(key, str) for key in [*removed, *details])
+        ):
+            return False
+        updates = {}
+        for item in changed:
+            if not isinstance(item, dict) or not isinstance(item.get("task_id"), str):
+                return False
+            deps = item.get("depends_on", [])
+            if not isinstance(deps, list) or not all(isinstance(key, str) for key in deps):
+                return False
+            updates[item["task_id"]] = deps
+        if len(updates) != len(changed):
+            return False
+        known = set(manifest["task_ids"])
+        stack = list(updates) + removed + manifest["replay_ids"]
+        selected = set(stack)
+        children = manifest["children"]
+        for key in stack:
+            fresh = set(children.get(key, ())) - selected
+            stack.extend(fresh)
+            selected.update(fresh)
+        selected.update(details)
+        parent_map = defaultdict(list)
+        for parent, kids in children.items():
+            for child in kids:
+                parent_map[child].append(parent)
+        stack = list(selected)
+        for key in stack:
+            fresh = set(updates.get(key, parent_map[key])) - selected
+            stack.extend(fresh)
+            selected.update(fresh)
+        selected &= known
+        untouched = known - selected
+        if not untouched or len(selected) > len(untouched):
+            return False
+        self._record_cache = {}
+        index = self._read_indices(manifest, sorted({self._shard_id(key) for key in selected}))
+        records = self._load_records(selected)
+        if (
+            index is None
+            or not selected <= index.keys()
+            or records is None
+            or self._missing_shards(self.shards, manifest["shards"])
+            or self._missing_shards(self.indices, manifest["indices"])
+        ):
+            self._record_cache = None
+            return False
+        for key, record in records.items():
+            record["summary"] = index[key][0]
+        self.previous = records
+        self.untouched = untouched
+        return True
 
     def validate_unchanged(self):
         if self.manifest is None or self.manifest.get("requires_replay") is not False:
             return None
-        for digest in self.manifest["shards"].values():
-            raw = self._read(digest, directory=self.shards)
-            if raw is None or _digest(raw) != digest:
-                return None
-        count = len(self.manifest["rows"])
+        if self._missing_shards(self.shards, self.manifest["shards"]) or self._missing_shards(
+            self.indices, self.manifest["indices"]
+        ):
+            return None
+        count = self.manifest["total"]
         return dict(
             status="ok",
             rows=[],
@@ -95,13 +172,44 @@ class Snapshot:
             can_promote_to_success=False,
         )
 
-    def _read_manifest(self, token):
+    def _read_manifest(self, token, *, with_index=True):
         raw = self._read(token)
         if raw is not None and _digest(raw) == token:
             manifest = json.loads(raw)
             if manifest.get("scope") == self.scope:
-                return manifest
+                return self._with_index(manifest) if with_index else manifest
         return None
+
+    def _with_index(self, manifest):
+        if "rows" in manifest:
+            return manifest
+        indexed = self._read_indices(manifest, manifest["indices"])
+        if indexed is None or len(indexed) != manifest["total"]:
+            return None
+        manifest.update(
+            rows={key: pair[0] for key, pair in indexed.items()},
+            record_digests={key: pair[1] for key, pair in indexed.items()},
+        )
+        return manifest
+
+    def _read_indices(self, manifest, shards):
+        rows = {}
+        for shard in shards:
+            digest = manifest["indices"].get(shard)
+            if digest is None:
+                continue
+            chunk = self._index_cache.get(digest)
+            if chunk is None:
+                raw = self._read(digest, directory=self.indices)
+                if raw is None or _digest(raw) != digest:
+                    return None
+                chunk = json.loads(zlib.decompress(raw))
+                if chunk["scope"] != self.scope_digest or chunk["id"] != shard:
+                    return None
+                self._index_cache[digest] = chunk
+            rows.update(chunk["rows"])
+            self._verified_shards.add(digest)
+        return rows
 
     @staticmethod
     def _check_directory(path, uid):
@@ -148,25 +256,40 @@ class Snapshot:
         records = {}
         for shard in sorted({self._shard_id(key) for key in keys}):
             digest = manifest["shards"].get(shard)
-            raw = self._read(digest, directory=self.shards)
-            if raw is None or _digest(raw) != digest:
-                if recover:
-                    continue
-                return None
-            chunk = json.loads(raw)
-            if chunk["scope"] != self.scope_digest or chunk["id"] != shard:
-                if recover:
-                    continue
-                return None
+            chunk = self._record_cache.get(digest) if self._record_cache is not None else None
+            if chunk is None:
+                raw = self._read(digest, directory=self.shards)
+                if raw is None or _digest(raw) != digest:
+                    if recover:
+                        continue
+                    return None
+                chunk = json.loads(zlib.decompress(raw))
+                if chunk["scope"] != self.scope_digest or chunk["id"] != shard:
+                    if recover:
+                        continue
+                    return None
+                if self._record_cache is not None:
+                    self._record_cache[digest] = chunk
             self._verified_shards.add(digest)
-            records.update(
-                (key, dict(record, summary=manifest["rows"][key]))
-                for key, record in chunk["records"].items()
-                if key in keys
-            )
+            records.update((key, record) for key, record in chunk["records"].items() if key in keys)
         if not recover and not keys <= records.keys():
             return None
+        if "rows" in manifest:
+            for key, record in records.items():
+                record["summary"] = manifest["rows"][key]
         return records
+
+    def _missing_shards(self, directory, shards):
+        missing = set()
+        for shard, digest in shards.items():
+            if digest in self._verified_shards:
+                continue
+            raw = self._read(digest, directory=directory)
+            if raw is None or _digest(raw) != digest:
+                missing.add(shard)
+            else:
+                self._verified_shards.add(digest)
+        return missing
 
     def page(self, token, page, detail_ids):
         from bisect import bisect_right
@@ -177,7 +300,8 @@ class Snapshot:
             if set(page) != {"inspect"} or detail_ids:
                 raise ValueError("snapshot_inspection_requires_one_projection")
             return self._inspect(token, page["inspect"])
-        rows = self.manifest["rows"]
+        keys_order = self.manifest["task_ids"]
+        task_ids = set(keys_order)
         if not isinstance(page, dict) or page.keys() - {
             "limit",
             "after",
@@ -200,7 +324,7 @@ class Snapshot:
             or any(not isinstance(key, str) for key in detail_ids)
             or len(detail_ids) > limit
             or len(detail_ids) != len(set(detail_ids))
-            or not set(detail_ids) <= rows.keys()
+            or not set(detail_ids) <= task_ids
         ):
             raise ValueError("snapshot_page_requires_known_bounded_detail_ids")
         delta = {}
@@ -216,12 +340,8 @@ class Snapshot:
         ):
             raise ValueError("snapshot_recovery_page_requires_summary_only")
         if unavailable_only:
-            missing_shards = set()
-            for shard, digest in self.manifest["shards"].items():
-                raw = self._read(digest, directory=self.shards)
-                if raw is None or _digest(raw) != digest:
-                    missing_shards.add(shard)
-            keys = sorted(key for key in rows if self._shard_id(key) in missing_shards)
+            missing_shards = self._missing_shards(self.shards, self.manifest["shards"])
+            keys = [key for key in keys_order if self._shard_id(key) in missing_shards]
             view["unavailable_shards"] = sorted(missing_shards)
             delta = dict(unavailable_only=True, matching_row_count=len(keys))
         elif "compare_to_token" in page:
@@ -229,7 +349,7 @@ class Snapshot:
             comparison = (
                 self.manifest
                 if comparison_token == token
-                else self._read_manifest(comparison_token)
+                else self._read_manifest(comparison_token, with_index=False)
             )
             if comparison is None:
                 raise ValueError("snapshot_change_page_requires_available_comparison")
@@ -240,7 +360,7 @@ class Snapshot:
                 matching_row_count=len(keys),
             )
         else:
-            keys = sorted(rows)
+            keys = keys_order
         if source_path is not None:
             impacted = self._md_dependants(self.manifest, source_path)
             if comparison is not None:
@@ -264,13 +384,18 @@ class Snapshot:
             ):
                 raise ValueError("snapshot_cursor_requires_original_tokens_and_view")
             after = cursor["after"]
-        if after is not None and (not isinstance(after, str) or after not in rows):
+        if after is not None and (not isinstance(after, str) or after not in task_ids):
             raise ValueError("snapshot_page_cursor_must_match_snapshot")
         if after is not None and after not in keys:
             raise ValueError("snapshot_page_cursor_must_match_change_set")
         start = bisect_right(keys, after) if after is not None else 0
         selected = keys[start : start + limit]
         next_after = selected[-1] if start + limit < len(keys) else None
+        summary = self._read_indices(
+            self.manifest, sorted({self._shard_id(key) for key in selected})
+        )
+        if summary is None or not set(selected) <= summary.keys():
+            raise ValueError("snapshot_index_shard_unavailable_resend_full_items")
         records = self._load_records(detail_ids)
         if records is None:
             raise ValueError("snapshot_page_detail_records_unavailable")
@@ -278,9 +403,9 @@ class Snapshot:
             status="ok",
             view="recorded_snapshot",
             snapshot_token=token,
-            total=len(rows),
+            total=self.manifest["total"],
             **delta,
-            rows=[rows[key] for key in selected],
+            rows=[summary[key][0] for key in selected],
             next_after=next_after,
             **({"next_cursor": dict(view, after=next_after)} if next_after else {}),
             details={key: records[key]["result"] for key in detail_ids},
@@ -296,17 +421,20 @@ class Snapshot:
             not isinstance(request, dict)
             or request.keys() - {"task_id", "input", "md_elapsed"}
             or not isinstance(request.get("task_id"), str)
-            or request["task_id"] not in self.manifest["rows"]
+            or request["task_id"] not in self.manifest["task_ids"]
             or type(request.get("input", False)) is not bool
         ):
             raise ValueError("snapshot_inspection_requires_known_task")
         key = request["task_id"]
+        summary = self._read_indices(self.manifest, [self._shard_id(key)])
+        if summary is None or key not in summary:
+            raise ValueError("snapshot_index_shard_unavailable_resend_full_items")
         records = self._load_records([key])
         reply = dict(
             status="ok",
             view="recorded_inspection",
             snapshot_token=token,
-            row=self.manifest["rows"][key],
+            row=summary[key][0],
             solver_invocations=0,
             snapshot_io=dict(read_bytes=self.bytes_read, written_bytes=0),
             can_promote_to_success=False,
@@ -347,12 +475,19 @@ class Snapshot:
         if baseline is self.manifest:
             return [], []
         current = self.manifest
-        rows, prior = current["rows"], baseline["rows"]
-        before, after = baseline["record_digests"], current["record_digests"]
-        changes = (rows.keys() - prior.keys()) | {
-            key for key in rows.keys() & prior.keys() if before[key] != after[key]
+        rows, prior = set(current["task_ids"]), set(baseline["task_ids"])
+        shards = sorted(
+            shard
+            for shard, digest in current["indices"].items()
+            if digest != baseline["indices"].get(shard)
+        )
+        before, after = self._read_indices(baseline, shards), self._read_indices(current, shards)
+        if before is None or after is None:
+            raise ValueError("snapshot_index_shard_unavailable_resend_full_items")
+        changes = (rows - prior) | {
+            key for key, pair in after.items() if key in prior and before.get(key) != pair
         }
-        return sorted(changes), sorted(prior.keys() - rows.keys())
+        return sorted(changes), sorted(prior - rows)
 
     def items(self, task):
         if "items" in task:
@@ -370,7 +505,7 @@ class Snapshot:
             len(updates) != len(changes)
             or len(set(removed)) != len(removed)
             or set(removed) & updates.keys()
-            or not set(removed) <= self.manifest["rows"].keys()
+            or not set(removed) <= set(self.manifest["task_ids"])
         ):
             raise ValueError("ambiguous_changes_or_unknown_removal")
         if self.unavailable_ids - updates.keys() - set(removed):
@@ -435,7 +570,7 @@ class Snapshot:
             raise ValueError("resume_checkpoint_options_changed")
         return dict(handoff, checkpoint=old["checkpoint"])
 
-    def finish(self, rows, since, *, requires_replay):
+    def finish(self, rows, since, *, replay_ids):
         if (
             self.previous is not None
             and not self.unavailable_ids
@@ -449,7 +584,11 @@ class Snapshot:
             )
         ):
             return dict(
-                rows=[], total=len(rows), removed_ids=[], snapshot_token=since, baseline="matched"
+                rows=[],
+                total=len(rows) + len(self.untouched),
+                removed_ids=[],
+                snapshot_token=since,
+                baseline="matched",
             )
         groups = {}
         summaries = {}
@@ -458,7 +597,16 @@ class Snapshot:
         children = defaultdict(list)
         md_sources = defaultdict(list)
         previous = self.previous or {}
-        previous_digests = self.manifest["record_digests"] if self.manifest else {}
+        previous_digests = self.manifest.get("record_digests", {}) if self.manifest else {}
+        if self.untouched:
+            index = self._read_indices(
+                self.manifest, sorted({self._shard_id(key) for key in previous})
+            )
+            previous_digests = {key: pair[1] for key, pair in index.items()}
+            for parent, keys in self.manifest["children"].items():
+                children[parent].extend(key for key in keys if key in self.untouched)
+            for path, keys in self.manifest["md_sources"].items():
+                md_sources[path].extend(key for key in keys if key in self.untouched)
         for key in sorted(self.records):
             record = self.records[key]
             shard = self._shard_id(key)
@@ -481,10 +629,26 @@ class Snapshot:
             for path in _recorded_md_paths(record):
                 md_sources[path].append(key)
         dirty.update(self._shard_id(key) for key in previous.keys() - self.records.keys())
-        shards = {}
+        shards, indices = {}, {}
+        if self.untouched:
+            untouched_dirty = {key for key in self.untouched if self._shard_id(key) in dirty}
+            remainder = self._load_records(untouched_dirty)
+            inherited = self._read_indices(self.manifest, sorted(dirty))
+            if remainder is None or inherited is None:
+                raise ValueError("snapshot_changed_during_scoped_delta")
+            for key, record in remainder.items():
+                groups.setdefault(self._shard_id(key), {})[key] = record
+                summaries[key], record_digests[key] = inherited[key]
+            shards = {
+                key: digest for key, digest in self.manifest["shards"].items() if key not in dirty
+            }
+            indices = {
+                key: digest for key, digest in self.manifest["indices"].items() if key not in dirty
+            }
         for shard, records in sorted(groups.items()):
             if shard not in dirty:
                 shards[shard] = self.manifest["shards"][shard]
+                indices[shard] = self.manifest["indices"][shard]
                 continue
             raw = _encode(
                 dict(
@@ -492,23 +656,46 @@ class Snapshot:
                     id=shard,
                     records={
                         key: {field: value for field, value in record.items() if field != "summary"}
-                        for key, record in records.items()
+                        for key, record in sorted(records.items())
                     },
                 )
             )
+            raw = zlib.compress(raw, 1)
             digest = _digest(raw)
             if digest not in self._verified_shards:
                 self._write(self.shards, digest, raw)
             shards[shard] = digest
+            index = zlib.compress(
+                _encode(
+                    dict(
+                        scope=self.scope_digest,
+                        id=shard,
+                        rows={
+                            key: [summaries[key], record_digests[key]] for key in sorted(records)
+                        },
+                    )
+                ),
+                1,
+            )
+            fingerprint = _digest(index)
+            if fingerprint not in self._verified_shards:
+                self._write(self.indices, fingerprint, index)
+            indices[shard] = fingerprint
         raw = _encode(
             dict(
                 scope=self.scope,
-                rows=summaries,
-                shards=shards,
-                record_digests=record_digests,
-                requires_replay=requires_replay,
-                children=children,
-                md_sources=md_sources,
+                shards=dict(sorted(shards.items())),
+                indices=dict(sorted(indices.items())),
+                total=len(self.records) + len(self.untouched),
+                task_ids=sorted(self.records.keys() | self.untouched),
+                requires_replay=bool(replay_ids),
+                replay_ids=sorted(replay_ids),
+                children={
+                    key: sorted(values) for key, values in sorted(children.items()) if values
+                },
+                md_sources={
+                    key: sorted(values) for key, values in sorted(md_sources.items()) if values
+                },
             )
         )
         token = _digest(raw)
@@ -516,7 +703,7 @@ class Snapshot:
             self._write(self.path, token, raw)
         removed = []
         if self.previous is not None:
-            removed = sorted(self.manifest["rows"].keys() - self.records.keys())
+            removed = sorted(set(self.manifest["task_ids"]) - self.records.keys() - self.untouched)
             rows = [
                 row
                 for row in rows
@@ -525,7 +712,7 @@ class Snapshot:
         return dict(
             rows=rows,
             removed_ids=removed,
-            total=len(self.records),
+            total=len(self.records) + len(self.untouched),
             snapshot_token=token,
             **({"unavailable_ids": sorted(self.unavailable_ids)} if self.unavailable_ids else {}),
             baseline="restored"

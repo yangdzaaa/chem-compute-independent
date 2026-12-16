@@ -2,23 +2,27 @@
 from __future__ import annotations
 
 import re
+from collections import ChainMap
 from collections.abc import Mapping
 from typing import Any
 
 import anyio
 from chem_mcp_shared import JsonDict, ToolSpec
 from mcp.server import Server
+from mcp_discovery import _digest, _schema_scope
 from mcp_discovery import normalize_compute_server_name as normalize_compute_server_name
 from mcp_identity import runtime_server_version as runtime_server_version
 from mcp_invocation import invoke_mcp_tool as invoke_mcp_tool
 from mcp_operation_values import optional_string as optional_string
 from mcp_profiles import _DIRECT_SLURM_SUBMIT_TOOLS as _DIRECT_SLURM_SUBMIT_TOOLS
 from mcp_profiles import _REQUEST_CONTEXT_BINDING_TOOLS as _REQUEST_CONTEXT_BINDING_TOOLS
+from mcp_profiles import LOCAL_BATCH_TOOLS, LOCAL_CURSOR_TOOLS
 from mcp_profiles import SERVER_CHOICES as SERVER_CHOICES
 from mcp_protocol import run_sdk_mcp_server as serve_sdk_mcp
 from mcp_results import canonical_mcp_error as canonical_mcp_error
 from mcp_results import mcp_error_call_result as mcp_error_call_result
 from mcp_results import mcp_success_call_result as mcp_success_call_result
+from mcp_results import project_local_batch_versions
 from mcp_schemas import normalize_tool_call_name as normalize_tool_call_name
 from mcp_tool_registry import build_tools, dispatch_tools
 from project_background import sdk_monitor_thread_binding
@@ -29,6 +33,58 @@ _THREAD_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 
 
 _REQUEST_THREAD_ID_KEYS = ("threadId", "codex_thread_id", "thread_id")
+_UNCONDITIONAL_BINDING_TOOLS = (
+    _REQUEST_CONTEXT_BINDING_TOOLS | _DIRECT_SLURM_SUBMIT_TOOLS
+    | {"chem_compute_project_prepare", "chem_compute_research_orchestrate"}
+)
+_BINDING_CANDIDATES = dict.fromkeys(_UNCONDITIONAL_BINDING_TOOLS | {"chem_compute_project_workflow"})
+
+
+def _writes_batch_cursor(server: str, tool: str, arguments: JsonDict) -> bool:
+    if "batch" not in arguments or server != "vasp" or tool not in LOCAL_CURSOR_TOOLS:
+        return False
+    common = arguments.get("arguments", {})
+    items = arguments.get("batch")
+    if not isinstance(common, dict) or not isinstance(items, list) or not 1 <= len(items) <= 100:
+        return False  # Normal input validation reports the malformed request.
+    for item in items:
+        override = item.get("arguments") if isinstance(item, dict) else None
+        if isinstance(override, dict):
+            request = ChainMap(override, common)
+            if request.get("incremental") is True and request.get("persistent_cursor") is True:
+                return True
+    return False
+
+
+def _local_read_requests(
+    payload: JsonDict, arguments: JsonDict, execution_binding: object,
+) -> list[Mapping[str, Any]] | None:
+    if (payload.get("contract_version") != "chem.mcp.invocation.v1"
+            or payload.get("canonical_tool") not in LOCAL_BATCH_TOOLS.get(payload.get("server"), ())
+            or payload.get("execution_mode") not in {"assist", "reproducible"}
+            or execution_binding is not None or "decision_context" in arguments
+            or not payload.get("handler_executed")):
+        return None
+    stage = payload.get("stage_response") or {}
+    if any(stage.get(key) for key in ("files_written", "scheduler_accepted", "claim_release_allowed")):
+        return None
+    common = arguments.get("arguments") or {}
+    requests = (
+        [ChainMap(item["arguments"], common) for item in arguments["batch"]]
+        if "batch" in arguments else [common]
+    )
+    for request in requests:
+        if (request.get("backend", "local") != "local" or request.get("execute")
+                or any(key in request for key in ("target", "remote_root", "execution_binding", "decision_context"))):
+            return None
+        if (payload["canonical_tool"] in LOCAL_CURSOR_TOOLS
+                and request.get("incremental") and request.get("persistent_cursor")):
+            return None
+        if payload["canonical_tool"] == "ml_train_evaluate_predictions":
+            operation = request.get("request")
+            if not isinstance(operation, dict) or operation.get("operation") != "feature_explanation_v1":
+                return None
+    return requests
 
 
 def _metadata_mapping(value: object) -> Mapping[str, object]:
@@ -101,8 +157,7 @@ def _sdk_request_thread_binding(
 ) -> tuple[str | None, JsonDict | None]:
     """Resolve a wakeup target from this request, never from shared process state."""
     if (
-        canonical_tool not in _REQUEST_CONTEXT_BINDING_TOOLS | _DIRECT_SLURM_SUBMIT_TOOLS
-        and canonical_tool not in {"chem_compute_project_prepare", "chem_compute_research_orchestrate"}
+        canonical_tool not in _UNCONDITIONAL_BINDING_TOOLS
         and not (
             canonical_tool == "chem_compute_project_workflow" and arguments.get("action") == "create"
         )
@@ -249,10 +304,26 @@ async def _handle_sdk_call_tool(
             })
         nested_server = normalize_compute_server_name(call_arguments.get("server"))
         nested_name = str(call_arguments.get("tool") or "").strip()
-        nested_tools = (
-            dispatch_tools(nested_server, build_tools) if nested_server in SERVER_CHOICES else {}
-        )
-        binding_tool = normalize_tool_call_name(nested_server, nested_name, nested_tools)
+        # Cursor persistence is internal parser state. Ordinary batches must
+        # still advance it, but client-held result versions cannot stand in for it.
+        if (call_arguments.get("result_versions") or "known_result_versions" in call_arguments) and (
+            _writes_batch_cursor(nested_server, nested_name, call_arguments)
+        ):
+            return mcp_error_call_result({
+                "requested_tool": name, "canonical_tool": canonical_tool,
+                "compatibility_alias_used": name != canonical_tool, "handler_executed": False,
+                "call_status": "error", "result_status": "failed", "payload": None,
+                "error": canonical_mcp_error(
+                    code="invalid_local_batch",
+                    message="Omit result_versions and known_result_versions for persistent cursors. "
+                            "Use if_observation_version per item or set persistent_cursor=false.",
+                ),
+            })
+        possible_binding = normalize_tool_call_name(nested_server, nested_name, _BINDING_CANDIDATES)
+        binding_tool = nested_name
+        if nested_server in SERVER_CHOICES and possible_binding in _BINDING_CANDIDATES:
+            nested_tools = await anyio.to_thread.run_sync(dispatch_tools, nested_server, build_tools)
+            binding_tool = normalize_tool_call_name(nested_server, nested_name, nested_tools)
         raw_nested_arguments = call_arguments.get("arguments")
         if isinstance(raw_nested_arguments, dict):
             nested_arguments = dict(raw_nested_arguments)
@@ -326,14 +397,37 @@ async def _handle_sdk_call_tool(
     if outcome["call_status"] == "error":
         return mcp_error_call_result(outcome)
     receipt_arguments = nested_arguments if nested_arguments is not None else call_arguments
+    payload = outcome["payload"]
+    read_requests = (
+        _local_read_requests(payload, call_arguments, execution_binding)
+        if server == "compute" and canonical_tool == "chem_compute_call_tool" else None
+    )
+    if read_requests:
+        # The worker owns its bounded cleanup. Avoid serializing an abandoned read receipt.
+        await anyio.lowlevel.checkpoint_if_cancelled()
+    if (read_requests and "batch" in call_arguments
+            and (call_arguments.get("result_versions") or "known_result_versions" in call_arguments)):
+        binding = _digest([runtime_server_version(), _schema_scope(), payload["server"],
+                           payload["canonical_tool"], payload["execution_mode"], call_arguments.get("fields")])
+        payload = project_local_batch_versions(
+            payload, known=call_arguments.get("known_result_versions", {}), binding=binding,
+            project_roots=dict(
+                zip(
+                    (item["id"] for item in call_arguments["batch"]),
+                    (request.get("project_root") for request in read_requests),
+                    strict=True,
+                )
+            ),
+        )
     return mcp_success_call_result(
-        outcome["payload"],
+        payload,
         full_receipt=receipt_arguments.get("receipt_detail") == "full",
         summarize_discovery_text=(
             server == "compute"
             and canonical_tool == "chem_compute_list_tools"
             and call_arguments.get("text_mode") == "summary"
         ),
+        summarize_local_read_text=bool(read_requests) and call_arguments.get("text_mode") == "summary",
     )
 
 

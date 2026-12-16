@@ -9,6 +9,16 @@ from scipy.spatial.transform import Rotation
 
 from chem_compute_ml.adsorption import groups, unwrap
 
+FIXED_COORDINATE_TOLERANCE = 1e-8
+
+
+def frozen_fractional_shift(origin, positions, active_mask):
+    """Measure direct-coordinate motion along fixed axes, modulo periodic images."""
+    shifts = origin.cell.scaled_positions(np.asarray(positions, float) - origin.positions)
+    shifts[:, origin.pbc] -= np.rint(shifts[:, origin.pbc])
+    frozen = ~np.asarray(active_mask, dtype=bool)
+    return float(np.max(np.abs(shifts[frozen]), initial=0))
+
 
 def scan_positions(a, p, scan):
     ads, _, _, n = groups(a, p)
@@ -134,6 +144,8 @@ def evaluate_scan(rows, scan):
                 "energy_eV": float(energies[i]),
                 "normal_eV_A": float(force[i]),
                 "active_normal_eV_A": row["force_metrics"].get("active", {}).get("normal"),
+                "constraint_compatible": row.get("scan_constraint_compatible"),
+                "max_fixed_fractional_shift": row.get("scan_fixed_fractional_shift"),
                 "force_plus_gradient_eV_A": float(force[i] + gradient[i]),
                 "parallel_eV_A": raw["parallel"],
                 "torque_eV": raw["torque_eV"],
@@ -163,6 +175,8 @@ def evaluate_scan(rows, scan):
                 }
                 for name, value in values.items()
             }
+            fragments = g.get("fragment_contacts", [])
+            contact_complete = all((fragment["coordination"] or 0) > 0 for fragment in fragments)
             valid = bool(
                 bracket
                 and not any(
@@ -171,6 +185,8 @@ def evaluate_scan(rows, scan):
                 )
                 and all(r["within_limit"] is not False for r in limits.values())
                 and g["contacts"]
+                and contact_complete
+                and row.get("scan_constraint_compatible") is not False
                 and not {"bonds", "contacts"}.intersection(g["incomplete"])
                 and not g["short"]
                 and not g["lost_contacts"]
@@ -183,6 +199,7 @@ def evaluate_scan(rows, scan):
                     "curvature_eV_A2": float(curvature[i - 1]),
                     "force_bracket": bracket,
                     "checks": limits,
+                    "fragment_contacts_complete": contact_complete,
                     "needs_dft": True,
                     "candidate_for_review": valid,
                     "well_depth_eV": None,
@@ -203,9 +220,15 @@ def evaluate_scan(rows, scan):
             {"contacts", "bonds"}.intersection(row["adsorption"]["incomplete"])
             for row in samples[-k:]
         )
+        peak_fragment = max((
+            np.linalg.norm(fragment["raw"]["net"])
+            for row in samples[-k:]
+            for fragment in row["force_metrics"].get("fragments", [])
+        ), default=peak)
         checks = dict(
             flat=bool(np.ptp(energies[-k:]) <= policy["spread_eV"]),
             weak_net_force=peak <= policy["max_force_eV_A"],
+            weak_fragment_forces=peak_fragment <= policy["max_force_eV_A"],
             separated=all(
                 g["coordination"] == 0
                 and not g["short"]
@@ -219,6 +242,7 @@ def evaluate_scan(rows, scan):
             well_depth_qualified=complete and all(checks.values()),
             checks=checks,
             max_net_force_eV_A=peak,
+            max_fragment_force_eV_A=float(peak_fragment),
             spread_eV=float(np.ptp(energies[-k:])),
         )
         if plateau["well_depth_qualified"]:
@@ -262,6 +286,8 @@ def evaluate_scan(rows, scan):
                 route="coupled" if rotated and np.any(point.get("lateral_A", 0))
                 else "orientation" if rotated else "lateral",
                 candidate_id=row.get("candidate_id"),
+                constraint_compatible=row.get("scan_constraint_compatible"),
+                max_fixed_fractional_shift=row.get("scan_fixed_fractional_shift"),
                 delta_eV=delta,
                 delta_plus_trapezoid_work_eV=work,
                 connectivity_changed=changed,
@@ -282,6 +308,7 @@ def evaluate_scan(rows, scan):
                     or delta < 0
                     or g["short"]
                     or g["incomplete"]
+                    or row.get("scan_constraint_compatible") is False
                     or row["force_metrics"].get("advice")
                 ),
             )
@@ -312,6 +339,10 @@ def evaluate_scan(rows, scan):
         if derivative_limit is not None and abs(point["force_plus_gradient_eV_A"]) > derivative_limit
     ]
     alternatives.extend(conflicts)
+    alternatives.extend(point["candidate_id"] for point in points
+                        if point["constraint_compatible"] is False)
+    alternatives.extend(points[entry["index"]]["candidate_id"] for entry in minima
+                        if not entry["fragment_contacts_complete"])
     if len(minima) > 1:
         alternatives.extend(points[entry["index"]]["candidate_id"] for entry in minima)
     boundary = [points[i]["candidate_id"] for i in (0, len(points) - 1) if energies[i] == energies.min()]

@@ -79,10 +79,13 @@ def test_colvar_interval_after_unit_conversion(tmp_path):
 
 
 def test_periodic_colvar_restart_matches_wrapped_cv_and_rejects_changed_bias(tmp_path):
-    first, second = (tmp_path / name for name in ("first", "second"))
+    import math
+
+    first, second, third = (tmp_path / name for name in ("first", "second", "third"))
     header = "#! FIELDS time phi rbias\n"
     first.write_text(header + "0 -135 0\n1 180 1\n2 135 0\n")
     second.write_text(header + "1 -180 1\n2 -225 0\n3 45 0\n")
+    third.write_text(header + "1 540 1\n2 495 0\n3 -315 0\n4 -135 0\n")
     options = dict(
         edges=[-180, -90, 0, 90, 180],
         temperature_k=300,
@@ -90,7 +93,7 @@ def test_periodic_colvar_restart_matches_wrapped_cv_and_rejects_changed_bias(tmp
         cv_unit="deg",
         colvar=dict(
             path=str(first),
-            continuations=[str(second)],
+            continuations=[str(second), str(third)],
             time_unit="ps",
             cv_unit="deg",
             cv="phi",
@@ -99,12 +102,47 @@ def test_periodic_colvar_restart_matches_wrapped_cv_and_rejects_changed_bias(tmp
         ),
     )
     result = profile(**options)
-    assert result["source"]["duplicates_removed"] == 2
-    assert result["source"]["samples"] == 4
+    assert result["source"]["duplicates_removed"] == 5
+    assert result["source"]["samples"] == 5
     assert result["empty_bins"] == [1]
-    second.write_text(header + "1 -180 2\n2 -225 0\n3 45 0\n")
+    weight = math.exp(1 / (300 * 0.00831446261815324))
+    assert result["probability_mass"] == pytest.approx(
+        [(2 + weight) / (4 + weight), 0, 1 / (4 + weight), 1 / (4 + weight)]
+    )
+    third.write_text(header + "1 540 2\n2 495 0\n3 -315 0\n4 -135 0\n")
     with pytest.raises(ValueError, match="conflicting"):
         profile(**options)
+
+
+def test_uncached_colvar_rejects_source_changed_while_joining(tmp_path, monkeypatch):
+    from chem_compute_md import trajectory_sources
+
+    first, second = (tmp_path / name for name in ("first", "second"))
+    header = "#! FIELDS time phi rbias\n"
+    first.write_text(header + "0 0.5 0\n1 0.5 0\n")
+    second.write_text(header + "1 0.5 0\n2 1.5 0\n")
+    parse = trajectory_sources._colvar_segment
+
+    def change_after_parse(spec, path, columns):
+        data = parse(spec, path, columns)
+        if path == second:
+            first.write_text(header + "0 1.5 0\n1 0.5 0\n")
+        return data
+
+    monkeypatch.setattr(trajectory_sources, "_colvar_segment", change_after_parse)
+    with pytest.raises(ValueError, match="COLVAR changed during read: first"):
+        profile(
+            [0, 1, 2],
+            300,
+            colvar=dict(
+                path=str(first),
+                continuations=[str(second)],
+                time_unit="ps",
+                cv="phi",
+                bias="rbias",
+                energy_unit="kJ/mol",
+            ),
+        )
 
 
 def test_wham():

@@ -843,6 +843,7 @@ def _direction(request, result, corrections):
 def _parse_relaxation(out, ts, check_frame):
     import numpy as np
     from chem_compute_core.log_stream import scan_text_log
+    from chem_compute_vasp.calculation_analysis import collect_outcar_method
     from chem_compute_vasp.neb_image_review import assert_periodic_atom_mapping
     from chem_compute_vasp.text_output import ElectronicCycleTracker, outcar_collector
 
@@ -877,7 +878,9 @@ def _parse_relaxation(out, ts, check_frame):
         nonlocal cycles, rows, reading_force, energy, converged, terminated
         nonlocal lattice_rows, lattice_count
         collect_summary(text)
-        for line in text.splitlines():
+        lines = text.splitlines()
+        collect_outcar_method(lines, effective_settings)
+        for line in lines:
             if re.match(r"^\s*vasp\.\d", line, re.I) and (cycles or rows):
                 raise ValueError("changed_or_concatenated_outcar")
             if lattice_rows is not None:
@@ -903,7 +906,6 @@ def _parse_relaxation(out, ts, check_frame):
                 rows = []
                 energy = None
                 reading_force = converged = terminated = False
-            effective_settings.update(re.findall(r"\b(ISIF|IBRION|ICHARG|ENCUT|NELECT)\s*=\s*(\S+)", line))
             if re.search(r"POSITION\s+TOTAL-FORCE", line):
                 if not cycles or reading_force or rows:
                     raise ValueError("ambiguous_force_table")
@@ -960,7 +962,7 @@ def _downhill(report, spec, images, peak, mask, energies):
     import numpy as np
     from ase.geometry import find_mic
     from ase.io.vasp import read_vasp
-    from chem_compute_vasp.calculation_analysis import incar_values
+    from chem_compute_vasp.calculation_analysis import incar_values, outcar_method_setting_matches
     from chem_compute_vasp.force_metrics import max_mobile_force, poscar_free_mask
     from chem_compute_vasp.modeling.specialized import replay_observation
 
@@ -971,7 +973,7 @@ def _downhill(report, spec, images, peak, mask, energies):
         try:
             folder.mkdir(parents=True, exist_ok=True)
             if not folder.is_symlink():
-                cache = folder, "downhill-v6"
+                cache = folder, "downhill-v7"
         except OSError:
             pass
 
@@ -1052,7 +1054,7 @@ def _downhill(report, spec, images, peak, mask, energies):
                     expected = tags.get(tag, "2" if tag == "ISIF" else None)
                     if tag == "ICHARG" and int(actual) not in {0, 1, 2}:
                         raise ValueError("downhill_requires_self_consistent_charge")
-                    if expected is not None and not math.isclose(float(actual), float(expected), abs_tol=1e-6):
+                    if expected is not None and not outcar_method_setting_matches(tag, expected, actual):
                         raise ValueError("downhill_executed_setting_mismatch:" + tag)
                 check_frame(np.asarray(data["start"]), previous)
                 check_frame(np.asarray(data["end"]), atoms.positions)

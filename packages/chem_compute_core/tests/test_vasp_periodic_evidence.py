@@ -173,9 +173,10 @@ def public_vasp_route(tmp_path):
         initialize_mcp(process)
         assert "vasp" in call_mcp_tool(process, "chem_compute_list_servers", {})["servers"]
         schema = call_mcp_tool(process, "chem_compute_list_tools", {
-            "server": "vasp", "tool": "vasp_task_family_check", "detail": "full",
+            "server": "vasp", "tools": ["vasp_task_family_check", "vasp_soc_magnetism_check"], "detail": "full",
         })
         assert "saddle_review" in schema["tools"][0]["inputSchema"]["properties"]
+        assert "anisotropy_directories" in schema["tools"][1]["inputSchema"]["properties"]
 
         def call(example, **arguments):
             call = call_mcp_tool(process, "chem_compute_call_tool", {
@@ -347,6 +348,12 @@ def test_formation_pair_stdio(tmp_path, route):
     pristine_outcar.write_text("ISPIN = 1\n" + original_pristine)
     assert "defect_reference_executed_settings_mismatch:ISPIN" in run()["blockers"]
     (tmp_path / "OUTCAR").write_text((tmp_path / "OUTCAR").read_text().removeprefix("ISPIN = 2\n"))
+    defect_outcar = tmp_path / "OUTCAR"
+    original_defect = defect_outcar.read_text()
+    defect_outcar.write_text("LDAUU = 4.0000\n" + original_defect)
+    pristine_outcar.write_text("LDAUU = 5.0000\n" + original_pristine)
+    assert "defect_reference_executed_settings_mismatch:LDAUU" in run()["blockers"]
+    defect_outcar.write_text(original_defect)
     pristine_outcar.write_text(original_pristine)
     for state in (tmp_path,path):
         vib = state / "vib"
@@ -730,6 +737,38 @@ def test_method_compare_stdio(tmp_path, route, family, tags):
     assert run()["retry"] == ["1"]
 
 
+def test_planned_method_stdio(tmp_path, public_vasp_route):
+    from _mcp_test_helpers import skill_example
+
+    example = skill_example("chem-vasp-real-compute-runbook", "vasp_task_family_check", case="planned_method")
+    write_minimal_vasp_input_set(tmp_path)
+    incar = tmp_path / "INCAR"
+    out = tmp_path / "OUTCAR"
+    method = "LHFCALC=T\nHFSCREEN=0.2\nAEXX=0.25\n"
+    incar.write_text("ENCUT=400\nEDIFF=1E-5\n" + method)
+    assert public_vasp_route(example, mode="preflight")["details"]["method_readback"]["status"] == "planned"
+    completion = "Iteration 1( 1)\nEDIFF is reached\nfree energy TOTEN = -1 eV\nGeneral timing and accounting informations\n"
+    out.write_text("vasp.6.4\n" + method + completion)
+    assert public_vasp_route(example)["details"]["method_readback"]["status"] == "matched"
+    out.write_text("vasp.6.4\n" + method.replace("HFSCREEN=0.2\n", "") + completion)
+    assert "planned_executed_setting_missing:HFSCREEN" in public_vasp_route(example)["blockers"]
+    out.write_text("vasp.6.4\n" + method + completion + "vasp.6.4\n" + method + completion)
+    assert "planned_method_output_unbound_or_restarted" in public_vasp_route(example)["blockers"]
+    out.write_text("vasp.6.4\n" + method + completion)
+    incar.write_text(incar.read_text().replace("0.25", "0.30"))
+    assert "planned_incar_setting_mismatch:AEXX" in public_vasp_route(example, mode="preflight")["blockers"]
+
+    incar.write_text("ENCUT=400\nEDIFF=1E-5\nLDAU=T\nLDAUTYPE=2\nLDAUL=2\nLDAUU=1*4\nLDAUJ=0\n")
+    echo = "vasp.6.4\nLDAU=.TRUE.\nLDAUTYPE=2\nLDAUL=2\nLDAUU=4.0000\nLDAUJ=0.0\n"
+    out.write_text(echo + completion)
+    plan = {"LDAU": ".TRUE.", "LDAUTYPE": "2", "LDAUU": "4.0"}
+    accepted = public_vasp_route(example, task_family="dft_u", method_readback=plan)
+    assert accepted["details"]["method_readback"]["status"] == "matched"
+    out.write_text(echo.replace("LDAUU=4.0000", "LDAUU=3.0000") + completion)
+    rejected = public_vasp_route(example, task_family="dft_u", method_readback=plan)
+    assert "planned_executed_setting_mismatch:LDAUU" in rejected["blockers"]
+
+
 def test_soc_axis_comparison_requires_final_moment_orientation(tmp_path, route):
     def tables(moments):
         return "\n".join(
@@ -906,7 +945,10 @@ def test_defect_readback_stdio(tmp_path, route):
     assert run()["details"]["defect_total_energy_ev"] == -5
 
 
-def test_soc_axis_comparison_stdio(tmp_path, route):
+def test_soc_axis_comparison_stdio(tmp_path, public_vasp_route):
+    from _mcp_test_helpers import skill_example
+
+    example = skill_example("chem-vasp-real-compute-runbook", "vasp_soc_magnetism_check", case="static_axes")
     for label, axis, energy in (("z", "0 0 1", -10), ("x", "1 0 0", -9.998)):
         path = tmp_path / label
         write_minimal_vasp_input_set(path)
@@ -917,7 +959,7 @@ def test_soc_axis_comparison_stdio(tmp_path, route):
         )
 
     def compare():
-        return route("vasp_soc_magnetism_check", tmp_path, anisotropy_directories=["z", "x"])
+        return public_vasp_route(example)
 
     assert compare()["rows"][1]["relative_mev_per_cell"] == pytest.approx(2)
     original = (path / "OUTCAR").read_text()
@@ -926,6 +968,12 @@ def test_soc_axis_comparison_stdio(tmp_path, route):
     (path / "OUTCAR").write_text(original)
     (path / "OUTCAR").write_text((path / "OUTCAR").read_text().replace("1 0 0", "0 0 1"))
     assert compare()["retry_labels"] == ["x"]
+    (path / "OUTCAR").write_text("vasp.6.4\n" + original + "vasp.6.4\n" + original)
+    assert compare()["rows"][1]["blocker"] == "soc_output_changed_or_restarted"
+    (path / "OUTCAR").write_text(original)
+    recovered = compare()
+    assert recovered["axis_spread_mev_per_cell"] == pytest.approx(2)
+    assert recovered["final_moment_direction_verified"] is False
 
 
 def test_charge_interpolation_requires_completed_bracketing_runs(tmp_path, route):
@@ -1005,7 +1053,14 @@ def test_batch_method_readback_isolates_mismatch(tmp_path):
     assert "effective_setting_mismatch:HFSCREEN" in data["rows"][1]["blockers"]
 
 
-def test_dimer_followup_binds_geometry_and_modes(tmp_path):
+def test_dimer_followup_binds_geometry_and_modes(tmp_path, public_vasp_route):
+    from _mcp_test_helpers import skill_example
+
+    example = skill_example("chem-vasp-real-compute-runbook", "vasp_task_family_check", case="dimer_frequency")
+
+    def review():
+        return public_vasp_route(example)
+
     write_minimal_vasp_input_set(tmp_path)
     (tmp_path / "INCAR").write_text("ENCUT=400\nEDIFF=1E-5\nIBRION=44\nNSW=20\n")
     pos = (tmp_path / "POSCAR").read_text()
@@ -1013,12 +1068,21 @@ def test_dimer_followup_binds_geometry_and_modes(tmp_path):
     scf = "Iteration 1( 1)\naborting loop because EDIFF is reached\n"
     end = "General timing and accounting informations\n"
     (tmp_path / "OUTCAR").write_text(scf + "reached required accuracy\n" + end)
-    options = dict(expected_frequency_modes=2, temperature_k=300)
-    assert "dimer_ts_frequency_missing" in check(tmp_path, "dimer", **options)["blockers"]
+    assert "dimer_ts_frequency_missing" in review()["blockers"]
     vib = tmp_path / "vib"
     write_minimal_vasp_input_set(vib)
     (vib / "INCAR").write_text("ENCUT=400\nEDIFF=1E-5\nIBRION=5\nNSW=1\n")
     (vib / "OUTCAR").write_text(scf + "1 f/i= 2 THz 66.7 cm-1 8.3 meV\n2 f = 3 THz 100 cm-1 12.4 meV\n" + end)
-    assert check(tmp_path, "dimer", **options)["status"] == "ok"
+    assert review()["status"] == "ok"
+    vib_output = (vib / "OUTCAR").read_text()
+    (vib / "OUTCAR").write_text(vib_output.replace("2 f =", "2 f/i="))
+    assert "unexpected_imaginary_mode_count" in review()["blockers"]
+    (vib / "OUTCAR").write_text(vib_output)
+    (tmp_path / "INCAR").write_text("ENCUT=400\nEDIFF=1E-5\nIBRION=44\nNSW=20\nLDAU=T\nLDAUL=2\n")
+    rejected = review()
+    assert "dimer_ts_method_reference_mismatch" in rejected["blockers"]
+    assert rejected["details"]["dimer_ts_method_mismatch"] == ["LDAU", "LDAUL"]
+    (vib / "INCAR").write_text((vib / "INCAR").read_text() + "LDAU=.TRUE.\nLDAUL=2\n")
+    assert review()["status"] == "ok"
     (vib / "POSCAR").write_text(pos.replace("0 0 0", "1 0 0"))
-    assert "dimer_ts_geometry_mismatch" in check(tmp_path, "dimer", **options)["blockers"]
+    assert "dimer_ts_geometry_mismatch" in review()["blockers"]

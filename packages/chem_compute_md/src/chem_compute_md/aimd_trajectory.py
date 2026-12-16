@@ -19,7 +19,7 @@ from .aimd_models import Segment, TrajectorySourceError
 from .aimd_trajectory_sources import SPARSE_BACKFILL, SourceFrame, read_frames
 
 SCHEMA = "chem.compute.md.aimd-trajectory.v1"
-RESUME_CURSOR_VERSION = 2
+RESUME_CURSOR_VERSION = 3
 APPLICATION_ID = 0x41494D44
 TAIL_ERRORS = {"truncated_frame", "truncated_xml_tail", "incomplete_companion_tail"}
 UNITS = dict(
@@ -641,15 +641,21 @@ def _hash_prefix(path, length):
 def _record_conflicted_prefix(segment, audit, receipts, meter):
     conflict = audit["pending_tail"]
     cursor = audit["_resume_cursor"]
-    if (
-        not cursor
-        or not conflict
-        or conflict["code"]
-        not in TAIL_ERRORS | {"companion_missing_step", "companion_time_conflict"}
-    ):
+    if not cursor:
         return
+    pending_path = (
+        conflict["path"]
+        if conflict
+        and conflict["code"] in TAIL_ERRORS | {"companion_missing_step", "companion_time_conflict"}
+        else None
+    )
     for role, path in segment.paths().items():
-        if str(path) != conflict["path"]:
+        # XML trailers and the unfinished native log record can be replaced when they complete.
+        if (
+            str(path) != pending_path
+            and role != "log_path"
+            and (role != "path" or segment.format != "vasprun_xml")
+        ):
             continue
         offset = cursor["streams"][role.removesuffix("_path")].get("offset")
         if offset is None or not 0 < offset <= receipts[role]["bytes"]:

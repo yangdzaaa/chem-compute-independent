@@ -367,8 +367,23 @@ async def _wire_flow(project, evidence, import_req):
         dataset = await call(revision)
         assert dataset["checked_labels"] == dataset["frame_count"] == 3
         assert "entries" not in dataset
+        stored = mlp_workflow._decode(Path(dataset["receipt"]["path"]).read_bytes())["result"]
+        shard_sha = next(iter(stored["shards"].values()))["sha256"]
+        shard_path = evidence / f"mlp-dataset-shard-{shard_sha}.json"
+        shard = shard_path.read_bytes()
+        shard_path.unlink()
+        restored = await call(revision)
+        assert restored["receipt"] == dataset["receipt"] and restored["reused"]
+        assert restored["files_written"] and restored["dataset_shard_bytes_restored"] == len(shard)
+        assert shard_path.read_bytes() == shard
+        shard_path.write_bytes(shard[:-1])
+        assert (await call(revision))["code"] == "mlp_dataset_shard_digest_mismatch"
+        assert shard_path.read_bytes() == shard[:-1]
+        shard_path.write_bytes(shard)
+        assert not (await call(revision))["files_written"]
         duplicate = await call({**revision, "previous": dataset["receipt"]})
         assert duplicate["checked_labels"] == 0 and duplicate["duplicate_labels"] == 3
+        assert duplicate["shard_bytes_written"] == 0
         assert duplicate["dataset_sha256"] == dataset["dataset_sha256"]
         index = await call(
             {
@@ -412,6 +427,11 @@ async def _wire_flow(project, evidence, import_req):
         from_revision = await call({**fit_request, "frames": selected})
         assert from_revision["model_sha256"] == fit["model_sha256"]
         assert from_revision["validation"]["metrics"] == fit["validation"]["metrics"]
+        from_duplicate = await call(
+            {**fit_request, "frames": {**selected, "dataset": duplicate["receipt"]}}
+        )
+        assert from_duplicate["reused"] and from_duplicate["receipt"] == from_revision["receipt"]
+        assert from_duplicate["dataset_shard_bytes_read"] > 0
         selected["dataset"] = removed["receipt"]
         assert (await call({**fit_request, "frames": selected}))[
             "code"
@@ -489,6 +509,13 @@ async def _wire_flow(project, evidence, import_req):
         assert calibrated["force_calibration"]["test_groups"] == 2
         assert calibrated["force_calibration"]["evidence_kinds"] == ["synthetic"]
         assert calibrated["force_calibration"]["test_coverage_95pct_interval"] is not None
+        quantity_coverage = calibrated["force_calibration"]["coverage_by_quantity"]
+        assert quantity_coverage["energy_ev_per_atom"]["calibration_groups"] == 1
+        assert quantity_coverage["energy_ev_per_atom"]["error_bound"] is not None
+        assert quantity_coverage["stress_ev_per_angstrom3"]["unsupported_groups"] == {
+            "validation": 1,
+            "test": 2,
+        }
         independent = await call(
             {"operation": "validate", "frames": {"imports": [external["receipt"]]}, "model": model}
         )
@@ -1918,8 +1945,13 @@ def test_source_stdio_mlp_full_workflow(tmp_path):
     asyncio.run(_read_large_trajectory(project, evidence, *artifacts))
 
 
-def test_dataset_revision_large_single_label_change_and_leakage():
-    from chem_compute_ml.mlp_dataset import revise_dataset
+def test_dataset_revision_large_single_label_change_and_leakage(tmp_path):
+    from chem_compute_ml.mlp_dataset import (
+        dataset_bucket,
+        publish_dataset_shards,
+        read_dataset_shards,
+        revise_dataset,
+    )
     from chem_compute_ml.mlp_fitting_data import MlpError
 
     def frame(i):
@@ -1993,6 +2025,59 @@ def test_dataset_revision_large_single_label_change_and_leakage():
         print(
             f"MLP dataset {size} labels, cold {cold:.3f}s, one correction {warm:.3f}s, one label recalculated"
         )
+    with mlp_workflow.PinnedOutputDirectory(tmp_path) as directory:
+        started = perf_counter()
+        refs, initial_bytes = publish_dataset_shards(baseline, directory, None, baseline["entries"])
+        initial_write = perf_counter() - started
+        index = {
+            **{key: value for key, value in baseline.items() if key not in {"entries", "retired"}},
+            "shards": refs,
+        }
+        started = perf_counter()
+        revised_refs, changed_bytes = publish_dataset_shards(patched, directory, index, [frame_id])
+        revision_write = perf_counter() - started
+        changed = [bucket for bucket in refs if refs[bucket] != revised_refs[bucket]]
+        assert changed == [dataset_bucket(frame_id)]
+        assert changed_bytes < initial_bytes // 100
+        revised_index = {**index, "shards": revised_refs}
+        started = perf_counter()
+        selected, read_bytes = read_dataset_shards(
+            revised_index, directory, mlp_workflow._decode, frame_ids=[frame_id]
+        )
+        read_time = perf_counter() - started
+        assert selected["entries"][frame_id]["frame"] == candidate
+        assert read_bytes == changed_bytes
+        original = tmp_path / f"mlp-dataset-shard-{revised_refs[changed[0]]['sha256']}.json"
+        payload = original.read_bytes()
+        original.write_bytes(payload[:-1])
+        with pytest.raises(MlpError, match="mlp_dataset_shard_digest_mismatch"):
+            read_dataset_shards(
+                revised_index, directory, mlp_workflow._decode, frame_ids=[frame_id]
+            )
+        unaffected_id = next(
+            row["frame_id"] for row in frames if dataset_bucket(row["frame_id"]) != changed[0]
+        )
+        with ThreadPoolExecutor(max_workers=2) as pool:
+
+            def unaffected(ref, selected_id):
+                with mlp_workflow.PinnedOutputDirectory(tmp_path) as reader:
+                    return read_dataset_shards(
+                        ref, reader, mlp_workflow._decode, frame_ids=[selected_id]
+                    )[0]
+
+            intact = pool.submit(unaffected, revised_index, unaffected_id)
+            rolled_back = pool.submit(unaffected, index, frame_id)
+            assert unaffected_id in intact.result()["entries"]
+            assert rolled_back.result()["entries"][frame_id] == baseline["entries"][frame_id]
+        original.write_bytes(payload)
+        recovered, _ = read_dataset_shards(
+            revised_index, directory, mlp_workflow._decode, frame_ids=[frame_id]
+        )
+        assert recovered["entries"][frame_id]["frame"] == candidate
+        print(
+            f"MLP sharded publication {initial_bytes} to {changed_bytes} bytes, "
+            f"initial {initial_write:.4f}s, revision {revision_write:.4f}s, selected read {read_time:.4f}s"
+        )
     train = {**frame(0), "metal_group": "Na", "rotation_group": "rotation"}
     holdout = {**frame(1), "split": "test", "metal_group": "Na"}
     with pytest.raises(MlpError, match="cross_split_metal_leakage"):
@@ -2004,6 +2089,30 @@ def test_dataset_revision_large_single_label_change_and_leakage():
             {},
             (),
         )
+    independent = {**holdout, "metal_group": "reserved"}
+    version = revise_dataset([train, independent], None, {}, ())
+    changed_source = deepcopy(independent)
+    changed_source["source"]["origin_trajectory_ref"] = "renamed-mother"
+    with pytest.raises(MlpError, match="mlp_dataset_frame_identity_changed"):
+        revise_dataset(
+            [changed_source],
+            version,
+            {independent["frame_id"]: version["entries"][independent["frame_id"]]["label_sha256"]},
+            (),
+        )
+    pin = version["entries"][independent["frame_id"]]["label_sha256"]
+    removed = revise_dataset([], version, {independent["frame_id"]: pin}, [independent["frame_id"]])
+    assert removed["withdrawn_frame_count"] == 1
+    with pytest.raises(MlpError, match="cross_split_metal_leakage"):
+        revise_dataset([{**frame(3), "metal_group": "reserved"}], removed, {}, ())
+    same_geometry = {
+        **frame(4),
+        "geometry": deepcopy(train["geometry"]),
+    }
+    same_geometry["geometry"]["species"].reverse()
+    same_geometry["geometry"]["positions_angstrom"].reverse()
+    with pytest.raises(MlpError, match="mlp_dataset_duplicate_periodic_geometry"):
+        revise_dataset([same_geometry], version, {}, ())
 
 
 def test_calibration_group_coverage_detects_directional_noise():

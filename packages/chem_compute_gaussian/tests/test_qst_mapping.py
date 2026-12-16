@@ -27,7 +27,13 @@ def test_qst_geometry_order(kind):
         dict(sections=[]),
         dict(atom_maps=[]),
         dict(multiplicity=1),
+        dict(multiplicity=0),
         dict(route="opt"),
+        dict(route=f"#p HF/STO-3G Opt=({kind},TS)"),
+        dict(route=f"#p HF/STO-3G Opt={kind} Geom=AllCheck"),
+        dict(route=f"#p HF/STO-3G Opt=({kind},Restart)"),
+        dict(route="#p HF/STO-3G Opt=(QST2,QST3)"),
+        dict(route=f"#p HF/STO-3G Opt={kind} Opt=Tight"),
         dict(atom_maps=[[2, 0, 0]] * (n - 1)),
     ]:
         with pytest.raises(ValueError):

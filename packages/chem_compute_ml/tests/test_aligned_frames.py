@@ -240,6 +240,12 @@ def test_all_arms(call):
                 if row["arm"] == "C" and row["status"] == "proposal"]
     assert all(row["endpoint_evidence"]["trajectory_branch_disagreement"] for row in proposed)
     assert all(row["endpoint_evidence"]["retain_as_alternative"] for row in proposed)
+    original["trajectory"].update(endpoint_graph_matches_initial=True, endpoint_has_more_fragments=False)
+    recovered = call(req)["abc"]
+    assert recovered["endpoint_counts"] == {"recombined": 1, "graph_preserved": 1}
+    endpoint = next(row for row in recovered["structures"] if row.get("identity") == "recombined")
+    assert endpoint["endpoint_evidence"]["endpoint_graph_matches_initial"]
+    assert endpoint["endpoint_evidence"]["retain_as_alternative"]
 
 
 def test_scored_scan_handoff_preserves_extrema_and_rejects_geometry_drift(call):
@@ -648,6 +654,7 @@ def test_skill_paired_branch_replay_through_stdio(tmp_path, monkeypatch):
         assert "mlip" in servers["servers"]
         catalog = invoke("chem_compute_list_tools", dict(server="mlip", tool=sample["tool"], detail="full"))
         assert catalog["tools"][0]["inputSchema"]["properties"]["pair_plan"]["type"] == "object"
+        assert "budget_comparisons" in catalog["tools"][0]["inputSchema"]["properties"]["pair_plan"]["properties"]
         pending = [r for r in args["aligned_frames"] if r["candidate_id"] == "1"]
         refs = [row.pop("dft") for row in pending]
         for row in pending:
@@ -661,18 +668,29 @@ def test_skill_paired_branch_replay_through_stdio(tmp_path, monkeypatch):
         )
         assert screen["retained_count"] == 2
         assert screen["false_elimination_bounds"]["upper"] == pytest.approx(1 / 3)
+        assert screen["budget_comparison"]["budgets"][0]["top_k_recall"] is None
         args["pair_plan"]["expected_design_sha256"] = {"CuNO": {"C": screen["design_sha256"]}}
         for row, reference in zip(pending, refs, strict=True):
             row["dft"] = reference
         result = compare()["aligned"]
         assert result["screening"][0]["status"] == "census"
         assert result["screening"][0]["design_pinned"]
+        audit = result["screening"][0]
+        assert len({r["screen_sha256"] for r in result["paired"]["runs"]}) == 1
+        assert result["paired"]["runs"][0]["screen_sha256"] == digest(audit)
+        costs = args["pair_plan"]["budget_comparisons"]["CuNO"]["C"]["candidate_costs"]
+        costs["1"] = 1.5
+        drift = compare()
+        assert any(item.get("detail") == "screening_design_drift" for item in drift["issues"])
+        costs["1"] = 2
+        assert compare()["aligned"]["screening"][0]["design_pinned"]
         assert result["paired"]["runs"][0]["branch_evidence"]["structure_sha256"]
         external = invoke("chem_compute_campaign_evidence_matrix", {"paired": result["paired"]})
         assert external["paired"]["missing"]
         frames = args["aligned_frames"]
         args["aligned_frames"] = [row for row in frames if row["candidate_id"] == "0"]
         args["pair_plan"].pop("expected_design_sha256")
+        args["pair_plan"].pop("budget_comparisons")
         single = compare()["aligned"]["screening"][0]
         assert single["total"] == 1 and single["retained_count"] == 1
         args["aligned_frames"] = frames
@@ -1255,6 +1273,20 @@ def test_endpoint_is_not_force_or_acceptance(call):
     assert result["status"] == "endpoint_only"
     assert not result["dissociated_correct"] and not result["site_correct"]
     assert "groups" not in result
+    row["ml"].update(dft_settings_hash="pbe", dft_single_point_ev=1.0)
+
+    def review():
+        return call(dict(result_rows=[], aligned_frames=[row]))["aligned"]["frames"][0]
+
+    assert review()["dft_relaxation_drop_ev"] == pytest.approx(1.0)
+    row["dft"]["magnetic_state"] = "unknown"
+    observation = review()
+    assert observation["status"] == "geometry_only"
+    assert observation["dft_relaxation_drop_ev"] is observation["site_correct"] is None
+    row["ml"]["active_mask"][row["atom_map"][1]] = row["dft"]["active_mask"][1] = [1, 0, 0]
+    assert review()["reason"] == "endpoint_partial_constraint_basis_mismatch"
+    row.update(mask_basis="direct")
+    assert review()["status"] == "geometry_only"
 
 
 def test_partial_references_and_missing_arm(call):

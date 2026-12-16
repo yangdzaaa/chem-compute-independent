@@ -251,6 +251,7 @@ def _resume_output(
     atomic_only=False,
     verified_segments=None,
     require_current=False,
+    repair_ranges=None,
 ):
     """Serialize transfers to this destination and never resume across source revisions."""
     from chem_compute_ops._file_lock import project_file_lock
@@ -356,18 +357,24 @@ def _resume_output(
             raise ValueError("unsafe_download_checkpoint")
         recovered_prefix = 0
         identity = None
+        repaired_bytes = 0
+        range_unavailable = False
         if (
             verified_segments
             and older
             and not staged.exists()
             and older.stat().st_size >= 4 * 1024 * 1024
         ):
-            recovered_prefix = _verified_prefix(older, verified_segments(), remaining)
-            if recovered_prefix:
-                # Move the private old revision under the same destination lock.
+            advertised = verified_segments()
+            keep_suffix = repair_ranges is not None and advertised is not None
+            if not keep_suffix:
+                recovered_prefix = _verified_prefix(older, advertised, remaining)
+            if keep_suffix or recovered_prefix:
+                # The range path verifies every retained block of the old revision.
                 older.rename(staged)
-                with staged.open("r+b") as stream:
-                    stream.truncate(recovered_prefix)
+                if recovered_prefix:
+                    with staged.open("r+b") as stream:
+                        stream.truncate(recovered_prefix)
                 with suppress(OSError):
                     older.parent.rmdir()
         if seed is not None and not staged.exists():
@@ -388,6 +395,12 @@ def _resume_output(
                 offset, existing, identity = readback(staged, with_identity=True)
             else:
                 offset, existing = 0, None
+        if repair_ranges is not None and staged.exists() and offset and existing != digest:
+            repaired_bytes = repair_ranges(staged)
+            if repaired_bytes is not None:
+                offset, existing, identity = readback(staged, with_identity=True)
+            else:
+                range_unavailable = True
         if max_bytes is not None and offset > max_bytes:
             raise ValueError("download_file_too_large")
 
@@ -433,6 +446,9 @@ def _resume_output(
             staging_path=str(staged),
             can_promote_to_success=False,
         )
+        if repaired_bytes:
+            result["bytes_received"] = (result.get("bytes_received") or 0) + repaired_bytes
+            result["range_read_bytes"] = repaired_bytes
         if recovered_prefix:
             result["verified_prefix_bytes"] = recovered_prefix
         if result.get("status") != "completed":
@@ -507,7 +523,7 @@ def _resume_output(
                 final["snapshot_size"] < snapshot["snapshot_size"]
                 or final["prefix_sha256"] != digest
             ):
-                if actual != digest:
+                if actual != digest and repair_ranges is None:
                     staged.unlink()
                     result["staging_path"] = None
                 return {
@@ -535,6 +551,15 @@ def _resume_output(
                 source_change="unchanged" if current else "appended_during_transfer",
             )
         if actual != digest or (snapshot and size != snapshot["snapshot_size"]):
+            if repair_ranges is not None and not range_unavailable:
+                return {
+                    **result,
+                    "status": "blocked",
+                    "failure_class": "checksum_mismatch",
+                    "blockers": ["download_digest_changed"],
+                    "next_action": "retry_range_repair",
+                    "retryable": True,
+                }
             prefix = 0
             if verified_segments and size >= 4 * 1024 * 1024:
                 prefix = _verified_prefix(staged, verified_segments(), remaining)
@@ -622,6 +647,7 @@ def remote_transfer_get(
     source_snapshot=None,
     atomic_only=False,
     verified_segments=None,
+    repair_ranges=None,
 ) -> JsonDict:
     target = normalize_remote_target(optional_string(arguments.get("target")))
     requested_remote_path = str(arguments["remote_path"])
@@ -821,6 +847,7 @@ def remote_transfer_get(
                 process_executor=process_executor,
                 atomic_only=atomic_only,
                 verified_segments=verified_segments,
+                repair_ranges=repair_ranges,
                 require_current=arguments.get("_require_current_snapshot") is True,
             )
         except TimeoutError:

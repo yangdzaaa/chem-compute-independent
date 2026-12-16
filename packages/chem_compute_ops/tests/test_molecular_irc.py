@@ -20,6 +20,10 @@ def test_irc_initial_displacements_preserve_opposite_mode_direction():
     path["records"]["reverse"]["second_angstrom"] = path["records"]["forward"]["second_angstrom"]
     with pytest.raises(ValueError, match="off_imaginary_mode"):
         check_initial_direction(data, -100, (numbers, coords), [0, 1, 2], path, 0.9)
+    data["vibfreqs"] = [200, -100]
+    data["vibdisps"] = [vector]
+    with pytest.raises(ValueError, match="printed_imaginary_displacement_unavailable"):
+        check_initial_direction(data, -100, (numbers, coords), [0, 1, 2], path, 0.9)
 
 
 def witness(engine, role):
