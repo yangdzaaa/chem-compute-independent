@@ -7,7 +7,11 @@ import re
 from itertools import pairwise
 from pathlib import Path
 
-from chem_compute_vasp.calculation_analysis import incar_values, outcar_harmonic_thermochemistry
+from chem_compute_vasp.calculation_analysis import (
+    compare_outcar_method,
+    incar_values,
+    outcar_harmonic_thermochemistry,
+)
 from chem_compute_vasp.input_validation import check_relax as check_relax
 from chem_compute_vasp.input_validation import check_static as check_static
 from chem_compute_vasp.input_validation import existing_names as existing_names
@@ -1244,45 +1248,8 @@ SPECIAL_METHODS = {
 
 
 def _compare_method_settings(path: Path, incar: dict[str, str], result: JsonDict) -> None:
-    keys = {"ENCUT", "ISPIN", "LSORBIT", "LNONCOLLINEAR", "LDAU", "LDAUTYPE",
-            "LHFCALC", "HFSCREEN", "AEXX", "LSOL", "EFIELD", "EFERMI_REF", "ISIF", "IBRION", "NELECT",
-            "LDIPOL", "IDIPOL", "EB_K", "ISOL", "LAMBDA_D_K", "TAU"}
-    arrays = {"LDAUL", "LDAUU", "LDAUJ", "DIPOL", "SAXIS"}
-    observed = {}
-    with path.open(errors="replace") as handle:
-        for line in handle:
-            if re.match(r"\s*vasp\.\d", line):
-                observed.clear()
-            if "=" in line:
-                if m := re.match(r"\s*(LDAUL|LDAUU|LDAUJ|DIPOL|SAXIS)\s*=\s*([^;!#]+)", line):
-                    observed[m[1]] = m[2].strip()
-                for key, raw in re.findall(r"\b([A-Z][A-Z0-9_]*)\s*=\s*([^\s;]+)", line):
-                    if key in keys:
-                        observed[key] = raw
-    result["details"]["effective_settings"] = observed
-    for key in arrays.intersection(incar, observed):
-        try:
-            left = list(map(float, incar[key].split()))
-            right = list(map(float, observed[key].split()))
-            if len(left) != len(right) or not all(
-                math.isclose(a, b, abs_tol=1e-6) for a, b in zip(left, right, strict=True)
-            ):
-                result["blockers"].append("effective_setting_mismatch:" + key)
-        except ValueError:
-            result["warnings"].append("settings_not_echoed:" + key)
-    for key in keys.intersection(incar, observed):
-        requested, actual = incar[key], observed[key]
-        try:
-            matches = math.isclose(float(requested), float(actual), rel_tol=1e-6, abs_tol=1e-8)
-        except ValueError:
-            flags = {"TRUE": "T", "FALSE": "F"}
-            left, right = requested.strip(".").upper(), actual.strip(".").upper()
-            matches = flags.get(left, left) == flags.get(right, right)
-        if not matches:
-            result["blockers"].append("effective_setting_mismatch:" + key)
-    missing = sorted((keys | arrays).intersection(incar) - set(observed))
-    if missing:
-        result["warnings"].append("settings_not_echoed:" + ",".join(missing))
+    with path.open(errors="replace") as stream:
+        compare_outcar_method(stream, incar, result)
 
 
 def positive_number(value: str) -> bool:

@@ -151,6 +151,10 @@ def test_native_static_artifacts_feed_band_preparation(tmp_path, monkeypatch):
         observation = analyze_dfpt()
         assert observation["mode_count"] == 3 and observation["status"] == "observed"
         assert observation["qualification_ceiling"] == "not_qualified"
+        good_output = (dfpt / "OUTCAR").read_text()
+        (dfpt / "OUTCAR").write_text(good_output.replace("Iteration 1", "IBRION = 5\nIteration 1"))
+        wrong_method = analyze_dfpt()
+        assert "effective_setting_mismatch:IBRION" in wrong_method["blockers"]
 
         aimd = project_root / "03_计算" / "aimd_01"
         xdat = POSCAR.removesuffix("Direct\n0 0 0\n") + "".join(

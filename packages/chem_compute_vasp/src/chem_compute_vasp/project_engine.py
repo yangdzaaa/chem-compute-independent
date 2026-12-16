@@ -231,6 +231,24 @@ def _native_method_observation(workdir: Path, family: str, prepared: dict[str, A
         blockers.append("specialized_electronic_cycles_unverified")
     if not incar:
         blockers.append("specialized_prepared_incar_unavailable")
+    elif contents.get("OUTCAR"):
+        from chem_compute_vasp.calculation_analysis import compare_outcar_method
+
+        tags = {key: " ".join(map(str, value)) if isinstance(value, list) else str(value)
+                for key, value in incar.items()}
+        readback: dict[str, Any] = {"details": {}, "blockers": [], "warnings": []}
+        with TextIOWrapper(BytesIO(contents["OUTCAR"]), errors="replace") as lines:
+            compare_outcar_method(lines, tags, readback)
+        result.update(readback["details"], method_readback_warnings=readback["warnings"])
+        blockers.extend(readback["blockers"])
+        if charge := prepared.get("defect_charge_evidence"):
+            nelect = result["effective_settings"].get("NELECT")
+            if nelect is None or not math.isclose(float(nelect), charge["expected_nelect"], abs_tol=1e-6):
+                blockers.append("defect_executed_nelect_unverified")
+        if family == "constant_potential":
+            result["constant_potential_verified"] = False
+            if "EFERMI_REF" not in result["effective_settings"]:
+                blockers.append("constant_potential_reference_readback_missing")
     if family in _RELAXATION_FAMILIES:
         if not contents.get("CONTCAR"):
             blockers.append("collected_final_geometry_unavailable")
@@ -270,7 +288,7 @@ def _native_method_observation(workdir: Path, family: str, prepared: dict[str, A
 class VaspProjectEngine(NativeProjectEngine):
     engine_id = "vasp"
     adapter_version = "chem.compute.vasp.native-project.v1"
-    analysis_version = "vasp.output.real_directory.v2.native-method.v1"
+    analysis_version = "vasp.output.real_directory.v2.native-method.v2"
     analysis_reads_bytes = True
     analysis_input_files = ("POSCAR",)
     capabilities: ClassVar[dict[str, Any]] = {
