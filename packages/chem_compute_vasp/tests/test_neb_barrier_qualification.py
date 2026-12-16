@@ -402,12 +402,25 @@ def test_neb_thermal_endpoint_closure_stdio(tmp_path, monkeypatch):
 
     binding = {"tolerance_ev": 1e-5}
     correction = {"expected_mode_count": 2, "temperature_k": 300, "endpoint_comparison": binding}
-    req = _request()
+    from chem_compute_vasp.neb_observation import parse_neb_structure_fingerprint
+
+    obs = _observation()
+    images = []
+    structures = []
+    for image, x in zip(obs.images, (9.8,0,.2), strict=True):
+        geom = tmp_path / (image.image_id + ".vasp")
+        geom.write_text(f"H\n1\n10 0 0\n0 10 0\n0 0 10\nH\n2\nCartesian\n{x} 0 0\n5 5 5\n")
+        structures.append(str(geom))
+        fingerprint = parse_neb_structure_fingerprint(geom.read_text(), source_file=image.structure.source_file)
+        images.append(image.model_copy(update={"structure": fingerprint}))
+    req = _request(observation=obs.model_copy(update={"images": tuple(images)}))
+    correction["direction"] = dict(image_structures=structures, min_overlap=.9, displacement_angstrom=.05)
     for state, image in zip(("initial", "transition", "final"), req.observation.images, strict=True):
         path = tmp_path / state
         label = "f/i" if state == "transition" else "f"
         path.write_text("Iteration 1( 1)\naborting loop because EDIFF is reached\n"
-                        f"1 {label} = 2 THz 66.7 cm-1 8.3 meV\n2 f = 3 THz 100 cm-1 12.4 meV\n"
+                        f"1 {label} = 2 THz 66.7 cm-1 8.3 meV\n X Y Z dx dy dz\n"
+                        "0 0 0 -1 0 0\n5 5 5 0 0 0\n2 f = 3 THz 100 cm-1 12.4 meV\n"
                         "General timing and accounting informations\n")
         correction[state + "_outcar"] = str(path)
         if state != "transition":
@@ -428,6 +441,12 @@ def test_neb_thermal_endpoint_closure_stdio(tmp_path, monkeypatch):
         assert report["endpoint_comparison"]["closure_error_ev"] == pytest.approx(0)
         assert report["endpoint_comparison"]["reaction_free_energy_ev"] == pytest.approx(.2)
         rates = report["endpoint_comparison"]["tst"]
+        assert rates["mode_direction_verified"]
+        assert rates["direction"]["forward_displacement_angstrom"][0] == pytest.approx([.05,0,0])
+        assert report["harmonic_barriers"]["forward"]["closure_error_ev"] == pytest.approx(0)
+        correction["direction"]["image_structures"] = structures[::-1]
+        assert run()["endpoint_comparison"]["status"] == "blocked"
+        correction["direction"]["image_structures"] = structures
         assert rates["forward_s_inv"] / rates["reverse_s_inv"] == pytest.approx(
             __import__("math").exp(-.2 / (8.617333262145e-5 * 300)))
         from chem_compute_core.scientific_plot import ScientificPlot

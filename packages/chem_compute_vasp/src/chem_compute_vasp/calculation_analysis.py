@@ -98,6 +98,13 @@ def outcar_harmonic_thermochemistry(
         raise ValueError("frequency_mode_count_mismatch")
     if any(not math.isfinite(mode["energy_ev"]) or mode["energy_ev"] <= 0 for mode in modes):
         raise ValueError("nonpositive_or_nonfinite_frequency_energy")
+    from scipy.constants import c, electron_volt, h
+
+    # Compare the two printed columns, allowing rounded one-decimal meV output.
+    for mode in modes:
+        converted = abs(mode["cm1"]) * 100 * c * h / electron_volt
+        if not math.isclose(converted, mode["energy_ev"], abs_tol=0.00005, rel_tol=1e-5):
+            raise ValueError("frequency_wavenumber_and_mev_disagree")
     imaginary = [mode for mode in modes if mode["imaginary"]]
     if len(imaginary) != int(transition_state):
         raise ValueError("unexpected_imaginary_mode_count")
@@ -105,6 +112,8 @@ def outcar_harmonic_thermochemistry(
     if not energies:
         raise ValueError("positive_frequency_modes_required")
     thermal = harmonic_frequency_correction(energies, temperature)
+    if not all(map(math.isfinite, thermal.values())):
+        raise ValueError("nonfinite_harmonic_terms")
     return {
         "status": "computed",
         "model": "ASE.HarmonicThermo.fixed_geometry.v1",

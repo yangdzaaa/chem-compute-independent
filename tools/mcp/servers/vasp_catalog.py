@@ -338,6 +338,8 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                         },
                         "required": ["min_overlap", "force_limit_ev_ang"],
                     },
+                    "reuse_observations": {"type":"boolean","description":"Reuse convergence points and successful flat local family directories under CHEM_COMPUTE_EVIDENCE_ROOT. Rehash files on replay. Nested and large electronic artifacts bypass family caching."},
+                    "workers": {"type":"integer","minimum":1,"maximum":4,"description":"Bound local series or convergence point parallelism. Defaults to serial."},
                     "compare_static": {
                         "type": "boolean",
                         "description": "Review static series at identical geometry and settings except MAGMOM seeds. Require matching electron counts and method echoes.",
@@ -373,6 +375,18 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                         "description": "Static defect and pristine subdirectory, same cell and settings. E_F relative to VBM. Corrections in eV.",
                         "properties": {
                             "pristine_directory": {"type": "string", "minLength": 1},
+                            "thermal": {
+                                "type": "object", "additionalProperties": False,
+                                "description": "Use matching defect and pristine vib/ files. Supply per-atom chemical potential adjustments at this temperature for all exchanged species.",
+                                "properties": {
+                                    "temperature_k": {"type":"number","exclusiveMinimum":0},
+                                    "defect_modes": {"type":"integer","minimum":1},
+                                    "pristine_modes": {"type":"integer","minimum":1},
+                                    "reference_ref": {"type":"string","minLength":1},
+                                    "reservoir_adjustments_ev": {"type":"object","additionalProperties":{"type":"number"}},
+                                },
+                                "required":["temperature_k","defect_modes","pristine_modes","reference_ref","reservoir_adjustments_ev"],
+                            },
                             "chemical_potentials_ev": {"type": "object", "additionalProperties": {"type": "number"}},
                             "chemical_potential_set_ref": {"type": "string", "minLength": 1},
                             "reference_state_refs": {"type": "array", "items": {"type": "string"}},
@@ -591,6 +605,16 @@ def neb_tools(_handlers) -> list[ToolSpec]:
                             "expected_mode_count": {"type": "integer", "minimum": 2},
                             "initial_outcar": {"type": "string"},
                             "transition_outcar": {"type": "string"},
+                            "direction": {
+                                "type": "object", "additionalProperties": False,
+                                "properties": {
+                                    "image_structures": {"type":"array","items":{"type":"string"},"minItems":3},
+                                    "min_overlap": {"type":"number","exclusiveMinimum":0,"maximum":1},
+                                    "displacement_angstrom": {"type":"number","exclusiveMinimum":0},
+                                },
+                                "required": ["image_structures","min_overlap","displacement_angstrom"],
+                                "description": "Ordered observed geometry files. Orient the Cartesian imaginary mode toward the final image.",
+                            },
                             "final_outcar": {"type": "string"},
                             "endpoint_comparison": {
                                 "type": "object",
@@ -1014,6 +1038,9 @@ def output_tools(_handlers) -> list[ToolSpec]:
                     "temperature_k": {"type": "number", "exclusiveMinimum": 0},
                     "expected_mode_count": {"type": "integer", "minimum": 1},
                     "transition_state": {"type": "boolean"},
+                    "phase_boundaries_k": {"type":"array", "items":{"type":"number","minimum":0}},
+                    "soft_mode_threshold_thz": {"type":"number","minimum":0},
+                    "max_interpolation_error_ev": {"type":"number","minimum":0},
                     "interpolate_k": {
                         "type": "array", "minItems": 1, "maxItems": 128, "uniqueItems": True,
                         "items": {"type": "number", "minimum": 0},

@@ -192,6 +192,18 @@ def test_mesh_thermal_stdio(tmp_path, route):
     mid, outside = thermal["interpolation"]
     assert mid["helmholtz_ev"] == pytest.approx((zero["helmholtz_ev"]+hot["helmholtz_ev"])/2)
     assert outside["status"] == "outside_range"
+    limited = route("vasp_parse_phonon", tmp_path, mesh_temperatures_k=[0,300,600],
+                    interpolate_k=[150,450], phase_boundaries_k=[200], max_interpolation_error_ev=1e-10)
+    trapped, inaccurate = limited["mesh_review"]["interpolation"]
+    assert trapped["status"] == "crosses_phase_boundary"
+    assert "helmholtz_ev" not in trapped
+    assert inaccurate["status"] == "interpolation_error_exceeded"
+    assert limited["status"] == "partial"
+    path.write_text("frequency_unit: meV\n"+sample)
+    assert run()["blockers"] == ["mesh_requires_thz"]
+    path.write_text(sample.replace("frequency: 3", "frequency: 0.01"))
+    soft = route("vasp_parse_phonon", tmp_path, mesh_temperatures_k=[300], soft_mode_threshold_thz=.02)
+    assert soft["mesh_review"]["blockers"] == ["soft_modes_require_anharmonic_review"]
     path.write_text(sample.replace("frequency: 3", "frequency: -3"))
     assert run()["blockers"] == ["imaginary_modes_on_mesh"]
     path.write_text(path.read_text().replace("frequency: -3", "frequency: -3, eigenvector: [[[0,1],[0,0],[0,0]]]"))
@@ -239,6 +251,20 @@ def test_formation_pair_stdio(tmp_path, route):
     report = run()
     assert not report["blockers"]
     assert report["details"]["formation"]["formation_energy_ev"] == pytest.approx(1.8)
+    for state in (tmp_path,path):
+        vib = state / "vib"
+        vib.mkdir()
+        for name in ("POSCAR","POTCAR","KPOINTS"):
+            (vib / name).write_bytes((state / name).read_bytes())
+        (vib / "INCAR").write_text((state / "INCAR").read_text()+"\nIBRION=5\n")
+        (vib / "OUTCAR").write_text("Iteration 1( 1)\naborting loop because EDIFF is reached\n"
+            "1 f = 3 THz 100 cm-1 12.4 meV\nGeneral timing and accounting informations\n")
+    refs["thermal"] = dict(temperature_k=300, defect_modes=1, pristine_modes=1,
+                           reservoir_adjustments_ev={"H": .03}, reference_ref="gas:300")
+    assert run()["details"]["formation"]["free_energy_ev"] == pytest.approx(1.83)
+    refs["thermal"]["pristine_modes"] = 2
+    assert "frequency_mode_count_mismatch" in run()["blockers"]
+    del refs["thermal"]
     refs["charge_state"] = 0
     assert "charge_state_nelect_mismatch" in run()["blockers"]
     refs["charge_state"] = 1
@@ -404,6 +430,43 @@ def test_water_final_stdio(tmp_path, route):
     result = run()
     assert not result["blockers"]
     assert result["details"]["final_water_oxygen_indices_1based"] == [1]
+
+
+def test_family_replay(tmp_path):
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+
+    test_batch_method_readback_isolates_mismatch(tmp_path)
+    def run(**extra):
+        p = start_mcp_server("vasp", env_overrides={"CHEM_COMPUTE_EVIDENCE_ROOT":str(tmp_path/"cache")})
+        try:
+            initialize_mcp(p)
+            return call_mcp_tool(p,"vasp_task_family_check", dict(
+                workdir=str(tmp_path), task_family="hse", series_directories=["2","1","3"], **extra))
+        finally:
+            p.kill()
+            p.wait()
+    baseline = run()
+    for hits in ([],["1"]):
+        data = run(workers=2, reuse_observations=True)
+        assert data.pop("reused_labels") == hits
+        assert data == baseline
+    path = tmp_path / "1/OUTCAR"
+    path.write_text(path.read_text().replace("HFSCREEN = 0.2","HFSCREEN = 0.4"))
+    result = run(reuse_observations=True)
+    assert not result["reused_labels"]
+    assert result["retry"] == ["2","1","3"]
+
+
+def test_vibration_unit_consistency_stdio(tmp_path, route):
+    path = tmp_path / "OUTCAR"
+    def check_mode(mev):
+        path.write_text("Iteration 1( 1)\naborting loop because EDIFF is reached\n"
+                        f"1 f = 3 THz 100 cm-1 {mev} meV\nGeneral timing and accounting informations\n")
+        return route("vasp_parse_phonon", tmp_path, temperature_k=300, expected_mode_count=1)["harmonic_thermochemistry"]
+    result = check_mode(12.4)
+    assert result["zero_point_energy_ev"] == pytest.approx(.0062)
+    assert check_mode(.0124)["status"] == "unavailable"
+    assert check_mode("1E-12")["status"] == "unavailable"
 
 
 def test_output_recovery_stdio(tmp_path, route):

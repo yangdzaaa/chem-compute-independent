@@ -184,7 +184,7 @@ def _charge_envelope(rows, scan, refs):
         q = report["reference_inputs"]["charge_state"]
         if any(line["q"] == q for line in lines):
             raise ValueError("duplicate_charge_state")
-        intercept = report["formation_energy_ev"] - q * refs["fermi_level_ev"]
+        intercept = report.get("free_energy_ev", report["formation_energy_ev"]) - q * refs["fermi_level_ev"]
         shifts = [[-n*(x-mu[s]) for x in bounds[s]] for s,n in report["atom_count_deltas"].items()]
         lines.append(dict(q=q, label=row["label"], at_vbm_ev=intercept, at_cbm_ev=intercept+gap*q,
                           chemical_range_at_vbm_ev=[intercept+sum(map(fn,shifts)) for fn in (min,max)]))
@@ -231,6 +231,7 @@ def _charge_envelope(rows, scan, refs):
             line["chemical_range_at_vbm_ev"] = [line["at_vbm_ev"]+shift for shift in shifts]
     return dict(lines=lines, transitions=transitions, band_gap_ev=gap, band_edge_ref=scan["band_edge_ref"],
                 stable_intervals=stable, phase_constraints=phases,
+                thermal_reference=refs.get("thermal"),
                 bounds_scope="declared_phase_region" if phases else "independent_intervals_no_phase_diagram",
                 correction_verified=False)
 
@@ -275,6 +276,59 @@ def _static_comparison(rows):
                 relative_mev_per_cell={k: (e-minimum)*1000 for k,e in energies.items()})
 
 
+def _family_cache(request):
+    import hashlib
+    import os
+    from importlib.metadata import version
+
+    from chem_compute_vasp import daily_science, text_output
+
+    if not request.get("reuse_observations") or not os.getenv("CHEM_COMPUTE_EVIDENCE_ROOT"):
+        return None
+    if request.get("mode", "acceptance") != "acceptance" or request["task_family"] not in {
+        "hse", "dft_u", "explicit_water", "implicit_solvent", "electric_field", "soc_magnetism", "aimd",
+        "frequency", "ts_frequency", "phonon", "elastic_eos",
+    }:
+        return None
+    folder = Path(os.environ["CHEM_COMPUTE_EVIDENCE_ROOT"]).resolve() / "vasp-family-v1"
+    try:
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if folder.is_symlink():
+            return None
+        digest = hashlib.sha256()
+        for source in (Path(__file__), Path(daily_science.__file__), Path(text_output.__file__),
+                       *(Path(__file__).with_name(name) for name in (
+                           "vasp_output_routes.py", "vasp_convergence.py", "vasp_input_checks.py",
+                           "vasp_incar_profiles.py", "vasp_input_contracts.py"))):
+            digest.update(source.read_bytes())
+        for package in ("numpy", "scipy", "ase", "pymatgen"):
+            digest.update(version(package).encode())
+        return folder, digest.hexdigest()
+    except (OSError, ImportError):
+        return None
+
+
+def _family_replay(request, directory, cache):
+    import hashlib
+    import os
+
+    from chem_compute_vasp.modeling.specialized import replay_observation
+
+    stamps, hashes = {}, {}
+    files = list(directory.iterdir())
+    for file in files:
+        if file.is_symlink() or not file.is_file() or file.name in {"WAVECAR", "CHGCAR", "PROCAR"}:
+            return vasp_task_family_check(request), False
+        with file.open("rb") as stream:
+            stat = os.fstat(stream.fileno())
+            stamps[file.name] = stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+            hashes[file.name] = hashlib.file_digest(stream,"sha256").hexdigest()
+    result = replay_observation(directory, [request, hashes], cache, stamps, lambda: vasp_task_family_check(request))
+    if set(directory.iterdir()) != set(files):
+        raise ValueError("family_inputs_changed_during_review")
+    return result
+
+
 def vasp_task_family_check(arguments: JsonDict) -> JsonDict:
     from servers.vasp_campaign_paths import snapshot_remote_single_vasp_workdir
     from servers.vasp_values import is_remote_backend
@@ -290,7 +344,14 @@ def vasp_task_family_check(arguments: JsonDict) -> JsonDict:
                      or set(scan["states"]) != set(shared["series_directories"])):
             raise ValueError("charge_scan_requires_matching_defect_formation_series")
         rows, ready, retry = [], [], []
-        for label in shared.pop("series_directories"):
+        from concurrent.futures import ThreadPoolExecutor
+
+        workers = shared.pop("workers", 1)
+        labels = shared.pop("series_directories")
+        cache = _family_cache(shared)
+
+        def evaluate(label):
+            hit = False
             try:
                 directory = (base / label).resolve()
                 if not directory.is_relative_to(base) or directory == base or not directory.is_dir():
@@ -301,13 +362,27 @@ def vasp_task_family_check(arguments: JsonDict) -> JsonDict:
                     for key in ("correction_terms_ev", "correction_evidence_refs"):
                         formation.pop(key, None)
                     request["formation"] = dict(formation, **scan["states"][label])
-                row = vasp_task_family_check(request)
+                if cache:
+                    row, hit = _family_replay(request, directory, cache)
+                else:
+                    row = vasp_task_family_check(request)
             except (OSError, KeyError, ValueError, TypeError, IndexError) as exc:
                 row = {"status": "needs_attention", "blockers": [str(exc)]}
-            rows.append({"label": label, **row})
+            return {"label": label, **row}, hit
+
+        if workers > 1:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                evaluated = list(pool.map(evaluate, labels))
+        else:
+            evaluated = list(map(evaluate, labels))
+        rows = [row for row,_ in evaluated]
+        for row in rows:
+            label = row["label"]
             (ready if row["status"] == "ok" else retry).append(label)
         batch = {"status": "needs_attention" if retry else "ok", "rows": rows, "ready": ready,
                  "retry": retry, "can_promote_to_success": False}
+        if shared.get("reuse_observations"):
+            batch["reused_labels"] = [row["label"] for row,hit in evaluated if hit]
         if scan and not retry and shared.get("mode", "acceptance") == "acceptance":
             try:
                 batch["charge_envelope"] = _charge_envelope(rows, scan, shared["formation"])
@@ -328,6 +403,7 @@ def vasp_task_family_check(arguments: JsonDict) -> JsonDict:
             Path(arguments["workdir"]).resolve(), arguments["modeling_request"],
             arguments["analysis_parameters"], arguments.get("mode") in {"preflight", "prepare"},
             arguments.get("axis_checks", {}), arguments.get("free_energy"),
+            workers=arguments.get("workers", 1), reuse=arguments.get("reuse_observations", False),
         )
 
     if is_remote_backend(arguments.get("backend")):
@@ -891,6 +967,7 @@ def _formation_pair(root: Path, params: JsonDict) -> JsonDict:
     )
 
     args = dict(params)
+    thermal = args.pop("thermal", None)
     pristine = (root / args.pop("pristine_directory")).resolve()
     if not pristine.is_relative_to(root) or pristine == root:
         raise ValueError("distinct_pristine_child_required")
@@ -946,6 +1023,30 @@ def _formation_pair(root: Path, params: JsonDict) -> JsonDict:
         pristine_total_energy_ev=sources["pristine"]["toten_ev"], **args,
     )
     report = calculate_defect_formation_energy(request).model_dump(mode="json")
+    if thermal:
+        shifts = thermal["reservoir_adjustments_ev"]
+        if (set(shifts) != set(deltas) or not thermal["reference_ref"].strip()
+                or not all(map(math.isfinite, shifts.values()))):
+            raise ValueError("incomplete_thermal_reservoir_reference")
+        states = {}
+        for role, path in (("defect",root), ("pristine",pristine)):
+            vib = path / "vib"
+            for name in ("POSCAR","KPOINTS","POTCAR"):
+                if (path / name).read_bytes() != (vib / name).read_bytes():
+                    raise ValueError(role + "_frequency_reference_mismatch:" + name)
+            vib_tags = parse_incar(vib / "INCAR")
+            if vib_tags.get("IBRION") not in {"5","6","7","8"}:
+                raise ValueError(role + "_frequency_method_missing")
+            static_tags = parse_incar(path / "INCAR")
+            for tag in (set(static_tags) | set(vib_tags)) - {"SYSTEM","NSW","IBRION","POTIM","NFREE","EDIFF","NWRITE"}:
+                if static_tags.get(tag) != vib_tags.get(tag):
+                    raise ValueError(role + "_frequency_method_mismatch:" + tag)
+            states[role] = outcar_harmonic_thermochemistry(
+                vib / "OUTCAR", temperature=thermal["temperature_k"], expected_mode_count=thermal[role+"_modes"])
+        delta = states["defect"]["frequency_correction_ev"] - states["pristine"]["frequency_correction_ev"]
+        reservoir = -sum(n*shifts[k] for k,n in deltas.items())
+        report.update(thermal_states=states, thermal_reference=thermal, vibrational_difference_ev=delta,
+                      reservoir_shift_ev=reservoir, free_energy_ev=report["formation_energy_ev"]+delta+reservoir)
     digest = hashlib.sha256(potcar + settings[1] + repr(sorted(settings[0].items())).encode())
     return dict(report, sources=sources, atom_count_deltas=deltas, reference_inputs=args,
                 method_sha256=digest.hexdigest(),
