@@ -338,4 +338,5 @@ async def _handle_sdk_call_tool(
 
 
 async def run_sdk_mcp_server(server: str) -> None:
-    await serve_sdk_mcp(server, build_tools(server), _handle_sdk_call_tool, runtime_server_version())
+    tools = dispatch_tools(server, build_tools)
+    await serve_sdk_mcp(server, tools, _handle_sdk_call_tool, runtime_server_version())
