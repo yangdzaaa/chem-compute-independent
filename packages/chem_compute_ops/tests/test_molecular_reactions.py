@@ -68,6 +68,98 @@ def batch(root, engine):
     )
 
 
+def separate_product_frequency(root, engine, args):
+    p = args["parameters"]
+    source = root / "product.out"
+    original = source.read_text()
+    optimization = root / "product-opt.out"
+    if engine == "gaussian":
+        marker = "Optimization completed.\nStationary point found.\n"
+        term = "SCF Done: E(UHF) = -112.5\nNormal termination of Gaussian\n"
+        optimization.write_text(
+            original.split(" Frequencies")[0].replace("HF/def2-SVP", "HF/def2-SVP Opt") + term
+        )
+        source.write_text(original.replace(marker, "").replace("HF/def2-SVP", "HF/def2-SVP Freq"))
+    else:
+        term = "FINAL SINGLE POINT ENERGY -112.5\n****ORCA TERMINATED NORMALLY****\n"
+        optimization.write_text(
+            original.split("VIBRATIONAL FREQUENCIES")[0].replace("HF def2-SVP", "HF def2-SVP Opt")
+            + term
+        )
+        source.write_text(
+            original.replace("THE OPTIMIZATION HAS CONVERGED\n", "").replace(
+                "HF def2-SVP", "HF def2-SVP Freq"
+            )
+        )
+    reference = dict(path=optimization.name, max_rmsd_angstrom=0.001)
+    p["species"]["product"]["conformers"][0]["optimization"] = reference
+    p["species"]["ts"]["conformers"][0]["irc"]["sources"]["product"]["optimization"] = reference
+    return optimization
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_independent_optimized_geometry_and_frequency_assemble_one_qualified_term(
+    application, engine
+):
+    app, _, root, evidence = application
+    reader = importlib.import_module("chem_compute_" + engine + ".scientific_reader")
+    service = ProjectAnalysisService(
+        ProjectFileStore(root, evidence, durable_store=app.durable_store),
+        readers={engine: (reader.VERSION, reader.read_scientific)},
+    )
+    args = batch(root, engine)
+    standard = service.execute(args)["result"]
+    reference = separate_product_frequency(root, engine, args)
+    result = service.execute(args)["result"]
+    assert result["status"] == "complete", result["conformers"]
+    assert result["reactions"] == standard["reactions"]
+    product = next(item for item in result["conformers"] if item["species"] == "product")
+    assert product["optimization"]["max_rmsd_angstrom"] == pytest.approx(0)
+    original = reference.read_text()
+    for bad in (
+        original.replace("1.85", "2.2"),
+        original.replace("def2-SVP", "STO-3G"),
+        original.replace("Normal termination", "Error termination").replace(
+            "ORCA TERMINATED NORMALLY", "ORCA TERMINATED ABNORMALLY"
+        ),
+    ):
+        reference.write_text(bad)
+        assert service.execute(args)["result"]["status"] == "blocked"
+    reference.write_text(original)
+    assert service.execute(args)["result"]["reactions"] == standard["reactions"]
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_concentration_reference_requires_the_printed_equivalent_pressure(application, engine):
+    from scipy.constants import R, atm
+
+    app, _, root, evidence = application
+    reader = importlib.import_module("chem_compute_" + engine + ".scientific_reader")
+    service = ProjectAnalysisService(
+        ProjectFileStore(root, evidence, durable_store=app.durable_store),
+        readers={engine: (reader.VERSION, reader.read_scientific)},
+    )
+    args = batch(root, engine)
+    p = args["parameters"]
+    p["reference"] = "1M"
+    rejected = service.execute(args)["result"]
+    assert {row["reason"] for row in rejected["conformers"]} == {
+        "temperature_or_reference_pressure_mismatch"
+    }
+    pressure = R * p["temperature_k"] * 1000 / atm
+    for path in root.glob("*.out"):
+        text = path.read_text()
+        path.write_text(
+            text.replace("Pressure ... 1.00", f"Pressure ... {pressure:.2f}").replace(
+                "Pressure 1.00", f"Pressure {pressure:.2f}"
+            )
+        )
+    result = service.execute(args)["result"]
+    assert result["status"] == "complete", result["conformers"]
+    assert all(row["standard_shift_hartree"] == 0 for row in result["conformers"])
+    assert all(row["observed_pressure_atm"] == round(pressure, 2) for row in result["conformers"])
+
+
 @pytest.mark.parametrize("engine", ["gaussian", "orca"])
 def test_composite_barrier(application, engine):
     app, _, root, evidence = application
@@ -108,6 +200,19 @@ def test_composite_barrier(application, engine):
     assert result["conformers"][-1]["electronic_shift_hartree"] == pytest.approx(-0.3)
     ts = root / "sp-ts.out"
     original = ts.read_text()
+    ts_member = p["species"]["ts"]["conformers"][0]
+    before, after = (
+        (" C 0 0 0\n O 2.8 0 0\n", " O 2.8 0 0\n C 0 0 0\n")
+        if engine == "orca"
+        else (" 1 6 0 0 0 0\n 2 8 0 2.8 0 0\n", " 1 8 0 2.8 0 0\n 2 6 0 0 0 0\n")
+    )
+    ts.write_text(original.replace(before, after))
+    assert service.execute(args)["result"]["reactions"][0]["status"] == "blocked"
+    ts_member["single_point"]["atom_map"] = [1, 0, 2]
+    mapped = service.execute(args)["result"]
+    assert mapped["reactions"] == result["reactions"]
+    assert mapped["conformers"][-1]["single_point"]["atom_map"] == [1, 0, 2]
+    ts_member["single_point"].pop("atom_map")
     for bad in [
         original.replace("MP2", "HF"),
         original.replace("1.4", "1.8"),
@@ -129,6 +234,22 @@ def test_molecular_batch(application, engine):
     result = service.execute(args)["result"]
     assert result["status"] == "complete", result["conformers"]
     assert result["parse_count"] == 6
+    compound = args["parameters"]["species"]["product"]["conformers"][0]
+    product = root / compound["path"]
+    original_product = product.read_text()
+    compound["candidate_id"] = "c" * 64
+    missing = service.execute(args)["result"]
+    assert missing["status"] == "blocked"
+    assert "candidate_title_missing_or_mismatched" in {
+        row.get("reason") for row in missing["conformers"]
+    }
+    marker = (" | 8> # " if engine == "orca" else " ") + compound["candidate_id"] + "\n"
+    product.write_text(marker + original_product)
+    tagged = service.execute(args)["result"]
+    assert tagged["status"] == "complete", tagged["conformers"]
+    assert tagged["reactions"] == result["reactions"]
+    compound.pop("candidate_id")
+    product.write_text(original_product)
     scan = root / "torsion.csv"
     scan.write_text("degree,kj_mol\n0,0\n90,2\n180,4\n270,2\n360,0\n")
     params = args["parameters"]
