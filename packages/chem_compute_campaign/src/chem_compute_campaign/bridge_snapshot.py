@@ -33,22 +33,24 @@ class Snapshot:
         if not all(isinstance(v, str) and v.strip() for v in refs):
             raise ValueError("project_source_and_batch_required")
         project = Path(os.environ.get("CHEM_COMPUTE_PROJECT_ROOT") or Path.cwd()).resolve()
-        self.scope = ["bridge.v12", uid, str(project), *refs, task.get("system_ref")]
+        self.scope = ["bridge.v13", uid, str(project), *refs, task.get("system_ref")]
         self.scope_digest = _digest(_encode(self.scope))
-        self.manifest = None
         self.previous = None
         self._verified_shards = set()
         self.bytes_read = self.bytes_written = 0
         token = task.get("since_token")
-        if token and re.fullmatch("[0-9a-f]{64}", token):
-            raw = self._read(token)
-            if raw is not None and _digest(raw) == token:
-                data = json.loads(raw)
-                if data.get("scope") == self.scope:
-                    self.manifest = data
-                    if "snapshot_page" not in task:
-                        self.previous = self._load_records(data["rows"])
+        self.manifest = self._read_manifest(token)
+        if self.manifest is not None and "snapshot_page" not in task:
+            self.previous = self._load_records(self.manifest["rows"])
         self.records = {}
+
+    def _read_manifest(self, token):
+        raw = self._read(token)
+        if raw is not None and _digest(raw) == token:
+            manifest = json.loads(raw)
+            if manifest.get("scope") == self.scope:
+                return manifest
+        return None
 
     @staticmethod
     def _check_directory(path, uid):
@@ -87,12 +89,13 @@ class Snapshot:
         self.bytes_read += len(raw)
         return raw
 
-    def _load_records(self, keys):
-        if self.manifest is None:
+    def _load_records(self, keys, manifest=None):
+        manifest = self.manifest if manifest is None else manifest
+        if manifest is None:
             return None
         records = {}
         for shard in sorted({self._shard_id(key) for key in keys}):
-            digest = self.manifest["shards"].get(shard)
+            digest = manifest["shards"].get(shard)
             raw = self._read(digest, directory=self.shards)
             if raw is None or _digest(raw) != digest:
                 return None
@@ -101,7 +104,7 @@ class Snapshot:
                 return None
             self._verified_shards.add(digest)
             records.update(
-                (key, dict(record, summary=self.manifest["rows"][key]))
+                (key, dict(record, summary=manifest["rows"][key]))
                 for key, record in chunk["records"].items()
             )
         if not set(keys) <= records.keys():
@@ -114,7 +117,7 @@ class Snapshot:
         if self.manifest is None:
             raise ValueError("snapshot_page_requires_available_baseline")
         rows = self.manifest["rows"]
-        if not isinstance(page, dict) or page.keys() - {"limit", "after"}:
+        if not isinstance(page, dict) or page.keys() - {"limit", "after", "compare_to_token"}:
             raise ValueError("invalid_snapshot_page")
         limit, after = page.get("limit", 100), page.get("after")
         if type(limit) is not int or not 1 <= limit <= 500:
@@ -129,7 +132,18 @@ class Snapshot:
             or not set(detail_ids) <= rows.keys()
         ):
             raise ValueError("snapshot_page_requires_known_bounded_detail_ids")
-        keys = sorted(rows)
+        delta = {}
+        if "compare_to_token" in page:
+            keys, removed = self._changed_keys(page["compare_to_token"])
+            delta = dict(
+                compare_to_token=page["compare_to_token"],
+                removed_ids=removed,
+                matching_row_count=len(keys),
+            )
+            if after is not None and after not in keys:
+                raise ValueError("snapshot_page_cursor_must_match_change_set")
+        else:
+            keys = sorted(rows)
         start = bisect_right(keys, after) if after is not None else 0
         selected = keys[start : start + limit]
         records = self._load_records(detail_ids)
@@ -139,7 +153,8 @@ class Snapshot:
             status="ok",
             view="recorded_snapshot",
             snapshot_token=token,
-            total=len(keys),
+            total=len(rows),
+            **delta,
             rows=[rows[key] for key in selected],
             next_after=selected[-1] if start + limit < len(keys) else None,
             details={key: records[key]["result"] for key in detail_ids},
@@ -147,6 +162,29 @@ class Snapshot:
             solver_invocations=0,
             can_promote_to_success=False,
         )
+
+    def _changed_keys(self, token):
+        baseline = self._read_manifest(token)
+        if baseline is None:
+            raise ValueError("snapshot_change_page_requires_available_comparison")
+        current = self.manifest
+        rows, prior = current["rows"], baseline["rows"]
+        shards = {
+            key
+            for key, digest in current["shards"].items()
+            if baseline["shards"].get(key) != digest
+        }
+        candidates = [key for key in rows.keys() & prior.keys() if self._shard_id(key) in shards]
+        before = self._load_records(candidates, baseline)
+        after = self._load_records(candidates, current)
+        if before is None or after is None:
+            raise ValueError("snapshot_change_page_record_shards_unavailable")
+        changes = (rows.keys() - prior.keys()) | {
+            key
+            for key in rows.keys() & prior.keys()
+            if rows[key] != prior[key] or (key in before and before[key] != after[key])
+        }
+        return sorted(changes), sorted(prior.keys() - rows.keys())
 
     def items(self, task):
         if "items" in task:
@@ -244,15 +282,37 @@ class Snapshot:
             )
         groups = {}
         summaries = {}
+        dirty = set()
+        previous = self.previous or {}
         for key in sorted(self.records):
             record = self.records[key]
-            groups.setdefault(self._shard_id(key), {})[key] = {
-                field: value for field, value in record.items() if field != "summary"
-            }
+            shard = self._shard_id(key)
+            groups.setdefault(shard, {})[key] = record
+            old = previous.get(key)
+            if old is None or (
+                record["item"] is not old["item"]
+                or record["result"] is not old["result"]
+                or record["parents"] != old["parents"]
+                or record.get("saved_checkpoint") != old.get("saved_checkpoint")
+            ):
+                dirty.add(shard)
             summaries[key] = record["summary"]
+        dirty.update(self._shard_id(key) for key in previous.keys() - self.records.keys())
         shards = {}
         for shard, records in sorted(groups.items()):
-            raw = _encode(dict(scope=self.scope_digest, id=shard, records=records))
+            if shard not in dirty:
+                shards[shard] = self.manifest["shards"][shard]
+                continue
+            raw = _encode(
+                dict(
+                    scope=self.scope_digest,
+                    id=shard,
+                    records={
+                        key: {field: value for field, value in record.items() if field != "summary"}
+                        for key, record in records.items()
+                    },
+                )
+            )
             digest = _digest(raw)
             if digest not in self._verified_shards:
                 self._write(self.shards, digest, raw)

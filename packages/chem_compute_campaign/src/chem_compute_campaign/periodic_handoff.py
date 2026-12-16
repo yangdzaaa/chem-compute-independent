@@ -428,6 +428,8 @@ def bind_neb(data):
             reference_state_source="caller",
             closure_error_ev=comparison["closure_error_ev"],
         )
+        if "temperature_rows" in h:
+            evidence[row["ts"]]["thermal_grid"] = _neb_thermal_grid(r, h, states)
         if "enthalpy_evidence" in binding:
             supplied = binding["enthalpy_evidence"]
             if not isinstance(supplied, dict) or supplied.keys() != states.keys():
@@ -451,6 +453,58 @@ def bind_neb(data):
                 source_refs={name: supplied[name]["evidence_ref"] for name in states},
             )
     return dict(data, steps=steps), evidence
+
+
+def _neb_thermal_grid(report, harmonic, states):
+    rows = harmonic["temperature_rows"]
+    temperatures = [row["temperature_k"] for row in rows]
+    if (
+        not temperatures
+        or any(type(t) not in (int, float) or not 0 < t < math.inf for t in temperatures)
+        or temperatures != sorted(set(temperatures))
+        or any(
+            [row["temperature_k"] for row in state["temperature_rows"]] != temperatures
+            for state in states.values()
+        )
+    ):
+        raise ValueError("inconsistent_neb_temperature_grid")
+
+    def require_close(expected, supplied):
+        if not math.isfinite(expected) or not math.isclose(
+            expected, supplied, rel_tol=0, abs_tol=1e-9
+        ):
+            raise ValueError("neb_temperature_grid_thermal_closure_failed")
+
+    for i, row in enumerate(rows):
+        temperature = row["temperature_k"]
+        components = {name: state["temperature_rows"][i] for name, state in states.items()}
+        for name, state in components.items():
+            require_close(states[name]["zero_point_energy_ev"], state["zero_point_energy_ev"])
+            require_close(
+                state["vibrational_internal_energy_ev"]
+                - temperature * state["vibrational_entropy_ev_per_k"],
+                state["frequency_correction_ev"],
+            )
+        barriers = []
+        for direction, endpoint in (("forward", "initial"), ("reverse", "final")):
+            ts, end = components["transition"], components[endpoint]
+            du = ts["vibrational_internal_energy_ev"] - end["vibrational_internal_energy_ev"]
+            ds = ts["vibrational_entropy_ev_per_k"] - end["vibrational_entropy_ev_per_k"]
+            barrier = report[direction + "_barrier_ev"] + du - temperature * ds
+            terms = row[direction]
+            require_close(du, terms["delta_vibrational_internal_energy_ev"])
+            require_close(ds, terms["delta_entropy_ev_per_k"])
+            require_close(barrier, terms["harmonic_free_energy_barrier_ev"])
+            if temperature == harmonic["temperature_k"]:
+                require_close(barrier, harmonic[direction]["harmonic_free_energy_barrier_ev"])
+            barriers.append(barrier)
+        require_close(barriers[0] - barriers[1], row["reaction_harmonic_free_energy_ev"])
+    return dict(
+        scope="fixed_geometry_vibrational_partition_function",
+        basis="eV_per_cell_for_unchanged_composition",
+        rows=rows,
+        frequency_sha256={name: state["outcar_sha256"] for name, state in states.items()},
+    )
 
 
 def review_periodic(data):

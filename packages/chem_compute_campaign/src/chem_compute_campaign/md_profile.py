@@ -128,6 +128,7 @@ class Analysis(Input):
     _elapsed_geometry: np.ndarray | None = PrivateAttr(default=None)
     _elapsed_molecules: np.ndarray | None = PrivateAttr(default=None)
     _joint_residence: list | None = PrivateAttr(default=None)
+    _elapsed_conditional: np.ndarray | None = PrivateAttr(default=None)
     _elapsed_blocks_share_samples: bool = PrivateAttr(default=False)
     result: Result
     paths: list[Name] = Field(min_length=1)
@@ -454,6 +455,9 @@ class Analysis(Input):
             ):
                 raise ValueError("elapsed_joint_statistics_mismatch")
         self._elapsed_blocks = blocks
+        self._elapsed_conditional = self._elapsed_integrals(
+            np.stack((carbon * occupied, nitrogen * occupied), axis=1)
+        )
         if "joint_residence" in elapsed:
             summaries = elapsed["joint_residence"]
             if not isinstance(summaries, list) or len(summaries) != occupied.shape[1]:
@@ -496,6 +500,9 @@ class Analysis(Input):
 
     def elapsed_geometry(self, layer):
         return self._elapsed_geometry[:, :, layer]
+
+    def elapsed_conditional(self, layer):
+        return self._elapsed_conditional[:, :, layer]
 
     def elapsed_molecules(self, layer):
         return None if self._elapsed_molecules is None else self._elapsed_molecules[:, :, layer]
