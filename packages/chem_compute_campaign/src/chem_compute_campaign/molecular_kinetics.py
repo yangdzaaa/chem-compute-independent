@@ -18,7 +18,7 @@ from scipy.constants import (
     physical_constants,
 )
 from scipy.linalg import expm
-from scipy.special import logsumexp
+from scipy.special import logsumexp, softmax
 
 from .bridge_thermochemistry import (
     EV_TO_KJ_MOL,
@@ -121,24 +121,51 @@ def bind_thermal(data):
     name = binding["species"]
     row = request["species"][name]
     targets = [r for r in receipt["conformers"] if r["species"] == name]
+    ensemble = binding.get("conformer_ensemble", False)
+    if type(ensemble) is not bool:
+        raise ValueError("molecular_conformer_ensemble_flag_must_be_boolean")
+    if ensemble:
+        identities = [member.get("stationary_identity") for member in targets]
+        if not (
+            receipt.get("reader")
+            and binding.get("required_environment")
+            and all(isinstance(identity, str) and identity for identity in identities)
+            and len(set(identities)) == len(targets)
+        ):
+            raise ValueError(
+                "molecular_ensemble_requires_distinct_stationary_sources_and_environment"
+            )
+    segment = binding.get("segment_index")
+    if "segment_index" in binding and (type(segment) is not int or segment < 0):
+        raise ValueError("molecular_thermal_requires_nonnegative_segment_index")
+    anchors = [
+        member
+        for member in targets
+        if member["sha256"] == binding["sha256"]
+        and (segment is None or member["segment_index"] == segment)
+    ]
     if (
-        len(targets) != 1
-        or targets[0]["imaginary_cm1"]
-        or targets[0]["degeneracy"] != 1
-        or "single_point" in targets[0]
+        len(anchors) != 1
+        or (not ensemble and (len(targets) != 1 or anchors[0]["degeneracy"] != 1))
+        or any(
+            target["imaginary_cm1"]
+            or "single_point" in target
+            or row["charge"] != target["state"][0]
+            for target in targets
+        )
+        or len({tuple(target["state"]) for target in targets}) != 1
         or row["sites"]
         or "g_ev" in row
         or binding.get("energy_kind", "electronic") != "electronic"
         or binding.get("applied_corrections")
-        or row["charge"] != targets[0]["state"][0]
         or row["temperature_k"] != conditions["temperature_k"]
         or row["reference_state"] != {"1atm": "gas-1atm", "1M": "solution-1M"}[conditions["target"]]
         or binding["formula"] != row["formula"]
         or binding["method_profile"] != row["method_profile"]
-        or binding["sha256"] != targets[0]["sha256"]
         or not binding["alignment_ref"]
     ):
         raise ValueError("molecular_reference_or_species_mismatch")
+    (anchor,) = anchors
     names = sorted(
         {k for r in receipt["reactions"] for side in ("reactants", "products") for k in r[side]}
     )
@@ -156,12 +183,17 @@ def bind_thermal(data):
         Counter(path["atomnos"]) != atoms for path in paths if "atomnos" in path
     ):
         raise ValueError("molecular_irc_formula_mismatch")
-    masses = targets[0].get("isotope_masses_amu")
-    if masses is not None or "isotope_masses_amu" in binding:
+    masses = anchor.get("isotope_masses_amu")
+    if "isotope_masses_amu" in binding or any("isotope_masses_amu" in r for r in targets):
         count = atoms.total()
         aligned = _mapped_isotope_masses(binding, count)
         stationary = _isotope_masses(masses, count)
-        if not _same_isotope_masses(stationary, aligned):
+        if not _same_isotope_masses(stationary, aligned) or any(
+            not _same_isotope_masses(
+                stationary, _isotope_masses(target.get("isotope_masses_amu"), count)
+            )
+            for target in targets
+        ):
             raise ValueError("molecular_thermal_isotope_alignment_mismatch")
     thermal = molecular_transient(
         dict(
@@ -180,11 +212,8 @@ def bind_thermal(data):
         ),
         validate_only=True,
     )
-    correction = (
-        (receipt["ensembles"][name]["g_hartree"] - targets[0]["electronic_hartree"])
-        * EH
-        / elementary_charge
-    )
+    ensemble_g = receipt["ensembles"][name]["g_hartree"]
+    correction = (ensemble_g - anchor["electronic_hartree"]) * EH / elementary_charge
     request["species"] = {
         **request["species"],
         name: dict(row, g_ev=binding["aligned_electronic_ev"] + correction),
@@ -196,14 +225,39 @@ def bind_thermal(data):
         cycle=thermal.get("cycle", cycle),
         aligned_electronic_ev=binding["aligned_electronic_ev"],
         components_ev=dict(
-            thermal_correction=targets[0]["thermal_correction_hartree"] * EH / elementary_charge,
-            standard_shift=targets[0]["standard_shift_hartree"] * EH / elementary_charge,
-            qh_shift=targets[0]["qh_shift_hartree"] * EH / elementary_charge,
-            bsse=targets[0]["bsse_hartree"] * EH / elementary_charge,
-            rotor=_rotor_shift(targets[0], conditions) * EH / elementary_charge,
+            thermal_correction=anchor["thermal_correction_hartree"] * EH / elementary_charge,
+            standard_shift=anchor["standard_shift_hartree"] * EH / elementary_charge,
+            qh_shift=anchor["qh_shift_hartree"] * EH / elementary_charge,
+            bsse=anchor["bsse_hartree"] * EH / elementary_charge,
+            rotor=_rotor_shift(anchor, conditions) * EH / elementary_charge,
+            **(
+                {
+                    "ensemble_minus_anchor_gibbs": (ensemble_g - anchor["g_hartree"])
+                    * EH
+                    / elementary_charge
+                }
+                if ensemble
+                else {}
+            ),
         ),
-        rotor_evidence=_rotor_record(targets[0]),
+        rotor_evidence=_rotor_record(anchor),
+        **(
+            {
+                "conformer_ensemble": [
+                    dict(
+                        sha256=target["sha256"],
+                        segment_index=target["segment_index"],
+                        degeneracy=target["degeneracy"],
+                        stationary_identity=target["stationary_identity"],
+                    )
+                    for target in targets
+                ]
+            }
+            if ensemble
+            else {}
+        ),
         molecular_formula_verified=checked_formula,
+        isotope_evidence_status="aligned" if masses is not None else "not_verified",
         **({"isotope_masses_amu": masses} if masses is not None else {}),
         analysis_id=receipt["analysis_id"],
         conditions=conditions,
@@ -211,7 +265,7 @@ def bind_thermal(data):
         standard_gibbs_ev=request["species"][name]["g_ev"],
         standard_enthalpy_ev=(
             binding["aligned_electronic_ev"]
-            + (enthalpy - targets[0]["electronic_hartree"] * KJ_PER_HARTREE) / EV_TO_KJ_MOL
+            + (enthalpy - anchor["electronic_hartree"] * KJ_PER_HARTREE) / EV_TO_KJ_MOL
             if enthalpy is not None
             else None
         ),
@@ -221,6 +275,7 @@ def bind_thermal(data):
         thermal_sources=thermal.get("thermal_sources", {}).get(name),
         alignment_ref=binding["alignment_ref"],
         sha256=binding["sha256"],
+        segment_index=anchor["segment_index"],
     )
 
 
@@ -454,6 +509,7 @@ def molecular_transient(data, *, validate_only=False):
             or not len(rows) == entry["requested"] == entry["used"]
         ):
             raise ValueError("incomplete_ensemble")
+        origin = rows[0]["g_hartree"]
         terms, state_enthalpies, state_entropies = [], [], []
         for row in rows:
             key = (row["sha256"], row["segment_index"])
@@ -499,7 +555,7 @@ def molecular_transient(data, *, validate_only=False):
                 )
             ):
                 raise ValueError("inconsistent_thermal_components")
-            terms.append(math.log(row["degeneracy"]) - row["g_hartree"] / rt)
+            terms.append(math.log(row["degeneracy"]) - (row["g_hartree"] - origin) / rt)
             if input_enthalpies is not None:
                 digest = row["sha256"]
                 segment = str(row["segment_index"])
@@ -542,12 +598,12 @@ def molecular_transient(data, *, validate_only=False):
                         entropy=pair["entropy"]["evidence_ref"],
                     )
                 thermal_sources.setdefault(name, []).append(source)
-        energies[name] = float(-rt * logsumexp(terms))
+        energies[name] = float(origin - rt * logsumexp(terms))
         if not math.isclose(energies[name], entry["g_hartree"], rel_tol=0, abs_tol=1e-9):
             raise ValueError("inconsistent_ensemble_energy")
         sources[name] = rows
         if input_enthalpies is not None:
-            weights = np.exp(np.asarray(terms) - logsumexp(terms))
+            weights = softmax(terms)
             enthalpies[name] = math.fsum(weights * state_enthalpies)
             if input_thermal is not None:
                 # The mixing term includes each member's physical degeneracy exactly once.

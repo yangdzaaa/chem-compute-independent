@@ -140,6 +140,23 @@ Supply the species, reservoirs and reaction steps for the energy table when usin
 }
 ```
 
+Use `molecular_thermal.conformer_ensemble=true` to transfer a complete stationary conformer ensemble onto the explicitly aligned electronic energy of one source conformer. Supply the producer report (or its molecular batch dependency), the matching temperature case, the required environment and the anchor SHA-256. When several source conformers use the same file digest, add the producer's `segment_index` to identify the anchor. The members need distinct verified stationary identities, a common charge, multiplicity and electronic method, and matching mapped isotope identity where present. Inspect `isotope_evidence_status` before using the result for isotope-specific predictions. The ensemble Gibbs contribution relative to the anchor is reported separately. Declare a repeated conformer's multiplicity through its degeneracy in the producer input. Independent H/S evidence remains required for those quantities. Rebind to a matching producer case when the temperature changes.
+
+```json mcp=chem_compute_campaign_plan_followups case=molecular-conformer-reservoir
+{
+  "task": {
+    "task_id": "molecular-ensemble-condition", "task_family": "microkinetics", "gate_status": "PASS",
+    "handoff": {
+      "molecular_thermal": {
+        "conformer_ensemble": true, "species": "reactant", "formula": "CHO",
+        "required_environment": "gas", "method_profile": "test",
+        "aligned_electronic_ev": -0.2, "alignment_ref": "synthetic matched electronic energy"
+      }
+    }
+  }
+}
+```
+
 Supply the complete species and reaction steps for the pools in this review fragment.
 
 ```json mcp=chem_compute_campaign_plan_followups case=stiff-steady-review
