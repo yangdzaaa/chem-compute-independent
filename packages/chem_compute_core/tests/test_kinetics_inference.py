@@ -280,7 +280,12 @@ def test_kinetic_skill_correlated_fit_example_replays_without_reintegration():
             },
             3,
         )
-        assert "observation_correlation" in schema["schema"]["$defs"]["FitCondition"]["properties"]
+        definitions = schema["schema"]["$defs"]
+        assert "observation_correlation" in definitions["FitCondition"]["properties"]
+        assert "cross_candidate_correlation" in definitions["DesignPortfolio"]["properties"]
+        assert "reuse_unchanged_fit_units" in definitions["Output"]["properties"]
+        assert "entropy_reference_temperature_k" in definitions["Parameter"]["properties"]
+        assert "joint_profiles" in definitions["Settings"]["properties"]
         arguments = skill_example("chem-reaction-kinetics", tool, case="correlated_adsorption")
         first = call_mcp_tool(process, tool, arguments, 4)
         assert first["status"] == "partial", first
@@ -297,20 +302,28 @@ def test_kinetic_skill_correlated_fit_example_replays_without_reintegration():
         assert fit["independent_validation"] is None
         assert fit["scientific_qualification"] == "not_assessed"
         design = fit["experiment_design"]
-        assert design["ranking"] == ["longer"] and not design["holdout_used"]
+        assert set(design["ranking"]) == {"longer", "early-shift"} and not design["holdout_used"]
+        assert design["portfolio"]["status"] == "exact"
+        assert design["portfolio"]["best"]["candidate_ids"] == ["early-shift", "longer"]
         assert design["candidates"][0]["log_determinant_gain"] > 0
         assert design["candidates"][0]["coordinates"]["observation_time_s"] == [0.25, 1.5]
         thermal_energy = Boltzmann * 300 / elementary_charge
         rate = Boltzmann * 300 / Planck * math.exp(-0.77 / thermal_energy)
         covariance = np.array([[1.0, 0.5], [0.5, 1.0]])
 
-        def information(times):
+        def information(times, covariance=covariance):
             times = np.asarray(times)
             derivative = -times * rate * np.exp(-2 * times * rate) / (thermal_energy * 0.005)
             return derivative @ np.linalg.solve(covariance, derivative)
 
         assert design["candidates"][0]["log_determinant_gain"] == pytest.approx(
             math.log1p(information([0.25, 1.5]) / information([0.25, 1.0])), rel=1e-5
+        )
+        cross = np.array([[0.2, 0], [0, 0]])
+        joint = np.block([[covariance, cross], [cross.T, covariance]])
+        assert design["portfolio"]["best"]["log_determinant_gain"] == pytest.approx(
+            math.log1p(information([0.25, 1.5, 0.45, 1.0], joint) / information([0.25, 1.0])),
+            rel=1e-5,
         )
         profile_points = fit["profiles"][0]["points"]
         assert len(profile_points) > 3
@@ -1423,6 +1436,7 @@ def test_sample_replay_selectivity_and_extrapolation_through_source_mcp(problem,
             dict(replay_config["lattice"], condition_id=key, independent_sample_streams=True)
             for key in replay_config["condition_ids"]
         ]
+        problem["output"] = dict(include_checkpoint=True)
     handoff = dict(model="fit_kinetics", document=problem, max_forward_solves=2500)
     tool = "chem_compute_campaign_plan_followups"
     task = dict(
@@ -1454,6 +1468,20 @@ def test_sample_replay_selectivity_and_extrapolation_through_source_mcp(problem,
                 components["products"]["B"]["estimated_parameter_variance_after_mc_correction"] >= 0
             )
             assert report["conditions"]["high"]["lattice_uncertainty"] is not None
+            revised_handoff = deepcopy(handoff)
+            revised_handoff["checkpoint"] = fit["checkpoint"]
+            revised_document = revised_handoff["document"]
+            revised_document["output"].update(
+                include_checkpoint=False, reuse_unchanged_fit_units=True
+            )
+            revised_document["conditions"][2]["observations"][0]["value"] += 1e-4
+            revised_fit = call_mcp_tool(
+                process, tool, {"task": dict(task, handoff=revised_handoff)}, 3
+            )["required_followups"][0]
+            assert revised_fit["independent_validation"] != fit["independent_validation"]
+            assert revised_fit["sample_replay"] == report
+            assert revised_fit["reused_revision_units"] > 10
+            assert revised_fit["forward_solves"] == 1
         assert replay["observables"]["selectivity"]["n_samples"] == replay["sample_count"]
         propagated = []
         for sample in replay["samples"]:
@@ -1496,17 +1524,38 @@ def test_sample_replay_selectivity_and_extrapolation_through_source_mcp(problem,
             from chem_compute_campaign.kinetics_inference_replay import lattice_sample
 
             first = replay["samples"][0]
-            mapping = ReplayLattice.model_validate(
-                dict(problem["settings"]["sample_replay"]["lattice"], event_budget=1)
+            partial_handoff = deepcopy(handoff)
+            partial_lattice = partial_handoff["document"]["settings"]["sample_replay"]["lattice"]
+            partial_lattice["event_budget"] = 1
+            partial_fit = call_mcp_tool(
+                process, tool, {"task": dict(task, handoff=partial_handoff)}, 3
             )
-            partial = lattice_sample(mapping, first["forward"], first["bootstrap_index"])
+            partial_report = partial_fit["required_followups"][0]["sample_replay"]
+            partial_sample = partial_report["conditions"]["withheld"]["samples"][0]
+            assert partial_sample["bootstrap_index"] == first["bootstrap_index"]
+            partial = partial_sample["lattice"]
             assert partial["status"] == "partial"
             resume_handoff = partial["resume_handoff"]
             resume_handoff["options"]["event_budget"] = 20000
-            resumed = call_mcp_tool(process, tool, {"task": dict(task, handoff=resume_handoff)}, 3)
+            process.terminate()
+            process.communicate(timeout=10)
+            process = start_mcp_server("compute")
+            initialize_mcp(process)
+            damaged = deepcopy(resume_handoff)
+            damaged["checkpoint"]["payload_sha256"] = "0" * 64
+            blocked = call_mcp_tool(process, tool, {"task": dict(task, handoff=damaged)}, 4)
+            assert blocked["status"] == "BLOCK"
+            assert "checkpoint" in repr(blocked["caveats"]).lower()
+            assert set(partial["events_by_replica"].values()) == {1}
+            resumed = call_mcp_tool(process, tool, {"task": dict(task, handoff=resume_handoff)}, 5)
             assert resumed["status"] == "ok", resumed
             production = resumed["required_followups"][0]["windows"]["production"]
             assert production["selectivity"] == first["lattice"]["selectivity"]
+            assert {
+                str(row["seed"]): row["events_total"]
+                for row in resumed["required_followups"][0]["replicas"]
+            } == first["lattice"]["events_by_replica"]
+            mapping = ReplayLattice.model_validate(partial_lattice)
             rejected = lattice_sample(
                 mapping.model_copy(update={"site_type_pools": {"A": "different-pool"}}),
                 first["forward"],
@@ -1732,6 +1781,256 @@ def test_large_repeated_condition_receipt_cold_warm_and_single_edit(problem):
     assert changed["forward_solves"] == 2
     assert changed["training"] == warm["training"]
     assert changed["independent_validation"]["metrics"] != warm["independent_validation"]["metrics"]
+
+
+def test_revision_preserves_training_and_unaffected_holdout_units(problem):
+    problem["settings"].update(starts=1, cross_validate=False, holdout_intervals=True)
+    problem["conditions"].append(make_condition("other-holdout", 1.1, 303.0, "holdout"))
+    problem["output"] = dict(include_checkpoint=True, forward_cache_entries=64)
+    initial = fit_kinetics(problem)
+    problem["conditions"][2]["observations"][0]["value"] *= 1.1
+    problem["output"]["reuse_unchanged_fit_units"] = True
+    checkpoint = json.loads(json.dumps(initial["checkpoint"]))
+    revised = fit_kinetics(problem, checkpoint=checkpoint)
+    cold = fit_kinetics(problem)
+    assert revised["status"] == "converged", revised
+    assert revised["forward_solves"] == 0
+    assert revised["reused_revision_units"] >= 5
+    for field in ("parameter_values_ev", "training", "independent_validation", "holdout_intervals"):
+        assert revised[field] == cold[field]
+    promoted = problem["conditions"][2]
+    promoted["partition"] = "training"
+    rejected = fit_kinetics(problem, checkpoint=checkpoint)
+    assert rejected["status"] == "invalid_input"
+    assert "previous_holdout" in rejected["error"]["message"]
+    promoted["partition"] = "holdout"
+    problem["conditions"].remove(promoted)
+    without_holdout = fit_kinetics(problem, checkpoint=revised["checkpoint"])
+    assert without_holdout["status"] == "converged"
+    promoted["partition"] = "training"
+    problem["conditions"].append(promoted)
+    rejected = fit_kinetics(problem, checkpoint=without_holdout["checkpoint"])
+    assert rejected["status"] == "invalid_input"
+    assert "previous_holdout" in rejected["error"]["message"]
+    promoted["partition"] = "holdout"
+    problem["conditions"][0]["observations"][0]["value"] += 0.02
+    refit = fit_kinetics(problem, checkpoint=checkpoint)
+    assert refit["status"] == "converged"
+    assert refit["reused_revision_units"] == 0
+    assert refit["reused_forward_solves"] > 0
+    assert refit["parameter_values_ev"] != initial["parameter_values_ev"]
+
+
+def test_source_mcp_revised_holdout_preserves_pending_units_on_restart(problem):
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+
+    problem["settings"].update(starts=1, cross_validate=False, holdout_intervals=True)
+    problem["conditions"].append(make_condition("other-holdout", 1.1, 303.0, "holdout"))
+    problem["output"] = dict(include_checkpoint=True, forward_cache_entries=64)
+    handoff = dict(model="fit_kinetics", document=problem, max_forward_solves=250)
+    arguments = dict(
+        task=dict(
+            task_family="microkinetics", task_id="revision", gate_status="PASS", handoff=handoff
+        )
+    )
+    tool = "chem_compute_campaign_plan_followups"
+    process = start_mcp_server("compute")
+    try:
+        initialize_mcp(process)
+        initial = call_mcp_tool(process, tool, arguments, 1)["required_followups"][0]
+        assert initial["status"] == "converged", initial
+        problem["conditions"][2]["network"]["steps"][1]["forward_barrier_ev"] += 0.01
+        problem["output"]["reuse_unchanged_fit_units"] = True
+        handoff.update(checkpoint=initial["checkpoint"], max_forward_solves=1)
+        response = call_mcp_tool(process, tool, arguments, 2)
+        assert response["status"] == "partial", response
+        paused = response["required_followups"][0]
+        checkpoint = paused["checkpoint"]
+        assert checkpoint["active"]["id"] == "holdout/withheld"
+        assert "holdout/other-holdout" in {row["id"] for row in checkpoint["pending_reuse"]}
+        process.terminate()
+        process.communicate(timeout=10)
+        process = start_mcp_server("compute")
+        initialize_mcp(process)
+        handoff.update(checkpoint=deepcopy(checkpoint), max_forward_solves=250)
+        handoff["checkpoint"]["pending_reuse"].pop()
+        assert call_mcp_tool(process, tool, arguments, 3)["status"] == "BLOCK"
+        handoff["checkpoint"] = checkpoint
+        resumed = call_mcp_tool(process, tool, arguments, 4)["required_followups"][0]
+        assert resumed["status"] == "converged", resumed
+        assert resumed["reused_revision_units"] >= 2
+        assert resumed["checkpoint"]["pending_reuse"] == []
+        handoff["checkpoint"] = initial["checkpoint"]
+        one_call = call_mcp_tool(process, tool, arguments, 5)["required_followups"][0]
+        assert resumed["forward_solves"] + paused["forward_solves"] == one_call["forward_solves"]
+        assert resumed["checkpoint"] == one_call["checkpoint"]
+    finally:
+        process.kill()
+        process.wait()
+
+
+def test_correlated_portfolio_matches_independent_exhaustive_choice():
+    from itertools import combinations
+
+    from chem_compute_campaign.kinetics_inference_design import design_portfolio
+    from chem_compute_campaign.kinetics_inference_inputs import DesignPortfolio
+
+    baseline = np.diag([1.0, 0.08])
+    gradients = np.array([[9.0, 0.0], [8.0, 0.0], [0.0, 4.0]])
+    covariance = np.array([[1.0, 0.95, 0.0], [0.95, 1.0, 0.0], [0.0, 0.0, 1.0]])
+    rows = [
+        dict(
+            id=str(i),
+            status="evaluated",
+            sensitivity=[row.tolist()],
+            standardized_sensitivity=[row.tolist()],
+            correlation=[[1]],
+            cost=1.0,
+        )
+        for i, row in enumerate(gradients)
+    ]
+    config = DesignPortfolio(
+        cost_budget=2, max_conditions=2, cross_candidate_correlation=covariance.tolist()
+    )
+    result = design_portfolio(config, rows, baseline, 1e-9)
+    scores = {}
+    for subset in combinations(range(3), 2):
+        matrix = gradients[list(subset)]
+        scores[subset] = np.linalg.slogdet(
+            baseline.T @ baseline
+            + matrix.T @ np.linalg.solve(covariance[np.ix_(subset, subset)], matrix)
+        )[1]
+    winner = max(scores, key=scores.get)
+    assert result["best"]["candidate_ids"] == list(map(str, winner)) == ["0", "2"]
+    assert result["best"]["log_determinant_gain"] == pytest.approx(
+        scores[winner] - np.linalg.slogdet(baseline.T @ baseline)[1]
+    )
+    assert (
+        design_portfolio(config.model_copy(update={"max_combinations": 1}), rows, baseline, 1e-9)[
+            "status"
+        ]
+        == "search_truncated"
+    )
+    for row, cost in zip(rows, (0.1, 0.2, 0.2), strict=True):
+        row["cost"] = cost
+    decimal_budget = config.model_copy(update={"cost_budget": 0.3})
+    assert design_portfolio(decimal_budget, rows, baseline, 1e-9)["best"]["candidate_ids"] == [
+        "0",
+        "2",
+    ]
+    with pytest.raises(ValueError, match="positive_definite"):
+        singular = config.model_copy(
+            update={"cross_candidate_correlation": np.ones((3, 3)).tolist()}
+        )
+        design_portfolio(singular, rows, baseline, 1e-9)
+    rows[2]["status"] = "candidate_unresolved"
+    assert (
+        design_portfolio(config, rows, baseline, 1e-9)["status"]
+        == "unresolved_correlated_candidate"
+    )
+    independent = config.model_copy(update={"cross_candidate_correlation": None})
+    partial = design_portfolio(independent, rows, baseline, 1e-9)
+    assert partial["status"] == "partial" and partial["unavailable_candidates"] == ["2"]
+
+
+def test_temperature_model_identifies_entropic_term_and_single_temperature_degeneracy():
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    tool = "chem_compute_campaign_plan_followups"
+    arguments = skill_example("chem-reaction-kinetics", tool, case="correlated_adsorption")
+    handoff = arguments["task"]["handoff"]
+    problem = handoff["document"]
+    template = problem["conditions"][0]
+    problem["conditions"] = []
+    problem["parameters"].append(
+        dict(
+            problem["parameters"][0],
+            id="entropic",
+            entropy_reference_temperature_k=300.0,
+        )
+    )
+    expected = [0.012, -0.018]
+    problem["settings"] = dict(
+        starts=1,
+        compare_constant_barrier=True,
+        holdout_intervals=True,
+        bootstrap_replicates=4,
+        bootstrap_method="condition_groups",
+        joint_profiles=[
+            dict(parameters=["barrier", "entropic"], points_ev=[expected, [0.03, 0.02]])
+        ],
+    )
+    for temperature in (275, 300, 325, 350):
+        item = deepcopy(template)
+        item.update(
+            id=str(temperature),
+            group=str(temperature),
+            partition="holdout" if temperature == 350 else "training",
+        )
+        for record in [*item["network"]["species"].values(), *item["network"]["steps"]]:
+            record["temperature_k"] = temperature
+        energy = 0.77 + expected[0] + expected[1] * temperature / 300
+        rate = (
+            Boltzmann
+            * temperature
+            / Planck
+            * math.exp(-energy * elementary_charge / (Boltzmann * temperature))
+        )
+        for row, scaled_time in zip(item["observations"], (0.2, 0.7), strict=True):
+            row["time"]["end_s"] = scaled_time / rate
+            row["value"] = -math.expm1(-2 * scaled_time) / 2
+            row["noise"]["sigma"] = 0.001
+        item["network"]["time_s"] = item["observations"][-1]["time"]["end_s"]
+        problem["conditions"].append(item)
+    handoff["max_forward_solves"] = 1000
+    process = start_mcp_server("compute")
+    try:
+        initialize_mcp(process)
+        fit = call_mcp_tool(process, tool, arguments, 1)["required_followups"][0]
+        assert fit["status"] == "converged", fit
+        records = fit["checkpoint"]["records"]
+        grid_index = next(
+            i for i, row in enumerate(records) if row["id"].startswith("joint_profile/")
+        )
+        handoff["max_forward_solves"] = (
+            sum(row["forward_solves"] for row in records[:grid_index]) + 1
+        )
+        response = call_mcp_tool(process, tool, arguments, 2)
+        assert response["status"] == "partial", response
+        paused = response["required_followups"][0]
+        assert paused["checkpoint"]["active"]["id"].startswith("joint_profile/")
+        process.terminate()
+        process.communicate(timeout=10)
+        process = start_mcp_server("compute")
+        initialize_mcp(process)
+        handoff.update(checkpoint=paused["checkpoint"], max_forward_solves=1000)
+        resumed = call_mcp_tool(process, tool, arguments, 3)["required_followups"][0]
+        assert resumed["status"] == "converged", resumed
+        assert resumed["checkpoint"] == fit["checkpoint"]
+        assert paused["forward_solves"] + resumed["forward_solves"] == fit["forward_solves"]
+    finally:
+        process.kill()
+        process.wait()
+    assert list(fit["parameter_values_ev"].values()) == pytest.approx(expected, abs=2e-8)
+    thermal = fit["temperature_models"]
+    assert thermal["status"] == "identified_locally"
+    assert thermal["entropy_terms"]["entropic"]["entropy_j_mol_k"] == pytest.approx(
+        5.78912, rel=1e-4
+    )
+    assert thermal["constant_holdout_metrics"]["weighted_rmse"] > 1.0
+    assert fit["holdout_intervals"]["status"] == "estimated"
+    points = fit["joint_profiles"][0]["points"]
+    assert [row["within_threshold"] for row in points] == [True, False]
+    comparison = fit["uncertainty"]["joint_profile_comparison"][0]
+    assert comparison["matching_levels"] and comparison["sampled_points_inside_threshold"] == 1
+    assert comparison["bootstrap_intervals_ev"] == {"barrier": None, "entropic": None}
+    assert len(fit["uncertainty"]["replicates"]) == 4
+    problem["conditions"] = problem["conditions"][1::2]
+    problem["settings"]["bootstrap_replicates"] = 0
+    unresolved = fit_kinetics(problem)
+    assert unresolved["sensitivity"]["rank"] == 1
+    assert unresolved["temperature_models"]["status"] == "entropy_evidence_unresolved"
+    assert unresolved["holdout_intervals"]["status"] == "rank_deficient_or_unavailable"
 
 
 def test_correlated_bias_and_negative_domain_evidence_are_reported(problem):
