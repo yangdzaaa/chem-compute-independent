@@ -965,6 +965,7 @@ def test_local_vasp_status_skill_incremental_and_restarts(tmp_path):
 def _offline_status_transport(control):
     """Inject synthetic reads into a source server while leaving its router intact."""
     import json
+    import os
     import shlex
     import subprocess
     import sys
@@ -1099,6 +1100,12 @@ def _offline_status_transport(control):
     query = status.project_status_overview
 
     def measured(args):
+        marker = control / f"hold-reader-{os.getpid()}"
+        if marker.exists():
+            marker.with_suffix(".entered").touch()
+            deadline = monotonic() + 8
+            while marker.exists() and monotonic() < deadline:
+                sleep(0.01)
         start()
         begin = monotonic()
         try:
@@ -1406,8 +1413,9 @@ def test_source_mcp_overview_large_cohort_resume_and_two_readers(tmp_path, size)
         assert [row["job_id"] for row in resumed["jobs"]] == ["32", "33"]
         report_metrics("resumed", resumed)
 
+        abandoned = server() if size == 1079 else None
         write_case(change=True, hold=True)
-        with ThreadPoolExecutor(max_workers=1) as worker:
+        with ThreadPoolExecutor(max_workers=2) as worker:
             future = worker.submit(call_mcp_tool, first, tool, args, 4)
             try:
                 deadline = monotonic() + 6
@@ -1418,8 +1426,25 @@ def test_source_mcp_overview_large_cohort_resume_and_two_readers(tmp_path, size)
                 assert waiting["source"] == "stale" and waiting["reads"] == 0
                 assert "refresh_in_progress" in waiting["issues"]
                 report_metrics("concurrent", waiting)
+                if abandoned:
+                    marker = tmp_path / f"hold-reader-{abandoned.pid}"
+                    marker.touch()
+                    abandoned_call = worker.submit(call_mcp_tool, abandoned, tool, args, 4)
+                    while not marker.with_suffix(".entered").exists():
+                        assert monotonic() < deadline
+                        sleep(0.01)
+                    abandoned.kill()
+                    with pytest.raises((AssertionError, EOFError, ValueError)):
+                        abandoned_call.result(timeout=2)
+                    still_available = call_mcp_tool(
+                        second, tool, dict(args, stale_if_error_seconds=90), 26
+                    )
+                    assert still_available["source"] == "stale" and still_available["reads"] == 0
             finally:
                 (tmp_path / "release").touch()
+                if abandoned:
+                    abandoned.kill()
+                    abandoned.communicate(timeout=5)
             refreshed = future.result(timeout=8)
         assert refreshed["counts"] == cold["counts"] and refreshed["anomaly_jobs"] == 1
 
@@ -1765,6 +1790,23 @@ def test_source_mcp_overview_large_cohort_resume_and_two_readers(tmp_path, size)
                 "executable_not_found"
             ]
             assert startup["jobs"][0]["read_evidence"]["arguments"]["task_ids"] == ["orca"]
+
+            old_output = orca_dir / "oxide.out"
+            old_output.write_text("****ORCA TERMINATED NORMALLY****\n")
+            os.utime(old_output, (1, 1))
+            stale_log = call_mcp_tool(
+                first,
+                tool,
+                dict(
+                    anomaly_args,
+                    anomaly_reasons=["evidence_stale"],
+                ),
+                27,
+            )
+            row = stale_log["jobs"][0]
+            assert row["progress_status"] == "unavailable"
+            assert row["engine_evidence"]["status"] == "predates_allocation"
+            assert "termination_observed" not in row["progress"]
     finally:
         for process in (first, second):
             process.kill()
