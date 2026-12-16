@@ -373,6 +373,52 @@ def test_router(tmp_path):
             assert continued["shell_residence"]["elapsed_mean_coordination"] == pytest.approx(
                 full_shell["shell"]["elapsed_mean_coordination"]
             )
+            exchange = continued["shell_residence"]["observed_exchange"]
+            assert [exchange["entries"], exchange["exits"]] == [
+                full_shell["shell"]["entries"],
+                full_shell["shell"]["exits"],
+            ]
+            assert exchange["mean_CN_atom_counts"] == pytest.approx(
+                np.average(full_shell["shell"]["joint_counts"][:-1], weights=np.diff(t), axis=0)
+            )
+            assert exchange["intervals"] == 5
+            assert exchange["joint_CN_time_fraction"] == pytest.approx(0.4)
+            exchange_paths = [str(tmp_path / name) for name in ("shell.xtc", "shell.trr")]
+            shell_xyz = xyz.copy()
+            shell_xyz[:, 1:, 1:] = 0
+            shell_xyz[:, 1, 0] = [1.9, 1.9, 1.9, 0.5, 0.5, 0.5]
+            shell_xyz[:, 2, 0] = [0.5, 0.1, 0.5, 0.1, 0.5, 0.1]
+            shell_times = np.array([0, 1, 3, 4, 7, 8])
+            for path, part in zip(exchange_paths, [slice(0, 3), slice(2, 6)], strict=True):
+                with md.open(path, "w") as sink:
+                    sink.write(
+                        shell_xyz[part],
+                        time=shell_times[part].astype(np.float32),
+                        step=(100 * shell_times[part]).astype(np.int32),
+                        box=cells[part],
+                    )
+            shell_args = {
+                k: v
+                for k, v in online_example.items()
+                if k not in ("species", "hbonds", "extract", "step_interval")
+            } | dict(paths=exchange_paths, max_interval_ps=3, chunk_frames=2)
+            shell_prefix = await stream(shell_args | dict(paths=exchange_paths[:1]))
+            shell_tail = await stream(shell_args | dict(resume_state=shell_prefix["resume_state"]))
+            shell = shell_tail["shell_residence"]
+            assert shell == (await stream(shell_args))["shell_residence"]
+            assert shell["observed_exchange"] | {"definition": None} == dict(
+                intervals=5,
+                entries=3,
+                exits=3,
+                turnover_intervals=1,
+                CN_atom_time_ps=[4, 5],
+                joint_CN_time_ps=2,
+                mean_CN_atom_counts=[0.5, 0.625],
+                joint_CN_time_fraction=0.25,
+                definition=None,
+            )
+            assert [r["left_censored"] for r in shell["residence"]] == [1, 0]
+            assert [r["right_censored"] for r in shell["residence"]] == [0, 1]
             assert [
                 row["residence_survival"] for row in continued["shell_residence"]["residence"]
             ] == [row["residence_survival"] for row in full_shell["shell"]["residence"]]

@@ -814,6 +814,8 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     settings = [_identity(topology), discard, stride, seed, options]
     if hbonds:
         settings.append("hydrogen_network_v1")
+    if shell:
+        settings.append("shell_exchange_v1")
     config = hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()
     files = [_identity(p) for p in paths]
     state = dict(state or {})

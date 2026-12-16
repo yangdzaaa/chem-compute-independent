@@ -84,7 +84,7 @@ def tools() -> list[ToolSpec]:
                     "paths": {"type": "array", "items": {"type": "string"}, "minItems": 1},
                     "seed": {"type":"integer","minimum":1,"description":"First replica seed, required with replicas."},
                     "thermo":thermo,
-                    "shell":object_schema({"center":{"type":"integer","minimum":0,"description":"Surface atom index. Requires complete molecules, stride=1. Any atom within radius includes the whole molecule."},"radius_nm":{"type":"number","exclusiveMinimum":0}},required=["center","radius_nm"]),
+                    "shell":object_schema({"center":{"type":"integer","minimum":0,"description":"Surface atom index. Requires complete molecules and stride=1. Any atom within radius includes the whole molecule. Density mode reports exchange between saved observations and time-weighted C/N shell exposure."},"radius_nm":{"type":"number","exclusiveMinimum":0}},required=["center","radius_nm"]),
                     "replicas": {
                         "type": "array", "maxItems": 63,
                         "description": "Independent repeats with common topology and selections, optionally with separate observation grids.",

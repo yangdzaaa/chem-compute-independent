@@ -138,6 +138,28 @@ def report_joint_residence(trace, layers):
     ]
 
 
+def _observe_shell_exchange(exchange, membership, times, composition, last):
+    if last is not None:
+        membership = np.vstack([[label is not None for label in last["labels"]], membership])
+        times = np.r_[last["time"], times]
+    exposure = np.diff(times)
+    before, after = membership[:-1], membership[1:]
+    entries, exits = ~before & after, before & ~after
+    counts = before @ composition
+    exchange["intervals"] = exchange.get("intervals", 0) + len(exposure)
+    exchange["entries"] = exchange.get("entries", 0) + int(np.count_nonzero(entries))
+    exchange["exits"] = exchange.get("exits", 0) + int(np.count_nonzero(exits))
+    exchange["turnover_intervals"] = exchange.get("turnover_intervals", 0) + int(
+        np.count_nonzero(entries.any(axis=1) & exits.any(axis=1))
+    )
+    exchange["CN_atom_time_ps"] = (
+        np.asarray(exchange.get("CN_atom_time_ps", [0, 0])) + exposure @ counts
+    ).tolist()
+    exchange["joint_CN_time_ps"] = exchange.get("joint_CN_time_ps", 0.0) + float(
+        exposure @ (counts > 0).all(axis=1)
+    )
+
+
 def observe_shell(state, options, x, cell, times, vectors):
     from chem_compute_md.solvent_shell import shell_membership
 
@@ -145,6 +167,16 @@ def observe_shell(state, options, x, cell, times, vectors):
         options["shell"], x, cell, options["_shell_groups"], options["surface"], vectors
     )
     trace = state.setdefault("shell", {})
+    carbon, nitrogen = set(options["carbon"]), set(options["nitrogen"])
+    composition = np.array(
+        [
+            [len(carbon.intersection(group)), len(nitrogen.intersection(group))]
+            for group in options["_shell_groups"]
+        ]
+    )
+    _observe_shell_exchange(
+        trace.setdefault("exchange", {}), membership, times, composition, trace.get("last")
+    )
     requested = options.get("residence_events")
     if requested and requested["kind"] == "shell":
         trace["record_index"] = requested["index"]
@@ -253,10 +285,12 @@ def observe_solvent(state, options, x, cell, z, edges, normal, times, vectors, i
 def report_solvent(state, options, result):
     if "shell" in state:
         groups = options["_shell_groups"]
-        residence = report_joint_residence(state["shell"], len(groups))
+        trace = state["shell"]
+        residence = report_joint_residence(trace, len(groups))
         for group, row in zip(groups, residence, strict=True):
             row["atom_indices"] = group
         duration = result["observed_duration_ps"]
+        exchange = trace["exchange"]
         result["shell_residence"] = dict(
             **options["shell"],
             residence=residence,
@@ -264,6 +298,20 @@ def report_solvent(state, options, result):
             elapsed_mean_coordination=sum(row["site_time_ps"] for row in residence) / duration
             if duration
             else None,
+            observed_exchange=dict(
+                **exchange,
+                mean_CN_atom_counts=[v / duration for v in exchange["CN_atom_time_ps"]]
+                if duration
+                else None,
+                joint_CN_time_fraction=exchange["joint_CN_time_ps"] / duration
+                if duration
+                else None,
+                definition=(
+                    "Whole-molecule changes between saved observations. Turnover intervals "
+                    "contain both an exit and an entry. Exposure holds the preceding state "
+                    "and ends at the last complete frame."
+                ),
+            ),
         )
     if "hydrogen" in state:
         bonds = []
