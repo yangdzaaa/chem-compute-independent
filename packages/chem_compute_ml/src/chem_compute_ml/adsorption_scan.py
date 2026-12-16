@@ -100,6 +100,7 @@ def evaluate_scan(rows, scan):
     samples = rows[: len(z)]
     energies = np.array([r["energy_ev"] for r in samples])
     force = np.array([r["force_metrics"]["raw"]["normal"] for r in samples])
+    normal = np.asarray(samples[0]["force_metrics"].get("normal", []), dtype=float)
     gradient = np.gradient(energies, z, edge_order=2)
     curvature = 2 * np.diff(np.diff(energies) / np.diff(z)) / (z[2:] - z[:-2])
     minima = []
@@ -170,7 +171,7 @@ def evaluate_scan(rows, scan):
                 }
             )
             proposed.extend([(z[i - 1] + z[i]) / 2, (z[i] + z[i + 1]) / 2])
-    plateau = dict(status="not_requested")
+    plateau = dict(status="not_requested", well_depth_qualified=False)
     if "plateau" in scan:
         policy = scan["plateau"]
         k = policy["points"]
@@ -179,6 +180,10 @@ def evaluate_scan(rows, scan):
         peak = max(
             float(np.hypot(f, np.linalg.norm(r["force_metrics"]["raw"]["parallel"])))
             for f, r in zip(force[-k:], samples[-k:], strict=True)
+        )
+        complete = not any(
+            {"contacts", "bonds"}.intersection(row["adsorption"]["incomplete"])
+            for row in samples[-k:]
         )
         checks = dict(
             flat=bool(np.ptp(energies[-k:]) <= policy["spread_eV"]),
@@ -192,12 +197,13 @@ def evaluate_scan(rows, scan):
             ),
         )
         plateau = dict(
-            status="supported" if all(checks.values()) else "unsupported",
+            status="unknown" if not complete else "supported" if all(checks.values()) else "unsupported",
+            well_depth_qualified=complete and all(checks.values()),
             checks=checks,
             max_net_force_eV_A=peak,
             spread_eV=float(np.ptp(energies[-k:])),
         )
-        if all(checks.values()):
+        if plateau["well_depth_qualified"]:
             for item in minima:
                 i = item["index"]
                 if (
@@ -212,8 +218,12 @@ def evaluate_scan(rows, scan):
         i = np.where(z == point["z_A"])[0]
         delta = float(row["energy_ev"] - energies[i[0]]) if len(i) else None
         g = row["adsorption"]
-        changed = not len(i) or any(
-            g[key] != samples[i[0]]["adsorption"][key] for key in ("contacts", "bonds")
+        anchor = samples[i[0]]["adsorption"] if len(i) else None
+        missing = set(g["incomplete"]) | set(anchor["incomplete"] if anchor else ())
+        bonds_changed = g["bonds"] != anchor["bonds"] if anchor and "bonds" not in missing else None
+        contacts_changed = g["contacts"] != anchor["contacts"] if anchor and "contacts" not in missing else None
+        changed = True if True in (bonds_changed, contacts_changed) else (
+            False if bonds_changed is False and contacts_changed is False else None
         )
         work = None
         if len(i) and "normal" in row["force_metrics"]:
@@ -229,16 +239,25 @@ def evaluate_scan(rows, scan):
         perturbations.append(
             dict(
                 **point,
+                route="coupled" if point.get("angle_deg") and np.any(point.get("lateral_A", 0))
+                else "orientation" if point.get("angle_deg") else "lateral",
                 candidate_id=row.get("candidate_id"),
                 delta_eV=delta,
                 delta_plus_trapezoid_work_eV=work,
-                connectivity_changed=changed if len(i) else None,
+                connectivity_changed=changed,
+                identity=dict(
+                    candidate_denticity=g.get("denticity"),
+                    anchor_denticity=anchor.get("denticity") if anchor else None,
+                    bonds_changed=bonds_changed,
+                    contacts_changed=contacts_changed,
+                    evidence_complete=changed is not None and not missing,
+                ),
                 normal_eV_A=row["force_metrics"]["raw"]["normal"],
                 torque_eV=row["force_metrics"]["raw"]["torque_eV"],
                 parallel_eV_A=row["force_metrics"]["raw"]["parallel"],
                 review_actions=row["force_metrics"].get("advice", []),
                 retain_for_review=bool(
-                    changed
+                    changed is not False
                     or delta is None
                     or delta < 0
                     or g["short"]
@@ -256,11 +275,30 @@ def evaluate_scan(rows, scan):
         ]
 
     repulsion = scan.get("repulsion_eV_A")
+    intervals = np.diff(energies) + np.diff(z) * (force[:-1] + force[1:]) / 2
+    alternatives = [p["candidate_id"] for p in perturbations if p["retain_for_review"]]
+    derivative_limit = scan.get("derivative_tolerance_eV_A")
+    conflicts = [
+        point["candidate_id"] for point in points
+        if derivative_limit is not None and abs(point["force_plus_gradient_eV_A"]) > derivative_limit
+    ]
+    alternatives.extend(conflicts)
+    if len(minima) > 1:
+        alternatives.extend(points[entry["index"]]["candidate_id"] for entry in minima)
     return {
         "points": points,
         "status": "evaluated",
         "plateau": plateau,
-        "retain_alternatives": [p["candidate_id"] for p in perturbations if p["retain_for_review"]],
+        "retain_alternatives": list(dict.fromkeys(alternatives)),
+        "normal": normal.tolist() if normal.size else None,
+        "derivative_conflicts": conflicts,
+        "height_interval_work_residual_eV": intervals.tolist(),
+        "minimum_status": "multiple" if len(minima) > 1 else "single" if minima else "unresolved",
+        "route_counts": {
+            "height": len(points),
+            **{route: sum(p["route"] == route for p in perturbations)
+               for route in ("orientation", "lateral", "coupled")},
+        },
         "local_minima": minima,
         "minima_count": len(minima),
         "zero_crossings_A": crossings(0),

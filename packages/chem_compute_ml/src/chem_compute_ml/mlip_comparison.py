@@ -41,6 +41,12 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
         return {"status": "blocked", "blockers": [issue], "comparison_groups": []}
     audits = {}
     try:
+        if "atomic_detail_page" in arguments:
+            from chem_compute_ml.atomic_results import read_atomic_results
+
+            if arguments.get("result_rows") or set(arguments) - {"result_rows", "atomic_detail_page"}:
+                raise ValueError("atomic_detail_page_requires_standalone_read")
+            return read_atomic_results(arguments["atomic_detail_page"])
         if "abc_plan" in arguments:
             from chem_compute_ml.aligned_validation import plan_branches
 
@@ -707,7 +713,11 @@ def joint_score_agreement(models: list[JsonDict], arguments: JsonDict) -> JsonDi
         "calibrated_accuracy": "insufficient_evidence",
         "independent_validation": "chem_compute_campaign_evidence_matrix(validation=...)",
     }
-    if len(scores) < 2:
+    if not scores:
+        return report
+    if len(scores) == 1:
+        if "height_scan" in arguments or "height_scan" in scores[0]:
+            report["scan_review"] = _scan_review(models, set())
         return report
     fingerprints = [model.get("model_identity", {}).get("weights_sha256") for model in scores]
     known_weights = [value for value in fingerprints if value]
@@ -749,8 +759,8 @@ def joint_score_agreement(models: list[JsonDict], arguments: JsonDict) -> JsonDi
         common.append([dict(row, candidate_id=canonical_id) for row in rows])
     report["unmatched_candidate_refs"] = unmatched_refs
     if not common:
-        return {**report, "unmatched_candidate_ids": sorted(unmatched)}
-    if len(common) > 1 and not unmatched:
+        report["unmatched_candidate_ids"] = sorted(unmatched)
+    elif len(common) > 1 and not unmatched:
         report.update(
             mlip_compare_model_agreement(
                 {
@@ -788,25 +798,75 @@ def joint_score_agreement(models: list[JsonDict], arguments: JsonDict) -> JsonDi
     conflicting_geometries = {
         geometry_key(rows[0]) for rows in common if rows[0]["candidate_id"] in conflicts
     }
-    for model in scores:
-        scan = model.get("height_scan")
-        model_conflicts = {
-            row["candidate_id"] for row in model["records"]
-            if geometry_key(row) in conflicting_geometries
-        }
-        if scan and model_conflicts:
-            scan["retain_alternatives"] = sorted(set(scan["retain_alternatives"]) | model_conflicts)
-            for minimum in scan["local_minima"]:
-                if scan["points"][minimum["index"]]["candidate_id"] in model_conflicts:
-                    minimum.update(
-                        candidate_for_review=False,
-                        well_depth_eV=None,
-                        reason="opposite_model_normal_forces",
-                    )
+    if "height_scan" in arguments or any("height_scan" in m for m in scores):
+        report["scan_review"] = _scan_review(models, conflicting_geometries)
     if arguments.get("compact"):
         for item in report["physical_agreement"]:
             item.pop("force_std_eV_A", None)
     return report
+
+
+def _scan_review(models, conflicting_geometries):
+    review, scans, minima_by_weight = {}, {}, {}
+    for model in models:
+        weight = model["weight_ref"]
+        scan = model.get("height_scan")
+        if model["status"] != "ok" or not scan or scan.get("status") != "evaluated":
+            status = f"score_{model['status']}" if model["status"] != "ok" else "scan_unavailable"
+            review[weight] = dict(minimum_geometries=[], minimum_status=status, plateau="unknown",
+                                  retain_candidate_ids=[], limitation=status)
+            continue
+        by_id = {
+            row["candidate_id"]: (row["geometry_sha256"], row["constraints_sha256"])
+            for row in model["records"]
+        }
+        alternatives = set(scan["retain_alternatives"])
+        for point in scan["points"] + scan["perturbations"]:
+            if by_id[point["candidate_id"]] in conflicting_geometries:
+                _retain_scan_point(point, alternatives, "opposite_model_normal_forces")
+        minima = set()
+        for minimum in scan["local_minima"]:
+            candidate = scan["points"][minimum["index"]]["candidate_id"]
+            if by_id[candidate] in conflicting_geometries:
+                minimum.update(candidate_for_review=False, well_depth_eV=None,
+                               reason="opposite_model_normal_forces")
+            if minimum["candidate_for_review"]:
+                minima.add(by_id[candidate])
+        scans[weight] = scan, by_id, alternatives
+        minima_by_weight[weight] = minima
+        review[weight] = dict(
+            minimum_geometries=sorted({geometry for geometry, _ in minima}),
+            minimum_status=scan.get("minimum_status"),
+            plateau=scan["plateau"]["status"],
+            routes=scan.get("route_counts"),
+            derivative_conflicts=scan.get("derivative_conflicts", []),
+        )
+        if not minima:
+            review[weight]["limitation"] = "no_reviewable_interior_minimum"
+    minima = list(minima_by_weight.values())
+    complete_minima = len(models) > 1 and len(minima) == len(models) and all(minima)
+    agreement = all(ids == minima[0] for ids in minima) if complete_minima else None
+    disputed = set.union(*minima) - set.intersection(*minima) if agreement is False else set()
+    for weight, (scan, by_id, alternatives) in scans.items():
+        for point in scan["points"]:
+            if by_id[point["candidate_id"]] in disputed:
+                _retain_scan_point(point, alternatives, "cross_model_minimum_disagreement")
+        scan["retain_alternatives"] = sorted(alternatives)
+        review[weight]["retain_candidate_ids"] = scan["retain_alternatives"]
+    return dict(
+        weights=review,
+        common_reviewable_minima=sorted({geometry for geometry, _ in set.intersection(*minima)})
+        if complete_minima else [],
+        minimum_agreement=agreement,
+        all_plateaus_supported=all(v["plateau"] == "supported" for v in review.values()),
+    )
+
+
+def _retain_scan_point(point, alternatives, reason):
+    alternatives.add(point["candidate_id"])
+    reasons = point.setdefault("retention_reasons", [])
+    if reason not in reasons:
+        reasons.append(reason)
 
 
 def _tie_aware_ranks(values: dict[str, float], tolerance: float) -> dict[str, JsonDict]:
