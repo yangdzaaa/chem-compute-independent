@@ -71,8 +71,11 @@ def doscar_table(path, options, structure=None):
 def _doscar_table(lines, options, structure):
     import numpy as np
 
-    count, atoms = map(int, next(lines)[:2])
-    if not 1 <= atoms <= count <= 1000000:
+    first = next(lines)
+    if not first or not first[0].lstrip("+-").isdigit():
+        raise ValueError("doscar_atom_count_invalid")
+    atoms = int(first[0])
+    if not 1 <= atoms <= 1000000:
         raise ValueError("doscar_invalid_atom_count")
     for _ in range(4):
         next(lines)
@@ -94,7 +97,7 @@ def _doscar_table(lines, options, structure):
     chosen = []
     mode = None
     if projection is not None:
-        if count != atoms:
+        if atoms < 1:
             raise ValueError("doscar_projection_empty_spheres_unsupported")
         selected = selected_ions(projection, structure, atoms)
         chosen = sorted(selected)

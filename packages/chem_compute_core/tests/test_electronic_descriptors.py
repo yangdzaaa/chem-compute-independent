@@ -509,7 +509,8 @@ def test_native_spectrum_skill_example(tmp_path, tool, case, field, filename):
     args["workdir"] = str(tmp_path)
     options = args[field]
     if field == "doscar":
-        text = "2 2 1 0\n1 1 1 1 1\n300\nCAR\n\n4 0 3 2 1\n"
+        text = "2 16.0 1 1 1\nCAR\n1 0 0\n0 1 0\n0 0 1\n"
+        text += "4 0 3 2 1\n"
         text += "1 2 3 0 0\n2 2 3 1 1.5\n3 2 3 2 3\n"
         for weights in ("1 2 5 7", "20 30 60 90"):
             text += "4 0 3 2 1\n" + "".join(f"{energy} {weights}\n" for energy in (1, 2, 3))
