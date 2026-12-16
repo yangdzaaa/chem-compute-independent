@@ -294,7 +294,8 @@ def _replicated_metal_inputs(folder, species, inputs, xml):
         for variant in (0, 1):
             sample_key = f"{key}-b" if variant else key
             parent = f"{metal}-b" if variant else metal
-            token = f"0.{4 + variant}"
+            # Each independent parent needs a distinct adsorbate site in both sources.
+            position = "0.4" if variant else ".5"
             density = float(key) + 0.3 * variant
             adsorbed_energy = -12 - density
             clean_energy = -10 + 0.1 * variant
@@ -305,10 +306,9 @@ def _replicated_metal_inputs(folder, species, inputs, xml):
 
             adsorbed = xml([metal, species], adsorbed_energy, density).replace("</dos>", projectors)
             if variant:
-                adsorbed = adsorbed.replace("<v>.5 .5 .5</v>", f"<v>{token} .5 .5</v>")
+                adsorbed = adsorbed.replace("<v>.5 .5 .5</v>", f"<v>{position} .5 .5</v>")
             source_binding = source(sample_key + ".xml", adsorbed)
             pos_name = sample_key + ".pos"
-            position = token if variant else ".5"
             (folder / pos_name).write_text(
                 f"fixture\n1\n4 0 0\n0 4 0\n0 0 4\n{metal} {species}\n1 1\nDirect\n0 0 0\n{position} .5 .5\n"
             )
@@ -391,6 +391,8 @@ def test_chon_ordered_batch_isolates_tampering_and_reuses_cold_pages(tmp_path, m
             )
             handoff = parsed["adsorption_study"]["ml_handoff"]
             assert not handoff["blockers"], handoff
+            observations = parsed["adsorption_study"]["observations"]
+            assert len({row["structure_fingerprint"] for row in observations}) == 8
             assert set(handoff["independent_material_counts"].values()) == {2}
             training = dict(
                 operation="matrix_regression_v1",
