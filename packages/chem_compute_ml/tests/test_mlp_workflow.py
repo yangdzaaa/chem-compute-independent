@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import os
+import runpy
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -359,6 +360,39 @@ async def _wire_flow(project, evidence, import_req):
                 for a in read(io.StringIO(page["value"]["extxyz"]), ":", format="extxyz")
             ] == [7, 8]
 
+        helper = runpy.run_path(str(ROOT / "packages/chem_compute_core/tests/_mcp_test_helpers.py"))
+        example = helper["skill_example"]("chem-ml-real-compute-runbook", "ml_train_mlp")
+        example["project_root"] = str(project)
+        example["artifact_read_root"] = example["output_dir"] = str(evidence)
+        example["request"]["model"] = model
+        example["request"]["trajectory_frame"]["receipt"] = first["receipt"]
+        assert example["request"]["operation"] == "score"
+        reply = await client.call_tool(
+            "chem_compute_call_tool",
+            {"server": "ml-train", "tool": "ml_train_mlp", "arguments": example},
+        )
+        replayed = reply.structuredContent["result"]
+        assert replayed["status"] == "ok" and not replayed["publication_ready"]
+        assert replayed["trajectory_frame"]["step"] == 5
+        assert replayed["trajectory_frame"]["energy_delta_ev"] == pytest.approx(0, abs=1e-7)
+        replay_request = example["request"]
+        assert (await call(replay_request))["reused"] is True
+        bad_frame = {**replay_request["trajectory_frame"], "step": 6}
+        assert (await call({**replay_request, "trajectory_frame": bad_frame}))["code"] == (
+            "mlp_trajectory_step_not_saved"
+        )
+        records = await call(
+            {
+                "operation": "inspect",
+                "receipt": replayed["receipt"],
+                "section": "records",
+            },
+            inspect=True,
+        )
+        recomputed = records["value"]["items"][0]
+        assert len(recomputed["forces_ev_per_angstrom"]) == 2
+        assert len(recomputed["stress_ev_per_angstrom3"]) == 6
+
         plan = await call(
             {
                 "operation": "plan_relabel",
@@ -516,6 +550,28 @@ async def _wire_flow(project, evidence, import_req):
         assert round_two["training_frames"] == 4
         assert round_two["model_sha256"] != model["model_sha256"]
         descendant = {"receipt": round_two["receipt"], "model_sha256": round_two["model_sha256"]}
+        assert (await call({**replay_request, "model": descendant}))["code"] == (
+            "mlp_trajectory_model_or_state_mismatch"
+        )
+        held_segment = _dynamics(descendant, "nvt")
+        held_segment["settings"]["parent_id"] = "parent-30"
+        held_segment = await call(held_segment)
+        assert held_segment["status"] == "ok", held_segment
+        excluded = await call(
+            {
+                "operation": "plan_relabel",
+                "segments": [held_segment["receipt"]],
+                "protected_models": [descendant],
+                "budget": {
+                    "max_candidates": 4,
+                    "budget": 1.2,
+                    "cost_per_label": 0.6,
+                    "cost_unit": "fixture",
+                },
+            }
+        )
+        assert excluded["status"] == "empty", excluded
+        assert excluded["manifest"]["excluded_protected_holdout"] == 5
         protected_as_train = await call(
             _import(
                 project,

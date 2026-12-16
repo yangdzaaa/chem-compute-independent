@@ -93,8 +93,30 @@ freezing its bond. Early identity stopping is used only when requested/configure
 
 ## Local batches and paired screening
 
-- For AIMD feedback, pass the verified label receipt to `ml_train_mlp` with `operation="import_aimd"`. Bind the feedback plan and keep the original trajectory split. Use `fit` with independent holdouts, then `validate` on unseen trajectories. Keep the receipt and model SHA-256 together across generations. If `fine_tune_overlaps_prior_holdout` occurs, remove overlapping training sources and rebuild the split. Renaming a file does not establish independence.
-- Use `plan_relabel` to select only unlabelled candidates within the remaining budget. Inspect the receipt via `mlp_read_receipt` and follow `next_offset` until null. Reuse an intact receipt after interruption. A completed fit alone cannot establish transferability to a new material, charge or spin state.
+- For AIMD feedback, call `ml-train/ml_train_mlp` through `chem_compute_call_tool`. Use `import_aimd` with the label report path and SHA-256, the matching frame bindings and an explicit energy reference. Keep the original parent and trajectory split. Pass `feedback_plan` and `previous_import` for cumulative results, and check the missing and rejected frame IDs before fitting. Use `fit` on the desired splits and `validate` on unseen trajectories. Keep each fit receipt and model SHA-256 together. Pass independent validation receipts in `independent_holdouts` during fine-tuning. For `fine_tune_overlaps_prior_holdout`, remove overlapping training sources and rebuild the split.
+- Inspect `energy_rmse_ev_per_atom`, `force_component_rmse_ev_per_angstrom` and `stress_component_rmse_ev_per_angstrom3` on the independent split. Use the same reference convention and atomic energy offsets across generations. Require an explicit pressure-positive or tensile-positive sign for supplied stress labels. The local CHGNet workflow checks composition, training volume, nearest element-pair distances and the declared charge and spin state. Explicit magnetic order is unsupported. Geometry support checks and synthetic tests leave real DFT accuracy unassessed.
+- Resume `dynamics` with `previous` and the same model and settings. After an interrupted call, replay the identical request in the same output directory and check `reused` and the receipt digest. If a segment stopped, inspect the stop code and the last accepted step. For a support violation, revert to a supported geometry or obtain new labels and validate a new model before starting a new trajectory. Use `plan_relabel` with the remaining budget, prior plans and known labels. Supply `protected_models` to exclude their holdout parents, trajectories and geometries before selecting DFT candidates. Inspect the receipt via `mlp_read_receipt` and follow `next_offset` until null.
+- To recompute a saved MD frame, use `score` with `trajectory_frame` in the existing output directory. Replace the placeholders with your project, evidence and receipts. Set the fitted electronic state and select a saved step or the segment's last accepted step. Read `trajectory_frame.energy_delta_ev` against the saved potential energy, and read `records` from the scoring receipt for force and stress. A matching energy verifies replay with the same model, geometry and electronic state. An unsaved step requires a trajectory segment that records that step.
+
+```json mcp=ml_train_mlp
+{
+  "project_root": "<project root>",
+  "artifact_read_root": "<evidence directory>",
+  "output_dir": "<evidence directory>",
+  "request": {
+    "operation": "score",
+    "model": {
+      "receipt": {"path": "<fit receipt>", "sha256": "<fit receipt SHA-256>"},
+      "model_sha256": "<model SHA-256>"
+    },
+    "electronic_state": {"charge": 0, "multiplicity": 1},
+    "trajectory_frame": {
+      "receipt": {"path": "<segment receipt>", "sha256": "<segment receipt SHA-256>"},
+      "step": 5
+    }
+  }
+}
+```
 - Use `ml_train_evaluate_predictions` with `request.operation="feature_explanation_v1"` for grouped interpretation. Bind the original regression and its receipt digest. Prefer held-out comparisons and inspect distinct permutation orders before interpreting effects. Supply unique batch IDs only for this operation when discovery advertises `local_batch`. Keep successful items, inspect `unsuccessful_ids`, and retry only corrected requests. Pin the analysis and page hashes for export. A hash mismatch requires a fresh read from the matching model and data.
 
 Check the live schema for each operation. A source checkout can support options absent from the installed router.
