@@ -268,26 +268,41 @@ def _collect_neb_outputs(invocation: Any, invoke_tool: Any) -> Any:
     collection = result.get("vasp_collection") or {}
     refs = []
     try:
-        if state != "completed" or collection.get("collection_status") != "completed":
-            raise ValueError("workflow_neb_collection_incomplete")
         names = arguments["artifact_names"]
+        missing = collection.get("missing") or []
+        if (not isinstance(missing, list) or len(set(missing)) != len(missing)
+                or set(missing) - set(names)):
+            raise ValueError("workflow_neb_collection_missing_set_invalid")
+        retryable = bool(missing) and _retryable_collection(result, missing)
+        if not retryable and (missing or state != "completed" or collection.get("collection_status") != "completed"):
+            raise ValueError("workflow_neb_collection_incomplete")
         artifacts = collection.get("artifacts")
-        if not isinstance(artifacts, list) or len(artifacts) != len(names):
+        present = [name for name in names if name not in missing]
+        if not isinstance(artifacts, list) or len(artifacts) != len(present):
             raise ValueError("workflow_neb_collection_artifact_set_mismatch")
         by_name = {item["name"]: item for item in artifacts}
-        if set(by_name) != set(names):
+        if set(by_name) != set(present):
             raise ValueError("workflow_neb_collection_artifact_set_mismatch")
         root = Path(arguments["local_dir"]).resolve(strict=True)
         _, expected_inputs = _path_input_hashes(invocation.arguments)
-        for name in names:
+        for name in present:
             artifact = by_name[name]
             local = Path(artifact["local_path"])
             resolved = local.resolve(strict=True)
             if local.is_symlink() or resolved != root / name or not resolved.is_file():
                 raise ValueError("workflow_neb_collection_path_invalid")
-            digest = hashlib.sha256(resolved.read_bytes()).hexdigest()
+            with resolved.open("rb") as stream:
+                before = resolved.stat()
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                after = resolved.stat()
+            if (before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+                after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns
+            ):
+                raise ValueError("workflow_neb_collection_changed_during_read")
             if artifact.get("local_sha256") != digest:
                 raise ValueError("workflow_neb_collection_hash_mismatch")
+            if retryable and artifact.get("remote_sha256") != digest:
+                raise ValueError("workflow_neb_partial_collection_remote_hash_unverified")
             if name in expected_inputs and expected_inputs[name] != digest:
                 raise ValueError("workflow_neb_collected_path_input_hash_mismatch")
             refs.append(OutputRef(
@@ -295,6 +310,20 @@ def _collect_neb_outputs(invocation: Any, invoke_tool: Any) -> Any:
                 stage_id=invocation.stage.stage_id, attempt_id=invocation.attempt_id,
                 ref_id="artifact:" + name, sha256=digest,
             ))
+        if retryable:
+            return StageReceipt(
+                **_base_receipt_values(
+                    invocation, state="waiting", blockers=_result_blockers(result, "workflow_neb_collection_incomplete"),
+                    backend="remote",
+                ),
+                output_refs=tuple(refs), retryable=True, next_tool=invocation.stage.tool_name,
+                continuation_token="neb.collect." + _payload_sha256({
+                    "attempt_id": invocation.attempt_id, "missing": missing, "present": present,
+                }),
+                result_summary={"verified_artifacts": present, "missing_artifacts": missing},
+                execution_requested=True, execution_performed=bool(result.get("collect_executed")),
+                files_written=bool(result.get("files_written", False)),
+            )
     except (KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
         return StageReceipt(
             **_base_receipt_values(invocation, state="blocked", blockers=_result_blockers(result, str(exc)), backend="remote"),
@@ -305,6 +334,19 @@ def _collect_neb_outputs(invocation: Any, invoke_tool: Any) -> Any:
         output_refs=tuple(refs), execution_requested=True, execution_performed=True,
         files_written=True, output_collected=True, integrity_passed=True,
     )
+
+
+def _retryable_collection(result: Any, missing: list[str]) -> bool:
+    """Only named absence or interrupted transfer can resume under the same receipt."""
+    blockers = set(_result_blockers(result, "workflow_neb_collection_incomplete"))
+    recoverable = {"vasp_output_collection_failed", "vasp_outputs_missing_after_collection"}
+    recoverable.update(
+        f"{reason}:{name}" for name in missing for reason in (
+            "remote_artifact_resolution_failed", "vasp_artifact_transfer_in_progress",
+            "vasp_artifact_transfer_timeout",
+        )
+    )
+    return blockers <= recoverable and any(":" in item for item in blockers)
 
 
 def _parse_neb_outputs(invocation: Any, invoke_tool: Any) -> Any:
