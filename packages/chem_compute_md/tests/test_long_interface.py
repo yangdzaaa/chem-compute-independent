@@ -503,6 +503,23 @@ def test_growth(series, tmp_path, suffix):
         analyze_segments([str(path)], resume_state=a["resume_state"], **opts)
 
 
+@pytest.mark.parametrize("suffix", ["xtc", "trr"])
+def test_open_tail_reads_from_nearest_byte_anchor(series, tmp_path, suffix):
+    args, write = series
+    source = write(f"complete.{suffix}", range(820))
+    from pathlib import Path
+
+    tail = tmp_path / f"open.{suffix}"
+    tail.write_bytes(Path(source).read_bytes()[:-9])
+    options = args | dict(detail="density", growing=True)
+    before = analyze_segments([str(tail)], **options)
+    restored = analyze_segments(
+        [str(tail)], resume_state=before["resume_state"], extract=[812, 803, 812], **options
+    )
+    assert restored["recovery"]["indexed_frames_decoded"] <= 128
+    assert [row["step"] for row in restored["indexed_snapshots"]] == [16240, 16060, 16240]
+
+
 @pytest.mark.parametrize("ext", ["xtc", "trr"])
 def test_new_process_resume(series, tmp_path, ext):
     import json

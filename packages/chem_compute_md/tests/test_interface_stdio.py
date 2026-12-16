@@ -160,6 +160,16 @@ def test_router(tmp_path):
             assert charge_page["recovery"]["indexed_frames_decoded"] == 3
             assert [row["source_frame"] for row in charge_page["indexed_snapshots"]] == [3, 0, 2]
             assert [row["step"] for row in charge_page["indexed_snapshots"]] == [500, 0, 400]
+            live_path = tmp_path / "open.xtc"
+            live_path.write_bytes(Path(online_example["paths"][1]).read_bytes()[:-8])
+            live_args = online_example | dict(paths=[str(live_path)], growing=True, extract=[2])
+            opened = await stream(live_args)
+            assert opened["pending_bytes"] > 0
+            await stream(live_args | dict(extract=[3]), expected="error")
+            reread = await stream(live_args | dict(resume_state=opened["resume_state"]))
+            assert reread["recovery"]["decoded_frames"] == 0
+            assert reread["recovery"]["indexed_anchor_seeks"] == 1
+            assert reread["indexed_snapshots"][0]["step"] == 400
             assert charge_page["charge_segment_page"]["next_offset"] is None
             assert charge_page["charge_segment_page"]["segments"][0]["frames"] == 2
             replacement = str(tmp_path / "repaired.xtc")

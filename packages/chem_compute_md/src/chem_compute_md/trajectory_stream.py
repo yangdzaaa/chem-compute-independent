@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from bisect import bisect_right
 from functools import partial
 from pathlib import Path
 
@@ -185,7 +186,17 @@ def _rolling(
             prior = {"interval": dt, "last_step": last}
         cursor.clear()
         for batch in growing_blocks(
-            path, atoms, chunk, interval, None, prior, cursor, skip, max_interval_ps, read_stats
+            path,
+            atoms,
+            chunk,
+            interval,
+            None,
+            prior,
+            cursor,
+            skip,
+            max_interval_ps,
+            read_stats,
+            frame_offset=offset + count,
         ):
             times = batch[1]
             if first is None:
@@ -319,20 +330,32 @@ def _charge_page(page, state, describe):
     )
 
 
-def _read_indices(path, indices, atoms, pending, counters):
-    if pending:
-        # MDTraj may refuse to index a file with a torn final record.
+def _read_indices(path, indices, atoms, open_cursor, counters):
+    if open_cursor:
+        # Byte anchors are located only while decoding complete records.
         from MDAnalysis.lib.formats.libmdaxdr import TRRFile, XTCFile
 
         reader = XTCFile if Path(path).suffix.lower() == ".xtc" else TRRFile
+        anchors = dict(open_cursor.get("frame_anchors", []))
+        keys = sorted(anchors)
         with reader(path) as stream:
             current = -1
             try:
                 for index in indices:
+                    anchor_pos = bisect_right(keys, index) - 1
+                    if anchor_pos >= 0 and keys[anchor_pos] > current:
+                        anchor = keys[anchor_pos]
+                        stream._bytes_seek(anchors[anchor])
+                        current = anchor - 1
+                        counters["indexed_anchor_seeks"] += 1
                     while current < index:
                         frame = stream.read()
                         current += 1
                         counters["indexed_frames_decoded"] += 1
+                    if stream._bytes_tell() > open_cursor["bytes"] or not getattr(
+                        frame, "hasx", True
+                    ):
+                        raise ValueError("indexed frame lies beyond the validated XDR prefix")
                     yield frame.x, frame.time, frame.step, frame.box
             except (EOFError, OSError, StopIteration) as exc:
                 raise ValueError(
@@ -350,14 +373,14 @@ def _read_indices(path, indices, atoms, pending, counters):
             yield xyz[0], time[0], step[0], box[0]
 
 
-def _indexed_frames(history, frames, topology, atoms, selected, discard_count, stride, pending):
+def _indexed_frames(history, frames, topology, atoms, selected, discard_count, stride, cursor):
     """Use the validated frame map to reopen only the requested segments."""
     if len(frames) * atoms > 50000 or any(not 0 <= i < selected for i in frames):
         raise ValueError("invalid frame index or extract exceeds 50000 atom positions")
     ends = np.cumsum([row[2] for row in history])
     reads = {}
     result = [None] * len(frames)
-    counters = {"indexed_frames_decoded": 0}
+    counters = {"indexed_frames_decoded": 0, "indexed_anchor_seeks": 0}
     for position, frame in enumerate(frames):
         joined = discard_count + frame * stride
         segment = int(np.searchsorted(ends, joined, side="right"))
@@ -370,7 +393,7 @@ def _indexed_frames(history, frames, topology, atoms, selected, discard_count, s
             path,
             (row[-1] for row in ordered),
             atoms,
-            pending and segment == len(history) - 1,
+            cursor if segment == len(history) - 1 else None,
             counters,
         )
         for (position, frame, joined, local), (xyz, time, step, box) in zip(
@@ -794,7 +817,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
             selected,
             total - raw,
             stride,
-            cursor.get("pending_bytes", 0),
+            cursor if cursor.get("pending_bytes") or cursor.get("frame_anchors") else None,
         )
         if extract is not None
         else (None, {})

@@ -5,6 +5,9 @@ from pathlib import Path
 
 import numpy as np
 
+FRAME_ANCHOR_INTERVAL = 128
+MAX_FRAME_ANCHORS = 8192
+
 
 def validate_header(raw, pos, suffix, remaining):
     """Validate the XDR magic while allowing an unfinished trailing word."""
@@ -26,6 +29,7 @@ def growing_blocks(
     overlap=0,
     max_interval_ps=None,
     read_stats=None,
+    frame_offset=0,
 ):
     from MDAnalysis.lib.formats.libmdaxdr import TRRFile, XTCFile
 
@@ -34,6 +38,8 @@ def growing_blocks(
     if cls is None:
         raise ValueError("require XTC/TRR")
     old = state.get("cursor", {})
+    anchors = list(old.get("frame_anchors", []))
+    index = frame_offset
     pos = old.get("bytes", 0)
     limit = p.stat().st_size
     if pos > limit or pos < 0:
@@ -78,6 +84,9 @@ def growing_blocks(
                     break
                 if end <= pos or not getattr(frame, "hasx", True) or not np.isfinite(frame.time):
                     raise ValueError("invalid XDR frame")
+                if index % FRAME_ANCHOR_INTERVAL == 0 and len(anchors) < MAX_FRAME_ANCHORS:
+                    anchors.append([index, pos])
+                index += 1
                 if previous is not None:
                     delta = frame.time - previous
                     if dt is None:
@@ -102,7 +111,13 @@ def growing_blocks(
         advance(pos)
     if target is not None and (last != target or pos != limit):
         raise ValueError("incomplete production or pending tail")
-    cursor.update(bytes=pos, time=previous, sha256=digest.hexdigest(), pending_bytes=limit - pos)
+    cursor.update(
+        bytes=pos,
+        time=previous,
+        sha256=digest.hexdigest(),
+        pending_bytes=limit - pos,
+        frame_anchors=anchors,
+    )
 
 
 def pair_counts(xyz, cell, carbon, nitrogen, edges, vectors):
