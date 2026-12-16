@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from itertools import product
 from typing import Annotated, Literal
 
+from ase.formula import Formula
 from pydantic import Field
 
 from .kinetic_handoff import Input, Name
@@ -17,6 +18,7 @@ INPUT_VERSION = "chem.compute.lattice-kmc-input.v1"
 MAX_SITES = 100_000
 MAX_EDGES = 500_000
 MAX_INSTANCES = 1_000_000
+MAX_MOTIF_CANDIDATES = 8 * MAX_INSTANCES
 Seconds = Annotated[float, Field(ge=0)]
 Positive = Annotated[float, Field(gt=0)]
 Seed = Annotated[int, Field(ge=0, le=2**53 - 1)]
@@ -88,6 +90,10 @@ class Thermodynamics(Input):
     reference_state: Name
     source: Name
     pair_energies: list[PairEnergy] = Field(default_factory=list)
+    equilibrium_state_grand_energies_ev: dict[Name, dict[Name, float]] | None = Field(
+        default=None,
+        description="Grand energies by site type and state at the declared reservoir conditions.",
+    )
     log_ratio_tolerance: Positive = 1e-8
 
 
@@ -116,8 +122,12 @@ class NetworkRate(Input):
 
 class Rule(Input):
     id: Name
-    roles: list[Role] = Field(min_length=1, max_length=2)
+    roles: list[Role] = Field(min_length=1, max_length=3)
     edge_kind: Name | None = None
+    motif: Literal["open_chain", "triangle"] | None = Field(
+        default=None,
+        description="Three-role geometry. The second role is central in an open chain.",
+    )
     orientation: Literal["either", "along", "against"] = "either"
     rate: Annotated[SuppliedRate | NetworkRate, Field(discriminator="mode")]
     local_balance: LocalBalance | None = None
@@ -130,6 +140,17 @@ class NetworkBinding(Input):
     site_type_pools: dict[Name, Name] = Field(min_length=1)
 
 
+class Composition(Input):
+    formula: str
+    charge: int
+
+
+class Chemistry(Input):
+    source: Name
+    surface: dict[Name, Composition]
+    reservoirs: dict[Name, Composition]
+
+
 class Model(Input):
     contract_version: Literal[INPUT_VERSION] = INPUT_VERSION
     lattice: Annotated[ExplicitLattice | PeriodicLattice, Field(discriminator="mode")]
@@ -137,22 +158,29 @@ class Model(Input):
     rules: list[Rule] = Field(min_length=1)
     network: NetworkBinding | None = None
     thermodynamics: Thermodynamics | None = None
+    chemistry: Chemistry | None = None
     tof_site_types: list[Name] | None = None
     seeds: list[Seed] = Field(min_length=1, max_length=128)
     equilibration_s: Seconds
     end_time_s: Positive
     production_blocks: Annotated[int, Field(ge=2, le=64)] | None = None
+    track_exposure: list[Name] = Field(
+        default_factory=list,
+        max_length=64,
+        description="Rule IDs for integration of combined forward and reverse propensity.",
+    )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Instance:
     rule_index: int
     sites: tuple[int, ...]
     before: tuple[str, ...]
     after: tuple[str, ...]
+    changed_sites: tuple[int, ...]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Rate:
     forward: float
     reverse: float
@@ -171,9 +199,10 @@ class Compiled:
     incident_edges: list[list[int]]
     site_counts: dict[str, int]
     tof_site_count: int
+    chemistry_report: dict
 
 
-def _periodic_sites(lattice: PeriodicLattice) -> tuple[list[Site], list[Edge]]:
+def _periodic_sites(lattice: PeriodicLattice, *, track_offsets: bool):
     shape = lattice.shape
     if len(shape) != len(lattice.periodic):
         raise ValueError("periodic_axes_dimension_mismatch")
@@ -189,7 +218,7 @@ def _periodic_sites(lattice: PeriodicLattice) -> tuple[list[Site], list[Edge]]:
     def site_id(cell, member):
         return f"{','.join(map(str, cell))}:{member}"
 
-    sites, edges = [], []
+    sites, edges, offsets = [], [], []
     for cell in product(*(range(size) for size in shape)):
         for member in lattice.basis:
             label = site_id(cell, member.id)
@@ -215,17 +244,22 @@ def _periodic_sites(lattice: PeriodicLattice) -> tuple[list[Site], list[Edge]]:
                         directed=bond.directed,
                     )
                 )
+                if track_offsets:
+                    offsets.append(tuple(bond.offset))
     if lattice.initial_overrides.keys() - {site.id for site in sites}:
         raise ValueError("unknown_initial_override_site")
-    return sites, edges
+    return sites, edges, offsets
 
 
-def _lattice(model: Model) -> tuple[list[Site], list[tuple[int, int, str, bool]]]:
+def _lattice(model: Model):
     lattice = model.lattice
     if isinstance(lattice, ExplicitLattice):
         sites, edges = lattice.sites, lattice.edges
+        offsets = []
     else:
-        sites, edges = _periodic_sites(lattice)
+        sites, edges, offsets = _periodic_sites(
+            lattice, track_offsets=any(rule.motif == "triangle" for rule in model.rules)
+        )
     site_indices = {site.id: index for index, site in enumerate(sites)}
     if len(site_indices) != len(sites):
         raise ValueError("duplicate_lattice_site_id")
@@ -234,7 +268,8 @@ def _lattice(model: Model) -> tuple[list[Site], list[tuple[int, int, str, bool]]
             raise ValueError(f"undeclared_lattice_site_type_or_state:{site.id}")
     seen = set()
     indexed = []
-    for edge in edges:
+    periodic_offsets = {}
+    for index, edge in enumerate(edges):
         a, b = edge.sites
         if a == b:
             raise ValueError(f"self_edge_or_periodic_image_alias:{a}")
@@ -247,7 +282,11 @@ def _lattice(model: Model) -> tuple[list[Site], list[tuple[int, int, str, bool]]
         seen.add(unordered_endpoints)
         endpoints = directed_endpoints if edge.directed else unordered_endpoints
         indexed.append((*endpoints, edge.kind, edge.directed))
-    return sites, sorted(indexed)
+        if offsets:
+            a_index, b_index = directed_endpoints
+            periodic_offsets[a_index, b_index] = offsets[index]
+            periodic_offsets[b_index, a_index] = tuple(-shift for shift in offsets[index])
+    return sites, sorted(indexed), periodic_offsets
 
 
 def _fold_activity(base, factor, stoichiometry, activities, step):
@@ -349,15 +388,67 @@ def _rates(model: Model) -> list[Rate]:
     return rates
 
 
-def _instances(model, site_types, site_groups, edge_groups, rates):
+def _chemical_balance(model, rates):
+    declaration = model.chemistry
+    network = model.network
+    if declaration is None and network is None:
+        return {"status": "unchecked", "reason": "composition_not_declared"}
+    surface_names = {state for states in model.site_types.values() for state in states}
+    reservoir_names = {name for rate in rates for name in rate.reservoir_change}
+    if declaration is not None:
+        if (
+            declaration.surface.keys() != surface_names
+            or declaration.reservoirs.keys() != reservoir_names
+        ):
+            raise ValueError("lattice_chemistry_requires_all_surface_states_and_reservoirs")
+        surface, reservoirs = declaration.surface, declaration.reservoirs
+        source = declaration.source
+    else:
+        surface = {name: network.document.species[name] for name in surface_names}
+        reservoirs = {name: network.document.species[name] for name in reservoir_names}
+        source = network.source
+
+    def inventory(species):
+        return {
+            **(Formula(species.formula, strict=True).count() if species.formula else {}),
+            "charge": species.charge,
+        }
+
+    solids = {name: inventory(species) for name, species in surface.items()}
+    gases = {name: inventory(species) for name, species in reservoirs.items()}
+    if declaration is not None and network is not None:
+        for observed in (solids, gases):
+            if any(
+                counts != inventory(network.document.species[name])
+                for name, counts in observed.items()
+            ):
+                raise ValueError("lattice_chemistry_open_network_composition_mismatch")
+    for rule, rate in zip(model.rules, rates, strict=True):
+        balance = Counter()
+        for role in rule.roles:
+            balance.update(solids[role.after])
+            balance.subtract(solids[role.before])
+        for name, count in rate.reservoir_change.items():
+            balance.update({key: value * count for key, value in gases[name].items()})
+        invalid = ",".join(sorted(key for key, amount in balance.items() if amount))
+        if invalid:
+            raise ValueError(f"lattice_atom_or_charge_balance_failure:{rule.id}:{invalid}")
+    return {"status": "checked", "source": source, "rule_count": len(model.rules)}
+
+
+def _instances(model, site_types, site_groups, edge_groups, rates, offsets):
     instances = []
     seen = {}
     for index, (rule, rate) in enumerate(zip(model.rules, rates, strict=True)):
         arity = len(rule.roles)
         if (arity == 1) != (rule.edge_kind is None):
-            raise ValueError(f"edge_kind_required_for_two_roles_only:{rule.id}")
+            raise ValueError(f"edge_kind_required_for_multi_site_rule:{rule.id}")
+        if (arity == 3) != (rule.motif is not None):
+            raise ValueError(f"motif_required_for_three_roles_only:{rule.id}")
         if arity == 1 and rule.orientation != "either":
             raise ValueError(f"orientation_requires_edge:{rule.id}")
+        if arity == 3 and rule.motif == "triangle" and rule.orientation != "either":
+            raise ValueError(f"triangle_requires_unoriented_roles:{rule.id}")
         for role in rule.roles:
             if {role.before, role.after} - set(model.site_types.get(role.site_type, ())):
                 raise ValueError(f"undeclared_role_state_or_site_type:{rule.id}:{role.site_type}")
@@ -372,11 +463,15 @@ def _instances(model, site_types, site_groups, edge_groups, rates):
             matches = edge_groups.get(rule.edge_kind, ())
             if rule.orientation != "either" and any(not directed for _, _, directed in matches):
                 raise ValueError(f"oriented_rule_requires_directed_edge_kind:{rule.id}")
+            orders = (
+                order for a, b, _ in matches for order in _edge_orders(a, b, rule.orientation)
+            )
+            if arity == 3:
+                orders = _three_site_orders(orders, matches, rule.motif, offsets)
             assignments = (
                 order
-                for a, b, _ in matches
-                for order in _edge_orders(a, b, rule.orientation)
-                if (site_types[order[0]], site_types[order[1]]) == allowed_types
+                for order in orders
+                if tuple(site_types[site] for site in order) == allowed_types
             )
         start = len(instances)
         changes = tuple(sorted(rate.reservoir_change.items()))
@@ -400,7 +495,12 @@ def _instances(model, site_types, site_groups, edge_groups, rates):
             if len(instances) == MAX_INSTANCES:
                 raise ValueError("lattice_event_instance_limit_exceeded")
             seen[key] = index
-            instances.append(Instance(index, assignment, before, after))
+            changed = tuple(
+                site
+                for site, left, right in zip(assignment, before, after, strict=True)
+                if left != right
+            )
+            instances.append(Instance(index, assignment, before, after, changed))
         if len(instances) == start:
             raise ValueError(f"no_matching_lattice_sites_or_edges:{rule.id}")
     return instances
@@ -414,6 +514,35 @@ def _edge_orders(a: int, b: int, orientation: str):
     return ((a, b), (b, a))
 
 
+def _three_site_orders(orders, matches, motif, offsets):
+    neighbors = {}
+    incoming = Counter()
+    for a, b in orders:
+        neighbors.setdefault(a, []).append(b)
+        incoming[b] += 1
+    if sum(incoming[node] * len(links) for node, links in neighbors.items()) > MAX_MOTIF_CANDIDATES:
+        raise ValueError("lattice_three_site_motif_candidate_limit_exceeded")
+    links = {(min(a, b), max(a, b)) for a, b, _ in matches}
+    triangle = motif == "triangle"
+    for a, adjacent in neighbors.items():
+        for center in adjacent:
+            for b in neighbors.get(center, ()):
+                if a == b or ((min(a, b), max(a, b)) in links) != triangle:
+                    continue
+                if (
+                    triangle
+                    and offsets
+                    and any(
+                        x + y + z
+                        for x, y, z in zip(
+                            offsets[a, center], offsets[center, b], offsets[b, a], strict=True
+                        )
+                    )
+                ):
+                    continue  # The loop closes only after folding periodic images.
+                yield (a, center, b)
+
+
 def compile_model(model: Model) -> Compiled:
     if model.equilibration_s >= model.end_time_s:
         raise ValueError("equilibration_must_end_before_production_end")
@@ -421,10 +550,14 @@ def compile_model(model: Model) -> Compiled:
         raise ValueError("replica_seeds_must_be_unique")
     if len({rule.id for rule in model.rules}) != len(model.rules):
         raise ValueError("duplicate_lattice_rule_id")
+    if len(set(model.track_exposure)) != len(model.track_exposure) or (
+        set(model.track_exposure) - {rule.id for rule in model.rules}
+    ):
+        raise ValueError("lattice_track_exposure_requires_unique_rule_ids")
     for kind, states in model.site_types.items():
         if not states or len(set(states)) != len(states):
             raise ValueError(f"site_type_requires_unique_states:{kind}")
-    sites, indexed = _lattice(model)
+    sites, indexed, offsets = _lattice(model)
     edges = [(a, b, kind) for a, b, kind, _ in indexed]
     directed_edges = [directed for _, _, _, directed in indexed]
     site_types = [site.site_type for site in sites]
@@ -447,7 +580,8 @@ def compile_model(model: Model) -> Compiled:
         incident_edges[a].append(index)
         incident_edges[b].append(index)
     rates = _rates(model)
-    instances = _instances(model, site_types, site_groups, edge_groups, rates)
+    instances = _instances(model, site_types, site_groups, edge_groups, rates, offsets)
+    chemistry_report = _chemical_balance(model, rates)
     incident_instances: list[list[int]] = [[] for _ in sites]
     for index, instance in enumerate(instances):
         for site in instance.sites:
@@ -463,4 +597,5 @@ def compile_model(model: Model) -> Compiled:
         incident_edges,
         counts,
         sum(counts[kind] for kind in tof_types),
+        chemistry_report,
     )
