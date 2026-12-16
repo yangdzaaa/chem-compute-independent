@@ -1,3 +1,6 @@
+from copy import deepcopy
+from hashlib import sha256
+
 from _mcp_router_helpers import load_mcp_module
 from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
 from pytest import approx
@@ -53,6 +56,10 @@ def test_cross_stage_retry_and_reuse():
     assert out["elapsed_s"] == 14 and out["total_fee"] == 6
     assert out["fee_bounds"] == [6, 6] and out["elapsed_s_bounds"] == [14, 14]
     assert out["retries"] == 1 and out["reused"] == ["rates"]
+    sources = options["reuse"][0]
+    del sources["result_id"]
+    assert chain()["incomplete"] == ["rates"]
+    sources["result_id"] = "old"
     options["reuse"][0]["verified"] = False
     assert chain()["incomplete"] == ["rates"]
 
@@ -99,6 +106,18 @@ def test_orchestration_skill_examples_source_stdio(tmp_path, monkeypatch):
         cap = cost_request["efficiency"]["workflows"][0]["upper_bounds"]["dft_core_hours"]
         cap["value"] = 0.5
         assert call_mcp_tool(process, costs, cost_request, 5)["status"] == "BLOCK"
+        request = skill_example(skill, costs, case="delivery-queue")
+        delivery = call_mcp_tool(process, costs, request, 30)["efficiency"]
+        assert delivery["delivery_s_per_valid"] == 24
+        assert delivery["queue_s_bounds"] == [7, 7]
+        assert delivery["workflows"][0]["dft_core_hours_bounds"] == [3, 3]
+        episode = request["tasks"][0]["queue_episodes"][0]
+        episode["started_s"] = 3
+        invalid = call_mcp_tool(process, costs, request, 31)
+        assert invalid["reason"] == "conflicting_queue_episode_end"
+        del episode["started_s"]
+        restored = call_mcp_tool(process, costs, request, 32)["efficiency"]
+        assert restored == delivery
         overlap = skill_example(skill, costs, case="execution-overlap")
         workflow = call_mcp_tool(process, costs, overlap, 19)["efficiency"]["workflows"][0]
         execution = workflow["execution_wall_time"]
@@ -332,6 +351,324 @@ def test_cancelled_allocation_and_retry_before_reuse():
     ambiguous = fn(dict(tasks=rows, efficiency=dict(reuse=[reuse], workflows=[workflow])))
     assert ambiguous["status"] == "BLOCK"
     assert ambiguous["reason"] == "ambiguous_scheduler_gpu_allocation"
+
+
+def test_efficiency_delivery_and_queue_reference_values():
+    fn = load_mcp_module("mcp_campaign_tools").chem_compute_campaign_evidence_matrix
+    abort = dict(
+        system_id="vasp",
+        attempt=1,
+        state="CANCELLED",
+        submitted=True,
+        scheduler_accepted=True,
+        prepared_s=2,
+        dft_core_hours=1,
+        gpu_hours=0,
+        mlip_cpu_hours=0,
+        execution_skipped=True,
+        human_interventions=1,
+        intervention_reasons=["queue cancellation"],
+        duplicate=False,
+        queue_episodes=[dict(episode_id="a", queued_s=3, cancelled_s=8)],
+    )
+    primary = dict(
+        system_id="vasp",
+        attempt=2,
+        state="COMPLETED",
+        accepted=True,
+        result_id="structure-A",
+        prepared_s=9,
+        accepted_s=30,
+        dft_core_hours=2,
+        gpu_hours=0,
+        mlip_cpu_hours=0,
+        execution_started_s=12,
+        execution_stopped_s=26,
+        human_interventions=0,
+        submitted=True,
+        queue_episodes=[dict(episode_id="b", queued_s=9, started_s=12)],
+        duplicate=False,
+    )
+    duplicate = dict(
+        primary,
+        attempt=3,
+        prepared_s=40,
+        accepted_s=50,
+        dft_core_hours=1,
+        execution_started_s=42,
+        execution_stopped_s=49,
+        queue_episodes=[dict(episode_id="c", queued_s=40, started_s=42)],
+        duplicate=True,
+    )
+    mlip = dict(
+        system_id="mlip",
+        attempt=1,
+        state="DONE",
+        accepted=True,
+        result_id="screen-1",
+        engine="mlip",
+        allocated_cpus=2,
+        allocated_gpus=1,
+        elapsed_s=1800,
+        hardware="gpu-a",
+        prepared_s=4,
+        accepted_s=27,
+        dft_core_hours=0,
+        human_interventions=1,
+        execution_started_s=13,
+        execution_stopped_s=25,
+        submitted=True,
+        duplicate=False,
+        queue_episodes=[dict(episode_id="d", queued_s=8, started_s=13)],
+    )
+    args = dict(
+        tasks=[abort, primary, duplicate, mlip, dict(primary), dict(mlip, preview=True)],
+        efficiency=dict(
+            closed=True,
+            group_by=["hardware"],
+            workflows=[
+                dict(
+                    id="bundle",
+                    stages=["vasp", "mlip"],
+                    currency="CNY",
+                    report_execution=True,
+                )
+            ],
+        ),
+    )
+
+    def run():
+        return fn(args)
+
+    report = run()["efficiency"]
+    workflow = report["workflows"][0]
+    assert report["attempts"] == 4 and report["unique_valid_bounds"] == [2, 2]
+    assert report["first_scheduler_acceptance"]["bounds"] == [0.5, 1]
+    assert report["first_scientific_acceptance"]["bounds"] == [0.5, 0.5]
+    assert report["dft_core_hours_per_valid"] == 2
+    assert report["delivery_s_per_valid"] == (28 + 23) / 2
+    assert report["duplicate_submission"]["final_rate"] == 0.25
+    assert report["observations"]["human_interventions"]["sum"] == 2
+    assert report["observations"]["queue_cancelled_episodes"]["sum"] == 1
+    assert report["queue_s_bounds"] == [15, 15]
+    assert workflow["elapsed_s_bounds"] == [28, 28]
+    assert workflow["dft_core_hours_bounds"] == [4, 4]
+    assert workflow["mlip_cpu_hours_bounds"] == [1, 1]
+    assert workflow["gpu_hours_bounds"] == [0.5, 0.5]
+    assert report["by"]["hardware"]["gpu-a"]["mlip_cpu_hours"]["sum"] == 1
+    assert workflow["execution_wall_time"]["observed"] == dict(
+        elapsed_s=37,
+        busy_union_s=21,
+        cumulative_s=33,
+    )
+    args["tasks"].remove(args["tasks"][4])
+    duplicate.update(state="RUNNING", accepted=None, accepted_s=None, observed_s=52)
+    duplicate.pop("execution_stopped_s")
+    duplicate["queue_episodes"].append(dict(episode_id="d", queued_s=44, observed_s=52))
+    report = run()["efficiency"]
+    assert report["queue_s_bounds"] == [23, None]
+    assert report["unique_valid_bounds"] == [2, 3]
+    assert report["dft_core_hours_per_valid_bounds"] == [4 / 3, None]
+    assert report["workflows"][0]["dft_core_hours_bounds"] == [4, None]
+    assert report["workflows"][0]["elapsed_s_bounds"] == [28, None]
+
+
+def test_efficiency_distinguishes_closed_accounting_from_scientific_delivery():
+    fn = load_mcp_module("mcp_campaign_tools").chem_compute_campaign_evidence_matrix
+    task = dict(
+        system_id="vasp",
+        task_id="t1",
+        attempt=1,
+        state="RUNNING",
+        engine="vasp",
+        job_id="10",
+        target="site-a",
+        remote_workdir="/run/original",
+        prepared_s=12,
+        scheduler_receipt=dict(
+            JobId="10",
+            WorkDir="/run/original",
+            JobState="FAILED",
+            AllocCPUS=2,
+            ElapsedRaw=1800,
+            AllocTRES="gres/gpu=0",
+        ),
+    )
+    scope = dict(
+        closed=True,
+        workflows=[dict(id="bundle", stages=["vasp"], currency="CNY")],
+        focus_system_ids=["vasp", "candidate", "missing"],
+    )
+
+    def run(*rows):
+        return fn(dict(tasks=list(rows), efficiency=scope))
+
+    report = run(task)["efficiency"]
+    assert report["pending_outcomes"] == report["unique_valid"] == 0
+    assert report["first_scheduler_acceptance"]["final_rate"] == 1
+    assert report["workflows"][0]["elapsed_s"] is None
+    assert report["workflows"][0]["dft_core_hours_bounds"] == [1, 1]
+    assert report["workflows"][0]["gpu_hours_bounds"] == [0, 0]
+    prepared = dict(system_id="candidate", attempt=1, state="PREPARED", accepted=True, metal="Cu")
+    pending = run(task, prepared)["efficiency"]
+    assert pending["unique_valid_bounds"] == [0, 1]
+    assert pending["by"]["metal"]["Cu"]["input_only"] == 1
+    assert {key: value["cost_status"] for key, value in pending["focused_attempts"].items()} == {
+        "vasp": "observed",
+        "candidate": "missing_costs",
+        "missing": "missing_receipts",
+    }
+    second = deepcopy(task)
+    second.update(attempt=2, task_id="t2", remote_workdir="/run/copied")
+    second["scheduler_receipt"]["WorkDir"] = second["remote_workdir"]
+    assert run(task, second)["reason"] == "scheduler_allocation_reused_across_attempts"
+    second["target"] = "site-b"
+    assert run(task, second)["efficiency"]["costs"]["dft_core_hours"]["sum"] == 2
+    step = deepcopy(task)
+    step["job_id"] = step["scheduler_receipt"]["JobId"] = "10.batch"
+    assert run(step)["reason"] == "scheduler_receipt_mismatch"
+    second["attempt"] = 3
+    report = run(task, second)["efficiency"]
+    assert report["systems_with_attempt_gaps"] == 1
+    assert report["unique_valid_bounds"] == [0, None]
+    assert report["workflows"][0]["dft_core_hours_bounds"] == [2, None]
+    task["queue_episodes"] = [
+        dict(episode_id="a", queued_s=14, cancelled_s=18),
+        dict(episode_id="b", queued_s=17, started_s=20),
+    ]
+    assert run(task)["reason"] == "overlapping_queue_episodes"
+    task["queue_episodes"][1]["queued_s"] = 18
+    assert run(task)["efficiency"]["queue_s_bounds"] == [6, 6]
+    task["prepared_s"] = 10**400
+    assert run(task)["reason"] == "invalid_attempt_time:prepared_s"
+
+
+def test_parent_weighted_pairs_and_selective_verification_stdio(tmp_path, monkeypatch):
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(tmp_path))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    roots = [
+        ("Cu", "p1", "N 0 0 1.8\nO 0 1.2 1.8"),
+        ("Cu", "p1", "N 0 0 1.8\nO 1.2 0 1.8"),
+        ("Cu", "p2", "N 0 0 2.2\nO 0 1.2 2.2"),
+        ("Ag", "p3", "N 0 0 2.3\nO 0 1.2 2.3"),
+    ]
+    origins = [
+        dict(
+            pair_id=str(i),
+            metal=metal,
+            facet="111",
+            parent_id=parent,
+            adsorbate="NO",
+            initial_hash=sha256(geometry.encode()).hexdigest(),
+            hardware="same-cpu",
+            dft_settings_hash="settings",
+            acceptance_rule="intact",
+            environment="same-build",
+        )
+        for i, (metal, parent, geometry) in enumerate(roots)
+    ]
+    tasks = []
+    for arm, costs in (("A", [5, 7, 5, 1]), ("B", [3, 4, 3, 8]), ("C", [2, 3, 2, 9])):
+        for i, (origin, cost) in enumerate(zip(origins, costs, strict=True)):
+            failed = arm == "C" and i == 2
+            tasks.append(
+                dict(
+                    origin,
+                    arm=arm,
+                    system_id=f"{arm}-{i}",
+                    attempt=1,
+                    state="FAILED" if failed else "COMPLETED",
+                    accepted=not failed,
+                    dft_core_hours=cost,
+                    result_id=None if failed else f"{arm}-{origin['parent_id']}",
+                    identity_retained=not failed,
+                )
+            )
+    candidates = [
+        dict(
+            candidate_id=str(i),
+            kept=i < 2,
+            ml_ev=i,
+            dft_ev=energy,
+            valid=(i != 6),
+            stratum="large" if i < 6 else "small",
+        )
+        for i, energy in enumerate([0.0, 0.075, 0.15, 2, 3, 4, 5, 6])
+    ]
+    screen = dict(
+        composition="CuNO",
+        model_version="m",
+        dft_settings_hash="settings",
+        validity_rule="intact",
+        k=2,
+        degeneracy_ev=0.08,
+        candidates=candidates,
+    )
+    args = dict(
+        tasks=tasks,
+        efficiency=dict(closed=True),
+        paired=dict(origins=origins, from_tasks=True, holdout_metals=["Cu"]),
+        validation=dict(screens=[screen]),
+    )
+    process = start_mcp_server("compute")
+    tool = "chem_compute_campaign_evidence_matrix"
+    try:
+        initialize_mcp(process)
+        assert call_mcp_tool(process, "chem_compute_list_servers", {}, 1)["status"] == "ok"
+        assert call_mcp_tool(
+            process,
+            "chem_compute_list_tools",
+            dict(server="chem-compute", tool=tool, detail="full"),
+            2,
+        )["tools"][0]["inputSchema"]["properties"]["validation"]
+        report = call_mcp_tool(process, tool, args, 3)
+        assert report["status"] == "ok"
+        paired = report["paired"]
+        assert paired["causal_savings"] is None
+        held = {
+            r["arm"]: r
+            for r in paired["comparisons"]
+            if r["split"] == "test" and r["metal"] is None
+        }
+        delta = held["B"]["metrics"]["dft_core_hours"]
+        assert (delta["parents"], delta["pairs"], delta["delta"]) == (2, 3, -2.25)
+        half_width = 0.25 * 12.7062047364321
+        assert delta["parent_mean_t95"] == approx([-2.25 - half_width, -2.25 + half_width])
+        assert held["B"]["arm_summary"]["A"]["dft_core_hours_per_unique_valid"] == 8.5
+        assert held["C"]["metrics"]["accepted"]["delta"] == -0.5
+        census = report["validation"]["screens"][0]
+        assert census["target_ids"] == ["0", "1", "2"]
+        assert census["top_k_recall"] == approx(2 / 3)
+
+        for r in candidates[2:]:
+            r.pop("valid")
+        screen.update(sampling="stratified_srswor", draw=dict(seed=42, rejected_per_stratum=2))
+        drawn = call_mcp_tool(process, tool, args, 4)["validation"]["screens"][0]
+        assert drawn["top_k_recall"] is drawn["false_elimination_rate"] is None
+        sample = dict(large=[], small=[])
+        for row in drawn["draw"]:
+            candidate = candidates[int(row["candidate_id"])]
+            sample[candidate["stratum"]].append(candidate)
+        assert {k: len(v) for k, v in sample.items()} == {"large": 2, "small": 2}
+        for stratum, checked in sample.items():
+            for i, candidate in enumerate(checked):
+                candidate.update(
+                    valid=i == 0, inclusion_probability=0.5 if stratum == "large" else 1
+                )
+        estimated = call_mcp_tool(process, tool, args, 5)["validation"]["screens"][0]
+        assert estimated["false_elimination_rate"] == approx(3 / 5)
+        assert estimated["top_k_recall"] is None and estimated["standard_error"] > 0
+        origins[1]["metal"] = "Ag"
+        leak = call_mcp_tool(process, tool, args, 6)
+        assert leak["status"] == "BLOCK" and leak["reason"] == "parent_or_geometry_leakage"
+        origins[1]["metal"] = "Cu"
+        tasks[0]["initial_hash"] = "0" * 64
+        assert call_mcp_tool(process, tool, args, 7)["reason"] == "unmatched_pair"
+        tasks[0]["initial_hash"] = origins[0]["initial_hash"]
+        assert call_mcp_tool(process, tool, args, 8)["paired"] == paired
+    finally:
+        process.terminate()
+        process.communicate(timeout=10)
 
 
 def test_stdio_1079_delivery_cost_and_paired_screening(tmp_path, monkeypatch):
