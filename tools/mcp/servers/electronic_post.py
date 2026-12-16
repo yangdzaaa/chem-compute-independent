@@ -275,11 +275,17 @@ def dataset_schema():
                         "minItems": 1,
                     },
                     "max_shift_angstrom": {"type": "number", "minimum": 0},
+                    "allow_rigid_rotation": {
+                        "type": "boolean",
+                        "description": "Accept a proper rigid rotation of the cell with the same fractional basis.",
+                    },
                     "charge_tolerance_e": {"type": "number", "minimum": 0},
                     "valence_e": {"type": "array", "items": {"type": "number"}},
                     "bond_label": identity,
                     "static_evidence": static_evidence,
                     "clean_task_id": identity,
+                    "clean": source_schema(),
+                    "material_id": identity,
                     "structure": object_schema(
                         {
                             "path": identity,
@@ -428,9 +434,14 @@ def dataset_schema():
                     "features": {"type": "array", "items": identity, "minItems": 1, "maxItems": 32, "uniqueItems": True},
                     "seed": {"type": "integer", "minimum": 0, "maximum": 4294967295},
                     "folds": {"type": "integer", "minimum": 2},
+                    "leave_out_by": {"type": "string", "enum": ["material_id"]},
                 },
                 ["features", "seed", "folds"],
             ),
+            "cell_dos_normalization": {
+                "type": "string", "enum": ["per_cell", "per_area"],
+                "description": "Normalize paired total DOS state counts by the a-b area when set to per_area.",
+            },
             "require_static_evidence": {
                 "type": "boolean",
                 "description": "Require verified inputs, static convergence and local artifact receipts for every sample.",
