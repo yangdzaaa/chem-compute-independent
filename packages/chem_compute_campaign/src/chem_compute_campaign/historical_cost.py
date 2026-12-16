@@ -3,17 +3,354 @@
 import hashlib
 import json
 import re
-from collections import Counter
+import zlib
+from collections import Counter, defaultdict
 from itertools import batched
 from pathlib import PurePosixPath
 
-from .result_cost import DIMENSIONS, FAILED_STATES, _number, _outcomes, _stats, observed_attempt
+from .bridge_snapshot import Snapshot, _digest, _encode
+from .result_cost import (
+    ACTIVE_STATES,
+    DIMENSIONS,
+    FAILED_STATES,
+    _cost_bounds,
+    _number,
+    _outcomes,
+    _stats,
+    observed_attempt,
+)
 
 _PATH = re.compile(r"([A-Z][a-z]?)_([a-zA-Z0-9]+)/[0-9]+_([^/]+)")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _GROUP_BY = ("metal", "facet", "adsorbate")
 _TERMINAL = FAILED_STATES | {"COMPLETED"}
 _CURSOR_VERSION = "historical-group.v1"
+_SNAPSHOT_VERSION = "historical-cost.v1"
+_RECORD_KEYS = {
+    "inputs": "rel",
+    "receipts": "job_id",
+    "snapshot": "job_id",
+    "allocations": "JobId",
+    "reviews": "job_id",
+}
+_METADATA = {"remote_root", "snapshot_observed_s", "snapshot_error"}
+_AGE_FIELDS = {"as_of_s", "max_observation_age_s"}
+_GROUP_CHUNK = 128
+
+
+class HistoricalSnapshot:
+    """Reuse the bridge's private content-addressed files for archive replay."""
+
+    def __init__(self):
+        self.store = Snapshot(
+            dict(
+                project_id="campaign-evidence",
+                source_ref="historical-cost",
+                batch_ref=_SNAPSHOT_VERSION,
+            ),
+            index_only=True,
+        )
+
+    def _read(self, token, *, directory=None):
+        raw = self.store._read(token, directory=directory)
+        if raw is None or _digest(raw) != token:
+            raise ValueError("historical_snapshot_unavailable_resend_full_history")
+        return json.loads(zlib.decompress(raw)) if directory is not None else json.loads(raw)
+
+    def _write(self, value, *, directory=None):
+        raw = _encode(value, sort_keys=True)
+        if directory is not None:
+            raw = zlib.compress(raw, 1)
+        token = _digest(raw)
+        self.store._write(directory or self.store.path, token, raw)
+        return token
+
+    def manifest(self, token):
+        if not isinstance(token, str) or not _SHA256.fullmatch(token):
+            raise ValueError("invalid_historical_snapshot_ref")
+        manifest = self._read(token)
+        if (
+            not isinstance(manifest, dict)
+            or manifest.get("scope") != self.store.scope
+            or manifest.get("version") != _SNAPSHOT_VERSION
+        ):
+            raise ValueError("historical_snapshot_scope_mismatch")
+        return manifest
+
+    @staticmethod
+    def record_shard(key):
+        return _digest(key.encode())[:2]
+
+    def source(self, manifest):
+        records = {key: {} for key in _RECORD_KEYS}
+        for token in manifest["records"].values():
+            for name, rows in self._read(token, directory=self.store.shards).items():
+                records[name].update(rows)
+        return records
+
+    def publish(self, spec, report, *, prior=None, retained=None):
+        retained = retained or {}
+        records = defaultdict(lambda: defaultdict(dict))
+        for name, key in _RECORD_KEYS.items():
+            for identifier, row in _index(spec.get(name, ()), key).items():
+                shard = self.record_shard(identifier)
+                if shard not in retained:
+                    records[shard][name][identifier] = row
+        record_tokens = dict(retained)
+        record_tokens.update(
+            (key, self._write(shard, directory=self.store.shards)) for key, shard in records.items()
+        )
+        groups = [
+            self._write(list(chunk), directory=self.store.indices)
+            for chunk in batched(report["groups"], _GROUP_CHUNK)
+        ]
+        summary = {
+            k: v for k, v in report.items() if k not in {"groups", "details", "next_group_cursor"}
+        }
+        return self._write(
+            dict(
+                scope=self.store.scope,
+                version=_SNAPSHOT_VERSION,
+                records=record_tokens,
+                groups=groups,
+                group_by=spec.get("group_by", _GROUP_BY),
+                summary=summary,
+                metadata={k: spec[k] for k in _METADATA if k in spec},
+                parent=prior,
+            )
+        )
+
+    def groups(self, manifest, start, stop):
+        for index in range(start // _GROUP_CHUNK, (stop + _GROUP_CHUNK - 1) // _GROUP_CHUNK):
+            groups = self._read(manifest["groups"][index], directory=self.store.indices)
+            base = index * _GROUP_CHUNK
+            yield from groups[max(0, start - base) : stop - base]
+
+    def details(self, manifest, ids):
+        loaded = {}
+
+        def shard(key):
+            index = self.record_shard(key)
+            if index not in loaded:
+                token = manifest["records"].get(index)
+                loaded[index] = self._read(token, directory=self.store.shards) if token else {}
+            return loaded[index]
+
+        details = {}
+        for jid in ids:
+            records = shard(jid)
+            receipt = records.get("receipts", {}).get(jid)
+            if receipt is None:
+                raise ValueError("unknown_historical_job")
+            rel = receipt["workdir"]
+            details[jid] = dict(
+                receipt=receipt,
+                manifest=shard(rel)["inputs"][rel],
+                snapshot=records.get("snapshot", {}).get(jid),
+                allocation=records.get("allocations", {}).get(jid),
+                review=records.get("reviews", {}).get(jid),
+                excluded_reference=rel.endswith("/00_clean"),
+            )
+        return details
+
+    def page(self, token, manifest, spec):
+        ids = _detail_ids(spec)
+        if len(ids) > 500:
+            raise ValueError("historical_snapshot_detail_limit_exceeded")
+        limit = spec.get("group_limit", 20)
+        cursor = spec.get("group_cursor")
+        if type(limit) is not int or not 0 <= limit <= 500 or (not limit and cursor):
+            raise ValueError("snapshot_group_limit_must_be_between_0_and_500")
+        start = 0
+        if cursor is not None:
+            if not isinstance(cursor, str) or not re.fullmatch(
+                r"[0-9a-f]{64}:[1-9][0-9]{0,11}", cursor
+            ):
+                raise ValueError("invalid_historical_group_cursor")
+            previous, offset = cursor.split(":")
+            if previous != token:
+                raise ValueError("historical_group_cursor_changed")
+            start = int(offset)
+        total = manifest["summary"]["group_count"]
+        if cursor is not None and start >= total:
+            raise ValueError("invalid_historical_group_cursor")
+        stop = min(start + limit, total)
+        groups = list(self.groups(manifest, start, stop)) if limit else []
+        changes = self.change_page(token, manifest, spec)
+        return dict(
+            manifest["summary"],
+            groups=groups,
+            snapshot_ref=token,
+            details=self.details(manifest, ids),
+            **changes,
+            **_observation_age(manifest["metadata"], spec),
+            next_group_cursor=f"{token}:{stop}" if limit and stop < total else None,
+            snapshot_io=dict(
+                read_bytes=self.store.bytes_read, written_bytes=self.store.bytes_written
+            ),
+        )
+
+    def change_page(self, token, current, spec):
+        comparison = spec.get("compare_to_ref")
+        cursor = spec.get("change_cursor")
+        if comparison is None:
+            if cursor is not None or "change_limit" in spec:
+                raise ValueError("historical_change_page_requires_comparison")
+            return {}
+        previous = current if comparison == token else self.manifest(comparison)
+        limit = spec.get("change_limit", 100)
+        if type(limit) is not int or not 1 <= limit <= 500:
+            raise ValueError("historical_change_limit_must_be_between_1_and_500")
+        offset = 0
+        if cursor is not None:
+            if not isinstance(cursor, str) or not re.fullmatch(
+                r"[0-9a-f]{64}:[0-9a-f]{64}:[1-9][0-9]{0,11}", cursor
+            ):
+                raise ValueError("invalid_historical_change_cursor")
+            current_ref, compare_ref, start = cursor.split(":")
+            if (current_ref, compare_ref) != (token, comparison):
+                raise ValueError("historical_change_cursor_changed")
+            offset = int(start)
+        before, after = previous["records"], current["records"]
+        rows = []
+        for shard in sorted(before.keys() | after.keys()):
+            if before.get(shard) == after.get(shard):
+                continue
+            a = self._read(before[shard], directory=self.store.shards) if shard in before else {}
+            b = self._read(after[shard], directory=self.store.shards) if shard in after else {}
+            for name in a.keys() | b.keys():
+                original, revised = a.get(name, {}), b.get(name, {})
+                rows.extend(
+                    (name, key, "changed") for key in revised if original.get(key) != revised[key]
+                )
+                rows.extend((name, key, "removed") for key in original.keys() - revised.keys())
+        rows.sort()
+        if offset and offset >= len(rows):
+            raise ValueError("invalid_historical_change_cursor")
+        changed = defaultdict(list)
+        removed = defaultdict(list)
+        end = offset + limit
+        for name, key, operation in rows[offset:end]:
+            (changed if operation == "changed" else removed)[name].append(key)
+        return dict(
+            changed_records={k: sorted(v) for k, v in changed.items() if v},
+            removed_records={k: sorted(v) for k, v in removed.items() if v},
+            changed_record_count=len(rows),
+            next_change_cursor=f"{token}:{comparison}:{end}" if end < len(rows) else None,
+            metadata_changed=current["metadata"] != previous["metadata"],
+        )
+
+
+def _detail_ids(spec):
+    ids = spec.get("detail_ids", [])
+    if not isinstance(ids, list) or any(type(jid) not in (str, int) for jid in ids):
+        raise ValueError("invalid_historical_detail_ids")
+    return list(dict.fromkeys(map(str, ids)))
+
+
+def _observation_age(metadata, spec):
+    if "max_observation_age_s" not in spec and "as_of_s" not in spec:
+        return {}
+    as_of = spec.get("as_of_s")
+    maximum = spec.get("max_observation_age_s")
+    if not _number(as_of) or as_of < 0 or not _number(maximum) or maximum < 0:
+        raise ValueError("invalid_historical_observation_age_request")
+    observed = metadata.get("snapshot_observed_s")
+    age = as_of - observed if observed is not None else None
+    if age is not None and age < 0:
+        raise ValueError("historical_observation_follows_as_of")
+    return dict(
+        observation_age=dict(
+            age_s=age,
+            status="unknown" if age is None else "stale" if age > maximum else "within_age_budget",
+            max_age_s=maximum,
+        )
+    )
+
+
+def _apply_snapshot_changes(records, changes):
+    if not isinstance(changes, list):
+        raise ValueError("invalid_historical_snapshot_changes")
+    seen, touched = set(), set()
+    for change in changes:
+        name = change["collection"]
+        key = _RECORD_KEYS.get(name)
+        identity = change["id"]
+        if key is None or type(identity) not in (str, int) or not str(identity).strip():
+            raise ValueError("invalid_historical_snapshot_change")
+        identity = str(identity)
+        if (name, identity) in seen:
+            raise ValueError("conflicting_historical_snapshot_change")
+        seen.add((name, identity))
+        if change["action"] == "remove" and "row" not in change:
+            if identity not in records[name]:
+                raise ValueError("unknown_historical_snapshot_removal")
+            del records[name][identity]
+            touched.add(identity)
+        elif change["action"] == "upsert" and str(change["row"].get(key)) == identity:
+            row = {**change["row"], key: identity}
+            if records[name].get(identity) != row:
+                records[name][identity] = row
+                touched.add(identity)
+        else:
+            raise ValueError("invalid_historical_snapshot_change")
+    return touched
+
+
+def history(spec):
+    token = spec.get("snapshot_ref")
+    comparison_keys = {"compare_to_ref", "change_cursor", "change_limit"}
+    if token is None and spec.get("save_snapshot") is not True:
+        if spec.keys() & ({"snapshot_ref", "changes", "snapshot_metadata"} | comparison_keys):
+            raise ValueError("historical_snapshot_ref_required")
+        return _historical_report(spec)
+    saved = HistoricalSnapshot()
+    if token is None:
+        if (
+            spec.keys() & ({"changes", "snapshot_metadata"} | comparison_keys)
+            or spec.get("group_cursor") is not None
+        ):
+            raise ValueError("snapshot_publication_requires_new_census")
+        source = {k: v for k, v in spec.items() if k not in _AGE_FIELDS}
+        report = _historical_report({**source, "group_limit": None, "detail_ids": []})
+        _observation_age(source, spec)
+        token = saved.publish(spec, report)
+        manifest = saved.manifest(token)
+    else:
+        if spec.keys() & (_RECORD_KEYS.keys() | _METADATA | {"group_by", "save_snapshot"}):
+            raise ValueError("historical_snapshot_requires_reference_or_inline_records")
+        manifest = saved.manifest(token)
+        if "changes" in spec or "snapshot_metadata" in spec:
+            if spec.get("group_cursor") is not None or spec.get("change_cursor") is not None:
+                raise ValueError("historical_snapshot_revision_cannot_page")
+            records = saved.source(manifest)
+            touched = _apply_snapshot_changes(records, spec.get("changes", []))
+            metadata = spec.get("snapshot_metadata", {})
+            if not isinstance(metadata, dict) or metadata.keys() - {
+                "snapshot_observed_s",
+                "snapshot_error",
+            }:
+                raise ValueError("invalid_historical_snapshot_metadata")
+            at = metadata.get("snapshot_observed_s")
+            old = manifest["metadata"].get("snapshot_observed_s")
+            if (
+                old is not None
+                and "snapshot_observed_s" in metadata
+                and (not _number(at) or at < old)
+            ):
+                raise ValueError("historical_snapshot_observation_reversed")
+            if not touched and all(manifest["metadata"].get(k) == v for k, v in metadata.items()):
+                return saved.page(token, manifest, spec)
+            source = {**manifest["metadata"], **metadata, "group_by": manifest["group_by"]}
+            source.update((key, list(rows.values())) for key, rows in records.items())
+            report = _historical_report(source)
+            dirty = {saved.record_shard(key) for key in touched}
+            retained = {
+                key: value for key, value in manifest["records"].items() if key not in dirty
+            }
+            token = saved.publish(source, report, prior=token, retained=retained)
+            manifest = saved.manifest(token)
+    return saved.page(token, manifest, spec)
 
 
 def _index(rows, key):
@@ -105,7 +442,7 @@ def _historical_review(review, workdir, hashes, allocation_state):
         raise ValueError("invalid_historical_review_status")
     if decision != "pending_review" and not _SHA256.fullmatch(review.get("artifact_sha256") or ""):
         raise ValueError("historical_review_needs_artifact_hash")
-    if decision == "accepted" and allocation_state in FAILED_STATES:
+    if decision == "accepted" and allocation_state in (FAILED_STATES | ACTIVE_STATES):
         raise ValueError("historical_review_allocation_conflict")
     return decision
 
@@ -117,12 +454,7 @@ def _summary(rows):
     gpu = _stats(terminal, "gpu_hours")
     for stats in (dft, gpu):
         stats["unknown"] += len(rows) - len(terminal)
-    partial = [
-        r
-        for r in rows
-        if r.get("allocation_state") not in _TERMINAL
-        and (r.get("dft_core_hours") is not None or r.get("gpu_hours") is not None)
-    ]
+    incomplete = [r for r in rows if r.get("allocation_state") not in _TERMINAL]
     return dict(
         matched_arm_pairs=None,
         unassigned_arm_receipts=len(rows),
@@ -134,11 +466,13 @@ def _summary(rows):
         dft_core_hours=dft,
         gpu_hours=gpu,
         dft_core_hours_bounds=[
-            (dft["sum"] or 0) + (_stats(partial, "dft_core_hours")["sum"] or 0),
+            _cost_bounds(terminal, "dft_core_hours", False)[0]
+            + _cost_bounds(incomplete, "dft_core_hours", False)[0],
             None if dft["unknown"] else dft["sum"],
         ],
         gpu_hours_bounds=[
-            (gpu["sum"] or 0) + (_stats(partial, "gpu_hours")["sum"] or 0),
+            _cost_bounds(terminal, "gpu_hours", False)[0]
+            + _cost_bounds(incomplete, "gpu_hours", False)[0],
             None if gpu["unknown"] else gpu["sum"],
         ],
     )
@@ -149,8 +483,10 @@ def _group_page(keys, limit, cursor, selection, indices):
         if cursor is not None:
             raise ValueError("historical_cursor_requires_group_limit")
         return keys, None
-    if type(limit) is not int or limit < 1:
+    if type(limit) is not int or limit < 0 or (not limit and cursor is not None):
         raise ValueError("invalid_historical_group_limit")
+    if limit == 0:
+        return [], None
     if cursor is None and len(keys) <= limit:
         return keys, None
     revision = hashlib.sha256()
@@ -176,7 +512,7 @@ def _group_page(keys, limit, cursor, selection, indices):
     return keys[start:stop], f"{digest}:{stop}" if stop < len(keys) else None
 
 
-def history(spec):
+def _historical_report(spec):
     inputs = _index(spec["inputs"], "rel")
     receipts = _index(spec["receipts"], "job_id")
     snapshots = _index(spec.get("snapshot", []), "job_id")
@@ -216,10 +552,7 @@ def history(spec):
     jobs = []
     details = {}
     excluded = 0
-    detail_ids = spec.get("detail_ids", [])
-    if not isinstance(detail_ids, list) or any(type(jid) not in (str, int) for jid in detail_ids):
-        raise ValueError("invalid_historical_detail_ids")
-    requested = {str(jid) for jid in detail_ids}
+    requested = set(_detail_ids(spec))
     if not requested <= receipts.keys():
         raise ValueError("unknown_historical_job")
     for jid, r in receipts.items():
@@ -272,6 +605,8 @@ def history(spec):
                 allocation_state=allocation_state,
                 dft_core_hours=row.get("dft_core_hours"),
                 gpu_hours=row.get("gpu_hours"),
+                dft_core_hours_lower=row.get("dft_core_hours_lower"),
+                gpu_hours_lower=row.get("gpu_hours_lower"),
             )
         jobs.append(job)
 
@@ -307,6 +642,7 @@ def history(spec):
         current_status=None,
         snapshot_observed_s=snapshot_observed,
         snapshot_error=snapshot_error,
+        **_observation_age(spec, spec),
         scientific_acceptance=science,
         causal_savings=None,
         unit="CPU h",

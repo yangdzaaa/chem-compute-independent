@@ -118,6 +118,24 @@ def test_orchestration_skill_examples_source_stdio(tmp_path, monkeypatch):
         del episode["started_s"]
         restored = call_mcp_tool(process, costs, request, 32)["efficiency"]
         assert restored == delivery
+        resized = skill_example(skill, costs, case="allocation-resize")
+        charged = call_mcp_tool(process, costs, resized, 33)["efficiency"]
+        assert charged["dft_core_hours_per_valid"] == 3
+        assert charged["costs"]["gpu_hours"]["sum"] == 0.5
+        job = resized["tasks"][0]["scheduler_receipt"]
+        first, second = job["allocation_segments"]
+        second["start_s"] = 800
+        block = call_mcp_tool(process, costs, resized, 34)
+        assert block["reason"] == "overlapping_scheduler_allocation_segments"
+        second["start_s"] = 900
+        assert call_mcp_tool(process, costs, resized, 35)["efficiency"] == charged
+        del second["AllocTRES"]
+        job["allocation_segments_complete"] = False
+        job["allocation_segments"] = [first]
+        resized["efficiency"]["workflows"] = [dict(id="asset", stages=["static"], currency="CNY")]
+        partial = call_mcp_tool(process, costs, resized, 36)["efficiency"]
+        assert partial["dft_core_hours_per_valid_bounds"] == [1, None]
+        assert partial["workflows"][0]["gpu_hours_bounds"] == [0, None]
         overlap = skill_example(skill, costs, case="execution-overlap")
         workflow = call_mcp_tool(process, costs, overlap, 19)["efficiency"]["workflows"][0]
         execution = workflow["execution_wall_time"]
@@ -268,6 +286,263 @@ def test_timeout_cost_survives_retry_and_stays_open_without_accounting():
     assert evaluate()["dft_core_hours_bounds"] == [1, None]
     running["job_id"] = running["scheduler_receipt"]["JobId"] = "1"
     assert fn(dict(tasks=[failed, running], efficiency=options))["status"] == "BLOCK"
+
+
+def test_requeue_allocations_and_withdrawn_delivery():
+    fn = load_mcp_module("mcp_campaign_tools").chem_compute_campaign_evidence_matrix
+    shared = dict(
+        system_id="array",
+        engine="vasp",
+        job_id="44_7",
+        remote_workdir="/test/task-7",
+        target="site",
+        hardware="cpu-a",
+    )
+    initial = dict(
+        shared,
+        attempt=1,
+        scheduler_receipt=dict(
+            JobId="44_7",
+            WorkDir="/test/task-7",
+            JobState="PREEMPTED",
+            SLUID="attempt-one",
+            AllocCPUS=2,
+            ElapsedRaw=1800,
+        ),
+        queue_episodes=[dict(episode_id="q1", queued_s=0, started_s=10)],
+    )
+    second = dict(
+        shared,
+        attempt=2,
+        accepted=True,
+        result_id="reference",
+        scheduler_receipt=dict(
+            JobId="44_7",
+            WorkDir="/test/task-7",
+            JobState="COMPLETED",
+            SLUID="attempt-two",
+            AllocCPUS=8,
+            ElapsedRaw=900,
+        ),
+        queue_episodes=[dict(episode_id="q2", queued_s=20, started_s=30)],
+    )
+    settings = dict(closed=True, workflows=[dict(id="chain", stages=["array"], currency="CNY")])
+
+    def check():
+        return fn(dict(tasks=[initial, second], efficiency=settings))
+
+    out = check()["efficiency"]
+    assert out["dft_core_hours_per_valid"] == 3
+    assert out["queue_s_bounds"] == [20, 20]
+    second["scheduler_receipt"]["SLUID"] = "attempt-one"
+    assert check()["reason"] == "scheduler_allocation_reused_across_attempts"
+    second["scheduler_receipt"]["SLUID"] = "attempt-two"
+    second.update(acceptance_withdrawn=True, withdrawal_source_ref="identity review 12")
+    out = check()["efficiency"]
+    assert out["unique_valid"] == 0 and out["unique_valid_bounds"] == [0, 1]
+    assert out["dft_core_hours_per_valid"] is None
+    assert out["workflows"][0]["dft_core_hours_bounds"] == [3, 3]
+    assert out["workflows"][0]["incomplete"] == ["array"]
+    second["scheduler_receipt"]["JobId"] = second["job_id"] = "44_[7-9]"
+    assert check()["reason"] == "scheduler_receipt_mismatch"
+
+
+def test_diagnostics_bounds_and_repair_followup():
+    from test_bridge_replay import matrix
+
+    events = [
+        dict(event_id=i, kind="desorbed", prediction=prediction, review=review, human_s=seconds)
+        for i, (prediction, review, seconds) in enumerate(
+            [
+                (True, True, 4),
+                (True, False, 2),
+                (False, True, 1),
+                (True, None, 3),
+                (False, None, None),
+            ]
+        )
+    ]
+    repairs = [
+        dict(fault_id="geometry", attempt=1, accepted=True, recurred=True, human_s=6),
+        dict(
+            fault_id="geometry",
+            attempt=2,
+            accepted=False,
+            recurred=True,
+            human_s=2,
+            followup_complete=True,
+        ),
+    ]
+    report = matrix(efficiency=dict(closed=True, events=events, repairs=repairs))["efficiency"]
+    diagnosis = report["diagnostics"]["desorbed"]
+    assert diagnosis["precision"] == 0.5
+    assert diagnosis["precision_bounds"] == [1 / 3, 2 / 3]
+    assert diagnosis["fnr_bounds"] == [1 / 3, 2 / 3]
+    assert diagnosis["intervention_seconds_bounds"] == [10, None]
+    assert report["repairs"]["scientific_success"]["final_rate"] == 0
+    assert report["repairs"]["same_failure"]["final_rate"] == 1
+    assert report["repairs"]["intervention_seconds_bounds"] == [8, 8]
+    open_window = matrix(efficiency=dict(events=events, repairs=repairs))["efficiency"]
+    assert open_window["diagnostics"]["desorbed"]["precision_bounds"] == [None, None]
+    assert open_window["repairs"]["intervention_seconds_bounds"] == [8, None]
+    report = matrix(efficiency=dict(closed=True, repairs=repairs[1:]))["efficiency"]["repairs"]
+    assert report["scientific_success"]["bounds"] == [0, 1]
+
+
+def test_diagnostic_bounds_match_all_label_completions():
+    from itertools import product
+
+    from chem_compute_campaign.result_cost import evaluate_efficiency
+
+    possible = tuple(product((True, False, None), repeat=2))
+    for observed in product(possible, repeat=3):
+        events = [
+            dict(event_id=i, kind="flag", prediction=prediction, review=truth)
+            for i, (prediction, truth) in enumerate(observed)
+        ]
+        measured = evaluate_efficiency([], dict(closed=True, events=events))["diagnostics"]["flag"]
+        completions = [
+            tuple(
+                (a, b)
+                for a, b in possible[:0] or product((True, False), repeat=2)
+                if prediction in (None, a) and truth in (None, b)
+            )
+            for prediction, truth in observed
+        ]
+        precision, miss = [], []
+        for completion in product(*completions):
+            positives = sum(prediction for prediction, _ in completion)
+            reviewed = sum(truth for _, truth in completion)
+            if positives:
+                precision.append(sum(a and b for a, b in completion) / positives)
+            if reviewed:
+                miss.append(sum(not a and b for a, b in completion) / reviewed)
+        assert measured["precision_bounds"] == (
+            [min(precision), max(precision)] if precision else [None, None]
+        )
+        assert measured["fnr_bounds"] == ([min(miss), max(miss)] if miss else [None, None])
+
+
+def test_local_history_status_collection_parse_and_cost(tmp_path):
+    from pathlib import Path
+    from shutil import copyfile
+
+    project = tmp_path / "project"
+    project.mkdir()
+    run = project / "run"
+    run.mkdir()
+    outcar = run / "OUTCAR"
+    fixture = (
+        Path(__file__).resolve().parents[2]
+        / "chem_compute_vasp/tests/fixtures/outcar_minimal_converged.txt"
+    )
+    status_tool = "chem_compute_project_status"
+    collect_tool = "chem_compute_project_collect"
+    parse_tool = "chem_compute_project_analyze"
+    matrix_tool = "chem_compute_campaign_evidence_matrix"
+    hash_tool = "chem_compute_campaign_hash_manifest"
+    process = start_mcp_server(
+        "compute",
+        env_overrides=dict(
+            CHEM_COMPUTE_PROJECT_ROOT=str(project),
+            CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path / "evidence"),
+            CHEM_COMPUTE_TASK_AUTHORITY_DSN="",
+            CHEM_COMPUTE_AUTHORITY_DB=str(tmp_path / "authority.sqlite"),
+        ),
+    )
+    try:
+        initialize_mcp(process)
+        assert call_mcp_tool(process, "chem_compute_list_servers", {}, 1)["status"] == "ok"
+        discovered = call_mcp_tool(
+            process,
+            "chem_compute_list_tools",
+            dict(
+                server="compute",
+                tools=[status_tool, collect_tool, parse_tool, matrix_tool, hash_tool],
+                detail="full",
+            ),
+            2,
+        )
+        assert {row["name"] for row in discovered["tools"]} == {
+            status_tool,
+            collect_tool,
+            parse_tool,
+            matrix_tool,
+            hash_tool,
+        }
+        status = skill_example(
+            "chem-real-compute-orchestration", status_tool, case="local_vasp_progress"
+        )
+        status["project_root"] = str(project)
+        absent = call_mcp_tool(process, status_tool, status, 3)
+        assert absent["numerical_evidence"]["status"] == "missing"
+        copyfile(fixture, outcar)
+        native = call_mcp_tool(process, status_tool, status, 4)
+        assert native["numerical_evidence"]["status"] != "missing"
+        collected = call_mcp_tool(
+            process,
+            collect_tool,
+            dict(
+                project_root=str(project),
+                task_id="local-fixture",
+                backend="local",
+                engine="vasp",
+                workdir="run",
+                local_dir="run",
+                artifact_names=["OUTCAR"],
+                execute=True,
+                parse=True,
+                task_family="relax",
+                receipt_detail="full",
+            ),
+            5,
+        )
+        assert collected["blockers"] == ["collect_parse_requires_remote_vasp_or_gaussian"]
+        local_identity = call_mcp_tool(
+            process,
+            hash_tool,
+            dict(source_root=str(run), paths=[str(outcar)]),
+            6,
+        )["files"][0]
+        parsed = call_mcp_tool(
+            process,
+            parse_tool,
+            dict(
+                project_root=str(project),
+                task_id="local-fixture",
+                backend="local",
+                engine="vasp",
+                vasp_output_dir=str(run),
+                task_family="relax",
+                execute=True,
+                receipt_detail="full",
+            ),
+            7,
+        )
+        assert parsed["status"] == "ok" and parsed["output_parsed"] is True, parsed
+        assert parsed["output_identity"]["OUTCAR"]["sha256"] == local_identity["sha256"]
+        row = dict(
+            system_id="local",
+            task_id="local-fixture",
+            state="COLLECTED",
+            attempt=1,
+            analysis_receipt=parsed,
+        )
+        report = call_mcp_tool(
+            process,
+            matrix_tool,
+            dict(tasks=[row], efficiency={"closed": True}),
+            8,
+        )["efficiency"]
+        assert report["pending_outcomes"] == 1 and report["unique_valid"] == 0
+        assert report["costs"]["dft_core_hours"]["sum"] is None
+        assert report["costs"]["parse_s"]["n"] == 1
+        row["task_id"] = "different"
+        blocked = call_mcp_tool(process, matrix_tool, dict(tasks=[row], efficiency={}), 9)
+        assert blocked["reason"] == "analysis_receipt_mismatch"
+    finally:
+        process.terminate()
+        process.communicate(timeout=10)
 
 
 def test_cancelled_allocation_and_retry_before_reuse():
