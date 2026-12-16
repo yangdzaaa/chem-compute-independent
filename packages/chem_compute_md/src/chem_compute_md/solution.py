@@ -201,12 +201,59 @@ def packing(spec, coordinate):
     )
 
 
-def topology_check(coordinate, topology, recipe=None, cutoff_nm=None):
-    observed, _ = _inspect_topology(coordinate, topology, recipe, cutoff_nm)
+def topology_check(
+    coordinate, topology, recipe=None, cutoff_nm=None, *, verify_packmol_positions=False
+):
+    observed, _ = _inspect_topology(
+        coordinate, topology, recipe, cutoff_nm, verify_packmol_positions=verify_packmol_positions
+    )
     return observed
 
 
-def _inspect_topology(coordinate, topology, recipe=None, cutoff_nm=None, *, prepare_run=False):
+def _packing_coordinates(plan, blocks, position_nm, box):
+    """Verify post-Packmol molecule blocks against their original geometric regions."""
+    import numpy as np
+
+    placements = []
+    for block in blocks:
+        name = block["name"]
+        offset = block["start_index"]
+        atoms = block["atoms_per_molecule"]
+        for region in plan["packing_regions"][name]:
+            lo, hi = region["z_nm"]
+            stop = offset + region["count"] * atoms
+            xyz = position_nm[offset:stop]
+            lower = xyz.min(axis=0)
+            upper = xyz.max(axis=0)
+            if np.any(lower < np.array([0, 0, lo]) - 0.001) or np.any(
+                upper > np.array([*box[:2], hi]) + 0.001
+            ):
+                raise ValueError(
+                    f"Packmol component {name} has atoms outside assigned slab [{lo}, {hi}] nm in block {offset}:{stop}"
+                )
+            placements.append(
+                dict(
+                    name=name,
+                    z_nm=region["z_nm"],
+                    molecules=region["count"],
+                    start_index=offset,
+                    stop_exclusive=stop,
+                    observed_z_nm=[float(lower[2]), float(upper[2])],
+                )
+            )
+            offset = stop
+    return placements
+
+
+def _inspect_topology(
+    coordinate,
+    topology,
+    recipe=None,
+    cutoff_nm=None,
+    *,
+    prepare_run=False,
+    verify_packmol_positions=False,
+):
     import hashlib
     from pathlib import Path
 
@@ -238,6 +285,9 @@ def _inspect_topology(coordinate, topology, recipe=None, cutoff_nm=None, *, prep
     coordinate_path, top_path = Path(coordinate).absolute(), Path(topology).absolute()
     coordinate_stamp = stamp(coordinate_path)
     gro = GromacsGroFile(coordinate)
+    positions = gro.getPositions(asNumpy=True).value_in_unit(unit.nanometer)
+    if not np.isfinite(positions).all():
+        raise ValueError("nonfinite position in GRO coordinates")
     vectors = gro.getPeriodicBoxVectors()
     if vectors is None or any(
         v[i].value_in_unit(unit.nanometer) <= 0 for i, v in enumerate(vectors)
@@ -302,8 +352,11 @@ def _inspect_topology(coordinate, topology, recipe=None, cutoff_nm=None, *, prep
         offset += size * count
     if offset != system.getNumParticles():
         raise ValueError("molecule sizes do not cover system particles")
+    placements = None
+    if verify_packmol_positions and not recipe:
+        raise ValueError("verify_packmol_positions needs the original packmol recipe")
     if recipe:
-        plan = packing(recipe, coordinate)
+        plan = packing(recipe, coordinate_path.name)
         if list(plan["counts"].items()) != list(top._molecules):
             raise ValueError("Packmol and topology molecule order or counts differ")
         for name, charge in plan["component_charge_e"].items():
@@ -315,6 +368,8 @@ def _inspect_topology(coordinate, topology, recipe=None, cutoff_nm=None, *, prep
                 for j, v in enumerate(vec.value_in_unit(unit.nanometer))
             ):
                 raise ValueError("Packmol and GRO cells differ")
+        if verify_packmol_positions:
+            placements = _packing_coordinates(plan, blocks, positions, recipe["box_nm"])
     for i in range(system.getNumParticles()):
         _, sigma, epsilon = forces[0].getParticleParameters(i)
         if any(
@@ -325,6 +380,15 @@ def _inspect_topology(coordinate, topology, recipe=None, cutoff_nm=None, *, prep
             )
         ):
             raise ValueError(f"invalid nonbonded parameter at index {i}")
+    for i in range(forces[0].getNumExceptions()):
+        _, _, charge_product, sigma, epsilon = forces[0].getExceptionParameters(i)
+        values = (
+            charge_product.value_in_unit(unit.elementary_charge**2),
+            sigma.value_in_unit(unit.nanometer),
+            epsilon.value_in_unit(unit.kilojoule_per_mole),
+        )
+        if not all(math.isfinite(value) for value in values) or min(values[1:]) < 0:
+            raise ValueError(f"invalid nonbonded pair override at index {i}")
     charge = sum(
         forces[0].getParticleParameters(i)[0].value_in_unit(unit.elementary_charge)
         for i in range(system.getNumParticles())
@@ -385,4 +449,11 @@ def _inspect_topology(coordinate, topology, recipe=None, cutoff_nm=None, *, prep
         forces=[type(f).__name__ for f in system.getForces()],
         energy_evaluated=False,
     )
+    if placements is not None:
+        observed["packing_placement"] = dict(
+            status="geometric_regions_checked",
+            regions=placements,
+            tolerance_nm=0.001,
+            definition="Each mobile molecule block is checked against its declared initial region. Fixed template positions require the original PDB.",
+        )
     return observed, (gro, top, xml)

@@ -366,14 +366,37 @@ def test_packed_water_mixed_salt_checkpoint(tmp_path, monkeypatch):
                 + "[ system ]\nfixture\n"
                 + plan["molecules"]
             )
-            checked = await call(
-                "md-engine",
-                "md_system_preflight",
-                refs | dict(parameters=dict(packmol=recipe, openmm_check=True, cutoff_nm=0.85)),
+            placement_request = refs | dict(
+                coordinate_ref=str(gro),
+                topology_ref=str(top),
+                parameters=dict(
+                    packmol=recipe, openmm_check=True, cutoff_nm=0.85, verify_packmol_positions=True
+                ),
             )
+            checked = await call("md-engine", "md_system_preflight", placement_request)
             assert checked["status"] == "PASS", checked
             assert checked["openmm"]["net_charge_e"] == pytest.approx(0)
             assert checked["openmm"]["constraints"] == 36
+            counts = checked["openmm"]["packing_placement"]["regions"]
+            chlorine_blocks = [row for row in counts if row["name"] == "CL"]
+            assert [row["z_nm"] for row in chlorine_blocks] == [[0.2, 1.4], [2.6, 3.8]]
+            assert [row["molecules"] for row in chlorine_blocks] == [1, 2]
+            misplaced = tmp_path / "misplaced.gro"
+            shifted = packed[:]
+            shifted.xyz[0, chlorine_blocks[0]["start_index"], 2] = 3.0
+            shifted.save(str(misplaced))
+            rejected = await call(
+                "md-engine",
+                "md_system_preflight",
+                placement_request | dict(coordinate_ref=str(misplaced)),
+            )
+            assert (
+                rejected["status"] == "BLOCK"
+                and "CL has atoms outside assigned slab" in rejected["solution_diagnostic"]
+            )
+            assert (await call("md-engine", "md_system_preflight", placement_request))[
+                "status"
+            ] == "PASS"
             protocol = dict(
                 temperature_k=300.0,
                 pressure_bar=1.0,
