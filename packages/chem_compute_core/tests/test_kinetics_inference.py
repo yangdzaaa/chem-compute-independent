@@ -1154,6 +1154,29 @@ def test_invalid_observation_correlation_fails_before_integrating(problem, monke
     assert "observation_correlation" in result["error"]["message"]
 
 
+def test_correlated_holdout_can_fail_joint_check_inside_marginal_intervals(problem):
+    problem["settings"].update(starts=1, cross_validate=False, holdout_intervals=True)
+    for condition in problem["conditions"][:2]:
+        for row in condition["observations"]:
+            row["noise"]["sigma"] *= 0.05
+    holdout = problem["conditions"][-1]
+    holdout["observation_correlation"] = [[1.0, 0.98], [0.98, 1.0]]
+    holdout["observations"] = holdout["observations"][:2]
+    coverage, flux = holdout["observations"]
+    coverage["value"] += coverage["noise"]["sigma"]
+    flux["value"] *= math.exp(-flux["noise"]["sigma"])
+    fit = fit_kinetics(problem)
+    assert fit["status"] == "converged", fit
+    assert fit["parameter_values_ev"] == pytest.approx(TRUTH, abs=1e-8)
+    validation = fit["holdout_interval_check"]
+    assert validation["covered"] == validation["eligible"] == 2
+    assert validation["observed_coverage"] == 1.0
+    block = validation["joint_condition_checks"]["withheld"]
+    assert block["status"] == "estimated"
+    assert block["mahalanobis_squared"] > block["nominal_threshold"]
+    assert block["within_nominal_region"] is False
+
+
 def test_forward_cache_is_invalidated_only_for_the_changed_condition(problem):
     from chem_compute_campaign.kinetics_inference import _Budget
 
