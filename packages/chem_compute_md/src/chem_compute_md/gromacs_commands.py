@@ -10,7 +10,7 @@ from chem_compute_md.rdf_profile import GromacsRdfParameters
 
 
 def _gromacs_submit_command(plan: JsonDict) -> str:
-    if plan.get("pipeline"):
+    if plan.get("pipeline") or plan.get("lammps"):
         return _pipeline_submit_command(plan)
     workdir = str(plan["remote_workdir"])
     tpr_path = str(plan["tpr_path"])
@@ -96,6 +96,8 @@ def _pipeline_submit_command(plan: JsonDict) -> str:
     root = quote_linux(plan["remote_root"])
     prefix = plan["deffnm"]
     resources = plan["resources"]
+    engine = plan.get("md_engine", "gromacs")
+    lammps = plan.get("lammps")
     guard = [
         f"resolved_root=$(readlink -f -- {root})",
         f"resolved_workdir=$(readlink -f -- {workdir})",
@@ -112,6 +114,11 @@ def _pipeline_submit_command(plan: JsonDict) -> str:
             ]
         )
     manifest = f"{prefix}.replicas.tsv"
+    protected = (
+        list(plan["artifact_names"])
+        if lammps
+        else [manifest, f"{prefix}.slurm.out", f"{prefix}.slurm.err"]
+    )
     script = [
         "#!/usr/bin/env bash",
         f"#SBATCH --job-name={plan['job_name']}",
@@ -131,36 +138,50 @@ def _pipeline_submit_command(plan: JsonDict) -> str:
             *guard,
             "exec 9< .",
             "flock -n -x 9 || { echo PIPELINE_ALREADY_RUNNING >&2; exit 65; }",
-            "(set -o noclobber && printf 'seed\\texit_code\\n' > " + manifest + ")",
             f"module load {quote_linux(plan['module'])}",
             f"export OMP_NUM_THREADS={resources['cpus_per_task']}",
-            f'gmx() {{ command {quote_linux(plan["executable"])} "$@"; }}',
-            "export -f gmx",
-            "failed=0",
         ]
     )
-    for replica in plan["pipeline"]["replicas"]:
+    if lammps:
+        for name in lammps["outputs"]:
+            if name not in {"stdout", "stderr"}:
+                path = quote_linux(name)
+                script.append(f"test ! -e {path} && test ! -L {path} || exit 66")
+        script.append(
+            f"srun --ntasks=1 {quote_linux(plan['executable'])} "
+            f"-in {quote_linux(lammps['input_file'])} -log log.lammps"
+        )
+    else:
         script.extend(
             [
-                "code=0",
-                f"bash -c {quote_linux(replica['bash'])} || code=$?",
-                f"printf '%s\\t%s\\n' {replica['seed']} \"$code\" >> {manifest}",
-                "if (( code )); then failed=1; fi",
+                "(set -o noclobber && printf 'seed\\texit_code\\n' > " + manifest + ")",
+                f'gmx() {{ command {quote_linux(plan["executable"])} "$@"; }}',
+                "export -f gmx",
+                "failed=0",
             ]
         )
-    script.append('exit "$failed"')
+        for replica in plan["pipeline"]["replicas"]:
+            script.extend(
+                [
+                    "code=0",
+                    f"bash -c {quote_linux(replica['bash'])} || code=$?",
+                    f"printf '%s\\t%s\\n' {replica['seed']} \"$code\" >> {manifest}",
+                    "if (( code )); then failed=1; fi",
+                ]
+            )
+        script.append('exit "$failed"')
     immediate = " --immediate" if resources.get("immediate") else ""
-    lock = f".chem-compute-gromacs-{prefix}.submit"
+    lock = f".chem-compute-{engine}-{prefix}.submit"
     return "\n".join(
         [
             "set -euo pipefail",
             *guard,
             *(
-                f"test ! -e {file} && test ! -L {file} || exit 66"
-                for file in (manifest, f"{prefix}.slurm.out", f"{prefix}.slurm.err")
+                f"test ! -e {quote_linux(file)} && test ! -L {quote_linux(file)} || exit 66"
+                for file in protected
             ),
             f"mkdir -- {lock} || {{ echo SUBMISSION_ALREADY_ATTEMPTED >&2; exit 65; }}",
-            "script_path=$(mktemp --tmpdir=. .chem-compute-gromacs.XXXXXX.sbatch)",
+            f"script_path=$(mktemp --tmpdir=. .chem-compute-{engine}.XXXXXX.sbatch)",
             "trap 'rm -f -- \"$script_path\"' EXIT",
             f"printf '%s\\n' {quote_linux(chr(10).join(script))} > \"$script_path\"",
             f'job_id=$(sbatch{immediate} --parsable --chdir={workdir} "$script_path")',

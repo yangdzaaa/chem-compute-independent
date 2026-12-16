@@ -3,6 +3,73 @@
 import math
 import re
 
+_MOLECULES_PER_NM3_PER_MOLAR = 0.602214076
+
+
+def _salt_components(spec, box):
+    """Round formula units once, then expand the declared stoichiometry."""
+    additions = {}
+    report = {}
+    for salt in spec.get("salts", []):
+        name = salt["name"]
+        target = salt["target_mol_L"]
+        ions = salt["ions"]
+        lo, hi = salt.get("z_nm", [0, box[2]])
+        if (
+            not isinstance(name, str)
+            or not name
+            or name in report
+            or not math.isfinite(target)
+            or target <= 0
+            or not 0 <= lo < hi <= box[2]
+            or not isinstance(ions, list)
+            or len(ions) < 2
+        ):
+            raise ValueError(
+                "salt requires a unique name, positive target, region and explicit ions"
+            )
+        volume = box[0] * box[1] * (hi - lo)
+        factor = volume * _MOLECULES_PER_NM3_PER_MOLAR
+        number = math.floor(target * factor + 0.5)
+        if number < 1:
+            raise ValueError(f"{name} rounds to zero formula units")
+        net_charge = 0.0
+        counts = {}
+        for ion in ions:
+            species, charge, coefficient = ion["name"], ion["charge_e"], ion["coefficient"]
+            if (
+                species in counts
+                or type(coefficient) is not int
+                or coefficient < 1
+                or not math.isfinite(charge)
+                or charge == 0
+            ):
+                raise ValueError(f"{name} has invalid stoichiometry")
+            counts[species] = number * coefficient
+            net_charge += coefficient * charge
+            if species in additions:
+                component = additions[species]
+                if (component["charge_e"], component["z_nm"]) != (charge, [lo, hi]):
+                    raise ValueError(f"{species} has conflicting salt charge or packing region")
+                component["count"] += counts[species]
+            else:
+                additions[species] = {
+                    "name": species,
+                    "count": counts[species],
+                    "charge_e": charge,
+                    "z_nm": [lo, hi],
+                }
+        if abs(net_charge) > 1e-6:
+            raise ValueError(f"{name} formula is not charge neutral")
+        report[name] = {
+            "formula_units": number,
+            "region_nm3": volume,
+            "target_mol_L": target,
+            "actual_mol_L": number / factor,
+            "ion_counts": counts,
+        }
+    return [*spec.get("components", []), *additions.values()], report
+
 
 def packing(spec, coordinate):
     box = spec["box_nm"]
@@ -18,10 +85,12 @@ def packing(spec, coordinate):
     if (
         type(seed) is not int
         or seed <= 0
-        or not spec["components"]
         or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*\.gro", coordinate)
     ):
         raise ValueError("require positive seed, components and GRO basename")
+    components, salts = _salt_components(spec, box)
+    if not components:
+        raise ValueError("provide packing components or salts")
     local = {}
     lines = [f"tolerance {tol:g}", f"seed {seed}", "filetype pdb", "output packed.pdb"]
     names = set()
@@ -31,7 +100,8 @@ def packing(spec, coordinate):
     counts = {}
     deviations = {}
     strength = 0.0
-    for row in spec["components"]:
+    component_charges = {}
+    for row in components:
         name, count, q = row["name"], row.get("count"), row["charge_e"]
         fixed = row.get("fixed", False)
         if type(fixed) is not bool or (fixed and (count != 1 or "z_nm" in row)):
@@ -55,7 +125,7 @@ def packing(spec, coordinate):
             target = row["target_mol_L"]
             if count is not None or not math.isfinite(target) or target <= 0:
                 raise ValueError("specify count or positive target_mol_L")
-            count = math.floor(target * region * 0.602214076 + 0.5)
+            count = math.floor(target * region * _MOLECULES_PER_NM3_PER_MOLAR + 0.5)
             if not count:
                 raise ValueError(f"{name} rounds to zero molecules; enlarge box")
         if (
@@ -68,6 +138,7 @@ def packing(spec, coordinate):
         ):
             raise ValueError("invalid component name, count or charge")
         names.add(name)
+        component_charges[name] = q
         lines.extend(
             [
                 f"structure {name}.pdb",
@@ -78,10 +149,10 @@ def packing(spec, coordinate):
         )
         molecules.append(f"{name} {count}")
         charge += q * count
-        molarity[name] = count / math.prod(box) / 0.602214076
+        molarity[name] = count / math.prod(box) / _MOLECULES_PER_NM3_PER_MOLAR
         counts[name] = count
         if not fixed:
-            local[name] = count / region / 0.602214076
+            local[name] = count / region / _MOLECULES_PER_NM3_PER_MOLAR
             strength += 0.5 * molarity[name] * q * q
         if "target_mol_L" in row:
             deviations[name] = local[name] - row["target_mol_L"]
@@ -95,6 +166,8 @@ def packing(spec, coordinate):
         region_mol_L=local,
         normalization="Nominal and mobile ionic strength use total box volume. Regional targets use geometric slabs before contact margins.",
         counts=counts,
+        component_charge_e=component_charges,
+        salts=salts,
         rounding_error_mol_L=deviations,
         ionic_strength_mol_L=strength,
         net_charge_e=charge,
@@ -180,9 +253,9 @@ def topology_check(coordinate, topology, recipe=None, cutoff_nm=None):
         plan = packing(recipe, coordinate)
         if list(plan["counts"].items()) != list(top._molecules):
             raise ValueError("Packmol and topology molecule order or counts differ")
-        for row in recipe["components"]:
-            if not math.isclose(charges[row["name"]], row["charge_e"], abs_tol=1e-4):
-                raise ValueError(f"charge mismatch for {row['name']}")
+        for name, charge in plan["component_charge_e"].items():
+            if not math.isclose(charges[name], charge, abs_tol=1e-4):
+                raise ValueError(f"charge mismatch for {name}")
         for axis, vec in enumerate(vectors):
             if any(
                 not math.isclose(v, recipe["box_nm"][axis] if axis == j else 0.0, abs_tol=1e-5)

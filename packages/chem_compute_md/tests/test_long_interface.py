@@ -346,6 +346,27 @@ def test_engine_units(series, tmp_path):
     )
     typed = analyze_segments([str(dump)], native=native, **args)
     assert typed["time_ps"] == reference["time_ps"]
+    frames = ["ITEM: TIMESTEP" + block for block in dump.read_text().split("ITEM: TIMESTEP")[1:]]
+    left, right = tmp_path / "left.dump", tmp_path / "right.dump"
+    left.write_text("".join(frames[:5]))
+    right.write_text("".join(frames[3:]))
+    joined = analyze_segments(
+        [str(left), str(right)], native=native, extract=[4, 5], expected_last_step=140, **args
+    )
+    assert joined["duplicates_removed"] == 2
+    assert joined["time_ps"] == typed["time_ps"]
+    assert joined["C"]["mol_L"] == typed["C"]["mol_L"]
+    assert joined["snapshots"][0]["source_path"] == str(left)
+    assert joined["snapshots"][1]["source_path"] == str(right)
+    assert joined["snapshots"][1]["source_frame"] == 2
+    for broken, reason in [
+        ("".join(frames[6:]), "steps"),
+        ("".join(frames[3:]) + "ITEM: TIMESTEP\n160\n", "truncated"),
+        ("".join(frames[3:]).replace("0 20", "0 21", 1), "conflicting"),
+    ]:
+        right.write_text(broken)
+        with pytest.raises(ValueError, match=reason):
+            analyze_segments([str(left), str(right)], native=native, **args)
     dump.write_text(dump.read_text().replace("4 4 ", "9 4 ", 1))
     with pytest.raises(ValueError, match="atom ID"):
         analyze_segments([str(dump)], native=native, **args)

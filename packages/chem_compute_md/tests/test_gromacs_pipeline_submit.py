@@ -114,6 +114,21 @@ def test_source_stdio_pipeline(tmp_path):
             assert "mdrun" not in first["bash"]
             assert "r7_production.trajectory.sha256" in first["bash"]
             assert "-cpi r9_nvt.cpt" in second["bash"]
+            assert result["plan"]["pipeline"]["interface_inputs"]["paths"] == ["r7_production.xtc"]
+            compact = await session.call_tool(
+                "chem_compute_call_tool",
+                dict(
+                    server="md-engine",
+                    tool="md_engine_gromacs_run",
+                    arguments={**args, "response_detail": "summary"},
+                ),
+            )
+            summary = compact.structuredContent["result"]
+            assert len(str(summary)) < len(str(result)) / 2
+            assert (
+                summary["plan"]["pipeline"]["interface_inputs"]
+                == result["plan"]["pipeline"]["interface_inputs"]
+            )
 
     asyncio.run(invoke())
 
@@ -125,6 +140,52 @@ def test_pipeline_rejects_tpr_and_missing_hash(tmp_path):
     args.pop("tpr_path")
     args["expected_input_identity"].pop("system.top")
     assert "gromacs_pipeline_invalid" in _gromacs_run_plan(args, run_id="test")[1]
+
+
+def test_reconcile_lost_submit_reply(tmp_path, monkeypatch):
+    from chem_compute_md import gromacs_runtime
+
+    def execute(**kwargs):
+        assert kwargs["side_effect_level"] == "P3_remote_probe"
+        assert "sbatch" not in kwargs["remote_command"]
+        return {"status": "completed", "stdout": observation["stdout"]}
+
+    monkeypatch.setattr(gromacs_runtime, "run_remote_process", execute)
+    args = dict(
+        operation="reconcile",
+        remote_root=str(tmp_path),
+        remote_workdir=str(tmp_path / "run"),
+        deffnm="pipeline",
+    )
+    observation = {}
+    for stdout, state in (
+        ("JOB_ID=102;unit\n", "receipt_found"),
+        ("ATTEMPT_WITHOUT_RECEIPT\n", "attempt_uncertain"),
+        ("", "receipt_absent"),
+        ("JOB_ID=102\nJOB_ID=104\n", "attempt_uncertain"),
+    ):
+        observation["stdout"] = stdout
+        result = gromacs_runtime.md_engine_gromacs_run(args)
+        assert result["receipt_status"] == state
+        assert result["retry_permitted"] is False
+
+
+def test_plumed_requires_bound_single_replica_inputs(tmp_path):
+    args = request(
+        tmp_path,
+        tmp_path / "run",
+        plumed={"input_file": "plumed.dat", "outputs": ["COLVAR", "HILLS"]},
+    )
+    assert "gromacs_pipeline_invalid" in _gromacs_run_plan(args, run_id="test")[1]
+    args["pipeline"]["seeds"] = [7]
+    assert "gromacs_pipeline_invalid" in _gromacs_run_plan(args, run_id="test")[1]
+    args["expected_input_identity"]["plumed.dat"] = {"sha256": "e" * 64}
+    plan, blockers = _gromacs_run_plan(args, run_id="test")
+    assert not blockers
+    assert "COLVAR" in plan["artifact_names"]
+    script = plan["pipeline"]["replicas"][0]["bash"]
+    assert script.count("-plumed plumed.dat") == 1
+    assert "sha256sum r7_production.xtc COLVAR HILLS" in script
 
 
 def test_pipeline_collect_propagates_partial_replica(tmp_path, monkeypatch):
