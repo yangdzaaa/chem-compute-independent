@@ -23,6 +23,9 @@ OBSERVABLE_UNITS = dict(
     surface_coordination_sum="count",
     interfacial_water_count="count",
     volume_angstrom3="angstrom^3",
+    hydrostatic_pressure_from_stress_gpa="GPa",
+    reported_hydrostatic_pressure_gpa="GPa",
+    reported_thermodynamic_pressure_gpa="GPa",
 )
 
 
@@ -41,6 +44,9 @@ def frame_observables(thermo: dict, volume: float | None) -> dict:
         volume_angstrom3=volume,
         nve_total_ev=potential + kinetic if potential is not None and kinetic is not None else None,
         extended_conserved_ev=extended,
+        hydrostatic_pressure_from_stress_gpa=thermo.get("hydrostatic_pressure_from_stress_gpa"),
+        reported_hydrostatic_pressure_gpa=thermo.get("reported_hydrostatic_pressure_gpa"),
+        reported_thermodynamic_pressure_gpa=thermo.get("reported_thermodynamic_pressure_gpa"),
     )
 
 

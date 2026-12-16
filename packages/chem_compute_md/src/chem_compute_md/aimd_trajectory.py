@@ -29,6 +29,7 @@ UNITS = dict(
     energy="eV",
     temperature="K",
     stress="eV/angstrom^3",
+    pressure="GPa",
     stress_sign="tensile_positive",
     stress_order=["xx", "yy", "zz", "yz", "xz", "xy"],
 )
@@ -262,6 +263,7 @@ def _insert(connection, index: int, step: int, frame: SourceFrame, gap: bool) ->
         "positions_angstrom": frame.positions.tolist(),
         "cell_angstrom": frame.cell.tolist(),
         "stress_ev_per_angstrom3": frame.stress.tolist() if frame.stress is not None else None,
+        "stress_source": frame.stress_source,
     }
     force_blob = (
         frame.forces.astype("<f8", copy=False).tobytes() if frame.forces is not None else None
@@ -302,9 +304,13 @@ def _fill_missing(connection, index, step, frame, segment, anchor):
         raise ValueError("gap repair must be bracketed and on the expected step grid")
     if frame.time_fs is None or any(row["time_fs"] is None for row in bounds):
         raise ValueError("gap repair requires bracketed physical times")
-    rate = (right["time_fs"] - left["time_fs"]) / (right["step"] - left["step"])
-    if abs(frame.time_fs - (left["time_fs"] + rate * (step - left["step"]))) > 0.001:
+    if not left["time_fs"] < frame.time_fs < right["time_fs"]:
         raise ValueError("gap repair time disagrees with bracketing frames")
+    if segment.timestep_fs is not None and any(
+        abs(frame.time_fs - bound["time_fs"] - segment.timestep_fs * (step - bound["step"])) > 0.001
+        for bound in bounds
+    ):
+        raise ValueError("gap repair time disagrees with the declared fixed timestep")
     _insert(connection, index, step, frame, step - left["step"] != segment.step_interval)
     return right["step"]
 
