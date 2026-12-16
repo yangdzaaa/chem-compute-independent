@@ -435,6 +435,7 @@ def molecular_sheets(book, document):
             "standard_shift_hartree",
             "qh_shift_hartree",
             "external_rotor",
+            "integrated_rotor",
             "scan_max_step_deg",
             "scan_closure_kj_mol",
             "bsse_hartree",
