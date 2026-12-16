@@ -1,0 +1,89 @@
+"""Explain anomalies using the scheduler, engine and monitor evidence in one row."""
+
+ANOMALY_REASONS = (
+    "scheduler_failure",
+    "scheduler_unknown",
+    "dependency_unsatisfied",
+    "binding_conflict",
+    "engine_error",
+    "startup_symptom",
+    "progress_unavailable",
+    "electronic_convergence_unconfirmed",
+    "force_criterion_not_met",
+    "monitor_unhealthy",
+    "evidence_stale",
+    "evidence_conflict",
+)
+
+
+def anomaly_reasons(row):
+    reasons = []
+    status = row["status"]
+    if status == "pending" and not (
+        row.get("reason") == "DependencyNeverSatisfied"
+        or row.get("monitor_health")
+        or row.get("anomalies")
+    ):
+        return reasons
+    if status in {"failed", "cancelled"}:
+        reasons.append("scheduler_failure")
+    if status == "unknown":
+        reasons.append("scheduler_unknown")
+    if row.get("reason") == "DependencyNeverSatisfied":
+        reasons.append("dependency_unsatisfied")
+    if row.get("identity") == "mismatch":
+        reasons.append("binding_conflict")
+    progress = row.get("progress") or {}
+    if progress.get("error_observed") or progress.get("error_markers"):
+        reasons.append("engine_error")
+    if (row.get("engine_evidence") or {}).get("startup_symptoms"):
+        reasons.append("startup_symptom")
+    if (status == "running" or row.get("engine_evidence")) and row.get(
+        "progress_status"
+    ) == "unavailable":
+        reasons.append("progress_unavailable")
+    numerical = row.get("numerical_evidence") or {}
+    if (
+        row.get("scheduler_terminal_confirmed")
+        and numerical.get("electronic_status") == "criterion_not_confirmed"
+    ):
+        reasons.append("electronic_convergence_unconfirmed")
+    if numerical.get("force_criterion_status") == "criterion_not_met_at_terminal_output":
+        reasons.append("force_criterion_not_met")
+    monitor = row.get("monitor_health") or {}
+    if monitor.get("status") == "overdue" or monitor.get("worker_status") in {
+        "failed",
+        "interrupted",
+    }:
+        reasons.append("monitor_unhealthy")
+    raw = row.get("anomalies") or ()
+    if "progress_output_predates_allocation" in raw:
+        reasons.append("evidence_stale")
+    if any(code != "progress_output_predates_allocation" for code in raw):
+        reasons.append("evidence_conflict")
+    return reasons
+
+
+def reason_unconfirmed(reason, row):
+    if row["status"] == "unknown":
+        return reason != "scheduler_unknown"
+    if reason == "engine_error":
+        return row.get("progress_status") != "observed"
+    if reason == "startup_symptom":
+        return row["status"] in {"failed", "cancelled"} and not any(
+            source.get("name") == "stderr" and source.get("status") == "observed"
+            for source in (row.get("engine_evidence") or {}).get("files", [])
+        )
+    if reason == "monitor_unhealthy":
+        return (row.get("monitor_health") or {}).get("status") not in {"recent", "overdue"}
+    numerical = row.get("numerical_evidence") or {}
+    if reason == "electronic_convergence_unconfirmed":
+        return numerical.get("electronic_status", "unknown") == "unknown"
+    if reason == "force_criterion_not_met":
+        return numerical.get("force_criterion_status", "unknown") in {
+            "unknown",
+            "last_complete_step_only",
+        }
+    if reason == "dependency_unsatisfied":
+        return row["status"] == "pending" and row.get("dependency_status") in {None, "unknown"}
+    return False

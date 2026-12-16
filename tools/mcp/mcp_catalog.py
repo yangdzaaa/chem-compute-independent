@@ -579,15 +579,19 @@ def project_prepare_tools(_handlers, StructureScreeningWorkflowRequest) -> list[
 
 
 def project_action_tools(_handlers, native_output_definitions, native_output_schema, project_source_attestation_definitions, project_source_attestation_schema) -> list[ToolSpec]:
+    from project_status_overview_anomalies import ANOMALY_REASONS
+
     return [
         ToolSpec(
             name="chem_compute_project_status",
             description=(
                 "Check a task by task_id with bounded live progress, or use include_progress=false "
-                "for scheduler only. One VASP overview call accepts task_ids, expected_jobs, "
+                "for scheduler only. One overview call accepts task_ids, expected_jobs, "
                 "status_scope=project (recorded jobs or TSV manifest_path), or monitor_id "
                 "for a saved observation and worker health. Use execute=false for preview. "
-                "include_intermediate=true is only for a single running task."
+                "Use anomalies_only or anomaly_reasons to filter an overview. "
+                "Use include_intermediate=true and an explicit timeout for native VASP evidence or "
+                "bounded Gaussian, ORCA and GROMACS log observations in an overview."
             ),
             input_schema=object_schema(
                 {
@@ -613,9 +617,9 @@ def project_action_tools(_handlers, native_output_definitions, native_output_sch
                     "include_scheduler": {"type": "boolean"},
                     "include_progress": {"type": "boolean", "default": True},
                     "status_scope": {"type": "string", "enum": ["project"],
-                        "description": "VASP jobs in project_root, optionally supply a project-local TSV manifest_path with job_id and workdir. Saved states are ignored."},
+                        "description": "Recorded jobs in project_root for the selected engine or engine=all. For one engine, a project-local TSV may supply job_id and workdir."},
                     "task_ids": {"type":"array", "minItems":1, "uniqueItems":True,
-                        "items":{"type":"string","minLength":1}, "description":"VASP task bindings in one project and target."},
+                        "items":{"type":"string","minLength":1}, "description":"Task bindings in one project. Use engine=all to include multiple engines or targets."},
                     "expected_jobs": {"type":"object","minProperties":1, "additionalProperties":{"type":"string","minLength":1},
                         "description":"Exact Slurm ID to workdir (absolute or relative to remote_root)."},
                     "monitor_id": {"type":"string", "minLength":1,
@@ -628,12 +632,18 @@ def project_action_tools(_handlers, native_output_definitions, native_output_sch
                         "description":"On failure or busy refresh, permit a prior complete batch up to this age. Stale results are partial historical evidence."},
                     "changes_only": {"type":"boolean","default":False,
                         "description":"Only show changed jobs since the last matching batch read, always return counts."},
+                    "anomalies_only": {"type":"boolean",
+                        "description":"Show only anomalous jobs in the overview. Counts and total still cover the full cohort. A change query also returns newly cleared anomalies."},
+                    "anomaly_reasons": {"type":"array","minItems":1,"uniqueItems":True,
+                        "items":{"type":"string","enum":list(ANOMALY_REASONS)},
+                        "description":"Show jobs matching any selected anomaly reason, including cleared reasons in a change query. Repeat the filter when paging."},
                     "offset": {"type":"integer","minimum":0,"default":0},
                     "page_token": {"type":"string","pattern":"^[a-f0-9]{64}$",
                         "description":"With next_offset, read a page from exactly the same overview without contacting Slurm. Repeat the original selectors."},
                     "limit": {"type":"integer","minimum":1,"maximum":1000,"default":50,
                         "description":"Overview page size. receipt_detail=full also lists unchanged pending jobs."},
-                    "include_intermediate": {"type": "boolean", "default": False},
+                    "include_intermediate": {"type": "boolean", "default": False,
+                        "description": "In overviews, use the explicit timeout to obtain native VASP evidence or bounded logs from matched Gaussian, ORCA or GROMACS jobs."},
                     "require_authenticated_source": {"type": "boolean"},
                     "manifest_path": {"type": "string"},
                     "execute": {"type": "boolean", "default": True},
