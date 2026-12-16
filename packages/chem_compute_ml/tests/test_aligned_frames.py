@@ -813,7 +813,7 @@ def test_skill_atomic_page_through_stdio(tmp_path, monkeypatch):
     archive = write_atomic_results((frame for _ in range(2048)), tmp_path)
     assert archive["total"] == 1_048_576
     page = request["arguments"]["atomic_detail_page"]
-    page.update(sha256=archive["sha256"], offset=511)
+    page.update(sha256=archive["sha256"], index_sha256=archive["index_sha256"], offset=4095)
     process = start_mcp_server("compute", env_overrides={
         "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path), "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path),
     })
@@ -825,19 +825,74 @@ def test_skill_atomic_page_through_stdio(tmp_path, monkeypatch):
             dict(server=request["server"], tool=request["tool"], detail="full"), 3)
         assert "atomic_detail_page" in catalog["tools"][0]["inputSchema"]["properties"]
         reply = call_mcp_tool(process, "chem_compute_call_tool", request, 4)["result"]
-        assert reply["total"] == 1_048_576 and reply["next_offset"] == 513
+        assert reply["total"] == 1_048_576 and reply["next_offset"] == 4097
+        assert reply["integrity_scope"] == "requested_blocks"
         assert reply["positions_angstrom"] == numbers[[511, 0]].tolist()
         assert reply["active_forces_ev_per_angstrom"] == (numbers[[511, 0]] / 3).tolist()
         path = tmp_path / f"mlip-atoms-{archive['sha256']}.bin"
         with path.open("r+b") as stream:
-            stream.truncate(72)
+            stream.seek(4096 * 72)
+            stream.write(b"bad")
         blocked = call_mcp_tool(process, "chem_compute_call_tool", request, 5)["result"]
+        assert blocked["blockers"] == ["atomic_archive_block_digest_mismatch"]
+        with path.open("r+b") as stream:
+            stream.truncate(72)
+        blocked = call_mcp_tool(process, "chem_compute_call_tool", request, 6)["result"]
         assert blocked["blockers"] == ["atomic_archive_digest_mismatch"]
         with ThreadPoolExecutor(max_workers=2) as writers:
             repairs = [writers.submit(write_atomic_results, (frame for _ in range(2048)), tmp_path)
                        for _ in range(2)]
             assert all(repair.result()["sha256"] == archive["sha256"] for repair in repairs)
-        assert call_mcp_tool(process, "chem_compute_call_tool", request, 6)["result"] == reply
+        assert call_mcp_tool(process, "chem_compute_call_tool", request, 7)["result"] == reply
+        index = tmp_path / f"mlip-atoms-index-{archive['index_sha256']}.json"
+        index.write_bytes(b"{}")
+        blocked = call_mcp_tool(process, "chem_compute_call_tool", request, 8)["result"]
+        assert blocked["blockers"] == ["atomic_archive_index_digest_mismatch"]
+        assert write_atomic_results((frame for _ in range(2048)), tmp_path) == archive
+        assert call_mcp_tool(process, "chem_compute_call_tool", request, 9)["result"] == reply
+    finally:
+        process.terminate()
+        process.communicate(timeout=10)
+
+
+def test_skill_budget_comparison_through_stdio(tmp_path, monkeypatch):
+    from itertools import count
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "chem_compute_core/tests"))
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    request = skill_example("chem-ml-real-compute-runbook", "mlip_compare_model_agreement", case="budget")
+    screen = request["arguments"]["screens"][0]
+    process = start_mcp_server("compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path)})
+    sequence = count(2)
+
+    def call_tool(name, arguments):
+        return call_mcp_tool(process, name, arguments, next(sequence))
+
+    def run():
+        return call_tool("chem_compute_call_tool", request)["result"]
+
+    try:
+        initialize_mcp(process)
+        assert "mlip" in call_tool("chem_compute_list_servers", {"compact": True})["servers"]
+        schema = call_tool("chem_compute_list_tools", dict(server="mlip", tool=request["tool"], detail="full"))
+        assert "budget_comparison" in schema["tools"][0]["inputSchema"]["properties"]["screens"]["description"]
+        partial = run()["screens"][0]["budget_comparison"]
+        low, high = partial["budgets"]
+        assert low["retained_count"] == 1 and high["retained_count"] == 2
+        assert low["cost_used"] == 1 and high["cost_used"] == 3
+        assert high["top_k_recall"] is None
+        assert partial["paired_changes"][0]["false_elimination_reduction_bounds"] == [1 / 3, 1 / 2]
+        assert partial["strata"]["uncovered"]["labelled"] == 0
+        screen["expected_design_sha256"] = run()["screens"][0]["design_sha256"]
+        screen["candidates"][2].update(valid=True, dft_ev=-0.02)
+        observed = run()["screens"][0]
+        exact = observed["budget_comparison"]
+        assert [row["top_k_recall"] for row in exact["budgets"]] == [0, 0.5]
+        assert exact["paired_changes"][0]["false_elimination_reduction"] == pytest.approx(1 / 3)
+        assert exact["first_target_budget"] == 3
+        screen["budget_comparison"]["priority"].reverse()
+        assert run()["blockers"] == ["screening_design_drift"]
     finally:
         process.terminate()
         process.communicate(timeout=10)
@@ -869,19 +924,32 @@ def test_pair_cost_attempts_are_separated_by_hardware_and_terminal_state(call):
     frozen = call(args)["abc"]["paired"]["origins"][0]
     args["abc_plan"]["attempts"] = [
         dict(frozen, arm="A", system_id="direct", attempt=1, hardware="cpu-1",
-             state="COMPLETED", accepted=True, dft_core_hours=3.0),
+             state="COMPLETED", accepted=True, dft_core_hours=3.0,
+             endpoint_identity="intact", identity_retained=True),
+        dict(frozen, arm="B", system_id="scan", attempt=1, hardware="cpu-1",
+             state="COMPLETED", accepted=False, dft_core_hours=2.0,
+             endpoint_identity="desorbed", identity_retained=False),
         dict(frozen, arm="C", system_id="relaxed", attempt=1, hardware="cpu-2",
              state="CANCELED", dft_core_hours=0.5),
         dict(frozen, arm="C", system_id="relaxed", attempt=2, hardware="cpu-2",
              state="RUNNING", dft_core_hours=1.0),
     ]
     abc = call(args)["abc"]
-    base, treatment = abc["observed_cost_strata"]
+    base, scan, treatment = abc["observed_cost_strata"]
     assert base["final_states"] == {"COMPLETED": 1}
+    assert scan["observed_core_hours"] == 2
     assert (treatment["hardware"], treatment["retries"], treatment["observed_core_hours"]) == (
         "cpu-2", 1, 1.5,
     )
     assert treatment["final_states"] == {"RUNNING": 1} and abc["closed"] is False
+    original, desorbed, censored = abc["observed_outcomes"]
+    assert original["endpoint_identity"] == "intact" and original["accepted"]
+    assert desorbed["endpoint_identity"] == "desorbed" and not desorbed["accepted"]
+    assert censored["right_censored"] and not censored["cost_complete"]
+    assert censored["final_attempt"] == 2 and censored["endpoint_identity"] is None
+    args["abc_plan"]["attempts"][-1]["endpoint_identity"] = "premature"
+    assert "invalid_attempt_endpoint_identity" in call(args)["blockers"]
+    del args["abc_plan"]["attempts"][-1]["endpoint_identity"]
     args["abc_plan"]["attempts"][-1]["hardware"] = "different"
     assert "unmatched_or_incomplete_attempt_history" in call(args)["blockers"]
     args["abc_plan"]["attempts"] = []

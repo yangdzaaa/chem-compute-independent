@@ -53,7 +53,10 @@ def scan_positions(a, p, scan):
                 scan.get("adaptive") is not True
                 or not points
                 or any(
-                    p["z_A"] not in z or not (p.get("angle_deg") or np.any(p.get("lateral_A", 0)))
+                    p["z_A"] not in z or not (
+                        p.get("angle_deg") or np.any(p.get("lateral_A", 0))
+                        or np.any(p.get("rotation_vector_deg", 0))
+                    )
                     for p in points
                 )
             )
@@ -66,13 +69,20 @@ def scan_positions(a, p, scan):
     result = []
     for item in samples + scan.get("perturbations", []):
         if (
-            set(item) - {"z_A", "angle_deg", "lateral_A"}
+            set(item) - {"z_A", "angle_deg", "lateral_A", "rotation_vector_deg"}
             or not np.isfinite([item["z_A"], item.get("angle_deg", 0)]).all()
+            or ("angle_deg" in item and "rotation_vector_deg" in item)
         ):
             raise ValueError("invalid_scan_coordinate_or_unit")
         shifted = xyz + item["z_A"] * n
-        if "angle_deg" in item:
-            rotation = Rotation.from_rotvec(n * item["angle_deg"], degrees=True)
+        if "angle_deg" in item or "rotation_vector_deg" in item:
+            vector = np.asarray(item.get("rotation_vector_deg", n * item.get("angle_deg", 0)), float)
+            if (
+                vector.shape != (3,) or not np.isfinite(vector).all()
+                or ("rotation_vector_deg" in item and np.linalg.norm(vector) > 180)
+            ):
+                raise ValueError("invalid_scan_rotation_vector_deg")
+            rotation = Rotation.from_rotvec(vector, degrees=True)
             shifted += rotation.apply(xyz - center) - (xyz - center)
         if "lateral_A" in item:
             delta = np.asarray(item["lateral_A"], float)
@@ -226,21 +236,23 @@ def evaluate_scan(rows, scan):
             False if bonds_changed is False and contacts_changed is False else None
         )
         work = None
+        rotated = bool(point.get("angle_deg") or np.any(point.get("rotation_vector_deg", 0)))
         if len(i) and "normal" in row["force_metrics"]:
             direction = np.array(row["force_metrics"]["normal"])
 
             def drive(sample, point=point, direction=direction):
                 raw = sample["force_metrics"]["raw"]
+                vector = point.get("rotation_vector_deg", direction * point.get("angle_deg", 0))
                 return np.dot(raw["parallel"], point.get("lateral_A", [0, 0, 0])) + np.dot(
-                    raw["torque_eV"], direction
-                ) * np.deg2rad(point.get("angle_deg", 0))
+                    raw["torque_eV"], np.deg2rad(vector)
+                )
 
             work = float(delta + 0.5 * (drive(samples[i[0]]) + drive(row)))
         perturbations.append(
             dict(
                 **point,
-                route="coupled" if point.get("angle_deg") and np.any(point.get("lateral_A", 0))
-                else "orientation" if point.get("angle_deg") else "lateral",
+                route="coupled" if rotated and np.any(point.get("lateral_A", 0))
+                else "orientation" if rotated else "lateral",
                 candidate_id=row.get("candidate_id"),
                 delta_eV=delta,
                 delta_plus_trapezoid_work_eV=work,
@@ -308,5 +320,5 @@ def evaluate_scan(rows, scan):
         "boundary_minimum": int(np.argmin(energies)) in (0, len(z) - 1),
         "remaining_budget": budget,
         "suggested_refinement_offsets_A": sorted(set(proposed))[:budget],
-        "scope": "Rigid MLIP proposals only. Work residual uses endpoint forces and torques along a straight translation and normal-axis rotation. Check finite steps and connectivity before DFT.",
+        "scope": "Rigid MLIP proposals only. Work residual uses endpoint forces and torques along a straight translation and fixed-axis rotation. Check finite steps and connectivity before DFT.",
     }

@@ -92,6 +92,24 @@ def test_overlap(monkeypatch, field):
     assert call(monkeypatch, dict(calibration=p))["status"] == "blocked"
 
 
+def test_multi_metal_holdout_counts_parents_and_rejects_shared_rotation(monkeypatch):
+    p = plan()
+    p["holdout_by"] = ["element", "facet", "species"]
+    for row in p["rows"]:
+        row["facet"] = "111"
+    p["rows"][-1]["element"] = "Pt"
+    ag = p["rows"][-2]
+    p["rows"].append(dict(ag, sample_id="ag-rotation", dft_delta_ev=5))
+    report = call(monkeypatch, dict(calibration=p))["calibration"]
+    strata = report["models"][0]["strata"]
+    assert [(row["element"], row["count"], row["independent_groups"]) for row in strata] == [
+        ("Ag", 2, 1), ("Pt", 1, 1),
+    ]
+    assert not report["independence_verified"]
+    p["rows"][-1]["rotation_group"] = p["rows"][0]["rotation_group"]
+    assert call(monkeypatch, dict(calibration=p))["status"] == "blocked"
+
+
 def test_screen(monkeypatch):
     data = dict(
         validity_rule="intact",

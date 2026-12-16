@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+from bisect import bisect_right
 from collections import defaultdict
+from decimal import Decimal
+from itertools import accumulate, pairwise
 from math import hypot, isfinite, log, sqrt
 from random import Random
 from statistics import variance
@@ -454,6 +457,12 @@ def screening(data):
         inclusion = {r["candidate_id"]: (r["inclusion_probability"], r["sampled"]) for r in rows}
         for row in design["pool"]:
             row["inclusion_probability"], row["sampled"] = inclusion[row["candidate_id"]]
+    budgets = data.get("budget_comparison")
+    if budgets is not None:
+        design["budget_comparison"] = budgets
+        costs = {row["candidate_id"]: row["cost"] for row in rows}
+        for row in design["pool"]:
+            row["cost"] = costs[row["candidate_id"]]
     binding = hashlib.sha256(
         json.dumps(design, sort_keys=True, allow_nan=False).encode()
     ).hexdigest()
@@ -513,6 +522,8 @@ def screening(data):
         )
     if bounds := _partial_recall_bounds(rows, k, tol):
         result["top_k_recall_bounds"] = bounds
+    if budgets is not None:
+        result["budget_comparison"] = _compare_budgets(rows, budgets, k, tol)
     if stages is not None:
         result["stage_counts"] = {stage: 0 for stage in stages}
         for row in rows:
@@ -679,6 +690,84 @@ def screening(data):
         else:
             result["limitations"].append("no_observed_valid_denominator")
     return _screen_view(result, page)
+
+
+def _valid_fraction(rows, numerator):
+    valid = sum(row.get("valid") is True for row in rows)
+    confirmed = sum(row.get("valid") is True and row["candidate_id"] in numerator for row in rows)
+    unknown_in = sum(row.get("valid") is None and row["candidate_id"] in numerator for row in rows)
+    unknown_out = sum(row.get("valid") is None for row in rows) - unknown_in
+    if valid + unknown_in + unknown_out == 0:
+        return None, None
+    if not (unknown_in or unknown_out):
+        return confirmed / valid, [confirmed / valid] * 2
+    lower = confirmed / (valid + unknown_out) if valid + unknown_out else 1.0
+    upper = (confirmed + unknown_in) / (valid + unknown_in) if valid + unknown_in else 0.0
+    return None, [lower, upper]
+
+
+def _compare_budgets(rows, plan, k, tolerance):
+    """Apply one prespecified, nested priority order to a shared DFT pool."""
+    priority, budgets, unit, target = (
+        plan[field] for field in ("priority", "budgets", "cost_unit", "target_recall")
+    )
+    index = {row["candidate_id"]: row for row in rows}
+    if (
+        not isinstance(priority, list) or len(priority) != len(index) or set(priority) != index.keys()
+        or not isinstance(unit, str) or not unit.strip()
+        or type(target) not in (int, float) or not 0 <= target <= 1
+        or not isinstance(budgets, list) or not 2 <= len(budgets) <= 32
+        or any(type(b) not in (int, float) or not isfinite(b) or b < 0 for b in budgets)
+        or any(b <= a for a, b in pairwise(budgets))
+        or any(type(row["cost"]) not in (int, float) or not isfinite(row["cost"]) or row["cost"] <= 0
+               for row in rows)
+        or any(row.get("valid") is not None and type(row["valid"]) is not bool for row in rows)
+    ):
+        raise ValueError("invalid_screening_budget_comparison")
+    cumulative = list(accumulate(Decimal(str(index[key]["cost"])) for key in priority))
+    if not isfinite(cumulative[-1]):
+        raise ValueError("invalid_screening_budget_comparison")
+    valid = [row for row in rows if row.get("valid") is True]
+    target_ids = None
+    if len(valid) >= k and all(type(row.get("valid")) is bool for row in rows) and all(
+        row.get("dft_ev") is not None and isfinite(row["dft_ev"]) for row in valid
+    ):
+        target_ids = top_k_with_ties({row["candidate_id"]: row["dft_ev"] for row in valid}, k, tolerance)
+    strata = defaultdict(lambda: dict(total=0, labelled=0))
+    for row in rows:
+        stratum = strata[row.get("stratum") or "unassigned"]
+        stratum["total"] += 1
+        stratum["labelled"] += type(row.get("valid")) is bool
+    strategies, changes = [], []
+    previous = set()
+    for budget in budgets:
+        limit = bisect_right(cumulative, Decimal(str(budget)))
+        retained = set(priority[:limit])
+        risk, risk_bounds = _valid_fraction(rows, index.keys() - retained)
+        recall = len(retained & target_ids) / len(target_ids) if target_ids else None
+        bounds = _partial_recall_bounds(
+            [dict(row, kept=row["candidate_id"] in retained) for row in rows], k, tolerance
+        ) if recall is None else None
+        if strategies:
+            reduction, interval = _valid_fraction(rows, retained - previous)
+            changes.append(dict(
+                from_budget=strategies[-1]["budget"], to_budget=budget,
+                false_elimination_reduction=reduction, false_elimination_reduction_bounds=interval,
+                top_k_recall_gain=recall - strategies[-1]["top_k_recall"] if recall is not None else None,
+            ))
+        strategies.append(dict(
+            budget=budget, cost_used=float(cumulative[limit - 1]) if limit else 0,
+            retained_count=limit, false_elimination_rate=risk, false_elimination_bounds=risk_bounds,
+            top_k_recall=recall, top_k_recall_bounds=bounds,
+        ))
+        previous = retained
+    return dict(
+        cost_unit=unit, target_recall=target, budgets=strategies, paired_changes=changes,
+        strata=dict(strata),
+        first_target_budget=next((r["budget"] for r in strategies
+                                  if r["top_k_recall"] is not None and r["top_k_recall"] >= target), None),
+        scope="Shared finite candidate pool. Bounds condition on a nonzero valid population.",
+    )
 
 
 def _bernoulli_estimate(result, strata):
