@@ -696,6 +696,12 @@ def _live(args, target, root, paths, *, resume=None, deadline=None):
     if resume and not resume["pending_batches"].get("queue"):
         rows = {row["job_id"]: dict(row) for row in resume["jobs"]}
         active, absent = [list(resume["pending_batches"][key]) for key in ("active", "absent")]
+        if want_logs:
+            scheduled = set(active) | set(absent)
+            # A job may have restarted between the log timeout and its retry.
+            absent.extend(
+                job for job in resume["pending_batches"].get("logs", []) if job not in scheduled
+            )
     elif len(paths) > 32:
         queue_stamp = datetime.now(UTC).isoformat() if resume else stamp
         queue = fetch(
@@ -882,8 +888,7 @@ def _live(args, target, root, paths, *, resume=None, deadline=None):
     if want_logs and not any(map(_permission_gap, issues)):
         candidates = rows.values()
         if resume and not resume["pending_batches"].get("queue"):
-            exact = set(resume["pending_batches"].get("logs", [])) | rechecked
-            candidates = [row for job, row in rows.items() if job in exact]
+            candidates = [row for job, row in rows.items() if job in rechecked]
         eligible = [
             row
             for row in candidates

@@ -1736,7 +1736,7 @@ def test_source_mcp_overview_large_cohort_resume_and_two_readers(tmp_path, size)
             assert failed["jobs"][0]["unconfirmed_anomaly_reasons"] == ["engine_error"]
             assert failed["jobs"][0]["anomaly_reasons"] == ["progress_unavailable"]
             assert failed["jobs"][0]["engine_evidence"]["status"] == "transport_unavailable"
-            write_case(records=records)
+            write_case(records=records, restart=1)
             retry = call_mcp_tool(
                 second,
                 tool,
@@ -1748,7 +1748,8 @@ def test_source_mcp_overview_large_cohort_resume_and_two_readers(tmp_path, size)
                 ),
                 22,
             )
-            assert retry["source"] == "resumed" and retry["reads"] == 1
+            assert retry["source"] == "resumed" and retry["reads"] == 2
+            assert retry["jobs"][0]["binding_change"] == "allocation_restarted"
             assert retry["jobs"][0]["cleared_anomaly_reasons"] == ["progress_unavailable"]
             assert retry["jobs"][0]["anomaly_reasons"] == ["engine_error"]
             assert "stdout" not in retry["jobs"][0]["engine_evidence"]
@@ -1758,7 +1759,7 @@ def test_source_mcp_overview_large_cohort_resume_and_two_readers(tmp_path, size)
                 "Program Version 6.1.0\nGEOMETRY OPTIMIZATION CYCLE 3\n"
                 "****ORCA TERMINATED NORMALLY****\n"
             )
-            write_case(records=records)
+            write_case(records=records, restart=1)
             resolved = call_mcp_tool(
                 first,
                 tool,
