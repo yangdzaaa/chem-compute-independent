@@ -423,8 +423,37 @@ def _read_indices(path, indices, atoms, open_cursor, counters):
             yield xyz[0], time[0], step[0], box[0]
 
 
+def _read_span(path, start, stop, atoms, open_cursor, counters):
+    """Stream consecutive records in native batches where file length is validated."""
+    from itertools import batched
+
+    size = min(128, max(1, 100000 // atoms))
+    if open_cursor:
+        source = _read_indices(path, range(start, stop), atoms, open_cursor, counters)
+        try:
+            for batch in batched(source, size):
+                yield tuple(map(np.asarray, zip(*batch, strict=True)))
+        finally:
+            source.close()
+        return
+
+    import mdtraj as md
+
+    with md.open(path, "r") as stream:
+        if start:
+            stream.seek(start)
+        for offset in range(start, stop, size):
+            batch = _read(stream, min(size, stop - offset), atoms)
+            counters["native_batch_reads"] += 1
+            counters["indexed_frames_decoded"] += len(batch[1])
+            yield batch
+
+
 def _indexed_frames(history, frames, topology, atoms, selected, discard_count, stride, cursor):
     """Use the validated frame map to reopen only the requested segments."""
+    from itertools import groupby
+    from operator import itemgetter
+
     if len(frames) * atoms > 50000 or any(not 0 <= i < selected for i in frames):
         raise ValueError("invalid frame index or extract exceeds 50000 atom positions")
     ends = np.cumsum([row[2] for row in history])
@@ -439,16 +468,15 @@ def _indexed_frames(history, frames, topology, atoms, selected, discard_count, s
     for segment, requests in reads.items():
         path = history[segment][0]
         ordered = sorted(requests, key=lambda row: row[-1])
+        grouped = {local: list(rows) for local, rows in groupby(ordered, key=itemgetter(3))}
         source = _read_indices(
             path,
-            (row[-1] for row in ordered),
+            grouped,
             atoms,
             cursor if segment == len(history) - 1 else None,
             counters,
         )
-        for (position, frame, joined, local), (xyz, time, step, box) in zip(
-            ordered, source, strict=True
-        ):
+        for local, (xyz, time, step, box) in zip(grouped, source, strict=True):
             if (
                 not np.isfinite(time)
                 or xyz.shape != (atoms, 3)
@@ -457,9 +485,7 @@ def _indexed_frames(history, frames, topology, atoms, selected, discard_count, s
                 or np.linalg.det(box) <= 0
             ):
                 raise ValueError("invalid coordinate or cell in indexed frame")
-            result[position] = dict(
-                frame=frame,
-                joined_frame=joined,
+            record = dict(
                 source_segment=segment,
                 source_frame=local,
                 source_path=path,
@@ -469,13 +495,13 @@ def _indexed_frames(history, frames, topology, atoms, selected, discard_count, s
                 xyz_nm=xyz.tolist(),
                 cell_nm=box.tolist(),
             )
+            for position, frame, joined, _ in grouped[local]:
+                result[position] = record | dict(frame=frame, joined_frame=joined)
     return result, counters
 
 
 def _elapsed_query(windows, summary, history, atoms, options, project, charges, vectors):
     """Subtract cumulative integrals, replaying only from the nearest saved boundaries."""
-    from itertools import batched
-
     from chem_compute_md.charge_profile import charge_moments, describe_charge, integrate_charge
     from chem_compute_md.online import elapsed_rdf_report, integrate_rdf, pair_counts
 
@@ -490,7 +516,7 @@ def _elapsed_query(windows, summary, history, atoms, options, project, charges, 
     joint = options.get("joint_blocks", False)
     rdf = options.get("elapsed_rdf", False)
     surface, carbon, nitrogen = (options[key] for key in ("surface", "carbon", "nitrogen"))
-    counters = dict(indexed_frames_decoded=0, indexed_anchor_seeks=0)
+    counters = dict(indexed_frames_decoded=0, indexed_anchor_seeks=0, native_batch_reads=0)
     boundary_indices = sorted(map(int, summary["checkpoints"]))
     boundary_times = [history[i - 1][-1] for i in boundary_indices]
     replayed = set()
@@ -533,17 +559,17 @@ def _elapsed_query(windows, summary, history, atoms, options, project, charges, 
             if stop is None:
                 return
             cursor = summary["cursor"] if i == len(history) - 1 else None
-            source = _read_indices(
+            source = _read_span(
                 path,
-                range(skip + max(0, discard_count - offset), skip + count),
+                skip + max(0, discard_count - offset),
+                skip + count,
                 atoms,
                 cursor,
                 counters,
             )
             replayed.add(i)
             try:
-                for batch in batched(source, min(128, max(1, 100000 // atoms))):
-                    xyz, times, _, cell = map(np.asarray, zip(*batch, strict=True))
+                for xyz, times, _, cell in source:
                     pos = 0
                     while pos < len(times) and stop is not None:
                         take = int(np.searchsorted(times, stop, side="right"))
@@ -629,6 +655,7 @@ def _elapsed_query(windows, summary, history, atoms, options, project, charges, 
         windows=results,
         replayed_segments=sorted(replayed),
         decoded_frames=counters["indexed_frames_decoded"],
+        native_batch_reads=counters["native_batch_reads"],
         weighting="left-held observations clipped to the explicit time interval",
         atom_indices={"C": carbon, "N": nitrogen, "surface": surface},
     )

@@ -197,13 +197,14 @@ def test_router(tmp_path):
                 | dict(
                     resume_state=continued["resume_state"],
                     charge_segment_page=dict(offset=1, limit=1),
-                    extract=[5, 0, 4],
+                    extract=[5, 0, 4, 0],
                 )
             )
             assert charge_page["recovery"]["decoded_frames"] == 0
             assert charge_page["recovery"]["indexed_frames_decoded"] == 3
-            assert [row["source_frame"] for row in charge_page["indexed_snapshots"]] == [3, 0, 2]
-            assert [row["step"] for row in charge_page["indexed_snapshots"]] == [500, 0, 400]
+            assert [row["source_frame"] for row in charge_page["indexed_snapshots"]] == [3, 0, 2, 0]
+            assert [row["step"] for row in charge_page["indexed_snapshots"]] == [500, 0, 400, 0]
+            assert charge_page["indexed_snapshots"][1] == charge_page["indexed_snapshots"][3]
             await stream(
                 online_example
                 | dict(resume_state=continued["resume_state"], elapsed_window_ps=[-1, 5]),
@@ -224,8 +225,23 @@ def test_router(tmp_path):
             window_batch = (await stream(batch_window))["elapsed_windows"]
             assert window_batch["replayed_segments"] == [1]
             assert window_batch["decoded_frames"] == 2
+            assert window_batch["native_batch_reads"] == 1
             assert window_batch["windows"][0] == window_batch["windows"][2]
             assert window_batch["windows"][1]["joint_occupied_time_fraction"] == [1]
+            selected = (
+                await session.call_tool(
+                    "chem_compute_call_tool",
+                    dict(
+                        server="md-analysis",
+                        tool="md_analysis_interface",
+                        arguments=batch_window,
+                        fields=["elapsed_windows.windows", "elapsed_windows.decoded_frames"],
+                    ),
+                )
+            ).structuredContent
+            assert selected["result"]["elapsed_windows"]["windows"] == window_batch["windows"]
+            assert "resume_state" not in selected["result"]
+            assert selected["selection"]["missing"] == []
             await stream(batch_window | dict(elapsed_windows_ps=[[0, 6]]), expected="error")
             radial_windows = await stream(
                 online_example
