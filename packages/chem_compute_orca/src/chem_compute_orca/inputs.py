@@ -60,13 +60,15 @@ def inspect_input(text: str) -> dict[str, Any]:
     atoms = []
     rows = []
     dependencies = []
+    geometry_source = None
     if geometry:
         if geometry[1].lower() == "xyzfile":
             filename = re.fullmatch(r'\s*(?:"([^"\r\n]+)"|([^\s]+))\s*', geometry[4])
             if not filename:
                 blockers.append("orca_xyzfile_reference_invalid")
             else:
-                dependencies.append(filename[1] or filename[2])
+                geometry_source = filename[1] or filename[2]
+                dependencies.append(geometry_source)
         else:
             closing = re.search(r"^[ \t]*\*[ \t\r]*$", visible[geometry.end() :], re.M)
             if not closing:
@@ -136,6 +138,7 @@ def inspect_input(text: str) -> dict[str, Any]:
         "atoms": atoms,
         "atom_rows": rows,
         "dependencies": list(dict.fromkeys(dependencies)),
+        "geometry_source": geometry_source,
         "orbital_source": moinp[0] if len(moinp) == 1 else None,
         "hessian_sources": list(dict.fromkeys(hessians)),
         "solvent_requests": [
@@ -186,6 +189,7 @@ def audit_input(text: str) -> dict[str, Any]:
             "charge",
             "multiplicity",
             "dependencies",
+            "geometry_source",
             "orbital_source",
             "hessian_sources",
             "solvent_requests",
