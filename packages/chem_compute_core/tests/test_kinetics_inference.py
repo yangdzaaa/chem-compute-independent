@@ -202,7 +202,9 @@ def test_fit_mcp_resume(problem):
         initialize_mcp(process)
 
         def call(task, index):
-            return call_mcp_tool(process, "chem_compute_campaign_plan_followups", {"task": task}, index)
+            return call_mcp_tool(
+                process, "chem_compute_campaign_plan_followups", {"task": task}, index
+            )
 
         schema = call({"task_family": "microkinetics", "schema": "fit_kinetics"}, 1)
         assert "parameters" in schema["schema"]["properties"]
@@ -210,12 +212,22 @@ def test_fit_mcp_resume(problem):
         task = dict(task_family="microkinetics", task_id="fit", gate_status="PASS", handoff=handoff)
         paused = call(task, 2)
         assert paused["status"] == "partial"
-        handoff.update(checkpoint=paused["required_followups"][0]["checkpoint"], max_forward_solves=2000)
-        result = call(task, 3)
+        checkpoint = paused["required_followups"][0]["checkpoint"]
+        assert len(checkpoint["active"]["solves"]) == 1
+        handoff.update(checkpoint=checkpoint)
+        paused = call(task, 3)
+        assert paused["status"] == "partial"
+        assert paused["required_followups"][0]["reused_forward_solves"] == 1
+        checkpoint = paused["required_followups"][0]["checkpoint"]
+        assert len(checkpoint["active"]["solves"]) == 2
+        handoff.update(checkpoint=checkpoint, max_forward_solves=2000)
+        result = call(task, 4)
         assert result["status"] == "ok" and not result["can_promote_to_success"]
-        assert result["required_followups"][0]["parameter_values_ev"] == pytest.approx(TRUTH, abs=1e-8)
+        assert result["required_followups"][0]["parameter_values_ev"] == pytest.approx(
+            TRUTH, abs=1e-8
+        )
         handoff["document"]["conditions"] = []
-        assert call(task, 4)["status"] == "BLOCK"
+        assert call(task, 5)["status"] == "BLOCK"
     finally:
         process.kill()
         process.wait()
@@ -282,11 +294,9 @@ def test_unresolved_steady_predictions_are_excluded_from_scores(problem):
     assert fit["training"]["metrics"] is None
     assert fit["independent_validation"] is None
     assert fit["starts"][0]["steady_failures"][0]["max_residual_s_inv"] > 1e-8
-    assert fit["training"]["conditions"][0]["observations"][0]["steady_check"]["times_s"] == [
-        0,
-        0.01,
-        0.02,
-    ]
+    assert fit["training"]["conditions"][0]["observations"][0]["steady_check"][
+        "times_s"
+    ] == pytest.approx(np.linspace(0, 0.02, 9))
 
 
 def test_valid_steady_observable_with_declared_tof_count(problem):
@@ -361,7 +371,7 @@ def test_seeded_noise_intervals_and_serialized_resume(problem):
     checkpoint = json.loads(json.dumps(paused["checkpoint"], sort_keys=True, allow_nan=False))
     resumed = fit_kinetics(problem, checkpoint=checkpoint)
     assert resumed["uncertainty"] == interval
-    assert resumed["forward_solves"] == complete["forward_solves"] - first_five_solves
+    assert resumed["forward_solves"] == complete["forward_solves"] - paused["forward_solves"]
     assert resumed["total_committed_forward_solves"] == complete["total_committed_forward_solves"]
     checkpoint["records"][0]["result"]["chi_squared"] += 1
     bad = fit_kinetics(problem, checkpoint=checkpoint)
@@ -585,3 +595,278 @@ def test_stable_bridges_coverage_barrier_preserves_paired_inference(problem):
     assert rate["instantaneous_forward_s_inv"] / rate[
         "instantaneous_reverse_s_inv"
     ] == pytest.approx(rate["forward_s_inv"] / rate["reverse_s_inv"])
+    holdout = fit["independent_validation"]["conditions"][0]
+    forward_receipt = open_transient(dict(holdout["fitted_network"], time_s=1.0))
+    assert forward_receipt["reservoir_production_per_site_s"]["B"] == pytest.approx(
+        holdout["observations"][1]["predicted"], rel=1e-12
+    )
+
+
+def test_repeated_measurements_reuse_forward_solve_and_scale_uncertainty(problem):
+    condition = problem["conditions"][0]
+    repeated = deepcopy(condition)
+    repeated["id"] = "repeat-low"
+    repeated["source"] = dict(SOURCE, ref="independent replicate stack")
+    for row in repeated["observations"]:
+        row["noise"]["repeats"] = 9
+        row["value"] *= 0.9
+    for row in condition["observations"]:
+        row["value"] *= 0.9
+    problem["conditions"].insert(1, repeated)
+    result = evaluate_kinetics(problem, TRUTH, condition_ids=["low", "repeat-low"])
+    assert result["forward_solves"] == 1
+    original, group_mean = result["evaluation"]["conditions"]
+    for first, second in zip(original["observations"], group_mean["observations"], strict=True):
+        assert second["effective_sigma"] == pytest.approx(first["effective_sigma"] / 3)
+        assert second["weighted_residual"] == pytest.approx(first["weighted_residual"] * 3)
+        assert second["effective_source"]["ref"] == "independent replicate stack"
+
+
+def test_flux_drift_rejects_apparent_steady_window(problem):
+    item = problem["conditions"][0]
+    item["network"]["residual_tolerance_s_inv"] = 10.0
+    row = observed("flux", FLUX_B, 0.1, end=0.5, start=0.0, mode="steady", drift=1.0)
+    row["time"]["flux_drift_tolerance_per_site_s"] = 1e-7
+    item["observations"] = [row]
+    result = evaluate_kinetics(problem, TRUTH, condition_ids=["low"])
+    prediction = result["evaluation"]["conditions"][0]["observations"][0]
+    check = prediction["steady_check"]
+    assert check["max_residual_s_inv"] < check["residual_tolerance_s_inv"]
+    assert check["max_coverage_drift_per_site"] < check["coverage_drift_tolerance_per_site"]
+    assert check["max_product_flux_drift_per_site_s"] > check["flux_drift_tolerance_per_site_s"]
+    assert not prediction["valid_for_scoring"]
+    assert result["evaluation"]["metrics"] is None
+
+
+def test_profile_interval_and_boundary_are_distinguished(problem):
+    problem["settings"].update(
+        starts=1,
+        cross_validate=False,
+        profiles=[dict(parameter="exit_ts", values_ev=[-0.04, -0.02, -0.014, -0.012, 0.0, 0.04])],
+    )
+    interior = fit_kinetics(problem)
+    assert interior["parameter_values_ev"] == pytest.approx(TRUTH, abs=1e-8)
+    region = interior["profiles"][0]["regions_ev"][0]
+    assert region["lower"]["kind"] == region["upper"]["kind"] == "threshold_interpolated"
+    assert region["lower"]["value_ev"] < TRUTH["exit_ts"] < region["upper"]["value_ev"]
+    assert interior["sensitivity"]["step_stable"]
+    problem["parameters"][0].update(lower_ev=0.0, initial_ev=0.005)
+    problem["settings"]["profiles"][0]["values_ev"] = [0.0, 0.005, 0.04]
+    boundary = fit_kinetics(problem)
+    assert boundary["status"] == "converged", boundary
+    assert boundary["parameter_values_ev"]["exit_ts"] == pytest.approx(0, abs=1e-8)
+    assert "exit_ts" in boundary["sensitivity"]["parameters_near_bounds"]
+    assert boundary["sensitivity"]["chi_squared_gradient_per_ev"]["exit_ts"] > 0
+    report = boundary["profiles"][0]
+    assert report["regions_ev"][0]["lower"]["kind"] == "parameter_bound"
+    assert report["confidence_interpretation"] == "diagnostic_threshold_only"
+
+
+def test_source_mcp_degenerate_profile_summary_and_warm_details(problem):
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+
+    problem["parameters"].append(
+        dict(problem["parameters"][0], id="duplicate_exit", initial_ev=0.0)
+    )
+    problem["settings"].update(
+        starts=2,
+        cross_validate=False,
+        profiles=[
+            dict(
+                parameter="exit_ts",
+                values_ev=[-0.025, 0.0, 0.02],
+            )
+        ],
+    )
+    problem["output"] = dict(detail="summary", include_checkpoint=True)
+    handoff = dict(model="fit_kinetics", document=problem, max_forward_solves=1500)
+    task = dict(
+        task_family="microkinetics", task_id="profile-ridge", gate_status="PASS", handoff=handoff
+    )
+    process = start_mcp_server("compute")
+    try:
+        initialize_mcp(process)
+
+        def invoke(index):
+            return call_mcp_tool(
+                process, "chem_compute_campaign_plan_followups", {"task": task}, index
+            )
+
+        cold = invoke(1)["required_followups"][0]
+        assert cold["status"] == "converged", cold
+        assert cold["sensitivity"]["status"] == "rank_deficient"
+        assert cold["nearby_objective_distinct_start_indices"]
+        assert cold["profiles"][0]["confidence_interpretation"] == "diagnostic_threshold_only"
+        assert "points" not in cold["profiles"][0] and "conditions" not in cold["training"]
+        handoff["checkpoint"] = json.loads(json.dumps(cold.pop("checkpoint")))
+        handoff["max_forward_solves"] = 1
+        problem["output"] = dict(detail="full")
+        warm = invoke(2)["required_followups"][0]
+        assert warm["forward_solves"] == 0
+        assert warm["problem_sha256"] == cold["problem_sha256"]
+        assert warm["parameter_values_ev"] == cold["parameter_values_ev"]
+        assert len(json.dumps(cold)) < len(json.dumps(warm)) / 4
+        assert len(warm["profiles"][0]["points"]) == 4
+        assert all(abs(row["delta_chi_squared"]) < 1e-5 for row in warm["profiles"][0]["points"])
+        assert invoke(3)["required_followups"][0] == warm
+        problem["conditions"][0]["source"]["ref"] = "different input identity"
+        assert invoke(4)["status"] == "BLOCK"
+        problem["conditions"][0]["source"]["ref"] = SOURCE["ref"]
+        handoff["checkpoint"].pop("active")
+        assert invoke(5)["status"] == "BLOCK"
+    finally:
+        process.kill()
+        process.wait()
+
+
+def test_mixed_che_reference_scales_and_temperature():
+    truth = 0.009
+    document = dict(
+        parameters=[
+            dict(
+                id="ts",
+                kind="transition_state_shift",
+                targets=["tsC"],
+                lower_ev=-0.03,
+                upper_ev=0.03,
+                initial_ev=0.0,
+            )
+        ],
+        settings=dict(starts=1, cross_validate=True),
+        conditions=[],
+    )
+    states = [
+        (288.0, 0.5, -0.025, "SHE", "RHE"),
+        (310.0, 2.0, 0.010, "RHE", "SHE"),
+        (330.0, 3.0, 0.045, "RHE", "RHE"),
+    ]
+    for index, (temperature, ph, voltage, scale, reference_scale) in enumerate(states):
+        net = redox(voltage, temperature)
+        che = net.pop("che")
+        net["steps"][0]["forward_barrier_ev"] = 0.77
+        kt = Boltzmann * temperature / elementary_charge
+        nernst = kt * math.log(10)
+        ph_ref, u_ref = 0.25, -0.01
+        u_she = voltage - (nernst * ph if scale == "RHE" else 0)
+        ref_she = u_ref - (nernst * ph_ref if reference_scale == "RHE" else 0)
+        delta = u_she - ref_she + nernst * (ph - ph_ref)
+        che.update(
+            ph=ph,
+            ph_reference=ph_ref,
+            potential_reference_v=u_ref,
+            convention=dict(potential_scale=scale, potential_reference_scale=reference_scale),
+        )
+        prefactor = Boltzmann * temperature / Planck
+        kf = prefactor * math.exp(-(0.77 + truth + delta / 2) / kt)
+        kr = prefactor * math.exp(-(0.77 + truth - delta / 2) / kt)
+        time = 0.5
+        amount = kf / (kf + kr) * -math.expm1(-(kf + kr) * time)
+        label = str(index)
+        document["conditions"].append(
+            dict(
+                id=label,
+                group=label,
+                partition="holdout" if index == 2 else "training",
+                network=net,
+                che=che,
+                source=SOURCE,
+                observations=[
+                    observed(
+                        "H",
+                        dict(kind="coverage", species="H*", unit="amount_per_reference_site"),
+                        amount,
+                        end=time,
+                    )
+                ],
+            )
+        )
+    result = fit_kinetics(document)
+    assert result["status"] == "converged", result
+    assert result["parameter_values_ev"]["ts"] == pytest.approx(truth, abs=1e-8)
+    assert result["independent_validation"]["metrics"]["weighted_rmse"] < 1e-6
+    assert all(
+        x["validation"]["metrics"]["weighted_rmse"] < 1e-6 for x in result["cross_validation"]
+    )
+    alias = deepcopy(document["conditions"][0])
+    alias.update(id="alias", group="other", partition="holdout")
+    alias["che"]["convention"]["potential_scale"] = "RHE"
+    alias["che"]["potential_v"] += (
+        Boltzmann * states[0][0] / elementary_charge * math.log(10) * states[0][1]
+    )
+    document["conditions"].append(alias)
+    rejected = fit_kinetics(document)
+    assert rejected["status"] == "invalid_input"
+    assert "identical_physical_conditions" in rejected["error"]["message"]
+
+
+def test_potential_grid_resolves_once_and_binds_forward_network(problem):
+    item = problem["conditions"][-1]
+    net = item["network"]
+    transition = {s["ts"]: s["forward_barrier_ev"] for s in net["steps"]}
+    item["potential_response"] = dict(
+        model="linear_grand_free_energy_interpolation",
+        potential_v=0.1,
+        reference_potential_v=0.0,
+        potential_scale="SHE",
+        temperature_k=310.0,
+        method_profile="synthetic-TST",
+        reference_state="1 bar",
+        points=[
+            dict(
+                potential_v=0.0,
+                surface_ev={"*": 0.0, "X*": 0.0},
+                transition_ev=transition,
+                evidence="zero",
+            ),
+            dict(
+                potential_v=0.2,
+                surface_ev={"*": 0.0, "X*": 0.03},
+                transition_ev=dict(transition, B_exit=0.79),
+                evidence="0.2 V",
+            ),
+        ],
+    )
+    zeros = {name: 0.0 for name in TRUTH}
+    result = evaluate_kinetics(problem, zeros, condition_ids=["withheld"])
+    assert result["status"] == "complete", result
+    grid = dict(net, potential_response=item["potential_response"], time_s=1.0)
+    expected = open_transient(grid)
+    fitted = result["evaluation"]["conditions"][0]
+    replay = open_transient(dict(fitted["fitted_network"], time_s=1.0))
+    assert fitted["fitted_network"]["species"]["X*"]["g_ev"] == pytest.approx(0.015)
+    assert replay["coverage"] == pytest.approx(expected["coverage"], rel=1e-11)
+    assert result["input_conditions"][0]["potential_response"]["points"][1]["evidence"] == "0.2 V"
+    item["potential_response"]["potential_v"] = 1.0
+    rejected = evaluate_kinetics(problem, zeros, condition_ids=["withheld"])
+    assert rejected["status"] == "invalid_input"
+    assert "potential_outside_sampled_grid" in rejected["error"]["message"]
+
+
+def test_batch_repeated_conditions_resume_to_identical_fit(problem):
+    problem["settings"].update(starts=1, cross_validate=False)
+    low = problem["conditions"][0]
+    repeats = [dict(deepcopy(low), id=f"replica-{i}") for i in range(10)]
+    unreplicated = evaluate_kinetics(problem, TRUTH)
+    problem["conditions"].extend(repeats)
+    replicated = evaluate_kinetics(problem, TRUTH)
+    assert replicated["forward_solves"] == unreplicated["forward_solves"]
+    assert replicated["reused_forward_solves"] == len(repeats)
+    assert replicated["evaluation"]["metrics"]["n_observations"] == (
+        unreplicated["evaluation"]["metrics"]["n_observations"] + 2 * len(repeats)
+    )
+
+    cold = fit_kinetics(problem)
+    assert cold["status"] == "converged", cold
+    checkpoint = None
+    solved = 0
+    for _ in range(cold["forward_solves"] // 3 + 2):
+        resumed = fit_kinetics(problem, max_forward_solves=3, checkpoint=checkpoint)
+        solved += resumed["forward_solves"]
+        if resumed["status"] != "paused":
+            break
+        assert resumed["forward_solves"] == 3
+        checkpoint = json.loads(json.dumps(resumed["checkpoint"], sort_keys=True))
+    assert resumed["status"] == "converged", resumed
+    assert solved == cold["forward_solves"] == resumed["total_committed_forward_solves"]
+    assert resumed["parameter_values_ev"] == cold["parameter_values_ev"]
+    assert resumed["independent_validation"] == cold["independent_validation"]

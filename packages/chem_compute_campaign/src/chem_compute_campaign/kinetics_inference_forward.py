@@ -11,7 +11,7 @@ import numpy as np
 from scipy.constants import Boltzmann
 
 from . import kinetic_conditions, kinetic_handoff, open_kinetics
-from .kinetic_conditions import condition
+from .kinetic_conditions import condition, potential_response
 from .kinetic_handoff import eyring_pair
 from .kinetics_inference_inputs import TOF, Coverage, FitCondition, InferenceInput, Selectivity
 from .open_kinetics import OpenNetwork, open_transient
@@ -45,8 +45,14 @@ class PreparedCondition:
     specification: FitCondition
     network: dict
     che_evidence: dict | None
+    potential_evidence: dict | None
     barrier_coefficients: np.ndarray
     solves: dict[float, tuple[float, ...]]
+    forward_key: str
+
+
+def _steady_times(start, end):
+    return tuple(sorted({start, end, *(start + (end - start) * i / 8 for i in range(1, 8))}))
 
 
 def _check_observation(row, network):
@@ -71,14 +77,14 @@ def _check_observation(row, network):
         raise ValueError("unknown_tof_denominator_pool")
 
 
-def _condition_group_key(network):
+def _condition_group_key(network, che, potential):
     # Normalize equivalent activity encodings and ignore evidence and observation metadata.
     species = {
         name: dict(
             formula=row.formula,
             charge=row.charge,
             sites=row.sites,
-            g_ev=row.g_ev,
+            g_ev=round(row.g_ev, 12),
             activity=row.reservoir(),
         )
         for name, row in network.species.items()
@@ -89,7 +95,11 @@ def _condition_group_key(network):
             initial=network.initial,
             temperature_k=network.steps[0].temperature_k,
             species=species,
-            barriers={row.ts: row.forward_barrier_ev for row in network.steps},
+            barriers={row.ts: round(row.forward_barrier_ev, 12) for row in network.steps},
+            ph=che.ph if che else None,
+            grand_canonical_potential=(potential.potential_scale, potential.potential_v)
+            if potential
+            else None,
         )
     )
 
@@ -157,9 +167,14 @@ def prepare(specification: InferenceInput):
         # OpenNetwork arrays use dictionary order for numerical accumulation.
         document = json.loads(json.dumps(document, sort_keys=True))
         che_evidence = None
+        potential_evidence = None
         try:
             if item.che is not None:
                 document, che_evidence = condition(dict(document, che=item.che.model_dump()))
+            if item.potential_response is not None:
+                document, potential_evidence = potential_response(
+                    dict(document, potential_response=item.potential_response.model_dump())
+                )
             network = OpenNetwork.model_validate(document)
             for parameter in parameters:
                 names = (
@@ -173,7 +188,7 @@ def prepare(specification: InferenceInput):
             if topology is not None and current != topology:
                 raise ValueError("conditions_require_matched_topology_and_standard_state")
             topology = current
-            key = _condition_group_key(network)
+            key = _condition_group_key(network, item.che, item.potential_response)
             if physical_groups.setdefault(key, item.group) != item.group:
                 raise ValueError("identical_physical_conditions_require_the_same_group")
             coefficients = _barrier_coefficients(network, parameters)
@@ -192,15 +207,24 @@ def prepare(specification: InferenceInput):
             start = row.time.start_s
             if row.time.mode == "steady":
                 assert start is not None
-                end_times.update((start, start + (row.time.end_s - start) / 2, row.time.end_s))
+                end_times.update(_steady_times(start, row.time.end_s))
             if row.time.mode == "window_mean" and start:
                 solves.setdefault(start, set())
+        forward_document = {
+            k: v for k, v in document.items() if k not in {"time_s", "sample_times_s"}
+        }
+        if any(len(times) > 1000 for times in solves.values()):
+            raise PredictionError(
+                item.id, "prepare_condition", "too_many_steady_samples_for_one_endpoint"
+            )
         prepared[item.id] = PreparedCondition(
             item,
             document,
             che_evidence,
+            potential_evidence,
             coefficients,
-            {t: tuple(sorted(s)) for t, s in solves.items()},
+            {t: tuple(sorted(s)) for t, s in sorted(solves.items())},
+            digest(forward_document),
         )
     return prepared
 
@@ -213,23 +237,37 @@ def _predict_row(row, outputs, network):
     steady = None
     if when.mode == "steady":
         assert start is not None and when.coverage_drift_tolerance_per_site is not None
-        times = {start, start + (end - start) / 2, end}
+        times = _steady_times(start, end)
         samples = [r for r in result["history"] if r["time_s"] in times]
+        if len(samples) != len(times):
+            raise ValueError("incomplete_steady_window_samples")
         residual = max(s["residual_s_inv"] for s in samples)
         drift = max(
             max(s["coverage"][n] for s in samples) - min(s["coverage"][n] for s in samples)
             for n in result["coverage"]
         )
+        flux_tolerance = when.flux_drift_tolerance_per_site_s
+        flux_drift = None
+        if flux_tolerance is not None:
+            names = obs.products if isinstance(obs, Selectivity) else [obs.product]
+            flux_drift = max(
+                max(s["production_per_site_s"][name] for s in samples)
+                - min(s["production_per_site_s"][name] for s in samples)
+                for name in names
+            )
         steady = dict(
             status="within_tolerance"
             if residual <= result["residual_tolerance_s_inv"]
             and drift <= when.coverage_drift_tolerance_per_site
+            and (flux_tolerance is None or flux_drift <= flux_tolerance)
             else "unresolved",
             max_residual_s_inv=residual,
             max_coverage_drift_per_site=drift,
             residual_tolerance_s_inv=result["residual_tolerance_s_inv"],
             coverage_drift_tolerance_per_site=when.coverage_drift_tolerance_per_site,
-            times_s=sorted(times),
+            max_product_flux_drift_per_site_s=flux_drift,
+            flux_drift_tolerance_per_site_s=flux_tolerance,
+            times_s=list(times),
             uniqueness_assessed=False,
         )
     resolution = None
@@ -276,7 +314,7 @@ def _predict_row(row, outputs, network):
     return value, resolution, steady
 
 
-def predict(prepared, parameters, values, budget: Callable[[], None], *, with_endpoints=False):
+def fitted_network(prepared, parameters, values):
     shifts = {
         name: math.fsum(
             float(value)
@@ -285,7 +323,7 @@ def predict(prepared, parameters, values, budget: Callable[[], None], *, with_en
         )
         for name in prepared.network["species"]
     }
-    network = dict(
+    return dict(
         prepared.network,
         species={
             name: dict(row, g_ev=row["g_ev"] + shifts[name])
@@ -300,12 +338,32 @@ def predict(prepared, parameters, values, budget: Callable[[], None], *, with_en
             )
         ],
     )
+
+
+def predict(prepared, parameters, values, solve: Callable, *, with_endpoints=False):
+    network = fitted_network(prepared, parameters, values)
     item = prepared.specification
     outputs = {}
     for time, samples in prepared.solves.items():
-        budget()
         try:
-            outputs[time] = open_transient(dict(network, time_s=time, sample_times_s=list(samples)))
+            request = dict(network, time_s=time, sample_times_s=list(samples))
+            key = digest([prepared.forward_key, values.tolist(), time, samples, with_endpoints])
+
+            def integrate(request=request):
+                raw = open_transient(request)
+                fields = (
+                    "history",
+                    "coverage",
+                    "residual_tolerance_s_inv",
+                    "yield_per_site",
+                    "reservoir_production_per_site_s",
+                    "flux_resolution_per_site_s",
+                )
+                if with_endpoints:
+                    fields += ("residual_s_inv", "reservoir_activities", "pool_totals", "rates")
+                return {k: raw[k] for k in fields}
+
+            outputs[time] = solve(key, integrate)
         except (ValueError, ArithmeticError, RuntimeError) as exc:
             raise PredictionError(item.id, "forward_solver", str(exc), time_s=time) from exc
 
@@ -336,6 +394,8 @@ def predict(prepared, parameters, values, budget: Callable[[], None], *, with_en
         observations=observations,
     )
     if with_endpoints:
+        output["fitted_network"] = network
+        output["fitted_network_sha256"] = digest(network)
         output["endpoints"] = [
             dict(
                 time_s=t,
