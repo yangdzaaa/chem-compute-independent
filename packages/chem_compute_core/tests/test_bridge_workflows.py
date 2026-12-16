@@ -163,6 +163,42 @@ def test_fit_interval_withholds_nonphysical_barriers_and_unresolved_selectivity(
     )
 
 
+def test_paired_spatial_interval_withholds_near_zero_flux_denominator():
+    from chem_compute_campaign.bridge_spatial import compare_bootstrap_conditions
+
+    products = ["Cout", "Nout"]
+    parents = {}
+    for index, count in enumerate([0, 0, 1e-12]):
+        comparison = dict(
+            frame_ref="fixture",
+            particle_ids={"L": 1},
+            mapping_ref="fixture",
+            spatial_design_sha256="fixture",
+            window_s=[2.0, 20.0],
+            products=products,
+            mean_field_fit_evidence=dict(
+                bootstrap_index=index,
+                condition_id="source",
+                problem_sha256="fixture",
+                task_id="fit",
+            ),
+            mean_field_flux_per_site_s=dict.fromkeys(products, count),
+            kmc_flux_per_site_s={
+                name: dict(mean=count, standard_error=count / 10) for name in products
+            },
+        )
+        parents[str(index)] = dict(
+            mean_field_comparison=comparison,
+            replicas=[dict(seed=2 * index + 1), dict(seed=2 * index + 2)],
+        )
+    result = compare_bootstrap_conditions(parents)["conditions"]["source"]
+    assert result["kmc_selectivity"]["values"] == {"Cout": 0.5, "Nout": 0.5}
+    assert all(
+        row["status"] == "denominator_unresolved" and row["ci95"] is None
+        for row in result["paired_flux_uncertainty"]
+    )
+
+
 def _md_receipt(process, workdir, aimd=False, irregular=False, double=False):
     top = workdir / "top.gro"
     top.write_text(
@@ -383,7 +419,9 @@ def test_grouped_irregular_replicas_propagate_correlated_outputs(tmp_path, monke
                     coordinates,
                     time=np.asarray(times, np.float32),
                     step=np.arange(6, dtype=np.int32),
-                    box=np.repeat((5 * np.eye(3, dtype=np.float32))[None], 6, axis=0),
+                    box=np.repeat(
+                        ((6 if seed == 4 else 5) * np.eye(3, dtype=np.float32))[None], 6, axis=0
+                    ),
                 )
             specs.append(dict(seed=seed, paths=[str(file)]))
         named = dict(server="md-analysis", tool="md_analysis_interface")
@@ -407,6 +445,7 @@ def test_grouped_irregular_replicas_propagate_correlated_outputs(tmp_path, monke
                     joint_blocks=True,
                     sampling_tick_ps=1.0,
                     max_interval_ps=2.0,
+                    molecules=[dict(bonds=[[1, 2]], masses_da=[12, 14])],
                 ),
             ),
             5,
@@ -432,16 +471,18 @@ def test_grouped_irregular_replicas_propagate_correlated_outputs(tmp_path, monke
         pairs = np.asarray([[5 / 8, 1], [5 / 9, 7 / 9], [4 / 7, 5 / 7], [3 / 7, 5 / 7]])
         grouped = np.vstack((pairs[:2].mean(0), pairs[2:]))
         group_mean = grouped.mean(0)
+        concentrations = grouped / np.array([6.25, 6.25, 9.0])[:, None]
+        mean_concentrations = concentrations.mean(0)
         expected_joint = ((5 / 8 + 3 / 9) / 2 + 3 / 7 + 1 / 7) / 3
         assert prediction["joint_exposure_observation"]["occupied_fraction"] == pytest.approx(
             expected_joint
         )
         assert prediction["selectivity"]["COout"] == pytest.approx(
-            group_mean[0] / group_mean.sum(), rel=1e-8
+            mean_concentrations[0] / mean_concentrations.sum(), rel=1e-8
         )
         error = prediction["uncertainty"]
         assert error["status"] == "paired_delete_one_group"
-        removed = grouped.sum(0) - grouped
+        removed = concentrations.sum(0) - concentrations
         leave_one = removed[:, 0] / removed.sum(1)
         variance = 2 * leave_one.var()
         assert error["selectivity_covariance"] == pytest.approx(
@@ -450,9 +491,19 @@ def test_grouped_irregular_replicas_propagate_correlated_outputs(tmp_path, monke
         assert error["production_covariance_per_site_s_squared"][0][0] == pytest.approx(
             error["production_sem"]["COout"] ** 2
         )
+        paired = error["paired_observations"]
+        np.testing.assert_allclose(paired["means"][:2], group_mean)
+        assert paired["means"][2:] == pytest.approx(
+            [(6.25 * 2 + 9) / 3, expected_joint, *group_mean]
+        )
+        covariance = np.asarray(paired["covariance"])
+        assert covariance[0, 1] == pytest.approx(np.cov(grouped.T)[0, 1] / 3)
+        assert covariance[2, 2] == pytest.approx(np.var([6.25, 6.25, 9], ddof=1) / 3)
+        np.testing.assert_allclose(covariance[-2:, -2:], error["selectivity_covariance"])
         cfg.pop("independent_groups_ref")
         no_evidence = call_mcp_tool(process, call, task_request, 7)["required_followups"][0]
         assert no_evidence["uncertainty"]["status"] == "insufficient_evidence"
+        assert no_evidence["uncertainty"]["paired_observations"]["covariance"] is None
         assert "selectivity_covariance" not in no_evidence["uncertainty"]
         cfg["replica_groups"] = [[1, 2], [2], [4]]
         assert call_mcp_tool(process, call, task_request, 8)["caveats"] == [
@@ -665,6 +716,8 @@ def test_source_joint_MD_to_mean_field_and_spatial(tmp_path, monkeypatch, mode):
         assert selection["values"]["Cout"] == pytest.approx(rates[0] / sum(rates))
         if double:
             _check_elapsed_ensemble_and_aimd(process, call, options, md, vasp, tmp_path)
+            assert solved["uncertainty"]["paired_observations"]["covariance"] is None
+            assert solved["md_source"]["joint_blocks"][0]["residence"][0]["right_censored"]
         missing = deepcopy(options)
         missing["items"][0]["spatial_from_task"]["site_particle_ids"]["L"] = 2
         blocked = call_mcp_tool(process, call, dict(task=missing), 7)
@@ -718,6 +771,7 @@ def _check_elapsed_ensemble_and_aimd(process, call, options, md, vasp, workdir):
     for mode, reason in (
         ("sem", "inconsistent_elapsed_replica_statistics"),
         ("occupancy", "inconsistent_joint_elapsed_replica_statistics"),
+        ("censor", "joint_residence_censoring_mismatch"),
         ("missing", "joint_block_context_mismatch"),
     ):
         damaged = deepcopy(options)
@@ -726,6 +780,9 @@ def _check_elapsed_ensemble_and_aimd(process, call, options, md, vasp, workdir):
             profile["ensemble"]["C"]["time_replica_sem_mol_L"][0] += 0.1
         elif mode == "occupancy":
             profile["joint_elapsed"]["joint_occupied_time_fraction"]["mean"][0] += 0.1
+        elif mode == "censor":
+            layer = profile["replicas"][0]["joint_blocks"]["elapsed"]["joint_residence"][0]
+            layer["right_censored"] = not layer["right_censored"]
         else:
             profile["replicas"][1]["joint_blocks"]["blocks"].pop()
         denied = call_mcp_tool(process, call, dict(task=damaged), 21)
@@ -766,9 +823,9 @@ def _check_elapsed_ensemble_and_aimd(process, call, options, md, vasp, workdir):
         frame_ref=aimd["frame_ref"],
     )
     accepted = call_mcp_tool(process, call, dict(task=aimd_task), 25)
-    observation = accepted["required_followups"][0]["vasp"]["observation"]
-    assert observation["temperature_last_k"] == 304
-    assert observation["trajectory_segment_parameters"] == dict(
+    aimd_observation = accepted["required_followups"][0]["vasp"]["observation"]
+    assert aimd_observation["temperature_last_k"] == 304
+    assert aimd_observation["trajectory_segment_parameters"] == dict(
         format="vasp_xdatcar",
         first_native_step=1,
         step_interval=1,
@@ -783,6 +840,42 @@ def _check_elapsed_ensemble_and_aimd(process, call, options, md, vasp, workdir):
     aimd_task["handoff"]["vasp_result"]["trajectory_segment_parameters"]["step_interval"] = 1
     aimd_task["handoff"]["vasp_result"]["frame_ref"] = "alien frame"
     assert call_mcp_tool(process, call, dict(task=aimd_task), 27)["status"] == "BLOCK"
+
+    linked_batch = deepcopy(options)
+    mean = next(row for row in linked_batch["items"] if row["task_id"] == "mean")
+    mean["aimd_from_task_id"] = aimd_task["task_id"]
+    mean["depends_on"].append(aimd_task["task_id"])
+    aimd_task["system_ref"] = options["system_ref"]
+    stable = observation("independent")
+    stable["system_ref"] = options["system_ref"]
+    linked_batch["items"].extend((aimd_task, stable))
+    linked_batch.update(
+        batch_ref="associated-aimd",
+        project_id="fixture",
+        source_ref="dual-XTC",
+        changes_only=True,
+    )
+    blocked = call_mcp_tool(process, call, dict(task=linked_batch), 28)
+    assert blocked["status"] == "partial" and blocked["failed"] == 3
+    aimd_task["handoff"]["vasp_result"]["frame_ref"] = aimd["frame_ref"]
+    linked_batch.pop("items")
+    recovered = call_mcp_tool(
+        process,
+        call,
+        dict(
+            task=dict(
+                linked_batch,
+                since_token=blocked["snapshot_token"],
+                changes=[aimd_task],
+                retry_ids=["aimd"],
+            )
+        ),
+        29,
+    )
+    assert recovered["status"] == "ok", recovered["rows"]
+    assert {row["task_id"] for row in recovered["rows"]} == {"aimd", "mean", "spatial"}
+    comparison = recovered["details"]["spatial"]["required_followups"][0]["mean_field_comparison"]
+    assert comparison["aimd_evidence"]["observation"]["frame_ref"] == vasp["frame_ref"]
 
 
 def _rotor_molecular_parent(network):
@@ -950,3 +1043,101 @@ def _check_calibrated_spatial_chain(process, call, options, solved):
     assert intervals["Cout"] == pytest.approx([1 - x for x in intervals["Nout"][::-1]])
     assert comparison["difference_uncertainty"]["status"] == "joint_covariance_unavailable"
     assert set(comparison["marginal_interval_comparison"]) == {"Cout", "Nout"}
+    bootstrap = out["details"]["fit"]["required_followups"][0]["uncertainty"]["replicates"]
+    indices = [row["index"] for row in bootstrap if row["estimate"]["status"] == "converged"][:3]
+    paired_tasks, spatial_tasks = [], []
+    for index in indices:
+        forward = deepcopy(predicted)
+        forward["task_id"] = f"forward-{index}"
+        del forward["fit_from_task"]["propagate_bootstrap"]
+        forward["fit_from_task"]["bootstrap_index"] = index
+        spatial_draw = deepcopy(spatial)
+        spatial_draw.update(task_id=f"spatial-{index}", depends_on=[forward["task_id"]])
+        spatial_draw["spatial_from_task"]["task_id"] = forward["task_id"]
+        spatial_draw["handoff"]["document"]["seeds"] = [
+            10000 + index * 10 + replica for replica in range(4)
+        ]
+        spatial_tasks.append(spatial_draw)
+        paired_tasks.extend((forward, spatial_draw))
+    reducer = task(
+        "paired",
+        dict(model="lattice_kmc"),
+        system_ref=options["system_ref"],
+        spatial_bootstrap=True,
+        depends_on=[row["task_id"] for row in spatial_tasks],
+    )
+    target = spatial_tasks[0]
+    target["handoff"]["options"]["event_budget"] = 1
+    envelope = dict(
+        task_family="bridge_batch",
+        batch_ref="paired-fit",
+        project_id="fixture",
+        source_ref="controlled-point-estimate",
+        changes_only=True,
+        system_ref=options["system_ref"],
+        detail_ids=["paired", *reducer["depends_on"]],
+    )
+    paused = call_mcp_tool(
+        process,
+        call,
+        dict(
+            task=dict(
+                envelope,
+                items=[reducer, *paired_tasks, *options["items"][1:], fit],
+            )
+        ),
+        61,
+    )
+    assert paused["pending"] == 1 and paused["failed"] == 1, paused["rows"]
+    target["handoff"]["options"]["event_budget"] = 10000
+    resumed = call_mcp_tool(
+        process,
+        call,
+        dict(
+            task=dict(
+                envelope,
+                since_token=paused["snapshot_token"],
+                changes=[target],
+                resume_ids=[target["task_id"]],
+            )
+        ),
+        62,
+    )
+    assert resumed["status"] == "ok", resumed["rows"]
+    result = resumed["details"]["paired"]["required_followups"][0]["conditions"]["source"]
+    assert result["draw_indices"] == indices
+    paired = [
+        resumed["details"][key]["required_followups"][0]["mean_field_comparison"]
+        for key in reducer["depends_on"]
+    ]
+    mkm = np.array(
+        [[row["mean_field_flux_per_site_s"][name] for name in result["products"]] for row in paired]
+    )
+    kmc = np.array(
+        [
+            [row["kmc_flux_per_site_s"][name]["mean"] for name in result["products"]]
+            for row in paired
+        ]
+    )
+    np.testing.assert_allclose(result["difference_mean_per_site_s"], (kmc - mkm).mean(0))
+    np.testing.assert_allclose(
+        result["difference_between_draw_variance"], (kmc - mkm).var(0, ddof=1)
+    )
+    assert result["kmc_selectivity"]["values"]["Cout"] == pytest.approx(kmc[:, 0].sum() / kmc.sum())
+    mismatched = deepcopy(spatial_tasks[-1])
+    mismatched["handoff"]["document"]["seeds"] = target["handoff"]["document"]["seeds"]
+    denied = call_mcp_tool(
+        process,
+        call,
+        dict(
+            task=dict(
+                envelope,
+                since_token=resumed["snapshot_token"],
+                changes=[mismatched],
+            )
+        ),
+        63,
+    )
+    assert denied["details"]["paired"]["caveats"] == [
+        "paired_spatial_draw_condition_design_index_or_seed_mismatch"
+    ]

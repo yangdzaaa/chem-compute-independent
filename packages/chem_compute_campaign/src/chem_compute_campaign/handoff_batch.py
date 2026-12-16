@@ -175,6 +175,26 @@ def replay(task, invoke):
         snapshot = Snapshot(task)
     elif "changes" in task or "removed_ids" in task:
         raise ValueError("delta_inputs_require_batch_ref")
+    if "snapshot_page" in task:
+        if snapshot is None or task.keys() & {
+            "items",
+            "changes",
+            "removed_ids",
+            "retry_ids",
+            "resume_ids",
+            "refresh",
+            "timeout_s",
+            "summary_limit",
+        }:
+            raise ValueError("snapshot_page_requires_read_only_persistent_request")
+        return snapshot.page(
+            task.get("since_token"), task["snapshot_page"], task.get("detail_ids", [])
+        )
+    summary_limit = task.get("summary_limit")
+    if "summary_limit" in task and (
+        snapshot is None or type(summary_limit) is not int or not 0 <= summary_limit <= 500
+    ):
+        raise ValueError("summary_limit_requires_persistent_batch_and_limit_between_0_and_500")
     items = snapshot.items(task) if snapshot else task["items"]
     resume = task.get("resume_ids", [])
     if not isinstance(resume, list) or len(set(resume)) != len(resume):
@@ -251,18 +271,35 @@ def replay(task, invoke):
         child = args["task"]
         bindings = {
             "md_from_task_id",
+            "aimd_from_task_id",
             "molecular_from_task_id",
             "reference_from_task_id",
             "condition_network_from",
         }
-        model_bindings = {"fit_from_task", "spatial_from_task"} & child.keys()
+        model_bindings = {"fit_from_task", "spatial_from_task", "spatial_bootstrap"} & child.keys()
         if len(model_bindings) > 1 or (model_bindings and bindings & child.keys()):
             raise ValueError("choose_one_input_binding")
         if child["task_id"] in resumed:
             child = dict(child, handoff=resumed[child["task_id"]])
+        if "spatial_bootstrap" in child:
+            from .bridge_spatial import compare_bootstrap_conditions
+
+            if (
+                child["task_family"] != "microkinetics"
+                or child.get("gate_status") != "PASS"
+                or child["handoff"] != {"model": "lattice_kmc"}
+                or child["spatial_bootstrap"] is not True
+                or not 3 <= len(child.get("depends_on", [])) <= 256
+            ):
+                raise ValueError("spatial_bootstrap_requires_passed_paired_draw_dependencies")
+            prediction = compare_bootstrap_conditions(
+                {key: results[key]["required_followups"][0] for key in child["depends_on"]}
+            )
+            return dict(status="ok", required_followups=[prediction], can_promote_to_success=False)
         if "condition_network_from" in child:
             if {
                 "md_from_task_id",
+                "aimd_from_task_id",
                 "molecular_from_task_id",
                 "reference_from_task_id",
             } & child.keys():
@@ -289,6 +326,36 @@ def replay(task, invoke):
             )
         if {"molecular_from_task_id", "reference_from_task_id"} & child.keys():
             child = _with_energy_parents(child, by_id, results)
+        if "aimd_from_task_id" in child:
+            aimd_id = child["aimd_from_task_id"]
+            md_id = child.get("md_from_task_id")
+            parents = child.get("_parent_digests", {})
+            if (
+                aimd_id == md_id
+                or not {aimd_id, md_id} <= parents.keys()
+                or by_id[aimd_id]["task_family"] != "md_interface"
+                or by_id[aimd_id]["handoff"].get("target") != "aimd"
+            ):
+                raise ValueError("aimd_requires_passing_aimd_and_md_frame_dependencies")
+            aimd = results[aimd_id]["required_followups"][0]["vasp"]
+            md = results[md_id]["required_followups"][0]["vasp"]
+            observation = aimd.get("observation")
+            if (
+                not observation
+                or not observation.get("trajectory_segment_parameters")
+                or aimd["frame_ref"] != md["frame_ref"]
+                or aimd["input_sha256"]["POSCAR"] != md["input_sha256"]["POSCAR"]
+            ):
+                raise ValueError("aimd_observation_must_match_selected_periodic_geometry")
+            attempts += 1
+            response = invoke({"task": child})
+            if response["status"] == "ok":
+                response["required_followups"][0]["aimd_evidence"] = dict(
+                    task_id=aimd_id,
+                    observation=observation,
+                    input_sha256=aimd["input_sha256"],
+                )
+            return response
         fit = child.get("fit_from_task")
         if fit is not None:
             from .bridge_fit import bind_fit, carry_fit_condition_evidence
@@ -431,7 +498,7 @@ def replay(task, invoke):
             row["reason"] = str(result["caveats"][0])[:240]
         rows.append(row)
         if snapshot:
-            record = dict(item=item, result=result, parents=parents)
+            record = dict(item=item, result=result, parents=parents, summary=row)
             if (
                 result["status"] != "ok"
                 and not any("checkpoint" in row for row in result["required_followups"])
@@ -453,6 +520,10 @@ def replay(task, invoke):
         if changes_only
         else {"rows": rows}
     )
+    if summary_limit is not None:
+        delta["matching_row_count"] = len(delta["rows"])
+        delta["rows_truncated"] = len(delta["rows"]) > summary_limit
+        delta["rows"] = delta["rows"][:summary_limit]
     return dict(
         status="partial" if pending or 0 < failures < len(rows) else "BLOCK" if failures else "ok",
         **delta,

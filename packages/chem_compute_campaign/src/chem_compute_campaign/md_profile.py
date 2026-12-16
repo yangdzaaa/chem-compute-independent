@@ -125,6 +125,9 @@ class Result(Input):
 class Analysis(Input):
     _correlation: dict = PrivateAttr(default_factory=dict)
     _elapsed_blocks: np.ndarray | None = PrivateAttr(default=None)
+    _elapsed_geometry: np.ndarray | None = PrivateAttr(default=None)
+    _elapsed_molecules: np.ndarray | None = PrivateAttr(default=None)
+    _joint_residence: list | None = PrivateAttr(default=None)
     _elapsed_blocks_share_samples: bool = PrivateAttr(default=False)
     result: Result
     paths: list[Name] = Field(min_length=1)
@@ -284,7 +287,16 @@ class Analysis(Input):
                 or not np.allclose(actual, expected, rtol=1e-8, atol=1e-12)
             ):
                 raise ValueError("inconsistent_cell_observables")
-        densities = []
+        counts = []
+        molecule_counts = []
+        molecule_owner = {}
+        if r.joint_blocks is not None and "elapsed" in r.joint_blocks:
+            for index, molecule in enumerate(r.molecules):
+                for atom in molecule.atom_indices:
+                    if not 0 <= atom < len(self.symbols) or atom in molecule_owner:
+                        raise ValueError("invalid_elapsed_molecule_identity")
+                    molecule_owner[atom] = index
+        mapped = set(self.carbon + self.nitrogen) <= molecule_owner.keys()
         for i, f in enumerate(r.snapshots):
             h = heights[i]
             if (
@@ -305,9 +317,22 @@ class Analysis(Input):
                 raise ValueError("noncompact_surface")
             z -= plane.mean()
             z -= h * np.rint(z / h)
-            densities.append(
-                [np.histogram(z[idx], edges)[0] / bins[i] for idx in (self.carbon, self.nitrogen)]
-            )
+            counts.append([np.histogram(z[idx], edges)[0] for idx in (self.carbon, self.nitrogen)])
+            if mapped:
+                frame_counts = np.zeros((2, len(edges) - 1))
+                for marker, indices in enumerate((self.carbon, self.nitrogen)):
+                    used = set()
+                    for atom in indices:
+                        layer = int(np.searchsorted(edges, z[atom], side="right")) - 1
+                        if z[atom] == edges[-1]:
+                            layer -= 1
+                        if 0 <= layer < frame_counts.shape[1]:
+                            used.add((molecule_owner[atom], layer))
+                    for _, layer in used:
+                        frame_counts[marker, layer] += 1
+                molecule_counts.append(frame_counts)
+        counts = np.asarray(counts)
+        densities = counts / bins[:, None, :]
         paired = np.array(densities).reshape(r.blocks, -1, 2, len(edges) - 1) / 0.602214076
         blocks = paired.mean(1)
         uniform = _uniform_time_grid(r.time_ps)
@@ -322,6 +347,12 @@ class Analysis(Input):
                 raise ValueError("snapshot_density_mismatch")
         if r.joint_blocks is not None:
             self._verify_joint(paired)
+            if self._elapsed_blocks is not None:
+                self._elapsed_geometry = self._elapsed_integrals(
+                    np.stack((counts[:, 0], counts[:, 1], bins), axis=1)
+                )
+                if mapped:
+                    self._elapsed_molecules = self._elapsed_integrals(np.asarray(molecule_counts))
 
     def _verify_joint(self, paired=None):
         r = self.result
@@ -394,11 +425,9 @@ class Analysis(Input):
         ):
             raise ValueError("elapsed_joint_window_mismatch")
         carbon, nitrogen = paired.reshape(result.frames, 2, -1).transpose(1, 0, 2)
-        raw = np.column_stack((carbon, nitrogen, carbon * nitrogen, (carbon > 0) & (nitrogen > 0)))
-        # Integrate on the observed span, then interpolate the cumulative area at block edges.
-        cumulative = np.vstack(
-            (np.zeros(raw.shape[1]), np.cumsum(raw[:-1] * np.diff(times)[:, None], axis=0))
-        )
+        occupied = (carbon > 0) & (nitrogen > 0)
+        raw = np.stack((carbon, nitrogen, carbon * nitrogen, occupied), axis=1)
+        blocks = self._elapsed_integrals(raw)
         boundaries = np.linspace(times[0], times[-1], result.blocks + 1)
         idx = np.searchsorted(times, boundaries[1:-1])
         distance = np.minimum(
@@ -407,8 +436,6 @@ class Analysis(Input):
         self._elapsed_blocks_share_samples = bool(
             np.any(distance > 8 * np.finfo(float).eps * max(abs(times).max(), duration))
         )
-        edges = np.column_stack([np.interp(boundaries, times, col) for col in cumulative.T])
-        blocks = np.diff(edges, axis=0).reshape(result.blocks, 4, -1) / duration
         fields = (
             (result.C.time_mean_mol_L, result.C.time_block_sem_mol_L),
             (result.N.time_mean_mol_L, result.N.time_block_sem_mol_L),
@@ -427,6 +454,51 @@ class Analysis(Input):
             ):
                 raise ValueError("elapsed_joint_statistics_mismatch")
         self._elapsed_blocks = blocks
+        if "joint_residence" in elapsed:
+            summaries = elapsed["joint_residence"]
+            if not isinstance(summaries, list) or len(summaries) != occupied.shape[1]:
+                raise ValueError("joint_residence_layer_count_mismatch")
+            self._joint_residence = []
+            for flags, supplied in zip(occupied.T, summaries, strict=True):
+                starts = np.flatnonzero(np.diff(flags.astype(int), prepend=0) == 1)
+                stops = np.flatnonzero(np.diff(flags.astype(int), append=0) == -1) + 1
+                complete = (starts > 0) & (stops < len(times))
+                expected = dict(
+                    complete_events=int(complete.sum()),
+                    left_censored=bool(flags[0]),
+                    right_censored=bool(flags[-1]),
+                )
+                durations = times[stops[complete]] - times[starts[complete]]
+                mean = float(durations.mean()) if len(durations) else None
+                if any(supplied.get(key) != value for key, value in expected.items()) or (
+                    mean != supplied.get("mean_complete_residence_ps")
+                    and (
+                        mean is None
+                        or supplied.get("mean_complete_residence_ps") is None
+                        or not math.isclose(mean, supplied["mean_complete_residence_ps"])
+                    )
+                ):
+                    raise ValueError("joint_residence_censoring_mismatch")
+                expected["mean_complete_residence_ps"] = mean
+                self._joint_residence.append(expected)
+
+    def _elapsed_integrals(self, values):
+        times = np.asarray(self.result.time_ps)
+        boundaries = np.linspace(times[0], times[-1], self.result.blocks + 1)
+        raw = values.reshape(len(times), -1)
+        cumulative = np.vstack(
+            (np.zeros(raw.shape[1]), np.cumsum(raw[:-1] * np.diff(times)[:, None], axis=0))
+        )
+        edges = np.column_stack([np.interp(boundaries, times, col) for col in cumulative.T])
+        return np.diff(edges, axis=0).reshape(self.result.blocks, *values.shape[1:]) / (
+            (times[-1] - times[0]) / self.result.blocks
+        )
+
+    def elapsed_geometry(self, layer):
+        return self._elapsed_geometry[:, :, layer]
+
+    def elapsed_molecules(self, layer):
+        return None if self._elapsed_molecules is None else self._elapsed_molecules[:, :, layer]
 
     @property
     def elapsed_blocks(self):
@@ -489,6 +561,7 @@ def checked_runs(data):
                 seed=run.result.seed,
                 coordinates_verified=bool(run.result.snapshots),
                 elapsed_blocks_share_samples=run.elapsed_blocks_share_samples,
+                residence=run._joint_residence,
                 moments=run.result.joint_blocks["blocks"],
             )
             for run in joint_runs

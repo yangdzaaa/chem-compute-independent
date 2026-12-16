@@ -268,8 +268,11 @@ def bind_periodic_state(data, render, free_energy):
 
 def bind_neb(data):
     """Import thermal forward barriers only after checking endpoint closure."""
+    from .bridge_thermochemistry import checked_enthalpy, directional_enthalpy
+
     steps = []
     evidence = {}
+    shared_enthalpies = {}
     for original in data["steps"]:
         row = dict(original)
         steps.append(row)
@@ -425,6 +428,28 @@ def bind_neb(data):
             reference_state_source="caller",
             closure_error_ev=comparison["closure_error_ev"],
         )
+        if "enthalpy_evidence" in binding:
+            supplied = binding["enthalpy_evidence"]
+            if not isinstance(supplied, dict) or supplied.keys() != states.keys():
+                raise ValueError("neb_enthalpy_requires_three_matched_states")
+            values = {
+                name: checked_enthalpy(
+                    supplied[name],
+                    temperature=h["temperature_k"],
+                    reference=binding["reference_state"],
+                    source=state["outcar_sha256"],
+                )
+                for name, state in states.items()
+            }
+            for species_name, value in ((a, values["initial"]), (b, values["final"])):
+                previous = shared_enthalpies.setdefault(species_name, value)
+                if not math.isclose(previous, value, abs_tol=1e-5, rel_tol=0):
+                    raise ValueError("periodic_enthalpy_cycle_state_mismatch")
+            evidence[row["ts"]]["enthalpy"] = dict(
+                **directional_enthalpy(values["initial"], values["transition"], values["final"]),
+                state_enthalpies_kj_mol=values,
+                source_refs={name: supplied[name]["evidence_ref"] for name in states},
+            )
     return dict(data, steps=steps), evidence
 
 

@@ -3,6 +3,10 @@
 import math
 from collections import Counter
 
+import numpy as np
+
+from .bridge_snapshot import _digest, _encode
+from .lattice_kmc_products import paired_ratio_evidence
 from .open_kinetics import net_product_selectivity, resolved_open_network, window_production
 
 
@@ -89,6 +93,9 @@ def bind_spatial(item, prediction):
         window_s=[start, end],
         mean_field_flux_per_site_s=window,
         site_count=size,
+        spatial_design_sha256=_digest(
+            _encode({key: document[key] for key in sorted(document) if key != "seeds"})
+        ),
         products=products,
         mean_field_window_selectivity=net_product_selectivity(window, products, resolution),
         joint_exposure=prediction["joint_exposure_observation"],
@@ -123,6 +130,8 @@ def bind_spatial(item, prediction):
             for row in prediction["rates"]
             if "fit_reference_neb_evidence" in row
         }
+    if "aimd_evidence" in prediction:
+        evidence["aimd_evidence"] = prediction["aimd_evidence"]
     return dict(handoff, document=mapped), evidence
 
 
@@ -162,4 +171,84 @@ def compare_spatial(result, evidence):
             "standard_error": None,
             "ci95": None,
         },
+    )
+
+
+def compare_bootstrap_conditions(parents):
+    """Aggregate paired forward predictions and completed kMC draws per condition."""
+    groups = {}
+    for key, result in parents.items():
+        comparison = result["mean_field_comparison"]
+        fit = comparison["mean_field_fit_evidence"]
+        index = fit["bootstrap_index"]
+        condition = fit["condition_id"]
+        signature = (
+            fit["problem_sha256"],
+            fit["task_id"],
+            comparison["spatial_design_sha256"],
+            comparison["frame_ref"],
+            comparison["particle_ids"],
+            comparison["mapping_ref"],
+            comparison["window_s"],
+            comparison["products"],
+        )
+        seeds = {replica["seed"] for replica in result["replicas"]}
+        products = comparison["products"]
+        means = comparison["kmc_flux_per_site_s"]
+        errors = [means[name]["standard_error"] for name in products]
+        if len(seeds) < 2 or any(value is None for value in errors):
+            raise ValueError("paired_spatial_draw_requires_completed_independent_replica_outputs")
+        group = groups.setdefault(condition, (signature, {}, set()))
+        _, draws, used = group
+        if signature != group[0] or index in draws or seeds & used:
+            raise ValueError("paired_spatial_draw_condition_design_index_or_seed_mismatch")
+        draws[index] = (
+            key,
+            [comparison["mean_field_flux_per_site_s"][name] for name in products],
+            [means[name]["mean"] for name in products],
+            errors,
+        )
+        used.update(seeds)
+
+    reports = {}
+    for condition, (signature, draws, _) in groups.items():
+        if len(draws) < 3:
+            raise ValueError("paired_spatial_condition_requires_three_distinct_draws")
+        ids, mean, spatial, errors = zip(*[draws[i] for i in sorted(draws)], strict=True)
+        mean, spatial, errors = map(np.asarray, (mean, spatial, errors))
+        products = signature[-1]
+        delta = spatial - mean
+        spread = delta.var(axis=0, ddof=1)
+        simulation = np.mean(errors**2, axis=0)
+        selection = net_product_selectivity(
+            dict(zip(products, spatial.mean(0), strict=True)),
+            products,
+            dict.fromkeys(products, 0.0),
+        )
+        ratio = selection["values"]
+        reports[condition] = dict(
+            draw_indices=sorted(draws),
+            spatial_task_ids=ids,
+            window_s=signature[-2],
+            products=products,
+            mean_field_and_spatial_sample_covariance=np.cov(
+                np.column_stack((mean, spatial)).T, ddof=1
+            ).tolist(),
+            difference_mean_per_site_s=delta.mean(0).tolist(),
+            difference_between_draw_variance=spread.tolist(),
+            mean_conditional_simulation_variance=simulation.tolist(),
+            estimated_parameter_variance=[
+                float(between - within) if between > within else None
+                for between, within in zip(spread, simulation, strict=True)
+            ],
+            kmc_selectivity=selection,
+            paired_flux_uncertainty=paired_ratio_evidence(
+                spatial.tolist(), [1.0] * len(products), list(ratio.values()) if ratio else None
+            ),
+        )
+    return dict(
+        kind="prediction",
+        type="paired_spatial_bootstrap",
+        conditions=reports,
+        variance_scope="paired_draw_and_conditional_simulation_at_fixed_activity",
     )

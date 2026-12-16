@@ -259,13 +259,38 @@ This synthetic example tests observation intake. For a real source preserve the 
 
 The synthetic baseline blocks both rows. To verify recovery, keep its batch, source and project values, send the returned token as `since_token`, and replace `items` with `changes` containing only the parent with `gate_status=PASS`. Set `retry_ids` to `["parent"]` and `detail_ids` to `["dependent"]`. The recovered child exposes the observation and the batch reports two evaluations. A delta with an unavailable token requires the full inputs to establish a baseline.
 
+Use `summary_limit` to cap the initial or delta reply. Check `matching_row_count` and `rows_truncated` before using that reply as a complete change list. To browse recorded statuses, supply the resulting token as `since_token` and keep it fixed for each page. Replace the token placeholder below with the recovered value. Copy `next_after` to `snapshot_page.after` until it is null. The page reads the saved batch and can include requested `detail_ids`. A fresh evaluation requires a separate replay.
+
+The snapshot index supports summary pages even when some detail records are unavailable. If a requested detail or delta replay blocks because the stored records are damaged, resend the complete inputs to restore the baseline. Read `snapshot_io` for bytes read and written separately from the solver count. A novel delta writes the index and the affected record shards.
+
+```json mcp=chem_compute_campaign_plan_followups case=retry-page
+{
+  "task": {
+    "task_family": "bridge_batch",
+    "batch_ref": "static-retry",
+    "project_id": "isolated-example",
+    "source_ref": "synthetic",
+    "changes_only": true,
+    "since_token": "replace-with-recovered-token",
+    "snapshot_page": {"limit": 1},
+    "detail_ids": ["dependent"]
+  }
+}
+```
+
 For nonuniform MD frames, request joint blocks with the declared time grid and supply the full coordinates. Set `local_activity.weighting` to `elapsed_time` for per-replica time integration. When some replicas share a source, give a partition of the seeds in `replica_groups`. The model weights groups equally after averaging replicas within each group. Supply `independent_groups_ref` only when independence between groups is established. The bridge propagates paired concentration changes to net product rates and selectivity. Shared samples or absent independence evidence can leave the uncertainty unresolved. On snapshot version changes, keep the original evidence and send the full batch once to establish the new baseline.
 
 The bridge checks elapsed ensemble summaries against the verified per-replica blocks. For a collected AIMD handoff, preserve the representative frame and the input digests when supplying the observation. Read `trajectory_segment_parameters` for the validated first step, step interval and timestep when the parser provides them. Recompute the MD receipt against the actual trajectory and retain its digest before using downstream exposures.
 
+Set `aimd_from_task_id` on the open MKM item alongside `md_from_task_id` and list both parents in `depends_on`. The AIMD observation must have the same selected frame and POSCAR digest as the MD-to-DFT handoff plus valid trajectory segment parameters. The observation travels to the spatial result as provenance. Use independently analyzed coordinates for activity estimates. With elapsed profiles, inspect `uncertainty.paired_observations` for the joint marker-count, bin-volume, occupancy, activity and output covariance. Boundary-censored co-occupancy episodes are retained in the source summary. At least three independently justified sampling units are needed for propagated covariance.
+
 Spatial comparisons use the difference of cumulative MKM production at the requested endpoints divided by seconds, on the same per-site basis as kMC. Use `mean_field_window_selectivity` to inspect the denominator and withhold selectivity when a product has net consumption or the total is unresolved. Fit bootstrap intervals at fixed activity appear in `mean_field_fit_window_uncertainty`. MD sampling, fit and kMC errors require matched joint samples to estimate their combined uncertainty.
 
-For isotopic molecular thermal alignment, supply the electronic source's mapped `isotope_masses_amu` in the stationary receipt's atom order. Inspect both IRC directions and the matched endpoint records before accepting forward and reverse Eyring rates. The composite single-point isotope check is recorded by the molecular producer. The reaction rate receipt carries Gibbs free energy, while reaction enthalpy remains unavailable without independent enthalpy evidence.
+For isotopic molecular thermal alignment, supply the electronic source's mapped `isotope_masses_amu` in the stationary receipt's atom order. Inspect both IRC directions and the matched endpoint records before accepting forward and reverse Eyring rates. The composite single-point isotope check is recorded by the molecular producer.
+
+For molecular enthalpy, pass `enthalpy_evidence` keyed by stationary SHA-256 and then by segment index as a string. Each entry declares `kind=standard_enthalpy`, `temperature_k`, `reference_state`, `source_sha256`, `evidence_ref`, `unit` and either `value` or `components`. Components use `electronic`, `zero_point` and `thermal_enthalpy_excluding_zpe` on the same energy basis. With rotor or quasi-harmonic corrections, supply independent total H consistent with the corrected model. For periodic NEB supply independently established total H under `steps[].neb.enthalpy_evidence`, keyed by initial, transition and final and bound to the frequency receipts. Use the same electronic zero, standard state and thermodynamic basis across all three states. Check that the activation enthalpy difference closes to reaction enthalpy. Eyring continues to use activation Gibbs free energies.
+
+To pair fit and kMC draws, select a converged draw with `fit_from_task.bootstrap_index` for each forward item and give its spatial item separate replica seeds. A batch item with `spatial_bootstrap=true`, `handoff.model=lattice_kmc` and those spatial items as dependencies groups results by condition. Within each condition, use the same spatial design and at least three eligible draw indices. Inspect conditional simulation variance and between-draw variation before interpreting the estimated parameter contribution. The Fieller interval applies to the ratio of ensemble production rates and can be unbounded near a zero denominator. A paused kMC draw can be resumed through `resume_ids` before repeating aggregation.
 
 ## Preferred MCP Pattern
 
