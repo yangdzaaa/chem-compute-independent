@@ -125,6 +125,7 @@ def molecular_sheets(book, document):
                 "x_unit",
                 "y_unit",
                 "fwhm_unit",
+                "wavelength_view",
                 "normalization_divisor",
                 "parameters",
                 "request",

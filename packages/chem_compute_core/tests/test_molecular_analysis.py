@@ -36,6 +36,17 @@ def test_uv_vis_missing_oscillator_dark_state_and_energy_wavelength_view(documen
     assert nm["y_unit"] == "f/eV"
     assert nm["sticks"][1]["x"] == pytest.approx(400)
     assert nm["processing_id"] != ev["processing_id"]
+    density = molecular.spectrum(
+        document, kind="uv_vis", fwhm=.1, axis="nm", wavelength_density=True,
+        bounds=[300, 600], samples=10001,
+    )
+    assert density["y_unit"] == "f/nm" and density["fwhm_unit"] == "eV"
+    assert density["processing_id"] != nm["processing_id"]
+    assert density["sticks"] == nm["sticks"]
+    area = np.trapezoid([p["y"] for p in density["points"]], [p["x"] for p in density["points"]])
+    assert area == pytest.approx(integral, rel=1e-6)
+    with pytest.raises(ValueError, match="wavelength_density_requires_uv_vis_nm"):
+        molecular.spectrum(document, kind="ir", fwhm=10, wavelength_density=True)
 
 
 def test_spin_channels_and_raw_raman_frequency_are_preserved(document):
