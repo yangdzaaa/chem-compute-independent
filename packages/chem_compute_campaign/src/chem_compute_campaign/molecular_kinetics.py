@@ -144,6 +144,13 @@ def bind_thermal(data):
         Counter(path["atomnos"]) != atoms for path in paths if "atomnos" in path
     ):
         raise ValueError("molecular_irc_formula_mismatch")
+    masses = targets[0].get("isotope_masses_amu")
+    if masses is not None or "isotope_masses_amu" in binding:
+        count = atoms.total()
+        aligned = _mapped_isotope_masses(binding, count)
+        stationary = _isotope_masses(masses, count)
+        if not _same_isotope_masses(stationary, aligned):
+            raise ValueError("molecular_thermal_isotope_alignment_mismatch")
     molecular_transient(
         dict(molecular=receipt, initial={k: float(k == name) for k in names}, time_s=0.0),
         validate_only=True,
@@ -170,6 +177,7 @@ def bind_thermal(data):
         ),
         rotor_evidence=_rotor_record(targets[0]),
         molecular_formula_verified=checked_formula,
+        **({"isotope_masses_amu": masses} if masses is not None else {}),
         analysis_id=receipt["analysis_id"],
         conditions=conditions,
         correction_ev=correction,
@@ -271,12 +279,68 @@ def _electronic_shift(row, conditions):
     return delta
 
 
+def _same_isotope_masses(left, right):
+    return len(left) == len(right) and all(
+        math.isclose(a, b, rel_tol=0, abs_tol=0.02) for a, b in zip(left, right, strict=True)
+    )
+
+
+def _isotope_masses(masses, count):
+    if (
+        not isinstance(masses, list)
+        or len(masses) != count
+        or any(type(m) not in (int, float) or not math.isfinite(m) or m <= 0 for m in masses)
+    ):
+        raise ValueError("missing_or_invalid_molecular_isotope_evidence")
+    return masses
+
+
+def _isotope_atom_map(order, count):
+    if (
+        not isinstance(order, list)
+        or any(type(index) is not int for index in order)
+        or sorted(order) != list(range(count))
+    ):
+        raise ValueError("invalid_molecular_isotope_atom_map")
+    return order
+
+
+def _mapped_isotope_masses(record, count):
+    masses = _isotope_masses(record.get("isotope_masses_amu"), count)
+    order = _isotope_atom_map(record.get("atom_map", list(range(count))), count)
+    return [masses[index] for index in order]
+
+
+def _check_isotope_path(path, saddle, endpoints, sources):
+    count = len(path["atomnos"])
+    mapped = _isotope_masses(saddle.get("isotope_masses_amu"), count)
+    for role in ("forward", "reverse", "reactant", "product"):
+        record = path["records"][role]
+        if not _same_isotope_masses(mapped, _mapped_isotope_masses(record, count)):
+            raise ValueError(f"molecular_irc_isotope_mismatch:{role}")
+    for role, endpoint in endpoints.items():
+        expected = _mapped_isotope_masses(path["records"][role], count)
+        # Both receipts refer to the same output segment but may use different atom maps.
+        actual = _isotope_masses(endpoint.get("isotope_masses_amu"), count)
+        station_order = _isotope_atom_map(endpoint.get("atom_map", list(range(count))), count)
+        by_original_index = dict(zip(station_order, actual, strict=True))
+        reordered = [by_original_index[index] for index in path["records"][role]["atom_map"]]
+        if not _same_isotope_masses(expected, reordered) or any(
+            not _same_isotope_masses(
+                actual, _isotope_masses(member.get("isotope_masses_amu"), count)
+            )
+            for member in sources[endpoint["species"]]
+        ):
+            raise ValueError(f"molecular_stationary_isotope_mismatch:{role}")
+
+
 def molecular_transient(data, *, validate_only=False):
     report = _receipt(data["molecular"])
     if report["schema_version"] == "molecular.cycles.v1":
         request = dict(data)
         request["molecular"], audit = _cycle(report, request.pop("case_id"))
-        return dict(molecular_transient(request), cycle=audit)
+        result = molecular_transient(request, validate_only=validate_only)
+        return None if validate_only else dict(result, cycle=audit)
     c = report["conditions"]
     t = c["temperature_k"]
     if (
@@ -315,7 +379,12 @@ def molecular_transient(data, *, validate_only=False):
         terms = []
         for row in rows:
             key = (row["sha256"], row["segment_index"])
-            if key in seen or row["status"] != "used" or row["degeneracy"] < 1:
+            if (
+                key in seen
+                or row["status"] != "used"
+                or type(row["degeneracy"]) is not int
+                or row["degeneracy"] < 1
+            ):
                 raise ValueError("invalid_conformer_source")
             seen.add(key)
             g = row["printed_g_hartree"]
@@ -376,18 +445,30 @@ def molecular_transient(data, *, validate_only=False):
         ):
             raise ValueError("invalid_molecular_step")
         saddles.add(ts)
+        check_isotopes = any(
+            "isotope_masses_amu" in row for key in (a, b, ts) for row in sources[key]
+        )
         for row in sources[ts]:
             if len(row["imaginary_cm1"]) != 1 or row["irc"]["status"] != "matched":
                 raise ValueError("unverified_saddle")
+            endpoints = {}
             for side, key in (("reactant", a), ("product", b)):
                 end = row["irc"]["records"][side]
-                if not any(
-                    not x["imaginary_cm1"]
-                    and x["sha256"] == end["sha256"]
-                    and x["segment_index"] == end["segment"]["segment_index"]
-                    for x in sources[key]
-                ):
+                matched = next(
+                    (
+                        x
+                        for x in sources[key]
+                        if not x["imaginary_cm1"]
+                        and x["sha256"] == end["sha256"]
+                        and x["segment_index"] == end["segment"]["segment_index"]
+                    ),
+                    None,
+                )
+                if matched is None:
                     raise ValueError("irc_endpoint_mismatch")
+                endpoints[side] = matched
+            if check_isotopes:
+                _check_isotope_path(row["irc"], row, endpoints, sources)
         fwd, rev = [(energies[ts] - energies[n]) * EH / elementary_charge for n in (a, b)]
         for field, value in (
             ("forward_barrier", fwd),
@@ -412,6 +493,13 @@ def molecular_transient(data, *, validate_only=False):
                 forward_s_inv=forward,
                 reverse_s_inv=reverse,
                 reaction_ev=fwd - rev,
+                reaction_enthalpy_kj_mol=None,
+                reaction_enthalpy_status="independent_enthalpy_evidence_unavailable",
+                **(
+                    {"isotope_evidence": "mapped_stationary_and_bidirectional_irc"}
+                    if check_isotopes
+                    else {}
+                ),
             )
         )
     if set(idx) != {r[k] for r in rates for k in ("reactant", "product")}:

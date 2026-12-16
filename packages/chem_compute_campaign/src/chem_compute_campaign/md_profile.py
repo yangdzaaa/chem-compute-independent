@@ -519,6 +519,21 @@ def checked_runs(data):
     return runs, source
 
 
+def _replica_observation(values, supplied, mean_key, sem_key, independent, error):
+    mean = values.mean(axis=0)
+    sem = values.std(axis=0, ddof=1) / np.sqrt(len(values))
+    for key, expected in ((mean_key, mean), (sem_key, sem)):
+        if np.shape(supplied.get(key)) != expected.shape or not np.allclose(
+            supplied[key], expected, rtol=1e-8, atol=1e-12
+        ):
+            raise ValueError(error)
+    return {
+        mean_key: mean.tolist(),
+        "observed_replica_range": np.stack((values.min(0), values.max(0)), axis=-1).tolist(),
+        **({sem_key: sem.tolist()} if independent else {}),
+    }
+
+
 def _checked_runs(data):
     """Keep the common topology and independent trajectory origins separate."""
     if (
@@ -608,6 +623,10 @@ def _checked_runs(data):
     ):
         raise ValueError("inconsistent_replica_identity_or_paths")
     ensemble = {}
+    elapsed_count = sum(run.elapsed_blocks is not None for run in checked)
+    joint_elapsed = result.get("joint_elapsed")
+    if joint_elapsed is not None and elapsed_count != len(checked):
+        raise ValueError("incomplete_elapsed_replica_statistics")
     for label in ("C", "N"):
         values = np.asarray([getattr(m.result, label).mol_L for m in checked])
         mean = values.mean(axis=0)
@@ -628,6 +647,37 @@ def _checked_runs(data):
         ensemble[label] = {"mol_L": mean.tolist()}
         if ref:
             ensemble[label]["replica_sem_mol_L"] = sem.tolist()
+        if elapsed_count == len(checked) and "time_mean_mol_L" in supplied:
+            if supplied.get("time_contributing_replicas") != elapsed_count:
+                raise ValueError("incomplete_elapsed_replica_statistics")
+            timed = np.asarray([getattr(run.result, label).time_mean_mol_L for run in checked])
+            ensemble[label]["elapsed"] = _replica_observation(
+                timed,
+                supplied,
+                "time_mean_mol_L",
+                "time_replica_sem_mol_L",
+                ref,
+                "inconsistent_elapsed_replica_statistics",
+            )
+    elapsed_ensemble = {}
+    if joint_elapsed is not None:
+        carbon, nitrogen, product, occupancy = np.asarray(
+            [run.elapsed_blocks.mean(0) for run in checked]
+        ).transpose(1, 0, 2)
+        for key, values in (
+            ("CN_mean_product_mol_L2", product),
+            ("joint_occupied_time_fraction", occupancy),
+            ("CN_covariance_mol_L2", product - carbon * nitrogen),
+            ("C_minus_N_mean_mol_L", carbon - nitrogen),
+        ):
+            elapsed_ensemble[key] = _replica_observation(
+                values,
+                joint_elapsed.get(key, {}),
+                "mean",
+                "replica_sem",
+                ref,
+                "inconsistent_joint_elapsed_replica_statistics",
+            )
     return checked, {
         "weighting": "equal_per_replica",
         "independent_replicas_ref": ref,
@@ -635,6 +685,7 @@ def _checked_runs(data):
         if ref
         else "independence_not_established",
         "ensemble": ensemble,
+        **({"joint_elapsed_ensemble": elapsed_ensemble} if elapsed_ensemble else {}),
         "replicas": [dict(m.provenance(), seed=m.result.seed) for m in checked],
     }
 

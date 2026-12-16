@@ -112,7 +112,58 @@ def test_fit_pause_review_and_forward_replay(problem, tmp_path, monkeypatch):
     assert blocked["failed"] == 3 and blocked["reused"] == 1
 
 
-def _md_receipt(process, workdir, aimd=False, irregular=False):
+def test_fit_interval_withholds_nonphysical_barriers_and_unresolved_selectivity(problem):
+    from chem_compute_campaign.bridge_fit import _propagate, _selectivity_intervals
+    from chem_compute_campaign.kinetics_inference import bind_inference_document
+    from chem_compute_campaign.kinetics_inference_forward import prepare
+    from chem_compute_campaign.open_kinetics import net_product_selectivity, window_production
+
+    spec, _ = bind_inference_document(problem)
+    prepared = prepare(spec)["withheld"]
+    # Inject a damaged forward network after the inference bound checks.
+    prepared.network["species"]["X*"]["g_ev"] += 20.0
+    values = [p.initial_ev for p in spec.parameters]
+    bootstrap = dict(
+        status="estimated",
+        level=0.95,
+        usable=10,
+        replicates=[{"estimate": {"status": "converged", "values_ev": values}}] * 10,
+    )
+    report = _propagate(prepared, spec.parameters, {}, bootstrap, ())
+    assert report["status"] == "unusable_fit_samples", report
+    assert report["unusable_samples"] == {"negative_free_energy_barrier": 10}
+    assert report["intervals"] is None
+
+    resolution = {"Cout": 0.01, "Nout": 0.01}
+    rates = [
+        {"Cout": 2.0, "Nout": 3.0},
+        {"Cout": -0.01, "Nout": 3.0},
+        {"Cout": 0.0, "Nout": 0.01},
+    ]
+    selection = _selectivity_intervals(
+        [(row, resolution) for row in rates], ["Cout", "Nout"], 0.025
+    )
+    assert selection == {
+        "status": "unresolved_samples",
+        "unresolved_samples": {"negative_net_product": 1, "unresolved_denominator": 1},
+        "intervals": None,
+    }
+    start_amounts = {"Cout": 2.0**50, "Nout": 2.0**50}
+    end_amounts = dict(start_amounts, Cout=start_amounts["Cout"] + 0.25)
+    prediction = dict(
+        time_s=4.0,
+        yield_per_site=end_amounts,
+        flux_resolution_per_site_s=resolution,
+        history=[dict(time_s=2.0, yield_per_site=start_amounts)],
+    )
+    window_rates, numerical_resolution = window_production(prediction, 2.0)
+    assert window_rates == {"Cout": 0.125, "Nout": 0.0}
+    assert net_product_selectivity(window_rates, window_rates, numerical_resolution)["status"] == (
+        "unresolved_denominator"
+    )
+
+
+def _md_receipt(process, workdir, aimd=False, irregular=False, double=False):
     top = workdir / "top.gro"
     top.write_text(
         "sample\n3\n    1ELE     PT    1   0.000   0.000   0.000\n"
@@ -139,13 +190,24 @@ def _md_receipt(process, workdir, aimd=False, irregular=False):
         source_options["aimd"] = dict(frame_interval_fs=2.0, first_step=10, step_interval=2)
     else:
         mdtraj = pytest.importorskip("mdtraj")
-        with mdtraj.open(str(path), "w") as stream:
-            stream.write(
-                coords,
-                time=times,
-                step=times.astype(np.int32),
-                box=np.repeat((5 * np.eye(3, dtype=np.float32))[None], len(times), axis=0),
-            )
+
+        def save(file, coordinates, grid):
+            with mdtraj.open(str(file), "w") as stream:
+                stream.write(
+                    coordinates,
+                    time=grid,
+                    step=grid.astype(np.int32),
+                    box=np.repeat((5 * np.eye(3, dtype=np.float32))[None], len(grid), axis=0),
+                )
+
+        save(path, coords, times)
+        if double:
+            second = workdir / "second.xtc"
+            shifted = coords.copy()
+            shifted[:, 1, 2] = [0.1, 0.4, 0.1, 0.1, 0.4, 0.1]
+            shifted[:, 2, 2] = [0.1, 0.1, 0.1, 0.4, 0.1, 0.1]
+            save(second, shifted, np.array([0, 2, 4, 5, 7, 9], dtype=np.float32))
+            source_options["replicas"] = [dict(seed=2, paths=[str(second)])]
     named = dict(server="md-analysis", tool="md_analysis_interface")
     listing = call_mcp_tool(process, "chem_compute_list_tools", dict(named, detail="full"), 3)
     assert listing["tools"][0]["inputSchema"]
@@ -184,6 +246,11 @@ def _md_receipt(process, workdir, aimd=False, irregular=False):
         surface=[0],
         carbon=[1],
         nitrogen=[2],
+        **(
+            dict(replica_paths=[[str(path)], [str(second)]], independent_replicas_ref="fixture")
+            if double
+            else {}
+        ),
     )
 
 
@@ -487,8 +554,8 @@ def test_energy_parents_withhold_conflicting_evidence(multi, tmp_path, monkeypat
     ]
 
 
-@pytest.mark.parametrize("aimd", [False, True])
-def test_source_joint_MD_to_mean_field_and_spatial(tmp_path, monkeypatch, aimd):
+@pytest.mark.parametrize("mode", ["xtc", "aimd", "double_irregular"])
+def test_source_joint_MD_to_mean_field_and_spatial(tmp_path, monkeypatch, mode):
     monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
     process = start_mcp_server("compute")
     call = "chem_compute_campaign_plan_followups"
@@ -505,13 +572,16 @@ def test_source_joint_MD_to_mean_field_and_spatial(tmp_path, monkeypatch, aimd):
             ),
             2,
         )["tools"]
-        md = _md_receipt(process, tmp_path, aimd)
+        double = mode == "double_irregular"
+        md = _md_receipt(process, tmp_path, mode == "aimd", irregular=double, double=double)
         parent = task("frame", request(md), "md_interface")
         view = call_mcp_tool(process, call, dict(task=parent), 5)
         assert view["status"] == "ok", view
         vasp = view["required_followups"][0]["vasp"]
         parent["handoff"]["vasp_result"] = assessment(vasp)
         net = linked(md, vasp)
+        if double:
+            net["local_activity"]["weighting"] = "elapsed_time"
         molecule = _rotor_molecular_parent(net)
         report = neb_receipt()
         net["species"]["C_bridge*"] = dict(net["species"]["C*"], g_ev=0.21)
@@ -559,14 +629,19 @@ def test_source_joint_MD_to_mean_field_and_spatial(tmp_path, monkeypatch, aimd):
         assert compared["window_s"] == [2.0, 20.0]
         assert set(compared["kmc_flux_per_site_s"]) == {"Cout", "Nout"}
         assert compared["difference_uncertainty"]["status"] == "joint_covariance_unavailable"
-        assert compared["joint_exposure"]["occupied_fraction"] == pytest.approx(2 / 3)
+        expected_occupied = (5 / 8 + 3 / 9) / 2 if double else 2 / 3
+        assert compared["joint_exposure"]["occupied_fraction"] == pytest.approx(expected_occupied)
         joint_error = compared["joint_exposure"]["uncertainty"]
-        assert joint_error["status"] == "paired_delete_one_block"
-        assert joint_error["occupied_fraction_sem"] == pytest.approx(1 / 6)
-        assert joint_error["covariance_mol_L2"] == pytest.approx(0.0, abs=1e-12)
         window_error = compared["mean_field_sampling_uncertainty"]
-        assert window_error["start_s"] == 2.0 and window_error["end_s"] == 20.0
-        assert window_error["production_sem"]["Cout"] > 0.0
+        if double:
+            assert joint_error["status"] == "insufficient_evidence"
+            assert window_error is None
+        else:
+            assert joint_error["status"] == "paired_delete_one_block"
+            assert joint_error["occupied_fraction_sem"] == pytest.approx(1 / 6)
+            assert joint_error["covariance_mol_L2"] == pytest.approx(0.0, abs=1e-12)
+            assert window_error["start_s"] == 2.0 and window_error["end_s"] == 20.0
+            assert window_error["production_sem"]["Cout"] > 0.0
         assert compared["neb_qualifications"] == {"C_hop": report["qualification_id"]}
         solved = result["details"]["mean"]["required_followups"][0]
         assert solved["molecular_thermal"]["components_ev"]["rotor"] != 0.0
@@ -578,8 +653,18 @@ def test_source_joint_MD_to_mean_field_and_spatial(tmp_path, monkeypatch, aimd):
             for row in result["details"]["spatial"]["required_followups"][0]["rates"]
         }
         assert by_rule["C_hop"]["forward_s_inv"] == pytest.approx(mapped_rate["forward_s_inv"])
-        if not aimd:
+        if mode == "xtc":
             _check_calibrated_spatial_chain(process, call, options, solved)
+        start = next(row for row in solved["history"] if row["time_s"] == 2.0)
+        rates = [
+            (solved["yield_per_site"][name] - start["yield_per_site"][name]) / 18
+            for name in ("Cout", "Nout")
+        ]
+        selection = compared["mean_field_window_selectivity"]
+        assert selection["denominator_per_site_s"] == pytest.approx(sum(rates))
+        assert selection["values"]["Cout"] == pytest.approx(rates[0] / sum(rates))
+        if double:
+            _check_elapsed_ensemble_and_aimd(process, call, options, md, vasp, tmp_path)
         missing = deepcopy(options)
         missing["items"][0]["spatial_from_task"]["site_particle_ids"]["L"] = 2
         blocked = call_mcp_tool(process, call, dict(task=missing), 7)
@@ -617,12 +702,87 @@ def test_source_joint_MD_to_mean_field_and_spatial(tmp_path, monkeypatch, aimd):
             resumed["details"]["spatial"]["required_followups"][0]["mean_field_comparison"]
             == compared
         )
-        md["result"]["joint_blocks"]["blocks"][0]["last_step"] += 1
+        first = md["result"]["replicas"][0] if double else md["result"]
+        first["joint_blocks"]["blocks"][0]["last_step"] += 1
         broken = call_mcp_tool(process, call, dict(task=options), 12)
         assert broken["failed"] == 3
     finally:
         process.terminate()
         process.communicate(timeout=10)
+
+
+def _check_elapsed_ensemble_and_aimd(process, call, options, md, vasp, workdir):
+    double = md["result"]["joint_elapsed"]["joint_occupied_time_fraction"]
+    assert double["mean"][0] == pytest.approx((5 / 8 + 3 / 9) / 2)
+    assert double["replica_sem"][0] == pytest.approx((5 / 8 - 3 / 9) / 2)
+    for mode, reason in (
+        ("sem", "inconsistent_elapsed_replica_statistics"),
+        ("occupancy", "inconsistent_joint_elapsed_replica_statistics"),
+        ("missing", "joint_block_context_mismatch"),
+    ):
+        damaged = deepcopy(options)
+        profile = damaged["items"][2]["handoff"]["md_analysis"]["result"]
+        if mode == "sem":
+            profile["ensemble"]["C"]["time_replica_sem_mol_L"][0] += 0.1
+        elif mode == "occupancy":
+            profile["joint_elapsed"]["joint_occupied_time_fraction"]["mean"][0] += 0.1
+        else:
+            profile["replicas"][1]["joint_blocks"]["blocks"].pop()
+        denied = call_mcp_tool(process, call, dict(task=damaged), 21)
+        assert denied["failed"] == 3
+        assert denied["rows"] and reason in next(
+            row["reason"] for row in denied["rows"] if row["task_id"] == "frame"
+        ), denied
+
+    aimd_task = task("aimd", request(md, "aimd"), "md_interface")
+    rendered = call_mcp_tool(process, call, dict(task=aimd_task), 22)
+    assert rendered["status"] == "ok", rendered
+    aimd = rendered["required_followups"][0]["vasp"]
+    assert aimd["frame_ref"] == vasp["frame_ref"]
+    assert aimd["input_sha256"]["POSCAR"] == vasp["input_sha256"]["POSCAR"]
+    contents = {
+        row["relative_path"]: row["content"]
+        for row in aimd["render"]["render_receipt"]["rendered_files"]
+    }
+    scratch = workdir / "aimd-observation"
+    scratch.mkdir()
+    (scratch / "INCAR").write_text(contents["INCAR"])
+    (scratch / "OSZICAR").write_text("1 T= 300. E= -11.0\n2 T= 304. E= -10.9\n")
+    header = contents["POSCAR"].splitlines()
+    xyz = [" ".join(line.split()[:3]) for line in header[9 : 9 + len(aimd["particle_ids"])]]
+    trajectory = [*header[:7], "Direct configuration= 1", *xyz, "Direct configuration= 2", *xyz]
+    xdatcar = scratch / "XDATCAR"
+    xdatcar.write_text("\n".join(trajectory) + "\n")
+    target = dict(server="vasp", tool="vasp_parse_aimd")
+    schemas = call_mcp_tool(process, "chem_compute_list_tools", dict(target, detail="full"), 23)
+    assert schemas["tools"][0]["inputSchema"]
+    parsed = call_mcp_tool(
+        process, "chem_compute_call_tool", dict(target, arguments={"workdir": str(scratch)}), 24
+    )["result"]
+    assert parsed["status"] == "ok", parsed
+    aimd_task["handoff"]["vasp_result"] = dict(
+        parsed,
+        input_sha256=aimd["input_sha256"],
+        frame_ref=aimd["frame_ref"],
+    )
+    accepted = call_mcp_tool(process, call, dict(task=aimd_task), 25)
+    observation = accepted["required_followups"][0]["vasp"]["observation"]
+    assert observation["temperature_last_k"] == 304
+    assert observation["trajectory_segment_parameters"] == dict(
+        format="vasp_xdatcar",
+        first_native_step=1,
+        step_interval=1,
+        timestep_fs=1,
+        xdatcar_step_scale=1,
+        expected_last_step=2,
+    )
+    aimd_task["handoff"]["vasp_result"]["trajectory_segment_parameters"]["step_interval"] = 2
+    assert call_mcp_tool(process, call, dict(task=aimd_task), 26)["caveats"] == [
+        "aimd_trajectory_segment_does_not_match_render"
+    ]
+    aimd_task["handoff"]["vasp_result"]["trajectory_segment_parameters"]["step_interval"] = 1
+    aimd_task["handoff"]["vasp_result"]["frame_ref"] = "alien frame"
+    assert call_mcp_tool(process, call, dict(task=aimd_task), 27)["status"] == "BLOCK"
 
 
 def _rotor_molecular_parent(network):
@@ -732,7 +892,7 @@ def _check_calibrated_spatial_chain(process, call, options, solved):
         "fit",
         dict(
             model="fit_kinetics",
-            max_forward_solves=200,
+            max_forward_solves=2000,
             document=dict(
                 parameters=[
                     dict(
@@ -748,7 +908,7 @@ def _check_calibrated_spatial_chain(process, call, options, solved):
                     dict(condition("train", "training", training), network=training),
                     condition("source", "holdout", baseline),
                 ],
-                settings=dict(starts=1),
+                settings=dict(starts=1, bootstrap_replicates=12),
             ),
         ),
         depends_on=["mean"],
@@ -758,7 +918,12 @@ def _check_calibrated_spatial_chain(process, call, options, solved):
         "fitted",
         dict(model="open"),
         depends_on=["fit"],
-        fit_from_task=dict(task_id="fit", condition_id="source", max_validation_weighted_rmse=1e-4),
+        fit_from_task=dict(
+            task_id="fit",
+            condition_id="source",
+            max_validation_weighted_rmse=1e-4,
+            propagate_bootstrap=True,
+        ),
     )
     for member in (fit, predicted):
         member["system_ref"] = options["system_ref"]
@@ -778,3 +943,10 @@ def _check_calibrated_spatial_chain(process, call, options, solved):
     )
     assert comparison["fit_reference_neb_qualifications"] == {"C_hop": "neb"}
     assert comparison["mean_field_sampling_uncertainty"] is None
+    fit_uncertainty = comparison["mean_field_fit_window_uncertainty"]
+    assert fit_uncertainty["window_s"] == [2, 20]
+    assert fit_uncertainty["selectivity"]["status"] == "estimated"
+    intervals = fit_uncertainty["selectivity"]["intervals"]
+    assert intervals["Cout"] == pytest.approx([1 - x for x in intervals["Nout"][::-1]])
+    assert comparison["difference_uncertainty"]["status"] == "joint_covariance_unavailable"
+    assert set(comparison["marginal_interval_comparison"]) == {"Cout", "Nout"}

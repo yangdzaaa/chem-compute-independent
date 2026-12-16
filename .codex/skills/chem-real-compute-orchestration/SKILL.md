@@ -202,7 +202,7 @@ For bounded developer validation, distinguish read-only environment/path discove
 
 Use `chem_compute_campaign_plan_followups` with a passing source gate to evaluate a local handoff. A `periodic_review` accepts a complete electronic-energy observation in eV with its artifact digest. Keep `can_promote_to_success` and the scientific qualification flags when passing results downstream.
 
-```json mcp=chem_compute_campaign_plan_followups
+```json mcp=chem_compute_campaign_plan_followups case=static-observation
 {
   "task": {
     "task_id": "static-observation",
@@ -220,7 +220,52 @@ Use `chem_compute_campaign_plan_followups` with a passing source gate to evaluat
 
 This synthetic example tests observation intake. For a real source preserve the artifact digest and the task's evidence. In a `bridge_batch`, declare `depends_on`, use the same `system_ref` on the batch and its items when binding one system, and inspect `details` for the requested item IDs. For persistent replay, submit a baseline and send later deltas with its `snapshot_token`. Use `retry_ids` for selected blocked items under the same baseline. Unchanged blocked items outside that selection keep their recorded status. Use `resume_ids` for checkpointed solvers and retain the original problem and matching parents.
 
+```json mcp=chem_compute_campaign_plan_followups case=retry-baseline
+{
+  "task": {
+    "task_family": "bridge_batch",
+    "batch_ref": "static-retry",
+    "project_id": "isolated-example",
+    "source_ref": "synthetic",
+    "changes_only": true,
+    "items": [
+      {
+        "task_id": "parent",
+        "task_family": "periodic_review",
+        "gate_status": "PENDING",
+        "handoff": {
+          "energy_kind": "e_0_energy",
+          "energy_unit": "eV",
+          "energy_ev": -1.0,
+          "artifact_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      },
+      {
+        "task_id": "dependent",
+        "task_family": "periodic_review",
+        "gate_status": "PASS",
+        "depends_on": ["parent"],
+        "handoff": {
+          "energy_kind": "e_0_energy",
+          "energy_unit": "eV",
+          "energy_ev": -2.0,
+          "artifact_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        }
+      }
+    ]
+  }
+}
+```
+
+The synthetic baseline blocks both rows. To verify recovery, keep its batch, source and project values, send the returned token as `since_token`, and replace `items` with `changes` containing only the parent with `gate_status=PASS`. Set `retry_ids` to `["parent"]` and `detail_ids` to `["dependent"]`. The recovered child exposes the observation and the batch reports two evaluations. A delta with an unavailable token requires the full inputs to establish a baseline.
+
 For nonuniform MD frames, request joint blocks with the declared time grid and supply the full coordinates. Set `local_activity.weighting` to `elapsed_time` for per-replica time integration. When some replicas share a source, give a partition of the seeds in `replica_groups`. The model weights groups equally after averaging replicas within each group. Supply `independent_groups_ref` only when independence between groups is established. The bridge propagates paired concentration changes to net product rates and selectivity. Shared samples or absent independence evidence can leave the uncertainty unresolved. On snapshot version changes, keep the original evidence and send the full batch once to establish the new baseline.
+
+The bridge checks elapsed ensemble summaries against the verified per-replica blocks. For a collected AIMD handoff, preserve the representative frame and the input digests when supplying the observation. Read `trajectory_segment_parameters` for the validated first step, step interval and timestep when the parser provides them. Recompute the MD receipt against the actual trajectory and retain its digest before using downstream exposures.
+
+Spatial comparisons use the difference of cumulative MKM production at the requested endpoints divided by seconds, on the same per-site basis as kMC. Use `mean_field_window_selectivity` to inspect the denominator and withhold selectivity when a product has net consumption or the total is unresolved. Fit bootstrap intervals at fixed activity appear in `mean_field_fit_window_uncertainty`. MD sampling, fit and kMC errors require matched joint samples to estimate their combined uncertainty.
+
+For isotopic molecular thermal alignment, supply the electronic source's mapped `isotope_masses_amu` in the stationary receipt's atom order. Inspect both IRC directions and the matched endpoint records before accepting forward and reverse Eyring rates. The composite single-point isotope check is recorded by the molecular producer. The reaction rate receipt carries Gibbs free energy, while reaction enthalpy remains unavailable without independent enthalpy evidence.
 
 ## Preferred MCP Pattern
 
@@ -344,7 +389,9 @@ When a worker exits, check its heartbeat, the recorded job and the scheduler sep
 
 Use `chem_compute_campaign_evidence_matrix` for read-only evaluation. Supply matching project and allocation receipts, one row per attempt, with distinct result IDs for physically distinct accepted results. Report pending outcomes and bounds. Keep ML CPU, GPU, DFT, queuing, transfer and delivery times separate. To test an intervention, match A/B/C runs by original geometry, method, acceptance rule and environment, reserve metals and parent groups, and retain failures. Check recall, false exclusions and identity before interpreting cost per accepted result.
 
-Declare `window_complete=false` for an incomplete workflow accounting window. Each bound is a pair of an observed lower bound and a supported upper bound. A null upper value indicates missing evidence. Supply `upper_bounds` inside the workflow only for documented ceilings that cover the full accounting scope. Give `value` and `source_ref` for each supported unit, `elapsed_s`, `fee` in the workflow currency or `dft_core_hours`. A cap below known observations blocks the request. For an open window a cap does not populate the exact total.
+Declare `window_complete=false` for an incomplete workflow accounting window. Each bound is a pair of an observed lower bound and a supported upper bound. A null upper value indicates missing evidence. Supply `upper_bounds` inside the workflow only for documented ceilings that cover the full accounting scope. The supported fields are `elapsed_s`, `fee` in the workflow currency, `dft_core_hours` and `gpu_hours`. Give `value` and `source_ref` for each ceiling. A cap below known observations blocks the request. The exact total stays unknown in an open window. Count measured resources from cancelled and retried attempts. For accepted reuse, record a separate verified replacement and its incremental costs. Supply an explicit zero only when the accounting evidence confirms zero consumption.
+
+For Slurm allocation receipts, GPU hours use the explicit aggregate `gres/gpu` in `AllocTRES` multiplied by `ElapsedRaw` in seconds and divided by 3600. An absent aggregate leaves GPU hours unknown unless the caller supplies trusted allocation or consumption evidence.
 
 ```json mcp=chem_compute_campaign_evidence_matrix
 {
@@ -355,7 +402,8 @@ Declare `window_complete=false` for an incomplete workflow accounting window. Ea
       "state": "RUNNING",
       "prepared_s": 10,
       "observed_s": 14,
-      "dft_core_hours": 1
+      "dft_core_hours": 1,
+      "gpu_hours": 0.5
     }
   ],
   "efficiency": {
@@ -366,7 +414,8 @@ Declare `window_complete=false` for an incomplete workflow accounting window. Ea
         "currency": "CNY",
         "window_complete": false,
         "upper_bounds": {
-          "dft_core_hours": {"value": 3, "source_ref": "synthetic-allocation-ceiling"}
+          "dft_core_hours": {"value": 3, "source_ref": "synthetic-allocation-ceiling"},
+          "gpu_hours": {"value": 2, "source_ref": "synthetic-gpu-ceiling"}
         }
       }
     ]
