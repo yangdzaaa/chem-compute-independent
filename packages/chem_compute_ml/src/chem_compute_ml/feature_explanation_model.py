@@ -1,6 +1,9 @@
 """Forest fitting and prediction checks against existing grouped-regression receipts."""
 
+import csv
+import io
 import json
+from collections import Counter
 from dataclasses import dataclass
 from math import fsum
 
@@ -14,6 +17,7 @@ from chem_compute_ml.feature_explanation_candidates import (
     pair_report,
     ranking_report,
     ratio_evidence,
+    training_label_basis,
 )
 from chem_compute_ml.grouped_regression import (
     Candidate,
@@ -23,7 +27,7 @@ from chem_compute_ml.grouped_regression import (
     _dataset_version,
     _Record,
 )
-from chem_compute_ml.matrix_regression import DescriptorMatrix, convert, digest, electronic_features
+from chem_compute_ml.matrix_regression import DescriptorMatrix, convert, digest
 from chem_compute_ml.portable_forest import export, predict, versions
 from chem_compute_ml.split_calibration import components
 
@@ -429,6 +433,8 @@ def check_portable(
 
 
 def _explain_candidates(request, artifact, names, replay_query, ranking_fit):
+    from ase.formula import Formula
+
     query = {
         key: replay_query[key]
         for key in ("operation", "artifact", "expected_sha256", "expected_dataset_sha256")
@@ -447,17 +453,38 @@ def _explain_candidates(request, artifact, names, replay_query, ranking_fit):
         query["feature_matrices"] = matrices
         if request.datasets is not None:
             query["datasets"] = request.datasets
+    predicted = predict(query)
+    if request.feature_matrices is not None:
         for matrix, dataset in zip(matrices, datasets, strict=True):
-            _, _, values = electronic_features(matrix, dataset)
+            # Prediction has checked the matrix, dataset CSV, and ordered feature contract.
+            values = (
+                [[row[name] for name in names] for row in dataset["rows"]]
+                if dataset
+                else matrix.values
+            )
             vectors.update(zip(matrix.samples, values, strict=True))
+            metadata_by_id = _candidate_adsorption_metadata(dataset) if dataset else {}
             for source in matrix.provenance:
                 sample_id = source["id"]
-                metadata = dataset["sample_metadata"][sample_id] if dataset else {}
+                metadata = metadata_by_id.get(sample_id, {})
                 sources[sample_id] = dict(
                     source_sha256=source["source_sha256"],
                     task_id=source.get("task_id"),
                     material_id=metadata.get("material_id"),
                     parent_id=metadata.get("parent_id"),
+                    ordered_elements=metadata.get("ordered_elements"),
+                    site_label=metadata.get("site_label"),
+                    source_elements=sorted(
+                        {
+                            *(source["method"].get("species_order") or []),
+                            *(metadata.get("ordered_elements") or []),
+                            *(
+                                symbol
+                                for site in source["resolved_sites"]
+                                for symbol in site.get("species", [])
+                            ),
+                        }
+                    ),
                 )
     seen = artifact["seen"]
     seen_ids = set(seen["sample_id"])
@@ -476,6 +503,22 @@ def _explain_candidates(request, artifact, names, replay_query, ranking_fit):
             if source.get(key) and source[key] != supplied:
                 raise ValueError(f"candidate_context_source_mismatch: {sample_id}:{key}")
             source[key] = supplied
+        if ordered := source.get("ordered_elements"):
+            try:
+                consistent = Formula(context.species, strict=True).count() == Counter(ordered)
+            except ValueError:
+                consistent = False
+            if not consistent:
+                raise ValueError(f"candidate_context_source_mismatch: {sample_id}:species")
+        if elements := source.get("source_elements"):
+            try:
+                consistent = (
+                    set(elements) <= Formula(context.composition, strict=True).count().keys()
+                )
+            except ValueError:
+                consistent = False
+            if not consistent:
+                raise ValueError(f"candidate_context_source_mismatch: {sample_id}:composition")
         if (
             parent_material.setdefault(context.parent_id, context.material_id)
             != context.material_id
@@ -484,12 +527,14 @@ def _explain_candidates(request, artifact, names, replay_query, ranking_fit):
     for sample_id in vectors:
         if sample_id in seen_ids or any(
             (value.lower() if key == "source_sha256" else value) in seen_links[key]
-            for key, value in sources.get(sample_id, {}).items()
-            if value
+            for key in seen_links
+            if (value := sources.get(sample_id, {}).get(key))
         ):
             raise ValueError(f"candidate_overlaps_regression_evidence: {sample_id}")
-    predicted = predict(query)
     records = []
+    input_hashes = {
+        row["sample_id"]: row["values_sha256"] for row in predicted.get("input_links", ())
+    }
     trees = artifact["trees"]
     background = fsum(tree[0][4] for tree in trees) / len(trees)
     for row, domain in zip(predicted["predictions"], predicted["domain"], strict=True):
@@ -499,6 +544,9 @@ def _explain_candidates(request, artifact, names, replay_query, ranking_fit):
         )
         path["contributions"] = dict(zip(names, path["contributions"], strict=True))
         source = sources.get(sample_id, {})
+        vector_sha = digest(vectors[sample_id])
+        if input_hashes and input_hashes[sample_id] != vector_sha:
+            raise ValueError(f"candidate_prediction_vector_mismatch: {sample_id}")
         records.append(
             dict(
                 sample_id=sample_id,
@@ -508,7 +556,7 @@ def _explain_candidates(request, artifact, names, replay_query, ranking_fit):
                 material_identity="declared_unseen" if source.get("material_id") else "unverified",
                 domain=domain,
                 label_evidence="unavailable",
-                feature_vector_sha256=digest(vectors[sample_id]),
+                feature_vector_sha256=vector_sha,
             )
         )
     by_sample = {record["sample_id"]: record for record in records}
@@ -521,9 +569,9 @@ def _explain_candidates(request, artifact, names, replay_query, ranking_fit):
     ]
     ranking = None
     if request.ranking:
-        alternate, bootstrap = ranking_fit(request.ranking, vectors)
+        alternates, bootstrap = ranking_fit(request.ranking, vectors)
         ranking = ranking_report(
-            request.ranking, by_sample, alternate, request.contexts, artifact, bootstrap
+            request.ranking, by_sample, alternates, request.contexts, artifact, bootstrap
         )
     return dict(
         scope="unlabelled_candidate_prediction",
@@ -537,9 +585,47 @@ def _explain_candidates(request, artifact, names, replay_query, ranking_fit):
             label_median=artifact["training_median"],
             unit=artifact["target"]["unit"],
             reference=artifact["label_context"],
+            label_basis=training_label_basis(artifact),
         ),
         applicability="Training descriptor range and nearest-neighbor distance; new-material error is unassessed.",
     )
+
+
+def _candidate_adsorption_metadata(dataset):
+    metadata = dataset["sample_metadata"]
+    tagged = {
+        key
+        for key, row in metadata.items()
+        if any(field in row for field in ("parent_id", "species", "ordered_elements", "site_label"))
+    }
+    if not tagged:
+        return metadata
+    seen = set()
+    for line in csv.DictReader(io.StringIO(dataset["observations_csv"], newline="")):
+        key = line["sample_id"]
+        if key not in tagged:
+            continue
+        row = metadata[key]
+        species = row.get("species", [])
+        if (
+            not isinstance(species, list)
+            or not all(isinstance(symbol, str) for symbol in species)
+            or row.get("ordered_elements", []) != species
+            or line.get("species") != ",".join(species)
+            or any(
+                line.get(field) != (row.get(field) or "")
+                for field in (
+                    "parent_id",
+                    "site_label",
+                    "substrate_id",
+                )
+            )
+        ):
+            raise ValueError(f"candidate_adsorption_metadata_mismatch: {key}")
+        seen.add(key)
+    if missing := tagged - seen:
+        raise ValueError(f"candidate_adsorption_metadata_missing: {min(missing)}")
+    return metadata
 
 
 def local_contributions(model, values, selected, prediction):

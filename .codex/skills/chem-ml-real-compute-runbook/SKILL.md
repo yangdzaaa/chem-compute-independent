@@ -222,7 +222,7 @@ freezing its bond. Early identity stopping is used only when requested/configure
 }
 ```
 
-- Check `delta_group_mae` in target units alongside eligible groups, `distinct_orders`, and `cross_fold_consistency.interval_directions`. Positive permutation deltas indicate greater held-out error after the perturbation. `evaluation_weights` sets relative weights within each evaluated group, with weight one for unspecified rows. Groups retain equal weight. Use `permutation_donors="within_element"` to keep donors in the same metal and `conditional_on` for training-defined feature bins. Leave sparse or nonexchangeable strata unresolved. Set `negative_control_repeats` to refit with grouped training-label shuffles and score against original held-out labels. `negative_control_donors` can set the training-label donor restriction independently. These are predictive diagnostics for the stated split and reference, with scientific qualification unevaluated.
+- Check `delta_group_mae` in target units alongside eligible groups, `distinct_orders`, and `cross_fold_consistency.interval_directions`. Positive permutation deltas indicate greater held-out error after the perturbation. `evaluation_weights` sets relative weights within each evaluated group, with weight one for unspecified rows. Groups retain equal weight. Use `permutation_donors="within_element"` to estimate reliance within metals and `conditional_on` for training-defined feature bins. Conditional donors and recipients must stay within the training marginal ranges of model-selected and perturbed columns. Use `detail_fold` and `by_fold.donor_support` for rejected complete groups and bins that lost their last compatible donor. Joint physical support remains unevaluated. Set `negative_control_repeats` to refit with grouped training-label shuffles and score against original held-out labels. `negative_control_donors` can set the training-label donor restriction independently. These are predictive diagnostics for the stated split and reference, with scientific qualification unevaluated.
 - Read `ranking_stability` separately for each perturbation method. Spearman agreement uses common supported effects and requires at least three contrasts with variation. Its fold summary samples at most twelve folds. Pointwise group-bootstrap intervals leave familywise error and false discovery unassessed. Correlated columns can share signal, so compare their joint perturbation and joint refit alongside individual effects.
 - To explain an unlabelled candidate, use the supplied final forest and its independently retained artifact hash. Replace the placeholders and pass inline `candidates` for a numeric regression or `feature_matrices` with matching `datasets` for an electronic regression. Keep `scope="training"` for the fitted forest replay in this example. The candidate records appear under `portable_replay.candidates` with signed contributions, baseline, prediction and additivity residual in target units. Review `domain`, source hashes and `material_identity` before interpretation. Missing candidate labels leave error and scientific qualification unevaluated.
 
@@ -248,8 +248,38 @@ freezing its bond. Early identity stopping is used only when requested/configure
 }
 ```
 
-- Replace the candidate IDs to explain the right-minus-left prediction in target units. Provide matching composition, species, coverage, reference and settings in `candidate_explanation.contexts` for comparison. Read `comparability_reasons` for missing context, heterogeneous coverage and extrapolation. Optional `ratios` request diagnostics with a declared denominator floor and source column units. A missing ratio remains unresolved and the pinned feature matrix is used unchanged. Pair contributions describe model predictions and causal effects remain unassessed.
-- For a joint feature family, inspect `ablation_minus_permutation` on the same exchangeable rows and folds. Review failed fits and the distinct donor maps. For screening sensitivity specify `candidate_explanation.ranking` with the removed feature family, direction, `k` and a near-degeneracy tolerance in target units. Compare the original and ablated top-k and near-degenerate sets within matched cohorts. The group bootstrap summarizes fixed-pool membership changes across declared materials. New-material error and ranking accuracy require independent reference labels.
+- Replace the candidate IDs to explain the right-minus-left prediction in target units. Provide matching composition, species, coverage, reference and settings in `candidate_explanation.contexts` for comparison. For a tagged electronic dataset, give chemical formulas for `species` and `composition`. The adsorbate formula and parent are checked against the available tags. The cell formula must include the elements observed in the artifacts. Full stoichiometry and coverage remain declared. Restore the original dataset and context if they disagree. Check `comparability_reasons` for missing context, heterogeneous coverage and extrapolation. `training_label_basis` distinguishes the declared electronic adsorption target from an unverified thermal reference. A grouped numeric reaction-free-energy target gives model predictions, with thermal comparison blocked until correction provenance can be joined. Optional `ratios` request diagnostics with a declared denominator floor and source column units. Pair contributions describe model predictions and causal effects remain unassessed.
+- For a joint feature family, inspect `ablation_minus_permutation` on the same exchangeable rows and folds. Review failed fits and the distinct donor maps. For screening sensitivity give named `feature_families` to compare removals on one candidate pool. The example uses inline candidates and two features from the original regression. Replace placeholders and fill in `contexts` for the candidates. An electronic fit uses `feature_matrices` and the matching `datasets` in place of `candidates`. A single alternative can use `removed_features` in place of `feature_families`.
+
+```json mcp=ml_train_evaluate_predictions case=candidate-ranking
+{
+  "project_root": "<project_root>",
+  "request": {
+    "operation": "feature_explanation_v1",
+    "scope": "training",
+    "regression": {},
+    "regression_receipt": {},
+    "expected_regression_receipt_sha256": "<receipt_sha256>",
+    "expected_artifact_sha256": "<artifact_sha256>",
+    "replay_model": true,
+    "candidate_explanation": {
+      "candidates": [],
+      "contexts": {},
+      "ranking": {
+        "feature_families": {"joint": ["<feature_a>", "<feature_b>"], "null": ["<feature_c>"]},
+        "direction": "lower",
+        "k": 1,
+        "degeneracy": 0.0
+      }
+    },
+    "permutation_repeats": 0,
+    "ablate": false,
+    "bootstrap_repeats": 80
+  }
+}
+```
+
+- Within matched cohorts compare fixed top-k, the set within tolerance of the kth prediction, and the full ranking's near-degenerate groups. The best remaining score anchors each group so its full span stays within `degeneracy` in target units. For unknown columns use the original feature names and retry just that batch item. The group bootstrap summarizes fixed-pool membership changes across declared materials. New-material error and ranking accuracy require independent reference labels.
 - When discovery advertises `local_batch`, submit explanation requests with unique IDs through `chem_compute_call_tool`. Keep successful receipts, correct the items identified by `unsuccessful_ids`, and submit those items again. Use `effect_page.next_offset` for effects and `portable_replay.candidates.page.next_offset` for candidates. Keep the complete ordered candidate input across pages, pass `candidate_offset` for the next page and use `records_sha256` to check pool identity. Pin `expected_analysis_sha256` across pages and `expected_page_sha256` when rereading or exporting a selected page. Use JSON for candidate records and pairs. Retain `export.sha256` alongside the exported content. Recover digest mismatches from the trusted original inputs and receipt. `cache_policy="discard"` evicts the matching analysis and returns a fresh page without retaining it.
 
 Check the live schema for each operation. A source checkout can support options absent from the installed router.
