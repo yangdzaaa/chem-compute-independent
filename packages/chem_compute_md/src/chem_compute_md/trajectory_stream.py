@@ -68,14 +68,23 @@ def _frame_digest(xyz, box):
 def _overlap_from_tail(path, start, trail, atoms, interval, read_stats):
     from MDAnalysis.lib.formats.libmdaxdr import TRRFile, XTCFile
 
-    reader = {".xtc": XTCFile, ".trr": TRRFile}.get(Path(path).suffix.lower())
+    from chem_compute_md.online import xdr_record_end
+
+    source = Path(path)
+    suffix = source.suffix.lower()
+    reader = {".xtc": XTCFile, ".trr": TRRFile}.get(suffix)
     if reader is None:
         raise ValueError("require XTC/TRR")
     pending = [row for row in trail if row[0] >= start]
-    with reader(path) as stream:
+    limit = source.stat().st_size
+    with source.open("rb") as headers, reader(path) as stream:
         if stream.n_atoms != atoms:
             raise ValueError("atom count mismatch in restart overlap")
         for expected_time, expected_step, expected_digest in pending:
+            pos = stream._bytes_tell()
+            end = xdr_record_end(headers, pos, suffix, limit - pos, atoms)
+            if end is None:
+                raise ValueError("truncated restart overlap")
             try:
                 frame = stream.read()
             except (EOFError, OSError, StopIteration) as exc:
@@ -83,7 +92,8 @@ def _overlap_from_tail(path, start, trail, atoms, interval, read_stats):
             if read_stats is not None:
                 read_stats["decoded_frames"] += 1
             if (
-                frame.time != expected_time
+                stream._bytes_tell() != end
+                or frame.time != expected_time
                 or (interval and frame.step != expected_step)
                 or not getattr(frame, "hasx", True)
                 or expected_digest is None
@@ -1099,6 +1109,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         hashed_prefix_bytes=prechecked_bytes,
         overlap_fingerprint_frames=0,
         overlap_reread_frames=0,
+        overlap_headers_skipped=0,
     )
     segment_reads = []
     read_totals = dict.fromkeys(read_stats, 0)

@@ -1,6 +1,7 @@
 """Growing XDR input and mergeable observables."""
 
 import hashlib
+import struct
 from pathlib import Path
 
 import numpy as np
@@ -17,13 +18,54 @@ def advance_digest(raw, digest, stop):
         digest.update(part)
 
 
-def validate_header(raw, pos, suffix, remaining):
-    """Validate the XDR magic while allowing an unfinished trailing word."""
+def xdr_record_end(raw, pos, suffix, remaining, atoms):
+    """Validate the size and coordinate layout before decoding a growing record."""
     magic = {".xtc": 1995, ".trr": 1993}[suffix].to_bytes(4, "big")
     raw.seek(pos)
-    header = raw.read(min(remaining, 4))
-    if not magic.startswith(header):
+    header = raw.read(min(remaining, 92))
+    if not magic.startswith(header[:4]):
         raise ValueError(f"invalid {suffix} frame header at byte {pos}")
+    if suffix == ".xtc":
+        if len(header) < 56:
+            return None
+        natoms = struct.unpack_from(">i", header, 4)[0]
+        coordinates = struct.unpack_from(">i", header, 52)[0]
+        if natoms != atoms or coordinates != atoms:
+            raise ValueError(f"XTC atom count changed at byte {pos}")
+        if atoms <= 9:
+            size = 56 + 12 * atoms
+        else:
+            if len(header) < 92:
+                return None
+            payload = struct.unpack_from(">i", header, 88)[0]
+            if payload <= 0:
+                raise ValueError(f"invalid XTC compressed payload length at byte {pos}")
+            size = 92 + ((payload + 3) & ~3)
+    else:
+        if len(header) < 76:
+            return None
+        if header[4:24] != struct.pack(">ii12s", 13, 12, b"GMX_trn_file"):
+            raise ValueError(f"invalid TRR version header at byte {pos}")
+        ir, energy, box, virial, pressure, topology, sym, coords, vel, force, natoms = (
+            struct.unpack_from(">11i", header, 24)
+        )
+        precision = box // 9
+        if natoms != atoms:
+            raise ValueError(f"TRR atom count changed at byte {pos}")
+        if (
+            precision not in (4, 8)
+            or box != 9 * precision
+            or ir
+            or energy
+            or topology
+            or sym
+            or coords != 3 * atoms * precision
+            or any(value not in (0, box) for value in (virial, pressure))
+            or any(value not in (0, coords) for value in (vel, force))
+        ):
+            raise ValueError(f"invalid TRR coordinate record at byte {pos}")
+        size = 76 + 2 * precision + box + virial + pressure + coords + vel + force
+    return pos + size if size <= remaining else None
 
 
 def growing_blocks(
@@ -44,7 +86,8 @@ def growing_blocks(
     from MDAnalysis.lib.formats.libmdaxdr import TRRFile, XTCFile
 
     p = Path(path)
-    cls = {".xtc": XTCFile, ".trr": TRRFile}.get(p.suffix.lower())
+    suffix = p.suffix.lower()
+    cls = {".xtc": XTCFile, ".trr": TRRFile}.get(suffix)
     if cls is None:
         raise ValueError("require XTC/TRR")
     old = state.get("cursor", {})
@@ -68,26 +111,30 @@ def growing_blocks(
         with cls(str(p)) as stream:
             if stream.n_atoms != atoms:
                 raise ValueError("atom count mismatch")
-            stream._bytes_seek(pos)
             for _ in range(overlap):
-                validate_header(headers, pos, p.suffix.lower(), limit - pos)
-                stream.read()
+                end = xdr_record_end(headers, pos, suffix, limit - pos, atoms)
+                if end is None:
+                    raise ValueError("truncated restart overlap")
                 if read_stats is not None:
-                    read_stats["decoded_frames"] += 1
-                pos = stream._bytes_tell()
+                    read_stats["overlap_headers_skipped"] += 1
+                pos = end
+            stream._bytes_seek(pos)
             frames = []
             while pos < limit:
-                validate_header(headers, pos, p.suffix.lower(), limit - pos)
+                end = xdr_record_end(headers, pos, suffix, limit - pos, atoms)
+                if end is None:
+                    break
                 try:
                     frame = stream.read()
-                except (EOFError, StopIteration, OSError):
-                    break
+                except (EOFError, StopIteration, OSError) as exc:
+                    raise ValueError(f"corrupt complete XDR record at byte {pos}") from exc
                 if read_stats is not None:
                     read_stats["decoded_frames"] += 1
-                end = stream._bytes_tell()
-                if end > limit:
-                    break
-                if end <= pos or not getattr(frame, "hasx", True) or not np.isfinite(frame.time):
+                if (
+                    stream._bytes_tell() != end
+                    or not getattr(frame, "hasx", True)
+                    or not np.isfinite(frame.time)
+                ):
                     raise ValueError("invalid XDR frame")
                 if (not anchors or index % FRAME_ANCHOR_INTERVAL == 0) and len(
                     anchors

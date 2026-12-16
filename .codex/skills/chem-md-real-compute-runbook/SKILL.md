@@ -137,6 +137,8 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
 
 增长轨迹的短重启重叠可与可信前段最后八帧的坐标和晶胞摘要核对，声明步长时也核对源步号。从核对完的新段字节位置继续解码，`overlap_fingerprint_frames` 给出摘要核对的重复帧数。重叠超出该范围时回读旧轨迹并记录 `overlap_reread_frames`。时间、坐标、晶胞或已声明步号冲突时，核对来源后重新提交正确的有序路径。文件变更仍按路径身份和增长前缀校验。
 
+增长段按 XDR 记录声明的长度判定是否写完，完整记录解码失败或结构损坏时报告文件内字节位置。复原数据后用原状态重试；只有确定尚未写满的末帧才留在 `pending_bytes`。重叠已经逐帧对照时，`overlap_headers_skipped` 记录用于定位后续数据的头部数。XTC/TRR 本身没有逐帧校验和，已验前缀后续仍使用 SHA-256。末段还没有首个完整帧时保留上次回执，待完整后再加入路径。
+
 电荷分页用 `charge_segment_page` 指定零基 `offset` 和 1–32 的 `limit`。同一组路径及状态可以直接用返回的 `next_offset` 取下页。每段按去重后选帧等权，累计面电荷仍从第一个空间箱边界积分。缺少相邻检查点时该段标为 `checkpoint_unavailable`。全轨真实时长加权量继续由 `charge_profile.elapsed` 给出。
 
 要比较不同时窗，在同一密度请求和旧状态上加 `elapsed_window_ps=[3,5]`。两端须位于该副本实际观测区间，时间单位为 ps。返回 `elapsed_window` 中的 C/N 均值、已启用的联合矩和电荷。区间内按前一完整观测积分，区间端点跨越的采样间隔按实际重叠时长裁切。已有检查点间的积分直接相减，交界重读量见 `decoded_frames` 和 `replayed_segments`。需要重算的重叠边界仍按原轨迹验证。桥接使用完整分析的原始逐块输出。

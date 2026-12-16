@@ -862,6 +862,53 @@ def test_restart_beyond_short_fingerprints_rereads_validated_previous_frames(ser
     assert joined["new_frames"] == 8 and joined["duplicates_removed"] == 12
     assert joined["recovery"]["overlap_reread_frames"] == 12
     assert joined["recovery"]["overlap_fingerprint_frames"] == 0
+    assert joined["recovery"]["overlap_headers_skipped"] == 12
+
+
+def test_compressed_xtc_bad_length_is_not_a_pending_write(tmp_path):
+    md = pytest.importorskip("mdtraj")
+    from MDAnalysis.lib.formats.libmdaxdr import XTCFile
+
+    path = tmp_path / "variable.xtc"
+    top = tmp_path / "compressed.gro"
+    top.write_text(
+        "fixture\n12\n"
+        + "".join(f"{i:5d}MOL      C{i:5d}   0.000   0.000   0.000\n" for i in range(1, 13))
+        + " 3 3 3\n"
+    )
+    x = np.random.default_rng(42).uniform(0, 3, (20, 12, 3))
+    with md.open(str(path), "w") as stream:
+        stream.write(
+            x,
+            time=np.arange(20) * 0.25,
+            step=np.arange(20, dtype=np.int32),
+            box=np.tile(3 * np.eye(3), (20, 1, 1)),
+        )
+    with XTCFile(str(path)) as stream:
+        pos = int(stream.offsets[12])
+    raw = path.read_bytes()
+    options = dict(
+        topology=str(top),
+        surface=[0],
+        carbon=[1],
+        nitrogen=[2],
+        edges_nm=[-1.5, 1.5],
+        block_frames=2,
+        discard_ps=0,
+        stride=1,
+        detail="density",
+        growing=True,
+    )
+    path.write_bytes(raw[: pos + 97])
+    prefix = analyze_segments([str(path)], **options)
+    assert prefix["frames"] == 12 and prefix["pending_bytes"] == 97
+    with path.open("ab") as out:
+        out.write(raw[pos + 97 :])
+    recovered = analyze_segments([str(path)], **options, resume_state=prefix["resume_state"])
+    assert recovered["frames"] == 20 and recovered["new_frames"] == 8
+    path.write_bytes(raw[: pos + 88] + bytes(4) + raw[pos + 92 :])
+    with pytest.raises(ValueError, match="invalid XTC compressed payload length"):
+        analyze_segments([str(path)], **options, resume_state=prefix["resume_state"])
 
 
 @pytest.mark.parametrize("ext", ["xtc", "trr"])
