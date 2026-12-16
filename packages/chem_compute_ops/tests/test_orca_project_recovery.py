@@ -106,4 +106,4 @@ def test_orca_project_recovers_a_collected_final_geometry(
         parent_identity = recovered["lineage"]["parent_input_identity"][name]
         child_identity = recovered["input_identity"][name]
         assert (parent_identity != child_identity) == (name == geometry_name)
-    assert app.call("recover", {**request, "execute": True})["status"] == "blocked"
+    assert app.call("recover", {**request, "execute": True})["recovery_reused"] is True
