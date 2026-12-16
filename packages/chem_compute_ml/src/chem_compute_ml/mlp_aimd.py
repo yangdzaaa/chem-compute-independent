@@ -247,7 +247,9 @@ def import_aimd_labels(
     }
 
 
-def plan_relabel_candidates(segments, budget, prior_manifests=(), known_frames=()):
+def plan_relabel_candidates(
+    segments, budget, prior_manifests=(), known_frames=(), protected_models=()
+):
     """Use chronological spacing and the exact simulation geometry for AIMD label binding."""
     candidates = {}
     for segment in segments:
@@ -269,6 +271,10 @@ def plan_relabel_candidates(segments, budget, prior_manifests=(), known_frames=(
     cost = Decimal(str(budget.cost_per_label))
     limit = min(budget.max_candidates, int(Decimal(str(budget.budget)) // cost))
     frames, seen, previous = [], set(), {}
+    protected_groups = {group for model in protected_models for group in model.held_out_groups}
+    protected_geometries = {
+        key for model in protected_models for key in model.held_out_geometry_sha256
+    }
     for row in known_frames:
         frame = MlpLabeledFrame.model_validate(row)
         state = frame.source.electronic_state
@@ -287,6 +293,7 @@ def plan_relabel_candidates(segments, budget, prior_manifests=(), known_frames=(
             )
             previous_times.setdefault(frame["source"]["task_ref"], []).append(frame["time_fs"])
     excluded_previous = 0
+    excluded_holdout = 0
     for (run, _), (segment, candidate) in sorted(
         candidates.items(), key=lambda item: (item[0][1], item[0][0])
     ):
@@ -300,7 +307,17 @@ def plan_relabel_candidates(segments, budget, prior_manifests=(), known_frames=(
         atoms = _geometry(geometry).to_ase()
         if geometry_key(atoms) != candidate["geometry_sha256"]:
             raise MlpError("mlp_candidate_geometry_digest_mismatch")
-        dedup_key = (split_geometry_key(atoms), digest(state))
+        split_key = split_geometry_key(atoms)
+        if (
+            split_key in protected_geometries
+            or candidate["geometry_sha256"] in protected_geometries
+            or ("parent", candidate["parent_id"]) in protected_groups
+            or ("trajectory", candidate["trajectory_id"]) in protected_groups
+            or ("origin_trajectory", run) in protected_groups
+        ):
+            excluded_holdout += 1
+            continue
+        dedup_key = (split_key, digest(state))
         if dedup_key in seen or any(
             abs(candidate["time_fs"] - time) < budget.minimum_spacing_fs
             for time in previous_times.get(run, ())
@@ -343,6 +360,7 @@ def plan_relabel_candidates(segments, budget, prior_manifests=(), known_frames=(
         "selection_basis": "geometry_deduplication_and_chronological_spacing",
         "pool_count": len(candidates),
         "excluded_duplicate_or_previously_planned": excluded_previous,
+        "excluded_protected_holdout": excluded_holdout,
         "planned_cost": float(cost * len(frames)),
         "cost_unit": budget.cost_unit,
         "budget": budget.budget,
