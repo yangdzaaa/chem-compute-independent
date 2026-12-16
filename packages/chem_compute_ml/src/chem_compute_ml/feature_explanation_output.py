@@ -131,8 +131,10 @@ def _export(report, format_):
                 "page_sha256",
             ]
         )
+        effect_count = 0
         for holdout, section in [("primary", report), *report["holdout_comparisons"].items()]:
             for effect in section.get("effects", []):
+                effect_count += 1
                 interval = effect["interval"] or {}
                 unit = effect["unit"]
                 if unit.lstrip().startswith(("=", "+", "-", "@")):
@@ -157,6 +159,18 @@ def _export(report, format_):
                         report["page_sha256"],
                     ]
                 )
+        if not effect_count:
+            writer.writerow(
+                [
+                    report["evaluation_scope"],
+                    "primary",
+                    "empty_page",
+                    "[]",
+                    *([""] * 10),
+                    report["analysis_sha256"],
+                    report["page_sha256"],
+                ]
+            )
         content = buffer.getvalue()
         media_type = "text/csv"
     metadata = {
@@ -208,6 +222,7 @@ def read_explanation_export(receipt, *, expected_sha256, expected_page_sha256):
             or report.get("page_sha256") != expected_page_sha256
             or digest(_page_content(report)) != expected_page_sha256
             or report.get("analysis_sha256") != receipt.get("analysis_sha256")
+            or report.get("effect_page") != receipt.get("effect_page")
         ):
             raise ValueError("explanation_page_digest_mismatch")
         return report
@@ -216,11 +231,35 @@ def read_explanation_export(receipt, *, expected_sha256, expected_page_sha256):
         if not {"analysis_sha256", "page_sha256", "features_json"} <= set(reader.fieldnames or []):
             raise ValueError("invalid_explanation_export")
         rows = list(reader)
-        if any(
+        if not rows or any(
             row["page_sha256"] != expected_page_sha256
             or row["analysis_sha256"] != receipt.get("analysis_sha256")
             for row in rows
         ):
             raise ValueError("explanation_page_digest_mismatch")
+        comparison_pages = receipt.get("comparison_effect_pages", {})
+        if not isinstance(comparison_pages, dict) or "primary" in comparison_pages:
+            raise ValueError("invalid_explanation_export")
+        pages = {"primary": receipt.get("effect_page"), **comparison_pages}
+        if any(
+            not isinstance(page, dict)
+            or type(page.get("returned")) is not int
+            or page["returned"] < 0
+            for page in pages.values()
+        ):
+            raise ValueError("invalid_explanation_export")
+        counts = {holdout: 0 for holdout in pages}
+        if (
+            len(rows) == 1
+            and rows[0].get("kind") == "empty_page"
+            and not any(p["returned"] for p in pages.values())
+        ):
+            return []
+        for row in rows:
+            if row.get("kind") == "empty_page" or row.get("holdout") not in counts:
+                raise ValueError("invalid_explanation_export")
+            counts[row["holdout"]] += 1
+        if any(counts[holdout] != page["returned"] for holdout, page in pages.items()):
+            raise ValueError("explanation_export_row_count_mismatch")
         return rows
     raise ValueError("invalid_explanation_export_format")
