@@ -1,14 +1,14 @@
 from pathlib import Path
 
-import pytest
-
 pytest_plugins = ("packages.chem_compute_ops.tests.test_project_application",)
 
 
 def test_orca_project_recovers_a_collected_final_geometry(application, monkeypatch):
+    from packages.chem_compute_ops.tests.test_project_application import collect_fixture_outputs
+
     from chem_compute_orca import project_engine
 
-    app, _, root, _ = application
+    app, runtime, root, _ = application
     original = b"! HF STO-3G Opt\n%maxcore 256\n* xyz 0 1\nH 0 0 0\nH 0 0 .8\n*\n"
     (root / "inputs/hydrogen.inp").write_bytes(original)
     prepared = app.call(
@@ -52,10 +52,13 @@ def test_orca_project_recovers_a_collected_final_geometry(application, monkeypat
         "new_task_id": "child",
         "recovery_mode": "final_geometry",
     }
+    blocked = app.call("recover", {**request, "execute": False})
+    assert "collected_final_geometry_identity_required:hydrogen.out" in blocked["blockers"]
+    (parent / "hydrogen.out").unlink()
+    result = collect_fixture_outputs(app, runtime, {"hydrogen.out": b"Synthetic ORCA output"}, "parent")
+    assert result["output_origin"] == "collected"
     preview = app.call("recover", {**request, "execute": False})
-    if preview.get("blockers") == ["native_final_geometry_recovery_not_supported_for_engine"]:
-        assert app.task("child") is None
-        pytest.xfail("project_recovery.recover_final_geometry must admit the ORCA engine port")
+    assert app.task("child") is None
     assert preview["status"] == "planned", preview
     assert not Path(preview["new_workdir"]).exists()
     recovered = app.call("recover", {**request, "execute": True})
@@ -64,3 +67,4 @@ def test_orca_project_recovers_a_collected_final_geometry(application, monkeypat
     assert recovered["lineage"]["parent_task_id"] == "parent"
     assert b"0.750000" in (child / "hydrogen.inp").read_bytes()
     assert (parent / "hydrogen.inp").read_bytes() == original
+    assert app.call("recover", {**request, "execute": True})["status"] == "blocked"
