@@ -359,6 +359,28 @@ Read `paired_changes.records` for clean and adsorbed values, their difference, t
 
 For collinear PDOS, inspect `projection_error` on the affected spin. One valid spin remains available, and the sum requires both. DOS integration uses the piecewise-linear curve on its original energy knots and interpolates at the requested boundaries. SOC and noncollinear inputs are outside this collinear descriptor model. Explicit atom indices or mapped sites let the reader skip unrelated projections while preserving the original atom order.
 
+Use `dataset.spectra.selection` to page observations in one energy reference. The atom filter matches the exact one-based atom set of a curve and keeps site sums intact. Set `dos_batch.selections` to the needed atoms, elements and orbitals before parsing. The export energy window keeps native points at both inclusive boundaries. The resulting CSV carries the reference, unit and source digest for each row.
+
+```json mcp=sumo_band_dos_render case=selected_pdos
+{
+  "parse_only": true,
+  "dataset": {
+    "detail": true,
+    "spectra": {
+      "selection": {
+        "reference": "E-E_F",
+        "quantities": ["dos"],
+        "atoms_1based": [1],
+        "orbitals": ["s"],
+        "window_ev": [-0.5, 0.5]
+      }
+    }
+  }
+}
+```
+
+LOBSTER curves use `E-E_F (LOBSTER)` and optical spectra use `photon`. Run separate selections for those references. A reference mismatch blocks the selection. Use the feature matrix and paired descriptor recipe for training, and use spectral pages to inspect their source curves.
+
 Use `dos_window_diagnostics` for the portions below and around the Fermi level inside each requested window. Vacuum-aligned samples can have different clipped integration limits, recorded for each side. Decimation sensitivity measures dependence on the tabulated knots. Test grid convergence with independent calculations at different resolutions.
 
 For restructured slabs, set `pair.mapping_analysis` with an ambiguity tolerance and a neighbor cutoff in Å. The result reports alternative complete bijections within the declared displacement envelope, periodic coordination, elements and oriented layer heights. If plausible mappings change the selected atom set, the affected site deltas have an explicit ambiguity reason. To recover a site-level comparison, verify the correspondence or select a complete invariant group of equivalent atoms.
@@ -383,7 +405,7 @@ With `chgdiff` and `charge_dipole`, provide an explicit surface orientation, cha
 }
 ```
 
-The split divides the unwrapped fractional coordinate into lower and upper regions. Both side dipoles use the same cut as origin so they sum to the total. Individual side charges can be nonzero, making individual side moments origin-dependent. Compare only equivalent cuts and splits.
+The split divides the unwrapped fractional coordinate into lower and upper regions. Both side dipoles use the same cut as origin so they sum to the total. Individual side charges can be nonzero, making individual side moments origin-dependent. Compare only equivalent cuts and splits. Select a cut for which the mapped substrate occupies one consistent periodic copy. A half with no native grid planes returns a missing side value.
 
 For an unlabelled candidate, export a separate pair using the training method and descriptor definitions. Read its nonmissing deltas in `training_handoff.recipe.request_order`. Use that vector with the existing `feature_explanation_v1` candidate input and pin the trained artifact digest. Keep the candidate XML and companion digests with the paired CSV.
 

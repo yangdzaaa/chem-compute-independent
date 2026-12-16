@@ -434,6 +434,30 @@ def dataset_schema():
             "max_range_ev": {"type": "number", "minimum": 0},
             "spectra": object_schema(
                 {
+                    "selection": object_schema(
+                        {
+                            "reference": {"enum": ["E-E_F", "E-E_F (LOBSTER)", "photon"]},
+                            "window_ev": {
+                                "type": "array", "minItems": 2, "maxItems": 2,
+                                "items": {"type": "number"},
+                            },
+                            "atoms_1based": {
+                                "type": "array", "minItems": 1, "uniqueItems": True,
+                                "items": {"type": "integer", "minimum": 1},
+                                "description": "Keep curves whose exact atom set matches. Site sums stay intact.",
+                            },
+                            "orbitals": {
+                                "type": "array", "minItems": 1, "uniqueItems": True, "items": identity,
+                            },
+                            "quantities": {
+                                "type": "array", "minItems": 1, "uniqueItems": True,
+                                "items": {"enum": ["dos", "occupation", "projection", "epsilon_real",
+                                                   "epsilon_imag", "absorption", "cohp", "icohp",
+                                                   "coop", "icoop"]},
+                            },
+                        },
+                        ["reference"],
+                    ),
                     "polarization": {
                         "type": "array",
                         "minItems": 3,

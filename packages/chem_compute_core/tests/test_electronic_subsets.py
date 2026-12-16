@@ -113,7 +113,7 @@ def test_stream_selection_and_truncation():
     from xml.etree import ElementTree as ET
 
     import pytest
-    from chem_compute_vasp.electronic_bands import BandStream
+    from chem_compute_vasp.electronic_bands import BandStream, DosStream
 
     xml = b"""<modeling><partial/><projected><array><field>s</field><field>p</field>
     <set><set comment="spin1"><set comment="kpoint 1"><set comment="band 1">
@@ -124,3 +124,15 @@ def test_stream_selection_and_truncation():
     broken = BandStream(io.BytesIO(xml[:-2]), None)
     with pytest.raises(ET.ParseError):
         list(iter(lambda: broken.read(7), b""))
+
+    atoms = b"""<modeling><atominfo><array name="atoms"><set>
+    <rc><c>Fe</c><c>1</c></rc><rc><c>O</c><c>2</c></rc><rc><c>Ni</c><c>3</c></rc>
+    </set></array></atominfo><dos><partial><array><set>
+    <set><set><r>0 10</r></set></set>
+    <set><set><r>0 20</r></set></set>
+    <set><set><r>0 30</r></set></set>
+    </set></array></partial></dos></modeling>"""
+    selected = DosStream(io.BytesIO(atoms), {3}, {"Fe"})
+    root = ET.fromstring(b"".join(iter(lambda: selected.read(5), b"")))
+    rows = root.findall(".//partial/array/set/set")
+    assert [row.findtext("set/r") for row in rows] == ["0 10", None, "0 30"]

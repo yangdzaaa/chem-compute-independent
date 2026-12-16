@@ -263,13 +263,27 @@ class DosStream(BandStream):
 
     omitted = ("projected", "dielectricfunction", "eigenvalues")
 
-    def __init__(self, stream, ions):
+    def __init__(self, stream, ions, elements=()):
         super().__init__(stream, None)
         self.ions = ions
+        self.elements = frozenset(elements)
+        self.reading_atoms = False
+        self.atom_symbols = []
+        self.atom_column = 0
+        self.atom_text = None
         self.partial = False
         self.suppress = False
 
     def start(self, tag, attrs):
+        if self.elements:
+            if tag == "array" and attrs.get("name") == "atoms":
+                self.reading_atoms = True
+            elif self.reading_atoms and tag == "rc":
+                self.atom_column = 0
+            elif self.reading_atoms and tag == "c":
+                self.atom_column += 1
+                if self.atom_column == 1:
+                    self.atom_text = []
         if tag == "partial" and self.skip is None:
             self.partial = True
             self.depth = self.index = 0
@@ -277,17 +291,29 @@ class DosStream(BandStream):
             self.depth += 1
             if self.depth == 2:
                 self.index += 1
-                if self.ions is not None and self.index not in self.ions:
+                if self.ions is not None and self.index not in self.ions and (
+                    not self.elements or (
+                        self.index <= len(self.atom_symbols)
+                        and self.atom_symbols[self.index - 1] not in self.elements
+                    )
+                ):
                     self.parts.append("<set/>")
                     self.suppress = True
         if not self.suppress:
             super().start(tag, attrs)
 
     def data(self, text):
+        if self.atom_text is not None:
+            self.atom_text.append(text)
         if not self.suppress:
             super().data(text)
 
     def end(self, tag):
+        if self.reading_atoms and tag == "c" and self.atom_text is not None:
+            self.atom_symbols.append("".join(self.atom_text).strip())
+            self.atom_text = None
+        elif self.reading_atoms and tag == "array":
+            self.reading_atoms = False
         if not self.suppress:
             super().end(tag)
         if self.partial and tag == "set":
@@ -302,6 +328,7 @@ def read_site_dos(path, sample, selections):
     from chem_compute_vasp.dos import dos_reader
 
     ions = set()
+    elements = set()
     for selection in selections:
         if selection["orbital"] == "total":
             continue
@@ -309,13 +336,15 @@ def read_site_dos(path, sample, selections):
             ions.update(sample.get("site_atoms", {}).get(selection["site"], []))
         elif "atoms" in selection:
             ions.update(selection["atoms"])
+        elif "element" in selection:
+            elements.add(selection["element"])
         else:
             ions = None
             break
 
     class SelectedDos(dos_reader()):
         def _parse(self, stream, **kwargs):
-            super()._parse(DosStream(stream, ions), **kwargs)
+            super()._parse(DosStream(stream, ions, elements), **kwargs)
 
     return SelectedDos(
         path,

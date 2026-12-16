@@ -14,6 +14,7 @@ from chem_compute_vasp.electronic_descriptors import (
     dos_batch,
     field_observation,
     file_stamp,
+    incremental_digest,
     ordered_map,
     unchanged,
 )
@@ -28,6 +29,16 @@ FILES = {
     "moments": ["OUTCAR"],
     "cohp": ["COHPCAR.lobster", "ICOHPLIST.lobster", "lobsterout"],
 }
+
+
+def sampled_sites(source, sites):
+    """Evaluate only the unique atoms used by the requested site features."""
+    indices = sorted({atom for atoms in (sites or {}).values() for atom in atoms})
+    position = {atom: i for i, atom in enumerate(indices)}
+    return (
+        [source["fractional"][atom - 1] for atom in indices],
+        {name: [position[atom] for atom in atoms] for name, atoms in (sites or {}).items()},
+    )
 COMPRESSED_GRIDS = {"CHGCAR", "AECCAR0", "AECCAR2", "CHGDIFF", "ELFCAR", "LOCPOT"}
 
 
@@ -39,7 +50,7 @@ def grid_filename(directory, name):
     return name
 
 
-def hashes(directory, names, incremental):
+def hashes(directory, names, incremental, *, verified=None):
     result = {}
     stamps = []
     for name in names:
@@ -48,7 +59,13 @@ def hashes(directory, names, incremental):
             raise ValueError("file_missing_or_oversized")
         stamp = file_stamp(path)
         stamps.append((path, stamp))
-        result[name] = (digest_at if incremental else digest_at.__wrapped__)(path, stamp)
+        if verified and path in verified:
+            old_stamp, digest = verified[path]
+            if old_stamp != stamp:
+                raise ValueError("source_changed_during_read")
+            result[name] = digest
+        else:
+            result[name] = (incremental_digest if incremental else digest_at.__wrapped__)(path, stamp)
     return result, tuple(stamps)
 
 
@@ -67,11 +84,12 @@ def slab(path, source, options, sites=None):
     import numpy as np
     from chem_compute_vasp.electronic_field import open_grid, read_grid_header, reduce_grid
 
+    coordinates, slots = sampled_sites(source, sites if options.get("local_potential") else None)
     with open_grid(path) as stream:
         structure, shape = read_grid_header(stream)
         verify_grid_structure(structure, source)
         reduced = reduce_grid(
-            [stream], shape, source["fractional"] if options.get("local_potential") else ()
+            [stream], shape, coordinates
         )
     if reduced["component_counts"] != [1]:
         raise ValueError("scalar_grid_required")
@@ -135,9 +153,9 @@ def slab(path, source, options, sites=None):
         )
     if options.get("local_potential"):
         local = reduced["sites"]
-        for site, ids in (sites or {}).items():
+        for site, ids in slots.items():
             values[site + ".potential_minus_ef"] = float(
-                local[np.asarray(ids) - 1].mean() - source["fermi_ev"]
+                local[ids].mean() - source["fermi_ev"]
             )
     return values, details
 
@@ -426,7 +444,7 @@ def static_grid_stats(path, stamp, digest):
 
     with open_grid(path) as stream:
         structure, shape = read_grid_header(stream)
-        result = reduce_grid([stream], shape)
+        result = reduce_grid([stream], shape, planar=False)
     unchanged([(path, stamp)])
     return structure, shape, result["component_counts"][0], result["input_means"][0]
 
@@ -529,17 +547,21 @@ def charge_dipole(profile, structure, surface, options, neutral):
         reason = "dipole_cut_not_in_vacuum"
     split = options.get("side_split_fraction")
     side_features = {}
+    side_reasons = {}
     if split is not None:
         lower = position < split
         for side, mask in (("lower", lower), ("upper", ~lower)):
-            has_planes = bool(mask.any())
+            side_reason = reason or (None if mask.any() else "charge_side_has_no_planes")
+            charge_name = f"charge_difference.charge.{side}"
+            dipole_name = f"charge_difference.dipole_normal.{side}"
+            if side_reason:
+                side_reasons.update({charge_name: side_reason, dipole_name: side_reason})
             side_features.update({
-                f"charge_difference.charge.{side}": (
-                    -float(profile[mask].sum()) / n if has_planes else None
+                charge_name: (
+                    None if side_reason else -float(profile[mask].sum()) / n
                 ),
-                f"charge_difference.dipole_normal.{side}": (
-                    -float(profile[mask] @ position[mask]) * height / n
-                    if has_planes and not reason else None
+                dipole_name: (
+                    None if side_reason else -float(profile[mask] @ position[mask]) * height / n
                 ),
             })
     return {
@@ -551,14 +573,15 @@ def charge_dipole(profile, structure, surface, options, neutral):
         "cut_density_e_per_angstrom3": cut_density,
         "ion_clearance_angstrom": clearance,
         "convention": "negative first moment of VASP electron population difference",
-        **({"side_split_fraction": split, "side_features": side_features} if split is not None else {}),
+        **({
+            "side_split_fraction": split, "side_features": side_features, "side_reasons": side_reasons,
+        } if split is not None else {}),
     }
 
 
 def site_grid(path, src, sites, component, tolerance=None, spec=None):
     from contextlib import ExitStack
 
-    import numpy as np
     from chem_compute_vasp.electronic_field import open_grid, read_grid_header, reduce_grid
 
     from servers.electronic_survey import validate_fragment, validate_partition
@@ -567,6 +590,7 @@ def site_grid(path, src, sites, component, tolerance=None, spec=None):
     if not sites and dipole is None:
         raise ValueError("site_selection_required")
     parts = (spec or {}).get("density_parts", [])
+    coordinates, slots = sampled_sites(src, sites)
     with ExitStack() as stack:
         streams = [stack.enter_context(open_grid(path))]
         structure, shape = read_grid_header(streams[0])
@@ -585,8 +609,9 @@ def site_grid(path, src, sites, component, tolerance=None, spec=None):
                 raise ValueError("grid_shape_mismatch")
             streams.append(stream)
         reduced = reduce_grid(
-            streams, shape, src["fractional"] if sites else (),
+            streams, shape, coordinates,
             difference=component == "chgdiff", elf=component == "elf",
+            planar=component == "chgdiff" and bool(dipole or (spec or {}).get("grid_profiles")),
         )
     counts = reduced["component_counts"]
     if component == "elf" and counts != [1]:
@@ -596,7 +621,7 @@ def site_grid(path, src, sites, component, tolerance=None, spec=None):
     meta = {"grid": list(shape), "sampling": "periodic trilinear site mean", "reader": "streaming"}
     extra_values = {}
     if component == "chgdiff":
-        integral = float(profile.mean())
+        integral = reduced["difference_integral"]
         neutral = None if tolerance is None else abs(integral) <= tolerance
         meta.update(
             integral_e=integral, derivation_verified=False,
@@ -619,8 +644,8 @@ def site_grid(path, src, sites, component, tolerance=None, spec=None):
             return {**extra_values, **{site + ".chgdiff": None for site in sites}}, meta
         samples = samples / structure.volume
     extra_values.update({
-        site + "." + component: float(samples[np.asarray(ids) - 1].mean())
-        for site, ids in sites.items()
+        site + "." + component: float(samples[ids].mean())
+        for site, ids in slots.items()
     })
     return extra_values, meta
 
@@ -676,13 +701,15 @@ def resampled_site_grid(path, src, sites, component, tolerance, spec):
         data = data / obj.structure.volume
         if spec.get("grid_profiles"):
             meta["planar_average_e_per_angstrom3"] = data.mean(axis=(0, 1)).tolist()
-    samples = map_coordinates(
-        data, (np.asarray(src["fractional"]) * data.shape).T, order=1, mode="grid-wrap"
-    )
-    extra_values.update({
-        site + "." + component: float(samples[np.array(ids) - 1].mean())
-        for site, ids in sites.items()
-    })
+    if sites:
+        coordinates, slots = sampled_sites(src, sites)
+        samples = map_coordinates(
+            data, (np.asarray(coordinates) * data.shape).T, order=1, mode="grid-wrap"
+        )
+        extra_values.update({
+            site + "." + component: float(samples[ids].mean())
+            for site, ids in slots.items()
+        })
     return extra_values, meta
 
 
@@ -742,6 +769,12 @@ def aligned_bands(bands, platforms):
 def material_dataset(root, batch, config, *, cache=None, clean_run=False):
     pairing = any("pair" in spec for spec in config["files"].values())
     spectral = "spectra" in config and not clean_run
+    quantities = set()
+    if spectral:
+        from servers.electronic_spectral_export import spectral_quantities
+
+        quantities = spectral_quantities(config["spectra"])
+    spectral_bands = bool(quantities & {"projection", "occupation"})
     strict_static = config.get("require_static_evidence", False)
     has_static = any("static_evidence" in spec for spec in config["files"].values())
     reused = []
@@ -758,7 +791,7 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                 "study" in config or pairing or clean_run or "charge_tolerance_e" in config
                 or strict_static or has_static
             ),
-            "survey": spectral or bool(config.get("dos_windows")),
+            "survey": "dos" in quantities or bool(config.get("dos_windows")),
         },
         reuse=reused,
         cache=cache,
@@ -864,6 +897,7 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
         source = sources.get(key)
         static = None
         static_stamps = ()
+        verified_grids = {}
         directory = (root / spec.get("directory", ".")).resolve()
         if strict_static or "static_evidence" in spec:
             try:
@@ -879,6 +913,9 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                 record["hashes"].update(
                     {grid.get("file", name): grid["sha256"] for name, grid in static["grids"].items()}
                 )
+                verified_grids = {
+                    path: (stamp, record["hashes"][path.name]) for path, stamp in static_stamps
+                }
             except (KeyError, OSError, ValueError) as exc:
                 record["issues"]["static_evidence"] = str(exc)[:120]
         sites = {
@@ -893,7 +930,7 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                 sites = {}
                 break
         projected = None
-        if spectral and "polarization" in config["spectra"] and key in sources:
+        if quantities & {"epsilon_real", "epsilon_imag", "absorption"} and "polarization" in config["spectra"] and key in sources:
             from chem_compute_vasp.electronic_bands import batch as band_batch
 
             job = {k: prov[k] for k in ("id", "path", "source_sha256")}
@@ -938,7 +975,7 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                         root,
                         {
                             "samples": [item],
-                            "detail": "projection" in item or spectral,
+                            "detail": "projection" in item or spectral_bands,
                             "incremental": config.get("incremental", False),
                         },
                         cache=cache,
@@ -946,7 +983,7 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                     if not result["records"]:
                         raise ValueError(result["errors"][0]["reason"] if result["errors"] else "bands_unavailable")
                     edges = result["records"][0]["edges"]
-                    if spectral:
+                    if spectral_bands:
                         record["_bands"] = result["records"][0]
                     if "projection" in item:
                         projected = result["records"][0]
@@ -987,7 +1024,9 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                 if component == "chgdiff" and "density_parts" in spec:
                     record["density_files"] = names
                 record.setdefault("component_files", {})[component] = names
-                before, stamps = hashes(directory, names, config.get("incremental", False))
+                before, stamps = hashes(
+                    directory, names, config.get("incremental", False), verified=verified_grids
+                )
                 record["hashes"].update(before)
                 if any(spec.get("sha256", {}).get(n, v).lower() != v for n, v in before.items()):
                     raise ValueError("digest_mismatch")
@@ -1033,7 +1072,7 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                 if component == "chgdiff" and "density_parts" in spec:
                     subset["density_parts"] = spec["density_parts"]
                 if component in ("cohp", "coop"):
-                    if spectral:
+                    if quantities & {component, "i" + component}:
                         subset["spectra"] = True
                     subset.update(
                         {
@@ -1080,7 +1119,7 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                     )
 
                 values, extra = json.loads(
-                    cache.get(["companion.v12", component, before, context], compute)
+                    cache.get(["companion.v14", component, before, context], compute)
                     if cache
                     else compute()
                 )
@@ -1187,8 +1226,9 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
         for feature in units:
             if row.setdefault(feature, None) is None:
                 blockers.append("missing_features")
-                if feature.startswith("charge_difference.dipole_normal"):
-                    dipole_reason = audit[key].get("chgdiff", {}).get("dipole", {}).get("reason")
+                if feature.startswith("charge_difference."):
+                    dipole = audit[key].get("chgdiff", {}).get("dipole", {})
+                    dipole_reason = dipole.get("side_reasons", {}).get(feature) or dipole.get("reason")
                     if dipole_reason:
                         cells[feature] = dipole_reason
                 component = feature_source[feature]

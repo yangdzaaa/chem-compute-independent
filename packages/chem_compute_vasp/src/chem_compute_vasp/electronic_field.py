@@ -134,18 +134,18 @@ def site_stencil(fractional, shape):
     return offsets[order], weights[order], np.repeat(np.arange(len(base)), 8)[order]
 
 
-def reduce_grid(streams, shape, fractional=(), *, elf=False, difference=False):
+def reduce_grid(streams, shape, fractional=(), *, elf=False, difference=False, planar=True):
     import numpy as np
 
     nx, ny, nz = shape
     plane_size = nx * ny
-    if nz > 100000:
+    if planar and nz > 100000:
         raise ValueError("plane_count_limit")
-    profile = np.zeros(nz)
+    profile = np.zeros(nz) if planar else None
     offsets, weights, sites = site_stencil(fractional, shape) if len(fractional) else ((), (), ())
     sampled = np.zeros(len(fractional))
     totals = np.zeros(len(streams))
-    positive = negative = 0.0
+    positive = negative = difference_total = 0.0
     for i, blocks in enumerate(
         zip(*(grid_blocks(stream, shape) for stream in streams), strict=True)
     ):
@@ -153,9 +153,11 @@ def reduce_grid(streams, shape, fractional=(), *, elf=False, difference=False):
             totals[j] += block.sum(dtype=float)
         values = blocks[0]
         if difference:
-            values = values.copy()
+            if len(blocks) > 1:
+                values = values.copy()
             for fragment in islice(blocks, 1, None):
                 values -= fragment
+            difference_total += values.sum(dtype=float)
             positive += np.maximum(values, 0).sum(dtype=float)
             negative += np.minimum(values, 0).sum(dtype=float)
         if not np.isfinite(values).all():
@@ -163,19 +165,21 @@ def reduce_grid(streams, shape, fractional=(), *, elf=False, difference=False):
         if elf and (values.min() < -1e-6 or values.max() > 1 + 1e-6):
             raise ValueError("elf_outside_unit_interval")
         start = i * BLOCK_POINTS
-        plane = np.arange(start, start + len(values)) // plane_size
-        profile[plane[0] : plane[-1] + 1] += np.bincount(plane - plane[0], weights=values)
+        if profile is not None:
+            plane = np.arange(start, start + len(values)) // plane_size
+            profile[plane[0] : plane[-1] + 1] += np.bincount(plane - plane[0], weights=values)
         if len(offsets):
             lo, hi = np.searchsorted(offsets, [start, start + len(values)])
             np.add.at(sampled, sites[lo:hi], weights[lo:hi] * values[offsets[lo:hi] - start])
     metadata = {
-        "profile": profile / plane_size,
+        "profile": profile / plane_size if profile is not None else None,
         "sites": sampled,
         "component_counts": [remaining_components(stream, shape) for stream in streams],
         "input_means": (totals / prod(shape)).tolist(),
     }
     if difference:
         metadata.update(
-            accumulation=float(positive / prod(shape)), depletion=float(negative / prod(shape))
+            accumulation=float(positive / prod(shape)), depletion=float(negative / prod(shape)),
+            difference_integral=float(difference_total / prod(shape)),
         )
     return metadata
