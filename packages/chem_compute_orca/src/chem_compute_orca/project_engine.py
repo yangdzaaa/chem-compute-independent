@@ -32,7 +32,7 @@ def memory_mb(value: str) -> int:
 
 class OrcaProjectEngine(NativeProjectEngine):
     engine_id = "orca"
-    adapter_version = "chem.compute.orca.native-project.v1"
+    adapter_version = "chem.compute.orca.native-project.v2"
     analysis_version = PARSER_CONTRACT
     analysis_reads_bytes = True
     analysis_input_files = None

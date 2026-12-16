@@ -24,7 +24,7 @@ from chem_compute_gaussian.workbench_adapter import GaussianWorkbenchAdapter
 
 class GaussianProjectEngine(NativeProjectEngine):
     engine_id = "gaussian"
-    adapter_version = "chem.compute.gaussian.native-project.v1"
+    adapter_version = "chem.compute.gaussian.native-project.v2"
     analysis_version = "gaussian.toolkit.native.v3"
     analysis_reads_bytes = True
     capabilities: ClassVar[dict[str, Any]] = {

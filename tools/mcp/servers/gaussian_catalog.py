@@ -540,19 +540,19 @@ def recovery_and_checkpoint_tools() -> list[ToolSpec]:
             ToolSpec(
                 name="gaussian_restart_from_chk",
                 description="Render Gaussian continuation with distinct read and write checkpoints.",
-                input_schema=render_schema({"old_checkpoint": {"type": "string"}}),
+                input_schema=checkpoint_input_schema(),
                 handler=gaussian_restart_from_chk,
             ),
             ToolSpec(
                 name="gaussian_freq_from_chk",
                 description="Render frequency-from-checkpoint Gaussian input.",
-                input_schema=render_schema({"old_checkpoint": {"type": "string"}}),
+                input_schema=checkpoint_input_schema(),
                 handler=lambda arguments: _checkpoint_render(arguments, "freq"),
             ),
             ToolSpec(
                 name="gaussian_pop_from_chk",
                 description="Render population-analysis-from-checkpoint Gaussian input.",
-                input_schema=render_schema({"old_checkpoint": {"type": "string"}}),
+                input_schema=checkpoint_input_schema(),
                 handler=lambda arguments: _checkpoint_render(arguments, "pop=full"),
             ),
         ]
@@ -625,6 +625,17 @@ def render_schema(extra: JsonDict | None = None) -> JsonDict:
     }
     properties.update(extra or {})
     return object_schema(properties, required=["output_path"])
+
+
+def checkpoint_input_schema() -> JsonDict:
+    schema = render_schema(
+        {
+            "old_checkpoint": {"type": "string", "description": "Existing checkpoint basename."},
+            "checkpoint": {"type": "string", "description": "New checkpoint basename."},
+        }
+    )
+    schema["required"] = ["output_path", "old_checkpoint", "checkpoint"]
+    return schema
 
 
 def audit_schema(extra: JsonDict | None = None) -> JsonDict:
