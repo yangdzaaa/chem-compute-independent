@@ -27,16 +27,16 @@ def residence_bounds(times, entries, exits):
     ]
 
 
-def residence_survival(times, starts, stops):
+def residence_survival(times, starts, stops, *, horizon_ps=None):
     """Kaplan-Meier estimate for observed entries, with administrative right censoring."""
     observed = starts > 0
     start, stop = starts[observed], stops[observed]
     exited = stop < len(times)
     follow_up = times[np.minimum(stop, len(times) - 1)] - times[start]
-    return survival_from_follow_up(follow_up[exited], follow_up[~exited])
+    return survival_from_follow_up(follow_up[exited], follow_up[~exited], horizon_ps=horizon_ps)
 
 
-def survival_from_follow_up(exits, censored, counts=None):
+def survival_from_follow_up(exits, censored, counts=None, *, horizon_ps=None):
     """Kaplan-Meier integral with optional multiplicities for completed durations."""
     exits, censored = np.asarray(exits, float), np.asarray(censored, float)
     counts = np.ones(len(exits), dtype=int) if counts is None else np.asarray(counts, int)
@@ -52,6 +52,24 @@ def survival_from_follow_up(exits, censored, counts=None):
         status="no_positive_follow_up",
     )
     horizon = float(max(exits.max(initial=0), censored.max(initial=0)))
+    administrative = 0
+    if horizon_ps is not None:
+        if not np.isfinite(horizon_ps) or horizon_ps <= 0:
+            raise ValueError("residence horizon must be positive finite ps")
+        result.update(requested_horizon_ps=horizon_ps, observed_follow_up_limit_ps=horizon)
+        if horizon_ps > horizon:
+            return result | dict(status="insufficient_follow_up")
+        horizon = horizon_ps
+        within = exits <= horizon
+        administrative = int(counts[~within].sum())
+        exits, counts = exits[within], counts[within]
+        beyond = int(np.count_nonzero(censored > horizon))
+        censored = np.minimum(censored, horizon)
+        failures -= administrative
+        result.update(
+            exits_observed=failures,
+            administratively_censored=administrative + beyond,
+        )
     if not horizon:
         return result
     result.update(
@@ -61,9 +79,13 @@ def survival_from_follow_up(exits, censored, counts=None):
         status="no_observed_exits",
     )
     if failures:
-        durations, index = np.unique(np.r_[exits, censored], return_inverse=True)
+        times = np.r_[exits, censored, horizon] if administrative else np.r_[exits, censored]
+        durations, index = np.unique(times, return_inverse=True)
         events = np.bincount(index[: len(exits)], weights=counts, minlength=len(durations))
-        population = events + np.bincount(index[len(exits) :], minlength=len(durations))
+        population = events + np.bincount(
+            index[len(exits) : len(exits) + len(censored)], minlength=len(durations)
+        )
+        population[-1] += administrative
         at_risk = np.cumsum(population[::-1])[::-1]
         survival = np.cumprod(1 - events / at_risk)
         result.update(

@@ -187,6 +187,7 @@ def analyze_frames(
     transport_fit_ps=None,
     sampling_diagnostics=False,
     joint_blocks=False,
+    joint_contact_nm=None,
     shell=None,
     thermo=None,
     sampling_tick_ps=None,
@@ -384,6 +385,27 @@ def analyze_frames(
         result["joint_blocks"] = exposure_blocks(
             t, z, edges, area, carbon, nitrogen, block_frames, elapsed=bool(tick)
         )
+    contact = None
+    if joint_contact_nm is not None:
+        if not joint_blocks or not tick:
+            raise ValueError("joint_contact_nm requires joint_blocks and the explicit time grid")
+        from chem_compute_md.contact_exposure import attach_contact_blocks, contact_moments
+        from chem_compute_md.double_layer import _bins as layer_bins
+
+        contact = contact_moments(
+            x[:, carbon],
+            x[:, nitrogen],
+            box,
+            layer_bins(z[:, mobile], edges),
+            area,
+            edges,
+            joint_contact_nm,
+            _vectors,
+        )
+        if charge_profile is None:
+            attach_contact_blocks(
+                result["joint_blocks"]["elapsed"], t, contact, joint_contact_nm, None
+            )
     if charge_profile is not None:
         from chem_compute_md.charge_profile import analyze_charge
 
@@ -395,6 +417,7 @@ def analyze_frames(
             block_frames,
             t if tick else None,
             joint=result.get("joint_blocks"),
+            contact=(contact, joint_contact_nm) if contact is not None else None,
         )
     if orientation:
         a, b = zip(*(indices(pair) for pair in orientation), strict=True)
@@ -506,8 +529,9 @@ def analyze_frames(
         )
     contacts = {}
     if hbonds:
-        from chem_compute_md.hbond_dynamics import bond_present, network_counts
+        from chem_compute_md.hbond_dynamics import bond_present, geometry, network_counts
 
+        definition = geometry(hbonds)
         if hlag is None:
             hx, hbox = x, box
         else:
@@ -545,6 +569,7 @@ def analyze_frames(
         result["hydrogen_network"] = dict(
             largest_component=counts[:, 1].tolist(),
             edges_per_frame=counts[:, 0].tolist(),
+            geometry=definition,
             definition="Undirected donor-acceptor atom graph over supplied triples; excludes isolated atoms",
         )
         if tick:
@@ -636,6 +661,8 @@ def analyze_frames(
 def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=None, **options):
     import mdtraj as md
 
+    from chem_compute_md.trajectory_stream import _identity, blocks
+
     if options.get("detail", "full") != "density" and options.pop("stream_joint_residence", False):
         raise ValueError("stream_joint_residence requires density detail")
     if options.get("detail", "full") != "density" and "charge_segment_page" in options:
@@ -648,16 +675,31 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         raise ValueError("elapsed window queries require density detail")
     if options.get("detail", "full") != "density" and options.pop("elapsed_rdf", False):
         raise ValueError("elapsed_rdf requires density detail")
-    if options.get("detail", "full") != "density" and "msd_block_max_lag_frames" in options:
-        raise ValueError("msd_block_max_lag_frames requires density detail")
     if options.get("detail", "full") != "density" and (
-        "residence_events" in options or "residence_event_page" in options
+        "msd_block_max_lag_frames" in options or "msd_directional" in options
     ):
-        raise ValueError("residence event paging requires density detail")
+        raise ValueError("block MSD requires density detail")
+    if options.get("detail", "full") != "density" and (
+        "residence_events" in options
+        or "residence_event_page" in options
+        or "residence_horizon_ps" in options
+    ):
+        raise ValueError("residence event paging and common horizon queries require density detail")
     isolate = options.pop("isolate_failures", False)
     workers = options.pop("replica_workers", 1)
     if workers < 1 or workers > 4 or (workers > 1 and options.get("detail") != "density"):
         raise ValueError("replica_workers must be 1-4; parallel reads require density detail")
+    analyzed_sources = ()
+    if "aimd" not in options:
+        analyzed_sources = (topology,)
+        if not replicas and options.get("detail") != "density":
+            analyzed_sources = (topology, *paths)
+    expected_sources = [_identity(path) for path in analyzed_sources]
+
+    def verify_sources():
+        if expected_sources != [_identity(path) for path in analyzed_sources]:
+            raise ValueError("topology or trajectory source changed during analysis")
+
     if replicas:
         groups = [dict(paths=paths, seed=seed, thermo=options.pop("thermo", None)), *replicas]
         if any(g.get("thermo") for g in groups) and not all(g.get("thermo") for g in groups):
@@ -691,6 +733,11 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                     **(
                         options
                         | g.get("time_grid", {})
+                        | (
+                            {"expected_last_step": g["expected_last_step"]}
+                            if "expected_last_step" in g
+                            else {}
+                        )
                         | ({"thermo": g["thermo"]} if g.get("thermo") else {})
                     ),
                 )
@@ -713,8 +760,12 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             partial_state = {
                 str(run["seed"]): run.pop("resume_state") for run in runs if "resume_state" in run
             }
+            carried = [run["seed"] for run in failures if states.get(str(run["seed"]))]
+            partial_state.update({str(failed): states[str(failed)] for failed in carried})
+            verify_sources()
             return dict(
                 **({"resume_state": partial_state} if partial_state else {}),
+                **({"carried_prior_state_seeds": carried} if carried else {}),
                 status="partial" if runs else "failed",
                 replicas=runs,
                 failed_replicas=failures,
@@ -856,6 +907,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             from chem_compute_md.hbond_dynamics import combine
 
             extra["hydrogen_dynamics"] = combine(runs)
+        verify_sources()
         return dict(
             **extra,
             replicas=runs,
@@ -872,7 +924,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
 
         if options.pop("detail", "full") != "full" or options.pop("resume_state", None):
             raise ValueError("native files require full analysis per replica")
-        return native_frames(
+        result = native_frames(
             paths,
             topology,
             options.pop("native"),
@@ -882,6 +934,8 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             options,
             analyze_frames,
         )
+        verify_sources()
+        return result
     if "aimd" in options:
         from chem_compute_md.trajectory_sources import aimd_frames
 
@@ -897,7 +951,6 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
     from chem_compute_md.joint_blocks import bind_block_sources, observe_block_sources
 
     top = md.load_topology(str(topology))
-    from chem_compute_md.trajectory_stream import blocks
 
     detail = options.pop("detail", "full")
     state = options.pop("resume_state", None)
@@ -909,9 +962,11 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             ]
         from chem_compute_md.trajectory_stream import density
 
-        return density(
+        result = density(
             paths, topology, top.n_atoms, discard_ps, stride, seed, state, options, _projection
         )
+        verify_sources()
+        return result
     if options.pop("growing", False):
         raise ValueError("growing requires density detail")
     if state:
@@ -975,4 +1030,5 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             atom_names=[top.atom(i).name for i in snapshot["atom_indices"]],
             seed=seed,
         )
+    verify_sources()
     return dict(duplicates_removed=removed, seed=seed, **result)

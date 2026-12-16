@@ -19,13 +19,31 @@ thermo 10
 run 100
 write_restart final.restart
 """
+DATA = """Argon fixture
+
+2 atoms
+1 atom types
+
+0 20 xlo xhi
+0 20 ylo yhi
+0 20 zlo zhi
+
+Masses
+
+1 39.95
+
+Atoms # atomic
+
+1 1 1 1 1
+2 1 6 6 6
+"""
 
 
 def test_project_route_reuses_prepared_contract(tmp_path):
     path = tmp_path / "input.in"
     path.write_text(DECK)
     data = tmp_path / "input.data"
-    data.write_text("test input")
+    data.write_text(DATA)
     args = {
         "parameters": {"lammps_protocol": {}},
         "project_root": str(tmp_path),
@@ -57,6 +75,11 @@ def test_project_route_reuses_prepared_contract(tmp_path):
     engine = MdProjectEngine(Runtime())
     checked = engine.call("prepare", args)
     assert checked["can_submit"]
+    assert checked["lammps_observations"]["input_data"]["atoms"] == 2
+    assert checked["lammps_observations"]["input_data"]["net_charge_e"] is None
+    data.write_text(DATA.replace("2 1 6 6 6", "1 1 6 6 6"))
+    assert "duplicate atom IDs" in engine.call("prepare", args)["blockers"][0]
+    data.write_text(DATA)
     assert checked["lammps_observations"]["last_step"] == 100
     assert checked["lammps_observations"]["native"] == dict(
         engine="lammps_real", dt=1.0, step_interval=10, first_step=0
@@ -107,6 +130,7 @@ def test_lammps_source_stdio(tmp_path):
     from pathlib import Path
 
     from mcp.client.stdio import stdio_client
+    from packages.chem_compute_core.tests._mcp_test_helpers import skill_example
 
     from mcp import ClientSession, StdioServerParameters
 
@@ -124,6 +148,7 @@ def test_lammps_source_stdio(tmp_path):
         )
         async with stdio_client(server) as streams, ClientSession(*streams) as session:
             await session.initialize()
+            await session.call_tool("chem_compute_list_servers", {})
             schema = await session.call_tool(
                 "chem_compute_list_tools",
                 dict(server="md-engine", detail="full", tool="md_engine_lammps_protocol_preview"),
@@ -138,6 +163,42 @@ def test_lammps_source_stdio(tmp_path):
                 ),
             )
             assert result.structuredContent["result"]["protocol"]["last_step"] == 100
+            preview = skill_example(
+                "chem-md-real-compute-runbook",
+                "md_engine_lammps_protocol_preview",
+                case="charged_data",
+            )
+
+            async def checked(arguments):
+                reply = await session.call_tool(
+                    "chem_compute_call_tool",
+                    dict(
+                        server="md-engine",
+                        tool="md_engine_lammps_protocol_preview",
+                        arguments=arguments,
+                    ),
+                )
+                return reply.structuredContent["result"]
+
+            bad = await checked(
+                preview
+                | dict(deck=preview["deck"].replace("atom_style charge", "atom_style atomic"))
+            )
+            assert bad["status"] == "BLOCK" and "requires per-atom charges" in bad["diagnostic"]
+            no_mesh = await checked(
+                preview | dict(deck=preview["deck"].replace("kspace_style pppm 1e-4", ""))
+            )
+            assert no_mesh["status"] == "BLOCK" and "requires kspace_style" in no_mesh["diagnostic"]
+            truncated = await checked(
+                preview | dict(data_text=preview["data_text"].replace("2 atoms", "30 atoms"))
+            )
+            assert truncated["status"] == "BLOCK" and "truncated" in truncated["diagnostic"]
+            report = (await checked(preview))["protocol"]
+            assert report["input_data"]["status"] == "parsed"
+            assert report["input_data"]["net_charge_e"] == 0
+            assert report["input_data"]["declared_atom_types"] == 2
+            assert report["input_data"]["cell_nm"][2] == [0, 0, 2]
+            assert report["native"]["engine"] == "lammps_real"
             schema = await session.call_tool(
                 "chem_compute_list_tools",
                 dict(server="md-engine", detail="full", tool="md_engine_lammps_run"),

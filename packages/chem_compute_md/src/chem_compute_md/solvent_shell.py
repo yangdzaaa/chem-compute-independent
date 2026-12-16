@@ -48,12 +48,36 @@ def equilibrium(spec, time):
             "thermodynamic time grid must match all retained raw frames (minimum four)"
         )
     from chem_compute_md.sampling_diagnostics import MIN_ROWS
+    from chem_compute_md.time_statistics import elapsed_blocks
 
+    weighting = spec.get("weighting", "saved_frames")
+    count = spec.get("elapsed_blocks")
+    if weighting not in ("saved_frames", "elapsed_time") or (
+        count is not None
+        and (
+            weighting != "elapsed_time"
+            or type(count) is not int
+            or not 2 <= count <= min(32, len(time) - 1)
+        )
+    ):
+        raise ValueError(
+            "thermodynamic elapsed_blocks requires elapsed_time and 2-32 observed blocks"
+        )
     result = {
         "within_limits": True,
         "sufficient_samples": len(time) >= MIN_ROWS,
         "sampling_scope": "Minimum raw count only, no stationarity or independence test",
+        "weighting": weighting,
     }
+    if count is not None:
+        boundaries = np.linspace(time[0], time[-1], count + 1)
+        first = np.searchsorted(time, boundaries[:-1], side="right") - 1
+        last = np.searchsorted(time, boundaries[1:], side="left")
+        result["elapsed_blocks"] = dict(
+            duration_ps=float(boundaries[1] - boundaries[0]),
+            observations_per_block=(last - first).tolist(),
+            uncertainty="SEM conditional on block independence; a held observation may cross block boundaries",
+        )
     half = len(time) // 2
     for key, limits in (
         ("temperature_k", "temperature_limits"),
@@ -76,11 +100,16 @@ def equilibrium(spec, time):
             or (key == "temperature_k" and np.any(v <= 0))
         ):
             raise ValueError("invalid thermodynamic trace or limits")
-        drift = float(v[-half:].mean() - v[:half].mean())
-        ok = bool(lo <= v.mean() <= hi and abs(drift) <= tol)
-        result[key] = dict(
-            mean=float(v.mean()), half_drift=drift, within_limits=ok, limits=[lo, hi, tol]
-        )
+        if weighting == "elapsed_time":
+            halves = elapsed_blocks(time, v[:, None], 2).ravel()
+            mean, drift = float(halves.mean()), float(halves[1] - halves[0])
+        else:
+            mean, drift = float(v.mean()), float(v[-half:].mean() - v[:half].mean())
+        ok = bool(lo <= mean <= hi and abs(drift) <= tol)
+        result[key] = dict(mean=mean, half_drift=drift, within_limits=ok, limits=[lo, hi, tol])
+        if count is not None:
+            blocks = elapsed_blocks(time, v[:, None], count).ravel()
+            result[key]["block_sem"] = float(blocks.std(ddof=1) / np.sqrt(count))
         result["within_limits"] &= ok
     return result
 

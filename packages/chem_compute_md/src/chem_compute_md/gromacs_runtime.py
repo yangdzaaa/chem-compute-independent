@@ -179,7 +179,7 @@ def tools() -> list[ToolSpec]:
                         "openmm_check":{"type":"boolean","description":"Read local GRO/TOP paths and construct a neutral OpenMM system without running dynamics."},
                         "packmol":{"type":"object","description":"Neutral mixture. Supply box_nm [x,y,z], seed, tolerance_angstrom and components with name, charge_e and count or target_mol_L (ties up). Optional z_nm slab [lo,hi] sets target volume. fixed=true preserves one electrode PDB. Uses name.pdb in topology order."},
                         "cutoff_nm":{"type":"number","exclusiveMinimum":0,"description":"Check against half the shortest GRO cell height via OpenMM."},
-                        "gromacs_pipeline": {"type":"object","description":"Render Bash for local .gro and .top basenames in an isolated directory. Supply mdp texts keyed em/nvt/npt/production, distinct integer seeds (NVT gen-vel=yes without gen-seed), optional resume=nvt/npt/production or mapping from seed strings to individual stages (omitted seeds start fresh) using original TPR/CPT and generated sha256 file. Optional equilibration maps nvt/npt to Temperature (K), Pressure (bar) or Density (kg/m3) with [min_mean, max_mean, max_abs_half_drift, even_tail_count]."}
+                        "gromacs_pipeline": {"type":"object","description":"Render Bash for local .gro and .top basenames. Supply mdp texts keyed em/nvt/npt/production and distinct integer seeds. Optional resume uses original TPR/CPT and recorded hashes. require_contiguous_time validates stage init-step and tinit. Optional equilibration maps nvt/npt to Temperature (K), Pressure (bar) or Density (kg/m3) with [min_mean, max_mean, max_abs_half_drift, even_tail_count]."}
                     }},
                     "resources": {"type": "object"},
                     "task_id": {"type": "string"},
@@ -223,6 +223,7 @@ def tools() -> list[ToolSpec]:
                                       "items": {"type": "integer", "minimum": 1, "maximum": 2147483647}},
                             "resume": {"type": ["string", "object"]},
                             "equilibration": {"type": "object"},
+                            "require_contiguous_time": {"type": "boolean", "description": "Check absolute dynamics step and time across NVT, NPT and production."},
                             "plumed": object_schema(
                                 {"input_file": {"type": "string"}, "outputs": {"type": "array",
                                  "items": {"enum": ["COLVAR", "HILLS"]}, "minItems": 1, "maxItems": 2}},
@@ -276,6 +277,7 @@ def tools() -> list[ToolSpec]:
                     "deck": {"type": "string", "minLength": 1, "maxLength": 262144},
                     "input_names": {"type": "array", "minItems": 1, "items": {"type": "string"}},
                     "first_step": {"type": "integer", "minimum": 0},
+                    "data_text": {"type": "string", "maxLength": 2097152, "description": "Optional content of the staged read_data structure for topology inspection."},
                 },
                 required=["deck", "input_names"],
             ),
@@ -379,15 +381,17 @@ print(json.dumps({"openmm": getattr(openmm, "__version__", "unknown")}))
 
 
 def md_engine_lammps_protocol_preview(arguments: JsonDict) -> JsonDict:
-    from chem_compute_md.lammps_project import inspect_deck
+    from chem_compute_md.lammps_project import inspect_deck, inspect_lammps_data
 
     try:
         observations = inspect_deck(arguments["deck"], arguments["input_names"], arguments.get("first_step", 0))
-    except ValueError as exc:
+        if "data_text" in arguments:
+            observations["input_data"] = inspect_lammps_data(arguments["data_text"].encode(), observations)
+    except (ImportError, ValueError) as exc:
         return md_engine_boundary_payload({"status": "BLOCK", "blockers": ["invalid_lammps_deck"], "diagnostic": str(exc)})
     return md_engine_boundary_payload(
         {"status": "planned", "protocol": observations,
-         "qualification_boundary": "Deck and staged file roles only. Native validation requires the authorized project route."},
+         "qualification_boundary": "Deck and staged file roles, optionally with text topology parsing. Native validation requires the authorized project route."},
         evidence_ceiling="developer_tool_md_lammps_protocol_preview",
     )
 

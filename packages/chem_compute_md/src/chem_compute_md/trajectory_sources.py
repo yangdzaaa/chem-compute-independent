@@ -390,7 +390,7 @@ def native_frames(paths, topology, spec, discard, stride, seed, options, analyze
                 cells.append(frame.triclinic_dimensions * 0.1)
         locations = [(path, i) for i in range(len(x))]
     elif engine in ("lammps_real", "lammps_metal"):
-        x, cells, identity, locations, removed = _join_lammps(paths, top, spec)
+        x, cells, identity, locations, removed, type_evidence = _join_lammps(paths, top, spec)
     else:
         raise ValueError("unknown engine")
     target = options.pop("expected_last_step", None)
@@ -419,6 +419,7 @@ def native_frames(paths, topology, spec, discard, stride, seed, options, analyze
         )
     if engine.startswith("lammps"):
         result["lammps_ids"] = identity
+        result["lammps_type_evidence"] = type_evidence
         if crop:
             crop["lammps_ids"] = [identity[j] for j in crop["atom_indices"]]
     if sources is not None:
@@ -427,7 +428,7 @@ def native_frames(paths, topology, spec, discard, stride, seed, options, analyze
 
 
 def _join_lammps(paths, top, spec):
-    from ase.io import iread
+    from ase.io.lammpsrun import iread_lammps_dump_text
 
     first, stride = spec["first_step"], spec["step_interval"]
     types = spec.get("type_symbols")
@@ -444,91 +445,133 @@ def _join_lammps(paths, top, spec):
         raise ValueError("topology_symbols must match atom count")
     x, cells, locations = [], [], []
     identity = None
+    type_identity = None
+    typed_frames = 0
+    all_frames = 0
     removed = 0
     for path in paths:
-        frame_count, identity = _lammps_identities(path, top.n_atoms, types, identity)
+        source = Path(path)
+        before = _segment_identity(source)
         previous_index = None
         initial_count = len(x)
-        read = 0
-        for local, frame in enumerate(
-            iread(
-                path,
-                index=":",
-                format="lammps-dump-text",
+        with source.open() as metadata, source.open() as stream:
+            audited = _lammps_identities(metadata, top.n_atoms, types)
+            decoded = iread_lammps_dump_text(
+                stream,
                 order=True,
                 units=spec["engine"].split("_")[1],
                 specorder=types,
             )
-        ):
-            read += 1
-            index, remainder = divmod(frame.info["timestep"] - first, stride)
-            if (
-                not frame.pbc.all()
-                or remainder
-                or index < 0
-                or index > len(x)
-                or (previous_index is not None and index != previous_index + 1)
+            for local, ((steps, ids, atom_types), frame) in enumerate(
+                zip(audited, decoded, strict=True)
             ):
-                raise ValueError("inconsistent LAMMPS steps or missing periodic boundary")
-            previous_index = index
-            for atom, actual, symbol in zip(
-                top.atoms, frame.get_chemical_symbols(), expected, strict=True
-            ):
-                if actual != symbol:
-                    raise ValueError(
-                        f"element order does not match topology at ID {identity[atom.index]}: "
-                        f"{actual} vs {atom.name} ({symbol})"
-                    )
-            positions = frame.positions * 0.1
-            cell = frame.cell.array * 0.1
-            if index < len(x):
-                if not np.array_equal(x[index], positions) or not np.array_equal(
-                    cells[index], cell
+                all_frames += 1
+                if identity is not None and identity != ids:
+                    raise ValueError("unstable LAMMPS atom IDs")
+                identity = ids
+                if atom_types is not None:
+                    typed_frames += 1
+                    if type_identity is not None and atom_types != type_identity:
+                        raise ValueError(f"LAMMPS atom types changed at step {steps}")
+                    type_identity = atom_types
+                index, remainder = divmod(steps - first, stride)
+                if (
+                    frame.info["timestep"] != steps
+                    or not frame.pbc.all()
+                    or remainder
+                    or not 0 <= index <= len(x)
+                    or (previous_index is not None and index != previous_index + 1)
                 ):
-                    raise ValueError("conflicting LAMMPS restart overlap")
-                removed += 1
-            else:
-                if (len(x) + 1) * top.n_atoms > 5_000_000:
-                    raise ValueError("dump exceeds 5 million atom positions")
-                x.append(positions)
-                cells.append(cell)
-                locations.append((path, local))
-        if read != frame_count:
-            raise ValueError("LAMMPS reader and frame headers disagree")
+                    raise ValueError("inconsistent LAMMPS steps or missing periodic boundary")
+                previous_index = index
+                symbols = frame.get_chemical_symbols()
+                if symbols != expected:
+                    for atom, actual, symbol in zip(top.atoms, symbols, expected, strict=True):
+                        if actual != symbol:
+                            raise ValueError(
+                                f"element order does not match topology at ID {identity[atom.index]}: "
+                                f"{actual} vs {atom.name} ({symbol})"
+                            )
+                positions = frame.positions * 0.1
+                cell = frame.cell.array * 0.1
+                if index < len(x):
+                    if not np.array_equal(x[index], positions) or not np.array_equal(
+                        cells[index], cell
+                    ):
+                        raise ValueError("conflicting LAMMPS restart overlap")
+                    removed += 1
+                else:
+                    if (len(x) + 1) * top.n_atoms > 5_000_000:
+                        raise ValueError("dump exceeds 5 million atom positions")
+                    x.append(positions)
+                    cells.append(cell)
+                    locations.append((path, local))
+        if before != _segment_identity(source):
+            raise ValueError(f"LAMMPS dump changed during analysis: {source.name}")
         if len(x) == initial_count:
             raise ValueError("empty or wholly repeated LAMMPS segment")
-    return x, cells, identity, locations, removed
+    evidence = dict(
+        status="validated_constant"
+        if typed_frames == all_frames
+        else "partial"
+        if typed_frames
+        else "unavailable",
+        typed_frames=typed_frames,
+        checked_frames=all_frames,
+    )
+    if type_identity is not None:
+        evidence["id_type_sha256"] = hashlib.sha256(
+            json.dumps([identity, type_identity], separators=(",", ":")).encode()
+        ).hexdigest()
+    return x, cells, identity, locations, removed, evidence
 
 
-def _lammps_identities(path, n_atoms, types, identity):
-    with open(path) as stream:
-        frames = 0
-        timesteps = 0
-        for line in stream:
-            if line.startswith("ITEM: TIMESTEP"):
-                timesteps += 1
-            if not line.startswith("ITEM: ATOMS"):
-                continue
+def _lammps_identities(stream, n_atoms, types):
+    timestep = None
+    number = None
+    frames = 0
+    for line in stream:
+        if line.startswith("ITEM: TIMESTEP"):
+            if timestep is not None:
+                raise ValueError("truncated LAMMPS frame header")
+            timestep = int(stream.readline())
+            number = None
+        elif line.startswith("ITEM: NUMBER OF ATOMS"):
+            number = int(stream.readline())
+            if number != n_atoms:
+                raise ValueError("LAMMPS dump declared atom count differs from topology")
+        elif line.startswith("ITEM: ATOMS"):
+            if timestep is None or number is None:
+                raise ValueError("incomplete LAMMPS frame header")
             frames += 1
             if frames * n_atoms > 5_000_000:
                 raise ValueError("dump exceeds 5 million atom positions")
             cols = line.split()[2:]
-            if "id" not in cols or ("element" not in cols and not ("type" in cols and types)):
+            if (
+                len(set(cols)) != len(cols)
+                or "id" not in cols
+                or ("element" not in cols and not ("type" in cols and types))
+            ):
                 raise ValueError("LAMMPS requires atom IDs and element or type_symbols")
-            ids = []
+            id_col = cols.index("id")
+            type_col = cols.index("type") if "type" in cols else None
+            mapping = {}
             for _ in range(n_atoms):
                 row = stream.readline().split()
                 if len(row) != len(cols):
                     raise ValueError("incomplete LAMMPS frame")
-                ids.append(int(row[cols.index("id")]))
-                if types and "type" in cols and not 1 <= int(row[cols.index("type")]) <= len(types):
+                key = int(row[id_col])
+                if key <= 0 or key in mapping:
+                    raise ValueError("unstable LAMMPS atom IDs")
+                atom_type = int(row[type_col]) if type_col is not None else None
+                if atom_type is not None and (atom_type <= 0 or (types and atom_type > len(types))):
                     raise ValueError("LAMMPS type missing from type_symbols")
-            if len(set(ids)) != n_atoms or (identity is not None and sorted(ids) != identity):
-                raise ValueError("unstable LAMMPS atom IDs")
-            identity = sorted(ids)
-    if frames != timesteps:
+                mapping[key] = atom_type
+            ids = sorted(mapping)
+            yield timestep, ids, [mapping[key] for key in ids] if type_col is not None else None
+            timestep = None
+    if timestep is not None:
         raise ValueError("truncated LAMMPS frame header")
-    return frames, identity
 
 
 def aimd_frames(path, spec, discard, stride, seed, options, analyze):

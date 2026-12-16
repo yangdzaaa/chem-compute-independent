@@ -38,6 +38,16 @@ Use default `assist` mode for project work. Neither `assist` nor `reproducible` 
 - Call `md_engine_gromacs_run(operation="submit", execute=true)` for an authorized TPR or structured `pipeline`. A pipeline requires staged GRO/TOP basenames, four MDP texts, independent seeds and `expected_input_identity` SHA-256 values for all staged inputs. The scheduler script verifies inputs, runs `grompp` on the compute node and reports each seed's exit code. Use a new `deffnm` for a deliberate continuation after reconciling the previous launch. A seed mapped to `complete` must pass the saved stage and trajectory hash checks. Use `operation="collect"` with the pipeline and launch name to collect the per-seed results and artifact hashes.
 - Local `md_engine_openmm_run` accepts GRO/TOP and an explicit protocol. Call with `execute=true` and an isolated output directory under `CHEM_COMPUTE_EVIDENCE_ROOT` to run the Reference platform. Reuse the same protocol and output directory for continuation. Each committed production segment contains a TRR, thermo table and binary checkpoint with verified hashes. The implemented nonbonded method is CutoffPeriodic, and the barostat remains active during production.
 - `md_engine_lammps_protocol_preview` checks the limited linear deck format used by the project adapter. For project preparation use `parameters.lammps_protocol`, an `input_file` deck and explicit `input_paths` for data or restart inputs. A restart declares its first step. Use the resulting native time-grid contract with the collected thermo log and trajectory. The remote module probes check executable availability.
+
+`md_engine_lammps_protocol_preview` 可传同一份 `read_data` 文件的 `data_text`，核对声明的 `atom_style`、可解析原子数、晶胞、净电荷和输入 SHA-256。含长程库仑的输入须有带电原子样式及 `kspace_style`，在 `read_data` 读取系数段前应声明相应力场样式。专用项目准备使用已登记输入文件执行同一检查。原生重启的拓扑仍需从引擎日志和回收产物核实。[LAMMPS read_data](https://docs.lammps.org/read_data.html)
+
+```json mcp=md_engine_lammps_protocol_preview case=charged_data
+{
+  "input_names": ["input.data"],
+  "deck": "units real\natom_style charge\nboundary p p p\nread_data input.data\npair_style lj/cut/coul/long 8\npair_coeff * * 0.1 3.4\nkspace_style pppm 1e-4\nfix integrate all nve\ntimestep 1\ndump frames all custom 10 trace.lammpstrj id type x y z\nrun 100\nwrite_restart final.restart",
+  "data_text": "Two-ion fixture\n\n2 atoms\n2 atom types\n\n0 20 xlo xhi\n0 20 ylo yhi\n0 20 zlo zhi\n\nMasses\n\n1 22.99\n2 35.45\n\nAtoms # charge\n\n1 1 1 1 1 1\n2 2 -1 6 6 6\n"
+}
+```
 - Read-only status and local analysis do not need a write ticket. A project-facade collection with `execute=false` is a preview; explicit `execute=true` collection is a side effect and must use the applicable existing project authorization scope.
 - Other ordinary remote writes or calculations reuse an existing project authorization scope; the router derives operation tickets where required. Do not ask the user to recreate the same permission for each step.
 - Validate actual system/force-field compatibility, ensemble, integrator, timestep, thermostat/barostat, seed, run length, resource/storage limits, path boundaries, and stop conditions. Keep overwrite, cleanup, and cancellation controls.
@@ -50,12 +60,31 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
 先用 `chem_compute_list_tools` 查看 `md-engine` 和 `md-analysis` 的完整输入。确认安装版是否有下列字段。开发分支验收通过本工作树的 stdio MCP 入口。
 
 1. 用 `md_system_preflight` 的 `parameters.packmol` 指定盒长 nm、容差 Å、种子、各组分电荷和分子数或目标 mol/L。核对实际取整、电中性、拓扑顺序。可用 `openmm_check` 检查本机 GRO/TOP。用 `gromacs_pipeline` 传 EM、NVT、NPT、生产 MDP 和独立种子。检查平衡区间、实际末步、检查点和日志，再将 `interface_inputs` 中的相对路径对照回收目录解析。
-2. `md_analysis_interface` 接收 `paths`、`topology`、`surface`、`carbon`、`nitrogen`、`edges_nm`、`discard_ps`、`stride`、`block_frames`。索引从零开始，法向为 a×b。原子浓度按瞬时分箱体积计算。XTC/TRR 使用保存的 ps 和晶格。OpenMM DCD 传 `native.engine=openmm`，LAMMPS 周期文本 dump 须包含 id、element 且按 ID 排序后匹配拓扑。传 `first_step`、`step_interval` 和单步 `dt`，OpenMM 与 lammps_metal 用 ps，lammps_real 用 fs，时间原点按第 0 步为 0。AIMD 的 `frame_interval_fs` 是相邻保存帧的时间。
+2. `md_analysis_interface` 接收 `paths`、`topology`、`surface`、`carbon`、`nitrogen`、`edges_nm`、`discard_ps`、`stride`、`block_frames`。索引从零开始，法向为 a×b。原子浓度按瞬时分箱体积计算。XTC/TRR 使用保存的 ps 和晶格。OpenMM DCD 传 `native.engine=openmm`。LAMMPS 周期文本 dump 须包含 id 和 element，或提供 type 列及 `native.type_symbols`。按 ID 排序后必须与拓扑元素顺序匹配。传 `first_step`、`step_interval` 和单步 `dt`，OpenMM 与 lammps_metal 用 ps，lammps_real 用 fs，时间原点按第 0 步为 0。AIMD 的 `frame_interval_fs` 是相邻保存帧的时间。
 3. 同一副本按时间排序文件，检查 `step_interval` 和 `expected_last_step`。不同副本以 `seed` 和 `replicas` 分开。长轨迹用 `detail=density`，可加 RDF 和取向。末段增长时加 `growing=true`，保留历次路径顺序及完整 `resume_state`。核对 pending_bytes、pending_frames、重复帧和新增帧。缓存丢失时省略状态，从原始文件重建。前缀变化须重新确认来源。浓度仅计完整块，RDF 和取向含未满块。
 4. 桥接用 full 输出，保留原始 result、topology、分副本 replica_paths、温度、元素与粒子 ID、采样和独立性依据。抽取 `extract` 指定的抽样后帧，核对 source_frame、step、cell_nm、whole_xyz_nm、原子序号及误差。检查 `sampling_diagnostics`、漂移和重复间标准误。分区扩散仅为连续留在区间内的条件估计。续算边界和删失规则见返回值。
 5. `md_analysis_bias` 的 `trajectory_windows` 按中心递增，每项含 path、center（nm）、k（kJ/mol/nm²）。同时传共同 topology、distance_pair、time_range_ps、edges 和 temperature_k。设置 min_overlap，检查邻窗重叠、有效样本和时间范围。PLUMED 输入用具名 COLVAR 字段及 rbias、时间单位和能量单位。请求 blocks、reference_bin 时，区间依据各等长独立块对同一参考箱的自由能差。PMF 以所给网格内的归一化概率密度为基础，最小值移至零，未加径向雅可比修正。保留来源哈希、单位和缺采样箱。
 
 模式示例使用本地隔离夹具。用实际轨迹和拓扑替换路径，按照文件中的步号与时间核对两段的重复边界。
+
+LAMMPS 轨迹含 type 列时，查 `lammps_type_evidence` 的检查帧数和 ID–type SHA-256。多个力场类型可以对应同一元素，type 变更仍视为不同的轨迹身份，应核对原输入后重新分析适用区间。若只保存 element，原子类型证据留缺。下例用三个粒子及 1 fs 的积分步长核验时间与原子映射。
+
+```json mcp=md_analysis_interface case=lammps_atom_types
+{
+  "paths": ["types.lammpstrj"],
+  "topology": "top.gro",
+  "surface": [0],
+  "carbon": [1],
+  "nitrogen": [2],
+  "edges_nm": [0, 0.5],
+  "discard_ps": 0,
+  "stride": 1,
+  "block_frames": 2,
+  "expected_last_step": 30,
+  "native": {"engine": "lammps_real", "first_step": 0, "step_interval": 10,
+             "dt": 1, "type_symbols": ["Au", "C", "N", "C"]}
+}
+```
 
 ```json mcp=md_analysis_interface case=joined
 {
@@ -121,19 +150,27 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
 
 核对 `new_frames`、`duplicates_removed` 和 `joint_elapsed` 的浓度乘积、协方差与联合时间比例。已关闭的段插入、变更或移除时，先核对修订后的有序路径，再用 `rebuild_changed=true` 恢复未变化前缀最近的检查点，重算其后的段。增长段即使保留同名及 inode，已消费前缀发生变化也会拒绝普通续读。核实修订后用同一开关从前一段恢复，检查 `growing_prefix_changed`。保留各副本的 `resume_state`。查看 `recovery.segment_reads` 中的解码帧和前缀校验字节，以及 `invalidated_previous_time_ps` 和 `replayed_time_ps`。索引扫描另有成本。检查点达到 2 MiB 预算后，缺失的检查点会退回更早的前缀。
 
-密度分析可用 `replica_workers=2` 并行读取两个独立副本，默认 1，最多 4，回包按请求种子顺序。配合 `isolate_failures=true` 保留其他副本的结果。声明 `expected_last_step` 严格拒绝不完整的副本。用 `extract` 从已校验的分段索引按页回读原始周期坐标。`indexed_snapshots` 保留原文件、源帧号、步号、时间和晶胞，帧号按去重、丢弃和 stride 后的序列解释。增长尾沿已验证的字节位置跳转，再解码目标附近的完整帧。达到位置缓存上限后会从最近保留的位置顺读，见 `indexed_anchor_seeks` 和 `indexed_frames_decoded`。桥接和连续解包坐标使用完整分析。氢键网络的真实时长均值见 `hydrogen_network.elapsed`。
+密度分析可用 `replica_workers=2` 并行读取两个独立副本，默认 1，最多 4，回包按请求种子顺序。配合 `isolate_failures=true` 保留其他副本的结果。声明 `expected_last_step` 严格拒绝不完整的副本。用 `extract` 从已校验的分段索引按页回读原始周期坐标。`indexed_snapshots` 保留原文件、源帧号、步号、时间和晶胞，帧号按去重、丢弃和 stride 后的序列解释。增长段在位置索引达到预算后加大间距，继续覆盖后续追加的记录。通过 `recovery.open_frame_index` 查看保留数、名义间距及末段顺读长度。实际抽帧读取量见 `indexed_anchor_seeks` 和 `indexed_frames_decoded`。桥接和连续解包坐标使用完整分析。氢键网络的真实时长均值见 `hydrogen_network.elapsed`。
+
+各副本的生产终点不同时，其他副本在 `replicas[].expected_last_step` 声明各自末步。失败副本可能在 `carried_prior_state_seeds` 中出现，其 `resume_state` 条目仅供修复输入后重试，仍须通过来源核验。仅以 `replicas` 中本次成功处理的记录解释结果。
 
 增长轨迹的短重启重叠可与可信前段最后八帧的坐标和晶胞摘要核对，声明步长时也核对源步号。从核对完的新段字节位置继续解码，`overlap_fingerprint_frames` 给出摘要核对的重复帧数。重叠超出该范围时回读旧轨迹并记录 `overlap_reread_frames`。时间、坐标、晶胞或已声明步号冲突时，核对来源后重新提交正确的有序路径。文件变更仍按路径身份和增长前缀校验。
+
+增长段按 XDR 记录声明的长度判定是否写完，完整记录解码失败或结构损坏时报告文件内字节位置。复原数据后用原状态重试；只有确定尚未写满的末帧才留在 `pending_bytes`。重叠已经逐帧对照时，`overlap_headers_skipped` 记录用于定位后续数据的头部数。XTC/TRR 本身没有逐帧校验和，已验前缀后续仍使用 SHA-256。末段还没有首个完整帧时保留上次回执，待完整后再加入路径。
+
+若读取期间拓扑或轨迹身份变化，先稳定文件再重试。共用拓扑变化会使整个副本请求缺证，需重新核对原子映射，并用确认后的拓扑重建状态。
 
 电荷分页用 `charge_segment_page` 指定零基 `offset` 和 1–32 的 `limit`。同一组路径及状态可以直接用返回的 `next_offset` 取下页。每段按去重后选帧等权，累计面电荷仍从第一个空间箱边界积分。缺少相邻检查点时该段标为 `checkpoint_unavailable`。全轨真实时长加权量继续由 `charge_profile.elapsed` 给出。
 
 要比较不同时窗，在同一密度请求和旧状态上加 `elapsed_window_ps=[3,5]`。两端须位于该副本实际观测区间，时间单位为 ps。返回 `elapsed_window` 中的 C/N 均值、已启用的联合矩和电荷。区间内按前一完整观测积分，区间端点跨越的采样间隔按实际重叠时长裁切。已有检查点间的积分直接相减，交界重读量见 `decoded_frames` 和 `replayed_segments`。需要重算的重叠边界仍按原轨迹验证。桥接使用完整分析的原始逐块输出。
 
-多区间用 `elapsed_windows_ps=[[3.3,4.9],[3,5]]`，一次最多 16 个。工具按端点合并同一检查点后的读取，`elapsed_windows.windows` 按请求顺序返回。多个副本比较同一时窗时，先从 `common_observed_time_range_ps` 取交集，随后显式提交选定区间。没有正长度交集时该字段留空。超出任一副本观测范围的区间会报错。
+多区间用 `elapsed_windows_ps=[[3.3,4.9],[3,5]]`，一次最多 16 个。短窗可按段分别定位，包括延伸到下一段开头的边界窗口。同段相隔较远的短窗分别定位，接近或重叠的窗口共享读取。较宽窗口继续利用检查点，`elapsed_windows.windows` 按请求顺序返回。多个副本比较同一时窗时，先从 `common_observed_time_range_ps` 取交集，随后显式提交选定区间。没有正长度交集时该字段留空。超出任一副本观测范围的区间会报错。
 
 已封闭段的时窗回读按原生连续批读取，`native_batch_reads` 是批次数。若所有端点同处一个足够长的段且离段首较远，封闭段直接对时间记录做二分定位，开放段在已核对字节水位内利用稀疏位置二分定位，再从相邻观测开始积分。`time_search_reads` 和后续读取的帧都计入 `decoded_frames`。文件格式索引的字节扫描有额外成本，跨段查询继续利用边界检查点。`extract` 可重复指定相同帧号，同一页内只读取一次，回包仍保留请求的顺序和重复项。
 
 已经保留状态并只需要回查结果时，`chem_compute_call_tool` 可用 `fields=["elapsed_windows.windows","elapsed_windows.decoded_frames"]` 缩小回包。检查 `selection.missing`，续读仍应使用上次完整保存的 `resume_state`。
+
+跨会话传递密度续读状态时，可为 `joint_density` 加 `resume_encoding="gzip_base64"`，保留完整 `resume_state` 对象，包括 SHA-256 和压缩内容。新进程直接回传该对象，已验证的观察量和源身份按原规则复用。解包上限为 32 MiB，损坏时恢复上次回执或省略状态从有序原轨迹重建。需要继续传输压缩结果时，每次明确指定该选项。
 
 需要同一时间窗内的 C/N 径向配位时，首轮加 `elapsed_rdf=true` 和 `rdf_edges_nm=[0,0.15,0.35]`。按帧间实际时长积分配对数和瞬时逆体积。配位用选定 C 的暴露时间归一，RDF 用整个周期盒的理想配对数归一。区间回包的 `atom_indices` 标记对应物种。此量采用三维最短镜像，分层薄片分析仍使用 `layer_rdf_edges_nm`。[MDAnalysis InterRDF](https://docs.mdanalysis.org/stable/documentation_pages/analysis/rdf.html)
 
@@ -143,9 +180,54 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
 
 密度模式的 `hbonds.dynamics_max_lag_frames` 按声明的时间刻度累计连续存活及间歇相关，结果见各三元组的 `lag_correlations`。每对端点仅在后端点首次读到时计入，跨检查点保留有限时间尾巴。缺失采样刻度不插值，滞后无占据原点时留空。连续性仅针对中间已保存的观测。声明主副本的时间格后，其他副本可在 `replicas[].time_grid` 单独声明 `sampling_tick_ps` 和 `max_interval_ps`。不同副本分别保留物理滞后轴。
 
+按研究定义从 `max_da_nm` 或 `max_ha_nm` 至少选一个，两个同传时取交集。可加 `max_dh_nm` 核对指定供氢对。距离限值和以 H 为顶点的最小夹角均包含边界。比较寿命时保留 `hydrogen_network.geometry` 和解析用的供体、氢、受体三元组。改变截断条件后从原轨迹重建对应状态。D–A 定义用显式三元组与 MDAnalysis 的几何量对照。[MDAnalysis HydrogenBondAnalysis](https://docs.mdanalysis.org/stable/documentation_pages/analysis/hydrogenbonds.html)
+
+```json mcp=md_analysis_interface case=hydrogen_acceptor
+{
+  "paths": ["bond0.xtc", "bond1.trr"],
+  "topology": "top.gro",
+  "surface": [0],
+  "carbon": [1],
+  "nitrogen": [2],
+  "edges_nm": [-0.5, 0.5],
+  "discard_ps": 0,
+  "stride": 1,
+  "block_frames": 2,
+  "detail": "density",
+  "sampling_tick_ps": 1,
+  "max_interval_ps": 2,
+  "hbonds": {
+    "triples": [[0, 1, 2]],
+    "max_ha_nm": 0.15,
+    "max_dh_nm": 0.12,
+    "min_angle_deg": 150,
+    "dynamics_max_lag_frames": 4
+  }
+}
+```
+
 等间隔密度轨迹可用 `msd_block_max_lag_frames=1` 生成 `block_msd`。省略不均匀时间网格参数，声明 `block_frames` 大于所需滞后。每块内的时间原点单独统计，跨段保留尚未凑满的块。实验室 MSD 含变盒仿射运动，去仿射 MSD 累积到达晶胞中的最短镜像位移。查看 `image_sampling` 的近半盒跳跃和 `adjacent_block_dependence` 的相邻块相关。后者少于八对或序列恒定时留空，误差仍依赖块独立假设。扩散状态为未评估。启用 `rdf_edges_nm` 或 `orientation` 后，用 `observable_segment_page={"offset":0,"limit":1}` 从相邻检查点回查该段 RDF、累计配位或取向均值。RDF 使用逐帧逆体积，取向以该层命中次数归一。
 
 上面的 `joined` 示例以 `transport_fit_ps` 检查层内横向 MSD。逐层查看 `fit_support` 中的拟合窗内滞后覆盖和最少原点数。始终留层与起始在层内的两组可各自产生描述性拟合，当两者有效滞后不一致时，差值及对应块区间留空或仅汇总有配对证据的块。缺少共同滞后时可缩短到共同覆盖的拟合窗，并核对是否仍有足够时长和原点支持扩散判断。`diffusion_status` 保留未评估，保存帧之间的未观测离层仍不可辨识。
+
+`msd_directional` 用于等间隔块分析。平行和法向相对于各起点晶胞的 a×b，二者的平方位移之和为三维 MSD。可声明与 C/N 互不重叠的 `drift_atoms`，对每一时间原点和滞后扣除参考组的等权平均位移。只有明确给出 `fit_ps` 才计算描述性斜率和块区间，且同一窗须覆盖至少 3 个正滞后。邻块斜率相关在有 8 对时才有可能估计。区间以块独立为前提，若区间跨零则对应扩散系数的区间留空。核对平衡、线性区间、块长敏感性及周期跳跃后再判断扩散。示例用均匀平移夹具核对位移和去漂移。[MDAnalysis EinsteinMSD](https://docs.mdanalysis.org/stable/documentation_pages/analysis/msd.html)
+
+```json mcp=md_analysis_interface case=directional_msd
+{
+  "paths": ["directional.trr"],
+  "topology": "top.gro",
+  "surface": [0],
+  "carbon": [1],
+  "nitrogen": [2],
+  "edges_nm": [-0.5, 0.5],
+  "discard_ps": 0,
+  "stride": 1,
+  "block_frames": 5,
+  "detail": "density",
+  "msd_block_max_lag_frames": 3,
+  "msd_directional": {"drift_atoms": [0], "fit_ps": [0.5, 1.5]}
+}
+```
 
 密度模式在 `conditioned_species` 返回条件取向、驻留和删失，在 `hydrogen_residence` 返回逐供氢体–氢–受体三元组的占据和驻留。`shell_residence` 使用和整读一样的全分子壳层定义，需提供完整的分子划分。`stream_joint_residence` 将 C/N 同时占据的驻留写入 `joint_elapsed.joint_residence`。续读保存未结束事件的进入时间，末帧右删失随新增观测更新。跨源区间以前一观测加权，短暂离开仍受保存间隔限制。不同长度副本各自报告随访截断时间。等时长桥接块和坐标核验使用完整分析。增长轨迹的前缀或闭段修改后，先核对来源再重建相应状态。
 
@@ -155,6 +237,29 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
 
 完整分析同时指定 `charge_profile`、`joint_blocks` 和时间格时，`joint_blocks.elapsed.blocks` 带同一时间窗的电荷密度与累计面电荷。每块还记录从该块进入的完整与右删失联合驻留事件数，以及完整事件时长之和。事件可跨块并随访至离开或轨迹终点。桥接读取同窗 C/N 及全轨联合驻留，新增逐块电荷和驻留字段可随结果保留供独立复核。
 
+`joint_contact_nm` 在相同空间层中按三维最短镜像判断 C/N 接触。用 `contact_time_ps` 除以 `coexposure_time_ps` 得到共同出现时的接触比例，并查看接触条件下的浓度、电荷密度及 C 的配位。分母为各层接触为真的观测期间所有选定 C 的原子时间。分别用两侧分箱解释结果，保留原始条件定义和力场电荷来源。整读提供等时长块和删除一块的标准误，移除任何一块后无暴露时区间留空。密度模式支持续读及时间窗回查，后者见 `elapsed_window.contact`。输入改变后按重建规则复验。
+
+完整分析可在 `joint_contact` 示例追加 `thermo`。逐副本提供与轨迹对齐的 `time_ps`、`temperature_k`、`pressure_bar` 及各自的均值范围与半程漂移上限。选择 `weighting="elapsed_time"` 按真实时间积分，末帧之后没有观测时长。可选 `elapsed_blocks=4` 给出等时长块的标准误及每块覆盖的观测数。检查 `within_limits`、`sufficient_samples` 和块依赖性，短轨上通过人为限值只说明本次轨迹落在该范围。
+
+```json mcp=md_analysis_interface case=joint_contact
+{
+  "paths": ["contact0.xtc", "contact1.trr"],
+  "topology": "top.gro",
+  "surface": [0],
+  "carbon": [1],
+  "nitrogen": [2],
+  "edges_nm": [-0.5, -0.05, 0.05, 0.5],
+  "discard_ps": 0,
+  "stride": 1,
+  "block_frames": 2,
+  "sampling_tick_ps": 1,
+  "max_interval_ps": 2,
+  "joint_blocks": true,
+  "joint_contact_nm": 0.2,
+  "charge_profile": {"charges_e": [-0.5, 1.5, -1], "source_ref": "neutral constructed charge fixture"}
+}
+```
+
 `charge_profile.charges_e` 按拓扑原子顺序给出整盒力场部分电荷，`source_ref` 记录参数来源。核对 `net_cell_charge_e`、`cell_neutral` 和积分范围外电荷。以 `a×b` 为法向，每帧按瞬时分箱体积计算 `density_e_nm3`，`cumulative_e_nm2` 从第一个箱边界置零。计算电势还需要独立的电静力模型和边界条件。密度模式的电荷均值纳入所有已选帧，标准误采用已完成的帧块。启用时间格时还返回观测时长加权的电荷均值。
 
 在水的 `species` 项加 `condition={"neighbors":[...],"cutoff_nm":...}`，并给每个氧位点提供 `tips` 和对应的 `hbonds.triples`。上例用三位点夹具演示，实际水样应按力场核对 O、H、受体和氢键角度。按层检查配位数、是否参与指定氢键、取向分布及同一联合状态的驻留。末帧用于删失标记，观测间隔按前一状态计时。用 `response_detail=full` 读取 `joint_blocks.elapsed.blocks` 中连续等时长窗口内的平均原子数、瞬时体积均值、共同占据比例和浓度协方差。桥接继续核验完整坐标和来源哈希。
@@ -162,6 +267,8 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
 先查 `duplicates_removed` 和快照的 `step`。增长段即使还含未完成末帧，仍可验证与前段重叠的完整帧。给定 `step_interval` 时，重复帧步号也须一致。截断输出可用 `expected_last_step` 识别。恢复后保留新的轨迹和来源哈希。对非均匀采样，`transport_fit_ps` 使用实际存在的滞后端点并按等时长区间分块。检查 `block_frame_counts`、各滞后的 `surviving_origins` 和成功拟合块数。`image_sampling` 标记接近晶胞最小半高的跳跃，长间隔的实际跨盒次数仍需更密记录。用 `response_detail=full` 读队列随滞后的变化。`layer_CN.time_coordination` 以观测时长加权配对数和 C 位点暴露量，缺暴露层留空。`time_rdf` 同时按每帧有效几何体积加权参考计数。配位须声明层厚、截断半径和面内或薄层体积归一化。
 
 `residence_survival` 对已观测进入的事件估计驻留。左删失事件排除，右删失随访截止末帧。把 `restricted_mean_ps` 连同 `horizon_ps`、事件数和状态读取。只有共同截断时间才可比较不同副本的受限均值。`survival_at_horizon_ci95` 是截断点生存概率的 Greenwood 点区间，条件为事件独立，估计落在 0 或 1 时留空。读取 `initially_occupied_origins`、`reentered_origins` 和 `retained_origin_fraction` 检查离层偏差。两种拟合都有支持时，`survivor_minus_cohort_cm2_s` 给出同块配对差及其区间。记录间的瞬时退出与重入需要更密采样。
+
+密度模式可在保留状态后追加 `residence_horizon_ps=2.5` 查询共同随访期限。分别读取 `residence_at_horizon` 的 `restricted_mean_ps`、`administratively_censored` 和 `observed_follow_up_limit_ps`。超过某副本已观测进入事件的最长随访时，该副本返回 `insufficient_follow_up`。比较同一正期限且有支持的副本；重复查询不重新解码轨迹。
 
 双界面按电极分别传 `surface`，保留两侧法向和分箱。NaCl 与 MgCl₂ 分区共用 Cl⁻ 时核对 `packing_regions`、拓扑电荷、约束和生产段步号。声明了时间格的氢键网络提供 `hydrogen_network.elapsed`，多副本按副本等权汇总。块误差以块独立为前提。
 
@@ -185,6 +292,25 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
 ```
 
 主 `pmf_kj_mol` 合并同窗样本。查看 `replica_uncertainty` 获取等权副本估计、逐箱贡献数和 Student t 区间。副本内的 `time_blocks` 给出分块区间。检查文件输入的 `effective_samples` 与自相关，并评估块长敏感性。缺箱时相应区间留空。窗覆盖不连通、参考箱缺失或数值未收敛时查看报错副本和块，核对对应来源、单位、重叠与选定的平衡后区间。相同合成占据数仅用于验收调用。
+
+有明确的研究容差时，在 `replica_counts` 示例加 `replica_pmf_tolerance_kj_mol`。工具先用同一参考箱对齐各副本，再报告共有采样箱中最大值与最小值之差、超差箱及部分副本缺证的箱。`within_tolerance` 仅对应声明阈值及有观测的网格。判断 PMF 收敛仍需逐窗有效采样和分块支持。
+
+`estimator=mbar` 使用各样本实际 CV 构建谐和偏置的约化能量，再将无偏权重归入指定 PMF 网格。要求同一温度、相同 CV 单位、共同的无偏 Hamiltonian 及连通采样支持。周期 CV 使用最短周期距离。检查 `weight_ess` 和时间序列诊断，权重 ESS 只衡量权重集中程度。该入口使用提供的样本，样本去相关与块长依据仍需独立提供。单次求解约化能量矩阵上限为 200 万项。`overlap_only` 可定位直方图缺口。MBAR 另报告 `state_overlap`，包括采样态重叠矩阵的谱隙及相邻窗双向重叠的几何均值，周期体系最后一项对应跨缝相邻窗。若谱隙在数值精度内为零，即使样本落入同一箱也拒绝报告 PMF。核对报错中重叠最弱的窗及其偏置强度，补充过渡区采样后重试。`contrast_bootstrap` 适用于 WHAM。以下两状态例的样本离箱中心 15°，MBAR 使用实际样本位置。[PyMBAR MBAR](https://pymbar.readthedocs.io/en/latest/mbar.html)
+
+```json mcp=md_analysis_bias case=periodic_mbar
+{
+  "edges": [-180, -90, 0, 90, 180],
+  "period": 360,
+  "cv_unit": "deg",
+  "temperature_k": 300,
+  "estimator": "mbar",
+  "contrast_path_bins": [0, 3],
+  "windows": [
+    {"center": -135, "k": 0.0003201747956468878, "samples": [240, 240, 240, 240, 240, 240, 120]},
+    {"center": 135, "k": 0.0003201747956468878, "samples": [-120, -120, -120, -240, -240]}
+  ]
+}
+```
 
 `contrast_path_bins` 按顺序列出连续箱，可跨周期缝。输出终箱减起箱的自由能差和路径最大值减起箱的离散势垒。路径含空箱时势垒留空。区间用同一副本或同一时间块内的成对差值计算，按各块独立解释。势垒分辨率受反应坐标和分箱限制。
 
@@ -258,6 +384,31 @@ OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造�
 
 - 在 `parameters.packmol.components` 中，固定电极使用 `fixed=true`、`count=1` 和已定位的 PDB。流动组分可指定 `z_nm=[lo,hi]`，按接触留边前的区域几何体积取整。对照区域浓度 `region_mol_L` 和整盒浓度 `nominal_mol_L`。Packmol 盒为正交盒。已有倾斜 GRO 可单独配合 TOP 和 `parameters.cutoff_nm` 核验最低盒高、约束和力场类型。查看 `atom_blocks` 的零基起点和不含终点的索引范围。
 - `gromacs_pipeline.resume` 可按字符串种子指定不同恢复阶段，未列种子从头开始。保留各阶段原文件和校验文件。OpenMM DCD 用 `native.check_header=true` 复核帧间隔，首步来自声明。用 `expected_last_step` 检查截短。热力学序列 `thermo` 可配对提供 `potential_kj_mol` 和 `potential_limits`，依次为均值下限、上限和半程漂移绝对上限。样本数达标不代表平衡。
+
+GROMACS 跨阶段使用绝对步号时，设 `require_contiguous_time=true` 并核对 `stage_timing` 的 `init-step`、`tinit` 和 `dt` 衔接。全拓扑分析要求全体系 XTC 或 TRR。若压缩组只含部分原子，设置全体系压缩组或开启全坐标 TRR。TRR 在常规步长之外额外保存末步时，沿用 `interface_inputs` 给出的真实时间网格和末步检查。回收后还要核验源文件；预检只核对输入约定。[GROMACS 2022 MDP 选项](https://manual.gromacs.org/2022/user-guide/mdp-options.html)
+
+```json mcp=md_system_preflight case=gromacs_contiguous_trr
+{
+  "system_asset_ref": "periodic fixture",
+  "topology_ref": "input.top",
+  "coordinate_ref": "input.gro",
+  "force_field_ref": "fixture",
+  "backend_profile_ref": "gromacs",
+  "box_ref": "periodic fixture",
+  "parameters": {
+    "gromacs_pipeline": {
+      "seeds": [17],
+      "require_contiguous_time": true,
+      "mdp": {
+        "em": "integrator=steep\nnsteps=30\nemtol=100",
+        "nvt": "integrator=md\nnsteps=100\ndt=0.002\ntcoupl=v-rescale\ngen-vel=yes",
+        "npt": "integrator=md\nnsteps=100\ndt=0.002\ninit-step=100\ntcoupl=v-rescale\npcoupl=C-rescale\ncontinuation=yes",
+        "production": "integrator=md\nnsteps=103\ndt=0.002\ninit-step=200\ntcoupl=v-rescale\npcoupl=C-rescale\ncontinuation=yes\nnstxout-compressed=10\ncompressed-x-grps=Solvent\nnstxout=10"
+      }
+    }
+  }
+}
+```
 - `md_analysis_interface` 使用 `stride=1` 和 `species` 统计离子或分子。每项给出 name 和 sites，每分子一个位点。水用氧位点和逐一对应的氢对 tips，方向由氧指向最近镜像氢的中点。joint_exposure 表示每层同时出现 C 和 N 的帧比例。用 `layer_rdf_edges_nm` 配合 `layer_geometry=slab` 做边界截断修正，默认 lateral 为面内投影。非均匀轨迹显式声明 `sampling_tick_ps` 与 `max_interval_ps`，按实际可见端点计算，不使用等间隔自相关诊断。
 - 超过 1024 帧且无快照时默认省略逐帧大数组。桥接使用 `detail=full`、`response_detail=full`。独立副本读取失败可用 `isolate_failures=true` 保留成功种子的状态。恢复时传回完整 JSON，已关闭分段更换可用 `rebuild_changed=true` 重算对应副本。增长中的文件若前缀变更，先核实来源再弃用该副本旧状态。
 - 周期反应坐标声明 `period` 和 `cv_unit`，网格恰好覆盖一周期，核对首末窗重叠。COLVAR 续段放入 `colvar.continuations`，重复区间的时间、CV 和 rbias 必须一致。参考箱差值和最小值归零的 PMF 分别查看。

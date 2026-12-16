@@ -54,7 +54,7 @@ def describe_charge(spec, charges, edges, mean):
     )
 
 
-def analyze_charge(spec, z, edges, area, block, times=None, joint=None):
+def analyze_charge(spec, z, edges, area, block, times=None, joint=None, contact=None):
     charges = charge_vector(spec, z.shape[1])
     frames = charge_moments(z, edges, area, charges)
     blocks = frames.reshape(-1, block, *frames.shape[1:]).mean(axis=1)
@@ -76,6 +76,18 @@ def analyze_charge(spec, z, edges, area, block, times=None, joint=None):
                     charge_density_e_nm3=density.tolist(),
                     cumulative_charge_e_nm2=np.r_[0, cumulative].tolist(),
                     mean_charge_in_range_e=float(charge.sum()),
+                )
+            if contact is not None:
+                from chem_compute_md.contact_exposure import attach_contact_blocks
+
+                values, cutoff = contact
+                conditioned_charge = frames[:, :1] * values[:, 1:2]
+                attach_contact_blocks(
+                    joint["elapsed"],
+                    times,
+                    np.concatenate((values, conditioned_charge), axis=1),
+                    cutoff,
+                    spec["source_ref"],
                 )
     return result
 

@@ -154,6 +154,49 @@ def test_openmm_engine_stdio(tmp_path):
             assert observed["replicas"][0]["time_ps"] == pytest.approx(
                 [0.010, 0.012, 0.014, 0.016, 0.018, 0.020, 0.022, 0.024]
             )
+            directional = await session.call_tool(
+                "chem_compute_call_tool",
+                dict(
+                    server="md-analysis",
+                    tool="md_analysis_interface",
+                    arguments=result["replicas"][0]["interface_inputs"]
+                    | dict(
+                        replicas=[dict(seed=19, paths=segments[1])],
+                        carbon=[1],
+                        nitrogen=[2],
+                        surface=[0],
+                        edges_nm=[-0.9, 0.9],
+                        detail="density",
+                        block_frames=4,
+                        msd_block_max_lag_frames=3,
+                        msd_directional=dict(drift_atoms=[0]),
+                    ),
+                ),
+            )
+            for run_result, paths in zip(
+                directional.structuredContent["result"]["replicas"], segments, strict=True
+            ):
+                observed = run_result["block_msd"]["directional"]["nonaffine"]
+                components = []
+                for path in paths:
+                    with md.open(path) as reader:
+                        coords, _, _, box = reader.read()[:4]
+                    lengths = np.diagonal(box, axis1=1, axis2=2)
+                    df = np.diff(coords / lengths[:, None, :], axis=0)
+                    increments = (df - np.rint(df)) * lengths[1:, None, :]
+                    reference = (increments[:, 1:] - increments[:, :1]).cumsum(axis=0)
+                    reference = np.concatenate((np.zeros((1, 2, 3)), reference))
+                    components.append(
+                        [
+                            np.mean((reference[lag:] - reference[:-lag]) ** 2, axis=(0, 1))
+                            for lag in (1, 2, 3)
+                        ]
+                    )
+                expected = np.mean(components, axis=0)
+                assert observed["parallel"]["msd_nm2"] == pytest.approx(
+                    expected[:, :2].sum(axis=1), abs=5e-9
+                )
+                assert observed["normal"]["msd_nm2"] == pytest.approx(expected[:, 2], abs=5e-9)
             force_field.write_text(field.replace("0.99", "0.98"))
             incompatible = await engine(arguments)
             assert incompatible["status"] == "partial"
@@ -387,6 +430,29 @@ def test_packed_water_mixed_salt_checkpoint(tmp_path, monkeypatch):
             recovered = await call("md-engine", "md_engine_openmm_run", run)
             assert recovered["status"] == "ok"
             assert [row["new_segments"] for row in recovered["replicas"]] == [0, 0]
+            thermo = []
+            for replica in recovered["replicas"]:
+                trace = []
+                for segment in replica["segments"]:
+                    with Path(segment["thermo_path"]).open() as handle:
+                        trace.extend(csv.DictReader(handle, delimiter="\t"))
+                thermo.append(
+                    dict(
+                        time_ps=[float(item["time_ps"]) for item in trace],
+                        temperature_k=[
+                            float(item["kinetic_kj_mol"])
+                            * replica["temperature"]["kelvin_per_kinetic_kj_mol"]
+                            for item in trace
+                        ],
+                        pressure_bar=[float(item["pressure_bar"]) for item in trace],
+                        potential_kj_mol=[float(item["potential_kj_mol"]) for item in trace],
+                        temperature_limits=[0, 10000, 10000],
+                        pressure_limits=[-1e8, 1e8, 1e8],
+                        potential_limits=[-1e8, 1e8, 1e8],
+                        weighting="elapsed_time",
+                        elapsed_blocks=3,
+                    )
+                )
             atoms = checked["openmm"]["atom_blocks"]
             sites = {row["name"]: row["start_index"] for row in atoms}
             from openmm import NonbondedForce, app, unit
@@ -420,12 +486,22 @@ def test_packed_water_mixed_salt_checkpoint(tmp_path, monkeypatch):
                 args
                 | markers
                 | dict(
+                    thermo=thermo[0],
+                    replicas=[dict(seed=b["seed"], paths=b["paths"], thermo=thermo[1])],
                     sampling_tick_ps=0.002,
                     max_interval_ps=0.0021,
+                    joint_contact_nm=0.95,
                     extract=list(range(12)),
                     response_detail="full",
                 ),
             )
+            for replica, trace in zip(bridge_trace["replicas"], thermo, strict=True):
+                assessment = replica["equilibration"]
+                expected = np.average(
+                    trace["temperature_k"][:-1], weights=np.diff(trace["time_ps"])
+                )
+                assert assessment["temperature_k"]["mean"] == pytest.approx(expected, rel=1e-6)
+                assert not assessment["sufficient_samples"]
             bridge = "chem_compute_campaign_plan_followups"
             bridge_schema = await session.call_tool(
                 "chem_compute_list_tools", dict(server="chem-compute", tool=bridge, detail="full")
@@ -487,7 +563,7 @@ def test_packed_water_mixed_salt_checkpoint(tmp_path, monkeypatch):
                         triples=[[probe, probe + 1, sites["CL"]]], min_angle_deg=150, max_da_nm=0.35
                     ),
                 )
-                complete = args | solvent | dict(surface=[surface])
+                complete = args | solvent | dict(surface=[surface], joint_contact_nm=0.6)
                 observed = await call("md-analysis", "md_analysis_interface", complete)
                 stream = {
                     key: value
@@ -521,6 +597,17 @@ def test_packed_water_mixed_salt_checkpoint(tmp_path, monkeypatch):
                 for replica, online, source in zip(
                     observed["replicas"], streamed["replicas"], (a, b), strict=True
                 ):
+                    full_contact = replica["joint_blocks"]["elapsed"]["contact"]
+                    streamed_contact = online["joint_elapsed"]["contact"]
+                    for field in (
+                        "contact_time_ps",
+                        "coexposure_time_ps",
+                        "contact_given_coexposure",
+                        "charge_density_during_contact_e_nm3",
+                    ):
+                        assert streamed_contact[field] == pytest.approx(
+                            full_contact[field], abs=1e-8
+                        )
                     full_layers = replica["species"][0]["conditioned"]["layers"]
                     for observed_layer, streamed_layer in zip(
                         full_layers, online["conditioned_species"][0]["layers"], strict=True

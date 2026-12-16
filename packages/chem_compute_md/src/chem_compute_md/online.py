@@ -1,12 +1,16 @@
 """Growing XDR input and mergeable observables."""
 
 import hashlib
+import struct
 from pathlib import Path
 
 import numpy as np
 
 FRAME_ANCHOR_INTERVAL = 128
 MAX_FRAME_ANCHORS = 8192
+XDR_MAGIC = {".xtc": (1995).to_bytes(4, "big"), ".trr": (1993).to_bytes(4, "big")}
+TRR_VERSION = struct.pack(">ii12s", 13, 12, b"GMX_trn_file")
+TRR_LAYOUT = struct.Struct(">11i")
 
 
 def advance_digest(raw, digest, stop):
@@ -17,13 +21,73 @@ def advance_digest(raw, digest, stop):
         digest.update(part)
 
 
-def validate_header(raw, pos, suffix, remaining):
-    """Validate the XDR magic while allowing an unfinished trailing word."""
-    magic = {".xtc": 1995, ".trr": 1993}[suffix].to_bytes(4, "big")
+def xdr_record_end(raw, pos, suffix, remaining, atoms):
+    """Validate the size and coordinate layout before decoding a growing record."""
     raw.seek(pos)
-    header = raw.read(min(remaining, 4))
-    if not magic.startswith(header):
+    header = raw.read(min(remaining, 92))
+    if not XDR_MAGIC[suffix].startswith(header[:4]):
         raise ValueError(f"invalid {suffix} frame header at byte {pos}")
+    if suffix == ".xtc":
+        if len(header) < 56:
+            return None
+        natoms = struct.unpack_from(">i", header, 4)[0]
+        coordinates = struct.unpack_from(">i", header, 52)[0]
+        if natoms != atoms or coordinates != atoms:
+            raise ValueError(f"XTC atom count changed at byte {pos}")
+        if atoms <= 9:
+            size = 56 + 12 * atoms
+        else:
+            if len(header) < 92:
+                return None
+            payload = struct.unpack_from(">i", header, 88)[0]
+            if payload <= 0:
+                raise ValueError(f"invalid XTC compressed payload length at byte {pos}")
+            size = 92 + ((payload + 3) & ~3)
+    else:
+        if len(header) < 76:
+            return None
+        if header[4:24] != TRR_VERSION:
+            raise ValueError(f"invalid TRR version header at byte {pos}")
+        ir, energy, box, virial, pressure, topology, sym, coords, vel, force, natoms = (
+            TRR_LAYOUT.unpack_from(header, 24)
+        )
+        precision = box // 9
+        if natoms != atoms:
+            raise ValueError(f"TRR atom count changed at byte {pos}")
+        if (
+            precision not in (4, 8)
+            or box != 9 * precision
+            or ir
+            or energy
+            or topology
+            or sym
+            or coords != 3 * atoms * precision
+            or any(value not in (0, box) for value in (virial, pressure))
+            or any(value not in (0, coords) for value in (vel, force))
+        ):
+            raise ValueError(f"invalid TRR coordinate record at byte {pos}")
+        size = 76 + 2 * precision + box + virial + pressure + coords + vel + force
+    return pos + size if size <= remaining else None
+
+
+def _validate_time_batch(times, steps, previous, last, dt, max_interval, step_interval):
+    observed_times = times if previous is None else np.r_[previous, times]
+    delta = np.diff(observed_times)
+    if len(delta):
+        if dt is None:
+            dt = float(delta[0])
+        tolerance = np.maximum(1e-7, 2 * np.spacing(np.abs(observed_times[1:]).astype(np.float32)))
+        allowed = (
+            delta <= max_interval + tolerance
+            if max_interval is not None
+            else np.isclose(delta, dt, atol=tolerance)
+        )
+        if np.any(delta <= 0) or not np.all(allowed):
+            raise ValueError("time gap in growing trajectory")
+        observed_steps = steps if last is None else np.r_[last, steps]
+        if step_interval and np.any(np.diff(observed_steps) != step_interval):
+            raise ValueError("step gap in growing trajectory")
+    return float(times[-1]), int(steps[-1]), dt
 
 
 def growing_blocks(
@@ -44,11 +108,13 @@ def growing_blocks(
     from MDAnalysis.lib.formats.libmdaxdr import TRRFile, XTCFile
 
     p = Path(path)
-    cls = {".xtc": XTCFile, ".trr": TRRFile}.get(p.suffix.lower())
+    suffix = p.suffix.lower()
+    cls = {".xtc": XTCFile, ".trr": TRRFile}.get(suffix)
     if cls is None:
         raise ValueError("require XTC/TRR")
     old = state.get("cursor", {})
     anchors = list(old.get("frame_anchors", []))
+    anchor_spacing = old.get("anchor_spacing_frames", FRAME_ANCHOR_INTERVAL)
     index = frame_offset
     pos = old.get("bytes", start_at)
     limit = p.stat().st_size
@@ -56,6 +122,22 @@ def growing_blocks(
         raise ValueError("trajectory prefix truncated")
     digest = hashlib.sha256() if prefix_digest is None else prefix_digest
     previous, dt, last = old.get("time"), state.get("interval"), state.get("last_step")
+    size = min(chunk, max(1, 500000 // atoms))
+
+    def checked_batch(frames):
+        nonlocal previous, last, dt
+        batch = tuple(map(np.asarray, zip(*frames, strict=True)))
+        previous, last, dt = _validate_time_batch(
+            batch[1],
+            batch[2],
+            previous,
+            last,
+            dt,
+            max_interval_ps,
+            interval,
+        )
+        return batch
+
     with p.open("rb") as raw, p.open("rb") as headers:
         if prefix_digest is None:
             advance_digest(raw, digest, pos)
@@ -68,53 +150,44 @@ def growing_blocks(
         with cls(str(p)) as stream:
             if stream.n_atoms != atoms:
                 raise ValueError("atom count mismatch")
-            stream._bytes_seek(pos)
             for _ in range(overlap):
-                validate_header(headers, pos, p.suffix.lower(), limit - pos)
-                stream.read()
+                end = xdr_record_end(headers, pos, suffix, limit - pos, atoms)
+                if end is None:
+                    raise ValueError("truncated restart overlap")
                 if read_stats is not None:
-                    read_stats["decoded_frames"] += 1
-                pos = stream._bytes_tell()
+                    read_stats["overlap_headers_skipped"] += 1
+                pos = end
+            stream._bytes_seek(pos)
             frames = []
             while pos < limit:
-                validate_header(headers, pos, p.suffix.lower(), limit - pos)
+                end = xdr_record_end(headers, pos, suffix, limit - pos, atoms)
+                if end is None:
+                    break
                 try:
                     frame = stream.read()
-                except (EOFError, StopIteration, OSError):
-                    break
+                except (EOFError, StopIteration, OSError) as exc:
+                    raise ValueError(f"corrupt complete XDR record at byte {pos}") from exc
                 if read_stats is not None:
                     read_stats["decoded_frames"] += 1
-                end = stream._bytes_tell()
-                if end > limit:
-                    break
-                if end <= pos or not getattr(frame, "hasx", True) or not np.isfinite(frame.time):
+                if (
+                    stream._bytes_tell() != end
+                    or not getattr(frame, "hasx", True)
+                    or not np.isfinite(frame.time)
+                ):
                     raise ValueError("invalid XDR frame")
-                if (not anchors or index % FRAME_ANCHOR_INTERVAL == 0) and len(
-                    anchors
-                ) < MAX_FRAME_ANCHORS:
+                if anchors and index % anchor_spacing == 0 and len(anchors) >= MAX_FRAME_ANCHORS:
+                    anchor_spacing *= 2
+                    anchors[1:] = [item for item in anchors[1:] if item[0] % anchor_spacing == 0]
+                if not anchors or index % anchor_spacing == 0:
                     anchors.append([index, pos])
                 index += 1
-                if previous is not None:
-                    delta = frame.time - previous
-                    if dt is None:
-                        dt = delta
-                    tolerance = max(1e-7, 2 * float(np.spacing(np.float32(abs(frame.time)))))
-                    valid = (
-                        delta <= max_interval_ps + tolerance
-                        if max_interval_ps is not None
-                        else np.isclose(delta, dt, atol=tolerance)
-                    )
-                    if delta <= 0 or not valid:
-                        raise ValueError("time gap in growing trajectory")
-                    if interval and frame.step - last != interval:
-                        raise ValueError("step gap in growing trajectory")
-                previous, last, pos = frame.time, frame.step, end
+                pos = end
                 frames.append((frame.x, frame.time, frame.step, frame.box))
-                if len(frames) >= min(chunk, max(1, 500000 // atoms)):
-                    yield tuple(map(np.asarray, zip(*frames, strict=True)))
+                if len(frames) >= size:
+                    yield checked_batch(frames)
                     frames = []
             if frames:
-                yield tuple(map(np.asarray, zip(*frames, strict=True)))
+                yield checked_batch(frames)
         advance_digest(raw, digest, pos)
     if target is not None and (last != target or pos != limit):
         raise ValueError("incomplete production or pending tail")
@@ -124,6 +197,7 @@ def growing_blocks(
         sha256=digest.hexdigest(),
         pending_bytes=limit - pos,
         frame_anchors=anchors,
+        anchor_spacing_frames=anchor_spacing,
     )
 
 
@@ -231,8 +305,10 @@ def report(stats, options, result):
         )
 
 
-def observe_msd(state, coords, cell, time, width, lag_count, unwrap):
+def observe_msd(state, coords, cell, time, width, lag_count, unwrap, *, direction=None):
     """Use only origin pairs inside a complete frame block."""
+    if not np.isfinite(coords).all():
+        raise ValueError("nonfinite MSD coordinates or drift reference")
     checked_time = np.r_[state["last_time"], time] if "last_time" in state else time
     spacing = np.diff(checked_time)
     if len(spacing):
@@ -258,6 +334,27 @@ def observe_msd(state, coords, cell, time, width, lag_count, unwrap):
     adjacent = state.get("adjacent", {})
     flagged = state.get("flagged_intervals", 0)
     max_ratio = state.get("max_image_ratio", 0.0)
+    mobile = coords.shape[1]
+    if direction is not None:
+        directional = state.setdefault("directional", {})
+        mobile -= len(direction.get("drift_atoms", []))
+        state["mobile_atoms"] = mobile
+        directional_mean = np.asarray(directional.get("mean", np.zeros((2, 3, lag_count))))
+        directional_m2 = np.asarray(directional.get("m2", np.zeros_like(directional_mean)))
+        fit = direction.get("fit_ps")
+        if fit is not None and "dt" in state:
+            times = state["dt"] * np.arange(1, lag_count + 1)
+            tolerance = state["dt"] * 1e-6
+            fit_lags = (fit[0] - tolerance <= times) & (times <= fit[1] + tolerance)
+            if fit_lags.sum() < 3 or fit[1] > times[-1] + tolerance:
+                raise ValueError(
+                    "MSD fit_ps requires three sampled lags within the available lag grid"
+                )
+            centered = times[fit_lags] - times[fit_lags].mean()
+            slope_weights = centered / (centered @ centered)
+            slope_mean = np.asarray(directional.get("slope_mean", np.zeros((2, 3))))
+            slope_m2 = np.asarray(directional.get("slope_m2", np.zeros_like(slope_mean)))
+            slope_adjacent = directional.get("slope_adjacent", {})
     for block in range(complete):
         block_slice = slice(block * width, (block + 1) * width)
         box = cell[block_slice]
@@ -269,7 +366,7 @@ def observe_msd(state, coords, cell, time, width, lag_count, unwrap):
         values = np.asarray(
             [
                 [
-                    np.mean(np.sum((series[lag:] - series[:-lag]) ** 2, axis=2))
+                    np.mean(np.sum((series[lag:, :mobile] - series[:-lag, :mobile]) ** 2, axis=2))
                     for lag in range(1, lag_count + 1)
                 ]
                 for series in (lab, nonaffine)
@@ -280,6 +377,26 @@ def observe_msd(state, coords, cell, time, width, lag_count, unwrap):
         mean += change / block_count
         m2 += change * (values - mean)
         _observe_adjacent_msd(adjacent, values[:, -1])
+        if direction is not None:
+            components = _directional_msd(lab, nonaffine, box, lag_count, mobile)
+            change = components - directional_mean
+            directional_mean += change / block_count
+            directional_m2 += change * (components - directional_mean)
+            if fit is not None:
+                slopes = components[..., fit_lags] @ slope_weights
+                change = slopes - slope_mean
+                slope_mean += change / block_count
+                slope_m2 += change * (slopes - slope_mean)
+                _observe_adjacent_msd(slope_adjacent, slopes)
+    if direction is not None:
+        directional.update(mean=directional_mean.tolist(), m2=directional_m2.tolist())
+        if fit is not None and "dt" in state:
+            directional.update(
+                fit_lags=times[fit_lags].tolist(),
+                slope_mean=slope_mean.tolist(),
+                slope_m2=slope_m2.tolist(),
+                slope_adjacent=slope_adjacent,
+            )
     remaining = slice(complete * width, None)
     state.update(
         mean=mean.tolist(),
@@ -294,13 +411,28 @@ def observe_msd(state, coords, cell, time, width, lag_count, unwrap):
     )
 
 
+def _directional_msd(lab, nonaffine, box, lag_count, mobile):
+    normal = np.cross(box[:, 0], box[:, 1])
+    normal /= np.linalg.norm(normal, axis=1, keepdims=True)
+    components = np.empty((2, 3, lag_count))
+    for i, series in enumerate((lab, nonaffine)):
+        if series.shape[1] > mobile:
+            series = series[:, :mobile] - series[:, mobile:].mean(axis=1, keepdims=True)
+        for lag in range(1, lag_count + 1):
+            delta = series[lag:] - series[:-lag]
+            total = np.sum(delta**2, axis=-1).mean()
+            perpendicular = np.mean(np.einsum("faj,fj->fa", delta, normal[:-lag]) ** 2)
+            components[i, :, lag - 1] = max(0, total - perpendicular), perpendicular, total
+    return components
+
+
 def _observe_adjacent_msd(state, current):
     last = state.get("last")
     if last is not None:
         pair = np.stack((last, current))
         mean = np.asarray(state.get("mean", np.zeros_like(pair)))
         m2 = np.asarray(state.get("m2", np.zeros_like(pair)))
-        covariance = np.asarray(state.get("covariance", np.zeros(2)))
+        covariance = np.asarray(state.get("covariance", np.zeros_like(current)))
         count = state.get("count", 0) + 1
         delta = pair - mean
         mean += delta / count
@@ -312,7 +444,66 @@ def _observe_adjacent_msd(state, current):
     state["last"] = current.tolist()
 
 
-def report_msd(state, width, lag_count):
+def _msd_correlation(adjacent):
+    last = np.asarray(adjacent["last"])
+    result = np.full(last.shape, None)
+    if adjacent.get("count", 0) >= 8:
+        scale = np.sqrt(np.maximum(np.prod(adjacent["m2"], axis=0), 0))
+        supported = scale > 0
+        result[supported] = np.clip(
+            np.asarray(adjacent["covariance"])[supported] / scale[supported], -1, 1
+        )
+    return result.tolist()
+
+
+def _directional_report(state, count, direction, mobile, origins):
+    mean = np.asarray(state["mean"])
+    sem = np.sqrt(np.maximum(state["m2"], 0) / (count * (count - 1))) if count > 1 else None
+    rows = {}
+    slopes = state.get("slope_mean")
+    if slopes is not None:
+        from scipy.stats import t
+
+        slopes = np.asarray(slopes)
+        slope_ci = None
+        if count > 1:
+            radius = np.sqrt(np.maximum(state["slope_m2"], 0) / (count * (count - 1))) * t.ppf(
+                0.975, count - 1
+            )
+            slope_ci = np.stack((slopes - radius, slopes + radius), axis=-1)
+        correlation = _msd_correlation(state["slope_adjacent"])
+    for i, system in enumerate(("lab", "nonaffine")):
+        rows[system] = {}
+        for j, (component, dimensions) in enumerate((("parallel", 2), ("normal", 1), ("total", 3))):
+            row = rows[system][component] = dict(
+                msd_nm2=mean[i, j].tolist(),
+                block_sem_nm2=sem[i, j].tolist() if sem is not None else None,
+            )
+            if slopes is not None:
+                slope = float(slopes[i, j])
+                # 1 nm²/ps = 0.01 cm²/s. A negative slope stays a diagnostic.
+                factor = 0.01 / (2 * dimensions)
+                row["fit"] = dict(
+                    slope_nm2_ps=slope,
+                    slope_ci95_nm2_ps=slope_ci[i, j].tolist() if slope_ci is not None else None,
+                    candidate_diffusion_cm2_s=slope * factor if slope > 0 else None,
+                    candidate_ci95_cm2_s=(slope_ci[i, j] * factor).tolist()
+                    if slope_ci is not None and slope_ci[i, j, 0] > 0
+                    else None,
+                    adjacent_block_slope_correlation=correlation[i][j],
+                    status="descriptive" if slope > 0 else "nonpositive_slope",
+                )
+    return dict(
+        **rows,
+        drift_reference_atom_indices=direction.get("drift_atoms", []),
+        origin_atom_pairs_per_block=(origins * mobile).tolist(),
+        fit_lag_ps=state.get("fit_lags"),
+        plane="Origin frame a cross b; parallel and normal squared displacement sum to total",
+        uncertainty="Student t across complete blocks; overlapping origins within a block do not provide independent slopes",
+    )
+
+
+def report_msd(state, width, lag_count, *, direction=None):
     mean = np.asarray(state["mean"])
     count = state["blocks"]
     sem = (
@@ -323,13 +514,7 @@ def report_msd(state, width, lag_count):
     lags = np.arange(1, lag_count + 1)
     adjacent = state["adjacent"]
     pairs = adjacent.get("count", 0)
-    correlation = [None, None]
-    if pairs >= 8:
-        scale = np.sqrt(np.maximum(np.prod(adjacent["m2"], axis=0), 0))
-        correlation = [
-            float(np.clip(cov / sd, -1, 1)) if sd else None
-            for cov, sd in zip(adjacent["covariance"], scale, strict=True)
-        ]
+    correlation = _msd_correlation(adjacent)
     return dict(
         lag_ps=(lags * state["dt"]).tolist(),
         origins_per_block=(width - lags).tolist(),
@@ -353,4 +538,13 @@ def report_msd(state, width, lag_count):
             interpretation="Descriptive adjacent-block correlation at the longest lag; null for fewer than eight pairs or a constant series",
         ),
         uncertainty="SEM across complete disjoint origin blocks, conditional on block independence",
+        **(
+            {
+                "directional": _directional_report(
+                    state["directional"], count, direction, state["mobile_atoms"], width - lags
+                )
+            }
+            if direction is not None
+            else {}
+        ),
     )
