@@ -3,6 +3,20 @@
 import numpy as np
 
 
+def tick_indices(times, first, tick, max_interval):
+    tolerance = max(1e-7, 2 * float(np.spacing(np.float32(np.abs(times).max()))))
+    offsets = times - first
+    ticks = np.rint(offsets / tick)
+    if (
+        tolerance >= tick / 2
+        or np.any(np.diff(ticks) <= 0)
+        or np.any(np.diff(times) > max_interval + tolerance)
+        or not np.allclose(offsets, ticks * tick, rtol=0, atol=tolerance)
+    ):
+        raise ValueError("time outside declared tick grid or gap bound")
+    return ticks
+
+
 def residence_bounds(times, entries, exits):
     """Mean resolution bounds assuming single transitions between saved frames."""
     if not len(entries):

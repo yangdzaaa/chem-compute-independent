@@ -92,6 +92,24 @@ def test_irregular_join(series):
         analyze_segments(paths, **(args | dict(max_interval_ps=0.4)))
 
 
+@pytest.mark.parametrize("growing", [False, True])
+def test_irregular_density_resume_uses_elapsed_intervals(series, growing):
+    args, write = series
+    paths = [write("a.trr", [0, 1, 3, 4]), write("b.xtc", [3, 4, 6, 7, 9, 10])]
+    args |= dict(sampling_tick_ps=0.25, max_interval_ps=0.5)
+    full = analyze_segments(paths, **args)
+    options = args | dict(detail="density", growing=growing, chunk_frames=1)
+    first = analyze_segments(paths[:1], **options)
+    second = analyze_segments(paths, resume_state=first["resume_state"], **options)
+    assert second["new_frames"] == 4 and second["duplicates_removed"] == 2
+    for species in ("C", "N"):
+        assert second[species]["time_mean_mol_L"] == pytest.approx(full[species]["time_mean_mol_L"])
+        assert second[species]["mol_L"] == pytest.approx(full[species]["mol_L"])
+    assert second["observed_duration_ps"] == 2.5
+    with pytest.raises(ValueError, match="tick grid"):
+        analyze_segments(paths, **(options | dict(sampling_tick_ps=0.2)))
+
+
 def test_stream_resume(series):
     args, write = series
     full = write("whole.trr", range(12))

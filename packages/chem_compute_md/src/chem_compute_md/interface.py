@@ -217,15 +217,9 @@ def analyze_frames(
             raise ValueError(
                 "irregular sampling needs positive tick and gap bound, stride=1, no frame lags or uniform diagnostics"
             )
-        tol = max(1e-7, 2 * float(np.spacing(np.float32(abs(t).max()))))
-        ticks = np.rint((t - t[0]) / tick)
-        if (
-            tol >= tick / 2
-            or np.any(np.diff(ticks) <= 0)
-            or np.any(np.diff(t) > max_interval_ps + tol)
-            or not np.allclose(t - t[0], ticks * tick, rtol=0, atol=tol)
-        ):
-            raise ValueError("time outside declared tick grid or gap bound")
+        from chem_compute_md.time_statistics import tick_indices
+
+        ticks = tick_indices(t, t[0], tick, max_interval_ps)
     elif np.any(np.diff(t) <= 0) or not np.allclose(
         t - t[0],
         np.arange(n) * (t[-1] - t[0]) / (n - 1),
@@ -657,12 +651,21 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                 replica_sem_mol_L=(means.std(axis=0, ddof=1) / np.sqrt(len(runs))).tolist(),
             )
             if "time_mean_mol_L" in runs[0][label]:
-                time_means = np.array([r[label]["time_mean_mol_L"] for r in runs])
+                time_means = [
+                    r[label]["time_mean_mol_L"]
+                    for r in runs
+                    if r[label]["time_mean_mol_L"] is not None
+                ]
+                mean = np.mean(time_means, axis=0).tolist() if time_means else None
+                sem = (
+                    (np.std(time_means, axis=0, ddof=1) / np.sqrt(len(time_means))).tolist()
+                    if len(time_means) > 1
+                    else None
+                )
                 ensemble[label].update(
-                    time_mean_mol_L=time_means.mean(axis=0).tolist(),
-                    time_replica_sem_mol_L=(
-                        time_means.std(axis=0, ddof=1) / np.sqrt(len(runs))
-                    ).tolist(),
+                    time_mean_mol_L=mean,
+                    time_replica_sem_mol_L=sem,
+                    time_contributing_replicas=len(time_means),
                 )
         for run in runs:
             for frame in run.get("snapshots", []):
