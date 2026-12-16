@@ -313,6 +313,21 @@ def test_cold_read_keeps_recent_review_bytes_for_a_short_restart(poll, monkeypat
     assert historic["energy_hartree"] == -1
 
 
+def test_large_file_reviews_medium_latest_job_from_the_first_source_read(poll, monkeypatch):
+    from chem_compute_ops import molecular_polling
+
+    monkeypatch.setattr(molecular_polling, "REVIEW_BUFFER_LIMIT", 30000)
+    path, run, _ = poll
+    prefix = b" filler\n" * 8000 + b"SCF Done: E(RHF) = -1\nNormal termination of Gaussian\n"
+    restart = b"--Link1--\n" + b" filler\n" * 3000 + b"SCF Done: E(RHF) = -2\nNormal termination of Gaussian\n"
+    path.write_bytes(prefix + restart)
+    row = run(source={"read_budget_bytes": len(prefix + restart)})
+    assert row["energy_hartree"] == -2
+    assert row["io"]["read_bytes"] == len(prefix + restart)
+    assert row["io"]["final_review_bytes"] == 0
+    assert "buffered_review_bytes" not in row["io"]
+
+
 @pytest.mark.parametrize("engine", ["gaussian", "orca"])
 def test_streamed_review_matches_full_segment_with_geometry_and_thermal_records(poll, engine, monkeypatch):
     from packages.chem_compute_ops.tests.test_molecular_irc import witness

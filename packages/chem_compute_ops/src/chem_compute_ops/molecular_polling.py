@@ -235,7 +235,10 @@ def snapshot(files, cache, reader, version, spec, refresh):
             read_bytes=0, parsed_bytes=0, final_review_bytes=0,
             progress_chunks=0, review_passes=0, review_scanned_bytes=0,
         )
-        buffer_start = max(0, size - REVIEW_BUFFER_LIMIT)
+        # Large files have an inline review. Keep raw bytes only for a short
+        # latest job and for a pending job that can resume from a sealed part.
+        buffer_limit = min(REVIEW_BUFFER_LIMIT, PENDING_REVIEW_LIMIT) if size > REVIEW_BUFFER_LIMIT else size
+        buffer_start = size - buffer_limit
         review_buffer = bytearray()
         review = SegmentReview(reader, path, spec, io) if size > REVIEW_BUFFER_LIMIT else None
         fingerprints = None if isinstance(stream, Parts) else RevisionBlocks()
