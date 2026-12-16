@@ -93,6 +93,31 @@ def _engine_progress(engine, adapter, logs, names, options):
             last_reported_cycle=int(cycles[-1]) if cycles else None,
             segment_index_in_excerpt=selection["segment_index"],
         )
+    if options.get("md_backend") == "lammps":
+        # Match the native thermo_style custom table of the linear-deck profile.
+        # Restart and each new header reset the visible table.
+        columns = []
+        step = None
+        for line in body.splitlines():
+            fields = line.split()
+            if fields and fields[0] == "Step":
+                columns, step = fields, None
+            elif columns and len(fields) == len(columns) and fields[0].isdigit():
+                try:
+                    if all(math.isfinite(float(field)) for field in fields):
+                        step = int(fields[0])
+                except ValueError:
+                    continue
+            elif line.startswith(("LAMMPS (", "Reading restart file", "Loop time")):
+                columns = []
+                if not line.startswith("Loop time"):
+                    step = None
+        return dict(
+            step=step,
+            restart_marker_observed="Reading restart file" in body,
+            error_observed=bool(re.search(r"(?im)^\s*ERROR:|Lost atoms", body)),
+            unit="step",
+        )
     restarts = list(_MD_RESTART.finditer(body))
     if restarts:
         body = body[restarts[-1].end() :]
@@ -148,6 +173,7 @@ def read_engine_logs(rows, engine, options_by_job, target, root, *, deadline):
             row["engine_evidence"] = {"status": "deadline_exceeded"}
             return 0, True
         options = options_by_job.get(row["job_id"], {})
+        lammps = options.get("md_backend") == "lammps"
         if (
             engine in {"md", "gromacs"}
             and options.get("tpr_path")
@@ -156,9 +182,9 @@ def read_engine_logs(rows, engine, options_by_job, target, root, *, deadline):
             options = dict(options, input_file=options["tpr_path"])
         try:
             name = options.get("gaussian_log_name") if engine == "gaussian" else None
-            name = name or adapter.log_names(options)[0]
+            name = "log.lammps" if lammps else name or adapter.log_names(options)[0]
             names = [name]
-            if engine in {"md", "gromacs"}:
+            if engine in {"md", "gromacs"} and not lammps:
                 names.append(name.removesuffix(".log") + ".cpt")
             if row["status"] in {"failed", "cancelled"} and name != "stderr":
                 names.append("stderr")
@@ -209,7 +235,9 @@ def read_engine_logs(rows, engine, options_by_job, target, root, *, deadline):
             "status": primary["status"],
             "observed_at": datetime.now(UTC).isoformat(),
             "allocation_epoch": row.get("allocation_epoch"),
-            "parser_version": adapter.adapter_version,
+            "parser_version": "chem.compute.md.lammps.thermo-tail.v1"
+            if lammps
+            else adapter.adapter_version,
             "files": [
                 {field: log[field] for field in _SOURCE_FIELDS if field in log}
                 for log in logs.values()

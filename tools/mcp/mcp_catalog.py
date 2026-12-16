@@ -644,6 +644,8 @@ def project_action_tools(_handlers, native_output_definitions, native_output_sch
                     "offset": {"type":"integer","minimum":0,"default":0},
                     "page_token": {"type":"string","pattern":"^[a-f0-9]{64}$",
                         "description":"With next_offset, read a page from exactly the same overview without contacting Slurm. Repeat the original selectors."},
+                    "page_cursor": {"type":"string","pattern":r"^[a-f0-9]{64}\.[a-f0-9]{64}\.[1-9][0-9]{0,9}$",
+                        "description":"Use next_page_cursor with project_root and the original execution_mode if needed. Retains the original snapshot, view and offset."},
                     "limit": {"type":"integer","minimum":1,"maximum":1000,"default":50,
                         "description":"Overview page size. receipt_detail=full also lists unchanged pending jobs."},
                     "include_intermediate": {"type": "boolean", "default": False,

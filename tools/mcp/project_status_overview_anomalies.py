@@ -3,6 +3,7 @@
 ANOMALY_REASONS = (
     "scheduler_failure",
     "scheduler_unknown",
+    "terminal_unconfirmed",
     "dependency_unsatisfied",
     "binding_conflict",
     "engine_error",
@@ -17,24 +18,31 @@ ANOMALY_REASONS = (
 
 
 def anomaly_reasons(row):
-    reasons = []
     status = row["status"]
     if status == "pending" and not (
         row.get("reason") == "DependencyNeverSatisfied"
+        or row.get("identity") == "mismatch"
         or row.get("monitor_health")
         or row.get("anomalies")
     ):
-        return reasons
+        return ()
+    reasons = []
     if status in {"failed", "cancelled"}:
         reasons.append("scheduler_failure")
     if status == "unknown":
         reasons.append("scheduler_unknown")
+    if row.get("terminal_unconfirmed"):
+        reasons.append("terminal_unconfirmed")
     if row.get("reason") == "DependencyNeverSatisfied":
         reasons.append("dependency_unsatisfied")
     if row.get("identity") == "mismatch":
         reasons.append("binding_conflict")
     progress = row.get("progress") or {}
-    if progress.get("error_observed") or progress.get("error_markers"):
+    if (
+        progress.get("error_observed")
+        or progress.get("error_markers")
+        or progress.get("status") == "engine_error"
+    ):
         reasons.append("engine_error")
     if (row.get("engine_evidence") or {}).get("startup_symptoms"):
         reasons.append("startup_symptom")
@@ -65,8 +73,9 @@ def anomaly_reasons(row):
 
 
 def reason_unconfirmed(reason, row):
-    if row["status"] == "unknown":
-        return reason != "scheduler_unknown"
+    status = row["status"]
+    if status == "unknown" or row.get("identity") != "matched":
+        return True
     if reason == "engine_error":
         return row.get("progress_status") != "observed"
     if reason == "startup_symptom":
@@ -75,7 +84,8 @@ def reason_unconfirmed(reason, row):
             for source in (row.get("engine_evidence") or {}).get("files", [])
         )
     if reason == "monitor_unhealthy":
-        return (row.get("monitor_health") or {}).get("status") not in {"recent", "overdue"}
+        health = row.get("monitor_health") or {}
+        return health.get("status") != "recent"
     numerical = row.get("numerical_evidence") or {}
     if reason == "electronic_convergence_unconfirmed":
         return numerical.get("electronic_status", "unknown") == "unknown"
@@ -85,5 +95,11 @@ def reason_unconfirmed(reason, row):
             "last_complete_step_only",
         }
     if reason == "dependency_unsatisfied":
-        return row["status"] == "pending" and row.get("dependency_status") in {None, "unknown"}
+        return status == "pending" and row.get("dependency_status") != "none"
+    if reason == "evidence_stale":
+        return row.get("progress_status") != "observed"
+    if reason == "evidence_conflict":
+        return row.get("scheduler_source") != "slurm_snapshot"
+    if reason == "scheduler_failure":
+        return row.get("scheduler_terminal_confirmed") is not True
     return False

@@ -39,6 +39,9 @@ def record_context(record, job, engine):
         )
         if values := {key: context[key] for key in selector if isinstance(context.get(key), str)}:
             result["output_selector"] = values
+        plan = record.get("preparation_plan") or {}
+        if engine == "md" and plan.get("engine_adapter_version") == "chem.compute.md.lammps.linear.v1":
+            result.setdefault("output_selector", {})["md_backend"] = "lammps"
     if record.get("project_root_sha256"):
         result["task_record_ref"] = task_record_ref(record, current=True)
     attempt = record.get("last_observation_attempt") or {}
