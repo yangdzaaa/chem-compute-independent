@@ -60,12 +60,31 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
 先用 `chem_compute_list_tools` 查看 `md-engine` 和 `md-analysis` 的完整输入。确认安装版是否有下列字段。开发分支验收通过本工作树的 stdio MCP 入口。
 
 1. 用 `md_system_preflight` 的 `parameters.packmol` 指定盒长 nm、容差 Å、种子、各组分电荷和分子数或目标 mol/L。核对实际取整、电中性、拓扑顺序。可用 `openmm_check` 检查本机 GRO/TOP。用 `gromacs_pipeline` 传 EM、NVT、NPT、生产 MDP 和独立种子。检查平衡区间、实际末步、检查点和日志，再将 `interface_inputs` 中的相对路径对照回收目录解析。
-2. `md_analysis_interface` 接收 `paths`、`topology`、`surface`、`carbon`、`nitrogen`、`edges_nm`、`discard_ps`、`stride`、`block_frames`。索引从零开始，法向为 a×b。原子浓度按瞬时分箱体积计算。XTC/TRR 使用保存的 ps 和晶格。OpenMM DCD 传 `native.engine=openmm`，LAMMPS 周期文本 dump 须包含 id、element 且按 ID 排序后匹配拓扑。传 `first_step`、`step_interval` 和单步 `dt`，OpenMM 与 lammps_metal 用 ps，lammps_real 用 fs，时间原点按第 0 步为 0。AIMD 的 `frame_interval_fs` 是相邻保存帧的时间。
+2. `md_analysis_interface` 接收 `paths`、`topology`、`surface`、`carbon`、`nitrogen`、`edges_nm`、`discard_ps`、`stride`、`block_frames`。索引从零开始，法向为 a×b。原子浓度按瞬时分箱体积计算。XTC/TRR 使用保存的 ps 和晶格。OpenMM DCD 传 `native.engine=openmm`。LAMMPS 周期文本 dump 须包含 id 和 element，或提供 type 列及 `native.type_symbols`。按 ID 排序后必须与拓扑元素顺序匹配。传 `first_step`、`step_interval` 和单步 `dt`，OpenMM 与 lammps_metal 用 ps，lammps_real 用 fs，时间原点按第 0 步为 0。AIMD 的 `frame_interval_fs` 是相邻保存帧的时间。
 3. 同一副本按时间排序文件，检查 `step_interval` 和 `expected_last_step`。不同副本以 `seed` 和 `replicas` 分开。长轨迹用 `detail=density`，可加 RDF 和取向。末段增长时加 `growing=true`，保留历次路径顺序及完整 `resume_state`。核对 pending_bytes、pending_frames、重复帧和新增帧。缓存丢失时省略状态，从原始文件重建。前缀变化须重新确认来源。浓度仅计完整块，RDF 和取向含未满块。
 4. 桥接用 full 输出，保留原始 result、topology、分副本 replica_paths、温度、元素与粒子 ID、采样和独立性依据。抽取 `extract` 指定的抽样后帧，核对 source_frame、step、cell_nm、whole_xyz_nm、原子序号及误差。检查 `sampling_diagnostics`、漂移和重复间标准误。分区扩散仅为连续留在区间内的条件估计。续算边界和删失规则见返回值。
 5. `md_analysis_bias` 的 `trajectory_windows` 按中心递增，每项含 path、center（nm）、k（kJ/mol/nm²）。同时传共同 topology、distance_pair、time_range_ps、edges 和 temperature_k。设置 min_overlap，检查邻窗重叠、有效样本和时间范围。PLUMED 输入用具名 COLVAR 字段及 rbias、时间单位和能量单位。请求 blocks、reference_bin 时，区间依据各等长独立块对同一参考箱的自由能差。PMF 以所给网格内的归一化概率密度为基础，最小值移至零，未加径向雅可比修正。保留来源哈希、单位和缺采样箱。
 
 模式示例使用本地隔离夹具。用实际轨迹和拓扑替换路径，按照文件中的步号与时间核对两段的重复边界。
+
+LAMMPS 轨迹含 type 列时，查 `lammps_type_evidence` 的检查帧数和 ID–type SHA-256。多个力场类型可以对应同一元素，type 变更仍视为不同的轨迹身份，应核对原输入后重新分析适用区间。若只保存 element，原子类型证据留缺。下例用三个粒子及 1 fs 的积分步长核验时间与原子映射。
+
+```json mcp=md_analysis_interface case=lammps_atom_types
+{
+  "paths": ["types.lammpstrj"],
+  "topology": "top.gro",
+  "surface": [0],
+  "carbon": [1],
+  "nitrogen": [2],
+  "edges_nm": [0, 0.5],
+  "discard_ps": 0,
+  "stride": 1,
+  "block_frames": 2,
+  "expected_last_step": 30,
+  "native": {"engine": "lammps_real", "first_step": 0, "step_interval": 10,
+             "dt": 1, "type_symbols": ["Au", "C", "N", "C"]}
+}
+```
 
 ```json mcp=md_analysis_interface case=joined
 {

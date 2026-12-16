@@ -346,6 +346,28 @@ def test_router(tmp_path):
             window_contact = contact_result["elapsed_window"]["contact"]
             assert window_contact["contact_time_ps"] == pytest.approx([0.5, 0, 2.5])
             await stream(contact_example | dict(joint_contact_nm=1.1), expected="error")
+            lammps = skill_example(
+                "chem-md-real-compute-runbook", "md_analysis_interface", case="lammps_atom_types"
+            )
+            path = tmp_path / lammps["paths"][0]
+            lammps.update(paths=[str(path)], topology=str(top))
+            dump = "".join(
+                f"ITEM: TIMESTEP\n{step}\nITEM: NUMBER OF ATOMS\n3\n"
+                "ITEM: BOX BOUNDS pp pp pp\n0 20\n0 20\n0 20\n"
+                "ITEM: ATOMS id type x y z\n3 3 2 0 0\n2 2 1 0 0\n1 1 0 0 0\n"
+                for step in (0, 10, 20, 30)
+            )
+            path.write_text(dump)
+            lmp = await stream(lammps)
+            assert lmp["lammps_ids"] == [1, 2, 3]
+            assert lmp["lammps_type_evidence"]["status"] == "validated_constant"
+            assert lmp["lammps_type_evidence"]["typed_frames"] == 4
+            assert lmp["time_ps"] == [0, 0.01, 0.02, 0.03]
+            head, last_frame = dump.rsplit("ITEM: TIMESTEP", 1)
+            path.write_text(head + "ITEM: TIMESTEP" + last_frame.replace("2 2 1", "2 4 1"))
+            await stream(lammps, expected="error")
+            path.write_text(dump)
+            assert (await stream(lammps))["lammps_type_evidence"] == lmp["lammps_type_evidence"]
             event_args = online_example | dict(
                 residence_events={"kind": "hydrogen", "index": 0},
                 residence_event_page={"offset": 0, "limit": 1},
