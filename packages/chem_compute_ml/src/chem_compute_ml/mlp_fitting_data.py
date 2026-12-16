@@ -1,0 +1,360 @@
+"""DFT frame identity, label conventions and split checks for potential fitting."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+from collections import Counter
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, StrictBool, StringConstraints
+
+Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=512)]
+SHA256 = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
+Vector = tuple[FiniteFloat, FiniteFloat, FiniteFloat]
+Matrix = tuple[Vector, Vector, Vector]
+Voigt = tuple[FiniteFloat, FiniteFloat, FiniteFloat, FiniteFloat, FiniteFloat, FiniteFloat]
+AtomIndex = Annotated[int, Field(strict=True, ge=0, lt=128)]
+
+
+class MlpInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class MlpError(ValueError):
+    """A domain rejection with a stable error code for callers."""
+
+    def __init__(self, code, detail=None):
+        self.code = code
+        self.detail = detail
+        super().__init__(f"{code}: {detail}" if detail is not None else code)
+
+
+class MlpGeometry(MlpInput):
+    species: tuple[Name, ...] = Field(min_length=1, max_length=128)
+    positions_angstrom: tuple[Vector, ...] = Field(min_length=1, max_length=128)
+    cell_angstrom: Matrix
+    pbc: tuple[StrictBool, StrictBool, StrictBool]
+
+    def to_ase(self):
+        import numpy as np
+        from ase import Atoms
+        from ase.data import atomic_numbers
+
+        if len(self.species) != len(self.positions_angstrom):
+            raise MlpError("atom_count_mismatch")
+        if any(not atomic_numbers.get(symbol) for symbol in self.species):
+            raise MlpError("unknown_species")
+        if not all(self.pbc):
+            raise MlpError("full_periodicity_required")
+        cell = np.asarray(self.cell_angstrom)
+        if np.max(np.abs(cell)) > 150 or np.linalg.det(cell) <= 1e-6 or np.linalg.cond(cell) > 200:
+            raise MlpError("invalid_periodic_cell", "requires a right-handed full-rank cell")
+        if np.max(np.abs(self.positions_angstrom)) > 1e5:
+            raise MlpError("positions_out_of_bounds")
+        return Atoms(self.species, positions=self.positions_angstrom, cell=cell, pbc=self.pbc)
+
+    @classmethod
+    def from_ase(cls, atoms):
+        return cls(
+            species=atoms.get_chemical_symbols(),
+            positions_angstrom=atoms.positions.tolist(),
+            cell_angstrom=atoms.cell.array.tolist(),
+            pbc=atoms.pbc.tolist(),
+        )
+
+
+class MlpLabelSource(MlpInput):
+    evidence_kind: Literal["synthetic", "replay", "native"]
+    source_ref: Name
+    source_sha256: SHA256
+    source_frame_index: Annotated[int, Field(strict=True, ge=0)]
+    source_version: Name
+    method_ref: Name
+    energy_reference: Name
+    energy_kind: Literal["total_energy", "free_energy", "sigma_zero_energy"]
+    electronic_converged: Literal[True]
+
+
+class MlpLabeledFrame(MlpInput):
+    frame_id: Name
+    parent_id: Name
+    trajectory_id: Name
+    split: Literal["train", "validation", "test"]
+    geometry: MlpGeometry
+    source: MlpLabelSource
+    energy: FiniteFloat
+    energy_unit: Literal["eV", "Ha"]
+    forces: tuple[Vector, ...] = Field(min_length=1, max_length=128)
+    force_unit: Literal["eV/angstrom", "Ha/bohr"]
+    force_basis: Literal["raw"]
+    # Source index -> geometry index. Ordered receipts can omit the identity permutation.
+    label_to_geometry: tuple[AtomIndex, ...] | None = Field(default=None, max_length=128)
+    force_species: tuple[Name, ...] | None = Field(default=None, max_length=128)
+    # xx, yy, zz, yz, xz, xy. GPa and kbar carry an explicit tensile/pressure convention.
+    stress: Voigt | None = None
+    stress_unit: Literal["eV/angstrom^3", "GPa", "kbar"] | None = None
+    stress_sign: Literal["tensile_positive", "pressure_positive"] | None = None
+
+
+class FrameBinding(MlpInput):
+    frame_id: Name
+    parent_id: Name
+    trajectory_id: Name
+    split: Literal["train", "validation", "test"]
+    source: MlpLabelSource
+
+
+def json_bytes(value):
+    return json.dumps(
+        value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+    ).encode()
+
+
+def digest(value):
+    return hashlib.sha256(json_bytes(value)).hexdigest()
+
+
+def composition(atoms):
+    return dict(sorted(Counter(atoms.get_chemical_symbols()).items()))
+
+
+def geometry_key(atoms):
+    """Screen same cells/positions up to atom permutation, rounding and PBC images."""
+    scaled = atoms.get_scaled_positions(wrap=False)
+    # Rounding can place a wrapped coordinate on the unit boundary.
+    wrapped = ((scaled % 1).round(7) % 1).tolist()
+    return digest(
+        [
+            atoms.cell.array.round(7).tolist(),
+            sorted(zip(atoms.numbers.tolist(), wrapped, strict=True)),
+        ]
+    )
+
+
+def frame_from_force_reference(
+    reference, *, source, energy_ev, frame_id, parent_id, trajectory_id, split
+):
+    """Adapt a same-frame upstream raw force receipt (e.g. VASP ionic-health).
+
+    The caller binds the energy and convergence of that same ionic frame in source.
+    A force-only receipt has no energy and cannot establish that binding itself.
+    """
+    if reference.get("force_basis") != "raw":
+        raise MlpError("raw_force_reference_required")
+    return MlpLabeledFrame.model_validate(
+        {
+            "frame_id": frame_id,
+            "parent_id": parent_id,
+            "trajectory_id": trajectory_id,
+            "split": split,
+            "source": source,
+            "geometry": reference.get("geometry"),
+            "energy": energy_ev,
+            "energy_unit": "eV",
+            "forces": reference.get("forces_ev_per_angstrom"),
+            "force_unit": "eV/angstrom",
+            "force_basis": "raw",
+        }
+    ).model_dump(mode="json")
+
+
+def frame_from_vasp_ionic_health(health, *, source, frame_id, parent_id, trajectory_id, split):
+    """Use the VASP ionic-health v1 first-step TOTEN and raw forces together."""
+    metadata = MlpLabelSource.model_validate(source)
+    if (
+        health.get("schema_version") != "vasp.ionic-health.v1"
+        or metadata.source_version != "vasp.ionic-health.v1"
+        or metadata.source_frame_index != 0
+        or metadata.energy_kind != "free_energy"
+    ):
+        raise MlpError("vasp_first_frame_free_energy_binding_required")
+    reference = health.get("first_force_reference")
+    frames = [
+        row
+        for segment in health.get("segments", ())
+        for row in segment["frames"]
+        if row.get("step") == 1 and row.get("ionic_iteration") == 1
+    ]
+    if (
+        reference is None
+        or len(frames) != 1
+        or frames[0].get("scf_converged") is not True
+        or frames[0].get("free_energy_ev") is None
+    ):
+        raise MlpError("same_frame_vasp_energy_or_forces_missing")
+    return frame_from_force_reference(
+        reference,
+        source=metadata,
+        energy_ev=frames[0]["free_energy_ev"],
+        frame_id=frame_id,
+        parent_id=parent_id,
+        trajectory_id=trajectory_id,
+        split=split,
+    )
+
+
+def labeled_frames_from_extxyz(text, expected_sha256, bindings):
+    """Read ASE extxyz labels with explicit per-frame provenance and canonical ASE units.
+
+    The source digest binds the UTF-8 document. Energy must be stored as energy,
+    forces as raw Cartesian forces, and stress as ASE tensile-positive stress.
+    A single file belongs to one split. Geometry-only trajectory exports lack
+    the label fields and are rejected here.
+    """
+    import numpy as np
+    from ase.io.extxyz import read_extxyz
+    from ase.stress import full_3x3_to_voigt_6_stress
+
+    if not isinstance(text, str) or len(text) > 8_000_000 or not 1 <= len(bindings) <= 128:
+        raise MlpError("extxyz_size_or_frame_count_out_of_range")
+    if hashlib.sha256(text.encode()).hexdigest() != expected_sha256:
+        raise MlpError("extxyz_digest_mismatch")
+    metadata = [FrameBinding.model_validate(binding) for binding in bindings]
+    if len({binding.split for binding in metadata}) != 1:
+        raise MlpError("cross_split_source_leakage")
+    _check_extxyz_headers(text, len(metadata))
+    try:
+        parsed = list(read_extxyz(io.StringIO(text), index=slice(None)))
+    except (ValueError, TypeError, KeyError, IndexError, OverflowError) as exc:
+        raise MlpError("invalid_extxyz", str(exc)) from exc
+    if len(parsed) != len(metadata):
+        raise MlpError("extxyz_frame_count_mismatch")
+    frames = []
+    for index, (atoms, binding) in enumerate(zip(parsed, metadata, strict=True)):
+        if (
+            binding.source.source_frame_index != index
+            or binding.source.source_sha256 != expected_sha256
+        ):
+            raise MlpError("extxyz_frame_provenance_mismatch", binding.frame_id)
+        results = atoms.calc.results if atoms.calc else {}
+        if (
+            atoms.info.get("label_status") == "unlabeled"
+            or "energy" not in results
+            or "forces" not in results
+        ):
+            raise MlpError("extxyz_energy_or_raw_forces_missing", binding.frame_id)
+        stress_options = {}
+        if "stress" in results:
+            stress = np.asarray(results["stress"])
+            if stress.shape == (3, 3):
+                if not np.allclose(stress, stress.T, rtol=0, atol=1e-10):
+                    raise MlpError("nonsymmetric_extxyz_stress", binding.frame_id)
+                stress = full_3x3_to_voigt_6_stress(stress)
+            stress_options = {
+                "stress": stress.tolist(),
+                "stress_unit": "eV/angstrom^3",
+                "stress_sign": "tensile_positive",
+            }
+        frame = MlpLabeledFrame(
+            **binding.model_dump(),
+            geometry=MlpGeometry.from_ase(atoms),
+            energy=results["energy"],
+            energy_unit="eV",
+            forces=results["forces"].tolist(),
+            force_basis="raw",
+            force_unit="eV/angstrom",
+            **stress_options,
+        )
+        canonical_labels(frame)
+        frames.append(frame.model_dump(mode="json"))
+    return frames
+
+
+def _check_extxyz_headers(text, expected_frames):
+    """Bound atom allocations before invoking the ASE reader."""
+    stream = io.StringIO(text)
+    frame_count = 0
+    for header in stream:
+        if not header.strip():
+            continue
+        try:
+            n = int(header.strip())
+        except ValueError as exc:
+            raise MlpError("invalid_extxyz_atom_count") from exc
+        if not 1 <= n <= 128:
+            raise MlpError("extxyz_atom_count_out_of_range")
+        for _ in range(n + 1):  # comment and Cartesian atom rows
+            if not stream.readline():
+                raise MlpError("truncated_extxyz_frame")
+        frame_count += 1
+        if frame_count > expected_frames:
+            raise MlpError("extxyz_frame_count_mismatch")
+    if frame_count != expected_frames:
+        raise MlpError("extxyz_frame_count_mismatch")
+
+
+def canonical_labels(frame):
+    import numpy as np
+    from ase import units
+    from ase.stress import voigt_6_to_full_3x3_stress
+
+    atoms = frame.geometry.to_ase()
+    n = len(atoms)
+    mapping = tuple(range(n)) if frame.label_to_geometry is None else frame.label_to_geometry
+    if len(frame.forces) != n or sorted(mapping) != list(range(n)):
+        raise MlpError("invalid_force_atom_mapping", frame.frame_id)
+    if frame.force_species is None and frame.label_to_geometry is not None:
+        raise MlpError("mapped_force_species_required", frame.frame_id)
+    if frame.force_species is not None and frame.force_species != tuple(
+        frame.geometry.species[i] for i in mapping
+    ):
+        raise MlpError("force_species_mismatch", frame.frame_id)
+    forces = np.empty((n, 3))
+    forces[list(mapping)] = frame.forces
+    if frame.force_unit == "Ha/bohr":
+        forces *= units.Hartree / units.Bohr
+    energy = frame.energy * (units.Hartree if frame.energy_unit == "Ha" else 1)
+    stress = None
+    if frame.stress is not None:
+        if frame.stress_unit is None or frame.stress_sign is None:
+            raise MlpError("stress_unit_and_sign_required", frame.frame_id)
+        factor = {"eV/angstrom^3": 1, "GPa": units.GPa, "kbar": 0.1 * units.GPa}
+        sign = -1 if frame.stress_sign == "pressure_positive" else 1
+        stress = (
+            voigt_6_to_full_3x3_stress(np.asarray(frame.stress)) * factor[frame.stress_unit] * sign
+        )
+    elif frame.stress_unit is not None or frame.stress_sign is not None:
+        raise MlpError("stress_values_required", frame.frame_id)
+    if not (
+        np.isfinite(energy)
+        and np.isfinite(forces).all()
+        and (stress is None or np.isfinite(stress).all())
+    ):
+        raise MlpError("nonfinite_converted_label", frame.frame_id)
+    return atoms, energy, forces, stress
+
+
+def check_dataset(frames, *, require_train=True):
+    """Enforce independent parent, trajectory, and source artifacts across splits."""
+    splits = {frame.split for frame in frames}
+    if require_train and not {"train", "test"} <= splits:
+        raise MlpError("train_and_test_splits_required")
+    lineage = {
+        (frame.source.method_ref, frame.source.energy_reference, frame.source.energy_kind)
+        for frame in frames
+    }
+    if len(lineage) != 1:
+        raise MlpError("incompatible_method_or_energy_reference")
+    groups = {}
+    frame_ids, source_frames, geometries = set(), set(), {}
+    for frame in frames:
+        if frame.frame_id in frame_ids:
+            raise MlpError("duplicate_frame_id", frame.frame_id)
+        frame_ids.add(frame.frame_id)
+        source_frame = (frame.source.source_sha256, frame.source.source_frame_index)
+        if source_frame in source_frames:
+            raise MlpError("duplicate_source_frame", frame.frame_id)
+        source_frames.add(source_frame)
+        for kind, key in (
+            ("parent", frame.parent_id),
+            ("trajectory", frame.trajectory_id),
+            ("source", frame.source.source_sha256),
+        ):
+            if groups.setdefault((kind, key), frame.split) != frame.split:
+                raise MlpError(f"cross_split_{kind}_leakage", key)
+        key = geometry_key(frame.geometry.to_ase())
+        if geometries.setdefault(key, frame.split) != frame.split:
+            raise MlpError("cross_split_duplicate_geometry", frame.frame_id)
+    return next(iter(lineage)), set(groups), set(geometries)
