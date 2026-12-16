@@ -151,6 +151,8 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
 
 用上面的 `joint_density` 示例续读后，在 `shell_residence.observed_exchange` 核对 `entries`、`exits` 和同时观察到入壳、离壳的 `turnover_intervals`。`mean_CN_atom_counts` 及 `joint_CN_time_fraction` 按保存观测间的实际时长计算。首帧在壳内和末帧仍在壳内的分子分别保留首尾删失。跨源的相同重启记录去重后，只统计一次前后观测变化。只有一个完整帧时，时长归一量留空。若旧状态缺少交换累积量，移除 `resume_state` 后从原始轨迹重建。
 
+在 `shell_residence.residence` 和 `hydrogen_residence` 中，`mean_complete_residence_bounds_ps` 使用每次观测到的进入、离开两侧采样间隔，假设各间隔内只有一次转变。尚未结束或进入时刻未知的驻留仍按删失处理。完整事件不足时留空。这个范围反映保存间隔带来的时长分辨率。`residence_survival` 的 Greenwood 区间另用于点生存概率。若续读状态产生于加入时长边界之前，从原始轨迹重建。
+
 完整分析同时指定 `charge_profile`、`joint_blocks` 和时间格时，`joint_blocks.elapsed.blocks` 带同一时间窗的电荷密度与累计面电荷。每块还记录从该块进入的完整与右删失联合驻留事件数，以及完整事件时长之和。事件可跨块并随访至离开或轨迹终点。桥接读取同窗 C/N 及全轨联合驻留，新增逐块电荷和驻留字段可随结果保留供独立复核。
 
 `charge_profile.charges_e` 按拓扑原子顺序给出整盒力场部分电荷，`source_ref` 记录参数来源。核对 `net_cell_charge_e`、`cell_neutral` 和积分范围外电荷。以 `a×b` 为法向，每帧按瞬时分箱体积计算 `density_e_nm3`，`cumulative_e_nm2` 从第一个箱边界置零。计算电势还需要独立的电静力模型和边界条件。密度模式的电荷均值纳入所有已选帧，标准误采用已完成的帧块。启用时间格时还返回观测时长加权的电荷均值。

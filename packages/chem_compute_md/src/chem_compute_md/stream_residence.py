@@ -10,7 +10,7 @@ COS_EDGES = np.linspace(-1, 1, 5)
 MAX_RECORDED_EVENTS = 4096
 
 
-def _observe(trace, labels, times, cosine=None):
+def _observe(trace, labels, times, cosine=None, *, resolution=False):
     """Carry the last observed state and close spells only at observed transitions."""
     rows = trace.setdefault("rows", {})
     previous = trace.get("last")
@@ -22,9 +22,11 @@ def _observe(trace, labels, times, cosine=None):
         values = None if cosine is None else cosine[i].tolist()
         if previous is None:
             starts = [None] * len(current)
+            entry_gaps = [0.0] * len(current) if resolution else None
         else:
             interval = time - previous["time"]
             starts = previous["starts"]
+            entry_gaps = previous.get("entry_gaps")
             for j, key in enumerate(previous["labels"]):
                 if key is not None:
                     row = rows[key]
@@ -35,9 +37,14 @@ def _observe(trace, labels, times, cosine=None):
                         bin_index = min(int((value + 1) * 2), 3)
                         row["histogram"][bin_index] += interval
                     if key != current[j] and starts[j] is not None:
-                        duration = str(time - starts[j])
+                        span = time - starts[j]
+                        duration = str(span)
                         exits = row["exits"]
                         exits[duration] = exits.get(duration, 0) + 1
+                        if resolution:
+                            bounds = row.setdefault("duration_bounds_ps", [0.0, 0.0])
+                            bounds[0] += previous["time"] - starts[j]
+                            bounds[1] += span + entry_gaps[j]
                     if j == recorded_index and key != current[j]:
                         events = trace.setdefault("events", [])
                         if len(events) < MAX_RECORDED_EVENTS:
@@ -46,6 +53,8 @@ def _observe(trace, labels, times, cosine=None):
                             trace["unrecorded"] = trace.get("unrecorded", 0) + 1
                 if key != current[j]:
                     starts[j] = time if current[j] is not None else None
+                    if resolution:
+                        entry_gaps[j] = interval if current[j] is not None else 0.0
         for key in current:
             if key is None:
                 continue
@@ -54,6 +63,8 @@ def _observe(trace, labels, times, cosine=None):
             if previous is None:
                 rows[key]["left"] += 1
         previous = dict(time=time, labels=current, starts=starts, values=values)
+        if resolution:
+            previous["entry_gaps"] = entry_gaps
     trace["last"] = previous
     if sum(len(row["exits"]) for row in rows.values()) > 100_000:
         raise ValueError("residence state exceeds 100,000 distinct completed durations")
@@ -114,28 +125,45 @@ def _report(trace):
                 exits, [duration for duration in current if duration is not None], counts
             ),
         )
+        if "entry_gaps" in last:
+            complete = sum(counts)
+            result.update(_resolved_dwell(complete, exits, counts, row.get("duration_bounds_ps")))
         yield key, row, result
 
 
-def observe_joint_residence(trace, occupied, times):
+def _resolved_dwell(complete=0, durations=(), counts=(), bounds=None):
+    return dict(
+        mean_complete_residence_ps=sum(t * n for t, n in zip(durations, counts, strict=True))
+        / complete
+        if complete
+        else None,
+        mean_complete_residence_bounds_ps=[value / complete for value in bounds]
+        if complete
+        else None,
+    )
+
+
+def _empty_residence(resolution=False):
+    return dict(
+        site_time_ps=0.0,
+        left_censored=0,
+        right_censored=0,
+        residence_survival=survival_from_follow_up([], []),
+        **(_resolved_dwell() if resolution else {}),
+    )
+
+
+def observe_joint_residence(trace, occupied, times, *, resolution=False):
     labels = [
         [str(layer) if value else None for layer, value in enumerate(frame)] for frame in occupied
     ]
-    _observe(trace, labels, times)
+    _observe(trace, labels, times, resolution=resolution)
 
 
 def report_joint_residence(trace, layers):
     entries = {int(key): result for key, _, result in _report(trace)}
-    return [
-        entries.get(layer)
-        or dict(
-            site_time_ps=0.0,
-            left_censored=0,
-            right_censored=0,
-            residence_survival=survival_from_follow_up([], []),
-        )
-        for layer in range(layers)
-    ]
+    resolution = "entry_gaps" in trace["last"]
+    return [entries.get(layer) or _empty_residence(resolution) for layer in range(layers)]
 
 
 def _observe_shell_exchange(exchange, membership, times, composition, last):
@@ -180,7 +208,7 @@ def observe_shell(state, options, x, cell, times, vectors):
     requested = options.get("residence_events")
     if requested and requested["kind"] == "shell":
         trace["record_index"] = requested["index"]
-    observe_joint_residence(trace, membership, times)
+    observe_joint_residence(trace, membership, times, resolution=True)
 
 
 def _observe_bond_lags(state, present, times, tick, limit):
@@ -236,7 +264,9 @@ def observe_solvent(state, options, x, cell, z, edges, normal, times, vectors, i
             trace = traces.setdefault(key, {})
             if requested == {"kind": "hydrogen", "index": i}:
                 trace["record_index"] = 0
-            _observe(trace, [["on" if value else None] for value in present], times)
+            _observe(
+                trace, [["on" if value else None] for value in present], times, resolution=True
+            )
             if "dynamics_max_lag_frames" in hbonds:
                 _observe_bond_lags(
                     trace.setdefault("lags", {}),
@@ -320,12 +350,7 @@ def report_solvent(state, options, result):
             trace = state["hydrogen"][key]
             row = next((entry for _, _, entry in _report(trace)), None)
             if row is None:
-                row = dict(
-                    site_time_ps=0.0,
-                    left_censored=0,
-                    right_censored=0,
-                    residence_survival=survival_from_follow_up([], []),
-                )
+                row = _empty_residence(resolution=True)
             row["triple"] = triple
             duration = result["observed_duration_ps"]
             row["time_occupancy"] = row["site_time_ps"] / duration if duration else None

@@ -279,6 +279,11 @@ def test_router(tmp_path):
                     lag_tail["hydrogen_residence"][0]["lag_correlations"][key]
                     == (lag_full["hydrogen_bonds"][0]["dynamics"][key])
                 )
+            for key in ("mean_complete_residence_ps", "mean_complete_residence_bounds_ps"):
+                assert (
+                    lag_tail["hydrogen_residence"][0][key]
+                    == lag_full["hydrogen_bonds"][0]["dynamics"][key]
+                )
             species_events = event_args | dict(
                 residence_events={"kind": "species", "index": 0, "site_index": 0}
             )
@@ -473,6 +478,9 @@ def test_router(tmp_path):
             )
             assert [r["left_censored"] for r in shell["residence"]] == [1, 0]
             assert [r["right_censored"] for r in shell["residence"]] == [0, 1]
+            assert shell["residence"][0]["mean_complete_residence_bounds_ps"] is None
+            assert shell["residence"][1]["mean_complete_residence_bounds_ps"] == [0, 3.5]
+            assert shell["residence"][1]["mean_complete_residence_ps"] == 2.5
             assert [
                 row["residence_survival"] for row in continued["shell_residence"]["residence"]
             ] == [row["residence_survival"] for row in full_shell["shell"]["residence"]]

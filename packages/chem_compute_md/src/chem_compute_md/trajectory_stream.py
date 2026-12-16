@@ -883,9 +883,9 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         chunk = min(chunk, max(1, 250_000 // max(1, len(options["rdf_edges_nm"]) - 1)))
     settings = [_identity(topology), discard, stride, seed, options]
     if hbonds:
-        settings.append("hydrogen_network_v1")
+        settings.append("hydrogen_residence_bounds_v2")
     if shell:
-        settings.append("shell_exchange_v1")
+        settings.append("shell_exchange_bounds_v2")
     config = hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()
     files = [_identity(p) for p in paths]
     state = dict(state or {})

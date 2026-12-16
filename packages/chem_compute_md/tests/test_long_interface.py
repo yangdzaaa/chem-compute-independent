@@ -367,6 +367,33 @@ def test_stream_hydrogen_lags_with_missing_tick_and_rebinding(series):
     assert _bond_lags(counts, 1)["continuous_survival"] == [None] * 7
 
 
+def test_stream_residence_bounds_after_checkpoint_pending_spell():
+    import json
+
+    from chem_compute_md.hbond_dynamics import dynamics
+    from chem_compute_md.stream_residence import _observe, _report
+
+    times = np.array([0.0, 1.0, 3.0, 5.0, 8.0, 9.0, 13.0, 15.0])
+    mask = np.array([True, False, True, True, False, False, True, True])
+    labels = [["on" if value else None] for value in mask]
+    trace = {}
+    _observe(trace, labels[:4], times[:4], resolution=True)
+    before = next(_report(trace))[2]
+    assert before["mean_complete_residence_bounds_ps"] is None
+    assert before["residence_survival"]["known_entry_right_censored"] == 1
+    resumed = json.loads(json.dumps(trace))
+    _observe(resumed, labels[4:], times[4:], resolution=True)
+    row = next(_report(resumed))[2]
+    full = dynamics(mask, times, limit=3, tick=1)
+    for key in (
+        "residence_survival",
+        "mean_complete_residence_ps",
+        "mean_complete_residence_bounds_ps",
+    ):
+        assert row[key] == full[key]
+    assert row["mean_complete_residence_bounds_ps"] == [2, 7]
+
+
 @pytest.mark.parametrize("random_walk", [False, True])
 def test_block_msd_matches_independent_displacements(series, tmp_path, random_walk):
     md = pytest.importorskip("mdtraj")
