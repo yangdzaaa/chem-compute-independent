@@ -442,7 +442,16 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                     },
                     "free_energy": {
                         "type": "object",
-                        "description": "Selected point replay. Each states role needs structure_sha256 and expected_mode_count plus its matching vib/POSCAR and vib/OUTCAR. Supply temperature_k and reference_ref. For surfaces add reference_adjustment_ev_per_bulk_cell. For adsorption add reference_adjustment_ev_per_molecule and che (convention, potential_v, potential_reference_v, ph, ph_reference, electrons_consumed and protons_consumed per molecule).",
+                        "description": (
+                            "Replay matching vib/POSCAR and vib/OUTCAR for the selected point. Each states role needs "
+                            "structure_sha256 and expected_mode_count. Supply temperature_k and reference_ref. Optional "
+                            "require_active_mode_count and minimum_frequency_cm1 check the vibrational subspace. "
+                            "Surfaces use reference_adjustment_ev_per_bulk_cell. Optional temperatures_k evaluates a fixed geometry grid. "
+                            "An excess-species surface also needs reservoir_chemical_potentials_ev, one species-to-eV map per temperature. "
+                            "Adsorption uses reference_adjustment_ev_per_molecule and che (convention, potential_v, potential_reference_v, "
+                            "ph, ph_reference, electrons_consumed and protons_consumed per molecule). Choose at most one solution "
+                            "activity correction or gas_reference (pressure_bar, reference_pressure_bar, temperature_k, reference_ref)."
+                        ),
                     },
                     "modeling_request": {
                         "type": "object",

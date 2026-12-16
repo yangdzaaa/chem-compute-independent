@@ -828,6 +828,21 @@ def test_eos_volume_series_via_router_with_cache_and_mixed_settings(tmp_path, mo
         wrong_temp = dict(thermal, solution=dict(thermal["solution"], temperature_k=310))
         assert "free_energy:invalid_solution_activity_or_standard_state" in review(
             "acceptance", **adsorption, free_energy=wrong_temp)["blockers"]
+        gas_thermal = {key: value for key, value in thermal.items() if key != "solution"}
+        gas_thermal["gas_reference"] = {"pressure_bar": 4, "reference_pressure_bar": 1,
+                                        "temperature_k": 300, "reference_ref": thermal["reference_ref"]}
+        gas = review("acceptance", **adsorption, free_energy=gas_thermal)["free_energy"]
+        assert gas["selected_ev_per_molecule"] - free["selected_ev_per_molecule"] == pytest.approx(
+            -8.617333262145e-5*300*np.log(2))
+        both = dict(gas_thermal, solution=thermal["solution"])
+        assert "free_energy:choose_one_molecular_standard_state_shift" in review(
+            "acceptance", **adsorption, free_energy=both)["blockers"]
+        duplicate = dict(gas_thermal, zero_point_energy_ev=.0124)
+        assert "free_energy:unsupported_surface_thermal_fields:zero_point_energy_ev" in review(
+            "acceptance", **adsorption, free_energy=duplicate)["blockers"]
+        frozen = dict(gas_thermal, require_active_mode_count=True)
+        assert "free_energy:frequency_expected_modes_do_not_match_active_dof:scan" in review(
+            "acceptance", **adsorption, free_energy=frozen)["blockers"]
         molecular = Path(adsorption["workdir"]) / "point-000-reference/vasprun.xml"
         molecule_output = molecular.read_text()
         for tag, old, new in (("ISPIN", "2", "1"), ("LSOL", "T", "F")):
@@ -885,6 +900,9 @@ def test_eos_volume_series_via_router_with_cache_and_mixed_settings(tmp_path, mo
         assert review("preflight", **dict(mixed, analysis_parameters=invalid_slab))["blockers"] == [
             "surface_reference_strain_mismatch"]
         surface = dict(mixed, workdir=str(tmp_path / "surface"), analysis_parameters=slab)
+        surface_example = skill_example("chem-vasp-real-compute-runbook", "vasp_task_family_check",
+                                        case="surface_temperature")
+        surface_thermal = surface_example["arguments"]["free_energy"]
         for entry in build_specialized_series("convergence", base, slab):
             folder = Path(surface["workdir"]) / entry["key"]
             cutoff = entry["metadata"]["value"]
@@ -894,12 +912,31 @@ def test_eos_volume_series_via_router_with_cache_and_mixed_settings(tmp_path, mo
                 xml.write_text(xml.read_text().replace(">-12<", ">-10<"))
             (folder / "INCAR").write_text(f"ENCUT={cutoff}\n")
             (folder / "KPOINTS").write_text("Gamma\n0\nGamma\n1 1 1\n0 0 0\n")
+            if cutoff == 400:
+                role = entry["metadata"]["role"]
+                (folder / "vib").mkdir()
+                (folder / "vib/POSCAR").write_text(entry["poscar"])
+                (folder / "vib/OUTCAR").write_text(
+                    "Iteration 1( 1)\naborting loop because EDIFF is reached\n"
+                    "1 f = 3 THz 100 cm-1 12.4 meV\nGeneral timing and accounting informations\n"
+                )
+                surface_thermal["states"][role] = {"structure_sha256": entry["structure"]["content_sha256"],
+                                                   "expected_mode_count": 1}
         surface_result = review("acceptance", **surface)
         assert surface_result["status"] == "ok", surface_result
         assert surface_result["details"]["surface_terminations"] == ["Si-rich", "O-rich"]
         assert surface_result["details"]["observable_values"] == pytest.approx([0, 0, 0])
         assert surface_result["details"]["components"][0]["reservoir_range"] == pytest.approx(
             np.asarray([-1, 1]) / (2 * 5.43**2))
+        grid = review("acceptance", template=surface_example, **surface)["free_energy"]
+        assert grid["face_resolution"] == "mean_only"
+        assert [row["selected_ev_per_angstrom2"] for row in grid["temperature_rows"]] == pytest.approx(
+            np.asarray([-.5, 0, .5]) / (2 * 5.43**2))
+        assert grid["temperature_rows"][1]["selected_ev_per_angstrom2"] == grid["selected_ev_per_angstrom2"]
+        missing_reservoir = {key: value for key, value in surface_thermal.items()
+                             if key != "reservoir_chemical_potentials_ev"}
+        assert "free_energy:one_reservoir_composition_per_surface_temperature_required" in review(
+            "acceptance", **surface, free_energy=missing_reservoir)["blockers"]
     finally:
         process.kill()
         process.wait()
