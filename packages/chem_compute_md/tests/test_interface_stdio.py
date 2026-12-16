@@ -145,6 +145,47 @@ def test_router(tmp_path):
             prefix = await stream(online_example | dict(paths=online_example["paths"][:1]))
             continued = await stream(online_example | dict(resume_state=prefix["resume_state"]))
             assert continued["new_frames"] == continued["duplicates_removed"] == 2
+            assert continued["charge_segment_page"]["next_offset"] == 1
+            assert continued["charge_segment_page"]["segments"][0]["frames"] == 4
+            charge_page = await stream(
+                online_example
+                | dict(
+                    resume_state=continued["resume_state"],
+                    charge_segment_page=dict(offset=1, limit=1),
+                )
+            )
+            assert charge_page["recovery"]["decoded_frames"] == 0
+            assert charge_page["charge_segment_page"]["next_offset"] is None
+            assert charge_page["charge_segment_page"]["segments"][0]["frames"] == 2
+            replacement = str(tmp_path / "repaired.xtc")
+            changed_xyz = xyz[2:].copy()
+            changed_xyz[-1, 2, 1] = -0.8
+            with md.open(replacement, "w") as sink:
+                sink.write(
+                    changed_xyz, time=t[2:], step=(100 * t[2:]).astype(np.int32), box=cells[2:]
+                )
+            changed = online_example | dict(
+                paths=[online_example["paths"][0], replacement],
+                charge_segment_page=dict(offset=1, limit=1),
+            )
+            recovery = changed | dict(resume_state=continued["resume_state"])
+            await stream(recovery, expected="error")
+            repaired = await stream(recovery | dict(rebuild_changed=True))
+            assert repaired["recovery"]["processed_segments"] == [1]
+            assert repaired["recovery"]["reused_closed_segments"] == 1
+            rebuilt = await stream(changed)
+            for key in (
+                "charge_profile",
+                "charge_segment_page",
+                "conditioned_species",
+                "shell_residence",
+                "hydrogen_residence",
+            ):
+                assert repaired[key] == rebuilt[key]
+            assert (
+                repaired["charge_segment_page"]["segments"][0]["profile"]["cumulative_e_nm2"][-1]
+                > 0
+            )
             assert (
                 continued["conditioned_species"][0]["layers"]
                 == (documented["species"][0]["conditioned"]["layers"])
