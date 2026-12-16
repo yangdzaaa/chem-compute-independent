@@ -7,6 +7,8 @@ import json
 
 from chem_compute_ml.matrix_regression import digest
 
+_PAGE_METADATA = {"request_sha256", "cache_status", "page_sha256", "report_sha256"}
+
 
 def project_report(analysis, request, request_sha, analysis_sha, cache_status):
     if request.expected_analysis_sha256 and analysis_sha != request.expected_analysis_sha256:
@@ -32,6 +34,9 @@ def project_report(analysis, request, request_sha, analysis_sha, cache_status):
             for key, value in analysis["holdout_comparisons"].items()
         },
     )
+    report["page_sha256"] = digest(_page_content(report))
+    if request.expected_page_sha256 and request.expected_page_sha256 != report["page_sha256"]:
+        raise ValueError("explanation_page_digest_mismatch")
     if request.show_cache_status:
         report["cache_status"] = cache_status
     if request.export_format:
@@ -43,6 +48,10 @@ def project_report(analysis, request, request_sha, analysis_sha, cache_status):
             f"explanation_output_budget_exceeded: bytes={size}, max_output_bytes={request.max_output_bytes}; use an effect page or compact output"
         )
     return report
+
+
+def _page_content(report):
+    return {key: value for key, value in report.items() if key not in _PAGE_METADATA}
 
 
 def _project_section(
@@ -96,11 +105,7 @@ def _project_section(
 
 def _export(report, format_):
     if format_ == "json":
-        stable = {
-            key: value
-            for key, value in report.items()
-            if key not in {"request_sha256", "cache_status"}
-        }
+        stable = dict(_page_content(report), page_sha256=report["page_sha256"])
         content = json.dumps(stable, ensure_ascii=True, sort_keys=True, allow_nan=False)
         media_type = "application/json"
     else:
@@ -122,6 +127,8 @@ def _export(report, format_):
                 "interval_status",
                 "supported_folds",
                 "descriptive_fold_sd",
+                "analysis_sha256",
+                "page_sha256",
             ]
         )
         for holdout, section in [("primary", report), *report["holdout_comparisons"].items()]:
@@ -146,6 +153,8 @@ def _export(report, format_):
                         effect["interval_status"],
                         effect["cross_fold_consistency"]["supported_fits"],
                         effect["cross_fold_consistency"]["descriptive_fold_sd"],
+                        report["analysis_sha256"],
+                        report["page_sha256"],
                     ]
                 )
         content = buffer.getvalue()
@@ -157,6 +166,7 @@ def _export(report, format_):
             "evaluation_scope",
             "request_sha256",
             "analysis_sha256",
+            "page_sha256",
             "effect_page",
         )
     }
@@ -176,3 +186,41 @@ def _export(report, format_):
             sha256=hashlib.sha256(content.encode()).hexdigest(),
         ),
     )
+
+
+def read_explanation_export(receipt, *, expected_sha256, expected_page_sha256):
+    """Decode a retained export using the caller's independently retained content and page hashes."""
+    artifact = receipt.get("export")
+    if not isinstance(artifact, dict) or not isinstance(artifact.get("content"), str):
+        raise ValueError("invalid_explanation_export")
+    content = artifact["content"]
+    if (
+        hashlib.sha256(content.encode()).hexdigest() != expected_sha256
+        or artifact.get("sha256") != expected_sha256
+    ):
+        raise ValueError("explanation_export_digest_mismatch")
+    if receipt.get("page_sha256") != expected_page_sha256:
+        raise ValueError("explanation_page_digest_mismatch")
+    if (artifact.get("format"), artifact.get("media_type")) == ("json", "application/json"):
+        report = json.loads(content)
+        if (
+            not isinstance(report, dict)
+            or report.get("page_sha256") != expected_page_sha256
+            or digest(_page_content(report)) != expected_page_sha256
+            or report.get("analysis_sha256") != receipt.get("analysis_sha256")
+        ):
+            raise ValueError("explanation_page_digest_mismatch")
+        return report
+    if (artifact.get("format"), artifact.get("media_type")) == ("csv", "text/csv"):
+        reader = csv.DictReader(io.StringIO(content, newline=""))
+        if not {"analysis_sha256", "page_sha256", "features_json"} <= set(reader.fieldnames or []):
+            raise ValueError("invalid_explanation_export")
+        rows = list(reader)
+        if any(
+            row["page_sha256"] != expected_page_sha256
+            or row["analysis_sha256"] != receipt.get("analysis_sha256")
+            for row in rows
+        ):
+            raise ValueError("explanation_page_digest_mismatch")
+        return rows
+    raise ValueError("invalid_explanation_export_format")

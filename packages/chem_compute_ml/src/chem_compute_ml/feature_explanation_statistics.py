@@ -1,6 +1,6 @@
 """Group-preserving perturbations and summaries for regression explanations."""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 
 
@@ -32,16 +32,26 @@ class BlockExchange:
 
         rng = np.random.default_rng(seed)
         for _ in range(repeats):
-            order = np.arange(len(self.eligible))
+            order = np.arange(len(self.eligible), dtype=np.intp)
             for bucket in self.buckets:
                 cycle = bucket[rng.permutation(len(bucket))]
                 order[cycle] = np.roll(cycle, 1, axis=0)
             yield order
 
+    def weighted_orders(self, repeats, seed):
+        """Collapse identical donor maps while preserving their Monte Carlo weights."""
+        import numpy as np
+
+        if not self.buckets:
+            return []
+        counts = Counter(order.tobytes() for order in self.orders(repeats, seed))
+        return [(np.frombuffer(key, dtype=np.intp), count) for key, count in counts.items()]
+
 
 def block_exchange(rows, groups, roles, within_element, *, strata=None):
     """Exchange complete blocks between different groups with matching row roles."""
     import numpy as np
+    from ase.data import atomic_numbers
 
     blocks = defaultdict(list)
     for index, group in enumerate(groups):
@@ -54,7 +64,9 @@ def block_exchange(rows, groups, roles, within_element, *, strata=None):
             excluded["outside_conditioning_support"] += 1
             continue
         metals = {rows[i].element for i in block}
-        if within_element and (len(metals) != 1 or None in metals):
+        if within_element and (
+            len(metals) != 1 or not all(atomic_numbers.get(metal) for metal in metals)
+        ):
             excluded["missing_or_mixed_element"] += 1
             continue
         metal = next(iter(metals)) if within_element else None
@@ -63,7 +75,7 @@ def block_exchange(rows, groups, roles, within_element, *, strata=None):
             row_roles = explicit
             role_source = "declared"
         elif len(block) == 1:
-            row_roles = [""]
+            row_roles = [rows[block[0]].species or ""]
             role_source = "single_row"
         else:
             row_roles = [rows[i].species for i in block]
@@ -96,6 +108,7 @@ def block_exchange(rows, groups, roles, within_element, *, strata=None):
             total_rows=len(rows),
             excluded_groups=dict(excluded),
             donor_buckets=len(buckets),
+            groups_in_two_block_buckets=sum(len(bucket) for bucket in buckets if len(bucket) == 2),
         ),
     )
 

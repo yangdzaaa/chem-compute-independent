@@ -139,6 +139,16 @@ def evaluations(batch, groups, scope, *, comparison=None):
                 )
             _check_groups(train_rows, comparison)
             batch = batch.model_copy(update={"leave_out_by": comparison, "folds": None})
+        fold_count = (
+            len({getattr(row, batch.leave_out_by) for row in train_rows})
+            if batch.leave_out_by
+            else batch.folds or 0
+        )
+        entries = len(train_rows) * fold_count
+        if entries > 1_000_000:
+            raise ValueError(
+                f"explanation_split_budget_exceeded: index_entries={entries}, maximum=1000000"
+            )
         splits = _cv_splits(batch, train_rows, components(train_rows))
         plans = [
             Evaluation(fold, train[fit], train[held]) for fold, (fit, held) in enumerate(splits)
@@ -159,6 +169,19 @@ def evaluations(batch, groups, scope, *, comparison=None):
         if scope != "training" and fit_groups.intersection(groups[plan.held]):
             raise ValueError(f"evaluation_group_leakage: {plan.name}")
     return plans
+
+
+def check_held_labels(values, targets, groups, indices):
+    """Reject an exact copy of held labels across multiple independent groups."""
+    import numpy as np
+
+    labels = targets[indices]
+    if (
+        len(set(groups[indices])) >= 2
+        and np.unique(labels).size >= 2
+        and np.any(np.all(values[indices] == labels[:, None], axis=0))
+    ):
+        raise ValueError("label_copy_in_held_features")
 
 
 def fit_forest(batch, values, targets, columns, *, negative_control=False):
