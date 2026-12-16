@@ -166,14 +166,12 @@ def compute_router_tools(_handlers: dict[str, Any]) -> list[ToolSpec]:
 
     native_output_schema = SubmissionOutputsRequest.model_json_schema()
     native_output_definitions = native_output_schema.pop("$defs", {})
-    project_source_attestation_schema = remote_collection_source_attestation_schema()
-    project_source_attestation_definitions = project_source_attestation_schema.pop("$defs", {})
     source_attestation_schema = remote_collection_source_attestation_schema()
     source_attestation_definitions = source_attestation_schema.pop("$defs", {})
     return [
         *router_discovery_tools(_handlers),
         *project_prepare_tools(_handlers, StructureScreeningWorkflowRequest),
-        *project_action_tools(_handlers, native_output_definitions, native_output_schema, project_source_attestation_definitions, project_source_attestation_schema),
+        *project_action_tools(_handlers, native_output_definitions, native_output_schema, source_attestation_definitions, source_attestation_schema),
         *real_run_tools(_handlers, native_output_definitions, native_output_schema, source_attestation_definitions, source_attestation_schema),
         *campaign_tools(_handlers),
         *research_tools(_handlers),
@@ -219,7 +217,7 @@ def router_discovery_tools(_handlers) -> list[ToolSpec]:
                     "search_servers": {
                         "type": "array", "minItems": 1, "maxItems": 8, "uniqueItems": True,
                         "items": {"type": "string", "minLength": 1},
-                        "description": "Search these domains in order. Combine with query and stage. Omit server and named selections.",
+                        "description": "Search these domains in order. With stage=analyze, md means md-analysis. Omit server and named selections.",
                     },
                     "limit": {"type": "integer", "minimum": 1, "maximum": 32,
                               "description": "Bound a catalog page. A paged search defaults to 16 results."},
@@ -335,13 +333,27 @@ def router_discovery_tools(_handlers) -> list[ToolSpec]:
                     },
                     "max_workers": {"type": "integer", "minimum": 1, "maximum": 8, "default": 1,
                                     "description": "Concurrent local batch reads. Results stay in request order."},
+                    "text_mode": {
+                        "type": "string", "enum": ["full", "summary"], "default": "full",
+                        "description": "Use summary with structuredContent clients for eligible local reads. Mixed batches retain full text for failed items.",
+                    },
+                    "result_versions": {
+                        "type": "boolean", "default": False,
+                        "description": "Return content versions for successful items in an eligible local read batch.",
+                    },
+                    "known_result_versions": {
+                        "type": "object", "maxProperties": 100,
+                        "propertyNames": {"minLength": 1, "maxLength": 128},
+                        "additionalProperties": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+                        "description": "Map batch IDs to versions of result bodies you retain. Each item is executed again. Matching bodies are omitted with result_reused=true.",
+                    },
                     "batch": {
                         "type": "array", "minItems": 1, "maxItems": 100,
                         "items": object_schema({
                             "id": {"type": "string", "minLength": 1, "maxLength": 128},
                             "arguments": {"type": "object"},
                         }, required=["id", "arguments"]),
-                        "description": "For local_batch=true in named discovery. One tool, unique IDs, per-item arguments override shared arguments. No remote actions or writes.",
+                        "description": "For local_batch=true in named discovery. One tool, unique IDs, per-item arguments override shared arguments. No remote actions, writes or explicitly persisted live cursors.",
                     },
                     "execution_mode": {
                         "type": "string",

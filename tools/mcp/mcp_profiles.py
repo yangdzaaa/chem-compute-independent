@@ -22,6 +22,10 @@ LOCAL_BATCH_TOOLS = {
     ),
 }
 
+# These parsers can explicitly persist a live cursor. Keep that option on
+# individual calls while allowing ordinary parse and in-memory observation batches.
+LOCAL_CURSOR_TOOLS = frozenset({"vasp_parse_oszicar", "vasp_parse_outcar_summary"})
+
 SERVER_CHOICES = [
     "compute",
     "design-kb",
