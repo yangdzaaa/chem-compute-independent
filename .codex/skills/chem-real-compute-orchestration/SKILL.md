@@ -554,6 +554,8 @@ When a large private staging file is corrupt or belongs to an older revision, th
 
 Set `batch_small_files=true` to group read-only source requests for files through 3,072 bytes. The source needs Python with zlib and the destination needs a filesystem that supports pinned atomic publication. An explicit `file_timeout_seconds` uses individual transfers. Use `repair_ranges=true` for large staged regular files with random access. Recovery checks existing blocks against the observed source revision, reads damaged blocks and verifies the assembled SHA-256 before publication. Files with standard gzip, bzip2, xz, Zstandard or ZIP extensions use the normal resume path. The transfer summary reports logical payload bytes and the encoded response size for the small-file batches. For a destination conflict, compare `source_sha256` with `local_sha256` and choose a new destination for the new version. `page_sha256` binds the verified files, reported failures and deferred names on that page.
 
+For project VASP collection, each transfer receipt reports its requested `timeout_seconds` budget and measured `transfer_seconds`. On timeout, keep verified artifacts and resume only the incomplete transfers. A partial XML file cannot establish convergence.
+
 ```json mcp=remote_transfer_get case=batched_file_recovery
 {
   "server": "remote-transfer",
