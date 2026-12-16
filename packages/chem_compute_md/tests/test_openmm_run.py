@@ -384,6 +384,7 @@ def test_packed_water_mixed_salt_checkpoint(tmp_path):
                     stream_joint_residence=True,
                     growing=True,
                     chunk_frames=2,
+                    replica_workers=2,
                 )
                 prefix = await call(
                     "md-analysis",
@@ -448,6 +449,20 @@ def test_packed_water_mixed_salt_checkpoint(tmp_path):
                         )
                         np.testing.assert_allclose(lengths, 1.0, atol=1e-4)
                     assert times == pytest.approx(replica["time_ps"])
+                    blocks = replica["joint_blocks"]["elapsed"]["blocks"]
+                    times_array = np.asarray(times)
+                    for block in blocks:
+                        start, end = block["start_ps"], block["end_ps"]
+                        weights = np.maximum(
+                            0,
+                            np.minimum(times_array[1:], end) - np.maximum(times_array[:-1], start),
+                        ) / (end - start)
+                        assert block["charge_density_e_nm3"] == pytest.approx(
+                            weights @ np.asarray(density[:-1]), abs=1e-7
+                        )
+                        assert block["cumulative_charge_e_nm2"] == pytest.approx(
+                            np.r_[0, weights @ np.asarray(integrated[:-1])], abs=1e-7
+                        )
                     assert np.mean(concentration, axis=0) == pytest.approx(
                         replica["C"]["mol_L"], rel=1e-6
                     )

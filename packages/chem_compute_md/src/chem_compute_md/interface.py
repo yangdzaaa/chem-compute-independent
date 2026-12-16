@@ -506,9 +506,7 @@ def analyze_frames(
         )
     contacts = {}
     if hbonds:
-        import networkx as nx
-
-        from chem_compute_md.hbond_dynamics import bond_present
+        from chem_compute_md.hbond_dynamics import bond_present, network_counts
 
         if hlag is None:
             hx, hbox = x, box
@@ -543,22 +541,16 @@ def analyze_frames(
                     **details,
                 )
             )
-        largest = []
-        edge_counts = []
-        for i in range(n):
-            graph = nx.Graph()
-            graph.add_edges_from(edge for edge, mask in contacts.items() if mask[i])
-            largest.append(max(map(len, nx.connected_components(graph)), default=0))
-            edge_counts.append(graph.number_of_edges())
+        counts = network_counts(contacts, n)
         result["hydrogen_network"] = dict(
-            largest_component=largest,
-            edges_per_frame=edge_counts,
+            largest_component=counts[:, 1].tolist(),
+            edges_per_frame=counts[:, 0].tolist(),
             definition="Undirected donor-acceptor atom graph over supplied triples; excludes isolated atoms",
         )
         if tick:
             from chem_compute_md.time_statistics import elapsed_blocks
 
-            counts = elapsed_blocks(t, np.column_stack((edge_counts, largest)), n // block_frames)
+            counts = elapsed_blocks(t, counts, n // block_frames)
             means = counts.mean(axis=0)
             errors = counts.std(axis=0, ddof=1) / np.sqrt(len(counts))
             result["hydrogen_network"]["elapsed"] = dict(
@@ -649,6 +641,9 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
     if options.get("detail", "full") != "density" and "charge_segment_page" in options:
         raise ValueError("charge_segment_page requires density detail")
     isolate = options.pop("isolate_failures", False)
+    workers = options.pop("replica_workers", 1)
+    if workers < 1 or workers > 4 or (workers > 1 and options.get("detail") != "density"):
+        raise ValueError("replica_workers must be 1-4; parallel reads require density detail")
     if replicas:
         groups = [dict(paths=paths, seed=seed, thermo=options.pop("thermo", None)), *replicas]
         if any(g.get("thermo") for g in groups) and not all(g.get("thermo") for g in groups):
@@ -665,11 +660,10 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         ):
             raise ValueError("trajectory reused between replicas")
         states = options.pop("resume_state", {}) or {}
-        runs = []
-        failures = []
-        for g in groups:
+
+        def analyze_group(g):
             try:
-                run = analyze_segments(
+                return analyze_segments(
                     g["paths"],
                     topology,
                     discard_ps,
@@ -681,9 +675,18 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             except (OSError, ValueError, EOFError, RuntimeError) as error:
                 if not isolate:
                     raise
-                failures.append(dict(seed=g["seed"], error=str(error)))
-            else:
-                runs.append(run)
+                return dict(seed=g["seed"], error=str(error))
+
+        active_workers = min(workers, len(groups))
+        if active_workers > 1:
+            from concurrent.futures import ThreadPoolExecutor
+
+            with ThreadPoolExecutor(max_workers=active_workers) as pool:
+                outcomes = list(pool.map(analyze_group, groups))
+        else:
+            outcomes = [analyze_group(g) for g in groups]
+        runs = [run for run in outcomes if "error" not in run]
+        failures = [run for run in outcomes if "error" in run]
         if failures:
             partial_state = {
                 str(run["seed"]): run.pop("resume_state") for run in runs if "resume_state" in run
@@ -693,6 +696,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                 status="partial" if runs else "failed",
                 replicas=runs,
                 failed_replicas=failures,
+                replica_workers=active_workers,
                 blockers=["incomplete_replicas"],
                 scientific_qualification_passed=False,
             )
@@ -823,6 +827,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         return dict(
             **extra,
             replicas=runs,
+            replica_workers=active_workers,
             ensemble=ensemble,
             edges_nm=runs[0]["edges_nm"],
             weighting="equal per replica; independent seeds declared, independence not verified",

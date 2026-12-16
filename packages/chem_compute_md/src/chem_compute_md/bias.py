@@ -1,5 +1,7 @@
 """One-dimensional binned free energies with optional periodic collective variables."""
 
+import hashlib
+import json
 from itertools import pairwise
 
 import numpy as np
@@ -23,7 +25,12 @@ def _wham(windows, e, rt, period):
     k = np.asarray([w["k"] for w in windows])
     if not np.isfinite([centers, k]).all() or np.any(np.diff(centers) <= 0) or np.any(k <= 0):
         raise ValueError("order harmonic windows by center and use positive k")
-    hist = np.array([np.histogram(_samples(w, e, period), e)[0] for w in windows])
+    hist = np.array(
+        [
+            w["_histogram"] if "_histogram" in w else np.histogram(_samples(w, e, period), e)[0]
+            for w in windows
+        ]
+    )
     size = hist.sum(axis=1)[:, None]
     norm = hist / size
     overlap = np.minimum(norm[:-1], norm[1:]).sum(axis=1)
@@ -83,10 +90,47 @@ def _row_block(row, index, count):
     if not size or remainder:
         raise ValueError("require complete equal blocks for each series")
     selection = slice(index * size, (index + 1) * size)
-    return {
+    result = {
         key: value[selection] if key in ("samples", "rbias_kj_mol") else value
         for key, value in row.items()
+        if not key.startswith("_histogram")
     }
+    if "_histogram_blocks" in row:
+        result["_histogram"] = row["_histogram_blocks"][index]
+    return result
+
+
+def _window_histograms(windows, edges, period, blocks, source_cache):
+    cache, sources = source_cache
+    remaining = 100_000
+    grid_key = hashlib.sha256(json.dumps([edges.tolist(), period, blocks]).encode()).hexdigest()
+    for window, source in zip(windows, sources, strict=True):
+        key = json.dumps(
+            [
+                source["sha256"],
+                source["cv"],
+                source["time_unit"],
+                source["time_range_ps"],
+                grid_key,
+            ]
+        )
+        estimates = cache["previous_histograms"].get(key)
+        source["histograms_reused"] = int(estimates is not None)
+        if estimates is None:
+            values = _samples(window, edges, period)
+            counts = np.histogram(values, edges)[0].tolist()
+            block_counts = None
+            if type(blocks) is int and 2 <= blocks <= 32 and len(values) % blocks == 0:
+                block_counts = [
+                    np.histogram(part, edges)[0].tolist() for part in np.split(values, blocks)
+                ]
+            estimates = dict(counts=counts, blocks=block_counts)
+        window["_histogram"] = estimates["counts"]
+        if estimates["blocks"] is not None:
+            window["_histogram_blocks"] = estimates["blocks"]
+        remaining -= (1 + len(estimates["blocks"] or [])) * (len(edges) - 1)
+        if remaining >= 0:
+            cache["histograms"][key] = estimates
 
 
 def _contrast(profile_values, path):
@@ -194,10 +238,14 @@ def _replica_wham(windows, edges, rt, period, reference, min_overlap, blocks, pa
     mean[shared] = differences[:, shared].mean(axis=0)
     sem[shared] = differences[:, shared].std(axis=0, ddof=1) / np.sqrt(len(replicas))
     interval = sem * t.ppf(0.975, len(replicas) - 1)
-    pooled = [
-        dict(group[0], samples=np.concatenate([row["samples"] for row in group]))
-        for group in zip(*replicas, strict=True)
-    ]
+    pooled = []
+    for group in zip(*replicas, strict=True):
+        row = dict(group[0])
+        if "_histogram" in row:
+            row["_histogram"] = np.sum([item["_histogram"] for item in group], axis=0)
+        else:
+            row["samples"] = np.concatenate([item["samples"] for item in group])
+        pooled.append(row)
     uncertainty = dict(
         reference_bin=reference,
         weighting="equal independent replicate grids",
@@ -234,6 +282,7 @@ def profile(
     colvar_windows=None,
     contrast_path_bins=None,
     colvar_segment_state=None,
+    _histogram_cache=None,
 ):
     if colvar_segment_state is not None and colvar_windows is None:
         raise ValueError("colvar_segment_state requires COLVAR restraint windows")
@@ -255,24 +304,24 @@ def profile(
         rows, sources = colvar_restraint_windows(
             colvar_windows, time_range_ps, cv_unit, period, cache
         )
-        carry = (
-            {} if cache is None else {"colvar_segment_state": export_colvar_segment_cache(cache)}
+        result = profile(
+            edges,
+            temperature_k,
+            windows=rows,
+            cv_unit=cv_unit,
+            period=period,
+            blocks=blocks,
+            reference_bin=reference_bin,
+            min_overlap=min_overlap,
+            contrast_path_bins=contrast_path_bins,
+            _histogram_cache=(cache, sources) if cache is not None else None,
         )
+        if cache is not None:
+            result["colvar_segment_state"] = export_colvar_segment_cache(cache)
         return {
             "sources": sources,
             "input_kind": "PLUMED_RESTRAINT_WINDOWS",
-            **carry,
-            **profile(
-                edges,
-                temperature_k,
-                windows=rows,
-                cv_unit=cv_unit,
-                period=period,
-                blocks=blocks,
-                reference_bin=reference_bin,
-                min_overlap=min_overlap,
-                contrast_path_bins=contrast_path_bins,
-            ),
+            **result,
         }
     if trajectory_windows is not None:
         if period is not None or cv_unit not in (None, "nm"):
@@ -360,6 +409,10 @@ def profile(
     replica_uncertainty = None
     if windows is not None:
         _check_windows(windows, temperature_k, cv_unit)
+        if _histogram_cache is not None:
+            if not 2 <= len(windows) <= 128 or len(e) * len(windows) > 100000:
+                raise ValueError("require 2-128 windows and at most 100000 grid entries")
+            _window_histograms(windows, e, period, blocks, _histogram_cache)
         if len({row["center"] for row in windows}) < len(windows):
             if type(reference_bin) is not int or not 0 <= reference_bin < len(e) - 1:
                 raise ValueError("replicate WHAM requires a common reference_bin")
