@@ -64,6 +64,20 @@ def test_periodic_bias():
         profile(**(args | dict(period=180)), windows=windows)
 
 
+def test_colvar_interval_after_unit_conversion(tmp_path):
+    path = tmp_path / "COLVAR"
+    path.write_text("#! FIELDS time d rbias\n1000 .5 0\n2000 1.5 0\n")
+    source = dict(
+        path=str(path), cv="d", bias="rbias", cv_unit="nm", time_unit="fs", energy_unit="kJ/mol"
+    )
+    assert profile([0, 1, 2], 300, colvar=source, time_range_ps=[1, 2])["probability_mass"] == [
+        0.5,
+        0.5,
+    ]
+    with pytest.raises(ValueError, match="requested time range"):
+        profile([0, 1, 2], 300, colvar=source, time_range_ps=[0, 2])
+
+
 def test_wham():
     options = dict(edges=[0, 1, 2], temperature_k=300)
     left = dict(center=0.5, k=10, samples=[0.5] * 8 + [1.5])

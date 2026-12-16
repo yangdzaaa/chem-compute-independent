@@ -35,6 +35,17 @@ def _colvar_segment(spec, path):
     return np.column_stack([t, x, w]), hashlib.sha256(data).hexdigest()
 
 
+def _time_limits(request, first, last, name, dtype):
+    lo, hi = request
+    if not np.isfinite([lo, hi]).all() or lo >= hi:
+        raise ValueError("invalid requested time range")
+    if first > dtype(lo) or last < dtype(hi):
+        raise ValueError(
+            f"{name} covers [{first:g}, {last:g}] ps, outside requested time range "
+            f"[{lo:g}, {hi:g}] ps"
+        )
+
+
 def colvar_data(spec, time_range_ps=None):
     paths = [Path(spec["path"]), *map(Path, spec.get("continuations", []))]
     if sum(p.stat().st_size for p in paths) > 32 * 1024**2:
@@ -61,6 +72,7 @@ def colvar_data(spec, time_range_ps=None):
         raise ValueError("gap in COLVAR restart")
     w *= {"kJ/mol": 1.0, "kcal/mol": 4.184}[spec["energy_unit"]]
     if time_range_ps is not None:
+        _time_limits(time_range_ps, t[0], t[-1], "COLVAR", float)
         keep = (t >= time_range_ps[0]) & (t <= time_range_ps[1])
         if keep.sum() < 2:
             raise ValueError("insufficient equilibrated samples")
@@ -117,12 +129,13 @@ def distance_windows(specs, topology, pair, time_range):
         for xyz, t, _, box in blocks(
             paths, natoms, 256, spec.get("step_interval"), spec.get("expected_last_step"), history
         ):
-            keep = (t >= time_range[0]) & (t <= time_range[1])
+            keep = (t >= np.float32(time_range[0])) & (t <= np.float32(time_range[1]))
             if not keep.any():
                 continue
             disp = xyz[keep, pair[0]] - xyz[keep, pair[1]]
             distance = np.linalg.norm(_vectors(disp, box[keep]), axis=1)
             points.extend(np.column_stack([t[keep], distance]).tolist())
+        _time_limits(time_range, history[0][-2], history[-1][-1], paths[0].name, np.float32)
         if len(points) < 2:
             raise ValueError("insufficient equilibrated window")
         diag = sampling_diagnostics(

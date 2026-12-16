@@ -271,6 +271,8 @@ def test_window_pairs(series):
     )
     result = profile(**data)
     assert result["sources"][0]["samples"] == 56
+    with pytest.raises(ValueError, match="requested time range"):
+        profile(**(data | dict(time_range_ps=[2, 16.25])))
     assert sum(result["probability_mass"]) == pytest.approx(1)
     assert result["relative_ci95_kj_mol"][0] == [0, 0]
     split = windows[0] | dict(
