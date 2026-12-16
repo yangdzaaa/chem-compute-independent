@@ -587,6 +587,29 @@ def test_grouped_bootstrap_keeps_condition_replicates_together(problem):
         assert len(replica["attempted_start_statuses"]) == 2
 
 
+def test_group_bootstrap_reports_loss_of_identifiability_on_repeated_draws(problem):
+    problem["settings"].update(
+        starts=1,
+        cross_validate=False,
+        bootstrap_replicates=8,
+        bootstrap_method="condition_groups",
+    )
+    problem["conditions"][0]["observations"] = problem["conditions"][0]["observations"][:1]
+    problem["conditions"][1]["observations"] = problem["conditions"][1]["observations"][1:2]
+    for parameter in problem["parameters"]:
+        parameter["initial_ev"] = TRUTH[parameter["id"]]
+    fit = fit_kinetics(problem)
+    assert fit["status"] == "converged"
+    assert fit["sensitivity"]["rank"] == 2
+    uncertainty = fit["uncertainty"]
+    replicas = uncertainty["replicates"]
+    repeated = sum(len(set(row["sampled_groups"])) == 1 for row in replicas)
+    assert 0 < repeated < len(replicas)
+    assert uncertainty["failure_counts"] == {"rank_deficient": repeated}
+    assert uncertainty["failure_fraction"] == repeated / len(replicas)
+    assert uncertainty["interval_ev"] is None
+
+
 def test_cancellation_and_fault_injection(problem, monkeypatch):
     problem["settings"].update(cross_validate=False)
     real = forward.open_transient
