@@ -601,7 +601,7 @@ class _FitUnits:
         return record["result"]
 
 
-def _bound_document(document):
+def bind_inference_document(document):
     if isinstance(document, InferenceInput):
         document = document.model_dump(mode="json")
     specification = InferenceInput.model_validate(document)
@@ -673,7 +673,7 @@ def evaluate_kinetics(
     """Evaluate supplied offsets on fixed observations without refitting or reweighting."""
     problem_hash = None
     try:
-        specification, problem_hash = _bound_document(document)
+        specification, problem_hash = bind_inference_document(document)
         prepared = prepare(specification)
         names = [p.id for p in specification.parameters]
         if set(parameter_values_ev) != set(names):
@@ -805,7 +805,7 @@ def fit_kinetics(
     """
     problem_hash = None
     try:
-        specification, problem_hash = _bound_document(document)
+        specification, problem_hash = bind_inference_document(document)
         prepared = prepare(specification)
         budget = _Budget(max_forward_solves, cancelled)
         units = _FitUnits(problem_hash, budget, checkpoint, on_checkpoint)

@@ -198,8 +198,21 @@ def test_composite_barrier(application, engine):
     result = service.execute(args)["result"]
     assert result["status"] == "complete", result["conformers"]
     assert result["conformers"][-1]["electronic_shift_hartree"] == pytest.approx(-0.3)
+    from chem_compute_campaign.molecular_kinetics import molecular_transient
+
+    transient = dict(molecular=result, initial={"reactant": 1, "product": 0}, time_s=1e-6)
+    with pytest.raises(ValueError, match="negative_free_energy_barrier"):
+        molecular_transient(transient)
     ts = root / "sp-ts.out"
     original = ts.read_text()
+    ts.write_text(original.replace("-112.8", "-112.7"))
+    transient["molecular"] = service.execute(args)["result"]
+    prediction = molecular_transient(transient)
+    assert sum(prediction["fractions"].values()) == pytest.approx(1)
+    transient["molecular"]["conformers"][-1]["single_point"]["energy_hartree"] += 0.1
+    with pytest.raises(ValueError, match="inconsistent_single_point"):
+        molecular_transient(transient)
+    ts.write_text(original)
     ts_member = p["species"]["ts"]["conformers"][0]
     before, after = (
         (" C 0 0 0\n O 2.8 0 0\n", " O 2.8 0 0\n C 0 0 0\n")

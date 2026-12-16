@@ -4,8 +4,8 @@ import math
 
 import numpy as np
 
-from .kinetics_inference_forward import digest, prepare
-from .kinetics_inference_inputs import InferenceInput
+from .kinetics_inference import bind_inference_document
+from .kinetics_inference_forward import prepare
 
 
 def bind_fit(child, parent_item, fit):
@@ -34,8 +34,8 @@ def bind_fit(child, parent_item, fit):
         or not 0 <= validation_rmse <= limit
     ):
         raise ValueError("fit_replay_requires_identifiable_fit_and_passing_holdout")
-    spec = InferenceInput.model_validate(parent_item["handoff"]["document"])
-    if digest(spec.model_dump(mode="json")) != fit["problem_sha256"]:
+    spec, problem_hash = bind_inference_document(parent_item["handoff"]["document"])
+    if problem_hash != fit["problem_sha256"]:
         raise ValueError("fit_replay_problem_digest_mismatch")
     prepared = prepare(spec)[binding["condition_id"]]
     values = fit["parameter_values_ev"]
