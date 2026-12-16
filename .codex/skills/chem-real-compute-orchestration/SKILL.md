@@ -472,6 +472,23 @@ Use precise status language:
 | `mlip_screening` | `final DFT evidence` |
 | `authorization_ticket_valid=true` | `safe forever` |
 
+Use `chem_compute_project_status` for a batch overview. The summary includes counts, pending reasons and dependency coverage, with anomalies and changes first. `receipt_detail="full"` includes unchanged pending jobs. Page with `page_token` and `next_offset` using the same selectors. To isolate changes, use the previous observation's token as `since_token` with `changes_only=true`. Inspect `anomaly_jobs`, `issues`, and each row's `observed_at`, `scheduler_source`, identity, warnings and next step. When `resume_token` is present, pass it as `since_token` with `changes_only=true` and a nonzero `max_age_seconds` to retry unresolved batches within the accepted observation age. The result labels mixed observation times. A fresh read uses `max_age_seconds=0`. If the saved observation is missing, corrupt or superseded, restart from the original selectors without a token.
+
+For VASP, `progress` reports bounded iteration and trend evidence. Read `numerical_evidence` for the latest complete active force and explicit force threshold in eV/Å, the dimensionless ratio, and the scope of electronic convergence. These values depend on the allocation, complete force table, POSCAR constraints and INCAR criterion. Check `missing` and `newer_force_block_incomplete` before interpreting the ratio. A bounded optimizer summary can show a force trend while exact active forces and the criterion remain unknown. When the snapshot carries native convergence evidence, its output digest identifies the source. For other supported remote engines, set `include_progress=false` for a scheduler overview and use the single-task engine status when its progress reader is available.
+
+Read a saved VASP monitor through this same status tool. Supply your project path and monitor ID. This reads the saved snapshot and worker heartbeat. Check `age_seconds`, `worker_heartbeat`, `monitor_status`, and `snapshot_sha256` before relying on the evidence. A stale snapshot or unhealthy monitor leaves current progress unconfirmed. Use a fresh status query against the exact job binding to recheck it.
+
+For a saved Slurm-only monitor, set `include_progress=false`. Its `identity_scope` confirms the scheduler allocation. The work directory is reported by Slurm and carries no independent project path binding.
+
+```json mcp=chem_compute_project_status case=saved_status_overview
+{
+  "project_root": "/absolute/project",
+  "monitor_id": "vasp-monitor-id",
+  "receipt_detail": "summary",
+  "limit": 10
+}
+```
+
 Default final statement for real-compute tool results:
 
 ```text
