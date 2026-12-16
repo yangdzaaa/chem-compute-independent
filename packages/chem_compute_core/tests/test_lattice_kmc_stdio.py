@@ -35,6 +35,12 @@ def test_lattice_kmc_blocks_restart_between_stdio_processes():
         initialize_mcp(second)
         handoff["options"].pop("stop_time_s")
         handoff["options"].update(detail="replicas", include_checkpoint=True)
+        handoff["checkpoint"] = dict(checkpoint, contract_version="chem.compute.lattice-kmc-checkpoint.v2")
+        obsolete = call_mcp_tool(second, tool, {"task": task}, 10)
+        assert obsolete["status"] == "BLOCK" and not obsolete["required_followups"]
+        assert obsolete["caveats"] == [
+            "lattice_checkpoint_version_mismatch_rerun_original_document_without_checkpoint"
+        ]
         handoff["checkpoint"] = checkpoint
         continued = call_mcp_tool(second, tool, {"task": task}, 1)
         assert continued["status"] == "ok"

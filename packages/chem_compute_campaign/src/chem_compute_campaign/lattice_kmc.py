@@ -217,6 +217,8 @@ def _initial_record(seed, compiled, layout, sampling, tracked):
 
 
 def _load_checkpoint(value, fingerprint, model, compiled, layout, sampling, tracked):
+    if isinstance(value, dict) and value.get("contract_version") != CHECKPOINT_VERSION:
+        raise ValueError("lattice_checkpoint_version_mismatch_rerun_original_document_without_checkpoint")
     checkpoint = Checkpoint.model_validate(value)
     if checkpoint.payload_sha256 != digest(checkpoint.model_dump(exclude={"payload_sha256"})):
         raise ValueError("lattice_checkpoint_integrity_mismatch")
