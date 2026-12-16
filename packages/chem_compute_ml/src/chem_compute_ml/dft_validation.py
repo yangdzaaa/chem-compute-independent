@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from bisect import bisect_right
 from collections import defaultdict
 from decimal import Decimal
@@ -386,6 +387,12 @@ def screening(data):
         or len({r["candidate_id"] for r in rows}) != len(rows)
     ):
         raise ValueError("invalid_screening_design")
+    original_count = len(rows)
+    duplicates = _screening_duplicates(rows, data)
+    if duplicates:
+        rows = [row for row in rows if row["candidate_id"] not in duplicates]
+        if k > len(rows):
+            raise ValueError("top_k_exceeds_unique_screening_pool")
     strata = defaultdict(list)
     stages = data.get("selection_stages")
     independent_draw = data.get("sampling") == "independent_bernoulli"
@@ -453,6 +460,8 @@ def screening(data):
         stage_by_id = {r["candidate_id"]: r.get("first_rejected_stage") for r in rows}
         for row in design["pool"]:
             row["first_rejected_stage"] = stage_by_id[row["candidate_id"]]
+    if duplicates:
+        design["duplicates"] = duplicates
     if independent_draw:
         inclusion = {r["candidate_id"]: (r["inclusion_probability"], r["sampled"]) for r in rows}
         for row in design["pool"]:
@@ -504,6 +513,8 @@ def screening(data):
         "generalization_verified": False,
         "unvalidated_ids": [r["candidate_id"] for r in rows if type(r.get("valid")) is not bool],
     }
+    if duplicates:
+        result.update(input_count=original_count, duplicates_removed=len(duplicates))
     page = data.get("detail_page")
     if page is not None:
         ordered = sorted(rows, key=lambda row: str(row["candidate_id"]))
@@ -690,6 +701,33 @@ def screening(data):
         else:
             result["limitations"].append("no_observed_valid_denominator")
     return _screen_view(result, page)
+
+
+def _screening_duplicates(rows, data):
+    """Remove explicit exact aliases before selecting or sampling the population."""
+    if not any("duplicate_of" in row for row in rows):
+        return {}
+    index = {row["candidate_id"]: row for row in rows}
+    duplicates = {}
+    for row in rows:
+        if "duplicate_of" not in row:
+            continue
+        representative = index.get(row["duplicate_of"])
+        sha = row.get("structure_sha256")
+        if (
+            representative is None or "duplicate_of" in representative
+            or not isinstance(sha, str) or not re.fullmatch("[a-f0-9]{64}", sha)
+            or sha != representative.get("structure_sha256")
+            or row.get("kept") is not False or row.get("sampled") is True
+            or "inclusion_probability" in row
+            or any(row.get(k, data[k]) != representative.get(k, data[k])
+                   for k in ("composition", "dft_settings_hash", "model_version"))
+            or any(row.get(k) is not None and row[k] != representative.get(k)
+                   for k in ("valid", "dft_ev", "ml_ev"))
+        ):
+            raise ValueError("incompatible_screening_duplicate")
+        duplicates[row["candidate_id"]] = {"representative": row["duplicate_of"], "structure_sha256": sha}
+    return duplicates
 
 
 def _valid_fraction(rows, numerator):

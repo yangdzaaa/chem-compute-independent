@@ -81,6 +81,8 @@ For coadsorbates, supply `rigid_groups` as a partition of `adsorbate_indices` in
 
 Use the paged example with the fixture candidate pool. An ordered `selection_stages` list and each rejected row's `first_rejected_stage` split the sample design at the first rejection. A zero inclusion probability in an incomplete pool leaves finite-pool bounds available and blocks the weighted estimate. Set `detail_page.limit=0` for counts and a snapshot hash. Request finite pages with its SHA-256 as `expected_sha256`. After a label changes, refresh the snapshot hash and reuse the unchanged design hash when the original selection and draw still apply. The caller resupplies the pool on each read.
 
+For exact duplicates, opt in with `duplicate_of` and the same `structure_sha256` on both rows. Use a fingerprint that binds the ordered structure and constraints. Set the alias's `kept=false` and draw samples from the representatives. Conflicting aliases block the audit. The unique population supplies the denominator for the draw and near-degenerate recall bounds.
+
 ```json mcp=mlip_compare_model_agreement case=screen_page
 {
   "server": "mlip",
@@ -162,6 +164,8 @@ For a tilted surface, declare its outward Cartesian normal in the adsorption pol
 
 Pass the group and arm design hash back as `expected_design_sha256[group][arm]` when labels arrive. Inspect metal, facet, species and parent support before interpreting differences. Send the paired digest and observed task attempts to `chem_compute_campaign_evidence_matrix` for costs and outcomes. Accuracy and cost gains require independent DFT evidence.
 
+In an A/B/C comparison, include the zero-offset rigid score and the full relaxation record. `endpoint_evidence.initial_comparison` checks the shared starting geometry, weight, raw force and energy. Conflicts and divergent trajectory identities keep the endpoint alternatives for review. With full aligned results, `force_partition_comparisons` reports raw and active vector errors and net normal forces per weight on a common geometry, reference and partition. Check `incompatible_force_panels` for mismatches.
+
 For local scores use `compact=true, atomic_archive=true` and keep the returned archive SHA-256, index SHA-256 and per-frame offsets. With `frame_range={offset,limit}`, use disjoint windows of up to 128 frames for a large trajectory. Candidate IDs keep the source frame indices. Rankings in each receipt apply to its window. Verify the source and weight fingerprints before comparing across windows. A matching checkpoint reuses unchanged geometries.
 
 ```json mcp=mlip_score_structure case=frame_window
@@ -183,6 +187,8 @@ For local scores use `compact=true, atomic_archive=true` and keep the returned a
 ```
 
 Read a bounded page of ordered Cartesian positions in Å and raw/active forces in eV/Å with the same evidence root. Passing the index hash verifies the requested blocks and checks the total archive size. Omit the index hash for a whole-file digest check. After a digest error, rescore with the same checkpoint to regenerate the archive.
+
+Add `candidate_id` and the archive index hash for a page relative to one frame. The page stops at that frame's end. `evaluated_thread_counts` describes the actual Torch thread counts for the underlying evaluations, including reused frames. A fully cached worker leaves its current Torch thread count unknown because it does not load a calculator.
 
 ```json mcp=mlip_compare_model_agreement case=atomic_page
 {

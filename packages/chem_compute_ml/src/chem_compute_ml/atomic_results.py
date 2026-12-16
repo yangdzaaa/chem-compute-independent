@@ -56,7 +56,9 @@ def write_atomic_results(rows, root):
         sha256 = digest.hexdigest()
         path = root / f"mlip-atoms-{sha256}.bin"
         _publish(staging, path, sha256)
-    index = json.dumps(dict(archive_sha256=sha256, total=offset, block_atoms=BLOCK_ATOMS, blocks=blocks)).encode()
+    index = json.dumps(dict(
+        archive_sha256=sha256, total=offset, block_atoms=BLOCK_ATOMS, blocks=blocks, frames=frames,
+    )).encode()
     index_sha256 = hashlib.sha256(index).hexdigest()
     with tempfile.NamedTemporaryFile(dir=root, prefix="mlip-atoms-index-", suffix=".json") as staging:
         staging.write(index)
@@ -114,6 +116,15 @@ def read_atomic_results(page):
         raise ValueError("CHEM_COMPUTE_EVIDENCE_ROOT_required")
     root = Path(root).expanduser().resolve()
     index = _read_index(root, sha256, page["index_sha256"]) if "index_sha256" in page else None
+    candidate = page.get("candidate_id")
+    frame = None
+    if candidate is not None:
+        if index is None:
+            raise ValueError("atomic_candidate_page_requires_index")
+        found = [row for row in index.get("frames", ()) if row["candidate_id"] == candidate]
+        if len(found) != 1:
+            raise ValueError("atomic_archive_candidate_missing_or_ambiguous")
+        frame = found[0]
     path = root / f"mlip-atoms-{sha256}.bin"
     if path.is_symlink() or (path.exists() and not path.is_file()):
         raise ValueError("invalid_atomic_archive_path")
@@ -126,12 +137,15 @@ def read_atomic_results(page):
             ):
                 raise ValueError("atomic_archive_digest_mismatch")
             total = size // STRIDE
+            first = frame["offset"] if frame is not None else 0
+            if frame is not None:
+                total = frame["count"]
             count = min(max(total - offset, 0), limit)
             if index is None:
                 stream.seek(min(total, offset) * STRIDE)
                 payload = stream.read(count * STRIDE)
             else:
-                payload = _indexed_page(stream, index, offset, count)
+                payload = _indexed_page(stream, index, first + offset, count)
             if len(payload) != count * STRIDE:
                 raise ValueError("atomic_archive_truncated")
     except FileNotFoundError as exc:
@@ -139,6 +153,7 @@ def read_atomic_results(page):
     vectors = np.frombuffer(payload, dtype="<f8").reshape(-1, 9)
     return dict(
         status="ok", sha256=sha256, total=total, offset=offset,
+        **({"candidate_id": candidate, "archive_offset": first + min(total, offset)} if frame is not None else {}),
         integrity_scope="requested_blocks" if index is not None else "full_archive",
         next_offset=offset + count if count and offset + count < total else None,
         **{key: vectors[:, 3 * i:3 * (i + 1)].tolist() for i, key in enumerate(COLUMNS)},
