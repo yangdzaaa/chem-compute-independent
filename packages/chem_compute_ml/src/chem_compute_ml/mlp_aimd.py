@@ -47,6 +47,7 @@ def _aimd_digest(value):
 
 class AimdStressLabel(MlpInput):
     artifact_sha256: SHA256
+    label_frame_index: Annotated[int, Field(strict=True, ge=0, le=2**53 - 1)] | None = None
     stress: Voigt
     stress_unit: Literal["eV/angstrom^3", "GPa", "kbar"]
     stress_sign: Literal["tensile_positive", "pressure_positive"]
@@ -201,7 +202,12 @@ def import_aimd_labels(
         if binding.stress is not None:
             if binding.stress.artifact_sha256 != artifact_sha:
                 raise MlpError("aimd_stress_source_digest_mismatch", frame_id)
-            stress_options = binding.stress.model_dump(exclude={"artifact_sha256"})
+            if (
+                binding.stress.label_frame_index is not None
+                and binding.stress.label_frame_index != binding.label_frame_index
+            ):
+                raise MlpError("aimd_stress_source_frame_mismatch", frame_id)
+            stress_options = binding.stress.model_dump(exclude={"artifact_sha256", "label_frame_index"})
         resolved = MlpLabeledFrame(
             frame_id=frame_id,
             parent_id=binding.parent_id,

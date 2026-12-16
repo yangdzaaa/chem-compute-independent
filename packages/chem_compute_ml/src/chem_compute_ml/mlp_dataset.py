@@ -1,6 +1,6 @@
 """Immutable revisions of AIMD-derived labels, before bounded local fitting."""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from hashlib import sha256
 from itertools import chain
 from pathlib import Path
@@ -19,10 +19,11 @@ from chem_compute_ml.mlp_fitting_data import (
     split_geometry_key,
 )
 
-DATASET_VERSION = "chem.compute.ml.labeled-dataset.v2"
-MAX_DATASET_FRAMES = 10_000
+DATASET_VERSION = "chem.compute.ml.labeled-dataset.v3"
+_PREVIOUS_VERSION = "chem.compute.ml.labeled-dataset.v2"
+MAX_DATASET_FRAMES = 100_000
 MAX_SHARD_BYTES = 4_000_000
-MAX_DATASET_BYTES = 48_000_000
+MAX_DATASET_BYTES = 384_000_000
 
 
 def dataset_bucket(frame_id):
@@ -55,7 +56,7 @@ def digest_bytes(raw):
 
 
 def read_dataset_shards(revision, directory, decode, *, frame_ids=None, buckets=None):
-    if revision.get("dataset_version") != DATASET_VERSION:
+    if revision.get("dataset_version") not in {DATASET_VERSION, _PREVIOUS_VERSION}:
         raise MlpError("mlp_dataset_revision_required")
     index = revision["shards"]
     if len(index) > 256:
@@ -78,6 +79,10 @@ def read_dataset_shards(revision, directory, decode, *, frame_ids=None, buckets=
             or size != ref["bytes"]
             or len(shard["entries"]) != ref["active"]
             or len(shard["retired"]) != ref["retired"]
+            or (
+                "splits" in ref
+                and Counter(row["frame"]["split"] for row in shard["entries"].values()) != ref["splits"]
+            )
             or sum(
                 entry["frame"]["split"] != "train"
                 for entry in chain(shard["entries"].values(), shard["retired"].values())
@@ -97,21 +102,37 @@ def read_dataset_shards(revision, directory, decode, *, frame_ids=None, buckets=
 def dataset_publication_missing(revision, directory):
     """Check the objects published by this revision without decoding labels."""
     missing = False
-    for bucket in revision["changed_shards"]:
-        ref = revision["shards"][bucket]
-        try:
-            _, size = _read_shard(directory, ref["sha256"], len)
-        except MlpError as exc:
-            if exc.code != "mlp_dataset_shard_missing":
-                raise
-            missing = True
-        else:
-            if size != ref["bytes"]:
-                raise MlpError("mlp_dataset_invalid_shard_index", bucket)
+    for field, changes in (("shards", "changed_shards"), ("identities", "changed_identities")):
+        for bucket in revision[changes]:
+            ref = revision[field][bucket]
+            try:
+                _, size = _read_shard(directory, ref["sha256"], len)
+            except MlpError as exc:
+                if exc.code != "mlp_dataset_shard_missing":
+                    raise
+                missing = True
+            else:
+                if size != ref["bytes"]:
+                    raise MlpError("mlp_dataset_invalid_shard_index", bucket)
     return missing
 
 
-def publish_dataset_shards(revision, directory, previous, changed_ids, *, expected_refs=None):
+def _write_objects(directory, pending):
+    written = 0
+    for name, raw in pending.items():
+        try:
+            existing, _ = directory.read_bytes(name, max_bytes=MAX_SHARD_BYTES)
+        except FileNotFoundError:
+            directory.verify()
+            publish_new_bytes(Path(name), raw, parent_fd=directory.fd)
+            written += len(raw)
+        else:
+            if existing != raw:
+                raise MlpError("mlp_dataset_shard_digest_mismatch", name)
+    return written
+
+
+def _prepare_dataset_shards(revision, previous, changed_ids):
     """Write affected immutable shards before the caller publishes the new revision."""
     refs = dict(previous["shards"]) if previous else {}
     touched = {dataset_bucket(frame_id) for frame_id in changed_ids}
@@ -142,23 +163,16 @@ def publish_dataset_shards(revision, directory, previous, changed_ids, *, expect
                 row["frame"]["split"] != "train"
                 for row in chain(shard["entries"].values(), shard["retired"].values())
             ),
+            "splits": dict(Counter(row["frame"]["split"] for row in shard["entries"].values())),
         }
     if sum(ref["bytes"] for ref in refs.values()) > MAX_DATASET_BYTES:
         raise MlpError("mlp_dataset_capacity_exceeded")
-    if expected_refs is not None and refs != expected_refs:
-        raise MlpError("mlp_dataset_recovery_binding_mismatch")
-    written = 0
-    for name, raw in pending.items():
-        try:
-            existing, _ = directory.read_bytes(name, max_bytes=MAX_SHARD_BYTES)
-        except FileNotFoundError:
-            directory.verify()
-            publish_new_bytes(Path(name), raw, parent_fd=directory.fd)
-            written += len(raw)
-        else:
-            if existing != raw:
-                raise MlpError("mlp_dataset_shard_digest_mismatch", name)
-    return refs, written
+    return refs, pending
+
+
+def publish_dataset_shards(revision, directory, previous, changed_ids):
+    refs, pending = _prepare_dataset_shards(revision, previous, changed_ids)
+    return refs, _write_objects(directory, pending)
 
 
 def _entry(row):
@@ -179,15 +193,36 @@ def _entry(row):
     }
 
 
-def relabel_dataset_identity(dataset):
+def _source_frame(entry):
+    source = entry["frame"]["source"]
+    return source["source_sha256"], source["source_frame_index"]
+
+
+def _retain_source_identity(entry, prior):
+    current, superseded = _source_frame(entry), _source_frame(prior)
+    history = {tuple(source) for source in prior.get("superseded_sources", ())}
+    history.add(superseded)
+    history.discard(current)
+    if history:
+        entry["superseded_sources"] = [list(source) for source in sorted(history)]
+        entry["groups"] = [
+            list(group)
+            for group in sorted(
+                {tuple(group) for group in entry["groups"]}
+                | {("source", source_sha) for source_sha, _ in history}
+            )
+        ]
+
+
+def relabel_dataset_identity(dataset, *, include_known=True):
     """Read already-checked geometry and split identities without rebuilding atoms."""
-    if dataset.get("dataset_version") != DATASET_VERSION:
+    if dataset.get("dataset_version") not in {DATASET_VERSION, _PREVIOUS_VERSION}:
         raise MlpError("mlp_dataset_revision_required")
     known, holdout_groups, holdout_geometries = set(), set(), set()
     for frame_id, entry in chain(dataset["entries"].items(), dataset.get("retired", {}).items()):
         geometry = entry["geometry_sha256"]
         state = entry["electronic_state_sha256"]
-        if state is not None and frame_id in dataset["entries"]:
+        if include_known and state is not None and frame_id in dataset["entries"]:
             known.add((geometry, state))
         if entry["frame"]["split"] != "train":
             holdout_groups.update(map(tuple, entry["groups"]))
@@ -195,9 +230,24 @@ def relabel_dataset_identity(dataset):
     return known, holdout_groups, holdout_geometries
 
 
-def revise_dataset(rows, previous, expected, removals):
-    if previous is not None and previous.get("dataset_version") != DATASET_VERSION:
-        raise MlpError("mlp_dataset_revision_required")
+def read_dataset_identities(revision, directory, decode):
+    """Collect recorded identities with at most one full label shard in memory."""
+    known, groups, geometries = set(), set(), set()
+    bytes_read = 0
+    for bucket in revision["shards"]:
+        data, size = read_dataset_shards(revision, directory, decode, buckets=(bucket,))
+        keys, reserved, structures = relabel_dataset_identity(data)
+        known.update(keys)
+        groups.update(reserved)
+        geometries.update(structures)
+        bytes_read += size
+        if bytes_read > MAX_DATASET_BYTES:
+            raise MlpError("mlp_dataset_capacity_exceeded")
+        del data
+    return (known, groups, geometries), bytes_read
+
+
+def _edit_entries(rows, previous, expected, removals):
     entries = dict(previous["entries"]) if previous else {}
     retired = dict(previous.get("retired", {})) if previous else {}
     change_ids = set(expected) - set(removals)
@@ -237,8 +287,17 @@ def revise_dataset(rows, previous, expected, removals):
                 != row["source"].get("origin_trajectory_ref")
             ):
                 raise MlpError("mlp_dataset_frame_identity_changed", frame_id)
+            _retain_source_identity(new, prior)
         entries[frame_id] = new
         updated += 1
+    return entries, retired, updated, duplicates
+
+
+def revise_dataset(rows, previous, expected, removals):
+    """Validate and edit an in-memory label collection."""
+    if previous is not None and previous.get("dataset_version") not in {DATASET_VERSION, _PREVIOUS_VERSION}:
+        raise MlpError("mlp_dataset_revision_required")
+    entries, retired, updated, duplicates = _edit_entries(rows, previous, expected, removals)
     if len(entries) + len(retired) > MAX_DATASET_FRAMES:
         raise MlpError("mlp_dataset_capacity_exceeded")
     _check_entries(entries, retired)
@@ -275,7 +334,146 @@ def _check_entries(entries, retired):
             if key in active_geometries:
                 raise MlpError("mlp_dataset_duplicate_periodic_geometry", frame_id)
             active_geometries.add(key)
-        source = row["source"]["source_sha256"], row["source"]["source_frame_index"]
-        if source in sources:
-            raise MlpError("duplicate_source_frame", frame_id)
-        sources.add(source)
+        for source in chain((_source_frame(entry),), map(tuple, entry.get("superseded_sources", ()))):
+            if source in sources:
+                raise MlpError("duplicate_source_frame", frame_id)
+            sources.add(source)
+
+
+def _identities(entry, active):
+    split = entry["frame"]["split"]
+    for kind, key in entry["groups"]:
+        yield (f"group_{kind}", key), split
+    yield ("geometry", entry["geometry_sha256"]), split
+    if active:
+        yield ("periodic", entry["periodic_geometry_sha256"]), "unique"
+    for source in chain((_source_frame(entry),), map(tuple, entry.get("superseded_sources", ()))):
+        yield ("source", *source), "unique"
+
+
+def _identity_changes(before, entries, retired, frame_ids):
+    changes = Counter()
+    owners = {}
+    for frame_id in sorted(frame_ids):
+        if before is not None and frame_id in before["entries"]:
+            changes.subtract(_identities(before["entries"][frame_id], True))
+        active = frame_id in entries
+        added = tuple(_identities((entries if active else retired)[frame_id], active))
+        changes.update(added)
+        owners.update((identity, frame_id) for identity, _ in added)
+    return changes, owners
+
+
+def _prepare_identities(directory, decode, previous, changes, owners):
+    buckets = defaultdict(list)
+    for (key, split), amount in changes.items():
+        if amount:
+            hashed = digest(key)
+            buckets[hashed[:2]].append((hashed, split, amount, key))
+    refs = dict(previous.get("identities", {})) if previous else {}
+    pending, bytes_read = {}, 0
+    for bucket, deltas in sorted(buckets.items()):
+        ref = refs.get(bucket)
+        values = {}
+        if ref is not None:
+            values, size = _read_shard(directory, ref["sha256"], decode)
+            if size != ref["bytes"] or values["identity_bucket"] != bucket:
+                raise MlpError("mlp_dataset_invalid_identity_index", bucket)
+            values = values["keys"]
+            bytes_read += size
+        for hashed, split, amount, key in sorted(deltas, key=lambda delta: delta[2]):
+            old_split, old_count = values.get(hashed, (split, 0))
+            if amount < 0 and (old_split != split or old_count < -amount):
+                raise MlpError("mlp_dataset_invalid_identity_index", bucket)
+            if old_split != split or (split == "unique" and old_count + amount > 1):
+                kind = key[0]
+                code = {
+                    "geometry": "cross_split_duplicate_geometry",
+                    "periodic": "mlp_dataset_duplicate_periodic_geometry",
+                    "source": "duplicate_source_frame",
+                }.get(kind, f"cross_split_{kind.removeprefix('group_')}_leakage")
+                detail = key[1] if kind.startswith("group_") else owners[key]
+                raise MlpError(code, detail)
+            count = old_count + amount
+            if count:
+                values[hashed] = [split, count]
+            else:
+                del values[hashed]
+        if not values:
+            del refs[bucket]
+            continue
+        raw = json_bytes({"identity_bucket": bucket, "keys": values})
+        if len(raw) > MAX_SHARD_BYTES:
+            raise MlpError("mlp_dataset_identity_index_capacity_exceeded", bucket)
+        ref = {"sha256": digest_bytes(raw), "bytes": len(raw)}
+        refs[bucket] = ref
+        pending[_shard_name(ref["sha256"])] = raw
+    return refs, pending, bytes_read
+
+
+def _changed_buckets(current, previous):
+    return sorted(
+        bucket for bucket, ref in current.items()
+        if ref["sha256"] != previous.get(bucket, {}).get("sha256")
+    )
+
+
+def revise_published_dataset(rows, previous, expected, removals, directory, decode, *, cached=None):
+    """Validate a single revision against the pinned label and identity partitions it touches."""
+    selected, label_bytes = None, 0
+    upgrading = previous is not None and previous.get("dataset_version") == _PREVIOUS_VERSION
+    if previous is not None:
+        ids = None if upgrading else {row["frame_id"] for row in rows} | set(removals) | expected.keys()
+        selected, label_bytes = read_dataset_shards(previous, directory, decode, frame_ids=ids)
+    entries, retired, updated, duplicates = _edit_entries(rows, selected, expected, removals)
+    changed_ids = set(removals)
+    changed_ids.update(
+        frame_id for frame_id, entry in entries.items()
+        if selected is None or selected["entries"].get(frame_id) is not entry
+    )
+    lineage = {entry["lineage_sha256"] for entry in chain(entries.values(), retired.values())}
+    if previous and previous.get("lineage_sha256"):
+        lineage.add(previous["lineage_sha256"])
+    if len(lineage) > 1:
+        raise MlpError("incompatible_method_or_energy_reference")
+    indexed_ids = entries.keys() | retired.keys() if upgrading else changed_ids
+    changes, owners = _identity_changes(
+        None if upgrading else selected, entries, retired, indexed_ids
+    )
+    identity_refs, pending_index, index_bytes = _prepare_identities(
+        directory, decode, previous, changes, owners
+    )
+    refs, pending_labels = _prepare_dataset_shards(
+        {"entries": entries, "retired": retired}, previous, indexed_ids
+    )
+    frame_count = sum(ref["active"] for ref in refs.values())
+    retired_count = sum(ref["retired"] for ref in refs.values())
+    if frame_count + retired_count > MAX_DATASET_FRAMES:
+        raise MlpError("mlp_dataset_capacity_exceeded")
+    if cached is not None and (
+        refs != cached["shards"] or identity_refs != cached["identities"]
+    ):
+        raise MlpError("mlp_dataset_recovery_binding_mismatch")
+    label_bytes_written = _write_objects(directory, pending_labels)
+    index_bytes_written = _write_objects(directory, pending_index)
+    return {
+        "status": "ok",
+        "dataset_version": DATASET_VERSION,
+        "dataset_sha256": digest({bucket: ref["sha256"] for bucket, ref in refs.items()}),
+        "parent_dataset_sha256": previous["dataset_sha256"] if previous else None,
+        "lineage_sha256": next(iter(lineage), None),
+        "frame_count": frame_count,
+        "withdrawn_frame_count": retired_count,
+        "checked_labels": updated,
+        "duplicate_labels": duplicates,
+        "removed_labels": len(removals),
+        "shards": refs,
+        "identities": identity_refs,
+        "changed_shards": _changed_buckets(refs, previous["shards"] if previous else {}),
+        "changed_identities": _changed_buckets(
+            identity_refs, previous.get("identities", {}) if previous else {}
+        ),
+        "shard_count": len(refs),
+        "shard_bytes_written": label_bytes_written,
+        "identity_index_bytes_written": index_bytes_written,
+    }, label_bytes, index_bytes

@@ -114,7 +114,8 @@ def tools() -> list[ToolSpec]:
                 "dynamics (optional previous segment), and plan_relabel using a label budget. "
                 "Use feedback_plan and previous_import to accumulate partial returned labels. "
                 "Use revise_dataset to append, correct or withdraw digest-pinned labels in immutable shards. "
-                "Retry the same revision to restore missing shards created by that request. "
+                "Revisions validate affected keys against immutable split and source indexes. "
+                "Retry the same revision to restore missing shards or indexes created by that request. "
                 "Fit and validate select explicit frame IDs and fit protects declared holdout groups. "
                 "Pass validation receipts in independent_holdouts when fine-tuning to protect "
                 "their groups and geometries in descendant models. "
@@ -155,6 +156,8 @@ def tools() -> list[ToolSpec]:
             description=(
                 "Read a SHA-256-bound MLP workflow receipt. Inspect the summary, model, checkpoint, "
                 "relabel manifest, paged frames or records, or a paged extxyz trajectory. "
+                "Use dataset_labels or dataset_export to page selected splits, and dataset_diff "
+                "with a pinned compare_dataset for added, changed and withdrawn labels. "
                 "Use scoring_forces for up to 16 model/frame force records per page and cold_read "
                 "to decode the verified file again. Use scoring_index to read only selected page blocks. "
                 "Set artifact_read_root explicitly for an evidence directory outside the project."
