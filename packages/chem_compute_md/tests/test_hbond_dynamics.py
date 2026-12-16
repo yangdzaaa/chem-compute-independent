@@ -137,3 +137,22 @@ def test_survival_interval_matches_scipy_with_tied_censoring():
     )
     assert survival_from_follow_up([1.0], [])["survival_at_horizon_ci95"] is None
     assert survival_from_follow_up([], [2.0])["survival_at_horizon_ci95"] is None
+
+
+def test_common_residence_horizon_uses_observed_follow_up():
+    from chem_compute_md.time_statistics import survival_from_follow_up
+    from scipy.stats import CensoredData, ecdf
+
+    estimated = survival_from_follow_up(
+        [1.0, 2.0, 5.0], [1.0, 4.0, 6.0], counts=[2, 1, 3], horizon_ps=4
+    )
+    expected = ecdf(CensoredData(uncensored=[1.0, 1.0, 2.0], right=[1.0] + [4.0] * 5)).sf
+    assert estimated["survival_at_horizon"] == pytest.approx(expected.probabilities[-1])
+    assert estimated["restricted_mean_ps"] == pytest.approx(
+        np.diff(expected.quantiles, prepend=0) @ np.r_[1, expected.probabilities[:-1]]
+    )
+    assert estimated["observed_follow_up_limit_ps"] == 6
+    assert estimated["administratively_censored"] == 4
+    missing = survival_from_follow_up([1.0], [3.0], horizon_ps=4)
+    assert missing["restricted_mean_ps"] is None
+    assert missing["status"] == "insufficient_follow_up"

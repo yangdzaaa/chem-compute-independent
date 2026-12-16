@@ -197,6 +197,7 @@ def tools() -> list[ToolSpec]:
                         "required": ["kind", "index"],
                         "description": "Density residence transition selection. Index follows hydrogen triples, shell molecules, spatial bins, or conditioned species. For species, site_index selects within its sites array.",
                     },
+                    "residence_horizon_ps": {"type": "number", "exclusiveMinimum": 0, "description": "Density. Query observed-entry survival and restricted mean residence at a common horizon in ps without replaying the source."},
                     "residence_event_page": object_schema(
                         {
                             "offset": {"type": "integer", "minimum": 0},

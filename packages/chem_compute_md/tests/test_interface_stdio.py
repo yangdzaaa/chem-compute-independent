@@ -661,6 +661,22 @@ def test_router(tmp_path):
             assert shell["residence"][0]["mean_complete_residence_bounds_ps"] is None
             assert shell["residence"][1]["mean_complete_residence_bounds_ps"] == [0, 3.5]
             assert shell["residence"][1]["mean_complete_residence_ps"] == 2.5
+            shared_horizon = await stream(
+                shell_args
+                | dict(
+                    resume_state=shell_tail["resume_state"],
+                    residence_horizon_ps=2.5,
+                )
+            )
+            assert shared_horizon["recovery"]["decoded_frames"] == 0
+            truncated = shared_horizon["shell_residence"]["residence"][1]["residence_at_horizon"]
+            assert truncated["horizon_ps"] == 2.5
+            assert truncated["survival_at_horizon"] == 0.5
+            assert truncated["restricted_mean_ps"] == 2.25
+            assert truncated["administratively_censored"] == 1
+            no_entry = shared_horizon["shell_residence"]["residence"][0]["residence_at_horizon"]
+            assert no_entry["status"] == "insufficient_follow_up"
+            assert no_entry["restricted_mean_ps"] is None
             assert [
                 row["residence_survival"] for row in continued["shell_residence"]["residence"]
             ] == [row["residence_survival"] for row in full_shell["shell"]["residence"]]

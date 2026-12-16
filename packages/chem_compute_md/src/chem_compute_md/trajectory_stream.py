@@ -794,6 +794,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     window = options.pop("elapsed_window_ps", None)
     windows = options.pop("elapsed_windows_ps", None)
     event_page = options.pop("residence_event_page", None)
+    horizon = options.pop("residence_horizon_ps", None)
     from chem_compute_md.online import advance_digest, observe, report
     from chem_compute_md.time_statistics import tick_indices
 
@@ -899,6 +900,12 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         elif site_index is not None:
             raise ValueError("site_index is only valid for species residence_events")
     solvent = bool(species or hbonds or shell)
+    if horizon is not None and (
+        not np.isfinite(horizon) or horizon <= 0 or not (solvent or joint_residence)
+    ):
+        raise ValueError(
+            "residence_horizon_ps requires a positive horizon and enabled residence observable"
+        )
     if solvent:
         from chem_compute_md.stream_residence import observe_shell, observe_solvent, report_solvent
 
@@ -1463,7 +1470,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
                 from chem_compute_md.stream_residence import report_joint_residence
 
                 result["joint_elapsed"]["joint_residence"] = report_joint_residence(
-                    joint_spell_state, len(edges) - 1
+                    joint_spell_state, len(edges) - 1, horizon
                 )
             if contact_cutoff is not None:
                 result["joint_elapsed"]["contact"] = describe_contact(
@@ -1474,7 +1481,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     if growing:
         result["pending_bytes"] = cursor["pending_bytes"]
     if solvent:
-        report_solvent(solvent_state, options, result)
+        report_solvent(solvent_state, options, result, horizon)
     if charge_spec is not None:
         profile = describe_charge(
             charge_spec, charges, edges, np.asarray(charge_state["sum"]) / selected
