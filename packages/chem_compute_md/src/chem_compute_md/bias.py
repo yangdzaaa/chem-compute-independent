@@ -1,5 +1,7 @@
 """One-dimensional binned free energies with optional periodic collective variables."""
 
+from itertools import pairwise
+
 import numpy as np
 from scipy.sparse.csgraph import connected_components
 from scipy.special import logsumexp
@@ -74,6 +76,73 @@ def _check_windows(rows, temperature_k, unit):
             raise ValueError("window temperature mismatch")
         if row.get("cv_unit", unit) != unit:
             raise ValueError("window CV unit mismatch")
+
+
+def _replica_wham(windows, edges, rt, period, reference, min_overlap):
+    """Solve complete, equally weighted replica grids and also pool window counts."""
+    first_center = windows[0]["center"]
+    starts = [i for i, row in enumerate(windows) if row["center"] == first_center]
+    starts.append(len(windows))
+    replicas = [windows[a:b] for a, b in pairwise(starts)]
+    grid = [(row["center"], row["k"]) for row in replicas[0]]
+    if (
+        len(grid) < 2
+        or not 2 <= len(replicas) <= 16
+        or len(windows) > 128
+        or len(edges) * len(windows) > 100000
+        or any([(row["center"], row["k"]) for row in group] != grid for group in replicas)
+    ):
+        raise ValueError(
+            "require 2-16 complete replicate grids with the same ordered centers and constants"
+        )
+    from scipy.stats import t
+
+    relative = []
+    summaries = []
+    for i, group in enumerate(replicas):
+        try:
+            logp, details = _wham(group, edges, rt, period)
+            if min(details["neighbor_overlap"]) < min_overlap:
+                raise ValueError("neighbor overlap below requested threshold")
+            free_energy = -rt * (logp - np.log(np.diff(edges)))
+            if not np.isfinite(free_energy[reference]):
+                raise ValueError("reference bin has no observations")
+        except ValueError as exc:
+            raise ValueError(f"WHAM replicate {i + 1}: {exc}") from exc
+        delta = free_energy - free_energy[reference]
+        relative.append(delta)
+        summaries.append(
+            dict(
+                window_indices=list(range(starts[i], starts[i + 1])),
+                samples_per_window=[len(row["samples"]) for row in group],
+                neighbor_overlap=details["neighbor_overlap"],
+                relative_pmf_kj_mol=[float(v) if np.isfinite(v) else None for v in delta],
+            )
+        )
+    differences = np.array(relative)
+    shared = np.isfinite(differences).all(axis=0)
+    mean = np.full(differences.shape[1], np.nan)
+    sem = mean.copy()
+    mean[shared] = differences[:, shared].mean(axis=0)
+    sem[shared] = differences[:, shared].std(axis=0, ddof=1) / np.sqrt(len(replicas))
+    interval = sem * t.ppf(0.975, len(replicas) - 1)
+    pooled = [
+        dict(group[0], samples=np.concatenate([row["samples"] for row in group]))
+        for group in zip(*replicas, strict=True)
+    ]
+    return pooled, dict(
+        reference_bin=reference,
+        weighting="equal independent replicate grids",
+        interval_method="Student t across complete replicate grids",
+        replicas=summaries,
+        contributing_replicas=np.isfinite(differences).sum(axis=0).tolist(),
+        relative_mean_kj_mol=[float(v) if np.isfinite(v) else None for v in mean],
+        relative_sem_kj_mol=[float(v) if np.isfinite(v) else None for v in sem],
+        relative_ci95_kj_mol=[
+            [float(v - w), float(v + w)] if np.isfinite(w) else None
+            for v, w in zip(mean, interval, strict=True)
+        ],
+    )
 
 
 def profile(
@@ -183,8 +252,21 @@ def profile(
     rt = 0.00831446261815324 * temperature_k
     if not np.isfinite(rt) or rt <= 0 or (windows is None) == (metadynamics is None):
         raise ValueError("require positive K and exactly one bias method")
+    replica_uncertainty = None
     if windows is not None:
         _check_windows(windows, temperature_k, cv_unit)
+        if len({row["center"] for row in windows}) < len(windows):
+            if (
+                blocks is not None
+                or type(reference_bin) is not int
+                or not 0 <= reference_bin < len(e) - 1
+            ):
+                raise ValueError(
+                    "replicate WHAM requires a common reference_bin and no time blocks"
+                )
+            windows, replica_uncertainty = _replica_wham(
+                windows, e, rt, period, reference_bin, min_overlap
+            )
         logp, details = _wham(windows, e, rt, period)
         if min(details["neighbor_overlap"]) < min_overlap:
             raise ValueError("neighbor overlap below requested threshold")
@@ -202,7 +284,10 @@ def profile(
         )
     f = -rt * (logp - np.log(np.diff(e)))
     f -= np.min(f)
-    if blocks is not None or reference_bin is not None:
+    if replica_uncertainty is not None:
+        details["replica_uncertainty"] = replica_uncertainty
+        details["point_estimate_weighting"] = "pooled samples at matching harmonic windows"
+    elif blocks is not None or reference_bin is not None:
         if (
             type(blocks) is not int
             or not 2 <= blocks <= 32

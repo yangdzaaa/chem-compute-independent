@@ -7,6 +7,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from packages.chem_compute_core.tests._mcp_test_helpers import skill_example
 
 
 def test_router(tmp_path):
@@ -72,6 +73,7 @@ def test_router(tmp_path):
         )
         async with stdio_client(server) as streams, ClientSession(*streams) as session:
             await session.initialize()
+            await session.call_tool("chem_compute_list_servers", {})
             schema = await session.call_tool(
                 "chem_compute_list_tools",
                 dict(server="md-analysis", detail="full", tool="md_analysis_interface"),
@@ -94,6 +96,40 @@ def test_router(tmp_path):
                     answer.structuredContent
                 )[:900]
                 return answer.structuredContent["result"]
+
+            example = skill_example("chem-md-real-compute-runbook", "md_analysis_interface")
+            example["paths"] = [str(tmp_path / name) for name in example["paths"]]
+            example["topology"] = str(tmp_path / example["topology"])
+            documented = await stream(example)
+            assert documented["duplicates_removed"] == 2
+            assert [snapshot["step"] for snapshot in documented["snapshots"]] == [0, 500]
+            assert documented["joint_blocks"]["elapsed"]["joint_occupied_time_fraction"] == [1]
+            assert documented["layer_CN"]["time_coordination"] == [[1]]
+            assert documented["transport"]["block_frame_counts"] == [2, 2, 2]
+            assert (
+                documented["joint_blocks"]["elapsed"]["joint_residence"][0]["residence_survival"][
+                    "entry_events"
+                ]
+                == 0
+            )
+            assert documented["scientific_qualification_passed"] is False
+            await stream(example | dict(expected_last_step=600), expected="error")
+
+            bias_schema = await session.call_tool(
+                "chem_compute_list_tools",
+                dict(server="md-analysis", detail="full", tool="md_analysis_bias"),
+            )
+            assert "inputSchema" in bias_schema.structuredContent["tools"][0]
+            wham_example = skill_example("chem-md-real-compute-runbook", "md_analysis_bias")
+            documented_bias = await session.call_tool(
+                "chem_compute_call_tool",
+                dict(server="md-analysis", tool="md_analysis_bias", arguments=wham_example),
+            )
+            pmf = documented_bias.structuredContent["result"]
+            assert pmf["probability_mass"] == pytest.approx([0.5, 0.5])
+            assert pmf["replica_uncertainty"]["contributing_replicas"] == [2, 2]
+            assert pmf["replica_uncertainty"]["relative_sem_kj_mol"] == [0, 0]
+            assert pmf["scientific_qualification_passed"] is False
 
             thermo = dict(
                 time_ps=[1, 2, 3, 4, 5],

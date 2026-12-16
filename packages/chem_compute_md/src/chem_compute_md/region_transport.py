@@ -1,10 +1,12 @@
 """Descriptive lateral transport conditioned on continuous slab membership."""
 
+from itertools import pairwise
+
 import numpy as np
 
 from chem_compute_md.hbond_dynamics import _summary
 from chem_compute_md.msd_fit import MsdFitParameters, fit_msd
-from chem_compute_md.time_statistics import residence_bounds, residence_error
+from chem_compute_md.time_statistics import residence_bounds, residence_error, residence_survival
 
 
 def _region(mask, t, disp, normal, params, lags, tick, entry_block=None):
@@ -50,7 +52,12 @@ def _region(mask, t, disp, normal, params, lags, tick, entry_block=None):
         mean_complete_residence_ps=float(durations.mean()) if len(durations) else None,
         mean_complete_residence_bounds_ps=residence_bounds(t, starts[complete], ends[complete]),
         **(
-            residence_error(t, starts[complete], durations, entry_block, elapsed=tick is not None)
+            dict(
+                **residence_error(
+                    t, starts[complete], durations, entry_block, elapsed=tick is not None
+                ),
+                residence_survival=residence_survival(t, starts, ends),
+            )
             if entry_block is not None
             else {}
         ),
@@ -76,9 +83,18 @@ def transport(z, edges, t, disp, normal, selections, window, block, tick=None):
     if len(selected) < 3:
         raise ValueError("need at least three fit points")
     params = params.model_copy(update=dict(fit_start=selected[0], fit_end=selected[-1]))
+    if tick is None:
+        block_cuts = np.arange(block, len(t), block)
+    else:
+        count = (len(t) + block - 1) // block
+        boundaries = np.linspace(t[0], t[-1], count + 1)
+        block_cuts = np.searchsorted(t, boundaries[1:-1])
+    breaks = np.r_[0, block_cuts, len(t)]
     result = dict(
         lag_ps=lags,
         fit_ps=[selected[0], selected[-1]],
+        block_basis="observed_time_ps" if tick is not None else "saved_frames",
+        block_frame_counts=np.diff(breaks).tolist(),
         limitations="Independent-block SEM. Block boundaries censor events in block means. Residence bounds assume single transitions between saved frames. Survivor-conditioned 2D slopes can be biased by exits, drift and non-diffusive motion.",
     )
     for label, ids in selections.items():
@@ -90,8 +106,10 @@ def transport(z, edges, t, disp, normal, selections, window, block, tick=None):
             mask = bins == i
             stats = _region(mask, t, positions, normal, params, lags, tick, entry_block=block)
             parts = []
-            for start in range(0, len(t), block):
-                s = slice(start, start + block)
+            for start, stop in pairwise(breaks):
+                if stop - start < 2:
+                    continue
+                s = slice(start, stop)
                 parts.append(_region(mask[s], t[s], positions[s], normal[s], params, lags, tick))
             stats["blocks"] = aggregate(parts)
             result[label].append(stats)

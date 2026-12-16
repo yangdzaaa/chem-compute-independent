@@ -70,6 +70,22 @@ def test_censoring(present):
     assert d["longest_observed_span_ps"] == (1.25 if present else None)
 
 
+def test_censored_residence_uses_only_observed_entries():
+    from chem_compute_md.hbond_dynamics import dynamics
+
+    times = np.array([0, 1, 2, 3, 4, 5, 8], dtype=float)
+    mask = np.array([True, False, True, False, False, True, True])
+    row = dynamics(mask, times, limit=1, tick=1)
+    estimate = row["residence_survival"]
+    assert row["left_censored"] is True
+    assert row["mean_complete_residence_ps"] == 1
+    assert estimate["entry_events"] == 2
+    assert estimate["known_entry_right_censored"] == 1
+    assert estimate["horizon_ps"] == 3
+    assert estimate["restricted_mean_ps"] == 2
+    assert estimate["survival_at_horizon"] == 0.5
+
+
 def test_irregular_residence_resolution_and_entry_block_error():
     from chem_compute_md.hbond_dynamics import dynamics
 
