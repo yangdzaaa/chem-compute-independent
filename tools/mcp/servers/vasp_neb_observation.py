@@ -1318,7 +1318,9 @@ def _bind_neb_enthalpy(result: JsonDict, correction: JsonDict) -> None:
         output["enthalpy_evidence"] = {
             role: {"kind": "standard_enthalpy", "temperature_k": t, "reference_state": reference,
                    "source_sha256": state["outcar_sha256"], "unit": "eV", "value": values[role],
-                   "evidence_ref": f"vasp-neb:{result['qualification_id']}:{role}:{t:g}K:{pressure:g}GPa"}
+                   "evidence_ref": (
+                       f"vasp-neb:{result['qualification_id']}:{role}:{state['outcar_sha256']}:{t:g}K:{pressure:g}GPa"
+                   )}
             for role, state in states.items()
         }
         output["forward"]["fixed_cell_activation_enthalpy_ev"] = values["transition"] - values["initial"]

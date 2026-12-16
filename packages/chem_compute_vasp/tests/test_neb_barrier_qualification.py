@@ -483,7 +483,8 @@ def test_neb_thermal_endpoint_closure_stdio(tmp_path, monkeypatch):
         correction["fixed_cell_enthalpy"] = enthalpy
         assert run()["harmonic_barriers"]["reason"] == "enthalpy_requires_frequency_poscar_beside_outcar:initial"
         correction["frequency_structures"]["initial"] = str(tmp_path / "frequency/initial/POSCAR")
-        thermal_report = run()["harmonic_barriers"]
+        qualified = run()
+        thermal_report = qualified["harmonic_barriers"]
         grid = thermal_report["temperature_rows"]
         from chem_compute_campaign.bridge_thermochemistry import EV_TO_KJ_MOL, checked_enthalpy
         from scipy.constants import electron_volt
@@ -503,6 +504,28 @@ def test_neb_thermal_endpoint_closure_stdio(tmp_path, monkeypatch):
             assert grid[1][side]["harmonic_free_energy_barrier_ev"] == pytest.approx(
                 report["harmonic_barriers"][side]["harmonic_free_energy_barrier_ev"])
         assert all(row["reaction_harmonic_free_energy_ev"] == pytest.approx(.2) for row in grid)
+        from test_periodic_neb_handoff import network
+
+        campaign = "chem_compute_campaign_plan_followups"
+        campaign_schema = call_mcp_tool(process, "chem_compute_list_tools", {
+            "server": "chem-compute", "tool": campaign, "detail": "full",
+        })
+        assert campaign_schema["status"] == "ok"
+        data = network(qualified)
+        for state in [*data["species"].values(), *data["steps"]]:
+            state["reference_state"] = enthalpy["reference_state"]
+        handoff = data["steps"][-1]["neb"]
+        handoff["reference_state"] = enthalpy["reference_state"]
+        handoff["enthalpy_evidence"] = thermal_report["enthalpy_evidence"]
+        followups = {"task": {"task_id": "neb-enthalpy", "task_family": "microkinetics",
+                             "gate_status": "PASS", "handoff": data}}
+        kinetics = call_mcp_tool(process, campaign, followups)
+        assert kinetics["status"] == "ok", kinetics
+        rate_step = kinetics["required_followups"][0]["rates"][-1]
+        assert rate_step["neb_evidence"]["enthalpy"]["reaction_enthalpy_kj_mol"] == pytest.approx(.2 * EV_TO_KJ_MOL)
+        handoff["enthalpy_evidence"]["final"]["zero_point_energy_ev"] = .01
+        duplicate = call_mcp_tool(process, campaign, followups)
+        assert duplicate["caveats"] == ["choose_total_or_component_enthalpy"]
         del correction["temperatures_k"]
         del correction["fixed_cell_enthalpy"]
         for state in ("initial", "final"):
