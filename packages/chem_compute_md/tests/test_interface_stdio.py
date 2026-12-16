@@ -263,17 +263,22 @@ def test_router(tmp_path):
             assert page["observable_segment_page"]["segments"][0]["frames"] == 2
             live_path = tmp_path / "open.xtc"
             live_path.write_bytes(Path(online_example["paths"][1]).read_bytes()[:-8])
-            live_args = online_example | dict(paths=[str(live_path)], growing=True, extract=[2])
+            live_args = online_example | dict(
+                paths=[online_example["paths"][0], str(live_path)],
+                growing=True,
+                step_interval=100,
+                extract=[4],
+            )
             opened = await stream(live_args)
             assert opened["pending_bytes"] > 0
-            await stream(live_args | dict(extract=[3]), expected="error")
+            await stream(live_args | dict(extract=[5]), expected="error")
             reread = await stream(live_args | dict(resume_state=opened["resume_state"]))
             assert reread["recovery"]["decoded_frames"] == 0
             assert reread["recovery"]["indexed_anchor_seeks"] == 1
             assert reread["indexed_snapshots"][0]["step"] == 400
             with md.open(online_example["paths"][1]) as source:
                 live_xyz, live_t, live_step, live_box = source.read()[:4]
-            live_xyz[0, 1, 0] += 0.02
+            live_xyz[2, 1, 0] += 0.02
             live_rewrite = tmp_path / "live-rewrite.xtc"
             with md.open(str(live_rewrite), "w") as sink:
                 sink.write(live_xyz, time=live_t, step=live_step, box=live_box)
@@ -282,7 +287,8 @@ def test_router(tmp_path):
             await stream(grow_recovery, expected="error")
             recovered_live = await stream(grow_recovery | dict(rebuild_changed=True))
             assert recovered_live["recovery"]["reason"] == "growing_prefix_changed"
-            assert recovered_live["frames"] == 4 and recovered_live["pending_bytes"] == 0
+            assert recovered_live["frames"] == 6 and recovered_live["pending_bytes"] == 0
+            assert recovered_live["duplicates_removed"] == 2
             assert charge_page["charge_segment_page"]["next_offset"] is None
             assert charge_page["charge_segment_page"]["segments"][0]["frames"] == 2
             replacement = str(tmp_path / "repaired.xtc")
@@ -598,6 +604,23 @@ def test_router(tmp_path):
                 if key not in {"hbonds", "molecules", "joint_blocks"}
             } | dict(detail="density", growing=True, chunk_frames=1)
             streamed = await stream(streamed_timing)
+            mixed_grids = await stream(
+                streamed_timing
+                | dict(
+                    hbonds=dict(request["hbonds"]),
+                    replicas=[
+                        dict(
+                            seed=34,
+                            paths=irregular[1:],
+                            time_grid=dict(sampling_tick_ps=0.5, max_interval_ps=2),
+                        )
+                    ],
+                )
+            )
+            assert [
+                row["hydrogen_residence"][0]["lag_correlations"]["lag_ps"][-1]
+                for row in mixed_grids["replicas"]
+            ] == [3, 1.5]
             for key, expected in timed_result["ensemble"]["C"].items():
                 assert streamed["ensemble"]["C"][key] == pytest.approx(expected, rel=1e-12)
             unchanged = await stream(streamed_timing | dict(resume_state=streamed["resume_state"]))

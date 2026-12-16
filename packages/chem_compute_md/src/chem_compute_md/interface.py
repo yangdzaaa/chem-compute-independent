@@ -670,6 +670,10 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         ):
             raise ValueError("trajectory reused between replicas")
         states = options.pop("resume_state", {}) or {}
+        if any("time_grid" in g for g in groups) and not options.get("sampling_tick_ps"):
+            raise ValueError(
+                "declare a time grid for the primary replica before overriding replica time grids"
+            )
 
         def analyze_group(g):
             try:
@@ -680,7 +684,11 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                     stride,
                     seed=g["seed"],
                     resume_state=states.get(str(g["seed"])),
-                    **(options | ({"thermo": g["thermo"]} if g.get("thermo") else {})),
+                    **(
+                        options
+                        | g.get("time_grid", {})
+                        | ({"thermo": g["thermo"]} if g.get("thermo") else {})
+                    ),
                 )
             except (OSError, ValueError, EOFError, RuntimeError) as error:
                 if not isolate:

@@ -642,6 +642,32 @@ def test_growing_tail_repair_falls_back_when_same_inode_prefix_was_rewritten(ser
     assert restored["C"] == expected["C"]
 
 
+@pytest.mark.parametrize("suffix", ["xtc", "trr"])
+def test_fragmented_restart_overlap_checks_step_before_selecting_tail(series, tmp_path, suffix):
+    from pathlib import Path
+
+    import mdtraj as md
+
+    args, write = series
+    head = write(f"head.{suffix}", range(8))
+    correct = Path(write(f"correct.{suffix}", range(6, 14)))
+    partial = tmp_path / f"restart.{suffix}"
+    partial.write_bytes(correct.read_bytes()[:-9])
+    opts = args | dict(detail="density", growing=True, step_interval=20)
+    state = analyze_segments([head], **opts)["resume_state"]
+    joined = analyze_segments([head, str(partial)], **opts, resume_state=state, extract=[12])
+    assert joined["duplicates_removed"] == 2
+    assert joined["pending_bytes"] == len(correct.read_bytes()) // 8 - 9
+    assert joined["indexed_snapshots"][0]["source_frame"] == 6
+    with md.open(str(correct)) as source:
+        xyz, time, step, box = source.read()[:4]
+    step[1] += 1
+    with md.open(str(partial), "w") as stream:
+        stream.write(xyz, time=time, step=step, box=box)
+    with pytest.raises(ValueError, match="conflicting overlap"):
+        analyze_segments([head, str(partial)], **opts, resume_state=state)
+
+
 @pytest.mark.parametrize("ext", ["xtc", "trr"])
 def test_new_process_resume(series, tmp_path, ext):
     import json

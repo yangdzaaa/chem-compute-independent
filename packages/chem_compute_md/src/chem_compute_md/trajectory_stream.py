@@ -180,10 +180,12 @@ def _rolling(
             if history:
                 with md.open(path, "r") as stream:
                     start = read(stream, 1, atoms)[1][0]
-                    if start <= previous:
-                        stream.seek(0)
+                if start <= previous:
+                    # A forward read can validate overlap before a torn tail
+                    # even when the XDR index cannot enumerate that file.
+                    with md.open(path, "r") as stream:
                         skip = _overlap(md, history, stream, start, atoms, chunk, interval, read)
-                        offset = skip
+                    offset = skip
             prior = {"interval": dt, "last_step": last}
             prefix_digest = None
         cursor.clear()

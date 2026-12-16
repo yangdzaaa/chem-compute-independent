@@ -88,7 +88,9 @@ def growing_blocks(
                     break
                 if end <= pos or not getattr(frame, "hasx", True) or not np.isfinite(frame.time):
                     raise ValueError("invalid XDR frame")
-                if index % FRAME_ANCHOR_INTERVAL == 0 and len(anchors) < MAX_FRAME_ANCHORS:
+                if (not anchors or index % FRAME_ANCHOR_INTERVAL == 0) and len(
+                    anchors
+                ) < MAX_FRAME_ANCHORS:
                     anchors.append([index, pos])
                 index += 1
                 if previous is not None:

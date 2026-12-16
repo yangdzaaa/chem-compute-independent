@@ -81,7 +81,25 @@ def tools() -> list[ToolSpec]:
                     "seed": {"type":"integer","minimum":1,"description":"First replica seed, required with replicas."},
                     "thermo":thermo,
                     "shell":object_schema({"center":{"type":"integer","minimum":0,"description":"Surface atom index. Requires complete molecules, stride=1. Any atom within radius includes the whole molecule."},"radius_nm":{"type":"number","exclusiveMinimum":0}},required=["center","radius_nm"]),
-                    "replicas": {"type":"array","maxItems":63,"description":"Additional independent repeats with common topology and selections. Each paths array contains consecutive segments only.","items":object_schema({"paths":{"type":"array","items":{"type":"string"},"minItems":1},"seed":{"type":"integer","minimum":1},"thermo":thermo},required=["paths","seed"])},
+                    "replicas": {
+                        "type": "array", "maxItems": 63,
+                        "description": "Independent repeats with common topology and selections, optionally with separate observation grids.",
+                        "items": object_schema(
+                            {
+                                "paths": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+                                "seed": {"type": "integer", "minimum": 1},
+                                "thermo": thermo,
+                                "time_grid": object_schema(
+                                    {
+                                        "sampling_tick_ps": {"type": "number", "exclusiveMinimum": 0},
+                                        "max_interval_ps": {"type": "number", "exclusiveMinimum": 0},
+                                    },
+                                    required=["sampling_tick_ps", "max_interval_ps"],
+                                ),
+                            },
+                            required=["paths", "seed"],
+                        ),
+                    },
                     "replica_workers": {
                         "type": "integer",
                         "minimum": 1,
