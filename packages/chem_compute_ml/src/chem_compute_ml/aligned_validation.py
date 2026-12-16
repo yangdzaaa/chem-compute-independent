@@ -101,6 +101,10 @@ def _scan_receipts(item, start, geo, mask, atoms, conflicts):
                 screening=dict(
                     energy_ev=energy, point=point, minimum=minimum,
                     retain_for_review=retain, geometry_sha256=row["geometry_sha256"],
+                    **({"origin_force_sha256": digest(row["forces_ev_per_angstrom"])}
+                       if np.array_equal(geometry["positions_angstrom"], geo["positions_angstrom"])
+                       and row.get("force_basis") == "raw"
+                       and row.get("forces_ev_per_angstrom") is not None else {}),
                     evidence_scope="model_observation",
                 ),
             )
@@ -194,6 +198,8 @@ def plan_branches(plan):
                 structure_sha256=start,
             )
         )
+        evidence = []
+        structure_begin = len(structures)
         try:
             if "scored_scans" in item:
                 evidence = list(_scan_receipts(item, start, geo, mask, atoms, conflicts))
@@ -268,6 +274,7 @@ def plan_branches(plan):
                 initial_denticity is not None and final_denticity is not None
                 and initial_denticity != final_denticity
             )
+            first = _shared_initial_observation(r, evidence, start)
             out.update(
                 frame,
                 status="proposal",
@@ -282,14 +289,27 @@ def plan_branches(plan):
                     original_label_retained=label_retained,
                     retain_as_alternative=bool(
                         r.get("dissociated") or label_retained is not True or contact_loss
-                        or denticity_changed or "anchor_switch" in changes
+                        or denticity_changed or "anchor_switch" in changes or first["status"] == "conflict"
                     ),
+                    initial_comparison=first,
                     contact_loss_observed=contact_loss if changes or health.get("events") is not None else None,
                     denticity_initial=initial_denticity,
                     denticity_final=final_denticity,
                     weights_sha256=r.get("weights_sha256"),
                 ),
             )
+        endpoints = [row for row in structures[structure_begin:]
+                     if row["arm"] == "C" and row["status"] == "proposal"]
+        signatures = {
+            (row["identity"], row["endpoint_evidence"]["original_label_retained"],
+             tuple(sorted(row["endpoint_evidence"]["review"].get("changes") or [])))
+            for row in endpoints
+        }
+        if len(signatures) > 1:
+            for row in endpoints:
+                row["endpoint_evidence"].update(
+                    trajectory_branch_disagreement=True, retain_as_alternative=True,
+                )
     paired = dict(origins=origins, holdout_metals=held, runs=[])
     from collections import Counter
 
@@ -424,6 +444,35 @@ def plan_branches(plan):
     )
 
 
+def _shared_initial_observation(relaxed, scan_proposals, start):
+    observation = relaxed.get("initial_observation")
+    if not observation:
+        return {"status": "unknown", "reason": "missing_relaxation_first_frame"}
+    if observation.get("initial_hash") != start:
+        return {"status": "conflict", "reason": "relaxation_first_frame_changed"}
+    matches = [
+        branch for branch in scan_proposals
+        if branch.get("weights_sha256") == relaxed.get("weights_sha256")
+        and branch.get("weight_ref") == relaxed.get("weight_ref")
+        and branch["screening"].get("origin_force_sha256")
+    ]
+    if len(matches) != 1:
+        return {"status": "unknown", "reason": "missing_or_ambiguous_scan_first_frame"}
+    branch = matches[0]
+    screening = branch["screening"]
+    energy = observation.get("energy_ev")
+    forces = observation.get("forces_ev_per_angstrom")
+    if energy is None or forces is None:
+        return {"status": "unknown", "reason": "missing_relaxation_first_frame_values"}
+    delta = energy - screening["energy_ev"]
+    same_force = digest(forces) == screening["origin_force_sha256"]
+    return dict(
+        status="matched" if same_force and abs(delta) <= 1e-8 else "conflict",
+        scan_candidate_id=branch["candidate_id"], delta_energy_ev=delta,
+        identical_raw_force_vectors=same_force,
+    )
+
+
 def _electronic_checks(ml, dft):
     unknown = (None, "", "unknown", "uncontrolled")
     left_charge, right_charge = ml.get("charge"), dft.get("charge")
@@ -555,11 +604,16 @@ def align(rows, *, allow_pending_references=False):
             try:
                 _state(ml, dft)
             except ValueError as exc:
-                if str(exc) not in (
+                reason = str(exc)
+                historical_observation = (
+                    dft.get("label_scope") == "observation"
+                    and reason == "unconfirmed_dft_settings_or_convergence"
+                )
+                if not historical_observation and reason not in (
                     "unverified_magnetic_state", "unverified_charge", "reference_observation_only"
                 ):
                     raise
-                report.update(metrics, status="geometry_only", reason=str(exc))
+                report.update(metrics, status="geometry_only", reason=reason)
                 failed.add(name)
                 continue
             if row.get("endpoint"):
@@ -757,9 +811,12 @@ def summarize(aligned, rows, compact):
 
     reports = aligned["frames"]
     heights = defaultdict(list)
+    force_panels = defaultdict(list)
     strata = defaultdict(set)
     conflicts = []
     for row, r in zip(rows, reports, strict=True):
+        if r.get("groups") and r.get("force_basis") == "raw":
+            force_panels[(r["comparison_group"], r["candidate_id"])].append((row, r))
         if r.get("rigid") and r.get("force_basis") == "raw":
             heights[(r["comparison_group"], r["candidate_id"])].append((row, r))
         if (
@@ -790,6 +847,8 @@ def summarize(aligned, rows, compact):
                     row["dft"],
                     row["normal"],
                     row["adsorbate_indices"],
+                    row.get("surface_indices"),
+                    row.get("rigid_groups"),
                     row.get("mask_basis"),
                     row["near_zero_ev_per_angstrom"],
                 ]
@@ -839,6 +898,42 @@ def summarize(aligned, rows, compact):
                     else "scan_required",
                 )
             )
+    partition_comparisons = []
+    partition_count = 0
+    incompatible_panels = []
+    for (group, candidate), items in force_panels.items():
+        if len(items) < 2:
+            continue
+        signatures = {
+            digest([row["dft"], row["normal"], row.get("groups"), row.get("adsorbate_indices"),
+                    row.get("surface_indices"), row.get("rigid_groups"), row.get("mask_basis"),
+                    row["near_zero_ev_per_angstrom"]])
+            for row, _ in items
+        }
+        if len(signatures) != 1 or len({report["weight_ref"] for _, report in items}) != len(items):
+            incompatible_panels.append(dict(comparison_group=group, candidate_id=candidate,
+                                            reason="reference_partition_or_weight_mismatch"))
+            continue
+        partition_count += 1
+        if compact:
+            continue
+        panels = {}
+        for name in items[0][1]["groups"]:
+            panels[name] = {}
+            for basis in ("raw", "active"):
+                parts = {report["weight_ref"]: report["groups"][name] for _, report in items}
+                if basis == "active":
+                    parts = {ref: part["active"] for ref, part in parts.items()}
+                panels[name][basis] = {
+                    ref: {"net_normal_ev_per_angstrom": value["ml_net_normal"],
+                          "vector_rmse_ev_per_angstrom": value["vector_rmse"]}
+                    for ref, value in parts.items()
+                }
+        partition_comparisons.append(dict(
+            comparison_group=group, candidate_id=candidate, partitions=panels,
+            reference_eligible=group not in aligned["excluded_groups"]
+            and all(report["status"] == "aligned" for _, report in items),
+        ))
     aligned["summary"] = dict(
         retain_candidates=[
             dict(comparison_group=g, candidate_id=k)
@@ -858,6 +953,9 @@ def summarize(aligned, rows, compact):
         ],
         uncertainty_scope="Force spans describe the supplied weights only. No calibrated coverage or reliability probability.",
         height_comparisons=comparisons,
+        force_partition_comparisons=partition_comparisons,
+        force_partition_comparison_count=partition_count,
+        incompatible_force_panels=incompatible_panels,
         counts=dict(Counter(r["status"] for r in reports)),
         qualification=_qualification(rows, reports, set(aligned["excluded_groups"])),
         height_review=dict(Counter(r.get("height_review", "unavailable") for r in reports)),

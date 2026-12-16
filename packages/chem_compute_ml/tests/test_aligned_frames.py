@@ -230,6 +230,16 @@ def test_all_arms(call):
     assert out["status_counts"]["C"] == {"proposal": 1, "failed": 1}
     assert rows[-1]["status"] == "failed"
     assert rows[1]["geometry"]["positions_angstrom"][1][2] == 1.9
+    original = req["abc_plan"]["origins"][0]["relaxed"][0]
+    original["weight_ref"] = "dissociating"
+    req["abc_plan"]["origins"][0]["relaxed"].append(dict(
+        original, weight_ref="intact", dissociated=False,
+        trajectory=dict(identity="graph_preserved", retain_original_label=True),
+    ))
+    proposed = [row for row in call(req)["abc"]["structures"]
+                if row["arm"] == "C" and row["status"] == "proposal"]
+    assert all(row["endpoint_evidence"]["trajectory_branch_disagreement"] for row in proposed)
+    assert all(row["endpoint_evidence"]["retain_as_alternative"] for row in proposed)
 
 
 def test_scored_scan_handoff_preserves_extrema_and_rejects_geometry_drift(call):
@@ -255,11 +265,22 @@ def test_scored_scan_handoff_preserves_extrema_and_rejects_geometry_drift(call):
             for r, z in zip(records, origin["height_scan"]["offsets_A"], strict=True)
         ],
     )
+    raw = [[0.0, 0.0, 0.0]] * 3
+    records[1].update(forces_ev_per_angstrom=raw, force_basis="raw")
+    origin["relaxed"][0].update(
+        weight_ref="w", weights_sha256="a" * 64,
+        initial_observation=dict(initial_hash=digest(origin["initial"]), energy_ev=0,
+                                 forces_ev_per_angstrom=raw),
+    )
     origin["scored_scans"] = [dict(status="ok", height_scan=scan, records=records)]
     structures = call(request)["abc"]["structures"]
     assert [r["screening"]["retain_for_review"] for r in structures[1:4]] == [True, True, False]
     assert structures[2]["screening"]["minimum"]["candidate_for_review"]
     assert structures[-1]["endpoint_evidence"]["retain_as_alternative"]
+    assert structures[-1]["endpoint_evidence"]["initial_comparison"]["status"] == "matched"
+    origin["relaxed"][0]["initial_observation"]["energy_ev"] = 0.1
+    drift = call(request)["abc"]["structures"][-1]["endpoint_evidence"]["initial_comparison"]
+    assert drift["status"] == "conflict" and drift["delta_energy_ev"] == pytest.approx(0.1)
     records[0]["geometry"]["positions_angstrom"][1][2] += 0.2
     records[0]["geometry_sha256"] = digest(records[0]["geometry"])
     assert call(request)["abc"]["structures"][1]["reason"] == "scored_scan_frame_binding_mismatch"
@@ -789,6 +810,21 @@ def test_skill_screen_page_through_stdio(tmp_path, monkeypatch):
         no_coverage = run()["screens"][0]
         assert no_coverage["zero_probability_count"] == 1
         assert no_coverage["false_elimination_rate"] is None
+        screen.pop("sampling")
+        for row in screen["candidates"]:
+            row.pop("inclusion_probability")
+            row.pop("sampled")
+        screen["candidates"][0].update(dft_ev=-0.002, structure_sha256="b" * 64)
+        screen["candidates"][1]["dft_ev"] = -0.001
+        screen["candidates"].append(dict(
+            candidate_id="alias", duplicate_of="a", structure_sha256="b" * 64, kept=False,
+        ))
+        unique = run()["screens"][0]
+        assert unique["input_count"] == 5 and unique["total"] == 4
+        assert unique["duplicates_removed"] == 1
+        assert unique["top_k_recall_bounds"]["lower"] == pytest.approx(1 / 3)
+        screen["candidates"][-1]["structure_sha256"] = "a" * 64
+        assert run()["blockers"] == ["incompatible_screening_duplicate"]
     finally:
         process.terminate()
         process.communicate(timeout=10)
@@ -850,6 +886,16 @@ def test_skill_atomic_page_through_stdio(tmp_path, monkeypatch):
         assert blocked["blockers"] == ["atomic_archive_index_digest_mismatch"]
         assert write_atomic_results((frame for _ in range(2048)), tmp_path) == archive
         assert call_mcp_tool(process, "chem_compute_call_tool", request, 9)["result"] == reply
+        page["candidate_id"] = "fixture"
+        assert call_mcp_tool(process, "chem_compute_call_tool", request, 10)["result"]["blockers"] == [
+            "atomic_archive_candidate_missing_or_ambiguous",
+        ]
+        single = write_atomic_results([frame, dict(frame, candidate_id="changed")], tmp_path)
+        page.update(sha256=single["sha256"], index_sha256=single["index_sha256"],
+                    candidate_id="changed", offset=511)
+        by_frame = call_mcp_tool(process, "chem_compute_call_tool", request, 11)["result"]
+        assert by_frame["archive_offset"] == 1023 and by_frame["next_offset"] is None
+        assert by_frame["positions_angstrom"] == numbers[511:].tolist()
     finally:
         process.terminate()
         process.communicate(timeout=10)
@@ -906,6 +952,19 @@ def test_coadsorbate_rigid_groups_and_parent_force_difference(call):
         if row["ml"]["weight_ref"] == "m2":
             row["ml"]["forces_ev_per_angstrom"][2] = [0, 0, 1]
     result = call(args)
+    panels = result["aligned"]["summary"]["force_partition_comparisons"]
+    assert len(panels) == 3 and panels[0]["reference_eligible"]
+    assert panels[0]["partitions"]["first"]["raw"]["m1"]["net_normal_ev_per_angstrom"] == -1
+    changed = deepcopy(args)
+    changed["aligned_frames"][1]["groups"]["first"] = [2]
+    assert call(changed)["aligned"]["summary"]["incompatible_force_panels"][0]["candidate_id"] == "0"
+    observation_request = deepcopy(args)
+    for row in observation_request["aligned_frames"]:
+        row["dft"].update(label_scope="observation", converged=False)
+    observed = call(observation_request)["aligned"]["summary"]
+    assert len(observed["force_partition_comparisons"]) == 3
+    assert not any(panel["reference_eligible"] for panel in observed["force_partition_comparisons"])
+    assert observed["qualification"]["comparable"] == 0
     observation = result["aligned"]["frames"][0]
     assert observation["rigid_groups"]["N"]["raw"]["ml"]["normal_ev_per_angstrom"] == -1
     assert observation["rigid_groups"]["O"]["raw"]["ml"]["normal_ev_per_angstrom"] == 0
@@ -1042,7 +1101,8 @@ def test_compact_and_sampled(call):
     full = call(args)["aligned"]
     short = call(dict(args, compact=True))["aligned"]
     assert full["paired_sha256"] == short["paired_sha256"]
-    assert short["summary"] == full["summary"]
+    assert short["summary"]["force_partition_comparisons"] == []
+    assert short["summary"] == dict(full["summary"], force_partition_comparisons=[])
     assert "groups" not in short["frames"][0]
     assert full["screening"][0]["missed_ids"] == ["1"]
     args["pair_plan"].update(

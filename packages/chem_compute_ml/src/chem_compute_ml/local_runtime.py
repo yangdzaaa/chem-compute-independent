@@ -523,6 +523,10 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
                     first["positions"], initial.positions
                 ):
                     row["initial_force_metrics"] = force_metrics(initial, policy, first["raw_forces"])
+                    row["initial_observation"] = {
+                        "forces_ev_per_angstrom": first["raw_forces"],
+                        "energy_ev": first.get("energy_ev"),
+                    }
                 health = trajectory(initial, atoms, policy, snapshots)
                 changes={c for event in health["events"] for c in event["changes"]}
                 health["review"]=dict(
@@ -587,10 +591,14 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
         row["geometry_sha256"] = hashlib.sha256(
             json.dumps(geometry, sort_keys=True).encode()
         ).hexdigest()
+        if "initial_observation" in row:
+            row["initial_observation"]["initial_hash"] = row.get("initial_hash")
     eligible = [i for i, r in enumerate(rows) if not r.get("excluded_from_target")]
-    for i, row in enumerate(rows):
+    minimum_energy = min((energies[i] for i in eligible), default=None)
+    for row in rows:
         row["relative_energy_ev"] = (
-            row["energy_ev"] - min(energies[j] for j in eligible) if i in eligible else None
+            row["energy_ev"] - minimum_energy
+            if minimum_energy is not None and not row.get("excluded_from_target") else None
         )
     if scan:
         from chem_compute_ml.adsorption_scan import evaluate_scan
@@ -618,6 +626,11 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
                 weights_sha256=identity["weights_sha256"],
             )
         result["height_scan"] = reviewed
+    from collections import Counter
+
+    result["evaluated_thread_counts"] = dict(sorted(Counter(
+        str(row["evaluated_threads"]) for row in rows if row.get("evaluated_threads") is not None
+    ).items()))
     if relax and "initial_equivalence" in result:
         result["final_equivalence"] = equivalence(frames, policy)
         if result["initial_equivalence"]["status"] == result["final_equivalence"]["status"] == "ok":
@@ -763,6 +776,7 @@ def _compact_records(result: dict[str, Any], evidence: Path, *, atomic_archive=F
                 "fractional_coordinates",
                 "force_metrics",
                 "initial_force_metrics",
+                "initial_observation",
                 "trajectory",
                 "adsorption",
             )
