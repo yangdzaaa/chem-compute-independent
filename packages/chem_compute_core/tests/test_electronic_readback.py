@@ -5,6 +5,43 @@ from _mcp_router_helpers import load_mcp_module
 from test_electronic_sites import joined_inputs
 
 
+@pytest.mark.parametrize(
+    ("name", "filename", "content"),
+    [
+        ("bader", "ACF.dat", "1 0 0 0 1.0\nVACUUM CHARGE: 0\nNUMBER OF ELECTRONS: 1.0\n"),
+        ("critic2", "critic2.out", "BCP rho 0.1\n"),
+        ("lobster", "lobsterout", "LOBSTER finished\n"),
+    ],
+)
+def test_native_postprocess_rejects_stale_output(tmp_path, monkeypatch, name, filename, content):
+    module = load_mcp_module("servers.electronic_post")
+    target = getattr(module, f"{name}_run_and_parse")
+    output = tmp_path / filename
+    output.write_text(content)
+    args = {"workdir": str(tmp_path)}
+    monkeypatch.setattr(module, "electronic_run_tool", lambda args: {"status": "failed"})
+    assert target(args)["status"] == "failed"
+    monkeypatch.setattr(module, "electronic_run_tool", lambda args: {"status": "completed"})
+    assert target(args)["status"] == "missing_output"
+
+    def write_output(args):
+        output.write_text(content)
+        return {"status": "completed"}
+
+    monkeypatch.setattr(module, "electronic_run_tool", write_output)
+    assert target(args)["status"] == "ok"
+
+
+def test_bader_imbalanced_summary_isolated(tmp_path):
+    args = joined_inputs(tmp_path)
+    with (tmp_path / "2" / "ACF.dat").open("a") as stream:
+        stream.write("VACUUM CHARGE: 0\nNUMBER OF ELECTRONS: 100\n")
+    result = load_mcp_module("servers.electronic_post").sumo_band_dos_render(args)
+    assert result["dataset"]["sources"]["2"]["issues"]["bader"] == "bader_electron_balance_mismatch"
+    assert result["dataset"]["rows"][0]["metal.bader_net"] == 0.5
+    assert result["dataset"]["csv"] is None
+
+
 def test_cross_process_readback(tmp_path, monkeypatch):
     import csv
     import io

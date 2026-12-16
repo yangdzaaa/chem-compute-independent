@@ -4,6 +4,7 @@ import hashlib
 import json
 import math
 import re
+import shutil
 import tempfile
 from pathlib import Path
 
@@ -440,7 +441,7 @@ def tools() -> list[ToolSpec]:
     return [
         ToolSpec(
             name="electronic_post_profile",
-            description="Return audited electronic post-processing tools.",
+            description="Return electronic post-processing commands and their local availability.",
             input_schema=object_schema({}),
             handler=electronic_post_profile,
         ),
@@ -480,13 +481,14 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="bader_run_and_parse",
-            description="Run or parse Bader ACF.dat and optionally compare atom charges to POTCAR valence.",
+            description="Run Bader on CHGCAR or parse existing ACF.dat. Optionally pass a local hashed all-electron reference density and compare basin populations to POTCAR valence.",
             input_schema=object_schema(
                 {
                     "workdir": {"type": "string"},
                     "parse_only": {"type": "boolean"},
                     "include_valence_deltas": {"type": "boolean"},
-                    "timeout_seconds": {"type": "integer"},
+                    "reference_density": source_schema(),
+                    "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 600},
                 },
                 required=["workdir"],
             ),
@@ -494,7 +496,7 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="critic2_run_and_parse",
-            description="Run critic2 or use parse_only observation for DDEC6_even_tempered_net_atomic_charges.xyz, CHGDIFF, ELFCAR or LOCPOT. Supply Fermi level and half-open fractional c vacuum window for work function.",
+            description="Run critic2 with an optional input script on stdin, parse an existing log, or use parse_only observation for DDEC6, CHGDIFF, ELFCAR or LOCPOT. Supply Fermi level and a half-open fractional c vacuum window for work function.",
             input_schema=object_schema(
                 {
                     "observation": object_schema(
@@ -516,7 +518,8 @@ def tools() -> list[ToolSpec]:
                     ),
                     "workdir": {"type": "string"},
                     "parse_only": {"type": "boolean"},
-                    "timeout_seconds": {"type": "integer"},
+                    "stdin_text": {"type": "string", "maxLength": 65536},
+                    "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 600},
                 },
                 required=["workdir"],
             ),
@@ -534,7 +537,7 @@ def tools() -> list[ToolSpec]:
                         "type": "string",
                         "description": "Optional COHPCAR.lobster curve label, such as average or 1.",
                     },
-                    "timeout_seconds": {"type": "integer"},
+                    "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 600},
                 },
                 required=["workdir"],
             ),
@@ -609,21 +612,27 @@ def tools() -> list[ToolSpec]:
 
 
 def electronic_post_profile(_arguments: JsonDict) -> JsonDict:
+    commands = {
+        "bader": local_command_path("bader"),
+        "critic2": local_command_path("critic2"),
+        "lobster": local_command_path("lobster"),
+        "wannier90": local_command_path("wannier90.x"),
+        "chargemol": local_command_path("chargemol"),
+        "Multiwfn": local_command_path("Multiwfn"),
+        "sumo-bandplot": environment_command(MAIN_SCRIPTS, "sumo-bandplot"),
+        "phonopy": environment_command(MAIN_SCRIPTS, "phonopy"),
+        "procar.py": str(PYPROCAR_SCRIPTS / "procar.py"),
+        "wsl-ifermi": local_command_path("wsl-ifermi"),
+        "wsl-boltztrap2": local_command_path("wsl-boltztrap2"),
+    }
     return {
         "status": "ok",
         "python": MAIN_PYTHON,
         "pyprocar_python": PYPROCAR_PYTHON,
         "tools": {
-            "bader": local_command_path("bader"),
-            "critic2": local_command_path("critic2"),
-            "lobster": local_command_path("lobster"),
-            "Multiwfn": local_command_path("Multiwfn"),
-            "sumo-bandplot": environment_command(MAIN_SCRIPTS, "sumo-bandplot"),
-            "phonopy": environment_command(MAIN_SCRIPTS, "phonopy"),
-            "procar.py": str(PYPROCAR_SCRIPTS / "procar.py"),
-            "wsl-ifermi": local_command_path("wsl-ifermi"),
-            "wsl-boltztrap2": local_command_path("wsl-boltztrap2"),
+            key: value for key, value in commands.items() if key not in {"wannier90", "chargemol"}
         },
+        "available_commands": {key: shutil.which(value) for key, value in commands.items()},
     }
 
 
@@ -759,19 +768,79 @@ def mulliken_spin(stdout: str, fragments: JsonDict) -> JsonDict:
     }
 
 
+def native_postprocess(arguments, workdir, tool_id, args, outputs):
+    from chem_compute_vasp.electronic_descriptors import file_stamp
+
+    def stamp(path):
+        try:
+            return file_stamp(path) if path.is_file() and not path.is_symlink() else None
+        except FileNotFoundError:
+            return None
+
+    paths = [workdir / name for name in outputs]
+    if any(p.is_symlink() for p in paths):
+        raise ValueError("native_output_symlink")
+    existing = {p: stamp(p) for p in paths}
+    result = electronic_run_tool(
+        {
+            "tool_id": tool_id,
+            "args": args,
+            "workdir": str(workdir),
+            "timeout_seconds": int(arguments.get("timeout_seconds") or 120),
+            "expected_outputs": outputs,
+            "stdin_text": arguments.get("stdin_text"),
+        }
+    )
+    fresh = set()
+    if result["status"] == "completed":
+        for path in paths:
+            if (current := stamp(path)) is not None and current != existing[path]:
+                fresh.add(path.name)
+    return result, fresh
+
+
+def native_missing(result, workdir, reason="fresh_output_missing"):
+    return {
+        "status": "missing_output" if result["status"] == "completed" else "failed",
+        "reason": reason if result["status"] == "completed" else "native_process_failed",
+        "scientifically_qualified": False,
+        "workdir": str(workdir),
+        "run_result": result,
+        "summary": {"exists": False},
+    }
+
+
 def bader_run_and_parse(arguments: JsonDict) -> JsonDict:
     workdir = Path(str(arguments["workdir"])).resolve()
     run_result = None
+    reference_evidence = {}
     if not bool(arguments.get("parse_only")):
-        run_result = electronic_run_tool(
-            {
-                "tool_id": "bader",
-                "args": ["CHGCAR"],
-                "workdir": str(workdir),
-                "timeout_seconds": int(arguments.get("timeout_seconds") or 120),
+        from chem_compute_vasp.electronic_descriptors import unchanged, verified_file
+
+        command_args = ["CHGCAR"]
+        if "reference_density" in arguments:
+            ref = arguments["reference_density"]
+            path, stamp = verified_file(workdir, ref, 512_000_000)
+            command_args += ["-ref", str(path)]
+            reference_evidence = {
+                "reference_density": {**ref, "same_run_verified": False},
             }
+        run_result, fresh = native_postprocess(
+            arguments, workdir, "bader", command_args, ["ACF.dat"]
         )
+        if reference_evidence:
+            unchanged([(path, stamp)])
+        if "ACF.dat" not in fresh:
+            return native_missing(run_result, workdir)
     summary = parse_bader_acf(workdir / "ACF.dat")
+    summary.update(reference_evidence)
+    if run_result and summary.get("electron_balance_status") != "consistent":
+        return {
+            **native_missing(run_result, workdir),
+            "status": "partial",
+            "reason": "acf_electron_balance_unverified",
+            "summary": summary,
+        }
     if arguments.get("include_valence_deltas") is True:
         try:
             summary["valence_deltas"] = bader_valence_deltas(workdir, summary)
@@ -796,18 +865,23 @@ def critic2_run_and_parse(arguments: JsonDict) -> JsonDict:
     if "observation" in arguments:
         return local_observation(arguments, workdir, bands=False)
     run_result = None
+    outputs = ["critic2.out", "critic2.log", "stdout.txt"]
     if not bool(arguments.get("parse_only")):
-        run_result = electronic_run_tool(
-            {
-                "tool_id": "critic2",
-                "args": [],
-                "workdir": str(workdir),
-                "timeout_seconds": int(arguments.get("timeout_seconds") or 120),
-            }
-        )
-    summary = parse_critic2_output(
-        first_existing(workdir, ["critic2.out", "critic2.log", "stdout.txt"])
-    )
+        run_result, fresh = native_postprocess(arguments, workdir, "critic2", [], outputs)
+        outputs = [name for name in outputs if name in fresh]
+        if outputs:
+            summary = parse_critic2_output(workdir / outputs[0])
+        elif (
+            run_result["status"] == "completed"
+            and arguments.get("stdin_text")
+            and run_result.get("stdout")
+        ):
+            summary = critic2_summary(run_result["stdout"])
+            summary.update(exists=True, path=None, source="captured_stdout_tail")
+        else:
+            return native_missing(run_result, workdir)
+    else:
+        summary = parse_critic2_output(first_existing(workdir, outputs))
     return {
         "status": "ok" if summary["exists"] else "missing_output",
         "workdir": str(workdir),
@@ -819,21 +893,32 @@ def critic2_run_and_parse(arguments: JsonDict) -> JsonDict:
 def lobster_run_and_parse(arguments: JsonDict) -> JsonDict:
     workdir = Path(str(arguments["workdir"])).resolve()
     run_result = None
+    fresh = None
     if not bool(arguments.get("parse_only")):
-        run_result = electronic_run_tool(
-            {
-                "tool_id": "lobster",
-                "args": [],
-                "workdir": str(workdir),
-                "timeout_seconds": int(arguments.get("timeout_seconds") or 120),
-            }
+        run_result, fresh = native_postprocess(
+            arguments,
+            workdir,
+            "lobster",
+            [],
+            [
+                "lobsterout",
+                "COHPCAR.lobster",
+                "ICOHPLIST.lobster",
+                "COOPCAR.lobster",
+                "ICOOPLIST.lobster",
+            ],
         )
+        if "lobsterout" not in fresh:
+            return native_missing(run_result, workdir)
     summary = parse_lobster_output(workdir / "lobsterout")
     for kind in ("cohp", "coop"):
         label = arguments.get(kind + "_label")
         if not label:
             continue
         try:
+            kind_name = kind.upper()
+            if fresh is not None and not {f"{kind_name}CAR.lobster", f"I{kind_name}LIST.lobster"} <= fresh:
+                raise ValueError("fresh_lobster_curve_or_integral_missing")
             summary[kind] = parse_lobster_cohp(workdir, label, kind)
         except (
             ImportError,
@@ -1144,10 +1229,13 @@ def parse_bader_acf(path: Path) -> JsonDict:
     xyz = []
     raw = path.read_bytes()
     vacuum = None
+    total_e = None
     for line in raw.decode("utf-8", errors="replace").splitlines():
         values = parse_floats(line)
         if "VACUUM CHARGE:" in line.upper() and len(values) == 1:
             vacuum = values[0]
+        if "NUMBER OF ELECTRONS:" in line.upper() and len(values) == 1:
+            total_e = values[0]
         if line.strip() and line.split()[0].isdigit():
             if (
                 len(values) < 5
@@ -1162,9 +1250,20 @@ def parse_bader_acf(path: Path) -> JsonDict:
                 }
             charges.append(values[4])
             xyz.append(values[1:4])
+    residual = (
+        None if total_e is None or vacuum is None or not charges
+        else math.fsum(charges) + vacuum - total_e
+    )
+    tolerance = max(1e-4, (len(charges) + 2) * 5e-6)
     return {
         "source_sha256": hashlib.sha256(raw).hexdigest(),
         "vacuum_e": vacuum,
+        "reported_total_e": total_e,
+        "electron_balance_residual_e": residual,
+        "electron_balance_status": (
+            "unknown" if residual is None else "consistent" if abs(residual) <= tolerance
+            else "inconsistent"
+        ),
         "basin_electrons": charges,
         "xyz_angstrom": xyz,
         "exists": True,
@@ -1214,15 +1313,20 @@ def bader_valence_deltas(workdir: Path, summary: JsonDict) -> JsonDict:
 def parse_critic2_output(path: Path) -> JsonDict:
     if not path.exists():
         return {"exists": False, "path": str(path), "critical_point_count": 0}
-    text = path.read_text(encoding="utf-8", errors="replace")
+    return {
+        "exists": True,
+        "path": str(path),
+        **critic2_summary(path.read_text(encoding="utf-8", errors="replace")),
+    }
+
+
+def critic2_summary(text: str) -> JsonDict:
     point_lines = [
         line
         for line in text.splitlines()
         if re.search(r"^\s*(?:BCP|RCP|CCP|NACP|CP)\b", line, flags=re.I)
     ]
     return {
-        "exists": True,
-        "path": str(path),
         "critical_point_count": len(point_lines),
         "rho_values": [
             float(match.group(1))

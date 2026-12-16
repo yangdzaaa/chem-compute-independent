@@ -142,6 +142,8 @@ def site_properties(component, path, source, spec, sites, details=None):
         data = parse_bader_acf(path)
         if data["atom_count"] != len(source["symbols"]):
             raise ValueError("atom_count_mismatch")
+        if data["electron_balance_status"] == "inconsistent":
+            raise ValueError("bader_electron_balance_mismatch")
         match_positions(source, data["xyz_angstrom"])
         arrays = {"bader_basin": data["basin_electrons"]}
         if details is not None and data["vacuum_e"] is not None:
@@ -658,7 +660,7 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                     )
 
                 values, extra = json.loads(
-                    cache.get(["companion.v5", component, before, context], compute)
+                    cache.get(["companion.v6" if component == "bader" else "companion.v5", component, before, context], compute)
                     if cache
                     else compute()
                 )
