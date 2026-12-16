@@ -63,6 +63,11 @@ def export(model, result, batch, spec):
         features=result["request"]["features"],
         target=result["request"]["target"],
         matrix_spec=spec,
+        replay_inputs={
+            r.sample_id: digest([r.source_sha256.lower(), r.values])
+            for r in batch.rows
+            if spec and r.source_sha256
+        },
         label_context=result["label_context"],
         training_median=median(r.label for r in batch.rows if r.split in (None, "train")),
         identity_bound=bool(
@@ -190,6 +195,13 @@ def predict(raw):
             ids.extend(matrix.samples)
             values.extend(vectors)
             provenance.extend(matrix.provenance)
+        bindings = artifact.get("replay_inputs", {})
+        for src, vector in zip(provenance, values, strict=True):
+            key = src["id"]
+            if key in bindings and bindings[key] != digest(
+                [src["source_sha256"].lower(), list(map(float, vector))]
+            ):
+                raise ValueError("replay_input_drift:" + key)
         tasks = [s["task_id"] for s in provenance if s.get("task_id")]
         if len({s["source_sha256"].lower() for s in provenance}) != len(ids) or len(tasks) != len(
             set(tasks)

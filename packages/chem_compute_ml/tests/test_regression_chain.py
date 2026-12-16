@@ -145,6 +145,19 @@ def test_grid_replay(call):
     assert call(req)["status"] == "BLOCK"
 
 
+def test_replay_source_drift(call):
+    receipt = call(training())["receipt"]
+    request = dict(
+        operation="predict_grouped_v1",
+        artifact=receipt["artifact"],
+        expected_sha256=receipt["artifact_sha256"],
+        feature_matrix=matrix(0, 9),
+    )
+    assert call(request)["status"] == "ok"
+    request["feature_matrix"] = matrix(0, 9, offset=1)
+    assert "replay_input_drift" in call(request)["message"]
+
+
 def test_calibrated_artifact(call):
     receipt = call(training())["receipt"]
     s = receipt["test_strata"][0]
