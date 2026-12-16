@@ -1,0 +1,89 @@
+"""Extract step-keyed electronic evidence from native MD logs."""
+
+import re
+
+_SCALAR = r"([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[EeDd][-+]?\d+)?)"
+_CP_STEP = re.compile(r"^\s*(?:MD\| Step number\s+|STEP NUMBER\s*=\s*)(\d+)\s*$")
+_CP_POT = re.compile(
+    r"^\s*(?:MD(?:_INI)?\| Potential energy \[hartree\]\s+|"
+    r"(?:INITIAL )?POTENTIAL ENERGY\s*\[hartree\]\s*=\s*)" + _SCALAR
+)
+_CP_TIME = re.compile(r"^\s*(?:MD\| Time \[fs\]\s+|TIME \[fs\]\s*=\s*)" + _SCALAR)
+_CP_FORCE_EVAL = re.compile(
+    r"^\s*ENERGY\|\s+Total FORCE_EVAL\s*\(\s*QS\s*\)\s+energy\s+"
+    r"(?:\(a\.u\.\):|\[hartree\])\s*" + _SCALAR
+)
+_CP_FORCE_ROW = re.compile(
+    r"^\s*(\d+)\s+\d+\s+([A-Z][a-z]?)\s+" + r"\s+".join([_SCALAR] * 3) + r"\s*$"
+)
+_VASP_ITER = re.compile(r"\bIteration\s+(\d+)\s*\(\s*(\d+)\s*\)")
+_VASP_TOTEN = re.compile(r"^\s*free\s+energy\s+TOTEN\s*=\s*" + _SCALAR)
+
+
+def _native_float(value):
+    return float(value.replace("D", "E").replace("d", "e"))
+
+
+def cp2k_log(path, initial_step):
+    """Use a single QS evaluation whose energy independently agrees with the MD footer."""
+    step, time, status, evaluation, forces, in_forces = None, None, None, None, [], False
+    with path.open() as handle:
+        for line in handle:
+            if match := _CP_STEP.match(line):
+                step, time = int(match[1]), None
+            elif match := _CP_TIME.match(line):
+                time = _native_float(match[1])
+            elif "SCF run NOT converged" in line:
+                status = "failed"
+            elif "SCF run converged" in line:
+                status = "converged"
+            elif match := _CP_FORCE_EVAL.match(line):
+                evaluation = (_native_float(match[1]), status or "unknown")
+                status, forces, in_forces = None, [], False
+            elif line.lstrip().startswith("ATOMIC FORCES in [a.u.]"):
+                in_forces = True
+                forces = []
+            elif line.lstrip().startswith("SUM OF ATOMIC FORCES"):
+                in_forces = False
+            elif in_forces and (match := _CP_FORCE_ROW.match(line)):
+                forces.append(
+                    (int(match[1]), match[2], [_native_float(v) for v in match.groups()[2:]])
+                )
+            elif match := _CP_POT.match(line):
+                if "INITIAL" in line or "MD_INI|" in line:
+                    step = initial_step
+                potential = _native_float(match[1])
+                matches = evaluation is not None and abs(evaluation[0] - potential) <= 1e-7
+                if step is not None:
+                    yield (
+                        step,
+                        dict(
+                            time_fs=time,
+                            potential_hartree=potential,
+                            scf_status=evaluation[1] if matches else "unknown",
+                            indexed_forces=forces if matches and not in_forces else [],
+                        ),
+                    )
+                step, evaluation, time, forces, in_forces = None, None, None, [], False
+
+
+def vasp_log(path):
+    """Bind the native EDIFF exit marker to the ionic step and final electronic TOTEN."""
+    step, electronic_step, energy, converged = None, None, None, False
+    with path.open() as handle:
+        for line in handle:
+            if match := _VASP_ITER.search(line):
+                current, substep = int(match[1]), int(match[2])
+                if step is not None and (current != step or substep < electronic_step):
+                    yield (
+                        step,
+                        dict(energy_ev=energy, scf_status="converged" if converged else "unknown"),
+                    )
+                    energy, converged = None, False
+                step, electronic_step = current, substep
+            elif step is not None and "aborting loop because EDIFF is reached" in line:
+                converged = True
+            elif step is not None and (match := _VASP_TOTEN.match(line)):
+                energy = _native_float(match[1])
+    if step is not None:
+        yield step, dict(energy_ev=energy, scf_status="converged" if converged else "unknown")
