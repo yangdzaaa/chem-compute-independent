@@ -591,6 +591,38 @@ def test_open_tail_reads_from_nearest_byte_anchor(series, tmp_path, suffix):
     assert [row["step"] for row in restored["indexed_snapshots"]] == [16240, 16060, 16240]
 
 
+def test_growing_tail_repair_falls_back_when_same_inode_prefix_was_rewritten(series, tmp_path):
+    from pathlib import Path
+
+    args, write = series
+    head = write("prefix.trr", range(6))
+    tail = Path(write("open-tail.trr", range(6, 12)))
+    options = args | dict(detail="density", growing=True)
+    original = analyze_segments([head, str(tail)], **options)
+    replacement = Path(write("replacement-tail.trr", range(6, 14)))
+    import mdtraj as md
+
+    with md.open(str(replacement)) as source:
+        xyz, time, step, box = source.read()[:4]
+    xyz[0, 1, 2] += 0.1
+    with md.open(str(replacement), "w") as sink:
+        sink.write(xyz, time=time, step=step, box=box)
+    inode = tail.stat().st_ino
+    tail.write_bytes(replacement.read_bytes())
+    assert tail.stat().st_ino == inode
+    with pytest.raises(ValueError, match="prefix changed"):
+        analyze_segments([head, str(tail)], resume_state=original["resume_state"], **options)
+    restored = analyze_segments(
+        [head, str(tail)], resume_state=original["resume_state"], rebuild_changed=True, **options
+    )
+    expected = analyze_segments([head, str(replacement)], **options)
+    assert restored["new_frames"] == 8
+    assert restored["recovery"]["reason"] == "growing_prefix_changed"
+    assert restored["recovery"]["reused_closed_segments"] == 1
+    assert restored["recovery"]["hashed_prefix_bytes"] > 0
+    assert restored["C"] == expected["C"]
+
+
 @pytest.mark.parametrize("ext", ["xtc", "trr"])
 def test_new_process_resume(series, tmp_path, ext):
     import json

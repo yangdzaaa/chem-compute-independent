@@ -260,6 +260,18 @@ def test_router(tmp_path):
             assert reread["recovery"]["decoded_frames"] == 0
             assert reread["recovery"]["indexed_anchor_seeks"] == 1
             assert reread["indexed_snapshots"][0]["step"] == 400
+            with md.open(online_example["paths"][1]) as source:
+                live_xyz, live_t, live_step, live_box = source.read()[:4]
+            live_xyz[0, 1, 0] += 0.02
+            live_rewrite = tmp_path / "live-rewrite.xtc"
+            with md.open(str(live_rewrite), "w") as sink:
+                sink.write(live_xyz, time=live_t, step=live_step, box=live_box)
+            live_path.write_bytes(live_rewrite.read_bytes())
+            grow_recovery = live_args | dict(resume_state=opened["resume_state"])
+            await stream(grow_recovery, expected="error")
+            recovered_live = await stream(grow_recovery | dict(rebuild_changed=True))
+            assert recovered_live["recovery"]["reason"] == "growing_prefix_changed"
+            assert recovered_live["frames"] == 4 and recovered_live["pending_bytes"] == 0
             assert charge_page["charge_segment_page"]["next_offset"] is None
             assert charge_page["charge_segment_page"]["segments"][0]["frames"] == 2
             replacement = str(tmp_path / "repaired.xtc")

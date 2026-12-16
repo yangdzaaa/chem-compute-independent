@@ -119,7 +119,7 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
 }
 ```
 
-核对 `new_frames`、`duplicates_removed` 和 `joint_elapsed` 的浓度乘积、协方差与联合时间比例。已关闭的段插入、变更或移除时，先核对修订后的有序路径，再用 `rebuild_changed=true` 恢复未变化前缀最近的检查点，重算其后的段。保留每个副本自己的 `resume_state`。查看 `recovery.segment_reads` 中每个重算段的解码帧和前缀校验字节，以及 `invalidated_previous_time_ps` 和 `replayed_time_ps` 两个区间。解码帧数包括重叠和完整性校验，索引扫描另有成本。检查点达到 2 MiB 预算后，缺失的检查点会退回更早的前缀。
+核对 `new_frames`、`duplicates_removed` 和 `joint_elapsed` 的浓度乘积、协方差与联合时间比例。已关闭的段插入、变更或移除时，先核对修订后的有序路径，再用 `rebuild_changed=true` 恢复未变化前缀最近的检查点，重算其后的段。增长段即使保留同名及 inode，已消费前缀发生变化也会拒绝普通续读。核实修订后用同一开关从前一段恢复，检查 `growing_prefix_changed`。保留各副本的 `resume_state`。查看 `recovery.segment_reads` 中的解码帧和前缀校验字节，以及 `invalidated_previous_time_ps` 和 `replayed_time_ps`。索引扫描另有成本。检查点达到 2 MiB 预算后，缺失的检查点会退回更早的前缀。
 
 密度分析可用 `replica_workers=2` 并行读取两个独立副本，默认 1，最多 4，回包按请求种子顺序。配合 `isolate_failures=true` 保留其他副本的结果。声明 `expected_last_step` 严格拒绝不完整的副本。用 `extract` 从已校验的分段索引按页回读原始周期坐标。`indexed_snapshots` 保留原文件、源帧号、步号、时间和晶胞，帧号按去重、丢弃和 stride 后的序列解释。增长尾沿已验证的字节位置跳转，再解码目标附近的完整帧。达到位置缓存上限后会从最近保留的位置顺读，见 `indexed_anchor_seeks` 和 `indexed_frames_decoded`。桥接和连续解包坐标使用完整分析。氢键网络的真实时长均值见 `hydrogen_network.elapsed`。
 

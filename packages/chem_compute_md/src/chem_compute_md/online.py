@@ -9,6 +9,14 @@ FRAME_ANCHOR_INTERVAL = 128
 MAX_FRAME_ANCHORS = 8192
 
 
+def advance_digest(raw, digest, stop):
+    while raw.tell() < stop:
+        part = raw.read(min(1048576, stop - raw.tell()))
+        if not part:
+            raise ValueError("trajectory prefix shortened")
+        digest.update(part)
+
+
 def validate_header(raw, pos, suffix, remaining):
     """Validate the XDR magic while allowing an unfinished trailing word."""
     magic = {".xtc": 1995, ".trr": 1993}[suffix].to_bytes(4, "big")
@@ -30,6 +38,7 @@ def growing_blocks(
     max_interval_ps=None,
     read_stats=None,
     frame_offset=0,
+    prefix_digest=None,
 ):
     from MDAnalysis.lib.formats.libmdaxdr import TRRFile, XTCFile
 
@@ -44,20 +53,15 @@ def growing_blocks(
     limit = p.stat().st_size
     if pos > limit or pos < 0:
         raise ValueError("trajectory prefix truncated")
-    digest = hashlib.sha256()
+    digest = hashlib.sha256() if prefix_digest is None else prefix_digest
     previous, dt, last = old.get("time"), state.get("interval"), state.get("last_step")
     with p.open("rb") as raw, p.open("rb") as headers:
-
-        def advance(stop):
-            while raw.tell() < stop:
-                part = raw.read(min(1048576, stop - raw.tell()))
-                if not part:
-                    raise ValueError("trajectory prefix shortened")
-                digest.update(part)
-
-        advance(pos)
-        if read_stats is not None:
-            read_stats["hashed_prefix_bytes"] += pos
+        if prefix_digest is None:
+            advance_digest(raw, digest, pos)
+            if read_stats is not None:
+                read_stats["hashed_prefix_bytes"] += pos
+        else:
+            raw.seek(pos)
         if old and digest.hexdigest() != old["sha256"]:
             raise ValueError("trajectory prefix changed")
         with cls(str(p)) as stream:
@@ -108,7 +112,7 @@ def growing_blocks(
                     frames = []
             if frames:
                 yield tuple(map(np.asarray, zip(*frames, strict=True)))
-        advance(pos)
+        advance_digest(raw, digest, pos)
     if target is not None and (last != target or pos != limit):
         raise ValueError("incomplete production or pending tail")
     cursor.update(

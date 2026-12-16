@@ -151,6 +151,7 @@ def _rolling(
     terminal_unchanged,
     max_interval_ps=None,
     read_stats=None,
+    prefix_digest=None,
 ):
     import mdtraj as md
 
@@ -184,6 +185,7 @@ def _rolling(
                         skip = _overlap(md, history, stream, start, atoms, chunk, interval, read)
                         offset = skip
             prior = {"interval": dt, "last_step": last}
+            prefix_digest = None
         cursor.clear()
         for batch in growing_blocks(
             path,
@@ -197,6 +199,7 @@ def _rolling(
             max_interval_ps,
             read_stats,
             frame_offset=offset + count,
+            prefix_digest=prefix_digest,
         ):
             times = batch[1]
             if first is None:
@@ -546,7 +549,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     extract = options.pop("extract", None)
     window = options.pop("elapsed_window_ps", None)
     event_page = options.pop("residence_event_page", None)
-    from chem_compute_md.online import observe, report
+    from chem_compute_md.online import advance_digest, observe, report
     from chem_compute_md.time_statistics import tick_indices
 
     vectors = options.pop("_vectors")
@@ -731,6 +734,18 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
             )
         )
     )
+    prechecked_bytes = 0
+    prefix_digest = None
+    prefix_changed = False
+    if rebuild_changed and grows_in_place:
+        prechecked_bytes = state["cursor"]["bytes"]
+        prefix_digest = hashlib.sha256()
+        with Path(paths[matching]).open("rb") as handle:
+            advance_digest(handle, prefix_digest, prechecked_bytes)
+        if prefix_digest.hexdigest() != state["cursor"]["sha256"]:
+            prefix_changed = True
+            grows_in_place = False
+            prefix_digest = None
     changed = matching < done and not grows_in_place
     reason = "corrupt_state" if rebuilt else "cold"
     checkpoints = dict(state.get("checkpoints", {}))
@@ -742,6 +757,8 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         done = max((int(i) for i in checkpoints if int(i) <= matching), default=0)
         state = json.loads(checkpoints[str(done)]) if done else {}
         reason = "changed_segments" if done == matching else "checkpoint_unavailable"
+        if prefix_changed and done == matching:
+            reason = "growing_prefix_changed"
         checkpoints = {key: value for key, value in checkpoints.items() if int(key) < done}
     elif state:
         reason = (
@@ -786,9 +803,9 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     last_observed = history[-1][-1] if history else None
     if growing:
         total = state.get("total", 0)
-    read_stats = dict(decoded_frames=0, hashed_prefix_bytes=0)
+    read_stats = dict(decoded_frames=0, hashed_prefix_bytes=prechecked_bytes)
     segment_reads = []
-    read_totals = dict(read_stats)
+    read_totals = dict(decoded_frames=0, hashed_prefix_bytes=0)
     checkpoint_size = sum(len(row) for row in checkpoints.values())
 
     def snapshot():
@@ -861,6 +878,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
             terminal_unchanged,
             max_interval,
             read_stats,
+            prefix_digest,
         )
         if growing
         else blocks(
