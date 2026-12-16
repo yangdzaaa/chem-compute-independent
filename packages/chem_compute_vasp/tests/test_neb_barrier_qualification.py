@@ -447,6 +447,45 @@ def test_neb_thermal_endpoint_closure_stdio(tmp_path, monkeypatch):
         correction["direction"]["image_structures"] = structures[::-1]
         assert run()["endpoint_comparison"]["status"] == "blocked"
         correction["direction"]["image_structures"] = structures
+        assert rates["direction"]["downhill_relaxations_verified"] is False
+        runs = {}
+        for side, sign in (("forward", 1), ("reverse", -1)):
+            directory = tmp_path / side
+            directory.mkdir()
+            runs[side] = [str(directory)]
+            for name, x in (("POSCAR", sign*.05), ("CONTCAR", sign*.2)):
+                (directory/name).write_text(Path(structures[1]).read_text().replace(
+                    "Cartesian\n0 0 0", f"Cartesian\n{x%10} 0 0"))
+            (directory/"INCAR").write_text("ENCUT=500\nIBRION=2\nNSW=5\nEDIFFG=-0.02\n")
+            (directory/"POTCAR").write_text("fixture H\n")
+            (directory/"KPOINTS").write_text("Gamma\n0\nGamma\n1 1 1\n0 0 0\n")
+            records = []
+            for i, u in enumerate((sign*.25, sign),1):
+                # Tilted double well with extrema at -1, 0, +1.
+                energy = -9.2 + .7*(u**4-2*u**2) + .05*(5*u**3-3*u**5)
+                records.append(f"Iteration {i}( 1)\naborting loop because EDIFF is reached\n"
+                               "POSITION TOTAL-FORCE (eV/Angst)\n----------\n"
+                               f"{u*.2} 0 0 0 0 0\n5 5 5 0 0 0\ntotal drift: 0 0 0\n"
+                               f"free energy TOTEN = {energy:.8f} eV\n")
+            (directory/"OUTCAR").write_text("".join(records)+"reached required accuracy\nGeneral timing and accounting informations\n")
+        correction["direction"]["downhill"] = dict(**runs, distance_tolerance_angstrom=.001,
+                                                     energy_tolerance_ev=.001, energy_kind="TOTEN")
+        def review():
+            return run()["harmonic_barriers"]["direction"]
+        assert review()["downhill_relaxations_verified"]
+        original = (directory/"OUTCAR").read_text()
+        for invalid in (original+"vasp.6.4\n", original.replace("-10.00000000 eV","-9.5 eV"),
+                        original.replace("5 5 5 0 0 0\n","")):
+            assert invalid != original
+            (directory/"OUTCAR").write_text(invalid)
+            assert review()["status"] == "blocked"
+        (directory/"OUTCAR").write_text(original)
+        final = directory/"CONTCAR"
+        pos = final.read_text()
+        final.write_text(pos.replace("9.8 0 0\n5 5 5", "5 5 5\n9.8 0 0"))
+        assert review()["status"] == "blocked"
+        final.write_text(pos)
+        del correction["direction"]["downhill"]
         assert rates["forward_s_inv"] / rates["reverse_s_inv"] == pytest.approx(
             __import__("math").exp(-.2 / (8.617333262145e-5 * 300)))
         from chem_compute_core.scientific_plot import ScientificPlot

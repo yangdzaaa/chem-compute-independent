@@ -611,6 +611,18 @@ def neb_tools(_handlers) -> list[ToolSpec]:
                                     "image_structures": {"type":"array","items":{"type":"string"},"minItems":3},
                                     "min_overlap": {"type":"number","exclusiveMinimum":0,"maximum":1},
                                     "displacement_angstrom": {"type":"number","exclusiveMinimum":0},
+                                    "downhill": {
+                                        "type":"object", "additionalProperties":False,
+                                        "description":"Ordered local relaxation segments per direction. Compare absolute TOTEN to the same NEB energy zero.",
+                                        "properties":{
+                                            "forward":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"string"}},
+                                            "reverse":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"string"}},
+                                            "energy_kind":{"enum":["TOTEN"]},
+                                            "distance_tolerance_angstrom":{"type":"number","exclusiveMinimum":0},
+                                            "energy_tolerance_ev":{"type":"number","exclusiveMinimum":0},
+                                        },
+                                        "required":["forward","reverse","energy_kind","distance_tolerance_angstrom","energy_tolerance_ev"],
+                                    },
                                 },
                                 "required": ["image_structures","min_overlap","displacement_angstrom"],
                                 "description": "Ordered observed geometry files. Orient the Cartesian imaginary mode toward the final image.",
