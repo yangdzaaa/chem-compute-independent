@@ -322,6 +322,8 @@ The enthalpy uses absolute NEB TOTEN, harmonic vibrational internal energy and t
 
 Set `harmonic_correction.reuse_frequency_observations=true` to reuse validated spectra and the transition mode across temperatures and processes. Read the per-state `frequency_replay` counters. Add `frequency_input_sha256` from the reviewed preparation receipt to require matching collected INCAR, KPOINTS and POTCAR for every state. A mismatch identifies the role and file to recover. This binding checks collected inputs against the supplied digests. Review executed method echoes separately if needed.
 
+When a frequency OUTCAR is missing or incomplete, use `harmonic_barriers.retry_frequency_states` to identify its role, resolved path and reason. Recover that output through the bound task and repeat the request with frequency reuse enabled. The report lists the other parsed roles in `ready_frequency_states` and defers barrier evaluation until all three spectra are available.
+
 ## Monitoring Rule
 
 Report scheduler state directly for an ordinary status request. Use bounded file evidence when diagnosing scientific progress, checkpoint freshness or convergence. For live Slurm step usage, `remote_scheduler` accepts `scheduler_command="sstat"` with one job or step ID and returns per-step AllocCPUS, MaxRSS, AveRSS and AveCPU. Check `usage_status` and `missing_metrics`; unavailable values are not zero and step metrics are not node capacity. Scientific progress diagnosis can use:

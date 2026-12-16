@@ -542,10 +542,21 @@ def test_neb_thermal_endpoint_closure_stdio(tmp_path, monkeypatch):
         method.write_bytes(original_method)
         assert run()["harmonic_barriers"]["frequency_input_binding"] == "collected_files_match_declared_sha256"
         original_final = final_freq.read_bytes()
+        final_freq.unlink()
+        missing = run()["harmonic_barriers"]
+        assert missing["ready_frequency_states"] == ["initial", "transition"]
+        assert missing["retry_frequency_states"] == {
+            "final": {"reason": "frequency_outcar_missing_or_unreadable", "outcar": str(final_freq.resolve())},
+        }
+        assert all(row["reused"] and row["outcar_bytes_read"] == 0 for row in missing["frequency_replay"].values())
         final_freq.write_text("Iteration 1( 1)\n")
-        assert run()["harmonic_barriers"]["reason"] == "frequency_outcar_incomplete_changed_or_unconverged"
+        partial = run()["harmonic_barriers"]
+        assert partial["retry_frequency_states"]["final"]["reason"] == "frequency_outcar_incomplete_changed_or_unconverged"
+        assert partial["ready_frequency_states"] == ["initial", "transition"]
         final_freq.write_bytes(original_final)
-        assert run()["harmonic_barriers"]["status"] == "review"
+        recovered = run()["harmonic_barriers"]
+        assert recovered["status"] == "review"
+        assert not recovered["frequency_replay"]["final"]["reused"]
         del correction["reuse_frequency_observations"]
         del correction["frequency_input_sha256"]
         final_freq.write_bytes(original_final.rstrip() + b"\n")
