@@ -620,6 +620,7 @@ def test_irc_identity_skill_through_source_stdio(tmp_path, engine):
         mismatch = run(5)
         assert mismatch["blockers"] == ["irc_endpoint_assignment_mismatch"]
         assert mismatch["observed_assignment"] == accepted["assignment"]
+        assert mismatch["recovery"][0]["action"] == "verify_endpoint_geometries_and_atom_maps"
         p["expected_assignment"] = accepted["assignment"]
         reverse = p["sources"]["reverse"]
         path = project / reverse["path"]
@@ -628,12 +629,31 @@ def test_irc_identity_skill_through_source_stdio(tmp_path, engine):
         failed = run(6)
         assert failed["failed_source"]["role"] == "reverse"
         assert "termination" in failed["blockers"][0]
+        assert failed["recovery"] == [{
+            "action": "check_output_or_prepare_replacement_for_role",
+            "roles": ["reverse"], "source": failed["failed_source"],
+        }]
         path.write_bytes(prior + b"\n")
         stale = run(7)
         assert stale["blockers"] == ["reverse_source_revision_mismatch"]
         assert stale["failed_source"]["sha256"] != reverse["expected_sha256"]
         path.write_bytes(prior)
         assert run(8) == accepted
+        del p["sources"]["reverse"]
+        assert run(9)["recovery"] == [{"action": "collect_or_prepare_irc_direction", "roles": ["reverse"]}]
+        p["sources"]["reverse"] = reverse
+        point = "IRC STEP " if engine == "orca" else "Point Number "
+        lines = prior.decode().splitlines(keepends=True)
+        starts = [i for i, line in enumerate(lines) if line.startswith(point)]
+        step1 = "".join(lines[starts[0] + 1:starts[1]])
+        assert len(starts) == 2 and step1.strip()
+        # Still prints three geometries in total, but none accompanies point 1.
+        damaged = "".join(lines[:starts[0]]) + step1 + lines[starts[0]] + "".join(lines[starts[1]:])
+        path.write_text(damaged)
+        reverse.pop("expected_sha256")
+        assert run(10)["blockers"] == ["reverse_point_geometry_missing"]
+        path.write_bytes(prior)
+        assert run(11) == accepted
     finally:
         process.terminate()
         process.wait(timeout=10)

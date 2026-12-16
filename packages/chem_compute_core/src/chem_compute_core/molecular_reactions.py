@@ -12,7 +12,14 @@ from scipy.special import logsumexp
 
 from .molecular_analysis import finite, identity
 from .molecular_fragments import Energy, analyze_fragments
-from .molecular_irc import _rmsd, assess_paths, check_initial_direction, check_model, check_spin
+from .molecular_irc import (
+    _rmsd,
+    assess_paths,
+    check_initial_direction,
+    check_model,
+    check_spin,
+    mode_recovery,
+)
 from .molecular_thermochemistry import (
     EH,
     classical_rotor,
@@ -754,9 +761,13 @@ def reaction_batch(engine, version, p, source, reader):
                         frame = record["frames"][-1]
                         order = row.get("atom_map", list(range(len(frame[0]))))
                         parsed = reader(record["path"], raw, segment_index=row["segment_index"])
-                        row["irc_mode_alignment"] = check_initial_direction(
-                            parsed["data"], row["imaginary_cm1"][0], frame, order, path, overlap_limit
-                        )
+                        try:
+                            row["irc_mode_alignment"] = check_initial_direction(
+                                parsed["data"], row["imaginary_cm1"][0], frame, order, path, overlap_limit
+                            )
+                        except ValueError as exc:
+                            row["irc_mode_recovery"] = mode_recovery(str(exc))
+                            raise
                 seen.add(key)
                 if "smiles" in spec:
                     geometries.append(ordered)

@@ -212,7 +212,7 @@ Report the requested operation and useful result, applicable technical checks, a
 
 同文件两向 IRC 在 `irc_endpoints` 的 `parameters.sources.forward` 和 `reverse` 填同一路径及各自零基 `segment_index`、`atom_map`。另给反应物和产物极小值、预期键、电荷、自旋、键长倍率和 RMSD 容差。把同一参数对象传给 `reaction_free_energies` 的 TS 构象 `irc`，复核一个虚频及路径起点。
 
-用 `expected_assignment` 指定两个方向应对应的极小值。用各项的 `expected_sha256` 锁定回收文件。失败时查 `failed_source` 或 `missing_roles`，找到需要回收或重新准备的方向和段。约束路径、错误虚频方向和端点交换应先核对输入，再使用与对应引擎匹配的准备入口。
+用 `expected_assignment` 指定两个方向应对应的极小值。用各项的 `expected_sha256` 锁定回收文件。方向证据要求连续点号、起始几何，以及每个点从点号到下一点或完成标志之间至少一帧坐标，取区间末帧。失败时按 `recovery` 的角色及 `failed_source` 的路径和段号回查。若 `reaction_free_energies` 返回 `irc_mode_recovery`，先按建议回查 TS 位移或原子映射，再决定是否用现有引擎入口准备两向路径。
 
 ```json mcp=visualization_molecular_analysis case=irc_identity
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"irc_endpoints","engine":"gaussian","parameters":{"charge":0,"multiplicity":2,"atomnos":[6,8,1],"bond_scale":1.2,"max_rmsd_angstrom":0.1,"sources":{"forward":{"path":"forward.out","atom_map":[0,1,2]},"reverse":{"path":"reverse.out","atom_map":[0,1,2]},"reactant":{"path":"reactant.out","atom_map":[0,1,2]},"product":{"path":"product.out","atom_map":[0,1,2]}},"expected_bonds":{"reactant":[[0,2]],"product":[[1,2]]},"expected_assignment":{"forward":"product","reverse":"reactant"}}}}

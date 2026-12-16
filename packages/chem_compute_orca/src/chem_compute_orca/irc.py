@@ -4,6 +4,7 @@ import itertools
 import re
 
 from ase.data import atomic_numbers
+from chem_compute_core.molecular_irc import printed_path_frames
 
 from .results import NUMBER, printed_vibrations, without_credits
 
@@ -111,16 +112,21 @@ def endpoint_record(segment, role):
         ):
             raise ValueError(role + "_unconstrained_irc_required")
         steps = list(re.finditer(r"(?im)^[ *-]*IRC STEP\s+(\d+)", segment))
+        completions = list(re.finditer(r"(?im)^[ *-]*IRC (?:HAS )?CONVERGED\b", segment))
         points = [int(m[1]) for m in steps]
         if (
             directions != {role}
             or len(points) < 2
             or len(frames) < len(points)
             or any(b != a + 1 for a, b in itertools.pairwise(points))
-            or headers[-1].start() < steps[-1].end()
-            or not re.search(r"(?im)^[ *-]*IRC (?:HAS )?CONVERGED\b", segment[headers[-1].end() :])
+            or len(completions) != 1
+            or completions[0].start() < steps[-1].end()
         ):
             raise ValueError(role + "_incomplete_or_mixed_path")
+        record["frames"] = printed_path_frames(
+            frames, [header.start() for header in headers], [step.end() for step in steps],
+            completions[0].start(), role,
+        )
         record["points"] = points
     else:
         opt = 0 if role == "frequency" else segment.rfind("THE OPTIMIZATION HAS CONVERGED")
