@@ -178,16 +178,51 @@ def test_completed_restart_reuses_verified_new_bytes(poll):
     logfile.write_bytes(initial)
     parts = [dict(path=logfile.name, sha256=hashlib.sha256(initial).hexdigest())]
     assert run(source=dict(parts=parts))["energy_hartree"] == -1
+    assert not run(source=dict(parts=parts), segment_index=0)["reviewed_segment"]["historical"]
     new = b"--Link1--\nSCF Done: E(RHF) = -2.0\nNormal termination of Gaussian\n"
     tail = logfile.with_name("restart.part")
     tail.write_bytes(new)
     parts.append(dict(path=tail.name, sha256=hashlib.sha256(new).hexdigest()))
     appended = run(source=dict(parts=parts))
     assert appended["energy_hartree"] == -2 and appended["segment"] == 1
+    assert appended["reviewed_segment"] == {
+        "start_byte": len(initial),
+        "end_byte_exclusive": len(initial) + len(new),
+        "sha256": hashlib.sha256(new).hexdigest(),
+        "historical": False,
+    }
     assert appended["io"]["read_bytes"] == len(new)
     assert appended["io"]["final_review_bytes"] == 0
     assert appended["io"]["buffered_review_bytes"] == len(new)
-    assert run(source=dict(parts=parts), refresh=True)["progress"] == appended["progress"]
+    cold = run(source=dict(parts=parts), refresh=True)
+    assert cold["progress"] == appended["progress"]
+    assert cold["reviewed_segment"] == appended["reviewed_segment"]
+    historic = run(source=dict(parts=parts), segment_index=0)
+    assert historic["reviewed_segment"]["historical"]
+    assert historic["io"]["review_reused"]
+    assert historic["reviewed_segment"]["sha256"] == hashlib.sha256(initial).hexdigest()
+    tail.write_bytes(new[:-2])
+    assert run(source=dict(parts=parts))["reason"] == "part_digest_mismatch"
+    tail.write_bytes(new)
+    assert run(source=dict(parts=parts))["reviewed_segment"] == cold["reviewed_segment"]
+
+
+def test_cold_read_keeps_recent_review_bytes_for_a_short_restart(poll, monkeypatch):
+    import hashlib
+
+    monkeypatch.setattr("chem_compute_ops.molecular_polling.REVIEW_BUFFER_LIMIT", 512)
+    path, run, _ = poll
+    prefix = b"SCF Done: E(RHF) = -1.0\n" + b" line\n" * 50000
+    prefix += b"Normal termination of Gaussian\n"
+    restart = b"--Link1--\nSCF Done: E(RHF) = -2.0\nNormal termination of Gaussian\n"
+    path.write_bytes(prefix + restart)
+    result = run(refresh=True)
+    assert result["io"]["read_bytes"] == len(prefix + restart)
+    assert result["io"]["buffered_review_bytes"] == len(restart)
+    assert result["reviewed_segment"]["sha256"] == hashlib.sha256(restart).hexdigest()
+    historic = run(segment_index=0, refresh=True)
+    assert historic["io"]["final_review_bytes"] == len(prefix)
+    assert historic["energy_hartree"] == -1
 
 
 def test_orca_restart_banner_without_second_version(poll):

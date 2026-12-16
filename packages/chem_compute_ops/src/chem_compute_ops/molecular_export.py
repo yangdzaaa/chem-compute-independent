@@ -177,6 +177,8 @@ def molecular_sheets(book, document):
                     "mode_index",
                     "frequency_cm1",
                     "root",
+                    "initial_state",
+                    "strength_evidence",
                     "energy_ev",
                     "wavelength_nm",
                     "symmetry",
@@ -343,6 +345,7 @@ def molecular_sheets(book, document):
                 "sha256",
                 "reader",
                 "manifest_sha256",
+                "reviewed_segment",
             ],
             document["rows"],
         )

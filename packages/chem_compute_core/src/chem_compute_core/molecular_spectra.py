@@ -1,5 +1,6 @@
 """Source-bound printed spectra. Track configurations only as candidate assignments."""
 
+import json
 import math
 import re
 from itertools import pairwise
@@ -9,6 +10,7 @@ from scipy.constants import h, physical_constants
 from .molecular_analysis import EV_NM, WAVENUMBER_EV, finite, identity, result_document, spectrum
 
 N = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[EeDd][+-]?\d+)?"
+ORCA_ABSORPTION = r"(?m)^[ \t]*ABSORPTION SPECTRUM VIA TRANSITION ELECTRIC DIPOLE MOMENTS[ \t]*\r?$"
 
 
 def num(s):
@@ -141,6 +143,76 @@ def compare_magnetic(lines, s):
         line.update(experimental=ref, residual=line["x"] - ref["value"])
 
 
+def _orca_transitions(text):
+    tables = re.split(ORCA_ABSORPTION, text)
+    if len(tables) != 2:
+        raise ValueError("single_electric_dipole_table_required")
+    block = re.split(r"\r?\n[ \t]*\r?\n", tables[1].strip(), maxsplit=1)[0]
+    lines = block.splitlines()
+    header = next((i for i, line in enumerate(lines) if re.search(r"\bfosc\b", line, re.I)), -1)
+    if header < 0 or header + 1 == len(lines):
+        raise ValueError("unverified_absorption_columns")
+    labels, units = (line.strip().lower() for line in lines[header : header + 2])
+    modern = re.match(r"transition\s+energy\s+energy\s+wavelength\s+fosc\b", labels)
+    if modern:
+        units_pattern = r"\(ev\)\s+\(cm-1\)\s+\(nm\)"
+    elif re.match(r"state\s+energy\s+wavelength\s+fosc\b", labels):
+        units_pattern = r"\(cm-1\)\s+\(nm\)"
+    else:
+        raise ValueError("unverified_absorption_columns")
+    if not re.match(units_pattern + r"(?:\s|$)", units):
+        raise ValueError("unverified_absorption_columns")
+
+    legacy_row = re.compile(rf"\s*(\d+)\s+({N})\s+({N})\s+({N})(?=\s|$)")
+    modern_row = re.compile(rf"\s*(\S+)\s*->\s*(\d+)(\S*)\s+({N})\s+({N})\s+({N})\s+({N})(?=\s|$)")
+    rows = []
+    for line in lines[header + 2 :]:
+        if re.fullmatch(r"\s*-+\s*", line):
+            continue
+        if modern and (match := modern_row.match(line)):
+            initial, root, symmetry, ev, wavenumber, nm, intensity = match.groups()
+            energy = num(ev)
+            if abs(energy - num(wavenumber) * WAVENUMBER_EV) >= 0.002:
+                raise ValueError("inconsistent_orca_transition_energy_columns")
+            rows.append(
+                dict(
+                    root=int(root),
+                    initial_state=initial,
+                    symmetry=symmetry or None,
+                    energy_ev=energy,
+                    wavelength_nm=num(nm),
+                    f=num(intensity),
+                )
+            )
+        elif not modern and (match := legacy_row.match(line)):
+            root, wavenumber, nm, intensity = match.groups()
+            rows.append(
+                dict(
+                    root=int(root),
+                    energy_ev=num(wavenumber) * WAVENUMBER_EV,
+                    wavelength_nm=num(nm),
+                    f=num(intensity),
+                )
+            )
+        else:
+            if not modern and re.fullmatch(
+                rf"\s*\d+\s+{N}\s+{N}\s+spin[ -]forbidden\s*", line, re.I
+            ):
+                root, wavenumber, nm, *_ = line.split()
+                rows.append(
+                    dict(
+                        root=int(root),
+                        energy_ev=num(wavenumber) * WAVENUMBER_EV,
+                        wavelength_nm=num(nm),
+                        f=0.0,
+                        strength_evidence="printed_spin_forbidden",
+                    )
+                )
+            else:
+                raise ValueError("unverified_orca_transition_row")
+    return rows
+
+
 def transitions(text, gaussian):
     rows = []
     if gaussian:
@@ -170,39 +242,18 @@ def transitions(text, gaussian):
                 )
             )
     else:
-        parts = text.split("ABSORPTION SPECTRUM VIA TRANSITION ELECTRIC DIPOLE MOMENTS")
-        if len(parts) != 2:
-            raise ValueError("single_electric_dipole_table_required")
-        block = parts[1].strip().split("\n\n")[0]
-        if "fosc" not in block or "nm" not in block or "cm-1" not in block:
-            raise ValueError("unverified_absorption_columns")
-        for line in block.splitlines():
-            m = re.match(rf"\s*(\d+)\s+({N})\s+({N})\s+({N})\s", line)
-            if m:
-                rows.append(
-                    dict(
-                        root=int(m[1]),
-                        energy_ev=num(m[2]) * WAVENUMBER_EV,
-                        wavelength_nm=num(m[3]),
-                        f=num(m[4]),
-                    )
-                )
-                continue
-            m = re.match(rf"\s*\S+\s*->\s*(\d+)(\S+)\s+({N})\s+({N})\s+({N})\s+({N})\s", line)
-            if m and "eV" in block and abs(num(m[3]) - num(m[4]) * WAVENUMBER_EV) < 0.002:
-                rows.append(
-                    dict(
-                        root=int(m[1]),
-                        symmetry=m[2],
-                        energy_ev=num(m[3]),
-                        wavelength_nm=num(m[5]),
-                        f=num(m[6]),
-                    )
-                )
-    if len({r["root"] for r in rows}) != len(rows) or any(
-        r["energy_ev"] <= 0 or abs(EV_NM / r["energy_ev"] - r["wavelength_nm"]) > 0.6 for r in rows
+        rows = _orca_transitions(text)
+    if (
+        len({r["root"] for r in rows}) != len(rows)
+        or len({r.get("initial_state") for r in rows}) > 1
+        or any(
+            r["energy_ev"] <= 0
+            or r["f"] < 0
+            or abs(EV_NM / r["energy_ev"] - r["wavelength_nm"]) > 0.6
+            for r in rows
+        )
     ):
-        raise ValueError("ambiguous_roots_or_inconsistent_wavelength")
+        raise ValueError("ambiguous_roots_or_inconsistent_spectral_quantities")
     return rows
 
 
@@ -242,9 +293,7 @@ def select_sample(text, segment, s, kind):
     markers = {
         "ir": r"Frequencies\s+--" if gaussian else "VIBRATIONAL FREQUENCIES",
         "raman": r"Frequencies\s+--" if gaussian else "VIBRATIONAL FREQUENCIES",
-        "uv_vis": r"Excited State\s+\d+:"
-        if gaussian
-        else "ABSORPTION SPECTRUM VIA TRANSITION ELECTRIC DIPOLE MOMENTS",
+        "uv_vis": r"Excited State\s+\d+:" if gaussian else ORCA_ABSORPTION,
         "nmr": r"Isotropic\s*=" if gaussian else "CHEMICAL SHIELDING SUMMARY",
         "epr": r"g_iso\s*=" if gaussian else r"g\(tot\)",
     }
@@ -431,13 +480,15 @@ def batch(p, source, readers):
                 if wave_path not in snapshots:
                     snapshots[wave_path] = source(wave_path)
                 digest_wave = snapshots[wave_path][1]
+                if s.get("wavefunction_sha256", digest_wave) != digest_wave:
+                    raise ValueError("native_assignment_wavefunction_revision_mismatch")
                 for assignment in assignments:
-                    import json
-
                     native_path = assignment["result_path"]
                     if native_path not in snapshots:
                         snapshots[native_path] = source(native_path)
                     raw_native, native_hash = snapshots[native_path]
+                    if assignment.get("result_sha256", native_hash) != native_hash:
+                        raise ValueError("native_assignment_result_revision_mismatch")
                     native = json.loads(raw_native)
                     if (
                         native["schema_version"] != "molecular.native.v1"
