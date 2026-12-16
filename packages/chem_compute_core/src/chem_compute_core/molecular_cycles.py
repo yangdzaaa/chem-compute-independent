@@ -2,6 +2,7 @@
 
 import math
 from collections import Counter
+from functools import partial
 
 from scipy.constants import R, physical_constants
 
@@ -24,13 +25,69 @@ def coefficients(spec):
     return c
 
 
+def close_cycle(cycle, labels, temperature):
+    terms = cycle["terms"]
+    result = dict(terms=terms, status="blocked", scope=cycle.get("scope", "molecular_gibbs_terms"))
+    try:
+        net = Counter()
+        for label, weight in terms.items():
+            if type(weight) is not int or not weight or labels[label]["status"] != "complete":
+                raise ValueError("complete_signed_cycle_terms_required")
+            for species, coefficient in labels[label]["stoichiometry"].items():
+                net[species] += coefficient * weight
+        if len(terms) < 2 or any(net.values()):
+            raise ValueError("nonclosing_stoichiometry")
+        field = "cycle_energy_kj_mol"
+        factor = 1
+        if result["scope"] == "absolute_reservoir":
+            slope = R * temperature * math.log(10) / (1000 * F)
+            reservoirs = Counter()
+            for label, weight in terms.items():
+                row = labels[label]
+                if row.get("reference_mode") != "absolute" or row.get("observable_reason"):
+                    raise ValueError("experimental_absolute_reservoir_terms_required")
+                ref = row["reference"]
+                if row["electrons"]:
+                    key = ("electron", ref["experimental_source"], ref["electron_ev_at_zero_v"])
+                    reservoirs[key] += weight * row["electrons"]
+                if row["protons"]:
+                    potential = ref["proton_ev_at_ph_zero"] - slope * (row["ph"] or 0)
+                    key = ("proton", ref["experimental_source"], potential)
+                    reservoirs[key] += weight * row["protons"]
+            if any(reservoirs.values()):
+                raise ValueError("nonclosing_reservoir_conditions_or_stoichiometry")
+            field, factor = "cycle_delta_g_ev", F
+        elif result["scope"] != "molecular_gibbs_terms":
+            raise ValueError("unsupported_cycle_scope")
+        result.update(status="closed", residual_kj_mol=factor * math.fsum(
+            weight * labels[label][field] for label, weight in terms.items()
+        ))
+    except ERRORS as exc:
+        result["reason"] = str(exc)
+    return result
+
+
 def evaluate(p, source, readers):
     snapshots = {}
+    parsed = {}
 
     def read(path):
         if path not in snapshots:
             snapshots[path] = source(path)
         return snapshots[path]
+
+    def read_engine(engine, version, reader, path, raw, **options):
+        # Each case still validates its own requested model and temperature.
+        key = (engine, version, path, snapshots[path][1], tuple(sorted(options.items())))
+        if key not in parsed:
+            try:
+                parsed[key] = reader(path, raw, **options)
+            except ERRORS as error:
+                parsed[key] = str(error)
+        result = parsed[key]
+        if isinstance(result, str):
+            raise ValueError(result)
+        return result
 
     runs = []
     comparisons = []
@@ -46,7 +103,8 @@ def evaluate(p, source, readers):
         runs.append(row)
         try:
             version, reader = readers[engine]
-            result = reaction_batch(engine, version, model, read, reader)
+            parse = partial(read_engine, engine, version, reader)
+            result = reaction_batch(engine, version, model, read, parse)
             row.update(result)
             row["closures"] = []
             labels = {}
@@ -80,24 +138,14 @@ def evaluate(p, source, readers):
                             err / factor
                         )
                         reference_sigma = r.get("reference_sigma_ev")
-                        if reference_sigma is not None:
+                        if reference_sigma is not None and not r.get("observable_reason"):
                             r["combined_sigma_pka" if r["kind"] == "pka" else "combined_sigma_v"] = (
                                 math.hypot(err, F * reference_sigma) / factor
                             )
             for cycle in case.get("cycles", []):
-                terms = cycle["terms"]
-                net = Counter()
-                for label, w in terms.items():
-                    if type(w) is not int or not w or labels[label]["status"] != "complete":
-                        raise ValueError("complete_signed_cycle_terms_required")
-                    for k, v in labels[label]["stoichiometry"].items():
-                        net[k] += v * w
-                if len(terms) < 2 or any(net.values()):
-                    raise ValueError("nonclosing_stoichiometry")
-                residual = math.fsum(
-                    w * labels[label]["cycle_energy_kj_mol"] for label, w in terms.items()
-                )
-                row["closures"].append(dict(terms=terms, residual_kj_mol=residual, scope="molecular_gibbs_terms"))
+                row["closures"].append(close_cycle(cycle, labels, model["temperature_k"]))
+            if row["status"] == "complete" and any(c["status"] == "blocked" for c in row["closures"]):
+                row["status"] = "partial"
         except ERRORS as exc:
             row.update(status="blocked", reason=str(exc))
     for left, right in p.get("compare", []):
@@ -140,6 +188,7 @@ def evaluate(p, source, readers):
         schema_version="molecular.cycles.v1",
         runs=runs,
         comparisons=comparisons,
+        parsed_sources=len(parsed),
         analysis_id=identity([p, [r.get("analysis_id") for r in runs]]),
         scientifically_qualified=False,
     )

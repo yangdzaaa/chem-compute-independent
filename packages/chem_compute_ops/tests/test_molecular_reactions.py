@@ -552,8 +552,8 @@ def test_conformer_ensemble_enthalpy_and_entropy(application, engine):
         readers={engine: (reader.VERSION, reader.read_scientific)},
     )
     args = batch(root, engine)
-    args["parameters"].update(qh_cutoff_cm1=150, rrho_confirmed=True)
-    for name, enthalpy in (("reactant", -112.43), ("second", -112.42), ("product", -112.41)):
+    args["parameters"].update(qh_cutoff_cm1=150, rrho_confirmed=True, include_enthalpy_evidence=True)
+    for name, enthalpy in (("reactant", -112.43), ("second", -112.42), ("product", -112.41), ("ts", -112.38)):
         source = root / (name + ".out")
         marker, line = (
             ("Normal termination", f"Sum of electronic and thermal Enthalpies= {enthalpy}\n")
@@ -577,6 +577,9 @@ def test_conformer_ensemble_enthalpy_and_entropy(application, engine):
     assert report["reactions"][0]["delta_h_kj_mol"] == pytest.approx(
         (-112.41 - result["h_hartree"]) * KJ
     )
+    assert report["enthalpy_evidence_status"] == "complete"
+    assert report["enthalpy_evidence"][a["sha256"]]["0"]["value"] == a["h_hartree"]
+    assert report["enthalpy_evidence"][b["sha256"]]["0"]["temperature_k"] == 298.15
     source = root / "second.out"
     before = source.read_text()
     source.write_text("".join(line for line in before.splitlines(keepends=True) if "nthalp" not in line))
@@ -584,6 +587,8 @@ def test_conformer_ensemble_enthalpy_and_entropy(application, engine):
     assert missing["ensembles"]["reactant"]["g_hartree"] == result["g_hartree"]
     assert missing["ensembles"]["reactant"]["h_hartree"] is None
     assert missing["reactions"][0]["delta_h_kj_mol"] is None
+    assert missing["enthalpy_evidence_status"] == "insufficient"
+    assert missing["enthalpy_evidence"] is None
 
 
 @pytest.mark.parametrize("engine", ["gaussian", "orca"])
@@ -673,6 +678,7 @@ def test_solution_ensemble_reduction(application, engine):
     ref = dict(
         label="synthetic",
         source="analytic fixture",
+        experimental_source="fixture electrode evidence",
         electron_ev_at_zero_v=-4.2,
         standard_state="1M",
         temperature_k=298.15,
@@ -727,6 +733,7 @@ def test_proton_reservoir_uncertainty_and_missing_reference(application, engine)
     params["species"] = dict(acid=acid, base={**acid, "atomnos": [6, 8], "charge": -1,
                                                "conformers": [dict(path="base.out", degeneracy=1)]})
     ref = dict(label="fixture proton reservoir", source="analytic fixture", standard_state="1M",
+               experimental_source="fixture proton evidence",
                temperature_k=298.15, solvent="water", proton_ev_at_ph_zero=0.4, proton_sigma_ev=0.02)
     params["reactions"] = [dict(label="deprotonation", exchange=dict(
         kind="pka", electrons=0, protons=-1, initial="acid", final="base", reference=ref,
@@ -743,9 +750,40 @@ def test_proton_reservoir_uncertainty_and_missing_reference(application, engine)
     ref.pop("proton_sigma_ev")
     report = service.execute(request)["result"]["runs"][0]["reactions"][0]
     assert report["reference_sigma_ev"] is None and "combined_sigma_pka" not in report
+    ref.pop("experimental_source")
+    report = service.execute(request)["result"]["runs"][0]["reactions"][0]
+    assert report["pka"] is None and report["cycle_delta_g_ev"] == pytest.approx(0.4)
+    assert report["observable_reason"] == "experimental_absolute_reference_unavailable"
     ref.pop("proton_ev_at_ph_zero")
     report = service.execute(request)["result"]["runs"][0]["reactions"][0]
     assert report["pka"] is None and report["reason"] == "required_reservoir_chemical_potential_unavailable"
+
+    ref.update(experimental_source="fixture common reservoir", proton_ev_at_ph_zero=0.4,
+               electron_ev_at_zero_v=-4.2, proton_sigma_ev=0.02, electron_sigma_ev=0.03)
+    reduced = (
+        text.replace("Charge = 0 Multiplicity = 2", "Charge = -1 Multiplicity = 1")
+        if engine == "gaussian"
+        else text.replace("Charge .... 0", "Charge .... -1").replace("Mult .... 2", "Mult .... 1")
+    )
+    (root / "reduced.out").write_text(reduced)
+    params["species"]["reduced"] = {**acid, "charge": -1, "multiplicity": 1,
+                                   "conformers": [dict(path="reduced.out", degeneracy=1)]}
+    case["independent_sigma_kj_mol"]["reduced"] = 1
+    pcet = dict(kind="pcet", initial="base", final="reduced", electrons=1, protons=1,
+                ph=0, reference={**ref})
+    params["reactions"].extend([dict(label="pcet", exchange=pcet), dict(label="reduction", exchange=dict(
+        kind="reduction", initial="acid", final="reduced", electrons=1, protons=0, reference=ref,
+    ))])
+    case["cycles"] = [dict(scope="absolute_reservoir", terms=dict(deprotonation=1, pcet=1, reduction=-1))]
+    run = service.execute(request)["result"]["runs"][0]
+    assert run["closures"][0]["status"] == "closed", run["closures"]
+    assert run["closures"][0]["residual_kj_mol"] == pytest.approx(0, abs=1e-12)
+    assert run["reactions"][1]["reference_sigma_ev"] == pytest.approx(math.hypot(0.02, 0.03))
+    pcet["ph"] = 1
+    degraded = service.execute(request)["result"]["runs"][0]
+    assert degraded["status"] == "partial"
+    assert degraded["closures"][0]["reason"] == "nonclosing_reservoir_conditions_or_stoichiometry"
+    assert all(row["status"] == "complete" for row in degraded["reactions"])
 
 
 def fragment_example():

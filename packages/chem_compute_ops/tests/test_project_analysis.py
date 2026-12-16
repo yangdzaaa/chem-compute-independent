@@ -214,6 +214,10 @@ def test_native_crosscheck_snapshots_source_once_and_keeps_compact_identity(appl
 
 
 def test_native_charge_comparison_requires_mapped_source_revisions(application, monkeypatch):
+    import hashlib
+
+    from ase.units import Bohr
+
     app, _, root, evidence = application
     service = ProjectAnalysisService(
         ProjectFileStore(root, evidence, durable_store=app.durable_store)
@@ -266,6 +270,10 @@ def test_native_charge_comparison_requires_mapped_source_revisions(application, 
         alpha_minus_beta=1,
     )
     pair = dict(left=0, right=1, right_atom_map=[1, 0])
+    raw = f"2\nordered dependency\nH {2 * Bohr} 0 0\nO 0 0 0\n".encode()
+    (root / "geometry.xyz").write_bytes(raw)
+    binding = dict(path="geometry.xyz", sha256=hashlib.sha256(raw).hexdigest(),
+                   max_rmsd_angstrom=1e-5, atom_map=[1, 0])
     result = service.execute(
         {
             "operation": "multiwfn",
@@ -273,8 +281,10 @@ def test_native_charge_comparison_requires_mapped_source_revisions(application, 
             "resources": {},
             "parameters": {
                 "detail": "compact",
-                "sources": [dict(common, path="left.fchk"), dict(common, path="right.fchk"),
-                            dict(common, path="left.fchk", represented_electron_count=10)],
+                "sources": [dict(common, path="left.fchk", geometry=binding), dict(common, path="right.fchk"),
+                            dict(common, path="left.fchk", represented_electron_count=10),
+                            dict(common, path="left.fchk", geometry={**binding, "sha256": "f" * 64}),
+                            dict(common, path="left.fchk", geometry={**binding, "atom_map": [0, 1]})],
                 "charge_comparisons": [
                     dict(pair, max_geometry_rmsd_angstrom=0.3),
                     dict(pair, right_atom_map=[0, 1]),
@@ -293,6 +303,9 @@ def test_native_charge_comparison_requires_mapped_source_revisions(application, 
     assert geometry["reason"] == "mapped_charge_geometry_mismatch"
     assert result["rows"][0]["wavefunction_state"]["alpha_minus_beta"] == 1
     assert result["rows"][2]["reason"] == "represented_wavefunction_electron_count_mismatch"
+    assert result["rows"][0]["geometry"]["rmsd_angstrom"] < 1e-10
+    assert result["rows"][3]["reason"] == "native_geometry_revision_mismatch"
+    assert result["rows"][4]["reason"] == "native_geometry_atom_order_mismatch"
 
 
 def test_native_wavefunction_rejects_an_outdated_source_digest(application):
