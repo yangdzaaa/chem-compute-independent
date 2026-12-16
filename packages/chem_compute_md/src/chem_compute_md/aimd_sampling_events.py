@@ -1,7 +1,8 @@
 """Track observed periodic pair crossings within contiguous AIMD blocks."""
 
 import json
-from bisect import bisect_left
+import math
+from bisect import bisect_left, bisect_right
 
 import numpy as np
 from ase.geometry import find_mic
@@ -70,12 +71,24 @@ def collect_pair_events(rows, event, symbols, pbc, converged_only):
     return events
 
 
+def time_in_window(time, event_time, before, after):
+    delta = time - event_time
+    tolerance = 2 * max(math.ulp(time), math.ulp(event_time), math.ulp(before), math.ulp(after))
+    return -before - tolerance <= delta <= after + tolerance
+
+
 def event_at(events, times, time, block, before, after):
     # Bound search to the configured window, then use the nearest available event.
-    lo = bisect_left(times, time - after)
-    hi = bisect_left(times, time + before + 1e-10)
+    lo_edge, hi_edge = time - after, time + before
+    padding = 4 * max(math.ulp(time), math.ulp(lo_edge), math.ulp(hi_edge))
+    lo = bisect_left(times, lo_edge - padding)
+    hi = bisect_right(times, hi_edge + padding)
     return min(
-        (event for event in events[lo:hi] if event["block"] == block),
+        (
+            event
+            for event in events[lo:hi]
+            if event["block"] == block and time_in_window(time, event["time_fs"], before, after)
+        ),
         key=lambda event: (abs(event["time_fs"] - time), event["step"]),
         default=None,
     )

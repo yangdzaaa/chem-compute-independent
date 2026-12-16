@@ -54,6 +54,9 @@ class Segment(BaseModel):
     pressure_kind: Literal["hydrostatic_stress", "thermodynamic"] | None = None
     trajectory_id: str | None = Field(default=None, min_length=1, max_length=256)
     force_path: Path | None = None
+    vasp_force_unit: Literal["eV/angstrom", "hartree/bohr"] | None = Field(
+        default=None, description="Units of a VASP step- and time-indexed Cartesian force XYZ."
+    )
     velocity_path: Path | None = Field(
         default=None,
         description="Step-indexed XYZ with i=, time= and ordered species. Valid for either engine.",
@@ -119,12 +122,16 @@ class Segment(BaseModel):
         if self.time_path is not None and self.timestep_fs is not None:
             raise ValueError("declare either explicit time_path or fixed timestep_fs")
         if self.format == "cp2k_xyz":
+            if self.vasp_force_unit is not None:
+                raise ValueError("vasp_force_unit applies only to VASP force companions")
             if (self.cell_path is None) == (self.fixed_cell_angstrom is None):
                 raise ValueError("CP2K requires exactly one .cell file or declared fixed cell")
-        elif any(
-            x is not None for x in (self.force_path, self.cell_path, self.fixed_cell_angstrom)
-        ):
+        elif self.cell_path is not None or self.fixed_cell_angstrom is not None:
             raise ValueError("VASP geometry and cell must come from the trajectory itself")
+        if self.format != "cp2k_xyz" and (self.force_path is None) != (
+            self.vasp_force_unit is None
+        ):
+            raise ValueError("VASP force_path and vasp_force_unit must be declared together")
         if self.format != "vasp_xdatcar" and (
             self.xdatcar_step_scale != 1 or self.xdatcar_step_offset
         ):
@@ -287,6 +294,31 @@ class VibrationOptions(SamplingWindow):
         )
         if layer_settings != (self.grouping == "interface_layer",) * 2:
             raise ValueError("interface layer grouping requires both surface atoms and a cutoff")
+        return self
+
+
+class DisplacementOptions(SamplingWindow):
+    max_displacement_angstrom: float = Field(
+        gt=0, description="Physical upper bound per saved interval."
+    )
+    max_interval_fs: float = Field(
+        gt=0, description="Break a displacement block above this physical time interval."
+    )
+    coordinate_frame: Literal["cartesian", "remove_cell_affine"] = "cartesian"
+    atoms: list[int] | None = Field(default=None, min_length=1, max_length=2048)
+    molecules: dict[str, list[int]] = Field(default_factory=dict, max_length=32)
+    mass_overrides_amu: dict[int, float] = Field(default_factory=dict)
+    surface_atoms: list[int] = Field(default_factory=list, max_length=2048)
+    surface_cutoff_angstrom: float | None = Field(default=None, gt=0)
+    converged_only: bool = False
+    block_limit: int = Field(default=8, ge=0, le=32)
+
+    @model_validator(mode="after")
+    def check_surface(self) -> DisplacementOptions:
+        if bool(self.surface_atoms) != (self.surface_cutoff_angstrom is not None):
+            raise ValueError("surface_atoms and surface_cutoff_angstrom must be declared together")
+        if self.surface_atoms and not self.molecules:
+            raise ValueError("surface identity requires explicit molecules and anchor atoms")
         return self
 
 

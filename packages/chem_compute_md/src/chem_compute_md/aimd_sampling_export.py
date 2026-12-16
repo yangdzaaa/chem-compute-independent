@@ -8,7 +8,7 @@ import os
 import random
 import re
 from bisect import bisect_left
-from collections import Counter, defaultdict, deque
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Literal
 
@@ -26,6 +26,7 @@ from .aimd_sampling_events import (
     collect_pair_events,
     event_at,
     pair_geometry,
+    time_in_window,
 )
 from .aimd_sampling_interface import InterfaceAnalysis, _distances, _indices
 from .aimd_trajectory import (
@@ -71,12 +72,18 @@ def _feedback_state(connection, metadata, feedback):
             lineage.get("trajectory_artifact_splits", {}).get(digest, split) != split
             for digest in _trajectory_artifacts(segments)
         )
+        or any(
+            lineage.get("trajectory_task_splits", {}).get(task, split) != split
+            for task in _trajectory_tasks(segments)
+        )
     ):
         raise ValueError(
             "feedback split disagrees with the mother trajectory in the training manifest"
         )
     accepted = set(lineage["trajectory_steps"].get(mother, ()))
     history = {int(step): digest for step, digest in selection["proposal_geometry_by_step"].items()}
+    proposal_sources = selection.get("proposal_source_by_step", {})
+    accepted_sources = lineage.get("trajectory_frame_ids", {}).get(mother, {})
     retries = set(retry_steps)
     if len(retries) != len(retry_steps) or not retries <= history.keys() or retries & accepted:
         raise ValueError("retry_steps must be unique previous proposals without accepted labels")
@@ -111,6 +118,11 @@ def _feedback_state(connection, metadata, feedback):
         identity = selection_frame_identity(frame)
         if step in history and identity["geometry_sha256"] != history[step]:
             raise ValueError(f"feedback frame geometry disagrees at step {step}")
+        pinned = (
+            accepted_sources.get(str(step)) if step in accepted else proposal_sources.get(str(step))
+        )
+        if pinned is not None and pinned != identity["frame_id"]:
+            raise ValueError(f"feedback frame source changed at step {step}")
         if step in accepted:
             geometry_split = lineage["geometry_splits"].get(identity["geometry_sha256"])
             if geometry_split != split:
@@ -119,6 +131,7 @@ def _feedback_state(connection, metadata, feedback):
     return dict(
         split=split,
         history=history,
+        proposal_sources=proposal_sources,
         accepted=accepted,
         retries=retries,
         unavailable=unavailable,
@@ -129,6 +142,10 @@ def _feedback_state(connection, metadata, feedback):
 
 def _trajectory_artifacts(segments):
     return {segment["artifacts"]["path"]["sha256"] for segment in segments}
+
+
+def _trajectory_tasks(segments):
+    return {task for segment in segments if (task := segment["source"].get("task_ref"))}
 
 
 def _selection(connection, metadata, request, feedback):
@@ -164,6 +181,9 @@ def _selection(connection, metadata, request, feedback):
     else:
         events = []
     event_times = [item["time_fs"] for item in events]
+    event_omission = (
+        "outside_pair_event_window" if request.pair_event else "outside_interface_event_window"
+    )
     event_block = 0
     sampling = None
     if request.minimum_spacing_fs is None:
@@ -253,6 +273,10 @@ def _selection(connection, metadata, request, feedback):
             if event
             else None
         )
+        outside_event = event is not None and event_context is None
+        if outside_event and interface is None:
+            omitted[event_omission] += 1
+            continue
         cell = None
         if varying:
             structure = json.loads(row["structure"])
@@ -271,12 +295,8 @@ def _selection(connection, metadata, request, feedback):
                 )
             )
         reset_interface = False
-        if event is not None and event_context is None:
-            omitted[
-                "outside_pair_event_window"
-                if request.pair_event
-                else "outside_interface_event_window"
-            ] += 1
+        if outside_event:
+            omitted[event_omission] += 1
             continue
         retry = feedback is not None and step in feedback["retries"]
         if feedback and (
@@ -462,6 +482,30 @@ def _write_new_bundle(destination: Path, files, manifest, *, max_bytes=None) -> 
     return str(path)
 
 
+def _clip_side(connection, request, event_step, time, settings, *, backward):
+    lower, upper = request.sql_args()
+    predicate = "step < ? AND step >= ?" if backward else "step > ? AND step <= ?"
+    order = "DESC" if backward else "ASC"
+    rows = connection.execute(
+        f"SELECT step, time_fs, gap_before, scf FROM frames WHERE {predicate} ORDER BY step {order}",
+        (event_step, lower if backward else upper),
+    )
+    steps = []
+    for row in rows:
+        if row["time_fs"] is None or not time_in_window(
+            row["time_fs"], time, settings.before_fs, settings.after_fs
+        ):
+            break
+        if row["scf"] != "converged" and (request.converged_only or row["scf"] != "unknown"):
+            break
+        if row["gap_before"] and not backward:
+            break
+        steps.append(row["step"])
+        if row["gap_before"] or len(steps) >= request.event_clip_max_frames:
+            break
+    return steps
+
+
 def _event_clips(connection, request, entries, natoms, atom_budget):
     settings = request.pair_event or request.interface_event
     key = "pair_event" if request.pair_event else "interface_event"
@@ -469,33 +513,21 @@ def _event_clips(connection, request, entries, natoms, atom_budget):
     clips, files, omitted = [], [], []
     seen = set()
     for event_step, time in sorted(events.items()):
-        params = (*request.sql_args(), time - settings.before_fs, time + settings.after_fs)
-        rows = connection.execute(
-            "SELECT step, time_fs, gap_before, scf FROM frames "
-            "WHERE step BETWEEN ? AND ? AND time_fs BETWEEN ? AND ? ORDER BY step",
-            params,
+        anchor = connection.execute(
+            "SELECT gap_before FROM frames WHERE step=?", (event_step,)
+        ).fetchone()
+        before = (
+            []
+            if anchor["gap_before"]
+            else _clip_side(connection, request, event_step, time, settings, backward=True)
         )
-        limit = request.event_clip_max_frames
-        steps = deque(maxlen=limit + 1)
-        found = False
-        for row in rows:
-            acceptable = row["scf"] == "converged" or (
-                row["scf"] == "unknown" and not request.converged_only
-            )
-            if row["gap_before"] or not acceptable:
-                if found:
-                    break
-                steps.clear()
-            if acceptable:
-                steps.append(row["step"])
-            found = found or row["step"] == event_step
-            if found and len(steps) > limit:
-                raise ValueError("event_clip_geometry_budget_exceeded_narrow_the_window")
-        if not found or not (steps[0] < event_step < steps[-1]):
+        after = _clip_side(connection, request, event_step, time, settings, backward=False)
+        if not before or not after:
             omitted.append(
                 dict(event_step=event_step, reason="event_not_bracketed_by_trusted_frames")
             )
             continue
+        steps = [*reversed(before), event_step, *after]
         if seen.intersection(steps):
             omitted.append(dict(event_step=event_step, reason="overlap_with_exported_clip"))
             continue
@@ -572,6 +604,9 @@ def export_aimd_frames(
         history.update({item["step"]: item["geometry_sha256"] for item in manifest["frames"]})
         manifest["proposal_geometry_by_step"] = {
             str(step): digest for step, digest in history.items()
+        }
+        manifest["proposal_source_by_step"] = (previous["proposal_sources"] if previous else {}) | {
+            str(frame["step"]): frame["frame_id"] for frame in manifest["frames"]
         }
         if metadata["segments"]:
             manifest["trajectory_id"] = metadata["segments"][0]["source"].get("trajectory_id")
@@ -789,6 +824,7 @@ def bind_aimd_dft_labels(
             mlp_energy_reference,
             previous_mlp_lineage,
             _trajectory_artifacts(manifest.get("source_segments", [])),
+            _trajectory_tasks(manifest.get("source_segments", [])),
         )
         mlp_data.update(
             feedback_trajectory_id=manifest.get("trajectory_id"),
@@ -824,7 +860,7 @@ def bind_aimd_dft_labels(
     return result
 
 
-def _mlp_backfill(accepted, rejected, method, energy, split, reference, previous, artifacts):
+def _mlp_backfill(accepted, rejected, method, energy, split, reference, previous, artifacts, tasks):
     kind = {"electronic_free_energy_ev": "free_energy", "potential_ev": "total_energy"}.get(energy)
     if kind is None or split not in {"train", "validation", "test"} or not reference:
         raise ValueError("MLP handoff requires a valid split and energy reference")
@@ -833,18 +869,34 @@ def _mlp_backfill(accepted, rejected, method, energy, split, reference, previous
         raise ValueError("MLP reference or method differs from previous iteration")
     groups = dict(previous["trajectory_splits"]) if previous else {}
     artifact_splits = dict(previous.get("trajectory_artifact_splits", {})) if previous else {}
+    task_splits = dict(previous.get("trajectory_task_splits", {})) if previous else {}
     geometry_splits = dict(previous["geometry_splits"]) if previous else {}
     frame_ids = set(previous["frame_ids"]) if previous else set()
     trajectory_steps = {
         identity: set(steps)
         for identity, steps in (previous.get("trajectory_steps", {}) if previous else {}).items()
     }
+    trajectory_frame_ids = {
+        identity: dict(ids)
+        for identity, ids in (previous.get("trajectory_frame_ids", {}) if previous else {}).items()
+    }
+    label_receipts = dict(previous.get("dft_task_receipts", {})) if previous else {}
     bindings, retained = {}, []
     for record in accepted:
         frame, label = record["frame"], record["label"]
         identity = frame["source"].get("trajectory_id")
         source_hashes = artifacts | {frame["source"]["artifacts"]["path"]["sha256"]}
+        source_task = frame["source"].get("task_ref")
+        source_tasks = tasks | ({source_task} if source_task else set())
         geometry = frame["geometry"]
+        label_receipt = _digest(
+            dict(
+                primary=label["artifact_sha256"],
+                artifacts={
+                    role: receipt["sha256"] for role, receipt in label["artifact_refs"].items()
+                },
+            )
+        )
         cell = np.asarray(geometry["cell_angstrom"])
         reason = None
         if not identity:
@@ -855,8 +907,12 @@ def _mlp_backfill(accepted, rejected, method, energy, split, reference, previous
             reason = (
                 "mother trajectory coordinate artifact already belongs to a different MLP split"
             )
+        elif any(task_splits.get(task, split) != split for task in source_tasks):
+            reason = "mother trajectory source task already belongs to a different MLP split"
         elif frame["frame_id"] in frame_ids or frame["step"] in trajectory_steps.get(identity, ()):
             reason = "frame already belongs to a previous MLP iteration"
+        elif label_receipts.get(label["task_ref"], label_receipt) != label_receipt:
+            reason = "DFT task source artifacts changed since an accepted label"
         elif (
             len(geometry["symbols"]) > 128
             or not all(geometry["pbc"])
@@ -879,9 +935,12 @@ def _mlp_backfill(accepted, rejected, method, energy, split, reference, previous
             continue
         groups[identity] = split
         artifact_splits.update(dict.fromkeys(source_hashes, split))
+        task_splits.update(dict.fromkeys(source_tasks, split))
         geometry_splits[key] = split
         frame_ids.add(frame["frame_id"])
         trajectory_steps.setdefault(identity, set()).add(frame["step"])
+        trajectory_frame_ids.setdefault(identity, {})[str(frame["step"])] = frame["frame_id"]
+        label_receipts[label["task_ref"]] = label_receipt
         retained.append(record)
         bindings[frame["filename"]] = dict(
             frame_id=frame["frame_id"],
@@ -904,6 +963,9 @@ def _mlp_backfill(accepted, rejected, method, energy, split, reference, previous
             contract=contract,
             trajectory_splits=groups,
             trajectory_artifact_splits=artifact_splits,
+            trajectory_task_splits=task_splits,
+            trajectory_frame_ids=trajectory_frame_ids,
+            dft_task_receipts=label_receipts,
             geometry_splits=geometry_splits,
             frame_ids=sorted(frame_ids),
             trajectory_steps={

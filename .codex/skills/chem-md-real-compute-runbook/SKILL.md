@@ -187,6 +187,28 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
 
 Discover the full `md_analysis_aimd` schema on `md-analysis`. In `ingest`, give each restart segment its own paths, a consistent mother `trajectory_id`, and its step and time offsets. Use `time_path` for explicit variable-step timing. With `report_stale_segments=true`, `inspect` identifies changed artifacts. To recover an open tail, send the suffix from `start_segment` and use `replace_open_tail_paths=true` when replacement paths are needed. A closed repair segment with `fill_missing_steps=true` requires matching overlap on both sides. On `gap_repair_anchor_missing`, obtain both anchors. Check the discontinuities, pending tail and recovered frames before sampling.
 
+VASP `force_path` accepts a step-indexed force XYZ with `i=`, `time=` in fs, ordered elements and explicit `vasp_force_unit`. Any matched XML or OUTCAR force provides a cross-check. Declare the force stream sparse when it is written less often than coordinates. Energy labels still need a verified single point, and `bind` can require the exact role-to-hash map in `expected_artifact_hashes`.
+
+```json mcp=md_analysis_aimd case=indexed-vasp-forces
+{
+  "project_root": "/absolute/project", "execute": true,
+  "request": {
+    "operation": "ingest", "store_path": "async-forces.db",
+    "segments": [
+      {"format": "vasp_xdatcar", "path": "XDATCAR.a", "first_native_step": 0,
+       "expected_last_step": 9, "timestep_fs": 1, "trajectory_id": "split-example",
+       "velocity_path": "velocity.a.xyz", "velocity_unit": "angstrom/fs", "thermo_path": "OSZICAR.a"},
+      {"format": "vasp_xdatcar", "path": "XDATCAR.b", "first_native_step": 0,
+       "expected_last_step": 12, "step_offset": 9, "time_offset_fs": 9, "timestep_fs": 1,
+       "trajectory_id": "split-example", "velocity_path": "velocity.b.xyz",
+       "velocity_unit": "angstrom/fs", "force_path": "force.b.xyz",
+       "vasp_force_unit": "eV/angstrom", "thermo_path": "OSZICAR.b",
+       "sparse_companions": ["force", "velocity"]}
+    ]
+  }
+}
+```
+
 For different output cadences, put only intentionally sparse streams in `sparse_companions`. Their absent rows remain unknown. A truncated mandatory stream pauses an open segment at `complete_frame_watermark`, which records the pending native step and the file to recover. Inspect per-stream parsed and matched counts under the segment's `companions.stream_watermarks`. Repeat the request when the matching file advances, then seal with the expected final step. `source_bytes_hashed` counts artifact bytes hashed for that ingest. The local writer can reuse digests for files with unchanged filesystem fingerprints. Analysis reads still check SHA-256. Append-only CP2K XYZ and VASP XDATCAR with mandatory indexed velocity or CSV companions resume parsing at the last committed frame after verifying each changed file's old byte prefix. Other inputs, including sparse streams that can backfill old frames, replay the open segment and check previously committed frame data.
 
 ```json mcp=md_analysis_aimd case=asynchronous-watermark
@@ -324,6 +346,24 @@ Use `pair_event` with two zero-based atom indices, entry and exit distance thres
 
 Use `interface_event` to filter coadsorption, a donor–H–acceptor hydrogen bond or persistent proton reassignment. Coadsorption measures both listed adsorbates against the same site. The hydrogen-bond filter uses the donor–acceptor distance and D–H–A angle in one periodic image arrangement. Transfer detection uses the declared interface oxygen and hydrogen sets. Supply a minimum time between events and inspect the before, entry, confirmation and selected source references.
 
+Use `displacement` for endpoint motion by element or declared molecule. Specify the largest physically admissible displacement and time interval between saves. Each molecule's first atom defines its identity against the nominated surface. Molecular motion is the mass-weighted sum of unwrapped atom increments. Gaps, rejected SCF frames and intervals without a unique image start a fresh block. Use `frame` on the returned steps to read original geometries. This single-origin, per-block endpoint statistic does not estimate a diffusion coefficient or identify molecular bonds.
+
+```json mcp=md_analysis_aimd case=interfacial-displacement
+{
+  "project_root": "/absolute/project",
+  "request": {
+    "operation": "displacement", "store_path": "moving.db",
+    "options": {
+      "first_step": 0, "last_step": 4,
+      "max_displacement_angstrom": 1.5, "max_interval_fs": 1,
+      "atoms": [1, 2], "molecules": {"water-fragment": [1, 2]},
+      "mass_overrides_amu": {"1": 16, "2": 1},
+      "surface_atoms": [0], "surface_cutoff_angstrom": 1.2
+    }
+  }
+}
+```
+
 ```json mcp=md_analysis_aimd case=hydrogen-bond-neighborhood
 {
   "project_root": "/absolute/project",
@@ -345,9 +385,13 @@ Use `interface_event` to filter coadsorption, a donor–H–acceptor hydrogen bo
 
 An event clip contains complete EXTXYZ frames on both sides of the event, with atom order, cell, PBC and source receipts in the manifest. Clips can cross verified restart boundaries. Their windows stop at gaps and SCF exclusions. Use `converged_only=true` when known SCF convergence is required. Review rejected or overlapping clips in `omitted_event_clips`. Clip files serve geometry review. Bind uses the separately listed representative frames and verified single points.
 
+When rechecking a corrected event, bound `first_step` and `last_step` to its window, retaining the pre-event observations needed to recognize the crossing and the context after it. Clip materialization seeks outwards from the event and stops at the first gap or endpoint. Velocity spectra break at inconsistent cadence. If absolute time is too large to resolve the requested sample interval, recover the segment using time coordinates rebased to a common local origin.
+
 Set `execute=true` and a new project-local destination to publish. Keep the frame digest, cell, atom order, energy convention, force units and stress sign through `label` and `bind`. When extending a training set, pin the previous training manifest in `mlp_backfill` and use the same split for that mother trajectory. Shared coordinate artifact hashes also prevent identical trajectory files from entering different splits under aliases. Use stable mother IDs for separately exported or re-encoded windows. Review rejected single points before using the resulting EXTXYZ and bindings for [MLP feedback](../chem-ml-real-compute-runbook/SKILL.md).
 
 With `inspect.check_integrity=true`, a damaged SQLite structure or index returns an explicit failed integrity check. Reingest the verified ordered sources into a new store path and check the new index and source receipts before switching to it. For intentional corrections to readable source files, `replace_changed_suffix` replays from the first changed segment in a complete sealed suffix. Declare the last native step for every replayed segment. The operation retains the verified prefix and returns `recomputed_source_frames`, including overlap frames read from source. An alignment or truncation failure rolls back the replacement. If a changed suffix could undo a historical gap fill, replay from segment zero.
+
+Compare `replayed_segments` and `first_recomputed_segment` to localize sealed updates. A missing or stale label cache is reported against its submitted frame while other label caches can still bind. Feedback pins accepted and retried frame origins in addition to geometry. Shared AIMD task references and coordinate hashes keep their assigned split even under re-encoding or renaming. Handoff pins all artifacts for an accepted DFT task. A corrected batch needs verified new selection or label evidence. Use a distinct task reference for a genuinely new label calculation.
 
 ```json mcp=md_analysis_aimd case=sealed-suffix-recovery
 {
