@@ -250,6 +250,12 @@ def _state(ml, dft):
         or ml.get("dft_settings_hash", dft["settings_hash"]) != dft["settings_hash"]
     ):
         raise ValueError("failed_model_or_settings_conflict")
+    applicability = ml.get("applicability")
+    if (
+        isinstance(applicability, dict)
+        and "magnetic_state_uncontrolled" in applicability.get("limitations", ())
+    ):
+        raise ValueError("unverified_magnetic_state")
     missing = []
     for field in ("charge", "magnetic_state"):
         if any(f.get(field) in (None, "", "unknown", "uncontrolled") for f in (ml, dft)):
@@ -615,11 +621,19 @@ def paired_export(args, comparisons, aligned):
     plan = args["pair_plan"]
     arms = plan["arms"]
     held = plan["holdout_metals"]
+    expected = plan.get("expected_design_sha256", {})
     if (
         not isinstance(arms, dict)
         or not arms
         or not set(arms) <= {"B", "C"}
         or not isinstance(held, list)
+        or not isinstance(expected, dict)
+        or any(
+            not isinstance(by_arm, dict)
+            or not by_arm.keys() <= arms.keys()
+            or any(not isinstance(sha, str) or not re.fullmatch("[0-9a-f]{64}", sha) for sha in by_arm.values())
+            for by_arm in expected.values()
+        )
     ):
         raise ValueError("invalid_arm_or_holdout_plan")
     origins = {}
@@ -627,6 +641,7 @@ def paired_export(args, comparisons, aligned):
     splits = {}
     runs = []
     screens = []
+    checked_designs = set()
     indexed = defaultdict(list)
     for row in args["aligned_frames"]:
         if not row.get("endpoint"):
@@ -657,6 +672,10 @@ def paired_export(args, comparisons, aligned):
                         dft_ev=dft["energy_ev"],
                         ml_ev=r["ml"]["energy_ev"],
                         stratum=r.get("stratum"),
+                        source_sha256=digest([
+                            r["initial_hash"], r.get("source_sha256"), r["ml"]["geometry"],
+                            r["ml"]["active_mask"], r["ml"].get("weights_sha256"),
+                        ]),
                         **(
                             {"inclusion_probability": r["inclusion_probability"]}
                             if "inclusion_probability" in r
@@ -664,8 +683,7 @@ def paired_export(args, comparisons, aligned):
                         ),
                     )
                 )
-            audit = screening(
-                dict(
+            design = dict(
                     candidates=candidates,
                     validity_rule=plan["validity_rule"],
                     k=min(comparison["top_k"], len(rows)),
@@ -674,8 +692,11 @@ def paired_export(args, comparisons, aligned):
                     model_version=model,
                     dft_settings_hash=check["settings_hash"],
                     **{k: plan[k] for k in ("sampling", "draw") if k in plan},
-                )
             )
+            if arm in expected.get(group, {}):
+                design["expected_design_sha256"] = expected[group][arm]
+                checked_designs.add((group, arm))
+            audit = screening(design)
             audit.update(
                 missed_ids=sorted(set(audit["target_ids"]) - kept)
                 if "target_ids" in audit
@@ -731,6 +752,8 @@ def paired_export(args, comparisons, aligned):
                     screening_status=audit["status"],
                 )
                 runs.append(dict(run, evidence_sha256=digest(run)))
+    if checked_designs != {(group, arm) for group, values in expected.items() for arm in values}:
+        raise ValueError("expected_screening_group_or_arm_missing")
     if len({(r["pair_id"], r["arm"]) for r in runs}) != len(runs):
         raise ValueError("duplicate_pair_arm")
     aligned["screening"] = screens

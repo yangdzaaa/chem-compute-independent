@@ -99,6 +99,16 @@ def test_candidate_support(call):
     assert out["summary"]["qualification"]["comparable"] == 0
 
 
+def test_uncontrolled_worker_cannot_be_promoted_by_copying_dft_state(call):
+    args = batch()
+    args["aligned_frames"][0]["ml"]["applicability"] = {
+        "limitations": ["magnetic_state_uncontrolled"],
+    }
+    result = call(args)["aligned"]
+    assert result["frames"][0]["status"] == "geometry_only"
+    assert result["summary"]["qualification"]["comparable"] == 0
+
+
 def test_time_order_and_panel(call):
     args = batch()
     for row in args["aligned_frames"]:
@@ -363,6 +373,26 @@ def test_paired_export(call):
     assert not call(args)["aligned"]["paired"]["runs"]
 
 
+def test_paired_sampling_hash_binds_geometry_and_weights(call):
+    args = paired_case()
+    for row in args["aligned_frames"]:
+        row["ml"]["weights_sha256"] = digest(row["ml"]["weight_ref"])
+    result = call(args)
+    screens = result["aligned"]["screening"]
+    args["pair_plan"]["expected_design_sha256"] = {
+        screens[0]["comparison_group"]: {a["arm"]: a["design_sha256"] for a in screens}
+    }
+    args["aligned_frames"][0]["dft"]["valid"] = True
+    args["aligned_frames"][1]["dft"]["valid"] = True
+    assert "paired" in call(args)["aligned"]
+    for row in args["aligned_frames"]:
+        if row["ml"]["weight_ref"] == "m1":
+            row["ml"]["weights_sha256"] = digest("replaced weights")
+    changed = call(args)
+    assert "paired" not in changed["aligned"]
+    assert any(issue.get("detail") == "screening_design_drift" for issue in changed["issues"])
+
+
 def test_compact_and_sampled(call):
     args = paired_case()
     args["tie_tolerance_ev"] = 0.01
@@ -429,6 +459,20 @@ def test_unknown_state_does_not_weight():
         ),
     )
     assert report["records"][0]["advice"] is None and report["reliability_probability"] is None
+    for row in rows:
+        row["ml"].update(
+            magnetic_state="ISPIN=1",
+            applicability=dict(limitations=["magnetic_state_uncontrolled"]),
+        )
+        row["dft"].update(converged=True, settings_hash="pbe")
+    params = dict(edges=[0.1], holdout_metals=["Cu"], group="all",
+                  max_component_rmse=0.1, min_parents=2, rule_id="test")
+    mapped = [dict(groups=dict(all=dict(component_rmse=1)))] * 2
+    record = _calibration(rows, mapped, params)["records"][0]
+    assert record["advice"] is None and not record["decision_state_verified"]
+    for row in rows:
+        row["ml"].pop("applicability")
+    assert _calibration(rows, mapped, params)["records"][0]["advice"]
 
 
 def test_endpoint_is_not_force_or_acceptance(call):
