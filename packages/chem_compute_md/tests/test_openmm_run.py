@@ -1,6 +1,8 @@
 import asyncio
 import csv
 import os
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -147,5 +149,224 @@ def test_openmm_engine_stdio(tmp_path):
             assert retry["status"] == "partial"
             assert "identity changed" in retry["replicas"][0]["error"]
             assert retry["replicas"][1]["new_segments"] == 0
+
+    asyncio.run(invoke())
+
+
+@pytest.mark.skipif(not shutil.which("packmol"), reason="Packmol unavailable")
+def test_packed_water_mixed_salt_checkpoint(tmp_path):
+    pytest.importorskip("openmm")
+    mda = pytest.importorskip("MDAnalysis")
+    md = pytest.importorskip("mdtraj")
+    import numpy as np
+    from mcp.client.stdio import stdio_client
+
+    from mcp import ClientSession, StdioServerParameters
+
+    root = Path(__file__).resolve().parents[3]
+    box = [3, 3, 4]
+    gro = tmp_path / "cell.gro"
+    top = tmp_path / "cell.top"
+    water = [("OW", "O", [0, 0, 0]), ("HW1", "H", [1, 0, 0]), ("HW2", "H", [-1 / 3, 0.94281, 0])]
+
+    def ion(name, element):
+        return [(name, element, [0, 0, 0])]
+
+    templates = {
+        "EL": [("AU", "Au", [15, 15, 10]), ("AU", "Au", [15, 15, 30])],
+        "SOL": water,
+        "NA": ion("NA", "Na"),
+        "MG": ion("MG", "Mg"),
+        "CL": ion("CL", "Cl"),
+    }
+    for name, atoms in templates.items():
+        (tmp_path / f"{name}.pdb").write_text(
+            "".join(
+                f"HETATM{i:5d} {atom:>4} {name:>3} A   1    "
+                f"{x:8.3f}{y:8.3f}{z:8.3f}  1.00  0.00          {symbol:>2}\n"
+                for i, (atom, symbol, (x, y, z)) in enumerate(atoms, 1)
+            )
+            + "END\n"
+        )
+    chlorine = dict(name="CL", coefficient=1, charge_e=-1)
+    recipe = dict(
+        box_nm=box,
+        tolerance_angstrom=2.4,
+        seed=31,
+        components=[
+            dict(name="EL", fixed=True, count=1, charge_e=0),
+            dict(name="SOL", count=12, charge_e=0),
+        ],
+        salts=[
+            dict(
+                name="NaCl",
+                target_mol_L=0.2,
+                z_nm=[0.2, 1.4],
+                ions=[dict(name="NA", coefficient=1, charge_e=1), chlorine],
+            ),
+            dict(
+                name="MgCl2",
+                target_mol_L=0.2,
+                z_nm=[2.6, 3.8],
+                ions=[dict(name="MG", coefficient=1, charge_e=2), chlorine | dict(coefficient=2)],
+            ),
+        ],
+    )
+
+    async def invoke():
+        server = StdioServerParameters(
+            command=sys.executable,
+            args=[str(root / "tools/mcp/chem_mcp_server.py")],
+            env={
+                "PYTHONPATH": os.pathsep.join(map(str, (root / "packages").glob("*/src"))),
+                "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path),
+            },
+            cwd=str(tmp_path),
+        )
+        async with stdio_client(server) as streams, ClientSession(*streams) as session:
+            await session.initialize()
+            await session.call_tool("chem_compute_list_servers", {})
+            schema = await session.call_tool(
+                "chem_compute_list_tools",
+                dict(
+                    detail="full",
+                    selections={
+                        "md-engine": ["md_system_preflight", "md_engine_openmm_run"],
+                        "md-analysis": ["md_analysis_interface"],
+                    },
+                ),
+            )
+            assert schema.structuredContent["tool_count"] == 3
+
+            async def call(domain, tool, arguments):
+                response = await session.call_tool(
+                    "chem_compute_call_tool", dict(server=domain, tool=tool, arguments=arguments)
+                )
+                assert response.structuredContent["result"] is not None, response.structuredContent
+                return response.structuredContent["result"]
+
+            refs = dict(
+                system_asset_ref="mixed",
+                coordinate_ref="cell.gro",
+                topology_ref="cell.top",
+                force_field_ref="bounded-fixture",
+                box_ref="cell",
+                backend_profile_ref="openmm",
+            )
+            planned = await call(
+                "md-engine", "md_system_preflight", refs | dict(parameters=dict(packmol=recipe))
+            )
+            plan = planned["packing"]
+            deck = tmp_path / "packmol.inp"
+            deck.write_text(plan["input"])
+            with deck.open() as source:
+                subprocess.run(
+                    ["packmol"],
+                    stdin=source,
+                    cwd=tmp_path,
+                    timeout=15,
+                    check=True,
+                    capture_output=True,
+                )
+            packed = md.load(str(tmp_path / "packed.pdb"))
+            packed.unitcell_lengths = np.array([box], float)
+            packed.unitcell_angles = np.full((1, 3), 90.0)
+            packed.save(str(gro))
+            top.write_text(
+                "[ defaults ]\n1 2 yes 0.5 0.5\n[ atomtypes ]\n"
+                "AU 79 197 0.0 A 0.30 0.1\nOW 8 16 0.0 A 0.3166 0.65\nHW 1 1 0.0 A 0 0\n"
+                "NA 11 23 0.0 A 0.25 0.1\nMG 12 24 0.0 A 0.22 0.1\nCL 17 35 0.0 A 0.35 0.1\n"
+                "[ moleculetype ]\nEL 1\n[ atoms ]\n"
+                "1 AU 1 EL AU 1 0 197\n2 AU 1 EL AU 1 0 197\n"
+                "[ moleculetype ]\nSOL 2\n[ atoms ]\n"
+                "1 OW 1 SOL OW 1 -0.8476 16\n2 HW 1 SOL HW1 1 0.4238 1\n3 HW 1 SOL HW2 1 0.4238 1\n"
+                "[ constraints ]\n1 2 1 0.1\n1 3 1 0.1\n2 3 1 0.1633\n"
+                + "".join(
+                    f"[ moleculetype ]\n{name} 1\n[ atoms ]\n1 {name} 1 {name} {name} 1 {charge} {mass}\n"
+                    for name, charge, mass in (("NA", 1, 23), ("MG", 2, 24), ("CL", -1, 35))
+                )
+                + "[ system ]\nfixture\n"
+                + plan["molecules"]
+            )
+            checked = await call(
+                "md-engine",
+                "md_system_preflight",
+                refs | dict(parameters=dict(packmol=recipe, openmm_check=True, cutoff_nm=0.85)),
+            )
+            assert checked["status"] == "PASS", checked
+            assert checked["openmm"]["net_charge_e"] == pytest.approx(0)
+            assert checked["openmm"]["constraints"] == 36
+            protocol = dict(
+                temperature_k=300.0,
+                pressure_bar=1.0,
+                dt_ps=0.001,
+                friction_per_ps=1.0,
+                cutoff_nm=0.85,
+                max_force_kj_mol_nm=1000.0,
+                em_iterations=150,
+                nvt_steps=4,
+                npt_steps=4,
+                barostat_interval=2,
+                production_steps=16,
+                segment_steps=8,
+                output_stride=2,
+            )
+            run = dict(
+                coordinate=str(gro),
+                topology=str(top),
+                output_dir=str(tmp_path / "run"),
+                protocol=protocol,
+                execute=True,
+                seeds=[17, 31],
+            )
+            first = await call("md-engine", "md_engine_openmm_run", run)
+            assert first["status"] == "partial", first
+            resumed = await call("md-engine", "md_engine_openmm_run", run)
+            assert resumed["status"] == "ok", resumed
+            a, b = [row["interface_inputs"] for row in resumed["replicas"]]
+            assert [r["reused_segments"] for r in resumed["replicas"]] == [1, 1]
+            atoms = checked["openmm"]["atom_blocks"]
+            sites = {row["name"]: row["start_index"] for row in atoms}
+            args = a | dict(
+                replicas=[dict(seed=b["seed"], paths=b["paths"])],
+                surface=[0],
+                carbon=[sites["NA"]],
+                nitrogen=[sites["MG"]],
+                edges_nm=[-1.5, 0, 1.5],
+                block_frames=4,
+                joint_blocks=True,
+                extract=[7],
+            )
+            from MDAnalysis.lib.distances import calc_bonds
+
+            oxygen = np.arange(sites["SOL"], sites["SOL"] + 36, 3)
+            for surface in (0, 1):
+                observed = await call(
+                    "md-analysis", "md_analysis_interface", args | dict(surface=[surface])
+                )
+                for replica, source in zip(observed["replicas"], (a, b), strict=True):
+                    universe = mda.Universe(str(gro), source["paths"])
+                    times, concentration = [], []
+                    for frame in universe.trajectory:
+                        times.append(frame.time)
+                        cell = frame.triclinic_dimensions * 0.1
+                        height = cell[2, 2]
+                        z = (frame.positions[sites["NA"], 2] - frame.positions[surface, 2]) * 0.1
+                        z -= height * np.rint(z / height)
+                        area = np.linalg.norm(np.cross(cell[0], cell[1]))
+                        concentration.append(
+                            np.histogram([z], args["edges_nm"])[0] / (area * 1.5 * 0.602214076)
+                        )
+                        lengths = calc_bonds(
+                            frame.positions[oxygen],
+                            frame.positions[oxygen + 1],
+                            box=frame.dimensions,
+                        )
+                        np.testing.assert_allclose(lengths, 1.0, atol=1e-4)
+                    assert times == pytest.approx(replica["time_ps"])
+                    assert np.mean(concentration, axis=0) == pytest.approx(
+                        replica["C"]["mol_L"], rel=1e-6
+                    )
+                    assert replica["snapshots"][0]["step"] == 24
 
     asyncio.run(invoke())
