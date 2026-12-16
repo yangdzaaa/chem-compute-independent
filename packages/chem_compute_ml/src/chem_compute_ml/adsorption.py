@@ -379,7 +379,7 @@ def _stats(f, ids):
     }
 
 
-def force_metrics(a, p, forces):
+def force_metrics(a, p, forces, *, active_forces=None):
     ads, slab, top, n = groups(a, p)
     m = a.get_masses()[ads, None]
     xyz = unwrap(a, ads)
@@ -389,9 +389,29 @@ def force_metrics(a, p, forces):
     raw = np.asarray(forces, float)
     if raw.shape != (len(a), 3) or not np.isfinite(raw).all():
         raise ValueError("invalid_atomic_forces")
-    active = raw.copy()
-    for constraint in a.constraints:
-        constraint.adjust_forces(a, active)
+    if active_forces is None:
+        active = raw.copy()
+        for constraint in a.constraints:
+            constraint.adjust_forces(a, active)
+        from ase.constraints import FixAtoms, FixScaled
+
+        if any(isinstance(c, FixScaled) for c in a.constraints) and all(
+            isinstance(c, (FixAtoms, FixScaled)) for c in a.constraints
+        ):
+            from chem_compute_ml.dft_validation import _project_direct
+
+            mask = np.ones(raw.shape, dtype=bool)
+            for constraint in a.constraints:
+                indices = constraint.get_indices()
+                if isinstance(constraint, FixAtoms):
+                    mask[indices] = False
+                else:
+                    mask[indices] &= ~constraint.mask
+            active, = _project_direct(mask, a.cell.array, raw)
+    else:
+        active = np.asarray(active_forces, float)
+        if active.shape != raw.shape or not np.isfinite(active).all():
+            raise ValueError("invalid_active_atomic_forces")
 
     def split(f):
         net = f[ads].sum(axis=0)
@@ -465,7 +485,10 @@ def trajectory(initial, final, p, snapshots):
     displacement = np.zeros_like(prev)
     fmax = []
     changed = False
-    samples = snapshots or [{"positions": final.positions}]
+    identity_incomplete = "bonds" in ref["incomplete"]
+    samples = list(snapshots)
+    if not samples or not np.array_equal(samples[-1]["positions"], final.positions):
+        samples.append({"positions": final.positions})
     for step, sample in enumerate(samples):
         a = initial.copy()
         a.positions[:] = sample["positions"]
@@ -477,8 +500,13 @@ def trajectory(initial, final, p, snapshots):
         if "active_max" in sample:
             fmax.append(sample["active_max"])
         changes = []
-        broken = [e for e in previous["bonds"] if e not in current["bonds"]]
-        formed = [e for e in current["bonds"] if e not in previous["bonds"]]
+        known_graphs = "bonds" not in previous["incomplete"] and "bonds" not in current["incomplete"]
+        broken = [e for e in previous["bonds"] if e not in current["bonds"]] if known_graphs else []
+        formed = [e for e in current["bonds"] if e not in previous["bonds"]] if known_graphs else []
+        if not known_graphs:
+            identity_incomplete = True
+            if "bonds" not in previous["incomplete"] or step == 0:
+                changes.append("bond_evidence_gap")
         if broken or formed:
             changed = True
             if any(
@@ -488,6 +516,7 @@ def trajectory(initial, final, p, snapshots):
             changes.append(
                 "dissociation"
                 if current["components"] is not None
+                and previous["components"] is not None
                 and current["components"] > previous["components"]
                 else "connectivity_change"
             )
@@ -529,12 +558,12 @@ def trajectory(initial, final, p, snapshots):
         "final": previous,
         "events": events,
         "retain_original_label": not (
-            changed or "bonds" in previous["incomplete"] or previous["short"]
+            changed or identity_incomplete or previous["short"]
         ),
         "identity": "changed"
         if changed
         else "unknown"
-        if "bonds" in previous["incomplete"] or previous["short"]
+        if identity_incomplete or previous["short"]
         else "graph_preserved",
         "substrate_drift_A": drift.tolist(),
         "substrate_rmsd_A": rmsd(slab),
@@ -545,7 +574,7 @@ def trajectory(initial, final, p, snapshots):
         "orientation_change_deg": float(
             np.degrees(np.arccos(np.clip(np.dot(ref["axis"], previous["axis"]), -1, 1)))
         )
-        if ref["axis"]
+        if ref["axis"] and previous["axis"]
         else None,
         "step_max_A": step_max if snapshots else None,
         "configuration_path_A": path if snapshots else None,

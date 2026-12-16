@@ -62,6 +62,22 @@ def test_translation_and_single():
         assert m["raw"]["internal_max"] < 1e-12
 
 
+def test_partial_direct_projection_keeps_periodic_pure_couple():
+    from ase.constraints import FixScaled
+
+    atoms = sample()
+    atoms.set_constraint(FixScaled(2, mask=[True, False, True]))
+    atoms.positions[3] += atoms.cell[1]
+    forces = np.array([[0, 0, 0], [0, 0, 0], [0, 3, 0], [0, -3, 0]], float)
+    report = force_metrics(atoms, policy, forces)
+    allowed = np.asarray(atoms.cell[1])
+    projected = allowed * (forces[2] @ allowed / (allowed @ allowed))
+    assert report["active"]["forces"][2] == pytest.approx(projected)
+    assert report["raw"]["net"] == [0, 0, 0]
+    assert report["raw"]["torque_eV"][2] == pytest.approx(3.6)
+    assert report["active"]["reconstruction_max"] < 1e-12
+
+
 def test_identity():
     a = sample()
     b = a.copy()
@@ -105,10 +121,26 @@ def test_scan_curvature_contact_and_budget():
     assert not evaluate_scan(rows, scan)["local_minima"][0]["candidate_for_review"]
     rows[0]["energy_ev"] = -1
     assert evaluate_scan(rows, scan)["minima_count"] == 0
-    for r in rows:
-        r["energy_ev"] = 0
-        r["force_metrics"]["raw"]["normal"] = 0
+    for row in rows:
+        row["energy_ev"] = 0
+        row["force_metrics"]["raw"]["normal"] = 0
     assert evaluate_scan(rows, scan)["minima_count"] == 0
+
+
+def test_height_zero_plateau_separates_interval_from_boundary_minimum():
+    from chem_compute_ml.adsorption_scan import evaluate_scan
+
+    metric = describe(sample(), policy)
+    rows = [
+        dict(candidate_id=str(i), energy_ev=energy, adsorption=metric,
+             force_metrics=dict(raw=dict(normal=force, parallel=[0, 0, 0], torque_eV=[0, 0, 0])))
+        for i, (energy, force) in enumerate(zip([1, 0, 0, 1, -1], [2, 0, 0, -2, 0], strict=True))
+    ]
+    reviewed = evaluate_scan(rows, dict(offsets_A=[-2, -1, 0, 1, 2], budget=5))
+    assert reviewed["zero_crossing_brackets_A"] == [[-1, 0]]
+    assert reviewed["zero_crossings_A"] == []
+    assert reviewed["boundary_candidate_ids"] == ["4"]
+    assert "4" in reviewed["retain_alternatives"]
 
 
 def test_tilted_scan_keeps_disjoint_minima_and_unknown_plateau():

@@ -434,6 +434,34 @@ def test_unequal_strata(call):
     assert call(req)["status"] == "blocked"
 
 
+def test_finite_screening_interval_against_enumerated_sampling_design():
+    from collections import Counter
+    from itertools import combinations, product
+
+    from chem_compute_ml.dft_validation import _finite_interval
+
+    kept = [1, 1, 0]
+    rejected = [[1] * 3 + [0] * 5, [1] * 6 + [0] * 4]
+    true_rate = 9 / 11
+    # Enumerate the two independent strata with different inclusion probabilities.
+    misses = 0
+    draws = 0
+    small = Counter(map(sum, combinations(rejected[0], 2)))
+    large = Counter(map(sum, combinations(rejected[1], 5)))
+    for (low, count_low), (high, count_high) in product(small.items(), large.items()):
+        low_draw = [1] * low + [0] * (2 - low)
+        high_draw = [1] * high + [0] * (5 - high)
+        report = _finite_interval([(0, 3, kept), (1, 8, low_draw), (1, 10, high_draw)])
+        draws += count_low * count_high
+        if not report["lower"] <= true_rate <= report["upper"]:
+            misses += count_low * count_high
+    assert draws == 7056
+    assert misses / draws <= 0.05
+
+    assert _finite_interval([(0, 3, kept), (1, 9, [1] * 9)])["lower"] == pytest.approx(true_rate)
+    assert _finite_interval([(0, 3, kept), (1, 10, [])])["upper"] == pytest.approx(10 / 12)
+
+
 def test_wrong_start(call):
     req = plan()
     req["abc_plan"]["origins"][0]["relaxed"][0]["initial_hash"] = "different"
@@ -929,6 +957,13 @@ def test_skill_atomic_page_through_stdio(tmp_path, monkeypatch):
         args["current"]["index_sha256"] = single["index_sha256"]
         rejected = call_mcp_tool(process, "chem_compute_call_tool", delta, 14)["result"]
         assert rejected["blockers"] == ["atomic_archive_index_binding_mismatch"]
+        trimmed = {**frame, "geometry": dict(species=["Cu"] * 511, positions_angstrom=numbers[:-1]),
+                   "forces_ev_per_angstrom": numbers[:-1] / 2, "active_forces_ev_per_angstrom": numbers[:-1] / 3}
+        straddled = write_atomic_results([trimmed] * 8 + [frame], tmp_path)
+        page.pop("candidate_id")
+        page.update(sha256=straddled["sha256"], index_sha256=straddled["index_sha256"], offset=4095)
+        across_blocks = call_mcp_tool(process, "chem_compute_call_tool", request, 15)["result"]
+        assert across_blocks["positions_angstrom"] == numbers[7:9].tolist()
     finally:
         process.terminate()
         process.communicate(timeout=10)

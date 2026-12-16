@@ -194,7 +194,30 @@ Read a bounded page of ordered Cartesian positions in Å and raw/active forces i
 
 Add `candidate_id` and the archive index hash for a page relative to one frame. The page stops at that frame's end. `evaluated_thread_counts` describes the actual Torch thread counts for the underlying evaluations, including reused frames. A fully cached worker leaves its current Torch thread count unknown because it does not load a calculator.
 
+Use `result_view="summary"` for a long panel. It returns per-model counts, detail hashes and archive receipts, plus a separate hashed detail file for joint agreement. To combine heterogeneous candidates, declare one `candidate_groups` entry per frame in the selected window. Each group uses a common composition, periodicity and constraint definition, including species order for constrained frames. All groups must share a calculator recipe and electronic state. Relative energies use the minimum within each group. A group with one candidate supports a force comparison and has no cross-model ranking. If a group mixes incompatible inputs, correct its group assignments and repeat with the same checkpoint setting.
+
+```json mcp=mlip_score_structure case=grouped_summary
+{
+  "server": "mlip",
+  "tool": "mlip_score_structure",
+  "arguments": {
+    "structure": "candidates.extxyz",
+    "execution_site": "local",
+    "weight_refs": ["7net-0-11jul2024", "mattersim-v1.0.0-1M"],
+    "all_frames": true,
+    "candidate_groups": ["Cu-slab", "Cu-slab", "Ag-slab"],
+    "threads": 1,
+    "checkpoint": true,
+    "atomic_archive": true,
+    "result_view": "summary",
+    "dry_run": false
+  }
+}
+```
+
 Use the same weight, electronic state and thread count with `checkpoint=true` to share exact ordered inputs between a scan and a short relaxation. The relaxation reports `initial_scores_reused` and the number of native `calculator_evaluations`. If the first score is missing, stale or damaged, the calculator evaluates the starting geometry. Subsequent steps use the requested optimizer and forces.
+
+Inspect `zero_crossing_brackets_A` for intervals of flat zero force and `boundary_candidate_ids` for the lowest-energy grid edges. The force sign must reverse across a bracket. A boundary minimum calls for an extended grid or explicit DFT review. The constrained force column uses the allowed Cartesian displacement subspace for direct-coordinate fixing. An incomplete bond graph anywhere along a relaxation leaves trajectory identity unverified unless a change is observed in two comparable frames.
 
 Use `atomic_delta_page` for two receipts with the same scoring scope and candidate IDs. Supply both archive and index hashes. A change means positions, raw forces or projected forces differ in the stored Cartesian vectors. Use the reported candidate ID with `atomic_detail_page` to verify and read the underlying block. `limit=0` returns just the count.
 

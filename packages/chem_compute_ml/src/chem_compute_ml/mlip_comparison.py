@@ -751,7 +751,7 @@ def joint_score_agreement(models: list[JsonDict], arguments: JsonDict) -> JsonDi
                     **row,
                     "model": model["weight_ref"],
                     "weight_ref": model["weight_ref"],
-                    "comparison_group": model["input_sha256"],
+                    "comparison_group": row.get("comparison_group", model["input_sha256"]),
                 }
             )
     common, unmatched, unmatched_refs = [], set(), []

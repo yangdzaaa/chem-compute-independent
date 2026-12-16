@@ -37,6 +37,10 @@ def write_atomic_results(rows, root, *, scope=None):
     digest = hashlib.sha256()
     frames = []
     offset = 0
+    block_bytes = BLOCK_ATOMS * STRIDE
+    blocks = []
+    block_digest = hashlib.sha256()
+    block_remaining = block_bytes
     with tempfile.NamedTemporaryFile(dir=root, prefix="mlip-atoms-", suffix=".bin") as staging:
         for row in rows:
             arrays = [row["geometry"][COLUMNS[0]], row[COLUMNS[1]], row[COLUMNS[2]]]
@@ -47,14 +51,21 @@ def write_atomic_results(rows, root, *, scope=None):
             payload = records.tobytes()
             staging.write(payload)
             digest.update(payload)
+            remaining = memoryview(payload)
+            while remaining:
+                size = min(len(remaining), block_remaining)
+                block_digest.update(remaining[:size])
+                remaining = remaining[size:]
+                block_remaining -= size
+                if block_remaining == 0:
+                    blocks.append(block_digest.hexdigest())
+                    block_digest = hashlib.sha256()
+                    block_remaining = block_bytes
             frames.append(dict(candidate_id=row["candidate_id"], offset=offset, count=count,
                                vectors_sha256=hashlib.sha256(payload).hexdigest()))
             offset += count
-        staging.seek(0)
-        blocks = [
-            hashlib.sha256(block).hexdigest()
-            for block in iter(lambda: staging.read(BLOCK_ATOMS * STRIDE), b"")
-        ]
+        if block_remaining != block_bytes:
+            blocks.append(block_digest.hexdigest())
         sha256 = digest.hexdigest()
         path = root / f"mlip-atoms-{sha256}.bin"
         _publish(staging, path, sha256)
