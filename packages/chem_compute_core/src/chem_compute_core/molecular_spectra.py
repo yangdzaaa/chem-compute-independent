@@ -1,5 +1,6 @@
 """Source-bound printed spectra. Track configurations only as candidate assignments."""
 
+import math
 import re
 from itertools import pairwise
 
@@ -25,8 +26,6 @@ def magnetic(text, s, gaussian):
             raise ValueError("single_printed_g_iso_and_positive_microwave_ghz_required")
         g = num(matches[0])
         if "directions" in s:
-            import math
-
             pattern = rf"(?im)^[ \t]*(?:g\(tot\)|g principal values\s*[:=])\s+({N})\s+({N})\s+({N})"
             tensors = re.findall(pattern, text)
             if len(tensors) != 1:
@@ -92,7 +91,54 @@ def magnetic(text, s, gaussian):
     ]
     if not lines or len({r["atom_index"] for r in lines}) != len(lines):
         raise ValueError("missing_or_repeated_shielding_sites")
+    if gaussian:
+        sites = {line["atom_index"]: line for line in lines}
+        for block in re.split(r"(?m)(?=^[ \t]*\d+[ \t]+[A-Z][a-z]?[ \t]+Isotropic\s*=)", text):
+            match = re.match(r"\s*(\d+)\s+[A-Z][a-z]?\s+Isotropic", block)
+            if not match or (site := sites.get(int(match[1]) - 1)) is None:
+                continue
+            tensor = re.search(
+                rf"(?m)^[ \t]*Eigenvalues:\s*({N})\s+({N})\s+({N})[ \t]*$",
+                "\n".join(block.splitlines()[:6]),
+            )
+            if tensor:
+                values = list(map(num, tensor.groups()))
+                if not math.isclose(sum(values) / 3, site["shielding_ppm"], abs_tol=0.001):
+                    raise ValueError("shielding_trace_mismatch")
+                site["shielding_principal_ppm"] = values
     return lines
+
+
+def compare_magnetic(lines, s):
+    nmr = s["kind"] == "nmr"
+    if not s["experimental"]:
+        raise ValueError("experimental_data_required")
+    for ref in s["experimental"]:
+        if (
+            ref["unit"] != ("ppm" if nmr else "mT")
+            or not finite(ref["value"])
+            or not ref["source"].strip()
+        ):
+            raise ValueError("invalid_experimental_reference")
+        if nmr:
+            matches = [
+                v
+                for v in lines
+                if v["atom_index"] == ref["atom_index"]
+                and v["element"] == ref["element"]
+                and ref["reference_name"] == s["reference_name"]
+            ]
+        else:
+            matches = [
+                v
+                for v in lines
+                if v.get("direction") == ref.get("direction")
+                and ref["microwave_ghz"] == v["microwave_ghz"]
+            ]
+        if len(matches) != 1 or "experimental" in matches[0]:
+            raise ValueError("experimental_assignment_mismatch")
+        line = matches[0]
+        line.update(experimental=ref, residual=line["x"] - ref["value"])
 
 
 def transitions(text, gaussian):
@@ -268,6 +314,8 @@ def batch(p, source, readers):
             text = sampled
             if kind in ("epr", "nmr"):
                 data = dict(magnetic_lines=magnetic(text, s, gaussian))
+                if "experimental" in s:
+                    compare_magnetic(data["magnetic_lines"], s)
             elif kind == "uv_vis":
                 roots = transitions(text, gaussian)
                 data = dict(

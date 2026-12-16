@@ -16,6 +16,7 @@ GAUSS = """#p B3LYP/def2-SVP TD
  Excited State   3: Singlet-A  4.0000 eV  309.96 nm  f=0.001
   3 -> 5 0.650
  1 H Isotropic = 25.2 Anisotropy = 1.0
+ Eigenvalues: 24.2 25.2 26.2
  g tensor [g = g_e + g_RMC + g_DC + g_OZ/SOC]:
  g_e= 2.002319
  g_iso= 2.0030
@@ -63,6 +64,18 @@ def test_magnetic(engine, text):
     assert a["sticks"][0]["x"] == pytest.approx(5.8)
     assert 337 < b["sticks"][0]["x"] < 341
     assert c["status"] == "blocked"
+    if engine == "gaussian":
+        assert a["sticks"][0]["shielding_principal_ppm"] == [24.2, 25.2, 26.2]
+    n = dict(atom_index=0, element="H", reference_name="TMS", unit="ppm", source="fixture", value=5)
+    e = dict(unit="mT", source="fixture", value=340, microwave_ghz=9.5)
+    args["sources"] = [
+        dict(args["sources"][i], experimental=[r])
+        for i, r in [(0, n), (1, e), (0, dict(n, atom_index=4)), (1, dict(e, unit="T"))]
+    ]
+    a, b, c, d = batch(args, read, {engine: (m.VERSION, m.read_scientific)})["rows"]
+    assert a["sticks"][0]["residual"] == pytest.approx(0.8)
+    assert b["sticks"][0]["residual"] == pytest.approx(b["sticks"][0]["x"] - 340)
+    assert c["status"] == d["status"] == "blocked"
 
 
 def test_tracking():
