@@ -360,7 +360,7 @@ def tools() -> list[ToolSpec]:
                         "description":"For aligned_frames map arms B (scan) and/or C (preoptimization) to exact weight_ref. Include pair_id, initial_hash (sha256), parent_id, metal, facet, adsorbate, acceptance_rule and environment on each frame. With abc_structures_sha256, replay abc_plan in the same call and bind each prediction to its matching branch and weight. Branch review flags augment top-k retention before sampling. Supply dft.valid for a full census. To include missing references, set allow_pending_references=true, pin dft_settings_hash and mark pending rows reference_pending=true. Replay a fixed pool with expected_design_sha256={comparison_group:{arm:sha256}}. Add direct DFT and measured outcomes downstream."},
                     "screens": {
                         "type": "array", "minItems": 1, "items": {"type": "object"},
-                        "description": "Use result_rows=[] for standalone audits. Supply composition, model_version, dft_settings_hash, validity_rule, k, degeneracy_ev, candidates with candidate_id, kept, valid (null if unknown), optional dft_ev. Exact aliases use duplicate_of and matching structure_sha256 before sampling. For stratified_srswor include stratum and inclusion_probability or draw={seed,rejected_per_stratum}. For independent_bernoulli give each candidate its fixed inclusion_probability and observed sampled boolean. Optional selection_stages and first_rejected_stage stratify by the first rejection. Optional detail_page={limit,offset,expected_sha256} bounds returned candidate detail. Limit 0 gives counts only. Page digests change when labels change. Optional budget_comparison={priority,budgets,cost_unit,target_recall} applies an ordered candidate ID prefix to each increasing budget using positive per-candidate cost. Shared DFT labels give paired finite-pool risk and recall bounds.",
+                        "description": "Use result_rows=[] for standalone audits. Supply composition, model_version, dft_settings_hash, validity_rule, k, degeneracy_ev, candidates with candidate_id, kept, valid (null if unknown), optional dft_ev. Exact aliases use duplicate_of and matching structure_sha256 before sampling. For stratified_srswor include stratum and inclusion_probability or draw={seed,rejected_per_stratum}. For a previously recorded stratified draw, omit draw and provide sampled and inclusion_probability on every representative. The probability must equal the original sampled fraction in its stratum. A withdrawn label is valid=null with sampled=true. For independent_bernoulli give each candidate its fixed inclusion_probability and observed sampled boolean. Optional selection_stages and first_rejected_stage stratify by the first rejection. Optional detail_page={limit,offset,expected_sha256} bounds returned candidate detail. Limit 0 gives counts only. Page digests change when labels change. Optional budget_comparison={priority,budgets,cost_unit,target_recall} applies an ordered candidate ID prefix to each increasing budget using positive per-candidate cost. Shared DFT labels give paired finite-pool risk and recall bounds.",
                     },
                     "dft_rows": {
                         "type": "array",
@@ -418,6 +418,10 @@ def tools() -> list[ToolSpec]:
                 "description": "Pin the local weight digest for the relaxation and first-frame reuse.",
             }
         if specification.name == "mlip_score_structure":
+            specification.input_schema["properties"]["model_workers"] = {
+                "type": "integer", "enum": [1, 2],
+                "description": "Concurrent local weight_refs, default 1. Two workers require explicit threads per weight and cannot share max_new_frames_total. Return model receipts in request order.",
+            }
             specification.input_schema["properties"]["candidate_groups"] = {
                 "type": "array", "minItems": 1, "maxItems": 128,
                 "items": {"type": "string", "minLength": 1},
@@ -449,6 +453,12 @@ def tools() -> list[ToolSpec]:
             }
             specification.input_schema["properties"]["height_scan"] = {
                 "type":"object","required":["offsets_A","budget"],
+                "properties": {
+                    "minimum_tie_tolerance_eV": {
+                        "type": "number", "minimum": 0,
+                        "description": "Retain sampled height points within this tolerance of the lowest reported energy.",
+                    },
+                },
                 "description":"Local rigid adsorption offsets along normal (increasing Å), total budget <=128 and optional adaptive=true. Perturbations use z_A, optional tangent lateral_A and either angle_deg about the surface normal or a Cartesian rotation_vector_deg (axis times angle, norm <=180) about the molecular center of mass. surface_steps reserves adaptive path bisections before height refinement. plateau={points,spread_eV,max_force_eV_A}.",
             }
     return specifications
@@ -510,6 +520,8 @@ def mlip_score_structure(arguments: JsonDict) -> JsonDict:
         return local_score_many(arguments)
     if {"force_floor_eV_A", "top_k", "tie_tolerance_ev"} & arguments.keys():
         return {"status": "blocked", "blockers": ["comparison_options_require_weight_refs"]}
+    if "model_workers" in arguments:
+        return {"status": "blocked", "blockers": ["model_workers_require_local_weight_refs"]}
     if "max_new_frames_total" in arguments:
         return {"status": "blocked", "blockers": ["joint_frame_budget_requires_weight_refs"]}
     if arguments.get("execution_site") == "local":

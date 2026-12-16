@@ -504,10 +504,12 @@ def force_metrics(a, p, forces, *, active_forces=None):
 
 
 def trajectory(initial, final, p, snapshots):
-    if initial.get_chemical_symbols() != final.get_chemical_symbols() or not np.allclose(
-        initial.cell, final.cell
+    if (
+        initial.get_chemical_symbols() != final.get_chemical_symbols()
+        or not np.allclose(initial.cell, final.cell, rtol=0, atol=1e-8)
+        or not np.array_equal(initial.pbc, final.pbc)
     ):
-        raise ValueError("trajectory_requires_same_atom_mapping_and_cell")
+        raise ValueError("trajectory_requires_same_atom_mapping_cell_and_periodicity")
     ads, slab, _, n = groups(initial, p)
     ref = describe(initial, p)
     previous = ref
@@ -520,6 +522,7 @@ def trajectory(initial, final, p, snapshots):
     changed = False
     separated = False
     identity_incomplete = "bonds" in ref["incomplete"]
+    contact_history_complete = "contacts" not in ref["incomplete"]
     samples = list(snapshots)
     if not samples or not np.array_equal(samples[-1]["positions"], final.positions):
         samples.append({"positions": final.positions})
@@ -531,6 +534,7 @@ def trajectory(initial, final, p, snapshots):
         step_max.append(float(lengths.max()))
         path += float(np.linalg.norm(vectors))
         current = describe(a, p)
+        contact_history_complete &= "contacts" not in current["incomplete"]
         if "active_max" in sample:
             fmax.append(sample["active_max"])
         changes = []
@@ -607,6 +611,7 @@ def trajectory(initial, final, p, snapshots):
             "unknown" if "contacts" in previous["incomplete"]
             else "contacted" if previous["contacts"] else "no_contact"
         ),
+        "contact_history_complete": contact_history_complete,
         "retain_original_label": not (
             changed or identity_incomplete or previous["short"]
         ),

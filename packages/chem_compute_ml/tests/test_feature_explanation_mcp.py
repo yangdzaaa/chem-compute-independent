@@ -691,8 +691,27 @@ def test_multibatch_candidate_skill_example_and_restart(tmp_path, monkeypatch):
             assert candidate["sample_id"] == expected["sample_id"]
             assert candidate["prediction"] == expected["prediction"]
             assert candidate["unit"] == "eV" and candidate["domain"]["status"] == "outside"
+            assert candidate["prediction_interval"] == dict(
+                status="descriptor_support_incomplete", lower=None, upper=None,
+            )
             assert candidate["label_evidence"] == "unavailable"
             assert abs(candidate["additivity_residual"]) <= candidate["additivity_tolerance"]
+        supported = matrix(70, 2, offset=70)
+        candidate_context = pair_options["contexts"]["s10"]
+        inside = ml(call, dict(request, candidate_explanation=dict(
+            feature_matrices=[supported],
+            contexts={
+                "s70": dict(candidate_context, material_id="material-s70", parent_id="parent-s70"),
+                "s71": dict(candidate_context, material_id="material-s71", parent_id="parent-s71",
+                            settings_hash="unmatched"),
+            },
+        )))["result"]["receipt"]["portable_replay"]["candidates"]["records"]
+        assert all(candidate["domain"]["status"] == "inside" for candidate in inside)
+        assert inside[0]["prediction_interval"]["status"] == "empirical"
+        assert inside[0]["prediction_interval"]["lower"] < inside[0]["prediction"]
+        assert inside[1]["prediction_interval"] == dict(
+            status="candidate_calibration_reference_unverified", lower=None, upper=None,
+        )
         bad_label = deepcopy(regression)
         bad_label["additional_batches"][0]["labels"][-1]["label"] += 0.01
         bad_columns = deepcopy(candidates)

@@ -92,6 +92,8 @@ Use the paged example with the fixture candidate pool. An ordered `selection_sta
 
 For exact duplicates, opt in with `duplicate_of` and the same `structure_sha256` on both rows. Use a fingerprint that binds the ordered structure and constraints. Set the alias's `kept=false` and draw samples from the representatives. Conflicting aliases block the audit. The unique population supplies the denominator for the draw and near-degenerate recall bounds.
 
+For a recorded stratified draw, supply `sampled` and `inclusion_probability` on every candidate and omit `draw`. Each kept or rejected stratum uses its original sampled fraction. Pin `design_sha256` before adding validity labels. On withdrawal set `valid=null` and retain `sampled=true`. The weighted estimator resumes once every sampled label is available.
+
 ```json mcp=mlip_compare_model_agreement case=screen_page
 {
   "server": "mlip",
@@ -119,6 +121,8 @@ Freeze the pool, validity rule and near-degeneracy tolerance before reading DFT 
 Use `budget_comparison` to replay a fixed priority order and declared candidate costs against the same DFT panel. In A/B/C replay supply the policy under `pair_plan.budget_comparisons[group][arm]` with one `candidate_costs` entry per candidate. These are forecast costs for that screening decision. Join measured retry costs and accepted outcomes downstream. A budget stops at the first unaffordable candidate. Define the order, costs and recall target before reading labels, then pin the returned design hash. The paired risk reduction bounds count candidates added between budgets using the same unresolved labels for both. Check per-stratum label coverage before interpreting the result. `first_target_budget` requires a fully observed Top-k reference.
 
 With incomplete references, `top_k_recall_gain_bounds` bounds the share of the same near-degenerate target set added by the higher budget. The bounds condition on enough valid references to define Top-k.
+
+If a branch flags structures for review, `first_review_and_target_budget` requires both coverage of those structures and an observed recall at the target. Each tested budget reports `covers_review_candidates`.
 
 ```json mcp=mlip_compare_model_agreement case=budget
 {
@@ -149,6 +153,8 @@ With incomplete references, `top_k_recall_gain_bounds` bounds the share of the s
 
 For a tilted surface, declare its outward Cartesian normal in the adsorption policy. Use `rotation_vector_deg` for a Cartesian axis times angle about the adsorbate center of mass, or `angle_deg` for rotation about the normal. The same point may also include a lateral shift in Å. Inspect the residual of the energy derivative plus normal force in eV/Å, interval work residuals in eV, and perturbation work including lateral force and torque projected along the rotation vector. `route_counts` identifies height, orientation, lateral and combined perturbations on the same origin. Pass the scored scan receipts to the A/B/C plan to preserve conflicting points and separate minima from each weight. Inspect `scan_review.weights` for incomplete evidence. A missing plateau or unknown far-field connectivity leaves the well depth unqualified. Refined grids can reuse previously scored geometries with `checkpoint=true`.
 
+Read `derivative_energy_basis` when checking work residuals and curvature. The tool uses the calculator's force-consistent energy when every point supplies it. Reported energies still determine the within-weight ranking. Supply a study-specific `minimum_tie_tolerance_eV` to retain near-degenerate grid points, including boundary points, as alternatives. For a mapped DFT endpoint, inspect `stable_substrate_rmsd_angstrom` after removing periodic substrate translation. [ASE finite differences](https://docs.ase-lib.org/ase/calculators/fd.html)
+
 ```json mcp=mlip_score_structure case=pose
 {
   "server": "mlip",
@@ -164,6 +170,7 @@ For a tilted surface, declare its outward Cartesian normal in the adsorption pol
     "adsorption": {"adsorbate_indices": [0, 1], "normal": [0, 0, 1]},
     "height_scan": {
       "offsets_A": [-0.1, 0, 0.1], "budget": 8, "adaptive": true, "surface_steps": 2,
+      "minimum_tie_tolerance_eV": 0.005,
       "perturbations": [
         {"z_A": 0, "rotation_vector_deg": [8, 3, 11], "lateral_A": [0.05, 0.02, 0]},
         {"z_A": 0, "rotation_vector_deg": [0, 14, 0]}
@@ -220,6 +227,7 @@ If ExtXYZ carries electronic metadata passed to a calculator, declare the matchi
     "weight_refs": ["7net-0-11jul2024", "mattersim-v1.0.0-1M"],
     "all_frames": true,
     "candidate_groups": ["Cu-slab", "Cu-slab", "Ag-slab"],
+    "model_workers": 2,
     "threads": 1,
     "checkpoint": true,
     "atomic_archive": true,
@@ -229,7 +237,11 @@ If ExtXYZ carries electronic metadata passed to a calculator, declare the matchi
 }
 ```
 
-Use the same weight, electronic state and thread count with `checkpoint=true` to share exact ordered inputs between a scan and a short relaxation. The relaxation reports `initial_scores_reused` and the number of native `calculator_evaluations`. If the first score is missing, stale or damaged, the calculator evaluates the starting geometry. After interruption, repeat the same request to reuse completed frame checkpoints and recreate the remaining frames from their original inputs. Subsequent relaxation steps use the requested optimizer and forces.
+For a local multi-weight score, `model_workers=2` runs at most two isolated workers and preserves the input weight order. Set `threads` per weight and allow for both models' peak memory. A total fresh-frame budget requires `model_workers=1`. Retry failed weights with the same input and checkpoint setting.
+
+SevenNet, CHGNet and MatterSim score records report `graph_cutoffs_angstrom` when the native calculator exposes these values. For a force disagreement compare the observed weight digest, model version, dtype, graph cutoffs, atom map and periodic geometry. A cutoff identifies graph construction scope. Force comparisons can still differ because the models were trained separately.
+
+Use the same weight, electronic state and thread count with `checkpoint=true` to share exact ordered inputs between a scan and a short relaxation. The bare zero-height point preserves the original coordinates and atom order. For rotations, the scan unwraps the adsorbate before moving it and then restores each atom's original periodic image convention. The relaxation reports `initial_scores_reused` and the number of native `calculator_evaluations`. If the first score is missing, stale or damaged, the calculator evaluates the starting geometry. After interruption, repeat the same request to reuse completed frame checkpoints and recreate the remaining frames from their original inputs. Subsequent relaxation steps use the requested optimizer and forces.
 
 Inspect `zero_crossing_brackets_A` for intervals of flat zero force and `boundary_candidate_ids` for the lowest-energy grid edges. The force sign must reverse across a bracket. A boundary minimum calls for an extended grid or explicit DFT review. The constrained force column uses the allowed Cartesian displacement subspace for direct-coordinate fixing. If a probe moves a fixed coordinate, `constraint_compatible=false` and `max_fixed_fractional_shift` identify the affected point. Keep it as a hypothetical score and correct the pose or mask before using it as a DFT start. In a coadsorbate scan, inspect `physical_agreement[].rigid_fragments` and the associated `opposite_normal_ids`. A net force near zero can hide forces that reverse on individual fragments. An incomplete bond graph anywhere along a relaxation leaves trajectory identity unverified unless a change is observed in two comparable frames.
 
@@ -511,7 +523,7 @@ If the trajectory records dissociation followed by recombination, check `endpoin
 }
 ```
 
-- Within matched cohorts compare fixed top-k, the set within tolerance of the kth prediction, and the full ranking's near-degenerate groups. The best remaining score anchors each group so its full span stays within `degeneracy` in target units. For unknown columns use the original feature names and retry just that batch item. The group bootstrap summarizes fixed-pool membership changes across declared materials. New-material error and ranking accuracy require independent reference labels.
+- Within matched cohorts compare fixed top-k, the set within tolerance of the kth prediction, and the full ranking's near-degenerate groups. The best remaining score anchors each group so its full span stays within `degeneracy` in target units. Candidate `prediction_interval` uses the forest's empirical calibration when the descriptor support check passes and the declared reference and settings match the training labels. For unknown columns use the original feature names and retry just that batch item. The group bootstrap summarizes fixed-pool membership changes across declared materials. New-material error and ranking accuracy require independent reference labels.
 - When discovery advertises `local_batch`, submit explanation requests with unique IDs through `chem_compute_call_tool`. Keep successful receipts, correct the items identified by `unsuccessful_ids`, and submit those items again. Use `effect_page.next_offset` for effects and `portable_replay.candidates.page.next_offset` for candidates. Keep the complete ordered candidate input across pages, pass `candidate_offset` for the next page and use `records_sha256` to check pool identity. Pin `expected_analysis_sha256` across pages and `expected_page_sha256` when rereading or exporting a selected page. Use JSON for candidate records and pairs. Retain `export.sha256` alongside the exported content. Recover digest mismatches from the trusted original inputs and receipt. `cache_policy="discard"` evicts the matching analysis and returns a fresh page without retaining it.
 
 Check the live schema for each operation. A source checkout can support options absent from the installed router.

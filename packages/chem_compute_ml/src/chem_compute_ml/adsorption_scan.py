@@ -33,6 +33,7 @@ def scan_positions(a, p, scan):
     budget = scan["budget"]
     for name in (
         "derivative_tolerance_eV_A",
+        "minimum_tie_tolerance_eV",
         "lateral_limit_eV_A",
         "torque_limit_eV",
         "repulsion_eV_A",
@@ -76,6 +77,7 @@ def scan_positions(a, p, scan):
     ):
         raise ValueError("invalid_surface_refinement_budget_or_anchor")
     xyz = unwrap(a, ads)
+    image_shifts = a.positions[ads] - xyz
     center = np.average(xyz, axis=0, weights=a.get_masses()[ads])
     samples = [{"z_A": float(s)} for s in z]
     result = []
@@ -86,9 +88,8 @@ def scan_positions(a, p, scan):
             or ("angle_deg" in item and "rotation_vector_deg" in item)
         ):
             raise ValueError("invalid_scan_coordinate_or_unit")
-        if item["z_A"] == 0 and len(item) == 1 and np.allclose(
-            xyz, a.positions[ads], rtol=0, atol=1e-12,
-        ):
+        # A zero height offset is the exact ordered input, including periodic image choices.
+        if item["z_A"] == 0 and len(item) == 1:
             result.append(a.positions.tolist())
             continue
         shifted = xyz + item["z_A"] * n
@@ -107,7 +108,7 @@ def scan_positions(a, p, scan):
                 raise ValueError("lateral_A_must_be_tangential")
             shifted += delta
         positions = a.positions.copy()
-        positions[ads] = shifted
+        positions[ads] = shifted + image_shifts
         result.append(positions.tolist())
     return result
 
@@ -126,10 +127,15 @@ def evaluate_scan(rows, scan):
         )
     samples = rows[: len(z)]
     energies = np.array([r["energy_ev"] for r in samples])
+    derivative_energy = (
+        np.array([r["free_energy_ev"] for r in rows])
+        if all(r.get("free_energy_ev") is not None for r in rows) else None
+    )
+    work_energy = derivative_energy[:len(z)] if derivative_energy is not None else energies
     force = np.array([r["force_metrics"]["raw"]["normal"] for r in samples])
     normal = np.asarray(samples[0]["force_metrics"].get("normal", []), dtype=float)
-    gradient = np.gradient(energies, z, edge_order=2)
-    curvature = 2 * np.diff(np.diff(energies) / np.diff(z)) / (z[2:] - z[:-2])
+    gradient = np.gradient(work_energy, z, edge_order=2)
+    curvature = 2 * np.diff(np.diff(work_energy) / np.diff(z)) / (z[2:] - z[:-2])
     minima = []
     proposed = []
     points = []
@@ -229,6 +235,7 @@ def evaluate_scan(rows, scan):
             flat=bool(np.ptp(energies[-k:]) <= policy["spread_eV"]),
             weak_net_force=peak <= policy["max_force_eV_A"],
             weak_fragment_forces=peak_fragment <= policy["max_force_eV_A"],
+            constraint_compatible=all(row.get("scan_constraint_compatible") is not False for row in samples[-k:]),
             separated=all(
                 g["coordination"] == 0
                 and not g["short"]
@@ -256,7 +263,7 @@ def evaluate_scan(rows, scan):
                     item["well_depth_eV"] = float(energies[-k:].mean() - energies[i])
     budget = scan["budget"] - len(rows)
     perturbations = []
-    for point, row in zip(scan.get("perturbations", []), rows[len(z) :], strict=True):
+    for index, (point, row) in enumerate(zip(scan.get("perturbations", []), rows[len(z) :], strict=True), len(z)):
         i = np.where(z == point["z_A"])[0]
         delta = float(row["energy_ev"] - energies[i[0]]) if len(i) else None
         g = row["adsorption"]
@@ -279,7 +286,8 @@ def evaluate_scan(rows, scan):
                     raw["torque_eV"], np.deg2rad(vector)
                 )
 
-            work = float(delta + 0.5 * (drive(samples[i[0]]) + drive(row)))
+            energy_delta = derivative_energy[index] - work_energy[i[0]] if derivative_energy is not None else delta
+            work = float(energy_delta + 0.5 * (drive(samples[i[0]]) + drive(row)))
         perturbations.append(
             dict(
                 **point,
@@ -331,7 +339,7 @@ def evaluate_scan(rows, scan):
         return brackets
 
     repulsion = scan.get("repulsion_eV_A")
-    intervals = np.diff(energies) + np.diff(z) * (force[:-1] + force[1:]) / 2
+    intervals = np.diff(work_energy) + np.diff(z) * (force[:-1] + force[1:]) / 2
     alternatives = [p["candidate_id"] for p in perturbations if p["retain_for_review"]]
     derivative_limit = scan.get("derivative_tolerance_eV_A")
     conflicts = [
@@ -347,6 +355,14 @@ def evaluate_scan(rows, scan):
         alternatives.extend(points[entry["index"]]["candidate_id"] for entry in minima)
     boundary = [points[i]["candidate_id"] for i in (0, len(points) - 1) if energies[i] == energies.min()]
     alternatives.extend(boundary)
+    energy_ties = {}
+    if "minimum_tie_tolerance_eV" in scan:
+        tolerance = scan["minimum_tie_tolerance_eV"]
+        tied = [point["candidate_id"] for point, energy in zip(points, energies, strict=True)
+                if energy - energies.min() <= tolerance]
+        energy_ties = dict(minimum_tie_tolerance_eV=tolerance, grid_minimum_candidates=tied)
+        if len(tied) > 1:
+            alternatives.extend(tied)
     zero_brackets = crossings(0)
     repulsion_brackets = crossings(repulsion) if repulsion is not None else None
     return {
@@ -357,6 +373,8 @@ def evaluate_scan(rows, scan):
         "normal": normal.tolist() if normal.size else None,
         "derivative_conflicts": conflicts,
         "height_interval_work_residual_eV": intervals.tolist(),
+        "derivative_energy_basis": "calculator_free_energy" if derivative_energy is not None else "reported_energy",
+        **energy_ties,
         "minimum_status": "multiple" if len(minima) > 1 else "single" if minima else "unresolved",
         "route_counts": {
             "height": len(points),

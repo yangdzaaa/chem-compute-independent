@@ -440,6 +440,35 @@ def test_unequal_strata(call):
     assert call(req)["status"] == "blocked"
 
 
+def test_recorded_stratified_draw_preserves_withdrawal_and_pins_membership(call):
+    rows = [
+        dict(candidate_id=str(i), kept=i == 0, sampled=i < 3,
+             inclusion_probability=1 if i == 0 else 0.5, valid=(i < 2) if i < 3 else None)
+        for i in range(5)
+    ]
+    screen = dict(composition="CuN", model_version="m1", dft_settings_hash="pbe",
+                  validity_rule="intact", k=1, degeneracy_ev=0,
+                  sampling="stratified_srswor", candidates=rows)
+
+    def run():
+        return call(dict(result_rows=[], screens=[screen]))
+
+    first = run()["screens"][0]
+    assert first["sampling_evidence"] == "recorded_stratified_draw"
+    assert first["false_elimination_rate"] == pytest.approx(2 / 3)
+    screen["expected_design_sha256"] = first["design_sha256"]
+    rows[1]["valid"] = None
+    rows[3]["valid"] = True
+    withdrawn = run()["screens"][0]
+    assert withdrawn["missing_planned_validation_ids"] == ["1"]
+    assert withdrawn["false_elimination_rate"] is None
+    rows[1]["sampled"], rows[3]["sampled"] = False, True
+    assert run()["blockers"] == ["screening_design_drift"]
+    rows[1]["sampled"], rows[3]["sampled"] = True, False
+    rows[1]["valid"] = True
+    assert run()["screens"][0]["false_elimination_rate"] == pytest.approx(2 / 3)
+
+
 def test_finite_screening_interval_against_enumerated_sampling_design():
     from collections import Counter
     from itertools import combinations, product
@@ -669,6 +698,8 @@ def test_skill_paired_branch_replay_through_stdio(tmp_path, monkeypatch):
         assert screen["retained_count"] == 2
         assert screen["false_elimination_bounds"]["upper"] == pytest.approx(1 / 3)
         assert screen["budget_comparison"]["budgets"][0]["top_k_recall"] is None
+        assert screen["budget_comparison"]["required_review_candidates"] == ["0"]
+        assert screen["budget_comparison"]["first_review_and_target_budget"] is None
         args["pair_plan"]["expected_design_sha256"] = {"CuNO": {"C": screen["design_sha256"]}}
         for row, reference in zip(pending, refs, strict=True):
             row["dft"] = reference
@@ -837,6 +868,23 @@ def test_skill_screen_page_through_stdio(tmp_path, monkeypatch):
         assert blocked["false_elimination_rate"] is None
         assert "zero_inclusion_probability" in blocked["limitations"]
         screen.pop("draw")
+        screen.pop("expected_design_sha256")
+        selected = {row["candidate_id"] for row in full["draw"]}
+        for row in screen["candidates"]:
+            stage = row["first_rejected_stage"]
+            row["sampled"] = row["kept"] or row["candidate_id"] in selected
+            row["inclusion_probability"] = 1 if row["kept"] else 2 / (500 if stage == "geometry" else 498)
+        recorded = run()["screens"][0]
+        assert recorded["sampling_evidence"] == "recorded_stratified_draw"
+        assert recorded["false_elimination_rate"] == pytest.approx(estimate["false_elimination_rate"])
+        screen["expected_design_sha256"] = recorded["design_sha256"]
+        withdrawn = next(row for row in screen["candidates"] if row["candidate_id"] in selected)
+        label = withdrawn["valid"]
+        withdrawn["valid"] = None
+        missing = run()["screens"][0]
+        assert missing["missing_planned_validation_count"] == 1 and missing["false_elimination_rate"] is None
+        withdrawn["valid"] = label
+        assert run()["screens"][0]["design_pinned"]
         screen.pop("expected_design_sha256")
         screen.pop("selection_stages")
         screen["sampling"] = "independent_bernoulli"
@@ -1287,6 +1335,17 @@ def test_endpoint_is_not_force_or_acceptance(call):
     assert review()["reason"] == "endpoint_partial_constraint_basis_mismatch"
     row.update(mask_basis="direct")
     assert review()["status"] == "geometry_only"
+
+
+def test_endpoint_translation_crossing_periodic_seam(call):
+    row = batch()["aligned_frames"][0]
+    row.update(endpoint=True, stable_substrate=[0, 1])
+    row["ml"]["geometry"]["positions_angstrom"] = [[3.5, 0, 2], [1.49, 0, 0], [-0.49, 0, 2]]
+    output = call(dict(result_rows=[], aligned_frames=[row]))["aligned"]["frames"][0]
+    assert output["status"] == "endpoint_only"
+    assert output["substrate_translation_angstrom"] == pytest.approx([1.5, 0, 0])
+    assert output["stable_substrate_rmsd_angstrom"] == pytest.approx(0.01)
+    assert output["max_distance_angstrom"] == pytest.approx(0.01)
 
 
 def test_partial_references_and_missing_arm(call):

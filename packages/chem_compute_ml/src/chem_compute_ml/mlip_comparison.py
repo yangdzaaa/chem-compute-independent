@@ -629,10 +629,11 @@ def _agreement(rows, arguments):
     std = f.std(axis=0, ddof=1)
     data.update(
         force_comparison="raw",
-        force_std_eV_A=std.tolist(),
         max_force_std_eV_A=float(np.linalg.norm(std, axis=1).max()),
         std_definition="sample standard deviation by component; max over atom vector norms",
     )
+    if not arguments.get("_omit_atom_force_spread"):
+        data["force_std_eV_A"] = std.tolist()
     # Individual directions can agree while cancellation reverses the net force.
     surface = [r.get("adsorption") or {} for r in rows]
     normals = [s.get("normal") for s in surface]
@@ -729,6 +730,8 @@ def _agreement(rows, arguments):
 
 def joint_score_agreement(models: list[JsonDict], arguments: JsonDict) -> JsonDict:
     """Compare only identical ordered geometries, preserving independent weight identities."""
+    if arguments.get("compact"):
+        arguments = dict(arguments, _omit_atom_force_spread=True)
     scores = [model for model in models if model["status"] == "ok"]
     ids = list(dict.fromkeys(r["candidate_id"] for m in scores for r in m["records"]))
     report: JsonDict = {
@@ -834,9 +837,6 @@ def joint_score_agreement(models: list[JsonDict], arguments: JsonDict) -> JsonDi
     }
     if "height_scan" in arguments or any("height_scan" in m for m in scores):
         report["scan_review"] = _scan_review(models, conflicting_geometries)
-    if arguments.get("compact"):
-        for item in report["physical_agreement"]:
-            item.pop("force_std_eV_A", None)
     return report
 
 

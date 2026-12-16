@@ -72,10 +72,21 @@ def compare_frame(row):
     delta = _array(mg["positions_angstrom"], (n, 3))[order] - _array(
         dg["positions_angstrom"], (n, 3)
     )
+    endpoint_alignment = {}
     if row.get("endpoint"):
         stable = _indices(row["stable_substrate"], n)
-        shifts = find_mic(delta[stable], cell, pbc)[0]
-        delta -= shifts.mean(axis=0)
+        shifts = delta[stable]
+        anchor = find_mic(shifts[0], cell, pbc)[0]
+        # Unwrap shifts relative to one stable atom before averaging across the periodic seam.
+        centered = find_mic(shifts - shifts[0], cell, pbc)[0]
+        translation = anchor + centered.mean(axis=0)
+        delta -= translation
+        endpoint_alignment = dict(
+            substrate_translation_angstrom=translation.tolist(),
+            stable_substrate_rmsd_angstrom=float(np.sqrt(np.mean(np.sum(
+                (centered - centered.mean(axis=0)) ** 2, axis=1
+            )))),
+        )
     dist = find_mic(delta, cell, pbc)[1]
     groups = {"all": np.arange(n)}
     for key, ids in row.get("groups", {}).items():
@@ -88,6 +99,7 @@ def compare_frame(row):
         "max_distance_angstrom": float(dist.max()),
     }
     if row.get("endpoint"):
+        result.update(endpoint_alignment)
         ml_mask = _array(ml["active_mask"], (n, 3))[order]
         ref_mask = _array(dft["active_mask"], (n, 3))
         if not np.isin(ref_mask, [0, 1]).all() or not np.array_equal(ml_mask, ref_mask):
@@ -426,6 +438,10 @@ def screening(data):
     strata = defaultdict(list)
     stages = data.get("selection_stages")
     independent_draw = data.get("sampling") == "independent_bernoulli"
+    recorded_srs = (
+        data.get("sampling") == "stratified_srswor" and "draw" not in data
+        and any("sampled" in row for row in rows)
+    )
     if independent_draw and "draw" in data:
         raise ValueError("independent_bernoulli_requires_recorded_inclusions")
     if stages is not None and (
@@ -449,18 +465,26 @@ def screening(data):
         if stages is not None and (stage is not None if r["kept"] else stage not in stages):
             raise ValueError("invalid_first_rejected_stage")
         probability = r.get("inclusion_probability")
-        if independent_draw and (probability is None or type(r.get("sampled")) is not bool):
-            raise ValueError("independent_bernoulli_requires_probability_and_sampled")
+        if (independent_draw or recorded_srs) and (probability is None or type(r.get("sampled")) is not bool):
+            raise ValueError(
+                "independent_bernoulli_requires_probability_and_sampled"
+                if independent_draw else "recorded_stratified_draw_requires_probability_and_sampled"
+            )
         if probability is not None:
             if type(probability) not in (int, float) or not isfinite(probability) or not 0 <= probability <= 1:
                 raise ValueError("invalid_screening_probability")
             if probability == 0:
                 zero_probability.append(r["candidate_id"])
-            if independent_draw and (
+            if (independent_draw or recorded_srs) and (
                 (probability == 0 and r["sampled"]) or (probability == 1 and not r["sampled"])
             ):
                 raise ValueError("impossible_sampling_outcome")
         strata[(r["kept"], r.get("stratum"), stage if stages is not None else None)].append(r)
+    if recorded_srs:
+        for group in strata.values():
+            probability = sum(r["sampled"] for r in group) / len(group)
+            if any(abs(r["inclusion_probability"] - probability) > 1e-10 for r in group):
+                raise ValueError("recorded_stratified_probability_mismatch")
     valid = [r for r in rows if r.get("valid") is True]
     design = {
         k: data.get(k)
@@ -492,7 +516,7 @@ def screening(data):
             row["first_rejected_stage"] = stage_by_id[row["candidate_id"]]
     if duplicates:
         design["duplicates"] = duplicates
-    if independent_draw:
+    if independent_draw or recorded_srs:
         inclusion = {r["candidate_id"]: (r["inclusion_probability"], r["sampled"]) for r in rows}
         for row in design["pool"]:
             row["inclusion_probability"], row["sampled"] = inclusion[row["candidate_id"]]
@@ -524,6 +548,8 @@ def screening(data):
             if complete
             else "replayed_seeded_draw"
             if "draw" in data
+            else "recorded_stratified_draw"
+            if recorded_srs
             else "declared_inclusion_probabilities"
             if data.get("sampling") == "stratified_srswor"
             else "recorded_independent_bernoulli_draw"
@@ -675,10 +701,18 @@ def screening(data):
     elif not complete and independent_draw:
         _bernoulli_estimate(result, strata)
     elif not complete and data.get("sampling") == "stratified_srswor":
+        if recorded_srs:
+            missing = sorted(r["candidate_id"] for r in rows
+                             if r["sampled"] and type(r.get("valid")) is not bool)
+            result["missing_planned_validation_ids"] = missing
+            if missing:
+                result["limitations"].append("missing_planned_validation")
+                return _screen_view(result, page)
         totals = []
         result["strata"] = []
         for (kept, stratum, stage), group in strata.items():
-            sample = [r for r in group if type(r.get("valid")) is bool]
+            sample = [r for r in group if type(r.get("valid")) is bool
+                      and (not recorded_srs or r["sampled"])]
             n, N = len(sample), len(group)
             if n == 0 or (
                 n < N

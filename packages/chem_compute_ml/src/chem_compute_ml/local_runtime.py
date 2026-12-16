@@ -9,8 +9,10 @@ import math
 import os
 import subprocess
 import tempfile
+from contextlib import nullcontext
 from functools import lru_cache
 from pathlib import Path
+from threading import Lock
 from typing import Any, cast
 
 from chem_compute_core.local_process import local_science_environment, run_local_process
@@ -133,6 +135,11 @@ def local_score_many(arguments: dict[str, Any]) -> dict[str, Any]:
         return {"status": "blocked", "blockers": [issue]}
     preview = arguments.get("dry_run", True)
     budget = arguments.get("max_new_frames_total")
+    workers = arguments.get("model_workers", 1)
+    if type(workers) is not int or not 1 <= workers <= 2:
+        return {"status": "blocked", "blockers": ["invalid_local_model_workers"]}
+    if workers > 1 and (budget is not None or type(arguments.get("threads")) is not int):
+        return {"status": "blocked", "blockers": ["parallel_models_require_threads_and_no_total_frame_budget"]}
     if budget is not None and (
         type(budget) is not int or not 0 <= budget <= 128 * len(refs)
         or not arguments.get("checkpoint")
@@ -161,37 +168,47 @@ def local_score_many(arguments: dict[str, Any]) -> dict[str, Any]:
             "top_k",
             "tie_tolerance_ev",
             "result_view",
+            "model_workers",
         }
     }
     # Stage one read of the input window for the whole exact-weight panel.
-    source_snapshot = {}
-    models = []
-    remaining = budget
-    charged_frames = 0
-    for index, ref in enumerate(refs):
+    source_snapshot = {"lock": Lock()}
+
+    def score(ref, allowance=None):
         request = {**options, "weight_ref": ref, "_source_snapshot": source_snapshot}
         if pins:
             request["expected_weight_sha256"] = pins[ref]
-        allowance = None
-        if remaining is not None:
-            weights_remaining = len(refs) - index
-            allowance = min(
-                per_model_limit,
-                (remaining + weights_remaining - 1) // weights_remaining,
-            )
+        if allowance is not None:
             request["max_new_frames"] = allowance
         try:
             item = local_inference(request)
         except Exception as exc:
             # Preserve prior scores if a model-specific adapter fails outside normal worker errors.
             item = {"status": "failed", "failure_class": type(exc).__name__, "blockers": [str(exc)]}
-        if allowance is not None:
-            # An interrupted worker may have consumed its whole allowance.
-            count = item.get("new_frames", 0 if item["status"] == "preview" else allowance)
-            charged_frames += count
-            remaining -= count
-            item = dict(item, frame_allowance=allowance, budget_charged_frames=count)
-        models.append({**item, "weight_ref": ref})
+        return {**item, "weight_ref": ref}
+
+    remaining = budget
+    charged_frames = 0
+    if workers > 1 and not preview:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            models = list(executor.map(score, refs))
+    else:
+        models = []
+        for index, ref in enumerate(refs):
+            allowance = None
+            if remaining is not None:
+                weights_remaining = len(refs) - index
+                allowance = min(per_model_limit, (remaining + weights_remaining - 1) // weights_remaining)
+            item = score(ref, allowance)
+            if allowance is not None:
+                # An interrupted worker may have consumed its whole allowance.
+                count = item.get("new_frames", 0 if item["status"] == "preview" else allowance)
+                charged_frames += count
+                remaining -= count
+                item.update(frame_allowance=allowance, budget_charged_frames=count)
+            models.append(item)
     agreement = joint_score_agreement(models, arguments)
     if arguments.get("compact"):
         for model in models:
@@ -244,6 +261,7 @@ def local_score_many(arguments: dict[str, Any]) -> dict[str, Any]:
         "output_hash_basis": "sha256 of ordered JSON pairs [weight_ref, worker_stdout_sha256]",
         "files_written": any(m.get("files_written") for m in models),
         "models": models,
+        "model_workers": workers if started else 0,
         "failed_weight_refs": failures,
         "pending_weight_refs": pending,
         "agreement": agreement,
@@ -335,6 +353,27 @@ def _source_stat(path):
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
+def _source_window(source, index, arguments, snapshot):
+    with snapshot["lock"] if snapshot is not None else nullcontext():
+        stat = _source_stat(source)
+        if snapshot is not None and "frames" in snapshot:
+            if snapshot["stat"] != stat:
+                raise ValueError("local_inference_inputs_changed")
+            return snapshot["sha256"], [frame.copy() for frame in snapshot["frames"]]
+        with source.open("rb") as stream:
+            sha = hashlib.file_digest(stream, "sha256").hexdigest()
+        if arguments.get("expected_input_sha256", sha) != sha:
+            raise ValueError("local_structure_fingerprint_mismatch")
+        frames = _read_frames(source, index, sha)
+        if _source_stat(source) != stat:
+            raise ValueError("local_inference_inputs_changed")
+        if not isinstance(frames, list):
+            frames = [frames]
+        if snapshot is not None and 1 <= len(frames) <= 128:
+            snapshot.update(sha256=sha, stat=stat, frames=[frame.copy() for frame in frames])
+        return sha, frames
+
+
 def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any]:
     import numpy as np
     from ase.constraints import FixAtoms, FixScaled
@@ -364,24 +403,7 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
             raise ValueError("invalid_local_score_frame_range")
         frame_index = slice(frame_offset, frame_offset + count)
     snapshot = arguments.get("_source_snapshot")
-    source_stat = _source_stat(source)
-    if snapshot and "frames" in snapshot:
-        if snapshot["stat"] != source_stat:
-            raise ValueError("local_inference_inputs_changed")
-        source_hash = snapshot["sha256"]
-        frames = [frame.copy() for frame in snapshot["frames"]]
-    else:
-        with source.open("rb") as stream:
-            source_hash = hashlib.file_digest(stream, "sha256").hexdigest()
-        if arguments.get("expected_input_sha256", source_hash) != source_hash:
-            raise ValueError("local_structure_fingerprint_mismatch")
-        frames = _read_frames(source, frame_index, source_hash)
-        if _source_stat(source) != source_stat:
-            raise ValueError("local_inference_inputs_changed")
-        if not isinstance(frames, list):
-            frames = [frames]
-        if snapshot is not None and 1 <= len(frames) <= 128:
-            snapshot.update(sha256=source_hash, stat=source_stat, frames=[frame.copy() for frame in frames])
+    source_hash, frames = _source_window(source, frame_index, arguments, snapshot)
     policy = arguments.get("adsorption")
     scan = arguments.get("height_scan")
     limit = arguments.get("max_new_frames")
@@ -441,9 +463,10 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
         if snapshot is None:
             catalog = read_catalog()
         else:
-            if "catalog" not in snapshot:
-                snapshot["catalog"] = read_catalog()
-            catalog = snapshot["catalog"]
+            with snapshot["lock"]:
+                if "catalog" not in snapshot:
+                    snapshot["catalog"] = read_catalog()
+                catalog = snapshot["catalog"]
     else:
         catalog = None
     recipe = select_local_model(arguments, symbols=symbols, pbc=pbc, catalog=catalog)
@@ -548,11 +571,12 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
     if frame_range is not None:
         result["frame_range"] = {"offset": frame_offset, "count": len(frames)}
     if scan and scan.get("surface_steps"):
-        from chem_compute_ml.adsorption import groups
+        from chem_compute_ml.adsorption import groups, unwrap
 
         ids, _, _, normal = groups(frames[0], policy)
         payload["rigid"] = dict(
-            indices=ids, normal=normal.tolist(), masses=frames[0].get_masses()[ids].tolist()
+            indices=ids, normal=normal.tolist(), masses=scan_origin.get_masses()[ids].tolist(),
+            image_shifts=(scan_origin.positions[ids] - unwrap(scan_origin, ids)).tolist(),
         )
     if arguments.get("checkpoint"):
         key = hashlib.sha256(
@@ -724,6 +748,7 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
                 changes={c for event in health["events"] for c in event["changes"]}
                 health["review"]=dict(
                     action="retain_changed_endpoint_separately" if not health["retain_original_label"]
+                    else "retain_for_contact_review" if not health["contact_history_complete"]
                     else "retain_initial_and_migrated_sites" if changes.intersection({"site_migration","anchor_switch","contact_loss_check_desorption"})
                     else "retain_pending_independent_dft",
                     changes=sorted(changes),
@@ -901,6 +926,7 @@ def _adsorption_summary(row):
                     "endpoint_contact_state",
                     "endpoint_graph_matches_initial",
                     "endpoint_has_more_fragments",
+                    "contact_history_complete",
                     "site_migration_A",
                     "orientation_change_deg",
                     "substrate_rmsd_A",
