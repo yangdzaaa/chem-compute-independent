@@ -663,7 +663,9 @@ For known tools on multiple servers, request their complete schemas in one disco
 - When you lack a retained schema, omit its version to fetch the whole row. Use the discovery `next_call` to find a missing tool or server. Use `refresh=true` to rebuild the selected definitions and return them in full. Server-side `schema_cache_hits` counts cached definitions and says nothing about the client's retained rows or authorization to execute.
 - In the next session, send the revised `selections` and the versions of the rows you retained. `invalidated_tools` identifies changed definitions and names unavailable in the inspected servers. Replace changed definitions with the returned rows, discard unavailable ones, and use `position` to restore the requested order. A missing requested name returns `unknown_tool`. Inspect `missing_tools` for corrections and use `next_call` to recover the remaining selection or open a suggested exact schema. Keep `index`, `summary`, `input` and `full` versions distinct.
 
-Use `search_servers`, `stage` or `query` to narrow a catalog search before opening complete schemas. `limit` bounds each page. Continue with `next_call`, which pins the ordered catalog selection. If that selection changes, use the returned restart call. On a paged request with `known_tool_versions`, the reuse positions are relative to that page. If a grouped exact request returns `correction_call`, it can retrieve the proposed definitions together. Check the canonical names and routes before invocation.
+Use `search_servers`, `stage` or `query` to narrow a catalog search before opening complete schemas. `limit` bounds each page. Continue with `next_call`, which pins the ordered catalog selection and carries held versions for the remaining matches. Apply any invalidations as you read each page. If the selection changes, use the returned restart call and add the versions you still hold for the new selection. Reuse positions are relative to the current page. If a grouped exact request returns `correction_call`, it can retrieve the proposed definitions together. Check the canonical names and routes before invocation.
+
+In an `analyze` search, `md` resolves to `md-analysis`. Use the canonical server and tool from the returned row when requesting exact schemas and running the operation.
 
 ```json mcp=chem_compute_list_tools case=paged-capability-search
 {
@@ -674,7 +676,7 @@ Use `search_servers`, `stage` or `query` to narrow a catalog search before openi
 }
 ```
 
-Use the following exact selection with clients that read `structuredContent`. It retains the full input definitions and returns a short status in the text block. Text-only clients use the default `text_mode="full"`. Use `detail="contract"` for complete input and output definitions with annotations. Use `detail="full"` for examples, extracted defaults and aliases as well. A `partial` result identifies a catalog that could not be loaded under `unavailable_servers`. Keep successful entries and retry missing catalogs using `retry_call` for paged searches or `next_call` for exact selections. Catalog visibility is separate from execution authorization.
+Use the following exact selection with clients that read `structuredContent`. It retains the full input definitions and returns a short status in the text block. Text-only clients use the default `text_mode="full"`. Use `detail="contract"` for complete input and output definitions with annotations. Use `detail="full"` for examples, extracted defaults and aliases as well. A `partial` result identifies a catalog that could not be loaded under `unavailable_servers`. Keep successful entries and retain held versions for unavailable domains. Retry those domains using `retry_call` for paged searches or `next_call` for exact selections. Catalog visibility is separate from execution authorization.
 
 ```json mcp=chem_compute_list_tools case=structured-schema-reuse
 {
@@ -683,6 +685,27 @@ Use the following exact selection with clients that read `structuredContent`. It
     "vasp": ["vasp_kpoints_plan"]
   },
   "detail": "input",
+  "text_mode": "summary"
+}
+```
+
+For an eligible local read, `chem_compute_call_tool` also accepts `text_mode="summary"` when the client reads `structuredContent`. Successful reads retain their units, diagnostics and provenance in the structured result. A mixed batch also includes full failed rows under `unsuccessful_items` in the text summary. Other calls retain full text. For a local batch, use `result_versions=true` on the first call. On a later call pass `known_result_versions` for batch IDs whose complete `result` bodies you still hold. Each item follows the current validation and execution path. A matching item has `result_reused=true` and a null `result`; combine its retained body with the current item metadata. Omit the held versions to recover bodies you no longer have.
+
+On a client deadline, send MCP `notifications/cancelled` for the outstanding local read if the client supports it. An already running synchronous read may finish its cleanup. Retry the affected read through the same tool after reconnecting. Cluster jobs have their own cancellation workflow and are outside this local batch path.
+
+For VASP live parsing, run calls with `persistent_cursor=true` individually. Set `persistent_cursor=false` for a batch of in-memory observations. The same source and parser checks apply.
+
+```json mcp=vasp_kpoints_plan case=versioned-local-read-batch
+{
+  "server": "vasp",
+  "tool": "vasp_kpoints_plan",
+  "arguments": {"strategy": "gamma"},
+  "batch": [
+    {"id": "small", "arguments": {"mesh": [2, 2, 1]}},
+    {"id": "large", "arguments": {"mesh": [4, 4, 1]}}
+  ],
+  "max_workers": 2,
+  "result_versions": true,
   "text_mode": "summary"
 }
 ```

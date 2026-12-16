@@ -1,6 +1,7 @@
 """MCP result envelopes and compact receipt serialization."""
 from __future__ import annotations
 
+import hashlib
 import json
 import uuid
 
@@ -293,6 +294,7 @@ def mcp_success_call_result(
     *,
     full_receipt: bool = False,
     summarize_discovery_text: bool = False,
+    summarize_local_read_text: bool = False,
 ) -> mcp_types.CallToolResult:
     project_receipt = _full_project_receipt if full_receipt else _compact_project_receipt
     structured_content = project_receipt(payload)
@@ -370,14 +372,41 @@ def mcp_success_call_result(
     text_payload = structured_content
     if (summarize_discovery_text
             and structured_content.get("contract_version") == "chem.mcp.discovery.v1"):
-        text_fields = ("contract_version", "status", "tool_count", "schema_version",
-                       "not_modified", "empty_reason", "error")
+        text_fields = (
+            "contract_version", "status", "tool_count", "schema_version", "not_modified",
+            "empty_reason", "error", "unavailable_servers",
+        )
         text_payload = {
             key: structured_content[key] for key in text_fields
             if structured_content.get(key) is not None
         }
         text_payload["full_result"] = "structuredContent"
         text_payload["full_text"] = 'Repeat with text_mode="full" and omit conditional versions to fetch all selected rows.'
+        if text_payload.get("empty_reason") or text_payload.get("status") != "ok":
+            for key in ("correction_call", "retry_call", "next_call"):
+                if key in structured_content:
+                    text_payload[key] = structured_content[key]
+    elif (summarize_local_read_text and structured_content.get("contract_version") == "chem.mcp.invocation.v1"
+          and structured_content.get("result_status") in {"ok", "partial"}):
+        text_payload = {
+            key: structured_content[key] for key in (
+                "contract_version", "status", "server", "canonical_tool", "run_id", "result_status",
+                "stage_response", "selection", "can_promote_to_success",
+            ) if key in structured_content
+        }
+        result = structured_content.get("result") or {}
+        if isinstance(result.get("items"), list):
+            items = result["items"]
+            text_payload["item_count"] = len(items)
+            text_payload["reused_count"] = sum(row.get("result_reused", False) for row in items)
+            if failed_ids := set(result.get("unsuccessful_ids", ())):
+                text_payload["unsuccessful_items"] = [row for row in items if row["id"] in failed_ids]
+        # A non-batch partial response keeps its original diagnostic shape.
+        if structured_content["result_status"] == "ok" or "unsuccessful_items" in text_payload:
+            text_payload["full_result"] = "structuredContent"
+            text_payload["full_text"] = 'Repeat the read with text_mode="full" and omit known_result_versions for complete text.'
+        else:
+            text_payload = structured_content
     content: list[mcp_types.TextContent | mcp_types.ImageContent] = [
         mcp_types.TextContent(
             type="text",
@@ -399,6 +428,36 @@ def mcp_success_call_result(
         structuredContent=structured_content,
         isError=False,
     )
+
+
+def project_local_batch_versions(
+    payload: JsonDict, *, known: dict[str, str], binding: str,
+    project_roots: dict[str, str | None],
+) -> JsonDict:
+    """Leave invocation metadata fresh and reference only verified, client-held bodies."""
+    result = payload.get("result")
+    if not isinstance(result, dict) or not isinstance(result.get("items"), list):
+        return payload
+    items = []
+    for item in result["items"]:
+        body = item.get("result")
+        if (item.get("status") == "ok" and item.get("result_status", "ok") == "ok"
+                and item.get("handler_executed") and isinstance(body, dict)):
+            try:
+                encoded = json.dumps(
+                    [binding, project_roots.get(item["id"]), item["id"], body],
+                    sort_keys=True, separators=(",", ":"),
+                    ensure_ascii=True, allow_nan=False,
+                ).encode()
+            except (TypeError, ValueError, RecursionError):
+                items.append(item)
+                continue
+            version = hashlib.sha256(encoded).hexdigest()
+            item = dict(item, result_version=version)
+            if known.get(item["id"]) == version:
+                item.update(result=None, result_reused=True)
+        items.append(item)
+    return dict(payload, result=dict(result, items=items))
 
 
 def _compact_vasp_status_receipt(details: JsonDict) -> JsonDict:

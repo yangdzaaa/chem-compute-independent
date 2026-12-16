@@ -74,6 +74,12 @@ def raw_compute_server_name(value: Any) -> str:
     return text.replace("_", "-")
 
 
+def _discovery_server_name(value: Any, stage: str | None) -> str:
+    if stage == "analyze" and raw_compute_server_name(value) == "md":
+        return "md-analysis"
+    return normalize_compute_server_name(value)
+
+
 def suggest_compute_server(server: str) -> str | None:
     if server in {"remote", "cluster", "slurm"}:
         return "remote-cluster"
@@ -343,6 +349,26 @@ class _NamedTool:
     from_disk: bool = False
 
 
+@dataclass(frozen=True)
+class _CatalogIndex:
+    descriptions: dict[str, str]
+    available: tuple[str, ...]
+    description_versions: dict[str, str]
+    from_disk: bool
+
+    @classmethod
+    def read(cls, descriptions: dict[str, str], *, from_disk: bool):
+        return cls(
+            descriptions,
+            tuple(descriptions),
+            {
+                name: hashlib.sha256(description.encode()).hexdigest()
+                for name, description in descriptions.items()
+            },
+            from_disk,
+        )
+
+
 @lru_cache(maxsize=64)
 def _catalog_index(
     server: str,
@@ -352,7 +378,7 @@ def _catalog_index(
     loader: Callable,
     directory: Path | None,
     refresh: bool,
-) -> tuple[dict[str, str], bool]:
+) -> _CatalogIndex:
     # This record holds descriptions for keyword search. Handlers and schemas are loaded on demand.
     slot = _schema_slot(directory, server, "", mode, "catalog-index", scope) if directory else None
     saved = _read_schemas(*slot) if slot and not refresh else None
@@ -364,13 +390,30 @@ def _catalog_index(
                 and tuple(rows) == saved.available
                 and all(isinstance(description, str) for description in rows.values())
             ):
-                return rows, True
+                return _CatalogIndex.read(rows, from_disk=True)
     tools = _mcp_discovery_catalog(server, catalog, loader)
     rows = {name: tools[name].description for name in sorted(tools)}
     if slot:
         encoded = json.dumps(rows, ensure_ascii=False, separators=(",", ":"))
         _save_schemas(*slot, _NamedTool(server, tuple(rows), encoded, _digest(rows)))
-    return rows, False
+    return _CatalogIndex.read(rows, from_disk=False)
+
+
+def _index_tool(
+    server: str, name: str, mode: ExecutionMode, scope: str, index: _CatalogIndex
+) -> _NamedTool:
+    descriptions = index.descriptions
+    name = normalize_tool_call_name(server, name, descriptions)
+    if name not in descriptions:
+        return _NamedTool(name, index.available)
+    row = mcp_discovery_index_row(name, descriptions[name])
+    return _NamedTool(
+        name,
+        index.available,
+        json.dumps(row, ensure_ascii=False),
+        _digest([scope, server, mode.value, "index", row]),
+        index.from_disk,
+    )
 
 
 @lru_cache(maxsize=160)
@@ -385,6 +428,9 @@ def _named_tool(
     directory: Path | None,
     refresh: bool,
 ) -> _NamedTool:
+    if detail == "index":
+        index = _catalog_index(server, mode, scope, catalog, loader, directory, refresh)
+        return _index_tool(server, name, mode, scope, index)
     slot = _schema_slot(directory, server, name, mode, detail, scope) if directory else None
     saved = _read_schemas(*slot) if slot and not refresh else None
     if saved is not None and saved.name == name and _schema_row_matches(saved, detail):
@@ -452,7 +498,7 @@ def _schema_row_matches(item: _NamedTool, detail: str) -> bool:
     return False
 
 
-def _client_tool_versions(arguments: JsonDict) -> dict[tuple[str, str], str]:
+def _client_tool_versions(arguments: JsonDict, stage: str | None) -> dict[tuple[str, str], str]:
     if "known_tool_versions" not in arguments:
         return {}
     groups = arguments["known_tool_versions"]
@@ -467,7 +513,7 @@ def _client_tool_versions(arguments: JsonDict) -> dict[tuple[str, str], str]:
     result: dict[tuple[str, str], str] = {}
     servers = set()
     for raw_server, tools in groups.items():
-        server = normalize_compute_server_name(raw_server)
+        server = _discovery_server_name(raw_server, stage)
         if (
             server not in SERVER_CHOICES
             or server in servers
@@ -489,6 +535,17 @@ def _client_tool_versions(arguments: JsonDict) -> dict[tuple[str, str], str]:
                 )
             result[server, name] = version
     return result
+
+
+def _retry_versions(
+    known: dict[tuple[str, str], str], arguments: JsonDict, servers: set[str]
+) -> None:
+    retry = defaultdict(dict)
+    for (server, name), version in known.items():
+        if server in servers:
+            retry[server][name] = version
+    if retry:
+        arguments["known_tool_versions"] = dict(retry)
 
 
 def _discovery_call(server: str, **arguments: Any) -> JsonDict:
@@ -548,7 +605,7 @@ def _named_selection(
     stage: str | None = None,
 ) -> JsonDict:
     try:
-        known = _client_tool_versions(arguments)
+        known = _client_tool_versions(arguments, stage)
     except ValueError as exc:
         return dict(
             result, error=canonical_mcp_error(code="invalid_tool_versions", message=str(exc))
@@ -650,6 +707,8 @@ def _named_selection(
             )
             if known:
                 follow_up["arguments"]["known_tool_versions"] = arguments["known_tool_versions"]
+        if "text_mode" in arguments:
+            follow_up["arguments"]["text_mode"] = arguments["text_mode"]
         correction_call = {}
         if unique_repairs and not unavailable and sum(map(len, proposed.values())) > 1:
             corrected = {route: list(dict.fromkeys(names)) for route, names in proposed.items()}
@@ -721,19 +780,19 @@ def _named_selection(
         server = result["server"]
         output.update(stage=stage, call_with=_call_with(server))
     if unavailable:
+        retry_servers = [entry["server"] for entry in unavailable]
+        retry = dict(
+            selections={server: requests[server] for server in retry_servers},
+            detail=detail,
+            execution_mode=mode.value,
+        )
+        _retry_versions(known, retry, set(retry_servers))
+        if "text_mode" in arguments:
+            retry["text_mode"] = arguments["text_mode"]
         output.update(
             status="partial",
             unavailable_servers=unavailable,
-            next_call=dict(
-                tool="chem_compute_list_tools",
-                arguments=dict(
-                    selections={
-                        entry["server"]: requests[entry["server"]] for entry in unavailable
-                    },
-                    detail=detail,
-                    execution_mode=mode.value,
-                ),
-            ),
+            next_call=dict(tool="chem_compute_list_tools", arguments=retry),
         )
     if stage is not None and not selected:
         output.update(
@@ -768,11 +827,10 @@ def _mcp_discovery_view(
 ) -> _MCPDiscoveryView:
     index_from_disk = False
     if detail == "index":
-        descriptions, index_from_disk = _catalog_index(
-            server, mode, scope, catalog, loader, directory, refresh
-        )
+        index = _catalog_index(server, mode, scope, catalog, loader, directory, refresh)
+        descriptions, index_from_disk = index.descriptions, index.from_disk
         selected_names = _matching_descriptions(descriptions, query, stage_tools)
-        available_names = tuple(descriptions)
+        available_names = index.available
         rows = [mcp_discovery_index_row(name, descriptions[name]) for name in selected_names]
     else:
         available_tools = _mcp_discovery_catalog(server, catalog, loader)
@@ -850,7 +908,7 @@ def _catalog_search(
             ),
         )
     servers = (
-        [normalize_compute_server_name(server) for server in requested] if multi else requested
+        [_discovery_server_name(server, stage) for server in requested] if multi else requested
     )
     if len(set(servers)) != len(servers) or any(server not in SERVER_CHOICES for server in servers):
         return dict(
@@ -862,7 +920,7 @@ def _catalog_search(
             next_call=dict(tool="chem_compute_list_servers", arguments={"compact": True}),
         )
     try:
-        known = _client_tool_versions(arguments)
+        known = _client_tool_versions(arguments, stage)
     except ValueError as exc:
         return dict(
             result, error=canonical_mcp_error(code="invalid_tool_versions", message=str(exc))
@@ -881,17 +939,15 @@ def _catalog_search(
         loader = mcp_loader.load_server_module
         for server in servers:
             try:
-                descriptions, from_disk = _catalog_index(
-                    server, mode, scope, catalog, loader, directory, refresh
-                )
-                catalogs[server] = descriptions
-                index_hits += from_disk
+                index = _catalog_index(server, mode, scope, catalog, loader, directory, refresh)
+                catalogs[server] = index
+                index_hits += index.from_disk
             except (ImportError, FileNotFoundError) as exc:
                 unavailable.append(_unavailable_domain(server, exc))
         matches = [
             (server, name)
-            for server, descriptions in catalogs.items()
-            for name in _matching_descriptions(descriptions, query, stage_tools)
+            for server, index in catalogs.items()
+            for name in _matching_descriptions(index.descriptions, query, stage_tools)
         ]
         catalog_version = _digest(
             [
@@ -903,7 +959,10 @@ def _catalog_search(
                 query,
                 detail,
                 unavailable,
-                [[server, name, catalogs[server][name]] for server, name in matches],
+                [
+                    [server, name, catalogs[server].description_versions[name]]
+                    for server, name in matches
+                ],
             ]
         )
         if arguments.get("catalog_version", catalog_version) != catalog_version:
@@ -923,13 +982,7 @@ def _catalog_search(
         page = []
         for server, name in matches[offset : offset + limit]:
             if detail == "index":
-                row = mcp_discovery_index_row(name, catalogs[server][name])
-                item = _NamedTool(
-                    name,
-                    (),
-                    json.dumps(row, ensure_ascii=False),
-                    _digest([scope, server, mode.value, detail, row]),
-                )
+                item = _index_tool(server, name, mode, scope, catalogs[server])
             else:
                 try:
                     item = _named_tool(
@@ -948,10 +1001,13 @@ def _catalog_search(
     unchanged = (
         not refresh and not unavailable and arguments.get("if_schema_version") == schema_version
     )
+    unavailable_set = {entry["server"] for entry in unavailable}
     invalidated = [
         dict(server=server, name=name, reason="unavailable")
         for server, name in known
-        if server in catalogs and name not in catalogs[server]
+        if server in catalogs
+        and server not in unavailable_set
+        and name not in catalogs[server].descriptions
     ]
     output = dict(
         result,
@@ -959,7 +1015,7 @@ def _catalog_search(
         server="multiple" if multi else servers[0],
         requested_server=None if multi else result["requested_server"],
         stage=stage,
-        available_tool_count=sum(map(len, catalogs.values())),
+        available_tool_count=sum(len(index.descriptions) for index in catalogs.values()),
         **_project_tools(
             page, known, invalidated, include_route=True, unchanged=unchanged, refresh=refresh
         ),
@@ -976,7 +1032,14 @@ def _catalog_search(
             key: value
             for key, value in arguments.items()
             if key
-            not in {"server", "search_servers", "offset", "catalog_version", "if_schema_version"}
+            not in {
+                "server",
+                "search_servers",
+                "offset",
+                "catalog_version",
+                "if_schema_version",
+                "known_tool_versions",
+            }
         }
         retry.update(
             search_servers=[entry["server"] for entry in unavailable],
@@ -984,14 +1047,23 @@ def _catalog_search(
             execution_mode=mode.value,
             detail=detail,
         )
+        _retry_versions(known, retry, unavailable_set)
         output["retry_call"] = dict(tool="chem_compute_list_tools", arguments=retry)
     if offset + limit < len(matches):
+        next_offset = offset + limit
         follow_up = {
             key: value
             for key, value in arguments.items()
-            if key not in {"refresh", "if_schema_version"}
+            if key not in {"refresh", "if_schema_version", "known_tool_versions"}
         }
-        follow_up.update(offset=offset + limit, catalog_version=catalog_version)
+        if known:
+            remaining_versions = defaultdict(dict)
+            for server, name in matches[next_offset:]:
+                if (server, name) in known:
+                    remaining_versions[server][name] = known[server, name]
+            if remaining_versions:
+                follow_up["known_tool_versions"] = dict(remaining_versions)
+        follow_up.update(offset=next_offset, catalog_version=catalog_version)
         output["next_call"] = dict(tool="chem_compute_list_tools", arguments=follow_up)
     elif offset >= len(matches) and offset:
         output.update(
@@ -1014,8 +1086,8 @@ def _catalog_search(
         if query:
             needle = "_".join(query.casefold().split())
             routes = defaultdict(list)
-            for server, tools in catalogs.items():
-                for name in tools:
+            for server, index in catalogs.items():
+                for name in index.descriptions:
                     routes[name].append(server)
             nearest = get_close_matches(needle, routes, n=1)
             if nearest:
@@ -1103,11 +1175,9 @@ def _selected_tools(
 
 def chem_compute_list_tools(arguments: JsonDict, *, catalog: Callable) -> JsonDict:
     raw_server = raw_compute_server_name(arguments.get("server"))
-    server = normalize_compute_server_name(arguments.get("server"))
     requested_tool = str(arguments.get("tool") or "").strip() or None
     stage = str(arguments.get("stage") or "").strip().lower() or None
-    if raw_server == "md" and stage == "analyze":
-        server = "md-analysis"
+    server = _discovery_server_name(arguments.get("server"), stage)
     result: JsonDict = {
         "contract_version": "chem.mcp.discovery.v1",
         "status": "error",
