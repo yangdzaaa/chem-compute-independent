@@ -399,6 +399,47 @@ def test_router(tmp_path):
             )
             assert "3D cubic bulk" in await fit_size(fit_example | dict(dimensions=2), "error")
             assert (await fit_size(fit_example))["finite_size_sensitivity"] == diagnostic
+            dwell_paths = []
+            for i, times in enumerate(([0, 1, 2, 3, 4, 7.5], [0, 0.5, 1.5, 2, 5, 8])):
+                path = str(tmp_path / f"dwell-{i}.trr")
+                coordinates = np.zeros((6, 3, 3))
+                coordinates[:, 1, 2] = 0.1
+                coordinates[:, 2, 2] = [0.8, 0.2, 0.2, 0.8, 0.2, 0.2]
+                with md.open(path, "w") as sink:
+                    sink.write(
+                        coordinates,
+                        time=np.array(times),
+                        step=(np.array(times) * 4).astype(np.int32),
+                        box=np.tile(np.eye(3) * 2, (6, 1, 1)),
+                    )
+                dwell_paths.append(path)
+            dwell = motion_args | dict(
+                paths=dwell_paths[:1],
+                seed=16,
+                replicas=[dict(paths=dwell_paths[1:], seed=21)],
+                detail="density",
+                surface_motion=False,
+                stream_joint_residence=True,
+                joint_blocks=True,
+                sampling_tick_ps=0.25,
+                max_interval_ps=3.5,
+            )
+            receipt = (await stream(dwell))["resume_state"]
+            cached = dwell | dict(resume_state=receipt)
+            shared = await stream(cached | dict(residence_horizon_ps=2.5))
+            summary = shared["residence_at_horizon"]["joint"][0]
+            assert [r["recovery"]["decoded_frames"] for r in shared["replicas"]] == [0, 0]
+            assert summary["mean_ps"] == 2.125 and summary["survival_mean"] == 0.5
+            assert summary["ci95_ps"] == pytest.approx([0.536724407946, 2.5])
+            early = (await stream(cached | dict(residence_horizon_ps=1)))["residence_at_horizon"][
+                "joint"
+            ][0]
+            assert early["mean_ps"] == 1 and early["ci95_ps"] is None
+            unsupported = (await stream(cached | dict(residence_horizon_ps=3.25)))[
+                "residence_at_horizon"
+            ]["joint"][0]
+            assert unsupported["insufficient_follow_up_seeds"] == [21]
+            assert unsupported["ci95_ps"] is None and unsupported["mean_ps"] is None
             sparse_path = str(tmp_path / "sparse-transport.trr")
             sparse_time = np.array([0, 2, 4, 7, 8, 9, 11, 12], dtype=np.float32)
             sparse_xyz = np.zeros((len(sparse_time), 3, 3), np.float32)

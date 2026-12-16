@@ -290,7 +290,7 @@ LAMMPS 轨迹含 type 列时，查 `lammps_type_evidence` 的检查帧数和 ID�
 }
 ```
 
-密度模式可在保留状态后追加 `residence_horizon_ps=2.5` 查询共同随访期限。分别读取 `residence_at_horizon` 的 `restricted_mean_ps`、`administratively_censored` 和 `observed_follow_up_limit_ps`。超过某副本已观测进入事件的最长随访时，该副本返回 `insufficient_follow_up`。比较同一正期限且有支持的副本；重复查询不重新解码轨迹。
+密度模式可在保留状态后追加 `residence_horizon_ps=2.5` 查询共同随访期限。分别读取各副本 `residence_at_horizon` 的 `restricted_mean_ps`、`administratively_censored` 和 `observed_follow_up_limit_ps`。多副本顶层 `residence_at_horizon` 在共同随访可用时按种子等权汇总联合层、壳层、氢键及条件物种状态，区间以种子独立和各副本删失机制为前提。任一副本缺随访支持时保留该种子编号，合计均值和区间留空。共同期限内没有退出事件时仅报告均值及对应状态，区间留空。重复查询不重新解码轨迹。
 
 双界面按电极分别传 `surface`，保留两侧法向和分箱。NaCl 与 MgCl₂ 分区共用 Cl⁻ 时核对 `packing_regions`、拓扑电荷、约束和生产段步号。声明了时间格的氢键网络提供 `hydrogen_network.elapsed`，多副本按副本等权汇总。块误差以块独立为前提。
 

@@ -919,6 +919,10 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             from chem_compute_md.hbond_dynamics import combine
 
             extra["hydrogen_dynamics"] = combine(runs)
+        if "residence_horizon_ps" in options:
+            from chem_compute_md.stream_residence import summarize_replica_horizon
+
+            extra["residence_at_horizon"] = summarize_replica_horizon(runs, options["residence_horizon_ps"])
         verify_sources()
         return dict(
             **extra,
