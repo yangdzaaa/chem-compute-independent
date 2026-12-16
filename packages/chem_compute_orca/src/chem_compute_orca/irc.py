@@ -37,6 +37,7 @@ def endpoint_record(segment, role):
             raise ValueError(role + "_empty_cartesian_frame")
         frames.append((nums, xyz))
     record = {"frames": frames, "state": state}
+    route = " ".join(re.findall(r"(?m)^[ \t]*(?:\|\s*\d+>\s*)?!.*$", segment))
     if role == "single_point":
         if not frames or "THE OPTIMIZATION HAS CONVERGED" in segment:
             raise ValueError("independent_molecular_single_point_required")
@@ -50,6 +51,20 @@ def endpoint_record(segment, role):
             r"(?im)^[ *-]*IRC\s+(?:DIRECTION\s*[:=]?\s*)?(FORWARD|REVERSE|BACKWARD)\b", segment
         )
     }
+    if role in ("optimization", "frequency"):
+        if (
+            not frames
+            or directions
+            or re.search(r"RELAXED SURFACE SCAN|QM/?MM|COUNTERPOISE", segment, re.I)
+        ):
+            raise ValueError(role + "_molecular_geometry_unavailable")
+        opt = "THE OPTIMIZATION HAS CONVERGED" in segment
+        if role == "optimization":
+            if not opt:
+                raise ValueError("orca_optimized_reference_unavailable")
+            return {**record, "route": route}
+        if opt or not re.search(r"\b(?:freq|anfreq|numfreq)\b", route, re.I):
+            raise ValueError("independent_orca_frequency_required")
     if role in ("forward", "reverse"):
         steps = list(re.finditer(r"(?im)^[ *-]*IRC STEP\s+(\d+)", segment))
         points = [int(m[1]) for m in steps]
@@ -64,12 +79,12 @@ def endpoint_record(segment, role):
             raise ValueError(role + "_incomplete_or_mixed_path")
         record["points"] = points
     else:
-        opt = segment.rfind("THE OPTIMIZATION HAS CONVERGED")
+        opt = 0 if role == "frequency" else segment.rfind("THE OPTIMIZATION HAS CONVERGED")
         if opt < 0 or directions:
             raise ValueError(role + "_stationary_point_missing")
         record["frequencies_cm1"] = printed_vibrations(segment[opt:])["vibfreqs"]
-    record["route"] = " ".join(re.findall(r"(?m)^[ \t]*(?:\|\s*\d+>\s*)?!.*$", segment))
-    if role == "stationary":
+    record["route"] = route
+    if role in ("stationary", "frequency"):
 
         def one(pattern):
             matches = re.findall(pattern, segment, re.I)

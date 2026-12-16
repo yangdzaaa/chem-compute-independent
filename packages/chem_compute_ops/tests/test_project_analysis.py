@@ -167,3 +167,41 @@ def test_concurrent_binary_export_requires_identical_content(application, monkey
         with pytest.raises(ProjectFileError, match="file_revision_conflict"):
             service._binary("field.cube", b"same")
     assert (root / "field.cube").read_bytes() == other
+
+
+def test_native_crosscheck_snapshots_source_once_and_keeps_compact_identity(application, monkeypatch):
+    app, _, root, evidence = application
+    files = ProjectFileStore(root, evidence, durable_store=app.durable_store)
+    service = ProjectAnalysisService(files)
+    path = root / "test.fchk"
+    path.write_bytes(b"original wavefunction")
+    observed = []
+
+    def native(request, *, source_snapshot):
+        observed.append(source_snapshot)
+        path.write_bytes(b"replacement during batch")
+        if request["family"] != "wavefunction":
+            return {"status": "blocked", "blockers": ["unavailable in this fixture"]}
+        return {"status": "ok", "result": {
+            "analysis_id": "charges", "source_sha256": source_snapshot[1],
+            "result": {"unit": "e", "atoms": [{"sourceIndex": 1, "element": "H", "value": 0.0}]},
+        }}
+
+    monkeypatch.setattr(service, "_wavefunction", native)
+    request = {
+        "operation": "multiwfn", "family": "crosscheck", "resources": {},
+        "parameters": {"sources": [{
+            "path": path.name, "charge": 0, "charge_tolerance": 1e-5, "norm_tolerance": 0.1,
+            "charge_method": "mulliken", "orbital_ids": ["restricted:1"], "grid": {}, "quality": {},
+        }]},
+    }
+    full = service.execute(request)["result"]
+    assert len(observed) == 3
+    assert all(same is observed[0] for same in observed)
+    assert observed[0][0] == b"original wavefunction"
+    assert "atoms" in full["rows"][0]["checks"][0]
+    path.write_bytes(observed[0][0])
+    compact = service.execute({**request, "parameters": {**request["parameters"], "detail": "compact"}})["result"]
+    assert compact["analysis_id"] == full["analysis_id"]
+    assert "atoms" not in compact["rows"][0]["checks"][0]
+    assert len(observed) == 6

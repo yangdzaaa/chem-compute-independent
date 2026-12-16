@@ -94,7 +94,17 @@ def test_external_final_geometry_recovery_updates_xyz_and_preserves_input(monkey
         lambda path: {
             "source_unchanged": True,
             "cclib": {
-                "data": {"atomnos": [1, 1], "atomcoords": [[[0.0, 0.0, 0.0], [0.0, 0.0, 0.75]]]}
+                "status": "ok",
+                "metadata": {"keywords": ["HF", "STO-3G"]},
+                "data": {
+                    "atomnos": [1, 1],
+                    "atomcoords": [
+                        [[0.0, 0.0, 0.0], [0.0, 0.0, 0.8]],
+                        [[0.0, 0.0, 0.0], [0.0, 0.0, 0.75]],
+                    ],
+                    "charge": 0,
+                    "mult": 1,
+                },
             },
         },
     )
@@ -129,6 +139,26 @@ def test_restart_rejects_wrong_state_and_missing_or_empty_dependencies(monkeypat
     assert not engine.check({"h2.inp": b"! MOREAD\n" + INPUT}, {"resources": RESOURCES})[
         "can_submit"
     ]
+
+
+def test_geometry_recovery_requires_verified_initial_binding_and_complete_final_frame(
+    monkeypatch, tmp_path
+):
+    import chem_compute_orca.project_engine as module
+
+    data = {"charge": 0, "mult": 1, "atomnos": [1, 1], "atomcoords": [[[0, 0, 0], [0, 0, 0.8]]]}
+    reader = {"status": "ok", "data": data, "metadata": {}}
+    monkeypatch.setattr(
+        module, "parse_output", lambda path: {"source_unchanged": True, "cclib": reader}
+    )
+    engine = OrcaProjectEngine(None)
+    args = {"input_file": "h2.inp"}
+    with pytest.raises(ValueError, match="input_binding_unverified"):
+        engine.final_geometry_inputs({"h2.inp": INPUT}, tmp_path / "h2.out", args)
+    reader["metadata"]["keywords"] = ["HF", "STO-3G", "Opt", "Freq"]
+    data["atomcoords"].append([[0, 0, 0], [0, 0, float("nan")]])
+    with pytest.raises(ValueError, match="complete_final_geometry_unavailable"):
+        engine.final_geometry_inputs({"h2.inp": INPUT}, tmp_path / "h2.out", args)
 
 
 def test_progress_observes_the_current_output_tail_without_inventing_percentage():

@@ -16,19 +16,23 @@ def summaries(service, request):
     cache = service.files.evidence_root / "molecular-summaries" / service.files.project_identity
     cache.mkdir(parents=True, exist_ok=True)
 
-    def one(spec):
-        row = {}
+    def parse(spec):
         try:
             if not isinstance(spec, dict) or not spec.get("level"):
                 raise ValueError("explicit_summary_level_required")
-            row = {
-                key: spec[key]
-                for key in ("path", "level", "engine", "segment_index", "candidate_id")
-                if key in spec
-            }
-            engine = spec["engine"]
-            version, reader = service.readers[engine]
-            result = snapshot(service.files, cache, reader, version, spec, p.get("refresh", False))
+            version, reader = service.readers[spec["engine"]]
+            return snapshot(service.files, cache, reader, version, spec, p.get("refresh", False))
+        except (OSError, KeyError, ValueError, TypeError, IndexError, OverflowError) as exc:
+            return {"status": "blocked", "reason": str(exc)}
+
+    def projection(spec, parsed):
+        row = {
+            key: spec[key]
+            for key in ("path", "level", "engine", "segment_index", "candidate_id")
+            if isinstance(spec, dict) and key in spec
+        }
+        result = parsed.copy()
+        try:
             if (
                 result["status"] == "available"
                 and "candidate_id" in spec
@@ -46,13 +50,26 @@ def summaries(service, request):
         return row
 
     unique = {identity(spec): spec for spec in sources}
+    operations = {}
+    operation_keys = {}
+    for key, spec in unique.items():
+        parsing_spec = (
+            {k: v for k, v in spec.items() if k != "candidate_id"}
+            if isinstance(spec, dict)
+            else spec
+        )
+        operation = identity(parsing_spec)
+        operation_keys[key] = operation
+        operations[operation] = parsing_spec
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        records = dict(zip(unique, pool.map(one, unique.values()), strict=True))
+        parsed = dict(zip(operations, pool.map(parse, operations.values()), strict=True))
+    records = {key: projection(spec, parsed[operation_keys[key]]) for key, spec in unique.items()}
     rows = [records[identity(spec)] for spec in sources]
     return {
         "schema_version": "molecular.summary.v1",
         "rows": rows,
         "unique_count": len(unique),
+        "parsed_source_count": len(operations),
         "analysis_id": identity(
             [
                 {k: v for k, v in row.items() if k not in ("parser_reused", "io", "delta")}

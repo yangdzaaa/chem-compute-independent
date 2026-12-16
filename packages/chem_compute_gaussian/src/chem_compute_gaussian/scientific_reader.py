@@ -12,7 +12,12 @@ from chem_compute_core.molecular_analysis import scientific_json
 
 from chem_compute_gaussian.toolkit import parse_gaussian_text
 
-VERSION = "gaussian.scientific-reader.v8"
+VERSION = "gaussian.scientific-reader.v9"
+
+
+def _candidate_title(segment):
+    tags = set(re.findall(r"(?m)^[ \t]*([a-f0-9]{64})[ \t\r]*$", segment))
+    return tags.pop() if len(tags) == 1 else None
 
 
 def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, irc_role=None, fragment_energy=False, summary_level=None, progress_state=None, spectral=False) -> dict[str, Any]:
@@ -61,8 +66,7 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
             energies={**energies,"SCF":parsed.get("last_scf_energy_hartree")}
         if energies.get(summary_level) is None:
             raise ValueError("requested_gaussian_total_unavailable")
-        tags = set(re.findall(r"(?m)^[ \t]*([a-f0-9]{64})[ \t\r]*$", segment))
-        return {"echoed_candidate_id": tags.pop() if len(tags) == 1 else None,
+        return {"echoed_candidate_id": _candidate_title(segment),
                 "energy_hartree":energies[summary_level],"segment":selected,"printed_electronic":electronic,
                 "optimization_converged":parsed["optimization_completed"],"imaginary_count":parsed["imaginary_frequency_count"]}
     if fragment_energy:
@@ -77,6 +81,7 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
         from .irc import endpoint_record
 
         return {**endpoint_record(segment, irc_role), "segment": source,
+                "echoed_candidate_id": _candidate_title(segment),
                 "s2": (parsed.get("spin_diagnostics") or {}).get("s2_after")}
     data = parser(io.StringIO(segment), loglevel=logging.CRITICAL).parse()
     if data is None:

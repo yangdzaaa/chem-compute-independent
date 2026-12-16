@@ -15,7 +15,12 @@ from chem_compute_orca.results import (
     without_credits,
 )
 
-VERSION = "orca.scientific-reader.v9"
+VERSION = "orca.scientific-reader.v10"
+
+
+def _candidate_title(segment):
+    tags = set(re.findall(r"(?m)^[ \t]*(?:\|[ \t]*\d+>[ \t]*)?#[ \t]*([a-f0-9]{64})[ \t\r]*$", segment))
+    return tags.pop() if len(tags) == 1 else None
 
 
 def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, irc_role=None, fragment_energy=False, summary_level=None, progress_state=None, spectral=False) -> dict[str, Any]:
@@ -55,8 +60,7 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
             if "FINAL SINGLE POINT ENERGY" not in reference.split(done)[0]:
                 raise ValueError("orca_stationary_energy_missing")
         energy=single_point_reference(reference)["complex_energy_hartree"]
-        tags = set(re.findall(r"(?m)^[ \t]*(?:\|[ \t]*\d+>[ \t]*)?#[ \t]*([a-f0-9]{64})[ \t\r]*$", segment))
-        return {"echoed_candidate_id": tags.pop() if len(tags) == 1 else None,
+        return {"echoed_candidate_id": _candidate_title(segment),
                 "energy_hartree":energy,"segment":source["segment_index"],"route":route,"printed_electronic":printed_electronic(segment)}
     if fragment_energy:
         from .results import single_point_reference
@@ -66,6 +70,7 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
         from .irc import endpoint_record
 
         return {**endpoint_record(segment, irc_role), "segment": source,
+                "echoed_candidate_id": _candidate_title(segment),
                 "s2": printed_electronic(segment).get("s2")}
     read = _cclib(segment)
     if read["status"] != "ok":

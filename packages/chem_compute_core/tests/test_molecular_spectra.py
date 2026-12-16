@@ -135,3 +135,38 @@ def test_sampling():
     assert len(b["sticks"]) == 1 and b["sticks"][0]["x"] == 200
     assert c["sticks"][0]["x"] == 100 and c["sample_start_line"] == 2
     assert b["historical_segment"] and b["sample_count"] == 2
+
+
+def test_batch_comparison_uses_explicit_line_pairs_and_matches_axis():
+    from chem_compute_core.molecular_spectra import batch
+    from chem_compute_gaussian.scientific_reader import VERSION, read_scientific
+
+    first = dict(
+        engine="gaussian", path="first", kind="uv_vis", method="B3LYP", basis="def2-SVP", fwhm=0.2
+    )
+    second = dict(first, path="second")
+    shifted = GAUSS.replace("3.0000 eV  413.28 nm", "3.1000 eV  399.95 nm")
+
+    def read(path):
+        return (GAUSS if path == "first" else shifted).encode(), path
+
+    request = dict(
+        left=0,
+        right=1,
+        pairs=[[0, 0]],
+        assignment_evidence="independent excitation assignment",
+        max_abs_delta=0.05,
+    )
+    result = batch(
+        dict(
+            sources=[first, second, dict(second, options={"axis": "nm"})],
+            comparisons=[request, dict(request, right=2), dict(request, pairs=[[0, 0], [0, 1]])],
+        ),
+        read,
+        {"gaussian": (VERSION, read_scientific)},
+    )
+    good, mismatch, duplicate = result["comparisons"]
+    assert good["lines"][0]["delta_x"] == pytest.approx(0.1)
+    assert not good["lines"][0]["within_limit"] and good["unpaired_right"] == [1]
+    assert mismatch["reason"] == "spectral_kind_or_axis_mismatch"
+    assert duplicate["reason"] == "spectral_line_pairs_must_be_one_to_one"

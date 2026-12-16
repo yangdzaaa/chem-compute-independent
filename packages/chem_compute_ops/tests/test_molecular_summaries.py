@@ -56,6 +56,23 @@ def test_batch_cache_failure_and_replacement(application):
     assert r[0]["printed_electronic"]["wiberg"][0]["order"] == 0.98
     assert r[0]["printed_electronic"]["npa"][1]["charge_e"] == -0.05
     assert all(v["status"] == "blocked" for v in r[4:])
+    candidate = "a" * 64
+    path.write_text(candidate + "\n" + LOG)
+    tagged = service.execute(
+        dict(
+            operation="output_summaries",
+            parameters=dict(
+                sources=[a, dict(a, candidate_id=candidate), dict(a, candidate_id="b" * 64)],
+                workers=2,
+                refresh=True,
+            ),
+        )
+    )["result"]
+    assert tagged["unique_count"] == 3 and tagged["parsed_source_count"] == 1
+    assert [row["status"] for row in tagged["rows"]] == ["available", "available", "blocked"]
+    assert tagged["rows"][2]["reason"] == "candidate_title_missing_or_mismatched"
+    path.write_text(LOG)
+    rows()
     assert rows()[0]["parser_reused"]
     path.write_text(LOG + "--Link1--\nSCF Done: E(RHF) = -1.1\n")
     assert rows()[0]["status"] == "blocked"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import re
 from pathlib import Path
@@ -248,6 +249,8 @@ class OrcaProjectEngine(NativeProjectEngine):
 
         adapter = OrcaWorkbenchAdapter()
         container = inspect_input(inputs[name].decode("utf-8"))
+        if container["irc_requested"] or container["scan_requested"]:
+            raise ValueError("orca_path_recovery_requires_explicit_new_input")
         match = container["geometry_match"]
         geometry_name = (
             container["dependencies"][0] if match and match[1].lower() == "xyzfile" else name
@@ -256,11 +259,16 @@ class OrcaProjectEngine(NativeProjectEngine):
         binding = input_binding(parsed, container, original)
         if binding["blockers"]:
             raise ValueError(",".join(binding["blockers"]))
-        if not data.get("atomnos") or len(data["atomcoords"][-1]) != len(original["symbols"]):
+        if binding["status"] != "verified":
+            raise ValueError("orca_final_geometry_input_binding_unverified")
+        positions = data["atomcoords"][-1]
+        if len(positions) != len(original["symbols"]) or any(
+            len(row) != 3 or not all(math.isfinite(value) for value in row) for row in positions
+        ):
             raise ValueError("orca_complete_final_geometry_unavailable")
         geometry = {
             **original,
-            "positions": data["atomcoords"][-1],
+            "positions": positions,
             "symbols": [chemical_symbols[n] for n in data["atomnos"]],
         }
         return {
