@@ -344,6 +344,27 @@ Start from the research question, current evidence and authorized scope. Discove
 | qualify | Run result/scientific gates separate from parsing | engine qualification tools |
 | record | Record commands, job IDs, artifacts, status, usage, outcome | `chem-authorization`, compute run registry |
 
+For resumable downloads, discover `remote_transfer_get` on `remote-transfer` and invoke it through `chem_compute_call_tool`. Use `incremental: true` for a regular-file snapshot, or supply an independently known `expected_sha256` for a fixed revision. Use SCP or SFTP. Supply the authorized source path and a destination under `allowed_local_root`. The timeout is a single read budget in seconds for source probes, transfer, and retry backoff. Keep the same destination to resume after an interruption or to reuse a verified complete file. Use a new destination for a new source revision. If an earlier local snapshot is available, `previous_local_path` can seed the download after source-prefix verification.
+
+```json mcp=remote_transfer_get case=resumable_file_snapshot
+{
+  "server": "remote-transfer",
+  "tool": "remote_transfer_get",
+  "arguments": {
+    "target": "fixture",
+    "remote_root": "/authorized/project",
+    "remote_path": "/authorized/project/OUTCAR",
+    "allowed_local_root": "/local/collection",
+    "local_path": "OUTCAR",
+    "method": "sftp",
+    "incremental": true,
+    "timeout_seconds": 30
+  }
+}
+```
+
+Replace the example target and roots with those of the authorized collection. Inspect `bytes_present`, `expected_bytes`, `resume_offset`, and `next_action` on partial responses. Use `resolve_result` for probe failures. Permission or source-policy failures need their cause resolved before repeating the read. If the source grew, `snapshot_current: false` and `observed_source_size` describe the newer source. The resulting artifact covers the verified prefix only. Before parsing, check that the transfer completed and that the receipt's artifact SHA-256 matches `local_sha256` and `source_sha256`. Resolve uncertain writes before retrying them.
+
 For multiple SSH targets, resolve project roots with `CHEM_REMOTE_PROJECT_ROOTS` (a JSON object keyed by SSH alias or normalized destination); unmatched targets use the legacy `CHEM_REMOTE_PROJECT_ROOT`. A per-call `remote_root` overrides only that call, and the remote profile/layout/path-plan, VASP progress, monitor snapshot, and `remote_tail_file` routes enforce the chosen root. A `remote_slurm_queue` call with `user` runs `squeue -u <user>` remotely, avoiding transfer of unrelated account queues. `remote_vasp_monitor_snapshot` can request parser files and, independently, stable bounded `POSCAR`/`CONTCAR` reads for multiple workdirs; structure reads follow command-size-bounded batches, while parser reads remain one workdir per batch. Missing or rejected files are reported against their own paths, preserving other readable workdirs and shared scheduler observations.
 
 For active Slurm step usage, call `remote_scheduler` with `scheduler_command="sstat"` and one job or step ID. The response reports each step's AllocCPUS, MaxRSS, AveRSS and AveCPU with raw values, units, observation time, and an explicit `available`, `partial`, or `no_statistics` status. Missing metrics remain missing; these step measurements are not node capacity or requested memory.
