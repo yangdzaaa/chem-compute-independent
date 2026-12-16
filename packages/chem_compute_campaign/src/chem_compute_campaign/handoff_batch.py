@@ -173,6 +173,25 @@ def replay(task, invoke):
     ids = [item["task_id"] for item in items]
     if resume and (not snapshot or not snapshot.previous or set(resume) - set(ids)):
         raise ValueError("resume_requires_known_persistent_batch_baseline")
+    retry = task.get("retry_ids")
+    if retry is not None and (
+        not snapshot
+        or snapshot.previous is None
+        or task.get("refresh")
+        or not isinstance(retry, list)
+        or not retry
+        or not all(isinstance(key, str) for key in retry)
+        or len(set(retry)) != len(retry)
+        or set(retry) & set(resume)
+        or any(
+            key not in ids
+            or key not in snapshot.previous
+            or snapshot.previous[key]["result"]["status"] != "BLOCK"
+            for key in retry
+        )
+    ):
+        raise ValueError("retry_ids_require_distinct_blocked_items_in_the_baseline")
+    retry_ids = set(retry or ())
     requested = set(task.get("detail_ids", []))
     if (
         (not ids and not snapshot)
@@ -329,8 +348,17 @@ def replay(task, invoke):
                 and not task.get("refresh")
                 and old["item"] == item
                 and old["parents"] == parents
-                and old["result"]["status"] == "partial"
-                and any("checkpoint" in row for row in old["result"]["required_followups"])
+                and (
+                    (
+                        old["result"]["status"] == "partial"
+                        and any("checkpoint" in row for row in old["result"]["required_followups"])
+                    )
+                    or (
+                        retry_ids
+                        and identifier not in retry_ids
+                        and old["result"]["status"] == "BLOCK"
+                    )
+                )
             ):
                 result, hit = old["result"], True
             else:
