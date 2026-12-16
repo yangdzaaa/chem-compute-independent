@@ -6,6 +6,7 @@ from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
 from test_bridge_snapshots import item as observation
 from test_campaign_periodic_handoff import assessment, linked, request
 from test_kinetics_inference import problem as problem
+from test_md_replica_handoff import multi as multi
 from test_periodic_neb_handoff import receipt as neb_receipt
 
 
@@ -49,16 +50,28 @@ def test_fit_pause_review_and_forward_replay(problem, tmp_path, monkeypatch):
             process.terminate()
             process.communicate(timeout=10)
 
-    parent = task("fit", dict(model="fit_kinetics", document=problem, max_forward_solves=1))
+    problem["settings"]["bootstrap_replicates"] = 12
+    condition = next(row for row in problem["conditions"] if row["id"] == "withheld")
+    baseline = condition.pop("network")
+    held = task("held", baseline)
+    parent = task(
+        "fit",
+        dict(model="fit_kinetics", document=problem, max_forward_solves=1),
+        depends_on=["held"],
+        condition_network_from={"withheld": "held"},
+    )
     child = task(
         "predict",
         dict(model="open", time_s=0.02),
         depends_on=["fit"],
         fit_from_task=dict(
-            task_id="fit", condition_id="withheld", max_validation_weighted_rmse=1e-4
+            task_id="fit",
+            condition_id="withheld",
+            max_validation_weighted_rmse=1e-4,
+            propagate_bootstrap=True,
         ),
     )
-    paused = batch(items=[child, parent, observation("other")])
+    paused = batch(items=[child, parent, held, observation("other")])
     assert paused["pending"] == 1
     assert paused["details"]["predict"]["status"] == "BLOCK"
     assert paused["details"]["predict"]["caveats"] == [
@@ -75,23 +88,31 @@ def test_fit_pause_review_and_forward_replay(problem, tmp_path, monkeypatch):
     assert result["status"] == "ok", result["details"]["predict"]
     out = result["details"]["predict"]["required_followups"][0]
     assert out["fit_evidence"]["condition_id"] == "withheld"
+    assert out["fit_evidence"]["condition_network_task_id"] == "held"
+    uncertainty = out["fit_evidence"]["forward_uncertainty"]
+    assert uncertainty["status"] == "estimated", uncertainty
+    assert uncertainty["samples"] >= 10
+    lower, upper = uncertainty["intervals"]["coverage"]["X*"]
+    assert 0 <= lower < upper <= 1
     assert (
         out["fit_evidence"]["parameters_ev"]
         == result["details"]["fit"]["required_followups"][0]["parameter_values_ev"]
     )
-    condition = next(row["network"] for row in problem["conditions"] if row["id"] == "withheld")
     assert out["species"]["X*"]["g_ev"] == pytest.approx(
-        condition["species"]["X*"]["g_ev"] + out["fit_evidence"]["parameters_ev"]["surface_g"]
+        baseline["species"]["X*"]["g_ev"] + out["fit_evidence"]["parameters_ev"]["surface_g"]
     )
-    assert result["solver_invocations"] == 2 and result["reused"] == 1
+    assert result["solver_invocations"] == 2 and result["reused"] == 2
     bad = deepcopy(child)
     bad["fit_from_task"]["max_validation_weighted_rmse"] = -1.0
     rejected = batch(since_token=result["snapshot_token"], changes=[bad])
-    assert rejected["failed"] == 1 and rejected["reused"] == 2
+    assert rejected["failed"] == 1 and rejected["reused"] == 3
+    altered_held = deepcopy(held)
+    altered_held["gate_status"] = "BLOCK"
+    blocked = batch(since_token=result["snapshot_token"], changes=[altered_held])
+    assert blocked["failed"] == 3 and blocked["reused"] == 1
 
 
-def _md_receipt(process, workdir):
-    mdtraj = pytest.importorskip("mdtraj")
+def _md_receipt(process, workdir, aimd=False):
     top = workdir / "top.gro"
     top.write_text(
         "sample\n3\n    1ELE     PT    1   0.000   0.000   0.000\n"
@@ -103,13 +124,25 @@ def _md_receipt(process, workdir):
     coords = np.zeros((6, 3, 3), np.float32)
     coords[:, 1, 2] = np.where(times % 3 == 0, 0.4, 0.1)
     coords[:, 2, 2] = 0.15
-    with mdtraj.open(str(path), "w") as stream:
-        stream.write(
-            coords,
-            time=times,
-            step=times.astype(np.int32),
-            box=np.repeat((5 * np.eye(3, dtype=np.float32))[None], len(times), axis=0),
+    source_options = {}
+    if aimd:
+        from ase import Atoms
+        from ase.io import write
+
+        top = path = workdir / "trajectory.extxyz"
+        write(
+            path, [Atoms("PtCN", positions=frame * 10, cell=[50] * 3, pbc=True) for frame in coords]
         )
+        source_options["aimd"] = dict(frame_interval_fs=2.0, first_step=10, step_interval=2)
+    else:
+        mdtraj = pytest.importorskip("mdtraj")
+        with mdtraj.open(str(path), "w") as stream:
+            stream.write(
+                coords,
+                time=times,
+                step=times.astype(np.int32),
+                box=np.repeat((5 * np.eye(3, dtype=np.float32))[None], len(times), axis=0),
+            )
     named = dict(server="md-analysis", tool="md_analysis_interface")
     listing = call_mcp_tool(process, "chem_compute_list_tools", dict(named, detail="full"), 3)
     assert listing["tools"][0]["inputSchema"]
@@ -131,6 +164,7 @@ def _md_receipt(process, workdir):
                 nitrogen=[2],
                 edges_nm=[0.0, 0.25, 0.5],
                 joint_blocks=True,
+                **source_options,
             ),
         ),
         4,
@@ -194,7 +228,99 @@ def _spatial_task(predictor, frame):
     )
 
 
-def test_source_joint_MD_to_mean_field_and_spatial(tmp_path, monkeypatch):
+def test_energy_parents_withhold_conflicting_evidence(multi, tmp_path, monkeypatch):
+    from _mcp_router_helpers import load_mcp_module
+    from test_campaign_molecular_kinetics import model
+    from test_campaign_periodic_handoff import rendered
+
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    select = request(multi)
+    vasp = rendered(select)
+    select["vasp_result"] = assessment(vasp)
+    md = task("frame", select, "md_interface")
+    reference = task(
+        "reference",
+        dict(
+            energy_kind="e_0_energy",
+            energy_unit="eV",
+            energy_ev=-11.0,
+            artifact_sha256="d" * 64,
+            method_profile="test",
+            method_version="1",
+            system_ref="paired system",
+        ),
+        "periodic_review",
+    )
+    network = linked(multi, vasp)
+    del network["md_analysis"]
+    bound = network["periodic_state"]
+    for key in ("selection", "assessment", "reference_evidence", "reference_static_ev"):
+        del bound[key]
+    bound["system_ref"] = "paired system"
+    molecule = model()
+    for row in molecule["molecular"]["conformers"]:
+        row["standard_shift_hartree"] = 0.0
+    molecule["molecular"]["conditions"].update(target="1M", reference="1M")
+    molecular = task("molecular", molecule)
+    # The kinetic identifier matches the molecular receipt; the chemical identity is independent.
+    network["species"]["A"] = network["species"].pop("Cout")
+    network["steps"][2]["products"] = {"A": 1, "*": 1}
+    network["local_activity"]["products"][0] = "A"
+    del network["species"]["A"]["g_ev"]
+    network["molecular_thermal"] = dict(
+        species="A",
+        sha256="0" * 64,
+        method_profile="test",
+        formula="C",
+        alignment_ref="fixture",
+        aligned_electronic_ev=0.0,
+    )
+    child = task(
+        "mean",
+        network,
+        depends_on=["frame", "reference", "molecular"],
+        md_from_task_id="frame",
+        molecular_from_task_id="molecular",
+        reference_from_task_id="reference",
+    )
+    call = load_mcp_module("mcp_campaign_tools").chem_compute_campaign_plan_followups
+    cfg = dict(
+        task_family="bridge_batch",
+        batch_ref="energy",
+        source_ref="fixtures",
+        project_id="fixture",
+        changes_only=True,
+        detail_ids=["mean"],
+    )
+
+    def evaluate(**options):
+        return call(dict(task=cfg | options))
+
+    first = evaluate(items=[child, reference, molecular, md])
+    assert first["status"] == "ok", first["details"]["mean"].get("caveats")
+    out = first["details"]["mean"]["required_followups"][0]
+    assert out["molecular_thermal"]["sha256"] == "0" * 64
+    assert out["periodic_state"]["free_energy"]["rows"][0]["delta_static_ev"] == 0
+    warm = evaluate(since_token=first["snapshot_token"], changes=[])
+    assert warm["details"] == first["details"]
+    wrong = deepcopy(reference)
+    wrong["handoff"]["system_ref"] = "different"
+    blocked = evaluate(since_token=warm["snapshot_token"], changes=[wrong])
+    assert blocked["details"]["mean"]["caveats"] == [
+        "periodic_reference_dependency_system_or_method_mismatch"
+    ]
+    repaired = evaluate(since_token=blocked["snapshot_token"], changes=[reference])
+    assert repaired["details"] == first["details"]
+    wrong = deepcopy(child)
+    wrong["handoff"]["periodic_state"]["reference_applied_corrections"] = ["vibration"]
+    blocked = evaluate(since_token=repaired["snapshot_token"], changes=[wrong])
+    assert blocked["details"]["mean"]["caveats"] == [
+        "periodic_reference_requires_uncorrected_electronic_energy"
+    ]
+
+
+@pytest.mark.parametrize("aimd", [False, True])
+def test_source_joint_MD_to_mean_field_and_spatial(tmp_path, monkeypatch, aimd):
     monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
     process = start_mcp_server("compute")
     call = "chem_compute_campaign_plan_followups"
@@ -211,7 +337,7 @@ def test_source_joint_MD_to_mean_field_and_spatial(tmp_path, monkeypatch):
             ),
             2,
         )["tools"]
-        md = _md_receipt(process, tmp_path)
+        md = _md_receipt(process, tmp_path, aimd)
         parent = task("frame", request(md), "md_interface")
         view = call_mcp_tool(process, call, dict(task=parent), 5)
         assert view["status"] == "ok", view
@@ -254,6 +380,13 @@ def test_source_joint_MD_to_mean_field_and_spatial(tmp_path, monkeypatch):
         assert compared["window_s"] == [2.0, 20.0]
         assert set(compared["kmc_flux_per_site_s"]) == {"Cout", "Nout"}
         assert compared["joint_exposure"]["occupied_fraction"] == pytest.approx(2 / 3)
+        joint_error = compared["joint_exposure"]["uncertainty"]
+        assert joint_error["status"] == "paired_delete_one_block"
+        assert joint_error["occupied_fraction_sem"] == pytest.approx(1 / 6)
+        assert joint_error["covariance_mol_L2"] == pytest.approx(0.0, abs=1e-12)
+        window_error = compared["mean_field_sampling_uncertainty"]
+        assert window_error["start_s"] == 2.0 and window_error["end_s"] == 20.0
+        assert window_error["production_sem"]["Cout"] > 0.0
         assert compared["neb_qualifications"] == {"C_hop": report["qualification_id"]}
         solved = result["details"]["mean"]["required_followups"][0]
         mapped_rate = next(row for row in solved["rates"] if row["ts"] == "C_hop")
@@ -263,6 +396,8 @@ def test_source_joint_MD_to_mean_field_and_spatial(tmp_path, monkeypatch):
             for row in result["details"]["spatial"]["required_followups"][0]["rates"]
         }
         assert by_rule["C_hop"]["forward_s_inv"] == pytest.approx(mapped_rate["forward_s_inv"])
+        if not aimd:
+            _check_calibrated_spatial_chain(process, call, options, solved)
         missing = deepcopy(options)
         missing["items"][0]["spatial_from_task"]["site_particle_ids"]["L"] = 2
         blocked = call_mcp_tool(process, call, dict(task=missing), 7)
@@ -306,3 +441,101 @@ def test_source_joint_MD_to_mean_field_and_spatial(tmp_path, monkeypatch):
     finally:
         process.terminate()
         process.communicate(timeout=10)
+
+
+def _check_calibrated_spatial_chain(process, call, options, solved):
+    from chem_compute_campaign.open_kinetics import resolved_open_network
+    from scipy.linalg import expm
+
+    baseline = resolved_open_network(solved)
+    training = deepcopy(baseline)
+    training["initial"].update({"*": 0.5, "C*": 0.5})
+    names = list(baseline["initial"])
+    matrix = np.zeros((len(names), len(names)))
+    for step in solved["rates"]:
+        for source, dest, rate in (
+            ("reactants", "products", "forward_s_inv"),
+            ("products", "reactants", "reverse_s_inv"),
+        ):
+            left, right = step[source], step[dest]
+            i = next(names.index(key) for key in left if key in names)
+            j = next(names.index(key) for key in right if key in names)
+            value = step[rate] * np.prod(
+                [
+                    solved["reservoir_activities"][key] ** count
+                    for key, count in left.items()
+                    if key not in names
+                ]
+            )
+            matrix[i, i] -= value
+            matrix[j, i] += value
+
+    def condition(label, partition, network):
+        time = 2.0
+        coverage = expm(matrix * time) @ np.array(list(network["initial"].values()))
+        return dict(
+            id=label,
+            group=label,
+            partition=partition,
+            source=dict(kind="synthetic", ref="independent matrix exponential"),
+            observations=[
+                dict(
+                    id="coverage",
+                    observable=dict(
+                        kind="coverage", species="C*", unit="amount_per_reference_site"
+                    ),
+                    time=dict(mode="instantaneous", end_s=time),
+                    value=float(coverage[names.index("C*")]),
+                    noise=dict(model="gaussian", sigma=0.0001),
+                )
+            ],
+        )
+
+    fit = task(
+        "fit",
+        dict(
+            model="fit_kinetics",
+            max_forward_solves=200,
+            document=dict(
+                parameters=[
+                    dict(
+                        id="C_shift",
+                        kind="transition_state_shift",
+                        targets=["tsC"],
+                        lower_ev=-0.05,
+                        upper_ev=0.05,
+                        initial_ev=0.005,
+                    )
+                ],
+                conditions=[
+                    dict(condition("train", "training", training), network=training),
+                    condition("source", "holdout", baseline),
+                ],
+                settings=dict(starts=1),
+            ),
+        ),
+        depends_on=["mean"],
+        condition_network_from={"source": "mean"},
+    )
+    predicted = task(
+        "fitted",
+        dict(model="open"),
+        depends_on=["fit"],
+        fit_from_task=dict(task_id="fit", condition_id="source", max_validation_weighted_rmse=1e-4),
+    )
+    spatial = deepcopy(options["items"][0])
+    spatial["depends_on"] = ["fitted"]
+    spatial["spatial_from_task"]["task_id"] = "fitted"
+    request = dict(
+        options,
+        items=[spatial, *options["items"][1:], fit, predicted],
+        detail_ids=["fit", "fitted", "spatial"],
+    )
+    out = call_mcp_tool(process, call, dict(task=request), 60)
+    assert out["status"] == "ok", {k: v.get("caveats") for k, v in out["details"].items()}
+    comparison = out["details"]["spatial"]["required_followups"][0]["mean_field_comparison"]
+    assert comparison["mean_field_fit_evidence"]["parameters_ev"]["C_shift"] == pytest.approx(
+        0.0, abs=1e-7
+    )
+    assert comparison["fit_reference_neb_qualifications"] == {"C_hop": "neb"}
+    assert comparison["mean_field_sampling_uncertainty"] is None

@@ -3,7 +3,7 @@
 import math
 from collections import Counter
 
-from .open_kinetics import Reaction
+from .open_kinetics import resolved_open_network
 
 
 def _same(left, right):
@@ -88,20 +88,7 @@ def bind_spatial(item, prediction):
     window = {
         name: (prediction["yield_per_site"][name] - y0[name]) / (end - start) for name in rates
     }
-    species = dict(prediction["species"])
-    for name, activity in rates.items():
-        species[name] = dict(
-            species[name], activity=activity, pressure_bar=None, standard_pressure_bar=None
-        )
-    network = dict(
-        model="open",
-        pools=prediction["pool_totals"],
-        species=species,
-        initial=prediction["initial"],
-        time_s=end,
-        residual_tolerance_s_inv=prediction["residual_tolerance_s_inv"],
-        steps=[{key: row[key] for key in Reaction.model_fields} for row in prediction["rates"]],
-    )
+    network = resolved_open_network(prediction)
     mapped = dict(document, network=dict(context, document=network, source=binding["mapping_ref"]))
     evidence = dict(
         particle_ids=particles,
@@ -118,7 +105,22 @@ def bind_spatial(item, prediction):
             for row in prediction["rates"]
             if "neb_evidence" in row
         },
+        mean_field_sampling_uncertainty=next(
+            (
+                row
+                for row in prediction.get("uncertainty", {}).get("time_window_production_sem", [])
+                if _same(row["start_s"], start) and _same(row["end_s"], end)
+            ),
+            None,
+        ),
     )
+    if "fit_evidence" in prediction:
+        evidence["mean_field_fit_evidence"] = prediction["fit_evidence"]
+        evidence["fit_reference_neb_qualifications"] = {
+            row["ts"]: row["fit_reference_neb_evidence"]["qualification_id"]
+            for row in prediction["rates"]
+            if "fit_reference_neb_evidence" in row
+        }
     return dict(handoff, document=mapped), evidence
 
 
