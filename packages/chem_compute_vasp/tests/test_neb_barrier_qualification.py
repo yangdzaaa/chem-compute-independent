@@ -498,6 +498,16 @@ def test_neb_thermal_endpoint_closure_stdio(tmp_path, monkeypatch):
             (directory/"OUTCAR").write_text(invalid)
             assert review()["status"] == "blocked"
         (directory/"OUTCAR").write_text(original)
+        incar_path = directory/"INCAR"
+        original_incar = incar_path.read_text()
+        incar_path.write_text(original_incar+"\nISIF=3\n")
+        assert review()["downhill"]["reverse"]["reason"] == "downhill_requires_fixed_cell"
+        incar_path.write_text(original_incar+"\nICHARG=11\n")
+        assert review()["downhill"]["reverse"]["reason"] == "downhill_requires_self_consistent_charge"
+        incar_path.write_text(original_incar)
+        (directory/"OUTCAR").write_text("ISIF = 3\n"+original)
+        assert review()["downhill"]["reverse"]["reason"] == "downhill_executed_setting_mismatch:ISIF"
+        (directory/"OUTCAR").write_text(original)
         swapped = original.split("Iteration 2")[0].replace("Iteration 1","Iteration 2").replace(
             "-0.05 0 0 0 0 0\n5 5 5 0 0 0", "5 5 5 0 0 0\n-0.05 0 0 0 0 0")
         (directory/"OUTCAR").write_text(original.replace("Iteration 2", swapped+"Iteration 3"))

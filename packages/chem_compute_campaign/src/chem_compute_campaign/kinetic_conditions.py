@@ -30,6 +30,98 @@ class Conditions(Input):
     transfer_coefficients: dict[Name, Annotated[float, Field(ge=0, le=1)]] = Field(min_length=1)
 
 
+class PotentialPoint(Input):
+    potential_v: float
+    surface_ev: dict[Name, float]
+    transition_ev: dict[Name, float]
+    evidence: Name
+
+
+class PotentialResponse(Input):
+    model: Literal["linear_grand_free_energy_interpolation"]
+    potential_v: float
+    reference_potential_v: float
+    potential_scale: Name
+    temperature_k: float = Field(gt=0)
+    method_profile: Name
+    reference_state: Name
+    points: list[PotentialPoint] = Field(min_length=2, max_length=64)
+
+
+def potential_response(data):
+    """Evaluate caller-supplied constant-potential energy observations."""
+    request = dict(data)
+    cfg = PotentialResponse.model_validate(request.pop("potential_response"))
+    species = request["species"]
+    steps = request["steps"]
+    surface = {name for name, row in species.items() if row["sites"]}
+    saddles = {row["ts"] for row in steps}
+    if len(saddles) != len(steps) or any(
+        row["charge"] == -1 and not row["formula"] and not row["sites"] for row in species.values()
+    ):
+        raise ValueError("grand_free_energy_requires_unique_saddles_and_implicit_electrons")
+    for row in [*species.values(), *steps]:
+        if (
+            row["temperature_k"] != cfg.temperature_k
+            or row["method_profile"] != cfg.method_profile
+            or row["reference_state"] != cfg.reference_state
+            or row["unit"] != "eV"
+        ):
+            raise ValueError("incompatible_potential_energy_context")
+    potentials = [point.potential_v for point in cfg.points]
+    if (
+        potentials != sorted(set(potentials))
+        or cfg.reference_potential_v not in potentials
+        or not potentials[0] <= cfg.potential_v <= potentials[-1]
+    ):
+        raise ValueError("potential_outside_sampled_grid_or_reference_missing")
+    if any(
+        point.surface_ev.keys() != surface or point.transition_ev.keys() != saddles
+        for point in cfg.points
+    ):
+        raise ValueError("incomplete_potential_energy_grid")
+
+    def reactants_ev(row, values):
+        return math.fsum(
+            count * (values[name] if name in surface else species[name]["g_ev"])
+            for name, count in row["reactants"].items()
+        )
+
+    ref = cfg.points[potentials.index(cfg.reference_potential_v)]
+    if any(
+        not math.isclose(ref.surface_ev[key], species[key]["g_ev"], rel_tol=0, abs_tol=1e-9)
+        for key in surface
+    ) or any(
+        not math.isclose(
+            ref.transition_ev[step["ts"]] - reactants_ev(step, ref.surface_ev),
+            step["forward_barrier_ev"],
+            rel_tol=0,
+            abs_tol=1e-9,
+        )
+        for step in steps
+    ):
+        raise ValueError("potential_reference_energy_mismatch")
+
+    def interpolate(field, key):
+        return float(
+            np.interp(cfg.potential_v, potentials, [getattr(p, field)[key] for p in cfg.points])
+        )
+
+    active = {key: interpolate("surface_ev", key) for key in surface}
+    request["species"] = {
+        key: dict(row, g_ev=active[key]) if key in active else row for key, row in species.items()
+    }
+    request["steps"] = [
+        dict(
+            step,
+            forward_barrier_ev=interpolate("transition_ev", step["ts"])
+            - reactants_ev(step, active),
+        )
+        for step in steps
+    ]
+    return request, cfg.model_dump()
+
+
 def condition(data):
     request = dict(data)
     cfg = Conditions.model_validate(request.pop("che"))

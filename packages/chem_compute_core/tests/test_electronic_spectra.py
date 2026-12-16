@@ -76,6 +76,131 @@ def test_preparation_bridge(tmp_path):
     assert "destination_exists" in prepare_followup(tmp_path, record)["blockers"]
 
 
+def test_source_mcp_prepares_and_reuses_followups(tmp_path):
+    import hashlib
+    from concurrent.futures import ThreadPoolExecutor
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+    from pymatgen.io.vasp.inputs import Incar, Kpoints
+    from test_electronic_adsorption import xml
+
+    def source(name, content):
+        path = tmp_path / name
+        path.write_text(content)
+        return {
+            "id": name,
+            "path": name,
+            "source_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        }
+
+    parent = source("parent.xml", xml(["H"], -2, 1))
+    potential = source("POTCAR", "TITEL = PAW_PBE H 2005\nVRHFIN = H: s1\nEnd of Dataset\n")
+    charge = source("CHGCAR", "H\n1\n4 0 0\n0 4 0\n0 0 4\nH\n1\nDirect\n0 0 0\n\n1 1 2\n1 1\n")
+    charge.pop("id")
+    band_path = "line\n10\nLine-mode\nReciprocal\n0 0 0 ! G\n0.5 0 0 ! X\n"
+    calculations = tmp_path / "03_计算"
+    items = [
+        dict(
+            parent,
+            id="scf",
+            next=dict(
+                target="scf",
+                mesh=[2, 2, 1],
+                directory="03_计算/scf",
+                potcar=potential,
+                scf_outputs=["all_electron_density", "local_potential", "elf", "lobster"],
+            ),
+        ),
+        dict(
+            parent,
+            id="bands",
+            next=dict(
+                target="bands", kpath=band_path, directory="03_计算/bands", potcar=potential, charge=charge
+            ),
+        ),
+        dict(
+            parent,
+            id="dos",
+            next=dict(target="dos", mesh=[4, 4, 1], nedos=101, directory="03_计算/dos", potcar=potential),
+        ),
+    ]
+    args = {"workdir": str(tmp_path), "analysis_batch": {"samples": items}}
+
+    def invoke(execute):
+        server = start_mcp_server(
+            "compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path)}
+        )
+        try:
+            initialize_mcp(server)
+            selection = call_mcp_tool(
+                server,
+                "chem_compute_list_tools",
+                {
+                    "server": "electronic-post",
+                    "tool": "electronic_prepare_followup",
+                    "detail": "full",
+                },
+                2,
+            )
+            assert selection["tools"][0]["inputSchema"]["properties"]["execute"]["default"] is False
+            response = call_mcp_tool(
+                server,
+                "chem_compute_call_tool",
+                {
+                    "server": "electronic-post",
+                    "tool": "electronic_prepare_followup",
+                    "arguments": dict(args, execute=execute),
+                },
+                3,
+            )
+            assert response["result"] is not None, repr(response.get("error"))
+            return {r["id"]: r["preparation"] for r in response["result"]["records"]}
+        finally:
+            server.kill()
+            server.wait()
+
+    preview = invoke(False)
+    assert all(not record["blockers"] for record in preview.values()), preview
+    assert not calculations.exists()
+    assert {"AECCAR0", "AECCAR2", "LOCPOT", "ELFCAR", "WAVECAR"} <= set(
+        preview["scf"]["expected_artifacts"]
+    )
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = list(pool.map(invoke, (True, True)))
+    for item in preview:
+        assert not first[item]["blockers"] and not second[item]["blockers"], (
+            first[item],
+            second[item],
+        )
+        for name, digest in preview[item]["input_sha256"].items():
+            assert hashlib.sha256((calculations / item / name).read_bytes()).hexdigest() == digest
+    assert Incar.from_file(calculations / "dos" / "INCAR")["NEDOS"] == 101
+    assert Incar.from_file(calculations / "bands" / "INCAR")["ICHARG"] == 11
+    assert Kpoints.from_file(calculations / "bands" / "KPOINTS").kpts == [(0, 0, 0), (0.5, 0, 0)]
+    assert first["bands"]["additional_project_inputs"] == ["CHGCAR"]
+    (calculations / "scf" / "INCAR").unlink()
+    (calculations / "dos" / "INCAR").write_text("conflict\n")
+    recovered = invoke(True)
+    assert recovered["scf"]["publication"]["written_files"] == ["INCAR"]
+    assert recovered["dos"]["blockers"] == ["destination_input_conflict"]
+    assert (calculations / "dos" / "INCAR").read_text() == "conflict\n"
+    handoff = first["scf"]["project_prepare"]
+    server = start_mcp_server("compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path)})
+    try:
+        initialize_mcp(server)
+        project = call_mcp_tool(
+            server,
+            "chem_compute_project_prepare",
+            {**handoff, "project_root": str(tmp_path), "task_id": "scf-readback"},
+            2,
+        )
+        assert project["status"] in {"ok", "planned"}, repr(project)[:3500]
+        assert project["execute_requested"] is False
+    finally:
+        server.kill()
+        server.wait()
+
+
 def test_fixed_density_needs_matching_scf(monkeypatch, tmp_path):
     from types import SimpleNamespace
 
@@ -251,3 +376,110 @@ def test_wannier_timing_is_not_spread(tmp_path):
     assert module.wannier90_postprocess_check(dict(workdir=str(tmp_path)))["summary"][
         "total_spread"
     ] == pytest.approx(3.5)
+
+
+def test_wannier_input_validation(tmp_path):
+    module = load_mcp_module("servers.electronic_post")
+    args = {"workdir": str(tmp_path), "seed": "seed", "check_inputs": True}
+    files = {
+        "win": "num_wann = 1\nnum_bands = 2\n",
+        "eig": "1 1 -1\n2 1 1\n",
+        "amn": "projection\n2 1 1\n1 1 1 0.5 0.0\n2 1 1 0.5 0.0\n",
+        "mmn": "overlap\n2 1 1\n1 1 0 0 1\n1 0\n0 0\n0 0\n1 0\n",
+    }
+    for ext, text in files.items():
+        (tmp_path / ("seed." + ext)).write_text(text)
+    result = module.wannier90_postprocess_check(args)
+    assert result["status"] == "ok"
+    assert set(result["inputs"]["source_sha256"]) == {"seed." + ext for ext in files}
+    assert result["inputs"]["neighbors"] == 1
+    mmn = tmp_path / "seed.mmn"
+    mmn.write_text(files["mmn"][:-4])
+    assert (
+        module.wannier90_postprocess_check(args)["inputs"]["reason"]
+        == "invalid_or_incomplete_wannier_overlap"
+    )
+    mmn.write_text(files["mmn"])
+    assert module.wannier90_postprocess_check(args) == result
+
+
+def test_bse_transitions_and_qp_blocks(tmp_path):
+    import hashlib
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+
+    bse = '<modeling><i name="ALGO">BSE</i><varray name="opticaltransitions"><v>3.0 0</v><v>3.1 2</v></varray></modeling>'
+    qp = "k-point 1 : 0 0 0\n band No. KS-energies QP-energies Z\n 4 -2.0D+0 -1.8 0.8\n 5 1.0 1.9 0.9\n"
+    samples = []
+    for filename, kind, content in (
+        ("bse.xml", "bse", bse),
+        ("ip.xml", "bse", bse.replace(">BSE<", ">Normal<")),
+        ("gw.out", "gw", qp + qp.replace("k-point 1", "k-point 2")),
+        ("repeat.out", "gw", qp + qp),
+        ("truncated.out", "gw", qp + qp.replace("k-point 1", "k-point 2").rsplit(" 5", 1)[0]),
+    ):
+        (tmp_path / filename).write_text(content)
+        samples.append(
+            {
+                "id": filename,
+                "kind": kind,
+                "path": filename,
+                "source_sha256": hashlib.sha256(content.encode()).hexdigest(),
+            }
+        )
+    server = start_mcp_server("compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path)})
+    try:
+        initialize_mcp(server)
+        schemas = call_mcp_tool(
+            server,
+            "chem_compute_list_tools",
+            {
+                "server": "electronic-post",
+                "detail": "full",
+            },
+            2,
+        )
+        schema = next(
+            tool["inputSchema"]
+            for tool in schemas["tools"]
+            if tool["name"] == "sumo_band_dos_render"
+        )
+        assert (
+            "bse"
+            in schema["properties"]["analysis_batch"]["properties"]["samples"]["items"][
+                "properties"
+            ]["kind"]["enum"]
+        )
+        for detail in (True, False):
+            response = call_mcp_tool(
+                server,
+                "chem_compute_call_tool",
+                {
+                    "server": "electronic-post",
+                    "tool": "sumo_band_dos_render",
+                    "arguments": {
+                        "workdir": str(tmp_path),
+                        "parse_only": True,
+                        "analysis_batch": {"samples": samples, "detail": detail},
+                    },
+                },
+                3 + int(detail),
+            )
+            result = response["result"]
+            assert [e["reason"] for e in result["errors"]] == [
+                "bse_or_time_dependent_algorithm_not_verified",
+                "repeated_qp_table_select_one_run",
+                "incomplete_qp_blocks",
+            ]
+            bse_record, gw_record = result["records"]
+            assert bse_record["lowest_reported_transition_ev"] == 3.0
+            assert bse_record["optical_gap_ev"] is None
+            assert gw_record["parsed_blocks"] == 2 and not gw_record["coverage_verified"]
+            if detail:
+                assert bse_record["transitions"][1]["oscillator_strength_as_stored"] == 2.0
+                assert gw_record["quasiparticles"][0]["correction_ev"] == pytest.approx(0.2)
+            else:
+                assert "transitions" not in bse_record and "quasiparticles" not in gw_record
+    finally:
+        server.kill()
+        server.wait()

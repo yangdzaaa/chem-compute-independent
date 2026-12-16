@@ -17,27 +17,15 @@ def grid_names(spec):
 
 
 def subtract_fragments(combined, parts, directory, policy):
-    import numpy as np
     from pymatgen.io.vasp.outputs import Chgcar
     from scipy.signal import resample
 
-    indices = [i for p in parts for i in p["atoms"]]
-    if sorted(indices) != list(range(1, len(combined.structure) + 1)):
-        raise ValueError("fragment_partition_mismatch")
-    lattice = combined.structure.lattice
+    validate_partition(combined.structure, parts)
     data = combined.data["total"].copy()
     info = []
     for spec in parts:
         part = Chgcar.from_file(str(directory / spec["file"]))
-        if not np.allclose(lattice.matrix, part.structure.lattice.matrix, rtol=0, atol=1e-5):
-            raise ValueError("fragment_lattice_mismatch")
-        for idx, site in zip(spec["atoms"], part.structure, strict=True):
-            target = combined.structure[idx - 1]
-            if target.species != site.species:
-                raise ValueError("fragment_species_mismatch")
-            distance = lattice.get_distance_and_image(target.frac_coords, site.frac_coords)[0]
-            if not math.isfinite(distance) or distance > 1e-4:
-                raise ValueError("fragment_position_mismatch")
+        validate_fragment(combined.structure, part.structure, spec["atoms"])
         grid = part.data["total"]
         before = float(grid.mean())
         shape = grid.shape
@@ -56,6 +44,29 @@ def subtract_fragments(combined, parts, directory, policy):
             dict(**spec, grid=list(shape), integral_e=before, interpolation_error_e=after - before)
         )
     return data, info
+
+
+def validate_partition(structure, parts):
+    indices = [i for p in parts for i in p["atoms"]]
+    if sorted(indices) != list(range(1, len(structure) + 1)):
+        raise ValueError("fragment_partition_mismatch")
+
+
+def validate_fragment(combined, fragment, indices):
+    import numpy as np
+
+    lattice = combined.lattice
+    if not np.allclose(lattice.matrix, fragment.lattice.matrix, rtol=0, atol=1e-5):
+        raise ValueError("fragment_lattice_mismatch")
+    if len(indices) != len(fragment):
+        raise ValueError("fragment_atom_count_mismatch")
+    for idx, site in zip(indices, fragment, strict=True):
+        target = combined[idx - 1]
+        if target.species != site.species:
+            raise ValueError("fragment_species_mismatch")
+        distance = lattice.get_distance_and_image(target.frac_coords, site.frac_coords)[0]
+        if not math.isfinite(distance) or distance > 1e-4:
+            raise ValueError("fragment_position_mismatch")
 
 
 def local_pattern(state, values, threshold):

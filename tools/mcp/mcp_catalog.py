@@ -1321,7 +1321,14 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="chem_compute_campaign_plan_followups",
-            description="Normalize gate status and produce task-family-aware required follow-up actions.",
+            description=(
+                "Plan follow-ups and evaluate gated handoffs. For spatial kMC query task "
+                "{task_family: microkinetics, schema: lattice_kmc}. Run with task_id, "
+                "task_family=microkinetics, passing source gate and handoff containing "
+                "model=lattice_kmc, document, options.event_budget and optional checkpoint."
+                " For MKM fitting use schema=fit_kinetics or pass handoff with model=fit_kinetics,"
+                " document, max_forward_solves and optional checkpoint."
+            ),
             input_schema=object_schema({"task": {"type": "object"}}, required=["task"]),
             handler=_handlers['chem_compute_campaign_plan_followups'],
         ),

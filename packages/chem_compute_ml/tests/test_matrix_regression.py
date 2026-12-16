@@ -193,6 +193,11 @@ def test_adsorption_study(tmp_path, monkeypatch):
     assert receipt["matrix"]["study_scope"]["parent_verified"] is False
     assert receipt["metrics"]["mae"] == receipt["baseline"]["mae"] == 1
     study = data["adsorption_study"]
+    from chem_compute_ml.matrix_regression import _study_request
+
+    one_label = study["ml_handoff"]["labels"][:1]
+    partial = _study_request(dict(data, labels=one_label), partial_labels=True)
+    assert partial["labels"] == one_label
     removed = study["observations"].pop()
     message = route(tmp_path, monkeypatch, data)["result"]["message"]
     assert "adsorption_sample_mismatch observations" in message and removed["sample_id"] in message

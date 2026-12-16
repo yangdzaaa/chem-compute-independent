@@ -1,0 +1,227 @@
+import hashlib
+from pathlib import Path
+
+import pytest
+
+POSCAR = "H\n1\n4 0 0\n0 4 0\n0 0 4\nH\n1\nDirect\n0 0 0\n"
+POTCAR = "TITEL = PAW_PBE H\nVRHFIN =H:\nEnd of Dataset\n"
+KPOINTS = "Gamma\n0\nGamma\n1 1 1\n0 0 0\n"
+BAND_KPOINTS = "Path\n8\nLine-mode\nReciprocal\n0 0 0 ! G\n0.5 0 0 ! X\n"
+
+
+def test_native_static_artifacts_feed_band_preparation(tmp_path, monkeypatch):
+    root = Path(__file__).resolve().parents[3]
+    monkeypatch.syspath_prepend(str(root / "packages" / "chem_compute_core" / "tests"))
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+
+    project_root = tmp_path / "project"
+    source = project_root / "01_原始"
+    source.mkdir(parents=True)
+    for name, content in {"POSCAR": POSCAR, "KPOINTS": KPOINTS, "POTCAR": POTCAR,
+                          "INCAR": "NSW=0\nENCUT=400\nLCHARG=.TRUE.\n"}.items():
+        (source / name).write_text(content)
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    project = {"project_root": str(project_root), "engine": "vasp", "backend": "local"}
+    process = start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_PROJECT_ROOT": str(project_root),
+        "CHEM_COMPUTE_EVIDENCE_ROOT": str(evidence),
+        "CHEM_COMPUTE_AUTHORITY_DB": str(evidence / "authority.sqlite3"),
+        "CHEM_COMPUTE_TASK_AUTHORITY_DSN": "",
+    })
+    try:
+        initialize_mcp(process)
+        discovery = call_mcp_tool(process, "chem_compute_list_tools", {
+            "server": "chem-compute", "tools": [
+                "chem_compute_project_prepare", "chem_compute_project_collect",
+            ], "detail": "full",
+        })
+        assert discovery["status"] == "ok"
+        assert all(tool["inputSchema"]["properties"] for tool in discovery["tools"])
+
+        def prepare(task, folder, **kwargs):
+            return call_mcp_tool(process, "chem_compute_project_prepare", {
+                **project, "task_id": task, "source_directory": str(folder),
+                "workdir": str(project_root / "03_计算" / (task + "_01")), "execute": True, **kwargs,
+            })
+
+        parent = prepare("parent", source, task_family="static")
+        assert parent["status"] == "prepared", parent.get("blockers")
+        parent_dir = project_root / "03_计算" / "parent_01"
+        parent_density = parent_dir / "CHGCAR"
+        parent_density.write_text(POSCAR + "\n1 1 1\n1.0\n")
+        collected = call_mcp_tool(process, "chem_compute_project_collect", {
+            **project, "task_id": "parent", "artifact_names": ["CHGCAR"], "execute": True,
+        })
+        assert collected["status"] == "collected", collected
+        digest = collected["output_identity"]["CHGCAR"]["sha256"]
+        assert digest == hashlib.sha256(parent_density.read_bytes()).hexdigest()
+
+        band = source / "band"
+        band.mkdir()
+        for name in ("POSCAR", "POTCAR"):
+            (band / name).write_bytes((source / name).read_bytes())
+        (band / "KPOINTS").write_text(BAND_KPOINTS)
+        (band / "INCAR").write_text("NSW=0\nICHARG=11\nLCHARG=.FALSE.\nENCUT=400\n")
+        options = {"task_family": "band", "input_paths": [str(parent_density)],
+                   "scientific_spec": {"vasp_parent_artifacts": {"CHGCAR": digest}}}
+        child = prepare("bands", band, **options)
+        assert child["status"] == "prepared", child
+        check = child["preparation_plan"]["check"]
+        assert check["parent_artifact_inputs"]["CHGCAR"]["sha256"] == digest
+        assert child["input_identity"]["CHGCAR"] == collected["output_identity"]["CHGCAR"]
+
+        recycled = call_mcp_tool(process, "chem_compute_project_collect", {
+            **project, "task_id": "bands", "artifact_names": ["CHGCAR"], "execute": True,
+        })
+        assert recycled["status"] == "blocked", recycled
+        parent_density.write_text(POSCAR.replace("0 0 0", "0.1 0 0") + "\n1 1 1\n1.0\n")
+        changed = prepare("changed", band, **options)
+        assert changed["status"] == "blocked" and "vasp_parent_artifact_hash_mismatch:CHGCAR" in changed["blockers"]
+        options["scientific_spec"]["vasp_parent_artifacts"]["CHGCAR"] = hashlib.sha256(
+            parent_density.read_bytes()
+        ).hexdigest()
+        wrong_geometry = prepare("wrong-geometry", band, **options)
+        assert "vasp_chgcar_geometry_mismatch" in wrong_geometry["blockers"]
+
+        methods = {
+            "cell_relax": "NSW=5\nIBRION=2\nISIF=3\nEDIFFG=-0.03",
+            "dimer": "NSW=5\nIBRION=44\nISIF=2\nEDIFFG=-0.03",
+            "dfpt": "NSW=1\nIBRION=8\n",
+            "aimd": "NSW=5\nIBRION=0\nISIF=2\nMDALGO=2\nTEBEG=300\nTEEND=300\nPOTIM=1",
+            "defect": "NSW=0\nIBRION=-1\n",
+            "hse": "NSW=0\nLHFCALC=.TRUE.\nHFSCREEN=0.2",
+            "dft_u": "NSW=0\nLDAU=.TRUE.\nLDAUTYPE=2\nLDAUL=0\nLDAUU=2\nLDAUJ=0",
+            "soc": "NSW=0\nLSORBIT=.TRUE.\nMAGMOM=0 0 1\nSAXIS=0 0 1",
+            "elastic": "NSW=0\nISIF=2\n",
+            "constant_potential": "NSW=0\nLSOL=.TRUE.\nEFERMI_REF=-4.44\n",
+        }
+        for family, incar in methods.items():
+            folder = source / family
+            folder.mkdir()
+            structure = POSCAR + "\n1 0 0\n" if family == "dimer" else POSCAR
+            for name, content in {"POSCAR": structure, "KPOINTS": KPOINTS, "POTCAR": POTCAR,
+                                  "INCAR": "ENCUT=400\n" + incar}.items():
+                (folder / name).write_text(content)
+            method = prepare(family, folder, task_family=family,
+                             **({"executable": "vasp_ncl"} if family == "soc" else {}))
+            assert method["status"] == "prepared", (family, method.get("blockers"))
+            assert not method["scientific_qualification_passed"]
+        (source / "dfpt" / "INCAR").write_text("ENCUT=400\nNSW=0\nIBRION=8\n")
+        invalid = prepare("dfpt-invalid", source / "dfpt", task_family="dfpt")
+        assert "frequency_requires_ionic_step_and_selected_vibrational_method" in invalid["blockers"]
+
+        defect = source / "defect"
+        (defect / "POTCAR").write_text(POTCAR.replace("End of Dataset", "ZVAL = 1.0;\nEnd of Dataset"))
+        (defect / "INCAR").write_text("ENCUT=400\nNSW=0\nIBRION=-1\nNELECT=2\n")
+        negative = {"scientific_spec": {"defect_charge_state": -1}}
+        charged = prepare("defect-negative", defect, task_family="defect", **negative)
+        assert charged["status"] == "prepared", charged.get("blockers")
+        assert charged["defect_charge_evidence"]["expected_nelect"] == 2
+        (defect / "INCAR").write_text("ENCUT=400\nNSW=0\nIBRION=-1\nNELECT=1\n")
+        mismatch = prepare("defect-charge-mismatch", defect, task_family="defect", **negative)
+        assert "defect_nelect_does_not_match_neutral_valence_minus_charge" in mismatch["blockers"]
+
+        def collect_and_analyze(task, artifact_names):
+            collected = call_mcp_tool(process, "chem_compute_project_collect", {
+                **project, "task_id": task, "artifact_names": artifact_names, "execute": True,
+            })
+            assert collected["status"] == "collected", collected.get("blockers")
+            analysis = call_mcp_tool(process, "chem_compute_project_analyze", {
+                **project, "task_id": task, "execute": True, "receipt_detail": "full",
+            })
+            return analysis["analysis_result"]["specialized_observation"]
+
+        dfpt = project_root / "03_计算" / "dfpt_01"
+        def analyze_dfpt():
+            return collect_and_analyze("dfpt", ["OUTCAR", "OSZICAR"])
+
+        text = ("vasp.6.4.0\nIteration 1( 1)\naborting loop because EDIFF is reached\n"
+                "free energy TOTEN = -1.0 eV\n"
+                " 1 f = 1.0 THz 6.28 2PiTHz 33.35 cm-1 4.14 meV\n")
+        (dfpt / "OSZICAR").write_text(" 1 F= -1.0 E0= -1.0 d E = 0.0\n")
+        (dfpt / "OUTCAR").write_text(text)
+        assert "specialized_output_incomplete" in analyze_dfpt()["blockers"]
+        footer = "General timing and accounting informations\n"
+        (dfpt / "OUTCAR").write_text(text + footer)
+        assert "frequency_mode_count_unverified" in analyze_dfpt()["blockers"]
+        (dfpt / "OUTCAR").write_text(text + "".join(
+            f" {i} f = 1.0 THz 6.28 2PiTHz 33.35 cm-1 4.14 meV\n" for i in (2, 3)
+        ) + footer)
+        observation = analyze_dfpt()
+        assert observation["mode_count"] == 3 and observation["status"] == "observed"
+        assert observation["qualification_ceiling"] == "not_qualified"
+        good_output = (dfpt / "OUTCAR").read_text()
+        (dfpt / "OUTCAR").write_text(good_output.replace("Iteration 1", "IBRION = 5\nIteration 1"))
+        wrong_method = analyze_dfpt()
+        assert "effective_setting_mismatch:IBRION" in wrong_method["blockers"]
+
+        cell_relax = project_root / "03_计算" / "cell_relax_01"
+        final_geometry = POSCAR.replace("4 0 0", "4.1 0 0").replace("Direct\n0 0 0", "Direct\n0.1 0 0")
+        outcar_relax = (
+            "vasp.6.4\nENCUT = 400\nIBRION = 2\nISIF = 3\n"
+            "Iteration 1( 1)\naborting loop because EDIFF is reached\n"
+            "direct lattice vectors     reciprocal lattice vectors\n4.1 0 0\n0 4 0\n0 0 4\n"
+            "POSITION TOTAL-FORCE (eV/Angst)\n--------\n0.41 0 0 0.01 0 0\n--------\n"
+            "FREE ENERGIE OF THE ION-ELECTRON SYSTEM\nfree energy TOTEN = -1.0 eV\n"
+            "reached required accuracy\n" + footer
+        )
+        (cell_relax / "OUTCAR").write_text(outcar_relax)
+        (cell_relax / "OSZICAR").write_text(" 1 F= -1.0 E0= -1.0 d E = 0.0\n")
+        contcar = cell_relax / "CONTCAR"
+        contcar.write_text(final_geometry.replace("4.1 0 0", "4.2 0 0"))
+        artifacts = ["OUTCAR", "CONTCAR", "OSZICAR"]
+        wrong_cell = collect_and_analyze("cell_relax", artifacts)
+        assert "relaxation_final_force_cell_mismatch" in wrong_cell["blockers"]
+        assert "frequency_child_source" not in wrong_cell
+        contcar.write_text(final_geometry)
+        optimized = collect_and_analyze("cell_relax", artifacts)
+        assert optimized["status"] == "observed", optimized["blockers"]
+        child_options = {"task_family": "frequency", "input_path": str(contcar),
+                         "scientific_spec": optimized["frequency_child_source"]}
+        (source / "dfpt" / "INCAR").write_text("ENCUT=400\nNSW=1\nIBRION=5\nNFREE=2\nPOTIM=0.01\n")
+        child = prepare("frequency-child", source / "dfpt", **child_options)
+        assert child["status"] == "prepared", child.get("blockers")
+        assert child["parent_geometry"]["sha256"] == optimized["frequency_child_source"]["vasp_parent_geometry"]["sha256"]
+        contcar.write_text(final_geometry.replace("0.1 0 0", "0.2 0 0"))
+        rejected = prepare("frequency-stale-parent", source / "dfpt", **child_options)
+        assert "vasp_parent_geometry_poscar_bytes_mismatch" in rejected["blockers"]
+
+        aimd = project_root / "03_计算" / "aimd_01"
+        xdat = POSCAR.removesuffix("Direct\n0 0 0\n") + "".join(
+            f"Direct configuration= {i}\n0 0 0\n" for i in range(1, 6))
+        (aimd / "OSZICAR").write_text("".join(
+            f"{i} T= {300+i} E= {-3+.001*i} F= -3.1 mag= 1\n" for i in range(1, 6)))
+        md_out = "".join(
+            f"Iteration {i}( 1)\naborting loop because EDIFF is reached\n"
+            f"temperature T= {300+i} K\nfree energy TOTEN = -3.1 eV\n" for i in range(1, 6))
+        (aimd / "OUTCAR").write_text(md_out + footer)
+        artifacts = ["OUTCAR", "OSZICAR", "XDATCAR"]
+        (aimd / "XDATCAR").write_text(xdat.replace("configuration= 4", "configuration= 3"))
+        damaged = collect_and_analyze("aimd", artifacts)
+        assert "incomplete_trajectory" in damaged["trajectory"]["blockers"]
+        assert "trajectory_handoff" not in damaged
+        (aimd / "XDATCAR").write_text(xdat)
+        sampled = collect_and_analyze("aimd", artifacts)
+        trajectory = sampled["trajectory"]
+        assert trajectory["status"] == "ok"
+        assert trajectory["segments"][0]["energy_slope_ev_ps"] == pytest.approx(1)
+        assert trajectory["temperature_crosscheck"]["status"] == "consistent"
+        assert not trajectory["ensemble_equilibration_verified"]
+        handoff = sampled["trajectory_handoff"]
+        assert handoff["source_sha256"] == {
+            name: hashlib.sha256((aimd / name).read_bytes()).hexdigest() for name in artifacts
+        }
+        # Test-only integration with the independent trajectory consumer.
+        from chem_compute_md.aimd_trajectory import get_aimd_frame, ingest_aimd_trajectory
+
+        store = evidence / "aimd.sqlite"
+        source_segment = {**handoff["segment"], "source_kind": "synthetic"}
+        imported = ingest_aimd_trajectory(store, [source_segment])
+        assert imported["frame_count"] == 5, imported
+        frame = get_aimd_frame(store, 5)
+        assert frame["thermo"]["temperature_k"] == 305
+        assert frame["time_fs"] == 5
+    finally:
+        process.kill()
+        process.wait()

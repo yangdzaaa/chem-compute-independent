@@ -95,9 +95,12 @@ def _parse(engine, text, count):
                 "Ha",
             ),
         }[engine]
-        values = re.findall(pattern, text, re.M)
+        matches = list(re.finditer(pattern, text, re.M))
         if text.count(terminal) != 1:
             raise ValueError("missing_or_ambiguous_termination")
+        if engine in {"qe", "cp2k"} and any(text.index(terminal) < row.end() for row in matches):
+            raise ValueError("energy_after_backend_termination")
+        values = [row[1] for row in matches]
     if len(values) != 1 or not math.isfinite(float(values[0]) * factor):
         raise ValueError("unique_finite_energy_required")
     return dict(

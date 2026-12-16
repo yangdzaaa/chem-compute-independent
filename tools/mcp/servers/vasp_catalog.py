@@ -339,10 +339,25 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                         "required": ["min_overlap", "force_limit_ev_ang"],
                     },
                     "reuse_observations": {"type":"boolean","description":"Reuse convergence points and successful flat local family directories under CHEM_COMPUTE_EVIDENCE_ROOT. Rehash files on replay. Nested and large electronic artifacts bypass family caching."},
+                    "interface_readback": {
+                        "type": "object", "additionalProperties": False,
+                        "description": "Read executed solvent, field and dipole settings from OUTCAR. For constant potential, compare raw final Fermi energy and echoed EFERMI_REF with the supplied eV tolerance.",
+                        "properties": {"potential_tolerance_ev": {"type": "number", "exclusiveMinimum": 0}},
+                    },
                     "workers": {"type":"integer","minimum":1,"maximum":4,"description":"Bound local series or convergence point parallelism. Defaults to serial."},
                     "compare_static": {
                         "type": "boolean",
                         "description": "Review static series at identical geometry and settings except MAGMOM seeds. Require matching electron counts and method echoes.",
+                    },
+                    "compare_magnetic_axes": {
+                        "type": "object", "additionalProperties": False,
+                        "description": "SOC series_directories. Compare same-method TOTEN by distinct SAXIS after verifying final spinor-frame net moments.",
+                        "properties": {
+                            "minimum_moment_mu_b": {"type": "number", "exclusiveMinimum": 0},
+                            "maximum_axis_deviation_deg": {"type": "number", "exclusiveMinimum": 0, "maximum": 45},
+                            "maximum_relative_moment_difference": {"type": "number", "minimum": 0, "maximum": 1},
+                        },
+                        "required": ["minimum_moment_mu_b", "maximum_axis_deviation_deg", "maximum_relative_moment_difference"],
                     },
                     "charge_scan": {
                         "type": "object", "additionalProperties": False,
@@ -417,12 +432,13 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                     },
                     "modeling_request": {
                         "type": "object",
-                        "description": "For task_family=convergence, supply source_structure, increasing values and axis encut, kpoints, vacuum, layers (repeat unit without vacuum, add vacuum_angstrom), or supercell. Preflight previews bundles. Acceptance reads point-000 onward under workdir.",
+                        "description": "For task_family=convergence, supply source_structure, increasing values and axis encut, kpoints, vacuum, layers (repeat unit without vacuum, add vacuum_angstrom), supercell, or volume (five or more cell volumes in angstrom^3 for EOS). Preflight previews bundles. Acceptance reads point-000 onward under workdir.",
                     },
                     "analysis_parameters": {
                         "type": "object",
                         "description": (
-                            "Use policy=static-specialized-series.v1 and tolerance_ev_per_atom. For a surface "
+                            "Use policy=static-specialized-series.v1 and tolerance_ev_per_atom. For axis=volume "
+                            "replace the tolerance with max_fit_residual_ev and select eos_model: birchmurnaghan, vinet or murnaghan. For a surface "
                             "observable replace that tolerance and supply reference_structure and reference_kpoints. "
                             "Excess species require reservoirs with anchor element, reference_ref, chemical_potentials_ev, bounds_ev "
                             "and integer 2x2 in_plane_matrix mapping bulk to source. Thermal review needs reservoir_ref and reservoir_temperature_k. "

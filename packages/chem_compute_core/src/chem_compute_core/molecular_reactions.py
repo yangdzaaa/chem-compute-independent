@@ -14,7 +14,13 @@ from scipy.special import logsumexp
 from .molecular_analysis import finite, identity
 from .molecular_fragments import Energy, analyze_fragments
 from .molecular_irc import _rmsd, assess_paths, check_spin
-from .molecular_thermochemistry import EH, entropy_floor, relative_exchange, reservoir_exchange
+from .molecular_thermochemistry import (
+    EH,
+    classical_rotor,
+    entropy_floor,
+    relative_exchange,
+    reservoir_exchange,
+)
 
 KJ = EH * Avogadro / 1000
 ERRORS = (ValueError, TypeError, KeyError, IndexError, OSError, OverflowError)
@@ -44,9 +50,12 @@ def _read_energy(row, record, spec, conf, p, shift, engine, summary):
         raise ValueError("invalid_multiplicity")
     if not all(finite(record[k]) for k in ("temperature", "pressure", "freeenergy", "electronic")):
         raise ValueError("nonfinite_thermochemistry")
+    # A concentration reference requires an equivalent ideal-gas pressure in the source.
+    pressure = 1 if p["reference"] == "1atm" else R * record["temperature"] * 1000 / atm
+    pressure_tolerance = 0.0001 if p["reference"] == "1atm" else 0.005
     if (
         abs(record["temperature"] - p["temperature_k"]) > 0.001
-        or abs(record["pressure"] - 1) > 0.0001
+        or abs(record["pressure"] - pressure) > pressure_tolerance
     ):
         raise ValueError("temperature_or_reference_pressure_mismatch")
     if not np.isfinite(xyz).all():
@@ -69,6 +78,8 @@ def _read_energy(row, record, spec, conf, p, shift, engine, summary):
         printed_g_hartree=record["freeenergy"],
         thermal_correction_hartree=record["freeenergy"] - record["electronic"],
         standard_shift_hartree=shift,
+        observed_pressure_atm=record["pressure"],
+        observed_temperature_k=record["temperature"],
         route=record["route"],
         state=record["state"],
     )
@@ -246,6 +257,41 @@ def _exchange(row, reaction, p, ensembles, conformers):
     )
 
 
+def _bind_frequency(frequency, optimized, reference):
+    if (
+        frequency["sha256"] == optimized["sha256"]
+        and frequency["segment"]["segment_index"] == optimized["segment"]["segment_index"]
+    ):
+        raise ValueError("distinct_optimization_and_frequency_segments_required")
+    if frequency["state"] != optimized["state"]:
+        raise ValueError("optimization_frequency_state_mismatch")
+    numbers, positions = optimized["frames"][-1]
+    order = reference.get("atom_map", list(range(len(numbers))))
+    if any(type(i) is not int for i in order) or sorted(order) != list(range(len(numbers))):
+        raise ValueError("optimization_atom_map_not_bijective")
+    ordered = [numbers[i] for i in order]
+    coords = np.asarray(positions, dtype=float)
+    if coords.shape != (len(numbers), 3) or not np.isfinite(coords).all():
+        raise ValueError("optimization_final_geometry_invalid")
+    threshold = reference["max_rmsd_angstrom"]
+    if not finite(threshold) or threshold <= 0:
+        raise ValueError("positive_optimization_frequency_rmsd_limit_required")
+    distances = []
+    for elements, xyz in frequency["frames"]:
+        if elements != ordered or np.shape(xyz) != coords.shape or not np.isfinite(xyz).all():
+            raise ValueError("optimization_frequency_atoms_or_geometry_invalid")
+        distances.append(_rmsd(elements, coords[order], xyz))
+    maximum = max(distances)
+    if not finite(maximum) or maximum > threshold:
+        raise ValueError("optimization_frequency_geometry_mismatch")
+    return {
+        **{key: optimized[key] for key in ("path", "sha256", "reader", "route", "segment")},
+        "atom_map": order,
+        "max_rmsd_angstrom": maximum,
+        "rmsd_limit_angstrom": threshold,
+    }
+
+
 def reaction_batch(engine, version, p, source, reader):
     temperature = p["temperature_k"]
     if (
@@ -273,7 +319,11 @@ def reaction_batch(engine, version, p, source, reader):
         raw, digest = snapshots[path]
         segment = spec.get("segment_index")
         kind = (
-            role if role in ("forward", "reverse", "counterpoise", "single_point") else "stationary"
+            role
+            if role in ("forward", "reverse", "counterpoise", "single_point", "optimization")
+            else "frequency"
+            if "optimization" in spec
+            else "stationary"
         )
         key = (digest, segment, kind)
         if key not in cache:
@@ -291,9 +341,10 @@ def reaction_batch(engine, version, p, source, reader):
                         raise ValueError("explicit_correlated_model_same_environment_required")
                     rec = reader(path, raw, segment_index=segment, irc_role=kind)
                     _route(rec["route"], model)
-                    rec["energy_hartree"] = reader(
-                        path, raw, segment_index=segment, summary_level=model["method"]
-                    )["energy_hartree"]
+                    energy = reader(path, raw, segment_index=segment, summary_level=model["method"])
+                    if energy["segment"] != rec["segment"]["segment_index"]:
+                        raise ValueError("single_point_energy_geometry_segment_mismatch")
+                    rec["energy_hartree"] = energy["energy_hartree"]
                 else:
                     rec = reader(path, raw, segment_index=segment, irc_role=kind)
                     _route(rec["route"], p)
@@ -309,7 +360,12 @@ def reaction_batch(engine, version, p, source, reader):
                 cache[key] = str(exc)
         if isinstance(cache[key], str):
             raise ValueError(cache[key])
-        return {**deepcopy(cache[key]), "sha256": digest, "path": path, "reader": version}
+        record = {**deepcopy(cache[key]), "sha256": digest, "path": path, "reader": version}
+        if kind == "frequency":
+            reference = spec["optimization"]
+            optimized = read(reference, "optimization")
+            record["optimization"] = _bind_frequency(record, optimized, reference)
+        return record
 
     conformers = []
     ensembles = {}
@@ -332,6 +388,15 @@ def reaction_batch(engine, version, p, source, reader):
                 if type(row["degeneracy"]) is not int or row["degeneracy"] < 1:
                     raise ValueError("positive_integer_degeneracy_required")
                 record = read(conf, "stationary")
+                if "optimization" in record:
+                    row["optimization"] = record["optimization"]
+                if "candidate_id" in conf:
+                    row["candidate_id"] = conf["candidate_id"]
+                    if (
+                        not row["candidate_id"]
+                        or record.get("echoed_candidate_id") != row["candidate_id"]
+                    ):
+                        raise ValueError("candidate_title_missing_or_mismatched")
                 row["spin_check"] = check_spin(record, p.get("spin_tolerance"))
                 if "smiles" in spec:
                     from ase.data import chemical_symbols
@@ -380,7 +445,9 @@ def reaction_batch(engine, version, p, source, reader):
                     if "fragments" in conf or "counterpoise" in conf:
                         raise ValueError("layer_and_cp_combination_unsupported")
                 row.update(
-                    sha256=record["sha256"], segment_index=record["segment"]["segment_index"]
+                    sha256=record["sha256"],
+                    segment_index=record["segment"]["segment_index"],
+                    segment=record["segment"],
                 )
                 key = (row["sha256"], row["segment_index"])
                 if key in seen:
@@ -440,20 +507,44 @@ def reaction_batch(engine, version, p, source, reader):
                         raise ValueError("rotor_full_scan_required")
                     row["scan_max_step_deg"] = float(np.diff(points[:, 0]).max())
                     row["scan_closure_kj_mol"] = float(points[-1, 1] - points[0, 1])
-                    delta = rotor["replacement_minus_rrho_kj_mol"]
-                    if not finite(delta):
-                        raise ValueError("finite_rotor_correction_required")
-                    row["external_rotor"] = rotor
-                    row["g_hartree"] += delta / KJ
+                    model = rotor.get("model", "external")
+                    if model == "external":
+                        delta = rotor["replacement_minus_rrho_kj_mol"]
+                        if not finite(delta):
+                            raise ValueError("finite_rotor_correction_required")
+                        row["external_rotor"] = rotor
+                        row["g_hartree"] += delta / KJ
+                    elif model == "classical_1d_v1":
+                        if any(
+                            rotor[field].casefold() != p[field].casefold()
+                            for field in ("method", "basis", "environment")
+                        ):
+                            raise ValueError("rotor_scan_level_mismatch")
+                        resolved = classical_rotor(points, modes[index], temperature, rotor)
+                        row["integrated_rotor"] = {**rotor, **resolved}
+                        row["g_hartree"] += resolved["replacement_minus_rrho_hartree"]
+                    else:
+                        raise ValueError("unknown_rotor_model")
                 if "single_point_model" in p or "single_point" in conf:
                     if "fragments" in conf or row["energy_scope"] != "molecular":
                         raise ValueError("composite_requires_uncorrected_molecular_reference")
                     point = read(conf["single_point"], "single_point")
-                    limit = p["single_point_model"]["max_rmsd_angstrom"]
-                    z, xyz = point["frames"][-1]
+                    model = p["single_point_model"]
+                    limit = model["max_rmsd_angstrom"]
+                    source_numbers, source_xyz = point["frames"][-1]
+                    mapping = conf["single_point"].get("atom_map", list(range(len(source_numbers))))
+                    if (
+                        any(type(index) is not int for index in mapping)
+                        or sorted(mapping) != list(range(len(source_numbers)))
+                        or len(source_xyz) != len(source_numbers)
+                    ):
+                        raise ValueError("single_point_atom_map_not_bijective")
+                    z = [source_numbers[i] for i in mapping]
+                    xyz = np.asarray([source_xyz[i] for i in mapping], dtype=float)
                     if (
                         z != spec["atomnos"]
                         or point["state"] != record["state"]
+                        or xyz.shape != (len(z), 3)
                         or not np.isfinite(xyz).all()
                     ):
                         raise ValueError("single_point_state_or_atoms_mismatch")
@@ -463,8 +554,22 @@ def reaction_batch(engine, version, p, source, reader):
                     delta = point["energy_hartree"] - record["electronic"]
                     row.update(
                         single_point={
-                            k: point[k]
-                            for k in ("route", "path", "sha256", "segment", "energy_hartree")
+                            **{
+                                k: point[k]
+                                for k in (
+                                    "route",
+                                    "path",
+                                    "sha256",
+                                    "segment",
+                                    "energy_hartree",
+                                    "state",
+                                    "reader",
+                                )
+                            },
+                            "method": model["method"],
+                            "basis": model["basis"],
+                            "environment": model["environment"],
+                            "atom_map": mapping,
                         },
                         single_point_rmsd_angstrom=distance,
                         electronic_shift_hartree=delta,

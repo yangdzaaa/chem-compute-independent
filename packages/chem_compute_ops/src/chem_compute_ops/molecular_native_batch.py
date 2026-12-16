@@ -8,6 +8,9 @@ from chem_compute_core.molecular_analysis import finite, identity
 
 
 def batch(service, request):
+    detail = request["parameters"].get("detail", "full")
+    if detail not in ("full", "compact"):
+        raise ValueError("native_batch_detail_must_be_full_or_compact")
     rows = []
     for index, spec in enumerate(request["parameters"]["sources"]):
         row = dict(case=index, status="blocked")
@@ -22,7 +25,8 @@ def batch(service, request):
                 raise ValueError("explicit_charge_and_tolerances_required")
             checks = []
             row["checks"] = checks
-            expected = service._source(path)[1]
+            snapshot = service._source(path)
+            expected = snapshot[1]
             row["sha256"] = expected
             method = spec["charge_method"]
             ids = spec["orbital_ids"]
@@ -48,7 +52,8 @@ def batch(service, request):
                             source_path=path,
                             resources=request["resources"],
                             parameters=parameters,
-                        )
+                        ),
+                        source_snapshot=snapshot,
                     )
                     if response.get("status") != "ok":
                         raise ValueError(str(response.get("blockers")))
@@ -123,10 +128,17 @@ def batch(service, request):
             OverflowError,
         ) as exc:
             row["reason"] = str(exc)
+    parameters = {key: value for key, value in request["parameters"].items() if key != "detail"}
+    analysis_id = identity([parameters, rows])
+    if detail == "compact":
+        for row in rows:
+            for check in row.get("checks", []):
+                check.pop("atoms", None)
     return dict(
         schema_version="molecular.crosscheck.v1",
         rows=rows,
-        parameters=request["parameters"],
-        analysis_id=identity([request["parameters"], rows]),
+        parameters=parameters,
+        analysis_id=analysis_id,
+        detail=detail,
         scientifically_qualified=False,
     )

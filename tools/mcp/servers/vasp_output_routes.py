@@ -8,14 +8,15 @@ import re
 from itertools import pairwise
 from pathlib import Path
 
+from chem_compute_vasp.aimd_trajectory import parse_aimd_result, parse_poscar_counts
+from chem_compute_vasp.aimd_trajectory import parse_oszicar_md as parse_oszicar_md
+from chem_compute_vasp.aimd_trajectory import parse_xdatcar_steps as parse_xdatcar_steps
 from chem_compute_vasp.calculation_analysis import (
     outcar_harmonic_thermochemistry,
     parse_slow_growth_report,
 )
-from chem_compute_vasp.diagnostic_trends import analyze_md_temperature
 from chem_compute_vasp.dos import render_vaspkit_pdos_png, vaspkit_projected_dos_sum
 from chem_compute_vasp.force_metrics import parse_force_metrics
-from chem_compute_vasp.input_validation import int_or_none
 from chem_compute_vasp.input_validation import last_finite_record_float as last_finite_record_float
 from chem_compute_vasp.input_validation import normalize_task_family as normalize_task_family
 from chem_compute_vasp.input_validation import parse_toten_energy as parse_toten_energy
@@ -208,14 +209,6 @@ def parse_poscar_atom_count(path: Path) -> int | None:
         if not all(math.isfinite(value) for value in coordinates):
             return None
     return atom_count
-
-
-def parse_poscar_counts(line: str) -> list[int] | None:
-    fields = line.split()
-    if not fields or any(not re.fullmatch(r"\d+", field) for field in fields):
-        return None
-    counts = [int(field) for field in fields]
-    return counts if sum(counts) > 0 else None
 
 
 def parse_neb_dat(path: Path) -> list[JsonDict]:
@@ -583,159 +576,6 @@ def vasp_parse_aimd(arguments: JsonDict) -> JsonDict:
     return result
 
 
-def _drift_segments(steps: list[JsonDict], dt: float, window: int) -> list[JsonDict]:
-    from statistics import linear_regression, stdev
-
-    rows = []
-    start = 0
-    for end in range(1, len(steps) + 1):
-        if (end < len(steps) and end - start < window
-                and steps[end]["step"] == steps[end - 1]["step"] + 1):
-            continue
-        group = steps[start:end]
-        row = dict(first_record=start + 1, last_record=end, first_step=group[0]["step"],
-                   last_step=group[-1]["step"], sample_span_ps=(len(group) - 1) * dt,
-                   samples=len(group), blockers=[])
-        if len(group) < 2:
-            row["blockers"].append("insufficient_samples")
-        else:
-            times = [i * dt for i in range(len(group))]
-            for key, unit in (("temperature", "k"), ("energy", "ev"), ("magnetization", "mu_b")):
-                values = [step[key] for step in group]
-                if key == "magnetization" and all(v is None for v in values):
-                    continue
-                if None in values:
-                    row["blockers"].append(key + "_missing")
-                    continue
-                slope, intercept = linear_regression(times, values)
-                residuals = [v - intercept - slope*t for t, v in zip(times, values, strict=True)]
-                row[f"{key}_slope_{unit}_ps"] = slope
-                row[f"{key}_rmse_{unit}"] = math.sqrt(sum(x*x for x in residuals) / len(group))
-                row[f"{key}_mean_{unit}"] = sum(values) / len(group)
-                row[f"{key}_sample_sd_{unit}"] = stdev(values)
-        rows.append(row)
-        start = end
-    return rows
-
-
-def parse_aimd_result(workdir: Path, *, window: int | None = None) -> JsonDict:
-    from servers.vasp_family_checks import parse_incar
-    from servers.vasp_incar_profiles import float_or_none
-
-    xdatcar_path = workdir / "XDATCAR"
-    oszicar_path = workdir / "OSZICAR"
-    incar = parse_incar(workdir / "INCAR")
-    xdat_steps, broken = _trajectory_frames(xdatcar_path) if xdatcar_path.is_file() else (0, True)
-    md_steps = parse_oszicar_md(oszicar_path) if oszicar_path.exists() else []
-    temperatures = [step["temperature"] for step in md_steps if step.get("temperature") is not None]
-    energies = [step["energy"] for step in md_steps if step.get("energy") is not None]
-    blockers = []
-    if not md_steps or any(step["step"] != i for i, step in enumerate(md_steps, 1)):
-        blockers.append("md_step_discontinuity")
-    if len(temperatures) != len(md_steps) or len(energies) != len(md_steps):
-        blockers.append("md_temperature_or_energy_missing")
-    if len(md_steps) != int_or_none(incar.get("NSW")):
-        blockers.append("md_step_count_unverified")
-    stride = int_or_none(incar.get("NBLOCK", "1"))
-    trajectory_broken = broken or not stride or stride < 1 or xdat_steps != len(md_steps) // stride
-    if trajectory_broken:
-        blockers.append("incomplete_trajectory")
-    dt = float_or_none(incar.get("POTIM"))
-    segments = {}
-    continuous = "md_step_discontinuity" not in blockers
-    if window:
-        if dt is None or not 0 < dt < math.inf or incar.get("IBRION") != "0":
-            blockers.append("aimd_requires_ibrion_zero_and_positive_timestep")
-        else:
-            segments = dict(
-                timestep_fs=dt, segments=_drift_segments(md_steps, dt / 1000, window),
-                conditions={k: incar.get(k) for k in ("MDALGO", "SMASS", "TEBEG", "TEEND", "NBLOCK")},
-                scope="OSZICAR.E trend only; thermostat work and equilibration not verified",
-            )
-            if (workdir / "OUTCAR").is_file():
-                from chem_compute_vasp.text_output import stream_outcar_summary
-
-                history = stream_outcar_summary(workdir / "OUTCAR")["aimd_temperature_history"]
-                cross = dict(status="unavailable", observations=len(history), tolerance_k=0.1)
-                if history and len(history) == len(temperatures) == len(md_steps):
-                    delta = max(abs(r["temperature_k"] - t) for r,t in zip(history, temperatures, strict=True))
-                    cross.update(max_difference_k=delta, status="consistent" if delta <= 0.1 else "conflict")
-                    if delta > 0.1:
-                        blockers.append("temperature_source_conflict")
-                elif history:
-                    blockers.append("temperature_history_length_mismatch")
-                segments["temperature_crosscheck"] = cross
-    return {
-        **segments,
-        "status": "partial" if blockers else "ok",
-        "blockers": blockers,
-        "ensemble_equilibration_verified": False,
-        "energy_kind": "OSZICAR.E_eV",
-        "workdir": str(workdir),
-        "xdatcar_steps": xdat_steps,
-        "oszicar_steps": len(md_steps),
-        "temperature_first": temperatures[0] if temperatures else None,
-        "temperature_last": temperatures[-1] if temperatures else None,
-        "temperature_drift": temperatures[-1] - temperatures[0]
-        if continuous and len(temperatures) == len(md_steps) >= 2 else None,
-        "temperature_trend": analyze_md_temperature(
-            temperatures,
-            tebeg=float_or_none(incar.get("TEBEG")),
-        ),
-        "energy_first": energies[0] if energies else None,
-        "energy_last": energies[-1] if energies else None,
-        "energy_drift": energies[-1] - energies[0]
-        if continuous and len(energies) == len(md_steps) >= 2 else None,
-        "trajectory_broken": trajectory_broken,
-    }
-
-
-def _trajectory_frames(path: Path) -> tuple[int, bool]:
-    count = 0
-    with path.open(errors="replace") as handle:
-        header = [handle.readline() for _ in range(6)]
-        counts = parse_poscar_counts(header[5]) or parse_poscar_counts(handle.readline())
-        if not counts:
-            return 0, True
-        atoms = sum(counts)
-        for line in handle:
-            if not re.match(r"\s*Direct\s+configuration=\s*\d+", line, re.I):
-                continue
-            for _ in range(atoms):
-                tokens = handle.readline().split()
-                try:
-                    if len(tokens) < 3 or not all(math.isfinite(float(x)) for x in tokens[:3]):
-                        return count, True
-                except ValueError:
-                    return count, True
-            count += 1
-    return count, not count
-
-
-def parse_xdatcar_steps(path: Path) -> int:
-    text = path.read_text(encoding="utf-8", errors="replace")
-    return len(re.findall(r"Direct configuration=", text, flags=re.I))
-
-
-def parse_oszicar_md(path: Path) -> list[JsonDict]:
-    steps = []
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        if "T=" not in line:
-            continue
-        step_match = re.match(r"\s*(\d+)", line)
-        if step_match:
-            steps.append(
-                {
-                    "step": int(step_match.group(1)),
-                    "temperature": last_finite_record_float(line, r"\bT\s*="),
-                    "energy": last_finite_record_float(line, r"\bE\s*="),
-                    "magnetization": last_finite_record_float(line, r"\bmag\s*=")
-                    if re.search(r"\bmag\s*=\s*\S+\s*$", line, re.I) else None,
-                }
-            )
-    return steps
-
-
 def _mesh_thermal(path: Path, temperatures: list[float], options: JsonDict) -> JsonDict:
     import numpy as np
     import yaml
@@ -1044,8 +884,7 @@ def parse_elastic_eos_result(workdir: Path, *, fit: str | None = None) -> JsonDi
                 retry.append(directory.name)
     if fit:
         import numpy as np
-        from ase.eos import EquationOfState
-        from ase.units import GPa
+        from chem_compute_vasp.modeling.specialized import fit_static_eos
 
         result = {"rows": rows, "row_count": len(rows), "retry_labels": retry, "status": "needs_attention",
                   "energy_kind": "TOTEN_eV", "volume_unit": "angstrom3", "stress_unit": "kbar"}
@@ -1055,20 +894,12 @@ def parse_elastic_eos_result(workdir: Path, *, fit: str | None = None) -> JsonDi
         if len(set(volumes)) != len(rows) or len(rows) < 5:
             return {**result, "blockers": ["five_or_more_distinct_volumes_required"]}
         try:
-            eos = EquationOfState(volumes, [r["energy"] for r in rows], eos=fit)
-            v, e, b = eos.fit()
-            residual = eos.func(np.asarray(volumes), *eos.eos_parameters) - np.array([r["energy"] for r in rows])
-            if not np.isfinite(residual).all():
-                raise ValueError("nonfinite_eos_residual")
-            if not min(volumes) < v < max(volumes) or b <= 0 or not np.isfinite([v, e, b]).all():
-                raise ValueError("unbracketed_or_unstable_eos")
+            fitted = fit_static_eos(volumes, [r["energy"] for r in rows], fit)
         except (ValueError, RuntimeError, ArithmeticError, np.linalg.LinAlgError) as exc:
             return {**result, "blockers": [str(exc)]}
-        return {**result, "status": "review", "fit": {"model": fit, "volume_angstrom3": float(v),
-                "energy_rmse_ev": float(np.sqrt(np.mean(residual**2))),
-                "predicted_minus_observed_ev": residual.tolist(),
-                "largest_residual_label": rows[int(np.argmax(np.abs(residual)))]["label"],
-                "minimum_energy_ev": float(e), "bulk_modulus_gpa": float(b / GPa)}}
+        residual = fitted["predicted_minus_observed_ev"]
+        fitted["largest_residual_label"] = rows[int(np.argmax(np.abs(residual)))]["label"]
+        return {**result, "status": "review", "fit": fitted}
     return {
         "status": "ok",
         "workdir": str(workdir),

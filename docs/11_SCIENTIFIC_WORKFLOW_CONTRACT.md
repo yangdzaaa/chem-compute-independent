@@ -44,6 +44,7 @@ See the executable [request examples](../packages/chem_compute_core/tests/test_c
   an immutable versioned snapshot including inputs and details. Concurrent
   edits produce separate snapshots. Failed items and external file references
   are checked again. Rotate the source reference when upstream context changes.
+  Version 5 snapshots require a fresh full request when migrating from version 4.
 * For matched costs use `chem_compute_campaign_evidence_matrix` once. Set
   `paired` to the ML `aligned` object including its export digest and add
   `from_tasks=true` alongside the digest. Supply `tasks` with matching origin
@@ -52,6 +53,8 @@ See the executable [request examples](../packages/chem_compute_core/tests/test_c
   for a complete window. In `efficiency.workflows` supply id, stages (system
   IDs) and currency. A null upper bound leaves the final cost or duration
   unknown. The lower bound counts observed charges or elapsed span.
+  Supply `observed_s` for an unresolved attempt to include the latest observation
+  in the elapsed lower bound. Use the same clock as `prepared_s` and `accepted_s`.
   See [receipt and replay examples](../packages/chem_compute_core/tests/test_bridge_replay.py).
   Include the preparation response's `lineage` on a final-geometry retry.
   The parent must be the preceding attempt of that system. The retry cost
@@ -94,6 +97,11 @@ See the executable [request examples](../packages/chem_compute_core/tests/test_c
   the same time and initial conditions. Provide species order, source and
   matching conditions. Residuals use the local generator. No steady-state
   or turnover claim follows from a finite-time endpoint.
+* Query spatial kMC with `task={"task_family":"microkinetics","schema":"lattice_kmc"}`.
+  For a gated run set `handoff.model` to `lattice_kmc` and provide `handoff.document`
+  and `handoff.options.event_budget` per replica. If status is `partial`, pass
+  `required_followups[0].checkpoint` back as `handoff.checkpoint` with the original
+  document. Check production windows, sampling and lattice size separately.
 * For open `microkinetics`, set `handoff.model` to `open`. See the
   [competition and transfer cases](../packages/chem_compute_core/tests/test_open_kinetics.py).
   Use standard Gibbs energies `g_ev` per species and `forward_barrier_ev` per event
@@ -139,6 +147,11 @@ See the executable [request examples](../packages/chem_compute_core/tests/test_c
   per marker. These screening thresholds do not establish independence.
   Selectivity is a molar share of listed nonnegative net product fluxes
   at the requested time. Uncertainties cover sampling only.
+  For a nonideal 1 M solution, choose `model=constant_activity_coefficient`
+  and supply a `gamma`, `range_mol_L` and `evidence` for each C/N marker in
+  `activity_coefficients`. Each activity is gamma times concentration divided
+  by the standard concentration. Frame or block concentrations must lie within
+  the declared range for the fitted coefficient to apply.
 * The [condition examples](../packages/chem_compute_core/tests/test_kinetic_conditions.py)
   show how to supply `che` to an open network. Use explicit unit-activity
   proton and electron reservoirs with baseline energies and a transfer
@@ -159,6 +172,18 @@ See the executable [request examples](../packages/chem_compute_core/tests/test_c
   Use one task per condition in `bridge_batch`. Declare the calibrated
   `potential_range_v` and `ph_range` in `che` to block extrapolation on the
   target scale. Without ranges the model has no calibration check.
+  With constant-potential grand free energies, supply `potential_response`
+  using `linear_grand_free_energy_interpolation`. Provide the potential scale,
+  a shared temperature, method and standard state, and ordered energy points
+  for every surface species and transition state. Include the reference
+  potential as a grid point and match its energies and barriers to the input
+  network. The grid covers the requested potential and excludes concurrent CHE
+  or NEB barrier corrections.
+  A step's `coverage_barrier` can describe a linear transition-state shift.
+  Supply matched `reference_amount_per_site` and `slope_ev_per_amount` dictionaries
+  for participating surface species and cite the fitted evidence. Both directions
+  receive the same shift, preserving their ratio at fixed state energies. The
+  rate output includes the endpoint-adjusted barriers and rate constants.
   For competing channels list the desired `products` in `steady_review`.
   Supply `barrier_covariance_ev2` in step order together with the rate-control
   product and perturbation. First-order standard deviations propagate
@@ -166,8 +191,11 @@ See the executable [request examples](../packages/chem_compute_core/tests/test_c
   Distinct parallel channels need separate connectivity evidence.
   Batch items may list upstream task IDs in `depends_on`. This orders
   evaluation and invalidates downstream cached results when inputs or
-  outputs change. Each item still supplies its own full scientific input.
-  Missing or blocked dependencies prevent dependent evaluation.
+  outputs change. For an open network, `md_from_task_id` references a passing
+  `md_interface` dependency and supplies the parent's `md_analysis`. A child
+  `periodic_state` uses the parent's static selection and may consume the
+  parent's `vasp_result`. Specify a single assessment. Missing or blocked
+  dependencies prevent dependent evaluation.
   Regenerate pre-v4 snapshots from full inputs. Persistent reuse requires
   the same local POSIX account, project root and private evidence directory.
   Distinct people sharing one account need separate private workspaces.

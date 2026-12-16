@@ -19,7 +19,7 @@ from starlette.responses import FileResponse, JSONResponse, Response, StreamingR
 from starlette.routing import Route
 
 from .workbench_runtime import ProjectionFileStore, ProjectionReadError
-from .workbench_service import WorkbenchService, sse_encode
+from .workbench_service import WorkbenchService, list_project_tasks, sse_encode
 
 _WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 _MAX_REQUEST_BYTES = 24 * 1024 * 1024
@@ -266,10 +266,11 @@ def create_workbench_app(service: WorkbenchService) -> Starlette:
             return JSONResponse(result, status_code=202)
         task_id = request.path_params.get("task_id")
         history = request.url.path.endswith("/history")
-        arguments: dict[str, Any] = {"view": "history" if history else "full", "limit": 1000}
         if task_id:
-            arguments["task_id"] = task_id
-        result = await run_in_threadpool(service.call, project, "tasks", arguments)
+            arguments = {"view": "history" if history else "full", "task_id": task_id, "limit": 100}
+            result = await run_in_threadpool(service.call, project, "tasks", arguments)
+        else:
+            result = await run_in_threadpool(list_project_tasks, service, project)
         from chem_compute_core.durable_state import DurableStateKey
 
         for task in result.get("tasks", []):

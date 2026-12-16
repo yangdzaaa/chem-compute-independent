@@ -5,6 +5,133 @@ from _mcp_router_helpers import load_mcp_module
 from test_electronic_sites import joined_inputs
 
 
+@pytest.mark.parametrize(
+    ("name", "filename", "content"),
+    [
+        ("bader", "ACF.dat", "1 0 0 0 1.0\nVACUUM CHARGE: 0\nNUMBER OF ELECTRONS: 1.0\n"),
+        ("critic2", "critic2.out", "BCP rho 0.1\n"),
+        ("lobster", "lobsterout", "LOBSTER finished\n"),
+    ],
+)
+def test_native_postprocess_rejects_stale_output(tmp_path, monkeypatch, name, filename, content):
+    module = load_mcp_module("servers.electronic_post")
+    target = getattr(module, f"{name}_run_and_parse")
+    output = tmp_path / filename
+    output.write_text(content)
+    args = {"workdir": str(tmp_path)}
+    monkeypatch.setattr(module, "electronic_run_tool", lambda args: {"status": "failed"})
+    assert target(args)["status"] == "failed"
+    monkeypatch.setattr(module, "electronic_run_tool", lambda args: {"status": "completed"})
+    assert target(args)["status"] == "missing_output"
+
+    def write_output(args):
+        output.write_text(content)
+        return {"status": "completed"}
+
+    monkeypatch.setattr(module, "electronic_run_tool", write_output)
+    assert target(args)["status"] == "ok"
+
+
+def test_bader_imbalanced_summary_isolated(tmp_path):
+    args = joined_inputs(tmp_path)
+    with (tmp_path / "2" / "ACF.dat").open("a") as stream:
+        stream.write("VACUUM CHARGE: 0\nNUMBER OF ELECTRONS: 100\n")
+    result = load_mcp_module("servers.electronic_post").sumo_band_dos_render(args)
+    assert result["dataset"]["sources"]["2"]["issues"]["bader"] == "bader_electron_balance_mismatch"
+    assert result["dataset"]["rows"][0]["metal.bader_net"] == 0.5
+    assert result["dataset"]["csv"] is None
+
+
+def test_ddec6_native_adapter_through_mcp(tmp_path):
+    import os
+    import sys
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+
+    if os.name == "nt":
+        pytest.skip("Fixture uses a POSIX executable script")
+    program = tmp_path / "chargemol-fixture"
+    filename = "DDEC6_even_tempered_net_atomic_charges.xyz"
+    program.write_text(
+        f"#!{sys.executable}\n"
+        "from pathlib import Path\n"
+        "import sys\n"
+        'mode = Path("job_control.txt").read_text()\n'
+        'if mode == "fail":\n'
+        "    sys.exit(2)\n"
+        f"Path({filename!r}).write_text('2\\nfixture\\nFe 4 0 0 0.25\\nO 2 2 2 -0.25\\n')\n"
+    )
+    program.chmod(0o700)
+    server = start_mcp_server(
+        "compute",
+        env_overrides={
+            "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path),
+            "CHEM_COMPUTE_COMMAND_CHARGEMOL": str(program),
+        },
+    )
+
+    def invoke(tool, **kwargs):
+        response = call_mcp_tool(
+            server,
+            "chem_compute_call_tool",
+            {
+                "server": "electronic-post",
+                "tool": tool,
+                "arguments": kwargs,
+            },
+            4,
+        )
+        assert response["result"] is not None, response.get("error")
+        return response["result"]
+
+    try:
+        initialize_mcp(server)
+        schema = call_mcp_tool(
+            server,
+            "chem_compute_list_tools",
+            {
+                "server": "electronic-post",
+                "tool": "ddec6_run_and_parse",
+                "detail": "full",
+            },
+            3,
+        )
+        assert schema["tools"][0]["inputSchema"]["properties"]["parse_only"]["default"] is True
+        assert invoke("electronic_post_profile")["available_commands"]["chargemol"] == str(program)
+        request = dict(
+            workdir=str(tmp_path), parse_only=False, expected_charge_e=0, charge_tolerance_e=0.01
+        )
+        assert invoke("ddec6_run_and_parse", **request)["reason"] == "ddec6_input_missing"
+        for needed in ("CHGCAR", "AECCAR2", "POTCAR"):
+            (tmp_path / needed).write_text("fixture")
+        (tmp_path / "POSCAR").write_text(
+            "test\n1\n4 0 0\n0 4 0\n0 0 4\nFe O\n1 1\nDirect\n0 0 0\n.5 .5 .5\n"
+        )
+        script = tmp_path / "job_control.txt"
+        script.write_text("run")
+        parsed = invoke("ddec6_run_and_parse", **request)
+        assert parsed["status"] == "ok"
+        assert parsed["summary"]["geometry_status"] == "matched"
+        assert parsed["summary"]["charge_residual_e"] == 0
+        script.write_text("fail")
+        failed = invoke("ddec6_run_and_parse", **request)
+        assert failed["status"] == "failed" and not failed["summary"]["exists"]
+        parsed = invoke(
+            "ddec6_run_and_parse", **dict(request, parse_only=True, expected_charge_e=1)
+        )
+        assert parsed["status"] == "partial"
+        assert parsed["summary"]["charge_balance_status"] == "inconsistent"
+        output = tmp_path / filename
+        output.write_text(output.read_text().replace("0.25", "NaN", 1))
+        assert (
+            invoke("ddec6_run_and_parse", **dict(request, parse_only=True))["reason"]
+            == "nonfinite_ddec_atom"
+        )
+    finally:
+        server.kill()
+        server.wait()
+
+
 def test_cross_process_readback(tmp_path, monkeypatch):
     import csv
     import io

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import re
 from pathlib import Path
@@ -32,7 +33,7 @@ def memory_mb(value: str) -> int:
 
 class OrcaProjectEngine(NativeProjectEngine):
     engine_id = "orca"
-    adapter_version = "chem.compute.orca.native-project.v1"
+    adapter_version = "chem.compute.orca.native-project.v2"
     analysis_version = PARSER_CONTRACT
     analysis_reads_bytes = True
     analysis_input_files = None
@@ -45,6 +46,7 @@ class OrcaProjectEngine(NativeProjectEngine):
             "opt_freq",
             "transition_state",
             "relaxed_scan",
+            "irc",
             "nmr",
             "tddft",
         ],
@@ -123,6 +125,10 @@ class OrcaProjectEngine(NativeProjectEngine):
         base = re.search(r'(?im)^\s*%base\s+"?([^"\s]+)"?', text)
         if base and base[1] != Path(name).stem:
             blockers.append("orca_base_must_match_input_stem")
+        output_stem = Path(name).stem
+        for dependency in (output_stem + ".gbw", output_stem + ".hess"):
+            if dependency in contents:
+                blockers.append("orca_restart_dependency_conflicts_with_output:" + dependency)
         script = self.script({**arguments, "input_file": name}) if not configuration else None
         return {
             "blockers": list(dict.fromkeys(blockers)),
@@ -243,6 +249,8 @@ class OrcaProjectEngine(NativeProjectEngine):
 
         adapter = OrcaWorkbenchAdapter()
         container = inspect_input(inputs[name].decode("utf-8"))
+        if container["irc_requested"] or container["scan_requested"]:
+            raise ValueError("orca_path_recovery_requires_explicit_new_input")
         match = container["geometry_match"]
         geometry_name = (
             container["dependencies"][0] if match and match[1].lower() == "xyzfile" else name
@@ -251,11 +259,16 @@ class OrcaProjectEngine(NativeProjectEngine):
         binding = input_binding(parsed, container, original)
         if binding["blockers"]:
             raise ValueError(",".join(binding["blockers"]))
-        if not data.get("atomnos") or len(data["atomcoords"][-1]) != len(original["symbols"]):
+        if binding["status"] != "verified":
+            raise ValueError("orca_final_geometry_input_binding_unverified")
+        positions = data["atomcoords"][-1]
+        if len(positions) != len(original["symbols"]) or any(
+            len(row) != 3 or not all(math.isfinite(value) for value in row) for row in positions
+        ):
             raise ValueError("orca_complete_final_geometry_unavailable")
         geometry = {
             **original,
-            "positions": data["atomcoords"][-1],
+            "positions": positions,
             "symbols": [chemical_symbols[n] for n in data["atomnos"]],
         }
         return {

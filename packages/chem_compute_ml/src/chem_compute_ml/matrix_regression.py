@@ -10,6 +10,7 @@ from urllib.parse import quote
 from pydantic import Field, model_validator
 
 from chem_compute_ml.grouped_regression import Column, _Record
+from chem_compute_ml.regression_acquisition import AcquisitionFeedback, bind_feedback
 
 
 class MatrixLabel(_Record):
@@ -26,6 +27,7 @@ class MatrixLabel(_Record):
     split: Literal["train", "calibration", "test"] | None = None
     species: str | None = None
     element: str | None = None
+    reference_available_at: str | None = None
 
 
 class DescriptorMatrix(_Record):
@@ -69,6 +71,7 @@ class DescriptorMatrix(_Record):
 
 
 class MatrixRegression(_Record):
+    feedback: AcquisitionFeedback | None = None
     select_k: int | None = Field(default=None, ge=1)
     permutation_repeats: int = Field(default=0, ge=0, le=100)
     additional_batches: list[dict] = Field(default_factory=list)
@@ -83,6 +86,7 @@ class MatrixRegression(_Record):
     folds: int | None = None
     leave_out_by: Literal["element", "material_class", "parent_id", "material_id"] | None = None
     coverage: float | None = None
+    prospective_holdout: bool = False
 
 
 class StudyRegression(MatrixRegression):
@@ -465,7 +469,7 @@ def electronic_features(matrix, data):
     )
 
 
-def _study_request(raw):
+def _study_request(raw, *, partial_labels=False):
     from math import fsum, isclose
 
     request = dict(raw)
@@ -517,7 +521,10 @@ def _study_request(raw):
         from collections import Counter
 
         counts = Counter(r["sample_id"] for r in records)
-        if counts.keys() != expected or len(counts) != len(records):
+        selected_subset = (
+            partial_labels and field == "labels" and counts and counts.keys() <= expected
+        )
+        if (counts.keys() != expected and not selected_subset) or len(counts) != len(records):
             raise ValueError(
                 f"adsorption_sample_mismatch {field} missing={sorted(expected - counts.keys())[:5]} "
                 f"extra={sorted(counts.keys() - expected)[:5]} "
@@ -531,7 +538,7 @@ def _study_request(raw):
     references = {}
     for line, obs, label in zip(lines, study["observations"], handoff["labels"], strict=True):
         key = obs["sample_id"]
-        supplied = labels[key]
+        supplied = labels.get(key, label)
         ads, clean, gas = obs["terms_ev"]
         sha = obs["clean"]["source_sha256"]
         metadata = request["dataset"]["sample_metadata"][key] if request.get("dataset") else {}
@@ -587,21 +594,40 @@ def _study_request(raw):
             or obs["delta_e_ev"] != label["label"]
         ):
             raise ValueError("adsorption_evidence_mismatch:" + key)
-    if len(labels) != len(handoff["labels"]) or set(labels) != {
-        o["sample_id"] for o in study["observations"]
-    }:
-        raise ValueError("adsorption_sample_mismatch")
     return request
 
 
-def convert(raw):
+def convert(raw, *, partial_from=None, partial_labels=False):
+    if raw.get("feedback") is not None:
+        feedback = AcquisitionFeedback.model_validate(raw["feedback"])
+        request = {k: v for k, v in raw.items() if k != "feedback"}
+        batches = request.get("additional_batches") or []
+        if feedback.new_batches > len(batches):
+            raise ValueError("acquisition_feedback_requires_new_matrix_batches")
+        previous, prior_info = convert(
+            {
+                **request,
+                "additional_batches": batches[: -feedback.new_batches],
+                "feedback": raw["feedback"].get("previous"),
+            }
+        )
+        start = prior_info.get("feedback", {}).get(
+            "partial_from", len(batches) - feedback.new_batches
+        )
+        batch, info = convert(request, partial_from=start)
+        old_count = len(previous["rows"])
+        info["feedback"] = bind_feedback(
+            previous, batch["rows"][old_count:], info["provenance"][old_count:], raw["feedback"]
+        )
+        info["feedback"]["partial_from"] = start
+        return batch, info
     if raw.get("additional_batches"):
         base = {k: v for k, v in raw.items() if k != "additional_batches"}
         batch, info = convert(base)
         info["batch_hashes"] = [info["matrix_sha256"]]
         if "study_scope" in info:
             info["study_batches"] = [info.pop("study_scope")]
-        for extra in raw["additional_batches"]:
+        for index, extra in enumerate(raw["additional_batches"]):
             if (
                 not isinstance(extra, dict)
                 or "feature_matrix" not in extra
@@ -611,7 +637,10 @@ def convert(raw):
             ):
                 raise ValueError("invalid_matrix_batch")
             options = {k: v for k, v in base.items() if k not in ("labels", "dataset")}
-            next_batch, next_info = convert({**options, **extra})
+            next_batch, next_info = convert(
+                {**options, **extra},
+                partial_labels=partial_from is not None and index >= partial_from,
+            )
             if info["spec"] != next_info["spec"]:
                 raise ValueError("incompatible_matrix_batch")
             batch["rows"].extend(next_batch["rows"])
@@ -630,7 +659,9 @@ def convert(raw):
         return batch, info
     if "adsorption_study" in raw:
         study = raw["adsorption_study"]
-        batch, info = convert(_study_request(raw))
+        batch, info = convert(
+            _study_request(raw, partial_labels=partial_labels), partial_labels=partial_labels
+        )
         info["study_scope"] = dict(
             sha256=study["sha256"],
             parent_verified=all(o.get("parent_verified") is True for o in study["observations"]),
@@ -641,10 +672,17 @@ def convert(raw):
     matrix = request.feature_matrix
     features, spec, vectors = electronic_features(matrix, request.dataset)
     labels = {r.sample_id: r for r in request.labels}
-    if len(labels) != len(request.labels) or set(labels) != set(matrix.samples):
+    sample_ids = set(matrix.samples)
+    if len(labels) != len(request.labels) or (
+        not labels
+        or not labels.keys() <= sample_ids
+        or (not partial_labels and labels.keys() != sample_ids)
+    ):
         raise ValueError("matrix_label_id_mismatch")
-    rows = []
+    rows, provenance = [], []
     for key, src, values in zip(matrix.samples, matrix.provenance, vectors, strict=True):
+        if key not in labels:
+            continue
         label = labels[key]
         if request.dataset:
             meta = request.dataset["sample_metadata"][key]
@@ -658,22 +696,30 @@ def convert(raw):
         if label.source_sha256.lower() != src["source_sha256"].lower():
             raise ValueError(f"label_source_mismatch:{key}")
         rows.append(dict(**label.model_dump(), values=values))
+        provenance.append(src)
     return dict(
         request.model_dump(
-            exclude={"feature_matrix", "labels", "operation", "dataset", "additional_batches"}
+            exclude={
+                "feature_matrix",
+                "labels",
+                "operation",
+                "dataset",
+                "additional_batches",
+                "feedback",
+            }
         ),
         operation="grouped_regression_v1",
         features=features,
         rows=rows,
     ), dict(
         spec=spec,
-        trainable_samples=matrix.samples,
+        trainable_samples=[row["sample_id"] for row in rows],
         dataset_sha256=digest(request.dataset) if request.dataset else None,
-        provenance=matrix.provenance,
+        provenance=provenance,
         matrix_sha256=digest(raw["feature_matrix"]),
         method_compatibility_verified=matrix.ml_export is not None,
         task_identity_verified=False,
         potential_bytes_verified=False,
-        duplicate_feature_values=len({tuple(row) for row in matrix.values}) < len(rows),
+        duplicate_feature_values=len({tuple(row["values"]) for row in rows}) < len(rows),
         source_files_reread=False,
     )

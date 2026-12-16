@@ -1,0 +1,193 @@
+"""Group-preserving perturbations and summaries for regression explanations."""
+
+from collections import defaultdict
+from dataclasses import dataclass
+
+
+def correlation_sets(values, threshold):
+    """Return connected components of the training-only absolute Pearson graph."""
+    import numpy as np
+    from scipy.cluster.hierarchy import DisjointSet
+
+    spread = np.max(np.abs(values), axis=0)
+    scaled = values / np.where(spread == 0, 1, spread)
+    centered = scaled - scaled.mean(axis=0)
+    norms = np.linalg.norm(centered, axis=0)
+    normalized = centered / np.where(norms == 0, 1, norms)
+    correlations = np.clip(np.abs(normalized.T @ normalized), 0, 1)
+    components = DisjointSet(range(values.shape[1]))
+    for left, right in zip(*np.nonzero(np.triu(correlations >= threshold, k=1)), strict=True):
+        components.merge(int(left), int(right))
+    return sorted(tuple(sorted(members)) for members in components.subsets() if len(members) > 1)
+
+
+@dataclass
+class BlockExchange:
+    buckets: list
+    eligible: object
+    coverage: dict
+
+    def orders(self, repeats, seed):
+        import numpy as np
+
+        rng = np.random.default_rng(seed)
+        for _ in range(repeats):
+            order = np.arange(len(self.eligible))
+            for bucket in self.buckets:
+                cycle = bucket[rng.permutation(len(bucket))]
+                order[cycle] = np.roll(cycle, 1, axis=0)
+            yield order
+
+
+def block_exchange(rows, groups, roles, within_element, *, strata=None):
+    """Exchange complete blocks between different groups with matching row roles."""
+    import numpy as np
+
+    blocks = defaultdict(list)
+    for index, group in enumerate(groups):
+        blocks[group].append(index)
+    by_signature = defaultdict(list)
+    excluded = defaultdict(int)
+    for group in sorted(blocks):
+        block = blocks[group]
+        if strata is not None and any(strata[i] is None for i in block):
+            excluded["outside_conditioning_support"] += 1
+            continue
+        metals = {rows[i].element for i in block}
+        if within_element and (len(metals) != 1 or None in metals):
+            excluded["missing_or_mixed_element"] += 1
+            continue
+        metal = next(iter(metals)) if within_element else None
+        explicit = [roles.get(rows[i].sample_id) for i in block]
+        if any(role is not None for role in explicit):
+            row_roles = explicit
+            role_source = "declared"
+        elif len(block) == 1:
+            row_roles = [""]
+            role_source = "single_row"
+        else:
+            row_roles = [rows[i].species for i in block]
+            role_source = "species"
+        if None in row_roles or len(set(row_roles)) != len(block):
+            excluded["ambiguous_row_roles"] += 1
+            continue
+        ordered = sorted(zip(row_roles, block, strict=True))
+        signature = (role_source, tuple(role for role, _ in ordered), metal)
+        if strata is not None:
+            signature += (tuple(strata[index] for _, index in ordered),)
+        by_signature[signature].append([index for _, index in ordered])
+
+    buckets = []
+    eligible = np.zeros(len(rows), dtype=bool)
+    for bucket in by_signature.values():
+        if len(bucket) == 1:
+            excluded["no_compatible_donor"] += 1
+            continue
+        indices = np.asarray(bucket)
+        buckets.append(indices)
+        eligible[indices] = True
+    return BlockExchange(
+        buckets,
+        eligible,
+        dict(
+            eligible_groups=sum(map(len, buckets)),
+            eligible_rows=int(eligible.sum()),
+            total_groups=len(blocks),
+            total_rows=len(rows),
+            excluded_groups=dict(excluded),
+            donor_buckets=len(buckets),
+        ),
+    )
+
+
+def conditioning_strata(train, held, columns, bins):
+    """Assign donor-matching bins using training quantiles and training support."""
+    import numpy as np
+
+    train = train[:, columns]
+    held = held[:, columns]
+    low, high = train.min(axis=0), train.max(axis=0)
+    inside = ((held >= low) & (held <= high)).all(axis=1)
+    cuts = []
+    for index, column in enumerate(train.T):
+        distinct = np.unique(column)
+        if len(distinct) <= bins:
+            cuts.append(distinct[:-1] * 0.5 + distinct[1:] * 0.5)
+        else:
+            candidates = np.quantile(column, np.arange(1, bins) / bins)
+            cuts.append(
+                np.unique(candidates[(low[index] < candidates) & (candidates < high[index])])
+            )
+    assignments = np.column_stack(
+        [np.searchsorted(cut, col, side="right") for cut, col in zip(cuts, held.T, strict=True)]
+    )
+    return (
+        [
+            tuple(row) if supported else None
+            for row, supported in zip(assignments, inside, strict=True)
+        ],
+        [
+            dict(minimum=float(a), maximum=float(b), cut_points=cut.tolist())
+            for a, b, cut in zip(low, high, cuts, strict=True)
+        ],
+    )
+
+
+def group_means(values, groups):
+    import numpy as np
+
+    _, inverse, sizes = np.unique(groups, return_inverse=True, return_counts=True)
+    return np.bincount(inverse, weights=values) / sizes
+
+
+def error_summary(errors, groups):
+    import numpy as np
+
+    values = group_means(errors, groups)
+    return dict(
+        rows=len(errors),
+        groups=len(values),
+        group_mae=float(values.mean()) if len(values) else None,
+        row_mae=float(errors.mean()) if len(errors) else None,
+        row_rmse=float(np.sqrt(np.mean(np.square(errors)))) if len(errors) else None,
+    )
+
+
+def paired_effect(deltas, groups, repeats, level, seed, scope):
+    """Resample paired group losses conditional on the realized fits and perturbations."""
+    import numpy as np
+
+    values = group_means(deltas, groups)
+    result = dict(rows=len(deltas), groups=len(values), delta_group_mae=None, interval=None)
+    if len(values) < 2:
+        result.update(status="insufficient_groups", interval_status="insufficient_groups")
+        return result
+    result.update(status="descriptive", delta_group_mae=float(values.mean()))
+    if repeats and len(values) >= 6:
+        # Keep peak allocation bounded independently of the number of draws.
+        rng = np.random.default_rng(seed)
+        draws = np.empty(repeats)
+        chunk_size = min(64, max(1, 262144 // len(values)))
+        for start in range(0, repeats, chunk_size):
+            stop = min(start + chunk_size, repeats)
+            indices = rng.integers(len(values), size=(stop - start, len(values)))
+            draws[start:stop] = values[indices].mean(axis=1)
+        tail = (1 - level) / 2
+        low, high = np.quantile(draws, [tail, 1 - tail])
+        result["interval"] = dict(
+            lower=float(low),
+            upper=float(high),
+            level=level,
+            draws=repeats,
+            status="conditional_group_bootstrap"
+            if scope == "independent_test"
+            else "descriptive_resampling_range",
+        )
+    result["interval_status"] = (
+        result["interval"]["status"]
+        if result["interval"]
+        else "insufficient_groups"
+        if repeats
+        else "disabled"
+    )
+    return result

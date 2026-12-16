@@ -88,6 +88,7 @@ def intervals(records, coverage):
             count=len(group),
             independent_groups=len({r["group"] for r in group}),
             coverage=mean(r["covered"] for r in group),
+            group_coverage=_group_coverage(group),
             mean_width=2 * radius,
             unseen_element=e not in seen,
         )
@@ -102,9 +103,18 @@ def intervals(records, coverage):
         strata=strata,
         tests=tests,
         coverage=mean(r["covered"] for r in tests),
+        test_groups=len({r["group"] for r in tests}),
+        group_coverage=_group_coverage(tests),
         mean_width=2 * radius,
         limitation="Unseen means absent from supplied train and calibration rows. Distribution shift can invalidate nominal coverage.",
     )
+
+
+def _group_coverage(rows):
+    outcomes = defaultdict(lambda: True)
+    for row in rows:
+        outcomes[row["group"]] &= row["covered"]
+    return mean(outcomes.values())
 
 
 def calibrate(raw):

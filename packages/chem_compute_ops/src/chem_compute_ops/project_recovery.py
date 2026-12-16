@@ -86,7 +86,7 @@ def _unchanged_parent(source: Any, parent: Any, input_identity: Any, output_name
 def recover_final_geometry(runtime: Any, arguments: dict[str, Any], source: Any, record: Any, engine: Any) -> Any:
     if arguments.get("recovery_mode") != "final_geometry":
         raise ValueError("native_recovery_mode_not_supported")
-    if engine.engine_id not in {"vasp", "gaussian"}:
+    if engine.engine_id not in {"vasp", "gaussian", "orca"}:
         raise ValueError("native_final_geometry_recovery_not_supported_for_engine")
     new_id = str(arguments.get("new_task_id") or "")
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", new_id) or new_id == record["task_id"]:

@@ -1,0 +1,582 @@
+"""Exercise the source stdio router and CHGNet workflow with isolated synthetic labels."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import io
+import json
+import os
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
+from pathlib import Path
+from time import perf_counter
+
+import pytest
+from ase.io import read
+from chem_compute_ml.mlp_aimd import AIMD_SCHEMA, _aimd_digest
+
+from chem_compute_ml import mlp_workflow
+
+ROOT = Path(__file__).resolve().parents[3]
+STATE = {"charge": 0, "multiplicity": 1}
+SETTINGS = {
+    "seed": 11,
+    "epochs": 4,
+    "learning_rate": 0.004,
+    "force_weight": 1,
+    "min_distance_angstrom": 1.4,
+}
+
+
+def _geom(distance):
+    return {
+        "symbols": ["Na", "Cl"],
+        "pbc": [True, True, True],
+        "cell_angstrom": [[9, 0, 0], [0, 9, 0], [0, 0, 9]],
+        "positions_angstrom": [[0, 0, 0], [distance, 0, 0]],
+    }
+
+
+def _manifest(distances, origin="fixture"):
+    rows = []
+    for index, distance in enumerate(distances):
+        geometry = _geom(distance)
+        source = {"task_ref": f"独立轨迹-{origin}-{index}", "source_kind": "synthetic"}
+        frame_id = _aimd_digest({"geometry": geometry, "source": source})
+        rows.append(
+            {
+                "frame_id": frame_id,
+                "filename": f"{frame_id}.extxyz",
+                "geometry_sha256": _aimd_digest(geometry),
+                "geometry": geometry,
+                "source": source,
+                "atom_index_base": 0,
+            }
+        )
+    return {"schema_version": AIMD_SCHEMA, "frames": rows}
+
+
+def _label(frame, index):
+    geometry = deepcopy(frame["geometry"])
+    distance = geometry["positions_angstrom"][1][0] - geometry["positions_angstrom"][0][0]
+    force = 0.5 * (distance - 2.56)
+    geometry["symbols"].reverse()
+    geometry["positions_angstrom"].reverse()
+    geometry["positions_angstrom"][0][0] += 9
+    return {
+        "frame_id": frame["frame_id"],
+        "method_ref": "synthetic-harmonic",
+        "task_ref": f"DFT-fixture-{index}",
+        "artifact_sha256": hashlib.sha256(str(index).encode()).hexdigest(),
+        "scf_status": "converged",
+        "source_kind": "synthetic",
+        **geometry,
+        "forces_ev_per_angstrom": [[-force, 0, 0], [force, 0, 0]],
+        "energy_ev": 0.25 * (distance - 2.56) ** 2,
+        "energy_kind": "electronic_free_energy_ev",
+        "source_to_label_atom_index": [1, 0],
+    }
+
+
+def _environment():
+    return {
+        "PYTHONPATH": os.pathsep.join(map(str, sorted((ROOT / "packages").glob("*/src")))),
+        "CHEM_COMPUTE_REPO_ROOT": str(ROOT),
+        "CHEM_COMPUTE_AUTHORITY_DB": "",
+        "OPENBLAS_NUM_THREADS": "1",
+        "OMP_NUM_THREADS": "1",
+        "MKL_NUM_THREADS": "1",
+        "VECLIB_MAXIMUM_THREADS": "1",
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+
+
+def _md_bind(manifest, labels):
+    # Use the existing MD domain binder across its serialized handoff.
+    command = (
+        "import json, sys; from chem_compute_md.aimd_sampling_export import bind_aimd_dft_labels; "
+        "manifest, labels = json.load(sys.stdin); "
+        "print(json.dumps(bind_aimd_dft_labels(manifest, labels, method_ref='synthetic-harmonic', "
+        "energy_kind='electronic_free_energy_ev')))"
+    )
+    process = subprocess.run(
+        [sys.executable, "-c", command],
+        input=json.dumps([manifest, labels]),
+        capture_output=True,
+        text=True,
+        env={**os.environ, **_environment()},
+        cwd=ROOT,
+        timeout=20,
+    )
+    assert process.returncode == 0, process.stderr
+    return json.loads(process.stdout)
+
+
+def _md_export(project):
+    command = r"""
+import json, sys
+from pathlib import Path
+from chem_compute_md.aimd_trajectory import ingest_aimd_trajectory
+from chem_compute_md.aimd_sampling_export import export_aimd_frames
+root = Path(sys.argv[1])
+frames = []
+for index, distance in enumerate((2.42, 2.78, 2.53)):
+    source = root / f'synthetic-{index}.xyz'
+    source.write_text(f'2\n i = 1, time = 1, E = -2\nNa 0 0 0\nCl {distance} 0 0\n')
+    store = root / f'trajectory-{index}.sqlite'
+    ingest_aimd_trajectory(store, [dict(
+        format='cp2k_xyz', path=str(source), fixed_cell_angstrom=[[9, 0, 0], [0, 9, 0], [0, 0, 9]],
+        source_kind='synthetic', task_ref=f'AIMD源-{index}', method_ref='synthetic-trajectory',
+    )])
+    exported = export_aimd_frames(store, {'minimum_spacing_fs': 1}, root / f'export-{index}')
+    assert exported['status'] == 'ok', exported
+    frames.extend(exported['frames'])
+print(json.dumps({'schema_version': 'chem.compute.md.aimd-relabel.v1', 'frames': frames}))
+"""
+    process = subprocess.run(
+        [sys.executable, "-c", command, str(project)],
+        capture_output=True,
+        text=True,
+        env={**os.environ, **_environment()},
+        check=True,
+        cwd=ROOT,
+        timeout=20,
+    )
+    return json.loads(process.stdout)
+
+
+def _source(path, report):
+    value = json.dumps(report, ensure_ascii=False).encode()
+    path.write_bytes(value)
+    return {"path": str(path), "sha256": hashlib.sha256(value).hexdigest()}
+
+
+def _import(project, manifest, splits, *, filename, feedback=None, base_index=0, stress=False):
+    labels = [_label(frame, base_index + index) for index, frame in enumerate(manifest["frames"])]
+    report = _md_bind(manifest, labels)
+    report_ref = _source(project / filename, report)
+    bindings = []
+    for i, (frame, label, split) in enumerate(zip(manifest["frames"], labels, splits, strict=True)):
+        row = {
+            "frame_id": frame["frame_id"],
+            "parent_id": frame.get("parent_id", f"parent-{base_index + i}"),
+            "trajectory_id": frame.get("trajectory_id", f"trajectory-{base_index + i}"),
+            "split": split,
+            "electronic_state": STATE,
+        }
+        if stress:
+            row["stress"] = {
+                "artifact_sha256": label["artifact_sha256"],
+                "stress": [2, 0, 0, 0, 0, 0],
+                "stress_unit": "kbar",
+                "stress_sign": "pressure_positive",
+            }
+        bindings.append(row)
+    return {
+        "operation": "import_aimd",
+        "report": report_ref,
+        "bindings": bindings,
+        "energy_reference": "fixture-zero",
+        "feedback_plan": feedback,
+    }
+
+
+def _dynamics(model, ensemble="nve"):
+    geometry = _geom(2.52)
+    geometry["species"] = geometry.pop("symbols")
+    options = {"max_nve_drift_ev_per_mobile_atom": 0.001}
+    if ensemble == "nvt":
+        options = {"temperature_k": 120, "friction_per_fs": 0.025}
+    return {
+        "operation": "dynamics",
+        "model": model,
+        "steps": 5,
+        "settings": {
+            "trajectory_id": "md-synth-1",
+            "parent_id": "training-parent",
+            "geometry": geometry,
+            "ensemble": ensemble,
+            "seed": 42,
+            "timestep_fs": 0.4,
+            "fixed_indices": [0],
+            "initial_momenta_ase": [[0, 0, 0], [0.8, 0, 0]],
+            "electronic_state": STATE,
+            "max_active_force_ev_per_angstrom": 10,
+            "max_step_displacement_angstrom": 0.1,
+            "max_temperature_k": 1200,
+            "candidate_stride": 1,
+            **options,
+        },
+    }
+
+
+async def _wire_flow(project, evidence, import_req):
+    from mcp.client.stdio import stdio_client
+
+    from mcp import ClientSession, StdioServerParameters
+
+    server = StdioServerParameters(
+        command=sys.executable,
+        args=[str(ROOT / "tools/mcp/chem_mcp_server.py")],
+        cwd=ROOT,
+        env={
+            **_environment(),
+            "CHEM_COMPUTE_PROJECT_ROOT": str(project),
+            "CHEM_COMPUTE_EVIDENCE_ROOT": str(evidence),
+        },
+    )
+    async with stdio_client(server) as (reader, writer), ClientSession(reader, writer) as client:
+        await client.initialize()
+        available = await client.call_tool("chem_compute_list_servers", {"compact": True})
+        assert "ml-train" in available.structuredContent["servers"]
+        tools = await client.call_tool(
+            "chem_compute_list_tools",
+            {
+                "server": "ml-train",
+                "tools": ["ml_train_mlp", "mlp_read_receipt"],
+                "detail": "full",
+            },
+        )
+        assert [
+            tool["annotations"]["readOnlyHint"] for tool in tools.structuredContent["tools"]
+        ] == [False, True]
+        assert all("$defs" in tool["inputSchema"] for tool in tools.structuredContent["tools"])
+
+        async def call(request, *, inspect=False):
+            name = "mlp_read_receipt" if inspect else "ml_train_mlp"
+            arguments = {
+                "project_root": str(project),
+                "artifact_read_root": str(evidence),
+                "request": request,
+            }
+            if not inspect:
+                arguments["output_dir"] = str(evidence)
+            routed = await client.call_tool(
+                "chem_compute_call_tool",
+                {"server": "ml-train", "tool": name, "arguments": arguments},
+            )
+            assert not routed.isError, routed
+            reply = routed.structuredContent
+            assert reply["handler_executed"] is True, reply
+            return reply["result"]
+
+        imported = await call(import_req)
+        assert imported["status"] == "ok", imported
+        assert imported["frames_count"] == 3 and "frames" not in imported
+        fit_request = {
+            "operation": "fit",
+            "frames": {"imports": [imported["receipt"]]},
+            "settings": {**SETTINGS, "stress_weight": 5},
+        }
+        started = perf_counter()
+        fit = await call(fit_request)
+        cold = perf_counter() - started
+        assert fit["status"] == "ok", fit
+        assert fit["files_written"] is True and "artifact" not in fit
+        started = perf_counter()
+        reused = await call(fit_request)
+        warm = perf_counter() - started
+        assert (
+            reused["receipt"] == fit["receipt"] and reused["reused"] and not reused["files_written"]
+        )
+        assert len(json.dumps(reused)) < 5000
+        assert fit["execution_performed"] and not reused["execution_performed"]
+        print(
+            f"CHGNet stdio fit {cold:.3f}s, receipt reuse {warm:.3f}s, compact {len(json.dumps(reused))} bytes"
+        )
+        model = {"receipt": fit["receipt"], "model_sha256": fit["model_sha256"]}
+
+        validation_input = _import(
+            project,
+            _manifest([2.60], "external"),
+            ["test"],
+            filename="external.json",
+            base_index=30,
+        )
+        external = await call(validation_input)
+        independent = await call(
+            {"operation": "validate", "frames": {"imports": [external["receipt"]]}, "model": model}
+        )
+        assert independent["status"] == "ok", independent
+        assert independent["records_count"] == 1
+        leaked = await call(
+            {"operation": "validate", "frames": {"imports": [imported["receipt"]]}, "model": model}
+        )
+        assert leaked["code"] in {
+            "evaluation_overlaps_prior_dataset",
+            "validation_must_exclude_training_split",
+        }
+        bad_state = await call(
+            {
+                "operation": "score",
+                "model": model,
+                "electronic_state": {"charge": 1, "multiplicity": 2},
+                "geometries": [_dynamics(model)["settings"]["geometry"]],
+            }
+        )
+        assert bad_state["code"] == "score_electronic_state_mismatch"
+        scored = await call(
+            {
+                "operation": "score",
+                "model": model,
+                "electronic_state": STATE,
+                "geometries": [_dynamics(model)["settings"]["geometry"]],
+            }
+        )
+        assert scored["status"] == "ok", scored
+        assert scored["records_count"] == scored["loads"] == 1
+
+        for ensemble in ("nve", "nvt"):
+            request = _dynamics(model, ensemble)
+            first = await call(request)
+            continued = await call({**request, "previous": first["receipt"]})
+            whole = await call({**request, "steps": 10})
+            assert first["status"] == continued["status"] == whole["status"] == "ok", (
+                first,
+                continued,
+                whole,
+            )
+            assert continued["end_step"] == 10
+            assert continued["checkpoint_sha256"] == whole["checkpoint_sha256"]
+            page = await call(
+                {
+                    "operation": "inspect",
+                    "receipt": continued["receipt"],
+                    "section": "trajectory_extxyz",
+                    "offset": 1,
+                    "limit": 2,
+                },
+                inspect=True,
+            )
+            assert page["status"] == "ok"
+            assert [
+                a.info["md_step"]
+                for a in read(io.StringIO(page["value"]["extxyz"]), ":", format="extxyz")
+            ] == [7, 8]
+
+        plan = await call(
+            {
+                "operation": "plan_relabel",
+                "segments": [first["receipt"], continued["receipt"], first["receipt"]],
+                "budget": {
+                    "max_candidates": 4,
+                    "budget": 1.2,
+                    "cost_per_label": 0.6,
+                    "cost_unit": "fixture",
+                },
+            }
+        )
+        assert plan["manifest"]["frames_count"] == 2 and plan["manifest"]["pool_count"] == 10
+        detail = await call(
+            {"operation": "inspect", "receipt": plan["receipt"], "section": "manifest"},
+            inspect=True,
+        )
+        manifest = detail["value"]
+        selection = await call(
+            {
+                "operation": "inspect",
+                "receipt": plan["receipt"],
+                "section": "relabel_extxyz",
+            },
+            inspect=True,
+        )
+        exported = read(io.StringIO(selection["value"]["extxyz"]), ":", format="extxyz")
+        assert [atoms.info["aimd_frame_id"] for atoms in exported] == [
+            row["frame_id"] for row in manifest["frames"]
+        ]
+        returned = {**manifest, "frames": manifest["frames"][:1]}
+        feedback = _import(
+            project,
+            returned,
+            ["train"],
+            filename="feedback.json",
+            feedback=plan["receipt"],
+            base_index=51,
+        )
+        labels = await call(feedback)
+        assert labels["status"] == "partial", labels
+        assert labels["missing_frame_ids"] == [manifest["frames"][1]["frame_id"]]
+        newer_test = await call(
+            _import(
+                project,
+                _manifest([2.68], "newer"),
+                ["test"],
+                filename="newer.json",
+                base_index=60,
+            )
+        )
+        round_two = await call(
+            {
+                "operation": "fit",
+                "initial": model,
+                "settings": SETTINGS,
+                "frames": {
+                    "imports": [
+                        {**imported["receipt"], "splits": ["train"]},
+                        labels["receipt"],
+                        newer_test["receipt"],
+                    ]
+                },
+            }
+        )
+        assert round_two["status"] == "ok", round_two
+        assert round_two["training_frames"] == 3
+        assert round_two["model_sha256"] != model["model_sha256"]
+
+        # Verify the source again on a warm request.
+        Path(import_req["report"]["path"]).write_text("{")
+        truncated = await call(import_req)
+        assert truncated["code"] == "mlp_source_digest_mismatch"
+        changed = await call({**fit_request, "settings": {**fit_request["settings"], "seed": 12}})
+        assert (
+            changed["status"] == "ok"
+            and changed["receipt"] != fit["receipt"]
+            and not changed["reused"]
+        )
+
+
+def test_source_stdio_mlp_full_workflow(tmp_path):
+    pytest.importorskip("chgnet")
+    project, evidence = tmp_path / "project", tmp_path / "evidence"
+    project.mkdir()
+    evidence.mkdir()
+    request = _import(
+        project,
+        _md_export(project),
+        ["train", "train", "test"],
+        filename="labels.json",
+        stress=True,
+    )
+    asyncio.run(_wire_flow(project, evidence, request))
+
+
+def test_recovery_concurrency_and_pinned_scopes(tmp_path, monkeypatch):
+    project, evidence = tmp_path / "project", tmp_path / "evidence"
+    project.mkdir()
+    evidence.mkdir()
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    request = _import(project, _manifest([2.59]), ["train"], filename="labels.json")
+    arguments = {"project_root": str(project), "output_dir": str(evidence), "request": request}
+    publish = mlp_workflow.publish_new_bytes
+
+    def fault(*args, **kwargs):
+        raise OSError("injected staging fault")
+
+    monkeypatch.setattr(mlp_workflow, "publish_new_bytes", fault)
+    failed = mlp_workflow.run_mlp_workflow(arguments, project=project)
+    assert failed["status"] == "failed" and list(evidence.iterdir()) == []
+    monkeypatch.setattr(mlp_workflow, "publish_new_bytes", publish)
+
+    def run():
+        return mlp_workflow.run_mlp_workflow(arguments, project=project)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(run) for _ in range(2)]
+        a, b = [future.result() for future in futures]
+    assert a["receipt"] == b["receipt"]
+    assert sorted([a["files_written"], b["files_written"]]) == [False, True]
+    assert len(list(evidence.iterdir())) == 1
+    assert run()["reused"]
+    second = {**arguments, "request": {**request, "energy_reference": "changed"}}
+
+    def fault_after_commit(*args, **kwargs):
+        publish(*args, **kwargs)
+        raise OSError("injected interruption after publication")
+
+    monkeypatch.setattr(mlp_workflow, "publish_new_bytes", fault_after_commit)
+    lost_response = mlp_workflow.run_mlp_workflow(second, project=project)
+    assert lost_response["status"] == "failed" and len(list(evidence.iterdir())) == 2
+    monkeypatch.setattr(mlp_workflow, "publish_new_bytes", publish)
+    recovered = mlp_workflow.run_mlp_workflow(second, project=project)
+    assert recovered["reused"] and recovered["receipt"] != a["receipt"]
+    receipt_path = Path(a["receipt"]["path"])
+    receipt_path.write_text("{")
+    assert run()["code"] == "invalid_mlp_json"
+    assert receipt_path.read_text() == "{"
+    link = tmp_path / "foreign"
+    link.symlink_to(evidence, target_is_directory=True)
+    assert (
+        mlp_workflow.run_mlp_workflow({**arguments, "output_dir": str(link)}, project=project)[
+            "status"
+        ]
+        != "ok"
+    )
+
+
+@pytest.mark.parametrize(
+    "fault,code",
+    [
+        ("wrong_mapping", "aimd_label_atom_mapping_invalid"),
+        ("wrong_force", "aimd_label_mapped_forces_mismatch"),
+        ("wrong_geometry", "aimd_label_geometry_changed"),
+        ("wrong_stress_hash", "aimd_stress_source_digest_mismatch"),
+        ("wrong_spin", "invalid_charge_multiplicity_for_composition"),
+        ("unknown_evidence", "aimd_label_source_unknown"),
+    ],
+)
+def test_label_contract_failures(tmp_path, monkeypatch, fault, code):
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    project, output = tmp_path / "project", tmp_path / "output"
+    project.mkdir()
+    output.mkdir()
+    manifest = _manifest([2.51])
+    frame = manifest["frames"][0]
+    label = _label(frame, 100)
+    accepted = {
+        "frame_id": frame["frame_id"],
+        "frame": frame,
+        "label": label,
+        "mapped_forces_ev_per_angstrom": deepcopy(label["forces_ev_per_angstrom"][::-1]),
+    }
+    report = {
+        "schema_version": AIMD_SCHEMA,
+        "energy_kind": label["energy_kind"],
+        "method_ref": label["method_ref"],
+        "status": "ok",
+        "accepted": [accepted],
+        "rejected": [],
+        "missing_frame_ids": [],
+        "force_units": "eV/angstrom",
+        "energy_units": "eV",
+    }
+    binding = {
+        "frame_id": frame["frame_id"],
+        "parent_id": "parent",
+        "trajectory_id": "trajectory",
+        "split": "train",
+        "electronic_state": STATE,
+    }
+    match fault:
+        case "wrong_mapping":
+            label["source_to_label_atom_index"] = [0, 1]
+        case "wrong_force":
+            accepted["mapped_forces_ev_per_angstrom"][0][0] += 0.1
+        case "wrong_geometry":
+            label["positions_angstrom"][1][1] += 0.1
+        case "wrong_stress_hash":
+            binding["stress"] = {
+                "artifact_sha256": "0" * 64,
+                "stress": [0] * 6,
+                "stress_unit": "GPa",
+                "stress_sign": "tensile_positive",
+            }
+        case "wrong_spin":
+            binding["electronic_state"] = {"charge": 0, "multiplicity": 2}
+        case "unknown_evidence":
+            label["source_kind"] = "unknown"
+    source = _source(project / "invalid-label.json", report)
+    request = {
+        "operation": "import_aimd",
+        "report": source,
+        "bindings": [binding],
+        "energy_reference": "ref",
+    }
+    result = mlp_workflow.run_mlp_workflow(
+        {"project_root": str(project), "output_dir": str(output), "request": request},
+        project=project,
+    )
+    assert result["code"] == code
+    assert list(output.iterdir()) == []

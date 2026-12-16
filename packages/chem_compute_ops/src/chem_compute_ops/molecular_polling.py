@@ -87,7 +87,15 @@ def opened(files, spec):
 def snapshot(files, cache, reader, version, spec, refresh):
     path = spec["path"]
     key = identity(
-        [version, path, spec["engine"], spec["level"], spec.get("segment_index"), "poll.v2"]
+        [
+            version,
+            path,
+            spec["engine"],
+            spec["level"],
+            spec.get("segment_index"),
+            "parts" if "parts" in spec else "file",
+            "poll.v3",
+        ]
     )
     target = cache / (key + ".json")
     old = {}

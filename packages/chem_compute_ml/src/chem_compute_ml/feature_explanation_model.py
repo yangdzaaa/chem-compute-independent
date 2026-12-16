@@ -1,0 +1,347 @@
+"""Forest fitting and prediction checks against existing grouped-regression receipts."""
+
+import json
+from dataclasses import dataclass
+
+from chem_compute_ml.grouped_regression import GroupedRegression, _check_groups, _cv_splits
+from chem_compute_ml.matrix_regression import convert, digest
+from chem_compute_ml.portable_forest import export, predict, versions
+from chem_compute_ml.split_calibration import components
+
+
+@dataclass
+class Evaluation:
+    name: int | str
+    train: object
+    held: object
+
+
+def read_batch(raw, reference):
+    """Use the existing matrix identity join and restore a supplied receipt's input order."""
+    import numpy as np
+
+    matrix = None
+    if raw.get("operation") == "matrix_regression_v1":
+        raw, matrix = convert(raw)
+    batch = GroupedRegression.model_validate(raw)
+    if reference is not None and reference.get("matrix") is not None:
+        supplied_matrix = reference["matrix"]
+        keys = (
+            "matrix_sha256",
+            "dataset_sha256",
+            "spec",
+            "batch_hashes",
+            "study_scope",
+            "study_batches",
+        )
+        if (
+            matrix is None
+            or not isinstance(supplied_matrix, dict)
+            or any(supplied_matrix.get(key) != matrix.get(key) for key in keys)
+        ):
+            raise ValueError("reference_matrix_drift")
+    names = [column.name.casefold() for column in batch.features]
+    if len(names) != len(set(names)) or {
+        batch.target.name.casefold(),
+        "label",
+        "target",
+    }.intersection(names):
+        raise ValueError("duplicate_feature_or_target_leakage")
+    if {
+        "sample_id",
+        "task_id",
+        "material_id",
+        "parent_id",
+        "rotation_group",
+        "source_sha256",
+    }.intersection(names):
+        raise ValueError("identity_column_in_features")
+    if len(names) > 128 or len(batch.rows) > 20000:
+        raise ValueError("explanation_matrix_limit: maximum 20000 rows and 128 features")
+    if batch.select_k is not None and batch.select_k > len(names):
+        raise ValueError("select_k_exceeds_feature_count")
+
+    rows = batch.rows
+    seen = set()
+    for row in rows + batch.candidates:
+        if row.sample_id in seen or len(row.values) != len(names):
+            raise ValueError(f"duplicate_sample_or_wrong_feature_count: {row.sample_id}")
+        seen.add(row.sample_id)
+    if reference is not None:
+        batch = _restore_reference_order(batch, reference)
+        rows = batch.rows
+    contexts = {(row.settings_hash, row.reference) for row in rows}
+    if len(contexts) != 1 or any(
+        bool(settings) != bool(reference) for settings, reference in contexts
+    ):
+        raise ValueError("mixed_or_incomplete_label_settings_or_reference")
+    tasks = [row.task_id for row in rows if row.task_id]
+    if tasks and (len(tasks) != len(rows) or len(set(tasks)) != len(tasks)):
+        raise ValueError("duplicate_or_missing_label_task")
+    _check_groups(rows, batch.leave_out_by)
+    groups = components(rows)
+    ids = {}
+    for group, row in zip(groups, rows, strict=True):
+        ids[group] = min(ids.get(group, row.sample_id), row.sample_id)
+    groups = np.array([ids[group] for group in groups])
+    values = np.asarray([row.values for row in rows], dtype=np.float64)
+    targets = np.asarray([row.label for row in rows], dtype=np.float64)
+    if np.max(np.abs(values)) > np.finfo(np.float32).max or np.max(np.abs(targets)) > 1e140:
+        raise ValueError("numeric_range_exceeds_forest_explanation")
+    return batch, matrix, values, targets, groups
+
+
+def _restore_reference_order(batch, reference):
+    if not isinstance(reference.get("request"), dict) or not isinstance(
+        reference.get("predictions"), list
+    ):
+        raise ValueError("invalid_grouped_regression_receipt")
+    original = GroupedRegression.model_validate(reference["request"])
+    if digest(original.model_dump(mode="json")) != reference.get("request_sha256"):
+        raise ValueError("reference_request_digest_mismatch")
+    expected = versions()
+    if any(reference.get(key) != value for key, value in expected.items()):
+        raise ValueError("reference_dependency_version_mismatch")
+    ranked = {row.sample_id: row for row in batch.rows}
+    if set(ranked) != {row.sample_id for row in original.rows}:
+        raise ValueError("reference_sample_membership_mismatch")
+    ordered = batch.model_copy(update={"rows": [ranked[row.sample_id] for row in original.rows]})
+    if ordered != original:
+        raise ValueError("reference_request_drift")
+    return ordered
+
+
+def evaluations(batch, groups, scope, *, comparison=None):
+    import numpy as np
+
+    rows = batch.rows
+    split = {row.split for row in rows}
+    if split == {None} and batch.coverage is None:
+        train = np.arange(len(rows))
+    elif (
+        split == {"train", "calibration", "test"}
+        and batch.coverage is not None
+        and all(row.rotation_group and row.element and row.species for row in rows)
+    ):
+        train = np.flatnonzero([row.split == "train" for row in rows])
+    else:
+        raise ValueError(
+            "invalid_regression_partitions: explicit splits require train, calibration, test, coverage and identities"
+        )
+
+    if scope == "out_of_fold":
+        train_rows = [rows[i] for i in train]
+        if comparison is not None:
+            categories = {getattr(row, comparison) for row in train_rows}
+            if len(categories) > 64:
+                raise ValueError(
+                    f"comparison_fold_limit: {comparison} has {len(categories)} categories, maximum 64"
+                )
+            _check_groups(train_rows, comparison)
+            batch = batch.model_copy(update={"leave_out_by": comparison, "folds": None})
+        splits = _cv_splits(batch, train_rows, components(train_rows))
+        plans = [
+            Evaluation(fold, train[fit], train[held]) for fold, (fit, held) in enumerate(splits)
+        ]
+    elif scope == "independent_test":
+        if split == {None}:
+            raise ValueError("independent_test_requires_explicit_test_groups")
+        plans = [Evaluation("test", train, np.flatnonzero([row.split == "test" for row in rows]))]
+    else:
+        plans = [Evaluation("train", train, train)]
+
+    if len({group for plan in plans for group in groups[plan.held]}) < 2:
+        raise ValueError("insufficient_evaluation_groups: require at least two")
+    for plan in plans:
+        fit_groups = set(groups[plan.train])
+        if len(fit_groups) < 2:
+            raise ValueError(f"insufficient_training_groups: {plan.name} requires at least two")
+        if scope != "training" and fit_groups.intersection(groups[plan.held]):
+            raise ValueError(f"evaluation_group_leakage: {plan.name}")
+    return plans
+
+
+def fit_forest(batch, values, targets, columns, *, negative_control=False):
+    import numpy as np
+    from sklearn.ensemble import RandomForestRegressor
+    from sklearn.feature_selection import r_regression
+
+    if np.unique(targets).size < 2:
+        raise ValueError("insufficient_training_label_variation")
+    if not negative_control and np.any(np.all(values == targets[:, None], axis=0)):
+        raise ValueError("label_copy_in_training_features")
+    # Match grouped_regression's ordered identity preprocessing and training Pearson selector.
+    # Its fold fit is internal. Receipt replay checks both the selection and predictions.
+    selected = list(columns)
+    if batch.select_k is not None:
+        current = values[:, selected]
+        centered = current - current.mean(axis=0)
+        centered[:, np.ptp(current, axis=0) == 0] = 0
+        scores = np.abs(r_regression(centered, targets - targets.mean(), center=False))
+        ranked = np.argsort(-scores, kind="stable")[: batch.select_k]
+        selected = [selected[i] for i in ranked]
+    model = RandomForestRegressor(n_estimators=batch.trees, random_state=batch.seed, n_jobs=1)
+    model.fit(values[:, selected], targets)
+    return model, selected
+
+
+def check_reference(reference, scope, fitted_rows, fitted_predictions, selected, names, plan):
+    if reference is None:
+        return 0
+    if scope == "out_of_fold":
+        records = reference["predictions"]
+        folds = reference.get("folds", [])
+        if not isinstance(folds, list) or any(not isinstance(fold, dict) for fold in folds):
+            raise ValueError("invalid_reference_folds")
+        expected = [fold.get("selected_features") for fold in folds if fold.get("fold") == plan]
+        if expected != [[names[i] for i in selected]]:
+            raise ValueError(f"reference_selection_drift: {plan}")
+    else:
+        artifact_predictions = reference.get("export_check", [])
+        calibration = reference.get("calibration", {})
+        if not isinstance(calibration, dict):
+            raise ValueError("invalid_reference_calibration")
+        test_predictions = calibration.get("tests", [])
+        if scope == "training":
+            records = artifact_predictions
+        else:
+            records = test_predictions or artifact_predictions
+        if not records:
+            return 0
+        if reference.get("selected_features") != [names[i] for i in selected]:
+            raise ValueError("reference_final_selection_drift")
+    _match_predictions(
+        records, fitted_rows, fitted_predictions, plan if scope == "out_of_fold" else None
+    )
+    return len(fitted_rows)
+
+
+def _match_predictions(records, rows, predictions, fold=None):
+    import numpy as np
+
+    if not isinstance(records, list) or any(not isinstance(record, dict) for record in records):
+        raise ValueError("invalid_reference_predictions")
+    by_id = {record.get("sample_id"): record for record in records}
+    if len(records) != len(by_id):
+        raise ValueError("duplicate_reference_prediction")
+    for row, prediction in zip(rows, predictions, strict=True):
+        record = by_id.get(row.sample_id, {})
+        expected = record.get("prediction")
+        if (
+            type(expected) not in (int, float)
+            or (fold is not None and record.get("fold") != fold)
+            or ("label" in record and record["label"] != row.label)
+            or not np.isclose(prediction, expected, rtol=1e-12, atol=1e-12)
+        ):
+            raise ValueError(f"reference_prediction_drift: {row.sample_id}")
+
+
+def check_portable(
+    raw, batch, spec, reference, model, selected, bounds, expected, *, expected_pin=None
+):
+    """Replay the existing data-only format, cross-checking tree nodes and held predictions."""
+    names = [column.name for column in batch.features]
+    request = batch.model_dump(mode="json")
+    snapshot = dict(
+        request=request,
+        request_sha256=digest(request),
+        training_bounds=[bound.tolist() for bound in bounds],
+        selected_features=[names[i] for i in selected],
+        label_context=dict(
+            settings_hash=batch.rows[0].settings_hash, reference=batch.rows[0].reference
+        )
+        if batch.rows[0].reference
+        else None,
+    )
+    export(model, snapshot, batch, spec)
+    native = snapshot["artifact"]
+    supplied = reference is not None and "artifact" in reference
+    artifact, pin = (
+        (reference if supplied else snapshot).get("artifact"),
+        (reference if supplied else snapshot).get("artifact_sha256"),
+    )
+    if not supplied:
+        artifact = json.loads(json.dumps(artifact, allow_nan=False))
+    if not isinstance(artifact, dict) or not isinstance(pin, str) or digest(artifact) != pin:
+        raise ValueError("artifact_digest_mismatch")
+    if expected_pin is not None and expected_pin != pin:
+        raise ValueError("external_artifact_pin_mismatch")
+    keys = (
+        "trees",
+        "request_sha256",
+        "features",
+        "target",
+        "matrix_spec",
+        "selected_features",
+        "training_bounds",
+        "format",
+        "versions",
+        "preprocessing",
+        "label_context",
+        "replay_inputs",
+        "seen",
+        "training_median",
+        "identity_bound",
+        "leave_out_by",
+        "held_out_categories",
+        "feature_domain",
+    )
+    if any(artifact.get(key) != native[key] for key in keys):
+        raise ValueError("portable_forest_refit_drift")
+    query = dict(operation="predict_grouped_v1", artifact=artifact, expected_sha256=pin)
+    if spec is None:
+        query.update(
+            features=request["features"],
+            candidates=[dict(sample_id=row.sample_id, values=row.values) for row in batch.rows],
+        )
+    else:
+        parts = [raw, *raw.get("additional_batches", [])]
+        query["feature_matrices"] = [part["feature_matrix"] for part in parts]
+        if parts[0].get("dataset") is not None:
+            query["datasets"] = [part["dataset"] for part in parts]
+    replay = predict(query)
+    _match_predictions(replay["predictions"], batch.rows, expected)
+    return dict(
+        status="predictions_and_tree_structure_checked",
+        artifact_sha256=pin,
+        input="supplied_receipt" if supplied else "serialized_in_memory",
+        rows=len(batch.rows),
+        format=native["format"],
+        independently_pinned=expected_pin is not None,
+        origin_authenticated=False,
+    )
+
+
+def local_contributions(model, values, selected, prediction):
+    """Mean root value plus per-feature prediction changes on each tree's path."""
+    import numpy as np
+
+    row = np.asarray(values[selected], dtype=np.float32)
+    contributions = np.zeros(len(values))
+    base = 0.0
+    for estimator in model.estimators_:
+        tree = estimator.tree_
+        estimates = tree.value[:, 0, 0]
+        base += estimates[0]
+        current = 0
+        while tree.children_left[current] != -1:
+            feature = tree.feature[current]
+            go_left = float(row[feature]) <= tree.threshold[current]
+            child = tree.children_left[current] if go_left else tree.children_right[current]
+            contributions[selected[feature]] += estimates[child] - estimates[current]
+            current = child
+    base /= len(model.estimators_)
+    contributions /= len(model.estimators_)
+    reconstructed = float(base + contributions.sum())
+    residual = reconstructed - prediction
+    tolerance = 1e-12 * max(1.0, abs(prediction), abs(base) + np.abs(contributions).sum())
+    if not np.isfinite(residual) or abs(residual) > tolerance:
+        raise ValueError("local_contribution_additivity_failed")
+    return dict(
+        baseline=float(base),
+        contributions=contributions.tolist(),
+        prediction=float(prediction),
+        reconstructed=reconstructed,
+        additivity_residual=float(residual),
+        additivity_tolerance=float(tolerance),
+    )

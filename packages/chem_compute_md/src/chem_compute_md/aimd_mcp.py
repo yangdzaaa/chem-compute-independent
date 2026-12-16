@@ -1,0 +1,435 @@
+"""Project-local request and response contracts for the AIMD domain tool."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+import stat
+from collections import defaultdict
+from collections.abc import Callable
+from pathlib import Path
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+
+from .aimd_models import (
+    EXPORT_SCHEMA,
+    SamplingOptions,
+    Segment,
+    SelectionOptions,
+    TrajectorySourceError,
+)
+
+PathText = Annotated[str, Field(min_length=1, max_length=4096)]
+Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+AtomMap = Annotated[list[Annotated[int, Field(ge=0)]], Field(min_length=1, max_length=50000)]
+Step = Annotated[int, Field(ge=-(2**63), le=2**63 - 1)]
+Energy = Literal["potential_ev", "electronic_free_energy_ev"]
+WireDetail = Literal["summary", "full"]
+MAX_RESPONSE_BYTES = 512_000
+MAX_MANIFEST_BYTES = 16_000_000
+MAX_SELECTION_ATOMS = 50_000
+
+
+class Request(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False, strict=True)
+
+    store_path: PathText = Field(description="Project-local AIMD SQLite cache path.")
+
+
+class Ingest(Request):
+    operation: Literal["ingest"]
+    segments: list[Segment] = Field(
+        min_length=1,
+        max_length=128,
+        description="Complete ordered prefix plus new closed segments. Timing is in fs.",
+    )
+
+
+class Inspect(Request):
+    operation: Literal["inspect"]
+    segment_offset: int = Field(default=0, ge=0)
+    segment_limit: int = Field(default=8, ge=1, le=32)
+
+
+class Frame(Request):
+    operation: Literal["frame"]
+    step: Step = Field(description="Global step after applying the segment step offset.")
+    atom_offset: int = Field(default=0, ge=0, description="Zero-based starting atom index.")
+    atom_limit: int = Field(default=2048, ge=1, le=2048)
+
+
+class Analyze(Request):
+    operation: Literal["analyze"]
+    options: SamplingOptions = Field(default_factory=SamplingOptions)
+    detail: WireDetail = "summary"
+
+
+class Select(Request):
+    operation: Literal["select"]
+    options: SelectionOptions
+    destination: PathText | None = Field(
+        default=None, description="New project-local bundle directory."
+    )
+    detail: WireDetail = "summary"
+
+
+class LabelLocation(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False, strict=True)
+
+    frame_id: Digest
+    label_step: Step
+    source_to_label_atom_index: AtomMap = Field(description="Zero-based source index to DFT index.")
+
+
+class Label(Request, LabelLocation):
+    operation: Literal["label"]
+    energy_kind: Energy
+    detail: WireDetail = "summary"
+
+
+class BoundLabel(LabelLocation):
+    label_store_path: PathText
+
+
+class Bind(Request):
+    operation: Literal["bind"]
+    selection_manifest_path: PathText
+    selection_manifest_sha256: Digest
+    labels: list[BoundLabel] = Field(min_length=1, max_length=128)
+    method_ref: Annotated[str, Field(min_length=1, max_length=256)]
+    energy_kind: Energy
+    destination: PathText | None = Field(
+        default=None, description="New project-local training bundle directory."
+    )
+    detail: WireDetail = "summary"
+
+
+REQUEST = TypeAdapter(
+    Annotated[
+        Ingest | Inspect | Frame | Analyze | Select | Label | Bind, Field(discriminator="operation")
+    ]
+)
+
+
+class ProjectPaths:
+    def __init__(self, root: Path, resolve_scoped: Callable[[Path], Path]):
+        self.root = root
+        self.resolve_scoped = resolve_scoped
+
+    def file(self, value: str | Path) -> Path:
+        path = self.resolve_scoped(Path(value))
+        _regular_file(path)
+        return path
+
+    def store(self, value: str, *, create: bool = False) -> Path:
+        path = self.resolve_scoped(Path(value))
+        if not create or path.exists():
+            _regular_file(path)
+        elif not path.parent.is_dir():
+            raise ValueError("cache_parent_directory_missing")
+        for extension in ("-journal", "-wal", "-shm"):
+            sidecar = self.resolve_scoped(path.with_name(path.name + extension))
+            _regular_file(sidecar, missing_ok=True)
+        return path
+
+    def destination(self, value: str | None) -> Path | None:
+        if value is None:
+            return None
+        path = self.resolve_scoped(Path(value))
+        if path.exists():
+            raise FileExistsError("destination_already_exists")
+        if not path.parent.is_dir():
+            raise ValueError("destination_parent_directory_missing")
+        return path
+
+
+def _regular_file(path: Path, *, missing_ok: bool = False) -> None:
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
+        if missing_ok:
+            return
+        raise
+    if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+        raise ValueError("project_file_must_be_regular_and_unlinked")
+
+
+def _window(items, offset, limit):
+    return {
+        "items": items[offset : offset + limit],
+        "count": len(items),
+        "offset": offset,
+        "next_offset": offset + limit if offset + limit < len(items) else None,
+    }
+
+
+def _summary_metadata(result):
+    segments = result.pop("segments")
+    symbols = result.pop("symbols")
+    result["segment_count"] = len(segments)
+    result["atom_count"] = len(symbols)
+    return result, segments
+
+
+def _frame_page(frame, request):
+    symbols = frame["symbols"]
+    if request.atom_offset >= len(symbols):
+        raise ValueError("atom_offset_out_of_range")
+    keys = ("symbols", "positions_angstrom", "forces_ev_per_angstrom")
+    end = request.atom_offset + request.atom_limit
+    frame["atom_count"] = len(symbols)
+    frame["atom_offset"] = request.atom_offset
+    frame["next_atom_offset"] = end if end < len(symbols) else None
+    for key in keys:
+        if frame[key] is not None:
+            frame[key] = frame[key][request.atom_offset : end]
+    return frame
+
+
+def _manifest_receipt(result):
+    if "manifest_path" in result:
+        with Path(result["manifest_path"]).open("rb") as handle:
+            result["manifest_sha256"] = hashlib.file_digest(handle, "sha256").hexdigest()
+        result["files_written"] = True
+
+
+def _load_selection(paths, request):
+    path = paths.file(request.selection_manifest_path)
+    with path.open("rb") as handle:
+        raw = handle.read(MAX_MANIFEST_BYTES + 1)
+    if (
+        len(raw) > MAX_MANIFEST_BYTES
+        or hashlib.sha256(raw).hexdigest() != request.selection_manifest_sha256
+    ):
+        raise ValueError("selection_manifest_hash_or_size_mismatch")
+    manifest = json.loads(raw)
+    if (
+        not isinstance(manifest, dict)
+        or manifest.get("schema_version") != EXPORT_SCHEMA
+        or not isinstance(manifest.get("frames"), list)
+        or not manifest["frames"]
+    ):
+        raise ValueError("selection_manifest_required")
+    return manifest
+
+
+def _bind(paths, store, request, destination):
+    from .aimd_sampling_export import (
+        aimd_dft_label_from_frame,
+        bind_aimd_dft_labels,
+        selection_frame_identity,
+    )
+    from .aimd_trajectory import read_aimd_frame, trajectory_snapshot
+
+    manifest = _load_selection(paths, request)
+    with trajectory_snapshot(store, check_source=paths.file) as connection:
+        for item in manifest["frames"]:
+            expected = selection_frame_identity(read_aimd_frame(connection, item["step"]))
+            if any(item.get(key) != value for key, value in expected.items()):
+                raise ValueError("selection_manifest_frame_does_not_match_store")
+    groups = defaultdict(list)
+    for label in request.labels:
+        groups[paths.store(label.label_store_path)].append(label)
+    labels = []
+    for label_store, entries in groups.items():
+        with trajectory_snapshot(label_store, check_source=paths.file) as connection:
+            for item in entries:
+                labels.append(
+                    aimd_dft_label_from_frame(
+                        read_aimd_frame(connection, item.label_step),
+                        item.frame_id,
+                        request.energy_kind,
+                        item.source_to_label_atom_index,
+                    )
+                )
+    return bind_aimd_dft_labels(
+        manifest,
+        labels,
+        method_ref=request.method_ref,
+        energy_kind=request.energy_kind,
+        destination=destination,
+    )
+
+
+def _response_summary(request, result):
+    summary = result.copy()
+    source_segments = summary.pop("source_segments", None)
+    if source_segments is not None:
+        summary["source_segment_count"] = len(source_segments)
+    if isinstance(request, Analyze) and (interface := summary.get("interface")) is not None:
+        summary["interface"] = {
+            key: value
+            for key, value in interface.items()
+            if key not in {"residences", "transfer_candidates"}
+        }
+    if isinstance(request, Select):
+        frames = summary.pop("frames")
+        summary["selected_frame_count"] = len(frames)
+        summary["frames"] = [
+            {key: item[key] for key in ("frame_id", "step", "time_fs", "stratum", "filename")}
+            for item in frames[:128]
+        ]
+        summary["frames_shown"] = len(summary["frames"])
+    if isinstance(request, Label):
+        for key in (
+            "positions_angstrom",
+            "forces_ev_per_angstrom",
+            "symbols",
+            "source_to_label_atom_index",
+        ):
+            summary.pop(key, None)
+        summary["atom_count"] = len(result["symbols"])
+    if isinstance(request, Bind):
+        accepted = summary.pop("accepted")
+        summary["accepted_count"] = len(accepted)
+        summary["accepted"] = [
+            dict(
+                frame_id=item["frame_id"],
+                filename=item["frame"]["filename"],
+                source_kind=item["label"]["source_kind"],
+                task_ref=item["label"]["task_ref"],
+                max_geometry_error_angstrom=item["max_geometry_error_angstrom"],
+            )
+            for item in accepted
+        ]
+        summary["missing_frame_count"] = len(summary["missing_frame_ids"])
+        summary["missing_frame_ids"] = summary["missing_frame_ids"][:128]
+    return summary
+
+
+def _response_size(response: dict) -> int:
+    return len(json.dumps(response, allow_nan=False, separators=(",", ":")).encode())
+
+
+def _bounded_response(operation, result):
+    summary_requested = getattr(operation, "detail", "full") == "summary"
+    response = _response_summary(operation, result) if summary_requested else result
+    if _response_size(response) <= MAX_RESPONSE_BYTES:
+        return response
+    if not summary_requested:
+        response = _response_summary(operation, result) | {"detail_truncated": True}
+        if _response_size(response) <= MAX_RESPONSE_BYTES:
+            return response
+    if isinstance(operation, Inspect):
+        segments = response["segments"]
+        segments["items"] = segments["items"][:1]
+        segments["next_offset"] = (
+            segments["offset"] + 1 if segments["offset"] + 1 < segments["count"] else None
+        )
+        response["detail_truncated"] = True
+        if _response_size(response) <= MAX_RESPONSE_BYTES:
+            return response
+    keys = (
+        "status",
+        "project_root",
+        "store_path",
+        "operation",
+        "access",
+        "files_written",
+        "manifest_path",
+        "manifest_sha256",
+        "scientific_qualification",
+    )
+    return {key: response[key] for key in keys if key in response} | {
+        "detail_truncated": True,
+        "detail_reason": "response_budget_exceeded_request_a_smaller_window",
+    }
+
+
+def aimd_request(arguments: dict, paths: ProjectPaths) -> dict:
+    """Run one validated operation inside the project-local file boundary."""
+    try:
+        operation = REQUEST.validate_python(arguments["request"])
+        writes = isinstance(operation, Ingest) or (
+            isinstance(operation, (Select, Bind)) and operation.destination is not None
+        )
+        if writes != (arguments.get("execute") is True):
+            raise ValueError("write_operations_require_execute_true_and_reads_require_false")
+        store = paths.store(operation.store_path, create=isinstance(operation, Ingest))
+        result = _execute(operation, paths, store)
+        _manifest_receipt(result)
+        response = dict(
+            status="ok",
+            operation=operation.operation,
+            access="write" if writes else "read_only",
+            project_root=str(paths.root),
+            store_path=str(store),
+            files_written=False,
+        )
+        response.update(result)
+        response["scientific_qualification"] = "not_evaluated"
+        return _bounded_response(operation, response)
+    except TrajectorySourceError as exc:
+        return {"status": "blocked", "blockers": [exc.code], "error": exc.as_dict()}
+    except FileExistsError:
+        return {"status": "blocked", "blockers": ["destination_already_exists"]}
+    except ValidationError as exc:
+        return {
+            "status": "blocked",
+            "blockers": ["invalid_aimd_request"],
+            "details": exc.errors(include_context=False, include_input=False, include_url=False),
+        }
+    except ImportError as exc:
+        return {
+            "status": "blocked",
+            "blockers": ["aimd_dependencies_unavailable"],
+            "message": str(exc),
+        }
+    except (OSError, sqlite3.Error, ValueError, KeyError, TypeError) as exc:
+        return {"status": "blocked", "blockers": ["aimd_operation_failed"], "message": str(exc)}
+
+
+def _execute(operation, paths, store):
+    from .aimd_sampling import analyze_aimd_trajectory
+    from .aimd_sampling_export import aimd_dft_label_from_store, export_aimd_frames
+    from .aimd_trajectory import (
+        get_aimd_frame,
+        ingest_aimd_trajectory,
+        trajectory_metadata,
+        trajectory_snapshot,
+    )
+
+    if isinstance(operation, Ingest):
+        segments = []
+        for segment in operation.segments:
+            resolved = {key: paths.file(value) for key, value in segment.paths().items()}
+            segments.append(segment.model_copy(update=resolved).model_dump())
+        existed = store.exists()
+        result, _ = _summary_metadata(ingest_aimd_trajectory(store, segments))
+        result["files_written"] = bool(
+            (not existed and store.exists()) or result["committed_segments_added"]
+        )
+        return result
+    if isinstance(operation, Inspect):
+        with trajectory_snapshot(store, check_source=paths.file) as connection:
+            result, segments = _summary_metadata(trajectory_metadata(connection))
+        result["segments"] = _window(segments, operation.segment_offset, operation.segment_limit)
+        return result
+    if isinstance(operation, Frame):
+        return _frame_page(
+            get_aimd_frame(store, operation.step, check_source=paths.file), operation
+        )
+    if isinstance(operation, Analyze):
+        return analyze_aimd_trajectory(
+            store, operation.options.model_dump(), check_source=paths.file
+        )
+    if isinstance(operation, Select):
+        return export_aimd_frames(
+            store,
+            operation.options.model_dump(),
+            paths.destination(operation.destination),
+            check_source=paths.file,
+            max_selection_atoms=MAX_SELECTION_ATOMS,
+        )
+    if isinstance(operation, Label):
+        return aimd_dft_label_from_store(
+            store,
+            operation.label_step,
+            operation.frame_id,
+            energy_kind=operation.energy_kind,
+            source_to_label_atom_index=operation.source_to_label_atom_index,
+            check_source=paths.file,
+        )
+    return _bind(paths, store, operation, paths.destination(operation.destination))

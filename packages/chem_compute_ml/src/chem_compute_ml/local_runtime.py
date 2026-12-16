@@ -26,6 +26,11 @@ LOCAL_FIELDS = {
     "solvent_reference": {"type": "string", "enum": ["vacuum", "cpcm_thf"]},
     "charge": {"type": "integer"},
     "multiplicity": {"type": "integer", "minimum": 1},
+    "magnetic_state": {
+        "type": "string",
+        "enum": ["unknown", "nonmagnetic", "ferromagnetic", "antiferromagnetic"],
+        "description": "Requested periodic electronic state. Only unknown is accepted by local workers.",
+    },
     "head": {"type": "string"},
     "external_field": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
     "all_frames": {"type": "boolean"},
@@ -120,6 +125,20 @@ def local_score_many(arguments: dict[str, Any]) -> dict[str, Any]:
     if issue := _invalid_ranking_option(arguments):
         return {"status": "blocked", "blockers": [issue]}
     preview = arguments.get("dry_run", True)
+    budget = arguments.get("max_new_frames_total")
+    if budget is not None and (
+        type(budget) is not int or not 0 <= budget <= 128 * len(refs)
+        or not arguments.get("checkpoint")
+    ):
+        return {"status": "blocked", "blockers": ["joint_frame_budget_requires_checkpoint"]}
+    pins = arguments.get("expected_weight_sha256", {})
+    if not isinstance(pins, dict) or (
+        "expected_weight_sha256" in arguments and pins.keys() != set(refs)
+    ):
+        return {"status": "blocked", "blockers": ["weight_fingerprints_must_match_weight_refs"]}
+    per_model_limit = arguments.get("max_new_frames", 128)
+    if type(per_model_limit) is not int or not 0 <= per_model_limit <= 128:
+        return {"status": "blocked", "blockers": ["invalid_per_model_frame_budget"]}
     expected = "preview" if preview else "ok"
     options = {
         k: v
@@ -127,6 +146,8 @@ def local_score_many(arguments: dict[str, Any]) -> dict[str, Any]:
         if k
         not in {
             "weight_refs",
+            "max_new_frames_total",
+            "expected_weight_sha256",
             "compact",
             "force_floor_eV_A",
             "top_k",
@@ -134,12 +155,31 @@ def local_score_many(arguments: dict[str, Any]) -> dict[str, Any]:
         }
     }
     models = []
-    for ref in refs:
+    remaining = budget
+    charged_frames = 0
+    for index, ref in enumerate(refs):
+        request = {**options, "weight_ref": ref}
+        if pins:
+            request["expected_weight_sha256"] = pins[ref]
+        allowance = None
+        if remaining is not None:
+            weights_remaining = len(refs) - index
+            allowance = min(
+                per_model_limit,
+                (remaining + weights_remaining - 1) // weights_remaining,
+            )
+            request["max_new_frames"] = allowance
         try:
-            item = local_inference({**options, "weight_ref": ref})
+            item = local_inference(request)
         except Exception as exc:
             # Preserve prior scores if a model-specific adapter fails outside normal worker errors.
             item = {"status": "failed", "failure_class": type(exc).__name__, "blockers": [str(exc)]}
+        if allowance is not None:
+            # An interrupted worker may have consumed its whole allowance.
+            count = item.get("new_frames", 0 if item["status"] == "preview" else allowance)
+            charged_frames += count
+            remaining -= count
+            item = dict(item, frame_allowance=allowance, budget_charged_frames=count)
         models.append({**item, "weight_ref": ref})
     agreement = joint_score_agreement(models, arguments)
     if arguments.get("compact"):
@@ -186,6 +226,10 @@ def local_score_many(arguments: dict[str, Any]) -> dict[str, Any]:
         "failed_weight_refs": failures,
         "pending_weight_refs": pending,
         "agreement": agreement,
+        **(
+            {"frame_budget": dict(limit=budget, charged=charged_frames, remaining=remaining)}
+            if budget is not None else {}
+        ),
         "publication_ready": False,
         "can_promote_to_success": False,
     }
@@ -252,6 +296,8 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
             raise ValueError("charge_multiplicity_electron_parity_mismatch")
     recipe = select_local_model(arguments, symbols=symbols, pbc=pbc)
     identity = verify_recipe(recipe)
+    if arguments.get("expected_weight_sha256", identity["weights_sha256"]) != identity["weights_sha256"]:
+        raise ValueError("selected_weight_fingerprint_mismatch")
     steps = arguments.get("steps", 20)
     fmax = arguments.get("fmax", 0.08)
     if type(steps) is not int or not 0 <= steps <= 50:
@@ -430,6 +476,7 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
         row["constraints_sha256"] = hashlib.sha256(constraints(atoms).encode()).hexdigest()
         row["weight_ref"] = recipe["weight_ref"]
         row["weights_sha256"] = identity["weights_sha256"]
+        row["applicability"] = recipe["applicability"]
         row["model"] = recipe["model_id"]
         row["status"] = "ok"
         cast(Any, atoms.set_positions)(geometry["positions_angstrom"], apply_constraint=False)
@@ -497,6 +544,7 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
                 )
             )
         row["active_force_max_ev_per_angstrom"] = float(np.linalg.norm(active_forces, axis=1).max())
+        row["active_forces_ev_per_angstrom"] = active_forces.tolist()
         row["force_max_scope"] = "all_atoms_raw"
         row["geometry_sha256"] = hashlib.sha256(
             json.dumps(geometry, sort_keys=True).encode()
@@ -545,6 +593,7 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
             "model_loaded": computed.get("model_loaded"),
             "checkpoint_wait_seconds": computed.get("checkpoint_wait_seconds"),
             "reused_frames": sum(bool(row.get("reused")) for row in rows),
+            "new_frames": sum(not bool(row.get("reused")) for row in rows),
             "execution_completed": True,
             "output_collected": True,
             "output_parsed": True,
@@ -641,6 +690,7 @@ def _compact_records(result: dict[str, Any], evidence: Path) -> None:
                 "geometry",
                 "active_mask",
                 "forces_ev_per_angstrom",
+                "active_forces_ev_per_angstrom",
                 "fractional_coordinates",
                 "force_metrics",
                 "initial_force_metrics",

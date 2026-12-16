@@ -33,6 +33,7 @@ def tools() -> list[ToolSpec]:
     limits={**edges,"minItems":3,"maxItems":3,"description":"Mean minimum, mean maximum, max absolute half-window drift"}
     thermo=object_schema({"time_ps":edges,"temperature_k":edges,"pressure_bar":edges,"potential_kj_mol":edges,"potential_limits":limits,"temperature_limits":limits,"pressure_limits":limits},required=["time_ps","temperature_k","pressure_bar","temperature_limits","pressure_limits"])
     return [
+        _aimd_tool(),
         ToolSpec(
             name="md_analysis_bias",
             description="1D PMF from equilibrated samples. Supply ordered harmonic umbrella windows (k in kJ/mol/CV²) for binned WHAM or Metadynamics with rbias=V-c(t) in kJ/mol. Use consistent CV units.",
@@ -45,6 +46,11 @@ def tools() -> list[ToolSpec]:
                 "min_overlap":{"type":"number","minimum":0,"maximum":1},
                 "trajectory_windows":{"type":"array","minItems":2,"maxItems":128,"description":"One XTC/TRR path per harmonic center (nm), k in kJ/mol/nm². Supply common topology, zero-based distance_pair and time_range_ps.","items":object_schema({"path":{"type":"string"},"continuations":{"type":"array","maxItems":31,"items":{"type":"string"}},"step_interval":{"type":"integer","minimum":1},"expected_last_step":{"type":"integer"},"temperature_k":{"type":"number","exclusiveMinimum":0},"cv_unit":{"type":"string"},"center":{"type":"number"},"k":{"type":"number"}},required=["path","center","k"])},
                 "colvar":object_schema({"path":{"type":"string"},"continuations":{"type":"array","maxItems":31,"items":{"type":"string"},"description":"Ordered restart files with matching time, CV and rbias over any overlap."},"cv":{"type":"string"},"cv_unit":{"type":"string"},"bias":{"type":"string","description":"PLUMED rbias column"},"energy_unit":{"enum":["kJ/mol","kcal/mol"]},"time_unit":{"enum":["fs","ps","ns"]}},required=["path","cv","cv_unit","bias","energy_unit","time_unit"]),
+                "colvar_windows":{"type":"array","minItems":2,"maxItems":64,"items":object_schema({
+                    "path":{"type":"string"},"continuations":{"type":"array","maxItems":31,"items":{"type":"string"}},
+                    "cv":{"type":"string"},"time_unit":{"enum":["fs","ps","ns"]},
+                    "center":{"type":"number"},"k":{"type":"number","exclusiveMinimum":0},
+                },required=["path","cv","time_unit","center","k"])},
                 "blocks":{"type":"integer","minimum":2,"maximum":32,"description":"Equal contiguous blocks per series. SEM assumes independent blocks."},
                 "reference_bin":{"type":"integer","minimum":0,"description":"Required with blocks. Estimate SEM of each PMF difference to this zero-based bin."},
                 "windows":{"type":"array","items":object_schema({"temperature_k":{"type":"number","exclusiveMinimum":0},"cv_unit":{"type":"string"},"center":{"type":"number"},"k":{"type":"number"},"samples":samples},required=["center","k","samples"])},
@@ -79,6 +85,7 @@ def tools() -> list[ToolSpec]:
                     "step_interval": {"type":"integer","minimum":1,"description":"Validate saved integrator step spacing including restart overlaps."},
                     "expected_last_step": {"type":"integer","description":"Reject an incomplete production trajectory."},
                     "block_frames": {"type": "integer", "minimum": 1},
+                    "joint_blocks": {"type": "boolean", "description": "Opt-in contiguous C/N block moments, occupancy counts and source identities. Requires full analysis with stride 1."},
                     "surface": indices,
                     "carbon": indices,
                     "species":{"type":"array","minItems":1,"description":"Full, stride 1. One site per ion or molecule. Optional paired tips give oxygen to H midpoint direction. Also report simultaneous C and N presence per layer.","items":object_schema({"name":{"type":"string"},"sites":indices,"tips":{"type":"array","items":{**indices,"minItems":2,"maxItems":2}}},required=["name","sites"])},
@@ -215,6 +222,68 @@ def tools() -> list[ToolSpec]:
             handler=md_analysis_diffusion_from_msd,
         ),
     ]
+
+
+def _aimd_tool() -> ToolSpec:
+    from chem_compute_md.aimd_mcp import REQUEST
+
+    request = REQUEST.json_schema()
+    definitions = request.pop("$defs")
+    schema = object_schema(
+        {
+            "project_root": {"type": "string", "minLength": 1, "description": "Existing local project directory."},
+            "execute": {"type": "boolean", "default": False, "description": "True for ingest and explicit bundle publication."},
+            "request": request,
+        },
+        required=["project_root", "request"],
+    )
+    schema["$defs"] = definitions
+    return ToolSpec(
+        name="md_analysis_aimd",
+        description=(
+            "Read local VASP and CP2K AIMD outputs into a project-local resumable cache. "
+            "Operations: ingest, inspect, frame, analyze, select, label, bind. "
+            "Use execute=true to ingest closed segments or publish a new bundle. "
+            "Reads verify source SHA-256. Timing uses fs, geometry Å, energies eV and forces eV/Å. "
+            "Steps are global after restart offsets, and atom maps are zero based."
+        ),
+        input_schema=schema,
+        handler=md_analysis_aimd,
+        annotations={"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
+    )
+
+
+def md_analysis_aimd(arguments: JsonDict) -> JsonDict:
+    from chem_compute_core.project_engine import project_source
+    from chem_compute_md.aimd_mcp import ProjectPaths, aimd_request
+
+    from servers.authorization import (
+        AuthorizationTicketRootPolicyError,
+        assert_no_reparse_path,
+        resolve_project_root,
+    )
+
+    try:
+        root = resolve_project_root(arguments["project_root"])
+        lexical_root = Path(arguments["project_root"])
+        assert_no_reparse_path(root, lexical_root)
+    except (AuthorizationTicketRootPolicyError, OSError, ValueError) as exc:
+        return {"status": "blocked", "blockers": ["aimd_project_scope_invalid"], "message": str(exc)}
+
+    def scoped(path: Path) -> Path:
+        if any(ord(char) < 32 or ord(char) == 127 for char in str(path)):
+            raise ValueError("project_path_contains_control_character")
+        candidate = project_source({"project_root": root}, str(path))
+        try:
+            assert_no_reparse_path(root, candidate)
+        except AuthorizationTicketRootPolicyError as exc:
+            raise ValueError(str(exc)) from exc
+        resolved = candidate.resolve()
+        if resolved == root:
+            raise ValueError("aimd_path_must_be_a_project_child")
+        return resolved
+
+    return aimd_request(arguments, ProjectPaths(root, scoped))
 
 
 def md_analysis_bias(arguments: JsonDict) -> JsonDict:

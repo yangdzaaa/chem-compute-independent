@@ -91,7 +91,13 @@ def _checks(base, checks):
 
 
 def stage_plan(options, coordinate, topology):
-    if not isinstance(options, dict) or set(options) - {"mdp", "resume", "seeds", "equilibration"}:
+    if not isinstance(options, dict) or set(options) - {
+        "mdp",
+        "resume",
+        "seeds",
+        "equilibration",
+        "plumed",
+    }:
         raise ValueError("expected mdp, seeds and optional resume")
     mdp = options.get("mdp")
     seeds = options.get("seeds")
@@ -116,9 +122,9 @@ def stage_plan(options, coordinate, topology):
         if (
             not resume
             or set(resume) - set(map(str, seeds))
-            or any(v not in STAGES[1:] for v in resume.values())
+            or any(v not in (*STAGES[1:], "complete") for v in resume.values())
         ):
-            raise ValueError("resume maps declared seed strings to dynamics stages")
+            raise ValueError("resume maps declared seed strings to dynamics stages or complete")
     elif resume is not None and resume not in STAGES[1:]:
         raise ValueError("resume requires a dynamics stage")
     for filename, suffix in [(coordinate, ".gro"), (topology, ".top")]:
@@ -127,6 +133,29 @@ def stage_plan(options, coordinate, topology):
         ):
             raise ValueError(f"expected local {suffix} basename")
     settings = {name: _settings(name, mdp[name]) for name in STAGES}
+    plumed = options.get("plumed")
+    plumed_file = None
+    plumed_outputs = []
+    if plumed is not None:
+        if (
+            len(seeds) != 1
+            or not isinstance(plumed, dict)
+            or set(plumed) != {"input_file", "outputs"}
+        ):
+            raise ValueError(
+                "PLUMED production requires one seed per workspace and declared output names"
+            )
+        plumed_file = plumed["input_file"]
+        plumed_outputs = plumed["outputs"]
+        if (
+            not isinstance(plumed_file, str)
+            or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*\.dat", plumed_file)
+            or ".." in plumed_file
+            or plumed_outputs not in (["COLVAR"], ["COLVAR", "HILLS"])
+        ):
+            raise ValueError(
+                "PLUMED requires a .dat basename and outputs COLVAR or COLVAR and HILLS"
+            )
     replicas = []
     for seed in seeds:
         restart = resume.get(str(seed)) if isinstance(resume, dict) else resume
@@ -136,12 +165,17 @@ def stage_plan(options, coordinate, topology):
         for i, name in enumerate(STAGES):
             base = prefix + name
             run = f"gmx mdrun -s {base}.tpr -deffnm {base}"
+            production_plumed = plumed_file if name == "production" else None
+            if production_plumed:
+                run += f" -plumed {production_plumed}"
             source = mdp[name].rstrip() + "\n"
             if name == "nvt":
                 source += f"gen-seed = {seed}\n"
-            if restart and i < STAGES.index(restart):
+            if restart == "complete" or (restart and i < STAGES.index(restart)):
                 lines.append(f"printf '%s' {shlex.quote(source)} | cmp - {base}.mdp")
                 lines.append(f"sha256sum -c {base}.sha256")
+                if i:
+                    lines.append(f"sha256sum -c {base}.restart.sha256")
                 continue
             if name == restart:
                 lines.extend([f"test -s {base}.{ext}" for ext in ("cpt", "tpr", "log")])
@@ -156,13 +190,19 @@ def stage_plan(options, coordinate, topology):
                 if state:
                     lines.append(f"test -s {previous}.cpt")
                 gro = previous + ".gro" if i else previous
+                if production_plumed:
+                    lines.append(f"test -s {production_plumed} && test ! -L {production_plumed}")
+                    for output in plumed_outputs:
+                        lines.append(f"test ! -e {output} && test ! -L {output} || exit 66")
                 lines.extend(
                     [
                         f"test -s {gro}",
                         f"if compgen -G '{base}.*' >/dev/null; then echo '{base}: output exists' >&2; exit 66; fi",
                         f"printf '%s' {shlex.quote(source)} > {base}.mdp",
                         f"gmx grompp -f {base}.mdp -c {gro} -r {gro} -p {topology}{state} -po {base}.processed.mdp -pp {base}.processed.top -o {base}.tpr",
-                        f"sha256sum {base}.tpr {base}.mdp {topology} {gro} {base}.processed.top > {base}.sha256",
+                        f"sha256sum {base}.tpr {base}.mdp {topology} {gro} {base}.processed.top"
+                        + (f" {production_plumed}" if production_plumed else "")
+                        + f" > {base}.sha256",
                     ]
                 )
             lines.extend(
@@ -206,8 +246,18 @@ def stage_plan(options, coordinate, topology):
             previous = base
         compressed = int(settings["production"].get("nstxout-compressed", "0"))
         ext = "xtc" if 0 < compressed <= int(settings["production"]["nsteps"]) else "trr"
-        lines.append(f"test -s {previous}.{ext}")
-        replicas.append(dict(seed=seed, bash="\n".join(lines) + "\n", production_prefix=previous))
+        production_base = prefix + "production"
+        if restart == "complete":
+            lines.append(f"grep -qx 'production:checks_passed' {prefix}stages.log")
+            lines.append(f"sha256sum -c {production_base}.trajectory.sha256")
+        else:
+            lines.append(f"test -s {production_base}.{ext}")
+            lines.extend(f"test -s {output} && test ! -L {output}" for output in plumed_outputs)
+            artifacts = " ".join([f"{production_base}.{ext}", *plumed_outputs])
+            lines.append(f"sha256sum {artifacts} > {production_base}.trajectory.sha256")
+        replicas.append(
+            dict(seed=seed, bash="\n".join(lines) + "\n", production_prefix=production_base)
+        )
     production = settings["production"]
     interval = int(production.get("nstxout-compressed", "0"))
     suffix = "xtc"
@@ -230,6 +280,7 @@ def stage_plan(options, coordinate, topology):
         replicas=replicas,
         resume=resume,
         equilibration_checks=checks,
+        **({"plumed": plumed} if plumed else {}),
         execution_performed=False,
         scientific_qualification_passed=False,
         review_required=[

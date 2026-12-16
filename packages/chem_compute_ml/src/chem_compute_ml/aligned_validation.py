@@ -250,6 +250,12 @@ def _state(ml, dft):
         or ml.get("dft_settings_hash", dft["settings_hash"]) != dft["settings_hash"]
     ):
         raise ValueError("failed_model_or_settings_conflict")
+    applicability = ml.get("applicability")
+    if (
+        isinstance(applicability, dict)
+        and "magnetic_state_uncontrolled" in applicability.get("limitations", ())
+    ):
+        raise ValueError("unverified_magnetic_state")
     missing = []
     for field in ("charge", "magnetic_state"):
         if any(f.get(field) in (None, "", "unknown", "uncontrolled") for f in (ml, dft)):
@@ -261,6 +267,8 @@ def _state(ml, dft):
         raise ValueError("unverified_" + missing[0])
     if any(type(f["charge"]) not in (int, float) or not isfinite(f["charge"]) for f in (ml, dft)):
         raise ValueError("invalid_charge")
+    if dft.get("label_scope") == "observation":
+        raise ValueError("reference_observation_only")
 
 
 def align(rows):
@@ -271,16 +279,31 @@ def align(rows):
     seen = set()
     fingerprints = {}
     aliases = {}
-    for row in rows:
+    normalized = list(rows)
+    for index, row in enumerate(rows):
         name = row.get("comparison_group")
         key = row.get("candidate_id")
         model = row["ml"].get("weight_ref") if isinstance(row.get("ml"), dict) else None
         report = dict(comparison_group=name, candidate_id=key, weight_ref=model)
         reports.append(report)
         try:
-            if not all(isinstance(v, str) and v.strip() for v in (name, key, model)):
+            if not all(isinstance(v, str) and v.strip() for v in (name, key)):
                 raise ValueError("missing_comparison_identity")
-            ml, dft = row["ml"], row["dft"]
+            if "trajectory_reference" in row:
+                from chem_compute_ml.trajectory_reference import adapt_trajectory_reference
+
+                ml, dft = adapt_trajectory_reference(row, digest)
+                row = {**row, "ml": ml, "dft": dft}
+                normalized[index] = row
+                report["trajectory_ref"] = {
+                    **dft["trajectory_ref"],
+                    "bundle_sha256": row["trajectory_reference"]["expected_sha256"],
+                }
+            else:
+                ml, dft = row["ml"], row["dft"]
+            model = report["weight_ref"] = ml.get("weight_ref")
+            if not isinstance(model, str) or not model.strip():
+                raise ValueError("missing_comparison_identity")
             sha = ml.get("weights_sha256")
             if sha is not None:
                 if (
@@ -309,7 +332,9 @@ def align(rows):
             try:
                 _state(ml, dft)
             except ValueError as exc:
-                if str(exc) not in ("unverified_magnetic_state", "unverified_charge"):
+                if str(exc) not in (
+                    "unverified_magnetic_state", "unverified_charge", "reference_observation_only"
+                ):
                     raise
                 report.update(metrics, status="geometry_only", reason=str(exc))
                 failed.add(name)
@@ -376,6 +401,7 @@ def align(rows):
         ),
         accepted,
         refs,
+        normalized,
     )
 
 
@@ -615,11 +641,19 @@ def paired_export(args, comparisons, aligned):
     plan = args["pair_plan"]
     arms = plan["arms"]
     held = plan["holdout_metals"]
+    expected = plan.get("expected_design_sha256", {})
     if (
         not isinstance(arms, dict)
         or not arms
         or not set(arms) <= {"B", "C"}
         or not isinstance(held, list)
+        or not isinstance(expected, dict)
+        or any(
+            not isinstance(by_arm, dict)
+            or not by_arm.keys() <= arms.keys()
+            or any(not isinstance(sha, str) or not re.fullmatch("[0-9a-f]{64}", sha) for sha in by_arm.values())
+            for by_arm in expected.values()
+        )
     ):
         raise ValueError("invalid_arm_or_holdout_plan")
     origins = {}
@@ -627,6 +661,7 @@ def paired_export(args, comparisons, aligned):
     splits = {}
     runs = []
     screens = []
+    checked_designs = set()
     indexed = defaultdict(list)
     for row in args["aligned_frames"]:
         if not row.get("endpoint"):
@@ -657,6 +692,10 @@ def paired_export(args, comparisons, aligned):
                         dft_ev=dft["energy_ev"],
                         ml_ev=r["ml"]["energy_ev"],
                         stratum=r.get("stratum"),
+                        source_sha256=digest([
+                            r["initial_hash"], r.get("source_sha256"), r["ml"]["geometry"],
+                            r["ml"]["active_mask"], r["ml"].get("weights_sha256"),
+                        ]),
                         **(
                             {"inclusion_probability": r["inclusion_probability"]}
                             if "inclusion_probability" in r
@@ -664,8 +703,7 @@ def paired_export(args, comparisons, aligned):
                         ),
                     )
                 )
-            audit = screening(
-                dict(
+            design = dict(
                     candidates=candidates,
                     validity_rule=plan["validity_rule"],
                     k=min(comparison["top_k"], len(rows)),
@@ -674,8 +712,11 @@ def paired_export(args, comparisons, aligned):
                     model_version=model,
                     dft_settings_hash=check["settings_hash"],
                     **{k: plan[k] for k in ("sampling", "draw") if k in plan},
-                )
             )
+            if arm in expected.get(group, {}):
+                design["expected_design_sha256"] = expected[group][arm]
+                checked_designs.add((group, arm))
+            audit = screening(design)
             audit.update(
                 missed_ids=sorted(set(audit["target_ids"]) - kept)
                 if "target_ids" in audit
@@ -731,6 +772,8 @@ def paired_export(args, comparisons, aligned):
                     screening_status=audit["status"],
                 )
                 runs.append(dict(run, evidence_sha256=digest(run)))
+    if checked_designs != {(group, arm) for group, values in expected.items() for arm in values}:
+        raise ValueError("expected_screening_group_or_arm_missing")
     if len({(r["pair_id"], r["arm"]) for r in runs}) != len(runs):
         raise ValueError("duplicate_pair_arm")
     aligned["screening"] = screens

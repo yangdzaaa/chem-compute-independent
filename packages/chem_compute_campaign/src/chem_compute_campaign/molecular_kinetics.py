@@ -100,6 +100,7 @@ def bind_thermal(data):
         len(targets) != 1
         or targets[0]["imaginary_cm1"]
         or targets[0]["degeneracy"] != 1
+        or "single_point" in targets[0]
         or row["sites"]
         or "g_ev" in row
         or binding.get("energy_kind", "electronic") != "electronic"
@@ -152,6 +153,28 @@ def bind_thermal(data):
     )
 
 
+def _electronic_shift(row, conditions):
+    model = conditions.get("single_point_model")
+    point = row.get("single_point")
+    if model is None and point is None and "electronic_shift_hartree" not in row:
+        return 0.0
+    if (
+        not model or not point or row.get("energy_scope") != "molecular"
+        or row["bsse_hartree"] != 0
+        or any(point[k] != model[k] for k in ("method", "basis", "environment"))
+        or point["state"] != row["state"]
+        or not point["sha256"] or point["sha256"] == row["sha256"]
+        or not 0 <= row["single_point_rmsd_angstrom"] <= model["max_rmsd_angstrom"]
+    ):
+        raise ValueError("inconsistent_single_point_evidence")
+    delta = point["energy_hartree"] - row["electronic_hartree"]
+    if not math.isfinite(delta) or not math.isclose(
+        delta, row["electronic_shift_hartree"], rel_tol=0, abs_tol=1e-9
+    ):
+        raise ValueError("inconsistent_single_point_energy")
+    return delta
+
+
 def molecular_transient(data, *, validate_only=False):
     report = _receipt(data["molecular"])
     if report["schema_version"] == "molecular.cycles.v1":
@@ -197,6 +220,7 @@ def molecular_transient(data, *, validate_only=False):
                 raise ValueError("invalid_conformer_source")
             seen.add(key)
             g = row["printed_g_hartree"]
+            electronic_shift = _electronic_shift(row, c)
             if (
                 not math.isclose(row["standard_shift_hartree"], shift, abs_tol=1e-10)
                 or not math.isclose(
@@ -207,7 +231,7 @@ def molecular_transient(data, *, validate_only=False):
                 )
                 or not math.isclose(
                     row["g_hartree"],
-                    g + shift + row["qh_shift_hartree"] + row["bsse_hartree"],
+                    g + shift + row["qh_shift_hartree"] + row["bsse_hartree"] + electronic_shift,
                     rel_tol=0,
                     abs_tol=1e-9,
                 )

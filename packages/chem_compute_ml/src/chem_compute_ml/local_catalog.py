@@ -84,6 +84,7 @@ def select_local_model(
     if not kind and not reference:
         raise ValueError("local_selection_requires_system_kind_or_structure")
     charge, multiplicity = arguments.get("charge"), arguments.get("multiplicity")
+    magnetic_state = arguments.get("magnetic_state")
     if reference:
         reason = "explicit_weight_ref"
     elif kind == "molecule":
@@ -202,12 +203,23 @@ def select_local_model(
         or any(arguments.get("external_field") or [])
     ):
         raise ValueError("periodic_worker_cannot_condition_on_charge_spin_or_field")
+    if magnetic_state not in (None, "unknown"):
+        raise ValueError("local_worker_cannot_enforce_magnetic_state")
     species = recipe.get("metadata", {}).get("implemented_species")
     if symbols and species:
         from ase.data import atomic_numbers
 
         if not {atomic_numbers[s] for s in symbols} <= set(species):
             raise ValueError("local_model_elements_not_supported")
+    reasons = []
+    if not symbols or not species:
+        reasons.append("checkpoint_element_support_unverified")
+    if not recipe.get("metadata", {}).get("training_scope"):
+        reasons.append("training_scope_unverified")
+    if kind == "material":
+        reasons.extend(["magnetic_state_uncontrolled", "periodic_charge_not_conditioned"])
+        if arguments.get("purpose") in {"surface", "interface"} or arguments.get("adsorption"):
+            reasons.append("surface_configurations_unvalidated")
     recipe["applicability"] = {
         "requested_elements": sorted(set(symbols or [])),
         "element_coverage": "supported" if symbols and species else "unverified",
@@ -218,6 +230,9 @@ def select_local_model(
         "charged_periodic_cell": "unsupported",
         "ood": "insufficient_evidence",
         "calibrated_accuracy": "insufficient_evidence",
+        "screening_status": "observation_only",
+        "decision_weight": None,
+        "limitations": reasons,
     }
     if kind == "molecule" and (charge is None or multiplicity is None):
         raise ValueError("molecule_charge_and_multiplicity_required")

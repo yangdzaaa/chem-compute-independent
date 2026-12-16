@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections import Counter
 from io import StringIO
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 from xml.etree import ElementTree
@@ -63,6 +64,8 @@ def _convergence_series(request: dict[str, Any], parameters: dict[str, Any]) -> 
     from math import prod
 
     axis, values = request["axis"], request["values"]
+    if axis == "volume":
+        return _volume_series(request, parameters)
     if axis not in ("encut", "kpoints", "vacuum", "layers", "supercell"):
         raise ValueError("unsupported_convergence_axis")
     allowed = {"request_id", "source_structure", "axis", "values"}
@@ -214,6 +217,79 @@ def _convergence_series(request: dict[str, Any], parameters: dict[str, Any]) -> 
     return series
 
 
+def _volume_series(request: dict[str, Any], parameters: dict[str, Any]) -> list[dict[str, Any]]:
+    """Scale lattice vectors isotropically while preserving fractional coordinates."""
+    if set(request) - {"request_id", "source_structure", "axis", "values"}:
+        raise ValueError("unexpected_eos_request")
+    if (set(parameters) != {"policy", "eos_model", "max_fit_residual_ev"}
+            or parameters["eos_model"] not in {"birchmurnaghan", "vinet", "murnaghan"}
+            or not _positive(parameters["max_fit_residual_ev"])):
+        raise ValueError("eos_requires_explicit_supported_model_and_positive_energy_residual_limit")
+    volumes = request["values"]
+    if (not isinstance(volumes, list) or not 5 <= len(volumes) <= 32
+            or any(not _positive(volume) for volume in volumes)
+            or any(right <= left for left, right in pairwise(volumes))):
+        raise ValueError("eos_requires_5_to_32_increasing_positive_volumes_angstrom3")
+    source = LocalStructureSnapshot.model_validate(request["source_structure"])
+    atoms = snapshot_to_ase(source)
+    source_volume = float(atoms.get_volume())
+    if not source.species or not all(source.pbc) or not _positive(source_volume):
+        raise ValueError("eos_requires_nonempty_three_dimensional_periodic_source")
+    return [
+        _volume_entry(atoms, source_volume, volume, index)
+        for index, volume in enumerate(volumes)
+    ]
+
+
+def _volume_entry(atoms: Any, source_volume: float, volume: float, index: int) -> dict[str, Any]:
+    key = f"point-{index:03d}"
+    scaled = atoms.copy()
+    scaled.set_cell(atoms.cell * (volume / source_volume) ** (1 / 3), scale_atoms=True)
+    return _entry(key, _snapshot_with_constraints(scaled, key), {
+        "role": "scan", "axis": "volume", "value": volume,
+    })
+
+
+def fit_static_eos(volumes: list[float], energies: list[float], model: str) -> dict[str, Any]:
+    """Check an ASE EOS fit using the original per-cell energies and sampled volume interval."""
+    from ase.eos import EquationOfState
+    from ase.units import GPa
+
+    if (len(volumes) != len(energies) or len(volumes) < 5 or len(set(volumes)) != len(volumes)
+            or any(not _positive(volume) for volume in volumes) or not np.isfinite(energies).all()):
+        raise ValueError("five_or_more_distinct_finite_volume_energy_pairs_required")
+    eos = EquationOfState(volumes, energies, eos=model)
+    volume, energy, modulus = eos.fit()
+    residual = eos.func(np.asarray(volumes), *eos.eos_parameters) - np.asarray(energies)
+    if not np.isfinite(residual).all():
+        raise ValueError("nonfinite_eos_residual")
+    if not min(volumes) < volume < max(volumes) or modulus <= 0 or not np.isfinite([volume, energy, modulus]).all():
+        raise ValueError("unbracketed_or_unstable_eos")
+    return {
+        "model": model, "volume_angstrom3": float(volume), "minimum_energy_ev": float(energy),
+        "bulk_modulus_gpa": float(modulus / GPa),
+        "energy_rmse_ev": float(np.sqrt(np.mean(residual**2))),
+        "predicted_minus_observed_ev": residual.tolist(),
+        "max_abs_residual_ev": float(np.max(np.abs(residual))),
+    }
+
+
+def _volume_report(rows: list[dict[str, Any]], parameters: dict[str, Any]) -> dict[str, Any]:
+    volumes = [item["metadata"]["value"] for item in rows]
+    energies = [item["energy_ev"] for item in rows]
+    result = {"axis": "volume", "volume_angstrom3": volumes, "energy_ev_per_cell": energies,
+              "energy_kind": "e_0_energy", "status": "fit_unavailable"}
+    if any(not item.get("fixed_settings") or item["fixed_settings"] != rows[0]["fixed_settings"] for item in rows):
+        return {**result, "status": "incomparable_settings"}
+    try:
+        fit = fit_static_eos(volumes, energies, parameters["eos_model"])
+    except (ValueError, RuntimeError, ArithmeticError, np.linalg.LinAlgError) as exc:
+        return {**result, "fit_blocker": str(exc)}
+    tolerance = parameters["max_fit_residual_ev"]
+    return {**result, "status": "review" if fit["max_abs_residual_ev"] <= tolerance else "fit_residual_exceeded",
+            "max_fit_residual_ev": tolerance, "fit": fit}
+
+
 def point_input(entry: dict[str, Any]) -> dict[str, Any]:
     axis = entry["metadata"]["axis"]
     value = entry["metadata"]["value"]
@@ -349,6 +425,8 @@ def convergence_report(observations: list[dict[str, Any]], tolerance: float | di
                        series: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """Require two refinements and bound the entire remaining energy range."""
     if isinstance(tolerance, dict):
+        if observations[0]["metadata"]["axis"] == "volume":
+            return _volume_report(observations, tolerance)
         if tolerance.get("observable") and series:
             return _surface_report(observations, tolerance, series)
         tolerance = float(tolerance["tolerance_ev_per_atom"])
@@ -443,10 +521,10 @@ def inspect_convergence(root: Path, request: dict[str, Any], parameters: dict[st
         try:
             folder.mkdir(parents=True, exist_ok=True, mode=0o700)
             if not folder.is_symlink():
-                from chem_compute_vasp import force_metrics, input_validation, parse
+                from chem_compute_vasp import force_metrics, input_validation, text_output
 
                 digest = hashlib.sha256()
-                for source in (__file__, input_validation.__file__, force_metrics.__file__, parse.__file__):
+                for source in (__file__, input_validation.__file__, force_metrics.__file__, text_output.__file__):
                     digest.update(Path(source).read_bytes())
                 cache = (folder, (digest.hexdigest(),
                                   version("pymatgen"), version("ase"), np.__version__))
@@ -497,7 +575,7 @@ def inspect_convergence(root: Path, request: dict[str, Any], parameters: dict[st
     report = {}
     if not blockers and not preflight:
         report = convergence_report(observations, parameters, series)
-        if report["status"] != "plateau":
+        if report["status"] not in {"plateau", "review"}:
             blockers.append(report["status"])
     replay = {"replay": {"enabled": cache is not None, "hits": hits, "workers": workers}} if reuse else {}
     return {**replay, "task_family": "convergence", "workdir": str(root), "points": points,
@@ -794,6 +872,43 @@ def _entry(key: Any, snapshot: Any, metadata: Any) -> Any:
             "poscar": output.getvalue(), "metadata": metadata}
 
 
+def _check_final_calculation_xml(path: Path) -> None:
+    """Check XML framing and final-step record cardinality without retaining a tree."""
+    stack: list[ElementTree.Element] = []
+    calculation: dict[str, list[str | None]] | None = None
+    last: dict[str, list[str | None]] | None = None
+    for event, element in ElementTree.iterparse(path, events=("start", "end")):
+        if event == "start":
+            stack.append(element)
+            if len(stack) == 2 and element.tag == "calculation" and stack[0].tag == "modeling":
+                calculation = {key: [] for key in ("forces", "stress", "energy", "structure", "e_0_energy")}
+            continue
+        if calculation is not None:
+            if len(stack) == 2:
+                last, calculation = calculation, None
+            elif len(stack) == 3:
+                if element.tag in {"energy", "structure"}:
+                    calculation[element.tag].append(None)
+                if element.tag == "varray" and (name := element.get("name")) in {"forces", "stress"}:
+                    calculation[name].append(element.get("unit"))
+            elif (len(stack) == 4 and stack[-2].tag == "energy"
+                  and element.tag == "i" and element.get("name") == "e_0_energy"):
+                calculation["e_0_energy"].append(element.get("unit"))
+        stack.pop()
+        if stack:
+            stack[-1].remove(element)
+        element.clear()
+    if last is None:
+        raise ValueError("specialized_final_calculation_missing")
+    for name, unit in (("forces", "eV/angstrom"), ("stress", "kbar")):
+        if last[name] not in ([None], [unit]):
+            raise ValueError("specialized_final_" + name + "_array_or_unit_invalid")
+    if last["energy"] != [None] or last["structure"] != [None]:
+        raise ValueError("specialized_final_energy_or_structure_ambiguous")
+    if last["e_0_energy"] not in ([None], ["eV"]):
+        raise ValueError("specialized_final_energy_value_or_unit_invalid")
+
+
 def read_specialized_observation(directory: str, entry: dict[str, Any]) -> dict[str, Any]:
     """Read complete final-step data, never borrow a prior step's missing array.
 
@@ -806,24 +921,13 @@ def read_specialized_observation(directory: str, entry: dict[str, Any]) -> dict[
 
     root = Path(directory)
     expected = LocalStructureSnapshot.model_validate(entry["structure"])
-    from chem_compute_vasp.parse import _parse_outcar_text
+    from chem_compute_vasp.text_output import stream_outcar_summary
 
-    outcar = _parse_outcar_text((root / "OUTCAR").read_text())
-    if not outcar["completed"] or outcar.get("run_header_count", 1) != 1:
+    outcar = stream_outcar_summary(root / "OUTCAR")
+    if (not outcar["completed"] or outcar["run_header_count"] != 1
+            or outcar["truncated"] or not outcar["source_unchanged"] or outcar["error_markers"]):
         raise ValueError("specialized_outcar_incomplete_or_multiple_runs")
-    xml = ElementTree.parse(root / "vasprun.xml").getroot()
-    calculations = xml.findall("./calculation")
-    if not calculations:
-        raise ValueError("specialized_final_calculation_missing")
-    for name, unit in (("forces", "eV/angstrom"), ("stress", "kbar")):
-        arrays = calculations[-1].findall(f"varray[@name='{name}']")
-        if len(arrays) != 1 or arrays[0].get("unit", unit) != unit:
-            raise ValueError("specialized_final_" + name + "_array_or_unit_invalid")
-    if len(calculations[-1].findall("energy")) != 1 or len(calculations[-1].findall("structure")) != 1:
-        raise ValueError("specialized_final_energy_or_structure_ambiguous")
-    energies = calculations[-1].findall("energy/i[@name='e_0_energy']")
-    if len(energies) != 1 or energies[0].get("unit", "eV") != "eV":
-        raise ValueError("specialized_final_energy_value_or_unit_invalid")
+    _check_final_calculation_xml(root / "vasprun.xml")
     poscar = Poscar.from_file(root / "POSCAR", check_for_potcar=False).structure
     run = Vasprun(root / "vasprun.xml", parse_dos=False, parse_eigen=False,
                   parse_projected_eigen=False, parse_potcar_file=False,
@@ -890,6 +994,10 @@ def read_specialized_observation(directory: str, entry: dict[str, Any]) -> dict[
             fixed["shift"] = list(run.kpoints.kpts_shift)
             if metadata["axis"] != "kpoints" or "reference_coefficient" in metadata:
                 fixed["mesh"] = list(run.kpoints.kpts[0])
+        if metadata["axis"] == "volume" and (
+            not _positive(fixed["ENCUT"]) or not fixed["potcar"] or not fixed.get("mesh")
+        ):
+            raise ValueError("eos_requires_effective_cutoff_potential_and_k_mesh_evidence")
         evidence["fixed_settings"] = fixed
     return {**evidence, "key": entry["key"], "structure_sha256": expected.content_sha256,
             "metadata": entry["metadata"], "final_step_index": len(run.ionic_steps) - 1,

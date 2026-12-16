@@ -46,13 +46,17 @@ class ProjectAnalysisService:
         engine=request["engine"]
         suffix={"gaussian":"gjf","orca":"inp"}[engine]
         rows=list(candidates(raw,params))
+        rejected = 0
         for row in rows:
-            if "duplicate_of" not in row:
+            if row.get("status") == "blocked":
+                rejected += 1
+            elif "duplicate_of" not in row:
                 text=writers[engine](row,params)
                 stem=request["output_stem"]+"-"+row["candidate_id"][:16]
                 row["artifact"]=self._binary(stem+"."+suffix,text.encode())
                 del row["coordinates"]
-        return {"status":"ok","result":{"engine":engine,"source_sha256":digest,
+        status = "blocked" if rejected == len(rows) else "partial" if rejected else "complete"
+        return {"status":"ok","result":{"engine":engine,"source_sha256":digest,"status":status,
                 "source_path":request["source_path"],"candidates":rows,"scientifically_qualified":False}}
 
     def _load(self, path):
@@ -305,7 +309,14 @@ class ProjectAnalysisService:
         else:
             if existing.get("hash") == digest:
                 return {"path": path, "sha256": digest, "bytes": len(raw), "reused": True}
-        result = self.files.save(path, {"format": "base64", "type": "file", "content": base64.b64encode(raw).decode("ascii")})
+        try:
+            result = self.files.save(
+                path, {"format": "base64", "type": "file", "content": base64.b64encode(raw).decode("ascii")}
+            )
+        except ProjectFileError as exc:
+            if exc.status_code != 409 or self.files.get(path, content=False).get("hash") != digest:
+                raise
+            return {"path": path, "sha256": digest, "bytes": len(raw), "reused": True}
         return {"path": path, "sha256": result["hash"], "bytes": len(raw), "reused": False}
 
     def _convert_wavefunction(self, request):
@@ -339,9 +350,14 @@ class ProjectAnalysisService:
                 "wavefunction": {key: value for key, value in inspected.items() if key != "sourcePath"},
                 "artifact": self._binary(output_path, expected.read_bytes())}
 
-    def _wavefunction(self, request):
+    def _wavefunction(self, request, *, source_snapshot=None):
         # Keep all native inputs in a private snapshot. Native code never reads a mutable project path.
-        raw, digest = self._source(request["source_path"]) if request.get("source_path") else (None, None)
+        if source_snapshot is not None:
+            raw, digest = source_snapshot
+        elif request.get("source_path"):
+            raw, digest = self._source(request["source_path"])
+        else:
+            raw, digest = None, None
         work_root = self.files.evidence_root / "molecular-native" / self.files.project_identity
         work_root.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="operation-", dir=work_root) as name:
@@ -356,21 +372,36 @@ class ProjectAnalysisService:
             source_descriptor = {"kind": "wavefunction", **(request.get("source_descriptor") or {})}
             if source is not None:
                 source_descriptor["sourcePath"], source_descriptor["sourceRevision"] = str(source), digest
+                source_descriptor.setdefault("sourceName", source.name)
             elif source_descriptor["kind"] not in {"structure", "grid-structure", "hirshfeld-cluster", "cube-pair"}:
                 raise ValueError("wavefunction_source_path_required")
             else:
                 source_descriptor["sourceRevision"] = molecular.identity(source_descriptor)
+            snapshots = {}
+
+            def snapshot(project_path):
+                if project_path not in snapshots:
+                    content, revision = self._source(project_path)
+                    target = work / ("material-" + revision + Path(project_path).suffix)
+                    if not target.exists():
+                        target.write_bytes(content)
+                    snapshots[project_path] = (str(target), revision)
+                return snapshots[project_path]
+
             def snapshot_descriptors(value):
                 if isinstance(value, dict):
                     value = dict(value)
                     if "project_path" in value:
-                        content, revision = self._source(value.pop("project_path"))
-                        target = work / (hashlib.sha256(content).hexdigest()[:16] + ".cube")
-                        target.write_bytes(content)
-                        value.update(path=str(target), sourceRevision=revision)
+                        target, revision = snapshot(value.pop("project_path"))
+                        for field in ("sourceRevision", "revision"):
+                            if field in value and value[field] != revision:
+                                raise ValueError("native_material_revision_mismatch")
+                        value.update(path=target, sourceRevision=revision)
+                        if "revision" in value:
+                            value["revision"] = revision
                     elif "path" in value or "sourcePath" in value:
                         for key in ("path", "sourcePath"):
-                            if key in value and not Path(value[key]).is_relative_to(work):
+                            if key in value and not Path(value[key]).resolve().is_relative_to(work):
                                 raise ValueError("native_material_requires_project_path")
                     return {key: snapshot_descriptors(item) for key, item in value.items()}
                 if isinstance(value, list):
@@ -380,25 +411,23 @@ class ProjectAnalysisService:
             companions = dict(request.get("companions") or {})
             for key, specification in list(companions.items()):
                 if isinstance(specification, dict) and "project_path" in specification:
-                    companion_raw, revision = self._source(specification["project_path"])
-                    target = work / (key + Path(specification["project_path"]).suffix)
-                    target.write_bytes(companion_raw)
-                    companions[key] = {"path": str(target), "revision": revision}
+                    target, revision = snapshot(specification["project_path"])
+                    if any(specification[field] != revision for field in ("sourceRevision", "revision") if field in specification):
+                        raise ValueError("native_material_revision_mismatch")
+                    companions[key] = {"path": target, "revision": revision}
             companions = snapshot_descriptors(companions)
             parameters = snapshot_descriptors(request.get("parameters") or {})
-            def stable_material(value):
-                if isinstance(value, dict):
-                    return {key: stable_material(item) for key, item in value.items() if key not in {"path", "sourcePath"}}
-                if isinstance(value, list):
-                    return [stable_material(item) for item in value]
-                return value
+            analysis_parameters = snapshot_descriptors(request.get("analysis_parameters") or {})
+            stable = multiwfn_backend.material_identity
             backend = multiwfn_backend.backend_identity()
             cache_root = self.files.evidence_root / "molecular-native-results" / self.files.project_identity
             cache_root.mkdir(parents=True, exist_ok=True)
-            cache_key = molecular.identity([digest,
-                {key: value for key, value in request.items() if key in {"family", "native_operation", "parameters", "analysis_parameters", "resources", "source_descriptor"}},
-                {key: value.get("revision") if isinstance(value, dict) else value for key, value in companions.items()},
-                stable_material(source_descriptor), backend])
+            cache_key = molecular.identity([
+                request.get("family"), request.get("native_operation", "run"),
+                request.get("resources"), request.get("artifact_directory"),
+                stable(source_descriptor), stable(companions),
+                stable(parameters), stable(analysis_parameters), backend,
+            ])
             cached = cache_root / (cache_key + ".json")
             if cached.is_file():
                 try:
@@ -413,6 +442,7 @@ class ProjectAnalysisService:
                     return {**response, "analysis_reused": True}
             outcome = multiwfn_backend.run({**request, "operation": request.get("native_operation", "run"),
                 "source": source_descriptor, "companions": companions, "parameters": parameters,
+                "analysis_parameters": analysis_parameters,
                 "_backend_identity": backend}, workspace=work / "native")
             if outcome.get("native_artifact_paths"):
                 directory = request.get("artifact_directory") or "04_分析/" + outcome["analysis_id"].replace(".", "_")[:30]
@@ -426,7 +456,14 @@ class ProjectAnalysisService:
                     except ProjectFileError as exc:
                         if exc.status_code != 404:
                             raise
-                        self.files.save(current, {"type": "directory"})
+                        try:
+                            self.files.save(current, {"type": "directory"})
+                        except ProjectFileError as conflict:
+                            if (
+                                conflict.status_code != 409
+                                or self.files.get(current, content=False).get("type") != "directory"
+                            ):
+                                raise
                 outcome["artifacts"] = [self._binary(directory + "/" + Path(path).name, Path(path).read_bytes())
                     for path in outcome.pop("native_artifact_paths")]
             if outcome["status"] != "blocked":

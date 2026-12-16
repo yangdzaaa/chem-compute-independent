@@ -125,6 +125,7 @@ def molecular_sheets(book, document):
                 "x_unit",
                 "y_unit",
                 "fwhm_unit",
+                "wavelength_view",
                 "normalization_divisor",
                 "parameters",
                 "request",
@@ -172,6 +173,43 @@ def molecular_sheets(book, document):
                 title,
                 ["case", *cols],
                 ({"case": r["case"], **v} for r in rows for v in r.get(key, [])),
+            )
+        if comparisons := document.get("comparisons"):
+            table(
+                "Alignments",
+                [
+                    "comparison",
+                    "status",
+                    "reason",
+                    "left",
+                    "right",
+                    "kind",
+                    "x_unit",
+                    "source_hashes",
+                    "processing_ids",
+                    "assignment_evidence",
+                    "unpaired_left",
+                    "unpaired_right",
+                    "request",
+                ],
+                ({"comparison": i, **row} for i, row in enumerate(comparisons)),
+            )
+            table(
+                "Aligned lines",
+                [
+                    "comparison",
+                    "left_index",
+                    "right_index",
+                    "left_x",
+                    "right_x",
+                    "delta_x",
+                    "within_limit",
+                ],
+                (
+                    {"comparison": i, **line}
+                    for i, row in enumerate(comparisons)
+                    for line in row.get("lines", [])
+                ),
             )
         return
     if document.get("schema_version") == "molecular.native.v1":
@@ -433,8 +471,11 @@ def molecular_sheets(book, document):
             "printed_g_hartree",
             "thermal_correction_hartree",
             "standard_shift_hartree",
+            "observed_pressure_atm",
+            "observed_temperature_k",
             "qh_shift_hartree",
             "external_rotor",
+            "integrated_rotor",
             "scan_max_step_deg",
             "scan_closure_kj_mol",
             "bsse_hartree",
@@ -443,14 +484,17 @@ def molecular_sheets(book, document):
             "lower_bound_kj_mol",
             "smiles",
             "atom_map",
+            "candidate_id",
             "optimized_id",
             "energy_scope",
             "layer_model",
             "single_point",
+            "optimization",
             "single_point_rmsd_angstrom",
             "electronic_shift_hartree",
             "path",
             "segment_index",
+            "segment",
             "sha256",
             "route",
             "state",

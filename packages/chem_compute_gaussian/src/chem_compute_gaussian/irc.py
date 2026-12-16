@@ -35,6 +35,23 @@ def endpoint_record(segment, role):
         frames.append((nums, xyz))
     record = {"frames": frames, "state": list(map(int, states.pop()))}
     evidence = extract_family_evidence(segment)
+    route = " ".join(re.findall(r"(?m)^[ \t]*#.*$", segment))
+    if role in ("optimization", "frequency"):
+        if (
+            not frames
+            or evidence["irc_completion_count"]
+            or re.search(r"ONIOM|\bIRC\b|ModRedundant", route, re.I)
+        ):
+            raise ValueError(role + "_molecular_geometry_unavailable")
+        converged = "Optimization completed." in segment and "Stationary point found" in segment
+        if role == "optimization":
+            if not converged or not re.search(r"\bopt(?:[\s=(]|$)", route, re.I):
+                raise ValueError("gaussian_optimized_reference_unavailable")
+            return {**record, "route": route}
+        if "Optimization completed." in segment or not re.search(
+            r"\bfreq(?:[\s=(]|$)", route, re.I
+        ):
+            raise ValueError("independent_gaussian_frequency_required")
     if role == "single_point":
         if (
             not frames
@@ -67,8 +84,8 @@ def endpoint_record(segment, role):
             raise ValueError(role + "_incomplete_or_mixed_path")
         record["points"] = points
     else:
-        opt = segment.rfind("Optimization completed.")
-        if (
+        opt = 0 if role == "frequency" else segment.rfind("Optimization completed.")
+        if role != "frequency" and (
             opt < 0
             or "Stationary point found" not in segment[opt:]
             or evidence["irc_completion_count"]
@@ -79,8 +96,8 @@ def endpoint_record(segment, role):
             for row in re.findall(r"(?m)^\s*Frequencies\s+--\s*(.+)$", segment[opt:])
             for v in finite_numbers(row)
         ]
-    record["route"] = " ".join(re.findall(r"(?m)^[ \t]*#.*$", segment))
-    if role == "stationary":
+    record["route"] = route
+    if role in ("stationary", "frequency"):
 
         def one(pattern):
             matches = re.findall(pattern, segment, re.I)

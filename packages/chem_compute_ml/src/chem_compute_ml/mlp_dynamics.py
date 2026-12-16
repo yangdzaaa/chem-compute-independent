@@ -1,0 +1,433 @@
+"""Segmented, fixed-cell ASE dynamics with digest-bound restarts."""
+
+from __future__ import annotations
+
+import io
+import math
+from time import perf_counter
+from typing import Annotated, Literal
+
+from pydantic import Field, FiniteFloat, StringConstraints, model_validator
+
+from chem_compute_ml.mlp_fitting import PotentialArtifact, _failure, load_mlp_calculator
+from chem_compute_ml.mlp_fitting_data import (
+    SHA256,
+    AtomIndex,
+    MlpElectronicState,
+    MlpError,
+    MlpGeometry,
+    MlpInput,
+    Name,
+    Vector,
+    digest,
+    geometry_key,
+)
+
+Positive = Annotated[FiniteFloat, Field(gt=0)]
+Stride = Annotated[int, Field(strict=True, ge=1, le=2000)]
+Step = Annotated[int, Field(strict=True, ge=0, le=2000)]
+RngWord = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{32}$")]
+
+
+class DynamicsRequest(MlpInput):
+    trajectory_id: Name
+    parent_id: Name
+    geometry: MlpGeometry
+    electronic_state: MlpElectronicState | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    ensemble: Literal["nve", "nvt"]
+    timestep_fs: Annotated[FiniteFloat, Field(gt=0, le=5)]
+    seed: Annotated[int, Field(strict=True, ge=0, le=2**32 - 1)]
+    fixed_indices: tuple[AtomIndex, ...] = Field(default=(), max_length=127)
+    initial_temperature_k: Annotated[FiniteFloat, Field(ge=0, le=5000)] | None = None
+    initial_momenta_ase: tuple[Vector, ...] | None = Field(default=None, max_length=128)
+    temperature_k: Annotated[FiniteFloat, Field(gt=0, le=5000)] | None = None
+    friction_per_fs: Annotated[FiniteFloat, Field(gt=0, le=0.5)] | None = None
+    sample_stride: Stride = 1
+    candidate_stride: Stride | None = None
+    max_active_force_ev_per_angstrom: Positive
+    max_step_displacement_angstrom: Positive
+    max_temperature_k: Positive
+    max_nve_drift_ev_per_mobile_atom: Positive | None = None
+
+    @model_validator(mode="after")
+    def _check_options(self):
+        if (self.initial_temperature_k is None) == (self.initial_momenta_ase is None):
+            raise MlpError("specify_exactly_one_initial_velocity_source")
+        if self.ensemble == "nve":
+            if self.temperature_k is not None or self.friction_per_fs is not None:
+                raise MlpError("nve_disallows_thermostat")
+            if self.max_nve_drift_ev_per_mobile_atom is None:
+                raise MlpError("nve_requires_drift_limit")
+        else:
+            if self.temperature_k is None or self.friction_per_fs is None:
+                raise MlpError("nvt_requires_temperature_and_friction")
+            if self.max_nve_drift_ev_per_mobile_atom is not None:
+                raise MlpError("nvt_disallows_nve_drift_limit")
+        n = len(self.geometry.species)
+        if len(set(self.fixed_indices)) != len(self.fixed_indices) or any(
+            index >= n for index in self.fixed_indices
+        ):
+            raise MlpError("invalid_fixed_indices")
+        if len(self.fixed_indices) == n:
+            raise MlpError("no_mobile_atoms")
+        if self.initial_momenta_ase is not None and len(self.initial_momenta_ase) != n:
+            raise MlpError("momentum_atom_count_mismatch")
+        return self
+
+
+class Pcg64State(MlpInput):
+    bit_generator: Literal["PCG64"]
+    state: RngWord
+    increment: RngWord
+    has_uint32: Literal[0, 1]
+    uinteger: Annotated[int, Field(strict=True, ge=0, lt=2**32)]
+
+    @model_validator(mode="after")
+    def _check_state(self):
+        if int(self.increment, 16) % 2 != 1:
+            raise MlpError("invalid_pcg64_state")
+        return self
+
+    @classmethod
+    def from_rng(cls, rng):
+        state = rng.bit_generator.state
+        return cls(
+            bit_generator="PCG64",
+            state=format(state["state"]["state"], "032x"),
+            increment=format(state["state"]["inc"], "032x"),
+            has_uint32=state["has_uint32"],
+            uinteger=state["uinteger"],
+        )
+
+    def restore(self, rng):
+        rng.bit_generator.state = {
+            "bit_generator": self.bit_generator,
+            "state": {"state": int(self.state, 16), "inc": int(self.increment, 16)},
+            "has_uint32": self.has_uint32,
+            "uinteger": self.uinteger,
+        }
+
+
+class DynamicsCheckpoint(MlpInput):
+    version: Literal["chem_compute_mlp.md_checkpoint.v1"]
+    run_sha256: SHA256
+    step: Step
+    positions_angstrom: tuple[Vector, ...] = Field(min_length=1, max_length=128)
+    momenta_ase: tuple[Vector, ...] = Field(min_length=1, max_length=128)
+    initial_total_energy_ev: FiniteFloat
+    rng_state: Pcg64State
+
+
+def _initial_momenta(atoms, request, rng):
+    import numpy as np
+    from ase import units
+    from ase.md.velocitydistribution import thermalize_momenta
+    from ase.parallel import DummyMPI
+
+    if request.initial_momenta_ase is not None:
+        momenta = np.asarray(request.initial_momenta_ase)
+        if request.fixed_indices and np.any(momenta[list(request.fixed_indices)] != 0):
+            raise MlpError("fixed_atom_initial_momentum_nonzero")
+        atoms.set_momenta(momenta)
+    else:
+        thermalize_momenta(
+            atoms,
+            temperature_K=request.initial_temperature_k,
+            comm=DummyMPI(),
+            rng=rng,
+        )
+    if not np.isfinite(atoms.get_kinetic_energy() / units.kB):
+        raise MlpError("invalid_initial_kinetic_energy")
+
+
+def _integrator(atoms, request, rng):
+    from ase import units
+    from ase.md.langevin import Langevin
+    from ase.md.verlet import VelocityVerlet
+    from ase.parallel import DummyMPI
+
+    dt = request.timestep_fs * units.fs
+    if request.ensemble == "nve":
+        return VelocityVerlet(atoms, dt, logfile=None)
+    return Langevin(
+        atoms,
+        dt,
+        temperature_K=request.temperature_k,
+        friction=request.friction_per_fs / units.fs,
+        rng=rng,
+        fixcm=False,
+        comm=DummyMPI(),
+        logfile=None,
+    )
+
+
+def _observation(atoms, spec, step, initial_energy=None):
+    import numpy as np
+
+    forces = atoms.get_forces()
+    active_max = float(np.linalg.norm(forces, axis=1).max())
+    potential = float(atoms.get_potential_energy())
+    kinetic = float(atoms.get_kinetic_energy())
+    temperature = float(atoms.get_temperature())
+    total = potential + kinetic
+    if not all(map(math.isfinite, (potential, kinetic, total, temperature, active_max))):
+        raise MlpError("nonfinite_dynamics_observation")
+    drift = None
+    if spec.ensemble == "nve":
+        drift = (
+            0.0
+            if initial_energy is None
+            else abs(total - initial_energy) / (len(atoms) - len(spec.fixed_indices))
+        )
+    if active_max > spec.max_active_force_ev_per_angstrom:
+        raise MlpError("active_force_limit_exceeded", active_max)
+    if temperature > spec.max_temperature_k:
+        raise MlpError("temperature_limit_exceeded", temperature)
+    if drift is not None and drift > spec.max_nve_drift_ev_per_mobile_atom:
+        raise MlpError("nve_energy_drift_exceeded", drift)
+    return {
+        "step": step,
+        "time_fs": step * spec.timestep_fs,
+        "potential_energy_ev": potential,
+        "kinetic_energy_ev": kinetic,
+        "total_energy_ev": total,
+        "temperature_k": temperature,
+        "max_active_force_ev_per_angstrom": active_max,
+        "nve_abs_drift_ev_per_mobile_atom": drift,
+    }
+
+
+def _sample(atoms, observation, spec):
+    return {
+        **observation,
+        "geometry": MlpGeometry.from_ase(atoms).model_dump(mode="json"),
+        "geometry_sha256": geometry_key(atoms),
+        "momenta_ase": atoms.get_momenta().tolist(),
+        "fixed_indices": list(spec.fixed_indices),
+    }
+
+
+def _restore(atoms, spec, checkpoint, rng, run_sha):
+    import numpy as np
+
+    if checkpoint.run_sha256 != run_sha:
+        raise MlpError("checkpoint_run_mismatch")
+    positions, momenta = (
+        np.asarray(checkpoint.positions_angstrom),
+        np.asarray(checkpoint.momenta_ase),
+    )
+    if positions.shape != atoms.positions.shape or momenta.shape != positions.shape:
+        raise MlpError("checkpoint_atom_count_mismatch")
+    fixed = list(spec.fixed_indices)
+    if not np.array_equal(positions[fixed], atoms.positions[fixed]) or np.any(momenta[fixed] != 0):
+        raise MlpError("checkpoint_fixed_state_mismatch")
+    atoms.set_positions(positions)
+    atoms.set_momenta(momenta)
+    checkpoint.rng_state.restore(rng)
+
+
+def run_mlp_dynamics(
+    request,
+    artifact,
+    model_sha256,
+    *,
+    segment_steps,
+    checkpoint=None,
+    checkpoint_sha256=None,
+):
+    """Run one segment, returning only accepted frames and a restart from the last good step.
+
+    The caller persists the JSON result or extxyz bytes if desired. The restart digest
+    should be retained independently of the restart data.
+    """
+    started = perf_counter()
+    try:
+        spec = DynamicsRequest.model_validate(request)
+        if type(segment_steps) is not int or not 1 <= segment_steps <= 500:
+            raise MlpError("segment_steps_out_of_range")
+        payload = PotentialArtifact.model_validate(artifact)
+        if spec.electronic_state != payload.electronic_state:
+            raise MlpError("dynamics_electronic_state_mismatch")
+        calculator = load_mlp_calculator(payload, model_sha256)
+        return _run_segment(
+            spec,
+            calculator,
+            model_sha256,
+            payload.runtime_versions,
+            payload.evidence_kinds,
+            segment_steps,
+            checkpoint,
+            checkpoint_sha256,
+            started,
+        )
+    except (ValueError, RuntimeError, OverflowError, ImportError) as exc:
+        return _failure(exc, "dynamics_setup")
+
+
+def _run_segment(
+    spec,
+    calculator,
+    model_sha,
+    versions,
+    evidence_kinds,
+    segment_steps,
+    checkpoint,
+    checkpoint_sha,
+    started,
+):
+    import numpy as np
+    from ase.constraints import FixAtoms
+
+    atoms = spec.geometry.to_ase()
+    atoms.calc = calculator
+    if spec.fixed_indices:
+        atoms.set_constraint(FixAtoms(indices=spec.fixed_indices))
+    rng = np.random.Generator(np.random.PCG64(spec.seed))
+    run_sha = digest(
+        ["chem_compute_mlp.dynamics.v1", spec.model_dump(mode="json"), model_sha, versions]
+    )
+    if (checkpoint is None) != (checkpoint_sha is None):
+        raise MlpError("checkpoint_and_sha256_required_together")
+    step_start, initial_energy = 0, None
+    if checkpoint is None:
+        _initial_momenta(atoms, spec, rng)
+    else:
+        checkpoint = DynamicsCheckpoint.model_validate(checkpoint)
+        if digest(checkpoint.model_dump(mode="json")) != checkpoint_sha:
+            raise MlpError("checkpoint_digest_mismatch")
+        _restore(atoms, spec, checkpoint, rng, run_sha)
+        step_start, initial_energy = checkpoint.step, checkpoint.initial_total_energy_ev
+    if step_start + segment_steps > 2000:
+        raise MlpError("trajectory_step_budget_exceeded")
+    observation = _observation(atoms, spec, step_start, initial_energy)
+    if initial_energy is None:
+        initial_energy = observation["total_energy_ev"]
+    frames = [_sample(atoms, observation, spec)] if step_start == 0 else []
+    candidates = []
+    last_good = _sample(atoms, observation, spec)
+    saved_rng = Pcg64State.from_rng(rng)
+    integrator = _integrator(atoms, spec, rng)
+    stop = None
+    max_drift = observation["nve_abs_drift_ev_per_mobile_atom"]
+    for step in range(step_start + 1, step_start + segment_steps + 1):
+        try:
+            integrator.step()
+            displacement = np.linalg.norm(
+                atoms.positions - last_good["geometry"]["positions_angstrom"], axis=1
+            )
+            max_displacement = float(displacement.max())
+            if (
+                not math.isfinite(max_displacement)
+                or max_displacement > spec.max_step_displacement_angstrom
+            ):
+                raise MlpError(
+                    "step_displacement_limit_exceeded",
+                    max_displacement if math.isfinite(max_displacement) else None,
+                )
+            observation = _observation(atoms, spec, step, initial_energy)
+        except (ValueError, RuntimeError, OverflowError, FloatingPointError) as exc:
+            stop = {**_failure(exc, "integrate"), "rejected_step": step}
+            break
+        last_good = _sample(atoms, observation, spec)
+        saved_rng = Pcg64State.from_rng(rng)
+        if max_drift is not None:
+            max_drift = max(max_drift, observation["nve_abs_drift_ev_per_mobile_atom"])
+        if step % spec.sample_stride == 0:
+            frames.append(last_good)
+        if spec.candidate_stride is not None and step % spec.candidate_stride == 0:
+            candidates.append(_label_candidate(last_good, spec, run_sha, model_sha))
+    new_checkpoint = DynamicsCheckpoint(
+        version="chem_compute_mlp.md_checkpoint.v1",
+        run_sha256=run_sha,
+        step=last_good["step"],
+        positions_angstrom=last_good["geometry"]["positions_angstrom"],
+        momenta_ase=last_good["momenta_ase"],
+        initial_total_energy_ev=initial_energy,
+        rng_state=saved_rng,
+    ).model_dump(mode="json")
+    completed = new_checkpoint["step"] - step_start
+    elapsed = perf_counter() - started
+    return {
+        "status": "stopped" if stop else "ok",
+        "stop": stop,
+        "ensemble": spec.ensemble,
+        "run_sha256": run_sha,
+        "model_sha256": model_sha,
+        "trajectory_id": spec.trajectory_id,
+        "parent_id": spec.parent_id,
+        "electronic_state": None
+        if spec.electronic_state is None
+        else spec.electronic_state.model_dump(),
+        "segment_start_step": step_start,
+        "end_step": new_checkpoint["step"],
+        "completed_steps": completed,
+        "frames": frames,
+        "frames_sha256": digest(frames),
+        "relabel_candidates": candidates,
+        "relabel_candidates_sha256": digest(candidates),
+        "checkpoint": new_checkpoint,
+        "checkpoint_sha256": digest(new_checkpoint),
+        "last_good": last_good,
+        "max_nve_abs_drift_ev_per_mobile_atom": max_drift,
+        "runtime_versions": versions,
+        "model_label_evidence_kinds": list(evidence_kinds),
+        "scientific_qualification": "not_assessed",
+        "wall_seconds": elapsed,
+        "steps_per_second": completed / elapsed if elapsed > 0 else None,
+    }
+
+
+def _label_candidate(frame, spec, run_sha, model_sha):
+    candidate_id = f"mlp-md.{run_sha[:20]}.{frame['step']}"
+    return {
+        "candidate_id": candidate_id,
+        "candidate_ref": candidate_id,
+        "comparison_group": spec.parent_id,
+        "parent_id": spec.parent_id,
+        "trajectory_id": spec.trajectory_id,
+        "step": frame["step"],
+        "time_fs": frame["time_fs"],
+        "geometry": frame["geometry"],
+        "geometry_sha256": frame["geometry_sha256"],
+        "fixed_indices": frame["fixed_indices"],
+        "model_sha256": model_sha,
+        "prediction": {"energy_ev": frame["potential_energy_ev"]},
+        "label_status": "unlabeled",
+        "selection_reason": "trajectory_stride",
+        "uncertainty": "not_estimated",
+    }
+
+
+def trajectory_segment_extxyz(result, *, candidates_only=False):
+    """Serialize sampled frames or relabel candidates as ASE-readable extxyz text."""
+    from ase.constraints import FixAtoms
+    from ase.io.extxyz import write_extxyz
+
+    if result["status"] not in ("ok", "stopped"):
+        raise MlpError("segment_has_no_trajectory")
+    field = "relabel_candidates" if candidates_only else "frames"
+    rows = result[field]
+    if digest(rows) != result[f"{field}_sha256"]:
+        raise MlpError("segment_payload_digest_mismatch", field)
+    stream = io.StringIO()
+    for row in rows:
+        atoms = MlpGeometry.model_validate(row["geometry"]).to_ase()
+        atoms.info.update(
+            trajectory_id=result["trajectory_id"],
+            parent_id=result["parent_id"],
+            md_step=row["step"],
+            time_fs=row["time_fs"],
+            model_sha256=result["model_sha256"],
+            label_status="unlabeled",
+        )
+        if candidates_only:
+            atoms.info["candidate_id"] = row["candidate_id"]
+        else:
+            atoms.set_momenta(row["momenta_ase"])
+            atoms.info["mlp_energy_ev"] = row["potential_energy_ev"]
+        if row["fixed_indices"]:
+            atoms.set_constraint(FixAtoms(indices=row["fixed_indices"]))
+        write_extxyz(stream, atoms, write_results=False)
+    return stream.getvalue()

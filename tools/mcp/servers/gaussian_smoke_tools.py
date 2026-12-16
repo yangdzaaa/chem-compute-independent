@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import re
+import shutil
+import sys
+from importlib.util import find_spec
 
 from chem_mcp_shared import (
     JsonDict,
@@ -21,27 +24,31 @@ from servers.gaussian_toolkit_runtime import _gaussian_remote_path_blocker, tool
 
 def gaussian_profile(_arguments: JsonDict) -> JsonDict:
     audit_text = read_audit_text("cluster-yzw-audit.txt")
-    package_text = read_audit_text("python-packages-main-python.json", max_chars=120000)
     delta_text = read_audit_text("MCP_DEPENDENCY_DELTA_2026-06-27.md", max_chars=120000)
+    utilities = ("g16", "formchk", "cubegen", "chkchk", "newzmat")
     return toolkit.boundary_payload(
         {
             "remote": {
                 "target": "yzw-cluster",
+                "evidence": "historical_audit",
+                "live_probe_performed": False,
                 "module_hints": [
                     item for item in ["Gaussian/16.A03"] if item in audit_text + delta_text
                 ],
                 "executables_seen": [
                     item
-                    for item in ["g16", "formchk", "cubegen", "chkchk", "newzmat"]
+                    for item in utilities
                     if re.search(rf"\b{item}\b", audit_text + delta_text)
                 ],
             },
             "local": {
-                "main_python": toolkit.DEFAULT_MAIN_PYTHON,
-                "cclib_seen": "cclib" in package_text + delta_text,
-                "rdkit_seen": "rdkit" in package_text.lower(),
+                "main_python": sys.executable,
+                "cclib_seen": find_spec("cclib") is not None,
+                "rdkit_seen": find_spec("rdkit") is not None,
+                "executable_paths": {name: shutil.which(name) for name in utilities},
+                "live_execution_performed": False,
             },
-            "reuse_mode": "chem_compute_gaussian.toolkit plus audited main-python cclib bridge and remote Gaussian/16.A03 utilities",
+            "reuse_mode": "chem_compute_gaussian.toolkit with runtime-local dependency discovery",
         },
         status="ok",
         scientific_gate_status="not_evaluated",

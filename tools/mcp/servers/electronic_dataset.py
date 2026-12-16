@@ -56,36 +56,33 @@ def match_positions(source, coords):
 
 def slab(path, source, options, sites=None):
     import numpy as np
-    from pymatgen.io.vasp.outputs import Locpot
+    from chem_compute_vasp.electronic_field import read_grid_header, reduce_grid
 
-    grid = Locpot.from_file(str(path))
-    if (
-        list(grid.data) != ["total"]
-        or [s.specie.symbol for s in grid.structure] != source["symbols"]
-    ):
-        raise ValueError("scalar_grid_or_species_mismatch")
-    if not np.allclose(
-        grid.structure.lattice.matrix, source["lattice_angstrom"], rtol=0, atol=1e-5
-    ):
-        raise ValueError("lattice_mismatch")
-    match_positions(source, grid.structure.cart_coords)
+    with path.open("rb") as stream:
+        structure, shape = read_grid_header(stream)
+        verify_grid_structure(structure, source)
+        reduced = reduce_grid(
+            [stream], shape, source["fractional"] if options.get("local_potential") else ()
+        )
+    if reduced["component_counts"] != [1]:
+        raise ValueError("scalar_grid_required")
     windows = options["windows"]
     a, b = windows["lower"]
     c, d = windows["upper"]
     if not 0 <= a < b <= c < d <= 1:
         raise ValueError("ordered_disjoint_windows_required")
-    profile = grid.data["total"].mean(axis=(0, 1))
+    profile = reduced["profile"]
     surface = options.get("surface", {})
     origin = surface.get("origin_c", 0)
     sign = surface.get("axis_sign", 1)
-    lattice = grid.structure.lattice.matrix
+    lattice = structure.lattice.matrix
     normal = np.cross(*lattice[:2])
     normal /= np.linalg.norm(normal)
     if normal @ lattice[2] < 0:
         normal = -normal
     height = float(normal @ lattice[2])
     x = ((np.arange(len(profile)) / len(profile) - origin) * sign) % 1
-    ions = ((grid.structure.frac_coords[:, 2] - origin) * sign) % 1
+    ions = ((structure.frac_coords[:, 2] - origin) * sign) % 1
     clearance = min(float(ions.min()) - b, c - float(ions.max())) * height
     if surface and clearance < surface["clearance_angstrom"] - 1e-8:
         raise ValueError("surface_windows_overlap_or_too_close")
@@ -114,12 +111,7 @@ def slab(path, source, options, sites=None):
             vacuum - source["fermi_ev"] if span <= options["max_range_ev"] else None
         )
     if options.get("local_potential"):
-        from scipy.ndimage import map_coordinates
-
-        data = grid.data["total"]
-        local = map_coordinates(
-            data, (np.asarray(source["fractional"]) * data.shape).T, order=1, mode="grid-wrap"
-        )
+        local = reduced["sites"]
         for site, ids in (sites or {}).items():
             values[site + ".potential_minus_ef"] = float(
                 local[np.asarray(ids) - 1].mean() - source["fermi_ev"]
@@ -142,6 +134,8 @@ def site_properties(component, path, source, spec, sites, details=None):
         data = parse_bader_acf(path)
         if data["atom_count"] != len(source["symbols"]):
             raise ValueError("atom_count_mismatch")
+        if data["electron_balance_status"] == "inconsistent":
+            raise ValueError("bader_electron_balance_mismatch")
         match_positions(source, data["xyz_angstrom"])
         arrays = {"bader_basin": data["basin_electrons"]}
         if details is not None and data["vacuum_e"] is not None:
@@ -300,7 +294,180 @@ def bond(directory, source, spec, sites, kind="cohp"):
     }
 
 
+def verify_grid_structure(structure, source):
+    import numpy as np
+
+    if [s.specie.symbol for s in structure] != source["symbols"] or not np.allclose(
+        structure.lattice.matrix, source["lattice_angstrom"], atol=1e-5, rtol=0
+    ):
+        raise ValueError("grid_structure_mismatch")
+    match_positions(source, structure.cart_coords)
+
+
+def static_receipt(
+    root, source, path, digest, receipts, *, raw_run=None, derived=False, input_hashes=None
+):
+    from chem_compute_core.artifact_provenance import ArtifactReceiptModel
+    from chem_compute_core.local_engine_files import local_reference_path
+    from chem_compute_vasp.electronic_descriptors import verified_file
+
+    name = "vasprun.xml" if raw_run is None and not derived else path.name
+    ref = receipts.get(name)
+    if ref is None:
+        raise ValueError("artifact_receipt_missing:" + name)
+    receipt_path, stamp = verified_file(root, ref, 8_000_000, incremental=True)
+    receipt = ArtifactReceiptModel.model_validate_json(receipt_path.read_bytes())
+    unchanged([(receipt_path, stamp)])
+    if (
+        receipt.sha256 != digest.lower()
+        or receipt.byte_size != path.stat().st_size
+        or local_reference_path(receipt.uri).resolve() != path
+        or receipt.metadata.get("task_id") != source.get("task_id")
+        or not receipt.run_ref
+        or receipt.artifact_role not in {"output", "raw_output", "derived_output"}
+    ):
+        raise ValueError("artifact_identity_mismatch:" + name)
+    if derived and receipt.metadata.get("parent_xml_sha256") != source["source_sha256"].lower():
+        raise ValueError("derived_parent_xml_mismatch:" + name)
+    if raw_run is not None and not derived and receipt.run_ref != raw_run:
+        raise ValueError("artifact_run_ref_mismatch:" + name)
+    if input_hashes:
+        observed = receipt.metadata.get("input_sha256")
+        if not isinstance(observed, dict) or any(observed.get(k) != v for k, v in input_hashes.items()):
+            raise ValueError("partition_input_digest_mismatch:" + name)
+    return receipt.run_ref
+
+
+@lru_cache(maxsize=16)
+def static_grid_stats(path, stamp, digest):
+    from chem_compute_vasp.electronic_field import read_grid_header, reduce_grid
+
+    with path.open("rb") as stream:
+        structure, shape = read_grid_header(stream)
+        result = reduce_grid([stream], shape)
+    unchanged([(path, stamp)])
+    return structure, shape, result["component_counts"][0], result["input_means"][0]
+
+
+def check_static_evidence(root, directory, source, evidence, components, incremental, cache):
+    params = source["output_parameters"]
+    if not source.get("task_id") or not (
+        source["electronic_converged"] is True and source["ionic_converged"] is True
+        and params["NSW"] == 0 and type(params["ICHARG"]) is int and 0 <= params["ICHARG"] < 10
+    ):
+        raise ValueError("converged_static_scf_required")
+    if source.get("method_issues"):
+        raise ValueError("static_method_incomplete_or_conflicting")
+    receipts = evidence["receipts"]
+    xml = (root / source["path"]).resolve()
+    run = static_receipt(root, source, xml, source["source_sha256"], receipts)
+    reference = evidence.get("charge_reference")
+    names = ["CHGCAR"]
+    if components.intersection({"bader", "ddec"}) and reference is None:
+        raise ValueError("charge_partition_reference_required")
+    if reference == "paw_all_electron":
+        if params["LAECHG"] is not True:
+            raise ValueError("all_electron_density_write_unverified")
+        names.extend(["AECCAR0", "AECCAR2"])
+    digests, stamps = hashes(directory, names, incremental)
+    grids = {}
+    tolerance = evidence["electron_tolerance_e"]
+    if not math.isfinite(tolerance) or tolerance <= 0:
+        raise ValueError("positive_electron_tolerance_required")
+    for path, stamp in stamps:
+        name = path.name
+        digest = digests[name]
+        static_receipt(root, source, path, digest, receipts, raw_run=run)
+
+        def inspect(path=path, stamp=stamp, digest=digest):
+            structure, shape, count, integral = static_grid_stats(path, stamp, digest)
+            verify_grid_structure(structure, source)
+            return json.dumps([shape, count, integral], allow_nan=False)
+
+        shape, count, integral = json.loads(
+            cache.get(["static_grid.v1", source["source_sha256"], name, digest], inspect)
+            if cache else inspect()
+        )
+        if count != (source["method"]["ISPIN"] if name == "CHGCAR" else 1):
+            raise ValueError("static_charge_spin_mismatch:" + name)
+        if name != "CHGCAR" and list(shape) != grids["CHGCAR"]["shape"]:
+            raise ValueError("all_electron_grid_mismatch:" + name)
+        if name == "CHGCAR" and (
+            source.get("electrons") is None or abs(source["electrons"] - integral) > tolerance
+        ):
+            raise ValueError("chgcar_electron_balance_mismatch")
+        grids[name] = {"shape": list(shape), "components": count, "integral_e": integral, "sha256": digest}
+    potential = "ionic_hartree" if params["LVHAR"] is True else (
+        "total_local" if params["LVTOT"] is True else None
+    )
+    # This returns consistency of the local evidence, not issuer authentication.
+    unchanged(stamps)
+    return {
+        "status": "matched", "run_ref": run, "grids": grids,
+        "charge_reference": reference, "local_potential": potential,
+        "artifact_names": ["vasprun.xml", *names],
+    }, stamps
+
+
 def site_grid(path, src, sites, component, tolerance=None, spec=None):
+    from contextlib import ExitStack
+
+    import numpy as np
+    from chem_compute_vasp.electronic_field import read_grid_header, reduce_grid
+
+    from servers.electronic_survey import validate_fragment, validate_partition
+
+    if not sites:
+        raise ValueError("site_selection_required")
+    parts = (spec or {}).get("density_parts", [])
+    with ExitStack() as stack:
+        streams = [stack.enter_context(path.open("rb"))]
+        structure, shape = read_grid_header(streams[0])
+        verify_grid_structure(structure, src)
+        if parts:
+            validate_partition(structure, parts)
+        for part in parts:
+            stream = stack.enter_context((path.parent / part["file"]).open("rb"))
+            fragment, grid = read_grid_header(stream)
+            validate_fragment(structure, fragment, part["atoms"])
+            if grid != shape:
+                if spec.get("grid_policy") == "periodic_fourier":
+                    return resampled_site_grid(path, src, sites, component, tolerance, spec)
+                raise ValueError("grid_shape_mismatch")
+            streams.append(stream)
+        reduced = reduce_grid(
+            streams, shape, src["fractional"], difference=component == "chgdiff", elf=component == "elf"
+        )
+    counts = reduced["component_counts"]
+    if component == "elf" and counts != [1]:
+        raise ValueError("scalar_elf_required")
+    profile = reduced["profile"]
+    samples = reduced["sites"]
+    meta = {"grid": list(shape), "sampling": "periodic trilinear site mean", "reader": "streaming"}
+    if component == "chgdiff":
+        integral = float(profile.mean())
+        neutral = None if tolerance is None else abs(integral) <= tolerance
+        meta.update(
+            integral_e=integral, derivation_verified=False,
+            fragments=[
+                dict(**p, grid=list(shape), integral_e=mean, interpolation_error_e=0.0)
+                for p, mean in zip(parts, reduced["input_means"][1:], strict=True)
+            ],
+            accumulation_e=reduced["accumulation"], depletion_e=reduced["depletion"],
+            neutrality_tolerance_e=tolerance, neutral=neutral,
+        )
+        if (spec or {}).get("grid_profiles"):
+            meta["planar_average_e_per_angstrom3"] = (profile / structure.volume).tolist()
+        if neutral is False:
+            return {site + ".chgdiff": None for site in sites}, meta
+        samples = samples / structure.volume
+    return {
+        site + "." + component: float(samples[np.asarray(ids) - 1].mean())
+        for site, ids in sites.items()
+    }, meta
+
+
+def resampled_site_grid(path, src, sites, component, tolerance, spec):
     import numpy as np
     from pymatgen.io.vasp.outputs import Chgcar, Elfcar
     from scipy.ndimage import map_coordinates
@@ -325,7 +492,9 @@ def site_grid(path, src, sites, component, tolerance=None, spec=None):
         )
     if not np.isfinite(data).all():
         raise ValueError("nonfinite_grid")
-    meta = {"grid": list(data.shape), "sampling": "periodic trilinear site mean"}
+    if component == "elf" and (data.min() < -1e-6 or data.max() > 1 + 1e-6):
+        raise ValueError("elf_outside_unit_interval")
+    meta = {"grid": list(data.shape), "sampling": "periodic trilinear site mean", "reader": "periodic_fourier"}
     if component == "chgdiff":
         meta.update(
             integral_e=float(data.mean()),
@@ -339,6 +508,8 @@ def site_grid(path, src, sites, component, tolerance=None, spec=None):
         if meta["neutral"] is False:
             return {site + ".chgdiff": None for site in sites}, meta
         data = data / obj.structure.volume
+        if spec.get("grid_profiles"):
+            meta["planar_average_e_per_angstrom3"] = data.mean(axis=(0, 1)).tolist()
     samples = map_coordinates(
         data, (np.asarray(src["fractional"]) * data.shape).T, order=1, mode="grid-wrap"
     )
@@ -403,6 +574,8 @@ def aligned_bands(bands, platforms):
 def material_dataset(root, batch, config, *, cache=None, clean_run=False):
     pairing = any("pair" in spec for spec in config["files"].values())
     spectral = "spectra" in config and not clean_run
+    strict_static = config.get("require_static_evidence", False)
+    has_static = any("static_evidence" in spec for spec in config["files"].values())
     reused = []
     base = dos_batch(
         root,
@@ -413,7 +586,10 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
             "workers": config.get("workers", 1),
             "chunk_size": config.get("chunk_size"),
             "incremental": config.get("incremental", False),
-            "energy": "study" in config or pairing or clean_run or "charge_tolerance_e" in config,
+            "energy": (
+                "study" in config or pairing or clean_run or "charge_tolerance_e" in config
+                or strict_static or has_static
+            ),
             "survey": spectral or (bool(config.get("dos_windows")) and not clean_run),
         },
         reuse=reused,
@@ -497,6 +673,24 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
             "fermi_ev": prov["fermi_ev"],
             "resolved_sites": prov["resolved_sites"],
         }
+        source = sources.get(key)
+        static = None
+        static_stamps = ()
+        directory = (root / spec.get("directory", ".")).resolve()
+        if strict_static or "static_evidence" in spec:
+            try:
+                if source is None or not directory.is_relative_to(root):
+                    raise ValueError("static_source_unavailable")
+                if "static_evidence" not in spec:
+                    raise ValueError("static_evidence_required")
+                static, static_stamps = check_static_evidence(
+                    root, directory, source, spec["static_evidence"], set(components),
+                    config.get("incremental", False), cache,
+                )
+                record["static_evidence"] = static
+                record["hashes"].update({name: grid["sha256"] for name, grid in static["grids"].items()})
+            except (KeyError, OSError, ValueError) as exc:
+                record["issues"]["static_evidence"] = str(exc)[:120]
         sites = {
             quote(r["site"], safe="").replace(".", "%2E"): r["atoms"]
             for r in prov["resolved_sites"]
@@ -587,9 +781,10 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                 if key not in sources:
                     raise ValueError("source_unavailable")
                 src = sources[key]
-                directory = (root / spec["directory"]).resolve()
-                if not directory.is_relative_to(root):
+                if "directory" not in spec or not directory.is_relative_to(root):
                     raise ValueError("outside_workdir")
+                if "static_evidence" in record["issues"]:
+                    raise ValueError("static_evidence_unverified")
                 names = FILES[component]
                 if component == "chgdiff" and "density_parts" in spec:
                     from servers.electronic_survey import grid_names
@@ -600,9 +795,32 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                 record["hashes"].update(before)
                 if any(spec.get("sha256", {}).get(n, v).lower() != v for n, v in before.items()):
                     raise ValueError("digest_mismatch")
+                if static:
+                    receipts = spec["static_evidence"]["receipts"]
+                    if component == "locpot" and static["local_potential"] is None:
+                        raise ValueError("locpot_definition_unverified")
+                    if component == "elf" and src["output_parameters"]["LELF"] is not True:
+                        raise ValueError("elf_write_unverified")
+                    postprocess_runs = set()
+                    for path, _ in stamps:
+                        derived = component in {"bader", "ddec", "cohp", "coop", "chgdiff"}
+                        if path.name == "CHGCAR":
+                            derived = False
+                        partition_inputs = (
+                            {name: grid["sha256"] for name, grid in static["grids"].items()}
+                            if component in {"bader", "ddec"} else None
+                        )
+                        run = static_receipt(
+                            root, src, path, before[path.name], receipts,
+                            raw_run=static["run_ref"], derived=derived, input_hashes=partition_inputs,
+                        )
+                        if derived:
+                            postprocess_runs.add(run)
+                    if component in {"cohp", "coop"} and len(postprocess_runs) != 1:
+                        raise ValueError("lobster_companion_run_mismatch")
                 inputs = {
                     "locpot": ("windows", "max_range_ev", "surface", "local_potential"),
-                    "chgdiff": ("neutrality_tolerance_e", "grid_policy"),
+                    "chgdiff": ("neutrality_tolerance_e", "grid_policy", "grid_profiles"),
                     "bader": ("valence_e",),
                     "cohp": ("bond_label",),
                     "coop": ("bond_label",),
@@ -658,22 +876,32 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                     )
 
                 values, extra = json.loads(
-                    cache.get(["companion.v5", component, before, context], compute)
+                    cache.get(["companion.v7", component, before, context], compute)
                     if cache
                     else compute()
                 )
                 unchanged(stamps)
+                unchanged(static_stamps)
                 hits += int(cache_activity.component_hit)
                 record.update(extra)
-                if component in ("bader", "ddec") and "charge_tolerance_e" in config:
+                tolerance = (
+                    spec["static_evidence"]["electron_tolerance_e"]
+                    if static else config.get("charge_tolerance_e")
+                )
+                if component in ("bader", "ddec") and tolerance is not None:
                     if component == "bader":
                         if src.get("electrons") is None or "bader_total_e" not in extra:
                             raise ValueError("incomplete_electron_accounting")
                         residual = extra["bader_total_e"] - src["electrons"]
                     else:
-                        residual = extra["ddec_sum_e"]
+                        expected = (
+                            spec["static_evidence"].get("ddec_expected_charge_e") if static else 0
+                        )
+                        if expected is None or not math.isfinite(expected):
+                            raise ValueError("ddec_expected_charge_unverified")
+                        residual = extra["ddec_sum_e"] - expected
                     record[component + "_residual_e"] = residual
-                    if abs(residual) > config["charge_tolerance_e"]:
+                    if abs(residual) > tolerance:
                         raise ValueError("charge_partition_residual_exceeded")
                 if any(v is None for v in values.values()):
                     record["issues"][component] = (
@@ -716,6 +944,19 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
         metadata[key] = meta
         hits += reused_components
     blockers = list(export["blockers"])
+    if has_static or strict_static:
+        evidence = [record.get("static_evidence") for record in audit.values()]
+        ns = len([e for e in evidence if e])
+        if ns != len(evidence):
+            blockers.append("incomplete_static_evidence")
+        if len({
+            (
+                e["charge_reference"] if set(components) & {"bader", "ddec"} else None,
+                e["local_potential"] if "locpot" in components else None,
+            )
+            for e in evidence if e
+        }) > 1:
+            blockers.append("incompatible_static_references")
     survey = None
     spectrum = finish() if spectral else None
     if not clean_run and (

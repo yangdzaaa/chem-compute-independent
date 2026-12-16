@@ -1,0 +1,168 @@
+"""Input models shared by the AIMD domain and its MCP schema discovery."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+EXPORT_SCHEMA = "chem.compute.md.aimd-relabel.v1"
+
+
+class Segment(BaseModel):
+    """One file set from a single run or restart, in saved-frame order."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    format: Literal["vasprun_xml", "vasp_xdatcar", "cp2k_xyz"]
+    path: Path
+    source_kind: Literal["native_output", "replay", "synthetic", "unknown"] = "unknown"
+    task_ref: str | None = Field(default=None, min_length=1, max_length=256)
+    method_ref: str | None = Field(default=None, min_length=1, max_length=256)
+    first_native_step: int | None = Field(
+        default=None, ge=0, description="First native step. XML ordinal starts at 1 by default."
+    )
+    step_offset: int = Field(
+        default=0, description="Add to native step to recover the global step."
+    )
+    time_offset_fs: float = Field(default=0, description="Add to native time after restart.")
+    step_interval: int = Field(default=1, ge=1, description="Expected stride in integrator steps.")
+    timestep_fs: float | None = Field(default=None, gt=0, description="Integrator timestep in fs.")
+    expected_last_step: int | None = Field(
+        default=None,
+        ge=0,
+        description="Require this native final step before committing the segment.",
+    )
+    thermo_path: Path | None = None
+    log_path: Path | None = None
+    force_path: Path | None = None
+    cell_path: Path | None = None
+    fixed_cell_angstrom: list[tuple[float, float, float]] | None = Field(
+        default=None, min_length=3, max_length=3, description="Three Cartesian row vectors in Å."
+    )
+    pbc: tuple[bool, bool, bool] = (True, True, True)
+    cp2k_force_unit: Literal["hartree/bohr", "eV/angstrom"] = "hartree/bohr"
+    cp2k_position_unit: Literal["angstrom", "bohr"] = "angstrom"
+    xdatcar_step_scale: int = Field(default=1, ge=1)
+    xdatcar_step_offset: int = 0
+
+    @model_validator(mode="after")
+    def check_format(self) -> Segment:
+        if self.format == "cp2k_xyz":
+            if (self.cell_path is None) == (self.fixed_cell_angstrom is None):
+                raise ValueError("CP2K requires exactly one .cell file or declared fixed cell")
+        elif any(
+            x is not None for x in (self.force_path, self.cell_path, self.fixed_cell_angstrom)
+        ):
+            raise ValueError("VASP geometry and cell must come from the trajectory itself")
+        if self.format != "vasp_xdatcar" and (
+            self.xdatcar_step_scale != 1 or self.xdatcar_step_offset
+        ):
+            raise ValueError("configuration-marker mapping is only for XDATCAR")
+        return self
+
+    def paths(self) -> dict[str, Path]:
+        return {
+            name: path
+            for name in ("path", "thermo_path", "force_path", "cell_path", "log_path")
+            if (path := getattr(self, name)) is not None
+        }
+
+
+class TrajectorySourceError(ValueError):
+    """Structured input diagnostic with a source location."""
+
+    def __init__(self, code: str, message: str, *, path: Path | None = None, step=None):
+        self.code = code
+        self.path = path
+        self.step = step
+        super().__init__(message)
+
+    def as_dict(self) -> dict:
+        return dict(
+            code=self.code,
+            message=str(self),
+            path=str(self.path) if self.path else None,
+            native_step=self.step,
+        )
+
+
+class InterfaceOptions(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    surface_atoms: list[int] = Field(min_length=1)
+    oxygen_atoms: list[int] = Field(min_length=1)
+    hydrogen_atoms: list[int] = Field(default_factory=list)
+    coordination_cutoff_angstrom: float = Field(gt=0)
+    oh_cutoff_angstrom: float = Field(default=1.25, gt=0)
+    oh_assignment_margin_angstrom: float = Field(default=0.1, ge=0)
+    transfer_confirmation_frames: int = Field(default=2, ge=1)
+    transfer_max_unknown_frames: int = Field(default=2, ge=0)
+    event_limit: int = Field(default=1000, ge=0, le=10000)
+
+
+class SamplingWindow(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    first_step: int | None = None
+    last_step: int | None = None
+
+    def sql_args(self) -> tuple:
+        first = self.first_step if self.first_step is not None else -(2**63)
+        last = self.last_step if self.last_step is not None else 2**63 - 1
+        if first > last:
+            raise ValueError("analysis window first_step exceeds last_step")
+        return first, last
+
+
+class SamplingOptions(SamplingWindow):
+    ensemble: Literal["NVE", "NVT", "NPT", "unknown"] = "unknown"
+    target_temperature_k: float | None = Field(default=None, gt=0)
+    temperature_tolerance_k: float | None = Field(default=None, ge=0)
+    max_abs_drift_ev_per_atom_ps: float | None = Field(default=None, ge=0)
+    extended_energy_applicable: bool = False
+    observable: Literal[
+        "temperature_k",
+        "potential_ev",
+        "nve_total_ev",
+        "extended_conserved_ev",
+        "interface_oxygen_count",
+        "surface_coordination_sum",
+        "interfacial_water_count",
+        "volume_angstrom3",
+    ] = "potential_ev"
+    maximum_lag_frames: int = Field(default=128, ge=4, le=4096)
+    interface: InterfaceOptions | None = None
+
+
+class SelectionOptions(SamplingWindow):
+    observable: Literal[
+        "temperature_k",
+        "potential_ev",
+        "volume_angstrom3",
+        "interface_oxygen_count",
+        "interfacial_water_count",
+        "surface_coordination_sum",
+    ] = "potential_ev"
+    edges: list[float] = Field(default_factory=list, max_length=100)
+    per_stratum: int = Field(default=1, ge=1, le=20)
+    minimum_spacing_fs: float | None = Field(default=None, gt=0)
+    seed: int = 0
+    maximum_lag_frames: int = Field(default=128, ge=4, le=4096)
+    interface: InterfaceOptions | None = None
+
+    @model_validator(mode="after")
+    def check_bins(self) -> SelectionOptions:
+        if self.edges and (
+            len(self.edges) < 2
+            or any(a >= b for a, b in zip(self.edges, self.edges[1:], strict=False))
+        ):
+            raise ValueError("edges must contain at least two strictly increasing boundaries")
+        if (
+            self.observable
+            in {"interface_oxygen_count", "interfacial_water_count", "surface_coordination_sum"}
+            and not self.interface
+        ):
+            raise ValueError("the selected observable requires interface options")
+        return self

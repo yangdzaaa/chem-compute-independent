@@ -309,6 +309,20 @@ def screening(data):
         "design_sha256": binding,
         "total": len(rows),
         "validity_rule": data["validity_rule"],
+        "pool_counts": {
+            "kept": sum(r["kept"] for r in rows),
+            "rejected": sum(not r["kept"] for r in rows),
+            "kept_validated": sum(r["kept"] and type(r.get("valid")) is bool for r in rows),
+            "rejected_validated": sum(not r["kept"] and type(r.get("valid")) is bool for r in rows),
+        },
+        "sampling_evidence": (
+            "complete_candidate_pool"
+            if complete
+            else "replayed_seeded_draw" if "draw" in data
+            else "declared_inclusion_probabilities" if data.get("sampling") == "stratified_srswor"
+            else "selection_mechanism_unverified"
+        ),
+        "design_pinned": "expected_design_sha256" in data,
         "k": k,
         "degeneracy_ev": tol,
         "false_elimination_rate": None,
@@ -487,12 +501,21 @@ def _calibration(rows, frames, plan):
             int(np.searchsorted(edges, spread, side="right")),
         )
         bins[key][parent].append(result["groups"][plan["group"]]["component_rmse"])
-        if "ml" in row and any(
-            row["ml"].get(field) in (None, "", "unknown", "uncontrolled")
-            or row["ml"].get(field) != row["dft"].get(field)
-            for field in ("charge", "magnetic_state")
-        ):
-            unverified.add(key)
+        if "ml" in row:
+            ml, dft = row["ml"], row["dft"]
+            applicability = ml.get("applicability") or {}
+            if (
+                dft.get("converged") is not True
+                or not dft.get("settings_hash")
+                or ml.get("dft_settings_hash", dft["settings_hash"]) != dft["settings_hash"]
+                or "magnetic_state_uncontrolled" in applicability.get("limitations", ())
+                or any(
+                    ml.get(field) in (None, "", "unknown", "uncontrolled")
+                    or ml.get(field) != dft.get(field)
+                    for field in ("charge", "magnetic_state")
+                )
+            ):
+                unverified.add(key)
     records = []
     for (model, metal, facet, ads, index), parents in bins.items():
         errors = [float(np.mean(v)) for v in parents.values()]
@@ -519,6 +542,7 @@ def _calibration(rows, frames, plan):
                 adsorbate=ads,
                 group=plan["group"],
                 advice=advice,
+                decision_state_verified=(model, metal, facet, ads, index) not in unverified,
                 parent_rmse_range=[min(errors), max(errors)],
                 bin=index,
                 parents=len(errors),

@@ -150,16 +150,56 @@ def test_energy_mapping(multi):
     assert plan(data, "microkinetics")["status"] == "BLOCK"
 
 
+def test_batch_reuses_parent_and_blocks_mismatched_result(multi):
+    from _mcp_router_helpers import load_mcp_module
+
+    data = request(multi)
+    vasp_plan = rendered(data)
+    net = linked(multi, vasp_plan)
+    del net["md_analysis"]
+    del net["periodic_state"]["selection"]
+    del net["periodic_state"]["assessment"]
+    data["vasp_result"] = assessment(vasp_plan)
+    parent = dict(task_id="parent", task_family="md_interface", gate_status="PASS", handoff=data)
+    child = dict(
+        task_id="child",
+        task_family="microkinetics",
+        gate_status="PASS",
+        handoff=net,
+        depends_on=["parent"],
+        md_from_task_id="parent",
+    )
+    tool = load_mcp_module("mcp_campaign_tools").chem_compute_campaign_plan_followups
+
+    def run():
+        return tool(
+            {"task": dict(task_family="bridge_batch", items=[child, parent], detail_ids=["child"])}
+        )
+
+    out = run()
+    assert out["status"] == "ok", out
+    child_result = out["details"]["child"]["required_followups"][0]
+    assert child_result["periodic_state"]["observation"]["frame_ref"] == vasp_plan["frame_ref"]
+    data["vasp_result"]["frame_ref"] = "wrong"
+    out = run()
+    assert out["failed"] == 2
+    assert "dependency_failed_or_missing" in out["details"]["child"]["caveats"][0]
+    data["vasp_result"] = assessment(vasp_plan)
+    assert run()["status"] == "ok"
+
+
 def test_aimd(multi, tmp_path):
     from test_vasp_input_render_mcp import call
 
     data = request(multi, "aimd")
     v = rendered(data)
     (tmp_path / "OSZICAR").write_text("1 T= 300. E= -11.0\n2 T= 304. E= -10.9\n")
-    inputs = {f["relative_path"]: f["content"] for f in v["render"]["render_receipt"]["rendered_files"]}
+    inputs = {
+        f["relative_path"]: f["content"] for f in v["render"]["render_receipt"]["rendered_files"]
+    }
     (tmp_path / "INCAR").write_text(inputs["INCAR"])
     poscar = inputs["POSCAR"].splitlines()
-    xyz = [" ".join(line.split()[:3]) for line in poscar[9:9 + len(v["particle_ids"])]]
+    xyz = [" ".join(line.split()[:3]) for line in poscar[9 : 9 + len(v["particle_ids"])]]
     trajectory = [*poscar[:7], "Direct configuration= 1", *xyz, "Direct configuration= 2", *xyz]
     (tmp_path / "XDATCAR").write_text("\n".join(trajectory) + "\n")
     parsed = call("vasp_parse_aimd", {"workdir": str(tmp_path)}, "assist")

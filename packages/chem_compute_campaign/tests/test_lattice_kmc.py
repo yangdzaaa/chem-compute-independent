@@ -1,0 +1,547 @@
+import copy
+import json
+import math
+from itertools import product
+
+import numpy as np
+import pytest
+from chem_compute_campaign.lattice_kmc import _prepare, lattice_kmc_schema, run_lattice_kmc
+from chem_compute_campaign.lattice_kmc_model import Model, compile_model, digest
+from chem_compute_campaign.open_kinetics import open_transient
+from scipy.constants import Boltzmann, elementary_charge
+from scipy.linalg import expm
+
+
+def role(before, after, kind="A"):
+    return {"site_type": kind, "before": before, "after": after}
+
+
+def supplied(name, roles, forward, reverse, exchange=None):
+    return {
+        "id": name,
+        "roles": roles,
+        **({"edge_kind": "nearest"} if len(roles) == 2 else {}),
+        "rate": {
+            "mode": "supplied",
+            "forward_s_inv": forward,
+            "reverse_s_inv": reverse,
+            "unit": "s^-1",
+            "source": "synthetic analytic test",
+            "evidence_kind": "synthetic",
+            "reservoir_change": exchange or {},
+        },
+    }
+
+
+def model(n=1, *, neighbours=False, seeds=(1,), end=2.0, equilibrate=0.0):
+    lattice = {
+        "mode": "periodic",
+        "source": "synthetic 1D chain",
+        "shape": [n],
+        "periodic": [True],
+        "basis": [{"id": "a", "site_type": "A", "initial": "*"}],
+        "bonds": [{"basis": ["a", "a"], "offset": [1]}] if neighbours else [],
+    }
+    return {
+        "lattice": lattice,
+        "site_types": {"A": ["*", "C"]},
+        "rules": [supplied("adsorb", [role("*", "C")], 2.0, 1.0, {"C(g)": -1})],
+        "seeds": list(seeds),
+        "equilibration_s": equilibrate,
+        "end_time_s": end,
+    }
+
+
+def run(document, *, budget=500_000, detail="summary", checkpoint=None, **options):
+    return run_lattice_kmc(
+        document,
+        options={"event_budget": budget, "detail": detail, **options},
+        checkpoint=checkpoint,
+    )
+
+
+def find_coverage(window, state, kind="A"):
+    return next(r for r in window["coverage"] if (r["site_type"], r["state"]) == (kind, state))
+
+
+def find_pair(window, a, b, left="A", right="A"):
+    return next(
+        r
+        for r in window["pairs"]
+        if (r["left_type"], r["right_type"], r["left_state"], r["right_state"])
+        == (left, right, a, b)
+    )
+
+
+def test_independent_sites_against_transient_solution_and_reservoir_balance():
+    request = model(24, neighbours=True, seeds=range(40), end=2.0, equilibrate=0.3)
+    result = run(request, detail="replicas")
+    assert result["status"] == "complete"
+    assert result["scientific_qualification"] == "not_evaluated"
+    json.dumps(result, allow_nan=False)
+    for label, start, stop in (("equilibration", 0.0, 0.3), ("production", 0.3, 2.0)):
+        output = result["windows"][label]
+        expected = 2 / 3 * (1 - (math.exp(-3 * start) - math.exp(-3 * stop)) / (3 * (stop - start)))
+        estimate = find_coverage(output, "C")
+        assert estimate["mean"] == pytest.approx(expected, abs=0.024)
+        assert estimate["standard_error"] > 0
+        assert estimate["ci95"][0] < estimate["mean"] < estimate["ci95"][1]
+    for replica in result["replicas"]:
+        adsorb = sum(
+            w["event_fluxes"][0]["forward_events"]["mean"] for w in replica["windows"].values()
+        )
+        desorb = sum(
+            w["event_fluxes"][0]["reverse_events"]["mean"] for w in replica["windows"].values()
+        )
+        assert adsorb - desorb == list(replica["site_state"].values()).count("C")
+        assert replica["starting_total_propensity_s_inv"] == 48.0
+    assert result["normalization"]["tof_site_count"] == 24
+
+
+def _open_input():
+    context = dict(
+        temperature_k=300.0, unit="eV", reference_state="synthetic", method_profile="test"
+    )
+
+    def species(formula, sites, activity=None):
+        return {
+            **context,
+            "formula": formula,
+            "sites": sites,
+            "charge": 0,
+            "activity": activity,
+            "evidence": "analytic fixture",
+            "g_ev": 0.0,
+        }
+
+    return {
+        "model": "open",
+        "pools": {"site_pool": 1.0},
+        "species": {
+            "*": species("", {"site_pool": 1}),
+            "C": species("C", {"site_pool": 1}),
+            "C(g)": species("C", {}, 0.7),
+        },
+        "steps": [
+            {
+                **context,
+                "reactants": {"*": 1, "C(g)": 1},
+                "products": {"C": 1},
+                "ts": "ts-ads",
+                "imaginary_modes": 1,
+                "forward_barrier_ev": 0.76,
+                "connectivity_evidence": "synthetic endpoints",
+            }
+        ],
+        "initial": {"*": 1.0, "C": 0.0},
+        "time_s": 20.0,
+        "residual_tolerance_s_inv": 1e-8,
+    }
+
+
+def test_open_rates_and_mean_field_limit():
+    document = _open_input()
+    mkm = open_transient(document)
+    request = model(18, seeds=range(24), equilibrate=6.0, end=10.0)
+    request["network"] = {
+        "document": document,
+        "source": "test reference network",
+        "evidence_kind": "synthetic",
+        "site_type_pools": {"A": "site_pool"},
+    }
+    request["rules"][0]["rate"] = {
+        "mode": "open_network",
+        "ts": "ts-ads",
+        "factor_per_assignment": 1.0,
+        "mapping_source": "one independent site per network pool unit",
+    }
+    result = run(request)
+    effective, upstream = result["rates"][0], mkm["rates"][0]
+    assert (
+        effective["provenance"]["upstream_rate"]["reverse_barrier_ev"]
+        == upstream["reverse_barrier_ev"]
+    )
+    assert effective["forward_s_inv"] == pytest.approx(0.7 * upstream["forward_s_inv"])
+    assert effective["reverse_s_inv"] == upstream["reverse_s_inv"]
+    assert effective["reservoir_change_forward"] == {"C(g)": -1}
+    assert find_coverage(result["windows"]["production"], "C")["mean"] == pytest.approx(
+        mkm["coverage"]["C"], abs=0.025
+    )
+    request["rules"][0]["roles"][0]["before"] = "C"
+    with pytest.raises(ValueError, match="stoichiometry_mismatch"):
+        run(request)
+
+
+def cn_pair(*, seeds=None, end=28.0):
+    request = model(seeds=range(48) if seeds is None else seeds, end=end, equilibrate=5.0)
+    request["lattice"] = {
+        "mode": "explicit",
+        "source": "two inequivalent synthetic sites",
+        "sites": [
+            {"id": "left", "site_type": "A", "initial": "*"},
+            {"id": "right", "site_type": "B", "initial": "*"},
+        ],
+        "edges": [{"sites": ["left", "right"]}],
+    }
+    request["site_types"]["B"] = ["*", "N"]
+    request["rules"] = [
+        supplied("ads-C", [role("*", "C")], 0.8, 0.4, {"C(g)": -1}),
+        supplied("ads-N", [role("*", "N", "B")], 0.6, 0.3, {"N(g)": -1}),
+        supplied("CN", [role("C", "*"), role("N", "*", "B")], 9.0, 0.2, {"CN(g)": 1}),
+    ]
+    request["tof_site_types"] = ["A"]
+    return request
+
+
+def test_cn_pair_exact_four_state_markov_chain_and_mean_field_deviation():
+    # Independent row generator for states **, *N, C*, CN.
+    generator = np.array(
+        [
+            [-1.6, 0.6, 0.8, 0.2],
+            [0.3, -1.1, 0.0, 0.8],
+            [0.4, 0.0, -1.0, 0.6],
+            [9.0, 0.4, 0.3, -9.7],
+        ]
+    )
+    # Augmented exact exponential gives the integral over [5, 28).
+    blocks = np.block([[generator, np.eye(4)], [np.zeros((4, 4)), np.zeros((4, 4))]])
+    p = (expm(blocks * 28.0)[0, 4:] - expm(blocks * 5.0)[0, 4:]) / 23.0
+    window = run(cn_pair())["windows"]["production"]
+    pair = find_pair(window, "C", "N", "A", "B")
+    coverage_c, coverage_n = p[2] + p[3], p[1] + p[3]
+    assert pair["probability"]["mean"] == pytest.approx(p[3], abs=0.009)
+    assert pair["connected_correlation"]["mean"] == pytest.approx(
+        p[3] - coverage_c * coverage_n, abs=0.016
+    )
+    assert pair["connected_correlation"]["ci95"][1] < -0.02
+    observed = next(
+        r["tof_per_site_s"]["mean"] for r in window["reservoir_fluxes"] if r["reservoir"] == "CN(g)"
+    )
+    assert observed == pytest.approx(9 * p[3] - 0.2 * p[0], abs=0.08)
+    assert (
+        abs(observed - (9 * coverage_c * coverage_n - 0.2 * (1 - coverage_c) * (1 - coverage_n)))
+        > 0.4
+    )
+    assert sum(
+        find_pair(window, a, b, "A", "B")["probability"]["mean"]
+        for a, b in product(["*", "C"], ["*", "N"])
+    ) == pytest.approx(1.0)
+
+
+def test_reversible_cn_detailed_balance_and_selected_tof_denominator():
+    request = cn_pair(seeds=range(64), end=80.0)
+    request["equilibration_s"] = 10.0
+    request["rules"][2]["rate"].update(forward_s_inv=0.45, reverse_s_inv=1.80)
+    result = run(request)
+    window = result["windows"]["production"]
+    assert result["normalization"]["tof_site_count"] == 1
+    assert find_coverage(window, "C")["mean"] == pytest.approx(2 / 3, abs=0.02)
+    assert find_coverage(window, "N", "B")["mean"] == pytest.approx(2 / 3, abs=0.02)
+    pair = find_pair(window, "C", "N", "A", "B")
+    assert pair["probability"]["mean"] == pytest.approx(4 / 9, abs=0.02)
+    assert pair["connected_correlation"]["mean"] == pytest.approx(0, abs=0.012)
+    forward, reverse = (
+        window["event_fluxes"][2][f"{d}_events_per_s"]["mean"] for d in ("forward", "reverse")
+    )
+    assert forward == pytest.approx(0.2, abs=0.025)
+    assert reverse == pytest.approx(0.2, abs=0.025)
+
+
+@pytest.mark.parametrize("size", [4, 9, 20])
+def test_ring_diffusion_site_conservation_and_finite_size_correlation(size):
+    request = model(size, neighbours=True, seeds=range(12), end=10.0, equilibrate=2.0)
+    request["lattice"]["initial_overrides"] = {"0:a": "C"}
+    request["rules"] = [supplied("diffuse", [role("C", "*"), role("*", "C")], 3.0, 3.0)]
+    result = run(request, detail="replicas")
+    assert result["lattice"]["edge_count"] == size
+    assert result["lattice"]["event_instances"] == size
+    for replica in result["replicas"]:
+        assert list(replica["site_state"].values()).count("C") == 1
+        assert replica["starting_total_propensity_s_inv"] == 6.0
+        assert replica["final_total_propensity_s_inv"] == 6.0
+    window = result["windows"]["production"]
+    assert find_coverage(window, "C")["mean"] == pytest.approx(1 / size)
+    assert find_pair(window, "C", "C")["connected_correlation"]["mean"] == pytest.approx(
+        -1 / size**2
+    )
+    assert window["event_fluxes"][0]["forward_events_per_s"]["mean"] + window["event_fluxes"][0][
+        "reverse_events_per_s"
+    ]["mean"] == pytest.approx(6.0, abs=0.9)
+
+
+def test_tree_matches_full_and_reduces_propensity_work():
+    request = model(240, neighbours=True, end=0.6, seeds=(2, 18))
+    request["rules"].append(supplied("diffusion", [role("C", "*"), role("*", "C")], 2.0, 2.0))
+    local = run(request, detail="replicas", include_checkpoint=True)
+    full = run(request, rate_update="full", detail="replicas", include_checkpoint=True)
+    assert full["checkpoint"] == local["checkpoint"]
+    assert full["windows"] == local["windows"]
+    for optimized, every in zip(local["replicas"], full["replicas"], strict=True):
+        assert (
+            every["propensity_evaluations_this_call"]
+            > 40 * optimized["propensity_evaluations_this_call"]
+        )
+
+
+def test_exact_restart_across_pending_wait_equilibration_and_event_budgets():
+    request = cn_pair(seeds=[12, 130], end=7.0)
+    whole = run(request, include_checkpoint=True, detail="replicas")
+    split = run(request, stop_time_s=0.01, detail="replicas")
+    assert split["status"] == "partial"
+    assert all(row["pending_hazard"] is not None for row in split["checkpoint"]["replicas"])
+    split = run(request, checkpoint=json.loads(json.dumps(split["checkpoint"])), stop_time_s=5.0)
+    for _ in range(100):
+        split = run(
+            request,
+            budget=2,
+            detail="replicas",
+            include_checkpoint=True,
+            checkpoint=json.loads(json.dumps(split["checkpoint"])),
+        )
+        if split["status"] == "complete":
+            break
+    assert split["checkpoint"] == whole["checkpoint"]
+    assert split["windows"] == whole["windows"]
+    assert split["replicas"][0]["site_state"] == whole["replicas"][0]["site_state"]
+
+
+def test_absorbing_state_and_zero_event_window():
+    request = model(3, seeds=[1, 2], equilibrate=0.5, end=10)
+    request["rules"][0]["rate"]["forward_s_inv"] = 0.0
+    result = run(request, budget=1)
+    assert result["status"] == "complete"
+    for replica in result["replicas"]:
+        assert replica["absorbed_at_s"] == 0.0
+        assert replica["trajectory_time_s"] == 10.0
+        assert replica["events_total"] == 0
+    assert find_coverage(result["windows"]["production"], "*") == {
+        "site_type": "A",
+        "state": "*",
+        "mean": 1.0,
+        "standard_error": 0.0,
+        "ci95": None,
+    }
+
+
+def test_duplicate_or_ambiguous_events_and_periodic_alias():
+    request = model(4, neighbours=True)
+    request["rules"] = [supplied("reverse", [role("C", "*"), role("*", "C")], 2.0, 1.0)]
+    with pytest.raises(ValueError, match="asymmetric_rates_on_unoriented"):
+        run(request)
+    request["rules"][0]["rate"]["reverse_s_inv"] = 2.0
+    request["lattice"]["shape"] = [2]
+    with pytest.raises(ValueError, match="periodic_image_alias"):
+        run(request)
+    request["lattice"]["shape"] = [4]
+    request["rules"] *= 2
+    request["rules"][1] = {**request["rules"][1], "id": "duplicate"}
+    with pytest.raises(ValueError, match="duplicate_lattice_transition"):
+        run(request)
+
+
+def test_symmetric_pair_is_counted_once_but_distinct_product_orientations_count_twice():
+    request = model(5, neighbours=True)
+    request["site_types"]["A"].append("N")
+    request["rules"] = [supplied("one-pair", [role("*", "C"), role("*", "C")], 1.0, 1.0)]
+    compiled = compile_model(Model.model_validate(request))
+    assert len(compiled.instances) == 5
+    request["rules"] = [supplied("two-orientations", [role("*", "C"), role("*", "N")], 1.0, 1.0)]
+    compiled = compile_model(Model.model_validate(request))
+    assert len(compiled.instances) == 10
+
+
+def test_checkpoint_rejects_corruption_wrong_model_and_impossible_rng_state():
+    request = model(4, end=10)
+    split = run(request, budget=1)["checkpoint"]
+    corrupt = copy.deepcopy(split)
+    corrupt["replicas"][0]["state"][0] = "C"
+    with pytest.raises(ValueError, match="integrity_mismatch"):
+        run(request, checkpoint=corrupt)
+    request["rules"][0]["rate"]["forward_s_inv"] = 3.0
+    with pytest.raises(ValueError, match="model_mismatch"):
+        run(request, checkpoint=split)
+    request["rules"][0]["rate"]["forward_s_inv"] = 2.0
+    split.pop("payload_sha256")
+    split["replicas"][0]["rng_increment"] = "0" * 32
+    split["payload_sha256"] = digest(split)
+    with pytest.raises(ValueError, match="invalid_lattice_checkpoint_rng"):
+        run(request, checkpoint=split)
+
+
+def test_invalid_rates_and_event_budget_keep_diagnostics():
+    request = model(3, seeds=[3, 32], end=20)
+    assert "$defs" in lattice_kmc_schema()["document"]
+    output = run(request, budget=1)
+    assert output["status"] == "partial"
+    assert output["windows"]["production"]["replica_count"] == 0
+    assert {r["stop_reason"] for r in output["replicas"]} == {"event_budget"}
+    request["seeds"] = [3, 3]
+    with pytest.raises(ValueError, match="seeds_must_be_unique"):
+        run(request)
+    request["seeds"] = [3]
+    request["rules"][0]["rate"]["forward_s_inv"] = 1e308
+    with pytest.raises(ValueError, match="propensity_overflow"):
+        run(request)
+
+
+def interacting_ring(size=3, *, end=65.0, seeds=None):
+    request = model(
+        size, neighbours=True, seeds=range(40) if seeds is None else seeds, end=end, equilibrate=5.0
+    )
+    request["site_types"]["A"].append("N")
+    request["rules"] = [
+        supplied("ads-C", [role("*", "C")], 1.0, 1.0, {"C(g)": -1}),
+        supplied("ads-N", [role("*", "N")], 1.0, 1.0, {"N(g)": -1}),
+        supplied("diffuse-C", [role("C", "*"), role("*", "C")], 2.0, 2.0),
+        supplied("diffuse-N", [role("N", "*"), role("*", "N")], 3.0, 3.0),
+        supplied("CN", [role("C", "*"), role("N", "*")], 1.0, 1.0, {"CN(g)": 1}),
+    ]
+    for rule in request["rules"]:
+        rule["local_balance"] = {"delta_omega_ev": 0.0, "source": "equal bare grand energies"}
+    request["thermodynamics"] = {
+        "temperature_k": 300.0,
+        "reference_state": "synthetic grand canonical",
+        "source": "synthetic pair Hamiltonian",
+        "pair_energies": [
+            {
+                "edge_kind": "nearest",
+                "energy_ev": -0.022,
+                "endpoints": [{"site_type": "A", "state": "C"}, {"site_type": "A", "state": "N"}],
+            }
+        ],
+    }
+    return request
+
+
+def test_interacting_cn_ring_matches_enumerated_grand_canonical_equilibrium():
+    result = run(interacting_ring())
+    window = result["windows"]["production"]
+    kbt = Boltzmann * 300.0 / elementary_charge
+    weighted = []
+    for state in product(("*", "C", "N"), repeat=3):
+        unlike = sum({state[i], state[(i + 1) % 3]} == {"C", "N"} for i in range(3))
+        weighted.append((math.exp(0.022 * unlike / kbt), state.count("C") / 3, unlike / 6))
+    normalization = sum(weight for weight, _, _ in weighted)
+    expected_c = sum(weight * coverage for weight, coverage, _ in weighted) / normalization
+    expected_cn = sum(weight * pairs for weight, _, pairs in weighted) / normalization
+    assert find_coverage(window, "C")["mean"] == pytest.approx(expected_c, abs=0.015)
+    assert find_pair(window, "C", "N")["probability"]["mean"] == pytest.approx(
+        expected_cn, abs=0.012
+    )
+    cn = window["event_fluxes"][-1]
+    assert cn["net_events_per_s"]["mean"] == pytest.approx(0.0, abs=0.060)
+    assert cn["forward_events"]["mean"] > 25 and cn["reverse_events"]["mean"] > 25
+    report = result["local_detailed_balance"]
+    assert report["status"] == "checked"
+    assert report["rules"][-1]["pair_delta_bounds_ev"] == pytest.approx([0.022, 0.044])
+    assert result["rates"][-1]["instance_count"] == 6
+
+
+def test_contextual_local_tree_matches_full_and_bounds_unvisited_states():
+    request = interacting_ring(48, end=5.5, seeds=[9, 94])
+    local = run(request, include_checkpoint=True)
+    full = run(request, include_checkpoint=True, rate_update="full")
+    assert local["checkpoint"] == full["checkpoint"]
+    assert local["windows"] == full["windows"]
+    assert (
+        full["replicas"][0]["propensity_evaluations_this_call"]
+        > 10 * local["replicas"][0]["propensity_evaluations_this_call"]
+    )
+    request["rules"][0]["local_balance"]["delta_omega_ev"] = 0.03
+    with pytest.raises(ValueError, match="local_detailed_balance_mismatch:ads-C"):
+        run(request)
+    request["rules"][0]["local_balance"]["delta_omega_ev"] = 0.0
+    request["thermodynamics"]["pair_energies"][0]["energy_ev"] = -800.0
+    with pytest.raises(ValueError, match="local_interaction_out_of_range"):
+        run(request, stop_time_s=1e-9)
+
+
+def test_directed_diffusion_resolves_wraparound_and_preserves_orientation_for_pairs():
+    request = model(5, neighbours=True, end=0.001)
+    request["site_types"]["A"].append("N")
+    request["lattice"]["bonds"][0]["directed"] = True
+    request["lattice"]["initial_overrides"] = {"4:a": "C", "0:a": "N"}
+    rule = supplied("hop", [role("C", "*"), role("*", "C")], 2.0, 5.0)
+    rule["orientation"] = "along"
+    request["rules"] = [rule]
+    result = run(request)
+    assert result["rates"][0]["instance_count"] == 5
+    assert result["replicas"][0]["starting_total_propensity_s_inv"] == 5.0
+    window = result["windows"]["production"]
+    assert find_pair(window, "C", "N")["probability"]["mean"] == 0.2
+    assert find_pair(window, "N", "C")["probability"]["mean"] == 0.0
+    request["lattice"]["bonds"].append({"basis": ["a", "a"], "offset": [-1], "directed": True})
+    with pytest.raises(ValueError, match="periodic_image_alias"):
+        run(request)
+
+
+def test_blocks_truncation_compact_warm_read_and_cache_isolation():
+    request = model(7, neighbours=True, seeds=(1, 3, 5), end=4, equilibrate=1)
+    request["production_blocks"] = 6
+    tolerance = {"coverage": 1.0, "pair_probability": 1.0, "tof_per_site_s": 2.0}
+    _prepare.cache_clear()
+    partial = run(
+        request, stop_time_s=2.25, detail="compact", row_limit=1, sampling_tolerance=tolerance
+    )
+    assert partial["windows"]["production"]["sampling_status"] == "incomplete"
+    assert partial["windows"]["production"]["block_sampling"]["status"] == "incomplete"
+    assert _prepare.cache_info().misses == 1
+    direct = run(request, detail="replicas", include_checkpoint=True, sampling_tolerance=tolerance)
+    resumed = run(
+        request,
+        detail="replicas",
+        checkpoint=partial["checkpoint"],
+        include_checkpoint=True,
+        sampling_tolerance=tolerance,
+    )
+    assert _prepare.cache_info().hits == 2
+    assert resumed["checkpoint"] == direct["checkpoint"]
+    assert resumed["windows"] == direct["windows"]
+    production = resumed["windows"]["production"]
+    assert production["block_sampling"]["first_last_comparison"]["status"] == "within_tolerance"
+    assert find_coverage(production, "C")["blocks"]["batch_mean_standard_error"] > 0
+    for replica in resumed["replicas"]:
+        blocks = replica["production_blocks"]
+        assert sum(block["duration_s"] for block in blocks) == pytest.approx(3.0)
+        total_flux = sum(block["event_fluxes"][0]["forward_events"]["mean"] for block in blocks)
+        assert (
+            total_flux
+            == replica["windows"]["production"]["event_fluxes"][0]["forward_events"]["mean"]
+        )
+    compact = run(request, detail="compact", row_limit=1)
+    assert compact["windows"]["production"]["row_counts"]["pairs"] == 4
+    assert len(compact["windows"]["production"]["pairs"]) == 1
+    compact["lattice"]["site_counts"]["A"] = 99
+    compact["rates"][0]["provenance"]["source"] = "client mutation"
+    reread = run(request, detail="compact", row_limit=1)
+    assert reread["lattice"]["site_counts"]["A"] == 7
+    assert reread["rates"][0]["provenance"]["source"] != "client mutation"
+    request["rules"][0]["rate"]["forward_s_inv"] = 3.0
+    assert run(request)["rates"][0]["forward_s_inv"] == 3.0
+
+
+def test_size_study_checkpoints_and_absorbed_vs_unobserved_events():
+    request = model(4, neighbours=True, seeds=(1, 2), end=12, equilibrate=2)
+    study = {
+        "larger": [{"shape": [8], "seeds": [9, 10]}, {"shape": [12], "seeds": [11, 12]}],
+        "tolerance": {"coverage": 0.3, "pair_probability": 0.3, "tof_per_site_s": 0.5},
+    }
+    partial = run(request, detail="compact", size_study=study, budget=1)
+    assert partial["status"] == "partial"
+    assert partial["replicas"][0]["events_this_call"] == 1
+    assert partial["finite_size"]["adjacent_comparisons"][0]["status"] == "incomplete"
+    resumed = run(
+        request, size_study=study, checkpoint=partial["checkpoint"], include_checkpoint=True
+    )
+    direct = run(request, size_study=study, include_checkpoint=True)
+    assert resumed["checkpoint"] == direct["checkpoint"]
+    assert resumed["finite_size"] == direct["finite_size"]
+    assert [case["site_count"] for case in direct["finite_size"]["cases"]] == [4, 8, 12]
+    request["rules"][0]["rate"]["forward_s_inv"] = 0.0
+    stopped = run(request, size_study=study)["windows"]["production"]
+    assert stopped["sampling_status"] == "sampled"
+    assert stopped["absorbed_at_window_start_count"] == 2
+    assert stopped["event_fluxes"][0]["event_sampling"] == "zero_events"
+    study["larger"][0]["seeds"] = [2, 9]
+    with pytest.raises(ValueError, match="seeds_must_be_independent"):
+        run(request, size_study=study)

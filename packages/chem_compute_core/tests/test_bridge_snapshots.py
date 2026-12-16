@@ -64,6 +64,24 @@ def test_concurrent_branches(batch):
         assert out["details"]["a"]["required_followups"][0]["energy_sigma0_ev"] == n
 
 
+def test_reorder_and_deadline_recovery(batch):
+    items = [item("a"), dict(item("b"), depends_on=["a"]), item("c")]
+    baseline = batch(items=items)
+    token = baseline["snapshot_token"]
+    reordered = batch(since_token=token, items=items[::-1])
+    assert reordered["snapshot_token"] == token
+    assert reordered["rows"] == [] and reordered["reused"] == 3
+    assert baseline["snapshot_io"]["written_bytes"] == reordered["snapshot_io"]["read_bytes"]
+    assert reordered["snapshot_io"]["written_bytes"] == 0
+    pending = batch(since_token=token, changes=[item("a", 2.0)], timeout_s=1e-12)
+    assert pending["pending"] == 1 and pending["failed"] == 1
+    assert pending["reused"] == 1 and pending["solver_invocations"] == 0
+    assert {row["task_id"] for row in pending["rows"]} == {"a", "b"}
+    fixed = batch(since_token=pending["snapshot_token"], changes=[], detail_ids=["a"])
+    assert fixed["status"] == "ok" and fixed["solver_invocations"] == 2
+    assert fixed["details"]["a"]["required_followups"][0]["energy_sigma0_ev"] == 2.0
+
+
 def test_recheck_external(batch, tmp_path):
     import hashlib
 
@@ -87,6 +105,25 @@ def test_recheck_external(batch, tmp_path):
     path.write_text("changed")
     out = batch(since_token=a["snapshot_token"], changes=[])
     assert out["failed"] == 1 and out["reused"] == 0
+
+
+def test_interrupted_publication_retains_baseline(batch, tmp_path, monkeypatch):
+    import os
+
+    token = batch(items=[item("a"), item("b")])["snapshot_token"]
+    task = dict(since_token=token, changes=[item("a", 2.0)])
+
+    def interrupted(*_):
+        raise OSError("interrupted before publishing")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", interrupted)
+        assert batch(**task)["status"] == "BLOCK"
+    assert [p.name for p in (tmp_path / "bridge-snapshots").iterdir()] == [token + ".json"]
+    assert batch(since_token=token, changes=[])["reused"] == 2
+    recovered = batch(**task)
+    assert recovered["recomputed"] == recovered["reused"] == 1
+    assert recovered["rows"][0]["energy_sigma0_ev"] == 2.0
 
 
 def test_dependencies(batch):

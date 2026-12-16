@@ -1,0 +1,506 @@
+"""Bounded local MLP operations and verification of their JSON receipts."""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.metadata
+import json
+from pathlib import Path
+from time import perf_counter, sleep
+from typing import Annotated, Literal
+
+from chem_compute_core.engine_worker import worker_artifact_read_root, worker_local_input
+from chem_compute_core.file_output import PinnedOutputDirectory, publish_new_bytes
+from pydantic import Field
+
+from chem_compute_ml.mlp_aimd import (
+    AimdFrameBinding,
+    RelabelBudget,
+    import_aimd_labels,
+    plan_relabel_candidates,
+    relabel_extxyz,
+)
+from chem_compute_ml.mlp_dynamics import (
+    DynamicsRequest,
+    run_mlp_dynamics,
+    trajectory_segment_extxyz,
+)
+from chem_compute_ml.mlp_fitting import (
+    MODEL_VERSION,
+    FitRequest,
+    FitSettings,
+    PotentialArtifact,
+    _failure,
+    fit_mlp,
+    score_mlp_frames,
+    validate_mlp,
+)
+from chem_compute_ml.mlp_fitting_data import (
+    SHA256,
+    MlpElectronicState,
+    MlpError,
+    MlpGeometry,
+    MlpInput,
+    MlpLabeledFrame,
+    Name,
+    digest,
+    json_bytes,
+)
+
+VERSION = "chem.compute.ml.mlp-workflow.v1"
+MAX_ARTIFACT_BYTES = 24_000_000
+
+
+class FileRef(MlpInput):
+    path: Name
+    sha256: SHA256
+
+
+class ModelRef(MlpInput):
+    receipt: FileRef
+    model_sha256: SHA256
+
+
+class ImportRef(FileRef):
+    splits: tuple[Literal["train", "validation", "test"], ...] = Field(
+        default=("train", "validation", "test"),
+        min_length=1,
+        max_length=3,
+    )
+
+    def file_ref(self):
+        return FileRef(path=self.path, sha256=self.sha256)
+
+
+class FrameSet(MlpInput):
+    inline: tuple[MlpLabeledFrame, ...] = Field(default=(), max_length=128)
+    imports: tuple[ImportRef, ...] = Field(default=(), max_length=16)
+
+
+class FitOperation(MlpInput):
+    operation: Literal["fit"]
+    frames: FrameSet
+    settings: FitSettings
+    initial: ModelRef | None = None
+
+
+class EvaluateOperation(MlpInput):
+    operation: Literal["validate"]
+    frames: FrameSet
+    model: ModelRef
+
+
+class ScoreOperation(MlpInput):
+    operation: Literal["score"]
+    geometries: tuple[MlpGeometry, ...] = Field(min_length=1, max_length=128)
+    model: ModelRef
+    electronic_state: MlpElectronicState | None = None
+
+
+class DynamicsOperation(MlpInput):
+    operation: Literal["dynamics"]
+    settings: DynamicsRequest
+    model: ModelRef
+    steps: Annotated[int, Field(strict=True, ge=1, le=500)]
+    previous: FileRef | None = None
+
+
+class PlanOperation(MlpInput):
+    operation: Literal["plan_relabel"]
+    segments: tuple[FileRef, ...] = Field(min_length=1, max_length=8)
+    budget: RelabelBudget
+
+
+class AimdOperation(MlpInput):
+    operation: Literal["import_aimd"]
+    report: FileRef
+    bindings: tuple[AimdFrameBinding, ...] = Field(min_length=1, max_length=128)
+    energy_reference: Name
+    feedback_plan: FileRef | None = None
+
+
+class InspectOperation(MlpInput):
+    operation: Literal["inspect"]
+    receipt: FileRef
+    section: Literal[
+        "summary",
+        "artifact",
+        "checkpoint",
+        "frames",
+        "records",
+        "relabel_candidates",
+        "validation_records",
+        "manifest",
+        "trajectory_extxyz",
+        "candidates_extxyz",
+        "relabel_extxyz",
+    ] = "summary"
+    offset: Annotated[int, Field(strict=True, ge=0)] = 0
+    limit: Annotated[int, Field(strict=True, ge=1, le=128)] = 20
+
+
+Operation = Annotated[
+    FitOperation
+    | EvaluateOperation
+    | ScoreOperation
+    | DynamicsOperation
+    | PlanOperation
+    | AimdOperation,
+    Field(discriminator="operation"),
+]
+
+
+class MlpWorkflowRequest(MlpInput):
+    project_root: Name
+    artifact_read_root: Name | None = None
+    output_dir: Name
+    compact: bool = True
+    request: Operation
+
+
+class MlpReadRequest(MlpInput):
+    project_root: Name
+    artifact_read_root: Name | None = None
+    request: InspectOperation
+
+
+def _file_sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _json_object(pairs):
+    value = dict(pairs)
+    if len(value) != len(pairs):
+        raise MlpError("duplicate_mlp_json_key")
+    return value
+
+
+def _decode(data):
+    try:
+        return json.loads(
+            data.decode("utf-8"), object_pairs_hook=_json_object, parse_constant=_invalid_constant
+        )
+    except (UnicodeError, json.JSONDecodeError, RecursionError) as exc:
+        raise MlpError("invalid_mlp_json") from exc
+
+
+def _invalid_constant(value):
+    raise MlpError("nonfinite_mlp_json", value)
+
+
+def _read_ref(project, scope, reference, *, max_bytes=MAX_ARTIFACT_BYTES):
+    path = worker_local_input(reference.path, project_root=project, artifact_read_root=scope)
+    with PinnedOutputDirectory(path.parent) as directory:
+        raw, _ = directory.read_bytes(path.name, max_bytes=max_bytes)
+    if _file_sha(raw) != reference.sha256:
+        raise MlpError("mlp_source_digest_mismatch", path.name)
+    return _decode(raw), len(raw)
+
+
+def _result_envelope(data, expected_operation=None, request_sha256=None):
+    if not isinstance(data, dict) or data.get("version") != VERSION:
+        raise MlpError("mlp_receipt_version_mismatch")
+    if expected_operation is not None and data.get("operation") != expected_operation:
+        raise MlpError("mlp_receipt_operation_mismatch", expected_operation)
+    if request_sha256 is not None and data.get("request_sha256") != request_sha256:
+        raise MlpError("mlp_cached_request_mismatch")
+    if digest(data["result"]) != data.get("result_sha256"):
+        raise MlpError("mlp_receipt_result_digest_mismatch")
+    return data["result"]
+
+
+def _source_refs(operation):
+    for key in ("report", "previous", "feedback_plan"):
+        reference = getattr(operation, key, None)
+        if reference is not None:
+            yield reference
+    for key in ("model", "initial"):
+        model = getattr(operation, key, None)
+        if model is not None:
+            yield model.receipt
+    frames = getattr(operation, "frames", None)
+    if frames is not None:
+        yield from (reference.file_ref() for reference in frames.imports)
+    yield from getattr(operation, "segments", ())
+
+
+def _model(source, receipts):
+    result = _result_envelope(receipts[source.receipt], "fit")
+    artifact = result.get("artifact")
+    if artifact is None or result.get("model_sha256") != source.model_sha256:
+        raise MlpError("mlp_model_provenance_mismatch")
+    return artifact, source.model_sha256
+
+
+def _frames(source, receipts):
+    frames = [frame.model_dump(mode="json") for frame in source.inline]
+    for reference in source.imports:
+        imported = _result_envelope(receipts[reference.file_ref()], "import_aimd")
+        frames.extend(row for row in imported["frames"] if row["split"] in reference.splits)
+    if not 1 <= len(frames) <= 128:
+        raise MlpError("mlp_frame_budget_exceeded")
+    return frames
+
+
+def _perform(operation, receipts):
+    match operation:
+        case AimdOperation():
+            manifest = None
+            if operation.feedback_plan is not None:
+                manifest = _result_envelope(receipts[operation.feedback_plan], "plan_relabel")[
+                    "manifest"
+                ]
+            return import_aimd_labels(
+                receipts[operation.report],
+                operation.bindings,
+                energy_reference=operation.energy_reference,
+                expected_manifest=manifest,
+            )
+        case FitOperation():
+            options = operation.settings.model_dump(mode="json")
+            frames = _frames(operation.frames, receipts)
+            request = FitRequest.model_validate(dict(frames=frames, **options))
+            if (
+                operation.settings.epochs * sum(row.split == "train" for row in request.frames)
+                > 2048
+            ):
+                raise MlpError("mlp_optimizer_step_budget_exceeded")
+            initial = _model(operation.initial, receipts) if operation.initial else (None, None)
+            return fit_mlp(request, initial_artifact=initial[0], initial_sha256=initial[1])
+        case EvaluateOperation():
+            return validate_mlp(
+                *_model(operation.model, receipts), _frames(operation.frames, receipts)
+            )
+        case ScoreOperation():
+            artifact, sha = _model(operation.model, receipts)
+            if (
+                operation.electronic_state
+                != PotentialArtifact.model_validate(artifact).electronic_state
+            ):
+                raise MlpError("score_electronic_state_mismatch")
+            return score_mlp_frames(artifact, sha, operation.geometries)
+        case DynamicsOperation():
+            previous, previous_sha = None, None
+            if operation.previous:
+                result = _result_envelope(receipts[operation.previous], "dynamics")
+                previous, previous_sha = result["checkpoint"], result["checkpoint_sha256"]
+            return run_mlp_dynamics(
+                operation.settings,
+                *_model(operation.model, receipts),
+                segment_steps=operation.steps,
+                checkpoint=previous,
+                checkpoint_sha256=previous_sha,
+            )
+        case PlanOperation():
+            manifest = plan_relabel_candidates(
+                [_result_envelope(receipts[ref], "dynamics") for ref in operation.segments],
+                operation.budget,
+            )
+            return {"status": manifest["status"], "manifest": manifest}
+    raise MlpError("unsupported_mlp_operation")
+
+
+def _runtime(operation):
+    names = (
+        ("numpy", "ase", "chgnet", "torch")
+        if operation in {"fit", "score", "validate", "dynamics"}
+        else ("numpy", "ase")
+    )
+    return {name: importlib.metadata.version(name) for name in names}
+
+
+def _summary(result):
+    hidden = {
+        "artifact",
+        "checkpoint",
+        "frames",
+        "records",
+        "relabel_candidates",
+        "last_good",
+        "manifest",
+    }
+    summary = {name: value for name, value in result.items() if name not in hidden}
+    for name in ("frames", "records", "relabel_candidates"):
+        if name in result:
+            summary[f"{name}_count"] = len(result[name])
+    if "manifest" in result:
+        manifest = result["manifest"]
+        summary["manifest"] = {key: value for key, value in manifest.items() if key != "frames"}
+        summary["manifest"]["frames_count"] = len(manifest["frames"])
+    if "validation" in summary:
+        summary["validation"] = {
+            key: value for key, value in result["validation"].items() if key != "records"
+        }
+    return summary
+
+
+def _lock_output(directory):
+    import fcntl
+
+    deadline = perf_counter() + 4
+    while True:
+        try:
+            fcntl.flock(directory.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError as exc:
+            if perf_counter() >= deadline:
+                raise MlpError("mlp_output_busy") from exc
+            sleep(0.025)
+
+
+def _read_sources(project, scope, operation):
+    sources = {}
+    remaining_bytes = MAX_ARTIFACT_BYTES
+    for ref in dict.fromkeys(_source_refs(operation)):
+        source, size = _read_ref(project, scope, ref, max_bytes=remaining_bytes)
+        remaining_bytes -= size
+        sources[ref] = source
+    return sources
+
+
+def run_mlp_workflow(arguments, *, project: Path):
+    """Run and publish a complete receipt. Readers replay by its independently held hash."""
+    try:
+        spec = MlpWorkflowRequest.model_validate(arguments)
+        output = worker_artifact_read_root(Path(spec.output_dir))
+        scope = (
+            worker_artifact_read_root(Path(spec.artifact_read_root))
+            if spec.artifact_read_root
+            else output
+        )
+        operation = spec.request
+        name = operation.operation
+        sources = _read_sources(project, scope, operation)
+        runtime = _runtime(name)
+        request_sha = digest([VERSION, MODEL_VERSION, runtime, operation.model_dump(mode="json")])
+        filename = f"mlp-{name}-{request_sha}.json"
+        with PinnedOutputDirectory(output) as directory:
+            _lock_output(directory)
+            try:
+                raw, _ = directory.read_bytes(filename, max_bytes=MAX_ARTIFACT_BYTES)
+            except FileNotFoundError:
+                raw = None
+            if raw is None:
+                reused = False
+                result = _perform(operation, sources)
+                if result["status"] in {"blocked", "failed"} and "artifact" not in result:
+                    return result
+                envelope = {
+                    "version": VERSION,
+                    "operation": name,
+                    "request_sha256": request_sha,
+                    "runtime_versions": runtime,
+                    "result_sha256": digest(result),
+                    "result": result,
+                }
+                raw = json_bytes(envelope)
+                if len(raw) > MAX_ARTIFACT_BYTES:
+                    raise MlpError("mlp_result_byte_budget_exceeded")
+                directory.verify()
+                publish_new_bytes(Path(filename), raw, parent_fd=directory.fd)
+                directory.verify()
+            else:
+                reused = True
+                result = _result_envelope(_decode(raw), name, request_sha)
+        performed = not reused and name in {"fit", "score", "validate", "dynamics"}
+        return {
+            **(_summary(result) if spec.compact else result),
+            "operation": name,
+            "request_sha256": request_sha,
+            "receipt": {"path": str(output / filename), "sha256": _file_sha(raw)},
+            "files_written": not reused,
+            "reused": reused,
+            "source_mode": "real.local" if performed else "mcp.handler",
+            "backend": "ml" if performed else "local.file",
+            "execution_requested": name in {"fit", "score", "validate", "dynamics"},
+            "execution_performed": performed,
+            "execution_completed": performed
+            and (result["status"] == "ok" or result.get("training_completed", False)),
+            "output_collected": True,
+            "output_parsed": True,
+            "integrity_passed": True,
+            "output_hash": _file_sha(raw),
+            "input_hash": request_sha,
+            "publication_ready": False,
+        }
+    except (
+        ValueError,
+        RuntimeError,
+        OSError,
+        OverflowError,
+        ImportError,
+        KeyError,
+        TypeError,
+        IndexError,
+    ) as exc:
+        return _failure(exc, "mlp_workflow")
+
+
+def inspect_mlp_workflow(arguments, *, project: Path):
+    try:
+        spec = MlpReadRequest.model_validate(arguments)
+        scope = (
+            worker_artifact_read_root(Path(spec.artifact_read_root))
+            if spec.artifact_read_root
+            else None
+        )
+        request = spec.request
+        envelope, _ = _read_ref(project, scope, request.receipt)
+        result = _result_envelope(envelope)
+        section = request.section
+        if section == "summary":
+            value = _summary(result)
+        elif section in {"trajectory_extxyz", "candidates_extxyz"}:
+            if envelope["operation"] != "dynamics":
+                raise MlpError("mlp_detail_unavailable", section)
+            field = "relabel_candidates" if section == "candidates_extxyz" else "frames"
+            rows = result[field]
+            page = rows[request.offset : request.offset + request.limit]
+            value = {
+                "total": len(rows),
+                "offset": request.offset,
+                "extxyz": trajectory_segment_extxyz(
+                    {**result, field: page, f"{field}_sha256": digest(page)},
+                    candidates_only=section == "candidates_extxyz",
+                ),
+            }
+        elif section == "relabel_extxyz":
+            if envelope["operation"] != "plan_relabel":
+                raise MlpError("mlp_detail_unavailable", section)
+            rows = result["manifest"]["frames"]
+            value = {
+                "total": len(rows),
+                "offset": request.offset,
+                "extxyz": relabel_extxyz(rows[request.offset : request.offset + request.limit]),
+            }
+        else:
+            value = result.get(section)
+            if section == "validation_records":
+                value = result.get("validation", {}).get("records")
+            if value is None:
+                raise MlpError("mlp_detail_unavailable", section)
+            if isinstance(value, list):
+                value = {
+                    "total": len(value),
+                    "offset": request.offset,
+                    "items": value[request.offset : request.offset + request.limit],
+                }
+        return {
+            "status": "ok",
+            "section": section,
+            "value": value,
+            "receipt": request.receipt.model_dump(mode="json"),
+            "operation": envelope["operation"],
+            "request_sha256": envelope["request_sha256"],
+        }
+    except (
+        ValueError,
+        RuntimeError,
+        OSError,
+        OverflowError,
+        ImportError,
+        KeyError,
+        TypeError,
+        IndexError,
+    ) as exc:
+        return _failure(exc, "mlp_inspection")

@@ -783,6 +783,41 @@ def test_prepared_tpr_uses_existing_gromacs_route_and_bound_resources(applicatio
     assert submitted["scheduler_identity"]["owner"] == "fixture"
 
 
+def collect_fixture_outputs(app, runtime, outputs, task_id):
+    from chem_compute_ops.project_task_store import save_task_event
+    args, _ = app.hydrate({"task_id": task_id})
+    workdir = args["remote_workdir"]
+    save_task_event(args, action="submit", result={"status": "submitted", "job_id": "123",
+        "scheduler_identity": {"owner": "fixture", "workdir": workdir, "target": "fixture",
+                               "submit_time": "2026-11-27T12:00:00"}})
+
+    def executor(**values):
+        tool = values["tool_id"]
+        if tool.startswith("slurm-scontrol:"):
+            stdout = f"JobId=123 JobState=COMPLETED UserId=fixture(1000) WorkDir={workdir} SubmitTime=2026-11-27T12:00:00 ExitCode=0:0"
+        elif tool.startswith("slurm-sacct:"):
+            stdout = f"JobID|State|WorkDir|User|Submit|\n123|COMPLETED|{workdir}|fixture|2026-11-27T12:00:00|\n"
+        elif tool == "project-artifact-list":
+            stdout = "\n".join(outputs)
+        elif tool == "project-artifact-manifest":
+            stdout = json.dumps({"schema_version": "chem.compute.remote-artifact-manifest.v1",
+                "artifacts": [{"filename": name, "sha256": hashlib.sha256(content).hexdigest(),
+                               "byte_size": len(content)} for name, content in outputs.items()]})
+        else:
+            raise AssertionError(tool)
+        return {"status": "completed", "exit_code": 0, "stdout": stdout, "stderr": ""}
+
+    def transfer(*, expected_outputs, **values):
+        assert len(expected_outputs) == len(values["command"][2:-1])
+        for path in expected_outputs:
+            Path(path).write_bytes(outputs[Path(path).name])
+        return {"status": "completed", "exit_code": 0}
+
+    runtime.executor, runtime.transfer = executor, transfer
+    collected = app.call("collect", {"task_id": task_id, "execute": True})
+    return collected
+
+
 @pytest.mark.parametrize("engine", ["gaussian", "vasp"])
 @pytest.mark.parametrize("recovery_mode", ["original", "final_geometry"])
 def test_native_collect_parse_and_new_run_preserve_parent(application, engine, recovery_mode):
@@ -812,37 +847,7 @@ def test_native_collect_parse_and_new_run_preserve_parent(application, engine, r
             outputs = {"water.log": (repo / "packages/chem_compute_core/tests/fixtures/reference_state_calibration/h2_thermo_41472.log").read_bytes()}
         prepared = prepare_gaussian(app, task_id="native")
     assert prepared["status"] == "prepared", prepared
-    from chem_compute_ops.project_task_store import save_task_event
-    args, _ = app.hydrate({"task_id": "native"})
-    workdir = args["remote_workdir"]
-    save_task_event(args, action="submit", result={"status": "submitted", "job_id": "123",
-        "scheduler_identity": {"owner": "fixture", "workdir": workdir, "target": "fixture",
-                               "submit_time": "2026-11-27T12:00:00"}})
-
-    def executor(**values):
-        tool = values["tool_id"]
-        if tool.startswith("slurm-scontrol:"):
-            stdout = f"JobId=123 JobState=COMPLETED UserId=fixture(1000) WorkDir={workdir} SubmitTime=2026-11-27T12:00:00 ExitCode=0:0"
-        elif tool.startswith("slurm-sacct:"):
-            stdout = f"JobID|State|WorkDir|User|Submit|\n123|COMPLETED|{workdir}|fixture|2026-11-27T12:00:00|\n"
-        elif tool == "project-artifact-list":
-            stdout = "\n".join(outputs)
-        elif tool == "project-artifact-manifest":
-            stdout = json.dumps({"schema_version": "chem.compute.remote-artifact-manifest.v1",
-                "artifacts": [{"filename": name, "sha256": hashlib.sha256(content).hexdigest(),
-                               "byte_size": len(content)} for name, content in outputs.items()]})
-        else:
-            raise AssertionError(tool)
-        return {"status": "completed", "exit_code": 0, "stdout": stdout, "stderr": ""}
-
-    def transfer(*, expected_outputs, **values):
-        assert len(expected_outputs) == len(values["command"][2:-1])
-        for path in expected_outputs:
-            Path(path).write_bytes(outputs[Path(path).name])
-        return {"status": "completed", "exit_code": 0}
-
-    runtime.executor, runtime.transfer = executor, transfer
-    collected = app.call("collect", {"task_id": "native", "execute": True})
+    collected = collect_fixture_outputs(app, runtime, outputs, "native")
     assert collected["status"] == "collected", collected
     stage = stage_response_from_payload(collected)
     assert stage["source_mode"] == "real.remote"

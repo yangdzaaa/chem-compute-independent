@@ -100,6 +100,7 @@ class Result(Input):
     shell: dict | None = None
     equilibration: dict | None = None
     duplicates_removed: int = Field(default=0, ge=0)
+    joint_blocks: dict | None = None
 
 
 class Analysis(Input):
@@ -163,6 +164,8 @@ class Analysis(Input):
                     raise ValueError("inconsistent_atomic_density_or_sem")
         if r.snapshots:
             self._verify_frames(edges)
+        elif r.joint_blocks is not None:
+            self._verify_joint()
         return self
 
     def _verify_metadata(self, f, i, cell, normal):
@@ -267,13 +270,85 @@ class Analysis(Input):
             densities.append(
                 [np.histogram(z[idx], edges)[0] / bins[i] for idx in (self.carbon, self.nitrogen)]
             )
-        blocks = np.array(densities).reshape(r.blocks, -1, 2, len(edges) - 1).mean(1) / 0.602214076
+        paired = np.array(densities).reshape(r.blocks, -1, 2, len(edges) - 1) / 0.602214076
+        blocks = paired.mean(1)
         for i, p in enumerate((r.C, r.N)):
             self._correlation[("C", "N")[i]] = [
                 _correlation(x) for x in np.asarray(densities)[:, i, :].T
             ]
             if not np.allclose(blocks[:, i], p.block_means_mol_L, rtol=1e-8, atol=1e-12):
                 raise ValueError("snapshot_density_mismatch")
+        if r.joint_blocks is not None:
+            self._verify_joint(paired)
+
+    def _verify_joint(self, paired=None):
+        r = self.result
+        joint = r.joint_blocks
+        width = r.frames // r.blocks
+        if (
+            joint["schema_version"] != "chem.compute.md.joint-blocks.v1"
+            or joint["edges_nm"] != r.edges_nm
+            or joint["seed"] != r.seed
+            or joint["weighting"]
+            != "equal sampled frames; one record per contiguous per-replica block"
+            or len(joint["blocks"]) != r.blocks
+        ):
+            raise ValueError("joint_block_context_mismatch")
+        previous_step = None
+        for i, row in enumerate(joint["blocks"]):
+            first, last = i * width, (i + 1) * width - 1
+            if (
+                [row["first_frame"], row["last_frame"], row["frames"]] != [first, last, width]
+                or [row["first_time_ps"], row["last_time_ps"]]
+                != [r.time_ps[first], r.time_ps[last]]
+                or any(type(row[key]) is not int for key in ("first_step", "last_step"))
+                or row["last_step"] < row["first_step"] + width - 1
+                or (previous_step is not None and row["first_step"] <= previous_step)
+            ):
+                raise ValueError("joint_block_window_not_contiguous")
+            previous_step = row["last_step"]
+            for label in ("C", "N"):
+                actual = row[f"{label}_mean_mol_L"]
+                expected = getattr(r, label).block_means_mol_L[i]
+                if np.shape(actual) != np.shape(expected) or not np.allclose(
+                    actual, expected, atol=1e-12, rtol=1e-8
+                ):
+                    raise ValueError("joint_block_marginal_mismatch")
+            counts = row["joint_occupied_frames"]
+            products = np.asarray(row["CN_mean_product_mol_L2"])
+            if (
+                len(counts) != len(r.edges_nm) - 1
+                or np.shape(products) != (len(counts),)
+                or any(type(n) is not int or not 0 <= n <= width for n in counts)
+                or not np.isfinite(products).all()
+                or np.any(products < 0)
+                or not np.array_equal(np.asarray(counts) > 0, products > 0)
+            ):
+                raise ValueError("invalid_joint_block_moments")
+            if paired is not None:
+                carbon, nitrogen = paired[i].transpose(1, 0, 2)
+                if (
+                    not np.allclose(products, (carbon * nitrogen).mean(0), atol=1e-12, rtol=1e-8)
+                    or not np.array_equal(counts, ((carbon > 0) & (nitrogen > 0)).sum(0))
+                    or not isinstance(r.snapshots[first], SegmentSnapshot)
+                    or row["first_step"] != r.snapshots[first].step
+                    or row["last_step"] != r.snapshots[last].step
+                ):
+                    raise ValueError("joint_block_snapshot_mismatch")
+
+    def joint_sources(self):
+        joint = self.result.joint_blocks
+        records = [joint["topology"], *joint["segments"]]
+        names = [self.topology, *self.paths]
+        if len(records) != len(names):
+            raise ValueError("joint_block_sources_incomplete")
+        hashes = {}
+        for name, record in zip(names, records, strict=True):
+            path = Path(name)
+            if str(path.resolve()) != record["path"] or path.stat().st_size != record["bytes"]:
+                raise ValueError("joint_block_source_identity_mismatch")
+            hashes[name] = record["sha256"]
+        return hashes
 
     def provenance(self):
         r = self.result
@@ -296,6 +371,26 @@ def checked_runs(data):
     request = dict(data)
     expected = request.pop("input_sha256", None)
     runs, source = _checked_runs(request)
+    joint_runs = [run for run in runs if run.result.joint_blocks is not None]
+    if joint_runs:
+        if len(joint_runs) != len(runs):
+            raise ValueError("joint_blocks_required_for_all_replicas")
+        combined = {}
+        for run in joint_runs:
+            for name, digest in run.joint_sources().items():
+                if combined.setdefault(name, digest) != digest:
+                    raise ValueError("conflicting_joint_source_hash")
+        if expected is not None and expected != combined:
+            raise ValueError("joint_block_input_hash_mismatch")
+        expected = combined
+        source["joint_blocks"] = [
+            dict(
+                seed=run.result.seed,
+                coordinates_verified=bool(run.result.snapshots),
+                moments=run.result.joint_blocks["blocks"],
+            )
+            for run in joint_runs
+        ]
     source["input_identity_checked"] = False
     if expected is not None:
         paths = [runs[0].topology, *(p for run in runs for p in run.paths)]

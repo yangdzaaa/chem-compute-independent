@@ -84,7 +84,7 @@ def call(tmp_path, monkeypatch):
                 execution_mode="assist",
             )
         )
-        assert response.get("result"), response
+        assert response.get("result"), response.get("error")
         return response["result"]
 
     return invoke
@@ -176,6 +176,199 @@ def test_calibrated_artifact(call):
     assert replay["predictions"][0]["upper"] == pytest.approx(
         replay["predictions"][0]["prediction"] + receipt["calibration"]["radius"]
     )
+    assert receipt["calibration"]["test_groups"] == 2
+    assert "group_coverage" in receipt["calibration"]
+
+
+def test_acquisition_feedback(call):
+    req = training()
+    original = call(req)["receipt"]
+    pool = matrix(10, 5, offset=10)
+    rows = [
+        dict(
+            sample_id=key,
+            parent_id=key,
+            rotation_group=key,
+            material_id=key,
+            cost=1,
+            element="Fe",
+            species="O",
+        )
+        for key in pool["samples"]
+    ]
+    rows[1]["parent_id"] = rows[0]["parent_id"]
+    rows[2]["element"] = "Ag"
+    rows[-1]["cost"] = 3
+    query = dict(
+        operation="predict_grouped_v1",
+        artifact=original["artifact"],
+        expected_sha256=original["artifact_sha256"],
+        feature_matrix=pool,
+        acquisition=dict(
+            rows=rows, count=4, budget=2, cost_unit="job", diversity_weight=0.5, outside="explore"
+        ),
+    )
+    plan = call(query)["receipt"]["acquisition"]
+    assert len(plan["selected"]) == plan["cost"] == 2
+    assert len({row["parent_id"] for row in plan["selected"]}) == 2
+    assert plan["excluded"] == {"holdout_category_or_missing": 1}
+    assert call(dict(query, compact=True))["receipt"]["acquisition"] == plan
+    selected = plan["selected"][0]
+    label = {
+        k: selected[k]
+        for k in (
+            "sample_id",
+            "source_sha256",
+            "task_id",
+            "material_id",
+            "parent_id",
+            "rotation_group",
+            "element",
+            "species",
+        )
+    }
+    label.update(label=-1.5, split="train", reference="clean+O", settings_hash="pbe-450")
+    req["additional_batches"] = [dict(feature_matrix=pool, labels=[label])]
+    req["feedback"] = dict(plan=plan, expected_plan_sha256=plan["plan_sha256"])
+    response = call(req)
+    assert response.get("receipt"), response.get("message")
+    updated = response["receipt"]
+    assert updated["artifact_sha256"] != original["artifact_sha256"]
+    assert updated["matrix"]["feedback"]["appended"] == [selected["sample_id"]]
+    assert len(updated["matrix"]["feedback"]["pending"]) == 1
+    assert call(req)["receipt"]["artifact_sha256"] == updated["artifact_sha256"]
+    next_pool = matrix(20, 2, offset=20)
+    next_rows = [
+        dict(rows[0], sample_id=k, material_id=k, parent_id=k, rotation_group=k)
+        for k in next_pool["samples"]
+    ]
+    next_query = dict(
+        query,
+        artifact=updated["artifact"],
+        expected_sha256=updated["artifact_sha256"],
+        feature_matrix=next_pool,
+        acquisition=dict(query["acquisition"], rows=next_rows),
+    )
+    next_plan = call(next_query)["receipt"]["acquisition"]
+    chosen = next_plan["selected"][0]
+    incoming = dict(label, **{k: chosen[k] for k in label if k in chosen})
+    second = dict(
+        req,
+        additional_batches=req["additional_batches"]
+        + [dict(feature_matrix=next_pool, labels=[incoming])],
+        feedback=dict(
+            plan=next_plan, expected_plan_sha256=next_plan["plan_sha256"], previous=req["feedback"]
+        ),
+    )
+    assert call(second)["receipt"]["matrix"]["feedback"]["appended"] == [chosen["sample_id"]]
+    label["split"] = "test"
+    assert "acquisition_feedback_source_or_split_mismatch" in call(req)["message"]
+    label["split"] = "train"
+    req["labels"][-1]["label"] += 1
+    assert "acquisition_parent_request_mismatch" in call(req)["message"]
+
+
+def test_temporal_feedback_and_dataset_version(call):
+    request = training()
+    request["prospective_holdout"] = True
+    for row in request["labels"]:
+        row["reference_available_at"] = {
+            "train": "2026-01-01T10:00:00Z",
+            "calibration": "2026-01-02T10:00:00Z",
+            "test": "2026-01-05T10:00:00Z",
+        }[row["split"]]
+    fit = call(request)["receipt"]
+    dataset = fit["dataset_version"]
+    assert dataset["timing"] == "prospective_timing_declared"
+    candidates = matrix(10, 4, offset=10)
+    rows = [
+        dict(
+            sample_id=key,
+            parent_id=key,
+            rotation_group=key,
+            material_id=key,
+            element="Fe",
+            species="O",
+            cost=1,
+        )
+        for key in candidates["samples"]
+    ]
+    rows[0]["parent_id"] = "s8"
+    rows[1]["rotation_group"] = rows[0]["rotation_group"]
+    query = dict(
+        operation="predict_grouped_v1",
+        artifact=fit["artifact"],
+        expected_sha256=fit["artifact_sha256"],
+        expected_dataset_sha256=dataset["sha256"],
+        feature_matrix=candidates,
+        acquisition=dict(
+            rows=rows,
+            count=2,
+            budget=2,
+            cost_unit="job",
+            diversity_weight=0.4,
+            outside="explore",
+            predicted_at="2026-01-03T00:00:00Z",
+        ),
+    )
+    plan = call(query)["receipt"]["acquisition"]
+    assert plan["excluded"]["linked_to_seen_or_holdout_family"] == 1
+    assert {row["sample_id"] for row in plan["selected"]} == {"s12", "s13"}
+    assert (
+        "prediction_dataset_version_mismatch"
+        in call(dict(query, expected_dataset_sha256="0" * 64))["message"]
+    )
+    choice, failed = plan["selected"]
+    label = {
+        k: choice[k]
+        for k in (
+            "sample_id",
+            "source_sha256",
+            "task_id",
+            "material_id",
+            "parent_id",
+            "rotation_group",
+            "element",
+            "species",
+        )
+    }
+    label.update(
+        label=1.1,
+        split="train",
+        reference="clean+O",
+        settings_hash="pbe-450",
+        reference_available_at="2026-01-04T00:00:00Z",
+    )
+    request["additional_batches"] = [dict(feature_matrix=candidates, labels=[label])]
+    request["feedback"] = dict(
+        plan=plan,
+        expected_plan_sha256=plan["plan_sha256"],
+        expected_artifact_sha256=fit["artifact_sha256"],
+        outcomes=[dict(sample_id=failed["sample_id"], status="failed", reason="scf")],
+    )
+    updated = call(request)["receipt"]
+    assert updated["dataset_version"]["sha256"] != dataset["sha256"]
+    assert updated["dataset_version"]["partitions"]["test"] == dataset["partitions"]["test"]
+    assert updated["matrix"]["feedback"]["failed"] == {failed["sample_id"]: "scf"}
+    request["feedback"]["expected_artifact_sha256"] = "0" * 64
+    assert "acquisition_artifact_version_mismatch" in call(request)["message"]
+    request["feedback"]["expected_artifact_sha256"] = fit["artifact_sha256"]
+    label["reference_available_at"] = "2026-01-02T10:00:00Z"
+    assert "acquisition_feedback_reference_predates_prediction" in call(request)["message"]
+    label["reference_available_at"] = "2026-01-06T10:00:00Z"
+    assert "prospective_holdout_requires_nonoverlapping_label_times" in call(request)["message"]
+
+
+def test_joint_support_within_marginal_ranges():
+    from types import SimpleNamespace
+
+    from chem_compute_ml.feature_domain import feature_support, fit_feature_domain
+
+    rows = [SimpleNamespace(values=[i, i], parent_id=str(i), split="train") for i in range(6)]
+    model = fit_feature_domain(rows)
+    report = [{"outside_features": []}, {"outside_features": []}]
+    feature_support(model, [[2.5, 2.5], [0, 5]], report)
+    assert [r["status"] for r in report] == ["inside", "outside"]
 
 
 @pytest.mark.parametrize("field", ["reference", "settings_hash", "task_id"])

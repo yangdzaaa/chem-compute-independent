@@ -264,6 +264,85 @@ def select_sample(text, segment, s, kind):
     )
 
 
+def compare_sticks(request, rows):
+    """Compare explicitly assigned lines in the physical axis reported by both spectra."""
+    result = {"request": request, "status": "blocked"}
+    try:
+        left, right = request["left"], request["right"]
+        if (
+            type(left) is not int
+            or type(right) is not int
+            or left == right
+            or not 0 <= left < len(rows)
+            or not 0 <= right < len(rows)
+        ):
+            raise ValueError("two_distinct_spectra_required")
+        a, b = rows[left], rows[right]
+        if any(row["status"] != "available" for row in (a, b)):
+            raise ValueError("both_spectra_must_be_available")
+        if any(a[field] != b[field] for field in ("kind", "x_unit")):
+            raise ValueError("spectral_kind_or_axis_mismatch")
+        evidence = request["assignment_evidence"]
+        if not isinstance(evidence, str) or not evidence.strip():
+            raise ValueError("spectral_assignment_evidence_required")
+        pairs = request["pairs"]
+        if not pairs:
+            raise ValueError("spectral_line_pairs_required")
+        limit = request.get("max_abs_delta")
+        if limit is not None and (not finite(limit) or limit < 0):
+            raise ValueError("spectral_shift_limit_invalid")
+        references = [{s["index"]: s for s in row["sticks"]} for row in (a, b)]
+        seen = (set(), set())
+        lines = []
+        for pair in pairs:
+            if len(pair) != 2 or any(type(index) is not int for index in pair):
+                raise ValueError("two_integer_stick_indices_required")
+            i, j = pair
+            if i in seen[0] or j in seen[1]:
+                raise ValueError("spectral_line_pairs_must_be_one_to_one")
+            if i not in references[0] or j not in references[1]:
+                raise ValueError("spectral_stick_unavailable")
+            seen[0].add(i)
+            seen[1].add(j)
+            source, target = references[0][i], references[1][j]
+            if a["kind"] == "nmr" and (
+                source["element"] != target["element"]
+                or a["request"]["reference_name"] != b["request"]["reference_name"]
+            ):
+                raise ValueError("nmr_element_or_reference_mismatch")
+            if a["kind"] == "epr" and any(
+                source.get(field) != target.get(field) for field in ("microwave_ghz", "direction")
+            ):
+                raise ValueError("epr_frequency_or_direction_mismatch")
+            delta = target["x"] - source["x"]
+            lines.append(
+                dict(
+                    left_index=i,
+                    right_index=j,
+                    left_x=source["x"],
+                    right_x=target["x"],
+                    delta_x=delta,
+                    within_limit=limit is None or abs(delta) <= limit,
+                )
+            )
+        result.update(
+            status="compared",
+            left=left,
+            right=right,
+            kind=a["kind"],
+            x_unit=a["x_unit"],
+            source_hashes=[a["sha256"], b["sha256"]],
+            processing_ids=[a["processing_id"], b["processing_id"]],
+            assignment_evidence=evidence,
+            lines=lines,
+            unpaired_left=sorted(references[0].keys() - seen[0]),
+            unpaired_right=sorted(references[1].keys() - seen[1]),
+        )
+    except (ValueError, TypeError, KeyError) as exc:
+        result["reason"] = str(exc)
+    return result
+
+
 def batch(p, source, readers):
     cache = {}
     snapshots = {}
@@ -445,11 +524,13 @@ def batch(p, source, readers):
             AttributeError,
         ) as exc:
             row["reason"] = str(exc)
+    compared = [compare_sticks(spec, rows) for spec in p.get("comparisons", [])]
     return dict(
         schema_version="molecular.spectra.v1",
         parsed_segments=len(cache),
         processed_spectra=len(projections),
         rows=rows,
+        comparisons=compared,
         scientifically_qualified=False,
-        analysis_id=identity(rows),
+        analysis_id=identity([rows, compared]) if compared else identity(rows),
     )

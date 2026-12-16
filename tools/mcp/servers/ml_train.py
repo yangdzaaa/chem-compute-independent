@@ -19,12 +19,19 @@ from chem_compute_ml.candidate_predictions import (
     MlCandidatePredictionRequest,
     import_ml_candidate_predictions,
 )
+from chem_compute_ml.feature_explanation import FeatureExplanation, explain_grouped_regression
 from chem_compute_ml.grouped_regression import GroupedRegression, grouped_regression
 from chem_compute_ml.input_objects import (
     MlInputObjectPreviewRequest,
     prepare_ml_input_object_preview,
 )
 from chem_compute_ml.matrix_regression import MatrixRegression, StudyRegression, convert
+from chem_compute_ml.mlp_workflow import (
+    MlpReadRequest,
+    MlpWorkflowRequest,
+    inspect_mlp_workflow,
+    run_mlp_workflow,
+)
 from chem_compute_ml.portable_forest import PredictGrouped, predict
 from chem_compute_ml.prediction_evaluation import (
     MlPredictionEvaluationRequest,
@@ -99,6 +106,36 @@ def tools() -> list[ToolSpec]:
         *state_recovery_tools(),
         *state_submission_tools(),
         ToolSpec(
+            name="ml_train_mlp",
+            description=(
+                "Execute a bounded local CHGNet workflow and publish one complete JSON receipt "
+                "in an existing output_dir inside CHEM_COMPUTE_EVIDENCE_ROOT. Operations: "
+                "import_aimd, fit (optional same-architecture initial model), validate, score, "
+                "dynamics (optional previous segment), and plan_relabel using a label budget. "
+                "Use file and model SHA-256 values returned by prior calls. Exact repeat calls "
+                "reuse the verified receipt. Compact replies omit arrays and weights. "
+                "Inputs stay in project_root or the explicit evidence artifact read scope. "
+                "Use mlp_read_receipt for details and trajectory extxyz."
+            ),
+            input_schema=MlpWorkflowRequest.model_json_schema(),
+            handler=ml_train_mlp,
+            annotations={
+                "readOnlyHint": False, "destructiveHint": False,
+                "idempotentHint": True, "openWorldHint": False,
+            },
+        ),
+        ToolSpec(
+            name="mlp_read_receipt",
+            description=(
+                "Read a SHA-256-bound MLP workflow receipt. Inspect the summary, model, checkpoint, "
+                "relabel manifest, paged frames or records, or a paged extxyz trajectory. "
+                "Set artifact_read_root explicitly for an evidence directory outside the project."
+            ),
+            input_schema=MlpReadRequest.model_json_schema(),
+            handler=mlp_read_receipt,
+            annotations=_preview_annotations(),
+        ),
+        ToolSpec(
             name="ml_train_import_candidate_predictions",
             description=(
                 "Import transferred prediction/score/standard-deviation rows for an entire "
@@ -140,9 +177,11 @@ def tools() -> list[ToolSpec]:
                 " For independent intervals set coverage and specify split=train/calibration/test,"
                 " rotation_group, element and species per row. verify_reload checks local skops roundtrip."
                 " matrix_regression_v1 accepts DOS feature_matrix and labels joined by sample_id and source_sha256."
+                " Local batch accepts only feature_explanation_v1, which explains an inline regression with an optional regression_receipt"
+                " and explicit scope (training, out_of_fold or independent_test)."
                 " Supply adsorption_study alongside the electronic dataset to verify energy differences and infer target and labels from ml_handoff."
                 " Element handoff defaults to element holdout. predict_grouped_v1 accepts optional grid_rows from electronic grid_check to replay coarser DOS moments."
-                " Both regressions support leave_out_by=parent_id, material_id, element or material_class, optional select_k by training-fold absolute Pearson correlation and permutation_repeats (0-100) on equal-size held-out groups. Reload domain reports marginal training ranges only."
+                " Both regressions support leave_out_by=parent_id, material_id, element or material_class, optional select_k by training-fold absolute Pearson correlation and permutation_repeats (0-100) on equal-size held-out groups. Reload reports feature-range and nearest-neighbor support."
                 " Optional dataset accepts vasp.electronic.dataset.v1 alongside its feature_matrix and task-bound labels."
                 " Supply additional_batches of the same columns before splitting. For replay use matching datasets and feature_matrices."
                 " export_model returns a data-only JSON artifact. Use predict_grouped_v1 with artifact,"
@@ -150,7 +189,10 @@ def tools() -> list[ToolSpec]:
                 " For energy screening supply task_id, settings_hash and reference per training label."
                 " Reuse the artifact with feature_matrices and screen.rows matching each new candidate."
                 " Lower eV is better within each comparison_group. Optional screen.draw samples rejects."
-                " compact=true omits individual predictions in screening summaries."
+                " Optional acquisition selects a diverse subset under an explicit budget using tree spread."
+                " For a subsequent fit supply feedback with the selected plan, its trusted digest,"
+                " and new labelled additional_batches. Preserve the original split and request."
+                " compact=true omits individual predictions in screening and acquisition summaries."
             ),
             input_schema=_evaluation_schema(),
             handler=ml_train_evaluate_predictions,
@@ -288,7 +330,7 @@ def _evaluation_schema() -> JsonDict:
     schema = _artifact_scope_schema(_dataset_schema("request", MlPredictionEvaluationRequest))
     props = schema["properties"]
     variants = [props["request"]]
-    for model in (GroupedRegression, MatrixRegression, StudyRegression, PredictGrouped):
+    for model in (GroupedRegression, MatrixRegression, StudyRegression, PredictGrouped, FeatureExplanation):
         regression = _dataset_schema("request", model)
         schema["$defs"].update(regression["$defs"])
         variants.append(regression["properties"]["request"])
@@ -479,11 +521,18 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
             "grouped_regression_v1",
             "matrix_regression_v1",
             "predict_grouped_v1",
+            "feature_explanation_v1",
         ):
             if scope is not None:
                 raise ValueError("inline_regression_does_not_read_artifacts")
             try:
                 operation = raw["operation"]
+                if operation == "feature_explanation_v1":
+                    return _preview_result(
+                        operation, mode, receipt=explain_grouped_regression(raw),
+                        evaluation_executed=True, independent_validation=False,
+                        metric_origin=raw["scope"],
+                    )
                 if operation == "predict_grouped_v1":
                     return _preview_result(
                         operation,
@@ -859,6 +908,22 @@ def ml_train_profile(_arguments: JsonDict) -> JsonDict:
         "python": MAIN_PYTHON,
         "libraries": {"mlflow": "main-python", "dvc": "main-python", "torch": "main-python"},
     }
+
+
+def ml_train_mlp(arguments: JsonDict) -> JsonDict:
+    try:
+        project = resolve_project_root(arguments["project_root"])
+    except (KeyError, ValueError, OSError, AuthorizationTicketRootPolicyError):
+        return {"status": "blocked", "code": "mlp_project_scope_invalid"}
+    return run_mlp_workflow(arguments, project=project)
+
+
+def mlp_read_receipt(arguments: JsonDict) -> JsonDict:
+    try:
+        project = resolve_project_root(arguments["project_root"])
+    except (KeyError, ValueError, OSError, AuthorizationTicketRootPolicyError):
+        return {"status": "blocked", "code": "mlp_project_scope_invalid"}
+    return inspect_mlp_workflow(arguments, project=project)
 
 
 def ml_train_mlflow_version(arguments: JsonDict) -> JsonDict:

@@ -43,4 +43,14 @@ Multiwfn 先用 `operation="capabilities"` 核对后端。小样例使用 `opera
 
 在 `spectra_batch` 按 `sample_index` 选步，检查起止行。LEAN-SCF 遇 cclib 异常时对照兼容读取结果和原始 FINAL 能量。EPR 的 experimental 数组每项给 source、value、unit=mT、microwave_ghz 和与模拟一致的主轴方向 direction。各向同性时省略方向。 residual 为计算值减参照值。
 
-在 `reaction_free_energies` 使用外部受阻转子修正需确认 `rrho_confirmed=true`，禁与准谐叠加。构象 rotor 给 stationary_sha256、segment_index、temperature_k、零基 mode_index、frequency_cm1、scan_path、scan_sha256、method、replacement_minus_rrho_kj_mol。扫描 CSV 表头为 `degree,kj_mol`，角度递增且含整圈两端。检查最大步长及闭合差，程序不代做积分。
+在 `reaction_free_energies` 确认 `rrho_confirmed=true` 后可替换一个正频率模式。构象的 `rotor` 指定 `stationary_sha256`、`segment_index`、`temperature_k`、零基 `mode_index`、`frequency_cm1`、`scan_path`、`scan_sha256` 和 `method`。CSV 表头为 `degree,kj_mol`，首点对应该驻点，角度递增并覆盖整圈。外部修正填 `replacement_minus_rrho_kj_mol`。从势能曲线积分则填 `model="classical_1d_v1"`、同级别的 `basis` 和 `environment`、`moment_amu_angstrom2`、`symmetry_number` 及 `separate_conformer_wells=false`。最大步长 30°，闭合偏差和首点相对最低点均须在 0.5 kJ/mol 内。核对转子模态和惯量来源，避免把同一势阱同时计入构象配分。模型采用经典一维转子，并替换含零点能的谐振子贡献。准谐修正与转子修正互斥。
+
+用 `chem_compute_project_prepare` 检查 `%moinp` 和 `InHessName` 引用，再核对 `orbital_source` 与 `hessian_sources`。继承轨道须显式给 `MOREAD`，读取 Hessian 须注明文件。`.gbw`、`.hess` 与 `.inp` 同目录，续算输入使用新主名。实际通过与否按计算日志和关联产物复核。
+
+用 `conformer_inputs` 传候选 XYZ 和已定立体构型的 SMILES。若要保留批次中正常构象，设 `parameters.skip_invalid_frames=true`，逐帧读 `reason`、`duplicate_of` 与输入文件摘要。UV-Vis 如需每纳米振子强度密度，设 `spectra_batch` 单项的 `options={"axis":"nm","wavelength_density":true}`。比较时核对 XLSX 的 `wavelength_view` 和 `y_unit`。展宽仍在 eV 域。
+
+Multiwfn ELF 可用 `family="grid"`、`native_operation="generate"` 和 `parameters={"function":{"route":"main5","function":9},"grid":{"mode":"dimensions","dimensions":[20,20,20]}}`。读取返回的 `ELF.cub` 并核对摘要。使用附件时给项目相对 `project_path`，可带 `sourceRevision` 核对期望摘要。
+
+构象精修后可用独立频率输出做热化学。`reaction_free_energies` 中构象的 `path` 和 `segment_index` 指向频率段，`optimization={"path":"opt.out","segment_index":0,"max_rmsd_angstrom":0.001}` 指向完成的优化段。同一文件可选不同计算段。必要时在 `optimization.atom_map` 按频率原子顺序列出零基优化源行。高精度 `single_point.atom_map` 同样按目标原子顺序列出零基单点源行。`candidate_id` 对照频率或合并日志输入回显的候选注释。`reference="1M"` 要求来源输出的压力与该温度下理想气体等效压力一致。若输出为 1 atm，设 `reference="1atm"` 并按目标标准态换算。
+
+在 `spectra_batch` 的 `parameters.comparisons` 提供 `left`、`right`（零基光谱位置）、`pairs`（XLSX Sticks 表的零基索引）和 `assignment_evidence`。仅计算同类、同轴已配对谱线的位移，可用 `max_abs_delta` 检查阈值。Multiwfn `family="crosscheck"` 用 `parameters.detail="compact"` 看电荷求和、轨道网格范数、RDG 映射和产物摘要，回查原子细项用 `full`。

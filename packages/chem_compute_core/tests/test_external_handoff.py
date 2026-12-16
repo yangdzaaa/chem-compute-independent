@@ -49,3 +49,10 @@ def test_local_output(interface, tmp_path, engine, text, energy):
     assert plan(data)["status"] == "BLOCK"
     data["output_files"][engine]["sha256"] = sha256(path.read_bytes()).hexdigest()
     assert plan(data)["status"] == "BLOCK"
+    if engine in {"cp2k", "qe"}:
+        energy_line, terminator = text.splitlines()
+        path.write_text(f"{terminator}\n{energy_line}\n")
+        data["output_files"][engine]["sha256"] = sha256(path.read_bytes()).hexdigest()
+        result = plan(data)
+        assert result["status"] == "BLOCK"
+        assert "energy_after_backend_termination" in result["caveats"]

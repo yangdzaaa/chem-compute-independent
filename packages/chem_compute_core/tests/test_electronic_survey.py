@@ -71,6 +71,292 @@ def test_periodic_fourier(tmp_path):
         s.subtract_fragments(combined, parts, tmp_path, "periodic_fourier")
 
 
+def test_streamed_voxels_cross_blocks_and_reject_truncation(tmp_path):
+    import numpy as np
+    from chem_compute_vasp.electronic_field import read_grid_header, reduce_grid
+    from pymatgen.core import Structure
+    from pymatgen.io.vasp.outputs import Chgcar
+    from scipy.ndimage import map_coordinates
+
+    shape = (43, 39, 45)
+    coords = [[0.99, -0.15, 0.21], [0.13, 0.28, 1.03]]
+    structure = Structure([[4, 0, 0], [0.5, 6, 0], [0.2, 0.3, 7]], ["Fe", "H"], coords)
+    reference = np.sin(np.arange(np.prod(shape)).reshape(shape) * 0.013)
+    fragment = np.full(shape, 2.0)
+    parent_path, part_path = tmp_path / "CHGCAR", tmp_path / "part"
+    for path, data in ((parent_path, reference + fragment), (part_path, fragment)):
+        Chgcar(structure, {"total": data}).write_file(path)
+    with parent_path.open("rb") as parent, part_path.open("rb") as part:
+        assert read_grid_header(parent)[1] == read_grid_header(part)[1] == shape
+        result = reduce_grid([parent, part], shape, coords, difference=True)
+    assert result["profile"] == pytest.approx(reference.mean(axis=(0, 1)), abs=1e-9)
+    assert result["sites"] == pytest.approx(
+        map_coordinates(reference, (np.array(coords) * shape).T, order=1, mode="grid-wrap"),
+        abs=1e-9,
+    )
+    assert result["accumulation"] == pytest.approx(np.maximum(reference, 0).mean())
+    assert result["depletion"] == pytest.approx(np.minimum(reference, 0).mean())
+    part_path.write_bytes(part_path.read_bytes()[:-140])
+    with part_path.open("rb") as part:
+        read_grid_header(part)
+        with pytest.raises(ValueError, match="truncated"):
+            reduce_grid([part], shape)
+
+
+def static_inputs(root):
+    import hashlib
+    import json
+
+    args = density_inputs(root)
+    args["dataset"].update(require_static_evidence=True, grid_policy="exact", grid_profiles=True)
+    args["dataset"]["components"].append("ddec")
+    for sample in args["dos_batch"]["samples"]:
+        key = sample["id"]
+        spec = args["dataset"]["files"][key]
+        metal = spec["energy"]["material_id"]
+        directory = root / key
+        source = root / sample["path"]
+        source.write_text(
+            source.read_text().replace(
+                "</parameters>",
+                '<i type="logical" name="LAECHG">T</i><i type="logical" name="LVHAR">T</i></parameters>',
+            )
+        )
+        parent_sha = hashlib.sha256(source.read_bytes()).hexdigest()
+        sample["source_sha256"] = parent_sha
+        slab = directory / "slab"
+        slab.write_text(slab.read_text().replace("1 1 1\n8\n", "2 2 2\n8 8 8 8 8 8 8 8\n"))
+        for filename, value in (("AECCAR0", 16), ("AECCAR2", 9)):
+            (directory / filename).write_text(
+                (root / (key + ".pos")).read_text() + "\n2 2 2\n" + f"{value} " * 8 + "\n"
+            )
+        (directory / "DDEC6_even_tempered_net_atomic_charges.xyz").write_text(
+            f"2\nfixture\n{metal} 0 0 0 0.5\nH 2 2 2 -0.5\n"
+        )
+        basin = 7.4 + 0.03 * int(key) ** 2
+        (directory / "ACF.dat").write_text(
+            f"1 0 0 0 {basin:.6f} 0 0\n2 2 2 2 {9 - basin:.6f} 0 0\nVACUUM CHARGE: 0\n"
+        )
+        receipts = {}
+        raw_names = {"CHGCAR", "AECCAR0", "AECCAR2", "LOCPOT", "vasprun.xml"}
+        for name in (
+            *raw_names,
+            "ACF.dat",
+            "DDEC6_even_tempered_net_atomic_charges.xyz",
+            "COHPCAR.lobster",
+            "ICOHPLIST.lobster",
+            "COOPCAR.lobster",
+            "ICOOPLIST.lobster",
+            "lobsterout",
+            "slab",
+            "hydrogen",
+        ):
+            path = source if name == "vasprun.xml" else directory / name
+            record_path = directory / (name + ".json")
+            record_path.write_text(
+                json.dumps(
+                    dict(
+                        artifact_receipt_id=f"{key}:{name}",
+                        byte_size=path.stat().st_size,
+                        uri=path.as_uri(),
+                        sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+                        media_type="text/plain",
+                        artifact_role="raw_output" if name in raw_names else "derived_output",
+                        producer_ref="fixture",
+                        run_ref=key if name in raw_names else f"{key}:post",
+                        metadata=dict(
+                            task_id=sample["task_id"],
+                            parent_xml_sha256=parent_sha,
+                            input_sha256={
+                                density: hashlib.sha256(
+                                    (directory / density).read_bytes()
+                                ).hexdigest()
+                                for density in ("CHGCAR", "AECCAR0", "AECCAR2")
+                            },
+                        ),
+                    )
+                )
+            )
+            receipts[name] = dict(
+                id=name,
+                path=str(record_path.relative_to(root)),
+                source_sha256=hashlib.sha256(record_path.read_bytes()).hexdigest(),
+            )
+        spec["static_evidence"] = dict(
+            receipts=receipts,
+            electron_tolerance_e=0.01,
+            charge_reference="paw_all_electron",
+            ddec_expected_charge_e=0,
+        )
+    return args
+
+
+def test_static_receipts_source_mismatch_and_recovery(tmp_path):
+    import hashlib
+    import json
+    from copy import deepcopy
+
+    args = static_inputs(tmp_path)
+    render = load_mcp_module("servers.electronic_post").sumo_band_dos_render
+    good = render(args)
+    assert good["dataset"]["csv"], good["dataset_summary"]
+    for record in good["dataset"]["sources"].values():
+        assert record["static_evidence"]["status"] == "matched"
+        assert record["static_evidence"]["grids"]["CHGCAR"]["integral_e"] == 9
+        assert record["chgdiff"]["reader"] == "streaming"
+        assert record["chgdiff"]["planar_average_e_per_angstrom3"] == [0.0, 0.0]
+    ref = args["dataset"]["files"]["2"]["static_evidence"]["receipts"]["COHPCAR.lobster"]
+    path = tmp_path / ref["path"]
+    original = path.read_text()
+    for mode, reason in (
+        ("parent", "derived_parent_xml_mismatch:COHPCAR.lobster"),
+        ("run", "lobster_companion_run_mismatch"),
+    ):
+        corrupted = json.loads(original)
+        if mode == "parent":
+            corrupted["metadata"]["parent_xml_sha256"] = "0" * 64
+        else:
+            corrupted["run_ref"] = "different_lobster_attempt"
+        path.write_text(json.dumps(corrupted))
+        ref["source_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        bad = render(args)
+        assert bad["dataset"]["sources"]["2"]["issues"]["cohp"] == reason
+        assert bad["dataset"]["csv"] is None
+        assert bad["dataset"]["rows"][0] == good["dataset"]["rows"][0]
+    path.write_text(original)
+    ref["source_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    assert render(args)["dataset"] == good["dataset"]
+    incompatible = deepcopy(args)
+    incompatible["dataset"]["files"]["2"]["static_evidence"]["charge_reference"] = "valence"
+    result = render(incompatible)
+    assert "incompatible_static_references" in result["dataset_summary"]["blockers"]
+    assert result["dataset"]["csv"] is None
+
+
+def test_static_dataset_to_feature_explanation_mcp(tmp_path):
+    import copy
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+
+    args = static_inputs(tmp_path)
+    args["dos_batch"]["persistent_cache"] = True
+    args["dataset"].update(workers=3, chunk_size=2)
+    feature = "metal.bader_net"
+    signal = "dos.cell.total.unpolarized.states"
+    args["dataset"]["study"]["features"] = [signal, feature]
+    env = {
+        "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path),
+        "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence"),
+    }
+
+    def pipeline(*, explain=False):
+        server = start_mcp_server("compute", env_overrides=env)
+        sequence = 2
+
+        def call(name, arguments):
+            nonlocal sequence
+            sequence += 1
+            return call_mcp_tool(server, name, arguments, sequence)
+
+        def domain(route, name, arguments):
+            result = call(
+                "chem_compute_call_tool", {"server": route, "tool": name, "arguments": arguments}
+            )
+            assert result["handler_executed"], repr(result.get("error"))
+            return result["result"]
+
+        def ml(request):
+            return domain(
+                "ml-train",
+                "ml_train_evaluate_predictions",
+                {"project_root": str(tmp_path), "request": request},
+            )
+
+        try:
+            initialize_mcp(server)
+            routes = call("chem_compute_list_servers", {"compact": True})
+            assert {"electronic-post", "ml-train"} <= set(routes["servers"])
+            schema = call(
+                "chem_compute_list_tools",
+                {
+                    "selections": {
+                        "electronic-post": ["sumo_band_dos_render"],
+                        "ml-train": ["ml_train_evaluate_predictions"],
+                    },
+                    "detail": "full",
+                },
+            )
+            assert schema["tool_count"] == 2
+            assert "feature_explanation_v1" in str(schema["tools"])
+            result = domain("electronic-post", "sumo_band_dos_render", args)
+            if not explain:
+                return result
+            view = domain(
+                "electronic-post",
+                "sumo_band_dos_render",
+                dict(args, dataset=dict(args["dataset"], detail=False)),
+            )
+            assert "dataset" not in view and view["dataset_summary"]["csv_available"]
+            assert result["dataset"]["csv"], result["dataset_summary"]
+            assert result["dataset"]["samples"] == ["1", "2", "3", "4"]
+            request = {k: result[k] for k in ("feature_matrix", "dataset", "adsorption_study")}
+            request.update(operation="matrix_regression_v1", seed=18, folds=2, trees=8, select_k=2)
+            trained = ml(request)
+            assert "receipt" in trained, repr(trained)
+            report_request = dict(
+                operation="feature_explanation_v1",
+                regression=request,
+                scope="out_of_fold",
+                regression_receipt=trained["receipt"],
+                source_kind="synthetic",
+                permutation_repeats=3,
+                bootstrap_repeats=0,
+                local_sample_ids=["1"],
+                single_features=[signal, feature],
+                compact=False,
+            )
+            report = ml(report_request)
+            assert "receipt" in report, repr(report)
+            receipt = report["receipt"]
+            assert receipt["evaluation_scope"] == "out_of_fold"
+            assert receipt["scope_evidence"]["reference_prediction_rows_checked"] == 4
+            assert all(
+                not set(f["training_ids"]).intersection(f["evaluation_ids"])
+                for f in receipt["fold_reports"]
+            )
+            (details,) = receipt["local"]
+            assert details["baseline"] + sum(details["contributions"].values()) == pytest.approx(
+                details["prediction"]
+            )
+            for field in ("feature_unit", "target_identity"):
+                bad = copy.deepcopy(request)
+                if field == "feature_unit":
+                    bad["dataset"]["feature_units"][feature] = "eV"
+                else:
+                    bad["adsorption_study"]["ml_handoff"]["labels"][0]["source_sha256"] = "0" * 64
+                refused = ml(dict(report_request, regression=bad))
+                assert "receipt" not in refused
+            assert "receipt" not in ml(dict(report_request, feature_preparation="global_prefit"))
+            return result
+        finally:
+            server.kill()
+            server.wait()
+
+    cold = pipeline()
+    warm = pipeline(explain=True)
+    assert warm["dataset"] == cold["dataset"]
+    assert warm["dataset_summary"]["disk_hits"] > cold["dataset_summary"]["disk_hits"]
+    density = tmp_path / "2" / "CHGCAR"
+    original = density.read_bytes()
+    density.write_bytes(original[:-8])
+    rejected = pipeline()
+    assert rejected["dataset"]["csv"] is None
+    assert "static_evidence" in rejected["dataset"]["sources"]["2"]["issues"]
+    assert rejected["dataset"]["rows"][0] == warm["dataset"]["rows"][0]
+    density.write_bytes(original)
+    assert pipeline()["dataset"] == warm["dataset"]
+
+
 def optical_inputs(root):
     import hashlib
 

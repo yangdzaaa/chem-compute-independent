@@ -56,6 +56,7 @@ def test_quantile(monkeypatch):
             count=2,
             independent_groups=2,
             coverage=0.5,
+            group_coverage=0.5,
             mean_width=6,
             unseen_element=True,
         )
