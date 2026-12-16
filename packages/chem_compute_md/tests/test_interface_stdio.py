@@ -187,6 +187,17 @@ def test_router(tmp_path):
             event_retry = await stream(event_args | dict(resume_state=events["resume_state"]))
             assert event_retry["residence_event_page"] == events["residence_event_page"]
             assert event_retry["recovery"]["decoded_frames"] == 0
+            lag_args = online_example | dict(
+                hbonds=dict(online_example["hbonds"], dynamics_max_lag_frames=3)
+            )
+            lag_prefix = await stream(lag_args | dict(paths=lag_args["paths"][:1]))
+            lag_tail = await stream(lag_args | dict(resume_state=lag_prefix["resume_state"]))
+            lag_full = await stream(example | dict(hbonds=lag_args["hbonds"]))
+            for key in ("occupied_origins", "continuous_survival", "intermittent_correlation"):
+                assert (
+                    lag_tail["hydrogen_residence"][0]["lag_correlations"][key]
+                    == (lag_full["hydrogen_bonds"][0]["dynamics"][key])
+                )
             species_events = event_args | dict(
                 residence_events={"kind": "species", "index": 0, "site_index": 0}
             )

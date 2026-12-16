@@ -241,6 +241,25 @@ def test_elapsed_window_reuses_middle_integral_and_clips_nonuniform_ends(series)
     assert window["charge_profile"]["cumulative_e_nm2"] == pytest.approx([0, fraction / 4, 0])
 
 
+def test_stream_hydrogen_lags_with_missing_tick_and_rebinding(series):
+    from chem_compute_md.hbond_dynamics import dynamics
+    from chem_compute_md.stream_residence import _bond_lags, _observe_bond_lags
+
+    time = np.array([0.0, 1.0, 3.0, 4.0, 7.0, 8.0, 10.0])
+    mask = np.array([True, False, True, True, False, True, True])
+    counts = {}
+    for sl in (slice(0, 2), slice(2, 4), slice(4, None)):
+        _observe_bond_lags(counts, mask[sl], time[sl], 1, 6)
+    observed = _bond_lags(counts, 1)
+    full = dynamics(mask, time, 6, 1)
+    for key in ("occupied_origins", "continuous_survival", "intermittent_correlation"):
+        assert observed[key] == full[key]
+    assert observed["continuous_survival"][3] < observed["intermittent_correlation"][3]
+    counts = {}
+    _observe_bond_lags(counts, np.zeros(len(time), dtype=bool), time, 1, 6)
+    assert _bond_lags(counts, 1)["continuous_survival"] == [None] * 7
+
+
 @pytest.mark.parametrize("random_walk", [False, True])
 def test_block_msd_matches_independent_displacements(series, tmp_path, random_walk):
     md = pytest.importorskip("mdtraj")

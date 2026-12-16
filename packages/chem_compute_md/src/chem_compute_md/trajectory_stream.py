@@ -635,8 +635,6 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
             raise ValueError(
                 "density solvent analysis requires a time grid and conditioned species"
             )
-        if hbonds and "dynamics_max_lag_frames" in hbonds:
-            raise ValueError("hydrogen lag correlations require full analysis")
         names = [row["name"] for row in species]
         if any(not name for name in names) or len(set(names)) != len(names):
             raise ValueError("require unique species names")
@@ -644,6 +642,11 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
             triples = hbonds["triples"]
             if not triples or len({tuple(row) for row in triples}) != len(triples):
                 raise ValueError("require nonempty, distinct hydrogen bond triples")
+            lags = hbonds.get("dynamics_max_lag_frames")
+            if lags is not None and (not 1 <= lags <= 128 or len(triples) * lags > 16384):
+                raise ValueError(
+                    "density hydrogen correlations support 1-128 tick lags and 16384 triple-lags"
+                )
 
         def indices(values):
             if (

@@ -182,7 +182,7 @@ def tools() -> list[ToolSpec]:
                             },
                             "max_da_nm": {"type": "number", "exclusiveMinimum": 0},
                             "min_angle_deg": {"type": "number", "minimum": 0, "maximum": 180},
-                            "dynamics_max_lag_frames": {"type":"integer","minimum":1,"description":"Opt in to per-triple continuous survival, intermittent correlation and complete residence times. Lags use saved frames after discard and before stride. Occupancy and network retain stride."},
+                            "dynamics_max_lag_frames": {"type":"integer","minimum":1,"description":"Opt in to continuous survival and intermittent correlations. With an explicit time grid, lags use time ticks. Density supports at most 128 ticks and 16384 triple-lags."},
                         },
                         required=["triples", "max_da_nm", "min_angle_deg"],
                     ),
