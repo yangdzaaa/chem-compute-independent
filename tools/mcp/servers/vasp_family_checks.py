@@ -317,6 +317,9 @@ def _static_comparison(rows, axes=None):
                 raise ValueError("duplicate_mae_spin_axis")
             axis_vectors.append(vector)
             if row["mode"] != "preflight":
+                if ((observed.get("NSW") is not None and float(observed["NSW"]) != 0)
+                        or ("LNONCOLLINEAR" in observed and not truthy(observed["LNONCOLLINEAR"]))):
+                    raise ValueError("mae_executed_static_spinor_required:" + row["label"])
                 if "SAXIS" not in observed:
                     raise ValueError("mae_executed_spin_axis_unavailable:" + row["label"])
                 executed = np.asarray([float(v) for v in observed.pop("SAXIS").split()])
@@ -596,9 +599,16 @@ def vasp_family_result(
         or bool(options and "method_readback" in options)
     )
     effective_settings: dict[str, str] = {}
+    consume_moment = finish_moment = None
+    if review_method and family == "soc_magnetism" and options and options.get("compare_magnetic_axes"):
+        from chem_compute_vasp.magnetic_observation import spinor_moment_collector
+
+        consume_moment, finish_moment = spinor_moment_collector()
 
     def collect_method(block: str) -> None:
         collect_outcar_method(block.splitlines(), effective_settings)
+        if consume_moment is not None:
+            consume_moment(block)
 
     incar = parse_incar(workdir / "INCAR")
     diagnosis = vasp_diagnose_convergence(
@@ -627,7 +637,6 @@ def vasp_family_result(
     if mode != "preflight" and family in {
         "hybrid", "soc_magnetism", "defect", "phonon", "aimd", "elastic_eos"
     }:
-        out = workdir / "OUTCAR"
         summary = observed_outcar
         details = result["details"]
         details["electronic_cycles"] = summary.get("electronic_cycles")
@@ -674,13 +683,10 @@ def vasp_family_result(
                     result["blockers"].extend(report["blockers"])
                 except (KeyError, OSError, ValueError) as exc:
                     result["blockers"].append(str(exc) or "interface_readback_unavailable")
-        if family == "soc_magnetism" and options and options.get("compare_magnetic_axes"):
-            from chem_compute_vasp.magnetic_observation import final_spinor_moment
-
+        if finish_moment is not None:
             try:
-                result["details"]["final_magnetization"] = final_spinor_moment(
-                    out, ions=summary["nions"] or 0, expected_sha256=summary["source_sha256"])
-            except (OSError, ValueError) as exc:
+                result["details"]["final_magnetization"] = finish_moment(summary)
+            except ValueError as exc:
                 result["blockers"].append(str(exc))
             if not summary.get("source_unchanged") or summary.get("run_header_count", 0) > 1:
                 result["blockers"].append("soc_output_changed_or_restarted")

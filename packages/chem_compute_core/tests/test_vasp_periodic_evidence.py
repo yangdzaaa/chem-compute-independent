@@ -585,6 +585,58 @@ def test_saddle_path_rejects_same_species_permutation(tmp_path, route):
     assert review()["blockers"] == ["ambiguous_atom_mapping"]
 
 
+def test_neb_large_path_recovers_only_changed_image(tmp_path, public_vasp_route, record_property):
+    from time import perf_counter
+
+    from _mcp_test_helpers import skill_example
+
+    example = skill_example("chem-vasp-real-compute-runbook", "vasp_task_family_check", case="neb_saddle")
+    write_minimal_vasp_input_set(tmp_path)
+    internal = 30
+    (tmp_path / "INCAR").write_text(f"IMAGES={internal}\nIBRION=3\nLCLIMB=T\n")
+    for index in range(internal + 2):
+        directory = tmp_path / f"{index:02d}"
+        write_minimal_vasp_input_set(directory)
+        (directory / "CONTCAR").write_bytes((directory / "POSCAR").read_bytes())
+        (directory / "OUTCAR").write_text(
+            "vasp.6.4\nIteration 1( 1)\nEDIFF is reached\n"
+            + (" padding\n" * 300_000 if index in {16, 20} else "")
+            + "POSITION TOTAL-FORCE\n-----\n0 0 0 0.01 0 0\n-----\n"
+            + f"free energy TOTEN = {-5 + index * .01} eV\n"
+            + "reached required accuracy\nGeneral timing and accounting informations\n"
+        )
+
+    example["arguments"].pop("saddle_review")
+
+    def run(phase, *, workers=2, reuse=True):
+        start = perf_counter()
+        details = public_vasp_route(example, workers=workers, reuse_observations=reuse)["details"]
+        record_property(phase + "_seconds", perf_counter() - start)
+        rows = details["image_observations"]
+        record_property(phase + "_outcar_bytes", sum(row.get("outcar_bytes_read", 0) for row in rows.values()))
+        return details
+
+    cold = run("neb_cold")
+    assert len(cold["converged_internal_images"]) == internal, cold["image_observations"].get("01")
+    warm = run("neb_warm")
+    assert all(row["outcar_bytes_read"] == 0 for row in warm["image_observations"].values())
+    path = tmp_path / "16/OUTCAR"
+    source = path.read_text()
+    path.write_text(source + "Iteration 2( 1)\n")
+    truncated = run("neb_truncated")
+    assert truncated["retry_internal_images"] == ["16"]
+    assert truncated["image_observations"]["20"]["reused"]
+    path.write_text(source)
+    restored = run("neb_restored")
+    full = run("neb_serial_full", workers=1, reuse=False)
+    assert restored["converged_internal_images"] == full["converged_internal_images"]
+    assert restored["image_observations"]["20"]["outcar_bytes_read"] == 0
+    fields = ("final_toten_ev", "active_max_force_ev_per_ang", "outcar_sha256", "blockers")
+    assert [{k: row[k] for k in fields} for row in restored["image_observations"].values()] == [
+        {k: row[k] for k in fields} for row in full["image_observations"].values()
+    ]
+
+
 def test_saddle_path_stdio(tmp_path, public_vasp_route):
     from _mcp_test_helpers import skill_example
 
@@ -890,6 +942,12 @@ def test_soc_axis_comparison_requires_final_moment_orientation(tmp_path, public_
     assert run()["blockers"] == ["mae_final_moment_off_requested_axis:z"]
     write_axis(path, "0 0 1", -5.01, (0, 0, 1))
     out = path / "OUTCAR"
+    original = out.read_text()
+    out.write_text("LNONCOLLINEAR = F\n" + original)
+    assert run()["blockers"] == ["mae_executed_static_spinor_required:z"]
+    out.write_text(original.replace("General timing", "Iteration 1( 2)\nEDIFF is reached\nGeneral timing"))
+    assert "complete_final_magnetization_tables_required" in run()["rows"][1]["blockers"]
+    out.write_text(original)
     out.write_text(out.read_text().replace("tot 0 0 1 1", "tot 0 0 0 0"))
     result = run()
     assert result["retry"] == ["z"]

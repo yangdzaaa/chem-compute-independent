@@ -645,6 +645,21 @@ def test_retained_observation_pages_stdio(tmp_path, record_property):
 
     process = server()
     try:
+        legacy = scan(
+            process,
+            [{"entries": [{**item, "if_observation_version": row["observation_version"]}
+                          for item, row in zip(entries, result["changes"], strict=True)]}
+             for entries, result in zip(shards, cold, strict=True)],
+            "inline_warm",
+        )
+        assert all(row["unchanged_count"] == 500 and not row["changes"] for row in legacy)
+        assert sum(row["checkpoint_bytes_read"] for row in legacy) > 10_000_000
+    finally:
+        process.kill()
+        process.wait()
+
+    process = server()
+    try:
         warm = scan(process, [{"page_ref": ref} for ref in references], "retained_warm")
         assert all(row["unchanged_count"] == 500 and not row["changes"] for row in warm)
         assert all(row["source_bytes_read"] == row["checkpoint_bytes_read"] == 0 for row in warm)

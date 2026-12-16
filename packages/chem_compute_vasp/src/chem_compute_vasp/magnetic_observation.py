@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import math
 import re
-from pathlib import Path
 
-from chem_compute_core.log_stream import scan_text_log
 from chem_compute_core.runtime_support import JsonDict
 
 
@@ -47,8 +45,9 @@ def soc_energy_resolution(energies: dict[str, float], resolutions: dict[str, flo
     return {"lowest_printed_label": minimum, "relative_resolution": rows}
 
 
-def final_spinor_moment(path: Path, *, ions: int, expected_sha256: str) -> JsonDict:
-    totals: dict[str, float] = {}
+def spinor_moment_collector():
+    """Attach spinor table parsing to the caller's existing OUTCAR scan."""
+    totals: dict[str, tuple[int, float, float]] = {}
     counts: dict[str, int] = {}
     axis = None
     rows = 0
@@ -58,7 +57,7 @@ def final_spinor_moment(path: Path, *, ions: int, expected_sha256: str) -> JsonD
     def consume(text: str) -> None:
         nonlocal axis, rows, summed, valid
         for line in text.splitlines():
-            if re.search(r"^\s*vasp\.\d|\bIteration\s+\d+\(\s*1\)", line):
+            if re.search(r"^\s*vasp\.\d|\bIteration\s+\d+\(\s*\d+\)", line):
                 totals.clear()
                 counts.clear()
                 axis = None
@@ -82,19 +81,23 @@ def final_spinor_moment(path: Path, *, ions: int, expected_sha256: str) -> JsonD
                 continue
             if fields[0] == "tot":
                 # The printed per-ion moments and the total are independently rounded.
-                if valid and rows == ions and abs(value - summed) <= 0.00051 * (ions + 1):
-                    totals[axis] = value
+                if valid:
+                    totals[axis] = (rows, value, summed)
                 axis = None
             else:
                 rows += 1
                 valid = valid and int(fields[0]) == rows
                 summed += value
 
-    identity = scan_text_log(path, consume)
-    if (identity["truncated"] or not identity["source_unchanged"]
-            or identity["source_sha256"] != expected_sha256):
-        raise ValueError("magnetic_outcar_changed_or_truncated")
-    if ions < 1 or set(totals) != {"x", "y", "z"} or set(counts.values()) != {1}:
-        raise ValueError("complete_final_magnetization_tables_required")
-    return {"spinor_moment_mu_b": [totals[xyz] for xyz in "xyz"],
-            "outcar_sha256": identity["source_sha256"], "ion_count": ions}
+    def result(summary: JsonDict) -> JsonDict:
+        if summary["truncated"] or not summary["source_unchanged"]:
+            raise ValueError("magnetic_outcar_changed_or_truncated")
+        ions = summary["nions"] or 0
+        if (ions < 1 or set(totals) != {"x", "y", "z"} or set(counts.values()) != {1}
+                or any(rows != ions or abs(value - summed) > 0.00051 * (ions + 1)
+                       for rows, value, summed in totals.values())):
+            raise ValueError("complete_final_magnetization_tables_required")
+        return {"spinor_moment_mu_b": [totals[xyz][1] for xyz in "xyz"],
+                "outcar_sha256": summary["source_sha256"], "ion_count": ions}
+
+    return consume, result

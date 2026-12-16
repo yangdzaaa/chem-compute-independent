@@ -88,6 +88,9 @@ def _compare_soc(root: Path, labels: list[str], axes: JsonDict | None = None) ->
             echo = audit["details"]["effective_settings"]
             row.update(method_readback=echo, warnings=audit["warnings"])
             signature = (*signature, echo)
+            if ((actual.get("NSW") is not None and float(actual["NSW"]) != 0)
+                    or ("LNONCOLLINEAR" in actual and not truthy(actual["LNONCOLLINEAR"]))):
+                raise ValueError("mae_executed_static_spinor_required:" + label)
             if not truthy(actual.get("LSORBIT", "")) or math.dist(axis, observed) > 1e-5:
                 raise ValueError("soc_axis_readback_mismatch")
             if settings is not None and signature != settings:
