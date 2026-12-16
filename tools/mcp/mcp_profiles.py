@@ -131,7 +131,7 @@ _DIRECT_SLURM_SUBMIT_TOOLS = frozenset(
 )
 
 
-MCP_DISCOVERY_DETAILS = ("summary", "full", "index", "input")
+MCP_DISCOVERY_DETAILS = ("summary", "full", "index", "input", "contract")
 
 
 MCP_DISCOVERY_SUMMARY_MAX_ENUM_VALUES = 12
@@ -155,6 +155,7 @@ MCP_DISCOVERY_STAGE_TOOLS = {
         "chem_compute_project_recover",
         "chem_compute_text_input_hygiene", "structure_review_vasp",
         "structure_scientific_preflight_by_task_family", "vasp_input_bundle_compile",
+        "vasp_kpoints_plan", "electronic_prepare_followup",
         "vasp_validate_input_set", "vasp_task_family_check", "vasp_compute_task_audit",
         "vasp_task_readiness_audit", "preflight_vasp_submission_strategy", "prepare_vasp_restart",
         "remote_cluster_profile", "remote_node_status", "remote_stage_vasp_input_bundle",
@@ -196,10 +197,19 @@ MCP_DISCOVERY_STAGE_TOOLS = {
         "vasp_parse_oszicar", "vasp_parse_outcar_summary", "vasp_parse_vasprun",
         "vasp_acceptance_by_family", "vasp_diagnose_convergence", "vasp_postprocess_route",
         "gaussian_parse_with_cclib", "gaussian_parse_log_summary", "gaussian_gate_minimum",
+        "gaussian_parse_fchk_with_cclib", "gaussian_parse_freq", "gaussian_parse_opt_freq",
+        "gaussian_parse_sp", "gaussian_parse_irc", "gaussian_parse_counterpoise",
+        "gaussian_gate_thermochemistry", "gaussian_gate_transition_state",
+        "gaussian_gate_single_point", "gaussian_gate_irc", "gaussian_gate_counterpoise",
+        "sumo_band_dos_render",
         "md_engine_gromacs_run", "md_analysis_energy_table", "md_analysis_rdf_from_distances",
-        "md_analysis_diffusion_from_msd",
-        "ml_train_evaluate_predictions", "ml_train_validate_ranking",
+        "md_analysis_diffusion_from_msd", "md_analysis_aimd", "md_analysis_bias",
+        "md_analysis_interface",
+        "ml_train_evaluate_predictions", "ml_train_validate_ranking", "mlp_read_receipt",
         "mlip_compare_model_agreement", "mlip_collect_batch_results",
+        "reaction_profile_energy_table", "reaction_profile_from_gaussian_gates",
+        "reaction_profile_missing_nodes", "reaction_profile_plot_data",
+        "spectroscopy_broaden_ir", "spectroscopy_compare_experiment", "spectroscopy_parse_gaussian_freq",
         "vasp_real_adsorption_qualify",
         "visualization_scientific_plot",
         "visualization_molecular_analysis",

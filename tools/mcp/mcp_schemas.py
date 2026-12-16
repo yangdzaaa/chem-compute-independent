@@ -66,9 +66,17 @@ def mcp_tool_input_schema(
     *,
     mode: ExecutionMode | str | None = None,
     arguments: JsonDict | None = None,
+    copy_unmodified: bool = True,
 ) -> JsonDict:
+    schema_mode = configured_execution_mode() if mode is None else normalize_execution_mode(mode)
+    direct_submit = tool.name in _DIRECT_SLURM_SUBMIT_TOOLS
+    strict_path = execution_authority_required(
+        server=server, tool=tool.name, arguments=arguments, mode=ExecutionMode.CONTROLLED
+    )
+    if not copy_unmodified and not direct_submit and not strict_path:
+        return tool.input_schema
     schema = mcp_dispatch_schema(tool.input_schema)
-    if tool.name in _DIRECT_SLURM_SUBMIT_TOOLS:
+    if direct_submit:
         properties = schema.setdefault("properties", {})
         properties.update(
             {
@@ -97,13 +105,6 @@ def mcp_tool_input_schema(
                 "monitor_options": submission_monitor_options_schema(),
             }
         )
-    schema_mode = configured_execution_mode() if mode is None else normalize_execution_mode(mode)
-    controlled_required = execution_authority_required(
-        server=server, tool=tool.name, arguments=arguments, mode=schema_mode
-    )
-    strict_path = execution_authority_required(
-        server=server, tool=tool.name, arguments=arguments, mode=ExecutionMode.CONTROLLED
-    )
     if not strict_path:
         return schema
     properties = schema.setdefault("properties", {})
@@ -198,7 +199,7 @@ def mcp_tool_input_schema(
         "additionalProperties": False,
     }
     required = list(schema.get("required") or [])
-    if controlled_required and "decision_context" not in required:
+    if "decision_context" not in required:
         required.append("decision_context")
     schema["required"] = required
     return schema
@@ -376,42 +377,53 @@ def mcp_sdk_tool(server: str, tool: ToolSpec) -> mcp_types.Tool:
     )
 
 
+def mcp_discovery_index_row(name: str, description: str) -> JsonDict:
+    if len(description) > 160:
+        description = description[:157].rsplit(" ", 1)[0] + "..."
+    return {"name": name, "description": description}
+
+
 def mcp_tool_discovery_row(
     server: str,
     tool: ToolSpec,
     *,
     mode: ExecutionMode | str | None = None,
     detail: str = "full",
+    copy_input: bool = True,
 ) -> JsonDict:
     batch = {"local_batch": True} if tool.name in LOCAL_BATCH_TOOLS.get(server, ()) else {}
     if detail in {"index", "summary"}:
-        description = tool.description
-        if len(description) > 160:
-            description = description[:157].rsplit(" ", 1)[0] + "..."
+        index = mcp_discovery_index_row(tool.name, tool.description)
         if detail == "index":
-            return {"name": tool.name, "description": description}
+            return index
     input_schema = mcp_tool_input_schema(
-        server, tool, mode=configured_execution_mode() if mode is None else mode
+        server, tool, mode=configured_execution_mode() if mode is None else mode,
+        copy_unmodified=copy_input,
     )
     if detail == "input":
         return {"name": tool.name, "inputSchema": input_schema, **batch}
     if detail == "summary":
         return {
             "name": tool.name,
-            "description": description,
+            "description": index["description"],
             "schema_detail": "summary",
             "input_schema_summary": _mcp_discovery_schema_summary(input_schema),
             "output_schema_available": tool.output_schema is not None,
         }
-    return {
+    contract = {
         "name": tool.name,
-        "canonical_name": tool.name,
         **batch,
         "description": tool.description,
-        "schema_detail": "full",
+        "schema_detail": detail,
         "inputSchema": input_schema,
         "outputSchema": tool.output_schema,
         "annotations": dict(tool.annotations or {}),
+    }
+    if detail == "contract":
+        return contract
+    return {
+        **contract,
+        "canonical_name": tool.name,
         "examples": mcp_tool_examples(tool),
         "defaults": json_schema_defaults(input_schema),
         "compatibility_aliases": mcp_tool_compatibility_aliases(server, tool.name),
@@ -549,7 +561,7 @@ def mcp_discovery_output_schema() -> JsonDict:
     return object_schema(
         {
             "contract_version": {"type": "string", "const": "chem.mcp.discovery.v1"},
-            "status": {"type": "string", "enum": ["ok", "error"]},
+            "status": {"type": "string", "enum": ["ok", "partial", "error"]},
             "requested_server": {"type": ["string", "null"]},
             "server": {"type": "string"},
             "server_alias_used": {"type": ["string", "null"]},
@@ -563,6 +575,11 @@ def mcp_discovery_output_schema() -> JsonDict:
             "stage": {"type": ["string", "null"], "enum": [*MCP_DISCOVERY_STAGE_TOOLS, None]},
             "schema_version": {"type": "string"},
             "catalog_version": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+            "catalog_cache_hits": {"type": "integer", "minimum": 1, "maximum": 8},
+            "unavailable_servers": {"type": "array", "items": object_schema(
+                {"server": {"type": "string"}, "reason": {"type": "string"}},
+                required=["server", "reason"],
+            )},
             "match_count": {"type": "integer", "minimum": 0},
             "offset": {"type": "integer", "minimum": 0},
             "schema_reused": {"type": "boolean"},
@@ -595,6 +612,8 @@ def mcp_discovery_output_schema() -> JsonDict:
             },
             "empty_reason": {"type": "string"},
             "next_call": {"type": "object"},
+            "correction_call": {"type": "object", "description": "Discover proposed spelling corrections together; inspect the canonical tools before invocation."},
+            "retry_call": {"type": "object", "description": "Retry the unavailable domains in a partial catalog search."},
             "call_with": {"type": "string", "enum": ["direct", "chem_compute_call_tool"]},
             "error": {"type": ["object", "null"]},
             "can_promote_to_success": {"type": "boolean", "const": False},

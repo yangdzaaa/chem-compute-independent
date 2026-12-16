@@ -211,6 +211,9 @@ def test_project_mcp_catalog_indexes_existing_gromacs_operations(tmp_path: Path)
             process, "chem_compute_list_tools", {"server": "md-analysis", "stage": "analyze"}, 7
         )
         assert {row["name"] for row in index["tools"]} == {
+            "md_analysis_aimd",
+            "md_analysis_bias",
+            "md_analysis_interface",
             "md_analysis_diffusion_from_msd",
             "md_analysis_energy_table",
             "md_analysis_rdf_from_distances",

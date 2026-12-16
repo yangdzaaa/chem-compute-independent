@@ -3,10 +3,20 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from errno import ENOSPC, EROFS
+from hashlib import sha256
+from threading import Barrier
 
 import jsonschema
+import pytest
 from _mcp_router_helpers import load_chem_mcp_server, load_mcp_module
-from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+from _mcp_test_helpers import (
+    call_mcp_tool,
+    initialize_mcp,
+    mcp_request,
+    skill_example,
+    start_mcp_server,
+)
 
 
 def test_named_schema_survives_restart_and_cache_damage(tmp_path):
@@ -231,16 +241,30 @@ def test_skill_catalog_pages_exact_recovery_and_detail_binding(tmp_path):
             index = call(dict(server=server, stage="prepare", detail="index"))
             expected.extend((server, row["name"]) for row in index["tools"])
         assert [(row["server"], row["name"]) for row in pages] == expected
+        restarted = call_from(tmp_path)
+        cursor = first["next_call"]["arguments"]
+        original_page = call(cursor)
+        known_page = {}
+        for item in original_page["tools"][:1]:
+            known_page.setdefault(item["server"], {})[item["name"]] = item["schema_version"]
+        read_delta = dict(cursor, known_tool_versions=known_page)
+        delta = restarted(read_delta)
+        assert delta == restarted(read_delta)
+        assert delta["reused_tools"][0]["position"] == 0
+        assert [original_page["tools"][0], *delta["tools"]] == original_page["tools"]
         row = pages[0]
         exact = dict(server=row["server"], tool=row["name"], detail="full")
         summary = call(dict(exact, detail="summary"))["tools"][0]
         inputs = call(dict(exact, detail="input"))["tools"][0]
-        for partial in (row, summary, inputs):
+        contract = call(dict(exact, detail="contract"))["tools"][0]
+        assert "outputSchema" in contract and "examples" not in contract
+        for partial in (row, summary, inputs, contract):
             known = {row["server"]: {row["name"]: partial["schema_version"]}}
             changed = call(dict(exact, known_tool_versions=known))
             assert changed["invalidated_tools"][0]["reason"] == "version_mismatch"
             assert changed["tools"][0]["inputSchema"] == inputs["inputSchema"]
             assert "outputSchema" in changed["tools"][0] and changed["reused_tools"] == []
+            assert changed["tools"][0]["outputSchema"] == contract["outputSchema"]
         full = changed["tools"][0]
         isolated = call_from(tmp_path / "other")
         pin = {row["server"]: {row["name"]: full["schema_version"]}}
@@ -256,6 +280,21 @@ def test_skill_catalog_pages_exact_recovery_and_detail_binding(tmp_path):
         assert bad["empty_reason"] == "query_matches_no_tools"
         corrected = call(bad["next_call"]["arguments"])
         assert corrected["tools"][0]["name"] == "chem_compute_project_status"
+        corrections = call(
+            dict(
+                selections={
+                    "vasp": ["vasp_kpoints_pln"],
+                    "gaussian": ["gaussian_parse_log_summry"],
+                },
+                detail="input",
+            )
+        )
+        assert corrections["error"]["code"] == "unknown_tool"
+        repaired = call(corrections["correction_call"]["arguments"])
+        assert [row["name"] for row in repaired["tools"]] == [
+            "vasp_kpoints_plan",
+            "gaussian_parse_log_summary",
+        ]
 
 
 def test_cross_process_cache_recovery_and_project_scope(tmp_path):
@@ -538,3 +577,273 @@ def test_schema_cache_capacity_and_record_size(tmp_path, monkeypatch):
     assert module._read_schemas(*first_slot) is None
     assert module._read_schemas(*second_slot).name == second["name"]
     assert len(list(tmp_path.iterdir())) == 1
+
+
+def test_named_cache_rebuilds_invalid_row_with_intact_checksum(tmp_path, monkeypatch):
+    discovery = load_mcp_module("mcp_discovery")
+    registry = load_mcp_module("mcp_tool_registry")
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    request = dict(server="vasp", tool="vasp_kpoints_plan", detail="full")
+    original = discovery.chem_compute_list_tools(request, catalog=registry.build_tools)
+    scope = discovery._schema_scope()
+    root = tmp_path / "mcp-schemas"
+    path, key = discovery._schema_slot(
+        root, "vasp", "vasp_kpoints_plan", discovery.ExecutionMode.ASSIST, "full", scope
+    )
+    _, header, _ = path.read_bytes().split(b"\n", 2)
+    body = header + b"\n{truncated:}"
+    path.write_bytes(sha256(key.encode() + body).hexdigest().encode() + b"\n" + body)
+    with discovery._MCP_DISCOVERY_CACHE_LOCK:
+        discovery._clear_discovery_caches()
+    fresh = discovery.chem_compute_list_tools(request, catalog=registry.build_tools)
+    assert fresh["tools"] == original["tools"] and "schema_cache_hits" not in fresh
+
+
+def test_structured_discovery_skill_keeps_full_schemas_across_stdio_processes(tmp_path):
+    example = skill_example(
+        "chem-real-compute-orchestration", "chem_compute_list_tools", case="structured-schema-reuse"
+    )
+    environment = dict(
+        CHEM_COMPUTE_PROJECT_ROOT=str(tmp_path), CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path)
+    )
+    with ExitStack() as stack:
+
+        def start():
+            process = stack.enter_context(start_mcp_server("compute", env_overrides=environment))
+            stack.callback(process.terminate)
+            initialize_mcp(process)
+            assert (
+                "vasp"
+                in call_mcp_tool(process, "chem_compute_list_servers", {"compact": True}, 2)[
+                    "servers"
+                ]
+            )
+            return process
+
+        def call(process, arguments, request_id):
+            reply = mcp_request(
+                process,
+                dict(
+                    jsonrpc="2.0",
+                    id=request_id,
+                    method="tools/call",
+                    params=dict(name="chem_compute_list_tools", arguments=arguments),
+                ),
+            )
+            return reply["result"]
+
+        first = start()
+        published = call_mcp_tool(
+            first,
+            "chem_compute_list_tools",
+            {
+                "server": "compute",
+                "tool": "chem_compute_list_tools",
+                "detail": "full",
+            },
+            3,
+        )["tools"][0]
+        jsonschema.validate(example, published["inputSchema"])
+        compact = call(first, example, 4)
+        complete = call(first, dict(example, text_mode="full"), 5)
+        structured = compact["structuredContent"]
+        text = json.loads(compact["content"][0]["text"])
+        assert text["full_result"] == "structuredContent" and text["tool_count"] == 2
+        assert (
+            structured
+            == complete["structuredContent"]
+            == json.loads(complete["content"][0]["text"])
+        )
+        jsonschema.validate(structured, published["outputSchema"])
+        search = dict(search_servers=["compute", "vasp", "md-analysis"], stage="analyze", limit=4)
+        first_page = call(first, search, 6)["structuredContent"]
+        second = start()
+        second_page = call(second, search, 3)["structuredContent"]
+        assert second_page["catalog_cache_hits"] == 3
+        assert second_page["tools"] == first_page["tools"]
+        engine_stages = call(
+            second,
+            {
+                "search_servers": [
+                    "electronic-post",
+                    "md-analysis",
+                    "reaction-profile",
+                    "spectroscopy",
+                ],
+                "stage": "analyze",
+                "limit": 32,
+            },
+            14,
+        )["structuredContent"]
+        assert {
+            "sumo_band_dos_render",
+            "md_analysis_aimd",
+            "reaction_profile_energy_table",
+            "spectroscopy_broaden_ir",
+        } <= {item["name"] for item in engine_stages["tools"]}
+        args = dict(example, selections={"vasp": ["vasp_kpoints_pln"]})
+        failure = call(second, args, 4)["structuredContent"]
+        assert failure["error"]["code"] == "unknown_tool"
+        full = call(second, failure["next_call"]["arguments"], 5)["structuredContent"]
+        vasp = next(row for row in structured["tools"] if row["server"] == "vasp")
+        (tool,) = full["tools"]
+        assert tool["name"] == vasp["name"] and tool["inputSchema"] == vasp["inputSchema"]
+        gamma = {"strategy": "gamma"}
+        jsonschema.validate(gamma, tool["inputSchema"])
+        planned = call_mcp_tool(
+            second,
+            "chem_compute_call_tool",
+            dict(
+                server="vasp",
+                tool=tool["name"],
+                arguments=gamma,
+            ),
+            15,
+        )
+        assert planned["handler_executed"] and planned["result_status"] == "ok"
+        assert planned["result"]["mesh"] == [1, 1, 1]
+        assert planned["stage_response"]["scientific_qualification_passed"] is False
+        pins = {row["server"]: {row["name"]: row["schema_version"]} for row in structured["tools"]}
+        delta = call(second, dict(example, known_tool_versions=pins), 6)["structuredContent"]
+        assert delta["tool_count"] == 0 and len(delta["reused_tools"]) == 2
+
+
+@pytest.mark.parametrize(
+    ("failure", "reason"),
+    [
+        (ModuleNotFoundError, "optional_dependency_unavailable"),
+        (FileNotFoundError, "catalog_files_unavailable"),
+    ],
+)
+def test_discovery_isolates_failed_optional_catalog_and_retries(failure, reason):
+    discovery = load_mcp_module("mcp_discovery")
+    router = load_chem_mcp_server()
+    calls = []
+    broken = {"md-analysis"}
+
+    def catalog(server):
+        calls.append(server)
+        if server in broken:
+            raise failure("fixture missing catalog dependency")
+        return {
+            "example": router.ToolSpec(
+                name="example",
+                description="discover me",
+                input_schema=router.object_schema({}),
+                handler=lambda _: None,
+            )
+        }
+
+    def call(args):
+        return discovery.chem_compute_list_tools(args, catalog=catalog)
+
+    found = call(dict(search_servers=["md-analysis", "vasp"], query="find nothing"))
+    assert found["status"] == "partial"
+    assert found["unavailable_servers"] == [dict(server="md-analysis", reason=reason)]
+    searched = call(dict(search_servers=["md-analysis", "vasp"], query="discover"))
+    assert searched["status"] == "partial" and searched["tools"][0]["server"] == "vasp"
+    assert searched["retry_call"]["arguments"]["search_servers"] == ["md-analysis"]
+    group = dict(selections={"md-analysis": ["example"], "vasp": ["example"]})
+    response = call(group)
+    assert response["status"] == "partial" and response["tool_count"] == 1
+    assert response["tools"][0]["server"] == "vasp"
+    assert calls.count("vasp") == 1
+    broken.clear()
+    retry = call(response["next_call"]["arguments"])
+    assert retry["status"] == "ok" and retry["tools"][0]["server"] == "md-analysis"
+    search_retry = call(searched["retry_call"]["arguments"])
+    assert search_retry["status"] == "ok" and search_retry["tools"][0]["server"] == "md-analysis"
+    ambiguous = call(dict(search_servers=["md-analysis", "vasp"], query="exmple"))
+    proposed = ambiguous["next_call"]["arguments"]
+    assert proposed["selections"] == {"md-analysis": ["example"], "vasp": ["example"]}
+    assert [row["server"] for row in call(proposed)["tools"]] == ["md-analysis", "vasp"]
+
+
+def test_catalog_recovers_after_index_description_changes_with_same_tool_names():
+    discovery = load_mcp_module("mcp_discovery")
+    router = load_chem_mcp_server()
+    descriptions = {"one": "initial", "two": "unchanged"}
+
+    def catalog(_):
+        return {
+            name: router.ToolSpec(
+                name=name,
+                description=description,
+                input_schema=router.object_schema({}),
+                handler=lambda _: None,
+            )
+            for name, description in descriptions.items()
+        }
+
+    def call(args):
+        return discovery.chem_compute_list_tools(args, catalog=catalog)
+
+    args = dict(search_servers=["vasp"], limit=1, refresh=True)
+    first = call(args)
+    cursor = first["next_call"]["arguments"]
+    assert call(cursor)["tools"][0]["name"] == "two"
+    descriptions["one"] = "updated description"
+    changed = call(dict(cursor, refresh=True))
+    assert changed["error"]["code"] == "catalog_version_mismatch"
+    recovered = call(changed["next_call"]["arguments"])
+    assert recovered["tools"][0]["description"] == descriptions["one"]
+    assert call(dict(args, offset=3))["empty_reason"] == "catalog_offset_exhausted"
+
+
+def test_two_concurrent_first_reads_build_only_selected_schema(monkeypatch, tmp_path):
+    discovery = load_mcp_module("mcp_discovery")
+    router = load_chem_mcp_server()
+    original = discovery.mcp_tool_discovery_row
+    registrations, definitions = [], []
+    barrier = Barrier(2)
+
+    def describe(server, tool, **options):
+        definitions.append((server, tool.name))
+        return original(server, tool, **options)
+
+    def catalog(server):
+        registrations.append(server)
+        return {
+            name: router.ToolSpec(
+                name=name,
+                description=name,
+                input_schema=router.object_schema({}),
+                handler=lambda _: None,
+            )
+            for name in ("chosen", "other")
+        }
+
+    def lookup(_):
+        barrier.wait(timeout=5)
+        return discovery.chem_compute_list_tools(
+            {"server": "vasp", "tool": "chosen"}, catalog=catalog
+        )
+
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(tmp_path))
+    monkeypatch.setattr(discovery, "mcp_tool_discovery_row", describe)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = pool.map(lookup, [1, 2])
+    assert first == second
+    assert registrations == ["vasp"] and definitions == [("vasp", "chosen")]
+
+
+@pytest.mark.parametrize("problem", [ENOSPC, EROFS])
+def test_catalog_cache_disk_write_failure_leaves_discovery_usable(tmp_path, monkeypatch, problem):
+    discovery = load_mcp_module("mcp_discovery")
+    catalog = load_mcp_module("mcp_tool_registry").build_tools
+    with monkeypatch.context() as always_failing:
+        always_failing.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+        request = dict(search_servers=["vasp"], query="kpoints", limit=2)
+        baseline = discovery.chem_compute_list_tools(dict(request, refresh=True), catalog=catalog)
+        assert baseline["tools"]
+        before = {path.name: path.read_bytes() for path in (tmp_path / "mcp-schemas").iterdir()}
+
+        def fail(*args, **kwargs):
+            raise OSError(problem, "fixture cache write failed")
+
+        always_failing.setattr(discovery, "NamedTemporaryFile", fail)
+        forced = discovery.chem_compute_list_tools(dict(request, refresh=True), catalog=catalog)
+        assert forced["tools"] == baseline["tools"]
+        assert before == {
+            path.name: path.read_bytes() for path in (tmp_path / "mcp-schemas").iterdir()
+        }

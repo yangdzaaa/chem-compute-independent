@@ -289,7 +289,10 @@ def _compact_project_receipt(payload: JsonDict) -> JsonDict:
 
 
 def mcp_success_call_result(
-    payload: JsonDict, *, full_receipt: bool = False
+    payload: JsonDict,
+    *,
+    full_receipt: bool = False,
+    summarize_discovery_text: bool = False,
 ) -> mcp_types.CallToolResult:
     project_receipt = _full_project_receipt if full_receipt else _compact_project_receipt
     structured_content = project_receipt(payload)
@@ -364,10 +367,21 @@ def mcp_success_call_result(
         nested_rich_content = nested_result.pop("__mcp_content__")
         structured_content["result"] = nested_result
         rich_content = (*rich_content, *nested_rich_content)
+    text_payload = structured_content
+    if (summarize_discovery_text
+            and structured_content.get("contract_version") == "chem.mcp.discovery.v1"):
+        text_fields = ("contract_version", "status", "tool_count", "schema_version",
+                       "not_modified", "empty_reason", "error")
+        text_payload = {
+            key: structured_content[key] for key in text_fields
+            if structured_content.get(key) is not None
+        }
+        text_payload["full_result"] = "structuredContent"
+        text_payload["full_text"] = 'Repeat with text_mode="full" and omit conditional versions to fetch all selected rows.'
     content: list[mcp_types.TextContent | mcp_types.ImageContent] = [
         mcp_types.TextContent(
             type="text",
-            text=json.dumps(structured_content, ensure_ascii=False, separators=(",", ":")),
+            text=json.dumps(text_payload, ensure_ascii=False, separators=(",", ":")),
         )
     ]
     for item in rich_content:

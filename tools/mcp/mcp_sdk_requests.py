@@ -327,9 +327,16 @@ async def _handle_sdk_call_tool(
         return mcp_error_call_result(outcome)
     receipt_arguments = nested_arguments if nested_arguments is not None else call_arguments
     return mcp_success_call_result(
-        outcome["payload"], full_receipt=receipt_arguments.get("receipt_detail") == "full"
+        outcome["payload"],
+        full_receipt=receipt_arguments.get("receipt_detail") == "full",
+        summarize_discovery_text=(
+            server == "compute"
+            and canonical_tool == "chem_compute_list_tools"
+            and call_arguments.get("text_mode") == "summary"
+        ),
     )
 
 
 async def run_sdk_mcp_server(server: str) -> None:
-    await serve_sdk_mcp(server, build_tools(server), _handle_sdk_call_tool, runtime_server_version())
+    tools = dispatch_tools(server, build_tools)
+    await serve_sdk_mcp(server, tools, _handle_sdk_call_tool, runtime_server_version())
