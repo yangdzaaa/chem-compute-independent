@@ -222,6 +222,46 @@ def _with_energy_parents(child, by_id, results):
         binding["reference_static_ev"] = evidence["energy_sigma0_ev"]
         binding["reference_evidence"] = evidence["artifact_sha256"]
         handoff["periodic_state"] = binding
+    if "neb_from_task_ids" in child:
+        links = child["neb_from_task_ids"]
+        steps = handoff["steps"]
+        if (
+            not isinstance(links, dict)
+            or not links
+            or not set(links) <= {step["ts"] for step in steps}
+            or not all(isinstance(key, str) and key in parents for key in links.values())
+        ):
+            raise ValueError("NEB_links_require_declared_channel_and_parent")
+        rendered = []
+        for step in steps:
+            parent_id = links.get(step["ts"])
+            if parent_id is None:
+                rendered.append(step)
+                continue
+            parent = results[parent_id]["required_followups"][0]
+            binding = step.get("neb")
+            if (
+                parent.get("type") != "neb_qualification"
+                or not child.get("system_ref")
+                or child["system_ref"] != parent["system_ref"]
+                or step.get("connectivity_evidence") not in (None, parent["qualification_id"])
+                or not isinstance(binding, dict)
+                or {"report", "method_version"} & binding.keys()
+            ):
+                raise ValueError("NEB_parent_system_channel_or_inline_evidence_mismatch")
+            report = by_id[parent_id]["handoff"]["neb_qualification"]
+            rendered.append(
+                dict(
+                    step,
+                    connectivity_evidence=parent["qualification_id"],
+                    neb=dict(
+                        binding,
+                        report=report,
+                        method_version=parent["method_profile"]["profile_version"],
+                    ),
+                )
+            )
+        handoff["steps"] = rendered
     return dict(child, handoff=handoff)
 
 
@@ -367,13 +407,24 @@ def replay(task, invoke):
             "aimd_from_task_id",
             "molecular_from_task_id",
             "reference_from_task_id",
+            "neb_from_task_ids",
             "condition_network_from",
         }
-        model_bindings = {"fit_from_task", "spatial_from_task", "spatial_bootstrap"} & child.keys()
+        model_bindings = {
+            "fit_from_task",
+            "spatial_from_task",
+            "spatial_bootstrap",
+            "md_condition_comparison",
+        } & child.keys()
         if len(model_bindings) > 1 or (model_bindings and bindings & child.keys()):
             raise ValueError("choose_one_input_binding")
         if child["task_id"] in resumed:
             child = dict(child, handoff=resumed[child["task_id"]])
+        if "md_condition_comparison" in child:
+            from .bridge_md_elapsed import compare_md_conditions
+
+            prediction = compare_md_conditions(child, results, by_id)
+            return dict(status="ok", required_followups=[prediction], can_promote_to_success=False)
         if "spatial_bootstrap" in child:
             from .bridge_spatial import compare_bootstrap_conditions
 
@@ -399,6 +450,7 @@ def replay(task, invoke):
                 "aimd_from_task_id",
                 "molecular_from_task_id",
                 "reference_from_task_id",
+                "neb_from_task_ids",
             } & child.keys():
                 raise ValueError("fit_conditions_require_separate_open_network_tasks")
             child = fit_conditions(child)
@@ -421,7 +473,7 @@ def replay(task, invoke):
             child = _with_md_parent(
                 child, child["md_from_task_id"], by_id, child.get("_parent_digests", {})
             )
-        if {"molecular_from_task_id", "reference_from_task_id"} & child.keys():
+        if {"molecular_from_task_id", "reference_from_task_id", "neb_from_task_ids"} & child.keys():
             child = _with_energy_parents(child, by_id, results)
         if "aimd_from_task_id" in child:
             aimd_id = child["aimd_from_task_id"]
@@ -682,6 +734,7 @@ def _dependency_evidence(bound, result, value):
                     "sensitivity",
                     "nearby_objective_distinct_start_indices",
                     "uncertainty",
+                    "experiment_design",
                 )
             },
         ]

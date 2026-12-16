@@ -12,14 +12,15 @@ def matching_values(supplied, expected, reason):
         raise ValueError(reason)
 
 
-def residence_entries(times, boundaries, occupied):
+def residence_entries(times, boundaries, occupied, *, observed_at_start=False):
     counts = np.zeros((len(boundaries) - 1, 3, occupied.shape[1]))
     summaries = []
     for layer, flags in enumerate(occupied.T):
         change = np.diff(flags.astype(int), prepend=0, append=0)
         starts, stops = np.flatnonzero(change == 1), np.flatnonzero(change == -1)
-        complete = (starts > 0) & (stops < len(times))
-        censored = (starts > 0) & (stops == len(times))
+        observed = (starts > 0) | observed_at_start
+        complete = observed & (stops < len(times))
+        censored = observed & (stops == len(times))
         durations = times[stops[complete]] - times[starts[complete]]
         blocks = np.searchsorted(boundaries[1:-1], times[starts[complete]], side="right")
         np.add.at(counts[:, 0, layer], blocks, 1)
@@ -29,7 +30,7 @@ def residence_entries(times, boundaries, occupied):
         summaries.append(
             dict(
                 complete_events=int(complete.sum()),
-                left_censored=bool(flags[0]),
+                left_censored=bool(flags[0] and not observed_at_start),
                 right_censored=bool(flags[-1]),
                 mean_complete_residence_ps=float(durations.mean()) if len(durations) else None,
             )
@@ -236,6 +237,7 @@ def inspect_md_layer(result, request):
         },
         coordinates_verified=replica["coordinates_verified"],
     )
+
     if elapsed is None:
         return dict(reply, status="missing_elapsed_evidence", rows=[], next_offset=None)
     rows = elapsed["blocks"]
@@ -282,4 +284,118 @@ def inspect_md_layer(result, request):
         }
         if request.get("paired") and condition.get("bin_nm") == layer
         else None,
+    )
+
+
+def compare_md_conditions(item, results, items):
+    """Compare two sourced condition predictions at one declared time window."""
+    spec = item["md_condition_comparison"]
+    if (
+        not isinstance(spec, dict)
+        or set(spec) != {"reference", "comparison"}
+        or not all(isinstance(value, str) for value in spec.values())
+        or len(set(spec.values())) != 2
+        or set(spec.values()) != set(item.get("depends_on", []))
+        or item["task_family"] != "microkinetics"
+        or item.get("gate_status") != "PASS"
+        or item["handoff"] != {"model": "open"}
+        or not item.get("system_ref")
+        or any(items[key].get("system_ref") != item["system_ref"] for key in spec.values())
+    ):
+        raise ValueError("MD_comparison_requires_two_declared_passing_conditions_and_system")
+    roles = ("reference", "comparison")
+    outputs = [results[spec[name]]["required_followups"][0] for name in roles]
+    contexts, descriptions = [], {}
+    trajectories = {}
+    from .open_kinetics import resolved_open_network
+
+    for role, prediction in zip(roles, outputs, strict=True):
+        source = prediction.get("md_source") or {}
+        local = prediction.get("local_activity") or {}
+        exposure = prediction.get("joint_exposure_observation") or {}
+        window = (local.get("support_window") or {}).get("time_ps")
+        if (
+            prediction.get("type") != "open_mass_action"
+            or not window
+            or not source.get("input_identity_checked")
+            or not exposure.get("replicas")
+            or not all(
+                row["coordinates_verified"] and row["elapsed_evidence"].get("window_ps") == window
+                for row in exposure["replicas"]
+            )
+        ):
+            raise ValueError("MD_comparison_requires_verified_common_window_predictions")
+        network = resolved_open_network(prediction)
+        for marker in local["markers"].values():
+            network["species"][marker].pop("activity")
+        contexts.append(
+            (
+                network,
+                {
+                    key: local[key]
+                    for key in (
+                        "model",
+                        "activity_coefficients",
+                        "standard_mol_L",
+                        "reference_state",
+                        "bin_nm",
+                        "markers",
+                        "products",
+                        "verify_marker_molecules",
+                    )
+                },
+                window,
+            )
+        )
+        trajectory_windows = [
+            dict(
+                seed=observed["seed"],
+                profile_sha256=replica["profile_sha256"],
+                trajectory_sha256={path: source["input_sha256"][path] for path in replica["paths"]},
+                window_ps=observed["elapsed_evidence"]["native_window_ps"],
+            )
+            for replica, observed in zip(
+                source.get("replicas") or [source], exposure["replicas"], strict=True
+            )
+        ]
+        trajectories[role] = {
+            digest for row in trajectory_windows for digest in row["trajectory_sha256"].values()
+        }
+        descriptions[role] = dict(
+            task_id=spec[role],
+            source_sha256=source["input_sha256"],
+            native_trajectory_windows=trajectory_windows,
+            occupied_fraction=exposure["occupied_fraction"],
+            conditional_concentration_mol_L=exposure["conditional_concentration_mol_L"],
+            activities={
+                key: prediction["reservoir_activities"][key] for key in local["markers"].values()
+            },
+            production_per_site_s={
+                key: prediction["reservoir_production_per_site_s"][key] for key in local["products"]
+            },
+            selectivity=prediction["selectivity"],
+            sampling_uncertainty=prediction["uncertainty"],
+        )
+    if contexts[0] != contexts[1]:
+        raise ValueError("MD_comparison_window_activity_model_or_network_mismatch")
+    before, after = (descriptions[name] for name in roles)
+    if trajectories["reference"] == trajectories["comparison"]:
+        raise ValueError("MD_comparison_requires_distinct_source_evidence")
+    return dict(
+        kind="prediction",
+        type="MD_condition_comparison",
+        system_ref=item["system_ref"],
+        window_ps=contexts[0][-1],
+        conditions=descriptions,
+        difference={
+            key: {name: after[key][name] - value for name, value in before[key].items()}
+            if before[key] is not None and after[key] is not None
+            else None
+            for key in ("activities", "production_per_site_s", "selectivity")
+        },
+        difference_uncertainty=dict(
+            status="joint_covariance_unavailable",
+            covariance=None,
+            shared_trajectory_digests=sorted(trajectories["reference"] & trajectories["comparison"]),
+        ),
     )

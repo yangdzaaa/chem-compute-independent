@@ -143,8 +143,9 @@ def test_tst_direction():
 def test_periodic_frequency_receipt_to_directional_rates_stdio(tmp_path, monkeypatch):
     import hashlib
     import math
+    from copy import deepcopy
 
-    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
     from chem_compute_vasp.neb_observation import parse_neb_structure_fingerprint
     from packages.chem_compute_vasp.tests.test_neb_barrier_qualification import (
         _observation,
@@ -161,14 +162,16 @@ def test_periodic_frequency_receipt_to_directional_rates_stdio(tmp_path, monkeyp
         ("initial", "transition", "final"), obs.images, (9.8, 0, 0.2), strict=True
     ):
         geometry = f"H\n1\n10 0 0\n0 10 0\n0 0 10\nH\n2\nCartesian\n{x} 0 0\n5 5 5\n"
-        structure = tmp_path / (state + ".vasp")
+        directory = tmp_path / state
+        directory.mkdir()
+        structure = directory / "POSCAR"
         structure.write_text(geometry)
         structures.append(str(structure))
         fingerprint = parse_neb_structure_fingerprint(
             geometry, source_file=image.structure.source_file
         )
         images.append(image.model_copy(update={"structure": fingerprint}))
-        path = tmp_path / (state + ".OUTCAR")
+        path = directory / "OUTCAR"
         label = "f/i" if state == "transition" else "f"
         path.write_text(
             "Iteration 1( 1)\naborting loop because EDIFF is reached\n"
@@ -317,6 +320,101 @@ def test_periodic_frequency_receipt_to_directional_rates_stdio(tmp_path, monkeyp
         ]
         evidence["value"] -= 1
         assert call_mcp_tool(process, campaign, call, 10)["status"] == "ok"
+        requested = skill_example(
+            "chem-real-compute-orchestration", campaign, case="neb-channel-parent"
+        )["task"]
+        periodic, kinetic, control = requested.pop("items")
+        periodic["handoff"]["neb_qualification"] = report
+        assembled = deepcopy(data)
+        saddle = assembled["steps"][-1]
+        saddle.pop("connectivity_evidence")
+        saddle["neb"].pop("report")
+        saddle["neb"].pop("method_version")
+        kinetic["handoff"] = assembled | {"model": "open"}
+        first = call_mcp_tool(
+            process, campaign, dict(task=dict(requested, items=[periodic, kinetic, control])), 11
+        )
+        assert first["status"] == "ok", first
+        mapped = first["details"]["mkm"]["required_followups"][0]["rates"][-1]
+        assert mapped == step
+        other = deepcopy(periodic)
+        other["handoff"]["system_ref"] = "alien-potential-system"
+        bad = call_mcp_tool(
+            process,
+            campaign,
+            dict(task=dict(requested, since_token=first["snapshot_token"], changes=[other])),
+            12,
+        )
+        assert bad["details"]["mkm"]["caveats"] == [
+            "NEB_parent_system_channel_or_inline_evidence_mismatch"
+        ]
+        fixed = call_mcp_tool(
+            process,
+            campaign,
+            dict(task=dict(requested, since_token=bad["snapshot_token"], changes=[periodic])),
+            13,
+        )
+        assert fixed["snapshot_token"] == first["snapshot_token"]
+        assert fixed["reused"] == 1 and fixed["solver_invocations"] == 2
+        duplicated = deepcopy(kinetic)
+        duplicated["handoff"]["steps"].append(dict(saddle, ts="second-hop"))
+        duplicated["neb_from_task_ids"]["second-hop"] = periodic["task_id"]
+        rejected = call_mcp_tool(
+            process,
+            campaign,
+            dict(task=dict(requested, since_token=fixed["snapshot_token"], changes=[duplicated])),
+            22,
+        )
+        assert rejected["details"]["mkm"]["caveats"] == [
+            "periodic_qualification_already_bound_to_channel"
+        ]
+        restored = call_mcp_tool(
+            process,
+            campaign,
+            dict(task=dict(requested, since_token=rejected["snapshot_token"], changes=[kinetic])),
+            23,
+        )
+        assert restored["snapshot_token"] == first["snapshot_token"]
+        enriched = deepcopy(args)
+        enriched["harmonic_correction"]["fixed_cell_enthalpy"] = dict(
+            pressure_gpa=0.0001, reference_state="fixture-1bar",
+        )
+        produced = call_mcp_tool(
+            process, "chem_compute_call_tool", dict(domain, arguments=enriched), 14,
+        )["result"]
+        assert produced["harmonic_barriers"]["enthalpy_evidence"]
+        source_bound = network(produced) | {"model": "open"}
+        call["task"]["handoff"] = source_bound
+        result = call_mcp_tool(process, campaign, call, 15)
+        assert result["status"] == "ok", result
+        receipt_h = result["required_followups"][0]["rates"][-1]["neb_evidence"]["enthalpy"]
+        expected = produced["harmonic_barriers"]["forward"]["fixed_cell_activation_enthalpy_ev"]
+        assert receipt_h["forward_activation_enthalpy_kj_mol"] == pytest.approx(expected * factor)
+        report_h = produced["harmonic_barriers"]
+        report_h["reverse"]["fixed_cell_activation_enthalpy_ev"] += 0.01
+        assert call_mcp_tool(process, campaign, call, 16)["caveats"] == [
+            "periodic_producer_directional_enthalpy_mismatch"
+        ]
+        report_h["reverse"]["fixed_cell_activation_enthalpy_ev"] -= 0.01
+        assert call_mcp_tool(process, campaign, call, 17)["status"] == "ok"
+        grid_enthalpies = report_h["temperature_rows"][0]["enthalpy_evidence"]
+        for entry in grid_enthalpies.values():
+            entry["value"] += 0.01
+        assert call_mcp_tool(process, campaign, call, 18)["caveats"] == [
+            "periodic_producer_absolute_enthalpy_mismatch"
+        ]
+        for entry in grid_enthalpies.values():
+            entry["value"] -= 0.01
+        assert call_mcp_tool(process, campaign, call, 19)["status"] == "ok"
+        enthalpy_conditions = report_h["fixed_cell_enthalpy_conditions"]
+        pressure = enthalpy_conditions["pressure_gpa"]
+        enthalpy_conditions["pressure_gpa"] = 0.0
+        assert call_mcp_tool(process, campaign, call, 20)["caveats"] == [
+            "periodic_producer_enthalpy_conditions_mismatch"
+        ]
+        enthalpy_conditions["pressure_gpa"] = pressure
+        assert call_mcp_tool(process, campaign, call, 21)["status"] == "ok"
+        call["task"]["handoff"] = data
         grid_row = report["harmonic_barriers"]["temperature_rows"][0]
         grid_row["forward"]["delta_entropy_ev_per_k"] += 1e-4
         assert call_mcp_tool(process, campaign, call, 8)["caveats"] == [
@@ -504,6 +602,109 @@ def test_source_isotopic_rotor_and_composite_rates(tmp_path, monkeypatch):
         assert call_mcp_tool(process, campaign, request, 8)["caveats"] == [
             "inconsistent_thermal_components"
         ]
+    finally:
+        process.terminate()
+        process.communicate(timeout=10)
+
+
+def test_source_molecular_enthalpy_receipt_without_copy(tmp_path, monkeypatch):
+    from copy import deepcopy
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+    from packages.chem_compute_ops.tests.test_molecular_reactions import batch
+    from scipy.constants import Avogadro, physical_constants
+
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(project))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "evidence"))
+    args = dict(batch(project, "gaussian"), project_root=str(project))
+    args["parameters"].update(include_enthalpy_evidence=True, rrho_confirmed=True)
+    args["parameters"]["reactions"].append(
+        dict(label="reverse", reactants={"product": 1}, products={"reactant": 1})
+    )
+    args = dict(
+        project_root=str(project),
+        operation="reaction_free_energies",
+        parameters={
+            "cases": [
+                dict(
+                    id="ambient",
+                    engine="gaussian",
+                    parameters=args["parameters"],
+                    cycles=[dict(terms={"transfer": 1, "reverse": 1})],
+                )
+            ]
+        },
+    )
+    for label, h in (
+        ("reactant", -112.43),
+        ("second", -112.42),
+        ("product", -112.41),
+        ("ts", -112.38),
+    ):
+        path = project / f"{label}.out"
+        path.write_text(
+            path.read_text().replace(
+                "Normal termination",
+                f"Sum of electronic and thermal Enthalpies= {h}\nNormal termination",
+            )
+        )
+    process = start_mcp_server("compute")
+    tool = "visualization_molecular_analysis"
+    campaign = "chem_compute_campaign_plan_followups"
+    try:
+        initialize_mcp(process)
+        assert call_mcp_tool(process, "chem_compute_list_servers", {}, 1)["status"] == "ok"
+        schema = call_mcp_tool(
+            process,
+            "chem_compute_list_tools",
+            dict(
+                detail="full",
+                selections={"visualization": [tool], "chem-compute": [campaign]},
+            ),
+            2,
+        )
+        assert all(row["inputSchema"] for row in schema["tools"])
+        producer = call_mcp_tool(
+            process,
+            "chem_compute_call_tool",
+            dict(
+                server="visualization",
+                tool=tool,
+                arguments=args,
+            ),
+            3,
+        )
+        assert producer["status"] == "ok", str(producer)
+        assert "result" in producer["result"], producer
+        receipt = producer["result"]["result"]
+        producer_case = receipt["runs"][0]
+        assert producer_case["enthalpy_evidence_status"] == "complete", producer_case
+        handoff = dict(
+            molecular=receipt, case_id="ambient", time_s=0.25, initial=dict(reactant=1, product=0)
+        )
+        request = dict(
+            task=dict(
+                task_id="producer-H",
+                task_family="microkinetics",
+                gate_status="PASS",
+                handoff=handoff,
+            )
+        )
+        reply = call_mcp_tool(process, campaign, request, 4)
+        assert reply["status"] == "ok", reply
+        rates = reply["required_followups"][0]["rates"][0]
+        factor = physical_constants["Hartree energy"][0] * Avogadro / 1000
+        assert rates["reverse_activation_enthalpy_kj_mol"] == pytest.approx(0.03 * factor)
+        handoff["enthalpy_evidence"] = deepcopy(producer_case["enthalpy_evidence"])
+        record = next(iter(next(iter(handoff["enthalpy_evidence"].values())).values()))
+        record["value"] += 0.001
+        assert call_mcp_tool(process, campaign, request, 5)["caveats"] == [
+            "conflicting_molecular_enthalpy_sources"
+        ]
+        del handoff["enthalpy_evidence"]
+        assert call_mcp_tool(process, campaign, request, 6) == reply
     finally:
         process.terminate()
         process.communicate(timeout=10)

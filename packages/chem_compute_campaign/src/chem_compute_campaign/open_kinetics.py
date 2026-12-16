@@ -224,10 +224,25 @@ class ActivityCoefficient(Input):
     evidence: Name
 
 
+class MDClockOffset(Input):
+    seed: int = Field(gt=0)
+    native_minus_common_ps: float
+    evidence: Name
+
+
 class MDSupportWindow(Input):
     time_ps: list[float] = Field(min_length=2, max_length=2)
     max_sample_gap_ps: Positive
     evidence: Name
+    clock_offsets: list[MDClockOffset] = Field(default_factory=list, max_length=64)
+
+    def native_windows(self, seeds):
+        offsets = {row.seed: row.native_minus_common_ps for row in self.clock_offsets}
+        if self.clock_offsets and (
+            offsets.keys() != set(seeds) or len(offsets) != len(self.clock_offsets)
+        ):
+            raise ValueError("MD_clock_offsets_must_cover_each_replica_once")
+        return [[value + offsets.get(seed, 0.0) for value in self.time_ps] for seed in seeds]
 
 
 class LocalActivity(Input):
@@ -446,12 +461,12 @@ def _profile_transient(data):
             raise ValueError("elapsed_profile_requires_verified_joint_windows")
         elapsed = [run.elapsed_blocks[:, :, bins[0]] for run in runs]
         if cfg.support_window:
-            if not multi:
-                raise ValueError("MD_support_window_requires_multiple_replicas")
             window = cfg.support_window
             aligned = [
-                run.elapsed_window(bins[0], window.time_ps, window.max_sample_gap_ps)
-                for run in runs
+                run.elapsed_window(bins[0], native, window.max_sample_gap_ps)
+                for run, native in zip(
+                    runs, window.native_windows([run.result.seed for run in runs]), strict=True
+                )
             ]
             elapsed = [row["moments"] for row in aligned]
     scenarios = {
@@ -608,6 +623,7 @@ def _profile_transient(data):
                 if aligned is not None:
                     pairs[-1]["elapsed_evidence"].update(
                         window_ps=cfg.support_window.time_ps,
+                        native_window_ps=aligned[i]["native_window_ps"],
                         residence=aligned[i]["residence"],
                         charge=dict(
                             observation["charge"],
