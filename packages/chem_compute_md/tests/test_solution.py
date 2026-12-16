@@ -285,3 +285,25 @@ def test_forcefield(tmp_path, monkeypatch):
     assert resolved["volume_nm3"] == pytest.approx(8)
     top.write_text(top.read_text().replace("ARG 2", "ARG 1"))
     assert check(openmm_check=True)["status"] == "BLOCK"
+
+
+def test_salt_rounds_formula_units_before_expanding_ions():
+    from chem_compute_md.solution import packing
+
+    salt = {
+        "name": "MgCl2",
+        "target_mol_L": 0.1,
+        "ions": [
+            {"name": "MG", "charge_e": 2, "coefficient": 1},
+            {"name": "CL", "charge_e": -1, "coefficient": 2},
+        ],
+    }
+    spec = dict(box_nm=[3.0, 3.0, 3.0], seed=13, tolerance_angstrom=2.0, salts=[salt])
+    result = packing(spec, "test.gro")
+    assert result["counts"] == {"MG": 2, "CL": 4}
+    assert result["net_charge_e"] == 0
+    assert result["salts"]["MgCl2"]["actual_mol_L"] == pytest.approx(2 / (27 * 0.602214076))
+    assert result["ionic_strength_mol_L"] == pytest.approx(6 / (27 * 0.602214076))
+    salt["ions"][1]["coefficient"] = 1
+    with pytest.raises(ValueError, match="charge neutral"):
+        packing(spec, "test.gro")

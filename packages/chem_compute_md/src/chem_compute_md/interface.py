@@ -690,14 +690,10 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
     if "native" in options:
         from chem_compute_md.trajectory_sources import native_frames
 
-        if (
-            len(paths) != 1
-            or options.pop("detail", "full") != "full"
-            or options.pop("resume_state", None)
-        ):
-            raise ValueError("one full native file per replica required")
+        if options.pop("detail", "full") != "full" or options.pop("resume_state", None):
+            raise ValueError("native files require full analysis per replica")
         return native_frames(
-            paths[0],
+            paths,
             topology,
             options.pop("native"),
             discard_ps,
