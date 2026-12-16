@@ -213,6 +213,71 @@ def test_native_crosscheck_snapshots_source_once_and_keeps_compact_identity(appl
     assert len(observed) == 6
 
 
+def test_native_charge_comparison_requires_mapped_source_revisions(application, monkeypatch):
+    app, _, root, evidence = application
+    service = ProjectAnalysisService(
+        ProjectFileStore(root, evidence, durable_store=app.durable_store)
+    )
+    (root / "left.fchk").write_bytes(b"left")
+    (root / "right.fchk").write_bytes(b"right")
+
+    def native(request, *, source_snapshot):
+        if request["family"] != "wavefunction":
+            return {"status": "blocked"}
+        values = (
+            (("O", -1.0), ("H", 1.0))
+            if source_snapshot[0] == b"left"
+            else (("H", 0.75), ("O", -0.75))
+        )
+        return {
+            "status": "ok",
+            "result": {
+                "analysis_id": source_snapshot[1],
+                "source_sha256": source_snapshot[1],
+                "result": {
+                    "unit": "e",
+                    "atoms": [
+                        {"sourceIndex": i, "element": element, "value": value}
+                        for i, (element, value) in enumerate(values, 1)
+                    ],
+                },
+            },
+        }
+
+    monkeypatch.setattr(service, "_wavefunction", native)
+    common = dict(
+        charge=0,
+        charge_tolerance=1e-6,
+        norm_tolerance=0.1,
+        charge_method="mulliken",
+        orbital_ids=["restricted:1"],
+        grid={},
+        quality={},
+    )
+    pair = dict(left=0, right=1, right_atom_map=[1, 0])
+    result = service.execute(
+        {
+            "operation": "multiwfn",
+            "family": "crosscheck",
+            "resources": {},
+            "parameters": {
+                "detail": "compact",
+                "sources": [dict(common, path="left.fchk"), dict(common, path="right.fchk")],
+                "charge_comparisons": [
+                    pair,
+                    dict(pair, right_atom_map=[0, 1]),
+                    dict(pair, right_atom_map=[1, 1]),
+                ],
+            },
+        }
+    )["result"]
+    good, wrong, duplicate = result["charge_comparisons"]
+    assert good["status"] == "compared" and good["delta_e"] == 0
+    assert good["atoms"][0]["delta_e"] == 0.25
+    assert wrong["reason"] == "mapped_charge_elements_differ"
+    assert duplicate["reason"] == "charge_atom_map_not_bijective"
+
+
 def test_native_wavefunction_rejects_an_outdated_source_digest(application):
     app, _, root, evidence = application
     service = ProjectAnalysisService(ProjectFileStore(root, evidence, durable_store=app.durable_store))

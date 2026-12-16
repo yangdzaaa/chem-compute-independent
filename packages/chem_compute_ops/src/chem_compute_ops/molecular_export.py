@@ -101,6 +101,38 @@ def molecular_sheets(book, document):
                 for a in c.get("atoms", [])
             ),
         )
+        if comparisons := document.get("charge_comparisons"):
+            table(
+                "Charge comparisons",
+                [
+                    "comparison",
+                    "status",
+                    "reason",
+                    "method",
+                    "source_sha256",
+                    "analysis_ids",
+                    "delta_e",
+                    "request",
+                ],
+                ({"comparison": i, **row} for i, row in enumerate(comparisons)),
+            )
+            table(
+                "Charge differences",
+                [
+                    "comparison",
+                    "left_atom",
+                    "right_atom",
+                    "element",
+                    "left_e",
+                    "right_e",
+                    "delta_e",
+                ],
+                (
+                    {"comparison": i, **atom}
+                    for i, row in enumerate(comparisons)
+                    for atom in row.get("atoms", [])
+                ),
+            )
         return
     if document.get("schema_version") == "molecular.spectra.v1":
         rows = document["rows"]
@@ -482,6 +514,7 @@ def molecular_sheets(book, document):
             "bsse_hartree",
             "imaginary_cm1",
             "imaginary_modes",
+            "isotope_masses_amu",
             "expected_mode_count",
             "spin_check",
             "lower_bound_kj_mol",
