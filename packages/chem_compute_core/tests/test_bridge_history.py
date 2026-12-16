@@ -2,6 +2,7 @@ import csv
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from pathlib import Path
 
 import pytest
@@ -441,6 +442,14 @@ def test_saved_history_pages_delta_and_recovery(tmp_path, monkeypatch):
     assert evidence["groups"] == []
     assert evidence["details"]["12"] == base["details"]["12"]
     assert evidence["snapshot_io"]["written_bytes"] == 0
+    filtered = run(dict(snapshot_ref=ref, group_filter={"metal": "Cu"}))["efficiency"]["history"]
+    assert filtered["matching_group_count"] == 1 and filtered["group_count"] == 2
+    assert filtered["groups"][0]["metal"] == "Cu" and filtered["receipts"] == 2
+    assert filtered["matching_totals"]["dft_core_hours_bounds"] == [1, 1]
+    assert filtered["matching_totals"]["scientific_evidence"] == {"accepted": 1}
+    assert run(dict(snapshot_ref=ref, group_filter={"adsorbate": "NO"}))["reason"] == (
+        "invalid_historical_group_filter"
+    )
     stale = run(dict(lookup, as_of_s=200, max_observation_age_s=40))["efficiency"]["history"]
     assert stale["observation_age"] == {"age_s": 100, "max_age_s": 40, "status": "stale"}
     assert stale["snapshot_ref"] == evidence["snapshot_ref"]
@@ -469,6 +478,37 @@ def test_saved_history_pages_delta_and_recovery(tmp_path, monkeypatch):
     assert raised["dft_core_hours"]["sum"] == 2
     assert raised["snapshot_ref"] != withdrawn["snapshot_ref"] != ref
     assert run(lookup)["efficiency"]["history"]["details"] == evidence["details"]
+    import hashlib
+
+    saved_index = json.loads((tmp_path / "bridge-snapshots" / (ref + ".json")).read_bytes())
+    shard = hashlib.sha256(b"12").hexdigest()[:2]
+    blob = tmp_path / "bridge-snapshots" / "records" / (saved_index["records"][shard] + ".json")
+    rows = {
+        collection: [
+            row
+            for row in data.get(collection, [])
+            if hashlib.sha256(str(row[key]).encode()).hexdigest()[:2] == shard
+        ]
+        for collection, key in (
+            ("inputs", "rel"),
+            ("receipts", "job_id"),
+            ("snapshot", "job_id"),
+            ("allocations", "JobId"),
+            ("reviews", "job_id"),
+        )
+    }
+    blob.write_bytes(b"bad")
+    assert run(lookup)["reason"] == "historical_snapshot_unavailable_resend_full_history"
+    corrupted = deepcopy(rows)
+    corrupted["allocations"][0]["ElapsedRaw"] = 1
+    assert run(dict(lookup, repair_records={"shard": shard, "records": corrupted}))["reason"] == (
+        "historical_shard_repair_digest_mismatch"
+    )
+    repaired = run(dict(lookup, repair_records={"shard": shard, "records": rows}))["efficiency"][
+        "history"
+    ]
+    assert repaired["repaired_shard"] == shard and repaired["snapshot_ref"] == ref
+    assert repaired["details"] == evidence["details"]
     no_op = run(
         dict(
             snapshot_ref=ref,

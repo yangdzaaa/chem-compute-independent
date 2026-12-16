@@ -1460,6 +1460,13 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
                         "focus_system_ids": {
                             "type": "array", "items": {"type": "string"}, "uniqueItems": True,
                         },
+                        "comparison_window": {
+                            "type": "object", "required": ["start_s", "end_s"],
+                            "properties": {
+                                "start_s": {"type": "number"}, "end_s": {"type": "number"},
+                            },
+                            "description": "Compare paired A/B/C costs at a common observation cutoff.",
+                        },
                         "history": {
                             "type": "object",
                             "description": (
@@ -1471,6 +1478,18 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
                                 "save_snapshot": {"type": "boolean"},
                                 "snapshot_ref": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
                                 "compare_to_ref": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                                "group_filter": {
+                                    "type": "object", "additionalProperties": {"type": "string"},
+                                    "description": "Exact labels in saved group_by. Totals use the complete cohort.",
+                                },
+                                "repair_records": {
+                                    "type": "object", "required": ["shard", "records"],
+                                    "properties": {
+                                        "shard": {"type": "string", "pattern": "^[0-9a-f]{2}$"},
+                                        "records": {"type": "object"},
+                                    },
+                                    "description": "Restore the original archive rows to a damaged record shard.",
+                                },
                                 "change_limit": {"type": "integer", "minimum": 1, "maximum": 500},
                                 "change_cursor": {"type": "string"},
                                 "snapshot_metadata": {"type": "object"},

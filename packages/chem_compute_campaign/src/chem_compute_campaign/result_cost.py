@@ -1,6 +1,7 @@
 """Observed attempt costs, with explicit open cohorts and independent labels."""
 
 from collections import Counter, defaultdict
+from fractions import Fraction
 from itertools import pairwise
 from math import isclose
 from statistics import mean
@@ -42,6 +43,7 @@ PROVENANCE = (
     "artifact_hash",
     "accepted",
 )
+ALLOCATION_COSTS = ("dft_core_hours", "mlip_cpu_hours", "gpu_hours")
 FAILED_STATES = frozenset(
     {
         "FAILED",
@@ -127,7 +129,8 @@ def _unique(rows, fields):
 
 
 def check_distinct_allocations(rows):
-    places = defaultdict(lambda: defaultdict(set))
+    places = defaultdict(lambda: defaultdict(dict))
+    epoch_jobs = {}
     for row in rows:
         if not row.get("job_id"):
             continue
@@ -140,9 +143,28 @@ def check_distinct_allocations(rows):
             raise ValueError("scheduler_allocation_reused_across_attempts")
         epochs = seen[target]
         epoch = row.get("_verified_allocation_epoch")
-        if epoch in epochs or None in epochs or (epoch is None and epochs):
+        if (
+            target is not None
+            and epoch is not None
+            and epoch_jobs.setdefault((target, epoch), identity) != identity
+        ):
+            raise ValueError("scheduler_allocation_epoch_reused_across_jobs")
+        if (epoch is not None and None in epochs) or (epoch is None and any(epochs)):
             raise ValueError("scheduler_allocation_reused_across_attempts")
-        epochs.add(epoch)
+        epochs.setdefault(epoch, []).append(row)
+    for targets in places.values():
+        for epochs in targets.values():
+            for group in epochs.values():
+                if len(group) > 1 or "allocation_share" in group[0]:
+                    _check_allocation_shares(group)
+
+
+def _check_allocation_shares(rows):
+    first = rows[0].get("_allocation_share_basis")
+    if first is None or any(row.get("_allocation_share_basis") != first for row in rows):
+        raise ValueError("scheduler_allocation_reused_across_attempts")
+    if sum(Fraction(str(row["allocation_share"]["fraction"])) for row in rows) > 1:
+        raise ValueError("scheduler_allocation_overallocated")
 
 
 def _stats(rows, key, *, validate=True):
@@ -332,7 +354,8 @@ def _slurm_gpus(tres):
 def _allocation_segments(job, engine, bind):
     segments = _unique(job["allocation_segments"], ("segment_id",))
     elapsed = _slurm_count(job.get("ElapsedRaw"))
-    if not segments or type(job.get("allocation_segments_complete", False)) is not bool:
+    complete = job.get("allocation_segments_complete", False)
+    if type(complete) is not bool or (not segments and complete):
         raise ValueError("invalid_scheduler_allocation_segments")
     windows = []
     cpu_usage, gpu_usage = [], []
@@ -354,7 +377,6 @@ def _allocation_segments(job, engine, bind):
     windows.sort()
     if any(right[0] < left[1] for left, right in pairwise(windows)):
         raise ValueError("overlapping_scheduler_allocation_segments")
-    complete = job.get("allocation_segments_complete") is True
     if complete and (
         elapsed is None
         or windows[0][0] != 0
@@ -374,10 +396,128 @@ def _allocation_segments(job, engine, bind):
     bind("elapsed_s", elapsed)
 
 
+def _accounting_epoch(row):
+    native = row.get("SLUID")
+    normalized = row.get("allocation_epoch")
+    if native is not None and normalized is not None and native != normalized:
+        raise ValueError("conflicting_scheduler_allocation_epoch")
+    return native or normalized
+
+
+def _scheduler_observation(job):
+    """Resolve cumulative accounting snapshots to one as-of receipt for an allocation."""
+    if not isinstance(job, dict) or "accounting_observations" not in job:
+        return job
+    observations = job["accounting_observations"]
+    binding = ("JobId", "WorkDir", "target")
+    if (
+        not isinstance(observations, list)
+        or not observations
+        or job.keys()
+        - {*binding, "accounting_observations", "as_of_s", "SLUID", "allocation_epoch"}
+    ):
+        raise ValueError("invalid_scheduler_accounting_observations")
+    cutoff = job.get("as_of_s")
+    if cutoff is not None and (not _number(cutoff) or cutoff < 0):
+        raise ValueError("invalid_scheduler_accounting_as_of")
+    by_time = {}
+    epoch = _accounting_epoch(job)
+    for obs in observations:
+        if not isinstance(obs, dict) or any(obs.get(key) != job.get(key) for key in binding):
+            raise ValueError("scheduler_accounting_observation_identity_mismatch")
+        if _accounting_epoch(obs) != epoch or obs.get("record_scope") == "step":
+            raise ValueError("scheduler_accounting_observation_identity_mismatch")
+        stamp = obs.get("observed_s")
+        source = obs.get("source_ref")
+        if not _number(stamp) or stamp < 0 or not isinstance(source, str) or not source.strip():
+            raise ValueError("invalid_scheduler_accounting_observation")
+        if cutoff is not None and stamp > cutoff:
+            continue
+        if by_time.setdefault(stamp, obs) != obs:
+            raise ValueError("conflicting_scheduler_accounting_observation")
+    if not by_time:
+        raise ValueError("scheduler_accounting_observation_missing_at_cutoff")
+    return by_time[max(by_time)]
+
+
+def _resource_receipts(row, bind):
+    transfer = row.pop("collection_receipt", None)
+    if transfer is not None:
+        if not isinstance(transfer, dict):
+            raise ValueError("collection_receipt_cost_identity_mismatch")
+        result = transfer.get("result", transfer)
+        if (
+            not row.get("task_id")
+            or transfer.get("task_id") != row["task_id"]
+            or transfer.get("status") not in {"ok", "completed"}
+            or not isinstance(result, dict)
+            or not isinstance(result.get("transfer_summary"), dict)
+        ):
+            raise ValueError("collection_receipt_cost_identity_mismatch")
+        bind("remote_workdir", result.get("remote_workdir"))
+        _transfer_cost(result["transfer_summary"], bind)
+    mlip = row.pop("mlip_receipt", None)
+    if mlip is not None:
+        if not isinstance(mlip, dict):
+            raise ValueError("mlip_receipt_cost_identity_mismatch")
+        result = mlip.get("result", mlip)
+        if not isinstance(result, dict):
+            raise ValueError("mlip_receipt_cost_identity_mismatch")
+        identities = result.get("model_identity") or {}
+        digest = result.get("output_hash")
+        if (
+            not row.get("task_id")
+            or mlip.get("task_id") != row["task_id"]
+            or result.get("integrity_passed") is not True
+            or not isinstance(identities, dict)
+            or not isinstance(digest, str)
+            or digest != row.get("mlip_output_hash")
+            or not digest
+        ):
+            raise ValueError("mlip_receipt_cost_identity_mismatch")
+        bind("model_load_s", result.get("model_load_seconds"))
+        bind("weights_sha256", identities.get("weights_sha256"))
+        bind("model_version", result.get("package_version"))
+    events = row.pop("intervention_events", None)
+    if events is not None:
+        if not isinstance(events, list) or not all(isinstance(event, dict) for event in events):
+            raise ValueError("invalid_intervention_events")
+        events = _unique(events, ("event_id",))
+        for event in events:
+            if (
+                not row.get("task_id")
+                or event.get("task_id") != row["task_id"]
+                or not event.get("source_ref")
+            ):
+                raise ValueError("intervention_event_identity_mismatch")
+        spent = _stats(events, "human_s")
+        bind("human_interventions", len(events))
+        if spent["unknown"]:
+            bind("human_s_lower", spent["sum"])
+        else:
+            bind("human_s", spent["sum"] if events else 0)
+        if events:
+            bind(
+                "intervention_reasons", [event["reason"] for event in events if event.get("reason")]
+            )
+
+
+def _transfer_cost(summary, bind):
+    for metric, field in (
+        ("transfer_s", "transfer_seconds"),
+        ("transfer_bytes", "transferred_bytes"),
+        ("checksum_s", "checksum_seconds"),
+        ("repeated_bytes", "repeated_bytes"),
+        ("transfer_retries", "transfer_retries"),
+    ):
+        bind(metric, summary.get(field))
+
+
 def observed_attempt(task):
     """Join explicit project and allocation receipts, never scheduler steps or inferred labels."""
     row = dict(task)
     row.pop("_verified_allocation_epoch", None)
+    row.pop("_allocation_share_basis", None)
     if row.get("acceptance_withdrawn") is True and (
         not isinstance(row.get("withdrawal_source_ref"), str)
         or not row["withdrawal_source_ref"].strip()
@@ -402,6 +542,7 @@ def observed_attempt(task):
             raise ValueError("invalid_task_record")
         for key in ("task_id", "job_id", "remote_workdir", "target", "engine", "state"):
             bind(key, record.get(key))
+    _resource_receipts(row, bind)
     if "analysis_receipt" in row:
         receipt = row.pop("analysis_receipt")
         if (
@@ -421,10 +562,7 @@ def observed_attempt(task):
         collection = collection.get("result", collection)
         if collection.get("remote_workdir"):
             bind("remote_workdir", collection["remote_workdir"])
-        transfers = collection.get("transfer_summary") or {}
-        bind("transfer_s", transfers.get("transfer_seconds"))
-        bind("transfer_bytes", transfers.get("transferred_bytes"))
-        bind("checksum_s", transfers.get("checksum_seconds"))
+        _transfer_cost(collection.get("transfer_summary") or {}, bind)
         analysis = receipt["analysis_result"]
         health = analysis.get("trajectory_health") or {}
         segments = health.get("segments", [])
@@ -444,7 +582,7 @@ def observed_attempt(task):
                 bind("scf_iterations", sum(totals))
     segmented = False
     if "scheduler_receipt" in row:
-        job = row.pop("scheduler_receipt")
+        job = _scheduler_observation(row.pop("scheduler_receipt"))
         if (
             not isinstance(job, dict)
             or job.get("record_scope") == "step"
@@ -456,9 +594,12 @@ def observed_attempt(task):
             or job.get("WorkDir") != row["remote_workdir"]
         ):
             raise ValueError("scheduler_receipt_mismatch")
-        state = (str(job.get("JobState") or "").strip().upper() or "UNKNOWN").split()[0]
+        state = (str(job.get("JobState") or "").strip().upper() or "UNKNOWN").split()[0].rstrip("+")
         bind("target", job.get("target"))
-        epoch = job.get("SLUID") or job.get("allocation_epoch")
+        bind("hardware", job.get("hardware"))
+        bind("accounting_source_ref", job.get("source_ref"))
+        bind("accounting_observed_s", job.get("observed_s"))
+        epoch = _accounting_epoch(job)
         if epoch is not None:
             if type(epoch) is not str or not epoch.strip():
                 raise ValueError("invalid_scheduler_allocation_epoch")
@@ -468,7 +609,8 @@ def observed_attempt(task):
         bind("submitted", True)
         bind("scheduler_accepted", True)
         accepted = row.get("accepted") if row.get("acceptance_withdrawn") is not True else None
-        if (state != "COMPLETED" and accepted is True) or (
+        local_failed = str(row.get("state") or "").strip().upper() in FAILED_STATES
+        if ((state != "COMPLETED" or local_failed) and accepted is True) or (
             state in OPEN_STATES and accepted is not None
         ):
             raise ValueError("receipt_outcome_conflict")
@@ -506,6 +648,31 @@ def observed_attempt(task):
             bind("mlip_cpu_hours", cpus * hours)
         if gpus is not None:
             bind("gpu_hours", gpus * hours)
+    if "allocation_share" in row:
+        share = row["allocation_share"]
+        if (
+            not isinstance(share, dict)
+            or not _number(share.get("fraction"))
+            or not 0 < share["fraction"] <= 1
+            or not isinstance(share.get("source_ref"), str)
+            or not share["source_ref"].strip()
+            or not row.get("_verified_allocation_epoch")
+            or not row.get("target")
+        ):
+            raise ValueError("allocation_share_requires_bound_scheduler_receipt")
+        metrics = (*ALLOCATION_COSTS, *(key + "_lower" for key in ALLOCATION_COSTS))
+        row["_allocation_share_basis"] = (
+            share["source_ref"],
+            row.get("accounting_source_ref"),
+            row.get("accounting_observed_s"),
+            row["remote_workdir"],
+            row.get("hardware"),
+            row.get("elapsed_s"),
+            tuple(row.get(key) for key in metrics),
+        )
+        for key in metrics:
+            if row.get(key) is not None:
+                row[key] *= share["fraction"]
     return row
 
 
@@ -553,6 +720,14 @@ def summarize(rows, closed, attempts, gaps, costs):
                 raise ValueError("invalid_result_time")
             spans.append(elapsed)
     maximum_results = len(results) + len(pending) + unidentified if closed and not gaps else None
+    retries = [
+        True
+        if any(row["attempt"] > 1 for row in group)
+        else False
+        if closed and group[0]["_scientific_decision"] is not None
+        else None
+        for group in attempts.values()
+    ]
     return {
         "attempts": len(rows),
         "systems": len(attempts),
@@ -564,6 +739,7 @@ def summarize(rows, closed, attempts, gaps, costs):
         "unique_valid_bounds": [len(results), maximum_results],
         "accepted_without_result_id": unidentified,
         "systems_with_attempt_gaps": len(gaps),
+        "retry_by_system": _outcomes(retries, closed),
         "dft_core_hours_per_valid_bounds": [
             _rate(_cost_bounds(rows, "dft_core_hours", False)[0], maximum_results),
             _rate(core, len(results)) if core is not None else None,
@@ -575,6 +751,7 @@ def summarize(rows, closed, attempts, gaps, costs):
         },
         "costs": costs,
         "pending_costs": {k: _stats(pending, k, validate=False) for k in COSTS},
+        "human_seconds_bounds": _cost_bounds(rows, "human_s", closed and not gaps),
         "dft_core_hours_per_valid": _rate(core, len(results)) if core is not None else None,
         "invalid_core_fraction": _rate(sum(r["dft_core_hours"] for r in discarded), core)
         if core and all(type(r.get("invalid_cost")) is bool for r in rows)
@@ -861,6 +1038,105 @@ def _stratum(rows, closed):
     }
 
 
+def _comparison_window(rows, window, closed):
+    start, stop = window["start_s"], window["end_s"]
+    if not _number(start) or not _number(stop) or start >= stop:
+        raise ValueError("invalid_comparison_window")
+    groups = defaultdict(list)
+    origins = {}
+    dimensions = (
+        "metal",
+        "facet",
+        "adsorbate",
+        "site",
+        "model_version",
+        "dft_settings_hash",
+        "hardware",
+    )
+    for row in rows:
+        if not row.get("pair_id"):
+            continue
+        initial = row.get("initial_hash")
+        parent = row.get("parent_id")
+        if initial and parent and origins.setdefault(initial, parent) != parent:
+            raise ValueError("comparison_origin_shared_across_parents")
+        groups[row["pair_id"]].append(row)
+    records = []
+    for pair_id, group in groups.items():
+        arms = defaultdict(list)
+        for row in group:
+            if row.get("arm") not in {"A", "B", "C"}:
+                raise ValueError("invalid_comparison_arm")
+            arms[row["arm"]].append(row)
+        first = group[0]
+        identity = (
+            "initial_hash",
+            "parent_id",
+            "metal",
+            "facet",
+            "adsorbate",
+            "dft_settings_hash",
+            "hardware",
+        )
+        comparable = all(first.get(key) for key in identity) and all(
+            all(row.get(key) == first[key] for key in identity) for row in group
+        )
+        outcomes = {}
+        for arm in ("A", "B", "C"):
+            supplied = arms[arm]
+            in_window = [
+                row
+                for row in supplied
+                if row.get("prepared_s") is not None
+                and start <= row["prepared_s"] < stop
+                and row.get("observed_s") == stop
+                and (row.get("accepted_s") is None or row["accepted_s"] <= stop)
+                and (
+                    row.get("accounting_observed_s") is None or row["accounting_observed_s"] <= stop
+                )
+            ]
+            outcome = None
+            if in_window and len(in_window) == len(supplied):
+                latest = max(in_window, key=lambda row: row["attempt"])
+                if (
+                    latest["attempt"] == len(in_window)
+                    and len({r["system_id"] for r in in_window}) == 1
+                    and all(
+                        r["_scientific_decision"] is not None for r in in_window if r is not latest
+                    )
+                ):
+                    outcome = latest["_scientific_decision"]
+            outcomes[arm] = dict(
+                outcome=outcome,
+                attempts_in_window=len(in_window),
+                **{
+                    key: _cost_bounds(in_window, key, closed and outcome is not None)
+                    for key in ALLOCATION_COSTS
+                },
+                strata={
+                    key: sorted({str(r[key]) for r in supplied if r.get(key)}) for key in dimensions
+                },
+            )
+        records.append(
+            dict(
+                pair_id=pair_id,
+                parent_id=first.get("parent_id"),
+                status="incomparable"
+                if not comparable
+                else "decided"
+                if all(arm["outcome"] is not None for arm in outcomes.values())
+                else "pending",
+                arms=outcomes,
+            )
+        )
+    return dict(
+        window=window,
+        status_counts=dict(Counter(r["status"] for r in records)),
+        pairs=records,
+        causal_savings=None,
+    )
+
+
 def evaluate_efficiency(tasks, options):
     from .historical_cost import history, recoveries
 
@@ -952,6 +1228,21 @@ def evaluate_efficiency(tasks, options):
                 cost_status=status,
                 costs=measured,
                 states=dict(Counter(row.get("state") or "unknown" for row in group)),
+                accounting_sources=[
+                    {
+                        field: row[field]
+                        for field in (
+                            "attempt",
+                            "job_id",
+                            "allocation_epoch",
+                            "accounting_source_ref",
+                            "accounting_observed_s",
+                        )
+                        if field in row
+                    }
+                    for row in group
+                    if row.get("accounting_source_ref")
+                ],
             )
         selected["focused_attempts"] = focused
     return {
@@ -969,6 +1260,11 @@ def evaluate_efficiency(tasks, options):
             else {}
         ),
         **summarize(rows, closed, queue, gaps, costs),
+        **(
+            {"comparison_window": _comparison_window(rows, options["comparison_window"], closed)}
+            if "comparison_window" in options
+            else {}
+        ),
         **selected,
         "by": strata,
         "resource_breakdown": [
