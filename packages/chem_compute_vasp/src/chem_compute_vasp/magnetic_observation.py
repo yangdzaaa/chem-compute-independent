@@ -10,6 +10,43 @@ from chem_compute_core.log_stream import scan_text_log
 from chem_compute_core.runtime_support import JsonDict
 
 
+def review_spinor_axis(moment: JsonDict, axis, policy: JsonDict, label: str) -> JsonDict:
+    """VASP SAXIS convention: M_cartesian = R_z(alpha) R_y(beta) M_spinor."""
+    sx, sy, sz = axis
+    alpha = math.atan2(sy, sx)
+    beta = math.atan2(math.hypot(sx, sy), sz)
+    mx, my, mz = moment["spinor_moment_mu_b"]
+    norm = math.hypot(mx, my, mz)
+    if norm < policy["minimum_moment_mu_b"]:
+        raise ValueError("mae_final_moment_too_small:" + label)
+    deviation = math.degrees(math.atan2(math.hypot(mx, my), abs(mz)))
+    if deviation > policy["maximum_axis_deviation_deg"]:
+        raise ValueError("mae_final_moment_off_requested_axis:" + label)
+    rotated_x = math.cos(beta) * mx + math.sin(beta) * mz
+    return {
+        **moment, "requested_axis_cartesian": list(axis), "moment_magnitude_mu_b": norm,
+        "axis_deviation_deg": deviation, "moment_reversed": mz < 0,
+        "cartesian_moment_mu_b": [math.cos(alpha) * rotated_x - math.sin(alpha) * my,
+                                  math.sin(alpha) * rotated_x + math.cos(alpha) * my,
+                                  -math.sin(beta) * mx + math.cos(beta) * mz],
+    }
+
+
+def soc_energy_resolution(energies: dict[str, float], resolutions: dict[str, float | None]) -> JsonDict:
+    minimum = min(energies, key=energies.__getitem__)
+    rows = {}
+    for label, energy in energies.items():
+        left, right = resolutions[minimum], resolutions[label]
+        bound = 500 * (left + right) if left and right else None
+        difference = 1000 * (energy - energies[minimum])
+        rows[label] = {
+            "difference_from_lowest_printed_mev_per_cell": difference,
+            "rounding_bound_mev_per_cell": bound,
+            "resolved_above_lowest_printed": None if bound is None else difference > bound,
+        }
+    return {"lowest_printed_label": minimum, "relative_resolution": rows}
+
+
 def final_spinor_moment(path: Path, *, ions: int, expected_sha256: str) -> JsonDict:
     totals: dict[str, float] = {}
     counts: dict[str, int] = {}

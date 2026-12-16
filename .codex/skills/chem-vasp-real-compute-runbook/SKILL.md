@@ -27,6 +27,12 @@ For static SOC comparisons, provide a common parent and subdirectories with the 
 {"server":"vasp","tool":"vasp_soc_magnetism_check","arguments":{"workdir":"/path/to/soc","anisotropy_directories":["z","x"]}}
 ```
 
+For a final-moment comparison, provide explicit tolerances for projected moment magnitude, angular deviation and relative magnitude difference. The shared SOC acceptance reads the final x/y/z spinor tables, reports the Cartesian projected moment using the executed SAXIS and flags a moment antiparallel to the requested axis. Check `relative_resolution` for pairs unresolved by printed TOTEN precision. This bound covers rounding only. Physical anisotropy needs independent cutoff, k-mesh, smearing and SCF convergence checks. If a table is missing or a log contains multiple runs, recover a single complete OUTCAR for that direction.
+
+```json mcp=vasp_soc_magnetism_check case=verified_axes
+{"server":"vasp","tool":"vasp_soc_magnetism_check","arguments":{"workdir":"/path/to/soc","anisotropy_directories":["x","z"],"compare_magnetic_axes":{"minimum_moment_mu_b":0.5,"maximum_axis_deviation_deg":5,"maximum_relative_moment_difference":0.1}}}
+```
+
 For monitoring a growing local OUTCAR or OSZICAR, use `vasp_parse_outcar_summary` or `vasp_parse_oszicar` with `incremental=true`. Check `read_strategy`, pending lines and the latest complete frame. Prefix checks are sampled on growth and history is bounded to 12 steps. Use full verified parsing for qualification. To collect a new snapshot via `remote_transfer_get`, set `incremental=true` and optionally pass `previous_local_path` under the allowed local root. Use a new destination with the same filename. Check `snapshot_current` and source changes before interpreting the result.
 
 ```json mcp=vasp_parse_outcar_summary case=local_progress
@@ -58,8 +64,15 @@ The change row includes the raw peak force. The active peak is available when th
 {"server":"vasp","tool":"vasp_parse_outcar_summary","arguments":{"incremental":true,"persistent_cursor":true,"observation_page":{"entries":[{"id":"relax-1","path":"/path/to/relax-1/OUTCAR"}],"limit":100,"workers":2}}}
 ```
 
+For recurring polls, split the local list into pages of at most 500 items and set `retain=true` when sending each page for the first time. Poll again using only the returned `page_ref`, the same parser options and a limit that covers the page. A complete healthy item with matching OUTCAR, POSCAR and INCAR identities skips both the log and full parser checkpoint. Changed and unhealthy items still run the incremental parser. Store the latest reference for each page. If a reference is missing or damaged, resend the original entries for that page. The result remains a progress observation.
+
+```json mcp=vasp_parse_outcar_summary case=retained_progress_page
+{"server":"vasp","tool":"vasp_parse_outcar_summary","arguments":{"incremental":true,"persistent_cursor":true,"observation_page":{"entries":[{"id":"relax-1","path":"/path/to/relax-1/OUTCAR"}],"limit":500,"workers":2,"retain":true}}}
+```
+
 Use `ionic_steps=[]` on `vasp_parse_vasprun` for the last closed ionic frame or list up to 20 one-based frame numbers to retain earlier frames. Forces are in eV/Å and positions are fractional. For a complete local directory, enable `compare_local_outputs` to check the last XML frame against OUTCAR, OSZICAR, POSCAR and CONTCAR. Check `output_crosscheck.issues` for source disagreements. If XML is half-written, its last closed calculation remains available for review while final acceptance stays blocked.
 Supply `force_groups` as named sets of one-based atom indices to read constraint-projected maxima by group. Check `final_electronic_review` separately for SCF agreement, explicit convergence and NELM contact. If a newer OSZICAR cycle is pending or the cell or forces disagree, collect matching files from the same completed attempt and repeat the cross-check.
+Positive EDIFFG requires the final adjacent energy pair to agree across the three logs. The structural check also compares fixed fractional coordinates in POSCAR and CONTCAR. Inspect the recent raw-force trend alongside the first windows to review oscillation independently of the stop test.
 
 ```json mcp=vasp_parse_vasprun case=ionic_frames
 {"server":"vasp","tool":"vasp_parse_vasprun","arguments":{"path":"/path/to/vasprun.xml","ionic_steps":[1],"compare_local_outputs":true,"force_groups":{"active_region":[1]}}}

@@ -17,6 +17,19 @@ from servers.vasp_submission_materialization import tools as vasp_submission_mat
 from servers.vasp_submission_outputs import tools as vasp_submission_output_tools
 
 
+def _magnetic_axis_review_schema() -> JsonDict:
+    return {
+        "type": "object", "additionalProperties": False,
+        "description": "Compare same-method TOTEN by distinct SAXIS after checking final projected spinor moments.",
+        "properties": {
+            "minimum_moment_mu_b": {"type": "number", "exclusiveMinimum": 0},
+            "maximum_axis_deviation_deg": {"type": "number", "exclusiveMinimum": 0, "maximum": 45},
+            "maximum_relative_moment_difference": {"type": "number", "minimum": 0, "maximum": 1},
+        },
+        "required": ["minimum_moment_mu_b", "maximum_axis_deviation_deg", "maximum_relative_moment_difference"],
+    }
+
+
 def vasp_submit_chain_schema_properties(_handlers: dict[str, Any]) -> JsonDict:
     return {
         **adsorption_policy_schema_properties(),
@@ -249,8 +262,9 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                     "parse_timeout_seconds": {"type": "number", "exclusiveMinimum": 0, "maximum": 300, "description": "Optional per-item deadline checked between local incremental read chunks."},
                     "max_bytes": {"type": "integer"},
                     "observation_page": {
-                        "type": "object", "additionalProperties": False, "required": ["entries"],
-                        "description": "Page a local list in input order. Only changed or incomplete observations are returned.",
+                        "type": "object", "additionalProperties": False,
+                        "oneOf": [{"required": ["entries"]}, {"required": ["page_ref"]}],
+                        "description": "Inspect a local ordered list or resume a retained single page with persistent_cursor=true.",
                         "properties": {
                             "entries": {
                                 "type": "array", "minItems": 1, "maxItems": 2000,
@@ -267,6 +281,9 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                             "limit": {"type": "integer", "minimum": 1, "maximum": 500},
                             "workers": {"type": "integer", "minimum": 1, "maximum": 4},
                             "page_token": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+                            "retain": {"type": "boolean", "description": "Save one page in the private evidence root and return a page_ref. Up to 500 entries, offset zero."},
+                            "page_ref": {"type": "string", "pattern": "^[a-f0-9]{64}$",
+                                         "description": "Poll a saved page without resending entries. Reuse the original parser options."},
                         },
                     },
                     "backend": {"type": "string"},
@@ -413,16 +430,7 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                         "additionalProperties": {"type": "string", "minLength": 1, "maxLength": 512},
                         "description": "Reviewed INCAR tag values. Compare the plan to collected INCAR in preflight and to executed OUTCAR echoes in acceptance.",
                     },
-                    "compare_magnetic_axes": {
-                        "type": "object", "additionalProperties": False,
-                        "description": "SOC series_directories. Compare same-method TOTEN by distinct SAXIS after verifying final spinor-frame net moments.",
-                        "properties": {
-                            "minimum_moment_mu_b": {"type": "number", "exclusiveMinimum": 0},
-                            "maximum_axis_deviation_deg": {"type": "number", "exclusiveMinimum": 0, "maximum": 45},
-                            "maximum_relative_moment_difference": {"type": "number", "minimum": 0, "maximum": 1},
-                        },
-                        "required": ["minimum_moment_mu_b", "maximum_axis_deviation_deg", "maximum_relative_moment_difference"],
-                    },
+                    "compare_magnetic_axes": _magnetic_axis_review_schema(),
                     "charge_scan": {
                         "type": "object", "additionalProperties": False,
                         "description": "Defect batch. Shared formation references, per-directory charge_state and optional correction_terms_ev/correction_evidence_refs. Chemical bounds [minimum,maximum] per species.",
@@ -878,10 +886,11 @@ def family_gate_tools(_handlers) -> list[ToolSpec]:
                     "workdir": {"type": "string"},
                     "include_site_moments": {"type": "boolean"},
                     "anisotropy_directories": {
-                        "type": "array", "minItems": 2, "uniqueItems": True,
+                        "type": "array", "minItems": 2, "maxItems": 128, "uniqueItems": True,
                         "items": {"type": "string", "minLength": 1},
-                        "description": "Static SOC subdirectories differing only in SAXIS. Supply one stable run per OUTCAR. Compare TOTEN in meV/cell. Final moment directions remain unverified.",
+                        "description": "Static SOC subdirectories differing only in SAXIS. Supply one stable run per OUTCAR. Add compare_magnetic_axes to verify final moment directions.",
                     },
+                    "compare_magnetic_axes": _magnetic_axis_review_schema(),
                     "spin_comparison": {
                         "type": "object",
                         "description": "Compare static collinear MAGMOM seeds at fixed geometry, retaining every solution.",

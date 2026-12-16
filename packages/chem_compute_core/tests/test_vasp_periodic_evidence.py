@@ -769,7 +769,10 @@ def test_planned_method_stdio(tmp_path, public_vasp_route):
     assert "planned_executed_setting_mismatch:LDAUU" in rejected["blockers"]
 
 
-def test_soc_axis_comparison_requires_final_moment_orientation(tmp_path, route):
+def test_soc_axis_comparison_requires_final_moment_orientation(tmp_path, public_vasp_route):
+    from _mcp_test_helpers import skill_example
+
+    example = skill_example("chem-vasp-real-compute-runbook", "vasp_soc_magnetism_check", case="verified_axes")
     def tables(moments):
         return "\n".join(
             f"magnetization ({axis})\n# of ion s p d tot\n1 0 0 {moment} {moment}\n"
@@ -791,12 +794,7 @@ def test_soc_axis_comparison_requires_final_moment_orientation(tmp_path, route):
         write_axis(path, axis, energy, (0.02, 0.00, 1.0))
 
     def run():
-        return route("vasp_task_family_check", tmp_path, task_family="soc_magnetism",
-                     series_directories=["x", "z"], compare_magnetic_axes={
-                         "minimum_moment_mu_b": 0.5,
-                         "maximum_axis_deviation_deg": 5,
-                         "maximum_relative_moment_difference": 0.1,
-                     })
+        return public_vasp_route(example)
 
     result = run()
     assert result["status"] == "ok", result
@@ -804,6 +802,16 @@ def test_soc_axis_comparison_requires_final_moment_orientation(tmp_path, route):
     assert comparison["relative_mev_per_cell"] == pytest.approx({"x": 10, "z": 0})
     assert comparison["magnetic_axis_review"]["x"]["requested_axis_cartesian"] == [1, 0, 0]
     assert comparison["magnetic_axis_review"]["x"]["axis_deviation_deg"] == pytest.approx(1.1457628)
+    assert comparison["magnetic_axis_review"]["x"]["cartesian_moment_mu_b"] == pytest.approx([1, 0, -.02])
+    family_example = {"server": "vasp", "tool": "vasp_task_family_check", "arguments": {
+        "task_family": "soc_magnetism", "series_directories": ["x", "z"],
+        "compare_magnetic_axes": example["arguments"]["compare_magnetic_axes"],
+    }}
+    assert public_vasp_route(family_example)["comparison"] == comparison
+    write_axis(path, "0 0 1", -5, (0, 0, -1))
+    degenerate = run()["comparison"]
+    assert degenerate["magnetic_axis_review"]["z"]["moment_reversed"]
+    assert not degenerate["relative_resolution"]["z"]["resolved_above_lowest_printed"]
     write_axis(path, "0 0 1", -5.01, (0.3, 0.00, 1.0))
     assert run()["blockers"] == ["mae_final_moment_off_requested_axis:z"]
     write_axis(path, "0 0 1", -5.01, (0, 0, 1))

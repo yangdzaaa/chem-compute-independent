@@ -251,10 +251,13 @@ def _charge_envelope(rows, scan, refs):
 def _static_comparison(rows, axes=None):
     import hashlib
 
+    from chem_compute_vasp.magnetic_observation import review_spinor_axis, soc_energy_resolution
+
     from servers.vasp_output_routes import truthy
 
     reference = None
     energies = {}
+    resolutions = {}
     magnetic_rows = {}
     axis_vectors = []
     for row in rows:
@@ -283,19 +286,12 @@ def _static_comparison(rows, axes=None):
             if row["mode"] != "preflight":
                 if "SAXIS" not in observed:
                     raise ValueError("mae_executed_spin_axis_unavailable:" + row["label"])
-                observed.pop("SAXIS")
-                moment = details["final_magnetization"]
-                values = moment["spinor_moment_mu_b"]
-                norm = math.hypot(*values)
-                if norm < axes["minimum_moment_mu_b"]:
-                    raise ValueError("mae_final_moment_too_small:" + row["label"])
-                angle = math.degrees(math.atan2(math.hypot(*values[:2]), abs(values[2])))
-                if angle > axes["maximum_axis_deviation_deg"]:
-                    raise ValueError("mae_final_moment_off_requested_axis:" + row["label"])
-                magnetic_rows[row["label"]] = {
-                    **moment, "requested_axis_cartesian": vector.tolist(),
-                    "moment_magnitude_mu_b": norm, "axis_deviation_deg": angle,
-                }
+                executed = np.asarray([float(v) for v in observed.pop("SAXIS").split()])
+                length = np.linalg.norm(executed)
+                if (executed.shape != (3,) or not 0 < length < math.inf
+                        or not np.allclose(executed / length, vector, atol=1e-5, rtol=0)):
+                    raise ValueError("mae_executed_spin_axis_mismatch:" + row["label"])
+                magnetic_rows[row["label"]] = review_spinor_axis(details["final_magnetization"], vector, axes, row["label"])
         hashes = [hashlib.sha256((root / name).read_bytes()).hexdigest()
                   for name in ("POSCAR", "KPOINTS", "POTCAR")]
         signature = tags, hashes, observed, seed if axes else None
@@ -309,6 +305,7 @@ def _static_comparison(rows, axes=None):
             raise ValueError("static_readback_incomplete:" + row["label"])
         details["magmom_seed"] = seed
         energies[row["label"]] = details["energy_ev"]
+        resolutions[row["label"]] = details.get("toten_print_resolution_ev")
     if len(rows) < 2:
         raise ValueError("two_static_runs_required")
     if not energies:
@@ -320,7 +317,8 @@ def _static_comparison(rows, axes=None):
     minimum = min(energies.values())
     return dict(status="review", energy_kind="TOTEN", final_spin_identity_verified=False,
                 relative_mev_per_cell={k: (e-minimum)*1000 for k,e in energies.items()},
-                **({"magnetic_axis_review": magnetic_rows, "scope": "net moment axis and magnitude only"} if axes else {}))
+                **({"magnetic_axis_review": magnetic_rows, "scope": "projected moment axis and magnitude only",
+                    **soc_energy_resolution(energies, resolutions)} if axes else {}))
 
 
 def _family_cache(request):
@@ -601,6 +599,8 @@ def vasp_family_result(
         details = result["details"]
         details["electronic_cycles"] = summary.get("electronic_cycles")
         details["energy_ev"] = summary.get("total_energy_ev")
+        if family == "soc_magnetism":
+            details["toten_print_resolution_ev"] = summary.get("toten_print_resolution_ev")
         if not summary.get("completed") or summary.get("error_markers") or summary.get("nelm_reached"):
             result["blockers"].append("execution_evidence_incomplete")
         elif not summary["electronic_cycles"]["all_cycles_converged"]:
@@ -647,8 +647,10 @@ def vasp_family_result(
             try:
                 result["details"]["final_magnetization"] = final_spinor_moment(
                     out, ions=summary["nions"] or 0, expected_sha256=summary["source_sha256"])
-            except ValueError as exc:
+            except (OSError, ValueError) as exc:
                 result["blockers"].append(str(exc))
+            if not summary.get("source_unchanged") or summary.get("run_header_count", 0) > 1:
+                result["blockers"].append("soc_output_changed_or_restarted")
         if family == "defect":
             details["outcar_sha256"] = summary["source_sha256"]
             details["correction_verified"] = False

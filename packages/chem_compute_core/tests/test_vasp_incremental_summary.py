@@ -582,6 +582,104 @@ def test_observation_page_concurrent_corrupt_checkpoint_recovery_stdio(tmp_path)
             process.wait()
 
 
+def test_retained_observation_pages_stdio(tmp_path, record_property):
+    import json
+    from concurrent.futures import ThreadPoolExecutor
+    from pathlib import Path
+    from time import perf_counter
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    example = skill_example("chem-vasp-real-compute-runbook", "vasp_parse_outcar_summary", case="retained_progress_page")
+    evidence = tmp_path / "evidence"
+    fixture = tmp_path / "runs"
+    shards = []
+    for group in range(20):
+        entries = []
+        for index in range(500):
+            path = fixture / str(group) / str(index) / "OUTCAR"
+            path.parent.mkdir(parents=True)
+            path.write_text("free energy TOTEN = -1 eV\n")
+            entries.append({"id": str(index), "path": str(path)})
+        shards.append(entries)
+    common = example["arguments"]
+    page = common["observation_page"]
+
+    def server():
+        process = start_mcp_server("compute", env_overrides={"CHEM_COMPUTE_EVIDENCE_ROOT": str(evidence)})
+        initialize_mcp(process)
+        assert "vasp" in call_mcp_tool(process, "chem_compute_list_servers", {})["servers"]
+        discovery = call_mcp_tool(process, "chem_compute_list_tools", {
+            "server": "vasp", "tool": example["tool"], "detail": "full",
+        })
+        assert "page_ref" in discovery["tools"][0]["inputSchema"]["properties"]["observation_page"]["properties"]
+        return process
+
+    def call(process, **kwargs):
+        requests = {**example, "arguments": {**common, "observation_page": {
+            "limit": page["limit"], "workers": page["workers"], **kwargs,
+        }}}
+        reply = call_mcp_tool(process, "chem_compute_call_tool", requests)
+        assert reply["call_status"] == "ok", reply["error"]
+        return reply["result"], len(json.dumps(requests).encode()), len(json.dumps(reply).encode())
+
+    def scan(process, arguments, label):
+        started = perf_counter()
+        runs = [call(process, **item) for item in arguments]
+        record_property(label + "_seconds", perf_counter() - started)
+        for field, metric in (("source_bytes_read", "source_bytes"), ("checkpoint_bytes_read", "cursor_bytes"),
+                              ("page_ref_bytes_read", "page_bytes"), ("page_ref_bytes_written", "written_bytes")):
+            record_property(label + "_" + metric, sum(row.get(field, 0) for row, _, _ in runs))
+        record_property(label + "_request_bytes", sum(n for _, n, _ in runs))
+        record_property(label + "_reply_bytes", sum(n for _, _, n in runs))
+        return [row for row, _, _ in runs]
+
+    process = server()
+    try:
+        cold = scan(process, [{"entries": entries, "retain": True} for entries in shards], "retained_cold")
+    finally:
+        process.kill()
+        process.wait()
+    references = [row["page_ref"] for row in cold]
+    assert len(set(references)) == 20
+
+    process = server()
+    try:
+        warm = scan(process, [{"page_ref": ref} for ref in references], "retained_warm")
+        assert all(row["unchanged_count"] == 500 and not row["changes"] for row in warm)
+        assert all(row["source_bytes_read"] == row["checkpoint_bytes_read"] == 0 for row in warm)
+        assert sum(row["page_ref_bytes_read"] for row in warm) < 750_000
+        path = Path(shards[0][3]["path"])
+        with path.open("a") as stream:
+            stream.write("free energy TOTEN = -2 eV\n")
+        path.with_name("INCAR").write_text("EDIFFG = -0.01\n")
+        Path(shards[7][3]["path"]).unlink()
+        changed = scan(process, [{"page_ref": ref} for ref in references], "retained_changed")
+        assert [index for index, row in enumerate(changed) if row["changes"]] == [0, 7]
+        assert changed[0]["changes"][0]["total_energy_ev"] == -2
+        assert changed[7]["changes"][0]["blockers"] == ["incremental_source_missing"]
+        assert all(not row["checkpoint_bytes_read"] for index, row in enumerate(changed) if index != 0)
+        assert changed[0]["page_ref"] != references[0]
+        bad_ref = references[4]
+        (evidence / "vasp-outcar-pages-v1" / bad_ref).write_bytes(b"broken")
+        assert call(process, page_ref=bad_ref)[0]["blockers"] == ["observation_page_corrupt_ref"]
+        assert call(process, page_ref=references[5])[0]["unchanged_count"] == 500
+        baseline = [{"id": item["id"], "path": item["path"], "if_observation_version": row["observation_version"]}
+                    for item, row in zip(shards[4], cold[4]["changes"], strict=True)]
+        other = server()
+        try:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                jobs = [pool.submit(call, p, entries=baseline, retain=True) for p in (process, other)]
+                assert [job.result()[0]["page_ref"] for job in jobs] == [bad_ref, bad_ref]
+            assert call(other, page_ref=bad_ref)[0]["unchanged_count"] == 500
+        finally:
+            other.kill()
+            other.wait()
+    finally:
+        process.kill()
+        process.wait()
+
+
 def test_xml_ionic_frames_and_sibling_disagreement_stdio(tmp_path):
     from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
 
@@ -686,9 +784,16 @@ def test_xml_ionic_frames_and_sibling_disagreement_stdio(tmp_path):
         xml.write_text(contents.replace(">-.02<", ">1.01<") + "</modeling>")
         positive = read()["output_crosscheck"]["ionic_stop_review"]
         assert positive["blockers"] == [] and positive["absolute_energy_change_ev"] == 1
+        oszicar.write_text(original_oszicar.replace("1 F= -1", "1 F= -1.25"))
+        mixed_pair = read()["output_crosscheck"]
+        assert "xml_oszicar_previous_toten_mismatch" in mixed_pair["issues"]
+        assert mixed_pair["ionic_stop_review"]["blockers"]
+        oszicar.write_text(original_oszicar)
         xml.write_text(contents + "</modeling>")
         contcar.write_text(body + "0 0 0 T F F\n")
         assert "xml_contcar_final_geometry_mismatch" in read()["output_crosscheck"]["issues"]
+        contcar.write_text(body + ".25 .1 0 T F F\n")
+        assert "fixed_fractional_coordinate_moved" in read()["output_crosscheck"]["issues"]
         contcar.write_text(body + ".25 0 0 T F F\n")
         xml.write_text(contents + "<calculation><scstep>")
         half = read(ionic_steps=[1, 3])
@@ -708,6 +813,10 @@ def test_xml_ionic_frames_and_sibling_disagreement_stdio(tmp_path):
         process_health = read(compare_local_outputs=False)["process_health"]
         assert process_health["first_force_block"]["step"] == 1
         assert [process_health["first_raw_force_windows"][str(n)]["window_steps"] for n in (5, 10, 20)] == [5, 10, 20]
+        xml.write_text("<modeling>" + settings + "".join(frames * 10) + "</modeling>")
+        oscillation = read(compare_local_outputs=False)["process_health"]["recent_raw_force_trend"]
+        assert oscillation["window_steps"] == 20
+        assert oscillation["current_max_ev_per_ang"] == pytest.approx((.01**2 + .5**2)**.5)
     finally:
         process.kill()
         process.wait()

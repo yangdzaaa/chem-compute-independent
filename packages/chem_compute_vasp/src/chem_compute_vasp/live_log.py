@@ -116,6 +116,22 @@ def _structure(path: Path) -> tuple[int, ...] | None:
         return None
 
 
+def _log_version(path, kind, policy, source, poscar, incar) -> str:
+    return hashlib.sha256(repr((_CHECKPOINT_VERSION, str(path), kind, policy, source, poscar, incar)).encode()).hexdigest()
+
+
+def current_outcar_version(path: Path, policy: str) -> str | None:
+    """Check the identity of an existing monitoring observation without loading a cursor."""
+    try:
+        source = path.stat()
+        if not stat.S_ISREG(source.st_mode) or (policy == "append_only" and not _append_only_flags(source)):
+            return None
+        return _log_version(path, "OUTCAR", policy, _stamp(source),
+                            _structure(path.parent / "POSCAR"), _structure(path.parent / "INCAR"))
+    except OSError:
+        return None
+
+
 def _sample(file: BinaryIO, size: int) -> tuple[bytes, int]:
     """Check a bounded prefix, midpoint and previous end on growth."""
     digest = hashlib.sha256()
@@ -460,9 +476,7 @@ def observe_log(
             cursor.checkpoint_target = None
         pending = size - cursor.offset
         incomplete = bool(pending or cursor.saved_summary.get("force_table_pending"))
-        version = hashlib.sha256(
-            repr((_CHECKPOINT_VERSION, str(path), kind, prefix_verification, before, poscar, input_stamp)).encode()
-        ).hexdigest()
+        version = _log_version(path, kind, prefix_verification, before, poscar, input_stamp)
         unchanged = version == if_observation_version
         repeat_problem = repeat_problem_observations and (incomplete or cursor.saved_summary.get("error_markers"))
         summary = deepcopy(cursor.saved_summary) if not unchanged or repeat_problem else {}

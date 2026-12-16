@@ -37,10 +37,19 @@ def _axis(value: str) -> tuple[float, ...]:
     return tuple(x / length for x in vector)
 
 
-def _compare_soc(root: Path, labels: list[str]) -> JsonDict:
+def _compare_soc(root: Path, labels: list[str], axes: JsonDict | None = None) -> JsonDict:
+    from chem_compute_vasp.magnetic_observation import soc_energy_resolution
     from chem_compute_vasp.text_output import stream_outcar_summary
 
     from servers.vasp_output_routes import truthy
+
+    if axes is not None:
+        from servers.vasp_family_checks import vasp_task_family_check
+
+        return vasp_task_family_check({
+            "workdir": str(root), "task_family": "soc_magnetism", "series_directories": labels,
+            "compare_magnetic_axes": axes,
+        })
 
     rows = []
     retry = []
@@ -83,11 +92,12 @@ def _compare_soc(root: Path, labels: list[str]) -> JsonDict:
                 raise ValueError("soc_axis_readback_mismatch")
             if settings is not None and signature != settings:
                 raise ValueError("soc_inputs_differ_beyond_saxis")
-            if any(math.dist(axis, other) < 1e-5 for other in axes):
+            if any(abs(sum(a * b for a, b in zip(axis, other, strict=True))) > 1 - 1e-8 for other in axes):
                 raise ValueError("duplicate_saxis")
             settings = signature
             axes.append(axis)
             row["toten_ev"] = summary["total_energy_ev"]
+            row["toten_print_resolution_ev"] = summary["toten_print_resolution_ev"]
         except (OSError, ValueError, IndexError) as exc:
             row["blocker"] = str(exc)
             retry.append(label)
@@ -95,9 +105,13 @@ def _compare_soc(root: Path, labels: list[str]) -> JsonDict:
         minimum = min(r["toten_ev"] for r in rows)
         for row in rows:
             row["relative_mev_per_cell"] = 1000 * (row["toten_ev"] - minimum)
+    precision = soc_energy_resolution(
+        {row["label"]: row["toten_ev"] for row in rows},
+        {row["label"]: row["toten_print_resolution_ev"] for row in rows},
+    ) if not retry else {}
     return {"status": "needs_attention" if retry else "review", "rows": rows,
             "axis_spread_mev_per_cell": None if retry else max(r["relative_mev_per_cell"] for r in rows),
-            "retry_labels": retry, "final_moment_direction_verified": False}
+            "retry_labels": retry, "final_moment_direction_verified": False, **precision}
 
 
 def vasp_soc_magnetism_check(arguments: JsonDict) -> JsonDict:
@@ -107,7 +121,9 @@ def vasp_soc_magnetism_check(arguments: JsonDict) -> JsonDict:
     if labels := arguments.get("anisotropy_directories"):
         if arguments.get("spin_comparison") or arguments.get("include_site_moments"):
             return {"status": "BLOCK", "blockers": ["choose_one_magnetic_operation"]}
-        return _compare_soc(workdir, labels)
+        return _compare_soc(workdir, labels, arguments.get("compare_magnetic_axes"))
+    if "compare_magnetic_axes" in arguments:
+        return {"status": "BLOCK", "blockers": ["magnetic_axes_require_anisotropy_directories"]}
     if comparison := arguments.get("spin_comparison"):
         return compare_spin_seeds(
             [workdir, *(Path(p).resolve() for p in comparison["other_workdirs"])],

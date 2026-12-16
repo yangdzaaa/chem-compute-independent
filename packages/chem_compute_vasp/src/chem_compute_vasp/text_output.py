@@ -6,6 +6,7 @@ import os
 import re
 from collections import deque
 from collections.abc import Callable
+from decimal import Decimal
 from pathlib import Path
 from statistics import median
 from typing import Any
@@ -307,6 +308,7 @@ def outcar_collector(
         "version_line": None,
         "run_header_count": 0,
         "total_energy_ev": None,
+        "toten_print_resolution_ev": None,
         "free_energy_ev": None,
         "energy_sigma0_ev": None,
         "energy_without_entropy_ev": None,
@@ -434,6 +436,11 @@ def outcar_collector(
                 # The last record is authoritative even if it is empty or
                 # malformed: never retain an older energy or a numeric prefix.
                 summary["total_energy_ev"] = _finite_outcar_energy_number(energy[1])
+                if summary["total_energy_ev"] is not None:
+                    exponent = Decimal(energy[1]).as_tuple().exponent
+                    summary["toten_print_resolution_ev"] = 10.0 ** exponent if -323 <= exponent <= 308 else None
+                else:
+                    summary["toten_print_resolution_ev"] = None
                 summary["free_energy_ev"] = summary["total_energy_ev"]
                 summary["energy_sigma0_ev"] = None
                 summary["energy_without_entropy_ev"] = None
@@ -537,6 +544,8 @@ def stream_vasprun_summary(
     wanted = set(ionic_steps or ())
     frames: dict[int, JsonDict] = {}
     first_forces: list[JsonDict] = []
+    recent_forces: deque[JsonDict] = deque(maxlen=20)
+    recent_free_energies: deque[float | None] = deque(maxlen=2)
     executed_settings: JsonDict = {}
     ordered_species: list[str] = []
     reading_atoms = False
@@ -634,6 +643,8 @@ def stream_vasprun_summary(
                     frames[frame["step"]] = final_frame
                 if len(first_forces) < 20:
                     first_forces.append({"step": frame["step"], "max_force_ev_per_ang": peak})
+                recent_forces.append({"step": frame["step"], "max_force_ev_per_ang": peak})
+                recent_free_energies.append(calculation_energies["free_energy_ev"])
         if name == "i" and energy_key is not None:
             calculation_energies[energy_key] = _finite_outcar_energy_number(
                 "".join(energy_parts).strip()
@@ -731,8 +742,12 @@ def stream_vasprun_summary(
                       ionic_frame_source="closed_calculation_elements",
                       ordered_species=ordered_species or None,
                       executed_ionic_settings=executed_settings,
+                      recent_ionic_free_energies_ev=list(recent_free_energies),
                       process_health={"first_force_block": first_forces[0] if first_forces else None,
-                                      "first_raw_force_windows": first_windows},
+                                      "first_raw_force_windows": first_windows,
+                                      "recent_raw_force_trend": _force_trend(list(recent_forces), force_field)
+                                      if recent_forces and all(row[force_field] is not None for row in recent_forces)
+                                      else None},
                       scientific_qualification_status="not_evaluated", can_promote_to_success=False)
         if frame_parse_error:
             result["blockers"] = [frame_parse_error]
