@@ -215,6 +215,8 @@ def test_absent_prefix_checkpoint_replays_and_reports_scope(series, monkeypatch)
 
 
 def test_insert_overlapping_segment_restores_nearest_available_checkpoint(series, monkeypatch):
+    import json
+
     import chem_compute_md.trajectory_stream as stream
 
     args, write = series
@@ -232,6 +234,7 @@ def test_insert_overlapping_segment_restores_nearest_available_checkpoint(series
     )
     density = full_options | dict(detail="density", stream_joint_residence=True)
     available = analyze_segments(paths, **density)["resume_state"]["checkpoints"]
+    assert all("segments" not in json.loads(checkpoint) for checkpoint in available.values())
     monkeypatch.setattr(stream, "CHECKPOINT_BYTES", len(available["1"]))
     old = analyze_segments(paths, **density)
     inserted = write("insert-middle.trr", range(6, 11))
@@ -249,6 +252,7 @@ def test_insert_overlapping_segment_restores_nearest_available_checkpoint(series
     assert evidence["reused_closed_segments"] == 1
     assert evidence["first_changed_segment"] == 2
     assert evidence["invalidated_previous_time_ps"] == [2.5, 3.25]
+    assert evidence["previous_dependency_time_ps"] == [1.75, 3.25]
     assert evidence["replayed_time_ps"] == [1, 3.25]
     assert [row["index"] for row in evidence["segment_reads"]] == [1, 2, 3]
     assert run["duplicates_removed"] == 3

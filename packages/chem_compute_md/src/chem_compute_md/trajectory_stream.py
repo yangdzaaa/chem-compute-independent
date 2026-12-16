@@ -840,6 +840,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         "block_frames",
         "step_interval",
         "step_clock",
+        "surface_motion",
         "growing",
         "orientation",
         "rdf_edges_nm",
@@ -860,6 +861,12 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     }:
         raise ValueError("density detail accepts selections and sampling only")
     tick = options.get("sampling_tick_ps")
+    track_surface = options.get("surface_motion", False)
+    if track_surface:
+        from chem_compute_md.surface_motion import observe_motion, report_motion
+
+        if stride != 1:
+            raise ValueError("surface_motion requires stride=1")
     elapsed_rdf = options.get("elapsed_rdf", False)
     if elapsed_rdf and (not tick or "rdf_edges_nm" not in options):
         raise ValueError("elapsed_rdf requires an explicit time grid and rdf_edges_nm")
@@ -1091,6 +1098,8 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
             )
         done = max((int(i) for i in checkpoints if int(i) <= matching), default=0)
         state = json.loads(checkpoints[str(done)]) if done else {}
+        if done:
+            state["segments"] = old_segments[:done]
         reason = "changed_segments" if done == matching else "checkpoint_unavailable"
         if prefix_changed and done == matching:
             reason = "growing_prefix_changed"
@@ -1121,6 +1130,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     elapsed = dict(state.get("elapsed", {}))
     joint_state = dict(state.get("joint", {}))
     contact_state = dict(state.get("contact", {}))
+    motion = dict(state.get("surface_motion", {}))
     joint_spell_state = deepcopy(state.get("joint_residence", {}))
     if event_selection and kind == "joint":
         joint_spell_state["record_index"] = index
@@ -1156,7 +1166,6 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
             cursor=cursor,
             total=total,
             observables=stats,
-            segments=[row[1:] for row in history],
             raw=raw,
             selected=selected,
             first_time=first,
@@ -1176,6 +1185,8 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
             summary["joint"] = joint_state
         if contact_cutoff is not None:
             summary["contact"] = contact_state
+        if track_surface:
+            summary["surface_motion"] = motion
         if joint_residence:
             summary["joint_residence"] = joint_spell_state
         if solvent:
@@ -1286,7 +1297,8 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         ):
             raise ValueError("invalid trajectory or cell")
         if charge_spec is not None or solvent:
-            z, e, area, normal, *_ = project(coords, cell, surface, edges)
+            z, e, area, normal, period, _ = project(coords, cell, surface, edges)
+            anchor = surface[0]
             if charge_spec is not None:
                 values = charge_moments(z, e, area, charges)
                 integrate_charge(charge_state, values, t[take])
@@ -1298,8 +1310,11 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
                 observe_shell(solvent_state, options, coords, cell, t[take], vectors)
             mobile = z[:, c + n]
         else:
-            z, e, area, *_ = project(coords, cell, list(range(len(surface))), edges)
+            z, e, area, normal, period, _ = project(coords, cell, list(range(len(surface))), edges)
+            anchor = 0
             mobile = z[:, len(surface) :]
+        if track_surface:
+            observe_motion(motion, coords[:, anchor], z[:, anchor], normal, period[:, 0], t[take])
         if options.get("orientation") or "rdf_edges_nm" in options:
             observe(
                 stats,
@@ -1398,7 +1413,13 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     count = selected // width
     if not count:
         raise ValueError("at least one complete density block required")
-    summary = dict(**snapshot(), config=config, files=files, checkpoints=checkpoints)
+    summary = dict(
+        **snapshot(),
+        config=config,
+        files=files,
+        checkpoints=checkpoints,
+        segments=[row[1:] for row in history],
+    )
     queried = (
         _elapsed_query(
             requested_windows,
@@ -1438,6 +1459,12 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
             processed_segments=list(range(done - int(grows_in_place), len(files))),
             segment_reads=segment_reads,
             invalidated_previous_time_ps=[old_segments[matching][2], old_segments[-1][3]]
+            if changed
+            else None,
+            previous_dependency_time_ps=[
+                old_segments[matching - 1][3] if matching else old_segments[0][2],
+                old_segments[-1][3],
+            ]
             if changed
             else None,
             replayed_time_ps=[history[segment_reads[0]["index"]][3], history[-1][-1]]
@@ -1529,6 +1556,8 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
                 nominal_spacing_frames=cursor.get("anchor_spacing_frames"),
                 unindexed_tail_frames=local_last - anchors[-1][0],
             )
+    if track_surface:
+        result["surface_motion"] = report_motion(motion)
     if solvent:
         report_solvent(solvent_state, options, result, horizon)
     if charge_spec is not None:

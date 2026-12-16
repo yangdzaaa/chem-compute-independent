@@ -166,6 +166,7 @@ def tools() -> list[ToolSpec]:
                     "resume_encoding":{"enum":["json","gzip_base64"],"description":"Density only. Set to gzip_base64 to pack the outgoing resume state for transport. Default json."},
                     "chunk_frames": {"type":"integer","minimum":1,"maximum":65536,"description":"Maximum raw XTC/TRR frames per read, default 256."},
                     "step_interval": {"type":"integer","minimum":1,"description":"Validate saved integrator step spacing including restart overlaps."},
+                    "surface_motion": {"type": "boolean", "description": "Track the selected reference plane's periodic fractional height and candidate nonaffine normal displacement; requires stride=1."},
                     "step_clock": object_schema({
                         "dt_ps": {"type": "number", "exclusiveMinimum": 0},
                         "origin_ps": {"type": "number"},
@@ -363,6 +364,18 @@ def tools() -> list[ToolSpec]:
                     "msd_unit": {"type": "string", "enum": ["nm^2", "angstrom^2", "m^2"]},
                     "fit_start": {"type": "number", "minimum": 0},
                     "fit_end": {"type": "number", "exclusiveMinimum": 0},
+                    "finite_size": object_schema({
+                        "geometry": {"const": "homogeneous_bulk_cubic_pbc"},
+                        "cell_nm": {"type": "array", "minItems": 3, "maxItems": 3,
+                                    "items": {**edges, "minItems": 3, "maxItems": 3}},
+                        "temperature_k": temperature,
+                        "shear_viscosity_mpa_s": {"type": "number", "exclusiveMinimum": 0},
+                        "viscosity_source_ref": {"type": "string", "minLength": 1},
+                        "cell_source_ref": {"type": "string", "minLength": 1},
+                    }, required=["geometry", "cell_nm", "temperature_k", "shear_viscosity_mpa_s",
+                                 "viscosity_source_ref", "cell_source_ref"]) | {
+                        "description": "Report the separate Yeh-Hummer term for a declared fixed cubic bulk cell with periodic boundaries, independently sourced shear viscosity in mPa s and a 3D MSD fit.",
+                    },
                     "topology_ref": {"type": "string"},
                     "force_field_ref": {"type": "string"},
                     "method_profile_ref": {"type": "string"},
@@ -697,7 +710,7 @@ def md_analysis_diffusion_from_msd(arguments: JsonDict) -> JsonDict:
     readiness = md_analysis_readiness_gate(arguments)
     if readiness["status"] != "PASS":
         return md_analysis_blocked_payload(readiness)
-    from chem_compute_md.msd_fit import MsdFitParameters, fit_msd
+    from chem_compute_md.msd_fit import MsdFitParameters, cubic_size_sensitivity, fit_msd
 
     fields = MsdFitParameters.model_fields
     parameters = MsdFitParameters.model_validate(
@@ -708,6 +721,10 @@ def md_analysis_diffusion_from_msd(arguments: JsonDict) -> JsonDict:
     diagnostic = fit_msd(arguments["time"], arguments["msd"], parameters)
     if diagnostic["status"] != "estimated":
         raise ValueError(diagnostic["reason"])
+    if "finite_size" in arguments:
+        diagnostic["finite_size_sensitivity"] = cubic_size_sensitivity(
+            arguments["finite_size"], parameters, diagnostic,
+        )
     return md_boundary_payload(
         {
             "status": "ok",

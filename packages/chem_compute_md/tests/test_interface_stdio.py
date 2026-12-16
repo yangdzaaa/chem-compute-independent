@@ -239,6 +239,103 @@ def test_router(tmp_path):
             assert documented["transport"]["block_frame_counts"] == [2, 2, 2]
             assert documented["transport"]["C"][0]["fit_support"]["same_lag_support"]
             assert documented["transport"]["C"][0]["diffusion_status"] == "unassessed"
+            heights = np.array([2, 2.2, 2.3, 2.5, 2.7, 2.8])
+            phases = np.array([0.8, 0.9, 0.03, 0.13, 0.23, 0.33])
+            physical_times = np.array([0, 1, 3, 4, 6, 8])
+            normals = np.tile([0, -1, 0], (len(heights), 1))
+            moving_cells = cells.copy()
+            moving_cells[:, 2, 1] = -heights
+            xyz_moving = (heights[:, None] * phases[:, None] * normals)[:, None, :]
+            xyz_moving = xyz_moving + np.array([[0, 0, 0], [0.07, -0.10, 0], [0.13, -0.29, 0]])
+            parts = [str(tmp_path / name) for name in ("moving_head.xtc", "moving_tail.trr")]
+            for path, part in zip(parts, (slice(0, 4), slice(3, None)), strict=True):
+                with md.open(path, "w") as sink:
+                    sink.write(
+                        xyz_moving[part],
+                        time=physical_times[part].astype(np.float32),
+                        step=physical_times[part].astype(np.int32),
+                        box=moving_cells[part],
+                    )
+            motion_args = {
+                key: example[key]
+                for key in (
+                    "topology",
+                    "surface",
+                    "carbon",
+                    "nitrogen",
+                    "edges_nm",
+                    "discard_ps",
+                    "stride",
+                    "block_frames",
+                )
+            }
+            motion_args.update(
+                paths=parts, sampling_tick_ps=1, max_interval_ps=2, surface_motion=True
+            )
+            moving = await stream(motion_args)
+            tail = await stream(motion_args | dict(detail="density", paths=parts[:1], growing=True))
+            joined = await stream(
+                motion_args
+                | dict(detail="density", resume_state=tail["resume_state"], growing=True)
+            )
+            actual = moving["surface_motion"]
+            expected = np.r_[
+                0, np.cumsum(np.diff(np.array([0.8, 0.9, 1.03, 1.13, 1.23, 1.33])) * heights[1:])
+            ]
+            assert actual["candidate_nonaffine_displacement_nm"] == pytest.approx(expected[-1])
+            assert actual["time_mean_displacement_nm"] == pytest.approx(
+                np.average(expected[:-1], weights=np.diff(physical_times))
+            )
+            assert joined["surface_motion"]["time_rms_displacement_nm"] == pytest.approx(
+                actual["time_rms_displacement_nm"]
+            )
+            assert joined["surface_motion"]["near_half_period_intervals"] == 0
+            assert joined["duplicates_removed"] == 1
+            assert moving["C"]["time_mean_mol_L"] == pytest.approx(joined["C"]["time_mean_mol_L"])
+            await stream(motion_args | dict(stride=2), expected="error")
+            diffusion_tool = "md_analysis_diffusion_from_msd"
+            diffusion_schema = await session.call_tool(
+                "chem_compute_list_tools",
+                dict(server="md-analysis", tool=diffusion_tool, detail="full"),
+            )
+            assert (
+                "finite_size"
+                in diffusion_schema.structuredContent["tools"][0]["inputSchema"]["properties"]
+            )
+            fit_example = skill_example(
+                "chem-md-real-compute-runbook", diffusion_tool, case="cubic_finite_size"
+            )
+
+            async def fit_size(fit_args, status="ok"):
+                reply = (
+                    await session.call_tool(
+                        "chem_compute_call_tool",
+                        dict(server="md-analysis", tool=diffusion_tool, arguments=fit_args),
+                    )
+                ).structuredContent
+                assert reply["status"] == status, reply
+                return (
+                    reply["result"]["msd_fit_diagnostics"]
+                    if status == "ok"
+                    else str(reply["error"])
+                )
+
+            sensitivity = await fit_size(fit_example)
+            expected_term = 2.837297 * 1.380649e-23 * 300 / (6 * np.pi * 0.001 * 12e-9) * 1e4
+            diagnostic = sensitivity["finite_size_sensitivity"]
+            assert sensitivity["candidate_diffusion_cm2_s"] == pytest.approx(1e-5)
+            assert diagnostic["additive_term_cm2_s"] == pytest.approx(expected_term)
+            assert diagnostic["term_over_candidate"] == pytest.approx(expected_term / 1e-5)
+            assert sensitivity["qualification"] == "not_evaluated"
+            rectangular = fit_example["finite_size"] | dict(
+                cell_nm=[[12, 0, 0], [0, 12, 0], [0, 0, 16]]
+            )
+            assert "cubic" in await fit_size(fit_example | dict(finite_size=rectangular), "error")
+            assert "fit_window_outside_data" in await fit_size(
+                fit_example | dict(fit_end=50), "error"
+            )
+            assert "3D cubic bulk" in await fit_size(fit_example | dict(dimensions=2), "error")
+            assert (await fit_size(fit_example))["finite_size_sensitivity"] == diagnostic
             sparse_path = str(tmp_path / "sparse-transport.trr")
             sparse_time = np.array([0, 2, 4, 7, 8, 9, 11, 12], dtype=np.float32)
             sparse_xyz = np.zeros((len(sparse_time), 3, 3), np.float32)

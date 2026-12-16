@@ -193,6 +193,7 @@ def analyze_frames(
     sampling_tick_ps=None,
     max_interval_ps=None,
     charge_profile=None,
+    surface_motion=False,
 ):
     t, box, x = [np.asarray(a, float) for a in (times_ps, boxes_nm, xyz_nm)]
     n = len(t)
@@ -212,6 +213,8 @@ def analyze_frames(
         raise ValueError("invalid trajectory shapes, values or cell")
     if stride < 1 or n < 2:
         raise ValueError("require positive stride and multiple frames")
+    if surface_motion and stride != 1:
+        raise ValueError("surface_motion requires stride=1")
     tick = sampling_tick_ps
     if tick is not None or max_interval_ps is not None:
         if (
@@ -385,6 +388,13 @@ def analyze_frames(
         result["joint_blocks"] = exposure_blocks(
             t, z, edges, area, carbon, nitrogen, block_frames, elapsed=bool(tick)
         )
+    if surface_motion:
+        from chem_compute_md.surface_motion import observe_motion, report_motion
+
+        motion = {}
+        anchor = surface[0]
+        observe_motion(motion, x[:, anchor], z[:, anchor], normal, period[:, 0], t)
+        result["surface_motion"] = report_motion(motion)
     contact = None
     if joint_contact_nm is not None:
         if not joint_blocks or not tick:

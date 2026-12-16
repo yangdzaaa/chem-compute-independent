@@ -148,7 +148,7 @@ LAMMPS 轨迹含 type 列时，查 `lammps_type_evidence` 的检查帧数和 ID�
 }
 ```
 
-核对 `new_frames`、`duplicates_removed` 和 `joint_elapsed` 的浓度乘积、协方差与联合时间比例。已关闭的段插入、变更或移除时，先核对修订后的有序路径，再用 `rebuild_changed=true` 恢复未变化前缀最近的检查点，重算其后的段。增长段即使保留同名及 inode，已消费前缀发生变化也会拒绝普通续读。核实修订后用同一开关从前一段恢复，检查 `growing_prefix_changed`。保留各副本的 `resume_state`。查看 `recovery.segment_reads` 中的解码帧和前缀校验字节，以及 `invalidated_previous_time_ps` 和 `replayed_time_ps`。索引扫描另有成本。检查点达到 2 MiB 预算后，缺失的检查点会退回更早的前缀。
+核对 `new_frames`、`duplicates_removed` 和 `joint_elapsed` 的浓度乘积、协方差与联合时间比例。已关闭的段插入、变更或移除时，先核对修订后的有序路径，再用 `rebuild_changed=true` 恢复未变化前缀最近的检查点，重算其后的段。增长段即使保留同名及 inode，已消费前缀发生变化也会拒绝普通续读。核实修订后用同一开关从前一段恢复，检查 `growing_prefix_changed`。保留各副本的 `resume_state`。查看 `recovery.segment_reads` 中的解码帧和前缀校验字节，以及 `invalidated_previous_time_ps` 和 `replayed_time_ps`。`previous_dependency_time_ps` 将旧结果的失效边界向前包含上一段的末帧，真实时长权重可能在此开始改变。分段索引只在整份回执中保存一份。索引扫描另有成本。检查点达到 2 MiB 预算后，缺失的检查点会退回更早的前缀。
 
 密度分析可用 `replica_workers=2` 并行读取两个独立副本，默认 1，最多 4，回包按请求种子顺序。配合 `isolate_failures=true` 保留其他副本的结果。声明 `expected_last_step` 严格拒绝不完整的副本。用 `extract` 从已校验的分段索引按页回读原始周期坐标。`indexed_snapshots` 保留原文件、源帧号、步号、时间和晶胞，帧号按去重、丢弃和 stride 后的序列解释。增长段在位置索引达到预算后加大间距，继续覆盖后续追加的记录。通过 `recovery.open_frame_index` 查看保留数、名义间距及末段顺读长度。实际抽帧读取量见 `indexed_anchor_seeks` 和 `indexed_frames_decoded`。桥接和连续解包坐标使用完整分析。氢键网络的真实时长均值见 `hydrogen_network.elapsed`。
 
@@ -268,9 +268,33 @@ LAMMPS 轨迹含 type 列时，查 `lammps_type_evidence` 的检查帧数和 ID�
 
 `residence_survival` 对已观测进入的事件估计驻留。左删失事件排除，右删失随访截止末帧。把 `restricted_mean_ps` 连同 `horizon_ps`、事件数和状态读取。只有共同截断时间才可比较不同副本的受限均值。`survival_at_horizon_ci95` 是截断点生存概率的 Greenwood 点区间，条件为事件独立，估计落在 0 或 1 时留空。读取 `initially_occupied_origins`、`reentered_origins` 和 `retained_origin_fraction` 检查离层偏差。两种拟合都有支持时，`survivor_minus_cohort_cm2_s` 给出同块配对差及其区间。记录间的瞬时退出与重入需要更密采样。
 
+对均匀体相、三维周期边界和固定立方胞，在 `md_analysis_diffusion_from_msd` 增加 `finite_size` 可比较 Yeh–Hummer 流体力学项与候选 D 的量级。提交三根盒矢量（nm）、同态温度和有来源的切变黏度（mPa s）。返回 `additive_term_cm2_s` 和 `term_over_candidate`，候选 D 仍使用显式区间的原始 MSD 拟合。界面、变胞、非立方胞和分方向 MSD 需要相应的有限尺寸模型。轨迹太短或拟合区间超出时间支持时，先补数据，不外推修正后的扩散系数。[Yeh–Hummer](https://doi.org/10.1021/jp0477147)
+
+```json mcp=md_analysis_diffusion_from_msd case=cubic_finite_size
+{
+  "time": [1, 2, 3, 4],
+  "msd": [0.006, 0.012, 0.018, 0.024],
+  "dimensions": 3,
+  "time_unit": "ps",
+  "msd_unit": "nm^2",
+  "fit_start": 1,
+  "fit_end": 4,
+  "finite_size": {
+    "geometry": "homogeneous_bulk_cubic_pbc",
+    "cell_nm": [[12, 0, 0], [0, 12, 0], [0, 0, 12]],
+    "temperature_k": 300,
+    "shear_viscosity_mpa_s": 1,
+    "viscosity_source_ref": "analytic test viscosity",
+    "cell_source_ref": "analytic cubic cell"
+  }
+}
+```
+
 密度模式可在保留状态后追加 `residence_horizon_ps=2.5` 查询共同随访期限。分别读取 `residence_at_horizon` 的 `restricted_mean_ps`、`administratively_censored` 和 `observed_follow_up_limit_ps`。超过某副本已观测进入事件的最长随访时，该副本返回 `insufficient_follow_up`。比较同一正期限且有支持的副本；重复查询不重新解码轨迹。
 
 双界面按电极分别传 `surface`，保留两侧法向和分箱。NaCl 与 MgCl₂ 分区共用 Cl⁻ 时核对 `packing_regions`、拓扑电荷、约束和生产段步号。声明了时间格的氢键网络提供 `hydrogen_network.elapsed`，多副本按副本等权汇总。块误差以块独立为前提。
+
+查看分箱参考面自身的运动时，在 `joined` 或 `joint_density` 示例加 `surface_motion=true` 并保持 `stride=1`。`wrapped_fraction_endpoints` 给出周期内起止高度，`candidate_nonaffine_displacement_nm` 累加每步最短周期分数位移乘末帧法向盒高。`time_mean_displacement_nm` 和 `time_rms_displacement_nm` 按实际间隔左持积分，原点为首个保留帧。变盒时核对 `near_half_period_intervals` 及 `largest_step_fraction`，短间隔仍可能漏过整周期跳跃。不同副本或两侧电极分别查看结果。密度模式保存上一帧状态，重启重复帧通过原有身份校验后去重。参考面的运动和相对于该面的 C/N 分箱是不同观测量。
 
 多副本 WHAM 使用现有 `windows`、`trajectory_windows` 或 `colvar_windows`。按副本连续输入完全相同的有序窗中心和力常数，每副本内中心递增。声明共同的 `reference_bin`。可选的 `blocks` 在每副本分别分块，块内覆盖也须连通。以下合成占据数用两个副本说明参考箱和区间。
 
