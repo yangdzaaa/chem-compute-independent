@@ -350,20 +350,21 @@ def doscar_observation(root, options, *, cache=None):
             unchanged(stamps)
             return json.dumps(table, allow_nan=False)
 
-        key = ["doscar.v1", path.name, source["source_sha256"], options.get("projection"), structure_ref]
+        key = ["doscar.v2", path.name, source["source_sha256"].lower(), options.get("projection"), structure_ref]
         table = json.loads(cache.get(key, read) if cache else read())
         unchanged(stamps)
         axis = np.asarray(table.pop("energy_ev"))
         curves = table.pop("density_states_per_ev")
         result = {}
         for spin, curve in curves.items():
-            area, center, width = moments(axis, np.asarray(curve), [lo, hi])
+            density = np.asarray(curve)
+            area, center, width = moments(axis, density, [lo, hi])
             magnetic = spin in {"mx", "my", "mz"}
             result[spin] = {
                 "states": area, "center_ev": None if magnetic else center,
                 "width_ev": None if magnetic else width,
                 "near_fermi_states": None if radius is None else moments(
-                    axis, np.asarray(curve), [-radius, radius],
+                    axis, density, [-radius, radius],
                 )[0],
                 "reason": "window_outside_grid" if area is None else (
                     "signed_spin_component" if magnetic else
@@ -371,6 +372,10 @@ def doscar_observation(root, options, *, cache=None):
                     "negative_variance" if width is None else None
                 ),
             }
+            if options.get("occupied"):
+                result[spin]["below_fermi_window_states"] = (
+                    moments(axis, density, [lo, min(hi, 0)])[0] if lo < 0 else 0.0
+                ) if not magnetic and area is not None else None
     except (IndexError, KeyError, OSError, TypeError, ValueError) as exc:
         return {"status": "blocked", "reason": str(exc)[:180], "source": source}
     output = {
@@ -398,13 +403,15 @@ def projected_bands(path, options, *, stamp, cache=None):
         return json.dumps(data, allow_nan=False)
 
     selection = {
-        name: options[name] for name in ("atom", "orbital", "kpoints_1based", "bands_1based")
+        name: options[name] for name in ("atom", "orbital", "kpoints_1based", "bands_1based", "noncollinear")
         if name in options
     }
     key = ["procar.v1", path.name, options["source"]["source_sha256"], selection]
     data = json.loads(cache.get(key, read) if cache else read())
     channels = data["channels"]
     if "spin" in options:
+        if options.get("noncollinear"):
+            raise ValueError("procar_noncollinear_spin_filter_unavailable")
         spin = options["spin"]
         if spin not in channels:
             raise ValueError("procar_spin_unavailable")
@@ -417,7 +424,7 @@ def projected_bands(path, options, *, stamp, cache=None):
     return data
 
 
-def field_observation(path, options):
+def field_observation(path, options, *, stamp=None, cache=None):
     import numpy as np
 
     from chem_compute_vasp.electronic_field import grid_sections, open_grid, read_grid_header
@@ -451,14 +458,32 @@ def field_observation(path, options):
     axis_name = options.get("axis", "c")
     axis = "abc".index(axis_name)
     slice_index = options.get("slice_index_0based")
-    with open_grid(path) as stream:
-        structure, shape = read_grid_header(stream)
-        profile, plane, count = grid_sections(
-            stream, shape, axis, slice_index, component,
-            field="charge" if charge else "elf" if name == "ELFCAR" else "potential",
-        )
+    def reduce():
+        with open_grid(path) as stream:
+            structure, shape = read_grid_header(stream)
+            profile, plane, count = grid_sections(
+                stream, shape, axis, slice_index, component,
+                field="charge" if charge else "elf" if name == "ELFCAR" else "potential",
+            )
+        if stamp is not None:
+            unchanged([(path, stamp)])
+        return {
+            "shape": list(shape), "profile": profile.tolist(),
+            "plane": plane.tolist() if plane is not None else None, "count": count,
+            "lattice": structure.lattice.matrix.tolist(), "volume": structure.volume,
+        }
+
+    if cache is None:
+        reduced = reduce()
+    else:
+        key = ["field_sections.v1", name, options["source"]["source_sha256"].lower(), axis, slice_index, component]
+        reduced = json.loads(cache.get(key, lambda: json.dumps(reduce(), allow_nan=False)))
+    shape = reduced["shape"]
+    profile = np.asarray(reduced["profile"])
+    plane = reduced["plane"]
+    count = reduced["count"]
     frac = np.arange(shape[axis]) / shape[axis]
-    lattice = structure.lattice.matrix
+    lattice = np.asarray(reduced["lattice"])
     axes = [i for i in range(3) if i != axis]
     normal = np.cross(*lattice[axes])
     normal /= np.linalg.norm(normal)
@@ -481,12 +506,14 @@ def field_observation(path, options):
         result.update(integral_e=float(profile.mean()), unit="e/angstrom^3")
         if name == "CHGDIFF":
             result["derivation_verified"] = False
-        profile = profile / structure.volume
+        profile = profile / reduced["volume"]
         if plane is not None:
-            plane /= structure.volume
+            plane = (np.asarray(plane) / reduced["volume"]).tolist()
     if name == "LOCPOT":
         result.update(unit="eV")
         if "vacuum_fraction" in options or "fermi_ev" in options:
+            if "vacuum_fraction" not in options or "fermi_ev" not in options or axis_name != "c":
+                raise ValueError("work_function_requires_c_axis_window_and_fermi")
             lo, hi = options["vacuum_fraction"]
             points = profile[(frac >= lo) & (frac < hi)]
             if not 0 <= lo < hi <= 1 or len(points) < 2 or count != 1:
@@ -502,8 +529,10 @@ def field_observation(path, options):
     if plane is not None:
         result["slice"] = {
             "index_0based": slice_index, "fractional_axis": float(frac[slice_index]),
-            "axes": ["abc"[i] for i in axes], "values": plane.tolist(),
+            "axes": ["abc"[i] for i in axes], "values": plane,
         }
+    if cache is not None:
+        result["disk_hits"] = cache.hits
     return result
 
 
@@ -517,7 +546,7 @@ def observation(root, options, *, bands, cache=None):
         )
         result = (
             projected_bands(path, options, stamp=stamp, cache=cache)
-            if bands else field_observation(path, options)
+            if bands else field_observation(path, options, stamp=stamp, cache=cache)
         )
         unchanged([(path, stamp)])
         json.dumps(result, allow_nan=False)

@@ -72,10 +72,10 @@ def _doscar_table(lines, options, structure):
     import numpy as np
 
     first = next(lines)
-    if not first or not first[0].lstrip("+-").isdigit():
+    if len(first) != 4:
         raise ValueError("doscar_atom_count_invalid")
-    atoms = int(first[0])
-    if not 1 <= atoms <= 1000000:
+    count, atoms, projected_dos, _ = map(int, first)
+    if not 1 <= atoms <= count <= 1000000 or projected_dos not in (0, 1):
         raise ValueError("doscar_invalid_atom_count")
     for _ in range(4):
         next(lines)
@@ -96,9 +96,13 @@ def _doscar_table(lines, options, structure):
     channels = {"scalar": total[:, 1]} if width == 3 else {"up": total[:, 1], "down": total[:, 2]}
     chosen = []
     mode = None
+    selected = set()
+    expected_width = None
     if projection is not None:
-        if atoms < 1:
+        if count != atoms:
             raise ValueError("doscar_projection_empty_spheres_unsupported")
+        if not projected_dos:
+            raise ValueError("doscar_projection_missing")
         selected = selected_ions(projection, structure, atoms)
         chosen = sorted(selected)
         mode = projection["spin_mode"]
@@ -114,27 +118,28 @@ def _doscar_table(lines, options, structure):
         }[mode]
         sums = np.zeros((nedos, len(labels)))
         offsets = [1 + len(labels) * basis.index(orbital) for orbital in orbitals]
-        for ion in range(1, atoms + 1):
-            block = next(lines)
-            if int(block[2]) != nedos or abs(numbers(block[:4])[3] - fermi) > 1e-6:
-                raise ValueError("doscar_projection_reference_mismatch")
-            keep_ion = ion in selected
-            for i in range(nedos):
-                fields = next(lines)
-                if len(fields) != 1 + len(labels) * len(basis):
-                    raise ValueError("doscar_projection_column_mismatch")
-                # Check all grids and numeric values, retaining only requested ions.
-                row = numbers(fields)
-                if abs(row[0] - axis[i]) > 1e-6:
-                    raise ValueError("doscar_projection_energy_grid_mismatch")
-                if keep_ion:
-                    for start in offsets:
-                        sums[i] += row[start : start + len(labels)]
+        expected_width = 1 + len(labels) * len(basis)
+    sections = count if projected_dos else 0
+    for ion in range(1, sections + 1):
+        block = next(lines)
+        if int(block[2]) != nedos or abs(numbers(block[:4])[3] - fermi) > 1e-6:
+            raise ValueError("doscar_projection_reference_mismatch")
+        keep_ion = ion in selected
+        for i in range(nedos):
+            row = numbers(next(lines))
+            if expected_width is None:
+                expected_width = len(row)
+            if len(row) != expected_width or len(row) < 2:
+                raise ValueError("doscar_projection_column_mismatch")
+            if abs(row[0] - axis[i]) > 1e-6:
+                raise ValueError("doscar_projection_energy_grid_mismatch")
+            if keep_ion:
+                for start in offsets:
+                    sums[i] += row[start : start + len(labels)]
+    if projection is not None:
         channels = {label: sums[:, i] for i, label in enumerate(labels)}
-    # Consume the rest in the total-DOS case to validate a gzip trailer.
-    for _ in lines:
-        if projection is not None:
-            raise ValueError("doscar_unexpected_extra_table")
+    if next(lines, None) is not None:
+        raise ValueError("doscar_unexpected_extra_table")
     if "up" in channels:
         channels["sum"] = channels["up"] + channels["down"]
     return {
@@ -172,13 +177,14 @@ def _procar_table(lines, options):
     counts = next(lines) if header[0] == "PROCAR" else header
     kpoints, bands, ions = procar_dimensions(counts)
     atom, orbital = options["atom"], options["orbital"]
+    noncollinear = options.get("noncollinear", False)
     if not 1 <= atom <= ions:
         raise ValueError("procar_invalid_atom")
     k_selection = selection_indices(options, "kpoints_1based", kpoints)
     band_selection = selection_indices(options, "bands_1based", bands)
     n_k = len(k_selection) if k_selection is not None else kpoints
     n_bands = len(band_selection) if band_selection is not None else bands
-    if n_k * n_bands > MAX_SELECTED_POINTS // 2:
+    if n_k * n_bands > MAX_SELECTED_POINTS // (4 if noncollinear else 2):
         raise ValueError("procar_selection_point_limit")
     selected_k = sorted(k_selection) if k_selection is not None else list(range(1, kpoints + 1))
     selected_bands = sorted(band_selection) if band_selection is not None else list(range(1, bands + 1))
@@ -186,8 +192,10 @@ def _procar_table(lines, options):
     spins = []
     axes = []
     first_geometry = None
-    for spin in range(2):
+    magnetization_axes = ("mx", "my", "mz") if noncollinear else ()
+    for spin in range(1 if noncollinear else 2):
         table = {"energy_ev": [], "weight": [], "occupation": []}
+        table.update({axis: [] for axis in magnetization_axes})
         geometry = hashlib.sha256()
         for kpoint in range(1, kpoints + 1):
             row = next(lines)
@@ -215,10 +223,16 @@ def _procar_table(lines, options):
                     raise ValueError("procar_orbital_basis_mismatch")
                 keep = keep_k and (band_selection is None or band in band_selection)
                 weight = procar_weight(lines, ions, atom, header.index(orbital), len(header), keep)
+                magnetization = [
+                    procar_weight(lines, ions, atom, header.index(orbital), len(header), keep)
+                    for _ in magnetization_axes
+                ]
                 if keep:
                     columns["energy_ev"].append(energy)
                     columns["occupation"].append(occupation)
                     columns["weight"].append(weight)
+                    for axis, value in zip(magnetization_axes, magnetization, strict=True):
+                        columns[axis].append(value)
             if keep_k:
                 for name, values in columns.items():
                     table[name].append(values)
@@ -230,19 +244,26 @@ def _procar_table(lines, options):
         counts = next(lines, None)
         if counts is None:
             break
+        if noncollinear:
+            raise ValueError("procar_unexpected_extra_noncollinear_table")
         if counts[0] == "PROCAR":
             counts = next(lines)
         if spin or not counts[0].startswith("#"):
             raise ValueError("procar_incomplete_or_noncollinear")
         if procar_dimensions(counts) != (kpoints, bands, ions):
             raise ValueError("procar_spin_dimension_mismatch")
-    names = ["up", "down"] if len(spins) == 2 else ["unpolarized"]
+    if noncollinear:
+        table["projected_magnetization"] = {axis: table.pop(axis) for axis in magnetization_axes}
+        names = ["noncollinear"]
+    else:
+        names = ["up", "down"] if len(spins) == 2 else ["unpolarized"]
     return {
         "channels": dict(zip(names, spins, strict=True)),
         "kpoints_fractional": [row[:3] for row in axes],
         "k_weights": [row[3] for row in axes],
         "kpoints_1based": selected_k,
         "bands_1based": selected_bands,
+        **({"spin_axes_verified": False} if noncollinear else {}),
     }
 
 

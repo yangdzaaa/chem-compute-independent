@@ -261,6 +261,25 @@ def test_chon_mcp_grouped_training_reload_and_refusal(tmp_path):
                 assert study["observations"][0]["structure_fingerprint"] == study["observations"][1]["structure_fingerprint"]
                 assert "2:cross_group_same_adsorbed_geometry" in study["ml_handoff"]["blockers"]
                 assert "receipt" not in ml(dict(request, adsorption_study=study))
+                rotated_pos = position_path.read_text()
+                shifted_pos = rotated_pos.replace("0 0 0\n.5 .5 .5", ".25 .125 .375\n.75001 .625 .875")
+                position_path.write_text(shifted_pos)
+                path = originals[0][0]
+                rotated = path.read_text()
+                shifted = rotated.replace(
+                    '<varray name="positions"><v>0 0 0</v><v>.5 .5 .5</v>',
+                    '<varray name="positions"><v>.25 .125 .375</v><v>.75001 .625 .875</v>',
+                )
+                path.write_text(shifted)
+                sample["source_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+                shifted_study = invoke("electronic-post", "sumo_band_dos_render", params)["adsorption_study"]
+                blockers = shifted_study["ml_handoff"]["blockers"]
+                assert "2:cross_group_same_adsorbed_geometry" in blockers, blockers
+                path.write_text(shifted.replace(".75001 .625 .875", ".78 .625 .875"))
+                position_path.write_text(shifted_pos.replace(".75001 .625 .875", ".78 .625 .875"))
+                sample["source_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+                distinct = invoke("electronic-post", "sumo_band_dos_render", params)["adsorption_study"]
+                assert distinct["ml_handoff"]["labels"], distinct["ml_handoff"]["blockers"]
                 for ref, (path, original, digest) in zip(references, originals, strict=True):
                     path.write_text(original)
                     ref["source_sha256"] = digest
@@ -275,6 +294,40 @@ def test_chon_mcp_grouped_training_reload_and_refusal(tmp_path):
     finally:
         server.kill()
         server.wait()
+
+
+def test_periodic_geometry_identity():
+    from chem_compute_vasp.electronic_adsorption import (
+        cross_group_geometry_conflicts,
+        same_periodic_geometry,
+    )
+
+    first = {
+        "lattice_angstrom": [[3, 0, 0], [1, 4, 0], [0.1, 0.2, 8]],
+        "symbols": ["Ag", "Ag", "C"],
+        "fractional": [[0, 0, 0.1], [0.5, 0.5, 0.1], [0.1, 0.3, 0.4]],
+    }
+    shifted = {
+        "lattice_angstrom": [[0, 3, 0], [-4, 1, 0], [-0.2, 0.1, 8]],
+        "symbols": ["C", "Ag", "Ag"],
+        "fractional": [[0.3, 0.4, 0.7], [-0.3, 0.6, 0.4], [0.2, 0.1, 0.4]],
+    }
+    assert same_periodic_geometry(first, shifted)
+    sources = {
+        "a": dict(first, method={"ENCUT": 450}, corrections={}, potential_titles={}),
+        "b": dict(shifted, method={"ENCUT": 500}, corrections={}, potential_titles={}),
+    }
+    observations = [
+        {"sample_id": key, "source_sha256": key * 64, "parent_id": key, "element": "Ag", "structure_fingerprint": key}
+        for key in sources
+    ]
+    assert cross_group_geometry_conflicts(observations, ("parent_id", "element"), sources) == []
+    observations[1]["source_sha256"] = observations[0]["source_sha256"]
+    assert cross_group_geometry_conflicts(observations, ("parent_id", "element"), sources) == [
+        "a:cross_group_same_adsorbed_source", "b:cross_group_same_adsorbed_source",
+    ]
+    shifted["fractional"][0][0] += 0.1
+    assert not same_periodic_geometry(first, shifted)
 
 
 def test_replicates_and_leverage():

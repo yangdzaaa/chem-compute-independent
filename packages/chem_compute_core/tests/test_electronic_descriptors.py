@@ -509,7 +509,7 @@ def test_native_spectrum_skill_example(tmp_path, tool, case, field, filename):
     args["workdir"] = str(tmp_path)
     options = args[field]
     if field == "doscar":
-        text = "2 16.0 1 1 1\nCAR\n1 0 0\n0 1 0\n0 0 1\n"
+        text = "2 2 1 0\n64.0 4e-10 4e-10 4e-10 1e-15\n300\nCAR\nAg H\n"
         text += "4 0 3 2 1\n"
         text += "1 2 3 0 0\n2 2 3 1 1.5\n3 2 3 2 3\n"
         for weights in ("1 2 5 7", "20 30 60 90"):
@@ -557,6 +557,9 @@ def test_native_spectrum_skill_example(tmp_path, tool, case, field, filename):
             assert result["atoms_1based"] == [1]
             assert result["channels"]["sum"]["states"] == pytest.approx(12)
             assert result["channels"]["down"]["near_fermi_states"] == pytest.approx(3.5)
+            assert result["channels"]["down"]["below_fermi_window_states"] == pytest.approx(3.5)
+            assert result["channels"]["sum"]["center_ev"] == pytest.approx(0)
+            assert result["channels"]["sum"]["width_ev"] == pytest.approx(1 / (12 ** 0.5))
             options["window_ev"] = [-0.25, 0.25]
             updated = run(5)
             assert updated["channels"]["sum"]["states"] == pytest.approx(6)
@@ -575,6 +578,47 @@ def test_native_spectrum_skill_example(tmp_path, tool, case, field, filename):
         assert run(7)["reason"] == "compressed_grid_corrupt_or_truncated"
         options["source"] = write(path, payload)
         assert run(8) == updated
+        if field == "doscar":
+            projection = options.pop("projection")
+            options["source"] = write(path, gzip.compress(text.rsplit("\n", 2)[0].encode()))
+            assert run(9)["reason"] == "doscar_truncated"
+            projection["spin_mode"] = "noncollinear"
+            options["projection"] = projection
+            noncollinear = text.replace("1 2 3 0 0\n2 2 3 1 1.5\n3 2 3 2 3", "1 3 0\n2 3 1\n3 3 2")
+            noncollinear = noncollinear.replace("5 7", "5 -3 0 1").replace("1 2 5", "1 2 0 0 5").replace("20 30 60 90", "20 30 0 0 60 90 0 0")
+            options["source"] = write(path, gzip.compress(noncollinear.encode()))
+            vector = run(10)
+            assert vector["status"] == "ok", vector
+            assert vector["channels"]["mx"]["states"] == pytest.approx(-1.5)
+            assert vector["channels"]["mx"]["center_ev"] is None
+            assert vector["channels"]["mx"]["below_fermi_window_states"] is None
+            assert not vector["spin_axes_verified"]
+        else:
+            noncollinear = skill_example(
+                "chem-vasp-real-compute-runbook", tool, case="native_procar_noncollinear",
+            )
+            options.clear()
+            options.update(noncollinear[field])
+            first_spin = text.split("# of k-points:")
+            block = first_spin[0] + "# of k-points:" + first_spin[1]
+            table = "tot 0.3 0.7 1.0\n"
+            signed_components = (
+                "1 0.01 -0.20 0\n2 0 -0.10 0\ntot 0.01 -0.30 0\n"
+                "1 0.01 0.30 0\n2 0 0.10 0\ntot 0.01 0.40 0\n"
+                "1 0.01 0.40 0\n2 0 0.10 0\ntot 0.01 0.50 0\n"
+            )
+            spinor = gzip.compress(block.replace(table, table + signed_components).encode())
+            options["source"] = write(path, spinor)
+            result = run(9)
+            assert result["status"] == "ok", result
+            channel = result["channels"]["noncollinear"]
+            assert channel["weight"] == [[0.6]]
+            assert channel["projected_magnetization"] == {"mx": [[-0.2]], "my": [[0.3]], "mz": [[0.4]]}
+            assert not result["spin_axes_verified"]
+            options["source"] = write(path, gzip.compress(block.encode()))
+            assert run(10)["status"] == "blocked"
+            options["source"] = write(path, spinor)
+            assert run(11)["channels"] == result["channels"]
     finally:
         server.kill()
         server.wait()

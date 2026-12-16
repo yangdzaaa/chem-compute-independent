@@ -699,16 +699,21 @@ def test_paired_leave_element_out_through_mcp(tmp_path):
     for sample, metal in zip(args["dos_batch"]["samples"], ("Fe", "Fe", "Ni", "Ni", "Pd", "Pd"), strict=True):
         key = sample["id"]
         spec = config["files"][key]
+        adsorbate_position = f"{0.5 + int(key) * 0.01:.2f} .5 .5"
         original_metal = spec["energy"]["material_id"].split("-")[0]
         for ref in (sample, spec["energy"]["clean"]):
             path = tmp_path / ref["path"]
             content = path.read_text().replace(original_metal, metal).replace(
                 "<modeling>", f"<modeling><!-- {key} -->"
             )
+            if ref is sample:
+                content = content.replace("<v>.5 .5 .5</v>", f"<v>{adsorbate_position}</v>")
             path.write_text(content)
             ref["source_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
         ads_structure = tmp_path / sample["evidence"]["structure"]["path"]
-        ads_structure.write_text(ads_structure.read_text().replace(original_metal, metal))
+        ads_structure.write_text(
+            ads_structure.read_text().replace(original_metal, metal).replace(".5 .5 .5", adsorbate_position)
+        )
         pos = tmp_path / spec["pair"]["directory"] / "POSCAR"
         pos.write_text(f"clean\n1\n4 0 0\n0 4 0\n0 0 4\n{metal}\n1\nDirect\n0 0 0\n")
         spec["pair"]["structure"] = {

@@ -97,9 +97,13 @@ def dos_schema():
         },
         ["site", "orbital"],
     )
-    return object_schema(
+    schema = object_schema(
         {
-            "samples": {"type": "array", "minItems": 1, "maxItems": 1024, "items": sample},
+            "samples": {"type": "array", "minItems": 1, "maxItems": 10000, "items": sample},
+            "sample_manifest": {
+                **source_schema(),
+                "description": "For observation shards, a hash-bound local JSON array of DOS sample records.",
+            },
             "selections": {"type": "array", "minItems": 1, "maxItems": 32, "items": selection},
             "window_ev": {
                 "type": "array",
@@ -131,8 +135,10 @@ def dos_schema():
                 "description": "Return ordered JSON, method compatibility, missing reasons and feature-only CSV for complete compatible batches. Labels and group splits remain separate.",
             },
         },
-        ["samples", "selections", "window_ev", "near_fermi_ev"],
+        ["selections", "window_ev", "near_fermi_ev"],
     )
+    schema["oneOf"] = [{"required": ["samples"]}, {"required": ["sample_manifest"]}]
+    return schema
 
 
 def analysis_schema():
@@ -242,6 +248,10 @@ def doscar_schema():
             },
             "near_fermi_ev": {"type": "number", "exclusiveMinimum": 0},
             "curves": {"type": "boolean"},
+            "occupied": {
+                "type": "boolean",
+                "description": "Integrate the requested window below E_F as a zero-temperature spectral proxy.",
+            },
             "persistent_cache": {"type": "boolean"},
         },
         ["source", "window_ev"],
@@ -672,6 +682,7 @@ def tools() -> list[ToolSpec]:
                             },
                             "axis": {"type": "string", "enum": ["a", "b", "c"]},
                             "slice_index_0based": {"type": "integer", "minimum": 0},
+                            "persistent_cache": {"type": "boolean"},
                             "vacuum_fraction": {
                                 "type": "array",
                                 "items": {"type": "number"},
@@ -791,7 +802,7 @@ def tools() -> list[ToolSpec]:
         ToolSpec(
             name="pyprocar_band_dos_render",
             description=(
-                "Plan pyprocar rendering or use parse_only observation to read collinear PROCAR bands "
+                "Plan pyprocar rendering or use parse_only observation to read native PROCAR bands "
                 "by one-based atom, exact orbital header, and optional one-based k-point and band indices."
             ),
             input_schema=object_schema(
@@ -803,6 +814,10 @@ def tools() -> list[ToolSpec]:
                             "orbital": {"type": "string"},
                             "fermi_ev": {"type": "number"},
                             "spin": {"type": "string", "enum": ["up", "down", "unpolarized"]},
+                            "noncollinear": {
+                                "type": "boolean",
+                                "description": "Read the three native signed spinor projections after each total table.",
+                            },
                             "kpoints_1based": {
                                 "type": "array", "minItems": 1, "uniqueItems": True,
                                 "items": {"type": "integer", "minimum": 1},
@@ -1550,21 +1565,30 @@ def sumo_band_dos_render(arguments: JsonDict, *, handoff=False, prepare_inputs=F
         if not arguments.get("parse_only"):
             return {"status": "blocked", "reason": "parse_only_required"}
         try:
+            batch_options = arguments["dos_batch"]
+            config = arguments.get("dataset")
+            shard = (config or {}).get("observation_page", {}).get("shard")
+            if "sample_manifest" in batch_options:
+                if shard is None or "samples" in batch_options:
+                    raise ValueError("sample_manifest_requires_observation_shard")
+                from servers.electronic_dataset import read_shard_manifest
+
+                batch_options = dict(batch_options, samples=read_shard_manifest(
+                    workdir, batch_options["sample_manifest"], shard, dos_schema()["properties"]["samples"],
+                ))
+            if "samples" not in batch_options:
+                raise ValueError("dos_samples_required")
+            if len(batch_options["samples"]) > 32 and shard is None:
+                raise ValueError("batch_requires_observation_shard")
             if "dataset" in arguments:
                 from servers.electronic_dataset import material_dataset, observation_shard
 
-                batch_options, config = arguments["dos_batch"], arguments["dataset"]
-                shard = config.get("observation_page", {}).get("shard")
                 if shard is not None:
                     return observation_shard(workdir, batch_options, config, shard, cache=cache)
-                if len(batch_options["samples"]) > 32:
-                    raise ValueError("batch_requires_observation_shard")
                 return material_dataset(
                     workdir, batch_options, config, cache=cache,
                 )
-            if len(arguments["dos_batch"]["samples"]) > 32:
-                raise ValueError("batch_requires_observation_shard")
-            result = dos_batch(workdir, arguments["dos_batch"], cache=cache)
+            result = dos_batch(workdir, batch_options, cache=cache)
             if cache:
                 result["disk_hits"] = cache.hits
             return result
@@ -1601,7 +1625,7 @@ def local_observation(arguments, workdir, *, bands):
         return {"status": "blocked", "reason": "parse_only_required"}
     options = arguments["observation"]
     cache = None
-    if bands and options.get("persistent_cache"):
+    if options.get("persistent_cache"):
         from servers.electronic_cache import ElectronicCache
 
         try:
