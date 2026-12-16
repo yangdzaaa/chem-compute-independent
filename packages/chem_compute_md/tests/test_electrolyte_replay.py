@@ -120,13 +120,7 @@ def test_native_solution(tmp_path, monkeypatch, pairs):
         steps = np.arange(18, 81, 2, dtype=np.int32)
         with md.open(paths[-1], "w") as f:
             f.write(np.array(xyz), time=steps * 0.0005, step=steps, box=np.array(box))
-    result = analyze_segments(
-        [paths[0]],
-        gro.name,
-        0,
-        1,
-        seed=17,
-        replicas=[dict(seed=29, paths=paths[1:])],
+    selections = dict(
         step_interval=2,
         expected_last_step=80,
         surface=[0],
@@ -142,6 +136,9 @@ def test_native_solution(tmp_path, monkeypatch, pairs):
             if i >= 3
         ],
         shell=dict(center=0, radius_nm=0.7),
+    )
+    result = analyze_segments(
+        [paths[0]], gro.name, 0, 1, seed=17, replicas=[dict(seed=29, paths=paths[1:])], **selections
     )
     for path, run in zip(paths, result["replicas"], strict=True):
         with md.open(path) as f:
@@ -161,3 +158,50 @@ def test_native_solution(tmp_path, monkeypatch, pairs):
         assert crop["step"] == 18 + 2 * crop["frame"]
         assert crop["molecule_map"] == [dict(source_molecule=0, crop_indices=[1, 2])]
         assert crop["atom_serials"] == [1, 2, 3]
+        # Re-encode the same coordinates, without claiming a LAMMPS integration.
+        dump = tmp_path / (path + ".dump")
+        with dump.open("w") as out:
+            for step, coords, cell in zip(steps, xyz, box, strict=True):
+                out.write(
+                    f"ITEM: TIMESTEP\n{step}\nITEM: NUMBER OF ATOMS\n{len(names)}\nITEM: BOX BOUNDS pp pp pp\n"
+                )
+                for length in np.diag(cell):
+                    out.write(f"0 {10 * float(length):.12g}\n")
+                out.write("ITEM: ATOMS id element x y z\n")
+                for j in reversed(range(len(names))):
+                    pos = " ".join(f"{10 * float(v):.12g}" for v in coords[j])
+                    out.write(f"{101 + j} {names[j].capitalize()} {pos}\n")
+        for engine, dt in (("lammps_real", 0.5), ("lammps_metal", 0.0005)):
+            native = dict(
+                engine=engine,
+                dt=dt,
+                first_step=18,
+                step_interval=2,
+                topology_symbols=[v.capitalize() for v in names],
+            )
+            wrong = native["topology_symbols"].copy()
+            wrong[3] = "N"
+            with pytest.raises(ValueError, match="ID 104"):
+                analyze_segments(
+                    [str(dump)],
+                    gro.name,
+                    0,
+                    1,
+                    native=native | dict(topology_symbols=wrong),
+                    **selections,
+                )
+            replay = analyze_segments(
+                [str(dump)],
+                gro.name,
+                0,
+                1,
+                seed=run["seed"],
+                native=native,
+                **selections,
+            )
+            assert replay["time_ps"] == pytest.approx(run["time_ps"])
+            assert replay["shell"]["representative"]["lammps_ids"] == [101, 102, 103]
+            np.testing.assert_allclose([f["xyz_nm"] for f in replay["snapshots"]], xyz, atol=1e-7)
+            assert replay["species"][0]["profile"]["mol_L"] == pytest.approx(
+                run["species"][0]["profile"]["mol_L"]
+            )
