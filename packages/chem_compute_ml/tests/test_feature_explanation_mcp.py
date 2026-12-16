@@ -246,7 +246,7 @@ def test_chon_ordered_batch_isolates_tampering_and_reuses_cold_pages(tmp_path, m
     from contextlib import ExitStack
 
     monkeypatch.syspath_prepend(str(Path(__file__).parents[2] / "chem_compute_core" / "tests"))
-    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
     from test_electronic_adsorption import inputs, xml
 
     with ExitStack() as stack:
@@ -283,6 +283,8 @@ def test_chon_ordered_batch_isolates_tampering_and_reuses_cold_pages(tmp_path, m
             ),
         )
         assert any(tool.get("local_batch") for tool in discovery["tools"])
+        example = skill_example("chem-ml-real-compute-runbook", "ml_train_evaluate_predictions")
+        assert example["request"]["operation"] == "feature_explanation_v1"
         options = {}
         for species in "CHON":
             root = tmp_path / species
@@ -312,6 +314,20 @@ def test_chon_ordered_batch_isolates_tampering_and_reuses_cold_pages(tmp_path, m
             )
             assert "receipt" in trained, trained
             receipt = trained["receipt"]
+            if species == "C":
+                example["project_root"] = str(tmp_path)
+                example["request"].update(
+                    regression=training,
+                    regression_receipt=receipt,
+                    expected_regression_receipt_sha256=digest(receipt),
+                )
+                example_result = domain("ml-train", "ml_train_evaluate_predictions", example)
+                example_receipt = example_result["receipt"]
+                assert example_receipt["scope_evidence"]["reference_prediction_rows_checked"] == 8
+                assert (
+                    example_receipt["scope_evidence"]["scientific_qualification"] == "not_assessed"
+                )
+                assert len(example_receipt["effects"]) == 2
             options[species] = dict(
                 operation="feature_explanation_v1",
                 scope="out_of_fold",
@@ -322,6 +338,8 @@ def test_chon_ordered_batch_isolates_tampering_and_reuses_cold_pages(tmp_path, m
                 local_sample_ids=["1"],
                 comparison_holdouts=["element", "material_id"],
                 negative_control_repeats=3,
+                negative_control_donors="all_groups",
+                evaluation_weights={"1": 2.0},
                 permutation_repeats=11,
                 permutation_donors="within_element",
                 conditional_on=["dos.metal.s.unpolarized.center_ev"],
@@ -405,10 +423,21 @@ def test_chon_ordered_batch_isolates_tampering_and_reuses_cold_pages(tmp_path, m
         }
         assert records["C"]["analysis_sha256"] == records["C-page"]["analysis_sha256"]
         assert records["C-page"]["cache_status"] in {"coalesced", "hit"}
+        recovery = batch([("bad", options["C"]), ("budget", options["O"])])
+        assert recovery["result_status"] == "ok"
+        assert [row["id"] for row in recovery["result"]["items"]] == ["bad", "budget"]
+        for restored, original in zip(
+            recovery["result"]["items"], (records["C"], records["O"]), strict=True
+        ):
+            assert restored["result"]["receipt"]["page_sha256"] == original["page_sha256"]
+            assert restored["result"]["receipt"]["cache_status"] == "hit"
         for species in "CHON":
             row = records[species]
             assert row["scope_evidence"]["reference_prediction_rows_checked"] == 8
             assert row["negative_control"]["covered_fits"] == 4
+            assert all(
+                fold["negative_control"]["donors"] == "all_groups" for fold in row["fold_reports"]
+            )
             assert row["holdout_comparisons"]["element"]["fold_count"] == 4
             assert row["holdout_comparisons"]["material_id"]["fold_count"] == 8
             assert row["local"][0]["holdout_stability"]["material_id"]["status"] == "compared"

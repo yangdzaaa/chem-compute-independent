@@ -146,17 +146,25 @@ def conditioning_strata(train, held, columns, bins):
     )
 
 
-def group_means(values, groups):
+def group_means(values, groups, weights=None):
     import numpy as np
 
     _, inverse, sizes = np.unique(groups, return_inverse=True, return_counts=True)
+    if weights is not None:
+        # Normalize separately in each group before treating groups as equally weighted.
+        maximum = np.zeros(len(sizes))
+        np.maximum.at(maximum, inverse, weights)
+        relative = weights / maximum[inverse]
+        return np.bincount(inverse, weights=values * relative) / np.bincount(
+            inverse, weights=relative
+        )
     return np.bincount(inverse, weights=values) / sizes
 
 
-def error_summary(errors, groups):
+def error_summary(errors, groups, weights=None):
     import numpy as np
 
-    values = group_means(errors, groups)
+    values = group_means(errors, groups, weights)
     return dict(
         rows=len(errors),
         groups=len(values),
@@ -166,11 +174,11 @@ def error_summary(errors, groups):
     )
 
 
-def paired_effect(deltas, groups, repeats, level, seed, scope):
+def paired_effect(deltas, groups, repeats, level, seed, scope, *, weights=None):
     """Resample paired group losses conditional on the realized fits and perturbations."""
     import numpy as np
 
-    values = group_means(deltas, groups)
+    values = group_means(deltas, groups, weights)
     result = dict(rows=len(deltas), groups=len(values), delta_group_mae=None, interval=None)
     if len(values) < 2:
         result.update(status="insufficient_groups", interval_status="insufficient_groups")

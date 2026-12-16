@@ -6,7 +6,7 @@ from concurrent.futures import Future
 from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, version
 from threading import Lock
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import Field, model_validator
 
@@ -33,7 +33,7 @@ from chem_compute_ml.matrix_regression import digest
 from chem_compute_ml.portable_forest import versions
 
 _METHOD = "chem.compute.ml.feature_explanation.v1"
-_REVISION = 4
+_REVISION = 5
 _VIEW_FIELDS = {
     "compact",
     "detail_fold",
@@ -72,6 +72,11 @@ class FeatureExplanation(_Record):
     correlation_threshold: float | None = Field(default=0.9, gt=0, le=1)
     permutation_repeats: int = Field(default=12, ge=0, le=100)
     permutation_donors: Literal["all_groups", "within_element"] = "all_groups"
+    evaluation_weights: dict[str, Annotated[float, Field(gt=0, le=1e12)]] = Field(
+        default_factory=dict,
+        max_length=20000,
+        description="Relative weights by sample ID within each evaluated group; omitted rows have weight one. Model fitting and donor eligibility are unchanged.",
+    )
     permutation_row_keys: dict[str, str] = Field(default_factory=dict, max_length=20000)
     conditional_on: list[str] = Field(
         default_factory=list,
@@ -89,6 +94,10 @@ class FeatureExplanation(_Record):
         ge=0,
         le=32,
         description="Refit with labels randomized across complete training blocks and score on unchanged held-out labels.",
+    )
+    negative_control_donors: Literal["all_groups", "within_element"] | None = Field(
+        default=None,
+        description="Optional training-label donor restriction, independent of feature permutation donors. Null uses permutation_donors.",
     )
     ablate: bool = True
     bootstrap_repeats: int = Field(default=200, ge=0, le=2000)
@@ -328,6 +337,8 @@ def _work_budget(batch, request, plans, count, columns):
 
 
 def _analyse(request, runtime, input_sha):
+    import numpy as np
+
     batch, matrix, values, targets, groups = read_batch(
         request.regression, request.regression_receipt
     )
@@ -338,6 +349,11 @@ def _analyse(request, runtime, input_sha):
         raise ValueError("unknown_or_duplicate_conditioning_feature")
     condition_indices = [columns.index(feature) for feature in conditional]
     primary = evaluations(batch, groups, request.scope)
+    evaluated_ids = {batch.rows[i].sample_id for plan in primary for i in plan.held}
+    unused_weights = request.evaluation_weights.keys() - evaluated_ids
+    if unused_weights:
+        raise ValueError(f"evaluation_weights_out_of_scope: {sorted(unused_weights)[:5]}")
+    weights = np.array([request.evaluation_weights.get(row.sample_id, 1.0) for row in batch.rows])
     comparisons = {}
     blocked = {}
     for category in request.comparison_holdouts:
@@ -358,7 +374,7 @@ def _analyse(request, runtime, input_sha):
             f"explanation_budget_exceeded: estimate={budget['estimated_work']}, max_work={request.max_work}"
         )
 
-    inputs = (batch, values, targets, groups, columns, contrasts, condition_indices)
+    inputs = (batch, values, targets, groups, columns, contrasts, condition_indices, weights)
     result = _evaluate(request, primary, inputs, leave_out_by=batch.leave_out_by, matrix=matrix)
     local_comparisons = {}
     for category, plans in comparisons.items():
@@ -431,7 +447,7 @@ def _evaluate(request, plans, inputs, *, leave_out_by, matrix):
 
     raw = request.regression
     reference = request.regression_receipt
-    batch, values, targets, groups, names, declared, condition_indices = inputs
+    batch, values, targets, groups, names, declared, condition_indices, weights = inputs
     rows = batch.rows
     evaluated = np.sort(np.concatenate([plan.held for plan in plans]))
     eligible_ids = {rows[i].sample_id for i in evaluated}
@@ -527,7 +543,7 @@ def _evaluate(request, plans, inputs, *, leave_out_by, matrix):
         control = None
         if request.negative_control_repeats:
             control, control_errors = _negative_control(
-                request, batch, plan, fold, groups, values, targets, losses
+                request, batch, plan, fold, groups, values, targets, losses, weights
             )
             if control_errors is not None:
                 controls.append((plan.held, control_errors - losses))
@@ -538,7 +554,7 @@ def _evaluate(request, plans, inputs, *, leave_out_by, matrix):
             training_ids_sha256=digest([rows[i].sample_id for i in plan.train]),
             evaluation_ids_sha256=digest([row.sample_id for row in held_rows]),
             training_median=baseline,
-            evaluated=error_summary(losses, groups[plan.held]),
+            evaluated=error_summary(losses, groups[plan.held], weights[plan.held]),
             selected_features=[names[i] for i in selected],
             correlation_sets=[[names[i] for i in group] for group in sorted(automatic)],
             feature_diagnostics=_feature_diagnostics(values[plan.train], names),
@@ -594,7 +610,9 @@ def _evaluate(request, plans, inputs, *, leave_out_by, matrix):
     masks = outside[evaluated].any(axis=1)
     by_element = {
         element: error_summary(
-            errors[elements[evaluated] == element], eval_groups[elements[evaluated] == element]
+            errors[elements[evaluated] == element],
+            eval_groups[elements[evaluated] == element],
+            weights[evaluated][elements[evaluated] == element],
         )
         for element in sorted(set(elements[evaluated]) - {""})
     }
@@ -608,6 +626,7 @@ def _evaluate(request, plans, inputs, *, leave_out_by, matrix):
         evaluated,
         batch.seed,
         len(plans),
+        weights,
     )
     return dict(
         schema_version=_METHOD,
@@ -635,7 +654,13 @@ def _evaluate(request, plans, inputs, *, leave_out_by, matrix):
         target_settings_hash=rows[0].settings_hash,
         matrix_evidence=matrix,
         methods=dict(
-            loss="equal-group mean of row MAE, in target units",
+            loss="equal-group mean of within-group absolute errors, in target units",
+            evaluation_weights=dict(
+                specified_rows=len(request.evaluation_weights),
+                missing_row_weight=1.0,
+                application="within-group scoring only; row_mae and row_rmse are unweighted",
+                sha256=digest(request.evaluation_weights),
+            ),
             model_baseline="median of training labels",
             permutation="cycle matched whole groups together for every affected column",
             permutation_donors=request.permutation_donors,
@@ -652,15 +677,20 @@ def _evaluate(request, plans, inputs, *, leave_out_by, matrix):
             cross_element="descriptive sign agreement across supported evaluation elements",
         ),
         metrics=dict(
-            model=error_summary(errors, eval_groups),
-            training_median=error_summary(baseline_errors, eval_groups),
+            model=error_summary(errors, eval_groups, weights[evaluated]),
+            training_median=error_summary(baseline_errors, eval_groups, weights[evaluated]),
             by_element=by_element,
             unknown_element_rows=int((elements[evaluated] == "").sum()),
-            outside_training_marginals=error_summary(errors[masks], eval_groups[masks]),
-            within_training_marginals=error_summary(errors[~masks], eval_groups[~masks]),
+            outside_training_marginals=error_summary(
+                errors[masks], eval_groups[masks], weights[evaluated][masks]
+            ),
+            within_training_marginals=error_summary(
+                errors[~masks], eval_groups[~masks], weights[evaluated][~masks]
+            ),
             outside_selected_training_marginals=error_summary(
                 errors[outside_selected[evaluated]],
                 eval_groups[outside_selected[evaluated]],
+                weights[evaluated][outside_selected[evaluated]],
             ),
             exact_training_vector_overlap_rows=int(exact_overlap.sum())
             if request.scope != "training"
@@ -670,7 +700,9 @@ def _evaluate(request, plans, inputs, *, leave_out_by, matrix):
         effects=reports,
         local=sorted(local, key=lambda row: row["sample_id"]),
         portable_replay=portable,
-        negative_control=_control_summary(controls, request, groups, evaluated, batch.seed),
+        negative_control=_control_summary(
+            controls, request, groups, evaluated, batch.seed, weights
+        ),
     )
 
 
@@ -776,7 +808,7 @@ def _measure_effects(
             )
 
 
-def _negative_control(request, batch, plan, fold, groups, values, targets, losses):
+def _negative_control(request, batch, plan, fold, groups, values, targets, losses, weights):
     import numpy as np
 
     train_rows = [batch.rows[i] for i in plan.train]
@@ -784,9 +816,13 @@ def _negative_control(request, batch, plan, fold, groups, values, targets, losse
         train_rows,
         groups[plan.train],
         request.permutation_row_keys,
-        request.permutation_donors == "within_element",
+        (request.negative_control_donors or request.permutation_donors) == "within_element",
     )
-    record = dict(coverage=exchange.coverage, requested_repeats=request.negative_control_repeats)
+    record = dict(
+        coverage=exchange.coverage,
+        requested_repeats=request.negative_control_repeats,
+        donors=request.negative_control_donors or request.permutation_donors,
+    )
     if not exchange.eligible.all() or exchange.coverage["eligible_groups"] < 3:
         record.update(status="insufficient_exchangeable_training_groups", realized_repeats=0)
         return record, None
@@ -794,35 +830,45 @@ def _negative_control(request, batch, plan, fold, groups, values, targets, losse
     train_y = targets[plan.train]
     held_y = targets[plan.held]
     held_groups = groups[plan.held]
+    held_weights = weights[plan.held]
     error_sum = np.zeros(len(held_y))
     scores = []
-    distinct = set()
-    for order in exchange.orders(request.negative_control_repeats, [batch.seed, fold, 2909]):
+    distinct = {}
+    unchanged = 0
+    for order, count in exchange.weighted_orders(
+        request.negative_control_repeats, [batch.seed, fold, 2909]
+    ):
         shuffled = train_y[order]
-        key = shuffled.tobytes()
-        if key in distinct or np.array_equal(shuffled, train_y):
+        if np.array_equal(shuffled, train_y):
+            unchanged += count
             continue
-        distinct.add(key)
+        key = shuffled.tobytes()
+        distinct[key] = distinct.get(key, 0) + count
+    for key, count in distinct.items():
+        shuffled = np.frombuffer(key, dtype=train_y.dtype)
         control, kept = fit_forest(
             batch, train_x, shuffled, range(values.shape[1]), negative_control=True
         )
         errors = np.abs(control.predict(values[plan.held][:, kept]) - held_y)
-        error_sum += errors
-        scores.append(float(group_means(errors - losses, held_groups).mean()))
+        error_sum += count * errors
+        scores.append(float(group_means(errors - losses, held_groups, held_weights).mean()))
+    record["unchanged_draws"] = unchanged
     if not scores:
         record.update(status="no_variation_in_shuffled_labels", realized_repeats=0)
         return record, None
+    draws = sum(distinct.values())
     record.update(
         status="descriptive",
         realized_repeats=len(scores),
-        mean_delta_group_mae=float(np.mean(scores)),
+        scored_draws=draws,
+        mean_delta_group_mae=float(np.average(scores, weights=list(distinct.values()))),
         min_delta_group_mae=min(scores),
         max_delta_group_mae=max(scores),
     )
-    return record, error_sum / len(scores)
+    return record, error_sum / draws
 
 
-def _control_summary(controls, request, groups, evaluated, seed):
+def _control_summary(controls, request, groups, evaluated, seed, weights):
     import numpy as np
 
     if not request.negative_control_repeats:
@@ -839,6 +885,7 @@ def _control_summary(controls, request, groups, evaluated, seed):
         request.interval_level,
         [seed, 9834],
         request.scope,
+        weights=weights[indices],
     )
     result.update(covered_fits=len(controls), total_rows=len(evaluated))
     if result["delta_group_mae"] is not None:
@@ -850,15 +897,16 @@ def _control_summary(controls, request, groups, evaluated, seed):
     return result
 
 
-def _fold_stability(pieces, groups, request, seed):
+def _fold_stability(pieces, groups, request, seed, weights):
     import numpy as np
 
     signs = {"positive": 0, "negative": 0, "zero": 0}
     by_fold = []
     single_group = 0
     supported_scores = []
+    interval_directions = {"positive": 0, "negative": 0, "includes_zero": 0}
     for fold_index, piece in enumerate(pieces):
-        values = group_means(piece.deltas, groups[piece.indices])
+        values = group_means(piece.deltas, groups[piece.indices], weights[piece.indices])
         score = None
         interval = None
         interval_status = "insufficient_groups"
@@ -880,9 +928,19 @@ def _fold_stability(pieces, groups, request, seed):
                 request.interval_level,
                 [*seed, fold_index],
                 request.scope,
+                weights=weights[piece.indices],
             )
             score = summary["delta_group_mae"]
             interval = summary["interval"]
+            if interval:
+                direction = (
+                    "positive"
+                    if interval["lower"] > 0
+                    else "negative"
+                    if interval["upper"] < 0
+                    else "includes_zero"
+                )
+                interval_directions[direction] += 1
             interval_status = summary["interval_status"]
             supported_scores.append(score)
             signs["positive" if score > 0 else "negative" if score < 0 else "zero"] += 1
@@ -912,11 +970,14 @@ def _fold_stability(pieces, groups, request, seed):
         min_delta_group_mae=min(supported_scores, default=None),
         max_delta_group_mae=max(supported_scores, default=None),
         descriptive_fold_sd=float(np.std(supported_scores, ddof=1)) if support >= 2 else None,
+        interval_directions=interval_directions,
         **signs,
     ), by_fold
 
 
-def _effect_reports(effects, groups, elements, names, unit, request, evaluated, seed, fold_count):
+def _effect_reports(
+    effects, groups, elements, names, unit, request, evaluated, seed, fold_count, weights
+):
     import numpy as np
 
     reports = []
@@ -930,12 +991,19 @@ def _effect_reports(effects, groups, elements, names, unit, request, evaluated, 
         )
         group, element = groups[positions], elements[positions]
         options = (request.bootstrap_repeats, request.interval_level)
-        report = paired_effect(deltas, group, *options, [seed, index, 0], request.scope)
+        report = paired_effect(
+            deltas, group, *options, [seed, index, 0], request.scope, weights=weights[positions]
+        )
         strata = []
         for metal_index, metal in enumerate(sorted(set(elements[evaluated]) - {""}), 1):
             mask = element == metal
             result = paired_effect(
-                deltas[mask], group[mask], *options, [seed, index, metal_index], request.scope
+                deltas[mask],
+                group[mask],
+                *options,
+                [seed, index, metal_index],
+                request.scope,
+                weights=weights[positions][mask],
             )
             _check_perturbation(result, changed[mask] if changed is not None else None)
             strata.append(dict(element=metal, **result))
@@ -955,7 +1023,9 @@ def _effect_reports(effects, groups, elements, names, unit, request, evaluated, 
         _check_perturbation(report, changed)
         if report["status"] == "no_perturbation_variation":
             consistency = "no_perturbation_variation"
-        fold_stability, fold_details = _fold_stability(pieces, groups, request, [seed, index, 763])
+        fold_stability, fold_details = _fold_stability(
+            pieces, groups, request, [seed, index, 763], weights
+        )
         reports.append(
             dict(
                 kind=kind,
