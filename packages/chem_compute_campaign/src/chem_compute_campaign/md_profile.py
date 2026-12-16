@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import math
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -101,6 +102,12 @@ class Result(Input):
     equilibration: dict | None = None
     duplicates_removed: int = Field(default=0, ge=0)
     joint_blocks: dict | None = None
+    source_format: str | None = None
+    declared_time_grid: dict | None = None
+
+    @property
+    def embedded_topology(self):
+        return self.source_format in {"extxyz", "vasp-xdatcar"}
 
 
 class Analysis(Input):
@@ -205,6 +212,27 @@ class Analysis(Input):
                 or f.atom_serials != first.atom_serials
             ):
                 raise ValueError("inconsistent_source_or_atom_order")
+            if r.embedded_topology:
+                grid = r.declared_time_grid or {}
+                if (
+                    self.paths != [self.topology]
+                    or f.atom_names != self.symbols
+                    or any(serial is not None for serial in f.atom_serials)
+                    or f.joined_frame != f.source_frame
+                    or grid["frame_interval_fs"] <= 0
+                    or type(grid["step_interval"]) is not int
+                    or grid["step_interval"] <= 0
+                    or type(grid["first_step"]) is not int
+                    or f.step != grid["first_step"] + f.source_frame * grid["step_interval"]
+                    or not math.isclose(
+                        f.time_ps,
+                        grid.get("first_time_ps", 0)
+                        + f.source_frame * grid["frame_interval_fs"] / 1000,
+                        rel_tol=0,
+                        abs_tol=1e-10,
+                    )
+                ):
+                    raise ValueError("AIMD_embedded_topology_or_time_grid_mismatch")
             if i:
                 prev = r.snapshots[i - 1]
                 stride = f.joined_frame - prev.joined_frame
@@ -347,7 +375,8 @@ class Analysis(Input):
             path = Path(name)
             if str(path.resolve()) != record["path"] or path.stat().st_size != record["bytes"]:
                 raise ValueError("joint_block_source_identity_mismatch")
-            hashes[name] = record["sha256"]
+            if hashes.setdefault(name, record["sha256"]) != record["sha256"]:
+                raise ValueError("conflicting_embedded_topology_hash")
         return hashes
 
     def provenance(self):
@@ -393,7 +422,7 @@ def checked_runs(data):
         ]
     source["input_identity_checked"] = False
     if expected is not None:
-        paths = [runs[0].topology, *(p for run in runs for p in run.paths)]
+        paths = list(dict.fromkeys(path for run in runs for path in [run.topology, *run.paths]))
         if (
             not isinstance(expected, dict)
             or len(paths) != len(expected)
@@ -472,7 +501,12 @@ def _checked_runs(data):
             if groups is not None
             else list(dict.fromkeys(f.source_path for f in r.snapshots))
         )
-        md = Analysis(**common, paths=files, result=r).checked()
+        context = common
+        if r.embedded_topology:
+            if len(files) != 1 or (i == 0 and common["topology"] != files[0]):
+                raise ValueError("AIMD_requires_one_embedded_topology_per_replica")
+            context = dict(common, topology=files[0])
+        md = Analysis(**context, paths=files, result=r).checked()
         for path in md.paths:
             try:
                 canonical = Path(path).resolve()
@@ -491,8 +525,13 @@ def _checked_runs(data):
                 raise ValueError("duplicate_replica_coordinates")
             traces.add(digest)
         checked.append(md)
-    if len(identities) > 1 or (
-        paths is not None and paths not in (checked[0].paths, [p for m in checked for p in m.paths])
+    if (
+        len({r.result.embedded_topology for r in checked}) != 1
+        or len(identities) > 1
+        or (
+            paths is not None
+            and paths not in (checked[0].paths, [p for m in checked for p in m.paths])
+        )
     ):
         raise ValueError("inconsistent_replica_identity_or_paths")
     ensemble = {}
