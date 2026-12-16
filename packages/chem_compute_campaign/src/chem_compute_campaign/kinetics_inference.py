@@ -7,13 +7,15 @@ Steady observations use the observed endpoint only after a sampled window check.
 Gaussian errors are additive in the observable unit or in natural-log space.
 
 fit_kinetics() returns a JSON checkpoint on budget exhaustion or cancellation.
-Persist checkpoints with the caller's usual storage. Completed work is reused;
-an interrupted work unit restarts from its original start and deterministic seed.
+The optimizer replays its decisions using completed integrations before spending
+another solve. Completed checkpoints support either result view on later calls.
 """
 
 import math
+import sys
 from collections.abc import Callable, Mapping
 from copy import deepcopy
+from inspect import getsource
 
 import numpy as np
 import scipy
@@ -28,14 +30,26 @@ from .kinetics_inference_forward import (
     prepare,
 )
 from .kinetics_inference_inputs import INPUT_VERSION, InferenceInput
+from .kinetics_inference_profiles import profile_specs, summarize_profile
 
 RESULT_VERSION = "chem.compute.kinetics-inference-result.v1"
-CHECKPOINT_VERSION = "chem.compute.kinetics-inference-checkpoint.v1"
+CHECKPOINT_VERSION = "chem.compute.kinetics-inference-checkpoint.v2"
 RUNTIME = {
     "optimizer": "SciPy least_squares TRF",
     "scipy": scipy.__version__,
     "numpy": np.__version__,
     "forward_source_sha256": forward_source_sha256(),
+    "inference_source_sha256": digest(
+        {
+            name: getsource(sys.modules[name])
+            for name in (
+                __name__,
+                f"{__package__}.kinetics_inference_forward",
+                f"{__package__}.kinetics_inference_inputs",
+                f"{__package__}.kinetics_inference_profiles",
+            )
+        }
+    ),
 }
 
 
@@ -55,6 +69,8 @@ class _Budget:
         self.limit = limit
         self.cancelled = cancelled
         self.used = 0
+        self.cache = {}
+        self.reused = 0
 
     def check(self):
         if self.cancelled is not None and self.cancelled():
@@ -65,6 +81,16 @@ class _Budget:
         if self.used >= self.limit:
             raise _Paused("forward_solve_budget_exhausted")
         self.used += 1
+
+    def solve(self, key, integrate):
+        self.check()
+        if key in self.cache:
+            self.reused += 1
+            return self.cache[key]
+        self.forward()
+        result = integrate()
+        self.cache[key] = result
+        return result
 
 
 def _transform(value, noise):
@@ -123,10 +149,12 @@ def _assess(prepared, ids, parameters, values, budget):
     for condition_id in ids:
         entry = prepared[condition_id]
         try:
-            out = predict(entry, parameters, values, budget.forward, with_endpoints=True)
+            out = predict(entry, parameters, values, budget.solve, with_endpoints=True)
             residuals = []
             for row, prediction, transformed, target in _observation_rows(entry, out):
-                residual = _residual(transformed, target, row.noise.sigma, condition_id, row.id)
+                residual = _residual(
+                    transformed, target, row.noise.mean_sigma, condition_id, row.id
+                )
                 valid = not prediction["steady_check"] or (
                     prediction["steady_check"]["status"] == "within_tolerance"
                 )
@@ -139,6 +167,7 @@ def _assess(prepared, ids, parameters, values, budget):
                     if row.noise.model == "log_gaussian"
                     else row.observable.unit,
                     weighted_residual=residual,
+                    effective_sigma=row.noise.mean_sigma,
                     valid_for_scoring=valid,
                 )
                 if valid:
@@ -183,10 +212,12 @@ class _Objective:
         predictions, residuals = [], []
         for condition_id, count in self.counts.items():
             entry = self.prepared[condition_id]
-            result = predict(entry, self.parameters, values, self.budget.forward)
+            result = predict(entry, self.parameters, values, self.budget.solve)
             for row, _, transformed, target in _observation_rows(entry, result):
                 target = self.targets.get((condition_id, row.id), target)
-                residual = _residual(transformed, target, row.noise.sigma, condition_id, row.id)
+                residual = _residual(
+                    transformed, target, row.noise.mean_sigma, condition_id, row.id
+                )
                 residuals.append(residual * math.sqrt(count))
             predictions.append(result)
         self.last = values.copy()
@@ -238,46 +269,78 @@ def _starts(settings, parameters, *, sequence=0):
     return [first, *rng.uniform(lower, upper, (settings.starts - 1, len(parameters))).tolist()]
 
 
-def _fit_start(prepared, counts, settings, parameters, initial, budget, *, targets=None):
+def _fit_start(
+    prepared, counts, settings, parameters, initial, budget, *, targets=None, fixed=None
+):
     lower, upper = _bounds(parameters)
     objective = _Objective(prepared, counts, parameters, budget, targets)
-    initial = np.asarray(initial)
+    initial = np.asarray(initial).copy()
+    free = np.ones(len(initial), dtype=bool)
+    if fixed is not None:
+        index, value = fixed
+        free[index] = False
+        initial[index] = value
+
+    def expand(free_values):
+        values = initial.copy()
+        values[free] = free_values
+        return values
+
+    def residuals_at(free_values):
+        return objective(expand(free_values))
+
+    low, high = lower[free], upper[free]
     try:
-        result = least_squares(
-            objective,
-            initial,
-            jac=lambda x: _jacobian(objective, x, lower, upper, settings.difference_step_ev),
-            bounds=(lower, upper),
-            x_scale=upper - lower,
-            method="trf",
-            ftol=1e-9,
-            xtol=1e-9,
-            gtol=1e-8,
-            max_nfev=settings.max_nfev_per_start,
-        )
-        residuals = objective(result.x)
-        unresolved = _steady_failures(objective.predictions)
-        status = (
-            "steady_unresolved"
-            if unresolved
-            else ("converged" if result.success else "optimizer_stopped")
-        )
-        jac = result.jac * (upper - lower)
-        singular = np.linalg.svd(jac, compute_uv=False)
-        return dict(
-            status=status,
-            initial_ev=initial.tolist(),
-            values_ev=result.x.tolist(),
-            chi_squared=float(residuals @ residuals),
-            optimizer=dict(
+        rank = 0
+        if free.any():
+            result = least_squares(
+                residuals_at,
+                initial[free],
+                jac=lambda x: _jacobian(residuals_at, x, low, high, settings.difference_step_ev),
+                bounds=(low, high),
+                x_scale=high - low,
+                method="trf",
+                ftol=1e-9,
+                xtol=1e-9,
+                gtol=1e-8,
+                max_nfev=settings.max_nfev_per_start,
+            )
+            values = expand(result.x)
+            success = result.success
+            singular = np.linalg.svd(result.jac * (high - low), compute_uv=False)
+            rank = int(np.sum(singular > singular[0] * settings.rank_rtol))
+            active = np.zeros(len(initial), dtype=int)
+            active[free] = result.active_mask
+            optimizer = dict(
                 code=result.status,
                 message=result.message,
                 nfev=result.nfev,
                 njev=result.njev,
-                active_bounds=result.active_mask.tolist(),
-            ),
+                active_bounds=active.tolist(),
+            )
+        else:
+            values = initial
+            success = True
+            optimizer = dict(
+                code=None,
+                message="all_parameters_fixed",
+                nfev=1,
+                njev=0,
+                active_bounds=[0] * len(initial),
+            )
+        residuals = objective(values)
+        unresolved = _steady_failures(objective.predictions)
+        status = (
+            "steady_unresolved" if unresolved else ("converged" if success else "optimizer_stopped")
+        )
+        return dict(
+            status=status,
+            initial_ev=initial.tolist(),
+            values_ev=values.tolist(),
+            chi_squared=float(residuals @ residuals),
+            optimizer=optimizer,
             steady_failures=unresolved,
-            local_rank=int(np.sum(singular > singular[0] * settings.rank_rtol)),
+            local_rank=rank,
         )
     except PredictionError as exc:
         return dict(status="prediction_failed", initial_ev=initial.tolist(), error=exc.diagnostic)
@@ -319,6 +382,8 @@ def _sensitivity(prepared, counts, specification, best, budget):
     norm = np.linalg.norm(scaled, axis=0)
     relative = difference / np.maximum(norm, 1e-12)
     near_bounds = np.minimum(values - lower, upper - values) / widths <= 1e-6
+    chi_squared_gradient = 2 * jac.T @ objective(values)
+    stable = bool(np.all(difference <= 1e-6 + 0.05 * norm))
     return dict(
         status="rank_deficient"
         if rank < len(names)
@@ -336,6 +401,8 @@ def _sensitivity(prepared, counts, specification, best, budget):
         singular_value_cutoff=threshold,
         difference_steps_ev=[step, step / 2],
         difference_relative_column_change=dict(zip(names, relative.tolist(), strict=True)),
+        step_stable=stable,
+        chi_squared_gradient_per_ev=dict(zip(names, chi_squared_gradient.tolist(), strict=True)),
         parameters_near_bounds=[n for n, flag in zip(names, near_bounds, strict=True) if flag],
         global_uniqueness_assessed=False,
     )
@@ -362,7 +429,7 @@ def _bootstrap_replicate(prepared, training_groups, specification, best, trainin
             entry = prepared[result["condition_id"]]
             for row, _, predicted, _ in _observation_rows(entry, result):
                 targets[(result["condition_id"], row.id)] = predicted + rng.normal(
-                    0, row.noise.sigma
+                    0, row.noise.mean_sigma
                 )
     estimate = _fit_start(
         prepared, counts, cfg, parameters, best["values_ev"], budget, targets=targets
@@ -412,18 +479,33 @@ def _bootstrap_available(best, diagnostics, parameters):
     )
 
 
-def _fit_fold(prepared, training_groups, group, specification, sequence, budget):
+def _fit_fold(prepared, training_groups, group, specification, sequence, budget, units):
     parameters, settings = specification.parameters, specification.settings
     counts = {i: 1 for other, ids in training_groups.items() if other != group for i in ids}
     starts = [
-        _fit_start(prepared, counts, settings, parameters, initial, budget)
-        for initial in _starts(settings, parameters, sequence=sequence)
+        units.run(
+            f"fold/{sequence}/start/{i}",
+            _fit_start,
+            prepared,
+            counts,
+            settings,
+            parameters,
+            initial,
+            budget,
+        )
+        for i, initial in enumerate(_starts(settings, parameters, sequence=sequence))
     ]
     selected = _best(starts)
     validation = None
     if selected is not None and selected["status"] == "converged":
-        validation = _assess(
-            prepared, training_groups[group], parameters, np.asarray(selected["values_ev"]), budget
+        validation = units.run(
+            f"fold/{sequence}/score",
+            _assess,
+            prepared,
+            training_groups[group],
+            parameters,
+            np.asarray(selected["values_ev"]),
+            budget,
         )
     return dict(
         withheld_group=group,
@@ -431,6 +513,7 @@ def _fit_fold(prepared, training_groups, group, specification, sequence, budget)
         status=validation["status"] if validation is not None else "no_converged_fit",
         starts=starts,
         selected=selected,
+        selected_local_rank=selected["local_rank"] if selected else None,
         validation=validation,
     )
 
@@ -442,21 +525,53 @@ class _FitUnits:
         self.callback = callback
         self.position = 0
         self.records = []
+        self.active = None
         if checkpoint is not None:
             try:
-                payload = {name: checkpoint[name] for name in (*self.header, "records")}
+                payload = {name: checkpoint[name] for name in (*self.header, "records", "active")}
                 if (
                     any(payload[name] != value for name, value in self.header.items())
                     or checkpoint["sha256"] != digest(payload)
                     or not isinstance(payload["records"], list)
                 ):
                     raise ValueError("checkpoint_mismatch_or_corruption")
+                for record in payload["records"]:
+                    if (
+                        not isinstance(record["id"], str)
+                        or type(record["forward_solves"]) is not int
+                        or record["forward_solves"] < 0
+                        or not isinstance(record["result"], dict)
+                    ):
+                        raise ValueError("invalid_checkpoint_record")
+                active = payload["active"]
+                if active is not None and (
+                    not isinstance(active["id"], str)
+                    or not isinstance(active["solves"], dict)
+                    or type(active["forward_solves"]) is not int
+                    or active["forward_solves"] < len(active["solves"])
+                    or any(
+                        len(key) != 64
+                        or not isinstance(value, dict)
+                        or not {
+                            "history",
+                            "coverage",
+                            "yield_per_site",
+                            "residual_tolerance_s_inv",
+                            "reservoir_production_per_site_s",
+                            "flux_resolution_per_site_s",
+                        }
+                        <= value.keys()
+                        for key, value in active["solves"].items()
+                    )
+                ):
+                    raise ValueError("invalid_checkpoint_active_unit")
             except (KeyError, TypeError) as exc:
                 raise ValueError("invalid_checkpoint") from exc
             self.records = deepcopy(payload["records"])
+            self.active = deepcopy(payload["active"])
 
     def checkpoint(self):
-        payload = deepcopy(dict(self.header, records=self.records))
+        payload = deepcopy(dict(self.header, records=self.records, active=self.active))
         return dict(payload, sha256=digest(payload))
 
     def run(self, unit_id, operation, *args, **kwargs):
@@ -466,10 +581,20 @@ class _FitUnits:
             if record["id"] != unit_id:
                 raise ValueError("checkpoint_work_unit_mismatch")
         else:
+            if self.active is None:
+                self.active = dict(id=unit_id, forward_solves=0, solves={})
+            if self.active["id"] != unit_id:
+                raise ValueError("checkpoint_active_unit_mismatch")
+            self.budget.cache = self.active["solves"]
             start = self.budget.used
-            result = operation(*args, **kwargs)
-            record = dict(id=unit_id, forward_solves=self.budget.used - start, result=result)
+            try:
+                result = operation(*args, **kwargs)
+            finally:
+                self.active["forward_solves"] += self.budget.used - start
+            record = dict(id=unit_id, forward_solves=self.active["forward_solves"], result=result)
             self.records.append(record)
+            self.active = None
+            self.budget.cache = {}
             if self.callback is not None:
                 self.callback(self.checkpoint())
         self.position += 1
@@ -480,7 +605,7 @@ def _bound_document(document):
     if isinstance(document, InferenceInput):
         document = document.model_dump(mode="json")
     specification = InferenceInput.model_validate(document)
-    return specification, digest(specification.model_dump(mode="json"))
+    return specification, digest(specification.model_dump(mode="json", exclude={"output"}))
 
 
 def _error(exc):
@@ -520,6 +645,7 @@ def _bindings(prepared):
                 if not row["sites"]
             },
             che=item.che_evidence,
+            potential_response=item.potential_evidence,
         )
         for item in prepared.values()
     ]
@@ -570,6 +696,7 @@ def evaluate_kinetics(
             input_conditions=_bindings({i: prepared[i] for i in ids}),
             evaluation=assessment,
             forward_solves=budget.used,
+            reused_forward_solves=budget.reused,
         )
     except _Paused as exc:
         return dict(
@@ -596,6 +723,72 @@ def _near_optima(starts, best, parameters):
     ]
 
 
+def _profiles(prepared, counts, specification, specs, best, diagnostics, nearby, units, budget):
+    if best is None or best["status"] != "converged":
+        return [
+            dict(parameter=profile.parameter, status="no_converged_fit") for _, profile in specs
+        ]
+    parameters, settings = specification.parameters, specification.settings
+    profiles = []
+    for index, profile in specs:
+        points = []
+        optimum = best["values_ev"][index]
+        for value in sorted(set([*profile.values_ev, optimum])):
+            if value == optimum:
+                selected = best
+            else:
+                starts = [best["values_ev"], *_starts(settings, parameters)[1:]]
+                fitted = [
+                    units.run(
+                        f"profile/{index}/{value.hex()}/{start}",
+                        _fit_start,
+                        prepared,
+                        counts,
+                        settings,
+                        parameters,
+                        initial,
+                        budget,
+                        fixed=(index, value),
+                    )
+                    for start, initial in enumerate(starts)
+                ]
+                selected = _best(fitted)
+            points.append(dict(value_ev=value, estimate=selected))
+        profiles.append(
+            summarize_profile(profile, parameters[index], points, best, diagnostics, nearby)
+        )
+    return profiles
+
+
+def _result_view(result, output, units):
+    if output.detail == "summary":
+        for key in ("training", "independent_validation"):
+            if result[key] is not None:
+                result[key] = {k: v for k, v in result[key].items() if k != "conditions"}
+        for key in ("parameters", "settings", "input_conditions", "starts"):
+            del result[key]
+        sensitivity = result["sensitivity"]
+        if sensitivity is not None:
+            fields = ("status", "rank", "parameter_count", "parameters_near_bounds", "step_stable")
+            result["sensitivity"] = {k: sensitivity[k] for k in fields if k in sensitivity}
+        result["uncertainty"].pop("replicates")
+        result["cross_validation"] = [
+            dict(
+                withheld_group=fold["withheld_group"],
+                status=fold["status"],
+                metrics=fold["validation"]["metrics"] if fold["validation"] else None,
+            )
+            for fold in result["cross_validation"]
+        ]
+        result["profiles"] = [
+            {k: v for k, v in row.items() if k != "points"} for row in result["profiles"]
+        ]
+    result["detail"] = output.detail
+    if output.include_checkpoint:
+        result["checkpoint"] = units.checkpoint()
+    return result
+
+
 def fit_kinetics(
     document,
     *,
@@ -607,9 +800,8 @@ def fit_kinetics(
     """Fit training groups, score holdout groups, then run requested CV and resampling.
 
     The budget is a hard per-call count of forward integrations, including finite
-    differences. The caller may pass a larger budget on resume when a single unit
-    cannot finish within the previous budget. Cancellation is checked between
-    forward solves. A callback can persist each completed unit before another starts.
+    differences. Cancellation is checked between forward solves. A callback can
+    persist each completed unit before another starts.
     """
     problem_hash = None
     try:
@@ -618,6 +810,7 @@ def fit_kinetics(
         budget = _Budget(max_forward_solves, cancelled)
         units = _FitUnits(problem_hash, budget, checkpoint, on_checkpoint)
         parameters, settings = specification.parameters, specification.settings
+        specs = profile_specs(parameters, settings.profiles)
         training_groups: dict[str, list[str]] = {}
         holdout_ids = []
         for item in specification.conditions:
@@ -645,6 +838,7 @@ def fit_kinetics(
         best = _best(starts)
         training = validation = diagnostics = None
         folds, replicates = [], []
+        nearby = _near_optima(starts, best, parameters)
         if best is not None:
             values = np.asarray(best["values_ev"])
             training = units.run("training", _assess, prepared, counts, parameters, values, budget)
@@ -657,18 +851,12 @@ def fit_kinetics(
                 )
         if settings.cross_validate:
             folds = [
-                units.run(
-                    f"fold/{index}",
-                    _fit_fold,
-                    prepared,
-                    training_groups,
-                    group,
-                    specification,
-                    index,
-                    budget,
-                )
+                _fit_fold(prepared, training_groups, group, specification, index, budget, units)
                 for index, group in enumerate(training_groups, start=1)
             ]
+        profiles = _profiles(
+            prepared, counts, specification, specs, best, diagnostics, nearby, units, budget
+        )
         if _bootstrap_available(best, diagnostics, parameters):
             replicates = [
                 units.run(
@@ -684,7 +872,7 @@ def fit_kinetics(
                 )
                 for i in range(settings.bootstrap_replicates)
             ]
-        if units.position != len(units.records):
+        if units.position != len(units.records) or units.active is not None:
             raise ValueError("checkpoint_has_unexpected_work_units")
     except (KeyboardInterrupt, _Paused) as exc:
         result = dict(_base(problem_hash, "fit"), status="paused", reason=str(exc) or "interrupted")
@@ -693,12 +881,13 @@ def fit_kinetics(
                 checkpoint=units.checkpoint(),
                 forward_solves=budget.used,
                 completed_units=len(units.records),
+                reused_forward_solves=budget.reused,
             )
         return result
     except (ValueError, TypeError, ArithmeticError) as exc:
         return dict(_base(problem_hash, "fit"), status="invalid_input", error=_error(exc))
 
-    return dict(
+    result = dict(
         _base(problem_hash, "fit"),
         status=best["status"] if best is not None else "no_usable_start",
         parameter_values_ev=(
@@ -708,17 +897,20 @@ def fit_kinetics(
         settings=settings.model_dump(),
         input_conditions=_bindings(prepared),
         objective=dict(
-            residual="(prediction - observation) / sigma in declared noise space",
+            residual="(prediction - observation) / (sigma / sqrt(repeats)) in declared noise space",
             independence_assumption="independent_gaussian_measurement_errors_in_declared_space",
             steady_policy="fit_finite_endpoint_then_require_steady_window_for_acceptance",
         ),
         starts=starts,
-        nearby_objective_distinct_start_indices=_near_optima(starts, best, parameters),
+        nearby_objective_distinct_start_indices=nearby,
         training=training,
         independent_validation=validation,
         cross_validation=folds,
         sensitivity=diagnostics,
         uncertainty=_intervals(settings, replicates, diagnostics, parameters),
+        profiles=profiles,
         forward_solves=budget.used,
+        reused_forward_solves=budget.reused,
         total_committed_forward_solves=sum(x["forward_solves"] for x in units.records),
     )
+    return _result_view(result, specification.output, units)

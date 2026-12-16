@@ -4,7 +4,7 @@ from typing import Annotated, Literal
 
 from pydantic import Field, model_validator
 
-from .kinetic_conditions import Conditions
+from .kinetic_conditions import Conditions, PotentialResponse
 from .kinetic_handoff import Input, Name
 from .open_kinetics import OpenNetwork
 
@@ -43,6 +43,7 @@ class ObservationTime(Input):
     end_s: Positive
     start_s: Time | None = None
     coverage_drift_tolerance_per_site: Positive | None = None
+    flux_drift_tolerance_per_site_s: Positive | None = None
 
     @model_validator(mode="after")
     def validate_window(self):
@@ -53,12 +54,30 @@ class ObservationTime(Input):
             raise ValueError("observation_requires_positive_window_duration")
         if (self.mode == "steady") != (self.coverage_drift_tolerance_per_site is not None):
             raise ValueError("coverage_drift_tolerance_required_only_for_steady_observation")
+        if self.flux_drift_tolerance_per_site_s is not None and self.mode != "steady":
+            raise ValueError("flux_drift_tolerance_requires_steady_observation")
         return self
 
 
 class Noise(Input):
     model: Literal["gaussian", "log_gaussian"]
     sigma: Positive
+    repeats: int = Field(
+        default=1,
+        ge=1,
+        le=1_000_000,
+        description="Number of independent repeats. Sigma is for one repeat; the reported value is an arithmetic or geometric mean for Gaussian or log-Gaussian errors.",
+    )
+
+    @property
+    def mean_sigma(self):
+        return self.sigma / self.repeats**0.5
+
+    @model_validator(mode="after")
+    def validate_mean_sigma(self):
+        if self.mean_sigma == 0:
+            raise ValueError("repeat_adjusted_sigma_below_float_resolution")
+        return self
 
 
 class Coverage(Input):
@@ -125,6 +144,11 @@ class Observation(Input):
             raise ValueError("log_gaussian_observation_requires_positive_value")
         if isinstance(self.observable, Coverage) and self.time.mode == "window_mean":
             raise ValueError("window_mean_available_for_flux_tof_and_selectivity")
+        if (
+            isinstance(self.observable, Coverage)
+            and self.time.flux_drift_tolerance_per_site_s is not None
+        ):
+            raise ValueError("flux_drift_tolerance_requires_a_product_observable")
         return self
 
 
@@ -135,7 +159,20 @@ class FitCondition(Input):
     source: DataSource
     network: OpenNetwork
     che: Conditions | None = None
+    potential_response: PotentialResponse | None = None
     observations: list[Observation] = Field(min_length=1, max_length=256)
+
+    @model_validator(mode="after")
+    def validate_condition_model(self):
+        if self.che is not None and self.potential_response is not None:
+            raise ValueError("potential_energy_grid_cannot_reapply_CHE")
+        return self
+
+
+class Profile(Input):
+    parameter: Name
+    values_ev: list[float] = Field(min_length=2, max_length=41)
+    level: float = Field(default=0.95, gt=0, lt=1)
 
 
 class Settings(Input):
@@ -148,6 +185,12 @@ class Settings(Input):
     bootstrap_replicates: int = Field(default=0, ge=0, le=2000)
     bootstrap_method: Literal["parametric", "condition_groups"] = "parametric"
     interval_level: float = Field(default=0.95, gt=0, lt=1)
+    profiles: list[Profile] = Field(default_factory=list, max_length=32)
+
+
+class Output(Input):
+    detail: Literal["full", "summary"] = "full"
+    include_checkpoint: bool = False
 
 
 class InferenceInput(Input):
@@ -155,3 +198,4 @@ class InferenceInput(Input):
     parameters: list[Parameter] = Field(min_length=1, max_length=32)
     conditions: list[FitCondition] = Field(min_length=1, max_length=128)
     settings: Settings = Field(default_factory=Settings)
+    output: Output = Field(default_factory=Output)
