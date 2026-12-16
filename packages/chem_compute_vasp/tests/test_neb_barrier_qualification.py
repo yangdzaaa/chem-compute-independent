@@ -487,6 +487,11 @@ def test_neb_thermal_endpoint_closure_stdio(tmp_path, monkeypatch):
         changed = review()["downhill"]
         assert changed["forward"]["segments"][0]["reused"]
         assert not changed["reverse"]["segments"][0]["reused"]
+        for endpoint in ("initial","final"):
+            binding[endpoint]["fixed_settings"]["ENCUT"] = 520
+        assert run()["endpoint_comparison"]["status"] == "blocked"
+        for endpoint in ("initial","final"):
+            binding[endpoint]["fixed_settings"]["ENCUT"] = 500
         for invalid in (original+"vasp.6.4\n", original.replace("-10.00000000 eV","-9.5 eV"),
                         original.replace("5 5 5 0 0 0\n","")):
             assert invalid != original
@@ -534,6 +539,14 @@ def test_neb_thermal_endpoint_closure_stdio(tmp_path, monkeypatch):
     finally:
         process.kill()
         process.wait()
+
+
+def test_downhill_force_in_skew_cell(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3]/"tools"/"mcp"))
+    from servers.vasp_neb_observation import _mobile_force
+
+    assert _mobile_force([[0,2,0],[5,5,5]], [[True,False,False],[False]*3],
+                         [[1,1,0],[0,1,0],[0,0,1]]) == pytest.approx(2**.5)
 
 
 def test_neb_barrier_installed_acceptance_reissues_drift_evidence(

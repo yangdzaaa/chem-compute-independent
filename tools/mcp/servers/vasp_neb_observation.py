@@ -758,6 +758,19 @@ def _parse_relaxation(out, raw, digest, ts, check_frame):
                 converged="reached required accuracy" in frame.lower())
 
 
+def _mobile_force(forces, mask, cell):
+    """Selective dynamics flags refer to lattice vectors even for Cartesian input."""
+    import numpy as np
+
+    projected = np.asarray(forces, dtype=float).copy()
+    flags = np.asarray(mask, dtype=bool)
+    projected[~flags.any(axis=1)] = 0
+    for i in np.flatnonzero(flags.any(axis=1) & ~flags.all(axis=1)):
+        basis = np.linalg.qr(np.asarray(cell)[flags[i]].T)[0]
+        projected[i] = basis @ (basis.T @ projected[i])
+    return float(max(np.linalg.norm(projected, axis=1)))
+
+
 def _downhill(report, spec, images, peak, mask, energies):
     import os
     from functools import partial
@@ -847,7 +860,7 @@ def _downhill(report, spec, images, peak, mask, energies):
                     raise ValueError("initial_energy_above_saddle")
                 energy = data["final"]
                 previous, previous_energy = atoms.positions, energy
-                force = float(max(np.linalg.norm(np.asarray(data["forces"])*mask,axis=1)))
+                force = _mobile_force(data["forces"], mask, ts.cell)
                 rows.append(dict(outcar_sha256=digest, frames=data["frames"], reused=reused,
                                  final_toten_ev=energy, max_force_ev_ang=force, threshold_ev_ang=threshold))
             if force >= threshold or not data["converged"]:
@@ -855,7 +868,8 @@ def _downhill(report, spec, images, peak, mask, energies):
             check_frame(previous, images[endpoint].positions)
             if energy >= energies[peak] or abs(energy-energies[endpoint]) > etol:
                 raise ValueError("endpoint_energy_zero_mismatch")
-            results[side].update(status="review", barrier_ev=energies[peak]-energy,
+            results[side].update(status="review", encut_ev=float(tags.get("ENCUT", 0)),
+                                 barrier_ev=energies[peak]-energy,
                                  residual_ev=energy-energies[endpoint])
         except (ValueError, OSError, IndexError, StopIteration, RuntimeError) as exc:
             results[side].update(reason=str(exc) or "missing_frame",
@@ -886,6 +900,11 @@ def _compare_endpoints(request: VaspNebBarrierQualificationRequest, result: Json
             if not initial[field] or initial[field] != final[field]:
                 blockers.append("endpoint_mismatch:" + field)
         for name, endpoint, index in (("initial", initial, 0), ("final", final, -1)):
+            if direction_check and direction_check.get("downhill_relaxations_verified"):
+                side = "reverse" if index == 0 else "forward"
+                cutoff = direction_check["downhill"][side]["encut_ev"]
+                if not 0 < cutoff < math.inf or cutoff != float(endpoint["fixed_settings"].get("ENCUT", 0)):
+                    blockers.append("downhill_encut_mismatch:" + name)
             image = request.observation.images[index]
             if image.structure is None or image.structure.structure_representation_sha256 != endpoint["structure_representation_sha256"]:
                 blockers.append("endpoint_structure_mismatch:" + name)
