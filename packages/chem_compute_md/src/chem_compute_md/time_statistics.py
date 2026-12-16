@@ -3,6 +3,16 @@
 import numpy as np
 
 
+def residence_bounds(times, entries, exits):
+    """Mean resolution bounds assuming single transitions between saved frames."""
+    if not len(entries):
+        return None
+    return [
+        float((times[exits - 1] - times[entries]).mean()),
+        float((times[exits] - times[entries - 1]).mean()),
+    ]
+
+
 def residence_error(times, starts, durations, width, elapsed=False):
     """Delete one entry block at a time without splitting dwell events."""
     count = (len(times) + width - 1) // width

@@ -6,7 +6,12 @@ import numpy as np
 
 from chem_compute_md.layer_pairs import combine
 from chem_compute_md.sampling_diagnostics import sampling_diagnostics
-from chem_compute_md.time_statistics import elapsed_blocks, elapsed_orientation, residence_error
+from chem_compute_md.time_statistics import (
+    elapsed_blocks,
+    elapsed_orientation,
+    residence_bounds,
+    residence_error,
+)
 
 
 def _bins(z, edges):
@@ -84,6 +89,7 @@ def observables(
                     left_censored=int(mask[0].sum()),
                     right_censored=int(mask[-1].sum()),
                     mean_complete_residence_ps=float(duration.mean()) if len(duration) else None,
+                    mean_complete_residence_bounds_ps=residence_bounds(t, start[ok], stop[ok]),
                 )
             )
             if "tips" in spec:

@@ -20,6 +20,7 @@ def test_residence_block_uncertainty():
     result = analyze_frames(**args)
     layer = result["species"][0]["layers"][0]
     assert layer["mean_complete_residence_ps"] == 1.5
+    assert layer["mean_complete_residence_bounds_ps"] == [0.5, 2.5]
     assert layer["residence_jackknife_sem_ps"] == pytest.approx(np.std([1, 2, 1, 2], ddof=1) / 2)
     assert result["joint_exposure"][0]["time_fraction"] == pytest.approx(6 / 15)
     xyz[:, 1, 2] = 0.1
