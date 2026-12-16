@@ -10,38 +10,47 @@ from time import monotonic
 _cache = OrderedDict()
 _snapshots = OrderedDict()
 _lock = Lock()
+_DYNAMIC_KEYS = {
+    "output_files",
+    "vasp",
+    "periodic_state",
+    "stream_request",
+    "input_sha256",
+    "joint_blocks",
+}
 
 
 class BatchDeadline(Exception):
     pass
 
 
-def _evaluate(item, invoke, refresh, snapshot):
+def _uses_dynamic_evidence(value):
+    if isinstance(value, dict):
+        return bool(value.keys() & _DYNAMIC_KEYS) or any(
+            _uses_dynamic_evidence(child) for child in value.values()
+        )
+    if isinstance(value, list):
+        return any(_uses_dynamic_evidence(child) for child in value)
+    return False
+
+
+def _evaluate(item, bound, invoke, refresh, snapshot):
     family = item.get("task_family")
     if family not in {"periodic_review", "md_interface", "microkinetics"}:
         raise ValueError("unsupported_batch_family")
-    payload = json.dumps(item, allow_nan=False, ensure_ascii=False)
     # Re-read file evidence and rerender mode-sensitive inputs on every invocation.
-    cacheable = not any(
-        k in payload
-        for k in (
-            '"output_files"',
-            '"vasp"',
-            '"periodic_state"',
-            '"stream_request"',
-            '"input_sha256"',
-            '"joint_blocks"',
-        )
-    )
+    cacheable = not _uses_dynamic_evidence(item)
     if snapshot is not None:
-        return snapshot.evaluate(item, invoke, refresh or not cacheable)
-    key = hashlib.sha256(payload.encode()).hexdigest()
+        return snapshot.evaluate(item, bound, invoke, refresh or not cacheable)
+    key = hashlib.sha256(
+        json.dumps(bound, allow_nan=False, ensure_ascii=False).encode()
+    ).hexdigest()
     if cacheable and not refresh:
         with _lock:
             if key in _cache:
                 _cache.move_to_end(key)
                 return json.loads(_cache[key]), True
-    result = invoke({"task": item})
+    result = invoke({"task": bound})
     if cacheable and result["status"] == "ok":
         encoded = json.dumps(result, allow_nan=False)
         if len(encoded) <= 32768:
@@ -295,16 +304,20 @@ def replay(task, invoke):
             condition_sources = parent.get("condition_network_from", {})
             if condition_sources:
                 parent = fit_conditions(parent)
-            document, evidence = bind_fit(child, parent, results[source]["required_followups"][0])
+            matched_source = condition_sources.get(fit["condition_id"])
+            condition_prediction = (
+                results[matched_source]["required_followups"][0] if matched_source else {}
+            )
+            products = condition_prediction.get("local_activity", {}).get("products", ())
+            document, evidence = bind_fit(
+                child, parent, results[source]["required_followups"][0], products=products
+            )
             attempts += 1
             response = invoke({"task": dict(child, handoff=document)})
             if response["status"] == "ok":
                 prediction = response["required_followups"][0]
-                matched_source = condition_sources.get(fit["condition_id"])
                 if matched_source is not None:
-                    carry_fit_condition_evidence(
-                        prediction, results[matched_source]["required_followups"][0]
-                    )
+                    carry_fit_condition_evidence(prediction, condition_prediction)
                     evidence["condition_network_task_id"] = matched_source
                 prediction["fit_evidence"] = evidence
             return response
@@ -362,7 +375,7 @@ def replay(task, invoke):
             ):
                 result, hit = old["result"], True
             else:
-                result, hit = _evaluate(bound, run, task.get("refresh", False), snapshot)
+                result, hit = _evaluate(item, bound, run, task.get("refresh", False), snapshot)
             hits += int(hit)
         except BatchDeadline:
             result = dict(

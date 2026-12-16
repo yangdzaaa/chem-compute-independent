@@ -111,11 +111,28 @@ def periodic_plan(selected, settings, result, render):
             or result["temperature_last"] <= 0
         ):
             raise ValueError("incomplete_aimd_trajectory")
+        segment = result.get("trajectory_segment_parameters")
+        if segment is not None:
+            stride = tags.get("NBLOCK", 1)
+            expected = dict(
+                format="vasp_xdatcar",
+                first_native_step=stride,
+                step_interval=stride,
+                timestep_fs=tags["POTIM"],
+                expected_last_step=result["xdatcar_steps"] * stride,
+            )
+            if (
+                not isinstance(segment, dict)
+                or any(segment.get(key) != value for key, value in expected.items())
+                or segment.get("xdatcar_step_scale") not in {1, stride}
+            ):
+                raise ValueError("aimd_trajectory_segment_does_not_match_render")
         obs = dict(
             temperature_last_k=result["temperature_last"],
             trajectory_frames=result["xdatcar_steps"],
             timestep_fs=tags["POTIM"],
             segments=result.get("segments"),
+            trajectory_segment_parameters=segment,
             ensemble_equilibration_verified=False,
             steps=tags["NSW"],
             workdir=result["workdir"],
