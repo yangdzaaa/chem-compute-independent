@@ -37,8 +37,9 @@ class Snapshot:
         if not all(isinstance(v, str) and v.strip() for v in refs):
             raise ValueError("project_source_and_batch_required")
         project = Path(os.environ.get("CHEM_COMPUTE_PROJECT_ROOT") or Path.cwd()).resolve()
-        self.scope = ["bridge.v5", uid, str(project), *refs]
+        self.scope = ["bridge.v6", uid, str(project), *refs]
         self.previous = None
+        self.bytes_read = self.bytes_written = 0
         token = task.get("since_token")
         if token and re.fullmatch("[0-9a-f]{64}", token):
             path = self.path / (token + ".json")
@@ -48,6 +49,7 @@ class Snapshot:
                     if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_mode & 0o077:
                         raise ValueError("private_snapshot_file_required")
                     raw = stream.read()
+                self.bytes_read = len(raw)
                 if _digest(raw) == token:
                     data = json.loads(raw)
                     if data.get("scope") == self.scope:
@@ -93,6 +95,39 @@ class Snapshot:
             return old["result"], True
         return invoke({"task": item}), False
 
+    def resume_input(self, item):
+        old = self.previous.get(item["task_id"])
+        if not old or old["result"]["status"] != "partial":
+            raise ValueError("resume_requires_a_paused_item")
+        followups = old["result"]["required_followups"]
+        if len(followups) != 1 or "checkpoint" not in followups[0]:
+            raise ValueError("resume_requires_a_committed_checkpoint")
+        original = old["item"]["handoff"]
+        handoff = item["handoff"]
+        model = handoff.get("model")
+        if (
+            old["item"].keys() != item.keys()
+            or any(old["item"][k] != item[k] for k in item if k != "handoff")
+            or model not in {"fit_kinetics", "lattice_kmc"}
+        ):
+            raise ValueError("resume_item_identity_changed")
+        ignored = (
+            {"checkpoint", "max_forward_solves"}
+            if model == "fit_kinetics"
+            else {"checkpoint", "options"}
+        )
+        if "checkpoint" in handoff or (
+            {k: v for k, v in original.items() if k not in ignored}
+            != {k: v for k, v in handoff.items() if k not in ignored}
+        ):
+            raise ValueError("resume_checkpoint_document_changed")
+        if model == "lattice_kmc" and (
+            {k: v for k, v in original["options"].items() if k != "event_budget"}
+            != {k: v for k, v in handoff["options"].items() if k != "event_budget"}
+        ):
+            raise ValueError("resume_checkpoint_options_changed")
+        return dict(handoff, checkpoint=followups[0]["checkpoint"])
+
     def finish(self, rows, since):
         if (
             self.previous is not None
@@ -106,7 +141,9 @@ class Snapshot:
             return dict(
                 rows=[], total=len(rows), removed_ids=[], snapshot_token=since, baseline="matched"
             )
-        raw = _encode(dict(scope=self.scope, records=self.records))
+        raw = _encode(
+            dict(scope=self.scope, records={key: self.records[key] for key in sorted(self.records)})
+        )
         token = _digest(raw)
         if token != since or self.previous is None:
             with tempfile.NamedTemporaryFile(dir=self.path, delete=False) as stream:
@@ -117,6 +154,7 @@ class Snapshot:
                     os.fsync(stream.fileno())
                     stream.close()
                     os.replace(temp, self.path / (token + ".json"))
+                    self.bytes_written = len(raw)
                 finally:
                     temp.unlink(missing_ok=True)
         removed = []

@@ -64,6 +64,24 @@ def test_concurrent_branches(batch):
         assert out["details"]["a"]["required_followups"][0]["energy_sigma0_ev"] == n
 
 
+def test_reorder_and_deadline_recovery(batch):
+    items = [item("a"), dict(item("b"), depends_on=["a"]), item("c")]
+    baseline = batch(items=items)
+    token = baseline["snapshot_token"]
+    reordered = batch(since_token=token, items=items[::-1])
+    assert reordered["snapshot_token"] == token
+    assert reordered["rows"] == [] and reordered["reused"] == 3
+    assert baseline["snapshot_io"]["written_bytes"] == reordered["snapshot_io"]["read_bytes"]
+    assert reordered["snapshot_io"]["written_bytes"] == 0
+    pending = batch(since_token=token, changes=[item("a", 2.0)], timeout_s=1e-12)
+    assert pending["pending"] == 1 and pending["failed"] == 1
+    assert pending["reused"] == 1 and pending["solver_invocations"] == 0
+    assert {row["task_id"] for row in pending["rows"]} == {"a", "b"}
+    fixed = batch(since_token=pending["snapshot_token"], changes=[], detail_ids=["a"])
+    assert fixed["status"] == "ok" and fixed["solver_invocations"] == 2
+    assert fixed["details"]["a"]["required_followups"][0]["energy_sigma0_ev"] == 2.0
+
+
 def test_recheck_external(batch, tmp_path):
     import hashlib
 
