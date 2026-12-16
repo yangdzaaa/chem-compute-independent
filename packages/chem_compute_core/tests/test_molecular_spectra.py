@@ -555,9 +555,99 @@ def test_weighted_spectrum_skill_through_source_stdio(tmp_path):
                 binding.update(reaction_path="isotope-temperatures.json", reaction_sha256=revised["sha256"])
                 assert call(temp, 17)["result"]["weighted"][0]["reason"] == blocked["reason"]
                 changed.write_text(before)
+                missing = other["species"]["reactant"]["conformers"].pop()
+                revised = call({**cycle_args, "output_path": "missing-temperatures.json"}, 19)
+                binding.update(reaction_path="missing-temperatures.json", reaction_sha256=revised["sha256"])
+                assert call(temp, 20)["result"]["weighted"][0]["reason"] == blocked["reason"]
+                other["species"]["reactant"]["conformers"].append(missing)
                 binding.update(reaction_path="temperatures.json", reaction_sha256=receipt["sha256"])
                 restored = call(temp, 18)["result"]
                 assert restored["analysis_id"] == weighted_report["analysis_id"]
         finally:
             process.terminate()
             process.wait(timeout=10)
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_molecular_cycle_handoff_from_printed_enthalpies(tmp_path, engine):
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+    from jsonschema import validate
+    from packages.chem_compute_ops.tests.test_molecular_reactions import batch
+    from scipy.constants import Avogadro, physical_constants
+
+    project = tmp_path / "project"
+    project.mkdir()
+    parameters = batch(project, engine)["parameters"]
+    parameters["reactions"].append(dict(label="reverse", reactants={"product": 1}, products={"reactant": 1}))
+    parameters["include_enthalpy_evidence"] = True
+    for name, enthalpy in (("reactant", -112.43), ("second", -112.42), ("product", -112.41), ("ts", -112.38)):
+        path = project / f"{name}.out"
+        marker, line = (
+            ("Normal termination", f"Sum of electronic and thermal Enthalpies= {enthalpy}\n")
+            if engine == "gaussian"
+            else ("****ORCA TERMINATED", f"Total Enthalpy ... {enthalpy} Eh\n")
+        )
+        path.write_text(path.read_text().replace(marker, line + marker))
+
+    process = start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_PROJECT_ROOT": str(project),
+        "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence"),
+    })
+    campaign = "chem_compute_campaign_plan_followups"
+    tool = "visualization_molecular_analysis"
+    try:
+        initialize_mcp(process)
+        assert "visualization" in call_mcp_tool(process, "chem_compute_list_servers", {}, 2)["servers"]
+        definitions = call_mcp_tool(process, "chem_compute_list_tools", {
+            "detail": "full", "selections": {"visualization": [tool], "chem-compute": [campaign]},
+        }, 3)["tools"]
+        schemas = {item["canonical_name"]: item["inputSchema"] for item in definitions}
+        args = dict(
+            project_root=str(project), operation="reaction_free_energies", parameters={
+                "cases": [dict(id="ambient", engine=engine, parameters=parameters,
+                               cycles=[dict(terms={"transfer": 1, "reverse": 1})])],
+            },
+        )
+        validate(args, schemas[tool])
+
+        def cycle(number):
+            return call_mcp_tool(process, "chem_compute_call_tool",
+                                 dict(server="visualization", tool=tool, arguments=args), number)["result"]["result"]
+
+        report = cycle(4)
+        run = report["runs"][0]
+        assert run["status"] == "complete", run["conformers"]
+        assert run["closures"][0]["residual_kj_mol"] == pytest.approx(0)
+        assert run["enthalpy_evidence_status"] == "complete"
+        handoff = dict(molecular=report, case_id="ambient", time_s=0.25,
+                       initial=dict(reactant=1, product=0), enthalpy_evidence=run["enthalpy_evidence"])
+        args_bridge = dict(task=dict(task_id="cycle", task_family="microkinetics", gate_status="PASS", handoff=handoff))
+        validate(args_bridge, schemas[campaign])
+        reply = call_mcp_tool(process, campaign, args_bridge, 5)
+        assert reply["status"] == "ok", reply
+        followup = reply["required_followups"][0]
+        factor = physical_constants["Hartree energy"][0] * Avogadro / 1000
+        h = 0.25 * -112.43 + 0.75 * -112.42
+        rates, = followup["rates"]
+        assert rates["reaction_enthalpy_kj_mol"] == pytest.approx((-112.41 - h) * factor)
+        assert rates["forward_activation_enthalpy_kj_mol"] == pytest.approx((-112.38 - h) * factor)
+        assert rates["reverse_activation_enthalpy_kj_mol"] == pytest.approx(0.03 * factor)
+        assert followup["cycle"]["enthalpy_closure_residuals_kj_mol"] == pytest.approx([0])
+
+        for number, (name, old, new) in enumerate((
+            ("second.out", "TERMINATED NORMALLY" if engine == "orca" else "Normal termination", "stopped"),
+            ("reverse.out", "1.08", "1.85"),
+        ), 3):
+            path = project / name
+            original = path.read_text()
+            assert old in original
+            path.write_text(original.replace(old, new))
+            handoff["molecular"] = cycle(number * 2)
+            assert handoff["molecular"]["runs"][0]["status"] != "complete"
+            refused = call_mcp_tool(process, campaign, args_bridge, number * 2 + 1)
+            assert refused["caveats"] == ["one_complete_molecular_case_required"], refused
+            path.write_text(original)
+        assert cycle(10)["analysis_id"] == report["analysis_id"]
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
