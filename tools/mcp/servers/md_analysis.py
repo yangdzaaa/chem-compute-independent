@@ -67,7 +67,7 @@ def tools() -> list[ToolSpec]:
                     "discard_ps": {"type": "number"},
                     "stride": {"type": "integer", "minimum": 1},
                     "isolate_failures":{"type":"boolean","description":"Retain valid per-seed results after input errors. Incomplete ensembles have no aggregate."},
-                    "native":object_schema({"check_header":{"type":"boolean","description":"Check DCD header frame spacing against dt times step_interval."},"engine":{"enum":["openmm","lammps_real","lammps_metal"]},"dt":{"type":"number","exclusiveMinimum":0,"description":"Integrator timestep in ps for OpenMM DCD or LAMMPS metal, fs for LAMMPS real."},"type_symbols":{"type":"array","items":{"type":"string"},"description":"LAMMPS elements in type order starting with type 1."},"step_interval":{"type":"integer","minimum":1},"first_step":{"type":"integer"}},required=["engine","dt","step_interval","first_step"]),
+                    "native":object_schema({"check_header":{"type":"boolean","description":"Check DCD header frame spacing against dt times step_interval."},"engine":{"enum":["openmm","lammps_real","lammps_metal"]},"dt":{"type":"number","exclusiveMinimum":0,"description":"Integrator timestep in ps for OpenMM DCD or LAMMPS metal, fs for LAMMPS real."},"topology_symbols":{"type":"array","items":{"type":"string"},"description":"LAMMPS only. Explicit element sequence in topology order when GRO names are ambiguous."},"type_symbols":{"type":"array","items":{"type":"string"},"description":"LAMMPS elements in type order starting with type 1."},"step_interval":{"type":"integer","minimum":1},"first_step":{"type":"integer"}},required=["engine","dt","step_interval","first_step"]),
                     "sampling_diagnostics":{"type":"boolean","description":"Full mode only. Estimate per-bin autocorrelation, effective samples, correlated SEM and block-size sensitivity."},
                     "aimd":object_schema({"frame_interval_fs":{"type":"number","exclusiveMinimum":0,"description":"One ASE periodic extxyz or XDATCAR per replica, embedded topology, Angstrom. Declare physical frame spacing."},"step_interval":{"type":"integer","minimum":1},"first_step":{"type":"integer"},"first_time_ps":{"type":"number"}},required=["frame_interval_fs","first_step","step_interval"]),
                     "growing":{"type":"boolean","description":"For density, append ordered XTC/TRR segments per replica. Only the last may grow. Its consumed prefix is verified by SHA-256. Omit missing state to rebuild."},
@@ -157,6 +157,8 @@ def tools() -> list[ToolSpec]:
                     "column": {"type": "string"},
                     "delimiter": {"type": "string"},
                     "lammps_final_step": {"type": "integer", "minimum": 0},
+                    "lammps_units": {"enum":["real","metal"],"description":"Convert common energy columns to kJ/mol, Press to bar, Time to ps, Temp to K. Assumes declared units and preserves native extensive or per-atom basis."},
+                    "continuous_restart":{"type":"boolean","description":"Require equal step and matching selected value at each adjacent thermo boundary."},
                     "topology_ref": {"type": "string"},
                     "force_field_ref": {"type": "string"},
                     "method_profile_ref": {"type": "string"},
@@ -317,10 +319,10 @@ def md_analysis_energy_table(arguments: JsonDict) -> JsonDict:
     if "lammps_final_step" in arguments:
         from chem_compute_md.thermo_log import thermo_runs
 
-        runs = thermo_runs(path, column, arguments["lammps_final_step"])
+        runs = thermo_runs(path, column, arguments["lammps_final_step"],arguments.get("lammps_units"),arguments.get("continuous_restart",False))
         return md_boundary_payload({
             "status": "ok", "readiness": readiness, "column": column,
-            "runs": runs, "units_validated": False, "scientific_qualification_passed": False,
+            "runs": runs, "declared_units":arguments.get("lammps_units"), "units_validated": False, "scientific_qualification_passed": False,
         })
     if path.suffix.lower() == ".xvg":
         from chem_compute_core.contracts import ArtifactBundle, ArtifactReceipt

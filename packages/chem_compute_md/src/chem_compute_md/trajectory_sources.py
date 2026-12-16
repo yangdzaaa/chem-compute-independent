@@ -235,13 +235,25 @@ def native_frames(path, topology, spec, discard, stride, seed, options, analyze)
         ):
             if frame.info["timestep"] != first + i * step or not frame.pbc.all():
                 raise ValueError("inconsistent LAMMPS steps or missing periodic boundary")
-            if frame.get_chemical_symbols() != [
-                a.name.capitalize()
-                if a.element is None or a.element.symbol == "VS"
-                else a.element.symbol
-                for a in top.atoms
-            ]:
-                raise ValueError("element order does not match topology")
+            expected = (
+                spec.get("topology_symbols")
+                if "topology_symbols" in spec
+                else [
+                    a.name.capitalize()
+                    if a.element is None or a.element.symbol == "VS"
+                    else a.element.symbol
+                    for a in top.atoms
+                ]
+            )
+            if len(expected) != top.n_atoms:
+                raise ValueError("topology_symbols must match atom count")
+            for atom, actual, symbol in zip(
+                top.atoms, frame.get_chemical_symbols(), expected, strict=True
+            ):
+                if actual != symbol:
+                    raise ValueError(
+                        f"element order does not match topology at ID {identity[atom.index]}: {actual} vs {atom.name} ({symbol})"
+                    )
             x.append(frame.positions * 0.1)
             cells.append(frame.cell.array * 0.1)
     else:
