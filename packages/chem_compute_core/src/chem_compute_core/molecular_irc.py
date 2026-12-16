@@ -224,7 +224,8 @@ def _match(params, read, result):
             if sorted(sorted(edge) for edge in edges) != records[role]["bonds"]:
                 raise ValueError(role + "_expected_connectivity_mismatch")
     result.pop("failed_source")
-    if len({(rec["sha256"], rec["segment"]["segment_index"]) for rec in records.values()}) != 4:
+    if len({(rec["sha256"], rec["segment"]["segment_index"], rec.get("path_direction"))
+            for rec in records.values()}) != 4:
         raise ValueError("independent_sources_required")
     result["origin_rmsd_angstrom"] = _rmsd(
         numbers, records["forward"]["first_angstrom"], records["reverse"]["first_angstrom"]

@@ -53,13 +53,14 @@ def _digest(path: Any) -> Any:
 
 
 def prepare_conformers(arguments: Any) -> Any:
+    receipt = {}
     try:
-        return _prepare_conformers(arguments)
+        return _prepare_conformers(arguments, receipt)
     except (ValueError, KeyError, OSError, subprocess.TimeoutExpired) as exc:
-        return {"status": "failed", "blockers": [str(exc)], "publication_ready": False}
+        return {**receipt, "status": "failed", "blockers": [str(exc)], "publication_ready": False}
 
 
-def _prepare_conformers(arguments: Any) -> Any:
+def _prepare_conformers(arguments: Any, result: dict) -> Any:
     from ase import Atoms
     from ase.geometry import distance
     from ase.io import read, write
@@ -132,7 +133,7 @@ def _prepare_conformers(arguments: Any) -> Any:
         "-xnam",
         native["xtb"]["launcher"],
     ]
-    result = {
+    result.update({
         "status": "preview",
         "protocol_version": "chem.conformer-preparation.v1",
         "input_sha256": _digest(source),
@@ -148,7 +149,7 @@ def _prepare_conformers(arguments: Any) -> Any:
         "execution_requested": not arguments.get("dry_run", True),
         "execution_performed": False,
         "process_started": False,
-    }
+    })
     if arguments.get("dry_run", True):
         return result
     if not os.environ.get("CHEM_COMPUTE_EVIDENCE_ROOT"):
@@ -160,25 +161,35 @@ def _prepare_conformers(arguments: Any) -> Any:
     write(xtb_dir / "input.xyz", molecule, format="xyz")
 
     def execute(name: Any, command: Any, directory: Any) -> Any:
-        completed = run_local_process(
-            command, timeout=timeout, cwd=directory, env=local_science_environment()
-        )
+        try:
+            completed = run_local_process(
+                command, timeout=timeout, cwd=directory, env=local_science_environment()
+            )
+        except subprocess.TimeoutExpired as exc:
+            record(name, directory, None, exc.stdout, exc.stderr, timed_out=True)
+            raise ValueError(f"{name}_timeout") from exc
+        record(name, directory, completed.returncode, completed.stdout, completed.stderr)
+        if completed.returncode:
+            raise ValueError(f"{name}_failed:{completed.stderr[-1000:]}")
+        return completed.stdout
+
+    def record(name, directory, exit_code, stdout, stderr, *, timed_out=False):
         result.update(execution_performed=True, process_started=True)
         log = directory / f"{name}.log"
-        log.write_text(completed.stdout + "\n" + completed.stderr, encoding="utf-8")
+        output = [part.decode(errors="replace") if isinstance(part, bytes) else part or ""
+                  for part in (stdout, stderr)]
+        log.write_text("\n".join(output), encoding="utf-8")
         result["stages"].append(
             {
                 "tool": name,
                 "version": native[name]["version"],
                 "binary_sha256": native[name]["binary_sha256"],
-                "exit_code": completed.returncode,
+                "exit_code": exit_code,
+                "timed_out": timed_out,
                 "log": str(log),
                 "log_sha256": _digest(log),
             }
         )
-        if completed.returncode:
-            raise ValueError(f"{name}_failed:{completed.stderr[-1000:]}")
-        return completed.stdout
 
     xtb_stdout = execute("xtb", xtb_command, xtb_dir)
     if "GEOMETRY OPTIMIZATION CONVERGED" not in xtb_stdout.upper():

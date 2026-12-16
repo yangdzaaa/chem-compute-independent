@@ -168,6 +168,21 @@ def test_scan_columns_offset_convergence_and_multiple_segments(tmp_path):
         assert gate_gaussian_result("scan", {"log_text": broken + END})["status"] == "BLOCK"
 
 
+def test_previous_scan_does_not_qualify_an_unfinished_second_scan():
+    finished = (
+        "On scan point 1 out of 2\nOptimization completed.\n"
+        "On scan point 2 out of 2\nOptimization completed.\n"
+        "Summary of Optimized Potential Surface Scan (add -8221 to energies):\n"
+        " 1 2\n Eigenvalues -- -0.25 -0.50\n R1 1.0 1.2\n A1 120.0 121.0\n\n"
+    )
+    pending = finished + "On scan point 1 out of 3\nOptimization completed.\n"
+    assert gate_gaussian_result("scan", {"log_text": finished + END})["status"] == "PASS"
+    blocked = gate_gaussian_result("scan", {"log_text": pending + END})
+    assert "scan_table_incomplete" in blocked["blockers"]
+    failed = finished.replace("Optimization completed.", "Optimization completed.\nOptimization stopped.", 1)
+    assert "scan_point_convergence_unverified" in gate_gaussian_result("scan", {"log_text": failed + END})["blockers"]
+
+
 @pytest.mark.parametrize("row", ["2.0 0.8 -1.2", "2 0.8 0.9 -1.2", "2 1e999 0.8 -1.2"])
 def test_unrelaxed_scan_rejects_invalid_point_or_coordinate(row):
     source = f"Summary of the potential surface scan:\n N R1 Energy\n 1 0.7 -1.1\n {row}\n" + END

@@ -20,6 +20,7 @@ def advance(state, raw):
     saved = state.get("scan", {})
     scan._segments = saved.get("segments", [])
     scan._completed = set(saved.get("completed", []))
+    scan._failed = set(saved.get("failed", []))
     scan._convergence = set(saved.get("convergence", []))
     scan._point = saved.get("point")
     scan._expected = saved.get("expected")
@@ -83,7 +84,7 @@ def advance(state, raw):
         scan_energy_count=scan_evidence["scan_energy_count"],
         scan_point=scan._point,
         scan_expected=scan._expected,
-        scan_completed_count=len(scan._completed),
+        scan_completed_count=len(scan._completed - scan._failed),
     )
     p.pop("last_confirmed_scan_point", None)
     for table in reversed(scan_evidence["scan_segments"]):
@@ -104,6 +105,7 @@ def advance(state, raw):
         scan=dict(
             segments=scan._segments,
             completed=sorted(scan._completed),
+            failed=sorted(scan._failed),
             convergence=sorted(getattr(scan, "_convergence", [])),
             point=scan._point,
             expected=scan._expected,

@@ -15,6 +15,7 @@ from .project_field_store import ProjectFieldStore
 REVIEW_BUFFER_LIMIT = 24 * 1024 * 1024
 PENDING_REVIEW_LIMIT = 16 * 1024
 REVISION_BLOCK_BYTES = 1024 * 1024
+PROGRESS_BLOCK_BYTES = 256 * 1024
 
 
 class SegmentReview:
@@ -182,7 +183,7 @@ def opened(files, spec):
 def review_blocks(read, length, metrics):
     pending = b""
     while length:
-        block = read(min(length, 262144))
+        block = read(min(length, PROGRESS_BLOCK_BYTES))
         if not block:
             raise ValueError("source_changed_during_analysis_read")
         metrics["final_review_bytes"] += len(block)
@@ -251,9 +252,13 @@ def snapshot(files, cache, reader, version, spec, refresh):
             io["read_bytes"] += len(block)
             return block
 
-        def read_for_progress(length):
+        def read_for_progress(length, prefetched=None):
             offset = stream.tell()
-            block = read_block(length)
+            if prefetched is None:
+                block = read_block(length)
+            else:
+                block = prefetched
+                stream.seek(offset + len(block))
             if fingerprints is not None:
                 fingerprints.consume(block)
             if stream.tell() > buffer_start:
@@ -268,6 +273,8 @@ def snapshot(files, cache, reader, version, spec, refresh):
             h = hashlib.sha256()
             state = {}
             checkpoint = None
+            prefetched = None
+            preview = None
             previous = old.get("stamp")
             if previous:
                 if isinstance(stream, Parts) and previous[:2] == before[:2]:
@@ -296,6 +303,27 @@ def snapshot(files, cache, reader, version, spec, refresh):
                     remaining = previous[2]
                     prior_state = old["state"]
                     capture_prefix = review is not None and old["row"]["progress"]["termination"] != "normal"
+                    growth = size - remaining
+                    if capture_prefix and spec.get("segment_index") is None and growth <= PROGRESS_BLOCK_BYTES:
+                        stream.seek(remaining)
+                        prefetched = read_block(growth)
+                        if len(prefetched) != growth:
+                            raise ValueError("source_changed_during_analysis_read")
+                        stream.seek(0)
+                        candidate = bytes.fromhex(prior_state.get("partial", "")) + prefetched
+                        complete = candidate[:candidate.rfind(b"\n") + 1]
+                        try:
+                            if complete:
+                                preview = reader(path, complete, progress_state=deepcopy(prior_state))
+                                preview.pop("partial", None)
+                                preview.pop("pending_review_bytes", None)
+                            candidate_state = preview if preview is not None else prior_state
+                            capture_prefix = (
+                                candidate_state["progress"]["termination"] == "normal"
+                                and candidate_state.get("start", 0) == prior_state.get("start", 0)
+                            )
+                        except (ValueError, KeyError, IndexError, OverflowError):
+                            pass  # The verified replay will determine the outcome.
                     prefix_pending = b""
                     while remaining:
                         offset = stream.tell()
@@ -318,6 +346,8 @@ def snapshot(files, cache, reader, version, spec, refresh):
                         mode = "append"
                     else:
                         mode = "prefix_changed"
+                        prefetched = None
+                        preview = None
                         h = hashlib.sha256()
                         fingerprints = RevisionBlocks()
                         review_buffer.clear()
@@ -339,7 +369,8 @@ def snapshot(files, cache, reader, version, spec, refresh):
                         "state": {**deepcopy(state), "partial": pending.hex()},
                     }
                 stop = checkpoint_offset if offset < checkpoint_offset else size
-                block = read_for_progress(min(stop - offset, 262144))
+                block = read_for_progress(min(stop - offset, PROGRESS_BLOCK_BYTES), prefetched)
+                prefetched = None
                 if not block:
                     raise ValueError("source_changed_during_analysis_read")
                 h.update(block)
@@ -350,7 +381,8 @@ def snapshot(files, cache, reader, version, spec, refresh):
                     raise ValueError("oversized_unterminated_line")
                 if cut:
                     complete = data[:cut]
-                    state = reader(path, complete, progress_state=state)
+                    state = preview if preview is not None else reader(path, complete, progress_state=state)
+                    preview = None
                     if review is not None:
                         review.consume(stream.tell() - len(data), complete, state.get("starts", [0]))
                     io["parsed_bytes"] += cut

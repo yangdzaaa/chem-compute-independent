@@ -328,6 +328,34 @@ def test_large_file_reviews_medium_latest_job_from_the_first_source_read(poll, m
     assert "buffered_review_bytes" not in row["io"]
 
 
+@pytest.mark.parametrize("engine,step,termination", [
+    ("gaussian", b"SCF Done: E(RHF) = -3\n", b"Normal termination of Gaussian\n"),
+    ("orca", b"FINAL SINGLE POINT ENERGY -3\n", b"****ORCA TERMINATED NORMALLY****\n"),
+])
+def test_pending_large_append_verifies_prefix_without_scientific_replay(
+    poll, monkeypatch, engine, step, termination
+):
+    monkeypatch.setattr("chem_compute_ops.molecular_polling.REVIEW_BUFFER_LIMIT", 5000)
+    path, run, _ = poll
+    initial = b" filler\n" * 1000
+    path.write_bytes(initial)
+    assert run(engine)["status"] == "blocked"
+    with path.open("ab") as stream:
+        stream.write(step)
+    row = run(engine, source={"read_budget_bytes": len(initial) + len(step)})
+    assert row["io"]["mode"] == "append"
+    assert row["io"]["read_bytes"] == len(initial) + len(step)
+    assert row["io"]["parsed_bytes"] == len(step)
+    assert row["io"].get("inline_review_bytes", 0) == 0
+    assert row["status"] == "blocked"
+    with path.open("ab") as stream:
+        stream.write(termination)
+    finished = run(engine, source={"read_budget_bytes": path.stat().st_size})
+    cold = run(engine, refresh=True)
+    assert finished["energy_hartree"] == -3
+    assert finished["reviewed_segment"] == cold["reviewed_segment"]
+
+
 @pytest.mark.parametrize("engine", ["gaussian", "orca"])
 def test_streamed_review_matches_full_segment_with_geometry_and_thermal_records(poll, engine, monkeypatch):
     from packages.chem_compute_ops.tests.test_molecular_irc import witness
