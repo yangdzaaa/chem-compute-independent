@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from threading import Lock
 
 
 class ElectronicCache:
@@ -21,6 +22,7 @@ class ElectronicCache:
             raise ValueError("invalid_evidence_directory")
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.hits = 0
+        self._counter_lock = Lock()
 
     def get(self, key, compute):
         digest = hashlib.sha256(
@@ -51,8 +53,9 @@ class ElectronicCache:
                     record["key"] == digest
                     and record["sha256"] == hashlib.sha256(raw.encode()).hexdigest()
                 ):
-                    self.hits += 1
+                    with self._counter_lock:
+                        self.hits += 1
                     return raw
-            except (KeyError, ValueError, TypeError, AttributeError):
+            except (AttributeError, FileNotFoundError, KeyError, TypeError, ValueError):
                 pass
         return None
