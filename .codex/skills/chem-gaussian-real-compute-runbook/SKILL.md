@@ -162,6 +162,8 @@ Scratch cleanup and job cancellation require explicit authorization.
 
 ## Scans and fragment spins
 
+For isotopic free energies in `reaction_free_energies`, supply each species' `isotope_masses_amu` in its atom order. Match printed masses across the frequency calculation, saddle and both IRC directions after mapping. On `printed_isotope_masses_required` or `mapped_isotope_masses_mismatch`, inspect the selected output segment and mapping. Withhold the affected reaction and rate until the evidence agrees. Keep the electronic single-point correction separate from thermal contributions and apply it only once. The same check applies to ORCA.
+
 Use `gaussian_parse_scan` and `gaussian_gate_scan` on the same log. Report each scan segment separately, with point numbers, raw Hartree values, offset, reconstructed energies and per-point convergence. Check the last absolute energy against the corresponding electronic method and printed precision. An orbital eigenvalue table or a normal termination line cannot establish a complete relaxed scan.
 
 For a local FCHK, inspect `electronic_post_profile` and the live `electronic_run_tool` schema. Use Multiwfn in an isolated work directory with an explicit menu sequence. For the supported Mulliken sequence starting with 7, 5, 1, supply named `mulliken_fragments` using one-based indices. Require a complete atom table and a consistent spin sum before quoting alpha minus beta populations. Preserve the method, basis and fragment mapping. A population alone cannot assign an oxidation state.

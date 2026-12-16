@@ -34,6 +34,16 @@ Expect `partial` after one event per replica. Withhold dependent predictions. Co
 
 After `ok`, check the prediction's `status`, production window, exposure and replica uncertainty. Here `complete` covers only the requested five seconds. Scientific qualification remains `not_evaluated`. A longer stationary window, independent sampling and physically justified rates are needed to infer catalytic performance.
 
+For selectivity supply `handoff.options.selectivity` with named reservoir products, weights, basis and source. Confirm that each reservoir occurs in the network. Only interpret `windows.production.selectivity` on a complete window. Check the chosen gross or net flux definition, denominator, duration and independent replicas.
+
+## Fit and replay kinetic conditions
+
+Use the same direct tool with `task_family="microkinetics"` and `schema="fit_kinetics"` to discover the fit document. Set `handoff.model="fit_kinetics"` and budget forward solves. Keep validation conditions independent of training. Supply `observation_correlation` in the exact observation order for correlated errors within a condition, in the declared linear or log space. Require a symmetric positive definite matrix with unit diagonal. Check the observed units and source ordering if rejected.
+
+Resume paused fits with the returned checkpoint and unchanged physics. Inspect local rank, parameter bounds, alternative optima and held-out error before using a fitted condition in a forward run. A converged optimizer can leave parameters unidentified. If the model or data changed, refit and repeat validation.
+
+For an MD interface handoff, preserve the source selection and time grid. Check `temporal_weighting` when using `occupied_fraction`. If `elapsed_blocks_share_samples` is reported, retain the point estimate and withhold independent error bars. Do not convert exposure to activity without an explicit physical model.
+
 ## Method references and other interfaces
 
 The names below refer to other software versions and workbench operations. Use live MCP discovery for callable names.

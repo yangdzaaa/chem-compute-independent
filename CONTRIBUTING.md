@@ -30,6 +30,7 @@ CHEM_COMPUTE_TEST_PYTHON="$PY" "$PY" tools/run_focused_tests.py packages/chem_co
 ```
 
 - PostgreSQL 集成回归使用 `~/.local/bin/chem-compute-test <测试路径>`，连接专用测试库。
+- 本机各工作树复用 `main-py312` 的 pytest 和 pytest-xdist，无需在项目内安装副本。多文件回归可用 `~/.local/bin/chem-compute-test <测试路径> -n 4 --dist loadfile`，按本机负载调整进程数。对共享资源敏感的用例单独串行复验。
 - 对改动的 Python 文件运行 `"$PY" -m ruff check <文件路径>`。涉及包边界或仓库契约时运行 `"$PY" tools/verify_repo_contracts.py`，同时遵循包级验证要求。
 - 仅改文档时核对本地链接、示例路径和 `git diff --check`。改动 Skill 调用示例仍须通过 MCP 实跑。核对新文件时也检查暂存区差异。
 - 需要真实计算时，每项操作先用匹配的 Chem Compute MCP 工具。按[日常计算流程](docs/MCP_USAGE.md)和当前授权执行，证据写入仓库外的 `CHEM_COMPUTE_EVIDENCE_ROOT`。

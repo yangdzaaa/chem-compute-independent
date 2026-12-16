@@ -23,6 +23,10 @@ description: Use for ORCA-specific molecular input review, geometry optimization
 
 ## 本地分子轮询与恢复
 
+同位素反应按[分子自由能与 IRC 核验](../chem-gaussian-real-compute-runbook/SKILL.md#scans-and-fragment-spins)检查两条路径。恢复末态前核对原输入、引用的坐标文件和回收输出的身份。预览新任务，检查来源和原子顺序，保留父任务。
+
+使用本机 Multiwfn 比较两份波函数的原子电荷时，先查已注册的分析入口及其能力。在支持 `operation="multiwfn"` 的分析服务中选 `family="crosscheck"`，提供 `parameters.sources`、相同电荷定义和 `charge_comparisons`。每对用从零开始的 `left`、`right` 标识来源，用 `right_atom_map` 指定左侧原子在右侧的对应索引。仅解释 `status="compared"` 的逐原子 `delta_e`，总差为零仍可能发生局部电荷重排。映射重复、元素不符或来源变更时，先重新核对坐标与摘要。
+
 先查 `chem_compute_list_tools(server="visualization", tool="visualization_molecular_analysis", detail="full")`。在 `chem_compute_call_tool` 使用同一 server 和 tool，将项目绝对路径填入下列 arguments。
 
 ```json
