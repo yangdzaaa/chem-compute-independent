@@ -307,7 +307,7 @@ def test_packed_water_mixed_salt_checkpoint(tmp_path):
                 nvt_steps=4,
                 npt_steps=4,
                 barostat_interval=2,
-                production_steps=16,
+                production_steps=24,
                 segment_steps=8,
                 output_stride=2,
             )
@@ -321,10 +321,12 @@ def test_packed_water_mixed_salt_checkpoint(tmp_path):
             )
             first = await call("md-engine", "md_engine_openmm_run", run)
             assert first["status"] == "partial", first
+            middle = await call("md-engine", "md_engine_openmm_run", run)
+            assert middle["status"] == "partial", middle
             resumed = await call("md-engine", "md_engine_openmm_run", run)
             assert resumed["status"] == "ok", resumed
             a, b = [row["interface_inputs"] for row in resumed["replicas"]]
-            assert [r["reused_segments"] for r in resumed["replicas"]] == [1, 1]
+            assert [r["reused_segments"] for r in resumed["replicas"]] == [2, 2]
             atoms = checked["openmm"]["atom_blocks"]
             sites = {row["name"]: row["start_index"] for row in atoms}
             from openmm import NonbondedForce, app, unit
@@ -400,7 +402,7 @@ def test_packed_water_mixed_salt_checkpoint(tmp_path):
                         resume_state=prefix["resume_state"],
                     ),
                 )
-                assert [row["new_frames"] for row in streamed["replicas"]] == [4, 4]
+                assert [row["new_frames"] for row in streamed["replicas"]] == [8, 8]
                 for replica, online, source in zip(
                     observed["replicas"], streamed["replicas"], (a, b), strict=True
                 ):
@@ -458,5 +460,36 @@ def test_packed_water_mixed_salt_checkpoint(tmp_path):
                     assert charge["cumulative_e_nm2"] == pytest.approx(
                         np.r_[0, np.mean(integrated, axis=0)], abs=1e-7
                     )
+                if surface == 0:
+                    revised_middle = tmp_path / "revised-middle.trr"
+                    with md.open(a["paths"][1]) as source:
+                        xyz, t, steps, boxes = source.read()[:4]
+                    # A controlled trajectory edit keeps the native times and step numbers.
+                    xyz[1, sites["NA"], 2] += 0.4
+                    with md.open(str(revised_middle), "w") as sink:
+                        sink.write(xyz, time=t, step=steps, box=boxes)
+                    revised = dict(
+                        stream, paths=[a["paths"][0], str(revised_middle), a["paths"][2]]
+                    )
+                    replayed = await call(
+                        "md-analysis",
+                        "md_analysis_interface",
+                        revised | dict(resume_state=streamed["resume_state"], rebuild_changed=True),
+                    )
+                    fresh = await call("md-analysis", "md_analysis_interface", revised)
+                    assert [row["new_frames"] for row in replayed["replicas"]] == [8, 0]
+                    assert [
+                        row["recovery"]["reused_closed_segments"] for row in replayed["replicas"]
+                    ] == [1, 3]
+                    for repaired, rebuilt in zip(
+                        replayed["replicas"], fresh["replicas"], strict=True
+                    ):
+                        for field in (
+                            "conditioned_species",
+                            "hydrogen_residence",
+                            "charge_profile",
+                            "joint_elapsed",
+                        ):
+                            assert repaired[field] == rebuilt[field]
 
     asyncio.run(invoke())

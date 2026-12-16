@@ -359,9 +359,37 @@ def molecular_sheets(book, document):
         )
         return
     if document.get("schema_version") == "molecular.summary.v1":
+        from .molecular_summaries import compact_evidence
+
+        output_rows = []
+        atoms = []
+        modes = []
+        for index, row in enumerate(document["rows"], 1):
+            evidence = row.get("evidence", {})
+            output_rows.append(dict(row, output=index, evidence=compact_evidence(evidence) or None))
+            geometry = evidence.get("geometry", {})
+            masses = geometry.get("isotope_masses_amu", [])
+            for atom, (number, coordinates) in enumerate(
+                zip(geometry.get("atomnos", []), geometry.get("coordinates_angstrom", []), strict=True), 1
+            ):
+                x, y, z = coordinates
+                atoms.append(dict(
+                    output=index, atom=atom, atomic_number=number,
+                    x_angstrom=x, y_angstrom=y, z_angstrom=z,
+                    mass_amu=masses[atom - 1] if atom <= len(masses) else None,
+                ))
+            vibration = evidence.get("vibrations", {})
+            native_indices = vibration.get("mode_indices", [])
+            strengths = vibration.get("ir_intensities_km_mol", [])
+            for i, frequency in enumerate(vibration.get("frequencies_cm1", [])):
+                modes.append(dict(
+                    output=index, mode=i + 1, native_index=native_indices[i] if i < len(native_indices) else None,
+                    frequency_cm1=frequency, ir_intensity_km_mol=strengths[i] if i < len(strengths) else None,
+                ))
         table(
             "Outputs",
             [
+                "output",
                 "engine",
                 "path",
                 "candidate_id",
@@ -374,9 +402,14 @@ def molecular_sheets(book, document):
                 "reader",
                 "manifest_sha256",
                 "reviewed_segment",
+                "evidence",
             ],
-            document["rows"],
+            output_rows,
         )
+        if atoms:
+            table("Geometry", ["output", "atom", "atomic_number", "x_angstrom", "y_angstrom", "z_angstrom", "mass_amu"], atoms)
+        if modes:
+            table("Vibrations", ["output", "mode", "native_index", "frequency_cm1", "ir_intensity_km_mol"], modes)
         table(
             "Progress",
             [

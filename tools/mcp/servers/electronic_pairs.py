@@ -184,6 +184,29 @@ def oriented_normal(source, surface):
     return normal * direction / np.linalg.norm(normal)
 
 
+def surface_pair_reason(clean, ads, clean_surface, ads_surface, ids, images):
+    import numpy as np
+
+    if not (clean_surface and ads_surface):
+        return "pair_surface_orientation_unchecked" if clean_surface or ads_surface else None
+    if not np.allclose(
+        oriented_normal(clean, clean_surface), oriented_normal(ads, ads_surface), atol=1e-6, rtol=0
+    ):
+        return "pair_surface_normal_mismatch"
+    if clean_surface["axis_sign"] != ads_surface["axis_sign"]:
+        return "pair_surface_branch_mismatch"
+    sign = clean_surface["axis_sign"]
+    relative_clean = (np.asarray(clean["fractional"])[:, 2] - clean_surface["origin_c"]) * sign
+    relative_ads = (
+        np.asarray(ads["fractional"])[np.asarray(ids) - 1, 2] - ads_surface["origin_c"]
+    ) * sign
+    # All mapped atoms must be unwrapped into the same periodic slab copy.
+    # Their image differences include the shifts already chosen by atom mapping.
+    copies = np.floor(relative_ads + 1e-10) - np.floor(relative_clean + 1e-10)
+    copies += np.asarray(images)[:, 2] * sign
+    return "pair_surface_branch_mismatch" if np.ptp(copies) else None
+
+
 def spin_dependent(name, component):
     tokens = name.split(".")
     if component in {"dos", "occupied"}:
@@ -328,12 +351,7 @@ def one(
     frame_status = projection_frame_status(frames, rotated)
     orbital_mismatch = frame_status["orbital_axes"] in {"mismatch", "one_side_undeclared", "cell_rotated"}
     clean_surface, ads_surface = options.get("surface"), config.get("surface")
-    surface_mismatch = bool(clean_surface) != bool(ads_surface) or (
-        clean_surface is not None and ads_surface is not None
-        and not np.allclose(
-            oriented_normal(clean, clean_surface), oriented_normal(ads, ads_surface), atol=1e-6, rtol=0
-        )
-    )
+    surface_reason = surface_pair_reason(clean, ads, clean_surface, ads_surface, ids, images)
     normalize = config.get("cell_dos_normalization", "per_cell")
     if any(
         s["method_issues"] or not s["electronic_converged"] or not s["ionic_converged"]
@@ -404,8 +422,8 @@ def one(
         if name.startswith("charge_difference."):
             feature_reference = {"reference": "surface_oriented_charge_integration"}
         is_side_quantity = name.startswith(("charge_difference.", "work_function."))
-        if surface_mismatch and is_side_quantity:
-            reason = reason or "pair_surface_normal_mismatch"
+        if surface_reason and is_side_quantity:
+            reason = reason or surface_reason
         if name.startswith("charge_difference."):
             feature_reference["surface_frames"] = [clean_surface, ads_surface]
         if kind in {"dos", "occupied"}:
@@ -508,7 +526,7 @@ def one(
         expected=[(s["orbital"], channel) for s in declared for channel in ads["spin_channels"]],
         vacuum_conflict=vacuum_conflict,
         rotated=orbital_mismatch,
-        surface_mismatch=surface_mismatch,
+        surface_reason=surface_reason,
         diagnostics=config.get("dos_window_diagnostics", False),
     ).items():
         changes[name] = change
@@ -522,7 +540,7 @@ def one(
                 expected=[("total", channel) for channel in ads["spin_channels"]],
                 areas=areas if normalize == "per_area" else None,
                 vacuum_conflict=vacuum_conflict,
-                surface_mismatch=surface_mismatch,
+                surface_reason=surface_reason,
                 diagnostics=config.get("dos_window_diagnostics", False),
             )
         )
@@ -626,7 +644,7 @@ def spin_alignment(clean, adsorbed, mapping, threshold):
 
 def window_changes(
     site, windows, adsorbed, clean, *, expected, vacuum_conflict, areas=None, rotated=False,
-    diagnostics=False, surface_mismatch=False,
+    diagnostics=False, surface_reason=None,
 ):
     def index(record):
         return {
@@ -656,8 +674,8 @@ def window_changes(
                 reason = "orbital_frame_rotated"
             if not reason and request["reference"] != "fermi" and vacuum_conflict:
                 reason = "pair_potential_definition_mismatch"
-            if not reason and request["reference"] != "fermi" and surface_mismatch:
-                reason = "pair_surface_normal_mismatch"
+            if not reason and request["reference"] != "fermi":
+                reason = surface_reason
             metrics = [("states", "states"), ("center_ev", "eV"), ("width_ev", "eV")]
             if diagnostics:
                 metrics.extend((("occupied_states", "states"), ("near_fermi_states", "states")))

@@ -19,7 +19,7 @@ from .aimd_sampling_interface import _distances, _indices
 from .aimd_trajectory import trajectory_metadata, trajectory_snapshot
 
 
-def _interval_velocity(left, right, pbc, bound, affine, check_cell):
+def _interval_displacement(left, right, pbc, bound, affine, check_cell):
     old_cell, new_cell = left[3], right[3]
     changed = not np.array_equal(old_cell, new_cell)
     if changed and not affine and not np.allclose(old_cell, new_cell, atol=1e-8, rtol=0):
@@ -46,7 +46,21 @@ def _interval_velocity(left, right, pbc, bound, affine, check_cell):
         if np.any(lengths > bound):
             return None, "observed_step_exceeds_displacement_bound"
         raw[needs_image] = displacement
-    return raw / (right[1] - left[1]), None
+    return raw, None
+
+
+def _cell_checks(pbc):
+    @lru_cache(maxsize=8)
+    def check_cell(components):
+        cell = np.reshape(components, (3, 3))
+        if np.linalg.det(cell) <= 1e-8 or np.linalg.cond(cell) > 1e6:
+            return math.inf, False
+        if not any(pbc):
+            return math.inf, True
+        reduced, _ = minkowski_reduce(cell, pbc=pbc)
+        return min(np.linalg.norm(reduced[np.asarray(pbc)], axis=1)), True
+
+    return check_cell
 
 
 def _spectral_groups(request, indices, symbols, pbc):
@@ -104,15 +118,7 @@ def _velocities(rows, options, indices, pbc, excluded, memberships):
     block = 0
     reported = options.velocity_source == "reported"
 
-    @lru_cache(maxsize=8)
-    def check_cell(components):
-        cell = np.reshape(components, (3, 3))
-        if np.linalg.det(cell) <= 1e-8 or np.linalg.cond(cell) > 1e6:
-            return math.inf, False
-        if not any(pbc):
-            return math.inf, True
-        reduced, _ = minkowski_reduce(cell, pbc=pbc)
-        return min(np.linalg.norm(reduced[np.asarray(pbc)], axis=1)), True
+    check_cell = _cell_checks(pbc)
 
     for row in rows:
         time = row["time_fs"]
@@ -156,7 +162,7 @@ def _velocities(rows, options, indices, pbc, excluded, memberships):
         if len(stencil) < 2:
             continue
         left, right = stencil[-2], stencil[-1]
-        slope, reason = _interval_velocity(
+        displacement, reason = _interval_displacement(
             left,
             right,
             pbc,
@@ -171,6 +177,7 @@ def _velocities(rows, options, indices, pbc, excluded, memberships):
             previous_slope = None
             block += 1
             continue
+        slope = displacement / (right[1] - left[1])
         if previous_slope is not None:
             before = stencil[0]
             dt_left, dt_right = left[1] - before[1], right[1] - left[1]
@@ -205,9 +212,13 @@ class _SpectralBlocks:
     def add(self, time, block, velocity, groups):
         if self.dt is None:
             return
+        if 8 * math.ulp(time) > self.dt:
+            raise ValueError(
+                "absolute time resolution is insufficient for the spectral interval; rebase times"
+            )
+        tolerance = max(1e-5 * self.dt, 4 * math.ulp(time))
         if self.previous_time is not None and (
-            block != self.previous_block
-            or not math.isclose(time - self.previous_time, self.dt, rel_tol=1e-5, abs_tol=1e-7)
+            block != self.previous_block or abs(time - self.previous_time - self.dt) > tolerance
         ):
             self.discarded += len(self.pending)
             self.pending.clear()
@@ -358,7 +369,7 @@ def analyze_aimd_vibrations(store_path: str | Path, options: dict, *, check_sour
                     )
                 )
         return dict(
-            schema_version="chem.compute.md.aimd-vibrations.v1",
+            schema_version="chem.compute.md.aimd-vibrations.v2",
             scientific_qualification="not_evaluated",
             velocity_source=request.velocity_source,
             coordinate_frame=request.coordinate_frame,

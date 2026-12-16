@@ -211,6 +211,9 @@ def _md_receipt(process, workdir, aimd=False, irregular=False, double=False):
     coords = np.zeros((6, 3, 3), np.float32)
     coords[:, 1, 2] = np.where(times % 3 == 0, 0.4, 0.1)
     coords[:, 2, 2] = 0.15
+    if double:
+        coords[:, 1, 0] = 0.1
+        coords[:, 2, 0] = 0.2
     source_options = {}
     if irregular:
         times = np.array([0, 1, 3, 4, 6, 8], dtype=np.float32)
@@ -232,7 +235,7 @@ def _md_receipt(process, workdir, aimd=False, irregular=False, double=False):
                 stream.write(
                     coordinates,
                     time=grid,
-                    step=grid.astype(np.int32),
+                    step=(100 * np.arange(6, dtype=np.int32) if double else grid.astype(np.int32)),
                     box=np.repeat((5 * np.eye(3, dtype=np.float32))[None], len(grid), axis=0),
                 )
 
@@ -247,12 +250,18 @@ def _md_receipt(process, workdir, aimd=False, irregular=False, double=False):
     named = dict(server="md-analysis", tool="md_analysis_interface")
     listing = call_mcp_tool(process, "chem_compute_list_tools", dict(named, detail="full"), 3)
     assert listing["tools"][0]["inputSchema"]
+    example = {}
+    if double:
+        example = skill_example("chem-md-real-compute-runbook", named["tool"], case="joined")
+        # The kinetic fixture uses two layers and an irregular time grid.
+        example.pop("transport_fit_ps")
     payload = call_mcp_tool(
         process,
         "chem_compute_call_tool",
         dict(
             named,
-            arguments=dict(
+            arguments=example
+            | dict(
                 topology=str(top),
                 paths=[str(path)],
                 seed=1,
@@ -270,7 +279,7 @@ def _md_receipt(process, workdir, aimd=False, irregular=False, double=False):
         ),
         4,
     )
-    assert payload["status"] == "ok", payload
+    assert payload["status"] == "ok", repr(payload)
     return dict(
         result=payload["result"],
         paths=[str(path)],
@@ -282,6 +291,7 @@ def _md_receipt(process, workdir, aimd=False, irregular=False, double=False):
         surface=[0],
         carbon=[1],
         nitrogen=[2],
+        **({"charge_mapping": example["charge_profile"]} if double else {}),
         **(
             dict(replica_paths=[[str(path)], [str(second)]], independent_replicas_ref="fixture")
             if double
@@ -408,6 +418,7 @@ def test_grouped_irregular_replicas_propagate_correlated_outputs(tmp_path, monke
             2,
         )["tools"][0]["inputSchema"]
         profile = _md_receipt(process, tmp_path, irregular=True)
+        charge_mapping = dict(charges_e=[0, 1, -1], source_ref="signed test charges")
         specs = []
         for seed, (times, carbon, nitrogen) in enumerate(dim, 1):
             file = tmp_path / f"run-{seed}.xtc"
@@ -445,6 +456,7 @@ def test_grouped_irregular_replicas_propagate_correlated_outputs(tmp_path, monke
                     joint_blocks=True,
                     sampling_tick_ps=1.0,
                     max_interval_ps=2.0,
+                    charge_profile=charge_mapping,
                     molecules=[dict(bonds=[[1, 2]], masses_da=[12, 14])],
                 ),
             ),
@@ -455,6 +467,7 @@ def test_grouped_irregular_replicas_propagate_correlated_outputs(tmp_path, monke
             result=result["result"],
             paths=specs[0]["paths"],
             replica_paths=[spec["paths"] for spec in specs],
+            charge_mapping=charge_mapping,
         )
         network = coupled(profile)
         cfg = network["local_activity"]
@@ -506,10 +519,15 @@ def test_grouped_irregular_replicas_propagate_correlated_outputs(tmp_path, monke
         c = fields.index("activity:" + cfg["markers"]["C"])
         n = fields.index("activity:" + cfg["markers"]["N"])
         flux = fields.index("step_net_flux_per_site_s:tsC")
+        charge = fields.index("charge_density_e_nm3")
         assert error["paired_observations"]["covariance"][c][n] == pytest.approx(
             np.cov(concentrations.T)[0, 1] / (3 * 0.602214076**2)
         )
         assert error["paired_observations"]["covariance"][flux][flux] > 0
+        charge_per_group = concentrations[:, 0] - concentrations[:, 1]
+        assert error["paired_observations"]["covariance"][charge][c] == pytest.approx(
+            np.cov(charge_per_group, concentrations[:, 0])[0, 1] / (3 * 0.602214076)
+        )
         scenarios = prediction["activity_scenarios"]
         carbon = scenarios["predictions"]["carbon"]
         offset = scenarios["covariance_fields"]
@@ -530,7 +548,7 @@ def test_grouped_irregular_replicas_propagate_correlated_outputs(tmp_path, monke
         paired = error["paired_observations"]
         np.testing.assert_allclose(paired["means"][:2], group_mean)
         assert paired["means"][2:] == pytest.approx(
-            [(6.25 * 2 + 9) / 3, expected_joint, *group_mean]
+            [(6.25 * 2 + 9) / 3, expected_joint, *group_mean, charge_per_group.mean()]
         )
         covariance = np.asarray(paired["covariance"])
         assert covariance[0, 1] == pytest.approx(np.cov(grouped.T)[0, 1] / 3)
@@ -731,6 +749,10 @@ def test_source_joint_MD_to_mean_field_and_spatial(tmp_path, monkeypatch, mode):
         if double:
             assert joint_error["status"] == "insufficient_evidence"
             assert window_error is None
+            assert all(
+                replica["elapsed_evidence"]["charge"]["status"] == "recomputed"
+                for replica in compared["joint_exposure"]["replicas"]
+            )
         else:
             assert joint_error["status"] == "paired_delete_one_block"
             assert joint_error["occupied_fraction_sem"] == pytest.approx(1 / 6)
@@ -820,6 +842,14 @@ def _check_elapsed_ensemble_and_aimd(process, call, options, md, vasp, workdir):
         ("occupancy", "inconsistent_joint_elapsed_replica_statistics"),
         ("censor", "joint_residence_censoring_mismatch"),
         ("missing", "joint_block_context_mismatch"),
+        ("charge-sign", "elapsed_charge_integration_mismatch"),
+        ("charge-order", "elapsed_charge_coordinate_mismatch"),
+        ("neutrality", "elapsed_charge_neutrality_mismatch"),
+        ("covariance", "elapsed_joint_statistics_mismatch"),
+        ("entry", "elapsed_block_recomputation_mismatch:joint_residence_censored_entries"),
+        ("window", "elapsed_block_window_mismatch"),
+        ("volume", "elapsed_block_recomputation_mismatch:mean_volume_nm3"),
+        ("label", "elapsed_charge_source_edges_or_normal_mismatch"),
     ):
         damaged = deepcopy(options)
         profile = damaged["items"][2]["handoff"]["md_analysis"]["result"]
@@ -830,13 +860,97 @@ def _check_elapsed_ensemble_and_aimd(process, call, options, md, vasp, workdir):
         elif mode == "censor":
             layer = profile["replicas"][0]["joint_blocks"]["elapsed"]["joint_residence"][0]
             layer["right_censored"] = not layer["right_censored"]
-        else:
+        elif mode == "missing":
             profile["replicas"][1]["joint_blocks"]["blocks"].pop()
+        elif mode == "charge-order":
+            damaged["items"][2]["handoff"]["md_analysis"]["charge_mapping"]["charges_e"] = [
+                0,
+                -1,
+                1,
+            ]
+        else:
+            elapsed = profile["replicas"][1]["joint_blocks"]["elapsed"]
+            block = elapsed["blocks"][0]
+            if mode == "charge-sign":
+                block["charge_density_e_nm3"][0] += 1
+            elif mode == "neutrality":
+                profile["replicas"][1]["charge_profile"]["cell_neutral"] = False
+            elif mode == "covariance":
+                elapsed["CN_covariance_mol_L2"][0] += 0.01
+            elif mode == "entry":
+                block["joint_residence_censored_entries"][0] += 1
+            elif mode == "window":
+                block["end_ps"] += 0.001
+            elif mode == "volume":
+                block["mean_volume_nm3"][0] *= 2
+            elif mode == "label":
+                elapsed["charge_source_ref"] = "wrong charge table"
         denied = call_mcp_tool(process, call, dict(task=damaged), 21)
         assert denied["failed"] == 3
         assert denied["rows"] and reason in next(
             row["reason"] for row in denied["rows"] if row["task_id"] == "frame"
         ), denied
+    first = md["result"]["replicas"][0]["joint_blocks"]["elapsed"]["blocks"]
+    assert [row["start_ps"] for row in first] == pytest.approx([0, 8 / 3, 16 / 3])
+    # One complete joint episode enters at 1 ps and exits at 4 ps.
+    assert [row["joint_residence_completed_entries"][0] for row in first] == [1, 0, 0]
+    assert [row["joint_residence_completed_duration_ps"][0] for row in first] == [3, 0, 0]
+    assert [row["joint_residence_censored_entries"][0] for row in first] == [0, 0, 1]
+    assert first[0]["charge_density_e_nm3"][0] == pytest.approx(-1 / (6.25 * (8 / 3)))
+
+    from test_md_profile_handoff import coupled
+
+    partial = deepcopy(md)
+    partial["result"]["replicas"][1]["snapshots"] = partial["result"]["replicas"][1]["snapshots"][
+        :2
+    ]
+    partial_network = coupled(partial)
+    partial_task = dict(task=task("partial-elapsed", partial_network))
+    reviewed = call_mcp_tool(process, call, partial_task, 41)
+    assert reviewed["status"] == "ok", reviewed
+    prediction = reviewed["required_followups"][0]
+    replica = prediction["md_source"]["joint_blocks"][1]
+    assert replica["coordinates_verified"] is False
+    assert (
+        replica["elapsed"]["verification"]
+        == replica["elapsed"]["charge"]["status"]
+        == ("summary_consistent")
+    )
+    assert prediction["uncertainty"]["reason"] == "elapsed_coordinates_incomplete"
+    assert prediction["joint_exposure_observation"]["uncertainty"]["reason"] == (
+        "elapsed_coordinates_incomplete"
+    )
+    partial_network["local_activity"]["weighting"] = "elapsed_time"
+    assert call_mcp_tool(process, call, partial_task, 42)["caveats"] == [
+        "elapsed_joint_blocks_require_complete_coordinates"
+    ]
+    incomplete = deepcopy(md)
+    incomplete["result"]["replicas"].pop()
+    assert call_mcp_tool(
+        process, call, dict(task=task("missing-replica", coupled(incomplete))), 43
+    )["caveats"] == ["invalid_replica_result"]
+    missing_charge = deepcopy(md)
+    missing_charge.pop("charge_mapping")
+    for run in missing_charge["result"]["replicas"]:
+        run.pop("charge_profile")
+        elapsed = run["joint_blocks"]["elapsed"]
+        elapsed.pop("charge_source_ref")
+        for block in elapsed["blocks"]:
+            for key in (
+                "charge_density_e_nm3",
+                "cumulative_charge_e_nm2",
+                "mean_charge_in_range_e",
+            ):
+                block.pop(key)
+    fallback = coupled(missing_charge)
+    fallback["local_activity"]["weighting"] = "elapsed_time"
+    absent = call_mcp_tool(process, call, dict(task=task("missing-charge", fallback)), 44)
+    assert absent["status"] == "ok", absent
+    absent = absent["required_followups"][0]
+    assert all(
+        row["elapsed_evidence"]["charge"] == {"status": "missing"}
+        for row in absent["joint_exposure_observation"]["replicas"]
+    )
 
     aimd_task = task("aimd", request(md, "aimd"), "md_interface")
     rendered = call_mcp_tool(process, call, dict(task=aimd_task), 22)

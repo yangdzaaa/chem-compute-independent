@@ -7,6 +7,7 @@ import pytest
 from ase import units
 from ase.io import read
 from chem_compute_md.aimd_sampling import _Correlation, analyze_aimd_trajectory
+from chem_compute_md.aimd_sampling_events import event_at, time_in_window
 from chem_compute_md.aimd_sampling_export import (
     aimd_dft_label_from_store,
     bind_aimd_dft_labels,
@@ -222,6 +223,16 @@ def test_interface_event_persistence_debounce_and_source_brackets(tmp_path, kind
         assert event["confirmation_source"]["step"] == 4
         assert event["images"][0] == ([-1, 0, 0] if kind == "coadsorption" else [1, 0, 0])
     assert all(frame["step"] < 11 for frame in result["frames"])
+
+
+def test_event_context_preserves_float_endpoints_and_rejects_other_blocks():
+    events = [dict(step=2, time_fs=0.3, block=2), dict(step=4, time_fs=0.5, block=3)]
+    times = [event["time_fs"] for event in events]
+    for time in (0.1, 0.1 + 0.2 + 0.2):
+        assert time_in_window(time, 0.3, 0.2, 0.2)
+        assert event_at(events, times, time, 2, 0.2, 0.2) == events[0]
+    assert event_at(events, times, 0.5000000001, 2, 0.2, 0.2) is None
+    assert event_at(events, times, 0.5, 4, 0.2, 0.2) is None
 
 
 def test_clip_manifest_deduplicates_overlapping_events_and_omits_unbracketed_gap(tmp_path):

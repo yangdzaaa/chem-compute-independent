@@ -796,6 +796,34 @@ def test_eos_volume_series_via_router_with_cache_and_mixed_settings(tmp_path, mo
         }
         missing.write_bytes(lost)
         assert review("acceptance", **coupled_check, reuse_observations=True)["status"] == "ok"
+        digest_files = ("POSCAR", "INCAR", "KPOINTS", "POTCAR")
+
+        def bind_inputs(directory, points):
+            hashes = {}
+            for item in points:
+                point_dir = directory / item["key"]
+                (point_dir / "POTCAR").write_text("fixture potential\n")
+                hashes[item["key"]] = {
+                    name: hashlib.sha256((point_dir / name).read_bytes()).hexdigest() for name in digest_files
+                }
+            return hashes
+
+        coupled_check["input_sha256_by_point"] = bind_inputs(coupled_root, whole["points"])
+        vacuum = coupled_root / "vacuum"
+        coupled_check["axis_checks"]["vacuum"]["input_sha256_by_point"] = bind_inputs(
+            vacuum, whole["axis_checks"]["vacuum"]["points"])
+        assert review("acceptance", **coupled_check, reuse_observations=True)["status"] == "ok"
+        bad_potcar = vacuum / "point-001/POTCAR"
+        saved_potcar = bad_potcar.read_bytes()
+        bad_potcar.write_bytes(b"another fixture potential")
+        bound = review("acceptance", **coupled_check, reuse_observations=True)
+        assert bound["replay"]["hits"] == 4 and bound["missing_steps"] == ["vacuum"]
+        axial = bound["axis_checks"]["vacuum"]
+        assert axial["replay"]["hits"] == 2 and axial["retry_points"] == ["point-001"]
+        assert axial["points"][1]["blocker"] == "convergence_input_sha256_mismatch:POTCAR"
+        assert axial["points"][1]["review_artifacts"] == ["POTCAR"]
+        bad_potcar.write_bytes(saved_potcar)
+        assert review("acceptance", **coupled_check, reuse_observations=True)["status"] == "ok"
 
         # Three static states and a separately relaxed clean state per cutoff.
         reference = LocalStructureSnapshot.from_payload(

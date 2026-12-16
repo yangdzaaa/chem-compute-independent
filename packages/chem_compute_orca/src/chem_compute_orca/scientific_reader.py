@@ -15,7 +15,7 @@ from chem_compute_orca.results import (
     without_credits,
 )
 
-VERSION = "orca.scientific-reader.v12"
+VERSION = "orca.scientific-reader.v13"
 
 
 def _candidate_title(segment):
@@ -23,7 +23,7 @@ def _candidate_title(segment):
     return tags.pop() if len(tags) == 1 else None
 
 
-def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, irc_role=None, fragment_energy=False, summary_level=None, progress_state=None, spectral=False) -> dict[str, Any]:
+def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, irc_role=None, fragment_energy=False, summary_level=None, progress_state=None, spectral=False, summary_evidence=False) -> dict[str, Any]:
     if progress_state is not None:
         from .log_progress import advance
 
@@ -73,8 +73,15 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
                 "echoed_candidate_id": _candidate_title(segment),
                 "s2": printed_electronic(segment).get("s2"),
             }
-        return {"echoed_candidate_id": _candidate_title(segment),
+        result = {"echoed_candidate_id": _candidate_title(segment),
                 "energy_hartree":energy,"segment":source["segment_index"],"route":route,"printed_electronic":printed_electronic(segment)}
+        if summary_evidence:
+            from chem_compute_core.molecular_spectra import printed_summary
+
+            from .irc import endpoint_record
+
+            result["evidence"] = printed_summary(segment, source, "orca", printed_vibrations(segment), endpoint_record)
+        return result
     if fragment_energy:
         from .results import single_point_reference
 

@@ -245,6 +245,21 @@ def _companion_at(companions, segment, role, step, *, required=False):
 
 def _attach_indexed_evidence(frame, segment, companions):
     step = frame.native_step
+    if segment.format != "cp2k_xyz":
+        force_row = _companion_at(companions, segment, "force", step, required=True)
+        if force_row is not None:
+            _, symbols, vectors, metadata = force_row
+            if symbols != frame.symbols or "time" not in metadata:
+                raise ValueError("VASP force companion requires ordered elements and physical time")
+            frame.time_fs = _check_time(frame.time_fs, _number(metadata["time"]))
+            if segment.vasp_force_unit == "hartree/bohr":
+                vectors = vectors * (units.Hartree / units.Bohr)
+            if frame.forces is not None and not np.allclose(
+                frame.forces, vectors, rtol=0, atol=2e-5
+            ):
+                raise ValueError("VASP force companion disagrees with native forces")
+            if frame.forces is None:
+                frame.forces = vectors
     row = _companion_at(companions, segment, "velocity", step, required=True)
     if row is not None:
         _, symbols, vectors, metadata = row
@@ -728,6 +743,10 @@ def read_frames(segment: Segment, audit: dict, *, resume=None) -> Iterator[Sourc
                     )
             frames = _cp2k_frames(segment, companions, cursors.get("path"))
         else:
+            if segment.force_path is not None:
+                companions["force"] = _Companion(
+                    _cp2k_xyz(segment.force_path, growing=growing), segment.force_path
+                )
             if segment.thermo_path is not None:
                 companions["thermo"] = _Companion(
                     _vasp_thermo(segment.thermo_path, growing=growing), segment.thermo_path

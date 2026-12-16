@@ -3,7 +3,41 @@
 import csv
 import hashlib
 import io
+import math
 from collections import defaultdict
+
+QUANTITIES_BY_REFERENCE = {
+    "E-E_F": {"dos", "occupation", "projection"},
+    "E-E_F (LOBSTER)": {"cohp", "icohp", "coop", "icoop"},
+    "photon": {"epsilon_real", "epsilon_imag", "absorption"},
+}
+
+
+def spectral_quantities(options):
+    selection = options.get("selection")
+    if selection is None:
+        return set().union(*QUANTITIES_BY_REFERENCE.values())
+    allowed = QUANTITIES_BY_REFERENCE[selection["reference"]]
+    quantities = set(selection.get("quantities", allowed))
+    if not quantities <= allowed:
+        raise ValueError("spectral_quantity_reference_mismatch")
+    if "window_ev" in selection:
+        lo, hi = selection["window_ev"]
+        if not (math.isfinite(lo) and math.isfinite(hi) and lo <= hi):
+            raise ValueError("invalid_spectral_window")
+    return quantities
+
+
+def selected_observation(row, quantities, selection):
+    quantity, energy, reference, _, _, _, _, _, orbital, atoms, *_ = row
+    window = selection.get("window_ev")
+    return (
+        quantity in quantities
+        and reference == selection.get("reference", reference)
+        and (window is None or window[0] <= energy <= window[1])
+        and ("orbitals" not in selection or orbital in selection["orbitals"])
+        and ("atoms_1based" not in selection or set(atoms) == set(selection["atoms_1based"]))
+    )
 
 
 def observations(record, source, dos, quality):
@@ -131,6 +165,8 @@ def observations(record, source, dos, quality):
 
 def spectra(config, base, sources):
     opt = config["spectra"]
+    selection = opt.get("selection", {})
+    quantities = spectral_quantities(opt)
     offset = opt.get("offset", 0)
     limit = opt.get("limit", 5000)
     output = io.StringIO(newline="")
@@ -156,8 +192,9 @@ def spectra(config, base, sources):
     )
     issues = {}
     by_id = defaultdict(list)
-    for row in base["rows"]:
-        by_id[row["id"]].append(row)
+    if "dos" in quantities:
+        for row in base["rows"]:
+            by_id[row["id"]].append(row)
     n = 0
 
     def consume(key, record):
@@ -168,6 +205,8 @@ def spectra(config, base, sources):
             quality["xml"] = "unavailable"
         else:
             for row in observations(record, sources[key], by_id[key], quality):
+                if not selected_observation(row, quantities, selection):
+                    continue
                 if offset <= n < offset + limit:
                     writer.writerow([key, record["task_id"], *row])
                 n += 1
@@ -185,6 +224,7 @@ def spectra(config, base, sources):
             sha256=hashlib.sha256(content.encode()).hexdigest(),
             polarization=opt.get("polarization"),
             response=opt.get("response"),
+            **({"selection": selection} if selection else {}),
             projection_convention="Raw scalar weights on requested ion and orbital. Completeness and orthogonality are not established.",
             bond_convention="Raw COHP negative bonding, COOP positive bonding. Integral columns use native lower boundary.",
             absorption_scope="Bulk, nonmagnetic, transverse principal polarization only",

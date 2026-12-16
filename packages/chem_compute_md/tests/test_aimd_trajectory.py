@@ -163,6 +163,35 @@ def test_vasp_xml_complete_documents_match_ase_replay(tmp_path):
             assert frame["thermo"]["electronic_free_energy_ev"] == pytest.approx(
                 atoms.get_potential_energy(force_consistent=True), rel=0, abs=2e-6
             )
+    sidecar = tmp_path / "vasp-forces.xyz"
+    with sidecar.open("w") as output:
+        for step, atoms in enumerate(original, start=1):
+            output.write(f"{len(atoms)}\ni={step}, time={0.5 * step}\n")
+            for symbol, force in zip(atoms.symbols, atoms.get_forces(), strict=True):
+                components = " ".join(f"{x:.12g}" for x in force)
+                output.write(f"{symbol} {components}\n")
+    aligned = tmp_path / "aligned.db"
+    spec = dict(
+        path=source,
+        format="vasprun_xml",
+        source_kind="replay",
+        timestep_fs=0.5,
+        force_path=sidecar,
+        vasp_force_unit="eV/angstrom",
+        expected_last_step=len(original),
+    )
+    bound = ingest_aimd_trajectory(aligned, [spec])
+    assert bound["frame_count"] == len(original), bound
+    rows = sidecar.read_text().splitlines()
+    first_components = rows[2].split()
+    first_components[1] = str(float(first_components[1]) + 0.1)
+    rows[2] = " ".join(first_components)
+    sidecar.write_text("\n".join(rows) + "\n")
+    with pytest.raises(ValueError, match="force companion disagrees with native forces"):
+        ingest_aimd_trajectory(aligned, [spec], replace_changed_suffix=True)
+    np.testing.assert_allclose(
+        get_aimd_frame(aligned, 1)["forces_ev_per_angstrom"], original[0].get_forces()
+    )
     cut = tmp_path / "partial.xml"
     cut.write_bytes(source.read_bytes()[:-20])
     failure = ingest_aimd_trajectory(
@@ -485,6 +514,33 @@ def test_vasp_variable_time_and_indexed_stress(tmp_path):
     stress.write_text(table.replace("3,1.5,1", "2,1.5,1"))
     conflict = ingest_aimd_trajectory(tmp_path / "conflict.db", [spec])
     assert conflict["error"]["code"] == "companion_step_reset"
+
+
+def test_sealed_suffix_rolls_back_when_an_earlier_replayed_artifact_moves(tmp_path, monkeypatch):
+    coords = [tmp_path / f"source-{index}.xyz" for index in range(3)]
+    for coord in coords:
+        _positions(coord, [(step, step, -2, [("H", [1, 0, 0])]) for step in range(3)])
+    specs = [
+        _cp2k(path, last=2, step_offset=2 * index, time_offset_fs=2 * index)
+        for index, path in enumerate(coords)
+    ]
+    store = tmp_path / "run.db"
+    assert ingest_aimd_trajectory(store, specs)["frame_count"] == 7
+    original = coords[1].read_bytes()
+    coords[1].write_bytes(original.replace(b"i = 1, time = 1, E = -2", b"i = 1, time = 1, E = -3"))
+    parser = aimd_trajectory._append
+
+    def move_after_replay(connection, index, segment):
+        audit = parser(connection, index, segment)
+        if index == 2:
+            coords[1].write_bytes(original)
+        return audit
+
+    monkeypatch.setattr(aimd_trajectory, "_append", move_after_replay)
+    with pytest.raises(ValueError, match="source changed during suffix replacement"):
+        ingest_aimd_trajectory(store, specs, replace_changed_suffix=True)
+    frame = get_aimd_frame(store, 3, check_source=lambda path: path)
+    assert frame["thermo"]["potential_ev"] == pytest.approx(-2 * units.Hartree)
 
 
 def test_suffix_window_replacement_preserves_prefix_across_processes(tmp_path, monkeypatch):

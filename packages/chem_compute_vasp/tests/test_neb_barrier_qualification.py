@@ -504,6 +504,51 @@ def test_neb_thermal_endpoint_closure_stdio(tmp_path, monkeypatch):
             assert grid[1][side]["harmonic_free_energy_barrier_ev"] == pytest.approx(
                 report["harmonic_barriers"][side]["harmonic_free_energy_barrier_ev"])
         assert all(row["reaction_harmonic_free_energy_ev"] == pytest.approx(.2) for row in grid)
+        correction["reuse_frequency_observations"] = True
+        method_inputs = {}
+        for role, name in correction["frequency_structures"].items():
+            directory = Path(name).parent
+            files = {"INCAR": b"ENCUT=500\nIBRION=5\n", "KPOINTS": b"Gamma\n0\nGamma\n1 1 1\n", "POTCAR": b"fixture H\n"}
+            for file, body in files.items():
+                (directory / file).write_bytes(body)
+            method_inputs[role] = {file: hashlib.sha256(body).hexdigest() for file, body in files.items()}
+        correction["frequency_input_sha256"] = method_inputs
+        first = run()["harmonic_barriers"]
+        assert first["frequency_input_binding"] == "collected_files_match_declared_sha256"
+        assert not any(row["reused"] for row in first["frequency_replay"].values())
+        assert all(row["outcar_bytes_read"] > 0 for row in first["frequency_replay"].values())
+        correction["temperatures_k"] = [250, 300, 450]
+        updated_grid = run()["harmonic_barriers"]
+        assert all(row == {"reused": True, "outcar_bytes_read": 0}
+                   for row in updated_grid["frequency_replay"].values())
+        assert updated_grid["temperature_rows"][1] == first["temperature_rows"][1]
+        process.kill()
+        process.wait()
+        process = start_mcp_server("compute", env_overrides=env)
+        initialize_mcp(process)
+        after_restart = run()["harmonic_barriers"]
+        assert after_restart == updated_grid
+        final_freq = Path(correction["final_outcar"])
+        with final_freq.open("a") as stream:
+            stream.write("\n")
+        replay = run()["harmonic_barriers"]["frequency_replay"]
+        assert [role for role, row in replay.items() if not row["reused"]] == ["final"]
+        next((tmp_path / "cache/vasp-neb-frequency").glob("*.json")).write_text("corrupt")
+        assert run()["harmonic_barriers"]["status"] == "review"
+        method = final_freq.parent / "INCAR"
+        original_method = method.read_bytes()
+        method.write_bytes(b"ENCUT=450\nIBRION=5\n")
+        assert run()["harmonic_barriers"]["reason"] == "frequency_input_mismatch:final:INCAR"
+        method.write_bytes(original_method)
+        assert run()["harmonic_barriers"]["frequency_input_binding"] == "collected_files_match_declared_sha256"
+        original_final = final_freq.read_bytes()
+        final_freq.write_text("Iteration 1( 1)\n")
+        assert run()["harmonic_barriers"]["reason"] == "frequency_outcar_incomplete_changed_or_unconverged"
+        final_freq.write_bytes(original_final)
+        assert run()["harmonic_barriers"]["status"] == "review"
+        del correction["reuse_frequency_observations"]
+        del correction["frequency_input_sha256"]
+        final_freq.write_bytes(original_final.rstrip() + b"\n")
         from test_periodic_neb_handoff import network
 
         campaign = "chem_compute_campaign_plan_followups"

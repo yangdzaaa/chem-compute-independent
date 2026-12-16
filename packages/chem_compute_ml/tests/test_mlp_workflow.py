@@ -19,6 +19,7 @@ import pytest
 from ase.io import read
 from chem_compute_ml.mlp_aimd import AIMD_SCHEMA, _aimd_digest
 from chem_compute_ml.mlp_fitting import GenerationTolerance, _compare_generations
+from chem_compute_ml.mlp_fitting_data import MlpGeometry, geometry_key
 
 from chem_compute_ml import mlp_workflow
 
@@ -154,6 +155,22 @@ def _source(path, report):
     value = json.dumps(report, ensure_ascii=False).encode()
     path.write_bytes(value)
     return {"path": str(path), "sha256": hashlib.sha256(value).hexdigest()}
+
+
+def _change_segment_candidate(ref, project, *, reorder=False):
+    envelope = json.loads(Path(ref["path"]).read_bytes())
+    segment = envelope["result"]
+    candidate = segment["relabel_candidates"][0]
+    geometry = candidate["geometry"]
+    if reorder:
+        geometry["species"].reverse()
+        geometry["positions_angstrom"].reverse()
+    else:
+        geometry["positions_angstrom"][1][0] += 0.007
+    candidate["geometry_sha256"] = geometry_key(MlpGeometry.model_validate(geometry).to_ase())
+    segment["relabel_candidates_sha256"] = mlp_workflow.digest(segment["relabel_candidates"])
+    envelope["result_sha256"] = mlp_workflow.digest(segment)
+    return _source(project / f"test-segment-reordered-{reorder}.json", envelope)
 
 
 def _import(project, manifest, splits, *, filename, feedback=None, base_index=0, stress=False):
@@ -396,6 +413,7 @@ async def _wire_flow(project, evidence, import_req):
             ["test", "test"],
             filename="external.json",
             base_index=30,
+            stress=True,
         )
         external = await call(validation_input)
         independent = await call(
@@ -759,6 +777,16 @@ async def _wire_flow(project, evidence, import_req):
             {**paired_request, "frames": {"imports": [newer_test["receipt"]]}}
         )
         assert invalid_pair["code"] == "mlp_generation_evaluation_dataset_mismatch"
+        altered_labels = deepcopy(validation_input)
+        stress_label = altered_labels["bindings"][0]["stress"]
+        stress_label["stress_sign"] = "tensile_positive"
+        reimported = await call(altered_labels)
+        assert reimported["status"] == "ok" and not reimported["reused"]
+        assert reimported["receipt"] != external["receipt"]
+        invalid_stress_pair = await call(
+            {**paired_request, "frames": {"imports": [reimported["receipt"]]}}
+        )
+        assert invalid_stress_pair["code"] == "mlp_generation_evaluation_dataset_mismatch"
         rollback = evidence / "rollback"
         rollback.mkdir()
         rollback_reply = await client.call_tool(
@@ -903,6 +931,14 @@ async def _wire_flow(project, evidence, import_req):
         completed = await call(retry)
         assert completed["status"] == "ok" and completed["frames_count"] == 2, completed
         assert (await call(retry))["reused"]
+        wrong_source = deepcopy(report)
+        wrong_source.update(accepted=[deepcopy(removed)], missing_frame_ids=[])
+        label = wrong_source["accepted"][0]["label"]
+        label["artifact_refs"] = {"path": {"sha256": "0" * 64}}
+        denied_source = await call(
+            {**retry, "report": _source(project / "event-wrong-source.json", wrong_source)}
+        )
+        assert denied_source["code"] == "aimd_label_source_digest_mismatch"
         agreement_reply = await client.call_tool(
             "chem_compute_call_tool",
             {
@@ -1094,6 +1130,16 @@ async def _wire_flow(project, evidence, import_req):
         )
         skipped_generation = await call({**paired_request, "model": third_model})
         assert skipped_generation["code"] == "mlp_evaluation_not_previous_generation"
+        await _check_force_reuse(
+            client,
+            call,
+            project,
+            evidence,
+            plan_example["request"],
+            diversified,
+            third_model,
+            helper,
+        )
         broken_model = json.loads(Path(third_model["receipt"]["path"]).read_text())
         broken_artifact = broken_model["result"]["artifact"]
         broken_artifact["weights_f32le_base64"] = "broken!!"
@@ -1191,6 +1237,128 @@ async def _wire_flow(project, evidence, import_req):
         Path(tail["receipt"]["path"]).unlink()
         pending_fit = {**third, "settings": {**SETTINGS, "seed": 43}}
         return large["receipt"], cross_process_plan, tail_request, tail, pending_fit
+
+
+def _stored_forces(receipt):
+    return json.loads(Path(receipt["path"]).read_bytes())["result"]["manifest"]["scoring"]
+
+
+async def _check_force_reuse(client, call, project, evidence, request, baseline, new_model, helper):
+    before = _stored_forces(baseline["receipt"])
+    model_swap = {**request, "comparison_models": [request["comparison_models"][0], new_model]}
+    cases = [("model", model_swap, 1, 4)]
+    for reorder in (False, True):
+        candidate_segment = _change_segment_candidate(
+            request["segments"][0], project, reorder=reorder
+        )
+        cases.append(
+            (
+                "atom_order" if reorder else "geometry",
+                {**request, "segments": [candidate_segment, *request["segments"][1:]]},
+                2,
+                2,
+            )
+        )
+    for label, case, loads, attempts in cases:
+        started = perf_counter()
+        incremental = await call({**case, "reuse_scoring": baseline["receipt"]})
+        elapsed = perf_counter() - started
+        assert incremental["status"] == "ok", incremental
+        changed = incremental["manifest"]["comparison"]
+        assert changed["model_loads"] == loads
+        assert changed["predictions_attempted"] == attempts
+        assert changed["reused_model_frame_predictions"] == 8 - attempts
+        full = await call(case)
+        assert full["manifest"]["comparison"]["predictions_attempted"] == 8
+        assert _stored_forces(incremental["receipt"]) == _stored_forces(full["receipt"])
+        print(
+            f"MLP {label} change wall {elapsed:.4f}s, "
+            f"load {changed['load_seconds']:.4f}s, inference {changed['inference_seconds']:.4f}s, "
+            f"source I/O {incremental['source_read_seconds']:.4f}s; {attempts}/8 predictions"
+        )
+    sample = helper["skill_example"](
+        "chem-ml-real-compute-runbook", "mlp_read_receipt", case="scoring_forces"
+    )
+    sample.update(project_root=str(project), artifact_read_root=str(evidence))
+    sample["request"]["receipt"] = baseline["receipt"]
+
+    async def read_page():
+        routed = await client.call_tool(
+            "chem_compute_call_tool",
+            {"server": "ml-train", "tool": "mlp_read_receipt", "arguments": sample},
+        )
+        return routed.structuredContent["result"]
+
+    started = perf_counter()
+    cold = await read_page()
+    cold_wall = perf_counter() - started
+    first = cold["value"]
+    assert first["total"] == 8 and first["next_offset"] == 2
+    assert first["force_convention"] == "raw_cartesian_ev_per_angstrom_in_input_atom_order"
+    sample["cold_read"] = False
+    warmed = await read_page()
+    assert warmed["value"] == first
+    started = perf_counter()
+    warm = await read_page()
+    assert warm["value"] == first
+    print(
+        f"MLP force page cold {cold_wall:.4f}s, warm {perf_counter() - started:.4f}s, "
+        f"{len(json.dumps(first))} bytes"
+    )
+    records = list(first["items"])
+    page = first
+    while page["next_offset"] is not None:
+        sample["request"]["offset"] = page["next_offset"]
+        page = (await read_page())["value"]
+        records.extend(page["items"])
+    assert {
+        (row["model_sha256"], row["geometry_sha256"]): row["forces_ev_per_angstrom"]
+        for row in records
+    } == {(sha, key): forces for sha, batch in before.items() for key, forces in batch.items()}
+
+    path = Path(baseline["receipt"]["path"])
+    original = path.read_bytes()
+    try:
+        path.write_bytes(original[:-16])
+        assert (await read_page())["code"] == "mlp_source_digest_mismatch"
+    finally:
+        path.write_bytes(original)
+    assert (await read_page())["value"] == page
+
+    envelope = json.loads(original)
+    manifest = envelope["result"]["manifest"]
+    manifest["comparison"]["force_convention"] = "hartree_per_bohr"
+    envelope["result_sha256"] = mlp_workflow.digest(envelope["result"])
+    wrong_unit = _source(project / "test-cache-wrong-unit.json", envelope)
+    assert (await call({**request, "reuse_scoring": wrong_unit}))["code"] == (
+        "mlp_relabel_scoring_provenance_mismatch"
+    )
+    manifest["comparison"]["force_convention"] = first["force_convention"]
+    first_batch = next(iter(manifest["scoring"].values()))
+    first_batch[next(iter(first_batch))][0] = [1, 2]
+    envelope["result_sha256"] = mlp_workflow.digest(envelope["result"])
+    bad_vector = _source(project / "test-cache-wrong-shape.json", envelope)
+    assert (await call({**request, "reuse_scoring": bad_vector}))["code"] == (
+        "mlp_relabel_cached_force_invalid"
+    )
+    assert _stored_forces((await call(request))["receipt"]) == before
+    changed_state = json.loads(Path(new_model["receipt"]["path"]).read_bytes())
+    state_result = changed_state["result"]
+    state_result["artifact"]["electronic_state"] = {"charge": 1, "multiplicity": 2}
+    state_result["model_sha256"] = mlp_workflow.digest(state_result["artifact"])
+    changed_state["result_sha256"] = mlp_workflow.digest(state_result)
+    wrong_state = {
+        "receipt": _source(project / "test-model-other-state.json", changed_state),
+        "model_sha256": state_result["model_sha256"],
+    }
+    denied = await call(
+        {
+            **request,
+            "comparison_models": [request["comparison_models"][0], wrong_state],
+            "reuse_scoring": baseline["receipt"],
+        }
+    )
+    assert denied["code"] == "relabel_comparison_models_must_be_distinct_and_match_state"
 
 
 async def _read_large_trajectory(project, evidence, receipt, plan, tail_request, lost_tail, fit):
@@ -1324,7 +1492,9 @@ async def _read_large_trajectory(project, evidence, receipt, plan, tail_request,
             )
             incremental = scoped.structuredContent["result"]
             assert incremental["manifest"]["frames"] == full["manifest"]["frames"]
-            assert incremental["manifest"]["scoring"] == full["manifest"]["scoring"]
+            for result in (incremental, full):
+                assert "scoring" not in result["manifest"]
+            assert _stored_forces(incremental["receipt"]) == _stored_forces(full["receipt"])
             print(
                 f"MLP complete plan and equality check {perf_counter() - started:.3f}s; "
                 f"incremental compact {len(json.dumps(results[0]))} bytes"
@@ -1344,6 +1514,31 @@ async def _read_large_trajectory(project, evidence, receipt, plan, tail_request,
                 source_path.write_bytes(original)
             recovered_plan = await client.call_tool("chem_compute_call_tool", tool_request)
             assert recovered_plan.structuredContent["result"]["receipt"] == results[0]["receipt"]
+            output_path = Path(results[0]["receipt"]["path"])
+            complete_output = output_path.read_bytes()
+            try:
+                output_path.write_bytes(complete_output[: len(complete_output) // 2])
+                rejected_output = await other.call_tool("chem_compute_call_tool", tool_request)
+                assert rejected_output.structuredContent["result"]["code"] == "invalid_mlp_json"
+                assert output_path.read_bytes() == complete_output[: len(complete_output) // 2]
+                cold_output = evidence / "force-plan-recovery"
+                cold_output.mkdir()
+                rebuilt = await client.call_tool(
+                    "chem_compute_call_tool",
+                    {
+                        **fresh_plan,
+                        "arguments": {
+                            **fresh_plan["arguments"],
+                            "artifact_read_root": str(evidence),
+                            "output_dir": str(cold_output),
+                        },
+                    },
+                )
+                rebuilt_result = rebuilt.structuredContent["result"]
+                assert rebuilt_result["status"] == "ok" and rebuilt_result["execution_performed"]
+                assert _stored_forces(rebuilt_result["receipt"]) == _stored_forces(full["receipt"])
+            finally:
+                output_path.write_bytes(complete_output)
             recovery = {
                 **tool_request,
                 "arguments": {**tool_request["arguments"], "request": tail_request},
@@ -1393,6 +1588,84 @@ def test_source_stdio_mlp_full_workflow(tmp_path):
     )
     artifacts = asyncio.run(_wire_flow(project, evidence, request))
     asyncio.run(_read_large_trajectory(project, evidence, *artifacts))
+
+
+def test_force_page_cache_is_bounded_and_cold_reads_leave_it_untouched(tmp_path):
+    cache = mlp_workflow._inspection_document
+    cache.cache_clear()
+
+    def receipt(index, batches):
+        manifest = {
+            "comparison": {
+                "scoring_version": mlp_workflow.DISAGREEMENT_VERSION,
+                "force_convention": mlp_workflow.FORCE_SCORING_CONVENTION,
+                "model_sha256": list(batches),
+            },
+            "scoring": batches,
+        }
+        result = {"manifest": manifest}
+        return _source(
+            tmp_path / f"cached-{index}.json",
+            {
+                "version": mlp_workflow.VERSION,
+                "operation": "plan_relabel",
+                "request_sha256": f"{index:064x}",
+                "result": result,
+                "result_sha256": mlp_workflow.digest(result),
+            },
+        )
+
+    def page(ref, *, cold=False, offset=0):
+        result = mlp_workflow.inspect_mlp_workflow(
+            {
+                "project_root": str(tmp_path),
+                "cold_read": cold,
+                "request": {
+                    "operation": "inspect",
+                    "receipt": ref,
+                    "section": "scoring_forces",
+                    "limit": 128,
+                    "offset": offset,
+                },
+            },
+            project=tmp_path,
+        )
+        assert result["status"] == "ok", result
+        return result["value"]
+
+    try:
+        fixtures = [receipt(i, {"a" * 64: {"b" * 64: [[i, 0, 0]]}}) for i in range(5)]
+        for ref in fixtures:
+            page(ref)
+        assert cache.cache_info().currsize == 4 and cache.cache_info().misses == 5
+        returned = page(fixtures[-1])
+        assert cache.cache_info().hits == 1
+        returned["items"][0]["forces_ev_per_angstrom"][0][0] = -1
+        assert page(fixtures[-1])["items"][0]["forces_ev_per_angstrom"][0][0] == 4
+        page(fixtures[0])
+        assert cache.cache_info().misses == 6
+        before = cache.cache_info()
+        page(fixtures[-1], cold=True)
+        assert cache.cache_info() == before
+        large_forces = [[0.12345678901234567, 0.23456789012345678, 0.34567890123456789]] * 128
+        large = receipt(
+            6,
+            {
+                f"{model:064x}": {f"{geometry:064x}": large_forces for geometry in range(64)}
+                for model in range(4)
+            },
+        )
+        assert Path(large["path"]).stat().st_size > mlp_workflow.MAX_CACHED_INSPECTION_BYTES
+        first = page(large)
+        assert first["total"] == 256 and first["next_offset"] == 16
+        assert len(first["items"]) == 16 and len(json.dumps(first)) < 160_000
+        last = page(large, cold=True, offset=255)
+        assert (
+            last["next_offset"] is None and len(last["items"][0]["forces_ev_per_angstrom"]) == 128
+        )
+        assert cache.cache_info() == before
+    finally:
+        cache.cache_clear()
 
 
 def test_generation_comparison_keeps_trajectory_regression_and_support_loss():

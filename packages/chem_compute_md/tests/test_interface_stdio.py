@@ -145,6 +145,47 @@ def test_router(tmp_path):
             prefix = await stream(online_example | dict(paths=online_example["paths"][:1]))
             continued = await stream(online_example | dict(resume_state=prefix["resume_state"]))
             assert continued["new_frames"] == continued["duplicates_removed"] == 2
+            assert continued["charge_segment_page"]["next_offset"] == 1
+            assert continued["charge_segment_page"]["segments"][0]["frames"] == 4
+            charge_page = await stream(
+                online_example
+                | dict(
+                    resume_state=continued["resume_state"],
+                    charge_segment_page=dict(offset=1, limit=1),
+                )
+            )
+            assert charge_page["recovery"]["decoded_frames"] == 0
+            assert charge_page["charge_segment_page"]["next_offset"] is None
+            assert charge_page["charge_segment_page"]["segments"][0]["frames"] == 2
+            replacement = str(tmp_path / "repaired.xtc")
+            changed_xyz = xyz[2:].copy()
+            changed_xyz[-1, 2, 1] = -0.8
+            with md.open(replacement, "w") as sink:
+                sink.write(
+                    changed_xyz, time=t[2:], step=(100 * t[2:]).astype(np.int32), box=cells[2:]
+                )
+            changed = online_example | dict(
+                paths=[online_example["paths"][0], replacement],
+                charge_segment_page=dict(offset=1, limit=1),
+            )
+            recovery = changed | dict(resume_state=continued["resume_state"])
+            await stream(recovery, expected="error")
+            repaired = await stream(recovery | dict(rebuild_changed=True))
+            assert repaired["recovery"]["processed_segments"] == [1]
+            assert repaired["recovery"]["reused_closed_segments"] == 1
+            rebuilt = await stream(changed)
+            for key in (
+                "charge_profile",
+                "charge_segment_page",
+                "conditioned_species",
+                "shell_residence",
+                "hydrogen_residence",
+            ):
+                assert repaired[key] == rebuilt[key]
+            assert (
+                repaired["charge_segment_page"]["segments"][0]["profile"]["cumulative_e_nm2"][-1]
+                > 0
+            )
             assert (
                 continued["conditioned_species"][0]["layers"]
                 == (documented["species"][0]["conditioned"]["layers"])
@@ -259,6 +300,23 @@ def test_router(tmp_path):
             )["result"]
             assert changed_pmf["probability_mass"] == uncached["probability_mass"]
             assert changed_pmf["path_contrast"] == uncached["path_contrast"]
+            center = tmp_path / "center.colvar"
+            center.write_text(header + "".join(f"{t} {90 if t % 2 else -90}\n" for t in range(64)))
+            window_added = warmed | dict(
+                colvar_segment_state=changed_pmf["colvar_segment_state"],
+                colvar_windows=[
+                    warmed["colvar_windows"][0],
+                    dict(warmed["colvar_windows"][0], path=str(center), center=0, continuations=[]),
+                    warmed["colvar_windows"][1],
+                ],
+            )
+            expanded = (await run_cached(window_added))["result"]
+            assert [s["reused_segments"] for s in expanded["sources"]] == [2, 0, 2]
+            full_windows = (await run_cached(window_added | dict(colvar_segment_state={})))[
+                "result"
+            ]
+            assert expanded["path_contrast"] == full_windows["path_contrast"]
+            assert expanded["probability_mass"] == full_windows["probability_mass"]
             assert pmf["path_contrast"]["barrier_kj_mol"] == pytest.approx(0)
             assert pmf["replica_uncertainty"]["path_contrast"]["difference"]["ci95_kj_mol"] == (
                 pytest.approx([0, 0])

@@ -563,7 +563,25 @@ def mcp_discovery_output_schema() -> JsonDict:
             "stage": {"type": ["string", "null"], "enum": [*MCP_DISCOVERY_STAGE_TOOLS, None]},
             "schema_version": {"type": "string"},
             "schema_reused": {"type": "boolean"},
+            "schema_cache_hits": {
+                "type": "integer", "minimum": 1, "maximum": 32,
+                "description": "Selected definitions loaded from the server's persistent cache.",
+            },
             "not_modified": {"type": "boolean"},
+            "reused_tools": {
+                "type": "array",
+                "items": object_schema(
+                    {
+                        "server": {"type": "string"},
+                        "name": {"type": "string"},
+                        "schema_version": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+                        "position": {"type": "integer", "minimum": 0, "maximum": 31},
+                        "call_with": {"type": "string", "enum": ["direct", "chem_compute_call_tool"]},
+                    },
+                    required=["server", "name", "schema_version", "position", "call_with"],
+                ),
+                "description": "Client-retained schema rows with zero-based positions in the selected result.",
+            },
             "empty_reason": {"type": "string"},
             "next_call": {"type": "object"},
             "call_with": {"type": "string", "enum": ["direct", "chem_compute_call_tool"]},

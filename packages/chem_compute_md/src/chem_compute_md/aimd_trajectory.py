@@ -573,6 +573,7 @@ def _append(connection, index: int, segment: Segment, *, prior_audit=None) -> di
             else dict(
                 position="fractional",
                 force="eV/angstrom" if segment.format == "vasprun_xml" else None,
+                force_xyz=segment.vasp_force_unit,
                 energy="eV",
                 cell="angstrom",
                 timestep="fs",
@@ -690,7 +691,7 @@ def _replay_changed_suffix(connection, sources, start, check_source):
                 "suffix replacement requires every committed segment from start_segment"
             )
         hashed_bytes = 0
-        prefix_stamps = {}
+        checked_stamps = set()
         for index in range(start):
             previous = recorded[index]
             source = Segment.model_validate_json(previous["spec"])
@@ -705,7 +706,7 @@ def _replay_changed_suffix(connection, sources, start, check_source):
             hashed_bytes += hashed
             if _json(receipts) != previous["receipts"]:
                 raise ValueError(f"earlier source is stale; begin replacement at segment {index}")
-            prefix_stamps.update({path: stamps[role] for role, path in source.paths().items()})
+            checked_stamps.update((path, stamps[role]) for role, path in source.paths().items())
         cached = 0
         first_changed = None
         for index, source in enumerate(sources, start):
@@ -720,17 +721,20 @@ def _replay_changed_suffix(connection, sources, start, check_source):
             ):
                 first_changed = index
                 break
-            prefix_stamps.update(
-                {path: first_stamps[role] for role, path in source.paths().items()}
+            checked_stamps.update(
+                (path, first_stamps[role]) for role, path in source.paths().items()
             )
             cached += 1
         if first_changed is None:
+            if any(_fingerprint(path) != stamp for path, stamp in checked_stamps):
+                raise ValueError("source changed during suffix verification")
             return trajectory_metadata(connection) | dict(
                 cached_segments=cached,
                 committed_segments_added=0,
                 committed_segments_updated=0,
                 recomputed_source_frames=0,
                 source_bytes_hashed=hashed_bytes,
+                replayed_segments=[],
             )
         suffix = sources[first_changed - start :]
         if any(source.expected_last_step is None for source in suffix):
@@ -752,6 +756,7 @@ def _replay_changed_suffix(connection, sources, start, check_source):
         if not first_changed:
             connection.execute("DELETE FROM atom_identity")
         recomputed = 0
+        replayed = []
         for index, source in enumerate(suffix, first_changed):
             spec = _json(source.model_dump(mode="json"))
             if index == first_changed:
@@ -770,8 +775,10 @@ def _replay_changed_suffix(connection, sources, start, check_source):
                 (index, spec, _json(receipts), _json(audit)),
             )
             recomputed += audit["source_frames"]
-        if any(_fingerprint(path) != stamp for path, stamp in prefix_stamps.items()):
-            raise ValueError("earlier source changed during suffix replacement")
+            replayed.append(dict(segment=index, source_frames=audit["source_frames"]))
+            checked_stamps.update((path, stamps[role]) for role, path in source.paths().items())
+        if any(_fingerprint(path) != stamp for path, stamp in checked_stamps):
+            raise ValueError("source changed during suffix replacement")
         return trajectory_metadata(connection) | dict(
             cached_segments=cached,
             committed_segments_added=max(0, start + len(sources) - existing),
@@ -779,6 +786,7 @@ def _replay_changed_suffix(connection, sources, start, check_source):
             recomputed_source_frames=recomputed,
             first_recomputed_segment=first_changed,
             source_bytes_hashed=hashed_bytes,
+            replayed_segments=replayed,
         )
 
 

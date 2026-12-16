@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import importlib.metadata
 import json
+from copy import deepcopy
+from functools import lru_cache
 from pathlib import Path
 from time import perf_counter, sleep
 from typing import Annotated, Literal
@@ -15,6 +17,7 @@ from pydantic import Field, field_validator, model_validator
 
 from chem_compute_ml.mlp_aimd import (
     DISAGREEMENT_VERSION,
+    FORCE_SCORING_CONVENTION,
     AimdFrameBinding,
     LocalRelabel,
     RelabelBudget,
@@ -52,8 +55,10 @@ from chem_compute_ml.mlp_fitting_data import (
 )
 
 VERSION = "chem.compute.ml.mlp-workflow.v1"
-OPERATION_REVISION = 7
+OPERATION_REVISION = 8
 MAX_ARTIFACT_BYTES = 24_000_000
+MAX_CACHED_INSPECTION_BYTES = 1_048_576
+FORCE_PAGE_LIMIT = 16
 
 
 class FileRef(MlpInput):
@@ -198,6 +203,7 @@ class InspectOperation(MlpInput):
         "label_audit",
         "manifest",
         "manifest_frames",
+        "scoring_forces",
         "trajectory_extxyz",
         "candidates_extxyz",
         "relabel_extxyz",
@@ -228,6 +234,7 @@ class MlpWorkflowRequest(MlpInput):
 class MlpReadRequest(MlpInput):
     project_root: Name
     artifact_read_root: Name | None = None
+    cold_read: bool = False
     request: InspectOperation
 
 
@@ -276,6 +283,12 @@ def _result_envelope(data, expected_operation=None, request_sha256=None):
     return data["result"]
 
 
+@lru_cache(maxsize=4)
+def _inspection_document(raw):
+    envelope = _decode(raw)
+    return envelope, _result_envelope(envelope)
+
+
 def _source_refs(operation):
     yield from (event.selection for event in getattr(operation, "aimd_events", ()))
     for key in (
@@ -313,6 +326,20 @@ def _model(source, receipts):
     if artifact is None or result.get("model_sha256") != source.model_sha256:
         raise MlpError("mlp_model_provenance_mismatch")
     return artifact, source.model_sha256
+
+
+def _plan_force_table(manifest):
+    comparison = manifest.get("comparison", {})
+    scoring = manifest.get("scoring")
+    if (
+        comparison.get("scoring_version") != DISAGREEMENT_VERSION
+        or comparison.get("force_convention") != FORCE_SCORING_CONVENTION
+        or not isinstance(scoring, dict)
+        or len(scoring) > 4
+        or scoring.keys() != set(comparison["model_sha256"])
+    ):
+        raise MlpError("mlp_relabel_scoring_provenance_mismatch")
+    return scoring
 
 
 def _frames(source, receipts):
@@ -363,7 +390,7 @@ def _score_trajectory_frame(reference, receipts, artifact, model_sha, electronic
     return scored
 
 
-def _perform(operation, receipts):
+def _perform(operation, receipts, *, runtime=None):
     match operation:
         case AimdOperation():
             manifest = None
@@ -450,34 +477,35 @@ def _perform(operation, receipts):
                 checkpoint_sha256=previous_sha,
             )
         case PlanOperation():
-            comparison = [_model(ref, receipts) for ref in operation.comparison_models or ()]
+            comparison_refs = operation.comparison_models or ()
+            refs = dict.fromkeys((*comparison_refs, *operation.protected_models))
+            models = {ref: _model(ref, receipts) for ref in refs}
+            comparison = [models[ref] for ref in comparison_refs]
             previous_scoring = None
             if ref := operation.reuse_scoring:
                 envelope = receipts[ref]
                 prior = _result_envelope(envelope, "plan_relabel")["manifest"]
-                if (
-                    envelope.get("runtime_versions") != _runtime(operation)
-                    or prior.get("comparison", {}).get("model_sha256")
-                    != [sha for _, sha in comparison]
-                    or prior["comparison"].get("scoring_version") != DISAGREEMENT_VERSION
-                    or not isinstance(prior.get("scoring"), dict)
-                ):
+                if envelope.get("runtime_versions") != (runtime or _runtime(operation)):
                     raise MlpError("mlp_relabel_scoring_provenance_mismatch")
-                previous_scoring = prior["scoring"]
+                previous_scoring = _plan_force_table(prior)
             protected = []
-            for ref in operation.protected_models:
-                artifact, sha = _model(ref, receipts)
+            protected_refs = set(operation.protected_models)
+            if operation.local is not None:
+                protected_refs.update(comparison_refs)
+            verified_refs = (
+                protected_refs.union(comparison_refs)
+                if previous_scoring is not None
+                else protected_refs
+            )
+            for ref in refs:
+                if ref not in verified_refs:
+                    continue
+                artifact, sha = models[ref]
                 model = PotentialArtifact.model_validate(artifact)
                 if digest(model.model_dump(mode="json")) != sha:
                     raise MlpError("mlp_model_provenance_mismatch")
-                protected.append(model)
-            if operation.local is not None or operation.reuse_scoring is not None:
-                for artifact, sha in comparison:
-                    model = PotentialArtifact.model_validate(artifact)
-                    if digest(model.model_dump(mode="json")) != sha:
-                        raise MlpError("mlp_model_provenance_mismatch")
-                    if operation.local is not None:
-                        protected.append(model)
+                if ref in protected_refs:
+                    protected.append(model)
             manifest = plan_relabel_candidates(
                 [_result_envelope(receipts[ref], "dynamics") for ref in operation.segments],
                 operation.budget,
@@ -580,6 +608,7 @@ def _read_sources(project, scope, operation):
 def run_mlp_workflow(arguments, *, project: Path):
     """Run and publish a complete receipt. Readers replay by its independently held hash."""
     try:
+        started = perf_counter()
         spec = MlpWorkflowRequest.model_validate(arguments)
         output = worker_artifact_read_root(Path(spec.output_dir))
         scope = (
@@ -590,6 +619,7 @@ def run_mlp_workflow(arguments, *, project: Path):
         operation = spec.request
         name = operation.operation
         sources = _read_sources(project, scope, operation)
+        source_read_seconds = perf_counter() - started
         runtime = _runtime(operation)
         request_sha = digest(
             [VERSION, OPERATION_REVISION, MODEL_VERSION, runtime, operation.model_dump(mode="json")]
@@ -603,9 +633,8 @@ def run_mlp_workflow(arguments, *, project: Path):
                 raw = None
             if raw is None:
                 reused = False
-                result = _perform(
-                    operation, {ref: _decode(source) for ref, source in sources.items()}
-                )
+                decoded = {ref: _decode(source) for ref, source in sources.items()}
+                result = _perform(operation, decoded, runtime=runtime)
                 if (
                     result["status"] in {"blocked", "failed"}
                     and not {"artifact", "holdout_identity", "records"} & result.keys()
@@ -635,13 +664,19 @@ def run_mlp_workflow(arguments, *, project: Path):
         performed = not reused and (
             name in {"fit", "score", "validate", "dynamics"} or bool(comparison.get("model_loads"))
         )
+        response = _summary(result) if spec.compact else dict(result)
+        if not spec.compact and comparison:
+            response["manifest"] = {
+                key: value for key, value in result["manifest"].items() if key != "scoring"
+            }
         return {
-            **(_summary(result) if spec.compact else result),
+            **response,
             "operation": name,
             "request_sha256": request_sha,
             "receipt": {"path": str(output / filename), "sha256": _file_sha(raw)},
             "files_written": not reused,
             "reused": reused,
+            "source_read_seconds": source_read_seconds,
             "source_mode": "real.local" if performed else "mcp.handler",
             "backend": "ml" if performed else "local.file",
             "execution_requested": requested,
@@ -668,8 +703,8 @@ def run_mlp_workflow(arguments, *, project: Path):
         return _failure(exc, "mlp_workflow")
 
 
-def _page(rows, request):
-    items = rows[request.offset : request.offset + request.limit]
+def _page(rows, request, *, max_limit=128):
+    items = rows[request.offset : request.offset + min(request.limit, max_limit)]
     end = request.offset + len(items)
     return {
         "total": len(rows),
@@ -681,6 +716,7 @@ def _page(rows, request):
 
 def inspect_mlp_workflow(arguments, *, project: Path):
     try:
+        started = perf_counter()
         spec = MlpReadRequest.model_validate(arguments)
         scope = (
             worker_artifact_read_root(Path(spec.artifact_read_root))
@@ -688,8 +724,12 @@ def inspect_mlp_workflow(arguments, *, project: Path):
             else None
         )
         request = spec.request
-        envelope = _decode(_read_ref(project, scope, request.receipt))
-        result = _result_envelope(envelope)
+        raw = _read_ref(project, scope, request.receipt)
+        source_read_seconds = perf_counter() - started
+        cached = not spec.cold_read and len(raw) <= MAX_CACHED_INSPECTION_BYTES
+        envelope, result = (
+            _inspection_document(raw) if cached else _inspection_document.__wrapped__(raw)
+        )
         section = request.section
         if section == "summary":
             value = _summary(result)
@@ -710,6 +750,24 @@ def inspect_mlp_workflow(arguments, *, project: Path):
             rows = result["manifest"]["frames"]
             value = _page(rows, request)
             value["extxyz"] = relabel_extxyz(value.pop("items"))
+        elif section == "scoring_forces":
+            manifest = result.get("manifest", {})
+            if "scoring" not in manifest:
+                raise MlpError("mlp_detail_unavailable", section)
+            scoring = _plan_force_table(manifest)
+            rows = [
+                {
+                    "model_sha256": model,
+                    "geometry_sha256": geometry,
+                    "forces_ev_per_angstrom": forces,
+                }
+                for model, entries in sorted(scoring.items())
+                for geometry, forces in sorted(entries.items())
+            ]
+            value = {
+                **_page(rows, request, max_limit=FORCE_PAGE_LIMIT),
+                "force_convention": FORCE_SCORING_CONVENTION,
+            }
         else:
             value = result.get(section)
             if section == "generation_comparison" and isinstance(value, dict):
@@ -725,6 +783,8 @@ def inspect_mlp_workflow(arguments, *, project: Path):
                 value = result.get("metrics", result.get("validation", {}).get("metrics"))
             elif section == "manifest_frames":
                 value = result.get("manifest", {}).get("frames")
+            elif section == "manifest" and value is not None:
+                value = {key: item for key, item in value.items() if key != "scoring"}
             if value is None:
                 raise MlpError("mlp_detail_unavailable", section)
             if isinstance(value, list):
@@ -732,7 +792,8 @@ def inspect_mlp_workflow(arguments, *, project: Path):
         return {
             "status": "ok",
             "section": section,
-            "value": value,
+            "value": deepcopy(value) if cached else value,
+            "source_read_seconds": source_read_seconds,
             "receipt": request.receipt.model_dump(mode="json"),
             "operation": envelope["operation"],
             "request_sha256": envelope["request_sha256"],

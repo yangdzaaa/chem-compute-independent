@@ -259,10 +259,13 @@ def batch(service, request):
                         rdg, mapping = data["fields"]["rdg"], data["mapping"]
                         if rdg["grid"] != mapping["grid"] or rdg["atoms"] != mapping["atoms"]:
                             raise ValueError("rdg_mapping_mismatch")
+                        charges = checks[0]
+                        if "atoms" not in charges:
+                            raise ValueError("charge_atoms_required_for_rdg_atom_mapping")
                         if [
                             (a["sourceIndex"], chemical_symbols[a["atomicNumber"]])
                             for a in rdg["atoms"]
-                        ] != [(a["sourceIndex"], a["element"]) for a in checks[0]["atoms"]]:
+                        ] != [(a["sourceIndex"], a["element"]) for a in charges["atoms"]]:
                             raise ValueError("charge_field_atom_mismatch")
                         n = math.prod(rdg["grid"]["dimensions"])
                         for field in (rdg, mapping):

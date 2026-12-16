@@ -5,8 +5,25 @@ from math import cos, pi, sin
 import numpy as np
 import pytest
 from ase import units
+from chem_compute_md.aimd_models import VibrationOptions
 from chem_compute_md.aimd_trajectory import get_aimd_frame, ingest_aimd_trajectory
-from chem_compute_md.aimd_vibrations import analyze_aimd_vibrations
+from chem_compute_md.aimd_vibrations import _SpectralBlocks, analyze_aimd_vibrations
+
+
+def test_spectral_grid_rejects_small_absolute_jitter_and_loss_of_timestamp_resolution():
+    request = VibrationOptions(
+        velocity_source="reported", sampling_interval_fs=0.001, block_frames=8
+    )
+    assembler = _SpectralBlocks(request, 1, [])
+    vector = np.ones((1, 3))
+    for index in range(16):
+        time = index * 0.001 + (5e-8 if index >= 5 else 0)
+        assembler.add(time, 0, vector, None)
+    metrics = assembler.result()
+    assert metrics["continuity_or_cadence_breaks"] == 1
+    assert metrics["complete_blocks"] == 1
+    with pytest.raises(ValueError, match="absolute time resolution"):
+        assembler.add(1e15, 1, vector, None)
 
 
 def test_irregular_triclinic_cell_velocity_removes_affine_motion_and_respects_gaps(tmp_path):

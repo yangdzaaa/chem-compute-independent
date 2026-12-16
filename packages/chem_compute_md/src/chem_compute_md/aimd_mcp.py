@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from .aimd_models import (
     EXPORT_SCHEMA,
+    DisplacementOptions,
     SamplingOptions,
     Segment,
     SelectionOptions,
@@ -98,6 +99,12 @@ class Vibrations(Request):
     detail: WireDetail = "full"
 
 
+class Displacement(Request):
+    operation: Literal["displacement"]
+    options: DisplacementOptions
+    detail: WireDetail = "summary"
+
+
 class SelectionFeedback(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -136,6 +143,12 @@ class Label(Request, LabelLocation):
 class BoundLabel(LabelLocation):
     label_store_path: PathText
     expected_artifact_sha256: Digest | None = None
+    expected_artifact_hashes: dict[str, Digest] | None = Field(
+        default=None,
+        min_length=1,
+        max_length=10,
+        description="Exact role-to-SHA-256 mapping, including force and convergence side files.",
+    )
 
 
 class MlpBackfill(BaseModel):
@@ -164,7 +177,7 @@ class Bind(Request):
 
 REQUEST = TypeAdapter(
     Annotated[
-        Ingest | Inspect | Frame | Analyze | Vibrations | Select | Label | Bind,
+        Ingest | Inspect | Frame | Analyze | Vibrations | Displacement | Select | Label | Bind,
         Field(discriminator="operation"),
     ]
 )
@@ -265,11 +278,7 @@ def _load_pinned_manifest(paths, filename, sha256, kind):
 
 
 def _bind(paths, store, request, destination):
-    from .aimd_sampling_export import (
-        aimd_dft_label_from_frame,
-        bind_aimd_dft_labels,
-        selection_frame_identity,
-    )
+    from .aimd_sampling_export import bind_aimd_dft_labels, selection_frame_identity
     from .aimd_trajectory import read_aimd_frame, trajectory_metadata, trajectory_snapshot
 
     manifest = _load_pinned_manifest(
@@ -297,41 +306,32 @@ def _bind(paths, store, request, destination):
         manifest["source_segments"] = segments
         if manifest.get("trajectory_id") != segments[0]["source"].get("trajectory_id"):
             raise ValueError("selection_manifest_mother_trajectory_does_not_match_store")
+        if previous is not None:
+            pinned = previous.get("trajectory_frame_ids", {}).get(manifest["trajectory_id"], {})
+            for step, frame_id in pinned.items():
+                restored = selection_frame_identity(read_aimd_frame(connection, int(step)))
+                if restored["frame_id"] != frame_id:
+                    raise ValueError(f"accepted MLP frame source changed at step {step}")
     groups = defaultdict(list)
     for label in request.labels:
-        groups[paths.store(label.label_store_path)].append(label)
+        groups[label.label_store_path].append(label)
     labels = []
     rejected = []
     for label_store, entries in groups.items():
-        with trajectory_snapshot(label_store, check_source=paths.file) as connection:
-            count = connection.execute(
-                "SELECT COUNT(*) FROM (SELECT 1 FROM frames LIMIT 2)"
-            ).fetchone()[0]
+        try:
+            with trajectory_snapshot(
+                paths.store(label_store), check_source=paths.file
+            ) as connection:
+                steps = connection.execute("SELECT step FROM frames LIMIT 2").fetchall()
+                if len(steps) != 1:
+                    raise ValueError("DFT label cache must contain exactly one observed frame")
+                frame = read_aimd_frame(connection, steps[0][0])
+        except (OSError, sqlite3.DatabaseError, ValueError) as exc:
+            rejected.extend(dict(frame_id=item.frame_id, reason=str(exc)) for item in entries)
+        else:
             for item in entries:
                 try:
-                    if count != 1:
-                        raise ValueError("DFT label cache must contain exactly one observed frame")
-                    frame = read_aimd_frame(connection, item.label_step)
-                    expected = item.expected_artifact_sha256
-                    if expected and frame["artifacts"]["path"]["sha256"] != expected:
-                        raise ValueError(
-                            "DFT source artifact hash differs from the requested receipt"
-                        )
-                    if frame["source"]["source_kind"] == "unknown":
-                        raise ValueError("DFT label source kind is unknown")
-                    mode = frame["source_calculation_mode"]
-                    if mode not in {"single_point", "unknown"} or (
-                        mode == "unknown" and frame["source"]["source_kind"] == "native_output"
-                    ):
-                        raise ValueError("DFT label requires verified single-point output")
-                    labels.append(
-                        aimd_dft_label_from_frame(
-                            frame,
-                            item.frame_id,
-                            request.energy_kind,
-                            item.source_to_label_atom_index,
-                        )
-                    )
+                    labels.append(_bound_label(frame, item, request.energy_kind))
                 except ValueError as exc:
                     rejected.append({"frame_id": item.frame_id, "reason": str(exc)})
     return bind_aimd_dft_labels(
@@ -349,6 +349,31 @@ def _bind(paths, store, request, destination):
     )
 
 
+def _bound_label(frame, item, energy_kind):
+    from .aimd_sampling_export import aimd_dft_label_from_frame
+
+    if frame["step"] != item.label_step:
+        raise ValueError(f"no committed AIMD frame at step {item.label_step}")
+    expected = item.expected_artifact_sha256
+    if expected and frame["artifacts"]["path"]["sha256"] != expected:
+        raise ValueError("DFT source artifact hash differs from the requested receipt")
+    if item.expected_artifact_hashes is not None and item.expected_artifact_hashes != {
+        role: receipt["sha256"] for role, receipt in frame["artifacts"].items()
+    }:
+        raise ValueError("DFT source artifact manifest differs from the requested receipt")
+    source_kind = frame["source"]["source_kind"]
+    if source_kind == "unknown":
+        raise ValueError("DFT label source kind is unknown")
+    mode = frame["source_calculation_mode"]
+    if mode not in {"single_point", "unknown"} or (
+        mode == "unknown" and source_kind == "native_output"
+    ):
+        raise ValueError("DFT label requires verified single-point output")
+    return aimd_dft_label_from_frame(
+        frame, item.frame_id, energy_kind, item.source_to_label_atom_index
+    )
+
+
 def _response_summary(request, result):
     summary = result.copy()
     source_segments = summary.pop("source_segments", None)
@@ -362,6 +387,7 @@ def _response_summary(request, result):
         }
     if isinstance(request, Select):
         history = summary.pop("proposal_geometry_by_step", {})
+        summary.pop("proposal_source_by_step", None)
         summary["proposal_history_count"] = len(history)
         frames = summary.pop("frames")
         summary["selected_frame_count"] = len(frames)
@@ -578,6 +604,12 @@ def _execute(operation, paths, store):
         )
     if isinstance(operation, Analyze):
         return analyze_aimd_trajectory(
+            store, operation.options.model_dump(), check_source=paths.file
+        )
+    if isinstance(operation, Displacement):
+        from .aimd_displacement import analyze_aimd_displacement
+
+        return analyze_aimd_displacement(
             store, operation.options.model_dump(), check_source=paths.file
         )
     if isinstance(operation, Vibrations):

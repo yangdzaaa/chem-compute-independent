@@ -122,7 +122,7 @@ def tools() -> list[ToolSpec]:
                 "read-only receipt tool for frame provenance and stratified error and support. "
                 "Use local to select disagreement windows and captured support boundaries. "
                 "Merge AIMD event selections with aimd_events and max_event_candidates. "
-                "Pin reuse_scoring to a prior plan to reuse unchanged successful comparisons. "
+                "Pin reuse_scoring to a prior plan to reuse raw forces per model digest and ordered geometry. "
                 "Use previous_evaluation to compare the same labels with the preceding generation. "
                 "Use regression_tolerance and generation_trajectories for trajectory diagnostics. "
                 "Dynamics can record stress and capture a rejected support-boundary geometry. "
@@ -144,6 +144,8 @@ def tools() -> list[ToolSpec]:
             description=(
                 "Read a SHA-256-bound MLP workflow receipt. Inspect the summary, model, checkpoint, "
                 "relabel manifest, paged frames or records, or a paged extxyz trajectory. "
+                "Use scoring_forces for up to 16 model/frame force records per page and cold_read "
+                "to decode the verified file again. "
                 "Set artifact_read_root explicitly for an evidence directory outside the project."
             ),
             input_schema=MlpReadRequest.model_json_schema(),

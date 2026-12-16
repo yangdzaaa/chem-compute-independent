@@ -85,7 +85,7 @@ def tools() -> list[ToolSpec]:
                     "precision":object_schema({"min_blocks":{"type":"integer","minimum":2},"max_sem_mol_L":{"type":"number","minimum":0},"max_half_drift_mol_L":{"type":"number","minimum":0}},required=["min_blocks","max_sem_mol_L","max_half_drift_mol_L"]),
                     "transport_fit_ps":{**edges,"maxItems":2,"description":"Start/end lag ps for per-bin continuous residence and survivor-conditioned lateral diffusion. Uses saved frames before stride and complete blocks."},
                     "detail":{"type":"string","enum":["full","density"],"description":"Default full. Density streams only C/N profiles with complete-block SEM, pending counts and resume_state."},
-                    "resume_state":{"type":"object","description":"For density only, pass the previous state with unchanged closed paths followed by new segments, in seed order for replicas."},
+                    "resume_state":{"type":"object","description":"For density only. Pass the prior state with the complete ordered path list. Multi-replica states are keyed by seed."},
                     "chunk_frames": {"type":"integer","minimum":1,"maximum":65536,"description":"Maximum raw XTC/TRR frames per read, default 256."},
                     "step_interval": {"type":"integer","minimum":1,"description":"Validate saved integrator step spacing including restart overlaps."},
                     "expected_last_step": {"type":"integer","description":"Reject an incomplete production trajectory."},
@@ -99,13 +99,22 @@ def tools() -> list[ToolSpec]:
                         {"charges_e": samples, "source_ref": {"type": "string", "minLength": 1}},
                         required=["charges_e", "source_ref"],
                     ),
+                    "charge_segment_page": object_schema(
+                        {
+                            "offset": {"type": "integer", "minimum": 0},
+                            "limit": {"type": "integer", "minimum": 1, "maximum": 32},
+                        },
+                        required=["offset", "limit"],
+                    ) | {
+                        "description": "Density with charge_profile. Read frame-weighted charge profiles for up to 32 segments from segment checkpoints. Offset is zero-based.",
+                    },
                     "surface": indices,
                     "carbon": indices,
                     "species":{"type":"array","minItems":1,"description":"Stride 1. Optional tips define water orientation. Condition resolves orientation and residence by coordination and supplied hydrogen bonds. In density mode supply condition, tips and a time grid.","items":object_schema({"name":{"type":"string"},"sites":indices,"tips":{"type":"array","items":{**indices,"minItems":2,"maxItems":2}},"condition":object_schema({"neighbors":indices,"cutoff_nm":{"type":"number","exclusiveMinimum":0}},required=["neighbors","cutoff_nm"])},required=["name","sites"])},
                     "nitrogen": indices,
                     "alignment": indices,
                     "extract": indices,
-                    "rebuild_changed":{"type":"boolean","description":"Recompute changed closed density replicas. Requires unchanged analysis settings."},
+                    "rebuild_changed":{"type":"boolean","description":"For density only. After checking revised sources, reuse the latest checkpoint within the unchanged prefix and replay the suffix. Requires unchanged analysis settings."},
                     "response_detail":{"enum":["auto","compact","full"],"description":"Auto compacts full runs over 1024 frames unless snapshots were requested. For bridge replay request full."},
                     "molecules":{"type":"array","description":"Disjoint connected bond graphs or atom_index for monatomic ions. Provide masses in ascending atom index order for whole-molecule COM trajectories.","items":object_schema({"atom_index":{"type":"integer","minimum":0},"bonds":{"type":"array","minItems":1,"items":{**indices,"minItems":2,"maxItems":2}},"masses_da":{"type":"array","items":{"type":"number","exclusiveMinimum":0}}},required=["masses_da"])},
                     "orientation": {
@@ -255,17 +264,19 @@ def _aimd_tool() -> ToolSpec:
         name="md_analysis_aimd",
         description=(
             "Read local VASP and CP2K AIMD outputs into a project-local resumable cache. "
-            "Operations: ingest, inspect, frame, analyze, vibrations, select, label, bind. "
+            "Operations: ingest, inspect, frame, analyze, vibrations, displacement, select, label, bind. "
             "Use execute=true to ingest segments or publish a new bundle. "
             "Opt in to open-tail recovery on the final segment or bracketed gap filling on a closed segment. "
             "Sealed suffix replacement replays from the first changed segment in one transaction. "
             "Open ingest reports a complete-frame watermark and permits declared sparse companions. "
+            "Indexed force and velocity streams can carry explicit units and sparse evidence. "
             "Reads verify source SHA-256. Timing uses fs, geometry Å, energies eV and forces eV/Å. "
             "Stress is tensile-positive eV/Å³ in xx, yy, zz, yz, xz, xy order. "
             "Hydrostatic stress traces and declared scalar thermodynamic pressure remain distinguishable in GPa. "
             "Step-indexed velocity companions use declared units and frames return Å/fs. "
             "Vibrations provides block VACF and grouped VDOS from reported or coordinate-derived velocities. "
             "Select image-resolved events and export their contiguous geometry clips. "
+            "Displacement reports contiguous periodic elemental and molecular endpoint motion. "
             "MLP handoff uses a declared mother trajectory and may pin the previous iteration manifest. "
             "Selection feedback pins the previous selection and its training manifest to propose the next batch. "
             "Steps are global after restart offsets, and atom maps are zero based."

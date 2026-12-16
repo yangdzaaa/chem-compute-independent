@@ -27,6 +27,7 @@ from mcp_operation_values import (
 )
 from mcp_paths import PROJECT_ROOT as PROJECT_ROOT
 from mcp_remote_admission import remote_policy_block
+from mcp_transfer_retry import attempt_read
 from servers.authorization import path_in_scope
 
 
@@ -339,6 +340,7 @@ def build_guarded_remote_transfer_source_command(
     scan_descendants: bool = True,
     max_file_bytes: int | None = None,
     snapshot_prefix_bytes: int | None = None,
+    snapshot_prefix_only: bool = False,
 ) -> str:
     snapshot = []
     if snapshot_prefix_bytes is not None:
@@ -349,12 +351,28 @@ def build_guarded_remote_transfer_source_command(
         snapshot = [
             "set -o pipefail",
             '[ -f "$resolved_source" ] || transfer_read_block remote_file_required 71',
-            'size=$(wc -c < "$resolved_source" | tr -d " ")',
-            f'prefix={snapshot_prefix_bytes}',
+            'snapshot_stat() { stat -c "%d:%i:%s:%Y:%Z" -- "$resolved_source" 2>/dev/null || '
+            'stat -f "%d:%i:%z:%m:%c" -- "$resolved_source"; }',
+            "before=$(snapshot_stat) || transfer_read_block snapshot_source_changed 72",
+            'IFS=: read -r dev inode size mtime ctime <<< "$before"',
+            f"prefix={snapshot_prefix_bytes}",
             'snapshot_hash() { if [ "$1" = 0 ]; then sha256sum </dev/null; '
             'else head -c "$1" < "$resolved_source" | sha256sum; fi; }',
-            'full=$(snapshot_hash "$size")',
-            'if [ "$size" = "$prefix" ]; then prior=$full; else prior=$(snapshot_hash "$prefix"); fi',
+            'if [ "$prefix" -gt "$size" ]; then prefix=$size; fi',
+            *(
+                ['prior=$(snapshot_hash "$prefix"); full=$prior']
+                if snapshot_prefix_only
+                else [
+                    'full=$(snapshot_hash "$size")',
+                    'if [ "$size" = "$prefix" ]; then prior=$full; else prior=$(snapshot_hash "$prefix"); fi',
+                ]
+            ),
+            "after=$(snapshot_stat) || transfer_read_block snapshot_source_changed 72",
+            'IFS=: read -r next_dev next_inode next_size next_mtime next_ctime <<< "$after"',
+            'if [ "$dev:$inode" != "$next_dev:$next_inode" ] || [ "$next_size" -lt "$size" ] || '
+            '{ [ "$next_size" = "$size" ] && [ "$before" != "$after" ]; }; '
+            "then transfer_read_block snapshot_source_changed 72; fi",
+            *(["size=$next_size"] if snapshot_prefix_only else []),
             'printf "chem_snapshot|%s|%s|%s\\n" "$size" "${full%% *}" "${prior%% *}"',
         ]
     if max_file_bytes is not None and (
@@ -413,6 +431,8 @@ def resolve_remote_transfer_source(
     scan_descendants: bool = True,
     max_file_bytes: int | None = None,
     snapshot_prefix_bytes: int | None = None,
+    snapshot_prefix_only: bool = False,
+    remaining=None,
     remote_root: str | None = None,
     process_executor,
     remote_executor,
@@ -440,23 +460,38 @@ def resolve_remote_transfer_source(
             scan_descendants=scan_descendants,
             max_file_bytes=max_file_bytes,
             snapshot_prefix_bytes=snapshot_prefix_bytes,
+            snapshot_prefix_only=snapshot_prefix_only,
         ),
         timeout_seconds=timeout_seconds,
         expected_outputs=[],
         tool_id="remote-transfer-source-guard",
         side_effect_level="P0_readonly",
     )
-    result = remote_executor(**command_args)
-    # SSH can disconnect before the read-only guard returns a path.
-    if is_transient_ssh_disconnect(result):
+    if remaining is None:
         result = remote_executor(**command_args)
+        if is_transient_ssh_disconnect(result):
+            result = remote_executor(**command_args)
+    else:
+        result = attempt_read(
+            lambda budget: remote_executor(**{**command_args, "timeout_seconds": budget}),
+            remaining,
+            retry_timeouts=True,
+        )
     lines = [line.strip() for line in str(result.get("stdout") or "").splitlines() if line.strip()]
     if snapshot_prefix_bytes is not None and result.get("status") == "completed":
-        match = re.fullmatch(r"chem_snapshot\|(\d+)\|([a-f0-9]{64})\|([a-f0-9]{64})", lines[-2]) if len(lines) >= 2 else None
+        match = (
+            re.fullmatch(r"chem_snapshot\|(\d+)\|([a-f0-9]{64})\|([a-f0-9]{64})", lines[-2])
+            if len(lines) >= 2
+            else None
+        )
         if not match:
             return {**result, "status": "blocked", "blockers": ["invalid_snapshot_probe"]}
-        result = {**result, "snapshot_size": int(match[1]), "snapshot_sha256": match[2],
-                  "prefix_sha256": match[3]}
+        result = {
+            **result,
+            "snapshot_size": int(match[1]),
+            "snapshot_sha256": match[2],
+            "prefix_sha256": match[3],
+        }
     return {**result, "path": lines[-1] if lines else None}
 
 

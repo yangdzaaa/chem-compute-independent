@@ -314,6 +314,7 @@ def _evaluate(payload: Any) -> Any:
     from ase.optimize import BFGS, FIRE
 
     calculator = None
+    resources = None
     load_seconds = 0.0
     package_version = (
         _package_version(payload["model_id"]) if payload.get("checkpoint_dir") else None
@@ -374,6 +375,7 @@ def _evaluate(payload: Any) -> Any:
                 raise ValueError("local_mlip_package_version_changed")
             package_version = loaded_version
             load_seconds = time.monotonic() - load_start
+            resources = runtime_resources()
             started = time.monotonic()
             cpu_start = time.process_time()
         structure = candidate.get("structure")
@@ -452,6 +454,9 @@ def _evaluate(payload: Any) -> Any:
                         raw = getattr(atoms.calc, "results", {}).get("forces")
                         if raw is not None:
                             snapshots[0]["raw_forces"] = np.asarray(raw).tolist()
+                            value = atoms.calc.results.get("energy")
+                            if value is not None:
+                                snapshots[0]["energy_ev"] = float(value)
 
                 optimizer.attach(capture, interval=1)
             optimizer_converged = bool(
@@ -468,6 +473,7 @@ def _evaluate(payload: Any) -> Any:
             "calculator_evaluations": evaluations,
             "wall_seconds": time.monotonic() - started,
             "cpu_seconds": time.process_time() - cpu_start,
+            "evaluated_threads": (resources or {}).get("torch_num_threads"),
             "candidate_id": candidate["candidate_id"],
             "energy_ev": energy,
             "forces_ev_per_angstrom": forces,
@@ -510,7 +516,7 @@ def _evaluate(payload: Any) -> Any:
         "model_load_seconds": load_seconds,
         "model_loaded": calculator is not None,
         "rejected_checkpoint_ids": rejected_checkpoints,
-        "runtime_resources": runtime_resources() if calculator is not None else {"torch_num_threads": None},
+        "runtime_resources": resources if resources is not None else {"torch_num_threads": None},
         "sampled_offsets": payload.get("sampled_offsets"),
         "refined":payload.get("refined",[]),
         "records": records,

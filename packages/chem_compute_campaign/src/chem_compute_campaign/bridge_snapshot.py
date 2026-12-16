@@ -33,15 +33,17 @@ class Snapshot:
         if not all(isinstance(v, str) and v.strip() for v in refs):
             raise ValueError("project_source_and_batch_required")
         project = Path(os.environ.get("CHEM_COMPUTE_PROJECT_ROOT") or Path.cwd()).resolve()
-        self.scope = ["bridge.v13", uid, str(project), *refs, task.get("system_ref")]
+        self.scope = ["bridge.v14", uid, str(project), *refs, task.get("system_ref")]
         self.scope_digest = _digest(_encode(self.scope))
         self.previous = None
+        self.unavailable_ids = set()
         self._verified_shards = set()
         self.bytes_read = self.bytes_written = 0
         token = task.get("since_token")
         self.manifest = self._read_manifest(token)
         if self.manifest is not None and "snapshot_page" not in task:
-            self.previous = self._load_records(self.manifest["rows"])
+            self.previous = self._load_records(self.manifest["rows"], recover=True)
+            self.unavailable_ids = self.manifest["rows"].keys() - self.previous.keys()
         self.records = {}
 
     def _read_manifest(self, token):
@@ -89,7 +91,7 @@ class Snapshot:
         self.bytes_read += len(raw)
         return raw
 
-    def _load_records(self, keys, manifest=None):
+    def _load_records(self, keys, manifest=None, *, recover=False):
         manifest = self.manifest if manifest is None else manifest
         if manifest is None:
             return None
@@ -98,16 +100,20 @@ class Snapshot:
             digest = manifest["shards"].get(shard)
             raw = self._read(digest, directory=self.shards)
             if raw is None or _digest(raw) != digest:
+                if recover:
+                    continue
                 return None
             chunk = json.loads(raw)
             if chunk["scope"] != self.scope_digest or chunk["id"] != shard:
+                if recover:
+                    continue
                 return None
             self._verified_shards.add(digest)
             records.update(
                 (key, dict(record, summary=manifest["rows"][key]))
                 for key, record in chunk["records"].items()
             )
-        if not set(keys) <= records.keys():
+        if not recover and not set(keys) <= records.keys():
             return None
         return records
 
@@ -117,7 +123,12 @@ class Snapshot:
         if self.manifest is None:
             raise ValueError("snapshot_page_requires_available_baseline")
         rows = self.manifest["rows"]
-        if not isinstance(page, dict) or page.keys() - {"limit", "after", "compare_to_token"}:
+        if not isinstance(page, dict) or page.keys() - {
+            "limit",
+            "after",
+            "compare_to_token",
+            "unavailable_only",
+        }:
             raise ValueError("invalid_snapshot_page")
         limit, after = page.get("limit", 100), page.get("after")
         if type(limit) is not int or not 1 <= limit <= 500:
@@ -133,17 +144,26 @@ class Snapshot:
         ):
             raise ValueError("snapshot_page_requires_known_bounded_detail_ids")
         delta = {}
-        if "compare_to_token" in page:
+        unavailable_only = page.get("unavailable_only", False)
+        if type(unavailable_only) is not bool or (
+            unavailable_only and ("compare_to_token" in page or detail_ids)
+        ):
+            raise ValueError("snapshot_recovery_page_requires_summary_only")
+        if unavailable_only:
+            available = self._load_records(rows, recover=True)
+            keys = sorted(rows.keys() - available.keys())
+            delta = dict(unavailable_only=True, matching_row_count=len(keys))
+        elif "compare_to_token" in page:
             keys, removed = self._changed_keys(page["compare_to_token"])
             delta = dict(
                 compare_to_token=page["compare_to_token"],
                 removed_ids=removed,
                 matching_row_count=len(keys),
             )
-            if after is not None and after not in keys:
-                raise ValueError("snapshot_page_cursor_must_match_change_set")
         else:
             keys = sorted(rows)
+        if after is not None and after not in keys:
+            raise ValueError("snapshot_page_cursor_must_match_change_set")
         start = bisect_right(keys, after) if after is not None else 0
         selected = keys[start : start + limit]
         records = self._load_records(detail_ids)
@@ -202,9 +222,11 @@ class Snapshot:
             len(updates) != len(changes)
             or len(set(removed)) != len(removed)
             or set(removed) & updates.keys()
-            or not set(removed) <= self.previous.keys()
+            or not set(removed) <= self.manifest["rows"].keys()
         ):
             raise ValueError("ambiguous_changes_or_unknown_removal")
+        if self.unavailable_ids - updates.keys() - set(removed):
+            raise ValueError("snapshot_shard_recovery_requires_missing_inputs")
         items = {k: v["item"] for k, v in self.previous.items() if k not in removed}
         items.update(updates)
         return list(items.values())
@@ -268,6 +290,7 @@ class Snapshot:
     def finish(self, rows, since):
         if (
             self.previous is not None
+            and not self.unavailable_ids
             and self.records.keys() == self.previous.keys()
             and all(
                 row["item"] is self.previous[k]["item"]
@@ -323,7 +346,7 @@ class Snapshot:
             self._write(self.path, token, raw)
         removed = []
         if self.previous is not None:
-            removed = sorted(self.previous.keys() - self.records.keys())
+            removed = sorted(self.manifest["rows"].keys() - self.records.keys())
             rows = [
                 row
                 for row in rows
@@ -334,7 +357,10 @@ class Snapshot:
             removed_ids=removed,
             total=len(self.records),
             snapshot_token=token,
-            baseline="matched"
+            **({"unavailable_ids": sorted(self.unavailable_ids)} if self.unavailable_ids else {}),
+            baseline="restored"
+            if self.unavailable_ids
+            else "matched"
             if self.previous is not None
             else "unavailable"
             if since

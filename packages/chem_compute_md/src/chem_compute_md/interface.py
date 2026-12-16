@@ -646,6 +646,8 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
 
     if options.get("detail", "full") != "density" and options.pop("stream_joint_residence", False):
         raise ValueError("stream_joint_residence requires density detail")
+    if options.get("detail", "full") != "density" and "charge_segment_page" in options:
+        raise ValueError("charge_segment_page requires density detail")
     isolate = options.pop("isolate_failures", False)
     if replicas:
         groups = [dict(paths=paths, seed=seed, thermo=options.pop("thermo", None)), *replicas]
