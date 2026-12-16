@@ -200,6 +200,7 @@ class ReplayLattice(Input):
     site_type_pools: dict[Name, Name] = Field(min_length=1)
     event_budget: int = Field(ge=1, le=20_000)
     selectivity: ProductSelectivity
+    independent_sample_streams: bool = False
 
     @model_validator(mode="after")
     def validate_mapping(self):
@@ -218,7 +219,46 @@ class SampleReplay(Input):
     condition_ids: list[Name] = Field(min_length=1, max_length=8)
     max_samples: int = Field(default=8, ge=2, le=32)
     max_holdout_weighted_rmse: Positive
-    lattice: ReplayLattice | None = None
+    lattice: (
+        ReplayLattice | Annotated[list[ReplayLattice], Field(min_length=1, max_length=8)] | None
+    ) = None
+
+    @property
+    def lattice_mappings(self):
+        if self.lattice is None:
+            return []
+        return self.lattice if isinstance(self.lattice, list) else [self.lattice]
+
+
+class DesignRange(Input):
+    lower: float
+    upper: float
+
+    @model_validator(mode="after")
+    def validate_range(self):
+        if self.lower > self.upper:
+            raise ValueError("design_range_requires_ordered_limits")
+        return self
+
+
+class DesignCandidate(Input):
+    id: Name
+    training_template: Name
+    temperature_k: Positive | None = None
+    potential_v: float | None = None
+    ph: float | None = None
+    observation_times_s: dict[Name, Positive] = Field(default_factory=dict)
+    measurement_sigmas: dict[Name, Positive] = Field(default_factory=dict)
+    correlation: list[list[float]] | None = None
+
+
+class ExperimentDesign(Input):
+    candidates: list[DesignCandidate] = Field(min_length=1, max_length=64)
+    temperature_k: DesignRange | None = None
+    potential_v: DesignRange | None = None
+    ph: DesignRange | None = None
+    observation_time_s: DesignRange | None = None
+    max_forward_solves_per_candidate: int = Field(default=100, ge=1, le=4000)
 
 
 class Settings(Input):
@@ -230,6 +270,7 @@ class Settings(Input):
     cross_validate: bool = False
     bootstrap_replicates: int = Field(default=0, ge=0, le=2000)
     bootstrap_method: Literal["parametric", "condition_groups"] = "parametric"
+    bootstrap_starts: int = Field(default=1, ge=1, le=8)
     interval_level: float = Field(default=0.95, gt=0, lt=1)
     profiles: list[Profile] = Field(default_factory=list, max_length=32)
     holdout_intervals: bool = Field(
@@ -237,6 +278,7 @@ class Settings(Input):
         description="Estimate pointwise parameter and future observation intervals from the training Jacobian.",
     )
     sample_replay: SampleReplay | None = None
+    experiment_design: ExperimentDesign | None = None
 
 
 class Output(Input):
@@ -255,6 +297,6 @@ class Output(Input):
 class InferenceInput(Input):
     version: Literal[INPUT_VERSION] = INPUT_VERSION
     parameters: list[Parameter] = Field(min_length=1, max_length=32)
-    conditions: list[FitCondition] = Field(min_length=1, max_length=128)
+    conditions: list[FitCondition] = Field(min_length=1, max_length=256)
     settings: Settings = Field(default_factory=Settings)
     output: Output = Field(default_factory=Output)
