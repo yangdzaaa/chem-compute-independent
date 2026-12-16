@@ -408,6 +408,16 @@ def tools() -> list[ToolSpec]:
                 "description": "Pin the local weight digest for the relaxation and first-frame reuse.",
             }
         if specification.name == "mlip_score_structure":
+            specification.input_schema["properties"]["candidate_groups"] = {
+                "type": "array", "minItems": 1, "maxItems": 128,
+                "items": {"type": "string", "minLength": 1},
+                "description": "Local score only. One group per selected frame. Match composition, periodicity, and constraints within each group, including species order when constrained. All groups use one calculator recipe. Incompatible with adsorption policies.",
+            }
+            specification.input_schema["properties"]["result_view"] = {
+                "type": "string",
+                "enum": ["summary"],
+                "description": "Local only. Return counters and verified detail receipts with compact output.",
+            }
             frame_range = object_schema(
                 {
                     "offset": {"type": "integer", "minimum": 0},
@@ -496,7 +506,7 @@ def mlip_score_structure(arguments: JsonDict) -> JsonDict:
         from chem_compute_ml.local_runtime import local_inference
 
         return local_inference(arguments)
-    if {"adsorption","threads","checkpoint","compact","atomic_archive","height_scan","frame_range","max_new_frames","expected_weight_sha256"} & arguments.keys():
+    if {"adsorption","threads","checkpoint","compact","atomic_archive","height_scan","frame_range","candidate_groups","max_new_frames","expected_weight_sha256","result_view"} & arguments.keys():
         return {"status":"blocked","blockers":["local_options_require_execution_site_local"]}
     selection = mlip_select_model_weight(arguments)
     if selection["status"] != "ok":

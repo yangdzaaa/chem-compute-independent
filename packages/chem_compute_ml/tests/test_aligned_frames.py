@@ -434,6 +434,34 @@ def test_unequal_strata(call):
     assert call(req)["status"] == "blocked"
 
 
+def test_finite_screening_interval_against_enumerated_sampling_design():
+    from collections import Counter
+    from itertools import combinations, product
+
+    from chem_compute_ml.dft_validation import _finite_interval
+
+    kept = [1, 1, 0]
+    rejected = [[1] * 3 + [0] * 5, [1] * 6 + [0] * 4]
+    true_rate = 9 / 11
+    # Enumerate the two independent strata with different inclusion probabilities.
+    misses = 0
+    draws = 0
+    small = Counter(map(sum, combinations(rejected[0], 2)))
+    large = Counter(map(sum, combinations(rejected[1], 5)))
+    for (low, count_low), (high, count_high) in product(small.items(), large.items()):
+        low_draw = [1] * low + [0] * (2 - low)
+        high_draw = [1] * high + [0] * (5 - high)
+        report = _finite_interval([(0, 3, kept), (1, 8, low_draw), (1, 10, high_draw)])
+        draws += count_low * count_high
+        if not report["lower"] <= true_rate <= report["upper"]:
+            misses += count_low * count_high
+    assert draws == 7056
+    assert misses / draws <= 0.05
+
+    assert _finite_interval([(0, 3, kept), (1, 9, [1] * 9)])["lower"] == pytest.approx(true_rate)
+    assert _finite_interval([(0, 3, kept), (1, 10, [])])["upper"] == pytest.approx(10 / 12)
+
+
 def test_wrong_start(call):
     req = plan()
     req["abc_plan"]["origins"][0]["relaxed"][0]["initial_hash"] = "different"

@@ -542,6 +542,107 @@ def test_joint_score_preserves_failures_and_compares_per_weight(local_models, mo
     assert not insufficient["agreement"]["physical_agreement"]
 
 
+def test_grouped_frames_keep_per_group_rankings_and_summary_details(local_models, monkeypatch):
+    import chem_compute_ml.local_runtime as runtime
+    from ase import Atoms
+    from ase.io import write
+    from chem_compute_ml.mlip_runtime import mlip_score_structure
+
+    source = local_models / "groups.extxyz"
+    write(source, [Atoms("Cu", positions=[[0, 0, z]], cell=[5, 5, 5], pbc=True)
+                   for z in (1, 2, 1)])
+    calls = []
+
+    def worker(command, **kwargs):
+        payload = json.loads(kwargs["input_text"])
+        calls.append(payload)
+        rows = [
+            dict(candidate_id=f"frame-{i}", energy_ev=float(i),
+                 forces_ev_per_angstrom=[[0, 0, 0]],
+                 geometry=dict(species=["Cu"], positions_angstrom=[[0, 0, z]],
+                               cell_angstrom=[[5, 0, 0], [0, 5, 0], [0, 0, 5]],
+                               pbc=[True] * 3))
+            for i, z in enumerate((1, 2, 1))
+        ]
+        return subprocess.CompletedProcess(command, 0, json.dumps(
+            {"status": "ok", "records": rows, "package_version": "groups"}), "")
+
+    monkeypatch.setattr(runtime, "run_local_process", worker)
+    result = mlip_score_structure(dict(
+        execution_site="local", structure=str(source), all_frames=True,
+        candidate_groups=["Ag", "Ag", "Cu"], weight_ref="chgnet-0.3.0",
+        dry_run=False, result_view="summary",
+    ))
+    assert result["status"] == "ok"
+    assert result["ranked_group_counts"] == {"Ag": 2, "Cu": 1}
+    assert len(calls) == 1 and len(calls[0]["candidates"]) == 3
+    assert "records" not in result and result["record_count"] == 3
+    details = json.loads(runtime.Path(result["details_path"]).read_text())
+    assert [row["relative_energy_ev"] for row in details] == [0, 1, 0]
+
+
+@pytest.mark.parametrize("reorder", [False, True])
+def test_grouped_frames_reject_constraint_drift(local_models, reorder):
+    from ase import Atoms
+    from ase.constraints import FixAtoms
+    from ase.io import write
+    from chem_compute_ml.mlip_runtime import mlip_score_structure
+
+    source = local_models / "drift.extxyz"
+    first = Atoms("CuH", positions=[[0, 0, 1], [0, 0, 3]], cell=[5, 5, 5], pbc=True)
+    second = first.copy()
+    first.set_constraint(FixAtoms(indices=[0]))
+    if reorder:
+        second = second[[1, 0]]
+        second.set_constraint(FixAtoms(indices=[0]))
+    write(source, [first, second])
+    result = mlip_score_structure(dict(
+        execution_site="local", structure=str(source), all_frames=True,
+        candidate_groups=["same", "same"], weight_ref="chgnet-0.3.0", dry_run=True,
+    ))
+    assert result["status"] == "failed" and result["blockers"] == [
+        "candidate_group_composition_boundary_or_constraints_mismatch"
+    ]
+
+
+def test_grouped_summary_skill_schema_and_recovery(local_models, monkeypatch):
+    from pathlib import Path
+
+    from ase import Atoms
+    from ase.io import write
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "chem_compute_core/tests"))
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    request = skill_example("chem-ml-real-compute-runbook", "mlip_score_structure", case="grouped_summary")
+    source = local_models / "candidates.extxyz"
+    write(source, [Atoms(symbol, positions=[[0, 0, 1]], cell=[5, 5, 5], pbc=True)
+                   for symbol in ("Cu", "Cu", "Pd")])
+    arguments = request["arguments"]
+    arguments.update(structure=str(source), weight_refs=["chgnet-0.3.0", "chgnet-r2scan"], dry_run=True)
+    process = start_mcp_server("compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(local_models)})
+    try:
+        initialize_mcp(process)
+        servers = call_mcp_tool(process, "chem_compute_list_servers", {"compact": True}, 2)
+        assert request["server"] in servers["servers"]
+        catalog = call_mcp_tool(process, "chem_compute_list_tools",
+            dict(server=request["server"], tool=request["tool"], detail="full"), 3)
+        properties = catalog["tools"][0]["inputSchema"]["properties"]
+        assert {"result_view", "candidate_groups"} <= properties.keys()
+        arguments["candidate_groups"] = ["Cu-slab"] * 3
+        invalid = call_mcp_tool(process, "chem_compute_call_tool", request, 4)["result"]
+        assert invalid["status"] == "failed"
+        assert all(m["blockers"] == ["candidate_group_composition_boundary_or_constraints_mismatch"]
+                   for m in invalid["models"])
+        arguments["candidate_groups"][-1] = "Pd-slab"
+        recovered = call_mcp_tool(process, "chem_compute_call_tool", request, 5)["result"]
+        assert recovered["status"] == "preview" and not recovered["process_started"]
+        assert all(m["frame_count"] == 3 for m in recovered["models"])
+    finally:
+        process.terminate()
+        process.communicate(timeout=10)
+
+
 def test_pending_weights_are_resumable(monkeypatch):
     import chem_compute_ml.local_runtime as runtime
     monkeypatch.setattr(runtime,"local_inference",lambda args:dict(status="partial",new_frames=0))

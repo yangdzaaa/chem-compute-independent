@@ -348,6 +348,7 @@ def _evaluate(payload: Any) -> Any:
     frames = {}
     records = []
     current_scores = {}
+    duplicate_rows = {}
     fresh = 0
     rejected_checkpoints = []
     optimizer_id = payload["optimizer_id"]
@@ -371,11 +372,13 @@ def _evaluate(payload: Any) -> Any:
             atoms.info.update(state)
             identity = hashlib.sha256(encode(atoms).encode()).hexdigest()
             if optimizer_id == "none" and identity in current_scores:
+                original = current_scores[identity]
                 records.append(dict(
-                    current_scores[identity], candidate_id=candidate["candidate_id"], reused=True,
+                    records[original], candidate_id=candidate["candidate_id"], reused=True,
                     calculator_evaluations=0, wall_seconds=time.monotonic() - started,
                     cpu_seconds=time.process_time() - cpu_start,
                 ))
+                duplicate_rows[len(records) - 1] = original
                 continue
         if payload.get("checkpoint_dir"):
             if payload.get("content_identity"):
@@ -413,6 +416,8 @@ def _evaluate(payload: Any) -> Any:
                             "cpu_seconds": time.process_time() - cpu_start,
                         }
                     )
+                    if payload.get("content_identity") and optimizer_id == "none":
+                        current_scores[identity] = len(records) - 1
                     continue
         if fresh >= payload.get("max_new_frames", 128):
             return dict(
@@ -594,8 +599,17 @@ def _evaluate(payload: Any) -> Any:
                 )
             os.replace(partial, checkpoint)
         records.append(record)
-        if payload.get("content_identity") and not checkpoint and optimizer_id == "none":
-            current_scores[identity] = record
+        if payload.get("content_identity") and optimizer_id == "none":
+            current_scores[identity] = len(records) - 1
+    if payload.get("compact_worker_records"):
+        for index, original in duplicate_rows.items():
+            row = records[index]
+            records[index] = {
+                "reused_record_index": original,
+                **{key: row[key] for key in (
+                    "candidate_id", "reused", "calculator_evaluations", "wall_seconds", "cpu_seconds",
+                )},
+            }
     return {
         "status": "ok",
         "package_version": package_version,

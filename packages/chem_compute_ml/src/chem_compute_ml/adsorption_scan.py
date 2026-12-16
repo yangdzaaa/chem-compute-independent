@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from itertools import pairwise
+
 import numpy as np
 from scipy.spatial.transform import Rotation
 
@@ -131,6 +133,7 @@ def evaluate_scan(rows, scan):
                 "height_A": g["com_height_A"],
                 "energy_eV": float(energies[i]),
                 "normal_eV_A": float(force[i]),
+                "active_normal_eV_A": row["force_metrics"].get("active", {}).get("normal"),
                 "force_plus_gradient_eV_A": float(force[i] + gradient[i]),
                 "parallel_eV_A": raw["parallel"],
                 "torque_eV": raw["torque_eV"],
@@ -285,11 +288,20 @@ def evaluate_scan(rows, scan):
         )
 
     def crossings(level):
-        return [
-            float(z[i] + (z[i + 1] - z[i]) * (force[i] - level) / (force[i] - force[i + 1]))
-            for i in range(len(z) - 1)
-            if force[i] > level >= force[i + 1]
-        ]
+        # A zero plateau has no unique root. Only bracketed reversals support a root interval.
+        off_level = np.flatnonzero(force != level)
+        brackets = []
+        for left, right in pairwise(off_level):
+            if not force[left] > level > force[right]:
+                continue
+            if right > left + 1:
+                low, high = z[left + 1], z[right - 1]
+            else:
+                low = high = z[left] + (z[right] - z[left]) * (
+                    (force[left] - level) / (force[left] - force[right])
+                )
+            brackets.append([float(low), float(high)])
+        return brackets
 
     repulsion = scan.get("repulsion_eV_A")
     intervals = np.diff(energies) + np.diff(z) * (force[:-1] + force[1:]) / 2
@@ -302,6 +314,10 @@ def evaluate_scan(rows, scan):
     alternatives.extend(conflicts)
     if len(minima) > 1:
         alternatives.extend(points[entry["index"]]["candidate_id"] for entry in minima)
+    boundary = [points[i]["candidate_id"] for i in (0, len(points) - 1) if energies[i] == energies.min()]
+    alternatives.extend(boundary)
+    zero_brackets = crossings(0)
+    repulsion_brackets = crossings(repulsion) if repulsion is not None else None
     return {
         "points": points,
         "status": "evaluated",
@@ -318,11 +334,15 @@ def evaluate_scan(rows, scan):
         },
         "local_minima": minima,
         "minima_count": len(minima),
-        "zero_crossings_A": crossings(0),
+        "zero_crossings_A": [left for left, right in zero_brackets if left == right],
+        "zero_crossing_brackets_A": zero_brackets,
         "repulsion_threshold_eV_A": repulsion,
-        "repulsive_side_onset_offsets_A": crossings(repulsion) if repulsion is not None else None,
+        "repulsive_side_onset_offsets_A": (
+            [left for left, right in repulsion_brackets if left == right] if repulsion_brackets is not None else None
+        ),
         "perturbations": perturbations,
-        "boundary_minimum": int(np.argmin(energies)) in (0, len(z) - 1),
+        "boundary_minimum": bool(boundary),
+        "boundary_candidate_ids": boundary,
         "remaining_budget": budget,
         "suggested_refinement_offsets_A": sorted(set(proposed))[:budget],
         "scope": "Rigid MLIP proposals only. Work residual uses endpoint forces and torques along a straight translation and fixed-axis rotation. Check finite steps and connectivity before DFT.",
