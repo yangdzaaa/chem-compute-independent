@@ -288,11 +288,13 @@ def _advance(invocation: Any, invoke_tool: Any) -> Any:
                 invocation.arguments["analysis_output"]) != refs[0]:
             raise ValueError("specialized_analysis_handoff_mismatch")
         analysis = _load(invocation, refs[0])
-        if analysis["kind"] == "convergence" and analysis["results"][0].get("axis") == "volume":
-            eos = analysis["results"][0]
-            if eos["status"] != "review":
+        if analysis["kind"] == "convergence":
+            review = analysis["results"][0]
+            eos = invocation.arguments["modeling_request"]["axis"] == "volume"
+            if review["status"] != ("review" if eos else "plateau"):
+                reason = "specialized_eos:" if eos else "specialized_convergence:"
                 return StageReceipt(**_base_receipt_values(
-                    invocation, state="blocked", blockers=("specialized_eos:" + eos["status"],),
+                    invocation, state="blocked", blockers=(reason + review["status"],),
                     backend="local"))
         ref = _save(invocation, {"analysis_ref": refs[0].model_dump(mode="json"),
                     "analysis_kind": analysis["kind"], "scientific_qualification_passed": False,

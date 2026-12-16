@@ -130,7 +130,15 @@ Before handing an MLIP candidate to VASP, run `vasp_validate_input_set` on the e
 
 ## Local Modeling Tools
 
-For a convergence series, discover `chem_compute_research_orchestrate` and check `recipe_id="vasp.convergence-lifecycle.v1"` against the live schema. Preview the series before running. Hold other settings fixed and compare the chosen observable in its declared units against the study tolerance. If a member lacks verified outputs, recover that member before recommending a setting.
+For a convergence series, discover `vasp_task_family_check` and pass the following example through `chem_compute_call_tool`. Replace the workdir and supply a complete `source_structure` snapshot under `modeling_request`. This EOS example uses cell volumes in Å³ and an energy residual tolerance in eV per cell. Choose study-specific volumes and tolerance.
+
+```json mcp=vasp_convergence_review
+{"server":"vasp","tool":"vasp_task_family_check","arguments":{"backend":"local","workdir":"/path/to/collected-series","task_family":"convergence","mode":"preflight","modeling_request":{"request_id":"series-test","axis":"volume","values":[140,145,150,160,170,175,180]},"analysis_parameters":{"policy":"static-specialized-series.v1","eos_model":"birchmurnaghan","max_fit_residual_ev":0.00001}}}
+```
+
+Preflight returns the planned `points` with each point's `input_bundle_arguments` and structure hash. Supply the remaining method settings from the study when preparing those inputs. For a workdir containing collected outputs, use `mode="acceptance"` with the same request. The static reader uses Pymatgen's corrected XML sigma-to-zero energy and compares the same energy from OUTCAR when present. Check `ready_points` and `retry_points`. A retry row carries its blocker and planned input. Reconcile the affected task, recover its missing or invalid artifacts through the bound task, then repeat acceptance with `reuse_observations=true` to reuse eligible unchanged points. Check the EOS fit residual, bracketed volume and bulk modulus in GPa. For cutoff and mesh scans, review the plateau against the requested observable and its units. Keep the outcome at its reported scientific qualification ceiling.
+
+The public `chem_compute_research_orchestrate` recipe `vasp.convergence-lifecycle.v1` accepts the same modeling and analysis inputs plus execution settings. Use `execute=false` to inspect the generated stage graph. For a bound authorized workflow, reconcile an interrupted stage with its saved receipt before advancing. The final stage requires a plateau or an acceptable EOS fit. If the result calls for more points or reports incomparable settings, retain the analysis receipt and resolve the science or method before proceeding.
 
 For a slab with vacuum along the third lattice vector, check the live `vasp_kpoints_plan` schema and pass these arguments to `chem_compute_call_tool` to preview an explicit Gamma-centered grid.
 
