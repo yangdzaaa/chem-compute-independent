@@ -3,7 +3,7 @@
 import numpy as np
 
 from chem_compute_md.double_layer import _bins, condition_values, water_cosines
-from chem_compute_md.hbond_dynamics import bond_present
+from chem_compute_md.hbond_dynamics import bond_present, network_counts
 from chem_compute_md.time_statistics import survival_from_follow_up
 
 COS_EDGES = np.linspace(-1, 1, 5)
@@ -114,6 +114,20 @@ def observe_solvent(state, options, x, cell, z, edges, normal, times, vectors, i
             _observe(
                 traces.setdefault(key, {}), [["on" if value else None] for value in present], times
             )
+        network = state.setdefault("hydrogen_network", {})
+        counts = network_counts(contacts, len(times))
+        weighted = np.diff(times) @ counts[:-1]
+        totals = counts.sum(axis=0)
+        if network:
+            weighted += np.asarray(network["weighted"])
+            weighted += (times[0] - network["last_time"]) * np.asarray(network["last"])
+            totals += np.asarray(network["sum"])
+        network.update(
+            weighted=weighted.tolist(),
+            sum=totals.tolist(),
+            last=counts[-1].tolist(),
+            last_time=float(times[-1]),
+        )
     if options.get("species"):
         traces = state.setdefault("species", {})
         for spec in options["species"]:
@@ -166,6 +180,21 @@ def report_solvent(state, options, result):
             row["time_occupancy"] = row["site_time_ps"] / duration if duration else None
             bonds.append(row)
         result["hydrogen_residence"] = bonds
+        network = state["hydrogen_network"]
+        mean_edges, mean_largest = np.asarray(network["sum"]) / result["frames"]
+        result["hydrogen_network"] = dict(
+            mean_edges=float(mean_edges),
+            mean_largest_component=float(mean_largest),
+            definition="Undirected donor-acceptor atom graph over supplied triples; excludes isolated atoms",
+        )
+        duration = result["observed_duration_ps"]
+        if duration:
+            elapsed_edges, elapsed_largest = np.asarray(network["weighted"]) / duration
+            result["hydrogen_network"]["elapsed"] = dict(
+                mean_edges=float(elapsed_edges),
+                mean_largest_component=float(elapsed_largest),
+                observed_duration_ps=duration,
+            )
     if "species" not in state:
         return
     result["conditioned_species"] = []

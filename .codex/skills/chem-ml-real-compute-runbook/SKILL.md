@@ -109,6 +109,8 @@ Freeze the pool, validity rule and near-degeneracy tolerance before reading DFT 
 
 Use `budget_comparison` to replay a fixed priority order and declared candidate costs against the same DFT panel. A budget stops at the first unaffordable candidate. Define the order, costs and recall target before reading labels, then pin the returned design hash. The paired risk reduction bounds count candidates added between budgets using the same unresolved labels for both. Check per-stratum label coverage before interpreting the result. `first_target_budget` requires a fully observed Top-k reference.
 
+With incomplete references, `top_k_recall_gain_bounds` bounds the share of the same near-degenerate target set added by the higher budget. The bounds condition on enough valid references to define Top-k.
+
 ```json mcp=mlip_compare_model_agreement case=budget
 {
   "server": "mlip",
@@ -166,6 +168,8 @@ Pass the group and arm design hash back as `expected_design_sha256[group][arm]` 
 
 In an A/B/C comparison, include the zero-offset rigid score and the full relaxation record. `endpoint_evidence.initial_comparison` checks the shared starting geometry, weight, raw force and energy. Conflicts and divergent trajectory identities keep the endpoint alternatives for review. With full aligned results, `force_partition_comparisons` reports raw and active vector errors and net normal forces per weight on a common geometry, reference and partition. Check `incompatible_force_panels` for mismatches.
 
+For orientation or site-displacement decisions, each A/B/C origin can declare `endpoint_pose_limits` with `orientation_change_deg` and/or `site_migration_A`. A measured change above the limit or an unavailable measurement keeps the endpoint for review. The molecular identity and original-label eligibility remain available in the receipt.
+
 For local scores use `compact=true, atomic_archive=true` and keep the returned archive SHA-256, index SHA-256 and per-frame offsets. With `frame_range={offset,limit}`, use disjoint windows of up to 128 frames for a large trajectory. Candidate IDs keep the source frame indices. Rankings in each receipt apply to its window. Verify the source and weight fingerprints before comparing across windows. A matching checkpoint reuses unchanged geometries.
 
 ```json mcp=mlip_score_structure case=frame_window
@@ -189,6 +193,31 @@ For local scores use `compact=true, atomic_archive=true` and keep the returned a
 Read a bounded page of ordered Cartesian positions in Å and raw/active forces in eV/Å with the same evidence root. Passing the index hash verifies the requested blocks and checks the total archive size. Omit the index hash for a whole-file digest check. After a digest error, rescore with the same checkpoint to regenerate the archive.
 
 Add `candidate_id` and the archive index hash for a page relative to one frame. The page stops at that frame's end. `evaluated_thread_counts` describes the actual Torch thread counts for the underlying evaluations, including reused frames. A fully cached worker leaves its current Torch thread count unknown because it does not load a calculator.
+
+Use the same weight, electronic state and thread count with `checkpoint=true` to share exact ordered inputs between a scan and a short relaxation. The relaxation reports `initial_scores_reused` and the number of native `calculator_evaluations`. If the first score is missing, stale or damaged, the calculator evaluates the starting geometry. Subsequent steps use the requested optimizer and forces.
+
+Use `atomic_delta_page` for two receipts with the same scoring scope and candidate IDs. Supply both archive and index hashes. A change means positions, raw forces or projected forces differ in the stored Cartesian vectors. Use the reported candidate ID with `atomic_detail_page` to verify and read the underlying block. `limit=0` returns just the count.
+
+```json mcp=mlip_compare_model_agreement case=atomic_delta
+{
+  "server": "mlip",
+  "tool": "mlip_compare_model_agreement",
+  "arguments": {
+    "result_rows": [],
+    "atomic_delta_page": {
+      "previous": {
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        "index_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "current": {
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        "index_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "offset": 0, "limit": 4
+    }
+  }
+}
+```
 
 ```json mcp=mlip_compare_model_agreement case=atomic_page
 {
@@ -242,6 +271,7 @@ freezing its bond. Early identity stopping is used only when requested/configure
 ## Local batches and paired screening
 
 - For AIMD feedback, call `ml-train/ml_train_mlp` through `chem_compute_call_tool`. Use `import_aimd` with the label report path and SHA-256, the matching frame bindings and an explicit energy reference. Keep the original parent and trajectory split. Pass `feedback_plan` and `previous_import` for cumulative results, and check the missing and rejected frame IDs before fitting. Use `fit` on the desired splits and `validate` on unseen trajectories. Keep each fit receipt and model SHA-256 together. Pass independent validation receipts in `independent_holdouts` during fine-tuning. For `fine_tune_overlaps_prior_holdout`, remove overlapping training sources and rebuild the split.
+- After an interrupted fit, repeat the same request in the same output directory. A completed training stage saves the model and audit under `training_receipt`. If the final fit receipt is absent, `training_reused=true` indicates that the worker resumed reload and evaluation from those weights. Keep the completed fit receipt for downstream model use.
 - Inspect `energy_rmse_ev_per_atom`, `force_component_rmse_ev_per_angstrom` and `stress_component_rmse_ev_per_angstrom3` on the independent split. Use the same reference convention and atomic energy offsets across generations. Require an explicit pressure-positive or tensile-positive sign for supplied stress labels. The local CHGNet workflow checks composition, training volume, nearest element-pair distances and the declared charge and spin state. Explicit magnetic order is unsupported. Geometry support checks and synthetic tests leave real DFT accuracy unassessed.
 - Resume `dynamics` with `previous` and the same model and settings. Check `random_state.restored` and `random_state.used_for_thermostat` in the resumed receipt. For NVE, read `max_nve_abs_drift_ev_per_mobile_atom`. After an interrupted call, replay the identical request in the same output directory and check `reused` and the receipt digest. If a segment stopped, inspect the stop code and the last accepted step. For a support violation, revert to a supported geometry or obtain new labels and validate a new model before starting a new trajectory. Use `plan_relabel` with the remaining budget, prior plans and known labels. Supply `protected_models` to exclude their holdout parents, trajectories and geometries before selecting DFT candidates. Inspect the receipt via `mlp_read_receipt` and follow `next_offset` until null.
 - To recompute a saved MD frame, use `score` with `trajectory_frame` in the existing output directory. Replace the placeholders with your project, evidence and receipts. Set the fitted electronic state and select a saved step or the segment's last accepted step. Read `trajectory_frame.energy_delta_ev` against the saved potential energy, and read `records` from the scoring receipt for force and stress. A matching energy verifies replay with the same model, geometry and electronic state. An unsaved step requires a trajectory segment that records that step.
@@ -314,13 +344,14 @@ freezing its bond. Early identity stopping is used only when requested/configure
 }
 ```
 
-- Call `ml-train/mlp_read_receipt` for raw force pages, which are ordered by model and geometry digest. Follow `next_offset` while retaining the original receipt digest. Read with `cold_read=true` to decode from the verified file. The default retains up to four decoded receipts of at most 1 MiB each and verifies the source bytes on every call. Restore the exact receipt bytes after a truncation, then repeat the same page.
+- Set `publish_scoring_pages=true` on the outer plan call to publish an index for up to 16 model–geometry predictions per block. Save the returned `scoring_index` with the plan receipt. In `ml-train/mlp_read_receipt`, pass both references. Follow `next_offset` to read raw forces in eV/Å and total energies in eV, ordered by model and geometry digest. Healthy blocks can be read without decoding the full receipt. A missing or damaged block falls back to the hash-verified plan receipt and reports `integrity_scope=receipt_fallback`. If the index is unavailable, omit `scoring_index` to read the full receipt. Repeating the plan with the same settings can publish missing pages without new inference. An existing damaged page requires restoration of its original bytes or publication in a fresh evidence directory. With full-receipt reads, `cold_read=true` bypasses the process-local decode cache.
 
 ```json mcp=mlp_read_receipt case=scoring_forces
 {
   "project_root": "<project root>",
   "artifact_read_root": "<evidence directory>",
   "cold_read": true,
+  "scoring_index": {"path": "<scoring index>", "sha256": "<scoring index SHA-256>"},
   "request": {
     "operation": "inspect",
     "receipt": {"path": "<plan receipt>", "sha256": "<plan receipt SHA-256>"},

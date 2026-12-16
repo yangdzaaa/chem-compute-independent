@@ -89,7 +89,14 @@ class Analyze(Request):
     detail: WireDetail = "summary"
 
 
-class Vibrations(Request):
+class EvidenceRequest(Request):
+    expected_evidence_sha256: Digest | None = Field(
+        default=None,
+        description="Pin a preceding page's trajectory and analysis input fingerprint.",
+    )
+
+
+class Vibrations(EvidenceRequest):
     operation: Literal["vibrations"]
     options: VibrationOptions
     bin_offset: int = Field(default=0, ge=0, le=8191)
@@ -99,10 +106,16 @@ class Vibrations(Request):
     detail: WireDetail = "full"
 
 
-class Displacement(Request):
+class Displacement(EvidenceRequest):
     operation: Literal["displacement"]
     options: DisplacementOptions
     detail: WireDetail = "summary"
+
+
+class EventPage(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    offset: int = Field(default=0, ge=0)
+    limit: int = Field(default=8, ge=1, le=32)
 
 
 class SelectionFeedback(BaseModel):
@@ -116,10 +129,14 @@ class SelectionFeedback(BaseModel):
     retry_steps: list[Step] = Field(default_factory=list, max_length=128)
 
 
-class Select(Request):
+class Select(EvidenceRequest):
     operation: Literal["select"]
     options: SelectionOptions
     feedback: SelectionFeedback | None = None
+    event_page: EventPage | None = Field(
+        default=None,
+        description="Read event windows without sampling or publishing representative frames.",
+    )
     destination: PathText | None = Field(
         default=None, description="New project-local bundle directory."
     )
@@ -158,6 +175,11 @@ class MlpBackfill(BaseModel):
     energy_reference: Annotated[str, Field(min_length=1, max_length=128)]
     previous_manifest_path: PathText | None = None
     previous_manifest_sha256: Digest | None = None
+    reuse_frame_ids: list[Digest] = Field(
+        default_factory=list,
+        max_length=128,
+        description="Reuse accepted EXTXYZ artifacts in the pinned previous bundle without loading their DFT caches.",
+    )
 
 
 class Bind(Request):
@@ -287,14 +309,15 @@ def _bind(paths, store, request, destination):
     if not isinstance(manifest.get("frames"), list) or not manifest["frames"]:
         raise ValueError("selection_manifest_required")
     backfill = request.mlp_backfill
-    previous = None
+    previous = previous_bundle = None
     if backfill is not None:
         if bool(backfill.previous_manifest_path) != bool(backfill.previous_manifest_sha256):
             raise ValueError("previous MLP manifest requires both path and SHA-256")
         if backfill.previous_manifest_path is not None:
-            previous = _load_pinned_manifest(
+            previous_bundle = _load_pinned_manifest(
                 paths, backfill.previous_manifest_path, backfill.previous_manifest_sha256, "MLP"
-            ).get("mlp_lineage")
+            )
+            previous = previous_bundle.get("mlp_lineage")
             if not isinstance(previous, dict):
                 raise ValueError("previous MLP manifest lacks lineage")
     with trajectory_snapshot(store, check_source=paths.file) as connection:
@@ -312,6 +335,7 @@ def _bind(paths, store, request, destination):
                 restored = selection_frame_identity(read_aimd_frame(connection, int(step)))
                 if restored["frame_id"] != frame_id:
                     raise ValueError(f"accepted MLP frame source changed at step {step}")
+    reused = _reused_bindings(paths, request, manifest, previous_bundle)
     groups = defaultdict(list)
     for label in request.labels:
         groups[label.label_store_path].append(label)
@@ -346,7 +370,60 @@ def _bind(paths, store, request, destination):
         mlp_energy_reference=backfill.energy_reference if backfill is not None else None,
         previous_mlp_lineage=previous,
         selection_manifest_sha256=request.selection_manifest_sha256,
+        reused_labels=reused,
+        label_stores_read=len(groups),
     )
+
+
+def _reused_bindings(paths, request, selection, previous):
+    backfill = request.mlp_backfill
+    if backfill is None or not backfill.reuse_frame_ids:
+        return []
+    ids = set(backfill.reuse_frame_ids)
+    if (
+        previous is None
+        or len(ids) != len(backfill.reuse_frame_ids)
+        or ids.intersection(item.frame_id for item in request.labels)
+    ):
+        raise ValueError("reuse requires distinct frame IDs and a pinned previous MLP bundle")
+    frames = {item["frame_id"]: item["filename"] for item in selection["frames"]}
+    if not ids <= frames.keys():
+        raise ValueError("reused frame is absent from the pinned selection")
+    mother = selection["trajectory_id"]
+    lineage = previous["mlp_lineage"]
+    if lineage["trajectory_splits"].get(mother) != backfill.split or not ids <= set(
+        lineage["frame_ids"]
+    ):
+        raise ValueError("reused label lineage disagrees with the requested mother or split")
+    bundle = paths.file(backfill.previous_manifest_path).parent
+    results = []
+    for frame_id in sorted(ids):
+        name = frames[frame_id]
+        binding = previous["mlp_bindings"].get(name)
+        if (
+            not binding
+            or binding["frame_id"] != frame_id
+            or binding["split"] != backfill.split
+            or binding["trajectory_id"] != mother
+            or binding["parent_id"] != mother
+        ):
+            raise ValueError("reused frame has no accepted binding in the requested split")
+        path = paths.file(bundle / name)
+        with path.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        if digest != binding["source"]["source_sha256"] or digest != previous["file_sha256"].get(
+            name
+        ):
+            raise ValueError("reused binding artifact hash differs from the previous MLP manifest")
+        results.append(
+            dict(
+                frame_id=frame_id,
+                path=str(path),
+                binding=binding,
+                manifest_sha256=backfill.previous_manifest_sha256,
+            )
+        )
+    return results
 
 
 def _bound_label(frame, item, energy_kind):
@@ -494,6 +571,30 @@ def aimd_request(arguments: dict, paths: ProjectPaths) -> dict:
             raise ValueError("write_operations_require_execute_true_and_reads_require_false")
         store = paths.store(operation.store_path, create=isinstance(operation, Ingest))
         result = _execute(operation, paths, store)
+        if isinstance(operation, EvidenceRequest) and (
+            not isinstance(operation, Select) or operation.event_page is not None
+        ):
+            options = operation.options.model_dump(
+                mode="json",
+                exclude={
+                    "block_offset",
+                    "block_limit",
+                    "sample_offset",
+                    "sample_limit",
+                    "spectral_block_offset",
+                    "spectral_block_limit",
+                },
+            )
+            sources = [(seg["source"], seg["artifacts"]) for seg in result["source_segments"]]
+            payload = json.dumps(
+                [operation.operation, result.get("schema_version"), options, sources],
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            token = hashlib.sha256(payload.encode()).hexdigest()
+            if operation.expected_evidence_sha256 not in (None, token):
+                raise ValueError("analysis evidence changed since the preceding page")
+            result["evidence_sha256"] = token
         _manifest_receipt(result)
         response = dict(
             status="ok",
@@ -507,7 +608,10 @@ def aimd_request(arguments: dict, paths: ProjectPaths) -> dict:
         response["scientific_qualification"] = "not_evaluated"
         return _bounded_response(operation, response)
     except TrajectorySourceError as exc:
-        return {"status": "blocked", "blockers": [exc.code], "error": exc.as_dict()}
+        result = {"status": "blocked", "blockers": [exc.code], "error": exc.as_dict()}
+        if exc.ingest_attempt is not None:
+            result["ingest_attempt"] = exc.ingest_attempt
+        return result
     except FileExistsError:
         return {"status": "blocked", "blockers": ["destination_already_exists"]}
     except ValidationError as exc:
@@ -631,6 +735,16 @@ def _execute(operation, paths, store):
                     )
         return result
     if isinstance(operation, Select):
+        page = operation.event_page
+        if page is None and operation.expected_evidence_sha256 is not None:
+            raise ValueError("expected_evidence_sha256 requires event_page for select")
+        if page is not None and (
+            operation.destination is not None
+            or operation.feedback is not None
+            or operation.options.event_clip_max_frames is not None
+            or (operation.options.pair_event is None and operation.options.interface_event is None)
+        ):
+            raise ValueError("event_page requires an event filter and read-only selection options")
         feedback = None
         if operation.feedback is not None:
             spec = operation.feedback
@@ -650,6 +764,7 @@ def _execute(operation, paths, store):
             check_source=paths.file,
             max_selection_atoms=MAX_SELECTION_ATOMS,
             feedback=feedback,
+            event_page=(page.offset, page.limit) if page is not None else None,
         )
     if isinstance(operation, Label):
         return aimd_dft_label_from_store(

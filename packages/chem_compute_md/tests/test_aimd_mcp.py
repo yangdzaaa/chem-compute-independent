@@ -636,6 +636,42 @@ def test_aimd_tool_selection_to_mlp_and_project_scope(tmp_path):
             )
             third_training = third_bind["result"]
             assert third_training["accepted_count"] == 1
+            repair_example = skill_example(
+                "chem-md-real-compute-runbook", TOOL, case="single-label-repair"
+            )
+            repair_example["project_root"] = str(project)
+            payload = repair_example["request"]
+            payload["selection_manifest_sha256"] = second["manifest_sha256"]
+            payload["labels"][0]["frame_id"] = failed["frame_id"]
+            payload["mlp_backfill"]["previous_manifest_sha256"] = second_training["manifest_sha256"]
+            payload["mlp_backfill"]["reuse_frame_ids"] = [successful["frame_id"]]
+
+            async def repair_one():
+                return (
+                    await client.call_tool(
+                        "chem_compute_call_tool",
+                        dict(server="md-analysis", tool=TOOL, arguments=repair_example),
+                    )
+                ).structuredContent
+
+            original = project / "training-2" / successful["filename"]
+            contents = original.read_text()
+            original.write_text(contents + "\n")
+            bad_reuse = await repair_one()
+            assert "reused binding artifact hash differs" in bad_reuse["result"]["message"]
+            assert not (project / "single-label-repair").exists()
+            original.write_text(contents)
+            repaired = _ok(await repair_one())
+            assert repaired["label_stores_read"] == 1
+            assert repaired["accepted_count"] == len(repaired["reused_labels"]) == 1
+            reused = repaired["reused_labels"][0]
+            assert Path(reused["path"]) == original
+            assert reused["frame_id"] == successful["frame_id"]
+            assert not (project / "single-label-repair" / successful["filename"]).exists()
+            recycled = labeled_frames_from_extxyz(
+                contents, reused["binding"]["source"]["source_sha256"], [reused["binding"]]
+            )
+            assert recycled[0]["split"] == "train"
             for folder, receipt, row in (
                 ("training-2", second_training, successful),
                 ("training-3", third_training, failed),
@@ -983,6 +1019,9 @@ def test_aimd_long_mcp_reply_and_warm_hash_check(tmp_path):
             pressure.write_text(complete_pressure.rsplit("\n", 2)[0] + "\n")
             truncated = await repair()
             assert "missing pressure" in truncated["result"]["error"]["message"]
+            assert truncated["result"]["ingest_attempt"]["rolled_back"] is True
+            assert truncated["result"]["ingest_attempt"]["normalized_source_frames_read"] == 3
+            assert truncated["result"]["ingest_attempt"]["last_committed_step"] == 100_002
             pressure.write_text(complete_pressure)
             pos = b"H 3 0 0"
             second = original.index(pos, original.index(pos) + len(pos))
@@ -1231,12 +1270,38 @@ def test_aimd_skill_spectrum_and_hydrogen_bond_source(tmp_path):
                 if source == oscillator:
                     spectrum = result["spectrum"]
                     assert spectrum["complete_blocks"] == 1
+                    assert spectrum["block_page"]["items"][0]["first_step"] == 1
+                    assert spectrum["block_page"]["items"][0]["last_step"] == 64
                     density = spectrum["density_per_thz"]["items"]
                     assert spectrum["frequencies_thz"]["items"][density.index(max(density))] == 62.5
                     assert sum(density) * spectrum["frequency_bin_width_thz"] == pytest.approx(1)
                     assert result["samples"][0]["source_frames"][0]["step"] == 0
                     assert spectrum["groups"]["items"][0]["label"] == "H"
                     assert spectrum["groups"]["items"][0]["density_per_thz"]["items"] == density
+                    next_request = args["request"] | {
+                        "bin_offset": 4,
+                        "bin_limit": 5,
+                        "expected_evidence_sha256": result["evidence_sha256"],
+                        "options": args["request"]["options"] | {"sample_offset": 2},
+                    }
+                    following = _ok(await invoke(args | {"request": next_request}))
+                    assert following["evidence_sha256"] == result["evidence_sha256"]
+                    assert following["samples"][0]["step"] == 3
+                    assert following["spectrum"]["density_per_thz"]["items"] == density[4:9]
+                    wrong_source = await invoke(
+                        args
+                        | {
+                            "request": next_request
+                            | {
+                                "options": next_request["options"]
+                                | {
+                                    "velocity_source": "reported",
+                                    "displacement_bound_angstrom": None,
+                                },
+                            }
+                        }
+                    )
+                    assert "evidence changed" in wrong_source["result"]["message"]
                     rejected_options = args["request"]["options"] | {"sampling_interval_fs": 0.5}
                     other = _ok(
                         await invoke(
@@ -1292,6 +1357,29 @@ def test_aimd_skill_spectrum_and_hydrogen_bond_source(tmp_path):
                     assert rejected["status"] != "ok"
                     assert "event_clip_geometry_budget_exceeded" in rejected["result"]["message"]
                     assert not (project / "clip-too-small").exists()
+                    example = skill_example(
+                        "chem-md-real-compute-runbook", TOOL, case="event-window-page"
+                    )
+                    page = _ok(await invoke(example))
+                    assert page["frames"] == [] and page["event_page"]["count"] == 1
+                    witness = page["event_page"]["items"][0]
+                    assert witness["observation"]["step"] == 4
+                    assert witness["nearest_before"]["step"] == 3
+                    assert witness["nearest_after"]["step"] == 5
+                    assert witness["observed_before_at_least"] == 2
+                    after = _ok(
+                        await invoke(
+                            example
+                            | {
+                                "request": example["request"]
+                                | {
+                                    "event_page": {"offset": 1, "limit": 1},
+                                    "expected_evidence_sha256": page["evidence_sha256"],
+                                }
+                            }
+                        )
+                    )
+                    assert after["event_page"]["items"] == []
 
     asyncio.run(run())
 
@@ -1345,10 +1433,29 @@ def test_aimd_async_watermark_and_sparse_output_cadence(tmp_path, engine):
                 == paused["result"]["source_bytes_hashed"]
                 == 0
             )
+            prefix = pressure.read_text()
+            pressure.write_text(prefix + "3,3,2000\n")
+            missing = await submit()
+            assert missing["status"] == "partial"
+            assert missing["result"]["pending_tail"]["code"] == "companion_missing_step"
+            assert (
+                missing["result"]["complete_frame_watermark"]
+                == partial["result"]["complete_frame_watermark"]
+            )
+            pressure.write_text(prefix + "2,2.2,1000\n3,3,2000\n")
+            conflict = await submit()
+            assert conflict["status"] == "partial"
+            assert conflict["result"]["pending_tail"]["code"] == "companion_time_conflict"
+            assert (
+                conflict["result"]["complete_frame_watermark"]
+                == partial["result"]["complete_frame_watermark"]
+            )
+            pressure.write_text(prefix)
             with pressure.open("a") as out:
                 out.write("2,2,1000\n3,3,2000\n")
             advanced = _ok(await submit())
             assert advanced["frame_count"] == 4 and advanced["open_segment"]
+            assert advanced["source_bytes_hashed"] == pressure.stat().st_size
             no_velocity = _ok(await _call(client, project, "frame", store_path="async.db", step=2))
             assert "velocities_angstrom_per_fs" not in no_velocity
             with velocity.open("a") as out:
@@ -1364,6 +1471,69 @@ def test_aimd_async_watermark_and_sparse_output_cadence(tmp_path, engine):
             assert evidence["velocity"] == dict(
                 last_parsed_native_step=2, matched_rows=2, sparse=True
             )
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("engine", ["cp2k", "vasp"])
+def test_aimd_corrected_uncommitted_sidecar_resumes_at_verified_watermark(tmp_path, engine):
+    from packages.chem_compute_core.tests._mcp_test_helpers import skill_example
+
+    project = tmp_path.resolve()
+    example = skill_example("chem-md-real-compute-runbook", TOOL, case="asynchronous-watermark")
+    spec = example["request"]["segments"][0]
+    spec.pop("velocity_path")
+    spec.pop("velocity_unit")
+    spec.pop("sparse_companions")
+    spec["expected_last_step"] = 499
+    if engine == "cp2k":
+        _cp2k(project / spec["path"], range(500))
+    else:
+        spec.pop("fixed_cell_angstrom")
+        spec.update(format="vasp_xdatcar", path="XDATCAR", timestep_fs=1)
+        _xdatcar(project / spec["path"], [(i, 8) for i in range(500)])
+    sidecar = project / spec["pressure_path"]
+    data = "step,time_fs,pressure\n" + "".join(f"{i},{i},1000\n" for i in range(499))
+    sidecar.write_text(data + "499,500,1000\n")
+
+    async def run():
+        async with _router(project) as client:
+
+            async def submit():
+                return (
+                    await client.call_tool(
+                        "chem_compute_call_tool",
+                        dict(
+                            server="md-analysis",
+                            tool=TOOL,
+                            arguments=example | {"project_root": str(project)},
+                        ),
+                    )
+                ).structuredContent
+
+            paused = await submit()
+            assert paused["status"] == "partial"
+            assert paused["result"]["normalized_source_frames_read"] == 499
+            assert paused["result"]["complete_frame_watermark"]["pending_native_step"] == 499
+            spec["allow_partial_tail"] = False
+            sidecar.write_text(data.replace("2,2,1000", "2,2,2000", 1) + "499,499,1000\n")
+            denied = await submit()
+            assert denied["result"]["error"]["code"] == "tail_prefix_changed"
+            sidecar.write_text(data + "499,499,1000\n")
+            sealed = _ok(await submit())
+            assert (
+                sealed["normalized_source_frames_read"] == sealed["recomputed_source_frames"] == 1
+            )
+            assert sealed["frame_count"] == 500
+            full = _ok(
+                await _call(
+                    client, project, "ingest", store_path="full.db", segments=[spec], execute=True
+                )
+            )
+            assert full["normalized_source_frames_read"] == 500
+            left = _ok(await _call(client, project, "analyze", store_path="async.db"))
+            right = _ok(await _call(client, project, "analyze", store_path="full.db"))
+            assert left == dict(right, store_path=left["store_path"])
 
     asyncio.run(run())
 
@@ -1581,6 +1751,18 @@ def test_aimd_displacement_skill_tracks_molecular_motion_and_anchor_identity(tmp
             endpoint = _ok(await _call(client, project, "frame", store_path="moving.db", step=2))
             assert endpoint["positions_angstrom"][1] == [1.3, 0, 0]
             assert first["last"]["native_step"] == endpoint["native_step"]
+            paged = _ok(
+                await _call(
+                    client,
+                    project,
+                    "displacement",
+                    store_path="moving.db",
+                    options=options | {"block_offset": 1, "block_limit": 1},
+                    expected_evidence_sha256=report["evidence_sha256"],
+                )
+            )
+            assert paged["blocks"] == report["blocks"][1:]
+            assert paged["block_page"] == dict(offset=1, count=2, limit=1, next_offset=None)
 
     asyncio.run(run())
 

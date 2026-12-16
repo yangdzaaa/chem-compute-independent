@@ -357,11 +357,29 @@ def test_molecular_skill_spectrum_examples_through_source_stdio(tmp_path):
             sample = arguments["parameters"]["sources"][0]
             if case == "uv_vis":
                 complete = witness("orca", "reactant").replace("THE OPTIMIZATION HAS CONVERGED\n", "")
+                energy_line = "FINAL SINGLE POINT ENERGY -112.5\n"
+                complete = (
+                    "Program Version 6.1.1\n With contributions from (in alphabetic order):\n"
+                    " Developer : QM/MM\n INPUT FILE\n"
+                    + complete.replace(energy_line, "").replace(
+                        "VIBRATIONAL FREQUENCIES\n", energy_line + "VIBRATIONAL FREQUENCIES\n",
+                    )
+                )
+                complete = complete.replace(
+                    "****ORCA TERMINATED", "Temperature ... 310 K\nPressure ... 1.25 atm\n"
+                    "Total Enthalpy ... -112.4 Eh\nTotal enthalpy ... -112.40 Eh\n"
+                    "Final Gibbs free energy ... -112.45 Eh\n****ORCA TERMINATED",
+                )
             else:
                 complete = witness("gaussian", "reactant")
                 complete = complete.replace(
                     " Frequencies -- 100 200 300\n Frequencies -- 400\n",
                     " Frequencies -- 100 200 300\n IR Inten -- 1 2 3\n Frequencies -- 400\n IR Inten -- 4\n",
+                )
+                complete = complete.replace(
+                    "Normal termination", "Temperature 310 Kelvin. Pressure 1.25 Atm.\n"
+                    "Sum of electronic and thermal Enthalpies= -112.4\n"
+                    "Sum of electronic and thermal Free Energies= -112.45\nNormal termination",
                 )
             log = project / sample["path"]
             half, end = complete.rsplit("\n", 2)[:2]
@@ -374,8 +392,18 @@ def test_molecular_skill_spectrum_examples_through_source_stdio(tmp_path):
             row = available["result"]["result"]["rows"][0]
             assert row["status"] == "available" and row["energy_hartree"] == -112.5
             assert row["io"]["mode"] == "append"
+            assert row["io"]["final_review_bytes"] == 0
+            assert row["io"]["read_bytes"] == log.stat().st_size
+            assert row["io"]["review_passes"] == 1 and row["io"]["progress_chunks"] == 1
             assert row["evidence"]["geometry"]["atom_count"] == 3
             assert row["evidence"]["vibrations"]["frequency_count"] == 4
+            if case == "uv_vis":
+                assert row["evidence"]["vibrations"]["sample_start_line"] == complete.splitlines().index(energy_line.strip()) + 1
+            assert row["evidence"]["thermochemistry"] == {
+                "status": "available", "temperature_kelvin": 310, "pressure_atm": 1.25,
+                "sum_electronic_thermal_enthalpy_hartree": -112.4,
+                "sum_electronic_thermal_gibbs_hartree": -112.45,
+            }
             assert "atomnos" not in row["evidence"]["geometry"]
             assert "coordinates_angstrom" not in row["evidence"]["geometry"]
             arguments["parameters"]["detail"] = "full"
@@ -390,6 +418,14 @@ def test_molecular_skill_spectrum_examples_through_source_stdio(tmp_path):
             assert "energy_hartree" not in stale
             sample.pop("expected_segment_sha256")
             poll_sources.append(sample.copy())
+            if case == "uv_vis":
+                log.write_text(complete.replace("Total enthalpy ... -112.40", "Total enthalpy ... -112.41"))
+                conflicting = call_mcp_tool(
+                    process, "chem_compute_call_tool", request, 299
+                )["result"]["result"]["rows"][0]
+                assert conflicting["evidence"]["thermochemistry"]["reason"] == "ambiguous_printed_thermochemistry"
+                assert conflicting["energy_hartree"] == -112.5
+                log.write_text(complete)
             if case == "ir":
                 with log.open("a", encoding="utf-8") as append:
                     append.write("--Link1--\n" + witness("gaussian", "forward").rsplit("\n", 2)[0] + "\n")
@@ -420,6 +456,38 @@ def test_molecular_skill_spectrum_examples_through_source_stdio(tmp_path):
         arguments["parameters"]["sources"][0].pop("read_budget_bytes")
         recovered = call_mcp_tool(process, "chem_compute_call_tool", request, 304)["result"]["result"]["rows"]
         assert recovered[0]["status"] == "available"
+        sample = poll_sources[1]
+        log = project / sample["path"]
+        head = "SCF Done: E(RHF) = -8221.5\n"
+        scan = (
+            "on scan point 1 out of 2\nOptimization completed.\n"
+            "on scan point 2 out of 2\nOptimization completed.\n"
+            "Summary of Optimized Potential Surface Scan (add -8221.0 to energies):\n"
+            " 1 2\n Eigenvalues -- -0.5 -0.52\n R1 1.0 1.2\n"
+            " Alpha occ. eigenvalues -- -0.4 -0.2\n"
+        )
+        log.write_text(head + scan + "Normal termination of Gaussian\n", encoding="utf-8")
+        arguments["parameters"].update(sources=[sample], refresh=False)
+        confirmed = call_mcp_tool(process, "chem_compute_call_tool", request, 305)["result"]["result"]
+        row = confirmed["rows"][0]
+        point = row["progress"]["last_confirmed_scan_point"]
+        assert (point["point"], point["coordinates"], point["energy_hartree"]) == (2, {"R1": 1.2}, -8221.52)
+        assert row["evidence"]["scan"]["point_count"] == 2
+        exported.update(document=confirmed, output_path="scan.xlsx")
+        assert call_mcp_tool(
+            process, "chem_compute_call_tool", dict(request, arguments=exported), 306
+        )["result"]["status"] == "exported"
+        book = load_workbook(project / "scan.xlsx", read_only=True)
+        assert list(book["Scan points"].values)[-1][-3:] == (-0.52, -8221, -8221.52)
+        book.close()
+        with log.open("a", encoding="utf-8") as append:
+            append.write("--Link1--\n" + head + scan.replace(" 1 2\n", " 1 3\n"))
+        partial = call_mcp_tool(process, "chem_compute_call_tool", request, 307)["result"]["result"]["rows"][0]
+        assert partial["status"] == "blocked" and "last_confirmed_scan_point" not in partial["progress"]
+        with log.open("a", encoding="utf-8") as append:
+            append.write("Normal termination of Gaussian\n")
+        invalid = call_mcp_tool(process, "chem_compute_call_tool", request, 308)["result"]["result"]["rows"][0]
+        assert invalid["reason"] == "incomplete_scan_summary"
     finally:
         process.terminate()
         process.wait(timeout=10)
@@ -526,6 +594,7 @@ def test_weighted_spectrum_skill_through_source_stdio(tmp_path):
                 receipt = call(cycle_args, 10)
                 cycles = call({key: value for key, value in cycle_args.items() if key != "output_path"}, 15)["result"]
                 assert cycles["parsed_sources"] == 6
+                assert receipt["reused_sources"] == 0 and cycles["reused_sources"] == 6
                 low, high, replica = cycles["runs"]
                 assert low["ensembles"] == replica["ensembles"]
                 assert high["ensembles"]["reactant"]["h_hartree"] == pytest.approx(-112.42)
@@ -540,6 +609,29 @@ def test_weighted_spectrum_skill_through_source_stdio(tmp_path):
                 assert selected["temperature_k"] == 350
                 ratio = 3 * math.exp(-0.001 * physical_constants["Hartree energy"][0] / (Boltzmann * 350))
                 assert selected["members"][1]["weight"] == pytest.approx(ratio / (1 + ratio))
+                changed = project / "warm-second.out"
+                before = changed.read_text()
+                changed.write_text(before.replace("-112.459", "-112.458"))
+                revised = call({**cycle_args, "output_path": "single-change.json"}, 21)
+                assert revised["reused_sources"] == 5
+                binding.update(reaction_path="single-change.json", reaction_sha256=revised["sha256"])
+                updated_spectrum = call(temp, 22)["result"]
+                assert updated_spectrum["reused_spectra"] == 2
+                ratio = 3 * math.exp(-0.002 * physical_constants["Hartree energy"][0] / (Boltzmann * 350))
+                assert updated_spectrum["weighted"][0]["members"][1]["weight"] == pytest.approx(ratio / (1 + ratio))
+                exported = call(dict(project_root=str(project), operation="export_data", format="xlsx",
+                                     output_path="weighted-350.xlsx", document=updated_spectrum), 23)
+                assert exported["status"] == "exported"
+                book = load_workbook(project / "weighted-350.xlsx", read_only=True)
+                x, y = updated_spectrum["weighted"][0]["points"][13].values()
+                assert list(book["Weighted curves"].values)[14] == pytest.approx((0, x, y))
+                book.close()
+                changed.write_text(before)
+                binding.update(reaction_path="temperatures.json", reaction_sha256=receipt["sha256"])
+                cache = sorted((tmp_path / "evidence").rglob("molecular-thermochemistry/*/*.json"))
+                cache[0].write_text("{broken")
+                rebuilt = call({**cycle_args, "output_path": "rebuilt-temperatures.json"}, 24)
+                assert rebuilt["reused_sources"] == 5 and rebuilt["sha256"] == receipt["sha256"]
                 binding["case_id"] = "ambient"
                 assert call(temp, 12)["result"]["reused_spectra"] == 2
                 other["species"]["reactant"]["conformers"][1]["degeneracy"] = 2
@@ -570,10 +662,13 @@ def test_weighted_spectrum_skill_through_source_stdio(tmp_path):
 
 @pytest.mark.parametrize("engine", ["gaussian", "orca"])
 def test_molecular_cycle_handoff_from_printed_enthalpies(tmp_path, engine):
+    import math
+
     from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
     from jsonschema import validate
+    from openpyxl import load_workbook
     from packages.chem_compute_ops.tests.test_molecular_reactions import batch
-    from scipy.constants import Avogadro, physical_constants
+    from scipy.constants import Avogadro, Boltzmann, Planck, R, physical_constants
 
     project = tmp_path / "project"
     project.mkdir()
@@ -633,6 +728,29 @@ def test_molecular_cycle_handoff_from_printed_enthalpies(tmp_path, engine):
         assert rates["forward_activation_enthalpy_kj_mol"] == pytest.approx((-112.38 - h) * factor)
         assert rates["reverse_activation_enthalpy_kj_mol"] == pytest.approx(0.03 * factor)
         assert followup["cycle"]["enthalpy_closure_residuals_kj_mol"] == pytest.approx([0])
+        for prefix in ("forward", "reverse"):
+            barrier = run["reactions"][0][prefix + "_barrier_kj_mol"]
+            t = parameters["temperature_k"]
+            assert rates[prefix + "_s_inv"] == pytest.approx(
+                Boltzmann * t / Planck * math.exp(-barrier * 1000 / (R * t))
+            )
+        export = dict(project_root=str(project), operation="export_data", format="xlsx",
+                      output_path="rates.xlsx", document=followup)
+        validate(export, schemas[tool])
+        saved = call_mcp_tool(process, "chem_compute_call_tool",
+                              dict(server="visualization", tool=tool, arguments=export), 11)
+        assert saved["result"]["status"] == "exported"
+        book = load_workbook(project / "rates.xlsx", read_only=True)
+        header, values = book["Rates"].values
+        assert values[header.index("forward_s_inv")] == pytest.approx(rates["forward_s_inv"])
+        assert values[header.index("reverse_activation_enthalpy_kj_mol")] == pytest.approx(
+            rates["reverse_activation_enthalpy_kj_mol"]
+        )
+        header, values = book["Rate conditions"].values
+        assert values[header.index("case_id")] == "ambient"
+        assert values[header.index("temperature_k")] == parameters["temperature_k"]
+        assert values[header.index("cycle_analysis_id")] == report["analysis_id"]
+        book.close()
 
         for number, (name, old, new) in enumerate((
             ("second.out", "TERMINATED NORMALLY" if engine == "orca" else "Normal termination", "stopped"),
@@ -643,6 +761,7 @@ def test_molecular_cycle_handoff_from_printed_enthalpies(tmp_path, engine):
             assert old in original
             path.write_text(original.replace(old, new))
             handoff["molecular"] = cycle(number * 2)
+            assert handoff["molecular"]["reused_sources"] > 0
             assert handoff["molecular"]["runs"][0]["status"] != "complete"
             refused = call_mcp_tool(process, campaign, args_bridge, number * 2 + 1)
             assert refused["caveats"] == ["one_complete_molecular_case_required"], refused

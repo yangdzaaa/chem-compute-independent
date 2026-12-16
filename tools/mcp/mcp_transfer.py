@@ -126,15 +126,27 @@ def _download_lock(destination: Path) -> Path:
     return destination.parent / f".chem-download-{key}"
 
 
-def _publish_verified_file(staged, destination, size, digest, readback):
+def _publish_verified_file(
+    staged, destination, size, digest, readback, *, atomic_only=False, expected_file=None
+):
     if destination.parent.resolve(strict=True) != destination.parent:
         raise ValueError("local_destination_parent_changed")
     with staged.open("rb") as source:
         os.fsync(source.fileno())
         verified = os.fstat(source.fileno())
+    identity_keys = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
+    if expected_file is not None and any(
+        getattr(verified, key) != getattr(expected_file, key) for key in identity_keys
+    ):
+        raise ValueError("download_changed_after_readback")
     try:
         os.link(staged, destination)
     except OSError as exc:
+        if atomic_only and exc.errno in {errno.EXDEV, errno.ENOTSUP, errno.EPERM, errno.ENOSYS}:
+            if os.name == "nt":
+                os.rename(staged, destination)
+                return
+            raise ValueError("atomic_download_publication_unavailable") from exc
         if exc.errno not in {errno.EXDEV, errno.ENOTSUP, errno.EPERM, errno.ENOSYS}:
             raise
     else:
@@ -170,12 +182,13 @@ def _publish_verified_file(staged, destination, size, digest, readback):
         raise
 
 
-def _seed_partial(seed: Path, staged: Path, snapshot: JsonDict) -> bool:
+def _seed_partial(seed: Path, staged: Path, snapshot: JsonDict, check_budget) -> bool:
     """Copy and hash the prefix in one pass without linking a mutable transport to the original."""
     digest = hashlib.sha256()
     remaining = snapshot["seed_size"]
     with seed.open("rb") as source, staged.open("xb") as output:
         while remaining:
+            check_budget()
             chunk = source.read(min(1024 * 1024, remaining))
             if not chunk:
                 break
@@ -202,6 +215,7 @@ def _resume_output(
     snapshot=None,
     recheck=None,
     deadline=None,
+    atomic_only=False,
 ):
     """Serialize transfers to this destination and never resume across source revisions."""
     from chem_compute_ops._file_lock import project_file_lock
@@ -220,6 +234,16 @@ def _resume_output(
         if seconds <= 0:
             raise TimeoutError("transfer_deadline_exceeded")
         return seconds
+
+    local_hash_reads = 0
+
+    def readback(path, *, with_identity=False):
+        nonlocal local_hash_reads
+        remaining()
+        local_hash_reads += 1
+        return _project_facade_readback_file_facts(
+            path, remaining=remaining, with_identity=with_identity
+        )
 
     with ExitStack() as locks:
         try:
@@ -242,14 +266,22 @@ def _resume_output(
         if destination.is_symlink():
             raise ValueError("download_symlink_forbidden")
         if destination.exists():
-            size, actual = _project_facade_readback_file_facts(destination)
+            size, actual = readback(destination)
             if digest != actual or (snapshot and size != snapshot["snapshot_size"]):
-                return {"status": "blocked", "blockers": ["local_destination_exists"],
-                        "failure_class": "destination_conflict", "local_sha256": actual,
-                        "source_sha256": digest, "artifacts": [], "can_promote_to_success": False}
+                return {
+                    "status": "blocked",
+                    "blockers": ["local_destination_exists"],
+                    "failure_class": "destination_conflict",
+                    "local_sha256": actual,
+                    "source_sha256": digest,
+                    "local_hash_reads": local_hash_reads,
+                    "artifacts": [],
+                    "can_promote_to_success": False,
+                }
             return {
                 "status": "completed",
                 "transfer_status": "reused",
+                "local_hash_reads": local_hash_reads,
                 "bytes_received": 0,
                 "bytes_present": size,
                 "local_sha256": actual,
@@ -272,7 +304,7 @@ def _resume_output(
         ):
             raise ValueError("unsafe_download_checkpoint")
         if seed is not None and not staged.exists():
-            if not _seed_partial(seed, staged, snapshot):
+            if not _seed_partial(seed, staged, snapshot, remaining):
                 return {
                     "status": "blocked",
                     "blockers": ["snapshot_prefix_mismatch"],
@@ -285,9 +317,7 @@ def _resume_output(
             # match the snapshot, so avoid hashing the same prefix twice.
             offset, existing = staged.stat().st_size, None
         else:
-            offset, existing = (
-                _project_facade_readback_file_facts(staged) if staged.exists() else (0, None)
-            )
+            offset, existing = readback(staged) if staged.exists() else (0, None)
         if max_bytes is not None and offset > max_bytes:
             raise ValueError("download_file_too_large")
 
@@ -362,14 +392,31 @@ def _resume_output(
                 output.truncate(snapshot["snapshot_size"])
             result["bytes_present"] = snapshot["snapshot_size"]
         started = time.monotonic()
-        size, actual = _project_facade_readback_file_facts(staged)
+        try:
+            size, actual, verified_file = readback(staged, with_identity=True)
+        except TimeoutError:
+            return {
+                **result,
+                "status": "timeout",
+                "failure_class": "timeout",
+                "retryable": True,
+                "next_action": "retry_verification",
+            }
+        result["local_hash_reads"] = local_hash_reads
         result["checksum_seconds"] = time.monotonic() - started
         if recheck is not None:
             # A reget never sees remotely rewritten bytes below the offset.
             # Recheck that prefix too before publishing the assembled snapshot.
             if deadline is not None and time.monotonic() >= deadline:
-                return {**result, "status": "timeout", "next_action": "retry_snapshot_recheck"}
+                return {
+                    **result,
+                    "status": "timeout",
+                    "failure_class": "timeout",
+                    "retryable": True,
+                    "next_action": "retry_snapshot_recheck",
+                }
             final = recheck(snapshot["snapshot_size"])
+            result["source_recheck_attempts"] = final.get("attempts", 0)
             if final.get("status") != "completed" or final.get("path") != remote_path:
                 retryable = final.get("retryable", False)
                 return {
@@ -421,7 +468,13 @@ def _resume_output(
             }
         try:
             _publish_verified_file(
-                staged, destination, size, digest, _project_facade_readback_file_facts
+                staged,
+                destination,
+                size,
+                digest,
+                readback,
+                atomic_only=atomic_only,
+                expected_file=verified_file,
             )
         except FileExistsError:
             return {**result, "status": "blocked", "blockers": ["local_destination_exists"]}
@@ -433,7 +486,7 @@ def _resume_output(
                 "blockers": ["download_publish_failed"],
                 "publication_error": type(exc).__name__,
             }
-        staged.unlink()
+        staged.unlink(missing_ok=atomic_only and os.name == "nt")
         if not any(directory.iterdir()):
             directory.rmdir()
         return {
@@ -450,11 +503,20 @@ def _resume_output(
         }
 
 
-def remote_transfer_get(arguments: JsonDict, *, process_executor, remote_executor) -> JsonDict:
+def remote_transfer_get(
+    arguments: JsonDict,
+    *,
+    process_executor,
+    remote_executor,
+    deadline=None,
+    source_snapshot=None,
+    atomic_only=False,
+) -> JsonDict:
     target = normalize_remote_target(optional_string(arguments.get("target")))
     requested_remote_path = str(arguments["remote_path"])
     timeout_seconds = int(arguments.get("timeout_seconds") or 600)
-    deadline = time.monotonic() + timeout_seconds
+    if deadline is None:
+        deadline = time.monotonic() + timeout_seconds
     # Resolve the namespace from the selected SSH target.  The legacy single
     # root remains an explicit fallback, but a configured target mapping wins.
     configured_root, root_error = remote_project_root_for_target(
@@ -576,11 +638,12 @@ def remote_transfer_get(arguments: JsonDict, *, process_executor, remote_executo
             remote_executor=remote_executor,
             remaining=remaining,
             snapshot_prefix_only=prefix_only,
+            require_canonical_root=source_snapshot is not None,
             **({"max_file_bytes": arguments["max_bytes"]} if "max_bytes" in arguments else {}),
             **({"snapshot_prefix_bytes": prefix_bytes} if prefix_bytes is not None else {}),
         )
 
-    resolve_result = resolve(seed_size if incremental else None)
+    resolve_result = (source_snapshot or resolve(seed_size if incremental else None)).copy()
     if resolve_result.get("status") != "completed" or not resolve_result.get("path"):
         can_retry = resolve_result.get("retryable", False)
         return {
@@ -631,20 +694,31 @@ def remote_transfer_get(arguments: JsonDict, *, process_executor, remote_executo
     if resume_digest:
         if method not in {"scp", "sftp"}:
             return {"status": "BLOCK", "blockers": ["resume_requires_scp_or_sftp"]}
-        return _resume_output(
-            target=target,
-            remote_path=remote_path,
-            destination=local_path_object,
-            digest=resume_digest,
-            timeout=timeout_seconds,
-            method=method,
-            seed=seed,
-            snapshot=resolve_result if incremental else None,
-            recheck=(lambda size: resolve(size, prefix_only=True)) if incremental else None,
-            deadline=deadline,
-            max_bytes=arguments.get("max_bytes"),
-            process_executor=process_executor,
-        )
+        try:
+            return _resume_output(
+                target=target,
+                remote_path=remote_path,
+                destination=local_path_object,
+                digest=resume_digest,
+                timeout=timeout_seconds,
+                method=method,
+                seed=seed,
+                snapshot=resolve_result if incremental else None,
+                recheck=(lambda size: resolve(size, prefix_only=True)) if incremental else None,
+                deadline=deadline,
+                max_bytes=arguments.get("max_bytes"),
+                process_executor=process_executor,
+                atomic_only=atomic_only,
+            )
+        except TimeoutError:
+            return {
+                "status": "timeout",
+                "failure_class": "timeout",
+                "retryable": True,
+                "next_action": "resume_download",
+                "artifacts": [],
+                "can_promote_to_success": False,
+            }
     from chem_compute_ops._file_lock import project_file_lock
 
     with ExitStack() as locks:

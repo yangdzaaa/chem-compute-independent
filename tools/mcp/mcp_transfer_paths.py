@@ -341,7 +341,29 @@ def build_guarded_remote_transfer_source_command(
     max_file_bytes: int | None = None,
     snapshot_prefix_bytes: int | None = None,
     snapshot_prefix_only: bool = False,
+    require_directory: bool = False,
+    require_canonical_root: bool = False,
 ) -> str:
+    script = guarded_transfer_source_script(
+        scan_descendants=scan_descendants,
+        max_file_bytes=max_file_bytes,
+        snapshot_prefix_bytes=snapshot_prefix_bytes,
+        snapshot_prefix_only=snapshot_prefix_only,
+        require_directory=require_directory,
+        require_canonical_root=require_canonical_root,
+    )
+    return "bash -lc " + quote_linux(script) + " -- " + quote_linux_args([remote_root, remote_path])
+
+
+def guarded_transfer_source_script(
+    *,
+    scan_descendants,
+    max_file_bytes=None,
+    snapshot_prefix_bytes=None,
+    snapshot_prefix_only=False,
+    require_directory=False,
+    require_canonical_root=False,
+):
     snapshot = []
     if snapshot_prefix_bytes is not None:
         if type(snapshot_prefix_bytes) is not int or snapshot_prefix_bytes < 0:
@@ -391,17 +413,30 @@ def build_guarded_remote_transfer_source_command(
         if scan_descendants
         else []
     )
-    script = "\n".join(
+    return "\n".join(
         [
             "set -eu",
             'transfer_read_block() { printf \'remote_transfer_read_block|%s\\n\' "$1" >&2; exit "$2"; }',
             'resolved_root=$(readlink -f -- "$1") || transfer_read_block root_unresolved 64',
+            *(
+                [
+                    '[ "$resolved_root" = "$1" ] || transfer_read_block source_outside_configured_root 66'
+                ]
+                if require_canonical_root
+                else []
+            ),
             '[ ! -L "$2" ] || transfer_read_block remote_source_symlink_forbidden 65',
             'resolved_source=$(readlink -f -- "$2") || transfer_read_block source_unresolved 65',
             'case "$resolved_source" in',
             '  "$resolved_root"|"$resolved_root"/*) ;;',
             "  *) transfer_read_block source_outside_configured_root 66 ;;",
             "esac",
+            '[ -e "$resolved_source" ] || transfer_read_block source_missing 65',
+            *(
+                ['[ -d "$resolved_source" ] || transfer_read_block remote_directory_required 67']
+                if require_directory
+                else []
+            ),
             '[ -f "$resolved_source" ] || [ -d "$resolved_source" ] || transfer_read_block source_type_forbidden 67',
             "source_name=${resolved_source##*/}",
             'source_name_upper=$(printf "%s" "$source_name" | tr "[:lower:]" "[:upper:]")',
@@ -420,7 +455,6 @@ def build_guarded_remote_transfer_source_command(
             'printf "%s\\n" "$resolved_source"',
         ]
     )
-    return "bash -lc " + quote_linux(script) + " -- " + quote_linux_args([remote_root, remote_path])
 
 
 def resolve_remote_transfer_source(
@@ -432,6 +466,8 @@ def resolve_remote_transfer_source(
     max_file_bytes: int | None = None,
     snapshot_prefix_bytes: int | None = None,
     snapshot_prefix_only: bool = False,
+    require_directory: bool = False,
+    require_canonical_root: bool = False,
     remaining=None,
     remote_root: str | None = None,
     process_executor,
@@ -461,6 +497,8 @@ def resolve_remote_transfer_source(
             max_file_bytes=max_file_bytes,
             snapshot_prefix_bytes=snapshot_prefix_bytes,
             snapshot_prefix_only=snapshot_prefix_only,
+            require_directory=require_directory,
+            require_canonical_root=require_canonical_root,
         ),
         timeout_seconds=timeout_seconds,
         expected_outputs=[],
@@ -477,8 +515,12 @@ def resolve_remote_transfer_source(
             remaining,
             retry_timeouts=True,
         )
+    return transfer_source_result(result, snapshot=snapshot_prefix_bytes is not None)
+
+
+def transfer_source_result(result, *, snapshot):
     lines = [line.strip() for line in str(result.get("stdout") or "").splitlines() if line.strip()]
-    if snapshot_prefix_bytes is not None and result.get("status") == "completed":
+    if snapshot and result.get("status") == "completed":
         match = (
             re.fullmatch(r"chem_snapshot\|(\d+)\|([a-f0-9]{64})\|([a-f0-9]{64})", lines[-2])
             if len(lines) >= 2

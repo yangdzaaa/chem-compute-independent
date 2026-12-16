@@ -6,6 +6,18 @@ from openpyxl.styles import Font, PatternFill
 from openpyxl.utils import get_column_letter
 
 
+def is_molecular_rate_prediction(document):
+    rates = document.get("rates")
+    return (
+        document.get("kind") == "prediction"
+        and isinstance(document.get("conditions"), dict)
+        and isinstance(rates, list)
+        and bool(rates)
+        and all(isinstance(row, dict) and {"reactant", "product", "ts", "forward_s_inv", "reverse_s_inv"} <= row.keys()
+                for row in rates)
+    )
+
+
 def molecular_sheets(book, document):
     def table(name, columns, rows):
         sheet = book.create_sheet(name)
@@ -30,6 +42,32 @@ def molecular_sheets(book, document):
                 elif isinstance(cell.value, float):
                     cell.number_format = "0.00000000"
         sheet.auto_filter.ref = sheet.dimensions
+
+    if is_molecular_rate_prediction(document):
+        cycle = document.get("cycle", {})
+        table(
+            "Rate conditions",
+            ["analysis_id", "cycle_analysis_id", "case_id", "temperature_k", "method", "basis",
+             "environment", "reference", "target", "time_s", "residual_s_inv"],
+            [dict(
+                document["conditions"], analysis_id=document.get("analysis_id"),
+                cycle_analysis_id=cycle.get("analysis_id"), case_id=cycle.get("case_id"),
+                time_s=document.get("time_s"), residual_s_inv=document.get("residual_s_inv"),
+            )],
+        )
+        table(
+            "Rates",
+            ["reactant", "product", "ts", "forward_barrier_ev", "reverse_barrier_ev", "reaction_ev",
+             "forward_s_inv", "reverse_s_inv", "reaction_enthalpy_kj_mol",
+             "forward_activation_enthalpy_kj_mol", "reverse_activation_enthalpy_kj_mol",
+             "reaction_enthalpy_status", "isotope_evidence"],
+            document["rates"],
+        )
+        for row in book["Rates"].iter_rows(min_row=2, min_col=7, max_col=8):
+            for cell in row:
+                cell.number_format = "0.00000000E+00"
+        book.active = book["Rates"]
+        return
 
     if document.get("schema_version") == "molecular.cycles.v1":
         runs = document["runs"]
@@ -364,6 +402,7 @@ def molecular_sheets(book, document):
         output_rows = []
         atoms = []
         modes = []
+        scan_points = []
         for index, row in enumerate(document["rows"], 1):
             evidence = row.get("evidence", {})
             output_rows.append(dict(row, output=index, evidence=compact_evidence(evidence) or None))
@@ -386,6 +425,13 @@ def molecular_sheets(book, document):
                     output=index, mode=i + 1, native_index=native_indices[i] if i < len(native_indices) else None,
                     frequency_cm1=frequency, ir_intensity_km_mol=strengths[i] if i < len(strengths) else None,
                 ))
+            for table_index, scan in enumerate(evidence.get("scan", {}).get("tables", []), 1):
+                scan_points.extend(
+                    dict(point, output=index, table=table_index, format=scan["format"],
+                         offset_hartree=scan["offset_hartree"],
+                         coordinate_labels=scan.get("coordinate_labels"))
+                    for point in scan["points"]
+                )
         table(
             "Outputs",
             [
@@ -410,6 +456,13 @@ def molecular_sheets(book, document):
             table("Geometry", ["output", "atom", "atomic_number", "x_angstrom", "y_angstrom", "z_angstrom", "mass_amu"], atoms)
         if modes:
             table("Vibrations", ["output", "mode", "native_index", "frequency_cm1", "ir_intensity_km_mol"], modes)
+        if scan_points:
+            table(
+                "Scan points",
+                ["output", "table", "format", "point", "coordinate_labels", "coordinates", "converged",
+                 "raw_hartree", "offset_hartree", "energy_hartree"],
+                scan_points,
+            )
         table(
             "Progress",
             [
@@ -426,6 +479,7 @@ def molecular_sheets(book, document):
                 "scan_failure",
                 "scan_expected",
                 "scan_completed_count",
+                "last_confirmed_scan_point",
                 "irc_forward_point",
                 "irc_reverse_point",
                 "irc_point",

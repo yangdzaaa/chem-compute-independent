@@ -122,7 +122,16 @@ class ProjectAnalysisService:
         if operation == "reaction_free_energies":
             if "cases" in request["parameters"]:
                 from chem_compute_core.molecular_cycles import evaluate
-                return self._finish(request,evaluate(request["parameters"],self._source,self.readers))
+
+                result = evaluate(
+                    request["parameters"], self._source, self.readers,
+                    cached_parse=self._thermal_projection,
+                )
+                if request.get("output_path"):
+                    # Persist the scientific document independently of cache diagnostics.
+                    reused = result.pop("reused_sources")
+                    return {**self._finish(request, result), "reused_sources": reused}
+                return self._finish(request, result)
             from chem_compute_core.molecular_reactions import reaction_batch
 
             engine = request["engine"]
@@ -300,9 +309,15 @@ class ProjectAnalysisService:
         return {"status": "ok", "result": result}
 
     def _spectral_projection(self, key, calculate):
+        return self._cached_projection("molecular-spectra", key, calculate, require_available=True)
+
+    def _thermal_projection(self, key, calculate):
+        return self._cached_projection("molecular-thermochemistry", key, calculate)
+
+    def _cached_projection(self, namespace, key, calculate, *, require_available=False):
         from chem_compute_ops.project_field_store import ProjectFieldStore
 
-        root = self.files.evidence_root / "molecular-spectra" / self.files.project_identity
+        root = self.files.evidence_root / namespace / self.files.project_identity
         entry = root / (key + ".json")
         try:
             saved = json.loads(entry.read_bytes())
@@ -311,12 +326,14 @@ class ProjectAnalysisService:
                 return result, True
         except (OSError, ValueError, KeyError, TypeError, RecursionError):
             pass
-        result = calculate()
-        if result["status"] == "available":
-            root.mkdir(parents=True, exist_ok=True)
-            ProjectFieldStore._write_cache(
-                entry, {"result": result, "checksum": molecular.identity([key, result])}
-            )
+        result = molecular.scientific_json(calculate())
+        if not require_available or result["status"] == "available":
+            try:
+                checksum = molecular.identity([key, result])
+                root.mkdir(parents=True, exist_ok=True)
+                ProjectFieldStore._write_cache(entry, {"result": result, "checksum": checksum})
+            except (OSError, ValueError, TypeError, RecursionError):
+                pass
         return result, False
 
     def _binary(self, path, raw):
@@ -557,12 +574,23 @@ class ProjectAnalysisService:
         if format == "xlsx":
             import openpyxl
 
+            from chem_compute_ops.molecular_export import (
+                is_molecular_rate_prediction,
+                molecular_sheets,
+            )
+
             book = openpyxl.Workbook()
             sheet = book.active
             sheet.title = "Scientific data"
-            if document.get("schema_version") in ("molecular.cycles.v1","molecular.crosscheck.v1","molecular.spectra.v1","molecular.native.v1","molecular.reaction.v1","molecular.summary.v1") or "channels" in document or "excited_states" in document or ("points" in document and "processing_id" in document):
-                from chem_compute_ops.molecular_export import molecular_sheets
-
+            if (
+                document.get("schema_version") in (
+                    "molecular.cycles.v1", "molecular.crosscheck.v1", "molecular.spectra.v1",
+                    "molecular.native.v1", "molecular.reaction.v1", "molecular.summary.v1",
+                )
+                or "channels" in document or "excited_states" in document
+                or ("points" in document and "processing_id" in document)
+                or is_molecular_rate_prediction(document)
+            ):
                 molecular_sheets(book,document)
             sheet.append(["Quantity", "Value", "Unit", "Analysis reference"])
             for key, value in document.get("data", document).items():

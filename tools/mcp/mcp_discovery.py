@@ -33,6 +33,7 @@ from mcp_profiles import MCP_DISCOVERY_STAGE_TOOLS as MCP_DISCOVERY_STAGE_TOOLS
 from mcp_profiles import SERVER_CHOICES as SERVER_CHOICES
 from mcp_results import canonical_mcp_error as canonical_mcp_error
 from mcp_schemas import _mcp_discovery_detail as _mcp_discovery_detail
+from mcp_schemas import mcp_tool_compatibility_prefixes
 from mcp_schemas import mcp_tool_discovery_row as mcp_tool_discovery_row
 from mcp_schemas import normalize_tool_call_name as normalize_tool_call_name
 
@@ -125,6 +126,7 @@ _MCP_DISCOVERY_CACHE_LOCK = Lock()
 _DEFAULT_LOADER = mcp_loader.load_server_module
 _DISCOVERY_SCOPE: str | None = None
 _MAX_SCHEMA_BYTES = 2_000_000
+_SCHEMA_SLOT_COUNT = 4096
 _VERSION = re.compile(r"[a-f0-9]{64}\Z")
 _SCHEMA_CONFIG_PATHS = (
     "CHEM_COMPUTE_STRUCTURE_REVIEW_CONFIG",
@@ -239,10 +241,11 @@ def _schema_slot(
 ):
     # A bounded set of slots allows atomic replacement across runtime versions.
     address = _digest([scope, server, name, mode.value, detail])
-    return directory / (address[:4] + ".json"), _digest([address, _schema_runtime()])
+    slot = int(address[:8], 16) % _SCHEMA_SLOT_COUNT
+    return directory / f"{slot:03x}.json", _digest([address, _schema_runtime()])
 
 
-def _read_schemas(path: Path, key: str) -> JsonDict | None:
+def _read_schemas(path: Path, key: str) -> _NamedTool | None:
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as stream:
@@ -257,22 +260,35 @@ def _read_schemas(path: Path, key: str) -> JsonDict | None:
             digest, body = stream.read(_MAX_SCHEMA_BYTES + 1).split(b"\n", 1)
         if digest != hashlib.sha256(key.encode() + body).hexdigest().encode():
             return None
-        result = json.loads(body)
+        header, row_json = body.decode().split("\n", 1)
+        result = json.loads(header)
         if (
             isinstance(result, dict)
-            and isinstance(result.get("row"), dict)
+            and isinstance(result.get("name"), str)
             and isinstance(result.get("available"), list)
             and isinstance(result.get("schema_version"), str)
             and _VERSION.fullmatch(result["schema_version"])
+            and row_json.startswith("{")
+            and row_json.endswith("}")
         ):
-            return result
+            return _NamedTool(
+                result["name"],
+                tuple(result["available"]),
+                row_json,
+                result["schema_version"],
+                from_disk=True,
+            )
     except (OSError, ValueError, RecursionError):
         pass
     return None
 
 
-def _save_schemas(path: Path, key: str, result: JsonDict) -> None:
-    body = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode()
+def _save_schemas(path: Path, key: str, item: _NamedTool) -> None:
+    header = json.dumps(
+        dict(name=item.name, available=item.available, schema_version=item.schema_version),
+        separators=(",", ":"),
+    )
+    body = (header + "\n" + item.row_json).encode()
     if len(body) > _MAX_SCHEMA_BYTES - 65:
         return
     temporary = None
@@ -331,20 +347,34 @@ def _named_tool(
     slot = _schema_slot(directory, server, name, mode, detail, scope) if directory else None
     saved = _read_schemas(*slot) if slot and not refresh else None
     if saved is not None:
-        row, available = saved["row"], tuple(saved["available"])
-        version = saved["schema_version"]
-    else:
-        tools = _mcp_discovery_catalog(server, catalog, loader)
-        available = tuple(sorted(tools))
-        name = normalize_tool_call_name(server, name, tools)
-        if name not in tools:
-            return _NamedTool(name, available)
-        row = mcp_tool_discovery_row(server, tools[name], mode=mode, detail=detail)
-        version = _digest([scope, server, mode.value, detail, row])
-        if slot:
-            _save_schemas(*slot, {"row": row, "available": available, "schema_version": version})
+        return saved
+    if directory and not refresh:
+        for prefix in mcp_tool_compatibility_prefixes(server):
+            if name.startswith(prefix):
+                candidate = name[len(prefix) :].lstrip("._-")
+                alias_slot = _schema_slot(directory, server, candidate, mode, detail, scope)
+                saved = _read_schemas(*alias_slot)
+                if (
+                    saved is not None
+                    and normalize_tool_call_name(server, name, dict.fromkeys(saved.available))
+                    == saved.name
+                ):
+                    return saved
+    tools = _mcp_discovery_catalog(server, catalog, loader)
+    available = tuple(sorted(tools))
+    requested_name = name
+    name = normalize_tool_call_name(server, name, tools)
+    if name not in tools:
+        return _NamedTool(name, available)
+    row = mcp_tool_discovery_row(server, tools[name], mode=mode, detail=detail)
+    version = _digest([scope, server, mode.value, detail, row])
     row_json = json.dumps(row, ensure_ascii=False, separators=(",", ":"))
-    return _NamedTool(row["name"], available, row_json, version, saved is not None)
+    item = _NamedTool(name, available, row_json, version)
+    if slot:
+        if name != requested_name:
+            slot = _schema_slot(directory, server, name, mode, detail, scope)
+        _save_schemas(*slot, item)
+    return item
 
 
 def _client_tool_versions(arguments: JsonDict) -> dict[tuple[str, str], str]:
@@ -414,6 +444,7 @@ def _named_selection(
     refresh = arguments.get("refresh") is True
     selected = {}
     available_by_server = {}
+    missing = []
     grouped = "selections" in arguments
     with _MCP_DISCOVERY_CACHE_LOCK:
         _use_discovery_scope(scope, refresh)
@@ -426,31 +457,51 @@ def _named_selection(
                 available_by_server[server] = item.available
                 if not item.schema_version:
                     suggestions = get_close_matches(item.name, item.available, n=5)
-                    return dict(
-                        result,
-                        available_tool_count=sum(map(len, available_by_server.values())),
-                        error=canonical_mcp_error(
-                            code="unknown_tool",
-                            message="The requested Chem Compute MCP tool is not available.",
-                            details={
-                                "server": server,
-                                "canonical_tool": item.name,
-                                "suggestions": suggestions,
-                                **({} if grouped else {"available_tools": list(item.available)}),
-                            },
-                        ),
-                        next_call=_discovery_call(
-                            server,
-                            execution_mode=mode.value,
-                            **(
-                                {"tool": suggestions[0], "detail": "full"}
-                                if suggestions
-                                else {"detail": "index"}
-                            ),
-                        ),
+                    missing.append(
+                        dict(server=server, canonical_tool=item.name, suggestions=suggestions)
                     )
-                if stage is None or item.name in MCP_DISCOVERY_STAGE_TOOLS[stage]:
+                elif stage is None or item.name in MCP_DISCOVERY_STAGE_TOOLS[stage]:
                     selected.setdefault((server, item.name), item)
+
+    invalidated = [
+        dict(server=server, name=name, reason="unavailable")
+        for server, name in known
+        if server in available_by_server and name not in available_by_server[server]
+    ]
+    if missing:
+        first = missing[0]
+        server = first["server"]
+        suggestions = first["suggestions"]
+        follow_up = _discovery_call(
+            server,
+            execution_mode=mode.value,
+            **({"tool": suggestions[0], "detail": "full"} if suggestions else {"detail": "index"}),
+        )
+        if len(selected) + len(missing) > 1 and selected:
+            remaining = {}
+            for selected_server, name in selected:
+                remaining.setdefault(selected_server, []).append(name)
+            follow_up = dict(
+                tool="chem_compute_list_tools",
+                arguments=dict(
+                    selections=remaining,
+                    detail=detail,
+                    execution_mode=mode.value,
+                ),
+            )
+            if known:
+                follow_up["arguments"]["known_tool_versions"] = arguments["known_tool_versions"]
+        return dict(
+            result,
+            available_tool_count=sum(map(len, available_by_server.values())),
+            error=canonical_mcp_error(
+                code="unknown_tool",
+                message="One or more requested Chem Compute MCP tools are unavailable.",
+                details={**first, "missing_tools": missing},
+            ),
+            next_call=follow_up,
+            **({"invalidated_tools": invalidated} if invalidated else {}),
+        )
 
     version = _digest(
         [
@@ -479,6 +530,8 @@ def _named_selection(
                     )
                 )
                 continue
+            if (server, name) in known and known[server, name] != item.schema_version:
+                invalidated.append(dict(server=server, name=name, reason="version_mismatch"))
             row = dict(json.loads(item.row_json), schema_version=item.schema_version)
             if grouped:
                 row.update(server=server, call_with=_call_with(server))
@@ -492,6 +545,7 @@ def _named_selection(
         tools=rows,
         tool_count=len(rows),
         **({"reused_tools": reused} if known else {}),
+        **({"invalidated_tools": invalidated} if invalidated else {}),
     )
     if disk_hits := sum(item.from_disk for item in selected.values()):
         output["schema_reused"] = True
@@ -532,17 +586,7 @@ def _mcp_discovery_view(
 ) -> _MCPDiscoveryView:
     available_tools = _mcp_discovery_catalog(server, catalog, loader)
     available_names = tuple(sorted(available_tools))
-    selected_names = available_names
-    if stage_tools is not None:
-        selected_names = tuple(name for name in selected_names if name in stage_tools)
-    if query:
-        terms = query.casefold().split()
-
-        def matches(name: str) -> bool:
-            text = f"{name} {available_tools[name].description}".casefold()
-            return all(term in text for term in terms)
-
-        selected_names = tuple(filter(matches, selected_names))
+    selected_names = _matching_names(available_tools, query, stage_tools)
     rows = [
         mcp_tool_discovery_row(server, available_tools[name], mode=mode, detail=detail)
         for name in selected_names
@@ -565,6 +609,155 @@ def _mcp_discovery_view(
     return _MCPDiscoveryView(available_names, len(selected_names), rows_json, schema_version)
 
 
+def _matching_names(tools: dict, query: str | None, stage_tools: frozenset[str] | None):
+    terms = (query or "").casefold().split()
+    names = sorted(tools.keys() if stage_tools is None else tools.keys() & stage_tools)
+    if not terms:
+        return tuple(names)
+    matches = []
+    for name in names:
+        text = f"{name} {tools[name].description}".casefold()
+        if all(term in text for term in terms):
+            matches.append(name)
+    return tuple(matches)
+
+
+def _catalog_search(
+    arguments: JsonDict, result: JsonDict, mode: ExecutionMode, catalog: Callable, stage: str | None
+) -> JsonDict:
+    multi = "search_servers" in arguments
+    requested = arguments.get("search_servers", [result["server"]])
+    limit, offset = arguments.get("limit", 16), arguments.get("offset", 0)
+    if (
+        any(key in arguments for key in ("selections", "tool", "tools", "known_tool_versions"))
+        or (multi and "server" in arguments)
+        or not isinstance(requested, list)
+        or not 1 <= len(requested) <= 8
+        or any(not isinstance(server, str) or not server.strip() for server in requested)
+        or type(limit) is not int
+        or not 1 <= limit <= 32
+        or type(offset) is not int
+        or offset < 0
+    ):
+        return dict(
+            result,
+            error=canonical_mcp_error(
+                code="invalid_catalog_search",
+                message="Use server or up to eight search_servers with a page limit of 1 to 32.",
+            ),
+        )
+    servers = (
+        [normalize_compute_server_name(server) for server in requested] if multi else requested
+    )
+    if len(set(servers)) != len(servers) or any(server not in SERVER_CHOICES for server in servers):
+        return dict(
+            result,
+            error=canonical_mcp_error(
+                code="invalid_catalog_search",
+                message="Provide distinct servers from the current catalog.",
+            ),
+            next_call=dict(tool="chem_compute_list_servers", arguments={"compact": True}),
+        )
+    query = arguments.get("query")
+    detail = result["detail"]
+    scope = _schema_scope()
+    refresh = arguments.get("refresh") is True
+    stage_tools = frozenset(MCP_DISCOVERY_STAGE_TOOLS[stage]) if stage else None
+    with _MCP_DISCOVERY_CACHE_LOCK:
+        _use_discovery_scope(scope, refresh)
+        loader = mcp_loader.load_server_module
+        catalogs = {server: _mcp_discovery_catalog(server, catalog, loader) for server in servers}
+        matches = [
+            (server, name)
+            for server, tools in catalogs.items()
+            for name in _matching_names(tools, query, stage_tools)
+        ]
+        catalog_version = _digest(
+            [runtime_server_version(), scope, mode.value, servers, stage, query, detail, matches]
+        )
+        if arguments.get("catalog_version", catalog_version) != catalog_version:
+            restart = {
+                key: value
+                for key, value in arguments.items()
+                if key not in {"offset", "catalog_version", "if_schema_version"}
+            }
+            return dict(
+                result,
+                error=canonical_mcp_error(
+                    code="catalog_version_mismatch",
+                    message="The catalog selection changed. Restart from the first page.",
+                ),
+                next_call=dict(tool="chem_compute_list_tools", arguments=restart),
+            )
+        page = [
+            (server, _named_tool(server, name, mode, detail, scope, catalog, loader, None, refresh))
+            for server, name in matches[offset : offset + limit]
+        ]
+    schema_version = _digest(
+        [catalog_version, offset, limit, [item.schema_version for _, item in page]]
+    )
+    unchanged = not refresh and arguments.get("if_schema_version") == schema_version
+    rows = (
+        []
+        if unchanged
+        else [
+            dict(
+                json.loads(item.row_json),
+                server=server,
+                call_with=_call_with(server),
+                schema_version=item.schema_version,
+            )
+            for server, item in page
+        ]
+    )
+    output = dict(
+        result,
+        status="ok",
+        server="multiple" if multi else servers[0],
+        requested_server=None if multi else result["requested_server"],
+        stage=stage,
+        available_tool_count=sum(map(len, catalogs.values())),
+        tool_count=len(rows),
+        tools=rows,
+        schema_version=schema_version,
+        not_modified=unchanged,
+        catalog_version=catalog_version,
+        match_count=len(matches),
+        offset=offset,
+    )
+    if offset + limit < len(matches):
+        follow_up = {
+            key: value
+            for key, value in arguments.items()
+            if key not in {"refresh", "if_schema_version"}
+        }
+        follow_up.update(offset=offset + limit, catalog_version=catalog_version)
+        output["next_call"] = dict(tool="chem_compute_list_tools", arguments=follow_up)
+    elif not matches:
+        output["empty_reason"] = (
+            "query_matches_no_tools" if query else "stage_filter_matches_no_tools"
+        )
+        if query:
+            needle = "_".join(query.casefold().split())
+            routes = {}
+            for server, tools in catalogs.items():
+                for name in tools:
+                    routes.setdefault(name, server)
+            nearest = get_close_matches(needle, routes, n=1)
+            if nearest:
+                name = nearest[0]
+                output["next_call"] = _discovery_call(
+                    routes[name], tool=name, detail="full", execution_mode=mode.value
+                )
+        if "next_call" not in output:
+            listing = {"search_servers": requested} if multi else {"server": servers[0]}
+            output["next_call"] = dict(
+                tool="chem_compute_list_tools",
+                arguments=dict(listing, detail="index", limit=limit, execution_mode=mode.value),
+            )
+    return output
+
+
 def _selected_tools(
     arguments: JsonDict, result: JsonDict, mode: ExecutionMode, catalog: Callable
 ) -> JsonDict:
@@ -577,7 +770,20 @@ def _selected_tools(
     if (
         not isinstance(groups, dict)
         or not 1 <= len(groups) <= 32
-        or any(key in arguments for key in ("tool", "tools", "server", "stage", "query"))
+        or any(
+            key in arguments
+            for key in (
+                "tool",
+                "tools",
+                "server",
+                "stage",
+                "query",
+                "search_servers",
+                "limit",
+                "offset",
+                "catalog_version",
+            )
+        )
     ):
         return dict(result, error=invalid)
     requests = {}
@@ -689,6 +895,8 @@ def _discover(
             details={"allowed_stages": list(MCP_DISCOVERY_STAGE_TOOLS)},
         )
         return result
+    if any(key in arguments for key in ("search_servers", "limit", "offset", "catalog_version")):
+        return _catalog_search(arguments, result, execution_mode, catalog, stage)
     if server not in SERVER_CHOICES:
         result["error"] = canonical_mcp_error(
             code="unknown_server",

@@ -30,6 +30,7 @@ from mcp_transfer_paths import (
 from mcp_transfer_paths import (
     resolve_remote_transfer_source as implementation_resolve_remote_transfer_source,
 )
+from mcp_transfer_plan import collect_transfer_plan
 
 
 def _execute_remote_transfer_put(receipt: _RemoteTransferPutReceipt) -> JsonDict:
@@ -105,7 +106,8 @@ def run_remote_process(**kwargs):
 def remote_transfer_get(arguments: JsonDict) -> JsonDict:
     target = normalize_remote_target(arguments.get("target"))
     with snapshot_connection_scope(target):
-        return implementation_remote_transfer_get(
+        receive = collect_transfer_plan if "files" in arguments else implementation_remote_transfer_get
+        return receive(
             arguments, process_executor=_transfer_process, remote_executor=run_remote_process
         )
 

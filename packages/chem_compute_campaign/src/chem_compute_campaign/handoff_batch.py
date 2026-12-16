@@ -41,6 +41,8 @@ def _evaluate(item, bound, invoke, refresh, snapshot):
     # Re-read file evidence and rerender mode-sensitive inputs on every invocation.
     cacheable = not _uses_dynamic_evidence(item)
     if snapshot is not None:
+        if not cacheable and not refresh:
+            cacheable = _verified_md_reuse(item, snapshot.previous or {})
         return snapshot.evaluate(item, bound, invoke, refresh or not cacheable)
     key = hashlib.sha256(
         json.dumps(bound, allow_nan=False, ensure_ascii=False).encode()
@@ -59,6 +61,28 @@ def _evaluate(item, bound, invoke, refresh, snapshot):
                 if len(_cache) > 2048:
                     _cache.popitem(last=False)
     return result, False
+
+
+def _verified_md_reuse(item, previous):
+    handoff = item["handoff"]
+    old = previous.get(item["task_id"])
+    if (
+        item["task_family"] != "microkinetics"
+        or handoff.get("model") != "open"
+        or "md_analysis" not in handoff
+        or not old
+        or old["item"] != item
+        or old["result"]["status"] != "ok"
+        or "stream_request" in handoff["md_analysis"]
+        or _uses_dynamic_evidence({k: v for k, v in handoff.items() if k != "md_analysis"})
+    ):
+        return False
+    evidence = old["result"]["required_followups"][0].get("md_source") or {}
+    if not evidence.get("input_identity_checked") or not evidence.get("input_sha256"):
+        return False
+    from .md_profile import verify_md_files
+
+    return verify_md_files(evidence["input_sha256"]) == evidence.get("input_resolved_paths")
 
 
 def _delta(rows, current, since):

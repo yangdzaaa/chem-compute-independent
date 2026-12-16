@@ -259,7 +259,7 @@ This synthetic example tests observation intake. For a real source preserve the 
 
 The synthetic baseline blocks both rows. To verify recovery, keep its batch, source and project values, send the returned token as `since_token`, and replace `items` with `changes` containing only the parent with `gate_status=PASS`. Set `retry_ids` to `["parent"]` and `detail_ids` to `["dependent"]`. The recovered child exposes the observation and the batch reports two evaluations. A delta with an unavailable token requires the full inputs to establish a baseline.
 
-Use `summary_limit` to cap the initial or delta reply. Check `matching_row_count` and `rows_truncated` before using that reply as a complete change list. To browse recorded statuses, supply the resulting token as `since_token` and keep it fixed for each page. Replace the token placeholder below with the recovered value. Copy `next_after` to `snapshot_page.after` until it is null. The page reads the saved batch and can include requested `detail_ids`. A fresh evaluation requires a separate replay.
+Use `summary_limit` to cap the initial or delta reply. Check `matching_row_count` and `rows_truncated` before using that reply as a complete change list. To browse recorded statuses, supply the resulting token as `since_token` and keep it fixed for each page. The page reads the saved batch and can include requested `detail_ids`. A fresh evaluation requires a separate replay.
 
 The snapshot index supports summary pages even when some detail records are unavailable. Use `snapshot_page.unavailable_only=true` with the original token to find the inputs needed for recovery. Omit `detail_ids` and `compare_to_token` for this view. Include every unavailable input in `changes` or explicitly remove its ID. The replay verifies and reuses unaffected records, and reevaluates descendants if recovered parent identities change. A missing manifest requires full inputs. Read `snapshot_io` for bytes read and written separately from the solver count.
 
@@ -293,6 +293,47 @@ The snapshot index supports summary pages even when some detail records are unav
 ```
 
 Set `compare_to_token` to the original baseline to page changes only. Keep both tokens fixed across pages. Deleted IDs appear in `removed_ids`. Dependency invalidations can appear even when a summary still has the same numerical value. Omit the comparison token to browse the entire recorded result.
+
+Pass `next_cursor` back as `snapshot_page.cursor`, keeping the snapshot and comparison tokens and the view fixed. Read `removed_ids` from the first page when using this cursor. A new publication leaves earlier tokens readable. Restart an unavailable-records view from its first page if a shard was repaired or became unavailable between pages.
+
+Use `snapshot_page.inspect` with a single `task_id` to retrieve the recorded status, caveats and parent fingerprints in one call. Add `input=true` to retrieve the submitted item for replay. The returned input retains evidence references and can depend on input files and parent items. A damaged record returns `detail_status=shard_unavailable` alongside its recorded status.
+
+```json mcp=chem_compute_campaign_plan_followups case=inspect-attempt
+{
+  "task": {
+    "task_family": "bridge_batch",
+    "batch_ref": "static-retry",
+    "project_id": "isolated-example",
+    "source_ref": "synthetic",
+    "changes_only": true,
+    "since_token": "replace-with-snapshot-token",
+    "snapshot_page": {"inspect": {"task_id": "dependent", "input": true}}
+  }
+}
+```
+
+For a completed MD-backed MKM item, add `md_elapsed` to the inspection. This example uses the synthetic condition `condition-a`; replace the token with its recorded result. Use an exact layer from the saved profile and a recorded seed. Set the next `offset` to `next_offset` while keeping the token, seed and layer fixed. The default projection includes only that layer's block values. `paired=true` includes the matching kinetic condition and propagated uncertainty when that layer drove the model. Charge retains its recorded verification status, and missing charge is omitted. Concentration rederived from complete coordinates is reported in mol/L.
+
+```json mcp=chem_compute_campaign_plan_followups case=md-layer
+{
+  "task": {
+    "task_family": "bridge_batch",
+    "batch_ref": "md-inspection",
+    "project_id": "isolated-example",
+    "source_ref": "synthetic",
+    "changes_only": true,
+    "since_token": "replace-with-snapshot-token",
+    "snapshot_page": {
+      "inspect": {
+        "task_id": "condition-a",
+        "md_elapsed": {"seed": 2, "layer_nm": [0, 0.25], "limit": 1, "paired": true}
+      }
+    }
+  }
+}
+```
+
+Persistent replay rechecks MD source hashes and resolved paths for reusable open networks. Conditions with unchanged submitted inputs, sources and dependencies reuse their recorded result. Use changed task IDs as `efficiency.focus_system_ids` in `chem_compute_campaign_evidence_matrix` only when the receipt `system_id` refers to the same condition. The focused view counts observed attempts and distinguishes missing receipts from measured costs. Solver calls and cache hits describe local replay work.
 
 For conformer thermochemistry, supply `gibbs_entropy_evidence` alongside `enthalpy_evidence` using the same digest and segment keys. Each pair contains `gibbs` in kJ/mol and `entropy` in J/mol/K at the enthalpy temperature and reference state. The bridge checks both the individual and ensemble H−TS closures and applies conformer degeneracy to the mixing entropy once. For periodic frequencies, pass the producer's harmonic `temperature_rows` unchanged in the NEB receipt. The grid is an audit of the fixed-geometry vibrational contribution. Kinetic inputs remain tied to the independently checked endpoint temperature.
 
@@ -383,6 +424,28 @@ For resumable downloads, discover `remote_transfer_get` on `remote-transfer` and
 
 Replace the example target and roots with those of the authorized collection. Inspect `bytes_present`, `expected_bytes`, `resume_offset`, and `next_action` on partial responses. Use `resolve_result` for probe failures. Permission or source-policy failures need their cause resolved before repeating the read. If the source grew, `snapshot_current: false` and `observed_source_size` describe the newer source. The resulting artifact covers the verified prefix only. Before parsing, check that the transfer completed and that the receipt's artifact SHA-256 matches `local_sha256` and `source_sha256`. Resolve uncertain writes before retrying them.
 
+For an explicit multi-file collection, pass `files` with up to 2,000 unique relative names. The source and destination are directories. Each file uses the snapshot verification and resume procedure under one common timeout. Use a destination filesystem that supports atomic publication without replacement.
+
+```json mcp=remote_transfer_get case=resumable_file_plan
+{
+  "server": "remote-transfer",
+  "tool": "remote_transfer_get",
+  "arguments": {
+    "target": "fixture",
+    "remote_root": "/authorized/project",
+    "remote_path": "/authorized/project",
+    "allowed_local_root": "/local/collection",
+    "local_path": "run-results",
+    "files": ["OUTCAR", "OSZICAR", "vasprun.xml"],
+    "method": "sftp",
+    "create_parents": true,
+    "timeout_seconds": 30
+  }
+}
+```
+
+For a partial plan, `artifacts` contains the verified paths, sizes in bytes and SHA-256 hashes. `parser_inputs` gives parser-ready logical names, paths, byte sizes and digests for those same files. Inspect `failures` for affected files and `deferred` for files awaiting an attempt. Repeat the same plan to reuse complete files and continue partial files. Pass a verified path and digest to the parser and check that all inputs it needs appear in `parser_inputs`. If the source changed, use a fresh destination for the new revision. Each artifact is a separately verified snapshot. For a consistent set of final outputs, collect after the producer has finished. The receipt establishes file integrity.
+
 For multiple SSH targets, resolve project roots with `CHEM_REMOTE_PROJECT_ROOTS` (a JSON object keyed by SSH alias or normalized destination); unmatched targets use the legacy `CHEM_REMOTE_PROJECT_ROOT`. A per-call `remote_root` overrides only that call, and the remote profile/layout/path-plan, VASP progress, monitor snapshot, and `remote_tail_file` routes enforce the chosen root. A `remote_slurm_queue` call with `user` runs `squeue -u <user>` remotely, avoiding transfer of unrelated account queues. `remote_vasp_monitor_snapshot` can request parser files and, independently, stable bounded `POSCAR`/`CONTCAR` reads for multiple workdirs; structure reads follow command-size-bounded batches, while parser reads remain one workdir per batch. Missing or rejected files are reported against their own paths, preserving other readable workdirs and shared scheduler observations.
 
 For active Slurm step usage, call `remote_scheduler` with `scheduler_command="sstat"` and one job or step ID. The response reports each step's AllocCPUS, MaxRSS, AveRSS and AveCPU with raw values, units, observation time, and an explicit `available`, `partial`, or `no_statistics` status. Missing metrics remain missing; these step measurements are not node capacity or requested memory.
@@ -472,13 +535,25 @@ Use precise status language:
 | `mlip_screening` | `final DFT evidence` |
 | `authorization_ticket_valid=true` | `safe forever` |
 
-Use `chem_compute_project_status` for a batch overview. The summary includes counts, pending reasons and dependency coverage, with anomalies and changes first. `receipt_detail="full"` includes unchanged pending jobs. Page with `page_token` and `next_offset` using the same selectors. To isolate changes, use the previous observation's token as `since_token` with `changes_only=true`. Inspect `anomaly_jobs`, `issues`, and each row's `observed_at`, `scheduler_source`, identity, warnings and next step. When `resume_token` is present, pass it as `since_token` with `changes_only=true` and a nonzero `max_age_seconds` to retry unresolved batches within the accepted observation age. The result labels mixed observation times. A fresh read uses `max_age_seconds=0`. If the saved observation is missing, corrupt or superseded, restart from the original selectors without a token.
+Use `chem_compute_project_status` for a batch overview. The summary includes counts, pending reasons and dependency coverage, with anomalies and changes first. `receipt_detail="full"` includes unchanged pending jobs. Page with `page_token` and `next_offset` using the same selectors and view. A page remains available across one refresh of the same scope. For changes, pass the latest token as `since_token` with `changes_only=true`. A project list can change between observations. Read `binding_change` for additions, removals, job ID reuse or allocation restarts. Reuse and restart detection require dated allocation evidence. A removed binding describes cohort membership. Inspect each job's `observed_at`, scheduler source, identity and warnings. With `resume_token`, use `since_token`, `changes_only=true` and a nonzero `max_age_seconds` to retry only unresolved batches within the accepted observation age. Resume results carry mixed observation times. Set `max_age_seconds=0` for a fresh read. Restart from the original selectors without a token after a missing, corrupt or superseded observation.
 
 For VASP, `progress` reports bounded iteration and trend evidence. Read `numerical_evidence` for the latest complete active force and explicit force threshold in eV/Å, the dimensionless ratio, and the scope of electronic convergence. These values depend on the allocation, complete force table, POSCAR constraints and INCAR criterion. Check `missing` and `newer_force_block_incomplete` before interpreting the ratio. A bounded optimizer summary can show a force trend while exact active forces and the criterion remain unknown. When the snapshot carries native convergence evidence, its output digest identifies the source. For other supported remote engines, set `include_progress=false` for a scheduler overview and use the single-task engine status when its progress reader is available.
 
 Read a saved VASP monitor through this same status tool. Supply your project path and monitor ID. This reads the saved snapshot and worker heartbeat. Check `age_seconds`, `worker_heartbeat`, `monitor_status`, and `snapshot_sha256` before relying on the evidence. A stale snapshot or unhealthy monitor leaves current progress unconfirmed. Use a fresh status query against the exact job binding to recheck it.
 
 For a saved Slurm-only monitor, set `include_progress=false`. Its `identity_scope` confirms the scheduler allocation. The work directory is reported by Slurm and carries no independent project path binding.
+
+Use `task_ids` with one ID to narrow the same overview to a recorded task. Its monitor health is read from the recorded worker when the scope matches. A recent monitor's force evidence can fill a missing live field when the allocation epoch and work directory match. Full detail provides a bounded `read_evidence` request for native VASP evidence at the matching job and directory. Its terminal scan requires a native output marker. When local output is available under the project, this single call uses the incremental OUTCAR parser. The exact ratio requires the executed negative EDIFFG and a complete force table with verified POSCAR constraints. Read `progress.read_strategy` and `bytes_read` to distinguish a cold scan, append or reuse. A run header resets the observed segment.
+
+```json mcp=chem_compute_project_status case=local_vasp_progress
+{
+  "project_root": "/absolute/project",
+  "backend": "local",
+  "engine": "vasp",
+  "status_scope": "project",
+  "workdir": "run"
+}
+```
 
 ```json mcp=chem_compute_project_status case=saved_status_overview
 {
@@ -514,6 +589,18 @@ For known tools on multiple servers, request their complete schemas in one disco
 - For the identical request, pass its top-level `schema_version` as `if_schema_version` when you still hold its complete response. A `not_modified` response confirms that response can be reused.
 - For a changed selection, pass `known_tool_versions` as a map of server to canonical tool name to per-tool `schema_version`. Declare only rows you still hold and use the original detail and mode. `tools` contains complete rows for entries that need to be read again. Insert the locally held rows listed in `reused_tools` at their zero-based `position` values. Keep the returned routing metadata and check all inputs before invoking a tool. Use one of the two version parameters per request.
 - When you lack a retained schema, omit its version to fetch the whole row. Use the discovery `next_call` to find a missing tool or server. Use `refresh=true` to rebuild the selected definitions and return them in full. Server-side `schema_cache_hits` counts cached definitions and says nothing about the client's retained rows or authorization to execute.
+- In the next session, send the revised `selections` and the versions of the rows you retained. `invalidated_tools` identifies changed definitions and names unavailable in the inspected servers. Replace changed definitions with the returned rows, discard unavailable ones, and use `position` to restore the requested order. A missing requested name returns `unknown_tool`. Inspect `missing_tools` for corrections and use `next_call` to recover the remaining selection or open a suggested exact schema. Keep `index`, `summary`, `input` and `full` versions distinct.
+
+Use `search_servers`, `stage` or `query` to narrow a catalog search before opening complete schemas. `limit` bounds each page. Continue with `next_call`, which pins the ordered catalog selection. If that selection changes, use the returned restart call. Each result supplies the server and call method for the next step.
+
+```json mcp=chem_compute_list_tools case=paged-capability-search
+{
+  "search_servers": ["chem-compute", "vasp"],
+  "stage": "prepare",
+  "detail": "index",
+  "limit": 2
+}
+```
 
 ## Reconcile interrupted work and count costs
 

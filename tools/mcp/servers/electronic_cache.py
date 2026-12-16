@@ -24,16 +24,14 @@ class ElectronicCache:
         self.hits = 0
         self._counter_lock = Lock()
 
-    def get(self, key, compute):
-        digest = hashlib.sha256(
-            json.dumps(["electronic.v1", key], sort_keys=True).encode()
-        ).hexdigest()
+    def get(self, key, compute, *, count=True):
+        digest = self.key_digest(key)
         path = self.directory / (digest + ".json")
-        raw = self.read(path, digest)
+        raw = self.read(path, digest, count=count)
         if raw is not None:
             return raw
         with self.lock(path):
-            raw = self.read(path, digest)
+            raw = self.read(path, digest, count=count)
             if raw is None:
                 raw = compute()
                 self.publish(
@@ -42,7 +40,39 @@ class ElectronicCache:
                 )
             return raw
 
-    def read(self, path, digest):
+    @staticmethod
+    def key_digest(key):
+        return hashlib.sha256(json.dumps(["electronic.v1", key], sort_keys=True).encode()).hexdigest()
+
+    def selections(self, key, requested, compute):
+        """Reuse independent DOS selections without reparsing their ions."""
+        lock = self.directory / self.key_digest(key)
+        with self.lock(lock):
+            entries = [(self.key_digest([key, item]), item) for item in requested]
+            merged = {}
+            missing = []
+            for digest, item in entries:
+                path = self.directory / (digest + ".json")
+                raw = self.read(path, digest, count=False)
+                if raw is None:
+                    missing.append((digest, item))
+                else:
+                    merged[digest] = json.loads(raw)
+            if missing:
+                source, by_selection = compute([item for _, item in missing])
+                for digest, item in missing:
+                    pair = (source, by_selection[item["site"], item["orbital"]])
+                    raw = json.dumps(pair, allow_nan=False)
+                    self.publish(self.directory / (digest + ".json"), {
+                        "key": digest, "sha256": hashlib.sha256(raw.encode()).hexdigest(), "json": raw,
+                    })
+                    merged[digest] = pair
+            # The shared axis can be absent when this selection has no valid DOS.
+            sources = [merged[digest][0] for digest, _ in entries]
+            source = next((source for source in sources if "energy_ev" in source), sources[0])
+            return source, [row for digest, _ in entries for row in merged[digest][1]]
+
+    def read(self, path, digest, *, count=True):
         if path.is_symlink():
             raise ValueError("invalid_cache_file")
         if path.is_file():
@@ -53,8 +83,9 @@ class ElectronicCache:
                     record["key"] == digest
                     and record["sha256"] == hashlib.sha256(raw.encode()).hexdigest()
                 ):
-                    with self._counter_lock:
-                        self.hits += 1
+                    if count:
+                        with self._counter_lock:
+                            self.hits += 1
                     return raw
             except (AttributeError, FileNotFoundError, KeyError, TypeError, ValueError):
                 pass

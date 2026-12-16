@@ -24,10 +24,10 @@ Use the database task reference returned by MCP for continuation and audit. Quer
 For monitoring a growing local OUTCAR or OSZICAR, use `vasp_parse_outcar_summary` or `vasp_parse_oszicar` with `incremental=true`. Check `read_strategy`, pending lines and the latest complete frame. Prefix checks are sampled on growth and history is bounded to 12 steps. Use full verified parsing for qualification. To collect a new snapshot via `remote_transfer_get`, set `incremental=true` and optionally pass `previous_local_path` under the allowed local root. Use a new destination with the same filename. Check `snapshot_current` and source changes before interpreting the result.
 
 ```json mcp=vasp_parse_outcar_summary case=local_progress
-{"server":"vasp","tool":"vasp_parse_outcar_summary","arguments":{"path":"/path/to/OUTCAR","incremental":true}}
+{"server":"vasp","tool":"vasp_parse_outcar_summary","arguments":{"path":"/path/to/OUTCAR","incremental":true,"persistent_cursor":true}}
 ```
 
-Keep `observation_version` per path. Supply it as `if_observation_version` on the next call and reuse the preceding metrics when `not_modified=true`. Local router batches accept up to 100 items per call, each with its own path and version. Use the same stdio session for cursor reuse across batches. A new process or eviction starts a fresh parse. Inspect `first_force_block`, `force_history`, `executed_optimization_settings`, and `electronic_cycles` within the reported segment. A partial final line or force block remains pending until it is complete. Recover replaced or truncated files through the bound task and recheck the new observation.
+Keep `observation_version` per path. Supply it as `if_observation_version` on the next call and reuse the preceding metrics when `not_modified=true`. Local router batches accept up to 100 items per call, each with its own path and version. `persistent_cursor=true` reuses parser state under `CHEM_COMPUTE_EVIDENCE_ROOT` across local processes. Check `cursor_restored`, `bytes_read` and `source_modified_at_unix_ns` for resume status, log I/O and freshness. A missing or unusable cursor falls back to parsing the current file. Inspect `first_force_block`, `force_history`, `executed_optimization_settings` and `electronic_cycles` within the reported segment. A partial final line or force block remains pending until it is complete. Use `parse_timeout_seconds` to bound each item's parsing time at chunk boundaries. For a missing log, resolve the collection path through the bound task, then retry the affected item.
 
 For a single input check call `vasp_validate_input_set` with `compact=true` and the planned `expected_kpoints` including mesh, centering and shift. Read `input_settings` for INCAR, geometry constraints, observed mesh and POTCAR evidence. The remote check requests only four inputs and uses a POTCAR symbol proxy. Verify actual running parameters separately in OUTCAR.
 
@@ -322,6 +322,8 @@ The enthalpy uses absolute NEB TOTEN, harmonic vibrational internal energy and t
 
 Set `harmonic_correction.reuse_frequency_observations=true` to reuse validated spectra and the transition mode across temperatures and processes. Read the per-state `frequency_replay` counters. Add `frequency_input_sha256` from the reviewed preparation receipt to require matching collected INCAR, KPOINTS and POTCAR for every state. A mismatch identifies the role and file to recover. This binding checks collected inputs against the supplied digests. Review executed method echoes separately if needed.
 
+When a frequency OUTCAR is missing or incomplete, use `harmonic_barriers.retry_frequency_states` to identify its role, resolved path and reason. Recover that output through the bound task and repeat the request with frequency reuse enabled. The report lists the other parsed roles in `ready_frequency_states` and defers barrier evaluation until all three spectra are available.
+
 ## Monitoring Rule
 
 Report scheduler state directly for an ordinary status request. Use bounded file evidence when diagnosing scientific progress, checkpoint freshness or convergence. For live Slurm step usage, `remote_scheduler` accepts `scheduler_command="sstat"` with one job or step ID and returns per-step AllocCPUS, MaxRSS, AveRSS and AveCPU. Check `usage_status` and `missing_metrics`; unavailable values are not zero and step metrics are not node capacity. Scientific progress diagnosis can use:
@@ -390,6 +392,24 @@ Use `dataset.spectra.selection` to page observations in one energy reference. Th
 ```
 
 LOBSTER curves use `E-E_F (LOBSTER)` and optical spectra use `photon`. Run separate selections for those references. A reference mismatch blocks the selection. Use the feature matrix and paired descriptor recipe for training, and use spectral pages to inspect their source curves.
+
+Use `observation_page` to inspect a bounded page of feature observations. Optional `samples` and `features` narrow the page in batch and matrix order. Use the returned `next_offset` and `manifest_sha256` as `offset` and `expected_manifest_sha256` for continuation. If the manifest changes, restart at the first page after checking the paths and missing columns in `dataset_summary.recovery`. For a failed pair, `dataset_summary.pairs.recovery` locates its clean and adsorbed XML inputs. With `paired_groups=true`, the summary also lists eligible columns within each group. Missing values stay empty and carry their reason. Omit `observation_page` and set `detail=true` to retrieve the strict feature matrix for training.
+
+```json mcp=sumo_band_dos_render case=observation_page
+{
+  "parse_only": true,
+  "dos_batch": {"persistent_cache": true},
+  "dataset": {
+    "detail": false,
+    "observation_page": {
+      "features": ["dos.cell.total.unpolarized.states", "metal.bader_net"],
+      "limit": 2
+    }
+  }
+}
+```
+
+Add the usual work directory, samples, selections, energy windows and companion paths to these options. With persistent caching, adding a DOS selection at fixed integration settings parses the ions needed for the added selection. Each cache miss still scans the XML sequentially. Adjusting a vacuum window reuses the reduction while the LOCPOT, structure and sampled coordinates match.
 
 Use `dos_window_diagnostics` for the portions below and around the Fermi level inside each requested window. Vacuum-aligned samples can have different clipped integration limits, recorded for each side. Decimation sensitivity measures dependence on the tabulated knots. Test grid convergence with independent calculations at different resolutions.
 

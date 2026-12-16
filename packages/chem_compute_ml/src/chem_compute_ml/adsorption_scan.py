@@ -74,6 +74,11 @@ def scan_positions(a, p, scan):
             or ("angle_deg" in item and "rotation_vector_deg" in item)
         ):
             raise ValueError("invalid_scan_coordinate_or_unit")
+        if item["z_A"] == 0 and len(item) == 1 and np.allclose(
+            xyz, a.positions[ads], rtol=0, atol=1e-12,
+        ):
+            result.append(a.positions.tolist())
+            continue
         shifted = xyz + item["z_A"] * n
         if "angle_deg" in item or "rotation_vector_deg" in item:
             vector = np.asarray(item.get("rotation_vector_deg", n * item.get("angle_deg", 0)), float)

@@ -61,10 +61,11 @@ def _measure(rows, request, active, symbols, pbc, molecules, masses, surface):
             block_count += 1
             span = last_row["time_fs"] - first_row["time_fs"]
             maximum_span = max(span, maximum_span)
-            if len(blocks) < request.block_limit:
+            if request.block_offset < block_count <= request.block_offset + request.block_limit:
                 blocks.append(
                     dict(
                         first=_endpoint(first_row),
+                        block_index=block_count - 1,
                         last=_endpoint(last_row),
                         duration_fs=span,
                         intervals=intervals,
@@ -146,6 +147,14 @@ def _measure(rows, request, active, symbols, pbc, molecules, masses, surface):
         status="ok" if used_intervals else "insufficient_contiguous_intervals",
         blocks=blocks,
         block_count=block_count,
+        block_page=dict(
+            offset=request.block_offset,
+            count=block_count,
+            limit=request.block_limit,
+            next_offset=request.block_offset + request.block_limit
+            if request.block_limit and request.block_offset + request.block_limit < block_count
+            else None,
+        ),
         contiguous_intervals=used_intervals,
         max_observed_block_duration_fs=maximum_span,
         exclusions=dict(exclusions),

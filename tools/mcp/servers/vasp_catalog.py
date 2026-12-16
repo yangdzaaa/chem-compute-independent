@@ -209,12 +209,14 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                     "path": {"type": "string"},
                     "incremental": {
                         "type": "boolean",
-                        "description": "Local monitoring only. Resume complete lines in this process, sample the prefix on growth, retain 12 recent steps. Omit for full electronic history.",
+                        "description": "Local monitoring only. Resume complete lines, sample the prefix on growth, retain 12 recent steps. Omit for full electronic history.",
                     },
                     "if_observation_version": {
                         "type": "string", "pattern": "^[a-f0-9]{64}$",
                         "description": "For incremental reads, return change metadata only when this version is current.",
                     },
+                    "persistent_cursor": {"type": "boolean", "description": "Reuse the incremental cursor under CHEM_COMPUTE_EVIDENCE_ROOT across local processes."},
+                    "parse_timeout_seconds": {"type": "number", "exclusiveMinimum": 0, "maximum": 300, "description": "Optional per-item deadline checked between local incremental read chunks."},
                     "backend": {"type": "string"},
                     "target": {"type": "string"},
                     "remote_fixture_mode": {"type": "string"},
@@ -232,12 +234,14 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                     "path": {"type": "string"},
                     "incremental": {
                         "type": "boolean",
-                        "description": "Local monitoring only. Resume complete lines in this process, sample the prefix on growth, retain 12 recent steps. Omit for a complete SHA-256 scan.",
+                        "description": "Local monitoring only. Resume complete lines, sample the prefix on growth, retain 12 recent steps. Omit for a complete SHA-256 scan.",
                     },
                     "if_observation_version": {
                         "type": "string", "pattern": "^[a-f0-9]{64}$",
                         "description": "For incremental reads, return change metadata only when this version is current.",
                     },
+                    "persistent_cursor": {"type": "boolean", "description": "Reuse the incremental cursor under CHEM_COMPUTE_EVIDENCE_ROOT across local processes."},
+                    "parse_timeout_seconds": {"type": "number", "exclusiveMinimum": 0, "maximum": 300, "description": "Optional per-item deadline checked between local incremental read chunks."},
                     "max_bytes": {"type": "integer"},
                     "backend": {"type": "string"},
                     "target": {"type": "string"},

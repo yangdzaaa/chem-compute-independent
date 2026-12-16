@@ -53,7 +53,7 @@ def tools() -> list[ToolSpec]:
                 },required=["path","cv","time_unit","center","k"])},
                 "colvar_segment_state": {
                     "type": "object",
-                    "description": "Opt-in closed COLVAR window segment reuse. Pass {} initially, then the returned state when extending windows or the time interval.",
+                    "description": "Opt-in reuse of closed COLVAR segments and compatible window histograms. Pass {} initially, then the returned state when updating windows or the time interval.",
                 },
                 "blocks":{"type":"integer","minimum":2,"maximum":32,"description":"Equal contiguous blocks per series. For repeated WHAM grids, apply within each replica. SEM assumes independent blocks."},
                 "reference_bin":{"type":"integer","minimum":0,"description":"Required with blocks. Estimate SEM of each PMF difference to this zero-based bin."},
@@ -73,6 +73,12 @@ def tools() -> list[ToolSpec]:
                     "thermo":thermo,
                     "shell":object_schema({"center":{"type":"integer","minimum":0,"description":"Surface atom index. Requires complete molecules, stride=1. Any atom within radius includes the whole molecule."},"radius_nm":{"type":"number","exclusiveMinimum":0}},required=["center","radius_nm"]),
                     "replicas": {"type":"array","maxItems":63,"description":"Additional independent repeats with common topology and selections. Each paths array contains consecutive segments only.","items":object_schema({"paths":{"type":"array","items":{"type":"string"},"minItems":1},"seed":{"type":"integer","minimum":1},"thermo":thermo},required=["paths","seed"])},
+                    "replica_workers": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 4,
+                        "description": "Density only for parallel reads. Process independent replicas with up to this many workers. Default 1.",
+                    },
                     "max_lag_frames":{"type":"integer","minimum":1,"description":"All-origin continuous survival within the edges and lateral MSD of all selected atoms, lag measured after subsampling."},
                     "topology": {"type": "string"},
                     "discard_ps": {"type": "number"},
@@ -113,7 +119,7 @@ def tools() -> list[ToolSpec]:
                     "species":{"type":"array","minItems":1,"description":"Stride 1. Optional tips define water orientation. Condition resolves orientation and residence by coordination and supplied hydrogen bonds. In density mode supply condition, tips and a time grid.","items":object_schema({"name":{"type":"string"},"sites":indices,"tips":{"type":"array","items":{**indices,"minItems":2,"maxItems":2}},"condition":object_schema({"neighbors":indices,"cutoff_nm":{"type":"number","exclusiveMinimum":0}},required=["neighbors","cutoff_nm"])},required=["name","sites"])},
                     "nitrogen": indices,
                     "alignment": indices,
-                    "extract": indices,
+                    "extract": {**indices, "description": "Zero-based selected frame indices. Density returns indexed raw frames without reconstructing continuous coordinates."},
                     "rebuild_changed":{"type":"boolean","description":"For density only. After checking revised sources, reuse the latest checkpoint within the unchanged prefix and replay the suffix. Requires unchanged analysis settings."},
                     "response_detail":{"enum":["auto","compact","full"],"description":"Auto compacts full runs over 1024 frames unless snapshots were requested. For bridge replay request full."},
                     "molecules":{"type":"array","description":"Disjoint connected bond graphs or atom_index for monatomic ions. Provide masses in ascending atom index order for whole-molecule COM trajectories.","items":object_schema({"atom_index":{"type":"integer","minimum":0},"bonds":{"type":"array","minItems":1,"items":{**indices,"minItems":2,"maxItems":2}},"masses_da":{"type":"array","items":{"type":"number","exclusiveMinimum":0}}},required=["masses_da"])},
@@ -268,7 +274,7 @@ def _aimd_tool() -> ToolSpec:
             "Use execute=true to ingest segments or publish a new bundle. "
             "Opt in to open-tail recovery on the final segment or bracketed gap filling on a closed segment. "
             "Sealed suffix replacement replays from the first changed segment in one transaction. "
-            "Open ingest reports a complete-frame watermark and permits declared sparse companions. "
+            "Open ingest reports complete-frame watermarks and can pause on mandatory companion conflicts. "
             "Indexed force and velocity streams can carry explicit units and sparse evidence. "
             "Reads verify source SHA-256. Timing uses fs, geometry Å, energies eV and forces eV/Å. "
             "Stress is tensile-positive eV/Å³ in xx, yy, zz, yz, xz, xy order. "
@@ -277,6 +283,7 @@ def _aimd_tool() -> ToolSpec:
             "Vibrations provides block VACF and grouped VDOS from reported or coordinate-derived velocities. "
             "Select image-resolved events and export their contiguous geometry clips. "
             "Displacement reports contiguous periodic elemental and molecular endpoint motion. "
+            "Vibration, displacement and event evidence supports independent pages and snapshot pinning. "
             "MLP handoff uses a declared mother trajectory and may pin the previous iteration manifest. "
             "Selection feedback pins the previous selection and its training manifest to propose the next batch. "
             "Steps are global after restart offsets, and atom maps are zero based."

@@ -162,9 +162,16 @@ def test_scan_columns_offset_convergence_and_multiple_segments(tmp_path):
         "converged": True,
     }
     assert second["points"][0]["coordinates"] == [1.0]
+    assert second["coordinate_labels"] == ["R1"]
     assert gate_gaussian_result("scan", {"parsed": parsed})["status"] == "PASS"
     for broken in ("\n".join(lines[1:]), "\n".join(lines[:21]), "\n".join(lines[:22])):
         assert gate_gaussian_result("scan", {"log_text": broken + END})["status"] == "BLOCK"
+
+
+@pytest.mark.parametrize("row", ["2.0 0.8 -1.2", "2 0.8 0.9 -1.2", "2 1e999 0.8 -1.2"])
+def test_unrelaxed_scan_rejects_invalid_point_or_coordinate(row):
+    source = f"Summary of the potential surface scan:\n N R1 Energy\n 1 0.7 -1.1\n {row}\n" + END
+    assert gate_gaussian_result("scan", {"log_text": source})["status"] == "BLOCK"
 
 
 def test_eof_in_open_scan_segment_is_not_complete():

@@ -530,8 +530,8 @@ def test_sealed_suffix_rolls_back_when_an_earlier_replayed_artifact_moves(tmp_pa
     coords[1].write_bytes(original.replace(b"i = 1, time = 1, E = -2", b"i = 1, time = 1, E = -3"))
     parser = aimd_trajectory._append
 
-    def move_after_replay(connection, index, segment):
-        audit = parser(connection, index, segment)
+    def move_after_replay(connection, index, segment, *, meter):
+        audit = parser(connection, index, segment, meter=meter)
         if index == 2:
             coords[1].write_bytes(original)
         return audit

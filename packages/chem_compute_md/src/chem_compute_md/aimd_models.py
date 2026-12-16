@@ -81,6 +81,10 @@ class Segment(BaseModel):
     allow_partial_tail: bool = Field(
         default=False, description="Accept the complete prefix of the final, still-open segment."
     )
+    pause_on_companion_conflict: bool = Field(
+        default=False,
+        description="Pause an open segment before a mandatory missing row or time conflict.",
+    )
     sparse_companions: list[Literal["velocity", "pressure", "stress", "force", "thermo"]] = Field(
         default_factory=list,
         max_length=5,
@@ -170,6 +174,7 @@ class TrajectorySourceError(ValueError):
         self.code = code
         self.path = path
         self.step = step
+        self.ingest_attempt: dict | None = None
         super().__init__(message)
 
     def as_dict(self) -> dict:
@@ -272,6 +277,9 @@ class VibrationOptions(SamplingWindow):
     kinetic_degrees_of_freedom: int | None = Field(default=None, ge=1)
     converged_only: bool = False
     sample_limit: int = Field(default=0, ge=0, le=32)
+    sample_offset: int = Field(default=0, ge=0)
+    spectral_block_offset: int = Field(default=0, ge=0)
+    spectral_block_limit: int = Field(default=0, ge=0, le=32)
     grouping: Literal["all", "element", "molecule", "interface_layer"] = "all"
     molecule_groups: dict[str, list[int]] = Field(default_factory=dict, max_length=128)
     interface_surface_atoms: list[int] = Field(default_factory=list, max_length=2048)
@@ -312,6 +320,7 @@ class DisplacementOptions(SamplingWindow):
     surface_cutoff_angstrom: float | None = Field(default=None, gt=0)
     converged_only: bool = False
     block_limit: int = Field(default=8, ge=0, le=32)
+    block_offset: int = Field(default=0, ge=0)
 
     @model_validator(mode="after")
     def check_surface(self) -> DisplacementOptions:

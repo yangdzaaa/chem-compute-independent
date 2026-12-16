@@ -388,6 +388,49 @@ def test_scan_checkpoint_tracks_geometry_when_indices_move(local_models, monkeyp
     assert [r["candidate_id"] for r in refined["records"]] == [f"frame-{i}" for i in range(4)]
 
 
+def test_exact_score_cache_seeds_relax_only_for_same_ordered_input(tmp_path, monkeypatch):
+    from ase import Atoms
+    from ase.calculators.emt import EMT
+    from ase.constraints import FixAtoms
+    from ase.io.jsonio import encode
+
+    from chem_compute_ml import local_worker
+
+    version = "v1"
+    monkeypatch.setattr(local_worker, "_calculator", lambda _: (EMT(), version))
+    monkeypatch.setattr(local_worker, "_package_version", lambda _: version)
+    monkeypatch.setattr(local_worker, "runtime_resources", lambda: {"torch_num_threads": 1})
+    initial = Atoms("Cu2", positions=[[0, 0, 0], [0, 0, 2]], cell=[6, 6, 6], pbc=True)
+    initial.set_constraint(FixAtoms(indices=[0]))
+    request = dict(
+        model_id="chgnet", checkpoint_dir=str(tmp_path), content_identity=True, optimizer_id="none",
+        max_steps=1, fmax_ev_per_angstrom=0.001, capture_trajectory=True,
+    )
+
+    def compute(atoms, **options):
+        data = {**request, **options}
+        return local_worker._run_payload(dict(data, candidates=[
+            {"candidate_id": "current", "encoded_frame": encode(atoms)},
+        ]))
+
+    score = compute(initial)
+    assert score["records"][0]["calculator_evaluations"] == 1
+    relax = compute(initial, optimizer_id="FIRE")
+    assert relax["records"][0]["initial_score_reused"]
+    assert relax["records"][0]["calculator_evaluations"] == 1
+    assert relax["records"][0]["snapshots"][0]["raw_forces"] == score["records"][0]["forces_ev_per_angstrom"]
+    reordered = initial[[1, 0]]
+    mask = initial.copy()
+    mask.set_constraint(FixAtoms(indices=[1]))
+    boundary = initial.copy()
+    boundary.pbc = [True, True, False]
+    for altered in (reordered, mask, boundary):
+        assert compute(altered, max_new_frames=0)["status"] == "budget_exhausted"
+    assert compute(initial, charge=0, max_new_frames=0)["status"] == "budget_exhausted"
+    version = "v2"
+    assert compute(initial, max_new_frames=0)["status"] == "budget_exhausted"
+
+
 def test_joint_score_is_local_explicit_and_preview_by_default(local_models, monkeypatch):
     import chem_compute_ml.local_runtime as runtime
     from ase import Atoms

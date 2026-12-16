@@ -319,6 +319,86 @@ def _charge_page(page, state, describe):
     )
 
 
+def _read_indices(path, indices, atoms, pending, counters):
+    if pending:
+        # MDTraj may refuse to index a file with a torn final record.
+        from MDAnalysis.lib.formats.libmdaxdr import TRRFile, XTCFile
+
+        reader = XTCFile if Path(path).suffix.lower() == ".xtc" else TRRFile
+        with reader(path) as stream:
+            current = -1
+            try:
+                for index in indices:
+                    while current < index:
+                        frame = stream.read()
+                        current += 1
+                        counters["indexed_frames_decoded"] += 1
+                    yield frame.x, frame.time, frame.step, frame.box
+            except (EOFError, OSError, StopIteration) as exc:
+                raise ValueError(
+                    "indexed frame is no longer readable in the growing segment"
+                ) from exc
+        return
+
+    import mdtraj as md
+
+    with md.open(path, "r") as stream:
+        for index in indices:
+            stream.seek(index)
+            xyz, time, step, box = _read(stream, 1, atoms)
+            counters["indexed_frames_decoded"] += 1
+            yield xyz[0], time[0], step[0], box[0]
+
+
+def _indexed_frames(history, frames, topology, atoms, selected, discard_count, stride, pending):
+    """Use the validated frame map to reopen only the requested segments."""
+    if len(frames) * atoms > 50000 or any(not 0 <= i < selected for i in frames):
+        raise ValueError("invalid frame index or extract exceeds 50000 atom positions")
+    ends = np.cumsum([row[2] for row in history])
+    reads = {}
+    result = [None] * len(frames)
+    counters = {"indexed_frames_decoded": 0}
+    for position, frame in enumerate(frames):
+        joined = discard_count + frame * stride
+        segment = int(np.searchsorted(ends, joined, side="right"))
+        local = joined - (int(ends[segment - 1]) if segment else 0) + history[segment][1]
+        reads.setdefault(segment, []).append((position, frame, joined, local))
+    for segment, requests in reads.items():
+        path = history[segment][0]
+        ordered = sorted(requests, key=lambda row: row[-1])
+        source = _read_indices(
+            path,
+            (row[-1] for row in ordered),
+            atoms,
+            pending and segment == len(history) - 1,
+            counters,
+        )
+        for (position, frame, joined, local), (xyz, time, step, box) in zip(
+            ordered, source, strict=True
+        ):
+            if (
+                not np.isfinite(time)
+                or xyz.shape != (atoms, 3)
+                or not np.isfinite(xyz).all()
+                or not np.isfinite(box).all()
+                or np.linalg.det(box) <= 0
+            ):
+                raise ValueError("invalid coordinate or cell in indexed frame")
+            result[position] = dict(
+                frame=frame,
+                joined_frame=joined,
+                source_segment=segment,
+                source_frame=local,
+                source_path=path,
+                topology=str(topology),
+                time_ps=float(time),
+                step=int(step),
+                xyz_nm=xyz.tolist(),
+                cell_nm=box.tolist(),
+            )
+    return result, counters
+
+
 def density(paths, topology, atoms, discard, stride, seed, state, options, project):
     """Resume over closed segments. Welford moments require storage only per bin."""
     from copy import deepcopy
@@ -326,6 +406,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     chunk = options.pop("chunk_frames", 256)
     rebuild_changed = options.pop("rebuild_changed", False)
     charge_page = options.pop("charge_segment_page", None)
+    extract = options.pop("extract", None)
     from chem_compute_md.online import observe, report
     from chem_compute_md.time_statistics import tick_indices
 
@@ -434,9 +515,10 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         raise ValueError("invalid block or grid")
     if joint or charge_spec is not None:
         chunk = min(chunk, max(1, 250_000 // (len(edges) - 1)))
-    config = hashlib.sha256(
-        json.dumps([_identity(topology), discard, stride, seed, options], sort_keys=True).encode()
-    ).hexdigest()
+    settings = [_identity(topology), discard, stride, seed, options]
+    if hbonds:
+        settings.append("hydrogen_network_v1")
+    config = hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()
     files = [_identity(p) for p in paths]
     state = dict(state or {})
     rebuilt = False
@@ -450,6 +532,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     if state and state["config"] != config:
         raise ValueError("resume state does not match analysis settings")
     old_files = state.get("files", [])
+    old_segments = state.get("segments", [])
     matching = 0
     for old, current in zip(old_files, files, strict=False):
         if old != current:
@@ -523,6 +606,8 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     if growing:
         total = state.get("total", 0)
     read_stats = dict(decoded_frames=0, hashed_prefix_bytes=0)
+    segment_reads = []
+    read_totals = dict(read_stats)
     checkpoint_size = sum(len(row) for row in checkpoints.values())
 
     def snapshot():
@@ -596,6 +681,13 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     reused_selected = selected
     for batch in reader:
         if batch is None:
+            segment_reads.append(
+                dict(
+                    index=len(history) - 1,
+                    **{key: value - read_totals[key] for key, value in read_stats.items()},
+                )
+            )
+            read_totals.update(read_stats)
             save_checkpoint()
             continue
         xyz, t, s, box = batch
@@ -693,6 +785,20 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
                     charge_mean += delta / (selected // width)
                     charge_m2 += delta * (sample - charge_mean)
                     charge_pending.fill(0)
+    indexed = (
+        _indexed_frames(
+            history,
+            extract,
+            topology,
+            atoms,
+            selected,
+            total - raw,
+            stride,
+            cursor.get("pending_bytes", 0),
+        )
+        if extract is not None
+        else (None, {})
+    )
     if files != [_identity(p) for p in paths]:
         raise ValueError("segments changed during read")
     count = selected // width
@@ -719,6 +825,13 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
             reused_closed_segments=done - int(grows_in_place),
             first_changed_segment=matching if changed else None,
             processed_segments=list(range(done - int(grows_in_place), len(files))),
+            segment_reads=segment_reads,
+            invalidated_previous_time_ps=[old_segments[matching][2], old_segments[-1][3]]
+            if changed
+            else None,
+            replayed_time_ps=[history[segment_reads[0]["index"]][3], history[-1][-1]]
+            if segment_reads
+            else None,
             checkpoint_count=len(checkpoints),
             checkpoint_bytes=checkpoint_size,
             state_bytes=len(encoded_state) + len(', "state_sha256": ""') + 64,
@@ -726,6 +839,10 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         scientific_qualification_passed=False,
         limitations="Concentrations use complete blocks. RDF and orientation include pending frames. SEM assumes independent blocks.",
     )
+    snapshots, index_counters = indexed
+    if snapshots is not None:
+        result["indexed_snapshots"] = snapshots
+        result["recovery"].update(index_counters)
     for i, key in enumerate(("C", "N")):
         result[key] = dict(
             mol_L=mean[i].tolist(),

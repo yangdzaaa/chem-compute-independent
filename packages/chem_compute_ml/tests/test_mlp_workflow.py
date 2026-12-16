@@ -1247,6 +1247,36 @@ async def _check_force_reuse(client, call, project, evidence, request, baseline,
     before = _stored_forces(baseline["receipt"])
     model_swap = {**request, "comparison_models": [request["comparison_models"][0], new_model]}
     cases = [("model", model_swap, 1, 4)]
+    inserted = _dynamics(request["comparison_models"][0], "nvt")
+    inserted["settings"].update(trajectory_id="inserted-segment", seed=73)
+    inserted["steps"] = 1
+    extra = await call(inserted)
+    assert extra["status"] == "ok", extra
+    cases.extend(
+        [
+            (
+                "segment_insert",
+                {
+                    **request,
+                    "segments": [extra["receipt"], *request["segments"]],
+                    "budget": {**request["budget"], "max_scored_candidates": 5},
+                },
+                2,
+                2,
+            ),
+            (
+                "segment_delete",
+                {
+                    **request,
+                    "segments": request["segments"][:1],
+                    "budget": {**request["budget"], "max_scored_candidates": 2},
+                },
+                0,
+                0,
+            ),
+            ("segment_reorder", {**request, "segments": request["segments"][::-1]}, 0, 0),
+        ]
+    )
     for reorder in (False, True):
         candidate_segment = _change_segment_candidate(
             request["segments"][0], project, reorder=reorder
@@ -1266,20 +1296,63 @@ async def _check_force_reuse(client, call, project, evidence, request, baseline,
         assert incremental["status"] == "ok", incremental
         changed = incremental["manifest"]["comparison"]
         assert changed["model_loads"] == loads
+        if loads:
+            assert changed["torch_threads"] == 1
         assert changed["predictions_attempted"] == attempts
-        assert changed["reused_model_frame_predictions"] == 8 - attempts
         full = await call(case)
-        assert full["manifest"]["comparison"]["predictions_attempted"] == 8
+        total = full["manifest"]["comparison"]["predictions_attempted"]
+        assert changed["reused_model_frame_predictions"] == total - attempts
         assert _stored_forces(incremental["receipt"]) == _stored_forces(full["receipt"])
         print(
             f"MLP {label} change wall {elapsed:.4f}s, "
             f"load {changed['load_seconds']:.4f}s, inference {changed['inference_seconds']:.4f}s, "
-            f"source I/O {incremental['source_read_seconds']:.4f}s; {attempts}/8 predictions"
+            f"source I/O {incremental['source_read_seconds']:.4f}s; {attempts}/{total} predictions"
         )
+    same_name = project / "test-chgnet-fit.json"
+    old_model = request["comparison_models"][1]
+    same_name.write_bytes(Path(old_model["receipt"]["path"]).read_bytes())
+    old_ref = {**old_model, "receipt": {**old_model["receipt"], "path": str(same_name)}}
+    alias_request = {**request, "comparison_models": [request["comparison_models"][0], old_ref]}
+    alias = await call({**alias_request, "reuse_scoring": baseline["receipt"]})
+    assert alias["manifest"]["comparison"]["predictions_attempted"] == 0
+    same_name.write_bytes(Path(new_model["receipt"]["path"]).read_bytes())
+    stale = await call({**alias_request, "reuse_scoring": baseline["receipt"]})
+    assert stale["code"] == "mlp_source_digest_mismatch"
+    new_ref = {**new_model, "receipt": {**new_model["receipt"], "path": str(same_name)}}
+    current = await call(
+        {
+            **model_swap,
+            "comparison_models": [request["comparison_models"][0], new_ref],
+            "reuse_scoring": baseline["receipt"],
+        }
+    )
+    assert current["manifest"]["comparison"]["model_loads"] == 1
+    assert _stored_forces(current["receipt"]) == _stored_forces((await call(model_swap))["receipt"])
+
+    published = await client.call_tool(
+        "chem_compute_call_tool",
+        {
+            "server": "ml-train",
+            "tool": "ml_train_mlp",
+            "arguments": {
+                "project_root": str(project),
+                "output_dir": str(evidence),
+                "publish_scoring_pages": True,
+                "request": request,
+            },
+        },
+    )
+    indexed = published.structuredContent["result"]
+    assert indexed["reused"] and not indexed["execution_performed"]
+    assert indexed["receipt"] == baseline["receipt"]
     sample = helper["skill_example"](
         "chem-ml-real-compute-runbook", "mlp_read_receipt", case="scoring_forces"
     )
-    sample.update(project_root=str(project), artifact_read_root=str(evidence))
+    sample.update(
+        project_root=str(project),
+        artifact_read_root=str(evidence),
+        scoring_index=indexed["scoring_index"],
+    )
     sample["request"]["receipt"] = baseline["receipt"]
 
     async def read_page():
@@ -1291,6 +1364,7 @@ async def _check_force_reuse(client, call, project, evidence, request, baseline,
 
     started = perf_counter()
     cold = await read_page()
+    assert cold["integrity_scope"] == "indexed_blocks"
     cold_wall = perf_counter() - started
     first = cold["value"]
     assert first["total"] == 8 and first["next_offset"] == 2
@@ -1314,7 +1388,23 @@ async def _check_force_reuse(client, call, project, evidence, request, baseline,
     assert {
         (row["model_sha256"], row["geometry_sha256"]): row["forces_ev_per_angstrom"]
         for row in records
-    } == {(sha, key): forces for sha, batch in before.items() for key, forces in batch.items()}
+    } == {
+        (sha, key): prediction["forces_ev_per_angstrom"]
+        for sha, batch in before.items()
+        for key, prediction in batch.items()
+    }
+
+    index = json.loads(Path(indexed["scoring_index"]["path"]).read_bytes())
+    block = evidence / f"mlp-force-page-{index['blocks'][0]}.json"
+    block_bytes = block.read_bytes()
+    try:
+        block.write_bytes(block_bytes[:-5])
+        fallback = await read_page()
+        assert fallback["integrity_scope"] == "receipt_fallback" and fallback["value"] == page
+    finally:
+        block.write_bytes(block_bytes)
+    assert (await read_page())["integrity_scope"] == "indexed_blocks"
+    sample.pop("scoring_index")
 
     path = Path(baseline["receipt"]["path"])
     original = path.read_bytes()
@@ -1335,12 +1425,14 @@ async def _check_force_reuse(client, call, project, evidence, request, baseline,
     )
     manifest["comparison"]["force_convention"] = first["force_convention"]
     first_batch = next(iter(manifest["scoring"].values()))
-    first_batch[next(iter(first_batch))][0] = [1, 2]
+    first_batch[next(iter(first_batch))]["forces_ev_per_angstrom"][0] = [1, 2]
     envelope["result_sha256"] = mlp_workflow.digest(envelope["result"])
     bad_vector = _source(project / "test-cache-wrong-shape.json", envelope)
-    assert (await call({**request, "reuse_scoring": bad_vector}))["code"] == (
-        "mlp_relabel_cached_force_invalid"
-    )
+    repaired = await call({**request, "reuse_scoring": bad_vector})
+    diagnostics = repaired["manifest"]["comparison"]
+    assert diagnostics["invalid_cached_predictions"] == diagnostics["model_loads"] == 1
+    assert diagnostics["predictions_attempted"] == 1
+    assert _stored_forces(repaired["receipt"]) == before
     assert _stored_forces((await call(request))["receipt"]) == before
     changed_state = json.loads(Path(new_model["receipt"]["path"]).read_bytes())
     state_result = changed_state["result"]
@@ -1572,6 +1664,15 @@ async def _read_large_trajectory(project, evidence, receipt, plan, tail_request,
                 f"MLP simultaneous fine-tune {perf_counter() - started:.3f}s; "
                 f"{len(executions)} actual fit, {executions[0]['optimizer_steps']} optimizer steps"
             )
+            first_fit = fits[0]
+            Path(first_fit["receipt"]["path"]).unlink()
+            resumed = (
+                await other.call_tool("chem_compute_call_tool", fit_request)
+            ).structuredContent["result"]
+            assert resumed["status"] == "ok" and resumed["training_reused"]
+            assert resumed["training_receipt"] == first_fit["training_receipt"]
+            assert resumed["model_sha256"] == first_fit["model_sha256"]
+            assert resumed["validation"]["metrics"] == first_fit["validation"]["metrics"]
 
 
 def test_source_stdio_mlp_full_workflow(tmp_path):
@@ -1615,11 +1716,13 @@ def test_force_page_cache_is_bounded_and_cold_reads_leave_it_untouched(tmp_path)
             },
         )
 
-    def page(ref, *, cold=False, offset=0):
+    def read_page(ref, *, cold=False, offset=0, index=None):
+        start = perf_counter()
         result = mlp_workflow.inspect_mlp_workflow(
             {
                 "project_root": str(tmp_path),
                 "cold_read": cold,
+                "scoring_index": index,
                 "request": {
                     "operation": "inspect",
                     "receipt": ref,
@@ -1631,10 +1734,18 @@ def test_force_page_cache_is_bounded_and_cold_reads_leave_it_untouched(tmp_path)
             project=tmp_path,
         )
         assert result["status"] == "ok", result
-        return result["value"]
+        return result, perf_counter() - start
+
+    def page(ref, **options):
+        return read_page(ref, **options)[0]["value"]
 
     try:
-        fixtures = [receipt(i, {"a" * 64: {"b" * 64: [[i, 0, 0]]}}) for i in range(5)]
+        fixtures = [
+            receipt(
+                i, {"a" * 64: {"b" * 64: {"energy_ev": i, "forces_ev_per_angstrom": [[i, 0, 0]]}}}
+            )
+            for i in range(5)
+        ]
         for ref in fixtures:
             page(ref)
         assert cache.cache_info().currsize == 4 and cache.cache_info().misses == 5
@@ -1651,9 +1762,44 @@ def test_force_page_cache_is_bounded_and_cold_reads_leave_it_untouched(tmp_path)
         large = receipt(
             6,
             {
-                f"{model:064x}": {f"{geometry:064x}": large_forces for geometry in range(64)}
+                f"{model:064x}": {
+                    f"{geometry:064x}": {"energy_ev": 0, "forces_ev_per_angstrom": large_forces}
+                    for geometry in range(64)
+                }
                 for model in range(4)
             },
+        )
+        raw = Path(large["path"]).read_bytes()
+        large_doc = json.loads(raw)
+        with mlp_workflow.PinnedOutputDirectory(tmp_path) as directory:
+            index, written = mlp_workflow._publish_scoring_index(
+                directory,
+                large_doc["result"]["manifest"],
+                large["sha256"],
+                large_doc["request_sha256"],
+            )
+            assert written
+        cold, cold_seconds = read_page(large, cold=True, offset=15, index=index)
+        warm, warm_seconds = read_page(large, offset=15, index=index)
+        direct, direct_seconds = read_page(large, cold=True, offset=15)
+        assert cold["integrity_scope"] == "indexed_blocks"
+        assert cold["value"] == warm["value"] == direct["value"]
+        blocks = json.loads(Path(index["path"]).read_bytes())["blocks"]
+        damaged = tmp_path / f"mlp-force-page-{blocks[1]}.json"
+        block = damaged.read_bytes()
+        try:
+            damaged.write_bytes(block[:-8])
+            unaffected, _ = read_page(large, index=index)
+            recovered, _ = read_page(large, offset=15, index=index)
+            assert unaffected["integrity_scope"] == "indexed_blocks"
+            assert recovered["integrity_scope"] == "receipt_fallback"
+            assert recovered["value"] == direct["value"]
+        finally:
+            damaged.write_bytes(block)
+        print(
+            f"MLP large force pages, receipt {len(raw)} bytes, reply "
+            f"{len(json.dumps(direct['value']))} bytes, indexed cold {cold_seconds:.4f}s, "
+            f"indexed repeat {warm_seconds:.4f}s, whole receipt {direct_seconds:.4f}s"
         )
         assert Path(large["path"]).stat().st_size > mlp_workflow.MAX_CACHED_INSPECTION_BYTES
         first = page(large)
@@ -1767,7 +1913,8 @@ def test_recovery_concurrency_and_pinned_scopes(tmp_path, monkeypatch):
     )
 
 
-def test_fitting_replay_after_lost_publication_acknowledgement(tmp_path, monkeypatch):
+@pytest.mark.parametrize("lost_stage", ["training", "fit", "evaluate"])
+def test_fitting_replay_after_lost_publication_acknowledgement(tmp_path, monkeypatch, lost_stage):
     pytest.importorskip("chgnet")
     monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
     source = _import(
@@ -1785,23 +1932,39 @@ def test_fitting_replay_after_lost_publication_acknowledgement(tmp_path, monkeyp
         },
     }
     publish = mlp_workflow.publish_new_bytes
-    train = mlp_workflow.fit_mlp
+    from chem_compute_ml import mlp_fitting
+
+    train = mlp_fitting._train
+    evaluate = mlp_fitting._evaluate
     calls = []
 
     def lose_ack(*args, **kwargs):
         publish(*args, **kwargs)
-        raise OSError("injected loss after fit receipt was committed")
+        if args[0].name.startswith(f"mlp-{lost_stage}-"):
+            raise OSError("injected loss after receipt was committed")
 
     def count_training(*args, **kwargs):
         calls.append(True)
         return train(*args, **kwargs)
 
     monkeypatch.setattr(mlp_workflow, "publish_new_bytes", lose_ack)
-    monkeypatch.setattr(mlp_workflow, "fit_mlp", count_training)
+    monkeypatch.setattr(mlp_fitting, "_train", count_training)
+    if lost_stage == "evaluate":
+
+        def interrupted_evaluation(*args, **kwargs):
+            raise RuntimeError("injected evaluation failure")
+
+        monkeypatch.setattr(mlp_fitting, "_evaluate", interrupted_evaluation)
     assert mlp_workflow.run_mlp_workflow(fit, project=tmp_path)["status"] == "failed"
     monkeypatch.setattr(mlp_workflow, "publish_new_bytes", publish)
+    monkeypatch.setattr(mlp_fitting, "_evaluate", evaluate)
     replay = mlp_workflow.run_mlp_workflow(fit, project=tmp_path)
-    assert replay["status"] == "ok" and replay["reused"] and calls == [True]
+    assert replay["status"] == "ok" and calls == [True]
+    assert replay["reused"] == (lost_stage == "fit")
+    assert replay["training_reused"] == (lost_stage != "fit")
+    checkpoint = Path(replay["training_receipt"]["path"]).read_bytes()
+    assert hashlib.sha256(checkpoint).hexdigest() == replay["training_receipt"]["sha256"]
+    assert json.loads(checkpoint)["result"]["model_sha256"] == replay["model_sha256"]
     fresh = {
         **fit,
         "request": {**fit["request"], "settings": {**SETTINGS, "seed": SETTINGS["seed"] + 1}},

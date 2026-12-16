@@ -101,6 +101,7 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
   "sampling_tick_ps": 1,
   "max_interval_ps": 1,
   "detail": "density",
+  "extract": [0, 3],
   "charge_profile": {"charges_e": [0, 1, -1], "source_ref": "signed three-site fixture"},
   "charge_segment_page": {"offset": 0, "limit": 1},
   "joint_blocks": true,
@@ -118,7 +119,9 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
 }
 ```
 
-核对 `new_frames`、`duplicates_removed` 和 `joint_elapsed` 的浓度乘积、协方差与联合时间比例。已关闭的段变更或移除时，先核对修订后的有序路径，再用 `rebuild_changed=true` 恢复未变化前缀最近的检查点，重算其后的段。保留每个副本自己的 `resume_state`。检查 `recovery` 的复用段数、重算段索引、解码帧数、增长前缀读取字节和状态体积。解码帧数包括重叠和完整性校验，不计仅为索引扫描的字节。检查点达到 2 MiB 预算时，缺失的检查点会退回更早的前缀，缺少任何前缀时从头重算。桥接核验使用完整坐标和来源哈希。
+核对 `new_frames`、`duplicates_removed` 和 `joint_elapsed` 的浓度乘积、协方差与联合时间比例。已关闭的段插入、变更或移除时，先核对修订后的有序路径，再用 `rebuild_changed=true` 恢复未变化前缀最近的检查点，重算其后的段。保留每个副本自己的 `resume_state`。查看 `recovery.segment_reads` 中每个重算段的解码帧和前缀校验字节，以及 `invalidated_previous_time_ps` 和 `replayed_time_ps` 两个区间。解码帧数包括重叠和完整性校验，索引扫描另有成本。检查点达到 2 MiB 预算后，缺失的检查点会退回更早的前缀。
+
+密度分析可用 `replica_workers=2` 并行读取两个独立副本，默认 1，最多 4，回包按请求种子顺序。配合 `isolate_failures=true` 保留其他副本的结果。声明 `expected_last_step` 严格拒绝不完整的副本。用 `extract` 从已校验的分段索引按页回读原始周期坐标。`indexed_snapshots` 保留原文件、源帧号、步号、时间和晶胞，帧号按去重、丢弃和 stride 后的序列解释。有残帧的增长尾会顺序读到最后一个请求的完整帧，实际解码数见 `indexed_frames_decoded`。桥接和连续解包坐标使用完整分析。氢键网络的真实时长均值见 `hydrogen_network.elapsed`。升级后首次计算带氢键的轨迹时从原文件建立含网络统计的新状态。
 
 电荷分页用 `charge_segment_page` 指定零基 `offset` 和 1–32 的 `limit`。同一组路径及状态可以直接用返回的 `next_offset` 取下页。每段按去重后选帧等权，累计面电荷仍从第一个空间箱边界积分。缺少相邻检查点时该段标为 `checkpoint_unavailable`。全轨真实时长加权量继续由 `charge_profile.elapsed` 给出。
 
@@ -176,6 +179,8 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
 }
 ```
 
+同一 CV、时间窗、分箱和分块设置下，`sources[].histograms_reused` 标记已复用的窗直方图。改变数据的窗重新分箱。全部窗仍一起检查重叠并求解 WHAM。提高 `min_overlap` 后若报重叠不足，核查窗间覆盖并用完整的窗列表重试。
+
 ### 界面复验和恢复
 
 - 在 `parameters.packmol.components` 中，固定电极使用 `fixed=true`、`count=1` 和已定位的 PDB。流动组分可指定 `z_nm=[lo,hi]`，按接触留边前的区域几何体积取整。对照区域浓度 `region_mol_L` 和整盒浓度 `nominal_mol_L`。Packmol 盒为正交盒。已有倾斜 GRO 可单独配合 TOP 和 `parameters.cutoff_nm` 核验最低盒高、约束和力场类型。查看 `atom_blocks` 的零基起点和不含终点的索引范围。
@@ -225,11 +230,14 @@ For different output cadences, put only intentionally sparse streams in `sparse_
       "pressure_path": "async-pressure.csv", "pressure_kind": "thermodynamic",
       "pressure_unit": "bar", "velocity_path": "async-vel.xyz",
       "velocity_unit": "angstrom/fs", "sparse_companions": ["velocity"],
-      "first_native_step": 0, "expected_last_step": 3, "allow_partial_tail": true
+      "first_native_step": 0, "expected_last_step": 3, "allow_partial_tail": true,
+      "pause_on_companion_conflict": true
     }]
   }
 }
 ```
+
+With `pause_on_companion_conflict` on an open segment, a mandatory missing row or timestamp disagreement commits the validated prefix. Use the exact native step and companion path in `complete_frame_watermark` to repair the source. For seekable mandatory streams, correcting only the uncommitted remainder resumes at the verified prefix. Other replacements replay the open segment to compare previously committed evidence. A sealed update still rolls back on a conflict.
 
 Use `velocity_path` for either engine when an ordered XYZ series provides the native step via `i=` and the physical time via `time=` in fs. Declare the source velocity units and use aligned positions, species and timestamps from the same run. Here the input is a three-frame CP2K segment with a thermodynamic pressure side table.
 
@@ -297,7 +305,7 @@ Use `vibrations` to compare reported and coordinate-derived velocity series in s
     "options": {
       "velocity_source": "coordinate_difference", "displacement_bound_angstrom": 0.1,
       "sampling_interval_fs": 1, "block_frames": 64, "window": "hann", "sample_limit": 2,
-      "grouping": "element"
+      "grouping": "element", "spectral_block_limit": 1
     }
   }
 }
@@ -388,6 +396,26 @@ Use `displacement` for endpoint motion by element or declared molecule. Specify 
 
 An event clip contains complete EXTXYZ frames on both sides of the event, with atom order, cell, PBC and source receipts in the manifest. Clips can cross verified restart boundaries. Their windows stop at gaps and SCF exclusions. Use `converged_only=true` when known SCF convergence is required. Review rejected or overlapping clips in `omitted_event_clips`. Clip files serve geometry review. Bind uses the separately listed representative frames and verified single points.
 
+```json mcp=md_analysis_aimd case=event-window-page
+{
+  "project_root": "/absolute/project",
+  "request": {
+    "operation": "select", "store_path": "hbond.db",
+    "event_page": {"offset": 0, "limit": 1},
+    "options": {
+      "interface_event": {
+        "kind": "hydrogen_bond", "atoms": [0, 1, 2],
+        "enter_angstrom": 2.31, "leave_angstrom": 2.5,
+        "persistence_frames": 2, "minimum_event_separation_fs": 7,
+        "before_fs": 2, "after_fs": 1
+      }
+    }
+  }
+}
+```
+
+Use `event_page` to read event and trusted source-window references without sampling or publishing representatives. For velocity previews use `sample_offset` and `sample_limit`. Use `spectral_block_offset` and `spectral_block_limit` for the accepted spectral intervals. Both are independent of frequency and group pages. For displacement use `block_offset` and `block_limit` under options. Pass the returned `evidence_sha256` as `expected_evidence_sha256` when joining pages. If the evidence changed, restart from the first page. Reported and coordinate-derived velocities require separate calls. A change between reported origins cuts the VACF/VDOS blocks. A centered derivative spanning a restart with different adjacent save intervals is omitted.
+
 When rechecking a corrected event, bound `first_step` and `last_step` to its window, retaining the pre-event observations needed to recognize the crossing and the context after it. Clip materialization seeks outwards from the event and stops at the first gap or endpoint. Velocity spectra break at inconsistent cadence. If absolute time is too large to resolve the requested sample interval, recover the segment using time coordinates rebased to a common local origin.
 
 Set `execute=true` and a new project-local destination to publish. Keep the frame digest, cell, atom order, energy convention, force units and stress sign through `label` and `bind`. When extending a training set, pin the previous training manifest in `mlp_backfill` and use the same split for that mother trajectory. Shared coordinate artifact hashes also prevent identical trajectory files from entering different splits under aliases. Use stable mother IDs for separately exported or re-encoded windows. Review rejected single points before using the resulting EXTXYZ and bindings for [MLP feedback](../chem-ml-real-compute-runbook/SKILL.md).
@@ -395,6 +423,32 @@ Set `execute=true` and a new project-local destination to publish. Keep the fram
 With `inspect.check_integrity=true`, a damaged SQLite structure or index returns an explicit failed integrity check. Reingest the verified ordered sources into a new store path and check the new index and source receipts before switching to it. For intentional corrections to readable source files, `replace_changed_suffix` replays from the first changed segment in a complete sealed suffix. Declare the last native step for every replayed segment. The operation retains the verified prefix and returns `recomputed_source_frames`, including overlap frames read from source. An alignment or truncation failure rolls back the replacement. If a changed suffix could undo a historical gap fill, replay from segment zero.
 
 Compare `replayed_segments` and `first_recomputed_segment` to localize sealed updates. A missing or stale label cache is reported against its submitted frame while other label caches can still bind. Feedback pins accepted and retried frame origins in addition to geometry. Shared AIMD task references and coordinate hashes keep their assigned split even under re-encoding or renaming. Handoff pins all artifacts for an accepted DFT task. A corrected batch needs verified new selection or label evidence. Use a distinct task reference for a genuinely new label calculation.
+
+Use `normalized_source_frames_read` to distinguish ingest work from committed frames. On a rejected sealed replay, `ingest_attempt` reports complete frames decoded before the rollback and bytes hashed. The conflicting companion row is identified separately by path and native step.
+
+When one label needs repair in the same selection, submit just that label and list the accepted IDs from the pinned previous bundle in `mlp_backfill.reuse_frame_ids`. The response includes the verified original EXTXYZ paths and bindings under `reused_labels`, while `mlp_bindings` lists the new files. A changed prior artifact or split blocks reuse. Inspect `label_stores_read` to see how many requested label caches were opened.
+
+```json mcp=md_analysis_aimd case=single-label-repair
+{
+  "project_root": "/absolute/project", "execute": true,
+  "request": {
+    "operation": "bind", "store_path": "run.db", "destination": "single-label-repair",
+    "selection_manifest_path": "selected-2/manifest.json",
+    "selection_manifest_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "method_ref": "vasp-pbe-v1", "energy_kind": "electronic_free_energy_ev",
+    "labels": [{
+      "frame_id": "0000000000000000000000000000000000000000000000000000000000000000",
+      "label_store_path": "label.db", "label_step": 1, "source_to_label_atom_index": [0]
+    }],
+    "mlp_backfill": {
+      "split": "train", "energy_reference": "vasp-electronic-free-energy",
+      "previous_manifest_path": "training-2/manifest.json",
+      "previous_manifest_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "reuse_frame_ids": ["0000000000000000000000000000000000000000000000000000000000000000"]
+    }
+  }
+}
+```
 
 ```json mcp=md_analysis_aimd case=sealed-suffix-recovery
 {

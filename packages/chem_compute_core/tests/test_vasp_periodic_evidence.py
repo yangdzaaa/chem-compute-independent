@@ -132,8 +132,10 @@ def test_barrier_requires_three_complete_frequency_runs(tmp_path):
     barriers = server._neb_harmonic_barriers(result, settings)
     assert barriers["forward"]["zero_point_corrected_barrier_ev"] == pytest.approx(0.7 - 0.0083 / 2)
     (tmp_path / "final").write_text(path.read_text().split("General timing")[0])
-    with pytest.raises(ValueError, match="incomplete"):
-        server._neb_harmonic_barriers(result, settings)
+    blocked = server._neb_harmonic_barriers(result, settings)
+    assert blocked["status"] == "unavailable"
+    assert blocked["ready_frequency_states"] == ["initial", "transition"]
+    assert blocked["retry_frequency_states"]["final"]["reason"] == "frequency_outcar_incomplete_changed_or_unconverged"
     state = barriers["states"]["initial"]
     term = ElectrochemicalCorrection.model_validate(state["correction_term"])
     assert term.energy_ev == state["frequency_correction_ev"]

@@ -674,6 +674,8 @@ def vasp_neb_qualify_barrier(arguments: JsonDict) -> JsonDict:
     if corrections := arguments.get("harmonic_correction"):
         try:
             result["harmonic_barriers"] = _neb_harmonic_barriers(result, corrections)
+            if result["harmonic_barriers"]["status"] != "review":
+                return result
             if "frequency_structures" in corrections:
                 _bind_frequency_structures(request, result, corrections["frequency_structures"])
             if "frequency_input_sha256" in corrections:
@@ -1270,22 +1272,43 @@ def _neb_harmonic_barriers(result: JsonDict, settings: JsonDict) -> JsonDict:
         state: Path(settings[f"{state}_outcar"]).resolve()
         for state in ("initial", "transition", "final")
     }
-    if len({(path.stat().st_dev, path.stat().st_ino) for path in paths.values()}) != len(paths):
+    identities, failures = {}, {}
+    for state, path in paths.items():
+        try:
+            observed = path.stat()
+            identities[state] = observed.st_dev, observed.st_ino
+        except OSError:
+            failures[state] = {"reason": "frequency_outcar_missing_or_unreadable", "outcar": str(path)}
+    if len(set(identities.values())) != len(identities):
         raise ValueError("distinct_state_frequency_outcars_required")
     states, replay = {}, {}
     for state, path in paths.items():
-        spectrum, reused, bytes_read = _frequency_replay(
-            path, settings.get("reuse_frequency_observations"), "spectrum", partial(read_outcar_spectrum, path),
-        )
-        replay[state] = {"reused": reused, "outcar_bytes_read": bytes_read}
-        states[state] = evaluate_outcar_spectrum(
-            spectrum,
-            temperature=settings["temperature_k"],
-            expected_mode_count=settings["expected_mode_count"],
-            transition_state=(state == "transition"),
-            temperatures=settings.get("temperatures_k"),
-            minimum_frequency_cm1=settings.get("minimum_frequency_cm1"),
-        )
+        if state in failures:
+            continue
+        try:
+            spectrum, reused, bytes_read = _frequency_replay(
+                path, settings.get("reuse_frequency_observations"), "spectrum", partial(read_outcar_spectrum, path),
+            )
+            replay[state] = {"reused": reused, "outcar_bytes_read": bytes_read}
+            states[state] = evaluate_outcar_spectrum(
+                spectrum,
+                temperature=settings["temperature_k"],
+                expected_mode_count=settings["expected_mode_count"],
+                transition_state=(state == "transition"),
+                temperatures=settings.get("temperatures_k"),
+                minimum_frequency_cm1=settings.get("minimum_frequency_cm1"),
+            )
+        except (OSError, ValueError) as exc:
+            failures[state] = {"reason": str(exc) if isinstance(exc, ValueError)
+                               else "frequency_outcar_missing_or_unreadable", "outcar": str(path)}
+    if failures:
+        blocked = {
+            "status": "unavailable", "reason": next(iter(failures.values()))["reason"],
+            "ready_frequency_states": list(states), "retry_frequency_states": failures,
+        }
+        if settings.get("reuse_frequency_observations"):
+            blocked["frequency_replay"] = replay
+        return blocked
     barriers = {}
     for direction, endpoint in (("forward", "initial"), ("reverse", "final")):
         electronic = result[f"{direction}_barrier_ev"]

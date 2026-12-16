@@ -3,6 +3,7 @@
 import hashlib
 import json
 import math
+from collections import defaultdict
 from functools import lru_cache
 from pathlib import Path
 from threading import Lock, local
@@ -636,10 +637,26 @@ def dos_batch(root: Path, options: dict, *, reuse=None, cache=None) -> dict[str,
                     recipe["grid_check"] = True
                 if options.get("energy"):
                     recipe["energy"] = True
-                cache_activity.dos_hit = False
+                cache_activity.dos_hit = True
 
                 def compute(sample=sample, recipe=recipe, verified=verified):
-                    cache_activity.dos_hit = True
+                    if cache:
+                        context = {k: v for k, v in recipe.items() if k != "selections"}
+
+                        def read_missing(selections):
+                            cache_activity.dos_hit = False
+                            source, records = sample_rows(
+                                root, sample, dict(context, selections=selections), verified=verified
+                            )
+                            by_selection = defaultdict(list)
+                            for record in records:
+                                by_selection[record["site"], record["orbital"]].append(record)
+                            return source, by_selection
+
+                        return json.dumps(
+                            cache.selections(["dos_selection.v1", sample, context], recipe["selections"], read_missing),
+                            allow_nan=False,
+                        )
                     return cached_rows(
                         root,
                         json.dumps(sample, sort_keys=True),
@@ -648,7 +665,7 @@ def dos_batch(root: Path, options: dict, *, reuse=None, cache=None) -> dict[str,
                     )
 
                 info, records = json.loads(
-                    cache.get(["dos.v7", sample, recipe], compute) if cache else compute()
+                    cache.get(["dos.v8", sample, recipe], compute) if cache else compute()
                 )
                 unchanged([verified])
                 if reuse is not None and cache_activity.dos_hit:

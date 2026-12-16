@@ -230,6 +230,10 @@ Multiwfn 先用 `operation="capabilities"` 核对后端。小样例使用 `opera
 
 完整摘要可经 `export_data` 导出 XLSX，Geometry 和 Vibrations 页用 `output` 对应 Outputs 的行号。振动行号以所选段为起点；需要断定该结构对应驻点频率时，继续用驻点分析检查。Multiwfn 自动产物目录在缓存重建时保留已有版本。若原生日志内容改变，新的路径包含内容摘要，按返回的路径和 SHA-256 回查。
 
+`io.read_bytes` 记录读取的源字节，`io.progress_chunks` 是增量状态处理的块数，`io.review_passes` 和 `io.review_scanned_bytes` 是段级能量审查次数和输入字节。近期段在 24 MiB 缓冲内可复用原读字节，超出缓冲的长段及未缓冲的历史段按需重读。普通文件增长仍复核前缀。
+
+`evidence.thermochemistry` 显示该段最后打印的温度、压力及热化学值，缺项时为 `partial` 或 `unavailable`。只读观察量，生成标准态自由能或速率前另走驻点证据和热化学流程。完整 Gaussian 扫描表按点号回读坐标、打印能量、Hartree 偏置及加回偏置后的能量。完整回包可导出 Scan points 页。对优化扫描，`progress.last_confirmed_scan_point` 需要完整表和每点收敛记录。坐标名称和数值沿用输出，单位由对应内坐标定义决定。
+
 同尺寸改写后可用 `io.mode` 确认重新核验，必要时以 `refresh=true` 冷读复核。设置 `reaction_free_energies` 的 `spin_tolerance` 时，高级别单点与双向 IRC 默认继承此阈值。需要覆盖时，在对应的 `single_point_model` 或 `irc` 明确给出阈值。
 
 在 `reaction_free_energies` 用同温度的构象 Gibbs 能和简并度计算配分权重。`h_hartree` 是这些权重下的集合焓，`s_j_mol_k` 由同一标准态的 H 与 G 得出。焓证据不足时，集合 H、S 和反应 ΔH 留空，检查 `enthalpy_status` 与构象的 `enthalpy_reason`。绝对 pKa 或还原电位缺少对应质子或电子化学势时结果留空。提供 `proton_sigma_ev` 或 `electron_sigma_ev` 后，可在循环批次中与独立物种误差合成。
@@ -241,6 +245,8 @@ Multiwfn 先用 `operation="capabilities"` 核对后端。小样例使用 `opera
 可将保存的自由能报告用于 `spectra_batch` 的构象加权。成员需覆盖同一完整物种集合，逐项核对计算输出 SHA-256 与段号，使用同一显式网格。下例的报告摘要由 `reaction_free_energies` 保存回执填入。`detail="compact"` 保留加权曲线和成员谱线，单条展宽曲线可另用 `full` 回查。重跑时，未变更的展宽结果可以复用。
 
 多温度时用 `reaction_free_energies` 的 `cases` 保存一份报告，每案使用该温度的完整频率输出。在 `weighted` 的每项填写 `case_id` 选布居，`spectral_case_id` 选谱线来源。复用要求同一引擎和电子模型，以及逐构象一致的打印坐标、频率、电子态、简并度和已有同位素证据。未打印质量时保留同位素未知。`temperature_k` 表示布居温度。Raman 强度的 `options.temperature_k` 须与目标布居温度一致。温度或构象证据变化时核对目标案，再按新报告摘要重试。
+
+`cases` 重跑会核对来源摘要并复用未变更的解析项。`reused_sources` 给出本次复用数量，冷热解析保存的科学报告摘要可直接比较。恢复损坏的缓存时重算受影响项。用新报告摘要重算目标温度的布居并导出光谱，原谱线可继续复用。交给动力学时选择已完成的 `case_id`，焓证据取自对应的 run。将返回的单项预测交给 `export_data`，Rates 页给出正逆速率 s⁻¹、势垒 eV 和有证据的焓 kJ/mol。Rate conditions 页保留温度、标准态和原分析标识。
 
 绝对储库需要给 `reference.experimental_source`。缺失时保留 `cycle_delta_g_ev`，pKa 或电位留空。`cycles` 可指定 `scope="absolute_reservoir"`，检查分子计量和有效电子、质子化学势是否同时抵消。结果只核对给定循环的一致性。需要把 H 与 G 交给动力学时，给 `include_enthalpy_evidence=true`，将完整的 `enthalpy_evidence` 和同一份分子报告一起交接。缺任一构象焓时证据映射留空。
 

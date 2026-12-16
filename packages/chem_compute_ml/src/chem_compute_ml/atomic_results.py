@@ -10,6 +10,7 @@ from pathlib import Path
 COLUMNS = ("positions_angstrom", "forces_ev_per_angstrom", "active_forces_ev_per_angstrom")
 STRIDE = 9 * 8
 BLOCK_ATOMS = 4096
+MAX_INDEX_BYTES = 512_000
 
 
 def _publish(staging, path, sha256):
@@ -30,7 +31,7 @@ def _publish(staging, path, sha256):
                 replacement.unlink(missing_ok=True)
 
 
-def write_atomic_results(rows, root):
+def write_atomic_results(rows, root, *, scope=None):
     import numpy as np
 
     digest = hashlib.sha256()
@@ -46,7 +47,8 @@ def write_atomic_results(rows, root):
             payload = records.tobytes()
             staging.write(payload)
             digest.update(payload)
-            frames.append(dict(candidate_id=row["candidate_id"], offset=offset, count=count))
+            frames.append(dict(candidate_id=row["candidate_id"], offset=offset, count=count,
+                               vectors_sha256=hashlib.sha256(payload).hexdigest()))
             offset += count
         staging.seek(0)
         blocks = [
@@ -57,8 +59,11 @@ def write_atomic_results(rows, root):
         path = root / f"mlip-atoms-{sha256}.bin"
         _publish(staging, path, sha256)
     index = json.dumps(dict(
-        archive_sha256=sha256, total=offset, block_atoms=BLOCK_ATOMS, blocks=blocks, frames=frames,
+        archive_sha256=sha256, total=offset, block_atoms=BLOCK_ATOMS, blocks=blocks,
+        frames=frames, scope=scope,
     )).encode()
+    if len(index) > MAX_INDEX_BYTES:
+        raise ValueError("atomic_archive_index_too_large")
     index_sha256 = hashlib.sha256(index).hexdigest()
     with tempfile.NamedTemporaryFile(dir=root, prefix="mlip-atoms-index-", suffix=".json") as staging:
         staging.write(index)
@@ -75,10 +80,10 @@ def _read_index(root, sha256, index_sha256):
         raise ValueError("invalid_atomic_archive_path")
     try:
         with path.open("rb") as stream:
-            payload = stream.read(256_001)
+            payload = stream.read(MAX_INDEX_BYTES + 1)
     except FileNotFoundError as exc:
         raise ValueError("atomic_archive_index_missing") from exc
-    if len(payload) > 256_000 or hashlib.sha256(payload).hexdigest() != index_sha256:
+    if len(payload) > MAX_INDEX_BYTES or hashlib.sha256(payload).hexdigest() != index_sha256:
         raise ValueError("atomic_archive_index_digest_mismatch")
     index = json.loads(payload)
     if index["archive_sha256"] != sha256 or index["block_atoms"] != BLOCK_ATOMS:
@@ -101,6 +106,47 @@ def _indexed_page(stream, index, offset, count):
     return b"".join(blocks)[start:start + count * STRIDE]
 
 
+def _evidence_root():
+    root = os.environ.get("CHEM_COMPUTE_EVIDENCE_ROOT")
+    if not root:
+        raise ValueError("CHEM_COMPUTE_EVIDENCE_ROOT_required")
+    return Path(root).expanduser().resolve()
+
+
+def compare_atomic_indices(page):
+    """Page frame changes in two pinned archive indices for the same ordered window."""
+    root = _evidence_root()
+    previous_ref, current_ref = page["previous"], page["current"]
+    indices = []
+    scopes = []
+    for ref in (previous_ref, current_ref):
+        index = _read_index(root, ref["sha256"], ref["index_sha256"])
+        frames = index["frames"]
+        rows = {item["candidate_id"]: item for item in frames}
+        if len(rows) != len(frames):
+            raise ValueError("atomic_archive_candidate_missing_or_ambiguous")
+        indices.append(rows)
+        scopes.append(index.get("scope"))
+    before, after = indices
+    if scopes[0] != scopes[1]:
+        raise ValueError("atomic_delta_score_scope_mismatch")
+    if before.keys() != after.keys():
+        raise ValueError("atomic_delta_candidate_set_mismatch")
+    changed = [
+        {"candidate_id": candidate, "previous": before[candidate], "current": row}
+        for candidate, row in after.items()
+        if row["vectors_sha256"] != before[candidate]["vectors_sha256"]
+    ]
+    offset, limit = page.get("offset", 0), page["limit"]
+    if type(offset) is not int or offset < 0 or type(limit) is not int or not 0 <= limit <= 128:
+        raise ValueError("invalid_atomic_delta_page")
+    return dict(
+        status="ok", scope="ordered_cartesian_vectors", score_scope=scopes[0], candidates=len(after),
+        changed_count=len(changed), offset=offset, changes=changed[offset:offset + limit],
+        next_offset=offset + limit if limit and offset + limit < len(changed) else None,
+    )
+
+
 def read_atomic_results(page):
     import numpy as np
 
@@ -111,10 +157,7 @@ def read_atomic_results(page):
         or type(limit) is not int or not 0 <= limit <= 512
     ):
         raise ValueError("invalid_atomic_detail_page")
-    root = os.environ.get("CHEM_COMPUTE_EVIDENCE_ROOT")
-    if not root:
-        raise ValueError("CHEM_COMPUTE_EVIDENCE_ROOT_required")
-    root = Path(root).expanduser().resolve()
+    root = _evidence_root()
     index = _read_index(root, sha256, page["index_sha256"]) if "index_sha256" in page else None
     candidate = page.get("candidate_id")
     frame = None

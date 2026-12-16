@@ -74,16 +74,28 @@ def advance(state, raw):
         for t in geometry.result()["tables"]
         if t["status"] in ("all_reported_yes", "some_reported_no")
     ]
+    scan_evidence = scan.result()
     p.update(
         segment=boundary.segment_count - 1,
         latest_complete_step=tables[-1] if tables else None,
         max_force_ratio_trend=[t["rows"]["maximum_force"]["ratio"] for t in tables[-5:]],
         correlated_total_hartree=electronic.energies,
-        scan_energy_count=scan.result()["scan_energy_count"],
+        scan_energy_count=scan_evidence["scan_energy_count"],
         scan_point=scan._point,
         scan_expected=scan._expected,
         scan_completed_count=len(scan._completed),
     )
+    p.pop("last_confirmed_scan_point", None)
+    for table in reversed(scan_evidence["scan_segments"]):
+        if table["complete"] and (
+            table["format"] == "unrelaxed" or all(point["converged"] for point in table["points"])
+        ):
+            p["last_confirmed_scan_point"] = {
+                **table["points"][-1], "offset_hartree": table["offset_hartree"], "format": table["format"],
+            }
+            if "coordinate_labels" in table:
+                p["last_confirmed_scan_point"]["coordinate_labels"] = table["coordinate_labels"]
+            break
     state.update(
         offset=offset,
         boundary=vars(boundary),
