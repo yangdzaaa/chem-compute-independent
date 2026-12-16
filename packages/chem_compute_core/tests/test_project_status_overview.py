@@ -113,6 +113,68 @@ def test_unavailable_queue_does_not_trigger_mass_directory_queries(overview, mon
     assert tools == ["remote_slurm_queue"]
     assert result["status"] == "partial" and result["counts"] == {"unknown": 1079}
     assert "timed_out" in result["issues"]
+    assert result["pending_recheck_count"] == 1079 and result["retry_after_seconds"] == 1
+
+    def recovered(**kwargs):
+        tools.append(kwargs["tool"])
+        return dict(result=_pending(1079))
+
+    monkeypatch.setattr(mod, "lifecycle_delegate_tool", recovered)
+    resumed = mod.project_status_overview(
+        dict(
+            args,
+            expected_jobs={str(i): str(i) for i in range(1079)},
+            changes_only=True,
+            since_token=result["resume_token"],
+            max_age_seconds=60,
+            limit=1,
+        )
+    )
+    assert tools == ["remote_slurm_queue", "remote_slurm_queue"]
+    assert resumed["source"] == "resumed" and resumed["counts"] == {"pending": 1079}
+    assert resumed["changes"] == {"observation_restored": 1079}
+    assert resumed["jobs"][0]["observed_at"] >= result["observed_at"]
+
+
+def test_manifest_replacement_with_same_size_and_mtime_invalidates_warm_read(overview, monkeypatch):
+    import os
+    from pathlib import Path
+
+    mod, args = overview
+    project = Path(args["project_root"])
+    manifest = project / "receipts.tsv"
+    manifest.write_text("job_id\tworkdir\n1\told\n")
+    args.update(status_scope="project", manifest_path=manifest.name, receipt_detail="full")
+    calls = []
+
+    def snapshot(*, arguments, **kwargs):
+        assert arguments["job_ids"] == ["1"]
+        calls.append(1)
+        return {"result": {"status": "ok"}}
+
+    monkeypatch.setattr(mod, "lifecycle_delegate_tool", snapshot)
+    monkeypatch.setattr(
+        mod,
+        "_summary",
+        lambda _, job, workdir: dict(
+            job_id=job,
+            workdir=workdir,
+            status="pending",
+            identity="matched",
+        ),
+    )
+    previous = mod.project_status_overview(args)
+    assert previous["jobs"][0]["workdir"] == "/calc/old"
+    assert mod.project_status_overview(dict(args, max_age_seconds=60))["reads"] == 0
+    when = manifest.stat()
+    replacement = manifest.with_suffix(".new")
+    replacement.write_text("job_id\tworkdir\n1\tnew\n")
+    os.utime(replacement, ns=(when.st_atime_ns, when.st_mtime_ns))
+    replacement.replace(manifest)
+    current = mod.project_status_overview(dict(args, max_age_seconds=60))
+    assert current["source"] == "live" and len(calls) == 2
+    assert current["jobs"][0]["workdir"] == "/calc/new"
+    assert current["changes"] == {"binding_replaced": 1}
 
 
 def test_lost_transport_keeps_dated_baseline_separate_from_live_state(overview, monkeypatch):
@@ -903,12 +965,16 @@ def test_local_vasp_status_skill_incremental_and_restarts(tmp_path):
 def _offline_status_transport(control):
     """Inject synthetic reads into a source server while leaving its router intact."""
     import json
+    import shlex
+    import subprocess
+    import sys
     from contextlib import nullcontext
     from pathlib import Path
     from time import monotonic, sleep
     from tracemalloc import get_traced_memory, start, stop
 
     import project_status_overview as status
+    import project_status_overview_logs as engine_logs
 
     control = Path(control)
     read_records = status._project_records
@@ -987,7 +1053,10 @@ def _offline_status_transport(control):
                     "lookup_by_job": {
                         job: dict(
                             JobId=job,
-                            JobState="RUNNING",
+                            JobState=case.get("states", {}).get(job, "RUNNING"),
+                            ExitCode="127:0"
+                            if case.get("states", {}).get(job) == "FAILED"
+                            else None,
                             WorkDir=f"/calc/{job}",
                             StartTime=f"2026-01-01T0{case.get('restart', 0) if job == '1' else 0}:00:00+00:00",
                             SubmitTime=f"2025-12-{case.get('submission', 22) if job == '2' else 22}T00:00:00+00:00",
@@ -1010,6 +1079,23 @@ def _offline_status_transport(control):
             )
         }
 
+    def log_tail(*, target, remote_command, timeout_seconds, tool_id, **kwargs):
+        assert tool_id == "project-log-tail" and timeout_seconds > 0
+        program, option, script, path, *args = shlex.split(remote_command)
+        assert (program, option) == ("python3", "-c") and path.startswith("/calc/")
+        case = json.loads((control / "case.json").read_bytes())
+        if target == case.get("lost_log_site"):
+            raise TimeoutError
+        local = control / "offline-files" / target / path.removeprefix("/calc/")
+        completed = subprocess.run(
+            [sys.executable, "-c", script, str(local), *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout_seconds,
+            check=False,
+        )
+        return dict(status="completed", exit_code=completed.returncode, stdout=completed.stdout)
+
     query = status.project_status_overview
 
     def measured(args):
@@ -1024,6 +1110,7 @@ def _offline_status_transport(control):
             stop()
 
     status.lifecycle_delegate_tool = observe
+    engine_logs.run_remote_snapshot_process = log_tail
     status._project_records = records
     status.snapshot_connection_scope = lambda _target: nullcontext()
     status.project_status_overview = measured
@@ -1180,7 +1267,7 @@ def test_multi_site_progress_identity_and_targeted_resume(overview, monkeypatch)
         assert row["recorded_evidence"]["freshness"] == "historical"
 
 
-@pytest.mark.parametrize("size", [1079, 4096, 8192])
+@pytest.mark.parametrize("size", [1079, 4096, 8192, 12289])
 def test_source_mcp_overview_large_cohort_resume_and_two_readers(tmp_path, size):
     import json
     import os
@@ -1243,6 +1330,9 @@ def test_source_mcp_overview_large_cohort_resume_and_two_readers(tmp_path, size)
         return process
 
     def report_metrics(label, result):
+        persisted = sum(
+            snapshot.stat().st_size for snapshot in (evidence / "status-overviews").glob("*.json")
+        )
         print(
             size,
             label,
@@ -1250,6 +1340,7 @@ def test_source_mcp_overview_large_cohort_resume_and_two_readers(tmp_path, size)
             round(result["fixture_query_seconds"], 4),
             result["fixture_peak_python_bytes"],
             len(json.dumps(result, ensure_ascii=False).encode()),
+            persisted,
         )
 
     first, second = server(), server()
@@ -1263,6 +1354,9 @@ def test_source_mcp_overview_large_cohort_resume_and_two_readers(tmp_path, size)
         assert warm["source"] == "cached" and warm["reads"] == 0
         assert warm["jobs"] == cold["jobs"] and warm["counts"] == cold["counts"]
         report_metrics("warm", warm)
+        repeated = call_mcp_tool(first, tool, dict(args, max_age_seconds=90), 0)
+        assert repeated["reads"] == 0 and repeated["jobs"] == warm["jobs"]
+        report_metrics("warm_same_process", repeated)
         page = call_mcp_tool(
             second,
             tool,
@@ -1337,6 +1431,7 @@ def test_source_mcp_overview_large_cohort_resume_and_two_readers(tmp_path, size)
         recovered = call_mcp_tool(second, tool, args, 6)
         assert recovered["status"] == "ok" and recovered["reads"] == 3
         assert recovered["counts"] == refreshed["counts"]
+        report_metrics("recovered_after_corruption", recovered)
 
         manifest.write_text(
             "job_id\tworkdir\n"
@@ -1403,6 +1498,12 @@ def test_source_mcp_overview_large_cohort_resume_and_two_readers(tmp_path, size)
         assert wide_delta["changes"] == {"updated": size // 10}
         assert wide_delta["next_offset"] == 10
         report_metrics("ten_percent_change", wide_delta)
+        fast_anomaly = call_mcp_tool(
+            first, tool, dict(args, max_age_seconds=90, anomalies_only=True), 25
+        )
+        assert fast_anomaly["total"] == size and fast_anomaly["reads"] == 0
+        assert fast_anomaly["jobs"] == [] and fast_anomaly["selected_count"] == 0
+        report_metrics("warm_anomalies", fast_anomaly)
 
         if size == 1079:
             native = skill_example(
@@ -1498,6 +1599,172 @@ def test_source_mcp_overview_large_cohort_resume_and_two_readers(tmp_path, size)
             assert by_engine["gaussian"]["recorded_evidence"]["engine_progress"]["opt_step"] == 2
             assert by_engine["gaussian"]["recorded_evidence"]["freshness"] == "historical"
             assert by_engine["gaussian"]["allocation_key"] != by_engine["vasp"]["allocation_key"]
+
+            anomaly_args = skill_example(
+                "chem-real-compute-orchestration", tool, case="live_engine_anomalies"
+            )
+            assert anomaly_args.keys() <= schema["properties"].keys()
+            assert "evidence_stale" in schema["properties"]["anomaly_reasons"]["items"]["enum"]
+            anomaly_args["project_root"] = str(project)
+            cases = [
+                (
+                    "gaussian",
+                    "offline-fixture",
+                    "0",
+                    "oxide.log",
+                    "Entering Gaussian System\nStep number 4\nError termination\n"
+                    "Link1: Proceeding to internal job step number 2\nStep number 1\n"
+                    "Entering Link 1 = l502.exe\nCycle 7\nError termination",
+                ),
+                (
+                    "orca",
+                    "offline-other",
+                    "1",
+                    "oxide.out",
+                    "Program Version 6.1.0\n****ORCA TERMINATED NORMALLY****\n"
+                    "JOB NUMBER 2\nGEOMETRY OPTIMIZATION CYCLE 2\nORCA finished by error termination\n",
+                ),
+                (
+                    "md",
+                    "offline-fixture",
+                    "2",
+                    "oxide.log",
+                    "Step Time\n100 0.2\nRestarting from checkpoint\nStep Time\n500 1.0\n"
+                    "Step Time\n600 1.2\nStep Time\n700 1.4",
+                ),
+            ]
+            records = []
+            for engine, site, job, name, content in cases:
+                path = tmp_path / "offline-files" / site / job
+                path.mkdir(parents=True)
+                (path / name).write_text(content)
+                if engine == "md":
+                    (path / "oxide.cpt").write_bytes(b"fixture checkpoint metadata only")
+                records.append(
+                    dict(
+                        task_id=engine,
+                        project_root=str(project),
+                        job_ids=[job],
+                        context=dict(
+                            engine=engine,
+                            target=site,
+                            remote_root="/calc",
+                            remote_workdir=f"/calc/{job}",
+                            input_file={
+                                "gaussian": "oxide.gjf",
+                                "orca": "oxide.inp",
+                                "md": "oxide.tpr",
+                            }[engine],
+                        ),
+                    )
+                )
+            write_case(records=records)
+            current = call_mcp_tool(first, tool, anomaly_args, 18)
+            assert current["status"] == "ok" and current["total"] == 3
+            assert current["anomaly_reason_counts"] == {"engine_error": 1}
+            assert current["jobs"][0]["progress"]["last_reported_cycle"] == 2
+            assert not current["jobs"][0]["progress"]["termination_observed"]
+            all_rows = call_mcp_tool(
+                second,
+                tool,
+                dict(
+                    anomaly_args,
+                    page_token=current["page_token"],
+                    limit=10,
+                    anomalies_only=False,
+                    anomaly_reasons=["engine_error"],
+                ),
+                19,
+            )
+            assert all_rows["reads"] == 0 and all_rows["selected_count"] == 1
+            broad = dict(anomaly_args, anomalies_only=False)
+            del broad["anomaly_reasons"]
+            evidence = call_mcp_tool(
+                second,
+                tool,
+                dict(
+                    broad,
+                    page_token=current["page_token"],
+                    limit=10,
+                ),
+                20,
+            )
+            by_engine = {row["engine"]: row for row in evidence["jobs"]}
+            assert by_engine["gaussian"]["progress"]["opt_step"] == 1
+            assert by_engine["gaussian"]["progress"]["scf_cycle"] == 7
+            assert by_engine["md"]["progress"]["step"] == 600
+            assert by_engine["md"]["progress"]["time_ps"] == 1.2
+            assert by_engine["md"]["progress"]["checkpoint_present"] is True
+
+            write_case(records=records, lost_log_site="offline-other")
+            failed = call_mcp_tool(
+                first,
+                tool,
+                dict(
+                    anomaly_args,
+                    changes_only=True,
+                    since_token=current["page_token"],
+                ),
+                21,
+            )
+            assert failed["status"] == "partial" and failed["pending_recheck_count"] == 1
+            assert failed["jobs"][0]["unconfirmed_anomaly_reasons"] == ["engine_error"]
+            assert failed["jobs"][0]["anomaly_reasons"] == ["progress_unavailable"]
+            assert failed["jobs"][0]["engine_evidence"]["status"] == "transport_unavailable"
+            write_case(records=records)
+            retry = call_mcp_tool(
+                second,
+                tool,
+                dict(
+                    anomaly_args,
+                    changes_only=True,
+                    since_token=failed["resume_token"],
+                    max_age_seconds=60,
+                ),
+                22,
+            )
+            assert retry["source"] == "resumed" and retry["reads"] == 1
+            assert retry["jobs"][0]["cleared_anomaly_reasons"] == ["progress_unavailable"]
+            assert retry["jobs"][0]["anomaly_reasons"] == ["engine_error"]
+            assert "stdout" not in retry["jobs"][0]["engine_evidence"]
+
+            orca_dir = tmp_path / "offline-files" / "offline-other" / "1"
+            (orca_dir / "oxide.out").write_text(
+                "Program Version 6.1.0\nGEOMETRY OPTIMIZATION CYCLE 3\n"
+                "****ORCA TERMINATED NORMALLY****\n"
+            )
+            write_case(records=records)
+            resolved = call_mcp_tool(
+                first,
+                tool,
+                dict(
+                    anomaly_args,
+                    changes_only=True,
+                    since_token=retry["page_token"],
+                ),
+                23,
+            )
+            assert resolved["jobs"][0]["cleared_anomaly_reasons"] == ["engine_error"]
+            assert resolved["jobs"][0]["progress"]["termination_observed"] is True
+            assert resolved["anomaly_jobs"] == 0
+
+            (orca_dir / "oxide.out").unlink()
+            (orca_dir / "stderr").write_text("/bin/sh: orca: command not found\n")
+            write_case(records=records, states={"1": "FAILED"})
+            startup = call_mcp_tool(
+                second,
+                tool,
+                dict(
+                    anomaly_args,
+                    anomaly_reasons=["startup_symptom"],
+                ),
+                24,
+            )
+            assert startup["counts"] == {"failed": 1, "running": 2}
+            assert startup["jobs"][0]["engine_evidence"]["startup_symptoms"] == [
+                "executable_not_found"
+            ]
+            assert startup["jobs"][0]["read_evidence"]["arguments"]["task_ids"] == ["orca"]
     finally:
         for process in (first, second):
             process.kill()

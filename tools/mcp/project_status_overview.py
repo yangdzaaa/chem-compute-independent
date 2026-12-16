@@ -39,12 +39,14 @@ from mcp_project_context import _project_facade_resolve_local_path, normalize_en
 from mcp_router_call import lifecycle_delegate_tool
 from project_monitor_control import background_monitor_control
 from project_monitor_values import _json_bytes, _parse_utc_timestamp
+from project_status_overview_anomalies import ANOMALY_REASONS, anomaly_reasons, reason_unconfirmed
 from project_status_overview_evidence import (
     SnapshotRows,
     enrich_native_evidence,
     local_vasp_status,
     status_row,
 )
+from project_status_overview_logs import LOG_ENGINES, read_engine_logs
 from project_status_overview_records import record_context
 from quantum_job_status import _PENDING, _RUNNING
 
@@ -82,6 +84,21 @@ def _project_records(args):
         query["cursor"] = page["next_cursor"]
 
 
+def _manifest_file(args):
+    project = Path(args["project_root"]).resolve()
+    path, error = _project_facade_resolve_local_path(
+        args["manifest_path"], project_root=project, field="manifest_path"
+    )
+    if error or not path or path.suffix.lower() != ".tsv":
+        raise ValueError("project_receipt_tsv_required")
+    return path
+
+
+def _manifest_identity(path, stream):
+    stat = os.fstat(stream.fileno())
+    return [str(path), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
+
+
 def _bindings(args, records=None):
     target = args.get("target")
     root = args.get("remote_root")
@@ -94,18 +111,17 @@ def _bindings(args, records=None):
     if "expected_jobs" in args:
         paths = dict(args["expected_jobs"])
     elif "manifest_path" in args:
-        project = Path(args["project_root"]).resolve()
-        file, error = _project_facade_resolve_local_path(
-            args["manifest_path"], project_root=project, field="manifest_path"
-        )
-        if error or not file or file.suffix.lower() != ".tsv":
-            raise ValueError("project_receipt_tsv_required")
+        file = _manifest_file(args)
         with file.open(encoding="utf-8-sig", newline="") as stream:
+            identity = _manifest_identity(file, stream)
             for row in csv.DictReader(stream, delimiter="\t"):
                 job = row["job_id"]
                 if job in paths:
                     raise ValueError("duplicate_manifest_job_id")
                 paths[job] = row["workdir"]
+            if _manifest_identity(file, stream) != identity:
+                raise ValueError("manifest_changed_retry_overview")
+            args["_manifest_identity"] = identity
     else:
         for record in _project_records(args) if records is None else records:
             context = record.get("context") or {}
@@ -221,6 +237,26 @@ def _allocation_key(row):
     return row.get("allocation_key") or row["job_id"]
 
 
+def _deferred_site(paths, issue, resume):
+    return dict(
+        jobs=(
+            [dict(row) for row in resume["jobs"]]
+            if resume
+            else [_unknown(job, path, issue) for job, path in paths.items()]
+        ),
+        issues=[issue],
+        reads=0,
+        query_seconds={},
+        pending_batches=(
+            resume["pending_batches"]
+            if resume
+            else {"queue": list(paths)}
+            if len(paths) > 32
+            else {"active": list(paths)}
+        ),
+    )
+
+
 def _multi_site_live(args, sites, *, resume=None):
     stamp = resume["observed_at"] if resume else datetime.now(UTC).isoformat()
     deadline = time.monotonic() + args.get("timeout_seconds", 60)
@@ -254,44 +290,34 @@ def _multi_site_live(args, sites, *, resume=None):
                 )
             site_resume = dict(observed_at=stamp, jobs=previous_rows, pending_batches=batches)
         if remaining < 1:
-            result = dict(
-                jobs=[
-                    _unknown(job, path, "overview_deadline_exceeded") for job, path in paths.items()
-                ],
-                issues=["overview_deadline_exceeded"],
-                reads=0,
-                query_seconds={},
-                pending_batches={"active": list(paths), "absent": []},
-            )
+            result = _deferred_site(paths, "overview_deadline_exceeded", site_resume)
         else:
             site_args = dict(
                 args,
                 engine=engine,
                 timeout_seconds=remaining,
-                include_intermediate=args.get("include_intermediate", False) and engine == "vasp",
+                _overview_output_arguments=site[1][-1],
             )
             try:
                 with snapshot_connection_scope(target) if len(paths) > 32 else nullcontext():
-                    result = _live(site_args, target, root, paths, resume=site_resume)
+                    result = _live(
+                        site_args, target, root, paths, resume=site_resume, deadline=deadline
+                    )
             except (KeyError, TypeError, ValueError, OSError):
-                result = dict(
-                    jobs=[
-                        _unknown(job, path, "site_status_invalid") for job, path in paths.items()
-                    ],
-                    issues=["site_status_invalid"],
-                    reads=0,
-                    query_seconds={},
-                    pending_batches={"active": list(paths), "absent": []},
-                )
+                result = _deferred_site(paths, "site_status_invalid", site_resume)
+        allocation_keys = {}
         for row in result["jobs"]:
+            job = row["job_id"]
+            key = _site_key(target, root, engine, job)
+            allocation_keys[job] = key
             row.update(
                 site=target,
                 engine=engine,
                 site_root=root,
-                allocation_key=_site_key(target, root, engine, row["job_id"]),
+                allocation_key=key,
             )
         result["pending_batches"] = {
-            kind: [_site_key(target, root, engine, job) for job in jobs]
+            kind: [allocation_keys[job] for job in jobs]
             for kind, jobs in result.get("pending_batches", {}).items()
         }
         result.update(site=target, engine=engine, remote_root=root)
@@ -332,7 +358,7 @@ def _multi_site_live(args, sites, *, resume=None):
             kind: [
                 key for result in results for key in result.get("pending_batches", {}).get(kind, [])
             ]
-            for kind in ("active", "absent", "native")
+            for kind in ("active", "absent", "native", "logs", "queue")
         },
     )
 
@@ -585,11 +611,13 @@ def _recent_monitor_evidence(row, snapshot, digest):
         )
 
 
-def _live(args, target, root, paths, *, resume=None):
+def _live(args, target, root, paths, *, resume=None, deadline=None):
     stamp = resume["observed_at"] if resume else datetime.now(UTC).isoformat()
-    deadline = time.monotonic() + args.get("timeout_seconds", 60)
+    if deadline is None:
+        deadline = time.monotonic() + args.get("timeout_seconds", 60)
     engine = args.get("engine", "vasp")
     progress = args.get("include_progress", True) and engine == "vasp"
+    want_logs = args.get("include_intermediate") and engine in LOG_ENGINES
     issues = []
     timings = Counter()
     reads = 0
@@ -664,10 +692,12 @@ def _live(args, target, root, paths, *, resume=None):
     rows = {}
     active = []
     absent = []
-    if resume:
+    pending_queue = []
+    if resume and not resume["pending_batches"].get("queue"):
         rows = {row["job_id"]: dict(row) for row in resume["jobs"]}
         active, absent = [list(resume["pending_batches"][key]) for key in ("active", "absent")]
     elif len(paths) > 32:
+        queue_stamp = datetime.now(UTC).isoformat() if resume else stamp
         queue = fetch(
             "remote_slurm_queue",
             own_jobs_only=True,
@@ -684,6 +714,8 @@ def _live(args, target, root, paths, *, resume=None):
         if not isinstance(queue_jobs, list):
             issues.append("queue_invalid_payload")
             queue_jobs = []
+        if queue.get("completeness") != "complete" and not queue_jobs:
+            pending_queue = list(paths)
         for row in queue_jobs:
             if not isinstance(row, dict) or not isinstance(row.get("job_id"), str):
                 if "queue_invalid_row" not in issues:
@@ -697,7 +729,7 @@ def _live(args, target, root, paths, *, resume=None):
                 rows[job] = {
                     **_unknown(job, path, "duplicate_or_mismatched_job"),
                     "identity": "mismatch",
-                    "observed_at": stamp,
+                    "observed_at": queue_stamp,
                     "scheduler_source": "slurm_queue",
                 }
                 continue
@@ -711,17 +743,15 @@ def _live(args, target, root, paths, *, resume=None):
                 status=status,
                 scheduler_state=state,
                 identity="matched",
-                reason=row.get("reason"),
-                dependency_status=row.get("dependency_status"),
-                dependency=row.get("dependency"),
-                partition=row.get("partition"),
-                elapsed=row.get("time"),
-                observed_at=stamp,
+                observed_at=queue_stamp,
                 scheduler_source="slurm_queue",
                 progress_status="unavailable"
                 if progress and status == "running"
                 else "not_requested",
             )
+            for field in ("reason", "dependency_status", "dependency", "partition", "time"):
+                if (value := row.get(field)) is not None:
+                    rows[job]["elapsed" if field == "time" else field] = value
             if status == "unknown":
                 rows[job]["warnings"] = ["scheduler_state_requires_confirmation"]
         accounting = queue.get("terminal_allocations") or {}
@@ -741,7 +771,7 @@ def _live(args, target, root, paths, *, resume=None):
                         {
                             "status": queue["status"],
                             "target": target,
-                            "observed_at": stamp,
+                            "observed_at": queue_stamp,
                             "transport_receipt": queue.get("execution"),
                             "queue": {"completeness": "complete", "jobs": []},
                             "jobs": {"lookup_by_job": {job: account}},
@@ -749,11 +779,12 @@ def _live(args, target, root, paths, *, resume=None):
                     ).summary(_summary, job, paths[job], include_progress=False)
                     if item["identity"] == "matched" and item.get("scheduler_terminal_confirmed"):
                         item.update(progress_status="not_requested", detail_source="sacct")
-                        rows[job] = item
-                        continue
+                        if not want_logs:
+                            rows[job] = item
+                            continue
                 if queue.get("completeness") == "complete" or queue_jobs:
                     absent.append(job)
-            elif rows[job]["status"] == "running" and progress:
+            elif rows[job]["status"] == "running" and (progress or want_logs):
                 active.append(job)
             elif rows[job].get("warnings") == ["scheduler_state_requires_confirmation"]:
                 absent.append(job)
@@ -762,13 +793,14 @@ def _live(args, target, root, paths, *, resume=None):
     pending_active = []
     pending_absent = []
     rechecked = set()
-    while active or absent:
-        count = min(32, len(active))
-        selected = active[:count]
-        active = active[count:]
-        n = min(64 - count, len(absent))
-        jobs = selected + absent[:n]
-        absent = absent[n:]
+    active_start = absent_start = 0
+    while active_start < len(active) or absent_start < len(absent):
+        selected = active[active_start : active_start + 32]
+        count = len(selected)
+        active_start += count
+        absent_end = absent_start + 64 - count
+        jobs = selected + absent[absent_start:absent_end]
+        absent_start = absent_end
         snapshot = fetch(
             "remote_vasp_monitor_snapshot",
             job_ids=jobs,
@@ -781,8 +813,8 @@ def _live(args, target, root, paths, *, resume=None):
             pending_active.extend(selected)
             pending_absent.extend(jobs[count:])
             if any(_transport_gap(issue) or _permission_gap(issue) for issue in issues):
-                pending_active.extend(active)
-                pending_absent.extend(absent)
+                pending_active.extend(active[active_start:])
+                pending_absent.extend(absent[absent_start:])
                 break
             continue
         try:
@@ -807,7 +839,7 @@ def _live(args, target, root, paths, *, resume=None):
             ):
                 item.update(
                     dependency_status=rows[job]["dependency_status"],
-                    dependency=rows[job]["dependency"],
+                    dependency=rows[job].get("dependency"),
                 )
             if (
                 item["status"] == "unknown"
@@ -822,6 +854,9 @@ def _live(args, target, root, paths, *, resume=None):
             else:
                 rows[job] = item
             if item["identity"] == "matched":
+                allocation = (index.jobs.get("lookup_by_job") or {}).get(job) or {}
+                if want_logs and allocation.get("StartTime"):
+                    item["allocation_start_time"] = allocation["StartTime"]
                 rechecked.add(job)
             if item["status"] == "unknown" or (
                 job in selected_ids and item.get("progress_status") == "unavailable"
@@ -829,12 +864,12 @@ def _live(args, target, root, paths, *, resume=None):
                 (pending_active if job in selected_ids else pending_absent).append(job)
         if snapshot.get("deadline_exceeded"):
             issues.append("overview_deadline_exceeded")
-            pending_active.extend(active)
-            pending_absent.extend(absent)
+            pending_active.extend(active[active_start:])
+            pending_absent.extend(absent[absent_start:])
             break
     evidence_reads = {}
     pending_native = []
-    if args.get("include_intermediate") and not any(map(_permission_gap, issues)):
+    if args.get("include_intermediate") and progress and not any(map(_permission_gap, issues)):
         if resume:
             exact = set(resume["pending_batches"].get("native", [])) | rechecked
             native_rows = {job: rows[job] for job in exact if job in rows}
@@ -843,6 +878,37 @@ def _live(args, target, root, paths, *, resume=None):
         evidence_reads, pending_native = enrich_native_evidence(
             native_rows, target, root, fetch, deadline=deadline
         )
+    pending_logs = []
+    if want_logs and not any(map(_permission_gap, issues)):
+        candidates = rows.values()
+        if resume and not resume["pending_batches"].get("queue"):
+            exact = set(resume["pending_batches"].get("logs", [])) | rechecked
+            candidates = [row for job, row in rows.items() if job in exact]
+        eligible = [
+            row
+            for row in candidates
+            if row.get("identity") == "matched"
+            and (row["status"] == "running" or row.get("scheduler_terminal_confirmed"))
+        ]
+        started = time.monotonic()
+        log_reads, pending_logs = read_engine_logs(
+            eligible,
+            engine,
+            {
+                job: evidence.get("output_selector", {})
+                for job, evidence in args.get("_overview_output_arguments", {}).items()
+            },
+            target,
+            root,
+            deadline=deadline,
+        )
+        reads += log_reads
+        if eligible:
+            timings["engine_log_tail"] += round(time.monotonic() - started, 3)
+        if any(row["engine_evidence"]["status"] == "permission_denied" for row in eligible):
+            issues.append("engine_log_permission_denied")
+        if pending_logs:
+            issues.append("engine_log_recheck_pending")
     return dict(
         source="resumed" if resume else "live",
         observed_at=stamp,
@@ -852,7 +918,13 @@ def _live(args, target, root, paths, *, resume=None):
         issues=issues,
         reads=reads,
         query_seconds=dict(timings),
-        pending_batches=dict(active=pending_active, absent=pending_absent, native=pending_native),
+        pending_batches=dict(
+            active=pending_active,
+            absent=pending_absent,
+            native=pending_native,
+            logs=pending_logs,
+            queue=pending_queue,
+        ),
         **({"native_evidence_reads": evidence_reads} if evidence_reads else {}),
         jobs=[rows.get(j) or _unknown(j, p, "unresolved_job") for j, p in paths.items()],
     )
@@ -864,6 +936,7 @@ def _hash(value):
 
 _CACHE_PREFIX = b'{"sha256":"'
 _CACHE_RESULT = b'","result":'
+_CACHE_DECODER = json.JSONDecoder()
 
 
 def _cache_digest(slot, body):
@@ -888,7 +961,11 @@ def _read_saved(slot, *, identity_slot=None, token=None):
                 result_bytes = memoryview(body)[:-2]
                 digest = _cache_digest(identity_slot or slot, result_bytes)
                 if digest.encode("ascii") == saved_token:
-                    return dict(json.loads(body[:-2]), page_token=digest)
+                    decoded = body.decode("utf-8")
+                    result, end = _CACHE_DECODER.raw_decode(decoded)
+                    if isinstance(result, dict) and decoded[end:] == "\n}\n":
+                        result["page_token"] = digest
+                        return result
         except (OSError, ValueError, TypeError, KeyError):
             pass
     return None
@@ -946,6 +1023,15 @@ def _cache_blocks(result):
 
 
 _VOLATILE_PROGRESS = {"remaining_walltime_seconds", "last_output_mtime_epoch_seconds"}
+_DETAILED_FIELDS = {
+    "monitor_health",
+    "recorded_evidence",
+    "progress",
+    "numerical_evidence",
+    "engine_evidence",
+    "warnings",
+    "anomalies",
+}
 
 
 def _changed_fields(row):
@@ -959,12 +1045,21 @@ def _changed_fields(row):
             k: v for k, v in evidence.items() if k not in {"observed_at", "snapshot_sha256"}
         }
     monitor = row.get("monitor_health") or {}
+    engine = row.get("engine_evidence") or {}
     return (
         progress or None,
         evidence or None,
         (monitor.get("status"), monitor.get("worker_status")),
         row.get("recorded_evidence"),
-        [
+        (
+            engine.get("status"),
+            engine.get("allocation_epoch"),
+            engine.get("files"),
+            engine.get("startup_symptoms"),
+        )
+        if engine
+        else None,
+        tuple(
             row.get(k)
             for k in (
                 "progress_status",
@@ -981,8 +1076,30 @@ def _changed_fields(row):
                 "exit_code",
                 "native_read_status",
             )
-        ],
+        ),
     )
+
+
+def _observation_changed(before, after):
+    # Wide queues mostly contain pending jobs with no engine or monitor evidence.
+    # Their scheduler fields can be compared without allocating progress projections.
+    if (
+        before.get("scheduler_source") == after.get("scheduler_source") == "slurm_queue"
+        and after["status"] == "pending"
+        and _DETAILED_FIELDS.isdisjoint(before)
+        and _DETAILED_FIELDS.isdisjoint(after)
+    ):
+        return any(
+            before.get(field) != after.get(field)
+            for field in (
+                "reason",
+                "dependency_status",
+                "dependency",
+                "partition",
+                "scheduler_state",
+            )
+        )
+    return _changed_fields(before) != _changed_fields(after)
 
 
 def _binding_change(before, after):
@@ -1015,7 +1132,7 @@ def _overview_slot(args):
         key = _hash(
             [
                 runtime_server_version(),
-                "project-status-overview-v3",
+                "project-status-overview-v4",
                 str(Path(args.get("project_root") or ".").resolve()),
                 normalize_remote_target(args["target"]) if args.get("target") else None,
                 args.get("remote_root"),
@@ -1058,6 +1175,50 @@ def _cache_freshness(previous):
     return (
         "mixed_observation_times" if previous.get("source") == "resumed" else "cached_observation"
     )
+
+
+def _cached_result(previous, *, age, since):
+    result = dict(
+        previous,
+        source="cached",
+        freshness=_cache_freshness(previous),
+        age_seconds=age,
+        reads=0,
+        query_seconds={},
+    )
+    if since:
+        result.update(
+            changes={},
+            previous_observed_at=previous["observed_at"],
+            previous_token=since,
+            unchanged=True,
+        )
+    return result
+
+
+def _cached_manifest(args, slot):
+    max_age = args.get("max_age_seconds", 0)
+    since = args.get("since_token")
+    if not max_age or (args.get("changes_only") and not since):
+        return None
+    path = _manifest_file(args)
+    with path.open("rb") as stream:
+        signature = _manifest_identity(path, stream)
+    previous = _read_saved(slot, token=since)
+    if not previous or previous.get("manifest_identity") != signature:
+        return None
+    target = normalize_remote_target(args.get("target"))
+    root = args.get("remote_root") or remote_project_root_for_target(target)[0]
+    age = _age(previous["observed_at"])
+    if (
+        (previous["target"], previous["remote_root"]) == (target, root)
+        and age is not None
+        and 0 <= age <= max_age
+        and not previous["issues"]
+        and all(row["status"] != "unknown" for row in previous["jobs"])
+    ):
+        return _cached_result(previous, age=age, since=since)
+    return None
 
 
 def _batch(
@@ -1108,7 +1269,12 @@ def _observe(
     previous = _read_saved(slot)
     if previous and (previous["target"], previous["remote_root"]) != (target, root):
         previous = None
-    bindings = _hash([paths, names, revisions, monitors, sorted(skipped), recorded])
+    manifest_identity = args.get("_manifest_identity")
+    bindings = _hash(
+        manifest_identity
+        if manifest_identity
+        else [paths, names, revisions, monitors, sorted(skipped), recorded]
+    )
     same_bindings = previous and previous.get("bindings") == bindings
     age = _age(previous["observed_at"]) if previous else None
     since = args.get("since_token")
@@ -1129,22 +1295,7 @@ def _observe(
         and age <= args["max_age_seconds"]
         and (since or not args.get("changes_only"))
     ):
-        result = dict(
-            previous,
-            source="cached",
-            freshness=_cache_freshness(previous),
-            age_seconds=age,
-            reads=0,
-            query_seconds={},
-        )
-        if since:
-            result.update(
-                changes={},
-                previous_observed_at=previous["observed_at"],
-                previous_token=since,
-                unchanged=True,
-            )
-        return result
+        return _cached_result(previous, age=age, since=since)
     if busy:
         result = dict(
             source="refresh_in_progress",
@@ -1175,7 +1326,13 @@ def _observe(
             result = live(resume=resume)
         else:
             with snapshot_connection_scope(target) if len(paths) > 32 else nullcontext():
-                result = _live(args, target, root, paths, resume=resume)
+                result = _live(
+                    dict(args, _overview_output_arguments=recorded),
+                    target,
+                    root,
+                    paths,
+                    resume=resume,
+                )
     denied = any(map(_permission_gap, result["issues"]))
     stale_limit = args.get("stale_if_error_seconds", 0)
     transport_gap = any(map(_transport_gap, result["issues"]))
@@ -1213,7 +1370,14 @@ def _observe(
     old = {_allocation_key(r): r for r in previous["jobs"]} if previous else {}
     changes = Counter()
     for row in result["jobs"]:
-        for field in ("previous_status", "updated", "binding_change", "previous_workdir"):
+        for field in (
+            "previous_status",
+            "updated",
+            "binding_change",
+            "previous_workdir",
+            "cleared_anomaly_reasons",
+            "unconfirmed_anomaly_reasons",
+        ):
             row.pop(field, None)
         job = _allocation_key(row)
         if job in names:
@@ -1241,9 +1405,16 @@ def _observe(
             elif before["status"] != row["status"]:
                 changes[before["status"] + "->" + row["status"]] += 1
                 row["previous_status"] = before["status"]
-            elif _changed_fields(row) != _changed_fields(before):
+            elif _observation_changed(before, row):
                 changes["updated"] += 1
                 row["updated"] = True
+            if (
+                row.get("binding_change")
+                or row.get("previous_status")
+                or row.get("updated")
+                or before.get("unconfirmed_anomaly_reasons")
+            ):
+                _carry_cleared_reasons(before, row)
         elif previous:
             changes["added"] += 1
             row["binding_change"] = "added"
@@ -1259,6 +1430,7 @@ def _observe(
             observed_at=result["observed_at"],
             identity="not_applicable",
         )
+        | ({"cleared_anomaly_reasons": reasons} if (reasons := anomaly_reasons(before)) else {})
         for job, before in old.items()
         if job not in paths
     ]
@@ -1273,6 +1445,8 @@ def _observe(
         previous_observed_at=previous["observed_at"] if previous else None,
         previous_token=current_token,
     )
+    if manifest_identity:
+        result["manifest_identity"] = manifest_identity
     if any(
         r["status"] == "running" and r.get("progress_status") == "unavailable"
         for r in result["jobs"]
@@ -1298,14 +1472,77 @@ def _observe(
 
 
 def _failure_type(row):
-    diagnosis = (row.get("recorded_evidence") or {}).get("failure") or {}
-    if diagnosis.get("failure_class"):
-        return diagnosis["failure_class"]
     if row.get("reason") == "DependencyNeverSatisfied":
         return "unsatisfied_dependency"
     if row.get("identity") == "mismatch":
         return "binding_conflict"
     return row["status"] if row["status"] in {"unknown", "failed", "cancelled"} else None
+
+
+def _carry_cleared_reasons(before, row):
+    # Keep the previous reasons on the delta only, including when the job ID is reused.
+    previous = anomaly_reasons(before) + before.get("unconfirmed_anomaly_reasons", [])
+    if not previous:
+        return
+    current = anomaly_reasons(row)
+    for reason in dict.fromkeys(previous):
+        if reason in current:
+            continue
+        if reason_unconfirmed(reason, row) and not row.get("binding_change"):
+            row.setdefault("unconfirmed_anomaly_reasons", []).append(reason)
+        else:
+            row.setdefault("cleared_anomaly_reasons", []).append(reason)
+
+
+def _row_for_page(row, by_anomalous_job, changed, *, args, result):
+    target = row.get("site", result.get("target"))
+    root = row.get("site_root", result.get("remote_root"))
+    engine = row.get("engine", args["engine"])
+    full = args.get("receipt_detail") == "full"
+    include_progress = args.get("include_progress", True)
+    result = dict(row)
+    if row.get("scheduler_source") == "slurm_queue" and row.get("identity") == "matched":
+        for field in ("reason", "dependency_status", "dependency", "partition", "elapsed"):
+            result.setdefault(field, None)
+    if reasons := by_anomalous_job.get(_allocation_key(row)):
+        result["anomaly_reasons"] = reasons
+    if not changed:
+        result.pop("cleared_anomaly_reasons", None)
+    result = status_row(
+        result,
+        full=full,
+        target=target,
+        root=root if engine == "vasp" and include_progress else None,
+    )
+    if (
+        full
+        and include_progress
+        and root
+        and target
+        and engine in LOG_ENGINES
+        and row.get("identity") == "matched"
+        and (row["status"] == "running" or row.get("scheduler_terminal_confirmed"))
+        and row.get("progress_status") != "observed"
+    ):
+        selector = (
+            dict(project_root=args["project_root"], task_ids=[row["task_id"]])
+            if row.get("task_id") and args.get("project_root")
+            else dict(expected_jobs={row["job_id"]: row["workdir"]})
+        )
+        result["read_evidence"] = {
+            "tool": "chem_compute_project_status",
+            "scope": "exact_allocation_and_directory",
+            "arguments": dict(
+                selector,
+                target=target,
+                remote_root=root,
+                engine=engine,
+                include_intermediate=True,
+                timeout_seconds=30,
+                receipt_detail="full",
+            ),
+        }
+    return result
 
 
 def project_status_overview(args):
@@ -1331,7 +1568,13 @@ def project_status_overview(args):
         )
         args = dict(args, execution_mode=mode.value, engine=base["engine"])
         base["execution_mode"] = mode.value
+        reason_filter = set(args.get("anomaly_reasons", ()))
+        anomaly_view = bool(args.get("anomalies_only") or reason_filter)
+        if reason_filter.difference(ANOMALY_REASONS):
+            raise ValueError("unknown_anomaly_reason")
         if base["backend"] == "local":
+            if anomaly_view:
+                raise ValueError("anomaly_filter_requires_remote_overview")
             return local_vasp_status(
                 args, base, lifecycle_delegate_tool, _project_facade_resolve_local_path
             )
@@ -1346,7 +1589,7 @@ def project_status_overview(args):
             or (
                 args.get("include_intermediate")
                 and (
-                    base["engine"] not in {"vasp", "all"}
+                    base["engine"] not in (LOG_ENGINES | {"vasp", "all"})
                     or not args.get("include_progress", True)
                     or "timeout_seconds" not in args
                     or "monitor_id" in args
@@ -1384,6 +1627,12 @@ def project_status_overview(args):
             result = _multi_site(args, _overview_slot(args) if base["execute_requested"] else None)
             if result.get("status") == "planned":
                 return dict(base, **result)
+        elif (
+            "manifest_path" in args
+            and base["execute_requested"]
+            and (cached := _cached_manifest(args, _overview_slot(args)))
+        ):
+            result = cached
         else:
             target, root, paths, names, revisions, monitors, skipped, recorded = _bindings(args)
             if not base["execute_requested"]:
@@ -1406,50 +1655,76 @@ def project_status_overview(args):
         skipped = result.pop("skipped_tasks", [])
         removed = result.pop("removed_bindings", [])
         result.pop("bindings", None)
+        result.pop("manifest_identity", None)
         pending = sum(map(len, result.pop("pending_batches", {}).values()))
         result["pending_recheck_count"] = pending
         if pending and result.get("page_token") and result["source"] in {"live", "resumed"}:
             result["resume_token"] = result["page_token"]
+        if result["source"] == "refresh_in_progress" or any(map(_transport_gap, result["issues"])):
+            result["retry_after_seconds"] = 1
         if (
-            base["engine"] not in {"vasp", "all"} or result.get("monitor_kind") == "slurm"
-        ) and args.get("include_progress", True):
-            result["issues"].append("engine_progress_requires_single_task_status")
+            not args.get("include_intermediate")
+            and (base["engine"] not in {"vasp", "all"} or result.get("monitor_kind") == "slurm")
+            and args.get("include_progress", True)
+        ):
+            result["issues"] = [*result["issues"], "engine_progress_requires_single_task_status"]
         counts = Counter(r["status"] for r in rows)
-        failure_types = Counter(label for row in rows if (label := _failure_type(row)))
-        missing_progress = sum(
-            r["status"] == "running" and r.get("progress_status") == "unavailable" for r in rows
-        )
+        failure_types = Counter()
+        pending_reasons = Counter()
+        dependency_counts = Counter()
+        progress_counts = Counter()
+        raw_anomalies = Counter()
+        reasons_count = Counter()
+        by_anomalous_job = {}
+        missing_progress = 0
+        for row in rows:
+            status = row["status"]
+            progress = row.get("progress_status") or "unknown"
+            progress_counts[progress] += 1
+            if status == "pending":
+                pending_reasons[row.get("reason") or "unknown"] += 1
+                dependency_counts[row.get("dependency_status") or "unknown"] += 1
+            if status == "running" and progress == "unavailable":
+                missing_progress += 1
+            if label := _failure_type(row):
+                failure_types[label] += 1
+            if reasons := anomaly_reasons(row):
+                by_anomalous_job[_allocation_key(row)] = reasons
+                reasons_count.update(reasons)
+            if raw := row.get("anomalies"):
+                raw_anomalies.update(raw)
         if missing_progress and "running_progress_unavailable" not in result["issues"]:
-            result["issues"].append("running_progress_unavailable")
+            result["issues"] = [*result["issues"], "running_progress_unavailable"]
 
         def priority(r):
-            if (
-                r.get("anomalies")
-                or r["status"] in ("unknown", "failed", "cancelled")
-                or r.get("identity") == "mismatch"
-                or r.get("reason") == "DependencyNeverSatisfied"
-                or (r["status"] == "running" and r.get("progress_status") == "unavailable")
-            ):
+            if _allocation_key(r) in by_anomalous_job:
                 return 0
             if r.get("previous_status") or r.get("updated") or r.get("binding_change"):
                 return 1
             return 2 if r["status"] == "running" else 3 if r["status"] != "pending" else 4
 
         changed = args.get("changes_only") and result.get("previous_observed_at")
+
+        def selected(row):
+            if changed and not (
+                row.get("previous_status") or row.get("updated") or row.get("binding_change")
+            ):
+                return False
+            if not changed and row["status"] == "removed":
+                return False
+            if anomaly_view:
+                reasons = by_anomalous_job.get(_allocation_key(row), [])
+                if changed:
+                    reasons = reasons + row.get("cleared_anomaly_reasons", [])
+                    reasons += row.get("unconfirmed_anomaly_reasons", [])
+                return reason_filter.intersection(reasons) if reason_filter else bool(reasons)
+            return changed or args.get("receipt_detail") == "full" or priority(row) < 4
+
         shown = (
             []
             if result.get("unchanged")
             or (args.get("changes_only") and result.get("changes_unavailable"))
-            else [
-                r
-                for r in (*rows, *removed)
-                if (
-                    r.get("previous_status") or r.get("updated") or r.get("binding_change")
-                    if changed
-                    else r["status"] != "removed"
-                    and (args.get("receipt_detail") == "full" or priority(r) < 4)
-                )
-            ]
+            else [r for r in (*rows, *removed) if selected(r)]
         )
 
         def order(row):
@@ -1459,6 +1734,7 @@ def project_status_overview(args):
                 (tuple(map(int, job.split("_"))) if job.replace("_", "").isdigit() else ()),
                 job,
                 row.get("site", ""),
+                _allocation_key(row),
             )
 
         start = args.get("offset", 0)
@@ -1466,16 +1742,7 @@ def project_status_overview(args):
         page = heapq.nsmallest(end, shown, key=order)[start:end]
         partial = skipped or result["issues"] or counts["unknown"]
         jobs = [
-            status_row(
-                dict(row),
-                full=args.get("receipt_detail") == "full",
-                target=row.get("site", result.get("target")),
-                root=row.get("site_root", result.get("remote_root"))
-                if row.get("engine", base["engine"]) == "vasp"
-                and args.get("include_progress", True)
-                else None,
-            )
-            for row in page
+            _row_for_page(row, by_anomalous_job, changed, args=args, result=result) for row in page
         ]
         _include_monitor_health(args, result.get("target"), jobs)
         return dict(
@@ -1483,26 +1750,20 @@ def project_status_overview(args):
             **result,
             status="partial" if partial else "ok",
             progress_unavailable=missing_progress,
-            anomalies=dict(Counter(a for r in rows for a in r.get("anomalies", []))),
+            anomalies=dict(raw_anomalies),
+            anomaly_reason_counts=dict(reasons_count),
             **({"failure_types": dict(failure_types)} if failure_types else {}),
-            dependency_counts=dict(
-                Counter(
-                    r.get("dependency_status") or "unknown"
-                    for r in rows
-                    if r["status"] == "pending"
-                )
-            ),
+            dependency_counts=dict(dependency_counts),
+            progress_counts=dict(progress_counts),
             counts=dict(counts),
             total=len(rows),
             skipped_tasks=skipped,
             jobs=jobs,
             selected_count=len(shown),
-            anomaly_jobs=sum(priority(row) == 0 for row in rows),
+            anomaly_jobs=len(by_anomalous_job),
             next_offset=end if end < len(shown) else None,
             execution_performed=bool(result.get("reads")),
-            pending_reasons=dict(
-                Counter(r.get("reason") or "unknown" for r in rows if r["status"] == "pending")
-            ),
+            pending_reasons=dict(pending_reasons),
         )
     except (KeyError, ValueError, TypeError, OSError) as exc:
         return dict(base, status="blocked", blockers=[str(exc)[:200]], execution_performed=False)

@@ -585,7 +585,7 @@ Use precise status language:
 
 Use `chem_compute_project_status` for a batch overview. The summary includes counts, pending reasons and dependency coverage, with anomalies and changes first. `receipt_detail="full"` includes unchanged pending jobs. Page with `page_token` and `next_offset` using the same selectors and view. A page remains available across one refresh of the same scope. For changes, pass the latest token as `since_token` with `changes_only=true`. A project list can change between observations. Read `binding_change` for additions, removals, job ID reuse or allocation restarts. Reuse and restart detection require dated allocation evidence. A removed binding describes cohort membership. Inspect each job's `observed_at`, scheduler source, identity and warnings. With `resume_token`, use `since_token`, `changes_only=true` and a nonzero `max_age_seconds` to retry only unresolved batches within the accepted observation age. Resume results carry mixed observation times. Set `max_age_seconds=0` for a fresh read. Restart from the original selectors without a token after a missing, corrupt or superseded observation.
 
-For VASP, `progress` reports bounded iteration and trend evidence. Read `numerical_evidence` for the latest complete active force and explicit force threshold in eV/Å, the dimensionless ratio, and the scope of electronic convergence. These values depend on the allocation, complete force table, POSCAR constraints and INCAR criterion. Check `missing` and `newer_force_block_incomplete` before interpreting the ratio. A bounded optimizer summary can show a force trend while exact active forces and the criterion remain unknown. When the snapshot carries native convergence evidence, its output digest identifies the source. For other supported remote engines, set `include_progress=false` for a scheduler overview and use the single-task engine status when its progress reader is available.
+For VASP, `progress` reports bounded iteration and trend evidence. Read `numerical_evidence` for the latest complete active force and explicit force threshold in eV/Å, the dimensionless ratio, and the scope of electronic convergence. These values depend on the allocation, complete force table, POSCAR constraints and INCAR criterion. Check `missing` and `newer_force_block_incomplete` before interpreting the ratio. A bounded optimizer summary can show a force trend while exact active forces and the criterion remain unknown. When the snapshot carries native convergence evidence, its output digest identifies the source. Set `include_progress=false` for a scheduler-only overview.
 
 Read a saved VASP monitor through this same status tool. Supply your project path and monitor ID. This reads the saved snapshot and worker heartbeat. Check `age_seconds`, `worker_heartbeat`, `monitor_status`, and `snapshot_sha256` before relying on the evidence. A stale snapshot or unhealthy monitor leaves current progress unconfirmed. Use a fresh status query against the exact job binding to recheck it.
 
@@ -608,12 +608,30 @@ Use `include_intermediate=true` with an explicit `timeout_seconds` on a VASP ove
 
 For a recorded project spanning engines or sites, use `engine="all"` with `status_scope="project"` or `task_ids`. Equal Slurm IDs at different sites have distinct allocation keys. Each site's scheduler observation uses the shared deadline. `recorded_evidence` exposes available Gaussian, ORCA and MD progress, failure or collection evidence with its original time and task reference. This evidence is historical. Read each job's scheduler observation and scientific status separately.
 
+Use `include_intermediate=true` with an explicit timeout to read bounded live Gaussian, ORCA and GROMACS output after matching its job and directory. `engine_evidence.files` identifies the excerpt and records its timestamp, checksum and truncation. Gaussian and ORCA report progress in the last visible segment. GROMACS reports the last complete step/time pair in ps and whether the expected checkpoint file was observed. Checkpoint observations describe file presence. For terminal failures, `startup_symptoms` reports recognized stderr markers with their source. Treat those markers as clues to the failure. A missing, older or incomplete output leaves progress unresolved. For retryable read gaps, resume with the returned `resume_token`. Inspect the resulting observation times before comparing progress across jobs.
+
+Set `anomalies_only=true` or select specific `anomaly_reasons` available in the schema. `total`, `counts` and `anomaly_reason_counts` describe the whole observed cohort. `selected_count` describes the filtered view, and `progress_counts` distinguishes unavailable and unrequested progress. With `changes_only=true`, inspect `cleared_anomaly_reasons` for resolved or removed rows and `unconfirmed_anomaly_reasons` when a current observation cannot settle a previous anomaly. Repeat the filter with the same page token. Use `receipt_detail="full"` to inspect evidence or get a focused `read_evidence` request when available.
+
 ```json mcp=chem_compute_project_status case=multi_engine_status
 {
   "project_root": "/absolute/project",
   "status_scope": "project",
   "engine": "all",
   "timeout_seconds": 30
+}
+```
+
+```json mcp=chem_compute_project_status case=live_engine_anomalies
+{
+  "project_root": "/absolute/project",
+  "status_scope": "project",
+  "engine": "all",
+  "include_intermediate": true,
+  "timeout_seconds": 30,
+  "anomalies_only": true,
+  "anomaly_reasons": ["engine_error", "progress_unavailable", "evidence_stale"],
+  "receipt_detail": "full",
+  "limit": 1
 }
 ```
 
