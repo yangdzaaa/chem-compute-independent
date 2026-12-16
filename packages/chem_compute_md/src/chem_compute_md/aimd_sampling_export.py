@@ -7,6 +7,7 @@ import json
 import os
 import random
 import re
+from bisect import bisect_left
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Literal
@@ -30,7 +31,73 @@ from .aimd_trajectory import (
 )
 
 
-def _selection(connection, metadata, request):
+def _local_features(geometry, pbc, symbols, centers, neighbors, cutoff, central_species):
+    keys = set()
+    nearest = defaultdict(list)
+    positions = np.asarray(geometry["positions_angstrom"])
+    for center, distances in _distances(
+        positions, geometry["cell_angstrom"], pbc, centers, neighbors
+    ):
+        matched = neighbors[(neighbors != center) & (distances <= cutoff)]
+        keys.add((symbols[center], tuple(sorted(Counter(symbols[i] for i in matched).items()))))
+        if central_species:
+            nearest[symbols[center]].append(
+                float(np.min(distances[neighbors != center], initial=cutoff))
+            )
+    return keys, [float(np.mean(nearest[symbol])) for symbol in central_species]
+
+
+def _feedback_state(connection, metadata, feedback):
+    if feedback is None:
+        return None
+    selection, training, split, retry_steps = feedback
+    segments = metadata["segments"]
+    mother = segments[0]["source"].get("trajectory_id") if segments else None
+    if not mother or selection.get("trajectory_id") != mother:
+        raise ValueError("feedback requires the same explicit mother trajectory ID")
+    lineage = training.get("mlp_lineage")
+    if (
+        not isinstance(lineage, dict)
+        or training.get("feedback_trajectory_id") != mother
+        or training.get("feedback_split") != split
+        or lineage["trajectory_splits"].get(mother, split) != split
+    ):
+        raise ValueError(
+            "feedback split disagrees with the mother trajectory in the training manifest"
+        )
+    accepted = set(lineage["trajectory_steps"].get(mother, ()))
+    history = {int(step): digest for step, digest in selection["proposal_geometry_by_step"].items()}
+    retries = set(retry_steps)
+    if len(retries) != len(retry_steps) or not retries <= history.keys() or retries & accepted:
+        raise ValueError("retry_steps must be unique previous proposals without accepted labels")
+    if len(accepted | history.keys()) > 10000:
+        raise ValueError("feedback exceeds the trajectory history window")
+    unavailable = []
+    anchors = []
+    for step in sorted(accepted | retries):
+        if connection.execute("SELECT 1 FROM frames WHERE step=?", (step,)).fetchone() is None:
+            unavailable.append(step)
+            continue
+        frame = read_aimd_frame(connection, step)
+        identity = selection_frame_identity(frame)
+        if step in history and identity["geometry_sha256"] != history[step]:
+            raise ValueError(f"feedback frame geometry disagrees at step {step}")
+        if step in accepted:
+            geometry_split = lineage["geometry_splits"].get(identity["geometry_sha256"])
+            if geometry_split != split:
+                raise ValueError(f"feedback label geometry or split disagrees at step {step}")
+            anchors.append(step)
+    return dict(
+        split=split,
+        history=history,
+        accepted=accepted,
+        retries=retries,
+        unavailable=unavailable,
+        anchors=anchors,
+    )
+
+
+def _selection(connection, metadata, request, feedback):
     varying = (
         request.observable == "volume_angstrom3"
         or request.interface is not None
@@ -72,10 +139,39 @@ def _selection(connection, metadata, request):
     rng = random.Random(request.seed)
     previous_time = None
     environment = request.local_environment
+    descriptor_species = []
     if environment:
         centers = _indices(environment.centers, metadata["symbols"])
         neighbors = _indices(environment.neighbors, metadata["symbols"])
-        central_species = sorted({metadata["symbols"][i] for i in centers})
+        if request.minimum_environment_distance_angstrom is not None:
+            descriptor_species = sorted({metadata["symbols"][i] for i in centers})
+    anchor_times = []
+    anchor_descriptors = []
+    for step in feedback["anchors"] if feedback else ():
+        frame = read_aimd_frame(connection, step)
+        if frame["time_fs"] is not None:
+            anchor_times.append(frame["time_fs"])
+        if descriptor_species:
+            _, descriptor = _local_features(
+                frame,
+                metadata["pbc"],
+                metadata["symbols"],
+                centers,
+                neighbors,
+                environment.cutoff_angstrom,
+                descriptor_species,
+            )
+            anchor_descriptors.append(descriptor)
+    anchor_times.sort()
+    anchor_tree = None
+    if anchor_descriptors:
+        from scipy.spatial import cKDTree
+
+        anchor_tree = cKDTree(anchor_descriptors)
+    novelty = request.minimum_environment_distance_angstrom
+    if novelty is not None:
+        novelty *= np.sqrt(len(descriptor_species))
+    retry_candidates = defaultdict(list)
     for row in connection.execute(query, request.sql_args()):
         time = row["time_fs"]
         step = row["step"]
@@ -102,6 +198,19 @@ def _selection(connection, metadata, request):
                     reset=bool(row["gap_before"]),
                 )
             )
+        retry = feedback is not None and step in feedback["retries"]
+        if feedback and (
+            step in feedback["accepted"] or (step in feedback["history"] and not retry)
+        ):
+            omitted["feedback_previously_sampled"] += 1
+            continue
+        anchor_index = bisect_left(anchor_times, time)
+        if any(
+            abs(time - anchor) + 1e-8 < spacing
+            for anchor in anchor_times[max(anchor_index - 1, 0) : anchor_index + 1]
+        ):
+            omitted["feedback_spacing"] += 1
+            continue
         value = values.get(request.observable)
         if value is None:
             omitted["missing_observable"] += 1
@@ -117,25 +226,19 @@ def _selection(connection, metadata, request):
         keys = [(stratum, "", ())]
         descriptor = None
         if environment:
-            symbols = metadata["symbols"]
-            positions = np.asarray(structure["positions_angstrom"])
-            keys = set()
-            nearest = defaultdict(list)
-            for center, distances in _distances(
-                positions, cell, metadata["pbc"], centers, neighbors
-            ):
-                matched = neighbors[
-                    (neighbors != center) & (distances <= environment.cutoff_angstrom)
-                ]
-                coordination = tuple(sorted(Counter(symbols[i] for i in matched).items()))
-                keys.add((stratum, symbols[center], coordination))
-                nonself = distances[neighbors != center]
-                nearest[symbols[center]].append(
-                    float(np.min(nonself, initial=environment.cutoff_angstrom))
-                )
-            keys = sorted(keys)
-            if request.minimum_environment_distance_angstrom is not None:
-                descriptor = [float(np.mean(nearest[symbol])) for symbol in central_species]
+            features, descriptor = _local_features(
+                structure,
+                metadata["pbc"],
+                metadata["symbols"],
+                centers,
+                neighbors,
+                environment.cutoff_angstrom,
+                descriptor_species,
+            )
+            keys = [(stratum, *feature) for feature in sorted(features)]
+        if anchor_tree is not None and anchor_tree.query(descriptor)[0] < novelty:
+            omitted["feedback_environment_similarity"] += 1
+            continue
         potential.update(keys)
         if len(potential) > 2048:
             raise ValueError("too_many_local_environment_strata_narrow_the_selection")
@@ -146,8 +249,11 @@ def _selection(connection, metadata, request):
         for key in keys:
             eligible[key] += 1
             sample = dict(step=step, time_fs=time, stratum=stratum, observable_value=value)
-            if descriptor is not None:
+            if descriptor_species:
                 sample["environment_descriptor_angstrom"] = descriptor
+            if retry:
+                retry_candidates[key].append(sample)
+                continue
             bucket = proposals[key]
             if len(bucket) < request.per_stratum:
                 bucket.append(sample)
@@ -159,6 +265,8 @@ def _selection(connection, metadata, request):
         else [(i, "", ()) for i in range(max(1, len(request.edges) - 1))]
     )
     indices = {key: index for index, key in enumerate(strata)}
+    for key, candidates in retry_candidates.items():
+        proposals[key] = (candidates + proposals[key])[: request.per_stratum]
     ranked = sorted(proposals, key=lambda key: (eligible[key], key))
     picked = {}
     represented = Counter()
@@ -175,11 +283,10 @@ def _selection(connection, metadata, request):
             ):
                 omitted["frame_budget"] += 1
                 continue
-            if step not in picked and request.minimum_environment_distance_angstrom is not None:
+            if step not in picked and novelty is not None:
                 descriptor = np.asarray(sample["environment_descriptor_angstrom"])
                 if any(
-                    np.linalg.norm(descriptor - entry["environment_descriptor_angstrom"])
-                    < request.minimum_environment_distance_angstrom * np.sqrt(len(descriptor))
+                    np.linalg.norm(descriptor - entry["environment_descriptor_angstrom"]) < novelty
                     for entry in picked.values()
                 ):
                     omitted["environment_similarity"] += 1
@@ -196,9 +303,7 @@ def _selection(connection, metadata, request):
         spacing_basis="conditional_autocorrelation" if sampling else "caller_declared",
         sampling=sampling,
         selected=selected,
-        environment_descriptor_species=(
-            central_species if request.minimum_environment_distance_angstrom is not None else None
-        ),
+        environment_descriptor_species=descriptor_species or None,
         omitted=dict(omitted),
         strata=[
             dict(
@@ -266,12 +371,14 @@ def export_aimd_frames(
     *,
     check_source=None,
     max_selection_atoms: int | None = None,
+    feedback=None,
 ) -> dict:
     """Select frames under one read snapshot and optionally export a re-label bundle."""
     request = SelectionOptions.model_validate(options)
     with trajectory_snapshot(store_path, check_source=check_source) as connection:
         metadata = trajectory_metadata(connection)
-        result = _selection(connection, metadata, request)
+        previous = _feedback_state(connection, metadata, feedback)
+        result = _selection(connection, metadata, request, previous)
         entries = result.pop("selected", [])
         if (
             max_selection_atoms is not None
@@ -290,6 +397,23 @@ def export_aimd_frames(
         for target in entries:
             frame = read_aimd_frame(connection, target["step"])
             manifest["frames"].append({**selection_frame_identity(frame), **target})
+        history = dict(previous["history"]) if previous else {}
+        history.update({item["step"]: item["geometry_sha256"] for item in manifest["frames"]})
+        manifest["proposal_geometry_by_step"] = {
+            str(step): digest for step, digest in history.items()
+        }
+        if metadata["segments"]:
+            manifest["trajectory_id"] = metadata["segments"][0]["source"].get("trajectory_id")
+        if previous:
+            manifest["feedback"] = dict(
+                split=previous["split"],
+                accepted_count=len(previous["accepted"]),
+                requested_retry_steps=sorted(previous["retries"]),
+                unavailable_steps=previous["unavailable"],
+                selected_retry_steps=sorted(
+                    previous["retries"] & {item["step"] for item in manifest["frames"]}
+                ),
+            )
     if destination is not None and manifest["frames"]:
         files = (
             (frame["filename"], _atoms(frame["geometry"], frame["frame_id"]))
@@ -439,6 +563,7 @@ def bind_aimd_dft_labels(
     mlp_split: str | None = None,
     mlp_energy_reference: str | None = None,
     previous_mlp_lineage: dict | None = None,
+    selection_manifest_sha256: str | None = None,
 ) -> dict:
     """Join already parsed eV / eV Å⁻¹ single-point results to the original frame order."""
     if manifest.get("schema_version") != EXPORT_SCHEMA or not method_ref or not energy_kind:
@@ -489,8 +614,13 @@ def bind_aimd_dft_labels(
             mlp_energy_reference,
             previous_mlp_lineage,
         )
+        mlp_data.update(
+            feedback_trajectory_id=manifest.get("trajectory_id"),
+            feedback_split=mlp_split,
+        )
     result = dict(
         schema_version=EXPORT_SCHEMA,
+        selection_manifest_sha256=selection_manifest_sha256,
         method_ref=method_ref,
         energy_kind=energy_kind,
         accepted=accepted,
@@ -508,7 +638,7 @@ def bind_aimd_dft_labels(
         status="ok" if len(accepted) == len(frames) and accepted and not rejected else "partial",
         **mlp_data,
     )
-    if destination is not None and accepted:
+    if destination is not None and (accepted or mlp_split is not None):
         result["manifest_path"] = _write_new_bundle(
             Path(destination).resolve(),
             _training_files(accepted),

@@ -67,9 +67,33 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
 
 ## Recover trajectories and hand off labels
 
-On `md-analysis`, discover `md_analysis_aimd` and use `request.operation="inspect"` on the existing store before adding segments. For an internal gap, `ingest` with `fill_missing_steps=true` on the repair segment requires matching overlap on both sides. On `gap_repair_anchor_missing`, obtain both anchors. Verify discontinuities and recovered frames before sampling.
+Discover the full `md_analysis_aimd` schema on `md-analysis`. In `ingest`, give each restart segment its own paths, a consistent mother `trajectory_id`, and its step and time offsets. Use `time_path` for explicit variable-step timing. With `report_stale_segments=true`, `inspect` identifies changed artifacts. To recover an open tail, send the suffix from `start_segment` and use `replace_open_tail_paths=true` when replacement paths are needed. A closed repair segment with `fill_missing_steps=true` requires matching overlap on both sides. On `gap_repair_anchor_missing`, obtain both anchors. Check the discontinuities, pending tail and recovered frames before sampling.
 
-Use `select` with a physical spacing in fs, a frame limit and an export byte budget. Narrow the selection if the byte budget is exceeded. Keep the source trajectory ID, frame digest, cell, atom order and original split through `label` and `bind`. Check energy convention, force units and stress sign before [MLP feedback](../chem-ml-real-compute-runbook/SKILL.md). Bind the previous manifest path and SHA-256 when extending a training set. Investigate rejected frames individually.
+`frame` reports stress as tensile-positive eV/Å³ in xx, yy, zz, yz, xz, xy order. A matching VASP OUTCAR ionic force block can supply stress, alongside vasprun.xml, CP2K stress or a declared stress CSV. Supply `pressure_path`, `pressure_unit` and `pressure_kind` together for a step-indexed scalar CSV. In GPa, hydrostatic pressure from a stress tensor is minus one third of its trace. A scalar declared as `hydrostatic_stress` is checked against that trace when available. `thermodynamic` pressure may include kinetic or other contributions. Missing tensor evidence leaves stress unavailable, and the presence of pressure samples alone leaves ensemble equilibration unassessed.
+
+This example previews a second batch after binding the first. Replace the project path and both hashes with the verified artifacts returned by the preceding `select` and `bind` calls.
+
+```json mcp=md_analysis_aimd
+{
+  "project_root": "/absolute/project",
+  "request": {
+    "operation": "select",
+    "store_path": "run.db",
+    "options": {"minimum_spacing_fs": 1, "per_stratum": 2, "max_frames": 2},
+    "feedback": {
+      "selection_manifest_path": "selected/manifest.json",
+      "selection_manifest_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "training_manifest_path": "training/manifest.json",
+      "training_manifest_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "split": "train"
+    }
+  }
+}
+```
+
+Set the physical spacing, frame limit and export byte budget for the intended sampling window. Use `local_environment` and `minimum_environment_distance_angstrom` when novelty relative to accepted labels matters. Feedback excludes accepted and previously proposed steps in the pinned mother trajectory. An explicit `retry_steps` entry allows a prior proposal without an accepted label to be considered again under the current filters. Review `unavailable_steps` when a requested retry or accepted anchor is missing. Repair the source gap or choose a different window before relying on its coverage. A change in mother ID, partition or anchored geometry requires the correct store or manifests.
+
+Set `execute=true` and a new project-local destination to publish. Keep the frame digest, cell, atom order, energy convention, force units and stress sign through `label` and `bind`. When extending a training set, pin the previous training manifest in `mlp_backfill` and use the same split for that mother trajectory. Review rejected single points before using the resulting EXTXYZ and bindings for [MLP feedback](../chem-ml-real-compute-runbook/SKILL.md).
 
 For large growing trajectories use `md_analysis_interface` with `detail="density"` and `growing=true` when applicable. Inspect each replica's `new_frames`. With nonuniform times, use the elapsed-time exposure from the downstream handoff. Shared block endpoints can prevent a valid independent uncertainty estimate. For `md_analysis_bias`, check window overlap, duplicate segments, units and convergence. If WHAM fails, inspect sampling and periodic boundaries before retrying. Do not interpret a partial profile.
 
