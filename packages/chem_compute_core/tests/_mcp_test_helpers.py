@@ -285,15 +285,23 @@ def start_mcp_server(
     env_overrides: dict[str, str] | None = None,
     fixture_evidence_root: Path | None = None,
 ) -> subprocess.Popen[bytes]:
+    portable_root = os.environ.get("CHEM_COMPUTE_TEST_PORTABLE_ROOT")
+    portable = Path(portable_root).resolve(strict=True) if portable_root and server == "compute" else None
     env = os.environ.copy()
-    env.setdefault("CHEM_COMPUTE_REPO_ROOT", str(ROOT))
+    if portable is not None:
+        env = {
+            key: value for key, value in env.items()
+            if not key.startswith(("CHEM_", "PYTHON"))
+        }
+    else:
+        env.setdefault("CHEM_COMPUTE_REPO_ROOT", str(ROOT))
+        package_paths = sorted((ROOT / "packages").glob("*/src"))
+        existing_pythonpath = env.get("PYTHONPATH")
+        env["PYTHONPATH"] = os.pathsep.join(
+            [str(path) for path in package_paths]
+            + ([existing_pythonpath] if existing_pythonpath else [])
+        )
     env.setdefault("OPENBLAS_NUM_THREADS", "1")
-    package_paths = sorted((ROOT / "packages").glob("*/src"))
-    existing_pythonpath = env.get("PYTHONPATH")
-    env["PYTHONPATH"] = os.pathsep.join(
-        [str(path) for path in package_paths]
-        + ([existing_pythonpath] if existing_pythonpath else [])
-    )
     env.update(env_overrides or {})
     if "CHEM_COMPUTE_PROJECT_ROOT" not in env:
         env["CHEM_COMPUTE_PROJECT_ROOT"] = tempfile.mkdtemp(prefix="chem-mcp-project-")
@@ -323,6 +331,13 @@ def start_mcp_server(
             Path(env["CHEM_COMPUTE_AUTHORIZATION_TICKET_ROOT"]).resolve().parent
         )
     command = [sys.executable, str(ROOT / "tools" / "mcp" / "chem_mcp_server.py")]
+    working_directory = ROOT
+    if portable is not None:
+        launcher = portable / "launch.py"
+        assert launcher.is_file() and (portable / "install-manifest.json").is_file()
+        assert not portable.is_relative_to(ROOT)
+        command = [sys.executable, "-I", str(launcher)]
+        working_directory = Path(env["CHEM_COMPUTE_PROJECT_ROOT"])
     if server != "compute":
         # Isolated domain protocol tests inject handlers through the internal
         # SDK seam. Production startup always serves the unified router.
@@ -342,7 +357,7 @@ def start_mcp_server(
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        cwd=ROOT,
+        cwd=working_directory,
         env=env,
     )
     if authority_context is not None:
