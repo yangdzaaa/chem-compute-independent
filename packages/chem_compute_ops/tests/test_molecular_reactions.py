@@ -165,6 +165,24 @@ def test_isotope_evidence_must_match_across_both_irc_directions(application, eng
     missing = service.execute(args)["result"]
     assert missing["conformers"][-1]["reason"] == "printed_isotope_masses_required"
 
+    if engine == "gaussian":
+        table = (
+            " Atom 1 has atomic number 6 and mass 12.0000000\n"
+            " Atom 2 has atomic number 8 and mass 15.9949146\n"
+            " Atom 3 has atomic number 1 and mass 2.0141018\n"
+        )
+        for repeated in (masses + masses, masses + table + "\n" + table):
+            reverse.write_text(repeated + original[len(masses) :])
+            assert service.execute(args)["result"]["status"] == "complete"
+        for bad in (
+            table.replace("2.0141018", "1.008"),
+            table.splitlines(keepends=True)[0],
+            table.replace("2.0141018", "2.014broken"),
+        ):
+            reverse.write_text(masses + table + "\n" + bad + original[len(masses) :])
+            conflict = service.execute(args)["result"]
+            assert conflict["conformers"][-1]["reason"] == "printed_isotope_masses_required"
+
 
 @pytest.mark.parametrize("engine", ["gaussian", "orca"])
 def test_concentration_reference_requires_the_printed_equivalent_pressure(application, engine):
