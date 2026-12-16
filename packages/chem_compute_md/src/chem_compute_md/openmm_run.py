@@ -149,6 +149,7 @@ def _write_segment(directory, sim, protocol, barostat, stop):
             state = sim.context.getState(positions=True, energy=True)
             step = sim.currentStep
             time = state.getTime().value_in_unit(unit.picosecond)
+            _check_time(time, step, protocol.dt_ps)
             xyz = state.getPositions(asNumpy=True).value_in_unit(unit.nanometer)
             cell = state.getPeriodicBoxVectors(asNumpy=True).value_in_unit(unit.nanometer)
             potential = state.getPotentialEnergy().value_in_unit(unit.kilojoule_per_mole)
@@ -172,8 +173,44 @@ def _write_segment(directory, sim, protocol, barostat, stop):
             )
 
 
+def _check_time(time_ps, step, dt_ps):
+    if not math.isclose(time_ps, step * dt_ps, rel_tol=1e-9, abs_tol=1e-10):
+        raise ValueError(
+            f"OpenMM time {time_ps:g} ps disagrees with step {step} and dt {dt_ps:g} ps"
+        )
+
+
+def _temperature_conversion(system):
+    from openmm import CMMotionRemover, unit
+
+    mobile = [system.getParticleMass(i) > 0 * unit.dalton for i in range(system.getNumParticles())]
+    dof = 3 * sum(mobile)
+    for i in range(system.getNumConstraints()):
+        a, b, _ = system.getConstraintParameters(i)
+        dof -= int(mobile[a] or mobile[b])
+    if any(isinstance(force, CMMotionRemover) for force in system.getForces()):
+        dof -= 3
+    gas_constant = unit.MOLAR_GAS_CONSTANT_R.value_in_unit(unit.kilojoule_per_mole / unit.kelvin)
+    return dict(
+        degrees_of_freedom=dof,
+        kelvin_per_kinetic_kj_mol=2 / (dof * gas_constant) if dof > 0 else None,
+    )
+
+
+def _segment_output(segment, record):
+    return dict(
+        path=str(segment / "trajectory.trr"),
+        checkpoint_path=str(segment / "state.chk"),
+        thermo_path=str(segment / "thermo.tsv"),
+        start_step=record["start_step"],
+        end_step=record["end_step"],
+        files=record["files"],
+    )
+
+
 def _advance(seed_dir, coordinate, topology, protocol, seed, max_segments):
     import openmm as mm
+    from openmm import unit
 
     sim, barostat, positions, system_hash = _build(coordinate, topology, protocol, seed)
     identity = {
@@ -219,19 +256,13 @@ def _advance(seed_dir, coordinate, topology, protocol, seed, max_segments):
             raise ValueError("OpenMM production segments contain a gap")
         record = _read_record(segment, identity, start, stop)
         latest = segment
-        segments.append(
-            {
-                "path": str(segment / "trajectory.trr"),
-                "start_step": start,
-                "end_step": stop,
-                "files": record["files"],
-            }
-        )
+        segments.append(_segment_output(segment, record))
         reused += 1
     sim.loadCheckpoint(str(latest / "state.chk"))
     step = warmup_step + reused * protocol.segment_steps
     if sim.currentStep != step:
         raise ValueError("OpenMM checkpoint contains an unexpected step")
+    _check_time(sim.context.getTime().value_in_unit(unit.picosecond), step, protocol.dt_ps)
     while step < warmup_step + protocol.production_steps and created < max_segments:
         stop = step + protocol.segment_steps
         segment = seed_dir / f"production-{stop:09}"
@@ -241,14 +272,7 @@ def _advance(seed_dir, coordinate, topology, protocol, seed, max_segments):
             dict(identity=identity, start_step=step, end_step=stop),
             lambda parent, end=stop: _write_segment(parent, sim, protocol, barostat, end),
         )
-        segments.append(
-            {
-                "path": str(segment / "trajectory.trr"),
-                "start_step": step,
-                "end_step": stop,
-                "files": record["files"],
-            }
-        )
+        segments.append(_segment_output(segment, record))
         created += 1
         step = stop
     return dict(
@@ -258,6 +282,16 @@ def _advance(seed_dir, coordinate, topology, protocol, seed, max_segments):
         new_segments=created,
         complete=step == warmup_step + protocol.production_steps,
         segments=segments,
+        interface_inputs=dict(
+            paths=[row["path"] for row in segments],
+            topology=str(coordinate),
+            discard_ps=0,
+            stride=1,
+            seed=seed,
+            step_interval=protocol.output_stride,
+            expected_last_step=step,
+        ),
+        temperature=_temperature_conversion(sim.system),
         equilibration=warmup_record["equilibration"],
         input_identity=identity,
     )

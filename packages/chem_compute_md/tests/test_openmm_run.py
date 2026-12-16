@@ -1,4 +1,5 @@
 import asyncio
+import csv
 import os
 import sys
 from pathlib import Path
@@ -8,7 +9,8 @@ import pytest
 
 def test_openmm_engine_stdio(tmp_path):
     pytest.importorskip("openmm")
-    pytest.importorskip("mdtraj")
+    md = pytest.importorskip("mdtraj")
+    import numpy as np
     from mcp.client.stdio import stdio_client
 
     from mcp import ClientSession, StdioServerParameters
@@ -83,26 +85,46 @@ def test_openmm_engine_stdio(tmp_path):
             for row in result["replicas"]:
                 assert row["last_step"] == 24
                 assert row["new_segments"] == row["reused_segments"] == 1
+                assert row["temperature"]["degrees_of_freedom"] == 6
+                assert row["interface_inputs"]["expected_last_step"] == 24
             segments = [[s["path"] for s in row["segments"]] for row in result["replicas"]]
+            whole = await engine(
+                dict(arguments, execute=True, max_segments=2, output_dir=str(tmp_path / "whole"))
+            )
+            assert whole["status"] == "ok"
+            for resumed, uninterrupted in zip(result["replicas"], whole["replicas"], strict=True):
+                for a, b in zip(resumed["segments"], uninterrupted["segments"], strict=True):
+                    with md.open(a["path"]) as reader:
+                        xyz, times, steps, boxes = reader.read()[:4]
+                    with md.open(b["path"]) as reader:
+                        reference = reader.read()
+                    for actual, expected in zip(
+                        (xyz, times, steps, boxes), reference[:4], strict=True
+                    ):
+                        np.testing.assert_array_equal(actual, expected)
+                    with Path(a["thermo_path"]).open() as thermo:
+                        rows = list(csv.DictReader(thermo, delimiter="\t"))
+                    assert [int(row["step"]) for row in rows] == steps.tolist()
+                    assert [float(row["time_ps"]) for row in rows] == pytest.approx(times)
+                    assert [float(row["volume_nm3"]) for row in rows] == pytest.approx(
+                        np.linalg.det(boxes)
+                    )
+                    assert all(float(row["kinetic_kj_mol"]) > 0 for row in rows)
+                    assert all(np.isfinite(float(row["pressure_bar"])) for row in rows)
+                    assert Path(a["checkpoint_path"]).is_file()
             analysis = await session.call_tool(
                 "chem_compute_call_tool",
                 dict(
                     server="md-analysis",
                     tool="md_analysis_interface",
-                    arguments=dict(
-                        paths=segments[0],
+                    arguments=result["replicas"][0]["interface_inputs"]
+                    | dict(
                         replicas=[dict(seed=19, paths=segments[1])],
-                        seed=11,
-                        topology=str(gro),
                         carbon=[1],
                         nitrogen=[2],
                         surface=[0],
                         edges_nm=[-0.9, 0, 0.9],
                         block_frames=4,
-                        discard_ps=0,
-                        stride=1,
-                        step_interval=2,
-                        expected_last_step=24,
                         joint_blocks=True,
                     ),
                 ),
