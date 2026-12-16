@@ -518,7 +518,7 @@ def test_skill_paired_branch_replay_through_stdio(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parent))
     from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
 
-    sample = skill_example("chem-ml-real-compute-runbook", "mlip_compare_model_agreement")
+    sample = skill_example("chem-ml-real-compute-runbook", "mlip_compare_model_agreement", case="paired")
     assert (sample["server"], sample["tool"]) == ("mlip", "mlip_compare_model_agreement")
     case = branch_case()
     args = sample["arguments"]
@@ -641,6 +641,119 @@ def test_near_degeneracy_uses_kth_energy_in_both_screen_and_comparison(call):
     ]
     audit = result["aligned"]["screening"][0]
     assert audit["target_ids"] == ["0", "1", "2"] and audit["top_k_recall"] == 1
+
+
+def test_skill_screen_page_through_stdio(tmp_path, monkeypatch):
+    import json
+    from itertools import count
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "chem_compute_core/tests"))
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    sample = skill_example("chem-ml-real-compute-runbook", "mlip_compare_model_agreement", case="screen_page")
+    screen = sample["arguments"]["screens"][0]
+    screen["candidates"] = [
+        dict(candidate_id=f"c{i:04d}", kept=i < 2, valid=True if i < 2 else None,
+             first_rejected_stage=None if i < 2 else "geometry" if i < 502 else "energy")
+        for i in range(1000)
+    ]
+    process = start_mcp_server("compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path)})
+    sequence = count(2)
+
+    def tool(name, args):
+        return call_mcp_tool(process, name, args, next(sequence))
+
+    def run():
+        response = tool("chem_compute_call_tool", sample)
+        assert response["handler_executed"]
+        return response["result"]
+
+    try:
+        initialize_mcp(process)
+        assert "mlip" in tool("chem_compute_list_servers", {"compact": True})["servers"]
+        schema = tool("chem_compute_list_tools", dict(server="mlip", tool=sample["tool"], detail="full"))
+        assert schema["tools"][0]["inputSchema"]["properties"]["screens"]["type"] == "array"
+        summary = run()["screens"][0]
+        assert summary["total"] == 1000 and summary["stage_counts"] == dict(geometry=500, energy=498)
+        assert summary["unvalidated_count"] == 998 and summary["draw_count"] == 4
+        pin = summary["detail_page"]["sha256"]
+        screen["detail_page"] = dict(limit=8, offset=992, expected_sha256=pin)
+        page = run()["screens"][0]["detail_page"]
+        assert [row["candidate_id"] for row in page["candidates"]] == [f"c{i:04d}" for i in range(992, 1000)]
+        assert page["next_offset"] is None
+        assert all(row["design_inclusion_probability"] == pytest.approx(2 / 498)
+                   for row in page["candidates"])
+        screen.pop("detail_page")
+        full = run()["screens"][0]
+        assert len(json.dumps(summary)) < len(json.dumps(full)) / 3
+        assert summary["false_elimination_bounds"] == full["false_elimination_bounds"]
+        assert {item["first_rejected_stage"] for item in full["draw"]} == {"geometry", "energy"}
+        for index, item in enumerate(full["draw"]):
+            screen["candidates"][int(item["candidate_id"][1:])]["valid"] = index % 2 == 0
+        screen["expected_design_sha256"] = full["design_sha256"]
+        screen["detail_page"] = dict(limit=0, expected_sha256=pin)
+        assert "screen_detail_population_changed" in run()["blockers"]
+        screen["detail_page"].pop("expected_sha256")
+        estimate = run()["screens"][0]
+        assert estimate["design_pinned"] and estimate["status"] == "stratified_estimate"
+        assert estimate["false_elimination_rate"] == pytest.approx(499 / 501)
+        assert estimate["false_elimination_interval"]["lower"] < 499 / 501
+        screen["candidates"][60]["inclusion_probability"] = 0
+        blocked = run()["screens"][0]
+        assert blocked["false_elimination_rate"] is None
+        assert "zero_inclusion_probability" in blocked["limitations"]
+    finally:
+        process.terminate()
+        process.communicate(timeout=10)
+
+
+def test_coadsorbate_rigid_groups_and_parent_force_difference(call):
+    args = batch()
+    for row in args["aligned_frames"]:
+        row.update(adsorbate_indices=[1, 2], rigid_groups={"N": [1], "O": [2]},
+                   force_error_limit_ev_per_angstrom=1.5)
+        if row["ml"]["weight_ref"] == "m2":
+            row["ml"]["forces_ev_per_angstrom"][2] = [0, 0, 1]
+    result = call(args)
+    observation = result["aligned"]["frames"][0]
+    assert observation["rigid_groups"]["N"]["raw"]["ml"]["normal_ev_per_angstrom"] == -1
+    assert observation["rigid_groups"]["O"]["raw"]["ml"]["normal_ev_per_angstrom"] == 0
+    assert observation["force_outliers"]["dft_indices"] == [1]
+    paired = result["comparisons"][0]["dft_check"]["paired_parent_force_differences"][0]
+    assert paired["parents"] == 3
+    assert paired["parent_mean_t95"] == pytest.approx([-2 / 3**0.5] * 2)
+    args["aligned_frames"][0]["rigid_groups"]["O"] = [1, 2]
+    assert call(args)["aligned"]["frames"][0]["reason"] == "rigid_groups_must_partition_adsorbate"
+
+
+def test_pair_cost_attempts_are_separated_by_hardware_and_terminal_state(call):
+    args = plan()
+    origin = args["abc_plan"]["origins"][0]
+    origin["rotation_group"] = "rotation-family"
+    frozen = call(args)["abc"]["paired"]["origins"][0]
+    args["abc_plan"]["attempts"] = [
+        dict(frozen, arm="A", system_id="direct", attempt=1, hardware="cpu-1",
+             state="COMPLETED", accepted=True, dft_core_hours=3.0),
+        dict(frozen, arm="C", system_id="relaxed", attempt=1, hardware="cpu-2",
+             state="CANCELED", dft_core_hours=0.5),
+        dict(frozen, arm="C", system_id="relaxed", attempt=2, hardware="cpu-2",
+             state="RUNNING", dft_core_hours=1.0),
+    ]
+    abc = call(args)["abc"]
+    base, treatment = abc["observed_cost_strata"]
+    assert base["final_states"] == {"COMPLETED": 1}
+    assert (treatment["hardware"], treatment["retries"], treatment["observed_core_hours"]) == (
+        "cpu-2", 1, 1.5,
+    )
+    assert treatment["final_states"] == {"RUNNING": 1} and abc["closed"] is False
+    args["abc_plan"]["attempts"][-1]["hardware"] = "different"
+    assert "unmatched_or_incomplete_attempt_history" in call(args)["blockers"]
+    args["abc_plan"]["attempts"] = []
+    alternate = deepcopy(origin)
+    alternate.update(pair_id="outside", parent_id="other", metal="Ag")
+    alternate["initial"]["geometry"]["positions_angstrom"][1][2] += 0.03
+    args["abc_plan"]["origins"].append(alternate)
+    assert "parent_or_geometry_leakage" in call(args)["blockers"]
 
 
 def test_dft_energy_conventions_cannot_mix(call):

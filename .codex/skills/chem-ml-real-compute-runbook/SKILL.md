@@ -57,7 +57,7 @@ Call `mlip_compare_model_agreement` with `result_rows=[]` and `aligned_frames`. 
 
 Run the example with the fixture's aligned frames and original A/B/C plan. Replace the example model and settings with the values in your receipts. Set `pair_plan.abc_structures_sha256` to the earlier `abc.structures_sha256` and replay `abc_plan` in the same call. The branch, mother structure, geometry, mask and weight are checked before branch review flags augment the energy-based retained set. Use full scored scan records, recovered from the verified details file if the score receipt was compact.
 
-```json mcp=mlip_compare_model_agreement
+```json mcp=mlip_compare_model_agreement case=paired
 {
   "server": "mlip",
   "tool": "mlip_compare_model_agreement",
@@ -73,6 +73,32 @@ Run the example with the fixture's aligned frames and original A/B/C plan. Repla
       "allow_pending_references": true,
       "dft_settings_hash": "pbe"
     }
+  }
+}
+```
+
+For coadsorbates, supply `rigid_groups` as a partition of `adsorbate_indices` in DFT atom order. Compare the net force and torque of each molecule. Use `force_error_limit_ev_per_angstrom` when there is a declared outlier threshold. Compare `paired_parent_force_differences` within metal, facet and species. Each mother structure contributes once, with a descriptive t interval when there is more than one parent. Keep `rotation_group` with the mother structure when declaring held-out metals. In `abc.observed_cost_strata`, inspect hardware, observed core-hours, retries, terminal states and missing costs before interpreting efficiency.
+
+Use the paged example with the fixture candidate pool. An ordered `selection_stages` list and each rejected row's `first_rejected_stage` split the sample design at the first rejection. A zero inclusion probability in an incomplete pool leaves finite-pool bounds available and blocks the weighted estimate. Set `detail_page.limit=0` for counts and a snapshot hash. Request finite pages with its SHA-256 as `expected_sha256`. After a label changes, refresh the snapshot hash and reuse the unchanged design hash when the original selection and draw still apply. The caller resupplies the pool on each read.
+
+```json mcp=mlip_compare_model_agreement case=screen_page
+{
+  "server": "mlip",
+  "tool": "mlip_compare_model_agreement",
+  "arguments": {
+    "result_rows": [],
+    "screens": [{
+      "composition": "CuNO",
+      "model_version": "fixture-score",
+      "dft_settings_hash": "fixture-pbe",
+      "validity_rule": "intact",
+      "k": 2,
+      "degeneracy_ev": 0.01,
+      "selection_stages": ["geometry", "energy"],
+      "sampling": "stratified_srswor",
+      "draw": {"seed": 7, "rejected_per_stratum": 2},
+      "detail_page": {"offset": 0, "limit": 0}
+    }]
   }
 }
 ```
