@@ -4,7 +4,9 @@ from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, star
 
 
 def _task():
-    args = skill_example("chem-reaction-kinetics", "chem_compute_campaign_plan_followups")
+    args = skill_example(
+        "chem-reaction-kinetics", "chem_compute_campaign_plan_followups", case="spatial_adsorption"
+    )
     assert set(args) == {"task"} and args["task"]["task_family"] == "microkinetics"
     assert args["task"]["handoff"]["model"] == "lattice_kmc"
     return args["task"]
@@ -48,6 +50,9 @@ def test_spatial_kmc_stdio_resume():
         exposure = result["windows"]["production"]["event_exposure"][0]
         assert exposure["window_event_probability"]["hit_replicas"] == 2
         assert exposure["window_event_probability"]["ci95"] == pytest.approx([0.025**0.5, 1])
+        assert exposure["first_passage"]["median_wait_s"] > 0
+        assert exposure["first_passage"]["checkpoints"][-1]["hit_replicas"] == 2
+        assert checkpoint["contract_version"].endswith(".v4")
         expected = direct["required_followups"][0]
         assert result["windows"] == expected["windows"]
         assert result["checkpoint"] == expected["checkpoint"]
