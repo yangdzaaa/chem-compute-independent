@@ -149,6 +149,11 @@ def endpoint_record(segment, role):
             pressure=one(r"Pressure\s+([\d.]+)\s+Atm"),
             freeenergy=one(r"Sum of electronic and thermal Free Energies\s*=\s*([-\d.D+E]+)"),
         )
+        enthalpies = re.findall(rf"(?im)^[ \t]*Sum of electronic and thermal Enthalpies\s*=\s*({NUMBER})[ \t\r]*$", segment)
+        if len(enthalpies) == 1:
+            record["enthalpy"] = float(re.sub(r"[dD]", "E", enthalpies[0]))
+        elif len(enthalpies) > 1:
+            record["enthalpy_reason"] = "ambiguous_printed_enthalpy"
         energies = re.findall(r"SCF Done:\s+E\([^)]+\)\s*=\s*([-\d.D+E]+)", segment)
         if record.get("energy_scope") == "oniom":
             total = evidence["oniom_extrapolated_energy_hartree"]

@@ -112,7 +112,9 @@ class ProjectAnalysisService:
                 "source_index_base": 0, "frontend_framework_required": False}
         if operation=="spectra_batch":
             from chem_compute_core.molecular_spectra import batch
-            return self._finish(request,batch(request["parameters"],self._source,self.readers))
+            parameters = request["parameters"]
+            cache = self._spectral_projection if parameters.get("weighted") else None
+            return self._finish(request, batch(parameters, self._source, self.readers, cached_projection=cache))
         if operation == "output_summaries":
             from chem_compute_ops.molecular_summaries import summaries
 
@@ -296,6 +298,26 @@ class ProjectAnalysisService:
         if request.get("output_path"):
             return self._save(request["output_path"], result, request.get("base_sha256"))
         return {"status": "ok", "result": result}
+
+    def _spectral_projection(self, key, calculate):
+        from chem_compute_ops.project_field_store import ProjectFieldStore
+
+        root = self.files.evidence_root / "molecular-spectra" / self.files.project_identity
+        entry = root / (key + ".json")
+        try:
+            saved = json.loads(entry.read_bytes())
+            result = saved["result"]
+            if saved["checksum"] == molecular.identity([key, result]):
+                return result, True
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            pass
+        result = calculate()
+        if result["status"] == "available":
+            root.mkdir(parents=True, exist_ok=True)
+            ProjectFieldStore._write_cache(
+                entry, {"result": result, "checksum": molecular.identity([key, result])}
+            )
+        return result, False
 
     def _binary(self, path, raw):
         from chem_compute_ops.project_file_store import ProjectFileError

@@ -79,6 +79,11 @@ def evaluate(p, source, readers):
                         r["species_sigma_pka" if r["kind"] == "pka" else "species_sigma_v"] = (
                             err / factor
                         )
+                        reference_sigma = r.get("reference_sigma_ev")
+                        if reference_sigma is not None:
+                            r["combined_sigma_pka" if r["kind"] == "pka" else "combined_sigma_v"] = (
+                                math.hypot(err, F * reference_sigma) / factor
+                            )
             for cycle in case.get("cycles", []):
                 terms = cycle["terms"]
                 net = Counter()
@@ -92,7 +97,7 @@ def evaluate(p, source, readers):
                 residual = math.fsum(
                     w * labels[label]["cycle_energy_kj_mol"] for label, w in terms.items()
                 )
-                row["closures"].append(dict(terms=terms, residual_kj_mol=residual))
+                row["closures"].append(dict(terms=terms, residual_kj_mol=residual, scope="molecular_gibbs_terms"))
         except ERRORS as exc:
             row.update(status="blocked", reason=str(exc))
     for left, right in p.get("compare", []):

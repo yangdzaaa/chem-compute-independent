@@ -204,7 +204,10 @@ def test_completed_restart_reuses_verified_new_bytes(poll):
     tail.write_bytes(new[:-2])
     assert run(source=dict(parts=parts))["reason"] == "part_digest_mismatch"
     tail.write_bytes(new)
-    assert run(source=dict(parts=parts))["reviewed_segment"] == cold["reviewed_segment"]
+    recovered = run(source=dict(parts=parts))
+    assert recovered["reviewed_segment"] == cold["reviewed_segment"]
+    assert recovered["io"]["mode"] == "parts_resume"
+    assert recovered["io"]["read_bytes"] == len(new)
 
 
 def test_same_size_early_rewrite_cold_parity_without_a_second_prefix_read(poll):

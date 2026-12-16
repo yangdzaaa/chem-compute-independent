@@ -5,6 +5,23 @@ from chem_compute_ops.project_file_store import ProjectFileStore
 pytest_plugins = ("packages.chem_compute_ops.tests.test_project_application",)
 
 
+def test_irc_initial_displacements_preserve_opposite_mode_direction():
+    from chem_compute_core.molecular_irc import check_initial_direction
+
+    numbers = [6, 8, 1]
+    coords = [[0, 0, 0], [2.8, 0, 0], [1.4, 0.2, 0]]
+    vector = [[0, 0, 0], [0, 0, 0], [1, 0, 0]]
+    data = dict(atomnos=numbers, atomcoords=[coords], vibfreqs=[-100, 200], vibdisps=[vector, vector])
+    path = dict(records={})
+    for role, x in (("forward", 1.41), ("reverse", 1.39)):
+        path["records"][role] = dict(first_angstrom=coords, second_angstrom=[*coords[:2], [x, 0.2, 0]])
+    result = check_initial_direction(data, -100, (numbers, coords), [0, 1, 2], path, 0.9)
+    assert result["signed_overlap"] == pytest.approx({"forward": 1, "reverse": -1}, abs=1e-4)
+    path["records"]["reverse"]["second_angstrom"] = path["records"]["forward"]["second_angstrom"]
+    with pytest.raises(ValueError, match="off_imaginary_mode"):
+        check_initial_direction(data, -100, (numbers, coords), [0, 1, 2], path, 0.9)
+
+
 def witness(engine, role):
     direction = role in ("forward", "reverse")
     product = role in ("forward", "product")
