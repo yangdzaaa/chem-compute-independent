@@ -53,6 +53,24 @@ def snapshot(profile):
     return plan(dict(md_analysis=profile, center=91, cutoff_angstrom=2.0, target="dft"))
 
 
+def test_input_files(profile, tmp_path):
+    import hashlib
+
+    paths = [tmp_path / name for name in ("top.gro", "run.xtc")]
+    profile.update(topology=str(paths[0]), paths=[str(paths[1])], input_sha256={})
+    for path in paths:
+        path.write_bytes(path.name.encode())
+        profile["input_sha256"][str(path)] = hashlib.sha256(path.name.encode()).hexdigest()
+    out = snapshot(profile)["required_followups"][0]
+    assert out["md_source"]["input_identity_checked"]
+    paths[1].write_bytes(b"changed")
+    assert snapshot(profile)["status"] == "BLOCK"
+    paths[1].write_bytes(b"run.xtc")
+    assert snapshot(profile)["status"] == "ok"
+    profile["result"]["snapshots"][0]["xyz_nm"].pop()
+    assert snapshot(profile)["status"] == "BLOCK"
+
+
 def test_md_receipt(profile):
     out = snapshot(profile)["required_followups"][0]
     assert out["particle_ids"] == [91, 2, 37]

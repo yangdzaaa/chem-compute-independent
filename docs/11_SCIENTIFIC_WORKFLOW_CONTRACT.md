@@ -183,8 +183,17 @@ See the executable [request examples](../packages/chem_compute_core/tests/test_c
 * For streaming density set `md_analysis.stream_request` to the original
   density arguments and supply `result`, `sampling_ref` and `temperature_k`.
   Keep topology and trajectory files available for identity checks. Use
-  complete blocks without pending bytes. No coordinates or paired block
-  traces are reconstructed. Independent replica evidence is required for
+  complete blocks without pending bytes. A final summary alone supplies
+  conservative per-marker block bounds, without coordinates or covariance.
+  For an immutable sequence of equal-duration segments, save the density
+  `resume_state` after each complete block. Pass the first N-1 states in
+  `md_analysis.block_prefixes` in order (for replicas, keyed by seed string).
+  The last state comes from the result. Missing intermediate states,
+  mismatched file prefixes, timing or second moments invalidate the trace.
+  For one run supply `local_activity.independent_blocks_ref` only when
+  decorrelation is established. The paired jackknife propagates uncertainty
+  through kinetics at mean concentrations. Replicas receive equal weight
+  regardless of length. Independent replica evidence is required for
   between-run error estimates. See the [density examples](../packages/chem_compute_core/tests/test_stream_density_bridge.py).
   Compare directional and net fluxes in inverse seconds per reference site.
   Near cancellation the steady review withholds selectivity and rate control

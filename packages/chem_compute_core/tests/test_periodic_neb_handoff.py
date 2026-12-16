@@ -83,6 +83,46 @@ def receipt():
     )
 
 
+def test_direction_and_thermal_closure():
+    import math
+
+    from scipy.constants import Boltzmann, Planck, electron_volt
+
+    r = receipt()
+    h = r["harmonic_barriers"]
+    h["direction"] = dict(status="review", downhill_relaxations_verified=False)
+    tst = dict(
+        status="review",
+        scope="unimolecular_harmonic",
+        transmission_coefficient=1.0,
+        mode_direction_verified=True,
+        direction=h["direction"],
+    )
+    r["endpoint_comparison"]["tst"] = tst
+    kt = Boltzmann * 300
+    for side in ("forward", "reverse"):
+        log = (
+            math.log(kt / Planck) - h[side]["harmonic_free_energy_barrier_ev"] * electron_volt / kt
+        )
+        tst[side + "_log_s_inv"] = log
+        tst[side + "_s_inv"] = math.exp(log)
+    for state in h["states"].values():
+        state.update(
+            vibrational_internal_energy_ev=state["frequency_correction_ev"],
+            vibrational_entropy_ev_per_k=0.0,
+        )
+    for side in ("forward", "reverse"):
+        h[side].update(
+            delta_vibrational_energy_ev=0.03, delta_entropy_ev_per_k=0.0, closure_error_ev=0.0
+        )
+    assert plan(network(r), "microkinetics")["status"] == "ok"
+    h["reverse"]["delta_entropy_ev_per_k"] = 0.001
+    assert plan(network(r), "microkinetics")["status"] == "BLOCK"
+    h["reverse"]["delta_entropy_ev_per_k"] = 0.0
+    h["direction"] = dict(status="blocked")
+    assert plan(network(r), "microkinetics")["status"] == "BLOCK"
+
+
 def test_neb():
     data = network(receipt())
     out = plan(data, "microkinetics")

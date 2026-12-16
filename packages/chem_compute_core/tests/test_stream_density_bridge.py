@@ -68,6 +68,47 @@ def test_online(online):
     assert plan(online, "microkinetics")["status"] == "BLOCK"
 
 
+def test_paired_prefixes(online):
+    import numpy as np
+
+    md = online["md_analysis"]
+    result = md["result"]
+    rows = np.array([[0.05, 0.25], [0.1, 0.2], [0.15, 0.15]])
+    states = []
+    for n in range(1, 4):
+        state = dict(result["resume_state"])
+        del state["state_sha256"]
+        state.update(
+            selected=n * 2,
+            total=n * 2,
+            first_time=0.0,
+            interval=1.0,
+            mean=rows[:n].mean(0)[:, None].tolist(),
+            m2=(rows[:n].var(0) * n)[:, None].tolist(),
+        )
+        state["state_sha256"] = digest(state)
+        states.append(state)
+    result.update(frames=6, blocks=3, resume_state=states[-1])
+    for label in "CN":
+        result[label]["block_sem_mol_L"] = [0.05 / np.sqrt(3)]
+    md["block_prefixes"] = states[:-1]
+    out = plan(online, "microkinetics")["required_followups"][0]
+    assert out["uncertainty"]["status"] == "insufficient_evidence"
+    online["local_activity"]["independent_blocks_ref"] = "decorrelation-study"
+    out = plan(online, "microkinetics")["required_followups"][0]
+    assert out["uncertainty"]["selectivity_sem"]["COout"] == pytest.approx(1 / 6 / np.sqrt(3))
+    assert out["uncertainty"]["mean_covariance_mol2_L2"][0][1] == pytest.approx(-(0.05**2) / 3)
+    for key, bad in [("interval", 2.0), ("total", 3), ("m2", [[0.1], [0.1]]), ("config", "other")]:
+        changed = dict(states[0])
+        del changed["state_sha256"]
+        changed[key] = bad
+        changed["state_sha256"] = digest(changed)
+        md["block_prefixes"] = [changed, states[1]]
+        assert plan(online, "microkinetics")["status"] == "BLOCK"
+    md["block_prefixes"] = states[:1]
+    assert plan(online, "microkinetics")["status"] == "BLOCK"
+
+
 @pytest.mark.parametrize("case", ["metadata", "replaced", "partial", "statistics", "topology"])
 def test_bad_online(online, tmp_path, case):
     md = online["md_analysis"]

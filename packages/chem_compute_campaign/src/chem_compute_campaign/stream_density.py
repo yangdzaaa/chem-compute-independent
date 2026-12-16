@@ -24,6 +24,46 @@ def _identity(path):
     ]
 
 
+def _paired(prefixes, final, width, stride, index):
+    """Invert consecutive Welford means, checking the independent M2 recurrence."""
+    if not isinstance(prefixes, list) or len(prefixes) + 1 != final["selected"] // width:
+        raise ValueError("missing_density_block")
+    previous = np.zeros_like(final["mean"], dtype=float)
+    variance_sum = np.zeros_like(previous)
+    samples = []
+    dt = final["interval"]
+    if not np.isfinite(dt) or dt <= 0 or stride < 1:
+        raise ValueError("invalid_density_interval")
+    for i, record in enumerate([*prefixes, final], 1):
+        state = dict(record)
+        if (
+            state.pop("state_sha256") != _digest(state)
+            or state["config"] != final["config"]
+            or not state["files"]
+            or state["files"] != final["files"][: len(state["files"])]
+            or state["selected"] != i * width
+            or state["first_time"] != final["first_time"]
+            or not np.isclose(state["interval"], dt, rtol=1e-6, atol=0)
+            or state["total"] != final["total"] - (final["selected"] - i * width) * stride
+            or np.any(state.get("pending", 0))
+        ):
+            raise ValueError("inconsistent_density_prefix")
+        mean = np.asarray(state["mean"])
+        if mean.shape != previous.shape or np.shape(state["m2"]) != previous.shape:
+            raise ValueError("invalid_density_prefix_shape")
+        sample = previous + i * (mean - previous)
+        variance_sum += (sample - previous) * (sample - mean)
+        if (
+            not np.isfinite(sample).all()
+            or sample.min() < -1e-12
+            or not np.allclose(variance_sum, state["m2"], rtol=1e-8, atol=1e-14)
+        ):
+            raise ValueError("inconsistent_density_prefix_moments")
+        samples.append(np.maximum(sample[:, index], 0))
+        previous = mean
+    return np.asarray(samples)
+
+
 def stream_density(md, cfg):
     source = md["result"]
     args = dict(md["stream_request"])
@@ -47,7 +87,7 @@ def stream_density(md, cfg):
         or source.get("blockers")
         or source.get("readiness", {}).get("blockers")
         or cfg.exposure
-        or cfg.independent_blocks_ref
+        or (cfg.independent_blocks_ref and ("block_prefixes" not in md or len(replicas) != 1))
         or not isinstance(md["sampling_ref"], str)
         or not md["sampling_ref"].strip()
         or len({r["seed"] for r in replicas}) != len(replicas)
@@ -123,7 +163,25 @@ def stream_density(md, cfg):
                 ):
                     raise ValueError("stream_moments_mismatch")
         # Bound every individual complete-block mean using its squared deviation sum.
-        if np.any(average[:, index] + np.sqrt(m2[:, index] * (n - 1) / n) > cfg.max_mol_L):
+        radius = np.sqrt(m2[:, index] * (n - 1) / n)
+        low, high = np.maximum(0, average[:, index] - radius), average[:, index] + radius
+        trace = {}
+        if "block_prefixes" in md:
+            prefixes = md["block_prefixes"]
+            if len(replicas) > 1:
+                if set(prefixes) != {str(r["seed"]) for r in replicas}:
+                    raise ValueError("missing_replica_prefixes")
+                prefixes = prefixes[str(seed)]
+            paired = _paired(
+                prefixes, dict(state, state_sha256=digest), args["block_frames"], stride, index
+            )
+            low, high = paired.min(0), paired.max(0)
+            trace = dict(
+                prefix_sha256=[s["state_sha256"] for s in prefixes],
+                block_duration_ps=state["interval"] * stride * args["block_frames"],
+                paired_CN_mol_L=paired.tolist(),
+            )
+        if np.any(high > cfg.max_mol_L):
             raise ValueError("stream_dilute_range_not_established")
         means.append(average)
         evidence.append(
@@ -134,6 +192,10 @@ def stream_density(md, cfg):
                 state_sha256=digest,
                 paths=spec["paths"],
                 new_frames=run["new_frames"],
+                block_bounds_mol_L={
+                    k: [float(a), float(b)] for k, a, b in zip("CN", low, high, strict=True)
+                },
+                **trace,
             )
         )
     if len(means) > 1:
@@ -148,7 +210,14 @@ def stream_density(md, cfg):
                     actual, expected, atol=1e-12, rtol=1e-9
                 ):
                     raise ValueError("stream_replica_mismatch")
-    return np.asarray(means)[:, :, index], dict(
+    single_trace = len(means) == 1 and "block_prefixes" in md
+    values = (
+        np.asarray(evidence[0]["paired_CN_mol_L"])
+        if single_trace
+        else np.asarray(means)[:, :, index]
+    )
+    return values, dict(
+        paired_blocks=single_trace,
         sampling_ref=md["sampling_ref"],
         topology=topology[0],
         replicas=evidence,

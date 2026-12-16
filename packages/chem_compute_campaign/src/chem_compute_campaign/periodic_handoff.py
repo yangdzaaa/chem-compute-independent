@@ -256,6 +256,15 @@ def bind_neb(data):
         if h["status"] != "review":
             raise ValueError("harmonic_correction_unavailable:" + str(h.get("reason", "missing")))
         comparison = r["endpoint_comparison"]
+        mode = h.get("direction")
+        rates = comparison.get("tst") or {}
+        if (
+            not isinstance(rates, dict)
+            or mode != rates.get("direction")
+            or rates.get("mode_direction_verified", False) is not (mode is not None)
+            or (mode is not None and (not isinstance(mode, dict) or mode.get("status") != "review"))
+        ):
+            raise ValueError("inconsistent_neb_mode_direction")
         if comparison["status"] != "review" or comparison.get("blockers"):
             raise ValueError("endpoint_review_failed:" + str(comparison.get("blockers")))
         a, b = binding["initial"], binding["final"]
@@ -285,9 +294,39 @@ def bind_neb(data):
             ):
                 raise ValueError("invalid_neb_frequency_evidence")
         barriers = []
+        thermal = any(
+            key in h[side]
+            for side in ("forward", "reverse")
+            for key in ("delta_vibrational_energy_ev", "delta_entropy_ev_per_k", "closure_error_ev")
+        )
         for direction, name in (("forward", "initial"), ("reverse", "final")):
             el = r[direction + "_barrier_ev"]
             terms = h[direction]
+            if thermal:
+                ts, endpoint = states["transition"], states[name]
+                du = (
+                    ts["vibrational_internal_energy_ev"]
+                    - endpoint["vibrational_internal_energy_ev"]
+                )
+                ds = ts["vibrational_entropy_ev_per_k"] - endpoint["vibrational_entropy_ev_per_k"]
+                error = (
+                    du
+                    - h["temperature_k"] * ds
+                    - (ts["frequency_correction_ev"] - endpoint["frequency_correction_ev"])
+                )
+                if not all(
+                    math.isclose(a, b, rel_tol=0, abs_tol=1e-9)
+                    for a, b in (
+                        (du, terms["delta_vibrational_energy_ev"]),
+                        (
+                            ds * h["temperature_k"],
+                            terms["delta_entropy_ev_per_k"] * h["temperature_k"],
+                        ),
+                        (error, 0.0),
+                        (error, terms["closure_error_ev"]),
+                    )
+                ):
+                    raise ValueError("inconsistent_neb_thermal_closure")
             if el != terms["electronic_barrier_ev"]:
                 raise ValueError("electronic_barrier_mismatch")
             for key, field in (
