@@ -255,6 +255,7 @@ def stream_outcar_summary(
     poscar_path: Path | None = None,
     capture_relaxation_step: bool = False,
     capture_initial_geometry: bool = False,
+    project_lattice_forces: bool = False,
     health_options: JsonDict | None = None,
     contents: bytes | None = None,
 ) -> JsonDict:
@@ -262,6 +263,7 @@ def stream_outcar_summary(
         poscar_path or path.parent / "POSCAR",
         capture_relaxation_step=capture_relaxation_step,
         capture_initial_geometry=capture_initial_geometry,
+        project_lattice_forces=project_lattice_forces,
         health_options=health_options,
     )
     identity = scan_text_log(path, consume, buffer_bytes=buffer_bytes, contents=contents)
@@ -273,6 +275,7 @@ def outcar_collector(
     *,
     capture_relaxation_step: bool = False,
     capture_initial_geometry: bool = False,
+    project_lattice_forces: bool = False,
     health_options: JsonDict | None = None,
     history_limit: int | None = None,
 ):
@@ -312,11 +315,18 @@ def outcar_collector(
     tail = ""
     temperatures = 0
     mask = None
+    lattice = None
     try:
-        mask = poscar_free_mask(structure) if structure.is_file() else None
+        if structure.is_file():
+            mask = poscar_free_mask(structure, project_lattice=project_lattice_forces)
+        if project_lattice_forces and mask and any(0 < sum(flags) < 3 for flags in mask):
+            from ase.io.vasp import read_vasp
+
+            lattice = read_vasp(structure).cell.array
     except (ValueError, IndexError, OSError) as exc:
         summary["force_mask_warning"] = str(exc)
-    forces = ForceMetrics(mask, capture_final_step=capture_relaxation_step)
+        mask = None
+    forces = ForceMetrics(mask, capture_final_step=capture_relaxation_step, lattice=lattice)
     from chem_compute_vasp.ionic_health import IonicHealth
 
     health = IonicHealth(health_options) if health_options is not None else None

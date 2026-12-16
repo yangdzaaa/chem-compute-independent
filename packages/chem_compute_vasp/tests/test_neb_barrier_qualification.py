@@ -550,6 +550,12 @@ def test_neb_thermal_endpoint_closure_stdio(tmp_path, monkeypatch):
         broken = review()["downhill"]
         assert broken["reverse"]["reason"] == "restart_energy_mismatch"
         assert broken["forward"]["status"] == "review"
+        bad_lattice = "direct lattice vectors     reciprocal lattice vectors\n10 0 0\n0 11 0\n0 0 10\n"
+        (restart/"OUTCAR").write_text(original.replace("Iteration 2", bad_lattice + "Iteration 2"))
+        review_with_wrong_lattice = review()["downhill"]
+        assert review_with_wrong_lattice["reverse"]["reason"] == "downhill_executed_cell_mismatch"
+        assert review_with_wrong_lattice["reverse"]["retry_from_segment"] == 1
+        assert review_with_wrong_lattice["forward"]["segments"][0]["reused"]
         (restart/"OUTCAR").write_text(original.replace("reached required accuracy",""))
         assert review()["downhill"]["reverse"]["retry_from_segment"] == 1
         (restart/"OUTCAR").write_text(original)

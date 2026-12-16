@@ -711,7 +711,7 @@ def _review_saddle(root, family, tags, mode, options, report, *, image_observati
     from ase.io.vasp import read_vasp
     from chem_compute_vasp.calculation_analysis import _check_relaxation_geometry
     from chem_compute_vasp.force_metrics import poscar_mask_text
-    from chem_compute_vasp.neb_image_review import assert_periodic_atom_mapping
+    from chem_compute_vasp.neb_image_review import assert_periodic_atom_mapping, image_sequence
 
     from servers.vasp_campaign_snapshot import read_campaign_outcar_tail
 
@@ -720,10 +720,10 @@ def _review_saddle(root, family, tags, mode, options, report, *, image_observati
               "LHFCALC", "HFSCREEN", "AEXX", "IVDW", "LSOL", "EB_K", "EFIELD", "LDIPOL", "IDIPOL",
               "DIPOL", "LSORBIT", "SAXIS", "LNONCOLLINEAR", "ISMEAR", "SIGMA"}
     if family == "neb":
-        directories = sorted((p for p in root.iterdir() if p.is_dir() and p.name.isdecimal()),
-                             key=lambda p: int(p.name))
-        if [int(p.name) for p in directories] != list(range(int(tags["IMAGES"]) + 2)):
+        indexed, missing, unexpected = image_sequence(root, tags.get("IMAGES"))
+        if missing or unexpected:
             raise ValueError("missing_or_duplicate_image")
+        directories = list(indexed.values())
     else:
         directories = [root / "initial", root, root / "final"]
     geometries = []
@@ -743,7 +743,7 @@ def _review_saddle(root, family, tags, mode, options, report, *, image_observati
         geometry = (directory / filename).read_bytes()
         geometry_text = geometry.decode("utf-8")
         atoms = read_vasp(StringIO(geometry_text))
-        mask = poscar_mask_text(geometry_text)
+        mask = poscar_mask_text(geometry_text, project_lattice=True)
         if geometries and (not np.array_equal(atoms.numbers, geometries[0].numbers)
                            or not np.allclose(atoms.cell, geometries[0].cell, atol=1e-6, rtol=0)):
             raise ValueError("cell_or_index_mapping_mismatch:" + label)
@@ -772,7 +772,7 @@ def _review_saddle(root, family, tags, mode, options, report, *, image_observati
             row.update(energy_ev=energies[-1], outcar_sha256=observation["outcar_sha256"],
                        max_force_ev_ang=observation["active_max_force_ev_per_ang"])
             continue
-        summary = stream_outcar_summary(out, capture_relaxation_step=True)
+        summary = stream_outcar_summary(out, capture_relaxation_step=True, project_lattice_forces=True)
         tail = read_campaign_outcar_tail(out, 2_000_000)
         cycle = re.split(r"(?im)^\s*vasp\.\d|Iteration\s+\d+\(\s*1\)", tail)[-1]
         if not re.search(r"general timing and accounting informations|voluntary context switches", cycle, re.I):
@@ -836,7 +836,7 @@ def _review_saddle(root, family, tags, mode, options, report, *, image_observati
     v = read_vasp(vib / "POSCAR")
     if (not np.array_equal(v.numbers, ts.numbers) or not np.allclose(v.cell, ts.cell, atol=1e-6, rtol=0)
             or np.max(find_mic(v.positions-ts.positions, ts.cell)[1]) > 1e-5
-            or poscar_mask_text((vib / "POSCAR").read_text()) != path_mask
+            or poscar_mask_text((vib / "POSCAR").read_text(), project_lattice=True) != path_mask
             or any((vib / name).read_bytes() != (root / name).read_bytes() for name in ("KPOINTS", "POTCAR"))):
         raise ValueError("saddle_frequency_reference_mismatch")
     with (vib / "OUTCAR").open(errors="replace") as lines:

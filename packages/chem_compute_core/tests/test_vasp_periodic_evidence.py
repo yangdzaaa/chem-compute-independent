@@ -155,6 +155,39 @@ def route(tmp_path):
         process.wait()
 
 
+@pytest.fixture
+def public_vasp_route(tmp_path):
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+
+    evidence = tmp_path / "public-mcp-evidence"
+    evidence.mkdir()
+    process = start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path),
+        "CHEM_COMPUTE_EVIDENCE_ROOT": str(evidence),
+        "CHEM_COMPUTE_AUTHORITY_DB": str(evidence / "authority.sqlite3"),
+        "CHEM_COMPUTE_TASK_AUTHORITY_DSN": "",
+    })
+    try:
+        initialize_mcp(process)
+        assert "vasp" in call_mcp_tool(process, "chem_compute_list_servers", {})["servers"]
+        schema = call_mcp_tool(process, "chem_compute_list_tools", {
+            "server": "vasp", "tool": "vasp_task_family_check", "detail": "full",
+        })
+        assert "saddle_review" in schema["tools"][0]["inputSchema"]["properties"]
+
+        def call(example, **arguments):
+            call = call_mcp_tool(process, "chem_compute_call_tool", {
+                **example, "arguments": {**example["arguments"], "workdir": str(tmp_path), **arguments},
+            })
+            assert call["call_status"] == "ok" and not call["can_promote_to_success"], call
+            return call["result"]
+
+        yield call
+    finally:
+        process.kill()
+        process.wait()
+
+
 def test_neb_restart_and_stress_stdio(tmp_path, route):
     write_minimal_vasp_input_set(tmp_path)
     (tmp_path / "INCAR").write_text("IMAGES=1\nIBRION=3\n")
@@ -451,7 +484,10 @@ def test_saddle_path_rejects_same_species_permutation(tmp_path, route):
     assert review()["blockers"] == ["ambiguous_atom_mapping"]
 
 
-def test_saddle_path_stdio(tmp_path, route):
+def test_saddle_path_stdio(tmp_path, public_vasp_route):
+    from _mcp_test_helpers import skill_example
+
+    example = skill_example("chem-vasp-real-compute-runbook", "vasp_neb_saddle_review")
     write_minimal_vasp_input_set(tmp_path)
     (tmp_path / "INCAR").write_text("IMAGES=1\nIBRION=3\nLCLIMB=T\n")
     start = "Iteration 1( 1)\naborting loop because EDIFF is reached\n"
@@ -471,8 +507,7 @@ def test_saddle_path_stdio(tmp_path, route):
     mode = start + "1 f/i= 2 THz 66.7 cm-1 8.3 meV\n X Y Z dx dy dz\n0 0 0 -1 0 0\n" + end
     (vib / "OUTCAR").write_text(mode)
     def run():
-        details = route("vasp_task_family_check", tmp_path, task_family="ci_neb", expected_frequency_modes=1,
-                        saddle_review=dict(min_overlap=.9, force_limit_ev_ang=.03))["details"]
+        details = public_vasp_route(example)["details"]
         return {**details["saddle"], "image_observations": details["image_observations"]}
     result = run()
     assert result["status"] == "review", result["image_observations"]["01"]
@@ -508,8 +543,7 @@ def test_saddle_path_stdio(tmp_path, route):
     for name in ("CONTCAR", "OUTCAR", "vib"):
         (tmp_path / "01" / name).rename(tmp_path / name)
     (tmp_path / "INCAR").write_text("IBRION=44\nNSW=20\n")
-    dimer = route("vasp_task_family_check", tmp_path, task_family="dimer", expected_frequency_modes=1,
-                  saddle_review=dict(min_overlap=.9, force_limit_ev_ang=.03))
+    dimer = public_vasp_route(example, task_family="dimer")
     assert dimer["details"]["saddle"]["absolute_overlap"] == pytest.approx(1)
     for name in ("CONTCAR", "OUTCAR", "vib"):
         (tmp_path / name).rename(tmp_path / "01" / name)
@@ -522,6 +556,54 @@ def test_saddle_path_stdio(tmp_path, route):
     assert "frequency_output_incomplete" in run()["blockers"]
     (tmp_path / "02/OUTCAR").unlink()
     assert "missing_outcar:02" in run()["blockers"]
+
+
+def test_saddle_uses_lattice_direction_for_skew_cell(tmp_path, public_vasp_route):
+    from _mcp_test_helpers import skill_example
+
+    example = skill_example("chem-vasp-real-compute-runbook", "vasp_neb_saddle_review")
+    write_minimal_vasp_input_set(tmp_path)
+    (tmp_path / "INCAR").write_text("IMAGES=1\nIBRION=3\nLCLIMB=T\n")
+    start = "Iteration 1( 1)\naborting loop because EDIFF is reached\n"
+    end = "General timing and accounting informations\n"
+    title = "H\n1\n10 10 0\n0 10 0\n0 0 10\nH\n1\nSelective dynamics\nDirect\n"
+    for name, coordinate, energy in (("00", -.02, -5), ("01", 0, -4), ("02", .02, -4.8)):
+        directory = tmp_path / name
+        write_minimal_vasp_input_set(directory)
+        for file in ("POSCAR", "CONTCAR"):
+            (directory / file).write_text(title + f"{coordinate} 0 0 T F F\n")
+        position = 10 * coordinate
+        (directory / "OUTCAR").write_text(
+            start + f"POSITION TOTAL-FORCE (eV/Angst)\n----\n{position} {position} 0 .04 -.02 0\n----\n"
+            + f"free energy TOTEN = {energy} eV\nreached required accuracy\n" + end)
+    vibration = tmp_path / "01/vib"
+    write_minimal_vasp_input_set(vibration)
+    (vibration / "POSCAR").write_text(title + "0 0 0 T F F\n")
+    (vibration / "INCAR").write_text("IBRION=5\n")
+    mode = start + "1 f/i= 2 THz 66.7 cm-1 8.3 meV\n X Y Z dx dy dz\n0 0 0 1 1 0\n" + end
+    (vibration / "OUTCAR").write_text(mode)
+    details = public_vasp_route(example)["details"]
+    assert details["saddle"]["status"] == "review", details["saddle"]
+    observed = details["image_observations"]["01"]
+    assert observed["active_max_force_ev_per_ang"] == pytest.approx(.02 / 2**.5)
+    assert observed["max_force_ev_per_ang"] > .03
+    endpoint = tmp_path / "02"
+    alias = tmp_path / "endpoint-original"
+    endpoint.rename(alias)
+    endpoint.symlink_to(alias, target_is_directory=True)
+    assert public_vasp_route(example)["details"]["saddle"]["blockers"] == ["missing_or_duplicate_image"]
+    endpoint.unlink()
+    alias.rename(endpoint)
+    endpoint_outcar = endpoint / "OUTCAR"
+    original = endpoint_outcar.read_text()
+    endpoint_outcar.write_text(original.replace(
+        "POSITION TOTAL-FORCE",
+        "direct lattice vectors     reciprocal lattice vectors\n10 11 0\n0 10 0\n0 0 10\nPOSITION TOTAL-FORCE",
+    ))
+    assert public_vasp_route(example)["details"]["saddle"]["blockers"] == ["endpoint_ionic_geometry_mismatch:02"]
+    endpoint_outcar.write_text(original)
+    (vibration / "OUTCAR").write_text(mode.replace("0 0 0 1 1 0", "0 0 0 1 0 0"))
+    assert "imaginary_mode_moves_fixed_dof" in public_vasp_route(example)["details"]["saddle"]["blockers"]
 
 
 def test_charge_envelope_stdio(tmp_path, route):

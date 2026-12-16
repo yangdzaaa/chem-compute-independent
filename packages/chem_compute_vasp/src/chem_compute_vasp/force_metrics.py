@@ -11,7 +11,8 @@ from typing import Any
 
 class ForceMetrics:
     def __init__(
-        self, mask: Sequence[Sequence[bool]] | None = None, *, capture_final_step: bool = False
+        self, mask: Sequence[Sequence[bool]] | None = None, *, capture_final_step: bool = False,
+        lattice: Any = None,
     ):
         self.mask = tuple(tuple(row) for row in mask) if mask is not None else None
         if self.mask is not None and (
@@ -28,6 +29,7 @@ class ForceMetrics:
         self.latest_complete = False
         self.history: list[dict[str, float | int | None]] = []
         self.capture_final_step = capture_final_step
+        self.lattice = lattice
         self.track_positions = capture_final_step
         self.positions: list[tuple[float, ...]] = []
         self.last_positions: list[tuple[float, ...]] = []
@@ -44,14 +46,7 @@ class ForceMetrics:
             values = [math.hypot(*row) for row in rows]
             value = max(values)
             self.peak = max(self.peak or 0, value)
-            active = (
-                [
-                    math.hypot(*(v if free else 0 for v, free in zip(row, flags, strict=True)))
-                    for row, flags in zip(rows, self.mask, strict=True)
-                ]
-                if self.mask is not None
-                else []
-            )
+            active = self._active_norms(rows)
             if self.capture_final_step:
                 self.history.clear()
             self.history.append(
@@ -109,17 +104,20 @@ class ForceMetrics:
             if math.isfinite(value):
                 self.summary_force = value
 
+    def _active_norms(self, rows: list[tuple[float, float, float]]) -> list[float]:
+        if self.mask is None or not rows:
+            return []
+        if self.lattice is not None:
+            return _mobile_force_norms(rows, self.mask, self.lattice)
+        return [
+            math.hypot(*(v if free else 0 for v, free in zip(row, flags, strict=True)))
+            for row, flags in zip(rows, self.mask, strict=True)
+        ]
+
     def result(self) -> dict[str, Any]:
         # Never accept an unterminated table at EOF as a complete ionic step.
         values = [math.hypot(*row) for row in self.last or []]
-        active = (
-            [
-                math.hypot(*(v if free else 0 for v, free in zip(row, flags, strict=True)))
-                for row, flags in zip(self.last, self.mask, strict=True)
-            ]
-            if self.last and self.mask is not None
-            else []
-        )
+        active = self._active_norms(self.last or [])
         return {
             "max_force_ev_per_ang": max(values) if values else self.summary_force,
             "active_max_force_ev_per_ang": max(active) if active else None,
@@ -146,6 +144,10 @@ def parse_force_metrics(text: str, mask: Sequence[Sequence[bool]] | None = None)
 
 def max_mobile_force(forces: Any, mask: Any, cell: Any) -> float:
     """Measure the force projected into each atom's allowed lattice directions."""
+    return max(_mobile_force_norms(forces, mask, cell))
+
+
+def _mobile_force_norms(forces: Any, mask: Any, cell: Any) -> list[float]:
     import numpy as np
 
     projected = np.asarray(forces, dtype=float).copy()
@@ -154,15 +156,15 @@ def max_mobile_force(forces: Any, mask: Any, cell: Any) -> float:
     for index in np.flatnonzero(flags.any(axis=1) & ~flags.all(axis=1)):
         basis = np.linalg.qr(np.asarray(cell)[flags[index]].T)[0]
         projected[index] = basis @ (basis.T @ projected[index])
-    return float(np.linalg.norm(projected, axis=1).max())
+    return np.linalg.norm(projected, axis=1).tolist()
 
 
-def poscar_free_mask(path: Path) -> tuple[tuple[bool, bool, bool], ...]:
+def poscar_free_mask(path: Path, *, project_lattice: bool = False) -> tuple[tuple[bool, bool, bool], ...]:
     # Read only the existing VASP mask contract; geometry remains owned by ASE.
-    return poscar_mask_text(path.read_text(encoding="utf-8"))
+    return poscar_mask_text(path.read_text(encoding="utf-8"), project_lattice=project_lattice)
 
 
-def poscar_mask_text(text: str) -> tuple[tuple[bool, bool, bool], ...]:
+def poscar_mask_text(text: str, *, project_lattice: bool = False) -> tuple[tuple[bool, bool, bool], ...]:
     lines = text.splitlines()
     if len(lines) < 8:
         raise ValueError("poscar_force_mask_incomplete")
@@ -183,7 +185,7 @@ def poscar_mask_text(text: str) -> tuple[tuple[bool, bool, bool], ...]:
             flags[i] = [v == "T" for v in values]
     # Mixed direct-coordinate constraints require a lattice projection. Full
     # frozen/free atoms are independent of the cell orientation.
-    if any(len(set(row)) > 1 for row in flags):
+    if not project_lattice and any(len(set(row)) > 1 for row in flags):
         cell = [[float(v) for v in line.split()[:3]] for line in lines[2:5]]
         if any(len(row) != 3 for row in cell) or any(
             abs(cell[i][j]) > 1e-12 for i in range(3) for j in range(3) if i != j
