@@ -144,7 +144,23 @@ Use `expected_settings` in `analysis_parameters` to check fixed settings against
 
 When a retry row identifies `review_artifacts`, inspect those files for the bound point and use the project's scoped collection request if copies are missing or incomplete. The list can include both sources of a disagreement. Reuse scans validate file identity across processes. A tolerance or budget change can be reviewed using the same observations. Request selected result fields when only the fit, retry list or replay counters are needed.
 
+For a cutoff–mesh interaction check at fixed geometry, supply the structure snapshot and use the following local acceptance example with the same tool. Preflight orders the four corners by cutoff, then mesh. Compare cutoff shifts at both meshes, mesh shifts at both cutoffs, and their mixed difference in eV/atom. A failed corner identifies one required observation. A complete rectangle outside tolerance leaves the number of further refinements unknown. Use separate scans for vacuum, thickness and supercell changes. Compare `reciprocal_mesh_spacing_inv_angstrom` across cells before interpreting the same integer mesh as the same sampling density.
+
+```json mcp=vasp_task_family_check case=cutoff_mesh
+{"server":"vasp","tool":"vasp_task_family_check","arguments":{"backend":"local","workdir":"/path/to/cutoff-mesh","task_family":"convergence","mode":"acceptance","reuse_observations":true,"modeling_request":{"request_id":"cutoff-mesh","axis":"encut_kpoints","values":{"encut":[400,500],"kpoints":[[2,2,1],[4,4,1]]}},"analysis_parameters":{"policy":"static-specialized-series.v1","tolerance_ev_per_atom":0.002,"interaction_tolerance_ev_per_atom":0.001,"max_additional_values":1}}}
+```
+
+Archived local convergence points can use `vasprun.xml.gz` in place of the plain XML. Check the returned artifact name when collecting a damaged archive. Keep OUTCAR plain for live monitoring and final review.
+
 Use the area of the two exposed faces for surface energy and the number of reference molecules for adsorption energy. For paired clean references, carry the ordered atom map and the independently relaxed structure into the review. Use the frozen and relaxed results with their deformation term. Check comparable spin constraints, solvent and field settings before applying thermal or reservoir shifts. The surface and adsorption formulas here use fixed-charge energies. For adsorption CHE, supply the actual temperature, voltage scale, standard-state reference and stoichiometry. The path handoff carries the static sigma-to-zero energy and a separately named TOTEN reference for NEB comparison.
+
+For a labeled two-face slab, give both `surface_terminations` and the integer `surface_reference_in_plane_matrix` that maps the bulk in-plane cell to the source slab. A nonstoichiometric surface uses the matrix in its reservoir specification. A slab with different faces yields their mean surface energy. Adsorption with extra exchanged species can use `adsorption_reservoirs` with the number of molecular references in the source cell and finite chemical potential bounds for each exchanged species. The frozen and relaxed clean references still describe the same substrate composition. For thermal use, bind the reservoir reference and temperature to the calculation.
+
+To evaluate a fixed-cell frequency spectrum on a temperature grid, supply the collected directory with the actual expected mode count and review the soft-mode threshold. The example uses one active mode. With an explicit pressure, the review reports vibrational internal energy plus the supplied pressure times the POSCAR cell volume. This fixed-volume term excludes thermal expansion, electronic energy and other contributions to the total enthalpy.
+
+```json mcp=vasp_task_family_check case=harmonic_grid
+{"server":"vasp","tool":"vasp_task_family_check","arguments":{"backend":"local","workdir":"/path/to/frequency","task_family":"frequency","expected_frequency_modes":1,"harmonic_grid":{"temperatures_k":[200,300,400],"minimum_frequency_cm1":50,"require_active_mode_count":true,"pressure_gpa":1}}}
+```
 
 For a slab with vacuum along the third lattice vector, check the live `vasp_kpoints_plan` schema and pass these arguments to `chem_compute_call_tool` to preview an explicit Gamma-centered grid.
 
@@ -271,6 +287,8 @@ For a collected fixed-cell CI-NEB path, discover `vasp_task_family_check` and pa
 Read `details.retry_internal_images` and the individual `image_observations` before reviewing the saddle. Match image indices, executed cells, constraints and complete ionic frames. The force threshold is in eV/Å and uses the projection onto the allowed lattice directions. Inspect both signed neighbor projections and the forward and reverse electronic barriers before requesting thermal corrections. For kinetics, use `vasp_neb_qualify_barrier` with bound frequency geometries and ordered downhill segments on both sides. Check `observed_lattice_count` in each downhill segment. A value of zero leaves the executed cell unverified by lattice records. Review the first failed segment and use its saved task identity to reconcile or recover the evidence. Missing output can be collected again for that image or segment while unchanged local observations are reused.
 
 Use minimum-image displacements for paths that cross the cell. For a bent path, check the projections on both segments adjacent to the saddle. The mode vector must be complete and belong to the same frequency OUTCAR used for the barrier review. If the vector is repeated, incomplete or comes from a changed log, recover the complete frequency output. Thermal endpoint comparison requires a common energy convention. For a sigma-to-zero adsorption record, pass its bound TOTEN in `neb_reference` and check reaction-energy closure in eV per cell.
+
+Use `review_artifacts_by_image` to locate the specific files to inspect or collect for a failed image. Direction review binds the ordered image identities and rejects reuse of a downhill OUTCAR across segments. With `harmonic_correction.temperatures_k`, each NEB temperature row reports the forward and reverse vibrational internal-energy and entropy changes and the corrected activation free energies.
 
 ## Monitoring Rule
 

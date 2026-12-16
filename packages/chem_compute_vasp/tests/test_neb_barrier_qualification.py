@@ -433,11 +433,26 @@ def test_neb_thermal_endpoint_closure_stdio(tmp_path, monkeypatch):
                 clean_reference="relaxed_clean", reference_states={"clean": "same"},
             )
     args = {"request": req.model_dump(mode="json"), "harmonic_correction": correction}
-    process = start_mcp_server("vasp", env_overrides={"CHEM_COMPUTE_EVIDENCE_ROOT":str(tmp_path/"cache")})
+    env = {"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path),
+           "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "cache"),
+           "CHEM_COMPUTE_AUTHORITY_DB": str(tmp_path / "cache" / "authority.sqlite3"),
+           "CHEM_COMPUTE_TASK_AUTHORITY_DSN": ""}
+    (tmp_path / "cache").mkdir()
+    process = start_mcp_server("compute", env_overrides=env)
     try:
         initialize_mcp(process)
+        assert "vasp" in call_mcp_tool(process, "chem_compute_list_servers", {})["servers"]
+        schema = call_mcp_tool(process, "chem_compute_list_tools", {
+            "server": "vasp", "tool": "vasp_neb_qualify_barrier", "detail": "full",
+        })
+        assert "temperatures_k" in schema["tools"][0]["inputSchema"]["properties"]["harmonic_correction"]["properties"]
+
         def run():
-            return call_mcp_tool(process, "vasp_neb_qualify_barrier", args)
+            reply = call_mcp_tool(process, "chem_compute_call_tool", {
+                "server": "vasp", "tool": "vasp_neb_qualify_barrier", "arguments": args,
+            })
+            assert reply["call_status"] == "ok" and not reply["can_promote_to_success"], reply
+            return reply["result"]
         report = run()
         assert report["endpoint_comparison"]["closure_error_ev"] == pytest.approx(0)
         assert report["harmonic_barriers"]["state_frequency_binding"] == "observed_frequency_poscar"
@@ -453,6 +468,14 @@ def test_neb_thermal_endpoint_closure_stdio(tmp_path, monkeypatch):
         rates = report["endpoint_comparison"]["tst"]
         assert rates["mode_direction_verified"]
         assert rates["direction"]["forward_displacement_angstrom"][0] == pytest.approx([.05,0,0])
+        assert [row["image_id"] for row in rates["direction"]["image_bindings"]] == ["00", "01", "02"]
+        correction["temperatures_k"] = [200, 300, 400]
+        grid = run()["harmonic_barriers"]["temperature_rows"]
+        for side in ("forward", "reverse"):
+            assert grid[1][side]["harmonic_free_energy_barrier_ev"] == pytest.approx(
+                report["harmonic_barriers"][side]["harmonic_free_energy_barrier_ev"])
+        assert all(row["reaction_harmonic_free_energy_ev"] == pytest.approx(.2) for row in grid)
+        del correction["temperatures_k"]
         for state in ("initial", "final"):
             endpoint = binding[state]
             endpoint["neb_reference"] = {"energy_convention": "toten", "energy_ev": endpoint["energy_ev"]}
@@ -493,11 +516,18 @@ def test_neb_thermal_endpoint_closure_stdio(tmp_path, monkeypatch):
         def review():
             return run()["harmonic_barriers"]["direction"]
         assert review()["downhill_relaxations_verified"]
+        reverse = Path(runs["reverse"][0]) / "OUTCAR"
+        reverse_bytes = reverse.read_bytes()
+        reverse.unlink()
+        reverse.hardlink_to(Path(runs["forward"][0]) / "OUTCAR")
+        assert review()["downhill"]["reverse"]["reason"] == "repeated_relaxation_outcar"
+        reverse.unlink()
+        reverse.write_bytes(reverse_bytes)
         correction["direction"]["downhill"]["reuse_observations"] = True
         assert review()["downhill_relaxations_verified"]
         process.kill()
         process.wait()
-        process = start_mcp_server("vasp", env_overrides={"CHEM_COMPUTE_EVIDENCE_ROOT":str(tmp_path/"cache")})
+        process = start_mcp_server("compute", env_overrides=env)
         initialize_mcp(process)
         warm = review()["downhill"]
         assert all(row["segments"][0]["reused"] for row in warm.values())

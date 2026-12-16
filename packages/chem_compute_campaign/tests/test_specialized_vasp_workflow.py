@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 from xml.etree.ElementTree import ParseError
 
@@ -492,6 +493,9 @@ def test_specialized_records_survive_overlapping_retries_and_reject_tampering(tm
 
 
 def test_eos_volume_series_via_router_with_cache_and_mixed_settings(tmp_path, monkeypatch):
+    import gzip
+    import shutil
+
     root = Path(__file__).resolve().parents[3]
     monkeypatch.syspath_prepend(str(root / "packages" / "chem_compute_core" / "tests"))
     from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
@@ -524,10 +528,10 @@ def test_eos_volume_series_via_router_with_cache_and_mixed_settings(tmp_path, mo
         })
         assert "volume" in schema["tools"][0]["inputSchema"]["properties"]["modeling_request"]["description"]
 
-        def review(mode, *, fields=None, **options):
+        def review(mode, *, fields=None, template=example, **options):
             call = call_mcp_tool(process, "chem_compute_call_tool", {
-                **example,
-                "arguments": {**args, "mode": mode, **options},
+                **template,
+                "arguments": {**(args if template is example else template["arguments"]), "mode": mode, **options},
                 **({"fields": fields} if fields else {}),
             })
             assert call["call_status"] == "ok", call.get("error")
@@ -620,8 +624,6 @@ def test_eos_volume_series_via_router_with_cache_and_mixed_settings(tmp_path, mo
         changed = Path(args["workdir"]) / entries[3]["key"] / "vasprun.xml"
         before = changed.stat()
         changed.write_text(changed.read_text().replace('ENCUT">400', 'ENCUT">450'))
-        import os
-
         os.utime(changed, ns=(before.st_atime_ns, before.st_mtime_ns))
         mixed = review("acceptance", reuse_observations=True, workers=4)
         assert mixed["points"][3]["blocker"] == "convergence_collected_incar_mismatch:ENCUT"
@@ -642,6 +644,64 @@ def test_eos_volume_series_via_router_with_cache_and_mixed_settings(tmp_path, mo
         restored = review("acceptance", reuse_observations=True)
         assert restored["status"] == "ok" and restored["retry_points"] == []
         assert restored["details"] == cold["details"] and restored["replay"]["hits"] == len(volumes) - 1
+        compressed = changed.with_suffix(".xml.gz")
+        packed = gzip.compress(changed.read_bytes())
+        compressed.write_bytes(packed)
+        assert review("acceptance")["retry_points"] == ["point-003"]
+        changed.unlink()
+        archived = review("acceptance", reuse_observations=True)
+        assert archived["details"] == restored["details"]
+        assert archived["replay"]["hits"] == len(volumes) - 1
+        compressed.write_bytes(packed[:-8])
+        broken = review("acceptance", reuse_observations=True)
+        assert broken["points"][3]["review_artifacts"] == ["vasprun.xml.gz"]
+        compressed.write_bytes(packed)
+        migrated_root = tmp_path / "migrated"
+        shutil.copytree(args["workdir"], migrated_root)
+        migrated = review("acceptance", workdir=str(migrated_root), reuse_observations=True)
+        assert migrated["details"] == restored["details"] and migrated["replay"]["hits"] == 0
+
+        coupling = skill_example("chem-vasp-real-compute-runbook", "vasp_task_family_check", case="cutoff_mesh")
+        coupled_model = dict(coupling["arguments"]["modeling_request"], source_structure=request["source_structure"])
+        coupled_params = coupling["arguments"]["analysis_parameters"]
+        coupled_root = tmp_path / "cutoff-mesh"
+        coupled_args = dict(template=coupling, modeling_request=coupled_model, workdir=str(coupled_root))
+        planned = review("preflight", **coupled_args)
+        corners = build_specialized_series("convergence", coupled_model, coupled_params)
+        assert len(planned["points"]) == 4
+        for i, (entry, point) in enumerate(zip(corners, planned["points"], strict=True)):
+            folder = coupled_root / point["key"]
+            bundle = point["input_bundle_arguments"]
+            cutoff = bundle["incar_overrides"]["ENCUT"]
+            mesh = " ".join(map(str, bundle["kpoints"]))
+            write_outputs(folder, entry)
+            (folder / "INCAR").write_text(f"ENCUT={cutoff}\n")
+            (folder / "KPOINTS").write_text(f"Gamma\n0\nGamma\n{mesh}\n0 0 0\n")
+            e = [-12, -12.0005, -12.001, -12.0015][i]
+            fixture = xml_for(entry).replace(">-12<", f">{e}<").replace(
+                "</parameters>", f'<i name="ENCUT">{cutoff}</i></parameters>'
+            ).replace('type="int">1 1 1</v>', f'type="int">{mesh}</v>').replace(
+                "</atominfo>", '<array name="atomtypes"><set><rc>'
+                '<c>2</c><c>Si</c><c>28</c><c>4</c><c>PAW_PBE Si</c></rc></set></array></atominfo>')
+            (folder / "vasprun.xml").write_text(fixture)
+        corner = coupled_root / "point-003/vasprun.xml"
+        corner.unlink()
+        incomplete = review("acceptance", **coupled_args)
+        assert incomplete["retry_points"] == ["point-003"]
+        assert incomplete["details"]["completion"] == {
+            "minimum_missing_observations": 1, "max_additional_values": 1, "fits_budget": True,
+        }
+        corner.write_text(fixture)
+        complete = review("acceptance", **coupled_args)
+        assert complete["details"]["interaction_ev_per_atom"] == pytest.approx(0, abs=1e-12)
+        assert complete["details"]["mesh_shifts_ev_per_atom"] == pytest.approx([-.00025] * 2)
+        assert complete["points"][1]["reciprocal_mesh_spacing_inv_angstrom"] == pytest.approx(
+            2*np.pi / (5.43 * np.asarray([4, 4, 1])))
+        corner.write_text(fixture.replace(">-12.0015<", ">-12.004<"))
+        interaction = review("acceptance", **coupled_args)
+        assert interaction["details"]["status"] == "extend_series"
+        assert interaction["details"]["interaction_ev_per_atom"] == pytest.approx(-.00125)
+        assert interaction["details"]["completion"]["minimum_missing_observations"] is None
 
         axes = {
             "encut": [400, 500, 600], "kpoints": [[1, 1, 1], [3, 3, 1], [5, 5, 1]],
@@ -743,6 +803,14 @@ def test_eos_volume_series_via_router_with_cache_and_mixed_settings(tmp_path, mo
         assert free["closure_error_ev"] == pytest.approx(0)
         assert free["path_endpoint"]["neb_reference"]["energy_ev"] == -12
         assert free["reaction_per_cell"]["constant_potential_verified"] is False
+        suspect = Path(adsorption["workdir"]) / "point-000-reference/vib/OUTCAR"
+        frequency = suspect.read_bytes()
+        suspect.unlink()
+        os.link(Path(adsorption["workdir"]) / "point-000/vib/OUTCAR", suspect)
+        assert "free_energy:repeated_frequency_reference:reference" in review(
+            "acceptance", **adsorption, free_energy=thermal)["blockers"]
+        suspect.unlink()
+        suspect.write_bytes(frequency)
         wrong_temp = dict(thermal, solution=dict(thermal["solution"], temperature_k=310))
         assert "free_energy:invalid_solution_activity_or_standard_state" in review(
             "acceptance", **adsorption, free_energy=wrong_temp)["blockers"]
@@ -759,6 +827,65 @@ def test_eos_volume_series_via_router_with_cache_and_mixed_settings(tmp_path, mo
                 "</parameters>", '<i name="EFERMI_REF">-4.5</i></parameters>'))
         potential = review("acceptance", **adsorption)
         assert potential["details"]["reason"] == "surface_observable_requires_fixed_charge_energies"
+
+        rebuilt = LocalStructureSnapshot.from_payload(
+            structure_id="reconstructed", species=["Si", "Si", "O"],
+            lattice_angstrom=request["source_structure"]["lattice_angstrom"],
+            fractional_coordinates=[[0, 0, 0], [.25, .25, .25], [.4, .4, .4]],
+        ).model_dump(mode="json")
+        base = dict(base, source_structure=rebuilt)
+        exchange = dict(molecules_in_source=1, reference_ref="fixture:Si-and-O",
+                        chemical_potentials_ev={"O": -2}, bounds_ev={"O": [-3, -1]})
+        parameters = {k: v for k, v in paired.items()
+                      if k not in {"clean_reference", "relaxed_force_threshold_ev_per_ang", "relaxed_clean_references"}}
+        parameters.update(adsorbate_indices_1based=[2, 3], adsorption_reservoirs=exchange)
+        mixed = dict(workdir=str(tmp_path / "reconstructed"), modeling_request=base, analysis_parameters=parameters)
+        assert review("preflight", **mixed)["status"] == "ok"
+        for entry in build_specialized_series("convergence", base, parameters):
+            folder = Path(mixed["workdir"]) / entry["key"]
+            role = entry["metadata"]["role"]
+            cutoff = entry["metadata"]["value"]
+            write_outputs(folder, entry)
+            raw = (folder / "vasprun.xml").read_text().replace(
+                ">-12<", f'>{dict(scan=-14, clean=-6, reference=-5)[role]}<')
+            (folder / "vasprun.xml").write_text(raw)
+            (folder / "INCAR").write_text(f"ENCUT={cutoff}\n")
+            (folder / "KPOINTS").write_text("Gamma\n0\nGamma\n1 1 1\n0 0 0\n")
+        formation = review("acceptance", **mixed)["details"]["components"][0]
+        assert formation["excess_atoms"] == {"O": 1}
+        assert formation["frozen_value"] == pytest.approx(-1)
+        assert formation["reservoir_range"] == pytest.approx([-2, 0])
+        invalid = dict(parameters, adsorption_reservoirs=dict(exchange, chemical_potentials_ev={}))
+        assert review("preflight", **dict(mixed, analysis_parameters=invalid))["blockers"] == [
+            "adsorption_excess_species_and_finite_bounds_required"]
+
+        slab = dict(policy=params["policy"], observable="surface_energy",
+                    tolerance_ev_per_angstrom2=.001, surface_faces="asymmetric_average",
+                    surface_terminations=["Si-rich", "O-rich"], reference_kpoints=[1, 1, 1],
+                    reference_structure=request["source_structure"],
+                    reservoirs={"anchor": "Si", "reference_ref": "fixture:Si-and-O",
+                                "chemical_potentials_ev": {"O": -2}, "bounds_ev": {"O": [-3, -1]},
+                                "in_plane_matrix": [[1, 0], [0, 1]]})
+        assert review("preflight", **dict(mixed, analysis_parameters=slab))["status"] == "ok"
+        invalid_slab = dict(slab, reservoirs=dict(slab["reservoirs"], in_plane_matrix=[[2, 0], [0, 1]]))
+        assert review("preflight", **dict(mixed, analysis_parameters=invalid_slab))["blockers"] == [
+            "surface_reference_strain_mismatch"]
+        surface = dict(mixed, workdir=str(tmp_path / "surface"), analysis_parameters=slab)
+        for entry in build_specialized_series("convergence", base, slab):
+            folder = Path(surface["workdir"]) / entry["key"]
+            cutoff = entry["metadata"]["value"]
+            write_outputs(folder, entry)
+            if entry["metadata"]["role"] == "reference":
+                xml = folder / "vasprun.xml"
+                xml.write_text(xml.read_text().replace(">-12<", ">-10<"))
+            (folder / "INCAR").write_text(f"ENCUT={cutoff}\n")
+            (folder / "KPOINTS").write_text("Gamma\n0\nGamma\n1 1 1\n0 0 0\n")
+        surface_result = review("acceptance", **surface)
+        assert surface_result["status"] == "ok", surface_result
+        assert surface_result["details"]["surface_terminations"] == ["Si-rich", "O-rich"]
+        assert surface_result["details"]["observable_values"] == pytest.approx([0, 0, 0])
+        assert surface_result["details"]["components"][0]["reservoir_range"] == pytest.approx(
+            np.asarray([-1, 1]) / (2 * 5.43**2))
     finally:
         process.kill()
         process.wait()

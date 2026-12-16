@@ -892,8 +892,9 @@ def check_neb(
     elif not image_dirs or missing or unexpected:
         blockers.append("neb_image_count_or_sequence_mismatch")
     converged, observed = [], {}
-    internal_limit = int(incar["IMAGES"]) if indexed else 0
+    internal_limit = int(incar["IMAGES"]) if indexed or missing else 0
     retry = [f"{index:02d}" for index in missing if 0 < index <= internal_limit]
+    recovery = {label: [f"{label}/{name}" for name in ("POSCAR", "OUTCAR", "CONTCAR")] for label in retry}
     if _mode != "preflight":
         cache = image_review_cache(options.get("reuse_observations", False))
         internal = [path for index, path in indexed.items() if 0 < index <= internal_limit]
@@ -923,6 +924,9 @@ def check_neb(
             observed[path.name] = review
             if review["status"] != "ok":
                 retry.append(path.name)
+                absent = [reason.partition(":")[2] for reason in review["blockers"]
+                          if reason.startswith("missing_or_invalid:")]
+                recovery[path.name] = [f"{path.name}/{name}" for name in (absent or ["OUTCAR", "CONTCAR"])]
                 blockers.append(f"neb_image_incomplete_or_unconverged:{path.name}")
             else:
                 converged.append(path.name)
@@ -940,6 +944,7 @@ def check_neb(
             "outcar_ready_images": outcar_ready,
             "converged_internal_images": converged,
             "retry_internal_images": sorted(retry),
+            "review_artifacts_by_image": recovery,
             "missing_image_dirs": [f"{index:02d}" for index in missing],
             "unexpected_image_dirs": unexpected,
             "image_observations": observed,
@@ -1509,13 +1514,32 @@ def method_evidence(
             blockers.append("frequency_mode_count_missing_or_mismatch")
         if details["imaginary_count"] != int(family == "ts_frequency"):
             blockers.append("unexpected_imaginary_mode_count")
-        if not blockers and "temperature_k" in options:
+        grid = options.get("harmonic_grid")
+        if not blockers and ("temperature_k" in options or grid):
             try:
+                pressure_volume = None
+                if grid:
+                    from ase.io.vasp import read_vasp
+                    from chem_compute_vasp.force_metrics import poscar_free_mask
+                    from scipy.constants import electron_volt
+
+                    structure = files["POSCAR"]
+                    dof = sum(sum(flags) for flags in poscar_free_mask(structure, project_lattice=True))
+                    if grid.get("require_active_mode_count") and expected != dof:
+                        raise ValueError("frequency_expected_modes_do_not_match_active_dof")
+                    if "pressure_gpa" in grid:
+                        pressure_volume = grid["pressure_gpa"] * read_vasp(structure).get_volume() * 1e-21 / electron_volt
+                        if not math.isfinite(pressure_volume):
+                            raise ValueError("nonfinite_fixed_cell_pressure_volume")
                 details["thermochemistry"] = outcar_harmonic_thermochemistry(
-                    out, temperature=options["temperature_k"], expected_mode_count=expected,
+                    out, temperature=options.get("temperature_k", grid["temperatures_k"][0] if grid else None),
+                    expected_mode_count=expected,
                     transition_state=family == "ts_frequency",
+                    temperatures=grid["temperatures_k"] if grid else None,
+                    minimum_frequency_cm1=grid.get("minimum_frequency_cm1") if grid else None,
+                    pressure_volume_ev=pressure_volume,
                 )
-            except ValueError as exc:
+            except (KeyError, OSError, ValueError) as exc:
                 blockers.append(str(exc))
         if family == "ts_frequency":
             warnings.append("verify_imaginary_eigenvector_against_reaction_path")
