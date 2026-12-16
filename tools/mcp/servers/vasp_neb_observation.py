@@ -658,9 +658,11 @@ def _direction(request, result, corrections):
     import numpy as np
     from ase.geometry import find_mic
     from ase.io.vasp import read_vasp
+    from chem_compute_vasp.force_metrics import poscar_mask_text
 
     spec = corrections["direction"]
     geometries = []
+    masks = []
     for image, name in zip(request.observation.images, spec["image_structures"], strict=True):
         text = Path(name).read_text()
         if image.structure is None or parse_neb_structure_fingerprint(
@@ -668,6 +670,9 @@ def _direction(request, result, corrections):
         ) != image.structure:
             raise ValueError("direction_structure_mismatch:" + image.image_id)
         atoms = read_vasp(StringIO(text))
+        masks.append(poscar_mask_text(text))
+        if masks[-1] != masks[0]:
+            raise ValueError("direction_fixed_dof_mismatch")
         if geometries and (not np.array_equal(geometries[0].numbers, atoms.numbers)
                            or not np.allclose(geometries[0].cell, atoms.cell, rtol=0, atol=1e-6)):
             raise ValueError("direction_cell_or_species_mismatch")
@@ -691,6 +696,13 @@ def _direction(request, result, corrections):
             or max(find_mic(values[:,:3]-ts.positions, ts.cell)[1]) > 1e-4):
         raise ValueError("mode_position_mismatch")
     mode = values[:,3:]
+    fixed = ~np.asarray(masks[0])
+    if np.any(np.abs(ts.cell.scaled_positions(mode)[fixed]) > 1e-7):
+        raise ValueError("imaginary_mode_moves_fixed_dof")
+    for atoms in geometries:
+        change = (atoms.get_scaled_positions()-ts.get_scaled_positions())[fixed]
+        if np.any(abs(change-np.rint(change)) > 1e-7):
+            raise ValueError("path_moves_fixed_dof")
     if not 0 < np.linalg.norm(mode) < math.inf:
         raise ValueError("invalid_mode_norm")
     mode /= np.linalg.norm(mode)
@@ -704,8 +716,184 @@ def _direction(request, result, corrections):
     if projections[0]*projections[1] <= 0 or min(map(abs,projections)) < spec["min_overlap"]:
         raise ValueError("imaginary_mode_does_not_connect_neighbors")
     step = mode * math.copysign(spec["displacement_angstrom"], projections[1])
-    return dict(status="review", signed_projections=projections, forward_displacement_angstrom=step.tolist(),
-                reverse_displacement_angstrom=(-step).tolist(), downhill_relaxations_verified=False)
+    report = dict(status="review", signed_projections=projections, forward_displacement_angstrom=step.tolist(),
+                  reverse_displacement_angstrom=(-step).tolist(), downhill_relaxations_verified=False)
+    if "downhill" in spec:
+        _downhill(report, spec["downhill"], geometries, peak, masks[0], result["absolute_energies_ev"])
+    return report
+
+
+def _parse_relaxation(out, raw, digest, ts, check_frame):
+    import numpy as np
+    from ase.geometry import get_distances
+    from chem_compute_vasp.text_output import stream_outcar_summary
+    from scipy.optimize import linear_sum_assignment
+
+    summary = stream_outcar_summary(out)
+    if (not summary["completed"] or summary["truncated"] or summary["error_markers"]
+            or not summary["electronic_cycles"]["all_cycles_converged"]):
+        raise ValueError("incomplete_relaxation")
+    text = raw.decode(errors="replace")
+    if (digest != summary["source_sha256"]
+            or len(re.findall(r"(?im)^\s*vasp\.\d",text)) > 1
+            or re.search(r"(?im)^\s*vasp\.\d", text[text.find("POSITION"):])):
+        raise ValueError("changed_or_concatenated_outcar")
+    frames = re.split(r"POSITION\s+TOTAL-FORCE[^\n]*\n", text)[1:]
+    if not frames or len(frames) != len(re.findall(r"Iteration\s+\d+\(\s*1\)",text)):
+        raise ValueError("missing_ionic_frame")
+    last = None
+    for j, frame in enumerate(frames):
+        values = np.array([line.split() for line in frame.splitlines()[1:len(ts)+1]],float)
+        if values.shape != (len(ts),6) or not np.isfinite(values).all():
+            raise ValueError("incomplete_force_table")
+        xyz = values[:,:3]
+        if not j:
+            start = xyz.tolist()
+        else:
+            for element in np.unique(ts.numbers):
+                group = ts.numbers == element
+                if group.sum() < 2:
+                    continue
+                _, distances = get_distances(last[group], xyz[group], cell=ts.cell, pbc=True)
+                best = distances[linear_sum_assignment(distances)].sum()
+                if best + 1e-6 < distances.trace():
+                    raise ValueError("ambiguous_atom_mapping")
+        last = xyz
+        check_frame(xyz, xyz)
+        records = re.findall(r"free\s+energy\s+TOTEN\s*=\s*(\S+)",frame)
+        if len(records) != 1 or not math.isfinite(float(records[0])):
+            raise ValueError("invalid_frame_energy")
+        energy = float(records[0])
+        if not j:
+            initial = energy
+    return dict(start=start, end=xyz.tolist(), initial=initial, final=energy,
+                forces=values[:,3:].tolist(), frames=len(frames),
+                converged="reached required accuracy" in frame.lower())
+
+
+def _mobile_force(forces, mask, cell):
+    """Selective dynamics flags refer to lattice vectors even for Cartesian input."""
+    import numpy as np
+
+    projected = np.asarray(forces, dtype=float).copy()
+    flags = np.asarray(mask, dtype=bool)
+    projected[~flags.any(axis=1)] = 0
+    for i in np.flatnonzero(flags.any(axis=1) & ~flags.all(axis=1)):
+        basis = np.linalg.qr(np.asarray(cell)[flags[i]].T)[0]
+        projected[i] = basis @ (basis.T @ projected[i])
+    return float(max(np.linalg.norm(projected, axis=1)))
+
+
+def _downhill(report, spec, images, peak, mask, energies):
+    import os
+    from functools import partial
+
+    import numpy as np
+    from ase.geometry import find_mic
+    from ase.io.vasp import read_vasp
+    from chem_compute_vasp.daily_science import incar_values
+    from chem_compute_vasp.force_metrics import poscar_free_mask
+    from chem_compute_vasp.modeling.specialized import replay_observation
+
+    cache = None
+    root = os.environ.get("CHEM_COMPUTE_EVIDENCE_ROOT")
+    if spec.get("reuse_observations") and root:
+        folder = Path(root)/"neb-relaxations"
+        folder.mkdir(parents=True, exist_ok=True)
+        cache = folder, "downhill-v2"
+
+    ts = images[peak]
+    tol = spec["distance_tolerance_angstrom"]
+    etol = spec["energy_tolerance_ev"]
+    fixed = ~np.asarray(mask)
+    seen = set()
+    signature = None
+
+    def distance(a, b):
+        return float(max(find_mic(a-b, ts.cell)[1]))
+
+    def check_frame(coords, reference):
+        if not np.isfinite(coords).all() or distance(coords, reference) > tol:
+            raise ValueError("geometry_or_index_mismatch")
+        delta = ts.cell.scaled_positions(coords-ts.positions)[fixed]
+        if np.any(abs(delta-np.rint(delta)) > 1e-7):
+            raise ValueError("fixed_coordinate_moved")
+
+    if distance(images[0].positions, images[-1].positions) <= 2*tol:
+        raise ValueError("endpoints_indistinguishable_within_tolerance")
+    results = {}
+    for side, endpoint in (("forward",-1),("reverse",0)):
+        rows = []
+        results[side] = dict(segments=rows, status="blocked")
+        step = np.asarray(report[side+"_displacement_angstrom"])
+        previous = ts.positions+step
+        previous_energy = None
+        try:
+            if distance(previous, ts.positions) <= tol:
+                raise ValueError("perturbation_below_geometry_resolution")
+            for index, name in enumerate(spec[side]):
+                directory = Path(name).resolve()
+                if directory in seen:
+                    raise ValueError("repeated_relaxation_directory")
+                seen.add(directory)
+                tags = incar_values((directory/"INCAR").read_text())
+                if tags.get("IBRION") not in ("1","2","3") or int(tags.get("NSW","0")) <= 0:
+                    raise ValueError("ionic_relaxation_required")
+                threshold = -float(tags.get("EDIFFG","0"))
+                if not 0 < threshold < math.inf:
+                    raise ValueError("negative_force_threshold_required")
+                method = {k:v for k,v in tags.items() if k not in {"SYSTEM","NSW","ISTART","ICHARG"}}
+                current = (method, *(hashlib.sha256((directory/k).read_bytes()).hexdigest()
+                                     for k in ("POTCAR","KPOINTS")))
+                if signature is not None and signature != current:
+                    raise ValueError("relaxation_method_mismatch")
+                signature = current
+                for file in ("POSCAR","CONTCAR"):
+                    atoms = read_vasp(directory/file)
+                    if (not np.array_equal(atoms.numbers, ts.numbers)
+                            or not np.allclose(atoms.cell, ts.cell, rtol=0, atol=1e-6)
+                            or poscar_free_mask(directory/file) != mask):
+                        raise ValueError("cell_species_or_mask_mismatch")
+                    if file == "POSCAR":
+                        check_frame(atoms.positions, previous)
+                out = directory/"OUTCAR"
+                stat = out.stat()
+                stamps = {"OUTCAR": (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)}
+                raw = out.read_bytes()
+                digest = hashlib.sha256(raw).hexdigest()
+                key = [digest, ts.numbers.tolist(), ts.positions.tolist(), ts.cell.array.tolist(), mask]
+                data, reused = replay_observation(
+                    directory, key, cache, stamps,
+                    partial(_parse_relaxation, out, raw, digest, ts, check_frame))
+                check_frame(np.asarray(data["start"]), previous)
+                check_frame(np.asarray(data["end"]), atoms.positions)
+                if index and abs(data["initial"]-previous_energy) > etol:
+                    raise ValueError("restart_energy_mismatch")
+                if not index and data["initial"] > energies[peak]+etol:
+                    raise ValueError("initial_energy_above_saddle")
+                energy = data["final"]
+                previous, previous_energy = atoms.positions, energy
+                force = _mobile_force(data["forces"], mask, ts.cell)
+                rows.append(dict(outcar_sha256=digest, frames=data["frames"], reused=reused,
+                                 final_toten_ev=energy, max_force_ev_ang=force, threshold_ev_ang=threshold))
+            if force >= threshold or not data["converged"]:
+                raise ValueError("final_force_unconverged")
+            check_frame(previous, images[endpoint].positions)
+            if energy >= energies[peak] or abs(energy-energies[endpoint]) > etol:
+                raise ValueError("endpoint_energy_zero_mismatch")
+            results[side].update(status="review", encut_ev=float(tags.get("ENCUT", 0)),
+                                 barrier_ev=energies[peak]-energy,
+                                 residual_ev=energy-energies[endpoint])
+        except (ValueError, OSError, IndexError, StopIteration, RuntimeError) as exc:
+            results[side].update(reason=str(exc) or "missing_frame",
+                                 retry_from_segment=min(len(rows), len(spec[side])-1),
+                                 segment_index_base=0)
+    report["downhill"] = results
+    failed = [side for side,row in results.items() if row["status"] != "review"]
+    if failed:
+        report.update(status="blocked", reason="downhill_failed:"+",".join(failed))
+    else:
+        report["downhill_relaxations_verified"] = True
 
 
 def _compare_endpoints(request: VaspNebBarrierQualificationRequest, result: JsonDict,
@@ -725,6 +913,11 @@ def _compare_endpoints(request: VaspNebBarrierQualificationRequest, result: Json
             if not initial[field] or initial[field] != final[field]:
                 blockers.append("endpoint_mismatch:" + field)
         for name, endpoint, index in (("initial", initial, 0), ("final", final, -1)):
+            if direction_check and direction_check.get("downhill_relaxations_verified"):
+                side = "reverse" if index == 0 else "forward"
+                cutoff = direction_check["downhill"][side]["encut_ev"]
+                if not 0 < cutoff < math.inf or cutoff != float(endpoint["fixed_settings"].get("ENCUT", 0)):
+                    blockers.append("downhill_encut_mismatch:" + name)
             image = request.observation.images[index]
             if image.structure is None or image.structure.structure_representation_sha256 != endpoint["structure_representation_sha256"]:
                 blockers.append("endpoint_structure_mismatch:" + name)
