@@ -4,15 +4,56 @@ import hashlib
 import json
 import os
 from bisect import bisect_right
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from pathlib import Path
+from tempfile import TemporaryFile
 
 from chem_compute_core.molecular_analysis import identity
 
 from .project_field_store import ProjectFieldStore
 
 REVIEW_BUFFER_LIMIT = 24 * 1024 * 1024
+PENDING_REVIEW_LIMIT = 16 * 1024
+REVISION_BLOCK_BYTES = 1024 * 1024
+
+
+class RevisionBlocks:
+    """Track the digest of each fixed-size window read from an ordinary file."""
+
+    def __init__(self):
+        self.complete = []
+        self.digest = hashlib.sha256()
+        self.used = 0
+
+    def consume(self, block):
+        data = memoryview(block)
+        while data:
+            length = min(len(data), REVISION_BLOCK_BYTES - self.used)
+            self.digest.update(data[:length])
+            self.used += length
+            data = data[length:]
+            if self.used == REVISION_BLOCK_BYTES:
+                self.complete.append(self.digest.hexdigest())
+                self.digest = hashlib.sha256()
+                self.used = 0
+
+    def fingerprints(self):
+        return [*self.complete, self.digest.hexdigest()] if self.used else self.complete
+
+
+def revision_window(previous, current, old_size, size):
+    shared = min(old_size, size)
+    # Compare a final partial block only when its length did not change.
+    end = (shared + (REVISION_BLOCK_BYTES - 1 if old_size == size else 0)) // REVISION_BLOCK_BYTES
+    changed = [
+        index for index, (old, new) in enumerate(zip(previous[:end], current[:end], strict=True))
+        if old != new
+    ]
+    if not changed:
+        return None
+    return dict(start_byte=changed[0] * REVISION_BLOCK_BYTES,
+                end_byte_exclusive=min(size, (changed[-1] + 1) * REVISION_BLOCK_BYTES))
 
 
 def stamp(stream):
@@ -92,6 +133,24 @@ def opened(files, spec):
             yield stream
 
 
+def review_blocks(read, length):
+    pending = b""
+    while length:
+        block = read(min(length, 262144))
+        if not block:
+            raise ValueError("source_changed_during_analysis_read")
+        length -= len(block)
+        data = pending + block
+        cut = data.rfind(b"\n") + 1
+        pending = data[cut:]
+        if cut:
+            yield data[:cut]
+        if len(pending) > 4194304:
+            raise ValueError("oversized_unterminated_line")
+    if pending:
+        yield pending
+
+
 def snapshot(files, cache, reader, version, spec, refresh):
     path = spec["path"]
     budget = spec.get("read_budget_bytes")
@@ -106,7 +165,7 @@ def snapshot(files, cache, reader, version, spec, refresh):
             spec.get("segment_index"),
             "parts" if "parts" in spec else "file",
             spec.get("include_evidence", False),
-            "poll.v7",
+            "poll.v10",
         ]
     )
     target = cache / (key + ".json")
@@ -122,7 +181,7 @@ def snapshot(files, cache, reader, version, spec, refresh):
             pass
         except (ValueError, KeyError, TypeError, RecursionError):
             mode = "damaged_cache"
-    with opened(files, spec) as stream:
+    with opened(files, spec) as stream, ExitStack() as temporary:
         before = stamp(stream)
         size = before[2]
         io = dict(
@@ -131,6 +190,10 @@ def snapshot(files, cache, reader, version, spec, refresh):
         )
         buffer_start = max(0, size - REVIEW_BUFFER_LIMIT)
         review_buffer = bytearray()
+        spool = None
+        spool_start = 0
+        fingerprints = None if isinstance(stream, Parts) else RevisionBlocks()
+        revision_blocks = None
 
         def read_block(length):
             if budget is not None and io["read_bytes"] + length > budget:
@@ -139,9 +202,22 @@ def snapshot(files, cache, reader, version, spec, refresh):
             io["read_bytes"] += len(block)
             return block
 
-        def read_for_progress(length):
+        def read_for_progress(length, *, capture_from=0):
+            nonlocal spool, spool_start
             offset = stream.tell()
             block = read_block(length)
+            if fingerprints is not None:
+                fingerprints.consume(block)
+            if (
+                size > REVIEW_BUFFER_LIMIT and spool is None and capture_from is not None
+                and stream.tell() > capture_from
+            ):
+                spool = temporary.enter_context(TemporaryFile(dir=cache))
+                spool_start = max(offset, capture_from)
+            if spool is not None:
+                captured = block[max(0, spool_start - offset):]
+                spool.write(captured)
+                io["spooled_source_bytes"] = io.get("spooled_source_bytes", 0) + len(captured)
             if stream.tell() > buffer_start:
                 review_buffer.extend(block[max(0, buffer_start - offset):])
             return block
@@ -180,8 +256,16 @@ def snapshot(files, cache, reader, version, spec, refresh):
                     mode = "same_size_recheck"
                 else:
                     remaining = previous[2]
+                    # A verified restart prefix needs no temporary copy outside the segment.
+                    capture_from = old["state"].get("start", 0)
+                    if old["row"]["progress"]["termination"] == "normal":
+                        capture_from = None
+                    elif spec.get("segment_index") is not None:
+                        capture_from = 0
                     while remaining:
-                        block = read_for_progress(min(remaining, 1024 * 1024))
+                        block = read_for_progress(
+                            min(remaining, 1024 * 1024), capture_from=capture_from,
+                        )
                         if not block:
                             raise ValueError("source_changed_during_analysis_read")
                         h.update(block)
@@ -192,9 +276,15 @@ def snapshot(files, cache, reader, version, spec, refresh):
                     else:
                         mode = "prefix_changed"
                         h = hashlib.sha256()
+                        fingerprints = RevisionBlocks()
                         review_buffer.clear()
+                        if spool is not None:
+                            spool.seek(0)
+                            spool.truncate()
+                            spool_start = 0
                         stream.seek(0)
             pending = bytes.fromhex(state.pop("partial", ""))
+            saved_review = state.pop("pending_review_bytes", "")
             checkpoint_offset = stream.starts[-1] if isinstance(stream, Parts) else 0
             # Sealed prefixes can be reused without any source reads.
             if not review_buffer:
@@ -208,7 +298,7 @@ def snapshot(files, cache, reader, version, spec, refresh):
                         "state": {**deepcopy(state), "partial": pending.hex()},
                     }
                 stop = checkpoint_offset if offset < checkpoint_offset else size
-                block = read_for_progress(min(stop - offset, 262144))
+                block = read_for_progress(min(stop - offset, 262144), capture_from=offset)
                 if not block:
                     raise ValueError("source_changed_during_analysis_read")
                 h.update(block)
@@ -224,7 +314,23 @@ def snapshot(files, cache, reader, version, spec, refresh):
             state["partial"] = pending.hex()
             if mode == "same_size_recheck" and h.hexdigest() != old["row"]["sha256"]:
                 mode = "prefix_changed"
+            if fingerprints is not None:
+                revision_blocks = fingerprints.fingerprints()
+                if previous and "revision_blocks" in old:
+                    changed = revision_window(old["revision_blocks"], revision_blocks, previous[2], size)
+                    if changed is not None:
+                        io["changed_window"] = changed
             p = state.get("progress", {"termination": "pending", "segment": 0})
+            current_start = state.get("start", 0)
+            # Only unchanged sealed parts can reuse the bytes of an unfinished review.
+            if mode == "append" and isinstance(stream, Parts) and saved_review and buffer_start == previous[2]:
+                prefix = bytes.fromhex(saved_review)
+                prefix_start = buffer_start - len(prefix)
+                if size - prefix_start <= REVIEW_BUFFER_LIMIT:
+                    review_buffer = bytearray(prefix) + review_buffer
+                    buffer_start = prefix_start
+            if p["termination"] == "pending" and current_start >= buffer_start and size - current_start <= PENDING_REVIEW_LIMIT:
+                state["pending_review_bytes"] = bytes(review_buffer[current_start - buffer_start:]).hex()
             row = dict(
                 sha256=h.hexdigest(),
                 bytes=size,
@@ -268,23 +374,46 @@ def snapshot(files, cache, reader, version, spec, refresh):
                     io["review_reused"] = True
                 else:
                     start = window[0]
-                    if start >= buffer_start:
+                    options = {"summary_evidence": True} if spec.get("include_evidence") else {}
+                    io["review_passes"] += 1
+                    io["review_scanned_bytes"] += stop - start
+                    digest = hashlib.sha256()
+                    if stop - start > REVIEW_BUFFER_LIMIT:
+                        if spool is not None and start >= spool_start:
+                            spool.seek(start - spool_start)
+                            read = spool.read
+                            io["review_spool_bytes"] = stop - start
+                        else:
+                            read = read_block
+                            io["final_review_bytes"] = stop - start
+
+                        def blocks():
+                            for block in review_blocks(read, stop - start):
+                                digest.update(block)
+                                yield block
+
+                        result = reader(path, b"", summary_level=spec["level"], review_blocks=blocks(), **options)
+                    elif start >= buffer_start:
                         raw = bytes(review_buffer[start - buffer_start : stop - buffer_start])
                         io["buffered_review_bytes"] = len(raw)
                     else:
-                        raw = read_block(stop - start)
-                        io["final_review_bytes"] = len(raw)
-                    if len(raw) != stop - start:
-                        raise ValueError("source_changed_during_analysis_read")
-                    options = {"summary_evidence": True} if spec.get("include_evidence") else {}
-                    io["review_passes"] += 1
-                    io["review_scanned_bytes"] += len(raw)
-                    result = reader(path, raw, summary_level=spec["level"], scoped_segment=True, **options)
+                        if spool is not None and start >= spool_start:
+                            spool.seek(start - spool_start)
+                            raw = spool.read(stop - start)
+                            io["review_spool_bytes"] = len(raw)
+                        else:
+                            raw = read_block(stop - start)
+                            io["final_review_bytes"] = len(raw)
+                    if stop - start <= REVIEW_BUFFER_LIMIT:
+                        if len(raw) != stop - start:
+                            raise ValueError("source_changed_during_analysis_read")
+                        digest.update(raw)
+                        result = reader(path, raw, summary_level=spec["level"], scoped_segment=True, **options)
                     result["segment"] = p["segment"] if selected is None else selected
                     result["reviewed_segment"] = {
                         "start_byte": start,
                         "end_byte_exclusive": stop,
-                        "sha256": hashlib.sha256(raw).hexdigest(),
+                        "sha256": digest.hexdigest(),
                     }
                     state.update(review_window=window, review=result)
                 row.update(result, status="available")
@@ -299,6 +428,8 @@ def snapshot(files, cache, reader, version, spec, refresh):
                 raise ValueError("source_changed_during_analysis_read")
     if mode != "unchanged":
         payload = dict(stamp=before, state=state, row=row)
+        if revision_blocks is not None:
+            payload["revision_blocks"] = revision_blocks
         if checkpoint is not None:
             payload["checkpoint"] = checkpoint
         ProjectFieldStore._write_cache(

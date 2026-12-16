@@ -24,6 +24,10 @@ def test_absolute_solution_analytic_limits():
     ] == pytest.approx(-0.05915935, abs=1e-7)
     with pytest.raises(ValueError):
         reservoir_exchange(b, a, kind="pcet", electrons=1, protons=1, ph=1, **kw)
+    for field, incompatible in (("temperature_k", 350), ("solvent", "methanol"), ("standard_state", "1atm")):
+        wrong = dict(kw, reference=dict(ref, **{field: incompatible}))
+        with pytest.raises(ValueError, match="absolute_reference_mismatch:" + field):
+            reservoir_exchange(a, b, kind="pka", electrons=0, protons=-1, **wrong)
 
 
 def doc(h, charge, ev=0, **kwargs):

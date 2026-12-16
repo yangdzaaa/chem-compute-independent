@@ -208,7 +208,15 @@ Report the requested operation and useful result, applicable technical checks, a
 
 普通增长文件自动复核前缀。已经分别保存且核对过的分片可在单个 source 加 `parts=[{"path":"run.log","sha256":"首片完整摘要"},{"path":"next.part","sha256":"次片完整摘要"}]`，按顺序追加，首片与 path 一致。摘要不符时先核对来源。读取期间变化则重试该项，必要时用 `parameters.refresh=true` 冷读复验。
 
+已核对的分片若在短重启段中间断行，补齐新片后可复用缓存里的旧段起始字节。`io.read_bytes` 只计实际读取的源字节，`parsed_bytes` 也计入为补齐跨片断行而重新解析的缓存字节。
+
 同文件两向 IRC 在 `irc_endpoints` 的 `parameters.sources.forward` 和 `reverse` 填同一路径及各自零基 `segment_index`、`atom_map`。另给反应物和产物极小值、预期键、电荷、自旋、键长倍率和 RMSD 容差。把同一参数对象传给 `reaction_free_energies` 的 TS 构象 `irc`，复核一个虚频及路径起点。
+
+用 `expected_assignment` 指定两个方向应对应的极小值。用各项的 `expected_sha256` 锁定回收文件。失败时查 `failed_source` 或 `missing_roles`，找到需要回收或重新准备的方向和段。约束路径、错误虚频方向和端点交换应先核对输入，再使用与对应引擎匹配的准备入口。
+
+```json mcp=visualization_molecular_analysis case=irc_identity
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"irc_endpoints","engine":"gaussian","parameters":{"charge":0,"multiplicity":2,"atomnos":[6,8,1],"bond_scale":1.2,"max_rmsd_angstrom":0.1,"sources":{"forward":{"path":"forward.out","atom_map":[0,1,2]},"reverse":{"path":"reverse.out","atom_map":[0,1,2]},"reactant":{"path":"reactant.out","atom_map":[0,1,2]},"product":{"path":"product.out","atom_map":[0,1,2]}},"expected_bonds":{"reactant":[[0,2]],"product":[[1,2]]},"expected_assignment":{"forward":"product","reverse":"reactant"}}}}
+```
 
 Multiwfn 先用 `operation="capabilities"` 核对后端。小样例使用 `operation="multiwfn"`、`source_path`、`resources={"threads":1,"memoryBudgetBytes":536870912}`。规范闭壳层 FCHK 用 `family="reactivity"`、`native_operation="run"`，确认 condensed 可用后再引用冻结轨道 Hirshfeld 指标。ESP 用 `surface/analyze` 与 `parameters={"function":"esp","isovalue":0.001,"quantitativeGrid":{"mode":"spacing","spacingBohr":0.5}}`。RDG 用 `interaction/generate` 与 `parameters={"method":"rdg","fragments":[],"quality":{"mode":"dimensions","dimensions":[20,20,20]}}`。网格仅供试跑。将返回的分析对象作为 `export_data` 的 document，指定 `format="xlsx"` 和新 output_path，三维场保留原 Cube 和 SHA-256。
 
@@ -230,11 +238,17 @@ Multiwfn 先用 `operation="capabilities"` 核对后端。小样例使用 `opera
 
 完整摘要可经 `export_data` 导出 XLSX，Geometry 和 Vibrations 页用 `output` 对应 Outputs 的行号。振动行号以所选段为起点；需要断定该结构对应驻点频率时，继续用驻点分析检查。Multiwfn 自动产物目录在缓存重建时保留已有版本。若原生日志内容改变，新的路径包含内容摘要，按返回的路径和 SHA-256 回查。
 
-`io.read_bytes` 记录读取的源字节，`io.progress_chunks` 是增量状态处理的块数，`io.review_passes` 和 `io.review_scanned_bytes` 是段级能量审查次数和输入字节。近期段在 24 MiB 缓冲内可复用原读字节，超出缓冲的长段及未缓冲的历史段按需重读。普通文件增长仍复核前缀。
+`io.read_bytes` 记录读取的源字节。大文件冷读时从证据目录的临时副本分块审查，写入量和回读量分别见 `spooled_source_bytes`、`review_spool_bytes`。普通文件增长仍核对完整前缀。
+
+```json mcp=visualization_molecular_analysis case=poll_page
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"output_summaries","parameters":{"detail":"compact","workers":2,"page":{"limit":2},"sources":[{"engine":"gaussian","path":"poll.log","level":"SCF"},{"engine":"orca","path":"poll.out","level":"FINAL"},{"engine":"gaussian","path":"broken.log","level":"SCF"}]}}}
+```
+
+翻页时保持原 `sources` 顺序，把 `page.next` 放入下一次的 `page.after`。跨页期间输出可能继续写入。保存每行 `row_id` 与 `row_revision`，下一轮可传 `previous_revisions` 映射和 `changed_only=true`，仅导出变化行。失败项按原请求单独重试，重复项可用 `batch_index` 区分。
 
 `evidence.thermochemistry` 显示该段最后打印的温度、压力及热化学值，缺项时为 `partial` 或 `unavailable`。只读观察量，生成标准态自由能或速率前另走驻点证据和热化学流程。完整 Gaussian 扫描表按点号回读坐标、打印能量、Hartree 偏置及加回偏置后的能量。完整回包可导出 Scan points 页。对优化扫描，`progress.last_confirmed_scan_point` 需要完整表和每点收敛记录。坐标名称和数值沿用输出，单位由对应内坐标定义决定。
 
-同尺寸改写后可用 `io.mode` 确认重新核验，必要时以 `refresh=true` 冷读复核。设置 `reaction_free_energies` 的 `spin_tolerance` 时，高级别单点与双向 IRC 默认继承此阈值。需要覆盖时，在对应的 `single_point_model` 或 `irc` 明确给出阈值。
+同尺寸改写后可用 `io.mode` 确认重新核验。若已缓存前一版，`io.changed_window` 给出检测到变化的 1 MiB 块范围，起点含、终点不含。追加或截断改变长度的尾块无法按同长度比较。必要时以 `refresh=true` 冷读复核。设置 `reaction_free_energies` 的 `spin_tolerance` 时，高级别单点与双向 IRC 默认继承此阈值。需要覆盖时，在对应的 `single_point_model` 或 `irc` 明确给出阈值。
 
 在 `reaction_free_energies` 用同温度的构象 Gibbs 能和简并度计算配分权重。`h_hartree` 是这些权重下的集合焓，`s_j_mol_k` 由同一标准态的 H 与 G 得出。焓证据不足时，集合 H、S 和反应 ΔH 留空，检查 `enthalpy_status` 与构象的 `enthalpy_reason`。绝对 pKa 或还原电位缺少对应质子或电子化学势时结果留空。提供 `proton_sigma_ev` 或 `electron_sigma_ev` 后，可在循环批次中与独立物种误差合成。
 
@@ -245,6 +259,8 @@ Multiwfn 先用 `operation="capabilities"` 核对后端。小样例使用 `opera
 可将保存的自由能报告用于 `spectra_batch` 的构象加权。成员需覆盖同一完整物种集合，逐项核对计算输出 SHA-256 与段号，使用同一显式网格。下例的报告摘要由 `reaction_free_energies` 保存回执填入。`detail="compact"` 保留加权曲线和成员谱线，单条展宽曲线可另用 `full` 回查。重跑时，未变更的展宽结果可以复用。
 
 多温度时用 `reaction_free_energies` 的 `cases` 保存一份报告，每案使用该温度的完整频率输出。在 `weighted` 的每项填写 `case_id` 选布居，`spectral_case_id` 选谱线来源。复用要求同一引擎和电子模型，以及逐构象一致的打印坐标、频率、电子态、简并度和已有同位素证据。未打印质量时保留同位素未知。`temperature_k` 表示布居温度。Raman 强度的 `options.temperature_k` 须与目标布居温度一致。温度或构象证据变化时核对目标案，再按新报告摘要重试。
+
+多案热化学可设 `workers=2` 并行核对。同批共享同路径快照与同引擎解析结果，串并行保持案件顺序与分析标识。分子循环闭合可核对 `residual_kj_mol`、`residual_h_kj_mol` 和 `residual_s_j_mol_k`。物种缺打印焓时 H 和 S 残差留空。相对 pKa、电位或 PCET 的 `reference_conditions` 可明确给出参考的 `temperature_k`、`solvent` 和 `standard_state`，有冲突时按失败字段复核参照。
 
 `cases` 重跑会核对来源摘要并复用未变更的解析项。`reused_sources` 给出本次复用数量，冷热解析保存的科学报告摘要可直接比较。恢复损坏的缓存时重算受影响项。用新报告摘要重算目标温度的布居并导出光谱，原谱线可继续复用。交给动力学时选择已完成的 `case_id`，焓证据取自对应的 run。将返回的单项预测交给 `export_data`，Rates 页给出正逆速率 s⁻¹、势垒 eV 和有证据的焓 kJ/mol。Rate conditions 页保留温度、标准态和原分析标识。
 
@@ -273,3 +289,9 @@ Multiwfn ELF 可用 `family="grid"`、`native_operation="generate"` 和 `paramet
 构象精修后可用独立频率输出做热化学。`reaction_free_energies` 中构象的 `path` 和 `segment_index` 指向频率段，`optimization={"path":"opt.log","segment_index":0,"max_rmsd_angstrom":0.001}` 指向完成的优化段。同一文件可选不同计算段。必要时在 `optimization.atom_map` 按频率原子顺序列出零基优化源行。高精度 `single_point.atom_map` 同样按目标原子顺序列出零基单点源行。`candidate_id` 对照频率或合并日志所印标题。`reference="1M"` 要求来源输出的压力与该温度下理想气体等效压力一致。若输出为 1 atm，设 `reference="1atm"` 并按目标标准态换算。
 
 在 `spectra_batch` 的 `parameters.comparisons` 提供 `left`、`right`（零基光谱位置）、`pairs`（XLSX Sticks 表的零基索引）和 `assignment_evidence`。仅计算同类、同轴已配对谱线的位移，可用 `max_abs_delta` 检查阈值。Multiwfn `family="crosscheck"` 用 `parameters.detail="compact"` 看电荷求和、轨道网格范数、RDG 映射和产物摘要，回查原子细项用 `full`。
+
+独立光谱批次可设 `cache_projections=true`，按源摘要和展宽设置复用网格。重新调用仍核对谱线、参考及实验匹配。改动一份输出只重算其受影响的谱，缓存异常时按 `reused_spectra` 检查重建结果。
+
+```json mcp=visualization_molecular_analysis case=five_spectra
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"spectra_batch","parameters":{"cache_projections":true,"detail":"compact","sources":[{"engine":"gaussian","path":"vib.log","method":"B3LYP","basis":"def2-SVP","kind":"ir","fwhm":10},{"engine":"gaussian","path":"vib.log","method":"B3LYP","basis":"def2-SVP","kind":"raman","fwhm":10,"options":{"temperature_k":298.15,"laser_wavelength_nm":532,"activity_convention":"static"}},{"engine":"orca","path":"visible.out","method":"B3LYP","basis":"def2-SVP","kind":"uv_vis","fwhm":0.1},{"engine":"gaussian","path":"magnetic.log","method":"B3LYP","basis":"def2-SVP","kind":"nmr","fwhm":0.1,"element":"H","reference_name":"TMS","reference_ppm":31,"reference_method":"B3LYP","reference_basis":"def2-SVP"},{"engine":"orca","path":"magnetic.out","method":"B3LYP","basis":"def2-SVP","kind":"epr","fwhm":0.1,"microwave_ghz":9.5}]}}}
+```

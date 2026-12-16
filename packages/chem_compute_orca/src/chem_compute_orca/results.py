@@ -180,6 +180,7 @@ def printed_vibrations(text: str) -> dict[str, Any]:
     ]
     result = {
         "modes": list(modes.values()),
+        "vibration_table_count": len(headings),
         "mode_indices": [m["mode_index"] for m in selected],
         "vibfreqs": [m["frequency_cm1"] for m in selected],
     }

@@ -150,3 +150,42 @@ def test_path(application, engine):
     assert service.execute(args)["result"]["status"] == "blocked"
     del args["parameters"]["sources"]["reverse"]
     assert service.execute(args)["result"]["status"] == "blocked"
+
+
+@pytest.mark.parametrize("engine", ["orca", "gaussian"])
+def test_path_source_revision_expected_assignment_and_constraints(application, engine):
+    import hashlib
+
+    app, _, root, evidence = application
+    reader = __import__("chem_compute_" + engine + ".scientific_reader", fromlist=["read_scientific"])
+    service = ProjectAnalysisService(
+        ProjectFileStore(root, evidence, durable_store=app.durable_store),
+        readers={engine: (reader.VERSION, reader.read_scientific)},
+    )
+    args = request(engine)
+    header = "! HF def2-SVP\n" if engine == "orca" else "#p HF/def2-SVP\n"
+    for role in args["parameters"]["sources"]:
+        path = root / (role + ".out")
+        path.write_text(header + witness(engine, role))
+        args["parameters"]["sources"][role]["expected_sha256"] = hashlib.sha256(
+            path.read_bytes()
+        ).hexdigest()
+    args["parameters"]["expected_assignment"] = {"forward": "product", "reverse": "reactant"}
+    assert service.execute(args)["result"]["status"] == "matched"
+    reverse = root / "reverse.out"
+    initial = reverse.read_text()
+    constrained = (
+        initial.replace("IRC REVERSE\n", "IRC REVERSE\nConstraints\n")
+        if engine == "orca"
+        else initial.replace("#p HF/def2-SVP", "#p HF/def2-SVP ModRedundant")
+    )
+    reverse.write_text(constrained)
+    assert "unconstrained_irc_required" in service.execute(args)["result"]["blockers"][0]
+    reverse.write_text(initial)
+    args["parameters"]["sources"]["reverse"]["expected_sha256"] = "0" * 64
+    assert "reverse_source_revision_mismatch" in service.execute(args)["result"]["blockers"][0]
+    args["parameters"]["sources"]["reverse"]["expected_sha256"] = hashlib.sha256(
+        reverse.read_bytes()
+    ).hexdigest()
+    args["parameters"]["expected_assignment"] = {"forward": "reactant", "reverse": "product"}
+    assert service.execute(args)["result"]["blockers"] == ["irc_endpoint_assignment_mismatch"]

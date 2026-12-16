@@ -83,7 +83,7 @@ def assess_paths(parameters, read):
     result = {"status": "blocked", "scientifically_qualified": False, "records": {}, "blockers": []}
     try:
         _match(parameters, read, result)
-    except (ValueError, KeyError, IndexError, TypeError) as error:
+    except (OSError, ValueError, KeyError, IndexError, TypeError) as error:
         result["blockers"].append(str(error))
     return result
 
@@ -93,7 +93,14 @@ def _match(params, read, result):
 
     sources = params["sources"]
     if set(sources) != set(ROLES):
+        result["missing_roles"] = [role for role in ROLES if role not in sources]
         raise ValueError("both_paths_and_two_stationary_points_required")
+    expected = params.get("expected_assignment")
+    if expected is not None and (
+        not isinstance(expected, dict) or set(expected) != set(ROLES[:2])
+        or sorted(expected.values()) != sorted(ROLES[2:])
+    ):
+        raise ValueError("expected_assignment_requires_opposite_endpoints")
     numbers = params["atomnos"]
     n = len(numbers)
     scale, limit = params["bond_scale"], params["max_rmsd_angstrom"]
@@ -122,10 +129,16 @@ def _match(params, read, result):
         result["electronic_model"] = model
     for role in ROLES:
         spec = sources[role]
+        result["failed_source"] = {
+            "role": role, "path": spec["path"], "segment_index": spec.get("segment_index"),
+        }
         mapping = spec["atom_map"]
         if any(type(i) is not int for i in mapping) or sorted(mapping) != list(range(n)):
             raise ValueError(role + "_atom_map_not_bijective")
         data = read(spec, role)
+        result["failed_source"]["sha256"] = data["sha256"]
+        if spec.get("expected_sha256", data["sha256"]) != data["sha256"]:
+            raise ValueError(role + "_source_revision_mismatch")
         if model is not None:
             try:
                 check_model(data["route"], model)
@@ -166,6 +179,7 @@ def _match(params, read, result):
                 raise ValueError(role + "_invalid_expected_bonds")
             if sorted(sorted(edge) for edge in edges) != records[role]["bonds"]:
                 raise ValueError(role + "_expected_connectivity_mismatch")
+    result.pop("failed_source")
     if len({(rec["sha256"], rec["segment"]["segment_index"]) for rec in records.values()}) != 4:
         raise ValueError("independent_sources_required")
     result["origin_rmsd_angstrom"] = _rmsd(
@@ -213,6 +227,9 @@ def _match(params, read, result):
         assignment[direction] = matches[0]
     if len(set(assignment.values())) != 2:
         raise ValueError("same_endpoint")
+    if expected is not None and assignment != expected:
+        result["observed_assignment"] = assignment
+        raise ValueError("irc_endpoint_assignment_mismatch")
     result.update(status="matched", assignment=assignment)
 
 

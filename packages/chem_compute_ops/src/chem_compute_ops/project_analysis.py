@@ -112,8 +112,12 @@ class ProjectAnalysisService:
                 "source_index_base": 0, "frontend_framework_required": False}
         if operation=="spectra_batch":
             from chem_compute_core.molecular_spectra import batch
+
             parameters = request["parameters"]
-            cache = self._spectral_projection if parameters.get("weighted") else None
+            cache_projections = parameters.get("cache_projections", False)
+            if type(cache_projections) is not bool:
+                raise ValueError("cache_projections_must_be_boolean")
+            cache = self._spectral_projection if parameters.get("weighted") or cache_projections else None
             return self._finish(request, batch(parameters, self._source, self.readers, cached_projection=cache))
         if operation == "output_summaries":
             from chem_compute_ops.molecular_summaries import summaries

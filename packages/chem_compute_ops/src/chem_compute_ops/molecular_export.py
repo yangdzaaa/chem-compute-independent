@@ -98,6 +98,7 @@ def molecular_sheets(book, document):
                 "combined_sigma_v",
                 "reference_sigma_ev",
                 "reference",
+                "reference_conditions",
                 "reference_label",
                 "reference_value",
                 "analysis_ids",
@@ -106,7 +107,8 @@ def molecular_sheets(book, document):
         )
         table(
             "Closure",
-            ["id", "terms", "status", "reason", "residual_kj_mol", "scope"],
+            ["id", "terms", "status", "reason", "residual_kj_mol", "residual_h_kj_mol",
+             "residual_s_j_mol_k", "scope"],
             ({"id": run["id"], **r} for run in runs for r in run.get("closures", [])),
         )
         table(
@@ -436,6 +438,10 @@ def molecular_sheets(book, document):
             "Outputs",
             [
                 "output",
+                "batch_index",
+                "row_id",
+                "row_revision",
+                "changed",
                 "engine",
                 "path",
                 "candidate_id",

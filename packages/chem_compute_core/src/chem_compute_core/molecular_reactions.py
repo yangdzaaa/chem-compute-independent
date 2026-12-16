@@ -270,6 +270,18 @@ def _exchange(row, reaction, p, ensembles, conformers):
     names = {k: args.pop(k) for k in keys}
     if p["environment"] == "gas" or p["target"] != "1M" or len(set(names.values())) != len(keys):
         raise ValueError("distinct_solution_ensembles_at_1M_required")
+    if p.get("energy_scope", "molecular") != "molecular":
+        raise ValueError("exchange_requires_unambiguous_molecular_energy")
+    declared_reference = args.pop("reference_conditions", None)
+    if declared_reference is not None:
+        if absolute or not isinstance(declared_reference, dict):
+            raise ValueError("reference_conditions_only_for_relative_exchange")
+        for field, expected in (
+            ("temperature_k", p["temperature_k"]), ("standard_state", p["target"]),
+            ("solvent", p["environment"]),
+        ):
+            if declared_reference.get(field) != expected:
+                raise ValueError("relative_reference_mismatch:" + field)
     specs = {role: p["species"][name] for role, name in names.items()}
     if any("isotope_masses_amu" in spec for spec in specs.values()):
         if any("isotope_masses_amu" not in spec for spec in specs.values()):
@@ -322,6 +334,8 @@ def _exchange(row, reaction, p, ensembles, conformers):
             **docs, **args, solvent=p["environment"], standard_state=p["target"]
         )
         values["reference_mode"] = "relative"
+        if declared_reference is not None:
+            values["reference_conditions"] = declared_reference
     row.update(
         values,
         participants=names,

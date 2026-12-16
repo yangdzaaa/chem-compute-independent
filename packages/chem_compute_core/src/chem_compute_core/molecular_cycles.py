@@ -2,7 +2,9 @@
 
 import math
 from collections import Counter
+from concurrent.futures import Future, ThreadPoolExecutor
 from functools import partial
+from threading import Lock
 
 from scipy.constants import R, physical_constants
 
@@ -10,6 +12,7 @@ from .molecular_analysis import finite, identity
 from .molecular_reactions import ERRORS, reaction_batch
 
 F = physical_constants["Faraday constant"][0] / 1000
+KJ_PER_HARTREE = physical_constants["Hartree energy"][0] * physical_constants["Avogadro constant"][0] / 1000
 
 
 def coefficients(spec):
@@ -25,7 +28,7 @@ def coefficients(spec):
     return c
 
 
-def close_cycle(cycle, labels, temperature):
+def close_cycle(cycle, labels, temperature, ensembles):
     terms = cycle["terms"]
     result = dict(terms=terms, status="blocked", scope=cycle.get("scope", "molecular_gibbs_terms"))
     try:
@@ -62,6 +65,19 @@ def close_cycle(cycle, labels, temperature):
         result.update(status="closed", residual_kj_mol=factor * math.fsum(
             weight * labels[label][field] for label, weight in terms.items()
         ))
+        if result["scope"] == "molecular_gibbs_terms":
+            for field, output, factor in (
+                ("h_hartree", "residual_h_kj_mol", KJ_PER_HARTREE),
+                ("s_j_mol_k", "residual_s_j_mol_k", 1),
+            ):
+                values = {species: ensembles[species].get(field) for species in net}
+                result[output] = (
+                    factor * math.fsum(
+                        weight * math.fsum(coeff * values[name] for name, coeff in labels[label]["stoichiometry"].items())
+                        for label, weight in terms.items()
+                    )
+                    if all(finite(value) for value in values.values()) else None
+                )
     except ERRORS as exc:
         result["reason"] = str(exc)
     return result
@@ -70,43 +86,54 @@ def close_cycle(cycle, labels, temperature):
 def evaluate(p, source, readers, *, cached_parse=None):
     snapshots = {}
     parsed = {}
-    reused_sources = 0
+    lock = Lock()
+    workers = p.get("workers", 1)
+    if type(workers) is not int or not 1 <= workers <= 4:
+        raise ValueError("one_to_four_thermochemistry_workers_required")
+    cases = p["cases"]
+    if len({case["id"] for case in cases}) != len(cases):
+        raise ValueError("duplicate_condition_id")
+
+    def once(store, key, calculate):
+        with lock:
+            shared = store.get(key)
+            if shared is None:
+                store[key] = shared = Future()
+                owner = True
+            else:
+                owner = False
+        if owner:
+            try:
+                shared.set_result(calculate())
+            except BaseException as error:
+                shared.set_exception(error)
+        return shared.result()
 
     def read(path):
-        if path not in snapshots:
-            snapshots[path] = source(path)
-        return snapshots[path]
+        return once(snapshots, path, partial(source, path))
 
     def read_engine(engine, version, reader, path, raw, **options):
-        nonlocal reused_sources
         # Each case still validates its own requested model and temperature.
-        key = (engine, version, path, snapshots[path][1], tuple(sorted(options.items())))
-        if key not in parsed:
+        key = (engine, version, path, read(path)[1], tuple(sorted(options.items())))
+
+        def calculate():
             try:
                 if cached_parse is None:
-                    parsed[key] = reader(path, raw, **options)
-                else:
-                    parsed[key], reused = cached_parse(identity(key), partial(reader, path, raw, **options))
-                    reused_sources += int(reused)
+                    return reader(path, raw, **options), False
+                return cached_parse(identity(key), partial(reader, path, raw, **options))
             except ERRORS as error:
-                parsed[key] = str(error)
-        result = parsed[key]
+                return str(error), False
+
+        result, _ = once(parsed, key, calculate)
         if isinstance(result, str):
             raise ValueError(result)
         return result
 
-    runs = []
-    comparisons = []
-    by_key = {}
-    for case in p["cases"]:
+    def run(case):
         name = case["id"]
-        if name in by_key:
-            raise ValueError("duplicate_condition_id")
         engine = case["engine"]
         model = case["parameters"]
         row = dict(id=name, engine=engine, status="blocked")
-        by_key[name] = (row, model)
-        runs.append(row)
         try:
             version, reader = readers[engine]
             parse = partial(read_engine, engine, version, reader)
@@ -125,9 +152,7 @@ def evaluate(p, source, readers, *, cached_parse=None):
                 r["stoichiometry"] = dict(c)
                 r["cycle_energy_kj_mol"] = (
                     math.fsum(v * row["ensembles"][k]["g_hartree"] for k, v in c.items())
-                    * physical_constants["Hartree energy"][0]
-                    * physical_constants["Avogadro constant"][0]
-                    / 1000
+                    * KJ_PER_HARTREE
                 )
                 if sigma is not None:
                     if any(not finite(sigma[k]) or sigma[k] < 0 for k in c):
@@ -149,11 +174,20 @@ def evaluate(p, source, readers, *, cached_parse=None):
                                 math.hypot(err, F * reference_sigma) / factor
                             )
             for cycle in case.get("cycles", []):
-                row["closures"].append(close_cycle(cycle, labels, model["temperature_k"]))
+                row["closures"].append(close_cycle(cycle, labels, model["temperature_k"], row["ensembles"]))
             if row["status"] == "complete" and any(c["status"] == "blocked" for c in row["closures"]):
                 row["status"] = "partial"
         except ERRORS as exc:
             row.update(status="blocked", reason=str(exc))
+        return row
+
+    if workers > 1:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            runs = list(pool.map(run, cases))
+    else:
+        runs = [run(case) for case in cases]
+    comparisons = []
+    by_key = {case["id"]: (row, case["parameters"]) for case, row in zip(cases, runs, strict=True)}
     for left, right in p.get("compare", []):
         item = dict(left=left, right=right, status="blocked")
         comparisons.append(item)
@@ -195,7 +229,8 @@ def evaluate(p, source, readers, *, cached_parse=None):
         runs=runs,
         comparisons=comparisons,
         parsed_sources=len(parsed),
-        reused_sources=reused_sources,
-        analysis_id=identity([p, [r.get("analysis_id") for r in runs]]),
+        reused_sources=sum(future.result()[1] for future in parsed.values()),
+        analysis_id=identity([{key: value for key, value in p.items() if key != "workers"},
+                              [r.get("analysis_id") for r in runs]]),
         scientifically_qualified=False,
     )
