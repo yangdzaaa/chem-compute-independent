@@ -359,6 +359,36 @@ def test_cp2k_open_tail_waits_for_complete_companion_and_resumes(tmp_path):
     assert get_aimd_frame(store, 1)["thermo"]["temperature_k"] == 301
 
 
+def test_ahead_energy_row_is_not_lost_when_velocity_pauses_the_frame(tmp_path):
+    position, energy, velocity = (tmp_path / name for name in ("pos.xyz", "run.ener", "vel.xyz"))
+    atoms = [("H", [1, 0, 0])]
+    _positions(position, [(step, step, -2, atoms) for step in range(3)])
+    energy.write_text(
+        "# Step Nr. Time[fs] Kin.[a.u.] Temp[K] Pot.[a.u.] Cons Qty[a.u.] UsedTime[s]\n"
+        "1 1 0.1 301 -2 -1.9 0.1\n2 2 0.1 302 -2 -1.9 0.1\n"
+    )
+    _positions(velocity, [(0, 0, -2, atoms)])
+    options = _cp2k(
+        position,
+        last=2,
+        allow_partial_tail=True,
+        thermo_path=str(energy),
+        velocity_path=str(velocity),
+        velocity_unit="angstrom/ps",
+    )
+    store = tmp_path / "ahead.db"
+    initial = ingest_aimd_trajectory(store, [options])
+    assert initial["frame_count"] == 1
+    assert initial["complete_frame_watermark"]["pending_native_step"] == 1
+    assert initial["complete_frame_watermark"]["waiting_on"] == str(velocity)
+    _positions(velocity, [(step, step, -2, atoms) for step in range(3)])
+    final = ingest_aimd_trajectory(store, [dict(options, allow_partial_tail=False)])
+    assert final["status"] == "ok" and final["normalized_source_frames_read"] == 2
+    assert final["source_bytes_hashed"] == velocity.stat().st_size
+    assert get_aimd_frame(store, 1)["thermo"]["temperature_k"] == 301
+    assert get_aimd_frame(store, 2)["thermo"]["temperature_k"] == 302
+
+
 def test_vasp_xml_eof_exposes_only_closed_ionic_blocks_and_rejects_corruption(tmp_path):
     source = tmp_path / "vasprun.xml"
     first = (

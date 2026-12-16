@@ -7,7 +7,7 @@ import json
 import os
 import random
 import re
-from bisect import bisect_left
+from bisect import bisect_left, insort
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Literal
@@ -22,6 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .aimd_models import EXPORT_SCHEMA, SamplingOptions, SelectionOptions
 from .aimd_sampling import _analyze, frame_observables
 from .aimd_sampling_events import (
+    attach_interface_witnesses,
     collect_interface_events,
     collect_pair_events,
     event_at,
@@ -170,14 +171,17 @@ def _selection(connection, metadata, request, feedback, event_page=None):
             request.converged_only,
         )
     elif request.interface_event:
-        events = collect_interface_events(
+        witnesses = request.interface_event_witnesses
+        events, *observations = collect_interface_events(
             connection.execute(query, request.sql_args()),
-            event,
+            [event, *(witnesses.conditions if witnesses else ())],
             request.interface,
             metadata["symbols"],
             metadata["pbc"],
             request.converged_only,
         )
+        if witnesses is not None:
+            events = attach_interface_witnesses(events, observations, witnesses)
     else:
         events = []
     if event_page is not None:
@@ -230,7 +234,7 @@ def _selection(connection, metadata, request, feedback, event_page=None):
     proposals = defaultdict(list)
     potential, eligible, omitted = Counter(), Counter(), Counter()
     rng = random.Random(request.seed)
-    previous_time = None
+    previous_times = {}
     environment = request.local_environment
     descriptor_species = []
     if environment:
@@ -288,7 +292,11 @@ def _selection(connection, metadata, request, feedback, event_page=None):
             else None
         )
         outside_event = event is not None and event_context is None
-        if outside_event and interface is None:
+        cohort = (
+            ("background" if outside_event else "event") if request.include_event_background else ""
+        )
+        exclude_background = outside_event and not request.include_event_background
+        if exclude_background and interface is None:
             omitted[event_omission] += 1
             continue
         cell = None
@@ -309,7 +317,7 @@ def _selection(connection, metadata, request, feedback, event_page=None):
                 )
             )
         reset_interface = False
-        if outside_event:
+        if exclude_background:
             omitted[event_omission] += 1
             continue
         retry = feedback is not None and step in feedback["retries"]
@@ -337,7 +345,7 @@ def _selection(connection, metadata, request, feedback, event_page=None):
             stratum = min(
                 int(np.searchsorted(request.edges, value, side="right")) - 1, len(request.edges) - 2
             )
-        keys = [(stratum, "", ())]
+        keys = [(stratum, "", (), cohort)]
         descriptor = None
         if environment:
             features, descriptor = _local_features(
@@ -349,18 +357,21 @@ def _selection(connection, metadata, request, feedback, event_page=None):
                 environment.cutoff_angstrom,
                 descriptor_species,
             )
-            keys = [(stratum, *feature) for feature in sorted(features)]
+            keys = [(stratum, *feature, cohort) for feature in sorted(features)]
         if anchor_tree is not None and anchor_tree.query(descriptor)[0] < novelty:
             omitted["feedback_environment_similarity"] += 1
             continue
         potential.update(keys)
         if len(potential) > 2048:
             raise ValueError("too_many_local_environment_strata_narrow_the_selection")
+        previous_time = previous_times.get(cohort)
         if previous_time is not None and time - previous_time + 1e-8 < spacing:
             omitted["spacing"] += 1
             continue
-        previous_time = time
+        previous_times[cohort] = time
         sample = dict(step=step, time_fs=time, stratum=stratum, observable_value=value)
+        if cohort:
+            sample["event_cohort"] = cohort
         if event_context is not None and request.pair_event:
             distance, image = pair_geometry(structure, event.atoms, metadata["pbc"])
             sample["pair_event"] = {
@@ -391,14 +402,23 @@ def _selection(connection, metadata, request, feedback, event_page=None):
                 bucket[index] = sample
     strata = (
         sorted(potential)
-        if environment
-        else [(i, "", ()) for i in range(max(1, len(request.edges) - 1))]
+        if environment or request.include_event_background
+        else [(i, "", (), "") for i in range(max(1, len(request.edges) - 1))]
     )
     indices = {key: index for index, key in enumerate(strata)}
     for key, candidates in retry_candidates.items():
         proposals[key] = (candidates + proposals[key])[: request.per_stratum]
     ranked = sorted(proposals, key=lambda key: (eligible[key], key))
+    if request.include_event_background:
+        cohort_rank = Counter()
+        order = {}
+        for key in ranked:
+            cohort = key[3]
+            order[key] = (cohort_rank[cohort], cohort == "background")
+            cohort_rank[cohort] += 1
+        ranked.sort(key=order.__getitem__)
     picked = {}
+    picked_times = []
     represented = Counter()
     for ordinal in range(request.per_stratum):
         for key in ranked:
@@ -421,6 +441,16 @@ def _selection(connection, metadata, request, feedback, event_page=None):
                 ):
                     omitted["environment_similarity"] += 1
                     continue
+            if step not in picked and request.include_event_background:
+                time = sample["time_fs"]
+                index = bisect_left(picked_times, time)
+                if any(
+                    abs(time - prior) + 1e-8 < spacing
+                    for prior in picked_times[max(index - 1, 0) : index + 1]
+                ):
+                    omitted["cross_cohort_spacing"] += 1
+                    continue
+                insort(picked_times, time)
             entry = picked.setdefault(step, {**sample, "environment_strata": []})
             if environment:
                 entry["environment_strata"].append(indices[key])
@@ -428,7 +458,11 @@ def _selection(connection, metadata, request, feedback, event_page=None):
     selected = [picked[step] for step in sorted(picked)]
     return dict(
         status="ok" if selected else "empty",
-        selection_basis="global_chronological_spacing_then_seeded_uniform_reservoir_per_stratum",
+        selection_basis=(
+            "event_and_background_reservoirs_with_joint_spacing"
+            if request.include_event_background
+            else "global_chronological_spacing_then_seeded_uniform_reservoir_per_stratum"
+        ),
         spacing_fs=spacing,
         spacing_basis="conditional_autocorrelation" if sampling else "caller_declared",
         sampling=sampling,
@@ -443,6 +477,7 @@ def _selection(connection, metadata, request, feedback, event_page=None):
                 edges=request.edges[key[0] : key[0] + 2] if request.edges else None,
                 central_species=key[1] or None,
                 neighbor_counts=dict(key[2]) if environment else None,
+                **({"event_cohort": key[3]} if key[3] else {}),
                 in_bin=potential[key],
                 after_spacing=eligible[key],
                 selected=represented[key],
@@ -552,7 +587,7 @@ def _event_window_reference(connection, request, event, settings):
 def _event_clips(connection, request, entries, natoms, atom_budget):
     settings = request.pair_event or request.interface_event
     key = "pair_event" if request.pair_event else "interface_event"
-    events = {item[key]["step"]: item[key]["time_fs"] for item in entries}
+    events = {item[key]["step"]: item[key]["time_fs"] for item in entries if key in item}
     clips, files, omitted = [], [], []
     seen = set()
     for event_step, time in sorted(events.items()):
@@ -634,7 +669,9 @@ def export_aimd_frames(
         raise ValueError("event clip export requires a new destination")
     clip_files = []
     with trajectory_snapshot(store_path, check_source=check_source) as connection:
-        metadata = trajectory_metadata(connection)
+        metadata = trajectory_metadata(
+            connection, extent=event_page is None and request.minimum_spacing_fs is None
+        )
         previous = _feedback_state(connection, metadata, feedback)
         result = _selection(connection, metadata, request, previous, event_page=event_page)
         entries = result.pop("selected", [])

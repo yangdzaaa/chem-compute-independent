@@ -12,7 +12,7 @@ from ase import units
 from ase.data import atomic_masses, atomic_numbers
 
 from .aimd_models import SamplingOptions
-from .aimd_sampling_interface import InterfaceAnalysis
+from .aimd_sampling_interface import InterfaceAnalysis, _indices
 from .aimd_trajectory import trajectory_metadata, trajectory_snapshot
 
 PROFILE = "chem.compute.md.aimd-sampling.v2"
@@ -197,6 +197,8 @@ def analyze_aimd_trajectory(
             or request.ensemble == "NPT"
             or request.nve_kinetic_source == "velocities"
             or request.kinetic_degrees_of_freedom is not None
+            or request.frozen_atoms
+            or request.pressure_tensor_statistics
         )
         fields = "step, time_fs, gap_before, thermo, scf, forces IS NOT NULL AS has_forces"
         if needs_geometry:
@@ -216,10 +218,13 @@ def _analyze(metadata, request, rows, geometry):
             raise ValueError("mass override index is outside the trajectory")
         masses[atom] = mass
     dof = request.kinetic_degrees_of_freedom
-    if dof is not None and dof > 3 * natoms:
-        raise ValueError("kinetic degrees of freedom exceed 3N")
+    frozen = _indices(request.frozen_atoms, metadata["symbols"])
+    if dof is not None and dof > 3 * (natoms - len(frozen)):
+        raise ValueError("kinetic degrees of freedom exceed 3N for active atoms")
     total_mass_density_factor = float(masses.sum() * units._amu * 1e27)
     kinetic_masses = masses * (0.5 / units.fs**2)
+    kinetic_masses[frozen] = 0
+    tensor = [_Moments() for _ in range(6)] if request.pressure_tensor_statistics else None
     interface = (
         InterfaceAnalysis(request.interface, metadata["symbols"], metadata["pbc"])
         if request.interface
@@ -245,6 +250,9 @@ def _analyze(metadata, request, rows, geometry):
     last_cell, volume = None, None
     excluded = 0
     reset_interface = False
+    velocity_origins = Counter()
+    stress_origins = Counter()
+    previous_velocity_origin = None
 
     def finish_block(stats):
         nonlocal drift, drift_blocks
@@ -297,12 +305,25 @@ def _analyze(metadata, request, rows, geometry):
         if volume is not None and all(metadata["pbc"]):
             values["mass_density_g_cm3"] = total_mass_density_factor / volume
         if geometry and (velocities := structure.get("velocities_angstrom_per_fs")) is not None:
+            origin = structure.get("velocity_source") or "unknown"
+            velocity_origins[origin] += 1
+            if previous_velocity_origin not in (None, origin):
+                if drift_key == "velocity_total_ev":
+                    finish_block(block)
+                    block = _Moments()
+                if request.observable in {"velocity_temperature_k", "velocity_total_ev"}:
+                    correlation.end_block()
+            previous_velocity_origin = origin
             kinetic = float(np.dot(kinetic_masses, np.square(velocities).sum(axis=1)))
             values["velocity_kinetic_ev"] = kinetic
             if dof is not None:
                 values["velocity_temperature_k"] = 2 * kinetic / (dof * units.kB)
             if values["potential_ev"] is not None:
                 values["velocity_total_ev"] = values["potential_ev"] + kinetic
+        if tensor is not None and (stress := structure.get("stress_ev_per_angstrom3")) is not None:
+            stress_origins[structure.get("stress_source") or "unknown"] += 1
+            for stats, value in zip(tensor, stress, strict=True):
+                stats.add(-value / units.GPa)
         if interface is not None:
             values.update(
                 interface.frame(
@@ -379,6 +400,16 @@ def _analyze(metadata, request, rows, geometry):
         variable_cell=variable_cell,
         scf_status_counts=dict(scf),
         force_frames=force_frames,
+        velocity_origins=dict(velocity_origins),
+        pressure_tensor=dict(
+            unit="GPa",
+            convention="compression_positive_negative_Cauchy_stress",
+            order=["xx", "yy", "zz", "yz", "xz", "xy"],
+            source_counts=dict(stress_origins),
+            components=[item.report() for item in tensor],
+        )
+        if tensor is not None
+        else None,
         observables={key: stats.report() for key, stats in moments.items()},
         ensemble_health=dict(
             temperature_target_applicable=request.ensemble in {"NVT", "NPT"},
@@ -400,6 +431,7 @@ def _analyze(metadata, request, rows, geometry):
                 and not excluded
                 and time_observations == n
                 and moments[drift_key].n == n
+                and (drift_key != "velocity_total_ev" or len(velocity_origins) == 1)
                 else None
             ),
             pressure_equilibration="not_evaluated",
@@ -415,6 +447,7 @@ def _analyze(metadata, request, rows, geometry):
                 density, request.target_density_g_cm3, request.density_tolerance_g_cm3
             ),
             kinetic_degrees_of_freedom=dof,
+            frozen_atoms=frozen.tolist(),
             velocity_temperature_basis="cartesian_lab_velocities_with_declared_dof"
             if dof is not None
             else None,
