@@ -11,6 +11,7 @@ from typing import Literal
 from pydantic import Field, model_validator
 
 from chem_compute_ml.feature_explanation_model import (
+    check_held_labels,
     check_portable,
     check_reference,
     evaluations,
@@ -32,7 +33,7 @@ from chem_compute_ml.matrix_regression import digest
 from chem_compute_ml.portable_forest import versions
 
 _METHOD = "chem.compute.ml.feature_explanation.v1"
-_REVISION = 3
+_REVISION = 4
 _VIEW_FIELDS = {
     "compact",
     "detail_fold",
@@ -44,6 +45,7 @@ _VIEW_FIELDS = {
     "show_cache_status",
     "cache_policy",
     "expected_analysis_sha256",
+    "expected_page_sha256",
     "max_output_bytes",
 }
 
@@ -113,12 +115,20 @@ class FeatureExplanation(_Record):
         default=None,
         description="Return an inline UTF-8 export of the selected report page, with a content SHA-256.",
     )
-    cache_policy: Literal["use", "refresh", "bypass"] = "use"
+    cache_policy: Literal["use", "refresh", "bypass", "discard"] = Field(
+        default="use",
+        description="Discard evicts this analysis and computes the requested result without retaining it.",
+    )
     show_cache_status: bool = False
     expected_analysis_sha256: str | None = Field(
         default=None,
         pattern="^[a-f0-9]{64}$",
         description="Pin a previous analysis across pages, detail views, or download formats.",
+    )
+    expected_page_sha256: str | None = Field(
+        default=None,
+        pattern="^[a-f0-9]{64}$",
+        description="Verify the selected page before reading or exporting it.",
     )
     max_output_bytes: int = Field(default=2_000_000, ge=1024, le=8_000_000)
     max_work: int = Field(default=20_000_000, ge=1, le=200_000_000)
@@ -156,6 +166,7 @@ class FeatureExplanationCache:
     def __init__(self):
         self._reports = OrderedDict()
         self._pending = {}
+        self._discard_pending = set()
         self._lock = Lock()
 
     def resolve(self, key, compute, policy):
@@ -185,7 +196,10 @@ class FeatureExplanationCache:
             payload = json.dumps(result, allow_nan=False).encode()
             status = "refreshed" if policy == "refresh" else "miss"
             with self._lock:
-                if len(payload) <= 2 * 1024 * 1024:
+                if key in self._discard_pending:
+                    self._discard_pending.remove(key)
+                    status = "discarded"
+                elif len(payload) <= 2 * 1024 * 1024:
                     self._reports[key] = (payload, checksum)
                     self._reports.move_to_end(key)
                     if len(self._reports) > 4:
@@ -200,10 +214,15 @@ class FeatureExplanationCache:
             with self._lock:
                 pending.set_exception(exc)
                 self._pending.pop(key)
+                self._discard_pending.discard(key)
             raise
 
     def _lookup(self, key, policy):
         with self._lock:
+            if policy in {"refresh", "discard"}:
+                self._reports.pop(key, None)
+            if policy == "discard":
+                self._discard_pending.add(key)
             pending = self._pending.get(key)
             if pending is not None:
                 return None, pending, False
@@ -442,6 +461,8 @@ def _evaluate(request, plans, inputs, *, leave_out_by, matrix):
         model, selected = fit_forest(
             batch, values[plan.train], targets[plan.train], range(len(names))
         )
+        if request.scope == "independent_test":
+            check_held_labels(values, targets, groups, plan.held)
         held_x, held_y = values[plan.held], targets[plan.held]
         held_rows = [rows[i] for i in plan.held]
         predictions[plan.held] = predicted = model.predict(held_x[:, selected])
@@ -701,12 +722,16 @@ def _measure_effects(
         (
             kind,
             donor.eligible,
-            list(donor.orders(request.permutation_repeats, [batch.seed, fold, index]))
-            if donor.buckets
-            else [],
+            donor.weighted_orders(request.permutation_repeats, [batch.seed, fold, index]),
         )
         for index, (kind, donor) in enumerate(permutations)
     ]
+    for (_, donor), (_, _, orders) in zip(permutations, designs, strict=True):
+        donor.coverage.update(
+            requested_orders=request.permutation_repeats,
+            distinct_orders=len(orders),
+            realized_orders=sum(weight for _, weight in orders),
+        )
     for contrast in sorted(contrasts):
         affected_columns = [
             (index, model_positions[column])
@@ -720,14 +745,14 @@ def _measure_effects(
             deltas = np.zeros(len(held_y))
             changed = np.zeros(len(held_y), dtype=bool)
             original = held_x[:, contrast].astype(np.float32)
-            for order in orders:
+            for order, weight in orders:
                 donors = held_x[np.ix_(order, contrast)]
                 changed |= np.any(donors.astype(np.float32) != original, axis=1)
                 if affected:
                     perturbed = original_model_input.copy()
                     for column, model_column in affected_columns:
                         perturbed[:, model_column] = donors[:, column]
-                    deltas += np.abs(model.predict(perturbed) - held_y) - losses
+                    deltas += weight * (np.abs(model.predict(perturbed) - held_y) - losses)
             effects[(kind, contrast)].append(
                 Effect(
                     plan.held[eligible],

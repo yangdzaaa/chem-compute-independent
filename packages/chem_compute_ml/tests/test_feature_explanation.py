@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 from chem_compute_ml.feature_explanation_model import local_contributions, portable_contributions
+from chem_compute_ml.feature_explanation_output import read_explanation_export
 from chem_compute_ml.feature_explanation_statistics import (
     block_exchange,
     conditioning_strata,
@@ -677,3 +678,118 @@ def test_default_page_bounds_many_effects_and_detail_can_resume():
     )
     assert len(first["effects"]) + len(next_page["effects"]) == first["effect_page"]["total"]
     assert next_page["effect_page"]["next_offset"] is None
+
+
+def test_singleton_species_and_sparse_metal_strata_use_only_compatible_donors():
+    rows = [
+        SimpleNamespace(sample_id=str(i), species=species, element=metal)
+        for i, (species, metal) in enumerate(
+            [("H", "Fe"), ("O", "Fe"), ("H", "Fe"), ("O", "Ni"), ("N", "unknown")]
+        )
+    ]
+    exchange = block_exchange(rows, list(range(5)), {}, True, strata=[(0,), (0,), (0,), (1,), (0,)])
+    assert exchange.coverage["eligible_groups"] == 2
+    assert exchange.coverage["groups_in_two_block_buckets"] == 2
+    assert exchange.coverage["excluded_groups"] == {
+        "no_compatible_donor": 2,
+        "missing_or_mixed_element": 1,
+    }
+    ((order, multiplicity),) = exchange.weighted_orders(100, 9)
+    assert multiplicity == 100
+    assert order.tolist() == [2, 1, 0, 3, 4]
+
+
+def test_held_only_label_copy_is_rejected_before_scoring():
+    batch = regression()
+    for row in batch["rows"]:
+        if row["split"] == "test":
+            row["values"][2] = row["label"]
+    with pytest.raises(ValueError, match="label_copy_in_held_features"):
+        explanation.explain_grouped_regression(request(batch))
+    report = explanation.explain_grouped_regression(dict(regression=batch, scope="out_of_fold"))
+    assert report["evaluation_scope"] == "out_of_fold"
+
+
+def test_expensive_split_is_refused_before_expanding_fold_indices(monkeypatch):
+    from chem_compute_ml import feature_explanation_model as model
+
+    def unexpected(*args):
+        pytest.fail("split generator must not run beyond index budget")
+
+    monkeypatch.setattr(model, "_cv_splits", unexpected)
+    rows = [SimpleNamespace(split=None, parent_id=str(i)) for i in range(1001)]
+    batch = SimpleNamespace(rows=rows, leave_out_by="parent_id", coverage=None)
+    with pytest.raises(ValueError, match="explanation_split_budget_exceeded"):
+        model.evaluations(batch, np.arange(1001), "out_of_fold")
+
+
+@pytest.mark.parametrize("format_", ["json", "csv"])
+def test_page_pin_and_export_reject_wrong_page_or_modified_file(format_):
+    opts = request(effect_limit=1, show_cache_status=True)
+    first = explanation.explain_grouped_regression(opts)
+    page_pin = first["page_sha256"]
+    exported = explanation.explain_grouped_regression(
+        dict(opts, export_format=format_, expected_page_sha256=page_pin)
+    )
+    verified = read_explanation_export(
+        exported, expected_sha256=exported["export"]["sha256"], expected_page_sha256=page_pin
+    )
+    assert verified
+    assert exported["cache_status"] == "hit"
+    assert exported["page_sha256"] == page_pin
+    with pytest.raises(ValueError, match="explanation_page_digest_mismatch"):
+        explanation.explain_grouped_regression(
+            dict(opts, effect_offset=1, expected_page_sha256=page_pin)
+        )
+    damaged = copy.deepcopy(exported)
+    damaged["export"]["content"] += " "
+    with pytest.raises(ValueError, match="explanation_export_digest_mismatch"):
+        read_explanation_export(
+            damaged, expected_sha256=exported["export"]["sha256"], expected_page_sha256=page_pin
+        )
+
+
+def test_cache_discard_coalesces_inflight_and_does_not_retain(monkeypatch):
+    cache = explanation.FeatureExplanationCache()
+    started, resume, discard_seen = Event(), Event(), Event()
+    lookup = cache._lookup
+
+    def observed(key, policy):
+        item = lookup(key, policy)
+        if policy == "discard":
+            discard_seen.set()
+        return item
+
+    def compute():
+        started.set()
+        assert resume.wait(5)
+        return {"value": 1}
+
+    monkeypatch.setattr(cache, "_lookup", observed)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(cache.resolve, "key", compute, "use")
+        assert started.wait(5)
+        second = pool.submit(cache.resolve, "key", compute, "discard")
+        assert discard_seen.wait(5)
+        resume.set()
+        assert first.result(timeout=5)[2] == "discarded"
+        assert second.result(timeout=5)[2] == "coalesced"
+    assert not cache._pending and not cache._discard_pending and not cache._reports
+    assert cache.resolve("key", compute, "use")[2] == "miss"
+    assert cache.resolve("key", compute, "discard")[2] == "discarded"
+    assert not cache._reports
+
+
+def test_no_signal_feature_and_small_stratum_are_explicit():
+    batch = regression()
+    for row in batch["rows"]:
+        row["values"] = [1.0, 0.0, 1.0, 0.0]
+    report = explanation.explain_grouped_regression(request(batch, negative_control_repeats=3))
+    assert effect(report, "permutation", "signal")["status"] == "no_perturbation_variation"
+    assert set(report["fold_reports"][0]["feature_diagnostics"]["constant"]) == {
+        "signal",
+        "collinear",
+        "noise",
+        "constant",
+    }
+    assert report["negative_control"]["covered_fits"] == 1
