@@ -6,7 +6,7 @@ from typing import Annotated, Literal
 import numpy as np
 from ase.formula import Formula
 from pydantic import Field
-from scipy.constants import Boltzmann
+from scipy.constants import Boltzmann, elementary_charge
 from scipy.integrate import solve_ivp
 
 from .joint_exposure import Exposure, propagate
@@ -59,6 +59,12 @@ class Species(Context):
         raise ValueError("supply_activity_or_pressure_and_standard")
 
 
+class CoverageBarrier(Input):
+    reference_amount_per_site: dict[Name, Amount]
+    slope_ev_per_amount: dict[Name, float] = Field(min_length=1)
+    evidence: Name
+
+
 class Reaction(Context):
     reactants: dict[Name, Count] = Field(min_length=1)
     products: dict[Name, Count] = Field(min_length=1)
@@ -66,6 +72,7 @@ class Reaction(Context):
     forward_barrier_ev: Amount
     imaginary_modes: Literal[1]
     connectivity_evidence: Name
+    coverage_barrier: CoverageBarrier | None = None
 
 
 class OpenNetwork(Input):
@@ -340,17 +347,19 @@ def open_transient(data, *, integrate_flux=False):
         from .molecular_kinetics import bind_thermal
 
         request, evidence = bind_thermal(data)
-        return dict(open_transient(request), molecular_thermal=evidence)
+        return dict(
+            open_transient(request, integrate_flux=integrate_flux), molecular_thermal=evidence
+        )
     if "che" in data:
         from .kinetic_conditions import condition
 
         request, evidence = condition(data)
-        return dict(open_transient(request), che=evidence)
+        return dict(open_transient(request, integrate_flux=integrate_flux), che=evidence)
     if any(isinstance(s, dict) and "neb" in s for s in data.get("steps", [])):
         from .periodic_handoff import bind_neb
 
         request, evidence = bind_neb(data)
-        result = open_transient(request)
+        result = open_transient(request, integrate_flux=integrate_flux)
         for rate in result.get("rates", []):
             if rate["ts"] in evidence:
                 rate["neb_evidence"] = evidence[rate["ts"]]
@@ -376,10 +385,50 @@ def open_transient(data, *, integrate_flux=False):
     kr = np.array([r["reverse_s_inv"] for r in rates])
     stoich = (right - left).T
     fixed = np.array(list(external.values()))
+    use_coverage_barrier = any(s.coverage_barrier is not None for s in net.steps)
+    if use_coverage_barrier:
+        slopes = np.zeros((len(rates), len(x0)))
+        offsets = np.zeros(len(rates))
+        min_barrier = np.array(
+            [min(r["forward_barrier_ev"], r["reverse_barrier_ev"]) for r in rates]
+        )
+        thermal_ev = Boltzmann * net.steps[0].temperature_k / elementary_charge
+        log_kf, log_kr = np.log(kf), np.log(kr)
+    for i, step in enumerate(net.steps):
+        model = step.coverage_barrier
+        if model is None:
+            continue
+        if (
+            model.reference_amount_per_site.keys() != model.slope_ev_per_amount.keys()
+            or model.slope_ev_per_amount.keys() - net.initial.keys()
+        ):
+            raise ValueError(f"coverage_barrier_requires_matched_surface_species:{step.ts}")
+        for j, name in enumerate(net.initial):
+            slopes[i, j] = model.slope_ev_per_amount.get(name, 0.0)
+        reference = np.array(
+            [model.reference_amount_per_site.get(name, 0.0) for name in net.initial]
+        )
+        if np.any(weights @ reference > capacity + 1e-12):
+            raise ValueError(f"coverage_barrier_reference_exceeds_site_capacity:{step.ts}")
+        offsets[i] = slopes[i] @ reference
+
+    def barrier_shift(x):
+        shift = slopes @ np.maximum(x, 0.0) - offsets
+        if not np.isfinite(shift).all() or np.any(min_barrier + shift < 0):
+            raise ValueError("coverage_dependent_barrier_out_of_range")
+        return shift
 
     def directional(x):
         activities = np.concatenate((x, fixed))
-        return kf * np.prod(activities**left, axis=1), kr * np.prod(activities**right, axis=1)
+        forward, reverse = kf, kr
+        if use_coverage_barrier:
+            shift_over_kt = barrier_shift(x) / thermal_ev
+            forward, reverse = np.exp(log_kf - shift_over_kt), np.exp(log_kr - shift_over_kt)
+            if np.any(forward <= 0) or np.any(reverse <= 0):
+                raise ValueError("coverage_dependent_rate_out_of_range")
+        return forward * np.prod(activities**left, axis=1), reverse * np.prod(
+            activities**right, axis=1
+        )
 
     def flux(x):
         forward, reverse = directional(x)
@@ -441,6 +490,19 @@ def open_transient(data, *, integrate_flux=False):
         rate.update(
             net_flux_per_site_s=value, forward_flux_per_site_s=fwd, reverse_flux_per_site_s=rev
         )
+    if use_coverage_barrier:
+        for rate, shift in zip(rates, barrier_shift(x).tolist(), strict=True):
+            if rate["coverage_barrier"] is None:
+                continue
+            bf = rate["forward_barrier_ev"] + shift
+            br = rate["reverse_barrier_ev"] + shift
+            forward_rate, reverse_rate = eyring_pair(thermal_ev * elementary_charge, bf, br)
+            rate.update(
+                instantaneous_forward_barrier_ev=bf,
+                instantaneous_reverse_barrier_ev=br,
+                instantaneous_forward_s_inv=forward_rate,
+                instantaneous_reverse_s_inv=reverse_rate,
+            )
     gross = np.abs(stoich[len(x) :]) @ (forward + reverse)
     resolution = np.maximum(net.residual_tolerance_s_inv, np.spacing(gross) * len(rates))
     return {

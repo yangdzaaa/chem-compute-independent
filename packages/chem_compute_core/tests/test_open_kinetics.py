@@ -77,6 +77,30 @@ def test_first_order_limit(competition):
     assert not result["residual_within_tolerance"]
 
 
+def test_coverage_barrier_preserves_detailed_balance(competition):
+    competition["species"]["CO*"]["g_ev"] = 0.02
+    competition["time_s"] = 100.0
+    baseline = run(competition)
+    model = dict(
+        reference_amount_per_site={"CO*": 0.1},
+        slope_ev_per_amount={"CO*": 0.2},
+        evidence="barrier-vs-coverage scan",
+    )
+    competition["steps"][0]["coverage_barrier"] = model
+    result = run(competition)
+    assert result["coverage"] == pytest.approx(baseline["coverage"])
+    assert result["pool_totals"]["M"] == pytest.approx(1.0)
+    step = result["rates"][0]
+    shift = 0.2 * (result["coverage"]["CO*"] - 0.1)
+    assert step["instantaneous_forward_barrier_ev"] == pytest.approx(0.76 + shift)
+    assert step["instantaneous_reverse_barrier_ev"] == pytest.approx(0.74 + shift)
+    assert step["instantaneous_forward_s_inv"] / step[
+        "instantaneous_reverse_s_inv"
+    ] == pytest.approx(math.exp(-0.02 / (8.617333262e-5 * 300)))
+    model["reference_amount_per_site"]["CO*"] = 1.1
+    assert plan(competition, "microkinetics")["status"] == "BLOCK"
+
+
 def test_two_pools(competition):
     competition["pools"]["X"] = 0.2
     competition["initial"]["X"] = 0.2
