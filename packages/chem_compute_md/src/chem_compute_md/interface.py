@@ -368,7 +368,9 @@ def analyze_frames(
 
         if stride != 1:
             raise ValueError("joint_blocks requires stride=1")
-        result["joint_blocks"] = exposure_blocks(t, z, edges, area, carbon, nitrogen, block_frames)
+        result["joint_blocks"] = exposure_blocks(
+            t, z, edges, area, carbon, nitrogen, block_frames, elapsed=bool(tick)
+        )
     if species:
         from chem_compute_md.double_layer import observables
 
@@ -674,6 +676,12 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             from chem_compute_md.double_layer import ensemble as combine_species
 
             extra.update(combine_species(runs))
+
+        if "elapsed" in runs[0].get("joint_blocks", {}):
+            extra["joint_elapsed"] = {
+                key: combine_values([run["joint_blocks"]["elapsed"][key] for run in runs])
+                for key in ("CN_mean_product_mol_L2", "joint_occupied_time_fraction")
+            }
 
         for field in ("layer_CN", "CN"):
             if field in runs[0]:

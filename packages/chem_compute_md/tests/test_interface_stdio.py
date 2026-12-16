@@ -154,6 +154,7 @@ def test_router(tmp_path):
                 orientation=[[1, 2]],
                 sampling_tick_ps=1,
                 max_interval_ps=2,
+                joint_blocks=True,
             )
             timed.pop("extract")
             timed_result = await stream(timed)
@@ -168,6 +169,9 @@ def test_router(tmp_path):
                 [c * (2 / 4 - 1 / 7) / 2]
             )
             assert timed_result["orientation_time_cos_normal"]["replica_sem"] == [0]
+            assert timed_result["joint_elapsed"]["joint_occupied_time_fraction"]["mean"] == (
+                pytest.approx([(1 / 7 + 0.5) / 2])
+            )
             rejected = await stream(timed | dict(max_interval_ps=1), expected="error")
             assert rejected is None
             for run in layered["replicas"]:

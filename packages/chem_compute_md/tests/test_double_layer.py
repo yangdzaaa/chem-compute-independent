@@ -107,3 +107,7 @@ def test_elapsed_time_profiles_in_variable_triclinic_cell():
     assert both["time_fraction"] == 0.5
     assert both["time_block_sem"] == 0
     assert result["joint_blocks"]["blocks"][0]["C_mean_mol_L"] == pytest.approx([c / 2])
+    elapsed = result["joint_blocks"]["elapsed"]
+    assert elapsed["joint_occupied_time_fraction"] == pytest.approx([0.5])
+    assert elapsed["CN_mean_product_mol_L2"] == pytest.approx([5 * c**2 / 16])
+    assert elapsed["CN_product_block_sem_mol_L2"] == pytest.approx([3 * c**2 / 16])
