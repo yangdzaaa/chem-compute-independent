@@ -17,7 +17,13 @@ from chem_compute_vasp.incar_annotations import (
 from chem_mcp_shared import ToolSpec, object_schema, quote_linux
 from project_host import project_task_call
 from project_remote_inputs import mutation, scoped_paths
-from project_tasks import hydrate_task, latest_task, save_task_event, task_directory
+from project_tasks import (
+    hydrate_task,
+    latest_task,
+    save_task_event,
+    selected_latest_tasks,
+    task_directory,
+)
 from servers.authorization import (
     assert_no_reparse_path,
     configured_authorization_context,
@@ -26,6 +32,7 @@ from servers.structure_poscar import strip_poscar_velocity_block
 
 INPUTS = ("INCAR", "POSCAR", "KPOINTS", "POTCAR")
 CHECKPOINTS = ("WAVECAR", "CHGCAR")
+_UNREAD = object()
 
 
 def stage_remote_inputs(arguments, executor):
@@ -562,9 +569,10 @@ def verify_project_scheduler_job(
             'case "$path" in "$root"/*) ;; *) exit 64;; esac',
             'test -d "$scheduler_path"',
             'case "$scheduler_path" in "$root"/*) ;; *) exit 64;; esac',
-            f"if ! rows=$(squeue --noheader --array --jobs={job} --format='%i|%u|%Z|%T'); then rows=''; fi",
+            f"if ! rows=$(squeue --noheader --array --jobs={job} --format='%i|%u|%Z|%T|%V'); then rows=''; fi",
             "source=squeue",
-            f'if test -z "$rows"; then source=sacct; rows=$(sacct -n -P -j {job} --format=JobID%64,User,WorkDir,State,ExitCode); fi',
+            f'if test -z "$rows"; then source=sacct; rows=$(sacct -n -P -j {job} --duplicates '
+            '--format=JobID%64,User%128,WorkDir%4096,State%32,ExitCode,Submit%32); fi',
             'printf "OWNER=%s\\nWORKDIR=%s\\nSCHEDULER_WORKDIR=%s\\nSOURCE=%s\\n%s\\n" "$(id -un)" "$path" "$scheduler_path" "$source" "$rows"',
             *(
                 f'file="$path"/{quote_linux(name)}; '
@@ -599,7 +607,7 @@ def verify_project_scheduler_job(
         or not observed_scheduler_workdir
         or observed_scheduler_workdir != scheduler_workdir
         or len(matches) != 1
-        or len(matches[0]) not in ({4, 5} if source == "sacct" else {4})
+        or len(matches[0]) not in ({4, 5, 6} if source == "sacct" else {4, 5})
         or matches[0][1:3] != [owner, observed_scheduler_workdir]
     ):
         return {
@@ -620,6 +628,9 @@ def verify_project_scheduler_job(
                 for name, digest in sorted(inputs.items()) if observed_hashes.get(name) != digest
             ],
         }
+    row = matches[0]
+    submit_time_index = 5 if source == "sacct" else 4
+    submit_time = row[submit_time_index] if len(row) > submit_time_index else None
     return {
         "status": "verified",
         "job_id": job,
@@ -632,10 +643,13 @@ def verify_project_scheduler_job(
             "remote_workdir": path,
             "scheduler_workdir": observed_scheduler_workdir,
             "source": source if source in {"squeue", "sacct"} else None,
+            **({"submit_time": submit_time} if submit_time and re.fullmatch(
+                r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d", submit_time
+            ) else {}),
             "history_is_authorization": False,
         },
         "scheduler_state": matches[0][3],
-        **({"scheduler_exit_code": matches[0][4]} if len(matches[0]) == 5 else {}),
+        **({"scheduler_exit_code": row[4]} if source == "sacct" and len(row) >= 5 else {}),
         "scheduler_terminal_confirmed": matches[0][3].split(" ", 1)[0]
         in {
             "COMPLETED", "FAILED", "CANCELLED", "TIMEOUT", "NODE_FAIL",
@@ -684,12 +698,13 @@ class _ProjectVaspActions:
         self.executor = executor
         self.facade = facade
 
-    def adopt(self, arguments):
+    def adopt(self, arguments, *, existing=_UNREAD):
         engine = arguments.get("engine") or "vasp"
         if engine not in {"vasp", "gaussian", "md", "ml"}:
             raise ValueError("unsupported_engine")
         _, project = task_directory(arguments)
-        existing = latest_task(arguments)
+        if existing is _UNREAD:
+            existing = latest_task(arguments)
         input_hashes = arguments.get("input_hashes")
         if input_hashes is not None and (
             engine != "vasp" or not isinstance(input_hashes, dict)
@@ -1164,6 +1179,18 @@ class _ProjectVaspActions:
             paths.add(task["remote_workdir"])
         outcomes = []
         page = tasks[offset:offset + limit]
+        existing_tasks = {}
+        if mode == "adopt" and all(
+            not task.keys() & {"project_root", "evidence_root", "ticket_root"} for task in page
+        ):
+            try:
+                task_ids = [task["task_id"] for task in page]
+                existing_tasks = dict(zip(
+                    task_ids, selected_latest_tasks({**arguments, "task_ids": task_ids}), strict=True,
+                ))
+            except (ValueError, OSError):
+                # A malformed record must not hide the other tasks in this page.
+                pass
         environment_failures = {}
         reconcile, incomplete, reused = [], [], []
         failures = {"blocked", "block", "failed", "error", "uncertain", "unknown", ""}
@@ -1182,7 +1209,7 @@ class _ProjectVaspActions:
             record = None
             try:
                 if mode == "adopt":
-                    receipt = self.adopt(values)
+                    receipt = self.adopt(values, existing=existing_tasks.get(task["task_id"], _UNREAD))
                     outcome.update(status=receipt["status"], adoption=receipt)
                     if receipt.get("reused"):
                         reused.append(task["task_id"])

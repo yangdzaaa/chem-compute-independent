@@ -735,11 +735,11 @@ def test_array_reconcile_and_cancel_bind_only_recorded_child(project):
             "status": "completed",
             "stdout": "WORKDIR="
             + args["remote_workdir"]
-            + "\n"
+            + "\nACCOUNT_USER=fixture\n"
             + "999_0|"
             + args["scheduler_workdir"]
             + "\n"
-            + "ACCOUNT|999_1|COMPLETED|0:0\n",
+            + f"ACCOUNT|999_1|COMPLETED|0:0|fixture|{args['scheduler_workdir']}\n",
         }
 
     tools = {
@@ -805,13 +805,13 @@ def test_array_lost_reply_recovers_exact_child_from_control_lock(project, active
             "status": "completed",
             "stdout": "WORKDIR="
             + args["remote_workdir"]
-            + "\nLOCK_JOB=999_1\n999_0|"
+            + "\nACCOUNT_USER=fixture\nLOCK_JOB=999_1\n999_0|"
             + args["scheduler_workdir"]
             + "\n"
             + (
                 "999_1|" + args["scheduler_workdir"] + "\n"
                 if active
-                else "ACCOUNT|999_1|COMPLETED|0:0\n"
+                else f"ACCOUNT|999_1|COMPLETED|0:0|fixture|{args['scheduler_workdir']}\n"
             ),
         }
 

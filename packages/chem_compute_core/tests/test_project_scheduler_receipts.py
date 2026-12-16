@@ -2,15 +2,380 @@ import csv
 import hashlib
 import json
 import os
+import re
+import resource
 import subprocess
 import sys
+import time
+import uuid
 from pathlib import Path, PurePosixPath
+from urllib.parse import urlsplit
 
 import pytest
+from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example
+from jsonschema import validate
 from test_project_task_continuation import seed
 from test_project_usability import tool
 
 pytest_plugins = ["test_project_execution_flow"]
+
+
+@pytest.fixture
+def task_postgres(monkeypatch):
+    from chem_compute_ops.postgresql_durable_state_store import PostgresqlDurableStateStore
+    from psycopg import connect, sql
+
+    dsn = os.getenv("CHEM_COMPUTE_TEST_DURABLE_STATE_DSN")
+    if not dsn:
+        pytest.skip("requires the dedicated chem-compute-test database")
+    destination = urlsplit(dsn)
+    assert (destination.hostname, destination.port, destination.path) == (
+        "localhost", 54329, "/chem_compute_test",
+    )
+    schema = "test_ops_receipts_" + uuid.uuid4().hex[:12]
+    PostgresqlDurableStateStore(dsn=dsn, schema=schema)
+    monkeypatch.setenv("CHEM_COMPUTE_TASK_AUTHORITY_DSN", dsn)
+    monkeypatch.setenv("CHEM_COMPUTE_TASK_AUTHORITY_SCHEMA", schema)
+    try:
+        yield
+    finally:
+        with connect(dsn) as connection:
+            connection.execute(sql.SQL("drop schema {} cascade").format(sql.Identifier(schema)))
+
+
+def test_postgres_interrupted_batch_adoption_has_equivalent_order_and_receipts(
+    project, task_postgres, monkeypatch,
+):
+    import project_vasp
+    from chem_compute_ops.postgresql_durable_state_store import PostgresqlDurableStateStore
+
+    _, args, _ = project
+    inputs = ("INCAR", "POSCAR", "KPOINTS", "POTCAR")
+    tasks = [
+        {"task_id": f"batch-{i}", "job_id": str(7000 + i),
+         "remote_workdir": args["remote_root"] + f"/metal-{i}/01_NO3",
+         "input_hashes": {name: hashlib.sha256(f"{name}:{i}".encode()).hexdigest() for name in inputs}}
+        for i in range(1000)
+    ]
+    calls = []
+    interrupted = True
+    per_job = {task["job_id"]: task for task in tasks}
+
+    def scheduler(**request):
+        assert request["side_effect_level"] == "P3_remote_probe"
+        job = re.search(r"--jobs=(\d+)", request["remote_command"])[1]
+        row = per_job[job]
+        calls.append(job)
+        if interrupted and job == "7207":
+            return {"status": "unknown"}
+        path = row["remote_workdir"]
+        return {"status": "completed", "stdout": (
+            f"OWNER=fixture\nWORKDIR={path}\nSCHEDULER_WORKDIR={path}\nSOURCE=squeue\n"
+            f"{job}|fixture|{path}|PENDING|2026-12-16T10:00:00\n"
+            + "".join(f"INPUT|{name}|{digest}\n" for name, digest in row["input_hashes"].items())
+        )}
+
+    call = {**args, "tasks": tasks, "execute": True, "submission_mode": "adopt", "failure_policy": "stop"}
+    handler = tool("batch", scheduler)
+
+    def replay(handler, *, offset=0):
+        outcomes, bytes_returned = [], 0
+        while offset is not None:
+            result = handler({**call, "offset": offset})
+            outcomes.extend(result["tasks"])
+            bytes_returned += len(json.dumps(result, ensure_ascii=False).encode())
+            offset = result["progress"]["next_offset"]
+            if result["status"] == "blocked":
+                break
+        return outcomes, bytes_returned, offset
+
+    first, _, next_offset = replay(handler)
+    assert next_offset == 207 and len(first) == 208
+    assert [row["status"] for row in first] == ["adopted"] * 207 + ["blocked"]
+    interrupted = False
+    handler = tool("batch", scheduler)
+    remaining, _, offset = replay(handler, offset=next_offset)
+    assert offset is None and len(remaining) == 793
+    assert [row["status"] for row in remaining] == ["adopted"] * 793
+    assert calls == [row["job_id"] for row in tasks[:208]] + [row["job_id"] for row in tasks[207:]]
+
+    reads = []
+    writes = []
+    fetch = PostgresqlDurableStateStore._fetchall
+    commit = PostgresqlDurableStateStore.compare_and_set
+
+    def count_read(store, statement, *a, **kw):
+        if "durable_state_records" in statement:
+            reads.append(statement)
+        return fetch(store, statement, *a, **kw)
+
+    def count_write(store, *a, **kw):
+        writes.append(1)
+        return commit(store, *a, **kw)
+
+    monkeypatch.setattr(PostgresqlDurableStateStore, "_fetchall", count_read)
+    monkeypatch.setattr(PostgresqlDurableStateStore, "compare_and_set", count_write)
+
+    def no_prefetch(_):
+        raise ValueError("run the per-task authority path")
+
+    started = time.perf_counter()
+    with monkeypatch.context() as patch:
+        patch.setattr(project_vasp, "selected_latest_tasks", no_prefetch)
+        baseline = replay(handler)
+    baseline_stats = (time.perf_counter() - started, len(reads), resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+    reads.clear()
+    started = time.perf_counter()
+    optimized = replay(handler)
+    optimized_stats = (time.perf_counter() - started, len(reads), resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+    assert optimized == baseline
+    outcomes, bytes_returned, offset = optimized
+    assert [row["task_id"] for row in outcomes] == [row["task_id"] for row in tasks]
+    assert all(row["status"] == "already_adopted" for row in outcomes)
+    assert baseline_stats[1] == 1000 and optimized_stats[1] == 20
+    assert not writes and len(calls) == 1001
+    print("task replay wall seconds, SQL reads and process peak bytes", baseline_stats, optimized_stats)
+    print("task replay response bytes", bytes_returned)
+    assert offset is None
+
+    changed = {**tasks[0], "input_hashes": {**tasks[0]["input_hashes"], "INCAR": "f" * 64}}
+    clean = {"task_id": "clean", "remote_workdir": args["remote_root"] + "/metal-0/00_clean"}
+    changed_reply = handler({**call, "tasks": [changed]})
+    assert changed_reply["tasks"][0]["adoption"]["input_identity_mismatches"] == ["INCAR"]
+    assert handler({**call, "tasks": [tasks[0], clean]})["status"] == "blocked"
+    assert not writes and len(calls) == 1001
+
+
+def test_postgres_concurrent_submit_reuses_committed_task_after_lost_reply(project, task_postgres, tmp_path):
+    from chem_compute_ops import project_task_store as tasks
+
+    _, args, _ = project
+    repo = Path(__file__).resolve().parents[3]
+    env = {**os.environ, "CHEM_COMPUTE_OPS_TEST_REQUEST": json.dumps({**args, "execute": True}),
+           "PYTHONPATH": os.pathsep.join([
+               str(repo / "tools/mcp"), *(str(src) for src in sorted((repo / "packages").glob("*/src"))),
+           ])}
+    command = [sys.executable, "-c", """
+import json, os, sys
+from chem_compute_ops import project_task_store as tasks
+
+save = tasks.save_task_event
+first_process = sys.argv[1] == "first"
+
+def exit_after_commit(*args, **kwargs):
+    result = save(*args, **kwargs)
+    if first_process and kwargs["action"] == "submit":
+        os._exit(73)
+    return result
+
+tasks.save_task_event = exit_after_commit
+
+@tasks.project_task_call
+def synthetic_submit(request):
+    if not first_process:
+        raise AssertionError("unexpected scheduler dispatch")
+    print("dispatch", flush=True)
+    assert sys.stdin.read(1) == "g"
+    return {"status": "submitted", "job_id": "123", "scheduler_accepted": True}
+
+print(json.dumps(synthetic_submit(json.loads(os.environ["CHEM_COMPUTE_OPS_TEST_REQUEST"]))))
+"""]
+    first = subprocess.Popen(
+        [*command, "first"], cwd=tmp_path, env=env, text=True,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+
+    def attempt():
+        return subprocess.run(
+            [*command, "retry"], cwd=tmp_path, env=env, text=True,
+            stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=20,
+        ).stdout
+
+    try:
+        assert first.stdout is not None
+        ready, _, _ = __import__("select").select([first.stdout], [], [], 15)
+        assert ready and first.stdout.readline().strip() == "dispatch"
+        started = time.perf_counter()
+        pending = json.loads(attempt())
+        wait = time.perf_counter() - started
+        assert pending["next_action"] == "reconcile" and pending["retry_permitted"] is False
+        _, error = first.communicate("g", timeout=15)
+        assert first.returncode == 73, error
+    finally:
+        if first.poll() is None:
+            first.kill()
+            first.wait(timeout=10)
+    reused = json.loads(attempt())
+    assert reused["submission_reused"] and reused["job_id"] == "123"
+    assert tasks.latest_task(args)["job_ids"] == ["123"]
+    print("competing process startup and reservation check, seconds", wait)
+
+
+def test_scheduler_reconciliation_skill_rejects_recycled_jobs_through_stdio(project, tmp_path):
+    from chem_compute_ops import project_task_store as tasks
+
+    _, args, _ = project
+    example = skill_example(
+        "chem-real-compute-orchestration", "chem_compute_project_reconcile", case="scheduler_receipt",
+    )
+    args = {**args, "task_id": example["task_id"]}
+    submit_time = "2026-12-01T08:30:01"
+    tasks.save_task_event(args, action="submit", result={
+        "status": "submitted", "job_id": "123", "scheduler_identity": {
+            "job_id": "123", "owner": "fixture", "submit_time": submit_time,
+        },
+    })
+    repo = Path(__file__).resolve().parents[3]
+    evidence_row = tmp_path / "scheduler-observation.txt"
+    env = {**os.environ, "CHEM_COMPUTE_PROJECT_ROOT": args["project_root"],
+           "CHEM_COMPUTE_TEST_SCHEDULER_OBSERVATION": str(evidence_row)}
+    process = subprocess.Popen(
+        [sys.executable, "-c", """
+import os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import chem_mcp_server, mcp_router_catalog
+
+def scheduler(**request):
+    assert request["tool_id"] == "squeue"
+    assert request["side_effect_level"] == "P3_remote_probe"
+    assert "--duplicates" in request["remote_command"]
+    return {"status": "completed",
+            "stdout": Path(os.environ["CHEM_COMPUTE_TEST_SCHEDULER_OBSERVATION"]).read_text()}
+
+mcp_router_catalog.run_remote_process = scheduler
+raise SystemExit(chem_mcp_server.main([]))
+""", str(repo / "tools/mcp")],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+    )
+    try:
+        initialize_mcp(process)
+        servers = call_mcp_tool(process, "chem_compute_list_servers", {"compact": True}, 2)
+        assert "vasp" in servers["servers"]
+        name = "chem_compute_project_reconcile"
+        discovery = call_mcp_tool(
+            process, "chem_compute_list_tools", {"server": "chem-compute", "tool": name, "detail": "full"}, 3,
+        )
+        validate(example, discovery["tools"][0]["inputSchema"])
+        path = args["remote_workdir"]
+        replacement = f"123|{path}|2026-12-15T09:30:01\n"
+        account = f"ACCOUNT|123|COMPLETED|0:0|fixture|{path}|{submit_time}\n"
+        header = f"WORKDIR={path}\nACCOUNT_USER=fixture\n"
+        evidence_row.write_text(header + replacement + account.replace(submit_time, "2026-12-15T09:30:01"))
+        wrong = call_mcp_tool(process, name, example, 4)
+        assert not wrong["scheduler_terminal_confirmed"] and not wrong["matching_active_job_ids"]
+        assert "persistence_status" not in wrong
+        evidence_row.write_text(header + account + account.replace(submit_time, "2026-12-15T09:30:01"))
+        verified = call_mcp_tool(process, name, example, 5)
+        assert verified["scheduler_terminal_confirmed"] and verified["persistence_status"] == "saved"
+        assert not tasks.latest_task(args)["scientific_qualification_passed"]
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+
+def test_unbound_lock_job_without_matching_observation_remains_unknown(project):
+    from chem_compute_ops import project_task_store as tasks
+
+    _, args, _ = project
+    tasks.save_task_event(args, action="submit_intent", result={
+        "status": "started", "submission_uncertain": True,
+    })
+    path = args["remote_workdir"]
+    reconcile = tool("reconcile", lambda **kw: {
+        "status": "completed", "stdout": f"WORKDIR={path}\nACCOUNT_USER=fixture\nLOCK_JOB=123\n",
+    })
+    result = reconcile({**args, "execute": True})
+    assert result["submission_uncertain"] and result["retry_permitted"] is False
+    assert result["job_id"] == "123"
+    assert tasks.latest_task(args)["job_ids"] == []
+
+
+def test_repeated_queue_update_reuses_committed_receipt(project, monkeypatch):
+    from chem_compute_ops import project_task_actions as actions
+
+    _, args, _ = project
+    args = seed(args)
+    monkeypatch.setattr(actions, "record_project_execution", lambda event: {
+        "status": "ok", "authorization": {"lease_path": "fixture"}, "lease_id": "fixture",
+    })
+    calls = []
+
+    def scheduler(**kwargs):
+        calls.append(kwargs)
+        return {"status": "completed"}
+
+    request = {**args, "partition": "free", "execute": True}
+    adjust = tool("adjust_queue", scheduler)
+    original = adjust(request)
+    reused = adjust(request)
+    assert reused["run_id"] == original["run_id"] and reused["reused"] is True
+    assert reused["scheduler_request_sent"] is False
+    assert adjust({**request, "partition": "new"})["scheduler_accepted"]
+    assert len(calls) == 2
+
+
+def test_cancel_receipt_survives_worker_exit_before_outcome_write(project, monkeypatch):
+    from servers.authorization import authorization_create_project_lease
+
+    from chem_compute_ops import project_task_actions as actions
+
+    _, args, _ = project
+    args = seed(args)
+    lease = authorization_create_project_lease({
+        **args, "engines": ["vasp"], "allowed_operations": ["cancel"],
+        "resource_budget": "nodes<=1; ntasks<=2", "walltime_budget": "00:02:00",
+        "ttl_seconds": 600,
+    })
+    assert lease["status"] == "ok"
+    request = {"project_root": args["project_root"], "task_id": args["task_id"], "execute": True}
+
+    def interrupted(*args, **kwargs):
+        raise SystemExit(73)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(actions, "record_scheduler_outcome", interrupted)
+        with pytest.raises(SystemExit):
+            tool("cancel", lambda **kw: {"status": "completed"})(request)
+    result = tool("reconcile", lambda **kw: {
+        "status": "completed",
+        "stdout": (f"WORKDIR={args['remote_workdir']}\nACCOUNT_USER=fixture\n"
+                   f"ACCOUNT|123|CANCELLED|0:15|fixture|{args['remote_workdir']}\n"),
+    })(request)
+    assert result["scheduler_action_receipts"]["cancel:123"]["scheduler_accepted"] is True
+    assert result["persistence_status"] == "saved"
+
+
+def test_submit_receipt_survives_worker_exit_before_outcome_write(project, monkeypatch):
+    from chem_compute_ops import project_task_store as tasks
+
+    _, args, _ = project
+    request = {**args, "execute": True}
+    save = tasks.save_task_event
+
+    def interrupted(*args, **kwargs):
+        if kwargs["action"] == "submit":
+            raise SystemExit(73)
+        return save(*args, **kwargs)
+
+    @tasks.project_task_call
+    def sample_submit(request):
+        return {"status": "submitted", "job_id": "123", "scheduler_accepted": True}
+
+    with monkeypatch.context() as patch:
+        patch.setattr(tasks, "save_task_event", interrupted)
+        with pytest.raises(SystemExit):
+            sample_submit(request)
+
+    def accounting(**kwargs):
+        assert "sacct -n -P -j 123" in kwargs["remote_command"]
+        return {"status": "completed", "stdout": (
+            f"WORKDIR={args['remote_workdir']}\nACCOUNT_USER=fixture\n"
+            f"ACCOUNT|123|COMPLETED|0:0|fixture|{args['remote_workdir']}\n"
+        )}
+
+    assert tool("reconcile", accounting)(request)["persistence_status"] == "saved"
+    assert sample_submit(request)["submission_reused"] is True
 
 
 @pytest.mark.parametrize("timeout", [False, True])
@@ -52,7 +417,8 @@ def test_cancel_after_send_cannot_replay_on_write_failure(project, monkeypatch, 
     def reconcile(**kw):
         assert kw["tool_id"] == "squeue"
         return {"status": "completed", "stdout": (
-            f"WORKDIR={args['remote_workdir']}\nACCOUNT|123|CANCELLED|0:15\n"
+            f"WORKDIR={args['remote_workdir']}\nACCOUNT_USER=fixture\n"
+            f"ACCOUNT|123|CANCELLED|0:15|fixture|{args['remote_workdir']}\n"
         )}
 
     from chem_compute_ops.project_task_store import latest_task
@@ -310,7 +676,7 @@ def test_submit_receipt_survives_final_database_failure(project, monkeypatch, pr
         if probe == "accounting":
             assert "sacct -n -P -j 123" in kw["remote_command"]
             return {"status": "completed", "stdout": (
-                f"WORKDIR={args['remote_workdir']}\nOWNER=fixture\n"
+                f"WORKDIR={args['remote_workdir']}\nACCOUNT_USER=fixture\n"
                 f"ACCOUNT|123|COMPLETED|0:0|fixture|{args['remote_workdir']}\n"
             )}
         return {"status": "completed", "stdout": (

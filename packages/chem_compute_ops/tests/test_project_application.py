@@ -953,12 +953,18 @@ def test_native_collect_parse_and_new_run_preserve_parent(application, engine, r
         (child_bundle / item).relative_to(root).as_posix() for item in child["input_identity"]}
     child_event_before_retry = app.task("next")["event_id"]
     duplicate = app.call("recover", {**arguments, "execute": True})
-    if recovery_mode == "original":
-        assert duplicate["recovery_reused"] is True, duplicate
-    else:
-        assert "recovery_child_task_already_exists" in duplicate["blockers"], duplicate
+    assert duplicate["recovery_reused"] is True, duplicate
+    if recovery_mode == "final_geometry" and engine == "vasp":
+        assert duplicate["recovery_report"] == recovered["recovery_report"]
+        conflict = app.call("recover", {
+            **arguments, "incar_overrides": {"IBRION": 2, "NSW": 81}, "execute": True,
+        })
+        assert "recovery_child_task_already_exists" in conflict["blockers"], conflict
     assert app.task("next")["event_id"] == child_event_before_retry
     (child_bundle / name).write_bytes(child_bytes + b"\nexternally changed sealed input\n")
+    if recovery_mode == "final_geometry":
+        duplicate = app.call("recover", {**arguments, "execute": True})
+        assert "recovery_destination_content_mismatch" in duplicate["blockers"], duplicate
     blocked = app.call("check", {"task_id": "next", "execute": True})
     assert "sealed_bundle_changed_create_next_run" in blocked["blockers"], blocked
     assert before == {path.name: file_identity(path) for path in old_bundle.iterdir() if path.is_file()}

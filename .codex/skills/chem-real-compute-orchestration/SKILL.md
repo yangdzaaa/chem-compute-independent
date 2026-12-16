@@ -107,6 +107,34 @@ requires `chem_compute_project_reconcile` before considering another submission.
 execution; do not create a second research executor. Old unbound tasks/plans remain
 `legacy_unbound`; never invent their historical goals.
 
+After an interrupted submit, cancel or queue adjustment, call the project reconciler
+with the same project and task. A Slurm submit receipt identifies the allocated job.
+Queue acceptance, current settings, and terminal accounting are separate observations.
+When the receipt survived but the task write failed, preserve its job ID and check
+accounting against the owner and scheduler work directory. A recorded submission
+time also distinguishes reused job IDs. A conflicting or missing match leaves the
+outcome unresolved. Keep that attempt in reconciliation and continue only the
+independent items permitted by the batch failure policy.
+
+```json mcp=chem_compute_project_reconcile case=scheduler_receipt
+{
+  "task_id": "vasp-relax",
+  "execute": true
+}
+```
+
+For `submission_mode="adopt"`, use the same ordered task list and the returned
+`progress.next_offset`. Existing bindings can be reused from task authority.
+An unbound task or requested input-identity update requires scheduler evidence
+and matching input hashes. A scheduler receipt alone establishes no numerical
+convergence or scientific qualification. [Slurm sbatch 25.05](https://slurm.schedmd.com/archive/slurm-25.05.0/sbatch.html)
+[Slurm sacct 25.05](https://slurm.schedmd.com/archive/slurm-25.05.0/sacct.html)
+
+For native final-geometry recovery, an identical request reuses the recorded child
+after verifying the parent artifact, lineage, and child input hashes. Inspect the
+child task card for current progress. If the inputs or requested INCAR settings
+change, use a fresh child task and review its recovery report before submitting.
+
 `00_项目概览.md` is a rebuildable projection. Read any new human instructions there and save
 a sourced user revision before refreshing it; preserve all human prose outside the machine block.
 
