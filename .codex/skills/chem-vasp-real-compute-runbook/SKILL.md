@@ -37,10 +37,25 @@ Use the active force from the last complete frame. With mixed selective-dynamics
 {"server":"vasp","tool":"vasp_parse_outcar_summary","arguments":{"path":"/path/to/OUTCAR","incremental":true,"persistent_cursor":true,"prefix_verification":"full","changes_only":true}}
 ```
 
+Use `prefix_verification="append_only"` for a trusted local writer when the filesystem reports append-only protection throughout the cursor lifetime. The reader resumes on the same inode without reading the old prefix. Loss of protection blocks this mode. Use full verification for ordinary mutable snapshots.
+If the reader observes protection cleared, it discards the append-only cursor and checkpoint. Re-enabling the flag after that observation starts a complete read. The reader can only observe the flag at read time. Use full verification when an owner or privileged writer may clear and restore protection between reads.
+
+```json mcp=vasp_parse_outcar_summary case=append_only_progress
+{"server":"vasp","tool":"vasp_parse_outcar_summary","arguments":{"path":"/path/to/OUTCAR","incremental":true,"persistent_cursor":true,"prefix_verification":"append_only"}}
+```
+
+For many local OUTCARs use `observation_page` with stable item IDs, exact paths, and the prior `observation_version` per item. Continue with `next_offset` and `page_token` from the same ordered request. Start a new page sequence if entries or previous versions change. `changes` includes changed, incomplete and error-marked items. Use the single-path tool for full evidence. The I/O counters cover source payload and cursor payload separately.
+Each page request carries the ordered manifest. For mostly unchanged polls, use up to 500 items per page to reduce repeated request bytes, or send independent groups with offset zero. Use small pages for the initial poll when every item returns a receipt.
+
+```json mcp=vasp_parse_outcar_summary case=progress_page
+{"server":"vasp","tool":"vasp_parse_outcar_summary","arguments":{"incremental":true,"persistent_cursor":true,"observation_page":{"entries":[{"id":"relax-1","path":"/path/to/relax-1/OUTCAR"}],"limit":100,"workers":2}}}
+```
+
 Use `ionic_steps=[]` on `vasp_parse_vasprun` for the last closed ionic frame or list up to 20 one-based frame numbers to retain earlier frames. Forces are in eV/Å and positions are fractional. For a complete local directory, enable `compare_local_outputs` to check the last XML frame against OUTCAR, OSZICAR, POSCAR and CONTCAR. Check `output_crosscheck.issues` for source disagreements. If XML is half-written, its last closed calculation remains available for review while final acceptance stays blocked.
+Supply `force_groups` as named sets of one-based atom indices to read constraint-projected maxima by group. Check `final_electronic_review` separately for SCF agreement, explicit convergence and NELM contact. If a newer OSZICAR cycle is pending or the cell or forces disagree, collect matching files from the same completed attempt and repeat the cross-check.
 
 ```json mcp=vasp_parse_vasprun case=ionic_frames
-{"server":"vasp","tool":"vasp_parse_vasprun","arguments":{"path":"/path/to/vasprun.xml","ionic_steps":[1],"compare_local_outputs":true}}
+{"server":"vasp","tool":"vasp_parse_vasprun","arguments":{"path":"/path/to/vasprun.xml","ionic_steps":[1],"compare_local_outputs":true,"force_groups":{"active_region":[1]}}}
 ```
 
 For a single input check call `vasp_validate_input_set` with `compact=true` and the planned `expected_kpoints` including mesh, centering and shift. Read `input_settings` for INCAR, geometry constraints, observed mesh and POTCAR evidence. The remote check requests only four inputs and uses a POTCAR symbol proxy. Verify actual running parameters separately in OUTCAR.

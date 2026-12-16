@@ -216,7 +216,7 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                         "description": "For incremental reads, return change metadata only when this version is current.",
                     },
                     "persistent_cursor": {"type": "boolean", "description": "Reuse the incremental cursor under CHEM_COMPUTE_EVIDENCE_ROOT across local processes."},
-                    "prefix_verification": {"enum": ["sampled", "full"], "description": "On growth, sample the prior file or verify the SHA-256 of its entire parsed prefix."},
+                    "prefix_verification": {"enum": ["sampled", "full", "append_only"], "description": "On growth, sample or hash the prior parsed prefix. append_only uses filesystem append-only protection on a trusted local writer."},
                     "changes_only": {"type": "boolean", "description": "Return only the version and status for unchanged complete observations."},
                     "parse_timeout_seconds": {"type": "number", "exclusiveMinimum": 0, "maximum": 300, "description": "Optional per-item deadline checked between local incremental read chunks."},
                     "backend": {"type": "string"},
@@ -231,7 +231,8 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
         ToolSpec(
             name="vasp_parse_outcar_summary",
             description="Parse a bounded VASP OUTCAR completion and error summary.",
-            input_schema=object_schema(
+            input_schema={
+                **object_schema(
                 {
                     "path": {"type": "string"},
                     "incremental": {
@@ -243,17 +244,42 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                         "description": "For incremental reads, return change metadata only when this version is current.",
                     },
                     "persistent_cursor": {"type": "boolean", "description": "Reuse the incremental cursor under CHEM_COMPUTE_EVIDENCE_ROOT across local processes."},
-                    "prefix_verification": {"enum": ["sampled", "full"], "description": "On growth, sample the prior file or verify the SHA-256 of its entire parsed prefix."},
+                    "prefix_verification": {"enum": ["sampled", "full", "append_only"], "description": "On growth, sample or hash the prior parsed prefix. append_only uses filesystem append-only protection on a trusted local writer."},
                     "changes_only": {"type": "boolean", "description": "Return only the version and status for unchanged complete observations."},
                     "parse_timeout_seconds": {"type": "number", "exclusiveMinimum": 0, "maximum": 300, "description": "Optional per-item deadline checked between local incremental read chunks."},
                     "max_bytes": {"type": "integer"},
+                    "observation_page": {
+                        "type": "object", "additionalProperties": False, "required": ["entries"],
+                        "description": "Page a local list in input order. Only changed or incomplete observations are returned.",
+                        "properties": {
+                            "entries": {
+                                "type": "array", "minItems": 1, "maxItems": 2000,
+                                "items": {
+                                    "type": "object", "additionalProperties": False, "required": ["id", "path"],
+                                    "properties": {
+                                        "id": {"type": "string", "minLength": 1, "maxLength": 256},
+                                        "path": {"type": "string", "minLength": 1, "maxLength": 4096},
+                                        "if_observation_version": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+                                    },
+                                },
+                            },
+                            "offset": {"type": "integer", "minimum": 0},
+                            "limit": {"type": "integer", "minimum": 1, "maximum": 500},
+                            "workers": {"type": "integer", "minimum": 1, "maximum": 4},
+                            "page_token": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+                        },
+                    },
                     "backend": {"type": "string"},
                     "target": {"type": "string"},
                     "remote_fixture_mode": {"type": "string"},
                     "remote_max_file_bytes": {"type": "integer", "minimum": 1024},
                 },
-                required=["path"],
-            ),
+                ),
+                "oneOf": [
+                    {"required": ["path"]},
+                    {"required": ["observation_page", "incremental"], "properties": {"incremental": {"const": True}}},
+                ],
+            },
             handler=_handlers["vasp_parse_outcar_summary"],
         ),
         ToolSpec(
@@ -271,6 +297,14 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                     "compare_local_outputs": {
                         "type": "boolean",
                         "description": "Cross-check the final XML frame against sibling OUTCAR, OSZICAR, POSCAR and CONTCAR. Local only.",
+                    },
+                    "force_groups": {
+                        "type": "object", "maxProperties": 16, "minProperties": 1,
+                        "additionalProperties": {
+                            "type": "array", "minItems": 1, "maxItems": 10000, "uniqueItems": True,
+                            "items": {"type": "integer", "minimum": 1},
+                        },
+                        "description": "Named groups of one-based atom indices for final active-force review. Requires compare_local_outputs.",
                     },
                     "backend": {"type": "string"},
                     "target": {"type": "string"},

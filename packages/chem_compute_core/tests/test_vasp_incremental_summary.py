@@ -350,6 +350,235 @@ def test_full_prefix_verification_and_compact_progress_stdio(tmp_path):
         process.wait()
 
 
+def test_append_only_progress_stdio(tmp_path, record_property):
+    import os
+    import stat
+    from time import perf_counter
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    example = skill_example("chem-vasp-real-compute-runbook", "vasp_parse_outcar_summary", case="append_only_progress")
+    path = tmp_path / "OUTCAR"
+    path.write_bytes(b" padding\n" * 500_000 + b"free energy TOTEN = -1.25")
+    env = {"CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "cache")}
+    process = start_mcp_server("compute", env_overrides=env)
+    try:
+        initialize_mcp(process)
+        assert "vasp" in call_mcp_tool(process, "chem_compute_list_servers", {})["servers"]
+        schema = call_mcp_tool(process, "chem_compute_list_tools", {
+            "server": "vasp", "tool": example["tool"], "detail": "full",
+        })
+        assert "append_only" in schema["tools"][0]["inputSchema"]["properties"]["prefix_verification"]["enum"]
+
+        def read(**options):
+            return call_mcp_tool(process, "chem_compute_call_tool", {
+                **example, "arguments": {**example["arguments"], "path": str(path), **options},
+            })["result"]
+
+        assert read()["blockers"] == ["incremental_append_only_protection_required"]
+        if not hasattr(os, "chflags"):
+            pytest.skip("filesystem append-only flags required")
+        baseline = read(prefix_verification="full")
+        try:
+            os.chflags(path, stat.UF_APPEND)
+        except OSError as exc:
+            pytest.skip(f"filesystem lacks append-only protection: {exc}")
+        cold = read()
+        assert cold["pending_bytes"] == baseline["pending_bytes"]
+        with pytest.raises(PermissionError), path.open("r+b") as handle:
+            handle.write(b"x")
+        with path.open("ab") as handle:
+            handle.write(b" eV\n")
+        process.kill()
+        process.wait()
+        process = start_mcp_server("compute", env_overrides=env)
+        initialize_mcp(process)
+        assert "vasp" in call_mcp_tool(process, "chem_compute_list_servers", {})["servers"]
+        started = perf_counter()
+        resumed = read()
+        record_property("protected_append_seconds", perf_counter() - started)
+        record_property("protected_append_bytes", resumed["bytes_read"])
+        assert resumed["read_strategy"] == "append" and resumed["cursor_restored"]
+        assert resumed["verification_bytes"] == 0 and resumed["bytes_read"] < 40
+        assert resumed["total_energy_ev"] == -1.25
+        process.kill()
+        process.wait()
+        process = start_mcp_server("compute", env_overrides=env)
+        initialize_mcp(process)
+        assert "vasp" in call_mcp_tool(process, "chem_compute_list_servers", {})["servers"]
+        os.chflags(path, 0)
+        started = perf_counter()
+        full = read(prefix_verification="full")
+        record_property("full_prefix_seconds", perf_counter() - started)
+        record_property("full_prefix_bytes", full["bytes_read"])
+        assert full["total_energy_ev"] == resumed["total_energy_ev"]
+        assert full["verification_bytes"] >= 4_000_000
+        assert read()["blockers"] == ["incremental_append_only_protection_required"]
+        # Clearing protection invalidates the trusted cursor.  Re-enabling it
+        # must not let a stale checkpoint skip a rewrite window.
+        os.chflags(path, stat.UF_APPEND)
+        restarted = read()
+        assert restarted["read_strategy"] == "initial"
+        assert not restarted["cursor_restored"]
+        assert restarted["total_energy_ev"] == resumed["total_energy_ev"]
+    finally:
+        if hasattr(os, "chflags"):
+            os.chflags(path, 0)
+        process.kill()
+        process.wait()
+
+
+def test_observation_page_reports_only_changes_and_errors_stdio(tmp_path, record_property):
+    import json
+    from time import perf_counter
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    example = skill_example("chem-vasp-real-compute-runbook", "vasp_parse_outcar_summary", case="progress_page")
+    entries = []
+    for index in range(1000):
+        directory = tmp_path / str(index)
+        directory.mkdir()
+        path = directory / "OUTCAR"
+        path.write_text("free energy TOTEN = -1 eV\n" + (" filler\n" * 500_000 if index == 0 else ""))
+        entries.append({"id": str(index), "path": str(path)})
+    env = {"CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "cache")}
+    process = start_mcp_server("compute", env_overrides=env)
+    try:
+        initialize_mcp(process)
+        assert "vasp" in call_mcp_tool(process, "chem_compute_list_servers", {})["servers"]
+        schema = call_mcp_tool(process, "chem_compute_list_tools", {
+            "server": "vasp", "tool": example["tool"], "detail": "full",
+        })
+        assert "observation_page" in schema["tools"][0]["inputSchema"]["properties"]
+
+        def read(**options):
+            request = {
+                **example, "arguments": {**example["arguments"], "observation_page": {
+                    **example["arguments"]["observation_page"], "entries": entries, **options,
+                }},
+            }
+            reply = call_mcp_tool(process, "chem_compute_call_tool", request)
+            assert reply["call_status"] == "ok", reply["error"]
+            return reply, len(json.dumps(request).encode())
+
+        def scan(phase, **options):
+            offset, token = 0, None
+            results, count, source_bytes, checkpoint_bytes, request_bytes, receipt_bytes = [], 0, 0, 0, 0, 0
+            start = perf_counter()
+            while offset is not None:
+                reply, sent_bytes = read(offset=offset, **({"page_token": token} if token else {}), **options)
+                result = reply["result"]
+                offset, token = result["next_offset"], result["page_token"]
+                results.extend(result["changes"])
+                count += result["unchanged_count"]
+                source_bytes += result["source_bytes_read"]
+                checkpoint_bytes += result["checkpoint_bytes_read"]
+                request_bytes += sent_bytes
+                receipt_bytes += len(json.dumps(reply).encode())
+            record_property(f"{phase}_seconds", perf_counter() - start)
+            record_property(f"{phase}_receipt_bytes", receipt_bytes)
+            record_property(f"{phase}_source_bytes", source_bytes)
+            record_property(f"{phase}_checkpoint_bytes", checkpoint_bytes)
+            record_property(f"{phase}_request_bytes", request_bytes)
+            return results, count, token
+
+        cold, unchanged, _ = scan("page_cold")
+        assert [row["id"] for row in cold] == [entry["id"] for entry in entries] and unchanged == 0
+        for row, entry in zip(cold, entries, strict=True):
+            entry["if_observation_version"] = row["observation_version"]
+        process.kill()
+        process.wait()
+        process = start_mcp_server("compute", env_overrides=env)
+        initialize_mcp(process)
+        warm, unchanged, prior_token = scan("page_warm", limit=500)
+        assert not warm and unchanged == 1000
+        from pathlib import Path
+
+        with Path(entries[0]["path"]).open("a") as handle:
+            handle.write("free energy TOTEN = -3 eV\n")
+        Path(entries[700]["path"]).unlink()
+        changed, unchanged, _ = scan("page_changed", limit=500)
+        assert unchanged == 998 and [row["id"] for row in changed] == ["0", "700"]
+        assert changed[0]["read_strategy"] == "append"
+        assert changed[0]["total_energy_ev"] == -3
+        assert changed[1]["blockers"] == ["incremental_source_missing"]
+        serial, unchanged, _ = scan("page_serial", workers=1)
+        assert unchanged == 998
+        assert [{k: v for k, v in row.items() if k != "read_strategy"} for row in serial] == [
+            {k: v for k, v in row.items() if k != "read_strategy"} for row in changed
+        ]
+        full = call_mcp_tool(process, "chem_compute_call_tool", {
+            **example, "arguments": {"path": entries[0]["path"], "incremental": True},
+        })["result"]
+        assert full["total_energy_ev"] == changed[0]["total_energy_ev"]
+        entries.reverse()
+        assert read(offset=100, page_token=prior_token)[0]["result"]["blockers"] == [
+            "observation_page_expired_or_invalid_offset"
+        ]
+    finally:
+        process.kill()
+        process.wait()
+
+
+def test_observation_page_concurrent_corrupt_checkpoint_recovery_stdio(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    example = skill_example("chem-vasp-real-compute-runbook", "vasp_parse_outcar_summary", case="progress_page")
+    cache = tmp_path / "cache"
+    entries = []
+    for label, log in (("ok", "free energy TOTEN = -1 eV\n"), ("warning", "BRMIX: very serious problems\n")):
+        path = tmp_path / label / "OUTCAR"
+        path.parent.mkdir()
+        path.write_text(log)
+        entries.append({"id": label, "path": str(path)})
+    args = example["arguments"]
+    args["observation_page"]["entries"] = entries
+
+    def read(process):
+        initialize_mcp(process)
+        assert "vasp" in call_mcp_tool(process, "chem_compute_list_servers", {})["servers"]
+        schema = call_mcp_tool(process, "chem_compute_list_tools", {
+            "server": "vasp", "tool": example["tool"], "detail": "full",
+        })
+        assert "observation_page" in schema["tools"][0]["inputSchema"]["properties"]
+        reply = call_mcp_tool(process, "chem_compute_call_tool", example)
+        assert reply["call_status"] == "ok", reply
+        return reply["result"]
+
+    def server():
+        return start_mcp_server("compute", env_overrides={"CHEM_COMPUTE_EVIDENCE_ROOT": str(cache)})
+
+    process = server()
+    try:
+        cold = read(process)
+    finally:
+        process.kill()
+        process.wait()
+    assert cold["changes"][1]["error_markers"]
+    for entry, row in zip(entries, cold["changes"], strict=True):
+        entry["if_observation_version"] = row["observation_version"]
+    checkpoints = sorted(cache.glob("vasp-live-log-*/*.json"))
+    assert len(checkpoints) == 2
+    checkpoints[0].write_text("{")
+    processes = [server(), server()]
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            recovered = list(pool.map(read, processes))
+        for result in recovered:
+            assert result["unchanged_count"] == 1
+            assert [item["id"] for item in result["changes"]] == ["warning"]
+            assert result["changes"][0]["error_markers"] == cold["changes"][1]["error_markers"]
+        assert any(result["source_bytes_read"] for result in recovered)
+        assert all(checkpoint.read_text().startswith('{"state":') for checkpoint in checkpoints)
+    finally:
+        for process in processes:
+            process.kill()
+            process.wait()
+
+
 def test_xml_ionic_frames_and_sibling_disagreement_stdio(tmp_path):
     from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
 
@@ -371,13 +600,15 @@ def test_xml_ionic_frames_and_sibling_disagreement_stdio(tmp_path):
     atoms = '<atominfo><array name="atoms"><set><rc><c>H</c><c>1</c></rc></set></array></atominfo>'
     contents = "<modeling>" + settings + atoms + "".join(frames)
     xml.write_text(contents + "</modeling>")
-    (tmp_path / "OSZICAR").write_text("1 F= -1 E0= -1\n2 F= -2 E0= -2\n")
-    (tmp_path / "OUTCAR").write_text(
+    (tmp_path / "OSZICAR").write_text("DAV: 1 -1 0 0\n1 F= -1 E0= -1\nDAV: 1 -2 0 0\n2 F= -2 E0= -2\n")
+    outcar = tmp_path / "OUTCAR"
+    outcar.write_text(
         "vasp.6.4\nNIONS=1\nIteration 1( 1)\nEDIFF is reached\n"
         "POSITION TOTAL-FORCE\n---\n0 0 0 .3 .5 0\n---\n"
         "FREE ENERGIE OF THE ION-ELECTRON SYSTEM\nfree energy TOTEN = -1 eV\n"
         "Iteration 2( 1)\nEDIFF is reached\nPOSITION TOTAL-FORCE\n---\n.5 0 0 .01 .5 0\n---\n"
         "FREE ENERGIE OF THE ION-ELECTRON SYSTEM\nfree energy TOTEN = -2 eV\n"
+        "number of electron 1.0 magnetization 0.5\n"
         "reached required accuracy\nGeneral timing and accounting informations\n"
     )
     process = start_mcp_server("compute")
@@ -399,6 +630,12 @@ def test_xml_ionic_frames_and_sibling_disagreement_stdio(tmp_path):
         good = read()
         assert good["output_crosscheck"]["status"] == "consistent", good
         assert good["output_crosscheck"]["active_max_force_ev_per_ang"] == .01
+        assert good["output_crosscheck"]["outcar_last_reported_total_moment_mu_b"] == .5
+        assert good["output_crosscheck"]["force_groups"]["active_region"]["active_max_force_ev_per_ang"] == .01
+        assert good["output_crosscheck"]["final_electronic_review"] == {
+            "xml_steps": 1, "outcar_steps": 1, "oszicar_steps": 1, "nelm": 60,
+            "nelm_contact": False, "status": "converged",
+        }
         assert good["output_crosscheck"]["ionic_stop_review"]["blockers"] == []
         assert good["executed_ionic_settings"]["NELM"] == 60
         assert good["ordered_species"] == ["H"]
@@ -408,8 +645,33 @@ def test_xml_ionic_frames_and_sibling_disagreement_stdio(tmp_path):
         assert not read(ionic_steps=[])["selected_ionic_frames"]
         oszicar = tmp_path / "OSZICAR"
         original_oszicar = oszicar.read_text()
+        oszicar.write_text(original_oszicar.rstrip("\n"))
+        assert "oszicar_trailing_record_incomplete" in read()["output_crosscheck"]["issues"]
+        oszicar.write_text(original_oszicar + "DAV: 1 -3 0 0\n")
+        pending = read()["output_crosscheck"]
+        assert "oszicar_newer_electronic_cycle_pending" in pending["issues"]
+        assert pending["active_max_force_ev_per_ang"] is None and not pending["force_groups"]
+        assert pending["ionic_stop_review"]["blockers"]
+        oszicar.write_text(original_oszicar.replace("2 F=", "DAV: 2 -2 0 0\n2 F="))
+        assert "xml_oszicar_electronic_step_mismatch" in read()["output_crosscheck"]["issues"]
         oszicar.write_text(original_oszicar * 2)
         assert "oszicar_contains_restarted_segments" in read()["output_crosscheck"]["issues"]
+        oszicar.write_text(original_oszicar)
+        xml.write_text(contents.replace(">60<", ">1<") + "</modeling>")
+        contact = read()["output_crosscheck"]["final_electronic_review"]
+        assert contact["nelm_contact"] and contact["status"] == "converged"
+        original_outcar = outcar.read_text()
+        outcar.write_text(original_outcar.replace("Iteration 2( 1)\nEDIFF is reached", "Iteration 2( 1)\nNELM reached"))
+        limited = read()["output_crosscheck"]
+        assert limited["final_electronic_review"]["status"] == "unverified"
+        assert limited["ionic_stop_review"]["blockers"]
+        outcar.write_text(original_outcar)
+        xml.write_text(contents.replace(">-.02</i>", ">-.02</i><i name='ISIF'>3</i>") + "</modeling>")
+        assert "outcar_final_cell_missing" in read()["output_crosscheck"]["issues"]
+        xml.write_text(contents.replace(">-.02</i>", ">-.02</i><i name='IBRION'>0</i>") + "</modeling>")
+        oszicar.write_text(original_oszicar.replace(" F=", " T= 300 E= -9 F="))
+        md = read()["output_crosscheck"]
+        assert md["status"] == "consistent" and md["ionic_stop_review"]["criterion"] == "not_applicable_md"
         oszicar.write_text(original_oszicar)
         xml.write_text(contents.replace("<v>0.01 .5 0</v>", "<v>0.01 -.5 0</v>") + "</modeling>")
         assert "xml_outcar_final_force_vectors_mismatch" in read()["output_crosscheck"]["issues"]
@@ -434,7 +696,12 @@ def test_xml_ionic_frames_and_sibling_disagreement_stdio(tmp_path):
         assert "xml_contcar_atom_order_mismatch" in read()["output_crosscheck"]["issues"]
         contcar.write_text(body + ".25 0 0 T F F\n")
         assert read()["output_crosscheck"]["status"] == "consistent"
+        assert "force_group_atom_index_out_of_range:bad" in read(force_groups={"bad": [2]})[
+            "output_crosscheck"]["issues"]
         xml.write_text("<modeling>" + settings + frames[0] * 20 + "</modeling>")
+        process_health = read(compare_local_outputs=False, force_groups={"active_region": [1]})
+        assert process_health["blockers"] == ["xml_force_groups_require_local_crosscheck"]
+        example["arguments"].pop("force_groups")
         process_health = read(compare_local_outputs=False)["process_health"]
         assert process_health["first_force_block"]["step"] == 1
         assert [process_health["first_raw_force_windows"][str(n)]["window_steps"] for n in (5, 10, 20)] == [5, 10, 20]

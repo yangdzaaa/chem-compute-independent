@@ -24,7 +24,7 @@ from chem_compute_vasp.text_output import outcar_collector
 _HISTORY = 12
 _CACHE_LOCK = Lock()
 _CHECKPOINT_LIMIT = 4 * 1024 * 1024
-_CHECKPOINT_VERSION = "vasp-live-log-v6"
+_CHECKPOINT_VERSION = "vasp-live-log-v8"
 _MARKERS = re.compile(
     r"(?im)^[ \t]*(?P<header>vasp\.\d)"
     r"|^.*?\bIteration[ \t]+(?P<ionic>\d+)\([ \t]*1\)"
@@ -40,12 +40,13 @@ class OszicarSteps:
         self.steps: list[dict] = []
         self.first: dict | None = None
         self.count = self.electronic = self.pending = 0
+        self.last_completed_cycle_electronic_steps = 0
         self.last: dict | None = None
         self.segment = 1
 
     def consume(self, lines: Iterable[str]) -> None:
         for line in lines:
-            step = re.match(r"^\s*(\d+)\s+F=", line)
+            step = re.match(r"^\s*(\d+)\s+(?:T=\s*\S+\s+E=\s*\S+\s+)?F\s*=", line)
             if step:
                 index = int(step[1])
                 if self.live and self.steps and index <= self.steps[-1]["step"]:
@@ -66,6 +67,7 @@ class OszicarSteps:
                 if self.live and re.search(r"\bmag[ \t]*=", line):
                     self.steps[-1]["magnetization_mu_b"] = last_finite_record_float(line, r"\bmag[ \t]*=")
                 self.count += 1
+                self.last_completed_cycle_electronic_steps = self.pending
                 if self.first is None:
                     self.first = self.steps[-1]
                 self.pending = 0
@@ -133,7 +135,7 @@ def _checkpoint_file(path: Path, kind: str, prefix_verification: str) -> Path | 
     try:
         folder.mkdir(mode=0o700, parents=True, exist_ok=True)
         if not folder.is_symlink():
-            namespace = kind if prefix_verification == "sampled" else kind + ":full"
+            namespace = kind + ":" + prefix_verification
             key = hashlib.sha256(os.fsencode(path) + b"\0" + namespace.encode()).hexdigest()
             return folder / (key + ".json")
     except OSError:
@@ -208,6 +210,12 @@ def _open_regular(path: Path):
     except BaseException:
         os.close(fd)
         raise
+
+
+def _append_only_flags(source: os.stat_result) -> int:
+    """Read append-only protection supplied by the local filesystem."""
+    flags = getattr(stat, "UF_APPEND", 0) | getattr(stat, "SF_APPEND", 0)
+    return getattr(source, "st_flags", 0) & flags
 
 
 class _Cursor:
@@ -317,11 +325,12 @@ def observe_log(
     path: Path, kind: str, buffer_bytes: int = 262_144, *, if_observation_version: str | None = None,
     persistent_cursor: bool = False, parse_timeout_seconds: float | None = None,
     requested_path: Path | None = None, prefix_verification: str = "sampled",
+    repeat_problem_observations: bool = False,
 ) -> dict[str, Any]:
     """Read only new complete lines. A monitoring observation cannot attest a file hash."""
     if buffer_bytes < 128:
         raise ValueError("buffer_bytes must be at least 128")
-    if prefix_verification not in {"sampled", "full"}:
+    if prefix_verification not in {"sampled", "full", "append_only"}:
         raise ValueError("invalid_prefix_verification")
     if parse_timeout_seconds is not None and (
         not math.isfinite(parse_timeout_seconds) or not 0 < parse_timeout_seconds <= 300
@@ -333,7 +342,23 @@ def observe_log(
     structure = path.parent / "POSCAR"
     incar = path.parent / "INCAR"
     with _read_lock(cursor.lock, deadline), _open_regular(path) as stream:
-        before = _stamp(os.fstat(stream.fileno()))
+        opened = os.fstat(stream.fileno())
+        before = _stamp(opened)
+        append_only = prefix_verification == "append_only"
+        flags = _append_only_flags(opened) if append_only else 0
+        if append_only and not flags:
+            # A cursor that was trusted while append-only protection was set
+            # cannot bridge a period in which an owner or administrator could
+            # rewrite the file.  Drop both in-memory and persisted state so a
+            # later re-enabled flag causes a complete, independently verified
+            # read.
+            cursor.reset(structure, kind)
+            cursor.stamp = None
+            cursor.checkpoint_target = None
+            checkpoint = _checkpoint_file(path, kind, prefix_verification)
+            if checkpoint is not None:
+                checkpoint.unlink(missing_ok=True)
+            raise ValueError("incremental_append_only_protection_required")
         poscar = _structure(structure) if kind == "OUTCAR" else None
         input_stamp = _structure(incar)
         target = _checkpoint_file(path, kind, prefix_verification) if persistent_cursor else None
@@ -354,6 +379,8 @@ def observe_log(
         if previous and previous[:2] == before[:2] and cursor.poscar == poscar:
             if before == previous:
                 strategy = "reuse"
+            elif append_only and size > previous[2]:
+                strategy = "append"
             elif size > previous[2]:
                 if digest is None:
                     signature, checked = _sample(stream, previous[2])
@@ -399,10 +426,10 @@ def observe_log(
                 if digest is not None:
                     digest.update(block)
                 cursor.offset += len(block)
-            if digest is None:
+            if digest is None and not append_only:
                 cursor.signature, sampled = _sample(stream, size)
                 checked += sampled
-            else:
+            elif digest is not None:
                 cursor.signature = digest.digest()
         metadata = {
             "read_strategy": strategy, "source_bytes": size, "consumed_bytes": consumed,
@@ -410,10 +437,14 @@ def observe_log(
             "consumed_byte_ranges": [[start, start + consumed]] if consumed else [],
             "scientific_qualification_status": "not_evaluated", "can_promote_to_success": False,
             "observation_scope": "local_progress_only", "history_limit": _HISTORY,
-            "prefix_verification": "full_on_growth" if digest is not None else "sampled_on_growth",
+            "prefix_verification": {
+                "full": "full_on_growth", "sampled": "sampled_on_growth", "append_only": "filesystem_append_only",
+            }[prefix_verification],
         }
         _check_deadline(deadline)
-        if (before != _stamp(os.fstat(stream.fileno())) or before != _structure(path)
+        finished = os.fstat(stream.fileno())
+        if (before != _stamp(finished) or before != _structure(path)
+                or (append_only and _append_only_flags(finished) != flags)
                 or (kind == "OUTCAR" and _structure(structure) != poscar)
                 or _structure(incar) != input_stamp
                 or (requested_path is not None and requested_path.resolve() != path)):
@@ -433,7 +464,8 @@ def observe_log(
             repr((_CHECKPOINT_VERSION, str(path), kind, prefix_verification, before, poscar, input_stamp)).encode()
         ).hexdigest()
         unchanged = version == if_observation_version
-        summary = {} if unchanged else deepcopy(cursor.saved_summary)
+        repeat_problem = repeat_problem_observations and (incomplete or cursor.saved_summary.get("error_markers"))
+        summary = deepcopy(cursor.saved_summary) if not unchanged or repeat_problem else {}
         return dict(summary, **metadata, status="partial" if incomplete else "ok", source_unchanged=True,
                     truncated=incomplete, segment=cursor.segment, pending_bytes=pending,
                     complete_line_offset=cursor.offset, observation_version=version, not_modified=unchanged,

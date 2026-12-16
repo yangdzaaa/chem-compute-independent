@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 
 from chem_compute_vasp.diagnostic_trends import summarize_output_trends
@@ -18,15 +19,18 @@ from chem_compute_vasp.text_output import (
 from chem_mcp_shared import JsonDict, optional_string
 
 
-def vasp_parse_outcar_summary(arguments: JsonDict) -> JsonDict:
+def vasp_parse_outcar_summary(arguments: JsonDict, *, observe: Callable[[str], None] | None = None) -> JsonDict:
     from servers.vasp_parser_snapshots import (
         _remote_parser_result,
         _remote_parser_snapshot,
+        live_observation_page,
         live_parser_result,
         local_vasp_parser_input,
         project_local_vasp_parser_result,
     )
 
+    if "observation_page" in arguments:
+        return live_observation_page(arguments)
     if arguments.get("incremental"):
         return live_parser_result(arguments, "OUTCAR")
     raw_path = str(arguments["path"])
@@ -57,6 +61,7 @@ def vasp_parse_outcar_summary(arguments: JsonDict) -> JsonDict:
                 int(arguments.get("max_bytes") or 2_000_000),
                 health_options=arguments.get("_health_options"),
                 poscar_path=arguments.get("_poscar_path"),
+                observe=observe,
             ),
         },
         raw_path=raw_path,
@@ -75,6 +80,8 @@ def vasp_parse_vasprun(arguments: JsonDict) -> JsonDict:
 
     raw_path = str(arguments["path"])
     compare = arguments.get("compare_local_outputs", False)
+    if "force_groups" in arguments and not compare:
+        return {"status": "BLOCK", "blockers": ["xml_force_groups_require_local_crosscheck"]}
     if compare and arguments.get("backend", "local") != "local":
         return {"status": "BLOCK", "blockers": ["xml_crosscheck_requires_local_outputs"]}
     remote_path, transport_payload, remote_blocker = _remote_parser_snapshot(
@@ -101,7 +108,7 @@ def vasp_parse_vasprun(arguments: JsonDict) -> JsonDict:
     before = {item: _xml_source_stamp(item) for item in (path, *sibling_inputs)} if compare else {}
     payload = stream_vasprun_summary(path, int(arguments.get("max_bytes") or 2_000_000), ionic_steps=steps)
     if compare:
-        crosscheck = _compare_xml_outputs(path.parent, payload)
+        crosscheck = _compare_xml_outputs(path.parent, payload, arguments.get("force_groups", {}))
         changed = [item.name for item, stamp in before.items() if _xml_source_stamp(item) != stamp]
         payload["output_crosscheck"] = (
             {"status": "incomplete", "issues": ["sibling_artifacts_changed_during_crosscheck"], "changed_files": changed}
@@ -123,13 +130,13 @@ def _xml_source_stamp(path: Path) -> tuple[int, ...] | None:
     return stamp.st_dev, stamp.st_ino, stamp.st_size, stamp.st_mtime_ns, stamp.st_ctime_ns
 
 
-def _compare_xml_outputs(directory: Path, xml: JsonDict) -> JsonDict:
+def _compare_xml_outputs(directory: Path, xml: JsonDict, groups: JsonDict) -> JsonDict:
     import math
 
     import numpy as np
     from ase.geometry import find_mic
     from chem_compute_core.log_stream import scan_text_log
-    from chem_compute_vasp.force_metrics import poscar_free_mask
+    from chem_compute_vasp.force_metrics import max_mobile_force, poscar_free_mask
     from chem_compute_vasp.live_log import OszicarSteps
     from pymatgen.io.vasp.inputs import Poscar
 
@@ -137,15 +144,21 @@ def _compare_xml_outputs(directory: Path, xml: JsonDict) -> JsonDict:
     if xml["status"] != "ok" or frame is None:
         return {"status": "incomplete", "issues": ["xml_final_frame_unverified"]}
     issues, digests = [], {"vasprun.xml": xml["source_sha256"]}
+    settings = xml["executed_ionic_settings"]
+    oszicar_steps = None
+    active_force = None
+    force_groups = {}
     try:
         source = stream_outcar_summary(directory / "OUTCAR", capture_relaxation_step=True, history_limit=1,
                                        project_lattice_forces=True, include_final_force_vectors=True)
         digests["OUTCAR"] = source["source_sha256"]
         step = source["final_ionic_step"]
-        if not source["source_unchanged"] or not step.get("force_table_is_final"):
+        if not source["source_unchanged"] or not source["completed"] or not step.get("force_table_is_final"):
             issues.append("outcar_final_force_frame_unverified")
         if step.get("ionic_iteration") != frame["step"] or source["run_header_count"] > 1:
             issues.append("xml_outcar_ionic_step_mismatch")
+        if source["last_electronic_iteration"] != frame["electronic_steps"]:
+            issues.append("xml_outcar_electronic_step_mismatch")
         total = step.get("energies_ev", {}).get("free_energy_ev")
         if total is None or frame["free_energy_ev"] is None:
             issues.append("xml_outcar_final_toten_missing")
@@ -164,11 +177,24 @@ def _compare_xml_outputs(directory: Path, xml: JsonDict) -> JsonDict:
         issues.append("outcar_unavailable")
     try:
         history = OszicarSteps(live=True)
-        identity = scan_text_log(directory / "OSZICAR", lambda block: history.consume(block.splitlines()))
+
+        def consume_oszicar(block: str) -> None:
+            lines = block.splitlines(keepends=True)
+            if lines and not lines[-1].endswith("\n"):
+                lines.pop()
+                issues.append("oszicar_trailing_record_incomplete")
+            history.consume(lines)
+
+        identity = scan_text_log(directory / "OSZICAR", consume_oszicar)
         digests["OSZICAR"] = identity["source_sha256"]
         rows = history.result()["ionic_steps"]
+        oszicar_steps = history.last_completed_cycle_electronic_steps
         if history.segment > 1:
             issues.append("oszicar_contains_restarted_segments")
+        if history.pending:
+            issues.append("oszicar_newer_electronic_cycle_pending")
+        if oszicar_steps and oszicar_steps != frame["electronic_steps"]:
+            issues.append("xml_oszicar_electronic_step_mismatch")
         if not identity["source_unchanged"] or not rows or rows[-1]["step"] != frame["step"]:
             issues.append("xml_oszicar_ionic_step_mismatch")
         elif rows[-1]["free_energy"] is None or frame["free_energy_ev"] is None:
@@ -198,24 +224,62 @@ def _compare_xml_outputs(directory: Path, xml: JsonDict) -> JsonDict:
         if (force_positions.shape != final.cart_coords.shape
                 or np.max(find_mic(force_positions - final.cart_coords, cell)[1]) > 2e-5):
             issues.append("outcar_contcar_final_geometry_mismatch")
+        executed_cell = step.get("cell_ang")
+        if executed_cell is None and (
+            settings.get("ISIF") in {3, 4, 5, 6, 7, 8}
+            or not np.allclose(initial.lattice.matrix, cell, atol=2e-5, rtol=0)
+        ):
+            issues.append("outcar_final_cell_missing")
+        elif executed_cell is not None and not np.allclose(executed_cell, cell, atol=2e-5, rtol=0):
+            issues.append("outcar_contcar_final_cell_mismatch")
+        mask = np.asarray(poscar_free_mask(directory / "CONTCAR", project_lattice=True))
+        forces = np.asarray(frame["forces_ev_per_angstrom"])
+        if forces.shape == (len(final), 3) and np.isfinite(forces).all():
+            active_force = max_mobile_force(forces, mask, cell) if mask.any() else None
+            for group, indices in groups.items():
+                if not indices or min(indices) < 1 or max(indices) > len(final):
+                    issues.append("force_group_atom_index_out_of_range:" + group)
+                    continue
+                selected = np.asarray(indices) - 1
+                group_mask = mask[selected]
+                peak = max_mobile_force(forces[selected], group_mask, cell) if group_mask.any() else None
+                force_groups[group] = {"atom_indices_1based": indices, "active_max_force_ev_per_ang": peak}
     except (OSError, ValueError, TypeError, IndexError):
         issues.append("poscar_or_contcar_unavailable")
-    settings = xml["executed_ionic_settings"]
+    if issues:
+        active_force, force_groups = None, {}
     ediffg = settings.get("EDIFFG")
     ionic = None
-    if ediffg == 0:
+    if settings.get("IBRION") == 0:
+        ionic = {"criterion": "not_applicable_md"}
+    elif ediffg == 0:
         nsw = settings.get("NSW")
         ionic = {"criterion": "step_count", "requested_steps": nsw, "completed_steps": frame["step"],
-                 "step_budget_reached": None if not nsw else frame["step"] >= nsw}
+                 "step_budget_reached": None if issues or not nsw else frame["step"] >= nsw}
     elif ediffg is not None and source:
-        ionic = ionic_stop_check(ediffg, source.get("ionic_stop", {}), source)
+        ionic = ionic_stop_check(
+            ediffg, source.get("ionic_stop", {}), {**source, "active_max_force_ev_per_ang": active_force},
+        )
+    markers = source.get("electronic_cycles") or {}
+    nelm = settings.get("NELM")
+    electronic = {
+        "xml_steps": frame["electronic_steps"], "outcar_steps": source.get("last_electronic_iteration"),
+        "oszicar_steps": oszicar_steps, "nelm": nelm,
+        "nelm_contact": frame["electronic_steps"] >= nelm if nelm and frame["electronic_steps"] else None,
+        "status": "unverified",
+    }
+    if not issues and markers.get("last_cycle_converged") and not source.get("nelm_reached"):
+        electronic["status"] = "converged"
+    if electronic["status"] != "converged" and ionic and "blockers" in ionic:
+        ionic["blockers"].append("final_electronic_or_artifact_alignment_unverified")
     return {"status": "attention" if issues else "consistent", "issues": issues, "source_sha256": digests,
             "electronic_cycles": source.get("electronic_cycles"), "ionic_stop": source.get("ionic_stop"),
-            "ionic_stop_review": ionic,
-            "active_max_force_ev_per_ang": source.get("active_max_force_ev_per_ang")}
+            "ionic_stop_review": ionic, "final_electronic_review": electronic, "force_groups": force_groups,
+            "outcar_last_reported_total_moment_mu_b": None if issues else source.get("last_reported_total_moment_mu_b"),
+            "active_max_force_ev_per_ang": active_force}
 
 
-def vasp_diagnose_convergence(arguments: JsonDict) -> JsonDict:
+def vasp_diagnose_convergence(arguments: JsonDict, *, observe_outcar: Callable[[str], None] | None = None) -> JsonDict:
     from servers.vasp_family_checks import parse_incar, parse_incar_text
     from servers.vasp_incar_profiles import normalize_incar_value, normalize_profile
     from servers.vasp_parser_snapshots import vasp_parse_oszicar
@@ -244,7 +308,8 @@ def vasp_diagnose_convergence(arguments: JsonDict) -> JsonDict:
                 "max_bytes": 2_000_000,
                 "_health_options": arguments,
                 "_poscar_path": Path(arguments["poscar"]) if arguments.get("poscar") else None,
-            }
+            },
+            observe=observe_outcar,
         )
         if outcar_path.exists()
         else None

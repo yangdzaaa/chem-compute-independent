@@ -5,6 +5,7 @@ import math
 import os
 import re
 from collections import deque
+from collections.abc import Callable
 from pathlib import Path
 from statistics import median
 from typing import Any
@@ -266,6 +267,7 @@ def stream_outcar_summary(
     contents: bytes | None = None,
     history_limit: int | None = None,
     include_final_force_vectors: bool = False,
+    observe: Callable[[str], None] | None = None,
 ) -> JsonDict:
     consume, snapshot = outcar_collector(
         poscar_path or path.parent / "POSCAR",
@@ -276,7 +278,12 @@ def stream_outcar_summary(
         history_limit=history_limit,
         include_final_force_vectors=include_final_force_vectors,
     )
-    identity = scan_text_log(path, consume, buffer_bytes=buffer_bytes, contents=contents)
+    def consume_block(text: str) -> None:
+        consume(text)
+        if observe is not None:
+            observe(text)
+
+    identity = scan_text_log(path, consume_block, buffer_bytes=buffer_bytes, contents=contents)
     return {**snapshot(), **identity}
 
 
@@ -576,7 +583,7 @@ def stream_vasprun_summary(
                 read_vector = True
         if ionic_steps is not None and name == "i" and stack[:2] == ["modeling", "parameters"]:
             key = attributes.get("name")
-            if key in {"NELM", "NSW", "EDIFFG"}:
+            if key in {"NELM", "NSW", "IBRION", "ISIF", "EDIFFG"}:
                 setting_key = key
                 setting_parts.clear()
         if ionic_steps is not None:
