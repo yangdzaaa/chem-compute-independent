@@ -283,6 +283,23 @@ def test_router(tmp_path):
             assert bias.structuredContent["result"]["relative_ci95_kj_mol"][1] == pytest.approx(
                 [-2, -2]
             )
+            failed_fit = await session.call_tool(
+                "chem_compute_call_tool",
+                dict(
+                    server="md-analysis",
+                    tool="md_analysis_bias",
+                    arguments=dict(
+                        edges=[0, 1, 2],
+                        temperature_k=300,
+                        windows=[
+                            dict(center=0.5, k=300, samples=[0.5] * 999 + [1.5]),
+                            dict(center=1.5, k=300, samples=[1.5] * 1000),
+                        ],
+                    ),
+                ),
+            )
+            assert failed_fit.structuredContent["result"] is None
+            assert "WHAM did not converge" in str(failed_fit.structuredContent["error"])
             protocol = dict(
                 cv="distance",
                 atoms=[1, 2],
