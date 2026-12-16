@@ -20,26 +20,56 @@ from chem_compute_core.molecular_spectroscopy import build_infrared_spectrum
 
 from chem_compute_orca.inputs import NUMBER
 
-PARSER_CONTRACT = "orca.native-output.v4"
+PARSER_CONTRACT = "orca.native-output.v5"
+
+SCAN_STEP = re.compile(r"^[ \t*=-]*RELAXED SURFACE SCAN\s+(?:STEP|POINT)\s*[:#]?\s*(\d+)\b", re.I)
+SCAN_COORDINATE = re.compile(
+    rf"^[ \t*]*(Bond|Angle|Dihedral)\s*\(\s*([0-9, \t]+)\)\s*:\s*({NUMBER})[ \t*]*$",
+    re.I,
+)
+SCAN_FAILURE = re.compile(
+    r"OPTIMIZATION (?:DID NOT CONVERGE|HAS NOT CONVERGED)|"
+    r"MAXIMUM NUMBER OF OPTIMIZATION CYCLES REACHED|SCF NOT CONVERGED",
+    re.I,
+)
+FINAL_ENERGY = re.compile(rf"FINAL SINGLE POINT ENERGY[ \t]+({NUMBER})")
+_JOB_VERSION = re.compile(r"Program Version\s+\S+")
+_JOB_NUMBER = re.compile(r"\*?\s*JOB NUMBER\s+(?:[2-9]|[1-9]\d+)\b")
+_JOB_INPUT_ROUTE = re.compile(r"(?:\|\s*\d+>\s*)?!")
+_JOB_END_MARKERS = ("orca terminated normally", "error termination", "terminated abnormally", "finished by error")
+
+
+def scan_coordinate(line):
+    match = SCAN_COORDINATE.fullmatch(line)
+    if match is None:
+        return None
+    kind = match[1].lower()
+    indices = [part.strip() for part in match[2].split(",")]
+    if len(indices) != {"bond": 2, "angle": 3, "dihedral": 4}[kind] or not all(
+        index.isdecimal() for index in indices
+    ):
+        return None
+    value = float(re.sub("[Dd]", "E", match[3]))
+    if math.isfinite(value):
+        return dict(kind=kind, printed_atom_indices=list(map(int, indices)),
+                    value=value, unit="angstrom" if kind == "bond" else "degree")
+    return None
 
 
 def starts_job(line, state):
-    version = bool(re.match(r"Program Version\s+\S+", line))
+    version = bool(line.startswith("Program Version") and _JOB_VERSION.match(line))
     new = bool(
         (version and state.get("version_seen"))
-        or re.match(r"\*?\s*JOB NUMBER\s+(?:[2-9]|[1-9]\d+)\b", line)
+        or ("JOB NUMBER" in line and _JOB_NUMBER.match(line))
         or (state.get("ended")
-        and (version or line == "INPUT FILE" or re.match(r"(?:\|\s*\d+>\s*)?!", line)))
+        and (version or line == "INPUT FILE" or _JOB_INPUT_ROUTE.match(line)))
     )
     if new:
         state["ended"] = False
     if version:
         state["version_seen"] = True
-    if re.search(
-        r"ORCA TERMINATED NORMALLY|error termination|terminated abnormally|finished by error",
-        line,
-        re.I,
-    ):
+    low = line.lower()
+    if any(marker in low for marker in _JOB_END_MARKERS):
         state["ended"] = True
     return new
 
@@ -293,20 +323,23 @@ def parse_output(path: Path, *, use_cclib: bool = True, raw: bytes | None = None
     segment, source = current_segment(text)
     digest = hashlib.sha256(raw).hexdigest()
     versions = re.findall(r"\bProgram Version\s+(\S+)", text[: len(text) - len(segment)] + segment)
-    energy = re.findall(rf"^\s*FINAL SINGLE POINT ENERGY\s+({NUMBER})\s*$", segment, re.M)
+    energy = re.findall(rf"(?m)^[ \t]*{FINAL_ENERGY.pattern}[ \t\r]*$", segment)
     vibrations = printed_vibrations(segment)
-    steps = list(re.finditer(r"RELAXED SURFACE SCAN STEP\s+(\d+)\b", segment))
+    steps = list(re.finditer(SCAN_STEP.pattern, segment, re.I | re.M))
     scan_points = []
     for i, step in enumerate(steps):
         block = segment[step.end() : steps[i + 1].start() if i + 1 < len(steps) else None]
-        energies = re.findall(rf"^\s*FINAL SINGLE POINT ENERGY\s+({NUMBER})\s*$", block, re.M)
-        scan_points.append(
-            {
-                "point": int(step[1]),
-                "converged": "THE OPTIMIZATION HAS CONVERGED" in block,
-                "energy_hartree": float(energies[-1]) if energies else None,
-            }
-        )
+        values = re.findall(rf"(?m)^[ \t]*{FINAL_ENERGY.pattern}[ \t\r]*$", block)
+        value = float(re.sub("[Dd]", "E", values[-1])) if values else math.nan
+        row = {
+            "point": int(step[1]),
+            "converged": "THE OPTIMIZATION HAS CONVERGED" in block and not SCAN_FAILURE.search(block),
+            "energy_hartree": value if math.isfinite(value) else None,
+        }
+        coordinates = [coordinate for line in block.splitlines() if (coordinate := scan_coordinate(line))]
+        if coordinates:
+            row["coordinates"] = coordinates
+        scan_points.append(row)
     enrichment = _cclib(segment) if use_cclib else {"status": "not_requested"}
     after = path.stat()
     unchanged = (before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) == (
@@ -343,7 +376,7 @@ def parse_output(path: Path, *, use_cclib: bool = True, raw: bytes | None = None
         "optimization_converged": bool(re.search(r"THE OPTIMIZATION HAS CONVERGED", segment)),
         "scan_points": scan_points,
         "irc_converged": bool(re.search(r"(?im)^\s*\**\s*IRC (?:HAS )?CONVERGED\b", segment)),
-        "last_scf_energy_hartree": float(energy[-1]) if energy else None,
+        "last_scf_energy_hartree": float(re.sub("[Dd]", "E", energy[-1])) if energy else None,
         "energy_scope": "qmmm"
         if re.search(r"\bQM/?MM\b", without_credits(segment), re.I)
         else "molecular",

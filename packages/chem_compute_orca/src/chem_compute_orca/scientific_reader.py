@@ -17,7 +17,7 @@ from chem_compute_orca.results import (
     without_credits,
 )
 
-VERSION = "orca.scientific-reader.v15"
+VERSION = "orca.scientific-reader.v16"
 
 THERMAL_FIELDS = {
     "temperature_kelvin": ("Temperature", "K"),
@@ -111,51 +111,61 @@ def _summary(segment, route, energy, tag, source, include_evidence, *, original_
     return result
 
 
-def _streamed_summary(blocks, level, include_evidence):
-    from chem_compute_core.molecular_log_evidence import LogObservations
+class _SummaryStream:
+    def __init__(self, level, include_evidence):
+        from chem_compute_core.molecular_log_evidence import LogObservations
 
-    observations = LogObservations("orca") if include_evidence else None
-    review_lines = []
-    route = []
-    tags = set()
-    mayer = False
-    credit_start = None
-    for block in blocks:
+        self.level = level
+        self.observations = LogObservations("orca") if include_evidence else None
+        self.review_lines = []
+        self.route = []
+        self.tags = set()
+        self.mayer = False
+        self.credit_start = None
+
+    def consume(self, block):
         for line in block.decode("utf-8", errors="replace").splitlines(keepends=True):
             stripped = line.strip()
             if stripped == "With contributions from (in alphabetic order):":
-                credit_start = len(review_lines)
-            if stripped == "INPUT FILE" and credit_start is not None:
-                del review_lines[credit_start:]
-                credit_start = None
+                self.credit_start = len(self.review_lines)
+            if stripped == "INPUT FILE" and self.credit_start is not None:
+                del self.review_lines[self.credit_start:]
+                self.credit_start = None
             if match := _ROUTE.match(line):
-                route.append(match[1])
-            if "#" in line and len(tags) < 2 and (tag := _candidate_title(line)) is not None:
-                tags.add(tag)
-            if observations is not None:
-                observations.consume(line if credit_start is None else "\n")
-            if _REVIEW_MARKER.search(line) or (include_evidence and THERMAL_LINE.search(line)):
-                review_lines.append(line)
-                mayer = mayer or stripped.casefold().startswith("mayer bond orders")
-            elif mayer:
-                review_lines.append(line)
+                self.route.append(match[1])
+            if "#" in line and len(self.tags) < 2 and (tag := _candidate_title(line)) is not None:
+                self.tags.add(tag)
+            if self.observations is not None:
+                self.observations.consume(line if self.credit_start is None else "\n")
+            if _REVIEW_MARKER.search(line) or (self.observations is not None and THERMAL_LINE.search(line)):
+                self.review_lines.append(line)
+                self.mayer = self.mayer or stripped.casefold().startswith("mayer bond orders")
+            elif self.mayer:
+                self.review_lines.append(line)
                 if stripped and "B(" not in stripped:
-                    mayer = False
-    segment = "".join(review_lines)
-    route_text = " ".join(route)
-    source = {"segment_index": 0}
-    return _summary(segment, route_text, _accepted_energy(segment, level, route_text),
-                    next(iter(tags)) if len(tags) == 1 else None, source, include_evidence,
-                    observations=observations)
+                    self.mayer = False
+
+    def result(self):
+        segment = "".join(self.review_lines)
+        route = " ".join(self.route)
+        return _summary(segment, route, _accepted_energy(segment, self.level, route),
+                        next(iter(self.tags)) if len(self.tags) == 1 else None,
+                        {"segment_index": 0}, self.observations is not None,
+                        observations=self.observations)
 
 
-def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, irc_role=None, fragment_energy=False, summary_level=None, progress_state=None, spectral=False, summary_evidence=False, scoped_segment=False, review_blocks=None) -> dict[str, Any]:
+def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, irc_role=None, fragment_energy=False, summary_level=None, progress_state=None, spectral=False, summary_evidence=False, scoped_segment=False, review_blocks=None, review_stream=False) -> dict[str, Any] | _SummaryStream:
     if progress_state is not None:
         from .log_progress import advance
 
         return advance(progress_state, raw)
-    if review_blocks is not None:
-        return _streamed_summary(review_blocks, summary_level, summary_evidence)
+    if review_stream or review_blocks is not None:
+        summary = _SummaryStream(summary_level, summary_evidence)
+        if review_stream:
+            return summary
+        for block in review_blocks:
+            summary.consume(block)
+        return summary.result()
     text = raw.decode("utf-8", errors="replace")
     if Path(path).suffix.lower() == ".hess":
         if fragment_energy or summary_level is not None:

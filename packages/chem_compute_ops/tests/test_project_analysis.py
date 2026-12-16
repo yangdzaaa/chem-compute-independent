@@ -128,6 +128,15 @@ def test_native_reference_content_invalidates_cache_in_fresh_service(application
         }
 
     monkeypatch.setattr(multiwfn_backend, "run", run)
+    write_bytes = Path.write_bytes
+    staged = []
+
+    def capture_staging(path, content):
+        if path.parent.name.startswith("operation-"):
+            staged.append((path.name, len(content)))
+        return write_bytes(path, content)
+
+    monkeypatch.setattr(Path, "write_bytes", capture_staging)
     request = {
         "operation": "multiwfn",
         "source_path": "source.fchk",
@@ -141,12 +150,16 @@ def test_native_reference_content_invalidates_cache_in_fresh_service(application
         return ProjectAnalysisService(files).execute(request)
 
     assert execute()["result"]["result"]["value"] == "first reference"
+    assert len(staged) == 2
     assert execute()["analysis_reused"]
+    assert len(staged) == 2
     attachment.write_text("replacement")
     changed = execute()
     assert not changed["result"]["analysis_reused"]
     assert changed["result"]["result"]["value"] == "replacement"
+    assert len(staged) == 4
     assert execute()["analysis_reused"]
+    assert len(staged) == 4
 
 
 @pytest.mark.parametrize("other, reused", [(b"same", True), (b"different", False)])
@@ -258,10 +271,12 @@ def test_native_charge_comparison_requires_mapped_source_revisions(application, 
     )
     (root / "left.fchk").write_bytes(b"left")
     (root / "right.fchk").write_bytes(b"right")
+    wrong_order = root / "wrong-order.fchk"
+    wrong_order.write_bytes(b"wrong")
 
     def native(request, *, source_snapshot):
         if request["operation"] == "wavefunction":
-            left = source_snapshot[0] == b"left"
+            left = source_snapshot[0] != b"right"
             atoms = [{"atomicNumber": 8, "positionBohr": [0, 0, 0]},
                      {"atomicNumber": 1, "positionBohr": [2 if left else 3, 0, 0]}]
             return {"status": "ok", "result": dict(
@@ -318,7 +333,8 @@ def test_native_charge_comparison_requires_mapped_source_revisions(application, 
                 "sources": [dict(common, path="left.fchk", geometry=binding), dict(common, path="right.fchk"),
                             dict(common, path="left.fchk", represented_electron_count=10),
                             dict(common, path="left.fchk", geometry={**binding, "sha256": "f" * 64}),
-                            dict(common, path="left.fchk", geometry={**binding, "atom_map": [0, 1]})],
+                            dict(common, path="left.fchk", geometry={**binding, "atom_map": [0, 1]}),
+                            dict(common, path=wrong_order.name)],
                 "charge_comparisons": [
                     dict(pair, max_geometry_rmsd_angstrom=0.3),
                     dict(pair, right_atom_map=[0, 1]),
@@ -340,6 +356,7 @@ def test_native_charge_comparison_requires_mapped_source_revisions(application, 
     assert result["rows"][0]["geometry"]["rmsd_angstrom"] < 1e-10
     assert result["rows"][3]["reason"] == "native_geometry_revision_mismatch"
     assert result["rows"][4]["reason"] == "native_geometry_atom_order_mismatch"
+    assert result["rows"][5]["checks"][0]["reason"] == "charge_elements_do_not_match_wavefunction"
 
 
 def test_native_wavefunction_rejects_an_outdated_source_digest(application):

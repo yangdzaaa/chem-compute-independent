@@ -28,7 +28,7 @@ def molecular_sheets(book, document):
             cell.font = Font(bold=True, color="FFFFFF")
             cell.fill = PatternFill("solid", fgColor="174761")
             sheet.column_dimensions[get_column_letter(i)].width = max(len(key) + 4, 19)
-        for row in rows:
+        for row_index, row in enumerate(rows, 2):
             values = []
             for key in columns:
                 value = row.get(key)
@@ -36,11 +36,11 @@ def molecular_sheets(book, document):
                     value = json.dumps(value, ensure_ascii=False)
                 values.append(value)
             sheet.append(values)
-            for cell in sheet[sheet.max_row]:
-                if isinstance(cell.value, str):
-                    cell.data_type = "s"
-                elif isinstance(cell.value, float):
-                    cell.number_format = "0.00000000"
+            for column_index, value in enumerate(values, 1):
+                if isinstance(value, str):
+                    sheet.cell(row_index, column_index).data_type = "s"
+                elif isinstance(value, float):
+                    sheet.cell(row_index, column_index).number_format = "0.00000000"
         sheet.auto_filter.ref = sheet.dimensions
 
     if is_molecular_rate_prediction(document):

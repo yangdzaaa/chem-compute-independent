@@ -12,7 +12,7 @@ from chem_compute_core.molecular_analysis import scientific_json
 
 from chem_compute_gaussian.toolkit import parse_gaussian_text
 
-VERSION = "gaussian.scientific-reader.v13"
+VERSION = "gaussian.scientific-reader.v14"
 
 
 def _summary_thermochemistry(parsed):
@@ -72,40 +72,47 @@ def _summary(parsed, energy, tag, segment, source, include_evidence, observation
     return result
 
 
-def _streamed_summary(blocks, level, include_evidence):
-    from chem_compute_core.molecular_log_evidence import LogObservations
+class _SummaryStream:
+    def __init__(self, level, include_evidence):
+        from chem_compute_core.molecular_log_evidence import LogObservations
 
-    from .toolkit import GaussianLogScanner
+        from .toolkit import GaussianLogScanner
 
-    scanner = GaussianLogScanner()
-    tags = set()
-    observations = LogObservations("gaussian") if include_evidence else None
-    for block in blocks:
+        self.level = level
+        self.scanner = GaussianLogScanner()
+        self.tags = set()
+        self.observations = LogObservations("gaussian") if include_evidence else None
+
+    def consume(self, block):
         text = block.decode("utf-8", errors="replace")
-        scanner.consume(text)
-        if len(tags) < 2:
+        self.scanner.consume_scoped(text)
+        if len(self.tags) < 2:
             for match in re.finditer(r"(?m)^[ \t]*([a-f0-9]{64})[ \t\r]*$", text):
-                tags.add(match[1])
-                if len(tags) == 2:
+                self.tags.add(match[1])
+                if len(self.tags) == 2:
                     break
-        if observations is not None:
-            for line in text.splitlines(keepends=True):
-                observations.consume(line)
-    parsed = scanner.result()
-    source = parsed["log_scope"]
-    if source["segment_count"] != 1:
-        raise ValueError("multiple_jobs_in_review_window")
-    return _summary(parsed, _accepted_energy(parsed, level), next(iter(tags)) if len(tags) == 1 else None,
-                    "", source, include_evidence, observations)
+        if self.observations is not None:
+            self.observations.consume_block(text)
+
+    def result(self):
+        parsed = self.scanner.result()
+        return _summary(parsed, _accepted_energy(parsed, self.level),
+                        next(iter(self.tags)) if len(self.tags) == 1 else None, "",
+                        parsed["log_scope"], self.observations is not None, self.observations)
 
 
-def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, irc_role=None, fragment_energy=False, summary_level=None, progress_state=None, spectral=False, summary_evidence=False, scoped_segment=False, review_blocks=None) -> dict[str, Any]:
+def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, irc_role=None, fragment_energy=False, summary_level=None, progress_state=None, spectral=False, summary_evidence=False, scoped_segment=False, review_blocks=None, review_stream=False) -> dict[str, Any] | _SummaryStream:
     if progress_state is not None:
         from .log_progress import advance
 
         return advance(progress_state, raw)
-    if review_blocks is not None:
-        return _streamed_summary(review_blocks, summary_level, summary_evidence)
+    if review_stream or review_blocks is not None:
+        summary = _SummaryStream(summary_level, summary_evidence)
+        if review_stream:
+            return summary
+        for block in review_blocks:
+            summary.consume(block)
+        return summary.result()
     text = raw.decode("utf-8", errors="replace")
     if Path(path).suffix.lower() in {".fchk", ".fch"}:
         parser, segment, source = FChk, text, {"segment_index": 0, "format": "fchk"}

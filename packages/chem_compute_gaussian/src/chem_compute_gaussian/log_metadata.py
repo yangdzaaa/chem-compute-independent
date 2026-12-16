@@ -130,21 +130,21 @@ class GaussianMetadataScanner:
                         raise ValueError("gaussian_route_metadata_exceeds_limit")
                     self.route_lines.append(stripped)
                     continue
-            conditions = _CONDITIONS.search(line)
-            if conditions:
+            lower = stripped.lower()
+            if "temperature" in lower and (conditions := _CONDITIONS.search(line)):
                 self.thermal = dict.fromkeys(THERMAL_LABELS)
                 self.conditions = {
                     "temperature_kelvin": finite_number(conditions[1]),
                     "pressure_atm": finite_number(conditions[2]),
                 }
-            charge = _CHARGE.search(line)
-            if charge:
+            if "charge" in lower and (charge := _CHARGE.search(line)):
                 self.charge, self.multiplicity = int(charge[1]), int(charge[2])
-            for key, pattern in _THERMAL_PATTERNS.items():
-                match = pattern.search(line)
-                if match:
-                    self.thermal[key] = finite_number(match[1])
-                    break
+            if lower.startswith(("zero-point correction", "thermal correction", "sum of electronic")):
+                for key, pattern in _THERMAL_PATTERNS.items():
+                    match = pattern.match(line)
+                    if match:
+                        self.thermal[key] = finite_number(match[1])
+                        break
 
     def result(self) -> dict[str, Any]:
         self._finish_route()

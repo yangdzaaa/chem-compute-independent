@@ -3,7 +3,10 @@
 import math
 import re
 
-from .results import NUMBER, starts_job
+from .results import FINAL_ENERGY, NUMBER, SCAN_FAILURE, SCAN_STEP, scan_coordinate, starts_job
+
+_IRC_POINT = re.compile(r"\bIRC\s+(?:STEP|POINT)\s*[:#]?\s*(\d+)", re.I)
+_RUN_ERROR = re.compile(r"error termination|terminated abnormally|SCF NOT CONVERGED|finished by error", re.I)
 
 
 def _finish_scan_point(state, progress):
@@ -26,7 +29,7 @@ def advance(state, raw):
             state.pop("table", None)
             state.pop("scan_step", None)
         offset += len(data)
-        if m := re.fullmatch(rf"FINAL SINGLE POINT ENERGY\s+({NUMBER})", line):
+        if m := FINAL_ENERGY.fullmatch(line):
             if p["termination"] == "normal":
                 p.update(termination="error", reason="ambiguous_restart_after_termination")
             value = float(m[1].replace("D", "E").replace("d", "e"))
@@ -45,25 +48,20 @@ def advance(state, raw):
         if state.get("frequencies") and (m := re.match(rf"\d+:\s*({NUMBER})\s*cm\*\*-1", line)):
             p["frequency_count"] += 1
             p["imaginary_count"] += int(m[1].startswith("-") and float(m[1].replace("D", "E")) < 0)
-        if m := re.search(
-            r"\b(IRC|RELAXED SURFACE SCAN)\s+(?:STEP|POINT)\s*[:#]?\s*(\d+)", line, re.I
-        ):
-            if m[1].upper() == "IRC":
-                p["irc_point"] = int(m[2])
-            else:
-                _finish_scan_point(state, p)
-                p.setdefault("scan_energy_count", 0)
-                p["scan_point"] = int(m[2])
-                state["scan_step"] = {"point": p["scan_point"]}
+        if m := _IRC_POINT.search(line):
+            p["irc_point"] = int(m[1])
+        if m := SCAN_STEP.match(line):
+            _finish_scan_point(state, p)
+            p.setdefault("scan_energy_count", 0)
+            p["scan_point"] = int(m[1])
+            state["scan_step"] = {"point": p["scan_point"]}
+        if "scan_step" in state and (coordinate := scan_coordinate(line)):
+            state["scan_step"].setdefault("coordinates", []).append(coordinate)
         if "THE OPTIMIZATION HAS CONVERGED" in line:
             p["optimization_converged"] = True
             if "scan_step" in state:
                 state["scan_step"]["converged"] = True
-        if "scan_step" in state and re.search(
-            r"OPTIMIZATION (?:DID NOT CONVERGE|HAS NOT CONVERGED)|MAXIMUM NUMBER OF OPTIMIZATION CYCLES REACHED",
-            line,
-            re.I,
-        ):
+        if "scan_step" in state and SCAN_FAILURE.search(line):
             p["scan_failure"] = line[:180]
             state.pop("scan_step")
         if "Geometry convergence" in line:
@@ -97,11 +95,7 @@ def advance(state, raw):
                     ratios = p.setdefault("max_gradient_ratio_trend", [])
                     ratios.append(table["max gradient"]["ratio"])
                     del ratios[:-5]
-        if re.search(
-            r"error termination|terminated abnormally|SCF NOT CONVERGED|finished by error",
-            line,
-            re.I,
-        ):
+        if _RUN_ERROR.search(line):
             p.update(termination="error", reason=line[:180])
         elif "ORCA TERMINATED NORMALLY" in line and p["termination"] != "error":
             _finish_scan_point(state, p)

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+from bisect import bisect_left
+from itertools import pairwise
 
 import numpy as np
 from ase import Atoms
@@ -13,6 +15,44 @@ from scipy.spatial.distance import pdist
 from .molecular_analysis import finite
 
 ROLES = ("forward", "reverse", "reactant", "product")
+
+
+def printed_path_frames(frames, frame_offsets, point_offsets, completion, role):
+    """Use the origin and one geometry printed within each consecutive point."""
+    bounds = [bisect_left(frame_offsets, offset) for offset in (*point_offsets, completion)]
+    if bounds[0] == 0 or any(a == b for a, b in pairwise(bounds)):
+        raise ValueError(role + "_point_geometry_missing")
+    return [frames[end - 1] for end in bounds]
+
+
+def mode_recovery(reason):
+    if reason == "printed_imaginary_displacement_unavailable":
+        action = "recover_ts_frequency_displacement"
+    elif reason == "imaginary_displacement_frame_mismatch":
+        action = "verify_ts_geometry_and_atom_map"
+    else:
+        action = "review_ts_mode_before_preparing_both_directions"
+    return dict(action=action, roles=list(ROLES[:2]))
+
+
+def _recovery(result, reason):
+    if "missing_roles" in result:
+        return [dict(
+            action="collect_or_prepare_irc_direction" if role in ROLES[:2] else "collect_or_prepare_minimum",
+            roles=[role],
+        ) for role in result["missing_roles"]]
+    if source := result.get("failed_source"):
+        role = source["role"]
+        if "revision_mismatch" in reason:
+            action = "verify_collected_output_revision"
+        elif any(marker in reason for marker in ("termination", "incomplete_or_mixed_path", "point_geometry_missing")):
+            action = "check_output_or_prepare_replacement_for_role"
+        else:
+            action = "verify_role_input_and_output_evidence"
+        return [dict(action=action, roles=[role], source=source)]
+    if reason == "irc_endpoint_assignment_mismatch" or reason.endswith("_endpoint_not_unique"):
+        return [dict(action="verify_endpoint_geometries_and_atom_maps", roles=list(ROLES))]
+    return []
 
 
 def _rmsd(numbers, left, right):
@@ -84,7 +124,10 @@ def assess_paths(parameters, read):
     try:
         _match(parameters, read, result)
     except (OSError, ValueError, KeyError, IndexError, TypeError) as error:
-        result["blockers"].append(str(error))
+        reason = str(error)
+        result["blockers"].append(reason)
+        if advice := _recovery(result, reason):
+            result["recovery"] = advice
     return result
 
 
@@ -93,7 +136,8 @@ def _match(params, read, result):
 
     sources = params["sources"]
     if set(sources) != set(ROLES):
-        result["missing_roles"] = [role for role in ROLES if role not in sources]
+        if missing := [role for role in ROLES if role not in sources]:
+            result["missing_roles"] = missing
         raise ValueError("both_paths_and_two_stationary_points_required")
     expected = params.get("expected_assignment")
     if expected is not None and (
@@ -238,14 +282,18 @@ def check_initial_direction(data, mode_cm1, frame, order, path, limit):
     if not finite(limit) or not 0 < limit <= 1:
         raise ValueError("invalid_irc_mode_overlap_threshold")
     matches = [i for i, f in enumerate(data.get("vibfreqs", [])) if abs(f - mode_cm1) <= 0.1]
-    if len(matches) != 1 or not data.get("vibdisps") or not data.get("atomcoords"):
+    displacements = data.get("vibdisps") or []
+    coordinates = data.get("atomcoords") or []
+    if len(matches) != 1 or matches[0] >= len(displacements) or not coordinates:
         raise ValueError("printed_imaginary_displacement_unavailable")
     numbers, xyz = frame
-    parsed = np.asarray(data["atomcoords"][-1], dtype=float)
-    vector = np.asarray(data["vibdisps"][matches[0]], dtype=float)
+    parsed = np.asarray(coordinates[-1], dtype=float)
+    vector = np.asarray(displacements[matches[0]], dtype=float)
+    observed_elements = data.get("atomnos") or []
     if (
         vector.shape != parsed.shape or parsed.shape != np.shape(xyz)
-        or [data["atomnos"][i] for i in order] != numbers
+        or len(observed_elements) != len(numbers)
+        or [observed_elements[i] for i in order] != numbers
         or not np.isfinite(vector).all()
         or not np.allclose(parsed[order], xyz, rtol=0, atol=2e-5)
     ):
