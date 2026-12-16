@@ -163,10 +163,20 @@ class LocalActivity(Input):
 def _profile_transient(data):
     from .md_profile import checked_runs
 
-    runs, source = checked_runs(data["md_analysis"])
-    md = runs[0]
-    multi = len(runs) > 1
     cfg = LocalActivity.model_validate(data["local_activity"])
+    analysis = data["md_analysis"]
+    streamed = "stream_request" in analysis
+    if streamed:
+        from .stream_density import stream_density
+
+        values, source = stream_density(analysis, cfg)
+        temperature = analysis["temperature_k"]
+        multi = len(values) > 1
+    else:
+        runs, source = checked_runs(analysis)
+        md = runs[0]
+        temperature = md.temperature_k
+        multi = len(runs) > 1
     raw = {
         k: v
         for k, v in data.items()
@@ -175,21 +185,24 @@ def _profile_transient(data):
     net = OpenNetwork.model_validate(raw)
     if len(set(cfg.markers.values())) != 2 or len(set(cfg.products)) != len(cfg.products):
         raise ValueError("duplicate_marker_or_product")
-    r = md.result
-    bins = [i for i in range(len(r.edges_nm) - 1) if r.edges_nm[i : i + 2] == cfg.bin_nm]
+    edges = analysis["result"]["edges_nm"]
+    bins = [i for i in range(len(edges) - 1) if edges[i : i + 2] == cfg.bin_nm]
     if len(bins) != 1:
         raise ValueError("select_one_exact_md_bin_nm")
     columns = []
     for label, key in cfg.markers.items():
         s = net.species[key]
         if (
-            s.temperature_k != md.temperature_k
+            s.temperature_k != temperature
             or s.reference_state != cfg.reference_state
             or s.sites
             or any(v is not None for v in (s.activity, s.pressure_bar, s.standard_pressure_bar))
             or Formula(s.formula, strict=True).count().get(label) != 1
         ):
             raise ValueError(f"incompatible_marker_or_standard:{key}")
+        if streamed:
+            columns.append(values[:, ("C", "N").index(label)])
+            continue
         samples = [
             np.asarray(getattr(run.result, label).block_means_mol_L)[:, bins[0]] for run in runs
         ]
@@ -221,7 +234,8 @@ def _profile_transient(data):
         total = sum(rates.values())
         out["selectivity"] = (
             {k: v / total for k, v in rates.items()}
-            if total > 0 and min(rates.values()) >= 0
+            if total > sum(out["flux_resolution_per_site_s"][k] for k in cfg.products)
+            and min(rates.values()) >= 0
             else None
         )
         return out
@@ -250,7 +264,7 @@ def _profile_transient(data):
         selectivity_basis="molar_net_production_of_listed_products",
     )
     n = len(blocks)
-    unit = "replica" if multi else "block"
+    unit = "replica" if multi or streamed else "block"
     independent = source["independent_replicas_ref"] if multi else cfg.independent_blocks_ref
     info = {"status": "insufficient_evidence", unit + "s": n}
     result["uncertainty"] = info
@@ -320,9 +334,13 @@ def open_transient(data, *, integrate_flux=False):
     stoich = (right - left).T
     fixed = np.array(list(external.values()))
 
-    def flux(x):
+    def directional(x):
         activities = np.concatenate((x, fixed))
-        return kf * np.prod(activities**left, axis=1) - kr * np.prod(activities**right, axis=1)
+        return kf * np.prod(activities**left, axis=1), kr * np.prod(activities**right, axis=1)
+
+    def flux(x):
+        forward, reverse = directional(x)
+        return forward - reverse
 
     with np.errstate(over="raise", invalid="raise"):
 
@@ -349,7 +367,8 @@ def open_transient(data, *, integrate_flux=False):
         if not np.allclose(weights @ surface, capacity[:, None], atol=1e-11, rtol=1e-8):
             raise ValueError("integrated_site_balance_failure")
         x = np.maximum(surface[:, -1], 0.0)
-        net_flux = flux(x)
+        forward, reverse = directional(x)
+        net_flux = forward - reverse
         change = stoich @ net_flux
     if not np.isfinite(change).all():
         raise ValueError("nonfinite_flux")
@@ -373,8 +392,14 @@ def open_transient(data, *, integrate_flux=False):
                 ),
             )
         )
-    for rate, value in zip(rates, net_flux.tolist(), strict=True):
-        rate["net_flux_per_site_s"] = value
+    for rate, value, fwd, rev in zip(
+        rates, net_flux.tolist(), forward.tolist(), reverse.tolist(), strict=True
+    ):
+        rate.update(
+            net_flux_per_site_s=value, forward_flux_per_site_s=fwd, reverse_flux_per_site_s=rev
+        )
+    gross = np.abs(stoich[len(x) :]) @ (forward + reverse)
+    resolution = np.maximum(net.residual_tolerance_s_inv, np.spacing(gross) * len(rates))
     return {
         "type": "open_mass_action",
         "kind": "prediction",
@@ -397,6 +422,7 @@ def open_transient(data, *, integrate_flux=False):
         "coverage": dict(zip(net.initial, x.tolist(), strict=True)),
         "pool_totals": dict(zip(net.pools, (weights @ x).tolist(), strict=True)),
         "reservoir_activities": external,
+        "flux_resolution_per_site_s": dict(zip(external, resolution.tolist(), strict=True)),
         "reservoir_production_per_site_s": dict(
             zip(external, change[len(x) :].tolist(), strict=True)
         ),

@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import tempfile
 from pathlib import Path
 
@@ -23,18 +24,30 @@ class Snapshot:
             raise ValueError("absolute_evidence_root_required")
         self.path = root.resolve() / "bridge-snapshots"
         self.path.mkdir(mode=0o700, exist_ok=True, parents=True)
-        if self.path.is_symlink() or self.path.stat().st_mode & 0o077:
+        uid = os.geteuid() if hasattr(os, "geteuid") else None
+        directory = self.path.lstat()
+        if (
+            not stat.S_ISDIR(directory.st_mode)
+            or uid is None
+            or directory.st_uid != uid
+            or directory.st_mode & 0o077
+        ):
             raise ValueError("private_snapshot_directory_required")
         refs = [task[k] for k in ("project_id", "source_ref", "batch_ref")]
         if not all(isinstance(v, str) and v.strip() for v in refs):
             raise ValueError("project_source_and_batch_required")
-        self.scope = ["bridge.v3", *refs]
+        project = Path(os.environ.get("CHEM_COMPUTE_PROJECT_ROOT") or Path.cwd()).resolve()
+        self.scope = ["bridge.v4", uid, str(project), *refs]
         self.previous = None
         token = task.get("since_token")
         if token and re.fullmatch("[0-9a-f]{64}", token):
             path = self.path / (token + ".json")
             if path.is_file() and not path.is_symlink():
-                raw = path.read_bytes()
+                with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as stream:
+                    info = os.fstat(stream.fileno())
+                    if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_mode & 0o077:
+                        raise ValueError("private_snapshot_file_required")
+                    raw = stream.read()
                 if _digest(raw) == token:
                     data = json.loads(raw)
                     if data.get("scope") == self.scope:
@@ -71,13 +84,28 @@ class Snapshot:
             and not refresh
             and old["result"]["status"] == "ok"
             and item.get("_parent_digests", {}) == old["parents"]
-            and _encode({k: v for k, v in item.items() if k != "_parent_digests"})
-            == _encode(old["item"])
+            and (
+                item is old["item"]
+                or _encode({k: v for k, v in item.items() if k != "_parent_digests"})
+                == _encode(old["item"])
+            )
         ):
             return old["result"], True
         return invoke({"task": item}), False
 
     def finish(self, rows, since):
+        if (
+            self.previous is not None
+            and self.records.keys() == self.previous.keys()
+            and all(
+                row["item"] is self.previous[k]["item"]
+                and row["result"] is self.previous[k]["result"]
+                for k, row in self.records.items()
+            )
+        ):
+            return dict(
+                rows=[], total=len(rows), removed_ids=[], snapshot_token=since, baseline="matched"
+            )
         raw = _encode(dict(scope=self.scope, records=self.records))
         token = _digest(raw)
         if token != since or self.previous is None:

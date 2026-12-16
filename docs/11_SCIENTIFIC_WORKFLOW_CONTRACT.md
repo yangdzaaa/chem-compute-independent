@@ -168,8 +168,27 @@ See the executable [request examples](../packages/chem_compute_core/tests/test_c
   evaluation and invalidates downstream cached results when inputs or
   outputs change. Each item still supplies its own full scientific input.
   Missing or blocked dependencies prevent dependent evaluation.
-  Regenerate older v1 and v2
-  snapshots from full inputs before using incremental scans.
+  Regenerate pre-v4 snapshots from full inputs. Persistent reuse requires
+  the same local POSIX account, project root and private evidence directory.
+  Distinct people sharing one account need separate private workspaces.
+  Removing a sample changes the new snapshot and blocks its dependents.
+  Earlier snapshots remain historical records.
+* For `molecular.cycles.v1` supply `case_id` beside `molecular` or inside
+  `molecular_thermal`. The signed closure terms must conserve species and
+  reproduce the reported energy residual. A reverse closure term without
+  a saddle adds no kinetic channel. Use an uncorrected electronic energy
+  for thermal alignment. The response itemizes the correction in eV.
+  NEB endpoint TST receipts are checked in both directions. The returned
+  mode and downhill evidence keeps the upstream qualification limits.
+* For streaming density set `md_analysis.stream_request` to the original
+  density arguments and supply `result`, `sampling_ref` and `temperature_k`.
+  Keep topology and trajectory files available for identity checks. Use
+  complete blocks without pending bytes. No coordinates or paired block
+  traces are reconstructed. Independent replica evidence is required for
+  between-run error estimates. See the [density examples](../packages/chem_compute_core/tests/test_stream_density_bridge.py).
+  Compare directional and net fluxes in inverse seconds per reference site.
+  Near cancellation the steady review withholds selectivity and rate control
+  below the larger of the supplied residual tolerance and a roundoff estimate.
 * For [time-resolved local exposure](../packages/chem_compute_core/tests/test_joint_exposure.py)
   add `local_activity.exposure` with surface `site_particle_ids`, `radius_nm`,
   `boundaries_ps`, `interpolation=left_hold` and `sampling_ref`. Use complete
