@@ -313,7 +313,7 @@ def projected_bands(path, options):
 def field_observation(path, options):
     import numpy as np
 
-    from chem_compute_vasp.electronic_field import read_grid_header, reduce_grid
+    from chem_compute_vasp.electronic_field import open_grid, read_grid_header, reduce_grid
 
     if path.name == "DDEC6_even_tempered_net_atomic_charges.xyz":
         lines = path.read_text().splitlines()
@@ -336,26 +336,29 @@ def field_observation(path, options):
         if n < 1 or len(atoms) != n:
             raise ValueError("incomplete_ddec")
         return {"atoms": atoms, "total_net_charge_e": math.fsum(a["net_charge_e"] for a in atoms)}
-    charge = path.name in {"CHGCAR", "CHGDIFF", "AECCAR0", "AECCAR2"}
-    if not charge and path.name not in {"LOCPOT", "ELFCAR"}:
+    name = path.name.removesuffix(".gz")
+    charge = name in {"CHGCAR", "CHGDIFF", "AECCAR0", "AECCAR2"}
+    if not charge and name not in {"LOCPOT", "ELFCAR"}:
         raise ValueError("unsupported_field")
     component = options.get("component", "total")
-    with path.open("rb") as stream:
+    with open_grid(path) as stream:
         structure, shape = read_grid_header(stream)
-        reduced = reduce_grid([stream], shape, elf=path.name == "ELFCAR")
+        reduced = reduce_grid([stream], shape, elf=name == "ELFCAR")
     (count,) = reduced["component_counts"]
     profile = reduced["profile"]
     if component != "total" or (not charge and count != 1):
+        if path.name != name:
+            raise ValueError("compressed_grid_requires_total_component")
         from pymatgen.io.vasp.outputs import Chgcar, Elfcar, Locpot
 
-        reader = Chgcar if charge else Elfcar if path.name == "ELFCAR" else Locpot
+        reader = Chgcar if charge else Elfcar if name == "ELFCAR" else Locpot
         field = reader.from_file(str(path))
-        if component not in field.data or (path.name == "LOCPOT" and len(field.data) > 2):
+        if component not in field.data or (name == "LOCPOT" and len(field.data) > 2):
             raise ValueError(f"component_unavailable:{list(field.data)}")
         data = field.data[component]
         if not np.isfinite(data).all():
             raise ValueError("nonfinite_grid")
-        if path.name == "ELFCAR" and (data.min() < -1e-6 or data.max() > 1 + 1e-6):
+        if name == "ELFCAR" and (data.min() < -1e-6 or data.max() > 1 + 1e-6):
             raise ValueError("elf_outside_unit_interval")
         profile = data.mean(axis=(0, 1))
     frac = np.arange(shape[2]) / shape[2]
@@ -369,10 +372,10 @@ def field_observation(path, options):
     }
     if charge:
         result.update(integral_e=float(profile.mean()), unit="e/angstrom^3")
-        if path.name == "CHGDIFF":
+        if name == "CHGDIFF":
             result["derivation_verified"] = False
         profile = profile / structure.volume
-    if path.name == "LOCPOT":
+    if name == "LOCPOT":
         result.update(unit="eV")
         if "vacuum_fraction" in options or "fermi_ev" in options:
             lo, hi = options["vacuum_fraction"]
