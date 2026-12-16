@@ -1,15 +1,37 @@
 from pathlib import Path
 
+import pytest
+
 pytest_plugins = ("packages.chem_compute_ops.tests.test_project_application",)
 
 
-def test_orca_project_recovers_a_collected_final_geometry(application, monkeypatch):
+@pytest.mark.parametrize("external_geometry", [False, True])
+def test_orca_project_recovers_a_collected_final_geometry(
+    application, monkeypatch, external_geometry
+):
     from packages.chem_compute_ops.tests.test_project_application import collect_fixture_outputs
 
     from chem_compute_orca import project_engine
 
     app, runtime, root, _ = application
     original = b"! HF STO-3G Opt\n%maxcore 256\n* xyz 0 1\nH 0 0 0\nH 0 0 .8\n*\n"
+    geometry_name = "hydrogen.inp"
+    input_bytes = {"hydrogen.inp": original}
+    keywords = ["HF", "STO-3G", "Opt"]
+    if external_geometry:
+        geometry_name = "reference.xyz"
+        keywords.append("MOREAD")
+        original = (
+            b'! HF STO-3G Opt MOREAD\n%moinp "prior.gbw"\n%maxcore 256\n'
+            b'* xyzfile 0 1 "reference.xyz"\n'
+        )
+        input_bytes = {
+            "hydrogen.inp": original,
+            geometry_name: b"2\nparent\nH 0 0 0\nH 0 0 .8\n",
+            "prior.gbw": b"orbitals",
+        }
+        for name, content in input_bytes.items():
+            (root / "inputs" / name).write_bytes(content)
     (root / "inputs/hydrogen.inp").write_bytes(original)
     prepared = app.call(
         "prepare",
@@ -37,7 +59,7 @@ def test_orca_project_recovers_a_collected_final_geometry(application, monkeypat
         "source_unchanged": True,
         "cclib": {
             "status": "ok",
-            "metadata": {"keywords": ["HF", "STO-3G", "Opt"]},
+            "metadata": {"keywords": keywords},
             "data": {
                 "charge": 0,
                 "mult": 1,
@@ -55,8 +77,17 @@ def test_orca_project_recovers_a_collected_final_geometry(application, monkeypat
     blocked = app.call("recover", {**request, "execute": False})
     assert "collected_final_geometry_identity_required:hydrogen.out" in blocked["blockers"]
     (parent / "hydrogen.out").unlink()
-    result = collect_fixture_outputs(app, runtime, {"hydrogen.out": b"Synthetic ORCA output"}, "parent")
+    result = collect_fixture_outputs(
+        app, runtime, {"hydrogen.out": b"Synthetic ORCA output"}, "parent"
+    )
     assert result["output_origin"] == "collected"
+    artifact = parent / "hydrogen.out"
+    output = artifact.read_bytes()
+    artifact.write_bytes(output[:5])
+    damaged = app.call("recover", {**request, "execute": True})
+    assert damaged["blockers"] == ["recovery_output_identity_changed"]
+    assert app.task("child") is None
+    artifact.write_bytes(output)
     preview = app.call("recover", {**request, "execute": False})
     assert app.task("child") is None
     assert preview["status"] == "planned", preview
@@ -65,6 +96,14 @@ def test_orca_project_recovers_a_collected_final_geometry(application, monkeypat
     assert recovered["status"] == "prepared", recovered
     child = Path(recovered["preparation_plan"]["local_bundle_dir"])
     assert recovered["lineage"]["parent_task_id"] == "parent"
-    assert b"0.750000" in (child / "hydrogen.inp").read_bytes()
-    assert (parent / "hydrogen.inp").read_bytes() == original
+    assert b"0.750000" in (child / geometry_name).read_bytes()
+    assert (
+        recovered["lineage"]["source_artifact"]["sha256"]
+        == result["output_identity"]["hydrogen.out"]["sha256"]
+    )
+    for name, content in input_bytes.items():
+        assert (parent / name).read_bytes() == content
+        parent_identity = recovered["lineage"]["parent_input_identity"][name]
+        child_identity = recovered["input_identity"][name]
+        assert (parent_identity != child_identity) == (name == geometry_name)
     assert app.call("recover", {**request, "execute": True})["status"] == "blocked"

@@ -545,3 +545,194 @@ def test_size_study_checkpoints_and_absorbed_vs_unobserved_events():
     study["larger"][0]["seeds"] = [2, 9]
     with pytest.raises(ValueError, match="seeds_must_be_independent"):
         run(request, size_study=study)
+
+
+def test_three_site_motifs_against_enumerated_finite_time_master_equation():
+    document = model(seeds=range(48), end=50.0)
+    document["lattice"] = {
+        "mode": "explicit",
+        "source": "triangle with pendant",
+        "sites": [{"id": name, "site_type": "A", "initial": "*"} for name in "abcd"],
+        "edges": [{"sites": list(pair)} for pair in ("ab", "ac", "bc", "cd")],
+    }
+    document["rules"] = [
+        dict(
+            supplied("triangle", [role("*", "C")] * 3, 2.0, 2.0, {"C3": -1}),
+            edge_kind="nearest",
+            motif="triangle",
+        ),
+        dict(
+            supplied("chain", [role("*", "C")] * 3, 1.0, 1.0, {"C3": -1}),
+            edge_kind="nearest",
+            motif="open_chain",
+        ),
+    ]
+    document["chemistry"] = {
+        "source": "synthetic carbon inventory",
+        "surface": {"C": {"formula": "C", "charge": 0}, "*": {"formula": "", "charge": 0}},
+        "reservoirs": {"C3": {"formula": "C3", "charge": 0}},
+    }
+    result = run(document)
+    assert result["chemical_balance"]["status"] == "checked"
+    assert [row["instance_count"] for row in result["rates"]] == [1, 2]
+    assert result["replicas"][0]["starting_total_propensity_s_inv"] == 4
+    generator = np.array([[-4, 2, 1, 1], [2, -2, 0, 0], [1, 0, -1, 0], [1, 0, 0, -1]])
+    augmented = np.block([[generator, np.eye(4)], [np.zeros((4, 4)), np.zeros((4, 4))]])
+    residence = expm(50 * augmented)[0, 4:] / 50
+    production = result["windows"]["production"]
+    assert find_coverage(production, "C")["mean"] == pytest.approx(
+        0.75 * sum(residence[1:]), abs=0.015
+    )
+    for event in production["event_fluxes"]:
+        assert event["forward_events_per_s"]["mean"] == pytest.approx(2 * residence[0], abs=0.060)
+    document["chemistry"]["reservoirs"]["C3"]["formula"] = "C2"
+    with pytest.raises(ValueError, match="atom_or_charge_balance_failure:triangle:C"):
+        run(document)
+
+
+def test_triangle_role_permutation_and_periodic_winding():
+    document = model(3, neighbours=True)
+    document["rules"] = [
+        dict(
+            supplied("triangle", [role("*", "C")] * 3, 1.0, 1.0),
+            edge_kind="nearest",
+            motif="triangle",
+        )
+    ]
+    with pytest.raises(ValueError, match="no_matching_lattice_sites"):
+        run(document)
+    document["lattice"]["shape"] = [4]
+    document["lattice"]["basis"].extend(
+        {"id": name, "site_type": "A", "initial": "*"} for name in ("b", "c")
+    )
+    document["lattice"]["bonds"] = [
+        {"basis": list(pair), "offset": [0]} for pair in ("ab", "bc", "ca")
+    ]
+    assert run(document)["rates"][0]["instance_count"] == 4
+    document["site_types"]["A"].append("N")
+    document["rules"][0]["roles"][2] = role("*", "N")
+    assert run(document)["rates"][0]["instance_count"] == 12
+    document["lattice"]["bonds"][-1]["offset"] = [1]
+    with pytest.raises(ValueError, match="no_matching_lattice_sites"):
+        run(document)
+
+
+def test_directed_open_chain_preserves_three_distinct_site_roles_and_reservoir_charge():
+    document = model(end=0.001)
+    document["site_types"] = {"A": ["*", "C"], "B": ["*", "N"], "X": ["L"]}
+    document["lattice"] = {
+        "mode": "explicit",
+        "source": "three different sites",
+        "sites": [
+            {"id": name, "site_type": kind, "initial": state}
+            for name, kind, state in (("a", "A", "C"), ("b", "B", "N"), ("x", "X", "L"))
+        ],
+        "edges": [{"sites": list(link), "directed": True} for link in ("ab", "bx")],
+    }
+    document["rules"] = [
+        dict(
+            supplied(
+                "CN",
+                [role("C", "*"), role("N", "*", "B"), role("L", "L", "X")],
+                7.0,
+                2.0,
+                {"CN(g)": 1},
+            ),
+            edge_kind="nearest",
+            motif="open_chain",
+            orientation="along",
+        )
+    ]
+    document["chemistry"] = {
+        "source": "synthetic three-site reaction",
+        "surface": {
+            state: {"formula": formula, "charge": charge}
+            for state, formula, charge in (
+                ("*", "", 0),
+                ("C", "C", 0),
+                ("N", "N", -1),
+                ("L", "", 0),
+            )
+        },
+        "reservoirs": {"CN(g)": {"formula": "CN", "charge": -1}},
+    }
+    result = run(document)
+    assert result["rates"][0]["instance_count"] == 1
+    assert result["replicas"][0]["starting_total_propensity_s_inv"] == 7
+    document["rules"][0]["orientation"] = "against"
+    with pytest.raises(ValueError, match="no_matching_lattice_sites"):
+        run(document)
+    document["rules"][0]["orientation"] = "along"
+    document["chemistry"]["reservoirs"]["CN(g)"]["charge"] = 0
+    with pytest.raises(ValueError, match="atom_or_charge_balance_failure:CN:charge"):
+        run(document)
+
+
+def test_three_site_spectator_updates_equilibrium_and_rare_exposure_restart():
+    document = interacting_ring(8, end=5.25, seeds=[1, 9])
+    document["equilibration_s"] = 0.25
+    document["production_blocks"] = 5
+    document["rules"][-1]["roles"] = [role("C", "*"), role("N", "*"), role("C", "C")]
+    document["rules"][-1]["motif"] = "open_chain"
+    document["thermodynamics"]["equilibrium_state_grand_energies_ev"] = {
+        "A": {"*": 0, "C": 0, "N": 0}
+    }
+    document["track_exposure"] = ["CN", "ads-C"]
+    direct = run(document, include_checkpoint=True, detail="replicas")
+    partial = run(document, stop_time_s=1.125)
+    resumed = run(
+        document,
+        checkpoint=json.loads(json.dumps(partial["checkpoint"])),
+        rate_update="full",
+        include_checkpoint=True,
+        detail="replicas",
+    )
+    assert direct["checkpoint"] == resumed["checkpoint"]
+    assert direct["windows"] == resumed["windows"]
+    assert direct["local_detailed_balance"]["equilibrium_state_function"] == "checked"
+    for replica in resumed["replicas"]:
+        totals = replica["windows"]["production"]["event_exposure"]
+        for index, row in enumerate(totals):
+            name = "mean_integrated_propensity_events_per_replica"
+            assert row[name] == pytest.approx(
+                sum(block["event_exposure"][index][name] for block in replica["production_blocks"])
+            )
+    document["thermodynamics"]["equilibrium_state_grand_energies_ev"]["A"]["C"] = 0.05
+    with pytest.raises(ValueError, match="equilibrium_state_potential_mismatch"):
+        run(document)
+
+
+def test_zero_events_with_exposure_vs_ineligible_and_checkpoint_faults():
+    document = model(3, seeds=[1, 3], end=10.0)
+    document["site_types"]["A"].append("N")
+    document["rules"] = [
+        supplied("rare", [role("*", "C")], 1e-6, 0.0),
+        supplied("unreachable", [role("N", "C")], 4.0, 0.0),
+    ]
+    document["track_exposure"] = ["rare", "unreachable"]
+    completed = run(document)
+    rare, unreachable = completed["windows"]["production"]["event_exposure"]
+    assert rare["status"] == "exposed_without_event"
+    assert rare["mean_integrated_propensity_events_per_replica"] == pytest.approx(3e-5)
+    assert unreachable["status"] == "no_exposure"
+    assert all(r["absorbed_at_s"] is None for r in completed["replicas"])
+    truncated = run(document, stop_time_s=0.125)["checkpoint"]
+    invalid_hazard = copy.deepcopy(truncated)
+    invalid_hazard["replicas"][0]["pending_hazard"] = None
+    invalid_hazard.pop("payload_sha256")
+    invalid_hazard["payload_sha256"] = digest(invalid_hazard)
+    with pytest.raises(ValueError, match="checkpoint_missing_pending_hazard"):
+        run(document, checkpoint=invalid_hazard)
+    document["rules"][0]["rate"]["forward_s_inv"] = 2.0
+    partial = run(document, budget=2)["checkpoint"]
+    for field, value, diagnosis in [
+        ("rng_increment", "1".zfill(32), "checkpoint_rng"),
+        ("last_event_time_s", 0.0, "checkpoint_time"),
+        ("residence", [[0.0] * 3] * 2, "residence_time_mismatch"),
+    ]:
+        invalid = copy.deepcopy(partial)
+        invalid["replicas"][0][field] = value
+        invalid.pop("payload_sha256")
+        invalid["payload_sha256"] = digest(invalid)
+        with pytest.raises(ValueError, match=diagnosis):
+            run(document, checkpoint=invalid)

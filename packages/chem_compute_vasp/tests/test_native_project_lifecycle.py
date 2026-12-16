@@ -122,7 +122,7 @@ def test_native_static_artifacts_feed_band_preparation(tmp_path, monkeypatch):
         mismatch = prepare("defect-charge-mismatch", defect, task_family="defect", **negative)
         assert "defect_nelect_does_not_match_neutral_valence_minus_charge" in mismatch["blockers"]
 
-        def collect_and_analyze(task, artifact_names):
+        def collect_and_analyze(task, artifact_names, result_key="specialized_observation"):
             collected = call_mcp_tool(process, "chem_compute_project_collect", {
                 **project, "task_id": task, "artifact_names": artifact_names, "execute": True,
             })
@@ -130,7 +130,7 @@ def test_native_static_artifacts_feed_band_preparation(tmp_path, monkeypatch):
             analysis = call_mcp_tool(process, "chem_compute_project_analyze", {
                 **project, "task_id": task, "execute": True, "receipt_detail": "full",
             })
-            return analysis["analysis_result"]["specialized_observation"]
+            return analysis["analysis_result"][result_key]
 
         dfpt = project_root / "03_计算" / "dfpt_01"
         def analyze_dfpt():
@@ -183,6 +183,22 @@ def test_native_static_artifacts_feed_band_preparation(tmp_path, monkeypatch):
         child = prepare("frequency-child", source / "dfpt", **child_options)
         assert child["status"] == "prepared", child.get("blockers")
         assert child["parent_geometry"]["sha256"] == optimized["frequency_child_source"]["vasp_parent_geometry"]["sha256"]
+        static = prepare("static-child", source, task_family="static", input_path=str(contcar),
+                         scientific_spec=child_options["scientific_spec"])
+        assert static["status"] == "prepared", static.get("blockers")
+        static_dir = project_root / "03_计算" / "static-child_01"
+        outcar_static = outcar_relax.replace("IBRION = 2\nISIF = 3", "IBRION = -1\nISIF = 2\nNSW = 0")
+        (static_dir / "OUTCAR").write_text(outcar_static)
+        (static_dir / "CONTCAR").write_text(final_geometry)
+        static_result = collect_and_analyze("static-child", ["OUTCAR", "CONTCAR"], "parent_geometry_observation")
+        assert static_result["status"] == "observed"
+        (static_dir / "CONTCAR").write_text(
+            final_geometry.replace("Direct\n0.1 0 0", "Selective Dynamics\nDirect\n0.1 0 0 F T T"))
+        static_result = collect_and_analyze("static-child", ["OUTCAR", "CONTCAR"], "parent_geometry_observation")
+        assert "selective_dynamics_mask_changed" in static_result["blockers"]
+        (static_dir / "OUTCAR").write_text(outcar_static.replace("NSW = 0", "NSW = 4"))
+        static_result = collect_and_analyze("static-child", ["OUTCAR", "CONTCAR"], "parent_geometry_observation")
+        assert "static_parent_executed_with_ionic_steps" in static_result["blockers"]
         contcar.write_text(final_geometry.replace("0.1 0 0", "0.2 0 0"))
         rejected = prepare("frequency-stale-parent", source / "dfpt", **child_options)
         assert "vasp_parent_geometry_poscar_bytes_mismatch" in rejected["blockers"]

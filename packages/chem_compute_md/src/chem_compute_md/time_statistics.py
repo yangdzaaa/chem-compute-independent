@@ -1,0 +1,67 @@
+"""Block estimates for observations sampled on an irregular time grid."""
+
+import numpy as np
+
+
+def residence_bounds(times, entries, exits):
+    """Mean resolution bounds assuming single transitions between saved frames."""
+    if not len(entries):
+        return None
+    return [
+        float((times[exits - 1] - times[entries]).mean()),
+        float((times[exits] - times[entries - 1]).mean()),
+    ]
+
+
+def residence_error(times, starts, durations, width, elapsed=False):
+    """Delete one entry block at a time without splitting dwell events."""
+    count = (len(times) + width - 1) // width
+    ids = (
+        np.searchsorted(
+            np.linspace(times[0], times[-1], count + 1)[1:-1], times[starts], side="right"
+        )
+        if elapsed
+        else starts // width
+    )
+    entries = np.bincount(ids, minlength=count)
+    sums = np.bincount(ids, weights=durations, minlength=count)
+    support = int(np.count_nonzero(entries))
+    result = dict(entry_blocks=support, residence_jackknife_sem_ps=None)
+    if not support:
+        return dict(**result, residence_status="no_complete_events")
+    if support < 2 or count < 4:
+        return dict(**result, residence_status="insufficient_entry_blocks")
+    estimates = (durations.sum() - sums) / (len(durations) - entries)
+    return dict(
+        entry_blocks=support,
+        residence_status="conditional_on_independent_entry_blocks",
+        residence_jackknife_sem_ps=float(np.sqrt(count - 1) * estimates.std()),
+    )
+
+
+def elapsed_blocks(times, samples, count):
+    """Integrate left-held samples over equal durations inside the observed span."""
+    boundaries = np.linspace(times[0], times[-1], count + 1)
+    index = np.clip(np.searchsorted(times, boundaries, side="right") - 1, 0, len(times) - 2)
+    delta = np.diff(times)[:, None]
+    integral = np.concatenate(
+        [np.zeros((1, samples.shape[1])), np.cumsum(samples[:-1] * delta, axis=0)]
+    )
+    at_boundary = integral[index] + samples[index] * (boundaries - times[index])[:, None]
+    return np.diff(at_boundary, axis=0) / ((times[-1] - times[0]) / count)
+
+
+def elapsed_orientation(times, inside, cosine, count):
+    """Average over the observed time spent inside a layer, per selected site."""
+    numerator = np.where(inside, cosine, 0).sum(axis=1, keepdims=True)
+    denominator = inside.sum(axis=1, keepdims=True)
+    blocks = elapsed_blocks(times, np.column_stack((numerator, denominator)), count)
+    total, exposure = blocks.sum(axis=0)
+    if exposure <= 0:
+        return None, None
+    remaining = exposure - blocks[:, 1]
+    sem = None
+    if np.all(remaining > 0) and np.count_nonzero(blocks[:, 1] > 0) >= 2:
+        leave_one_out = (total - blocks[:, 0]) / remaining
+        sem = float(np.sqrt(count - 1) * leave_one_out.std())
+    return float(total / exposure), sem

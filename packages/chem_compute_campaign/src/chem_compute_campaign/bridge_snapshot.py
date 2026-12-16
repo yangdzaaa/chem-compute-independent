@@ -37,7 +37,7 @@ class Snapshot:
         if not all(isinstance(v, str) and v.strip() for v in refs):
             raise ValueError("project_source_and_batch_required")
         project = Path(os.environ.get("CHEM_COMPUTE_PROJECT_ROOT") or Path.cwd()).resolve()
-        self.scope = ["bridge.v6", uid, str(project), *refs]
+        self.scope = ["bridge.v7", uid, str(project), *refs]
         self.previous = None
         self.bytes_read = self.bytes_written = 0
         token = task.get("since_token")

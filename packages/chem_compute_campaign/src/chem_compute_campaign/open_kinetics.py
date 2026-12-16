@@ -86,6 +86,27 @@ class OpenNetwork(Input):
     residual_tolerance_s_inv: Positive
 
 
+def resolved_open_network(prediction):
+    """Recover the exact state energies, barriers and fixed activities used by the solver."""
+    if prediction.get("type") != "open_mass_action":
+        raise ValueError("resolved_open_network_requires_single_condition_prediction")
+    species = dict(prediction["species"])
+    for name, activity in prediction["reservoir_activities"].items():
+        species[name] = dict(
+            species[name], activity=activity, pressure_bar=None, standard_pressure_bar=None
+        )
+    return dict(
+        model="open",
+        pools=prediction["pools"],
+        species=species,
+        initial=prediction["initial"],
+        time_s=prediction["time_s"],
+        sample_times_s=[row["time_s"] for row in prediction["history"]],
+        residual_tolerance_s_inv=prediction["residual_tolerance_s_inv"],
+        steps=[{key: row[key] for key in Reaction.model_fields} for row in prediction["rates"]],
+    )
+
+
 def _compile(net):
     names = list(net.species)
     active = list(net.initial)
@@ -203,6 +224,50 @@ class LocalActivity(Input):
             1.0 if self.activity_coefficients is None else self.activity_coefficients[label].gamma
         )
         return gamma * concentration / self.standard_mol_L
+
+
+def _joint_exposure_uncertainty(source, cfg, layer):
+    replicas = source["joint_blocks"]
+    multi = len(replicas) > 1
+    independent = source.get("independent_replicas_ref") if multi else cfg.independent_blocks_ref
+    unit = "replica" if multi else "block"
+
+    def vector(rows):
+        frames = sum(row["frames"] for row in rows)
+        fields = ("C_mean_mol_L", "N_mean_mol_L", "CN_mean_product_mol_L2")
+        moments = [
+            math.fsum(row[k][layer] * row["frames"] for row in rows) / frames for k in fields
+        ]
+        return [*moments, sum(row["joint_occupied_frames"][layer] for row in rows) / frames]
+
+    rows = (
+        [vector(run["moments"]) for run in replicas]
+        if multi
+        else [vector([row]) for row in replicas[0]["moments"]]
+    )
+    samples = np.asarray(rows)
+    size = len(samples)
+    if not independent or size < 3 or np.any((samples[:, :2] > 0).sum(axis=0) < 2):
+        return dict(status="insufficient_evidence", unit=unit, units=size)
+    c, n, product, _ = samples.T
+
+    def covariance(mask):
+        # Cross-unit products avoid the within-block correlation of estimated marginals.
+        x, y, xy = c[mask], n[mask], product[mask]
+        count = len(x)
+        return float(xy.mean() - (x.sum() * y.sum() - x @ y) / (count * (count - 1)))
+
+    all_rows = np.ones(size, dtype=bool)
+    estimates = [covariance(np.arange(size) != i) for i in range(size)]
+    return dict(
+        status=f"paired_delete_one_{unit}",
+        unit=unit,
+        units=size,
+        assessment_ref=independent,
+        occupied_fraction_sem=float(np.std(samples[:, -1], ddof=1) / np.sqrt(size)),
+        covariance_mol_L2=covariance(all_rows),
+        covariance_sem_mol_L2=float(np.std(estimates) * np.sqrt(size - 1)),
+    )
 
 
 def _profile_transient(data):
@@ -339,6 +404,7 @@ def _profile_transient(data):
             replicas=pairs,
             occupied_fraction=math.fsum(row["occupied_fraction"] for row in pairs) / len(pairs),
             activity_basis="mean_marginal_concentrations",
+            uncertainty=_joint_exposure_uncertainty(source, cfg, layer),
         )
     n = len(blocks)
     unit = "replica" if multi or (streamed and not source["paired_blocks"]) else "block"
@@ -368,6 +434,44 @@ def _profile_transient(data):
     )
     if result["selectivity"] and all(x["selectivity"] for x in estimates):
         info["selectivity_sem"] = sem("selectivity")
+    windows = []
+    for index, row in enumerate(result["history"]):
+        start = row["time_s"]
+        duration = result["time_s"] - start
+        if duration <= 0:
+            continue
+        windows.append(
+            dict(
+                start_s=start,
+                end_s=result["time_s"],
+                production_sem={
+                    key: float(
+                        np.std(
+                            [
+                                (
+                                    value["yield_per_site"][key]
+                                    - value["history"][index]["yield_per_site"][key]
+                                )
+                                / duration
+                                for value in estimates
+                            ]
+                        )
+                        * np.sqrt(n - 1)
+                    )
+                    for key in cfg.products
+                },
+            )
+        )
+    info["time_window_production_sem"] = [
+        dict(
+            start_s=0.0,
+            end_s=result["time_s"],
+            production_sem={
+                key: value / result["time_s"] for key, value in info["yield_sem"].items()
+            },
+        ),
+        *windows,
+    ]
     return result
 
 
@@ -566,6 +670,7 @@ def open_transient(data, *, integrate_flux=False):
         "solver": "SciPy BDF",
         "time_s": net.time_s,
         "initial": net.initial,
+        "pools": net.pools,
         "coverage": dict(zip(net.initial, x.tolist(), strict=True)),
         "pool_totals": dict(zip(net.pools, (weights @ x).tolist(), strict=True)),
         "reservoir_activities": external,

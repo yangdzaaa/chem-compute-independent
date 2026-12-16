@@ -100,6 +100,55 @@ def _with_md_parent(item, source_id, by_id, parents):
     return dict(item, handoff=handoff)
 
 
+def _with_energy_parents(child, by_id, results):
+    parents = child.get("_parent_digests", {})
+    handoff = dict(child["handoff"])
+    if child.get("task_family") != "microkinetics" or handoff.get("model") != "open":
+        raise ValueError("energy_dependencies_require_an_open_kinetic_network")
+    if "molecular_from_task_id" in child:
+        source = child["molecular_from_task_id"]
+        if source not in parents or by_id[source]["task_family"] != "microkinetics":
+            raise ValueError("molecular_dependency_missing")
+        original = by_id[source]["handoff"]
+        prediction = results[source]["required_followups"][0]
+        binding = handoff["molecular_thermal"]
+        if (
+            "molecular" not in original
+            or "report" in binding
+            or "case_id" in binding
+            or not prediction.get("rates")
+            or not prediction.get("analysis_id")
+        ):
+            raise ValueError("molecular_dependency_requires_one_verified_report")
+        binding = dict(binding, report=original["molecular"])
+        if "case_id" in original:
+            binding["case_id"] = original["case_id"]
+        handoff["molecular_thermal"] = binding
+    if "reference_from_task_id" in child:
+        source = child["reference_from_task_id"]
+        if source not in parents or by_id[source]["task_family"] != "periodic_review":
+            raise ValueError("periodic_reference_dependency_missing")
+        receipt = by_id[source]["handoff"]
+        evidence = results[source]["required_followups"][0]
+        binding = dict(handoff["periodic_state"])
+        state = binding["state"]
+        if (
+            "reference_static_ev" in binding
+            or "reference_evidence" in binding
+            or not binding.get("system_ref")
+            or receipt.get("system_ref") != binding["system_ref"]
+            or receipt.get("method_profile") != state["method_profile"]
+            or receipt.get("method_version") != state["method_version"]
+            or receipt.get("energy_kind") != "e_0_energy"
+            or not evidence.get("artifact_sha256")
+        ):
+            raise ValueError("periodic_reference_dependency_system_or_method_mismatch")
+        binding["reference_static_ev"] = evidence["energy_sigma0_ev"]
+        binding["reference_evidence"] = evidence["artifact_sha256"]
+        handoff["periodic_state"] = binding
+    return dict(child, handoff=handoff)
+
+
 def replay(task, invoke):
     from .bridge_snapshot import Snapshot
 
@@ -155,18 +204,38 @@ def replay(task, invoke):
     upstream = {key for dependencies in graph.values() for key in dependencies}
     results = {}
 
+    def fit_conditions(item):
+        from .bridge_fit import bind_condition_networks
+
+        predictions = {
+            key: results[key]["required_followups"][0] for key in item.get("depends_on", [])
+        }
+        return bind_condition_networks(item, predictions)
+
     def run(args):
         nonlocal attempts
         if deadline is not None and monotonic() >= deadline:
             raise BatchDeadline
         child = args["task"]
-        if (
-            sum(key in child for key in ("md_from_task_id", "fit_from_task", "spatial_from_task"))
-            > 1
-        ):
+        bindings = {
+            "md_from_task_id",
+            "molecular_from_task_id",
+            "reference_from_task_id",
+            "condition_network_from",
+        }
+        model_bindings = {"fit_from_task", "spatial_from_task"} & child.keys()
+        if len(model_bindings) > 1 or (model_bindings and bindings & child.keys()):
             raise ValueError("choose_one_input_binding")
         if child["task_id"] in resumed:
             child = dict(child, handoff=resumed[child["task_id"]])
+        if "condition_network_from" in child:
+            if {
+                "md_from_task_id",
+                "molecular_from_task_id",
+                "reference_from_task_id",
+            } & child.keys():
+                raise ValueError("fit_conditions_require_separate_open_network_tasks")
+            child = fit_conditions(child)
         if "spatial_from_task" in child:
             from .bridge_spatial import bind_spatial, compare_spatial
 
@@ -186,9 +255,11 @@ def replay(task, invoke):
             child = _with_md_parent(
                 child, child["md_from_task_id"], by_id, child.get("_parent_digests", {})
             )
+        if {"molecular_from_task_id", "reference_from_task_id"} & child.keys():
+            child = _with_energy_parents(child, by_id, results)
         fit = child.get("fit_from_task")
         if fit is not None:
-            from .bridge_fit import bind_fit
+            from .bridge_fit import bind_fit, carry_fit_condition_evidence
 
             source = fit["task_id"]
             if (
@@ -197,13 +268,22 @@ def replay(task, invoke):
                 or by_id[source]["handoff"].get("model") != "fit_kinetics"
             ):
                 raise ValueError("fit_replay_requires_a_passing_fit_dependency")
-            document, evidence = bind_fit(
-                child, by_id[source], results[source]["required_followups"][0]
-            )
+            parent = by_id[source]
+            condition_sources = parent.get("condition_network_from", {})
+            if condition_sources:
+                parent = fit_conditions(parent)
+            document, evidence = bind_fit(child, parent, results[source]["required_followups"][0])
             attempts += 1
             response = invoke({"task": dict(child, handoff=document)})
             if response["status"] == "ok":
-                response["required_followups"][0]["fit_evidence"] = evidence
+                prediction = response["required_followups"][0]
+                matched_source = condition_sources.get(fit["condition_id"])
+                if matched_source is not None:
+                    carry_fit_condition_evidence(
+                        prediction, results[matched_source]["required_followups"][0]
+                    )
+                    evidence["condition_network_task_id"] = matched_source
+                prediction["fit_evidence"] = evidence
             return response
         attempts += 1
         return invoke({"task": child})
@@ -346,6 +426,7 @@ def _dependency_evidence(bound, result, value):
                     "independent_validation",
                     "sensitivity",
                     "nearby_objective_distinct_start_indices",
+                    "uncertainty",
                 )
             },
         ]

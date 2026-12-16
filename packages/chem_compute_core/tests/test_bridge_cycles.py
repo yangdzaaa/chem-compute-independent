@@ -77,3 +77,53 @@ def test_no_repeated_correction():
     assert sum(out["components_ev"].values()) == pytest.approx(out["correction_ev"])
     data["molecular_thermal"]["applied_corrections"] = ["standard_state"]
     assert plan(data, "microkinetics")["status"] == "BLOCK"
+
+
+@pytest.mark.parametrize("integrated", [False, True])
+def test_rotor_replacement_in_kinetic_receipt(integrated):
+    import numpy as np
+    from chem_compute_core.molecular_thermochemistry import classical_rotor
+    from scipy.constants import Avogadro, elementary_charge, physical_constants
+    from test_kinetic_conditions import thermal
+    from test_open_kinetics import competition
+
+    data = thermal(competition.__wrapped__())
+    report = data["molecular_thermal"]["report"]
+    conditions = report["conditions"]
+    conditions["rrho_confirmed"] = True
+    state = report["conformers"][0]
+    state.update(frequencies_cm1=[100.0], scan_max_step_deg=15.0, scan_closure_kj_mol=0.0)
+    rotor = dict(
+        mode_index=0,
+        frequency_cm1=100.0,
+        stationary_sha256=state["sha256"],
+        segment_index=0,
+        temperature_k=300.0,
+        scan_path="scan.csv",
+        scan_sha256="a" * 64,
+        method=conditions["method"],
+        basis=conditions["basis"],
+        environment=conditions["environment"],
+    )
+    if integrated:
+        rotor.update(moment_amu_angstrom2=12.0, symmetry_number=2, separate_conformer_wells=False)
+        scan = np.column_stack((np.arange(0, 361, 15), np.zeros(25)))
+        rotor.update(classical_rotor(scan, 100.0, 300.0, rotor))
+        state["integrated_rotor"] = rotor
+    else:
+        rotor["replacement_minus_rrho_kj_mol"] = 2.0
+        state["external_rotor"] = rotor
+    delta = rotor["replacement_minus_rrho_kj_mol"]
+    state["g_hartree"] += delta * 1000 / (Avogadro * physical_constants["Hartree energy"][0])
+    report["ensembles"]["A"]["g_hartree"] = state["g_hartree"]
+    for key in ("forward_barrier_kj_mol", "delta_g_kj_mol"):
+        report["reactions"][0][key] -= delta
+    out = plan(data, "microkinetics")
+    assert out["status"] == "ok", out.get("caveats")
+    value = out["required_followups"][0]["molecular_thermal"]
+    assert value["components_ev"]["rotor"] == pytest.approx(
+        delta * 1000 / (Avogadro * elementary_charge)
+    )
+    assert sum(value["components_ev"].values()) == pytest.approx(value["correction_ev"])
+    rotor["scan_sha256"] = state["sha256"]
+    assert plan(data, "microkinetics")["status"] == "BLOCK"

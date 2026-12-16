@@ -96,7 +96,12 @@ def _project_section(
 
 def _export(report, format_):
     if format_ == "json":
-        content = json.dumps(report, ensure_ascii=True, sort_keys=True, allow_nan=False)
+        stable = {
+            key: value
+            for key, value in report.items()
+            if key not in {"request_sha256", "cache_status"}
+        }
+        content = json.dumps(stable, ensure_ascii=True, sort_keys=True, allow_nan=False)
         media_type = "application/json"
     else:
         buffer = io.StringIO(newline="")
@@ -115,6 +120,8 @@ def _export(report, format_):
                 "interval_lower",
                 "interval_upper",
                 "interval_status",
+                "supported_folds",
+                "descriptive_fold_sd",
             ]
         )
         for holdout, section in [("primary", report), *report["holdout_comparisons"].items()]:
@@ -137,6 +144,8 @@ def _export(report, format_):
                         interval.get("lower"),
                         interval.get("upper"),
                         effect["interval_status"],
+                        effect["cross_fold_consistency"]["supported_fits"],
+                        effect["cross_fold_consistency"]["descriptive_fold_sd"],
                     ]
                 )
         content = buffer.getvalue()
@@ -153,6 +162,11 @@ def _export(report, format_):
     }
     if "cache_status" in report:
         metadata["cache_status"] = report["cache_status"]
+    metadata["comparison_effect_pages"] = {
+        key: value["effect_page"]
+        for key, value in report["holdout_comparisons"].items()
+        if "effect_page" in value
+    }
     return dict(
         **metadata,
         export=dict(

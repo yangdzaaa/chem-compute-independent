@@ -20,6 +20,7 @@ from .aimd_trajectory_sources import SourceFrame, read_frames
 
 SCHEMA = "chem.compute.md.aimd-trajectory.v1"
 APPLICATION_ID = 0x41494D44
+TAIL_ERRORS = {"truncated_frame", "truncated_xml_tail", "incomplete_companion_tail"}
 UNITS = dict(
     positions="angstrom",
     cell="angstrom",
@@ -100,21 +101,35 @@ def _create_store_exclusively(path: Path) -> None:
         staging.unlink()
 
 
-def _verify_sources(connection, check_path: Callable[[Path], Path]) -> None:
+def verify_aimd_sources(connection, check_path: Callable[[Path], Path], *, report=False):
     verified = {}
-    for row in connection.execute("SELECT spec, receipts FROM segments ORDER BY idx"):
+    result = []
+    for row in connection.execute("SELECT idx, spec, receipts FROM segments ORDER BY idx"):
         sources = Segment.model_validate_json(row["spec"]).paths()
         receipts = json.loads(row["receipts"])
         if sources.keys() != receipts.keys():
             raise ValueError("cache_source_manifest_invalid")
+        failures = []
         for role, raw_path in sources.items():
-            path = check_path(raw_path)
-            if path not in verified:
-                verified[path], _ = _receipt(path)
-            if verified[path] != receipts[role]:
-                raise TrajectorySourceError(
-                    "committed_source_changed", "cached source bytes have changed", path=path
+            try:
+                path = check_path(raw_path)
+                if path not in verified:
+                    verified[path], _ = _receipt(path)
+                if verified[path] != receipts[role]:
+                    raise TrajectorySourceError(
+                        "committed_source_changed", "cached source bytes have changed", path=path
+                    )
+            except (OSError, ValueError) as exc:
+                if not report:
+                    raise
+                detail = (
+                    exc.as_dict()
+                    if isinstance(exc, TrajectorySourceError)
+                    else {"path": str(raw_path), "code": "source_unavailable", "message": str(exc)}
                 )
+                failures.append({"role": role, **detail})
+        result.append({"index": row["idx"], "verified": not failures, "failures": failures})
+    return result
 
 
 @contextmanager
@@ -124,7 +139,7 @@ def trajectory_snapshot(store_path: str | Path, *, check_source=None):
         connection.execute("BEGIN")
         _check_store(connection)
         if check_source is not None:
-            _verify_sources(connection, check_source)
+            verify_aimd_sources(connection, check_source)
         yield connection
 
 
@@ -182,7 +197,7 @@ def read_aimd_frame(connection: sqlite3.Connection, step: int) -> dict:
     symbols = json.loads(identity["symbols"])
     frame = decode_frame(row, len(symbols))
     segment = connection.execute(
-        "SELECT spec, receipts FROM segments WHERE idx=?", (frame["segment"],)
+        "SELECT spec, receipts, audit FROM segments WHERE idx=?", (frame["segment"],)
     ).fetchone()
     forces = frame.pop("forces")
     return dict(
@@ -193,6 +208,7 @@ def read_aimd_frame(connection: sqlite3.Connection, step: int) -> dict:
         pbc=json.loads(identity["pbc"]),
         source=json.loads(segment["spec"]),
         artifacts=json.loads(segment["receipts"]),
+        source_calculation_mode=json.loads(segment["audit"]).get("calculation_mode", "unknown"),
         forces_ev_per_angstrom=forces.tolist() if forces is not None else None,
         **frame,
     )
@@ -255,6 +271,41 @@ def _insert(connection, index: int, step: int, frame: SourceFrame, gap: bool) ->
     )
 
 
+def _fill_missing(connection, index, step, frame, segment, anchor):
+    bounds = [
+        connection.execute(
+            f"SELECT step, time_fs FROM frames WHERE step {operator} ? ORDER BY step {order} LIMIT 1",
+            (step,),
+        ).fetchone()
+        for operator, order in (("<", "DESC"), (">", "ASC"))
+    ]
+    left, right = bounds
+    if (
+        left is None
+        or right is None
+        or left["step"] != anchor
+        or (step - left["step"]) % segment.step_interval
+        or (right["step"] - left["step"]) % segment.step_interval
+    ):
+        raise ValueError("gap repair must be bracketed and on the expected step grid")
+    if frame.time_fs is None or any(row["time_fs"] is None for row in bounds):
+        raise ValueError("gap repair requires bracketed physical times")
+    rate = (right["time_fs"] - left["time_fs"]) / (right["step"] - left["step"])
+    if abs(frame.time_fs - (left["time_fs"] + rate * (step - left["step"]))) > 0.001:
+        raise ValueError("gap repair time disagrees with bracketing frames")
+    _insert(connection, index, step, frame, step - left["step"] != segment.step_interval)
+    return right["step"]
+
+
+def _segment_frames(segment, companions):
+    try:
+        yield from read_frames(segment, companions)
+    except TrajectorySourceError as exc:
+        if not segment.allow_partial_tail or exc.code not in TAIL_ERRORS:
+            raise
+        companions["pending_tail"] = exc.as_dict()
+
+
 def _append(connection, index: int, segment: Segment) -> dict:
     previous = connection.execute(
         "SELECT step, time_fs, segment, structure FROM frames ORDER BY step DESC LIMIT 1"
@@ -289,8 +340,12 @@ def _append(connection, index: int, segment: Segment) -> dict:
     added, overlaps, gaps, rows, observed_last = 0, 0, 0, 0, None
     last_overlap = None
     missing_boundary_overlap = False
-    for frame in read_frames(segment, companions):
+    recovered = 0
+    observed_modes = set()
+    repair_left, pending_right = None, None
+    for frame in _segment_frames(segment, companions):
         rows += 1
+        observed_modes.add(frame.calculation_mode)
         observed_last = frame.native_step
         if rows == 1 and segment.first_native_step not in (None, frame.native_step):
             raise TrajectorySourceError(
@@ -300,6 +355,13 @@ def _append(connection, index: int, segment: Segment) -> dict:
                 step=frame.native_step,
             )
         step = frame.native_step + segment.step_offset
+        if pending_right is not None and step > pending_right:
+            raise TrajectorySourceError(
+                "gap_repair_anchor_missing",
+                "restart did not verify the right anchor",
+                path=segment.path,
+                step=frame.native_step,
+            )
         if symbols is None:
             symbols = frame.symbols
             connection.execute(
@@ -315,15 +377,36 @@ def _append(connection, index: int, segment: Segment) -> dict:
         if last_step is not None and step <= last_step:
             old = connection.execute("SELECT * FROM frames WHERE step=?", (step,)).fetchone()
             try:
+                if old is None and segment.fill_missing_steps:
+                    pending_right = _fill_missing(
+                        connection, index, step, frame, segment, repair_left
+                    )
+                    repair_left = step
+                    recovered += 1
+                    if (
+                        reference_cell is not None
+                        and np.max(np.abs(reference_cell - frame.cell)) > 2e-6
+                    ):
+                        cell_changed = True
+                    continue
                 if old is None:
                     raise ValueError("overlap lands on a missing historical step")
                 _check_overlap(old, frame, segment.pbc)
+                if pending_right == step:
+                    stored = connection.execute(
+                        "SELECT spec FROM segments WHERE idx=?", (old["segment"],)
+                    ).fetchone()
+                    recorded_stride = json.loads(stored["spec"])["step_interval"]
+                    if step - repair_left == segment.step_interval == recorded_stride:
+                        connection.execute("UPDATE frames SET gap_before=0 WHERE step=?", (step,))
+                    pending_right = None
             except ValueError as exc:
                 raise TrajectorySourceError(
                     "restart_overlap_conflict", str(exc), path=segment.path, step=frame.native_step
                 ) from exc
             overlaps += 1
             last_overlap = step
+            repair_left = step
             continue
         gap = last_step is not None and step - last_step != segment.step_interval
         if added == 0:
@@ -362,7 +445,19 @@ def _append(connection, index: int, segment: Segment) -> dict:
         last_step = step
         added += 1
         gaps += int(gap)
-    if not rows or segment.expected_last_step not in (None, observed_last):
+    if pending_right is not None:
+        raise TrajectorySourceError(
+            "gap_repair_anchor_missing",
+            "restart ended before verifying the right anchor",
+            path=segment.path,
+            step=observed_last,
+        )
+    expected_end = segment.expected_last_step
+    if not rows or (
+        expected_end is not None
+        and expected_end != observed_last
+        and (not segment.allow_partial_tail or observed_last > expected_end)
+    ):
         raise TrajectorySourceError(
             "incomplete_segment",
             f"expected last native step {segment.expected_last_step}; found {observed_last}",
@@ -372,11 +467,16 @@ def _append(connection, index: int, segment: Segment) -> dict:
     return dict(
         source_frames=rows,
         added_frames=added,
+        recovered_frames=recovered,
+        calculation_mode=next(iter(observed_modes)) if len(observed_modes) == 1 else "mixed",
         overlap_frames=overlaps,
         gaps=gaps,
         cell_changed=cell_changed,
         companions=companions,
-        expected_end_verified=segment.expected_last_step is not None,
+        expected_end_verified=expected_end is not None and observed_last == expected_end,
+        last_native_step_observed=observed_last,
+        pending_tail=companions.pop("pending_tail", None),
+        open_segment=segment.allow_partial_tail,
         overlap_policy="earliest_frame_retained_after_comparing_geometry_and_common_evidence",
         missing_boundary_overlap=missing_boundary_overlap,
         velocity_continuity="unknown",
@@ -403,6 +503,61 @@ def _append(connection, index: int, segment: Segment) -> dict:
     )
 
 
+def _replace_open_segment(connection, index, segment):
+    # SQLite spills the preserved prefix to disk. The replacement is transactional.
+    connection.execute(
+        "CREATE TEMP TABLE prior_tail AS SELECT * FROM frames WHERE segment=?", (index,)
+    )
+    connection.execute("CREATE UNIQUE INDEX temp.prior_tail_step ON prior_tail(step)")
+    connection.execute("DELETE FROM frames WHERE segment=?", (index,))
+    audit = _append(connection, index, segment)
+    natoms = len(json.loads(connection.execute("SELECT symbols FROM atom_identity").fetchone()[0]))
+    for old in connection.execute("SELECT * FROM prior_tail ORDER BY step"):
+        new = connection.execute(
+            "SELECT * FROM frames WHERE step=? AND segment=?", (old["step"], index)
+        ).fetchone()
+        if new is None:
+            raise TrajectorySourceError(
+                "tail_prefix_changed",
+                "rewritten tail lost a committed frame",
+                path=segment.path,
+                step=old["native_step"],
+            )
+        frame = decode_frame(new, natoms)
+        previous = decode_frame(old, natoms)
+        for field in (
+            "native_step",
+            "source_frame",
+            "positions_angstrom",
+            "cell_angstrom",
+            "time_fs",
+            "gap_before",
+        ):
+            if frame[field] != previous[field]:
+                raise TrajectorySourceError(
+                    "tail_prefix_changed",
+                    f"rewritten tail changed committed {field}",
+                    path=segment.path,
+                    step=old["native_step"],
+                )
+        lost_fields = any(
+            frame["thermo"].get(key) != value for key, value in previous["thermo"].items()
+        )
+        lost_forces = previous["forces"] is not None and not np.array_equal(
+            previous["forces"], frame["forces"]
+        )
+        lost_scf = previous["scf"] != "unknown" and previous["scf"] != frame["scf"]
+        if lost_fields or lost_forces or lost_scf:
+            raise TrajectorySourceError(
+                "tail_prefix_changed",
+                "rewritten tail changed committed electronic evidence",
+                path=segment.path,
+                step=old["native_step"],
+            )
+    connection.execute("DROP TABLE prior_tail")
+    return audit
+
+
 def ingest_aimd_trajectory(store_path: str | Path, segments: list[dict]) -> dict:
     """Append immutable closed segments. Repeat the ordered manifest to resume in a new process.
 
@@ -414,6 +569,8 @@ def ingest_aimd_trajectory(store_path: str | Path, segments: list[dict]) -> dict
     if not segments:
         raise ValueError("at least one source segment is required")
     sources = [Segment.model_validate(document) for document in segments]
+    if any(segment.allow_partial_tail for segment in sources[:-1]):
+        raise ValueError("only the final segment can remain open")
     sources = [
         segment.model_copy(update={key: path.resolve() for key, path in segment.paths().items()})
         for segment in sources
@@ -427,12 +584,15 @@ def ingest_aimd_trajectory(store_path: str | Path, segments: list[dict]) -> dict
     _create_store_exclusively(store_path)
     with closing(_connect(store_path)) as connection:
         _check_store(connection)
+        connection.execute("PRAGMA temp_store=FILE")
         existing = connection.execute("SELECT COUNT(*) FROM segments").fetchone()[0]
         if existing > len(sources):
             raise ValueError("resupply the entire already-committed source manifest")
         cached = 0
         added = 0
+        updated = 0
         for index, segment in enumerate(sources):
+            previous = None
             try:
                 with connection:
                     connection.execute("BEGIN IMMEDIATE")
@@ -445,15 +605,31 @@ def ingest_aimd_trajectory(store_path: str | Path, segments: list[dict]) -> dict
                     ).fetchone()
                     receipts_json = _json(receipts)
                     if previous is not None:
-                        if (spec, receipts_json) != tuple(previous):
+                        if receipts_json == previous[
+                            "receipts"
+                        ] and segment == Segment.model_validate_json(previous["spec"]):
+                            cached += 1
+                            continue
+                        old_spec = Segment.model_validate_json(previous["spec"])
+                        last = connection.execute("SELECT MAX(idx) FROM segments").fetchone()[0]
+                        if (
+                            not old_spec.allow_partial_tail
+                            or index != last
+                            or segment
+                            != old_spec.model_copy(
+                                update={"allow_partial_tail": segment.allow_partial_tail}
+                            )
+                        ):
                             raise TrajectorySourceError(
                                 "committed_source_changed",
                                 "manifest or bytes differ from the committed segment",
                                 path=segment.path,
                             )
-                        cached += 1
-                        continue
-                    audit = _append(connection, index, segment)
+                    audit = (
+                        _replace_open_segment(connection, index, segment)
+                        if previous is not None
+                        else _append(connection, index, segment)
+                    )
                     if any(
                         _fingerprint(path) != stamps[role] for role, path in segment.paths().items()
                     ):
@@ -463,10 +639,11 @@ def ingest_aimd_trajectory(store_path: str | Path, segments: list[dict]) -> dict
                             path=segment.path,
                         )
                     connection.execute(
-                        "INSERT INTO segments VALUES (?, ?, ?, ?)",
+                        "INSERT OR REPLACE INTO segments VALUES (?, ?, ?, ?)",
                         (index, spec, receipts_json, _json(audit)),
                     )
-                added += 1
+                added += previous is None
+                updated += previous is not None
             except (OSError, TrajectorySourceError) as exc:
                 error = (
                     exc.as_dict()
@@ -474,19 +651,28 @@ def ingest_aimd_trajectory(store_path: str | Path, segments: list[dict]) -> dict
                     else {"code": "source_io", "message": str(exc)}
                 )
                 return dict(
-                    status="partial" if index else "failed",
+                    status="partial" if index or previous is not None else "failed",
                     failed_segment=index,
                     cached_segments=cached,
                     committed_segments_added=added,
+                    committed_segments_updated=updated,
                     error=error,
                     store_path=str(store_path),
                     **trajectory_metadata(connection),
                 )
         connection.execute("BEGIN")
+        metadata = trajectory_metadata(connection)
+        tail = metadata["segments"][-1]
+        incomplete = tail.get("pending_tail") or (
+            tail.get("open_segment") and not tail.get("expected_end_verified")
+        )
         return dict(
-            status="ok",
+            status="partial" if incomplete else "ok",
             cached_segments=cached,
             committed_segments_added=added,
+            committed_segments_updated=updated,
+            pending_tail=tail.get("pending_tail"),
+            open_segment=bool(tail.get("open_segment")),
             store_path=str(store_path),
-            **trajectory_metadata(connection),
+            **metadata,
         )

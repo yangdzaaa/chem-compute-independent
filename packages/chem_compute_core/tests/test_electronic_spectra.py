@@ -236,12 +236,16 @@ def test_fixed_density_needs_matching_scf(monkeypatch, tmp_path):
         final_structure=Structure(Lattice.cubic(3), ["Fe"], [[0, 0, 0]]),
     )
     scf = SimpleNamespace(**{**vars(run), "parameters": dict(params, ICHARG=2), "efermi": 2})
-    monkeypatch.setattr(bands, "read_band_run", lambda path: scf if path.name == "scf.xml" else run)
+    monkeypatch.setattr(bands, "read_band_run", lambda path, **kw: scf if path.name == "scf.xml" else run)
     path = tmp_path / "bands.xml"
     assert bands.bands(path, {})["edges"]["type"] == "unknown"
     item = {"scf": {"path": str(tmp_path / "scf.xml")}}
     assert bands.bands(path, item)["edges"]["gap_ev"] == 2
     _verify_scf_cache(tmp_path, scf)
+    run.parameters["ICHARG"] = 2
+    with pytest.raises(ValueError, match="scf_reference_fermi_mismatch"):
+        bands.bands(path, item)
+    run.parameters["ICHARG"] = 11
     scf.parameters["ENMAX"] = 500
     with pytest.raises(ValueError, match="scf_method"):
         bands.bands(path, item)

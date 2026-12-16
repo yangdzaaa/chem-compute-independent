@@ -196,6 +196,7 @@ def plan_branches(plan):
             raise ValueError("contradictory_attempt_acceptance")
         history[pid, arm].append(dict(origin, **event))
     pending = []
+    costs = {arm: dict(observed_core_hours=0.0, known_attempts=0, missing_attempts=0) for arm in "ABC"}
     for pid in lookup:
         for arm in "ABC":
             events = sorted(history[pid, arm], key=lambda e: e["attempt"])
@@ -211,6 +212,14 @@ def plan_branches(plan):
                 ):
                     raise ValueError("retry_requires_resolved_failure")
                 attempts.append(event)
+                cost = event.get("dft_core_hours")
+                if cost is None:
+                    costs[arm]["missing_attempts"] += 1
+                elif type(cost) in (int, float) and isfinite(cost) and cost >= 0:
+                    costs[arm]["known_attempts"] += 1
+                    costs[arm]["observed_core_hours"] += cost
+                else:
+                    raise ValueError("invalid_pair_attempt_cost")
             if not events:
                 pending.append(dict(pair_id=pid, arm=arm, reason="missing_attempt"))
             elif (
@@ -233,6 +242,10 @@ def plan_branches(plan):
         tasks=attempts,
         tasks_sha256=digest(attempts),
         pending=pending,
+        observed_costs={
+            arm: dict(values, unresolved_pairs=sum(row["arm"] == arm for row in pending))
+            for arm, values in costs.items()
+        },
         closed=False,
         status_counts={
             arm: dict(Counter(r["status"] for r in structures if r["arm"] == arm)) for arm in "ABC"
@@ -271,7 +284,7 @@ def _state(ml, dft):
         raise ValueError("reference_observation_only")
 
 
-def align(rows):
+def align(rows, *, allow_pending_references=False):
     reports = []
     grouped = defaultdict(list)
     references = {}
@@ -300,7 +313,7 @@ def align(rows):
                     "bundle_sha256": row["trajectory_reference"]["expected_sha256"],
                 }
             else:
-                ml, dft = row["ml"], row["dft"]
+                ml, dft = row["ml"], row.get("dft")
             model = report["weight_ref"] = ml.get("weight_ref")
             if not isinstance(model, str) or not model.strip():
                 raise ValueError("missing_comparison_identity")
@@ -316,6 +329,26 @@ def align(rows):
                     raise ValueError("weight_fingerprint_drift")
                 if aliases.setdefault((name, sha), model) != model:
                     raise ValueError("duplicate_weight_alias")
+            if dft is None and row.get("reference_pending") is True:
+                if not allow_pending_references or row.get("endpoint"):
+                    raise ValueError("pending_reference_requires_paired_plan")
+                if (name, key, model) in seen:
+                    raise ValueError("duplicate_mapped_frame")
+                if (
+                    ml.get("status", "ok") not in ("ok", "executed")
+                    or type(ml.get("energy_ev")) not in (int, float)
+                    or not isfinite(ml["energy_ev"])
+                    or not ml.get("geometry", {}).get("species")
+                ):
+                    raise ValueError("invalid_prediction_for_pending_reference")
+                seen.add((name, key, model))
+                grouped[name].append(dict(
+                    comparison_group=name, candidate_id=key, status="ok", model=model,
+                    weight_ref=model, energy_ev=ml["energy_ev"], geometry=ml["geometry"],
+                ))
+                report.update(status="reference_pending", reason="dft_reference_pending",
+                              input_sha256=digest(row))
+                continue
             if not isinstance(dft, dict):
                 raise ValueError("missing_dft_frame")
             for field in ("parent_id", "metal", "facet", "adsorbate"):
@@ -384,7 +417,7 @@ def align(rows):
     refs = []
     for name, items in grouped.items():
         pool = [v for (group, _), v in references.items() if group == name]
-        if len({(v["charge"], digest(v["magnetic_state"]), v["settings_hash"]) for v in pool}) != 1:
+        if len({(v["charge"], digest(v["magnetic_state"]), v["settings_hash"]) for v in pool}) > 1:
             failed.add(name)
         if name not in failed:
             accepted.extend(items)
@@ -435,6 +468,8 @@ def _qualification(rows, reports, excluded):
             unidentified += 1
     elements = defaultdict(Counter)
     parents = defaultdict(set)
+    strata = defaultdict(Counter)
+    stratum_parents = defaultdict(set)
     labels, reasons, decisions, labelled = Counter(), Counter(), Counter(), Counter()
     comparable = prospective = geometry = 0
     for (group, _), items in pool.items():
@@ -446,7 +481,8 @@ def _qualification(rows, reports, excluded):
         aligned = (
             not issues and group not in excluded and all(r["status"] == "aligned" for _, r in items)
         )
-        geometry += all(r.get("geometry_checked") for _, r in items)
+        checked = all(r.get("geometry_checked") for _, r in items)
+        geometry += checked
         comparable += aligned
         if group in excluded:
             issues.add("excluded_group")
@@ -479,6 +515,19 @@ def _qualification(rows, reports, excluded):
             issues.add("unknown_or_conflicting_selection")
         prospective += aligned and not issues
         reasons.update(issues)
+        observed = items[0][0]
+        stratum = tuple(observed.get(field) for field in ("metal", "facet", "adsorbate"))
+        identity = observed.get("parent_id")
+        if all(isinstance(value, str) and value.strip() for value in stratum):
+            strata[stratum].update({
+                "candidates": 1,
+                "geometry_checked": int(checked),
+                "comparable": int(aligned),
+                "known_validity": int(label != "unknown"),
+                "prospective": int(aligned and not issues),
+            })
+            if aligned and isinstance(identity, str) and identity.strip():
+                stratum_parents[stratum].add(identity)
         species = set()
         for frame in refs + models:
             geo = frame.get("geometry")
@@ -504,6 +553,11 @@ def _qualification(rows, reports, excluded):
         ),
         reasons=dict(reasons),
         elements={s: dict(elements[s], parents=len(parents[s])) for s in sorted(elements)},
+        strata=[
+            dict(metal=metal, facet=facet, adsorbate=adsorbate,
+                 parents=len(stratum_parents[metal, facet, adsorbate]), **stats)
+            for (metal, facet, adsorbate), stats in sorted(strata.items())
+        ],
         scope="Supplied non-endpoint candidates only. Declared timestamps do not prove independence or pool completeness.",
     )
 
@@ -669,27 +723,43 @@ def paired_export(args, comparisons, aligned):
     for comparison in comparisons:
         group = comparison["comparison_group"]
         check = comparison.get("dft_check", {})
-        if check.get("status") != "compared":
+        pending_mode = check.get("reason") == "dft_candidate_coverage_mismatch" and plan.get(
+            "allow_pending_references"
+        ) is True
+        if check.get("status") != "compared" and not pending_mode:
             continue
+        settings = check.get("settings_hash")
+        if pending_mode:
+            settings = plan.get("dft_settings_hash")
+            if not isinstance(settings, str) or not settings.strip():
+                raise ValueError("pending_reference_requires_dft_settings_hash")
+            if any(row.get("dft") is not None and row["dft"]["settings_hash"] != settings
+                   for row in indexed[group]):
+                raise ValueError("pending_reference_settings_mismatch")
+        elif "dft_settings_hash" in plan and plan["dft_settings_hash"] != settings:
+            raise ValueError("paired_reference_settings_mismatch")
         for arm, model in arms.items():
             rows = [r for r in indexed[group] if r["ml"]["weight_ref"] == model]
             if not rows:
                 raise ValueError("missing_arm_weight")
+            model_comparison = comparison["model_comparisons"][model]
+            if model_comparison["missing_candidates"]:
+                raise ValueError("incomplete_arm_prediction_pool")
             kept = set(
-                comparison["model_comparisons"][model][
+                model_comparison[
                     "top_k_candidate_ids_including_boundary_ties"
                 ]
             )
             candidates = []
             for r in rows:
-                dft = r["dft"]
+                dft = r.get("dft") or {}
                 key = r["candidate_id"]
                 candidates.append(
                     dict(
                         candidate_id=key,
                         kept=key in kept,
                         valid=dft.get("valid"),
-                        dft_ev=dft["energy_ev"],
+                        dft_ev=dft.get("energy_ev"),
                         ml_ev=r["ml"]["energy_ev"],
                         stratum=r.get("stratum"),
                         source_sha256=digest([
@@ -708,9 +778,9 @@ def paired_export(args, comparisons, aligned):
                     validity_rule=plan["validity_rule"],
                     k=min(comparison["top_k"], len(rows)),
                     degeneracy_ev=args.get("tie_tolerance_ev", 1e-6),
-                    composition=sorted(rows[0]["dft"]["geometry"]["species"]),
+                    composition=sorted(rows[0]["ml"]["geometry"]["species"]),
                     model_version=model,
-                    dft_settings_hash=check["settings_hash"],
+                    dft_settings_hash=settings,
                     **{k: plan[k] for k in ("sampling", "draw") if k in plan},
             )
             if arm in expected.get(group, {}):
@@ -748,7 +818,7 @@ def paired_export(args, comparisons, aligned):
                     isinstance(v, str) and v.strip() for v in origin.values()
                 ) or not re.fullmatch("[0-9a-f]{64}", origin["initial_hash"]):
                     raise ValueError("invalid_pair_identity")
-                origin["dft_settings_hash"] = check["settings_hash"]
+                origin["dft_settings_hash"] = settings
                 pid = origin["pair_id"]
                 if paired_ids.setdefault((group, row["candidate_id"]), pid) != pid:
                     raise ValueError("conflicting_pair_id")
@@ -758,6 +828,9 @@ def paired_export(args, comparisons, aligned):
                     test = origin["metal"] in held
                     if splits.setdefault((field, origin[field]), test) != test:
                         raise ValueError("pair_holdout_leakage")
+                candidate = row["candidate_id"]
+                is_target = candidate in audit.get("target_ids", ())
+                valid = bool((row.get("dft") or {}).get("valid") is True)
                 run = dict(
                     origin,
                     arm=arm,
@@ -765,11 +838,19 @@ def paired_export(args, comparisons, aligned):
                     frame_sha256=digest(row),
                     screen_sha256=digest(audit),
                     batch_sha256=aligned["batch_sha256"],
-                    top_k_recall=audit["top_k_recall"],
-                    false_elimination_rate=audit["false_elimination_rate"],
+                    top_k_recall=int(candidate in kept) if is_target else None,
+                    false_elimination_rate=int(candidate not in kept)
+                    if valid and audit["status"] == "census" else None,
+                    pool_top_k_recall=audit["top_k_recall"],
+                    pool_false_elimination_rate=audit["false_elimination_rate"],
                     screening_standard_error=audit["standard_error"],
                     false_elimination_interval=audit["false_elimination_interval"],
                     screening_status=audit["status"],
+                    **{
+                        field: audit[field]
+                        for field in ("top_k_recall_bounds", "false_elimination_bounds")
+                        if field in audit
+                    },
                 )
                 runs.append(dict(run, evidence_sha256=digest(run)))
     if checked_designs != {(group, arm) for group, values in expected.items() for arm in values}:
@@ -777,7 +858,10 @@ def paired_export(args, comparisons, aligned):
     if len({(r["pair_id"], r["arm"]) for r in runs}) != len(runs):
         raise ValueError("duplicate_pair_arm")
     aligned["screening"] = screens
-    aligned["paired"] = dict(origins=list(origins.values()), holdout_metals=held, runs=runs)
+    aligned["paired"] = dict(
+        origins=list(origins.values()), holdout_metals=held, runs=runs,
+        closed=False,
+    )
     aligned["paired_sha256"] = digest(aligned["paired"])
     aligned["scope"] = (
         "Screening observations only. Direct DFT arm, independent acceptance and measured costs are not inferred."

@@ -84,11 +84,19 @@ class MlpLabelSource(MlpInput):
 class MlpElectronicState(MlpInput):
     charge: Annotated[int, Field(strict=True, ge=-32, le=32)]
     multiplicity: Annotated[int, Field(strict=True, ge=1, le=65)]
+    magnetic_state: Literal["unknown", "nonmagnetic", "ferromagnetic", "antiferromagnetic"] = Field(
+        default="unknown",
+        exclude_if=lambda value: value == "unknown",
+    )
 
     def check_atoms(self, atoms):
         electrons = sum(int(n) for n in atoms.numbers) - self.charge
         if electrons < self.multiplicity - 1 or (electrons + self.multiplicity) % 2 != 1:
             raise MlpError("invalid_charge_multiplicity_for_composition")
+        if self.magnetic_state == "nonmagnetic" and self.multiplicity != 1:
+            raise MlpError("nonmagnetic_state_requires_singlet")
+        if self.magnetic_state in {"ferromagnetic", "antiferromagnetic"}:
+            raise MlpError("resolved_magnetic_order_unsupported")
 
 
 class MlpLabeledFrame(MlpInput):
@@ -144,6 +152,22 @@ def geometry_key(atoms):
             atoms.cell.array.round(7).tolist(),
             sorted(zip(atoms.numbers.tolist(), wrapped, strict=True)),
         ]
+    )
+
+
+def split_geometry_key(atoms):
+    """Match duplicate cells up to uniform translation and periodic atom permutation."""
+    scaled = atoms.get_scaled_positions(wrap=False)
+    numbers = atoms.numbers.tolist()
+    counts = Counter(numbers)
+    anchor_species = min(counts, key=lambda number: (counts[number], number))
+    representatives = []
+    for i, number in enumerate(numbers):
+        if number == anchor_species:
+            wrapped = (((scaled - scaled[i]) % 1).round(7) % 1).tolist()
+            representatives.append(sorted(zip(numbers, wrapped, strict=True)))
+    return digest(
+        ["translation_invariant", atoms.cell.array.round(7).tolist(), min(representatives)]
     )
 
 
@@ -363,9 +387,10 @@ def check_dataset(frames, *, require_train=True):
         for kind, key in frame_groups(frame):
             if groups.setdefault((kind, key), frame.split) != frame.split:
                 raise MlpError(f"cross_split_{kind}_leakage", key)
-        key = geometry_key(frame.geometry.to_ase())
-        if geometries.setdefault(key, frame.split) != frame.split:
-            raise MlpError("cross_split_duplicate_geometry", frame.frame_id)
+        atoms = frame.geometry.to_ase()
+        for key in (geometry_key(atoms), split_geometry_key(atoms)):
+            if geometries.setdefault(key, frame.split) != frame.split:
+                raise MlpError("cross_split_duplicate_geometry", frame.frame_id)
     return next(iter(lineage)), set(groups), set(geometries)
 
 
@@ -375,7 +400,7 @@ def label_lineage(source):
         source.method_ref,
         source.energy_reference,
         source.energy_kind,
-        None if state is None else (state.charge, state.multiplicity),
+        None if state is None else (state.charge, state.multiplicity, state.magnetic_state),
     )
 
 

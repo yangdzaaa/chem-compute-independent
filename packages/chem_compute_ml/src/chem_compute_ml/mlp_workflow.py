@@ -48,6 +48,7 @@ from chem_compute_ml.mlp_fitting_data import (
 )
 
 VERSION = "chem.compute.ml.mlp-workflow.v1"
+OPERATION_REVISION = 2
 MAX_ARTIFACT_BYTES = 24_000_000
 
 
@@ -109,14 +110,16 @@ class PlanOperation(MlpInput):
     operation: Literal["plan_relabel"]
     segments: tuple[FileRef, ...] = Field(min_length=1, max_length=8)
     budget: RelabelBudget
+    previous_plans: tuple[FileRef, ...] = Field(default=(), max_length=8)
 
 
 class AimdOperation(MlpInput):
     operation: Literal["import_aimd"]
     report: FileRef
-    bindings: tuple[AimdFrameBinding, ...] = Field(min_length=1, max_length=128)
+    bindings: tuple[AimdFrameBinding, ...] = Field(max_length=128)
     energy_reference: Name
     feedback_plan: FileRef | None = None
+    previous_import: FileRef | None = None
 
 
 class InspectOperation(MlpInput):
@@ -210,7 +213,7 @@ def _result_envelope(data, expected_operation=None, request_sha256=None):
 
 
 def _source_refs(operation):
-    for key in ("report", "previous", "feedback_plan"):
+    for key in ("report", "previous", "feedback_plan", "previous_import"):
         reference = getattr(operation, key, None)
         if reference is not None:
             yield reference
@@ -222,6 +225,7 @@ def _source_refs(operation):
     if frames is not None:
         yield from (reference.file_ref() for reference in frames.imports)
     yield from getattr(operation, "segments", ())
+    yield from getattr(operation, "previous_plans", ())
 
 
 def _model(source, receipts):
@@ -250,11 +254,17 @@ def _perform(operation, receipts):
                 manifest = _result_envelope(receipts[operation.feedback_plan], "plan_relabel")[
                     "manifest"
                 ]
+            previous = (
+                _result_envelope(receipts[operation.previous_import], "import_aimd")
+                if operation.previous_import
+                else None
+            )
             return import_aimd_labels(
                 receipts[operation.report],
                 operation.bindings,
                 energy_reference=operation.energy_reference,
                 expected_manifest=manifest,
+                previous=previous,
             )
         case FitOperation():
             options = operation.settings.model_dump(mode="json")
@@ -295,6 +305,10 @@ def _perform(operation, receipts):
             manifest = plan_relabel_candidates(
                 [_result_envelope(receipts[ref], "dynamics") for ref in operation.segments],
                 operation.budget,
+                [
+                    _result_envelope(receipts[ref], "plan_relabel")["manifest"]
+                    for ref in operation.previous_plans
+                ],
             )
             return {"status": manifest["status"], "manifest": manifest}
     raise MlpError("unsupported_mlp_operation")
@@ -372,7 +386,9 @@ def run_mlp_workflow(arguments, *, project: Path):
         name = operation.operation
         sources = _read_sources(project, scope, operation)
         runtime = _runtime(name)
-        request_sha = digest([VERSION, MODEL_VERSION, runtime, operation.model_dump(mode="json")])
+        request_sha = digest(
+            [VERSION, OPERATION_REVISION, MODEL_VERSION, runtime, operation.model_dump(mode="json")]
+        )
         filename = f"mlp-{name}-{request_sha}.json"
         with PinnedOutputDirectory(output) as directory:
             _lock_output(directory)

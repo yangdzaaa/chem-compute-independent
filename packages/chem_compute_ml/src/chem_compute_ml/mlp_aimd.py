@@ -22,10 +22,15 @@ from chem_compute_ml.mlp_fitting_data import (
     canonical_labels,
     digest,
     geometry_key,
+    split_geometry_key,
 )
 
 AIMD_SCHEMA = "chem.compute.md.aimd-relabel.v1"
-ENERGY_KINDS = {"potential_ev": "total_energy", "electronic_free_energy_ev": "free_energy"}
+ENERGY_KINDS = {
+    "potential_ev": "total_energy",
+    "electronic_energy": "total_energy",
+    "electronic_free_energy_ev": "free_energy",
+}
 EVIDENCE_KINDS = {"native_output": "native", "synthetic": "synthetic", "replay": "replay"}
 
 
@@ -97,7 +102,9 @@ def _verify_label(frame, label, mapped):
     return source, forces[order].tolist()
 
 
-def import_aimd_labels(report, bindings, *, energy_reference, expected_manifest=None):
+def import_aimd_labels(
+    report, bindings, *, energy_reference, expected_manifest=None, previous=None
+):
     """Recheck accepted geometry and mapping. Source hashes are declarations from upstream."""
     if report.get("schema_version") != AIMD_SCHEMA or report.get("status") not in {"ok", "partial"}:
         raise MlpError("aimd_relabel_report_required")
@@ -107,7 +114,7 @@ def import_aimd_labels(report, bindings, *, energy_reference, expected_manifest=
     if energy_kind is None:
         raise MlpError("aimd_label_energy_kind_unsupported")
     accepted = report["accepted"]
-    if not 1 <= len(accepted) <= 128:
+    if len(accepted) > 128:
         raise MlpError("aimd_accepted_count_out_of_range")
     by_id = {binding.frame_id: binding for binding in bindings}
     ids = [row["frame_id"] for row in accepted]
@@ -195,28 +202,65 @@ def import_aimd_labels(report, bindings, *, energy_reference, expected_manifest=
         frames.append(resolved.model_dump(mode="json"))
     rejected = report["rejected"]
     missing = set(report["missing_frame_ids"])
+    rejected_ids = {row["frame_id"] for row in rejected}
+    if (
+        len(rejected_ids) != len(rejected)
+        or set(ids) & (missing | rejected_ids)
+        or missing & rejected_ids
+    ):
+        raise MlpError("conflicting_aimd_label_status")
+    plan_sha = digest(expected_manifest) if expected_manifest is not None else None
+    if previous is not None:
+        if plan_sha is None or previous.get("feedback_manifest_sha256") != plan_sha:
+            raise MlpError("aimd_previous_feedback_plan_mismatch")
+        accumulated = {row["frame_id"]: row for row in previous["frames"]}
+        for row in frames:
+            frame_id = row["frame_id"]
+            if accumulated.setdefault(frame_id, row) != row:
+                raise MlpError("aimd_previous_label_conflict", frame_id)
+        for row in accumulated.values():
+            prior_source = row["source"]
+            if (
+                prior_source["method_ref"] != report["method_ref"]
+                or prior_source["energy_kind"] != energy_kind
+                or prior_source["energy_reference"] != energy_reference
+            ):
+                raise MlpError("aimd_previous_label_reference_mismatch")
+        frames = list(accumulated.values())
+        prior_rejections = {row["frame_id"]: row for row in previous["rejected"]}
+        prior_rejections.update({row["frame_id"]: row for row in rejected})
+        rejected = [row for key, row in sorted(prior_rejections.items()) if key not in accumulated]
+        missing -= accumulated.keys()
     if planned is not None:
-        rejected_ids = {row["frame_id"] for row in rejected}
         if not (missing | rejected_ids) <= planned.keys():
             raise MlpError("aimd_feedback_label_outside_plan")
-        missing.update(planned.keys() - set(ids) - rejected_ids)
-    if missing.intersection(ids):
-        raise MlpError("conflicting_aimd_label_status")
+        accepted_ids = {row["frame_id"] for row in frames}
+        unresolved_rejections = {row["frame_id"] for row in rejected}
+        missing = planned.keys() - accepted_ids - unresolved_rejections
+    frames.sort(key=lambda row: row["frame_id"])
     return {
-        "status": "partial" if missing or rejected else report["status"],
+        "status": "empty" if not frames else "partial" if missing or rejected else "ok",
         "frames": frames,
         "rejected": rejected,
         "missing_frame_ids": sorted(missing),
+        "feedback_manifest_sha256": plan_sha,
     }
 
 
-def plan_relabel_candidates(segments, budget):
+def plan_relabel_candidates(segments, budget, prior_manifests=()):
     """Use chronological spacing and the exact simulation geometry for AIMD label binding."""
     candidates = {}
     for segment in segments:
         if digest(segment["relabel_candidates"]) != segment["relabel_candidates_sha256"]:
             raise MlpError("segment_candidate_digest_mismatch")
         for candidate in segment["relabel_candidates"]:
+            if (
+                not segment["segment_start_step"] < candidate["step"] <= segment["end_step"]
+                or candidate["model_sha256"] != segment["model_sha256"]
+                or candidate["parent_id"] != segment["parent_id"]
+                or candidate["trajectory_id"] != segment["trajectory_id"]
+            ):
+                raise MlpError("candidate_segment_identity_mismatch", candidate["candidate_id"])
             key = (segment["run_sha256"], candidate["step"])
             row = (segment, candidate)
             if key in candidates and candidates[key][1] != candidate:
@@ -225,6 +269,17 @@ def plan_relabel_candidates(segments, budget):
     cost = Decimal(str(budget.cost_per_label))
     limit = min(budget.max_candidates, int(Decimal(str(budget.budget)) // cost))
     frames, seen, previous = [], set(), {}
+    previous_times = {}
+    for manifest in prior_manifests:
+        for frame in manifest["frames"]:
+            seen.add(
+                (
+                    split_geometry_key(_geometry(frame["geometry"]).to_ase()),
+                    digest(frame["electronic_state"]),
+                )
+            )
+            previous_times.setdefault(frame["source"]["task_ref"], []).append(frame["time_fs"])
+    excluded_previous = 0
     for (run, _), (segment, candidate) in sorted(
         candidates.items(), key=lambda item: (item[0][1], item[0][0])
     ):
@@ -235,12 +290,17 @@ def plan_relabel_candidates(segments, budget):
             raise MlpError("mlp_feedback_requires_electronic_state")
         geometry = dict(candidate["geometry"])
         geometry["symbols"] = geometry.pop("species")
-        key = geometry_key(_geometry(geometry).to_ase())
-        if key != candidate["geometry_sha256"]:
+        atoms = _geometry(geometry).to_ase()
+        if geometry_key(atoms) != candidate["geometry_sha256"]:
             raise MlpError("mlp_candidate_geometry_digest_mismatch")
-        if (key, digest(state)) in seen or candidate["time_fs"] - previous.get(
-            run, -float("inf")
-        ) < budget.minimum_spacing_fs:
+        dedup_key = (split_geometry_key(atoms), digest(state))
+        if dedup_key in seen or any(
+            abs(candidate["time_fs"] - time) < budget.minimum_spacing_fs
+            for time in previous_times.get(run, ())
+        ):
+            excluded_previous += 1
+            continue
+        if candidate["time_fs"] - previous.get(run, -float("inf")) < budget.minimum_spacing_fs:
             continue
         source = {
             "task_ref": run,
@@ -266,7 +326,7 @@ def plan_relabel_candidates(segments, budget):
                 "import_status": "needs_dft_label",
             }
         )
-        seen.add((key, digest(state)))
+        seen.add(dedup_key)
         previous[run] = candidate["time_fs"]
     return {
         "status": "ok" if frames else "empty",
@@ -275,6 +335,7 @@ def plan_relabel_candidates(segments, budget):
         "file_sha256": {},
         "selection_basis": "geometry_deduplication_and_chronological_spacing",
         "pool_count": len(candidates),
+        "excluded_duplicate_or_previously_planned": excluded_previous,
         "planned_cost": float(cost * len(frames)),
         "cost_unit": budget.cost_unit,
         "budget": budget.budget,

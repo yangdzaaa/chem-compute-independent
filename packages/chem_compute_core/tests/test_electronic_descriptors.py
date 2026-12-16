@@ -546,9 +546,7 @@ def test_bond_curve(tmp_path, kind):
             dataset.bond(tmp_path, source, {"bond_label": "1"}, {"metal": [1]})
 
 
-def test_magnetic_site_sign(tmp_path, monkeypatch):
-    from pymatgen.io.vasp import outputs
-
+def test_magnetic_site_sign(tmp_path):
     dataset = load_mcp_module("servers.electronic_dataset")
     source = dict(
         symbols=["Fe", "O"],
@@ -558,17 +556,22 @@ def test_magnetic_site_sign(tmp_path, monkeypatch):
         fermi_ev=4,
     )
     path = tmp_path / "OUTCAR"
-    path.write_text("magnetization (x)\nPOSITION TOTAL-FORCE\n------\n0 2 0\n0 0 0\n")
-    monkeypatch.setattr(
-        outputs,
-        "Outcar",
-        lambda _: SimpleNamespace(efermi=4, magnetization=[{"tot": -2}, {"tot": 1}]),
+    text = (
+        "Iteration 1( 1)\n E-fermi : 4.0000\n"
+        "magnetization (x)\n # of ion s p d tot\n----\n"
+        "1 0 0 -2 -2\n2 0 0 1 1\n---\ntot 0 0 -1 -1\n"
+        "POSITION TOTAL-FORCE\n------\n0 2 0 0 0 0\n0 0 0 0 0 0\n------\n"
     )
+    path.write_text(text)
     assert dataset.site_properties("moments", path, source, {}, {"metal": [1]}) == {
         "metal.moment": -2
     }
     source["fermi_ev"] = 5
     with pytest.raises(ValueError, match="fermi_mismatch"):
+        dataset.moments(path, source)
+    source["fermi_ev"] = 4
+    path.write_text(text + "Iteration 2( 1)\n E-fermi : 4\nmagnetization (x)\n1 0 0 0 -1\n")
+    with pytest.raises(ValueError, match="complete_final"):
         dataset.moments(path, source)
 
 

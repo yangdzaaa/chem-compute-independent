@@ -61,13 +61,21 @@ def _projection(x, box, surface, edges_nm):
     return z, edges, area, normal, period, volume
 
 
-def _profile(z, edges, area, block, times=None):
+def _profile(z, edges, area, block, times=None, elapsed_times=None):
     counts = np.array([np.histogram(row, edges)[0] for row in z])
     density = counts / (area[:, None] * np.diff(edges))
     blocks = density.reshape(-1, block, len(edges) - 1).mean(axis=1) / 0.602214076
     inside = (z >= edges[0]) & (z <= edges[-1])
     alive = np.logical_and.accumulate(inside, axis=0).sum(axis=1)
     extra = {}
+    if elapsed_times is not None:
+        from chem_compute_md.time_statistics import elapsed_blocks
+
+        means = elapsed_blocks(elapsed_times, density / 0.602214076, len(blocks))
+        extra.update(
+            time_mean_mol_L=means.mean(axis=0).tolist(),
+            time_block_sem_mol_L=(means.std(axis=0, ddof=1) / np.sqrt(len(means))).tolist(),
+        )
     if times is not None:
         import hashlib
 
@@ -281,8 +289,22 @@ def analyze_frames(
         lag_ps=(t - t[0]).tolist(),
         edges_nm=edges.tolist(),
         blocks=n // block_frames,
-        C=_profile(z[:, carbon], edges, area, block_frames, t if sampling_diagnostics else None),
-        N=_profile(z[:, nitrogen], edges, area, block_frames, t if sampling_diagnostics else None),
+        C=_profile(
+            z[:, carbon],
+            edges,
+            area,
+            block_frames,
+            t if sampling_diagnostics else None,
+            elapsed_times=t if tick else None,
+        ),
+        N=_profile(
+            z[:, nitrogen],
+            edges,
+            area,
+            block_frames,
+            t if sampling_diagnostics else None,
+            elapsed_times=t if tick else None,
+        ),
         scientific_qualification_passed=False,
         limitations=[
             "Atomic molarity along a cross b. Laboratory MSD includes cell motion; nonaffine MSD integrates minimum-image increments after mapping the preceding frame into the current cell. Assumes continuous lattice basis.",
@@ -293,15 +315,8 @@ def analyze_frames(
     if tick:
         result["sampling_tick_ps"] = tick
         result["limitations"].append(
-            "Frame summaries weight observations equally. time_mean_mol_L integrates left-held samples. Lag pairs require observed endpoints; continuity between samples is unknown."
+            "Frame summaries weight observations equally. Time-weighted estimates integrate left-held samples over the observed span and use equal-duration blocks. Lag pairs require observed endpoints. Continuity between samples is unknown."
         )
-        for label, ids in (("C", carbon), ("N", nitrogen)):
-            counts = np.array([np.histogram(row, edges)[0] for row in z[:-1, ids]])
-            result[label]["time_mean_mol_L"] = np.average(
-                counts / (area[:-1, None] * np.diff(edges) * 0.602214076),
-                axis=0,
-                weights=np.diff(t),
-            ).tolist()
     if transport_fit_ps is not None:
         from chem_compute_md.region_transport import transport
 
@@ -353,7 +368,9 @@ def analyze_frames(
 
         if stride != 1:
             raise ValueError("joint_blocks requires stride=1")
-        result["joint_blocks"] = exposure_blocks(t, z, edges, area, carbon, nitrogen, block_frames)
+        result["joint_blocks"] = exposure_blocks(
+            t, z, edges, area, carbon, nitrogen, block_frames, elapsed=bool(tick)
+        )
     if species:
         from chem_compute_md.double_layer import observables
 
@@ -376,6 +393,7 @@ def analyze_frames(
                 indices,
                 _vectors,
                 _profile,
+                elapsed=bool(tick),
             )
         )
     if orientation:
@@ -385,12 +403,12 @@ def analyze_frames(
         if np.any(norms == 0):
             raise ValueError("zero orientation vector")
         counts = np.histogram(z[:, a], edges)[0]
-        sums = np.histogram(z[:, a], edges, weights=np.einsum("faj,fj->fa", v, normal) / norms)[0]
+        cos = np.einsum("faj,fj->fa", v, normal) / norms
+        sums = np.histogram(z[:, a], edges, weights=cos)[0]
         result["orientation_cos_normal"] = [
             float(s / c) if c else None for s, c in zip(sums, counts, strict=True)
         ]
         block_cos = []
-        cos = np.einsum("faj,fj->fa", v, normal) / norms
         for i in range(0, n, block_frames):
             sl = slice(i, i + block_frames)
             count = np.histogram(z[sl, a], edges)[0]
@@ -400,6 +418,17 @@ def analyze_frames(
             )
         sem = np.std(block_cos, axis=0, ddof=1) / np.sqrt(len(block_cos))
         result["orientation_block_sem"] = [float(v) if np.isfinite(v) else None for v in sem]
+        if tick:
+            from chem_compute_md.double_layer import _bins as layer_bins
+            from chem_compute_md.time_statistics import elapsed_orientation
+
+            bins = layer_bins(z[:, a], edges)
+            estimates = [
+                elapsed_orientation(t, bins == k, cos, n // block_frames)
+                for k in range(len(edges) - 1)
+            ]
+            result["orientation_time_cos_normal"] = [value for value, _ in estimates]
+            result["orientation_time_block_sem"] = [error for _, error in estimates]
         if np.allclose(normal, [0, 0, 1]):
             result["orientation_cos_z"] = result["orientation_cos_normal"]
     if layer_geometry not in ("lateral", "slab") or (
@@ -477,7 +506,7 @@ def analyze_frames(
                 lag_ps=(np.arange(hlag + 1) * tick if tick else ht[: hlag + 1] - ht[0]).tolist(),
                 saved_frame_interval_ps=None if tick else float((ht[-1] - ht[0]) / (len(ht) - 1)),
                 frames=len(ht),
-                definition="All post-discard saved frames before stride. Conditional on an occupied origin with observed endpoint. Continuous requires all intervening frames; intermittent permits rebindings. Residence uses first occupied to first absent time for complete events only. Censored events excluded; short events may be unresolved.",
+                definition="All post-discard saved frames before stride. Conditional on an occupied origin with observed endpoint. Continuous requires all intervening frames and intermittent permits rebindings. Residence uses first occupied to first absent time for complete events. Bounds bracket single transitions within adjacent saved observations. Jackknife SEM assumes independent entry blocks. Censored and unresolved events can bias residence.",
             )
         result["hydrogen_bonds"] = []
         for donor, h, acceptor in map(indices, hbonds["triples"]):
@@ -494,7 +523,7 @@ def analyze_frames(
             edge = tuple(sorted((donor, acceptor)))
             details = {}
             if hlag is not None:
-                details["dynamics"] = dynamics(present, ht, hlag, tick)
+                details["dynamics"] = dynamics(present, ht, hlag, tick, block_frames * stride)
                 present = present[::stride]
             contacts[edge] = contacts.get(edge, False) | present
             occupancy_blocks = present.reshape(-1, block_frames).mean(axis=1)
@@ -627,6 +656,14 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                 mol_L=means.mean(axis=0).tolist(),
                 replica_sem_mol_L=(means.std(axis=0, ddof=1) / np.sqrt(len(runs))).tolist(),
             )
+            if "time_mean_mol_L" in runs[0][label]:
+                time_means = np.array([r[label]["time_mean_mol_L"] for r in runs])
+                ensemble[label].update(
+                    time_mean_mol_L=time_means.mean(axis=0).tolist(),
+                    time_replica_sem_mol_L=(
+                        time_means.std(axis=0, ddof=1) / np.sqrt(len(runs))
+                    ).tolist(),
+                )
         for run in runs:
             for frame in run.get("snapshots", []):
                 frame["concentration_replica_sem_mol_L"] = {
@@ -640,16 +677,21 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
 
             extra.update(combine_species(runs))
 
+        if "elapsed" in runs[0].get("joint_blocks", {}):
+            extra["joint_elapsed"] = {
+                key: combine_values([run["joint_blocks"]["elapsed"][key] for run in runs])
+                for key in ("CN_mean_product_mol_L2", "joint_occupied_time_fraction")
+            }
+
         for field in ("layer_CN", "CN"):
             if field in runs[0]:
                 extra[field] = {
                     key: combine_values([run[field][key] for run in runs])
                     for key in ("rdf", "coordination")
                 }
-        if "orientation_cos_normal" in runs[0]:
-            extra["orientation_cos_normal"] = combine_values(
-                [run["orientation_cos_normal"] for run in runs]
-            )
+        for field in ("orientation_cos_normal", "orientation_time_cos_normal"):
+            if field in runs[0]:
+                extra[field] = combine_values([run[field] for run in runs])
         if "shell" in runs[0]:
             from chem_compute_md.solvent_shell import combine_shells
 

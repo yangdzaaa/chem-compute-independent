@@ -1,11 +1,13 @@
 import copy
 import json
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from chem_compute_ml.feature_explanation_model import local_contributions
+from chem_compute_ml.feature_explanation_model import local_contributions, portable_contributions
 from chem_compute_ml.feature_explanation_statistics import (
     block_exchange,
     conditioning_strata,
@@ -570,3 +572,108 @@ def test_external_receipt_and_portable_pins_reject_tampering():
         explanation.explain_grouped_regression(
             {**opts, "expected_regression_receipt_sha256": None, "expected_artifact_sha256": None}
         )
+
+
+def test_concurrent_cache_shares_work_and_recovers_after_failure(monkeypatch):
+    cache = explanation.FeatureExplanationCache()
+    original_lookup = cache._lookup
+    started, waiter_ready, finish = Event(), Event(), Event()
+    computations = []
+
+    def lookup(*args):
+        outcome = original_lookup(*args)
+        if outcome[0] is None and not outcome[2]:
+            waiter_ready.set()
+        return outcome
+
+    def compute():
+        computations.append(1)
+        started.set()
+        assert finish.wait(5)
+        return {"nested": [1]}
+
+    monkeypatch.setattr(cache, "_lookup", lookup)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(cache.resolve, "same", compute, "use")
+        assert started.wait(5)
+        second = pool.submit(cache.resolve, "same", compute, "use")
+        assert waiter_ready.wait(5)
+        finish.set()
+        leader, leader_hash, leader_status = first.result(timeout=5)
+        follower, follower_hash, follower_status = second.result(timeout=5)
+    assert len(computations) == 1
+    assert (leader_status, follower_status) == ("miss", "coalesced")
+    assert leader == follower and leader_hash == follower_hash
+    follower["nested"].clear()
+    assert cache.resolve("same", compute, "use")[0] == leader
+
+    def fail():
+        raise ValueError("injected failure")
+
+    with pytest.raises(ValueError, match="injected failure"):
+        cache.resolve("failure", fail, "use")
+    assert cache.resolve("failure", compute, "use")[2] == "miss"
+    assert cache.resolve("same", compute, "refresh")[2] == "refreshed"
+
+
+def test_fold_diagnostics_and_local_stability_for_duplicate_features():
+    batch = regression(explicit=False)
+    for row in batch["rows"]:
+        row["values"][1] = row["values"][0]
+    result = explanation.explain_grouped_regression(
+        dict(
+            regression=batch,
+            scope="out_of_fold",
+            comparison_holdouts=["element", "material_id"],
+            local_sample_ids=["train-00-CO"],
+            permutation_repeats=3,
+            bootstrap_repeats=60,
+            detail_fold=0,
+            ablate=True,
+        )
+    )
+    diagnostic = result["fold_reports"][0]["feature_diagnostics"]
+    assert diagnostic["constant"] == ["constant"]
+    assert diagnostic["duplicate_sets"] == [["signal", "collinear"]]
+    joint = effect(result, "permutation", "signal", "collinear")
+    assert joint["cross_fold_consistency"]["descriptive_fold_sd"] >= 0
+    assert joint["by_fold"][0]["interval_status"] == "descriptive_resampling_range"
+    assert effect(result, "ablation", "signal", "collinear")["delta_group_mae"] > 0
+    (details,) = result["local"]
+    assert {entry["status"] for entry in details["holdout_stability"].values()} == {"compared"}
+    assert all(
+        entry["max_contribution_delta"] >= 0 for entry in details["holdout_stability"].values()
+    )
+
+
+def test_portable_analytic_stump_and_stable_json_page():
+    nodes = [[1, 2, 1, 0.5, 2.0], [-1, -1, -2, -2.0, 0.0], [-1, -1, -2, -2.0, 4.0]]
+    assert portable_contributions([nodes], [99.0, 1.0], 4.0)["contributions"] == [0.0, 2.0]
+    with pytest.raises(ValueError, match="local_contribution_additivity_failed"):
+        portable_contributions([nodes], [99.0, 1.0], 4.1)
+    cache = explanation.FeatureExplanationCache()
+    opts = request(export_format="json", effect_limit=1, show_cache_status=True)
+    cold = explanation.explain_grouped_regression(opts, cache=cache)
+    warm = explanation.explain_grouped_regression(
+        dict(opts, expected_analysis_sha256=cold["analysis_sha256"]), cache=cache
+    )
+    assert cold["export"] == warm["export"]
+    assert cold["request_sha256"] != warm["request_sha256"]
+    assert warm["cache_status"] == "hit"
+
+
+def test_default_page_bounds_many_effects_and_detail_can_resume():
+    batch = regression()
+    for index in range(39):
+        batch["features"].append(dict(name=f"extra-{index}", source="synthetic", unit="1"))
+    for row in batch["rows"]:
+        row["values"].extend([float(i) for i in range(39)])
+    opts = request(batch)
+    opts.update(permutation_repeats=1, bootstrap_repeats=0, ablate=False)
+    first = explanation.explain_grouped_regression(opts)
+    assert first["effect_page"]["next_offset"] == 32
+    next_page = explanation.explain_grouped_regression(
+        dict(opts, effect_offset=32, expected_analysis_sha256=first["analysis_sha256"])
+    )
+    assert len(first["effects"]) + len(next_page["effects"]) == first["effect_page"]["total"]
+    assert next_page["effect_page"]["next_offset"] is None

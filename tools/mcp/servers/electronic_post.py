@@ -233,25 +233,24 @@ def dataset_schema():
         "minItems": 2,
         "maxItems": 2,
     }
+    static_evidence = object_schema(
+        {
+            "receipts": {
+                "type": "object",
+                "additionalProperties": source_schema(),
+                "description": "Local artifact receipts by basename, including vasprun.xml. VASP outputs share its run_ref. Derived metadata carries parent_xml_sha256. Bader/DDEC receipts also carry input_sha256 keyed by density basename.",
+            },
+            "charge_reference": {"type": "string", "enum": ["valence", "paw_all_electron"]},
+            "electron_tolerance_e": {"type": "number", "exclusiveMinimum": 0},
+            "ddec_expected_charge_e": {"type": "number"},
+        },
+        ["receipts", "electron_tolerance_e"],
+    )
     files = object_schema(
         {
             "directory": {"type": "string"},
             "valence_e": {"type": "array", "items": {"type": "number"}},
-            "static_evidence": object_schema(
-                {
-                    "receipts": {
-                        "type": "object",
-                        "additionalProperties": source_schema(),
-                        "description": "Local artifact receipts by basename, including vasprun.xml. VASP outputs share its run_ref. Derived metadata carries parent_xml_sha256. Bader/DDEC receipts also carry input_sha256 keyed by density basename.",
-                    },
-                    "charge_reference": {
-                        "type": "string", "enum": ["valence", "paw_all_electron"],
-                    },
-                    "electron_tolerance_e": {"type": "number", "exclusiveMinimum": 0},
-                    "ddec_expected_charge_e": {"type": "number"},
-                },
-                ["receipts", "electron_tolerance_e"],
-            ),
+            "static_evidence": static_evidence,
             "sha256": {
                 "type": "object",
                 "additionalProperties": {"type": "string", "pattern": "^[a-fA-F0-9]{64}$"},
@@ -279,6 +278,16 @@ def dataset_schema():
                     "charge_tolerance_e": {"type": "number", "minimum": 0},
                     "valence_e": {"type": "array", "items": {"type": "number"}},
                     "bond_label": identity,
+                    "static_evidence": static_evidence,
+                    "clean_task_id": identity,
+                    "structure": object_schema(
+                        {
+                            "path": identity,
+                            "sha256": {"type": "string", "pattern": "^[a-fA-F0-9]{64}$"},
+                        },
+                        ["path", "sha256"],
+                    ),
+                    "band_scf": source_schema(),
                     "sha256": {
                         "type": "object",
                         "additionalProperties": {"type": "string", "pattern": "^[a-fA-F0-9]{64}$"},
@@ -297,6 +306,7 @@ def dataset_schema():
                 {"atom": {"type": "integer", "minimum": 1}, "orbital": identity},
                 ["atom", "orbital"],
             ),
+            "band_scf": source_schema(),
             "energy": {
                 **energy,
                 "description": "For dataset.study, provide hash-bound clean slab and one isolated CHON adsorbate vasprun.xml relative to workdir. Use the dos_batch XML for the adsorbed cell. IDs and monolayer coverage are declared.",
@@ -413,6 +423,14 @@ def dataset_schema():
                 "type": "boolean",
                 "description": "Include the exact planar charge difference profile in detailed sources.",
             },
+            "paired_training": object_schema(
+                {
+                    "features": {"type": "array", "items": identity, "minItems": 1, "maxItems": 32, "uniqueItems": True},
+                    "seed": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+                    "folds": {"type": "integer", "minimum": 2},
+                },
+                ["features", "seed", "folds"],
+            ),
             "require_static_evidence": {
                 "type": "boolean",
                 "description": "Require verified inputs, static convergence and local artifact receipts for every sample.",

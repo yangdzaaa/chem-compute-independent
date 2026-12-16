@@ -275,17 +275,30 @@ def _run_payload(payload: Any) -> Any:
     if payload.get("checkpoint_dir") and os.name == "posix":
         import fcntl
 
-        # Identical concurrent requests must see the first worker's completed cache.
-        batch = hashlib.sha256(
-            json.dumps(payload["candidates"], sort_keys=True).encode()
-        ).hexdigest()
-        path = Path(payload["checkpoint_dir"]) / (".batch-" + batch)
+        # Distinct requests may share frames within one exact model namespace.
+        path = Path(payload["checkpoint_dir"]) / ".frames.lock"
         with path.open("a") as lock:
             started = time.monotonic()
             fcntl.flock(lock, fcntl.LOCK_EX)
             waited = time.monotonic() - started
             return dict(_evaluate(payload), checkpoint_wait_seconds=waited)
     return _evaluate(payload)
+
+
+def _read_checkpoint(checkpoint, key):
+    envelope = json.loads(checkpoint.read_text())
+    data = envelope["record"]
+    if (
+        envelope["key"] != key
+        or hashlib.sha256((key + data).encode()).hexdigest() != envelope["sha256"]
+    ):
+        raise ValueError("checkpoint_digest_mismatch")
+    previous = json.loads(data)
+    if not isinstance(previous, dict) or not {
+        "wall_seconds", "geometry", "energy_ev", "forces_ev_per_angstrom"
+    } <= previous.keys():
+        raise ValueError("checkpoint_record_incomplete")
+    return previous
 
 
 def _evaluate(payload: Any) -> Any:
@@ -303,6 +316,7 @@ def _evaluate(payload: Any) -> Any:
     frames = {}
     records = []
     fresh = 0
+    rejected_checkpoints = []
     for candidate in _candidates(payload, records):
         started = time.monotonic()
         cpu_start = time.process_time()
@@ -316,26 +330,23 @@ def _evaluate(payload: Any) -> Any:
             ).hexdigest()
             checkpoint = Path(payload["checkpoint_dir"]) / key
             if checkpoint.exists():
-                envelope = json.loads(checkpoint.read_text())
-                data = envelope["record"]
-                if (
-                    envelope.get("key") != key
-                    or hashlib.sha256((key + data).encode()).hexdigest() != envelope["sha256"]
-                ):
-                    raise ValueError("checkpoint_digest_mismatch")
-                previous = json.loads(data)
-                records.append(
-                    {
-                        **previous,
-                        "candidate_id": candidate["candidate_id"],
-                        "reused": True,
-                        "original_wall_seconds": previous["wall_seconds"],
-                        "calculator_evaluations": 0,
-                        "wall_seconds": time.monotonic() - started,
-                        "cpu_seconds": time.process_time() - cpu_start,
-                    }
-                )
-                continue
+                try:
+                    previous = _read_checkpoint(checkpoint, key)
+                except (ValueError, TypeError, KeyError):
+                    rejected_checkpoints.append(candidate["candidate_id"])
+                else:
+                    records.append(
+                        {
+                            **previous,
+                            "candidate_id": candidate["candidate_id"],
+                            "reused": True,
+                            "original_wall_seconds": previous["wall_seconds"],
+                            "calculator_evaluations": 0,
+                            "wall_seconds": time.monotonic() - started,
+                            "cpu_seconds": time.process_time() - cpu_start,
+                        }
+                    )
+                    continue
         if fresh >= payload.get("max_new_frames", 128):
             return dict(
                 status="budget_exhausted",
@@ -344,6 +355,7 @@ def _evaluate(payload: Any) -> Any:
                 reused_frames=len(records) - fresh,
                 model_loaded=calculator is not None,
                 next_candidate=candidate["candidate_id"],
+                rejected_checkpoint_ids=rejected_checkpoints,
             )
         fresh += 1
         if calculator is None:
@@ -481,6 +493,7 @@ def _evaluate(payload: Any) -> Any:
         "package_version": package_version,
         "model_load_seconds": load_seconds,
         "model_loaded": calculator is not None,
+        "rejected_checkpoint_ids": rejected_checkpoints,
         "runtime_resources": runtime_resources() if calculator is not None else {"torch_num_threads": None},
         "sampled_offsets": payload.get("sampled_offsets"),
         "refined":payload.get("refined",[]),

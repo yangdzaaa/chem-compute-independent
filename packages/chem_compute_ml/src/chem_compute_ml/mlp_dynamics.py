@@ -304,9 +304,12 @@ def _run_segment(
     observation = _observation(atoms, spec, step_start, initial_energy)
     if initial_energy is None:
         initial_energy = observation["total_energy_ev"]
-    frames = [_sample(atoms, observation, spec)] if step_start == 0 else []
-    candidates = []
     last_good = _sample(atoms, observation, spec)
+    frames = [last_good] if step_start == 0 else []
+    candidates = []
+    accepted_positions = atoms.get_positions()
+    accepted_momenta = atoms.get_momenta()
+    accepted_observation = observation
     saved_rng = Pcg64State.from_rng(rng)
     integrator = _integrator(atoms, spec, rng)
     stop = None
@@ -314,9 +317,7 @@ def _run_segment(
     for step in range(step_start + 1, step_start + segment_steps + 1):
         try:
             integrator.step()
-            displacement = np.linalg.norm(
-                atoms.positions - last_good["geometry"]["positions_angstrom"], axis=1
-            )
+            displacement = np.linalg.norm(atoms.positions - accepted_positions, axis=1)
             max_displacement = float(displacement.max())
             if (
                 not math.isfinite(max_displacement)
@@ -330,14 +331,24 @@ def _run_segment(
         except (ValueError, RuntimeError, OverflowError, FloatingPointError) as exc:
             stop = {**_failure(exc, "integrate"), "rejected_step": step}
             break
-        last_good = _sample(atoms, observation, spec)
+        accepted_positions = atoms.get_positions()
+        accepted_momenta = atoms.get_momenta()
+        accepted_observation = observation
         saved_rng = Pcg64State.from_rng(rng)
         if max_drift is not None:
             max_drift = max(max_drift, observation["nve_abs_drift_ev_per_mobile_atom"])
-        if step % spec.sample_stride == 0:
-            frames.append(last_good)
-        if spec.candidate_stride is not None and step % spec.candidate_stride == 0:
-            candidates.append(_label_candidate(last_good, spec, run_sha, model_sha))
+        sample_frame = step % spec.sample_stride == 0
+        sample_candidate = spec.candidate_stride is not None and step % spec.candidate_stride == 0
+        if sample_frame or sample_candidate:
+            snapshot = _sample(atoms, observation, spec)
+            if sample_frame:
+                frames.append(snapshot)
+            if sample_candidate:
+                candidates.append(_label_candidate(snapshot, spec, run_sha, model_sha))
+    if stop is not None:
+        atoms.set_positions(accepted_positions, apply_constraint=False)
+        atoms.set_momenta(accepted_momenta, apply_constraint=False)
+    last_good = _sample(atoms, accepted_observation, spec)
     new_checkpoint = DynamicsCheckpoint(
         version="chem_compute_mlp.md_checkpoint.v1",
         run_sha256=run_sha,

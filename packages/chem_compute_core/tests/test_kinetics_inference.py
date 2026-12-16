@@ -2,17 +2,24 @@
 
 import json
 import math
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from tracemalloc import get_traced_memory
+from tracemalloc import start as trace_memory
+from tracemalloc import stop as stop_tracing
 
 import numpy as np
 import pytest
 from chem_compute_campaign.kinetics_inference import (
+    bind_inference_document,
     evaluate_kinetics,
     fit_kinetics,
     kinetics_inference_schema,
 )
 from chem_compute_campaign.open_kinetics import Reaction, open_transient
 from scipy.constants import Boltzmann, Planck, elementary_charge
+from scipy.optimize import least_squares
+from scipy.stats import norm
 from test_kinetic_conditions import redox
 
 from chem_compute_campaign import kinetics_inference_forward as forward
@@ -870,3 +877,290 @@ def test_batch_repeated_conditions_resume_to_identical_fit(problem):
     assert solved == cold["forward_solves"] == resumed["total_committed_forward_solves"]
     assert resumed["parameter_values_ev"] == cold["parameter_values_ev"]
     assert resumed["independent_validation"] == cold["independent_validation"]
+
+
+def test_holdout_intervals_match_independent_least_squares(problem):
+    problem["settings"].update(starts=1, cross_validate=False, holdout_intervals=True)
+    for i, condition in enumerate(problem["conditions"][:2]):
+        condition["observations"][0]["value"] += (-1) ** i * 0.001
+
+    def analytic_weighted_residual(values):
+        named = dict(zip(TRUTH, values, strict=True))
+        residuals = []
+        for condition in problem["conditions"][:2]:
+            coverage, _, products = analytic(condition["network"], named)
+            amount = coverage(1.0)
+            actual = [amount / 0.8, math.log(products(amount)["B"])]
+            for row, value in zip(condition["observations"], actual, strict=True):
+                observed_value = (
+                    math.log(row["value"])
+                    if row["noise"]["model"] == "log_gaussian"
+                    else row["value"]
+                )
+                residuals.append((value - observed_value) / row["noise"]["sigma"])
+        return residuals
+
+    oracle = least_squares(analytic_weighted_residual, [0, 0], jac="3-point")
+    expected_covariance = np.linalg.inv(oracle.jac.T @ oracle.jac)
+    result = fit_kinetics(problem)
+    assert result["status"] == "converged", result
+    assert list(result["parameter_values_ev"].values()) == pytest.approx(oracle.x, abs=1e-8)
+    local = result["local_parameter_uncertainty"]
+    assert local["status"] == "available"
+    assert local["residual_degrees_of_freedom"] == 2
+    assert np.array(local["covariance_ev2"]) == pytest.approx(expected_covariance, rel=2e-5)
+    sigma = np.sqrt(np.diag(expected_covariance))
+    assert np.array(local["correlation"]) == pytest.approx(
+        expected_covariance / np.outer(sigma, sigma), rel=2e-5
+    )
+    intervals = result["holdout_intervals"]
+    assert intervals["status"] == "estimated", intervals
+    row = intervals["conditions"]["withheld"]["observations"]["B-flux"]
+    receipt = result["independent_validation"]["conditions"][0]["observations"][1]
+    center = math.log(receipt["predicted"])
+    gradient = np.asarray(row["gradient_in_error_space_per_ev"])
+    sample_deviation = math.sqrt(gradient @ expected_covariance @ gradient + 0.08**2)
+    expected = np.exp(center + np.array([-1, 1]) * norm.ppf(0.975) * sample_deviation)
+    assert row["future_observation_interval"] == pytest.approx(expected, rel=2e-6)
+    assert (
+        expected[0]
+        < row["mean_response_interval"][0]
+        < row["mean_response_interval"][1]
+        < expected[1]
+    )
+    problem["conditions"][-1]["observations"][1]["value"] *= 10
+    assert fit_kinetics(problem)["holdout_intervals"] == intervals
+
+
+def test_exactly_determined_fit_suppresses_local_intervals(problem):
+    problem["conditions"].pop(1)
+    problem["settings"].update(starts=1, cross_validate=False, holdout_intervals=True)
+    result = fit_kinetics(problem)
+    assert result["status"] == "converged", result
+    assert result["sensitivity"]["rank"] == 2
+    reason = "insufficient_residual_degrees_of_freedom"
+    assert result["local_parameter_uncertainty"]["status"] == reason
+    assert result["holdout_intervals"]["status"] == reason
+
+
+def test_concurrent_resume_preserves_checkpoint_and_rejects_changed_physics(problem):
+    problem["settings"].update(starts=1, cross_validate=False, holdout_intervals=True)
+    partial = fit_kinetics(problem, max_forward_solves=7)
+    checkpoint = partial["checkpoint"]
+    original = deepcopy(checkpoint)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        runs = list(executor.map(lambda _: fit_kinetics(problem, checkpoint=checkpoint), range(2)))
+    assert runs[0] == runs[1] and runs[0]["status"] == "converged"
+    assert checkpoint == original
+    _, initial_hash = bind_inference_document(problem)
+    problem["output"] = {"detail": "summary"}
+    assert bind_inference_document(problem)[1] == initial_hash
+    assert fit_kinetics(problem, checkpoint=checkpoint)["status"] == "converged"
+    feed = problem["conditions"][0]["network"]["species"]["A"]
+    baseline_pressure = feed["pressure_bar"]
+    feed["pressure_bar"] = baseline_pressure + 0.01
+    assert bind_inference_document(problem)[1] != initial_hash
+    assert fit_kinetics(problem, checkpoint=checkpoint)["status"] == "invalid_input"
+    feed["pressure_bar"] = baseline_pressure
+    assert bind_inference_document(problem)[1] == initial_hash
+    checkpoint["active"]["solves"].pop(next(iter(checkpoint["active"]["solves"])))
+    corrupted = fit_kinetics(problem, checkpoint=checkpoint)
+    assert corrupted["status"] == "invalid_input"
+    assert "checkpoint_mismatch_or_corruption" in corrupted["error"]["message"]
+
+
+def test_checkpoint_digest_streams_canonical_json_with_less_peak_memory():
+    payload = {
+        "records": [{"temperature_k": [float(i) / 10 for i in range(300)]} for _ in range(100)]
+    }
+
+    def measure(stream):
+        trace_memory()
+        try:
+            checksum = forward.digest(payload, stream=stream)
+            return checksum, get_traced_memory()[1]
+        finally:
+            stop_tracing()
+
+    plain, plain_peak = measure(False)
+    streamed, streamed_peak = measure(True)
+    assert streamed == plain
+    assert streamed_peak < plain_peak / 4
+
+
+def test_source_mcp_fit_forward_replay_and_independent_site_kmc_limit():
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+
+    offset = 0.012
+    temperature = 300.0
+    kt = Boltzmann * temperature / elementary_charge
+    rate = Boltzmann * temperature / Planck * math.exp(-(0.77 + offset) / kt)
+    conditions = []
+    for feed, partition in ((0.5, "training"), (1.3, "training"), (0.8, "holdout")):
+        base = network(feed, temperature, occupied=0.0)
+        base["pools"] = {"M": 1.0}
+        base["initial"]["*"] = 1.0
+        base["steps"] = base["steps"][:1]
+        for product in ("B", "C"):
+            del base["species"][product]
+        local = dict(COVERAGE, pool="M")
+        transient = feed / (feed + 1) * -math.expm1(-rate * (feed + 1))
+        conditions.append(
+            dict(
+                id=str(feed),
+                group=str(feed),
+                partition=partition,
+                source=SOURCE,
+                network=base,
+                observations=[
+                    observed("amount", local, transient),
+                    observed(
+                        "earlier",
+                        local,
+                        feed / (feed + 1) * -math.expm1(-0.25 * rate * (feed + 1)),
+                        end=0.25,
+                    ),
+                ],
+            )
+        )
+    problem = dict(
+        conditions=conditions,
+        parameters=[
+            dict(
+                id="ads",
+                kind="transition_state_shift",
+                targets=["ads"],
+                lower_ev=-0.04,
+                upper_ev=0.04,
+                initial_ev=0.0,
+            )
+        ],
+        settings=dict(starts=1, holdout_intervals=True),
+    )
+
+    def task(identifier, handoff, **extra):
+        return dict(
+            task_id=identifier,
+            task_family="microkinetics",
+            gate_status="PASS",
+            handoff=handoff,
+            **extra,
+        )
+
+    parent = task("fit", dict(model="fit_kinetics", document=problem, max_forward_solves=350))
+    child = task(
+        "forward",
+        dict(model="open", time_s=1.0),
+        depends_on=["fit"],
+        fit_from_task=dict(
+            task_id="fit",
+            condition_id="0.8",
+            max_validation_weighted_rmse=1e-4,
+        ),
+    )
+    process = start_mcp_server("compute")
+    tool = "chem_compute_campaign_plan_followups"
+    try:
+        initialize_mcp(process)
+        assert call_mcp_tool(process, "chem_compute_list_servers", {}, 1)["status"] == "ok"
+        schema = call_mcp_tool(
+            process,
+            "chem_compute_list_tools",
+            {
+                "server": "chem-compute",
+                "tool": tool,
+                "detail": "full",
+            },
+            2,
+        )
+        assert schema["tools"][0]["inputSchema"]
+        batch = call_mcp_tool(
+            process,
+            tool,
+            {
+                "task": dict(
+                    task_family="bridge_batch",
+                    items=[parent, child],
+                    detail_ids=["fit", "forward"],
+                )
+            },
+            3,
+        )
+        assert batch["status"] == "ok", batch
+        fit = batch["details"]["fit"]["required_followups"][0]
+        replay = batch["details"]["forward"]["required_followups"][0]
+        assert fit["parameter_values_ev"]["ads"] == pytest.approx(offset, abs=1e-8)
+        assert fit["holdout_intervals"]["status"] == "estimated"
+        assert replay["fit_evidence"]["problem_sha256"] == bind_inference_document(problem)[1]
+        heldout = fit["independent_validation"]["conditions"][0]
+        assert replay["coverage"]["X*"] == pytest.approx(heldout["observations"][0]["predicted"])
+
+        kmc = dict(
+            lattice=dict(
+                mode="periodic",
+                source="synthetic independent sites",
+                shape=[24],
+                periodic=[True],
+                basis=[dict(id="a", site_type="A", initial="*")],
+                bonds=[],
+            ),
+            site_types={"A": ["*", "X*"]},
+            rules=[
+                dict(
+                    id="adsorb",
+                    roles=[dict(site_type="A", before="*", after="X*")],
+                    rate=dict(
+                        mode="open_network",
+                        ts="ads",
+                        factor_per_assignment=1.0,
+                        mapping_source="one independent site per pool unit",
+                    ),
+                )
+            ],
+            seeds=list(range(12)),
+            equilibration_s=5.0,
+            end_time_s=15.0,
+            network=dict(
+                document=heldout["fitted_network"],
+                source="synthetic fitted network",
+                evidence_kind="synthetic",
+                site_type_pools={"A": "M"},
+            ),
+        )
+        result = call_mcp_tool(
+            process,
+            tool,
+            {
+                "task": task(
+                    "kmc",
+                    dict(
+                        model="lattice_kmc",
+                        document=kmc,
+                        options=dict(event_budget=25000, detail="summary"),
+                    ),
+                )
+            },
+            4,
+        )
+        assert result["status"] == "ok", result
+        sampled = result["required_followups"][0]
+        kf, kr = (sampled["rates"][0][k] for k in ("forward_s_inv", "reverse_s_inv"))
+        assert kf / kr == pytest.approx(0.8)
+        expected = (
+            kf
+            / (kf + kr)
+            * (1 - (math.exp(-5 * (kf + kr)) - math.exp(-15 * (kf + kr))) / (10 * (kf + kr)))
+        )
+        coverage = next(
+            row for row in sampled["windows"]["production"]["coverage"] if row["state"] == "X*"
+        )
+        assert coverage["mean"] == pytest.approx(expected, abs=0.035)
+        assert sampled["scientific_qualification"] == "not_evaluated"
+
+        problem["conditions"][0]["network"]["steps"][0]["unit"] = "Ha"
+        invalid = call_mcp_tool(process, tool, {"task": parent}, 5)
+        assert invalid["status"] == "BLOCK"
+        assert "invalid_document" in invalid["caveats"][0]
+    finally:
+        process.terminate()
+        process.communicate(timeout=10)

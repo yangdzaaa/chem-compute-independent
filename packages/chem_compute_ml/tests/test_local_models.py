@@ -347,6 +347,18 @@ def test_checkpoint_partial_hit_and_package_change(local_models, monkeypatch):
     assert not local_worker._run_payload(payload)["model_loaded"]
     assert len(loads) == 3
 
+    key = hashlib.sha256(
+        json.dumps([version, payload["candidates"][1]], sort_keys=True).encode()
+    ).hexdigest()
+    (local_models / key).write_text('{"record":')
+    partial = local_worker._run_payload({**payload, "max_new_frames": 0})
+    assert partial["status"] == "budget_exhausted" and partial["reused_frames"] == 1
+    assert partial["rejected_checkpoint_ids"] == ["frame-1"]
+    repaired = local_worker._run_payload({**payload, "max_new_frames": 1})
+    assert repaired["rejected_checkpoint_ids"] == ["frame-1"]
+    assert [bool(r.get("reused")) for r in repaired["records"]] == [True, False, True]
+    assert len(loads) == 4
+
 
 def test_joint_score_is_local_explicit_and_preview_by_default(local_models, monkeypatch):
     import chem_compute_ml.local_runtime as runtime

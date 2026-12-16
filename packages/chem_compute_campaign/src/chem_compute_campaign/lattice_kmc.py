@@ -19,10 +19,16 @@ from .lattice_kmc_observables import (
     aggregate_window,
     window_values,
 )
-from .lattice_kmc_sampling import ReviewTolerance, Sampling, block_errors, compare_windows
+from .lattice_kmc_sampling import (
+    ReviewTolerance,
+    Sampling,
+    block_errors,
+    compare_windows,
+    exposure_report,
+)
 from .lattice_kmc_size import SizeCheckpoint, SizeStudy, run_size_study
 
-CHECKPOINT_VERSION = "chem.compute.lattice-kmc-checkpoint.v2"
+CHECKPOINT_VERSION = "chem.compute.lattice-kmc-checkpoint.v3"
 RESULT_VERSION = "chem.compute.lattice-kmc-result.v1"
 SOLVER = "direct-ssa.binary-sum-tree.v1"
 WINDOWS = ("equilibration", "production")
@@ -48,6 +54,7 @@ class ReplicaCheckpoint(Input):
     state: list[str]
     residence: list[list[Seconds]] = Field(min_length=2, max_length=66)
     counts: list[list[Count]] = Field(min_length=2, max_length=66)
+    exposure: list[list[Seconds]] = Field(min_length=2, max_length=66)
     event_count: Count
     rng_state: str
     rng_increment: str
@@ -133,13 +140,32 @@ class _PropensityTree:
         nodes = set()
         for index in indices:
             node = self.base + index
-            self.sums[node] = self.evaluate(index)
+            value = self.evaluate(index)
+            if value == self.sums[node]:
+                continue
+            self.sums[node] = value
             if node > 1:
                 nodes.add(node // 2)
         while nodes:
             for node in nodes:
                 self.sums[node] = self.sums[node * 2] + self.sums[node * 2 + 1]
             nodes = {node // 2 for node in nodes if node > 1}
+
+    def range_total(self, start, stop):
+        """Propensity of all embeddings for one contiguous event rule."""
+        start += self.base
+        stop += self.base
+        terms = []
+        while start < stop:
+            if start & 1:
+                terms.append(self.sums[start])
+                start += 1
+            if stop & 1:
+                stop -= 1
+                terms.append(self.sums[stop])
+            start //= 2
+            stop //= 2
+        return math.fsum(terms)
 
     def choose(self, uniform):
         node = 1
@@ -162,7 +188,7 @@ def _bit_generator(seed, record):
             if len(value) != 32 or any(char not in "0123456789abcdef" for char in value):
                 raise ValueError("invalid_lattice_checkpoint_rng")
             values[key] = int(value, 16)
-        if values["inc"] % 2 != 1:
+        if values["inc"] != generator.state["state"]["inc"]:
             raise ValueError("invalid_lattice_checkpoint_rng")
         generator.state = {
             "bit_generator": "PCG64",
@@ -173,7 +199,7 @@ def _bit_generator(seed, record):
     return generator
 
 
-def _initial_record(seed, compiled, layout, sampling):
+def _initial_record(seed, compiled, layout, sampling, tracked):
     bits = _bit_generator(seed, None).state["state"]
     return ReplicaCheckpoint(
         seed=seed,
@@ -183,13 +209,16 @@ def _initial_record(seed, compiled, layout, sampling):
         state=[site.initial for site in compiled.sites],
         residence=[[0.0] * layout.size for _ in range(sampling.row_count)],
         counts=[[0] * (2 * len(compiled.rates)) for _ in range(sampling.row_count)],
+        exposure=[[0.0] * len(tracked) for _ in range(sampling.row_count)],
         event_count=0,
         rng_state=format(bits["state"], "032x"),
         rng_increment=format(bits["inc"], "032x"),
     )
 
 
-def _load_checkpoint(value, fingerprint, model, compiled, layout, sampling):
+def _load_checkpoint(value, fingerprint, model, compiled, layout, sampling, tracked):
+    if isinstance(value, dict) and value.get("contract_version") != CHECKPOINT_VERSION:
+        raise ValueError("lattice_checkpoint_version_mismatch_rerun_original_document_without_checkpoint")
     checkpoint = Checkpoint.model_validate(value)
     if checkpoint.payload_sha256 != digest(checkpoint.model_dump(exclude={"payload_sha256"})):
         raise ValueError("lattice_checkpoint_integrity_mismatch")
@@ -197,6 +226,13 @@ def _load_checkpoint(value, fingerprint, model, compiled, layout, sampling):
         raise ValueError("lattice_checkpoint_model_mismatch")
     if [record.seed for record in checkpoint.replicas] != model.seeds:
         raise ValueError("lattice_checkpoint_replica_mismatch")
+    groups = [(group.start, len(group.cells), group.directed_count) for group in layout.pair_groups]
+    coverage_cells = Counter(kind for kind, _ in layout.coverage)
+    start = 0
+    for site_type, count in compiled.site_counts.items():
+        cells = coverage_cells[site_type]
+        groups.append((start, cells, count))
+        start += cells
     for record in checkpoint.replicas:
         if not record.last_event_time_s <= record.time_s <= model.end_time_s:
             raise ValueError("invalid_lattice_checkpoint_time")
@@ -206,7 +242,11 @@ def _load_checkpoint(value, fingerprint, model, compiled, layout, sampling):
                 state in model.site_types[site.site_type]
                 for state, site in zip(record.state, compiled.sites, strict=True)
             )
-            and len(record.residence) == len(record.counts) == sampling.row_count
+            and len(record.residence)
+            == len(record.counts)
+            == len(record.exposure)
+            == sampling.row_count
+            and all(len(row) == len(tracked) for row in record.exposure)
             and all(len(row) == layout.size for row in record.residence)
             and all(len(row) == 2 * len(compiled.rates) for row in record.counts)
             and record.event_count == sum(map(sum, record.counts[:2]))
@@ -219,22 +259,52 @@ def _load_checkpoint(value, fingerprint, model, compiled, layout, sampling):
             )
         ):
             raise ValueError("invalid_lattice_checkpoint_observables")
+        _check_checkpoint_history(record, compiled, sampling, groups)
     return checkpoint.replicas
 
 
-def _advance(model, compiled, layout, sampling, interactions, options, record, horizon):
+def _check_checkpoint_history(record, compiled, sampling, groups):
+    if not record.event_count and (
+        record.last_event_time_s != 0
+        or any(
+            state != site.initial for state, site in zip(record.state, compiled.sites, strict=True)
+        )
+    ):
+        raise ValueError("invalid_lattice_checkpoint_initial_history")
+    if record.event_count and record.last_event_time_s == 0:
+        raise ValueError("invalid_lattice_checkpoint_time")
+    durations = dict(sampling.spans(0.0, record.last_event_time_s))
+    for index, row in enumerate(record.residence):
+        for start, size, denominator in groups:
+            actual = math.fsum(value / denominator for value in row[start : start + size])
+            if not math.isclose(actual, durations.get(index, 0.0), rel_tol=1e-7):
+                raise ValueError("lattice_checkpoint_residence_time_mismatch")
+        if not durations.get(index, 0.0) and any(record.exposure[index]):
+            raise ValueError("lattice_checkpoint_exposure_time_mismatch")
+
+
+def _accumulate_exposure(row, rates, duration):
+    for index, rate in enumerate(rates):
+        row[index] += rate * duration
+        if not math.isfinite(row[index]):
+            raise ValueError("lattice_compensator_out_of_range")
+
+
+def _advance(model, compiled, layout, sampling, interactions, tracked, options, record, horizon):
     generator = np.random.Generator(_bit_generator(record.seed, record))
     residence = Residence(layout, compiled, record.state)
     propensities = _PropensityTree(compiled, record.state, options.rate_update, interactions)
     start_total = propensities.total
     if horizon < record.time_s:
         raise ValueError("stop_time_precedes_lattice_checkpoint")
+    if not start_total and record.pending_hazard is not None:
+        raise ValueError("lattice_checkpoint_hazard_in_absorbing_state")
+    if start_total and record.time_s > record.last_event_time_s and record.pending_hazard is None:
+        raise ValueError("lattice_checkpoint_missing_pending_hazard")
     used = 0
     while record.time_s < horizon:
         total = propensities.total
         if not total:
-            if record.pending_hazard is not None:
-                raise ValueError("lattice_checkpoint_hazard_in_absorbing_state")
             record.time_s = horizon
             break
         if record.pending_hazard is None:
@@ -254,12 +324,14 @@ def _advance(model, compiled, layout, sampling, interactions, options, record, h
             break
         instance = propensities.choose(generator.random())
         forward = propensities.forward(instance)
+        tracked_rates = [propensities.range_total(start, stop) for _, start, stop in tracked]
         for index, duration in sampling.spans(record.last_event_time_s, event_time):
             residence.accumulate(record.residence[index], duration)
+            _accumulate_exposure(record.exposure[index], tracked_rates, duration)
         for index in sampling.count_rows(event_time):
             record.counts[index][2 * instance.rule_index + int(not forward)] += 1
         residence.update(instance.sites, instance.after if forward else instance.before)
-        propensities.refresh(instance.sites)
+        propensities.refresh(instance.changed_sites)
         record.time_s = record.last_event_time_s = event_time
         record.pending_hazard = None
         used += 1
@@ -270,27 +342,35 @@ def _advance(model, compiled, layout, sampling, interactions, options, record, h
     total = propensities.total
     open_spans = dict(sampling.spans(record.last_event_time_s, record.time_s))
     values = [None] * sampling.row_count
+    exposure = [row.copy() for row in record.exposure]
+    tracked_rates = [propensities.range_total(start, stop) for _, start, stop in tracked]
     for index, duration in sampling.spans(0.0, record.time_s):
         integrated = record.residence[index].copy()
-        residence.accumulate(integrated, open_spans.get(index, 0.0))
+        tail = open_spans.get(index, 0.0)
+        residence.accumulate(integrated, tail)
+        _accumulate_exposure(exposure[index], tracked_rates, tail)
         values[index] = window_values(layout, compiled, duration, integrated, record.counts[index])
-    return values, {
-        "seed": record.seed,
-        "trajectory_time_s": record.time_s,
-        "events_total": record.event_count,
-        "events_this_call": used,
-        "propensity_evaluations_this_call": propensities.evaluations,
-        "starting_total_propensity_s_inv": start_total,
-        "final_total_propensity_s_inv": total,
-        "absorbed_at_s": None if total else record.last_event_time_s,
-        "stop_reason": (
-            "event_budget"
-            if record.time_s < horizon
-            else "end_time"
-            if horizon == model.end_time_s
-            else "stop_time"
-        ),
-    }
+    return (
+        values,
+        exposure,
+        {
+            "seed": record.seed,
+            "trajectory_time_s": record.time_s,
+            "events_total": record.event_count,
+            "events_this_call": used,
+            "propensity_evaluations_this_call": propensities.evaluations,
+            "starting_total_propensity_s_inv": start_total,
+            "final_total_propensity_s_inv": total,
+            "absorbed_at_s": None if total else record.last_event_time_s,
+            "stop_reason": (
+                "event_budget"
+                if record.time_s < horizon
+                else "end_time"
+                if horizon == model.end_time_s
+                else "stop_time"
+            ),
+        },
+    )
 
 
 @lru_cache(maxsize=2)
@@ -299,9 +379,23 @@ def _prepare(canonical_document):
     compiled = compile_model(model)
     layout = Layout.build(model, compiled)
     sampling = Sampling.build(model)
-    if len(model.seeds) * sampling.row_count * (layout.size + 2 * len(compiled.rates)) > 4_000_000:
+    counts = Counter(instance.rule_index for instance in compiled.instances)
+    tracked = []
+    start = 0
+    tracked_ids = set(model.track_exposure)
+    for index, rule in enumerate(model.rules):
+        stop = start + counts[index]
+        if rule.id in tracked_ids:
+            tracked.append((index, start, stop))
+        start = stop
+    if (
+        len(model.seeds)
+        * sampling.row_count
+        * (layout.size + 2 * len(compiled.rates) + len(tracked))
+        > 4_000_000
+    ):
         raise ValueError("lattice_replica_observation_storage_limit_exceeded")
-    return compiled, layout, sampling, compile_interactions(model, compiled)
+    return compiled, layout, sampling, compile_interactions(model, compiled), tracked, counts
 
 
 def run_lattice_kmc(document: dict, *, options: dict, checkpoint: dict | None = None) -> dict:
@@ -325,21 +419,24 @@ def _run_single(model, controls, checkpoint):
         raise ValueError("stop_time_exceeds_lattice_end_time")
     normalized = model.model_dump(mode="json")
     fingerprint = digest(normalized)
-    compiled, layout, sampling, interactions = _prepare(canonical_json(normalized))
+    compiled, layout, sampling, interactions, tracked, instances_by_rule = _prepare(
+        canonical_json(normalized)
+    )
     if controls.sampling_tolerance is not None and not sampling.boundaries:
         raise ValueError("lattice_sampling_tolerance_requires_production_blocks")
     row_limit = controls.row_limit if controls.detail == "compact" else None
     records = (
-        [_initial_record(seed, compiled, layout, sampling) for seed in model.seeds]
+        [_initial_record(seed, compiled, layout, sampling, tracked) for seed in model.seeds]
         if checkpoint is None
-        else _load_checkpoint(checkpoint, fingerprint, model, compiled, layout, sampling)
+        else _load_checkpoint(checkpoint, fingerprint, model, compiled, layout, sampling, tracked)
     )
     observations = [
-        _advance(model, compiled, layout, sampling, interactions, controls, record, horizon)
+        _advance(
+            model, compiled, layout, sampling, interactions, tracked, controls, record, horizon
+        )
         for record in records
     ]
     complete = all(record.time_s == model.end_time_s for record in records)
-    instances_by_rule = Counter(instance.rule_index for instance in compiled.instances)
     required_durations = [duration for _, duration in sampling.spans(0.0, model.end_time_s)][:2]
     windows = {}
     for index, (window, duration, end) in enumerate(
@@ -347,18 +444,28 @@ def _run_single(model, controls, checkpoint):
     ):
         eligible = [
             values[index]
-            for record, (values, _) in zip(records, observations, strict=True)
+            for record, (values, _, _) in zip(records, observations, strict=True)
             if duration and record.time_s >= end
         ]
         # Event-budget stops depend on the trajectory. Finalising just the faster
         # replicas would condition the ensemble on their elapsed physical time.
         usable = eligible if len(eligible) == len(records) else []
         windows[window] = aggregate_window(model, compiled, layout, duration, usable, row_limit)
+        if tracked and usable:
+            windows[window]["event_exposure"] = exposure_report(
+                model,
+                tracked,
+                [
+                    (exposure[index], record.counts[index])
+                    for record, (_, exposure, _) in zip(records, observations, strict=True)
+                ],
+                row_limit,
+            )
         windows[window]["completed_replica_count"] = len(eligible)
         start = 0.0 if index == 0 else model.equilibration_s
         windows[window]["absorbed_at_window_start_count"] = sum(
             metadata["absorbed_at_s"] is not None and metadata["absorbed_at_s"] <= start
-            for _, metadata in observations
+            for _, _, metadata in observations
             if duration
         )
         windows[window]["sampling_status"] = (
@@ -372,7 +479,7 @@ def _run_single(model, controls, checkpoint):
         }
         if complete:
             block_errors(
-                windows["production"], [values[2:] for values, _ in observations], compiled
+                windows["production"], [values[2:] for values, _, _ in observations], compiled
             )
         if controls.sampling_tolerance is not None:
             review = {"status": "incomplete"}
@@ -382,14 +489,14 @@ def _run_single(model, controls, checkpoint):
                     compiled,
                     layout,
                     sampling.boundaries[1] - sampling.boundaries[0],
-                    [values[2] for values, _ in observations],
+                    [values[2] for values, _, _ in observations],
                 )
                 last = aggregate_window(
                     model,
                     compiled,
                     layout,
                     sampling.boundaries[-1] - sampling.boundaries[-2],
-                    [values[-1] for values, _ in observations],
+                    [values[-1] for values, _, _ in observations],
                 )
                 review = compare_windows(first, last, controls.sampling_tolerance)
             windows["production"]["block_sampling"]["first_last_comparison"] = review
@@ -403,6 +510,7 @@ def _run_single(model, controls, checkpoint):
         "rng": "numpy.PCG64",
         "numpy_version": np.__version__,
         "rate_update": controls.rate_update,
+        "chemical_balance": compiled.chemistry_report.copy(),
         "lattice": {
             "source": model.lattice.source,
             "mode": model.lattice.mode,
@@ -431,13 +539,14 @@ def _run_single(model, controls, checkpoint):
                 "forward_s_inv": rate.forward,
                 "reverse_s_inv": rate.reverse,
                 "orientation": rule.orientation,
+                "motif": rule.motif,
                 "reservoir_change_forward": rate.reservoir_change.copy(),
                 "provenance": deepcopy(rate.provenance),
             }
             for index, (rule, rate) in enumerate(zip(model.rules, compiled.rates, strict=True))
         ],
         "windows": windows,
-        "replicas": [metadata for _, metadata in observations],
+        "replicas": [metadata for _, _, metadata in observations],
     }
     if interactions is not None:
         summary["local_detailed_balance"] = deepcopy(interactions.report)
@@ -461,7 +570,7 @@ def _run_single(model, controls, checkpoint):
             ),
         }
     if controls.detail == "replicas":
-        for record, (values, metadata) in zip(records, observations, strict=True):
+        for record, (values, exposure, metadata) in zip(records, observations, strict=True):
             metadata["site_state"] = dict(
                 zip((site.id for site in compiled.sites), record.state, strict=True)
             )
@@ -476,6 +585,12 @@ def _run_single(model, controls, checkpoint):
                 )
                 for index, window in enumerate(WINDOWS)
             }
+            if tracked:
+                for index, window in enumerate(WINDOWS):
+                    if values[index] is not None:
+                        metadata["windows"][window]["event_exposure"] = exposure_report(
+                            model, tracked, [(exposure[index], record.counts[index])]
+                        )
             if sampling.boundaries:
                 metadata["production_blocks"] = [
                     dict(
@@ -491,6 +606,12 @@ def _run_single(model, controls, checkpoint):
                     )
                     for index, (start, end) in enumerate(pairwise(sampling.boundaries), start=2)
                 ]
+                if tracked:
+                    for index, block in enumerate(metadata["production_blocks"], 2):
+                        if values[index] is not None:
+                            block["event_exposure"] = exposure_report(
+                                model, tracked, [(exposure[index], record.counts[index])]
+                            )
     if row_limit is not None:
         _compact(summary, row_limit)
     if controls.include_checkpoint or not complete:
@@ -515,6 +636,8 @@ def _compact(summary, row_limit, *, truncate_windows=False):
         for window in summary["windows"].values():
             tables = ("coverage", "pairs", "event_fluxes", "reservoir_fluxes")
             if "coverage" in window:
+                if "event_exposure" in window:
+                    tables = (*tables, "event_exposure")
                 window["row_counts"] = {table: len(window[table]) for table in tables}
                 for table in tables:
                     window[table] = window[table][:row_limit]

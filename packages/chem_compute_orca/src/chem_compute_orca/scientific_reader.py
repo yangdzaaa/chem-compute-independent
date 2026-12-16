@@ -60,6 +60,17 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
             if "FINAL SINGLE POINT ENERGY" not in reference.split(done)[0]:
                 raise ValueError("orca_stationary_energy_missing")
         energy=single_point_reference(reference)["complex_energy_hartree"]
+        if irc_role == "single_point":
+            from .irc import endpoint_record
+
+            return {
+                **endpoint_record(segment, irc_role),
+                "segment": source,
+                "energy_hartree": energy,
+                "energy_selection": {"level": summary_level, "segment_index": source["segment_index"]},
+                "echoed_candidate_id": _candidate_title(segment),
+                "s2": printed_electronic(segment).get("s2"),
+            }
         return {"echoed_candidate_id": _candidate_title(segment),
                 "energy_hartree":energy,"segment":source["segment_index"],"route":route,"printed_electronic":printed_electronic(segment)}
     if fragment_energy:

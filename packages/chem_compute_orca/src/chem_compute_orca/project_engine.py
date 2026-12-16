@@ -13,7 +13,7 @@ from chem_compute_core.project_engine import NativeProjectEngine, project_source
 from chem_compute_core.project_structure_io import read_xyz_structure
 from chem_compute_core.runtime_support import quote_linux
 
-from chem_compute_orca.inputs import audit_input, inspect_input
+from chem_compute_orca.inputs import audit_input, geometry_blockers, inspect_input
 from chem_compute_orca.results import (
     PARSER_CONTRACT,
     assess_output,
@@ -111,17 +111,11 @@ class OrcaProjectEngine(NativeProjectEngine):
                 geometry = read_xyz_structure("orca", dependency, contents[dependency])
                 blockers.extend(geometry["blockers"])
                 if not geometry["blockers"]:
-                    xyz = "\n".join(
-                        symbol + " " + " ".join(map(str, position))
-                        for symbol, position in zip(
-                            geometry["symbols"], geometry["positions"], strict=True
-                        )
+                    atoms = list(zip(geometry["symbols"], geometry["positions"], strict=True))
+                    blockers.extend(
+                        geometry_blockers(atoms, audit["charge"], audit["multiplicity"])
                     )
-                    state = audit_input(
-                        f"! {audit['keywords']}\n* xyz {audit['charge']} {audit['multiplicity']}\n{xyz}\n*\n"
-                    )
-                    blockers.extend(state["blockers"])
-                    audit["atom_count"] = state["atom_count"]
+                    audit["atom_count"] = len(atoms)
         base = re.search(r'(?im)^\s*%base\s+"?([^"\s]+)"?', text)
         if base and base[1] != Path(name).stem:
             blockers.append("orca_base_must_match_input_stem")

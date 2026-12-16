@@ -4,9 +4,10 @@ import numpy as np
 
 from chem_compute_md.hbond_dynamics import _summary
 from chem_compute_md.msd_fit import MsdFitParameters, fit_msd
+from chem_compute_md.time_statistics import residence_bounds, residence_error
 
 
-def _region(mask, t, disp, normal, params, lags, tick):
+def _region(mask, t, disp, normal, params, lags, tick, entry_block=None):
     changes = np.diff(mask.astype(np.int8), axis=0, prepend=0, append=0)
     ids, starts = np.where(changes.T == 1)
     _, ends = np.where(changes.T == -1)
@@ -47,6 +48,12 @@ def _region(mask, t, disp, normal, params, lags, tick):
         left_censored=int(mask[0].sum()),
         right_censored=int(mask[-1].sum()),
         mean_complete_residence_ps=float(durations.mean()) if len(durations) else None,
+        mean_complete_residence_bounds_ps=residence_bounds(t, starts[complete], ends[complete]),
+        **(
+            residence_error(t, starts[complete], durations, entry_block, elapsed=tick is not None)
+            if entry_block is not None
+            else {}
+        ),
         surviving_origins=counts,
         lateral_msd_nm2=msd,
         candidate_diffusion_cm2_s=fit.get("candidate_diffusion_cm2_s"),
@@ -72,7 +79,7 @@ def transport(z, edges, t, disp, normal, selections, window, block, tick=None):
     result = dict(
         lag_ps=lags,
         fit_ps=[selected[0], selected[-1]],
-        limitations="Independent-block SEM. Block boundaries censor events. Survivor-conditioned 2D slopes can be biased by exits, drift and non-diffusive motion.",
+        limitations="Independent-block SEM. Block boundaries censor events in block means. Residence bounds assume single transitions between saved frames. Survivor-conditioned 2D slopes can be biased by exits, drift and non-diffusive motion.",
     )
     for label, ids in selections.items():
         result[label] = []
@@ -81,7 +88,7 @@ def transport(z, edges, t, disp, normal, selections, window, block, tick=None):
         bins[z[:, ids] == edges[-1]] = len(edges) - 2
         for i in range(len(edges) - 1):
             mask = bins == i
-            stats = _region(mask, t, positions, normal, params, lags, tick)
+            stats = _region(mask, t, positions, normal, params, lags, tick, entry_block=block)
             parts = []
             for start in range(0, len(t), block):
                 s = slice(start, start + block)

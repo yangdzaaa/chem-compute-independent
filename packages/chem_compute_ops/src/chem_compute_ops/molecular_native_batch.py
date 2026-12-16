@@ -28,6 +28,8 @@ def batch(service, request):
             snapshot = service._source(path)
             expected = snapshot[1]
             row["sha256"] = expected
+            if "sha256" in spec and spec["sha256"] != expected:
+                raise ValueError("native_wavefunction_revision_mismatch")
             method = spec["charge_method"]
             ids = spec["orbital_ids"]
             if not ids or len(ids) != len(set(ids)):

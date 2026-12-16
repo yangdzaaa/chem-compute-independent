@@ -31,6 +31,7 @@ from .kinetics_inference_forward import (
 )
 from .kinetics_inference_inputs import INPUT_VERSION, InferenceInput
 from .kinetics_inference_profiles import profile_specs, summarize_profile
+from .kinetics_inference_uncertainty import observation_interval, parameter_uncertainty
 
 RESULT_VERSION = "chem.compute.kinetics-inference-result.v1"
 CHECKPOINT_VERSION = "chem.compute.kinetics-inference-checkpoint.v2"
@@ -47,6 +48,7 @@ RUNTIME = {
                 f"{__package__}.kinetics_inference_forward",
                 f"{__package__}.kinetics_inference_inputs",
                 f"{__package__}.kinetics_inference_profiles",
+                f"{__package__}.kinetics_inference_uncertainty",
             )
         }
     ),
@@ -408,6 +410,89 @@ def _sensitivity(prepared, counts, specification, best, budget):
     )
 
 
+def _holdout_intervals(prepared, validation, parameters, settings, values, covariance, budget):
+    """Differentiate blind predictions in their declared error space."""
+    level = settings.interval_level
+    if validation is None:
+        return dict(status="holdout_unavailable", level=level)
+    if covariance["status"] != "available":
+        return dict(status=covariance["status"], level=level)
+    matrix = np.asarray(covariance["covariance_ev2"])
+    lower, upper = _bounds(parameters)
+    groups = {}
+    for condition in validation["conditions"]:
+        if condition["status"] != "evaluated":
+            groups[condition["condition_id"]] = dict(status=condition["status"])
+            continue
+        entry = prepared[condition["condition_id"]]
+
+        def predictions(at, entry=entry):
+            result = predict(entry, parameters, at, budget.solve)
+            if _steady_failures([result]):
+                raise ValueError("perturbation_left_sampled_steady_window")
+            return np.asarray(
+                [
+                    _transform(prediction["predicted"], row.noise)
+                    for row, prediction in zip(
+                        entry.specification.observations, result["observations"], strict=True
+                    )
+                ]
+            )
+
+        try:
+            center = predictions(values)
+            step = settings.difference_step_ev
+            coarse = _jacobian(predictions, values, lower, upper, step)
+            jac = _jacobian(predictions, values, lower, upper, step / 2)
+        except (ValueError, ArithmeticError) as exc:
+            groups[condition["condition_id"]] = dict(
+                status="perturbation_unavailable", reason=str(exc)
+            )
+            continue
+        intervals = {}
+        for row, mean, grad, coarse_grad in zip(
+            entry.specification.observations, center, jac, coarse, strict=True
+        ):
+            widths = upper - lower
+            if np.linalg.norm((grad - coarse_grad) * widths) > (
+                1e-6 * row.noise.mean_sigma + 0.05 * np.linalg.norm(grad * widths)
+            ):
+                intervals[row.id] = dict(status="unstable_sensitivity")
+                continue
+            try:
+                result = observation_interval(
+                    mean,
+                    grad,
+                    matrix,
+                    row.noise.mean_sigma,
+                    level,
+                    row.noise.model == "log_gaussian",
+                )
+            except (ValueError, ArithmeticError):
+                intervals[row.id] = dict(status="numerically_unresolved")
+                continue
+            intervals[row.id] = dict(
+                status="estimated",
+                unit=row.observable.unit,
+                gradient_in_error_space_per_ev=grad.tolist(),
+                **result,
+            )
+        result_status = (
+            "estimated"
+            if all(i["status"] == "estimated" for i in intervals.values())
+            else "partial"
+        )
+        groups[condition["condition_id"]] = dict(status=result_status, observations=intervals)
+    return dict(
+        status="estimated"
+        if all(g["status"] == "estimated" for g in groups.values())
+        else "partial",
+        level=level,
+        method="pointwise_delta_method_with_independent_declared_noise",
+        conditions=groups,
+    )
+
+
 def _bootstrap_replicate(prepared, training_groups, specification, best, training, index, budget):
     cfg, parameters = specification.settings, specification.parameters
     rng = np.random.default_rng(np.random.SeedSequence([cfg.seed, 1, index]))
@@ -531,7 +616,7 @@ class _FitUnits:
                 payload = {name: checkpoint[name] for name in (*self.header, "records", "active")}
                 if (
                     any(payload[name] != value for name, value in self.header.items())
-                    or checkpoint["sha256"] != digest(payload)
+                    or checkpoint["sha256"] != digest(payload, stream=True)
                     or not isinstance(payload["records"], list)
                 ):
                     raise ValueError("checkpoint_mismatch_or_corruption")
@@ -572,7 +657,7 @@ class _FitUnits:
 
     def checkpoint(self):
         payload = deepcopy(dict(self.header, records=self.records, active=self.active))
-        return dict(payload, sha256=digest(payload))
+        return dict(payload, sha256=digest(payload, stream=True))
 
     def run(self, unit_id, operation, *args, **kwargs):
         self.budget.check()
@@ -783,6 +868,13 @@ def _result_view(result, output, units):
         result["profiles"] = [
             {k: v for k, v in row.items() if k != "points"} for row in result["profiles"]
         ]
+        local = result["local_parameter_uncertainty"]
+        result["local_parameter_uncertainty"] = {
+            k: v for k, v in local.items() if k not in {"correlation", "covariance_ev2"}
+        }
+        result["holdout_intervals"] = {
+            k: v for k, v in result["holdout_intervals"].items() if k != "conditions"
+        }
     result["detail"] = output.detail
     if output.include_checkpoint:
         result["checkpoint"] = units.checkpoint()
@@ -839,16 +931,39 @@ def fit_kinetics(
         training = validation = diagnostics = None
         folds, replicates = [], []
         nearby = _near_optima(starts, best, parameters)
+        local = dict(status="fit_unresolved")
+        holdout_intervals = dict(status="not_requested")
         if best is not None:
             values = np.asarray(best["values_ev"])
             training = units.run("training", _assess, prepared, counts, parameters, values, budget)
             diagnostics = units.run(
                 "sensitivity", _sensitivity, prepared, counts, specification, best, budget
             )
+            local = parameter_uncertainty(
+                diagnostics,
+                best,
+                nearby,
+                sum(len(prepared[i].specification.observations) for i in counts),
+                len(parameters),
+            )
             if best["status"] == "converged" and holdout_ids:
                 validation = units.run(
                     "holdout", _assess, prepared, holdout_ids, parameters, values, budget
                 )
+            if settings.holdout_intervals:
+                holdout_intervals = units.run(
+                    "holdout_intervals",
+                    _holdout_intervals,
+                    prepared,
+                    validation,
+                    parameters,
+                    settings,
+                    values,
+                    local,
+                    budget,
+                )
+        elif settings.holdout_intervals:
+            holdout_intervals = dict(status="fit_unresolved")
         if settings.cross_validate:
             folds = [
                 _fit_fold(prepared, training_groups, group, specification, index, budget, units)
@@ -907,6 +1022,8 @@ def fit_kinetics(
         independent_validation=validation,
         cross_validation=folds,
         sensitivity=diagnostics,
+        local_parameter_uncertainty=local,
+        holdout_intervals=holdout_intervals,
         uncertainty=_intervals(settings, replicates, diagnostics, parameters),
         profiles=profiles,
         forward_solves=budget.used,

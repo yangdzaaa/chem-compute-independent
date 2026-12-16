@@ -159,13 +159,35 @@ def test_sealed_review_reused(poll):
     path, run, _ = poll
     original = "SCF Done: E(RHF) = -1.0\nNormal termination of Gaussian\n"
     path.write_text(original + "--Link1--\nSCF Done: E(RHF) = -2.0\n")
-    assert run(segment_index=0)["io"]["final_review_bytes"] == len(original)
+    first = run(segment_index=0)
+    assert first["io"]["final_review_bytes"] == 0
+    assert first["io"]["buffered_review_bytes"] == len(original)
     with path.open("a") as f:
         f.write("SCF Done: E(RHF) = -3.0\n")
     row = run(segment_index=0)
     assert row["energy_hartree"] == -1 and row["io"]["review_reused"]
     assert row["progress"]["segment"] == 1 and row["segment"] == 0
     assert run()["status"] == "blocked"
+
+
+def test_completed_restart_reuses_verified_new_bytes(poll):
+    import hashlib
+
+    logfile, run, _ = poll
+    initial = b"SCF Done: E(RHF) = -1.0\nNormal termination of Gaussian\n"
+    logfile.write_bytes(initial)
+    parts = [dict(path=logfile.name, sha256=hashlib.sha256(initial).hexdigest())]
+    assert run(source=dict(parts=parts))["energy_hartree"] == -1
+    new = b"--Link1--\nSCF Done: E(RHF) = -2.0\nNormal termination of Gaussian\n"
+    tail = logfile.with_name("restart.part")
+    tail.write_bytes(new)
+    parts.append(dict(path=tail.name, sha256=hashlib.sha256(new).hexdigest()))
+    appended = run(source=dict(parts=parts))
+    assert appended["energy_hartree"] == -2 and appended["segment"] == 1
+    assert appended["io"]["read_bytes"] == len(new)
+    assert appended["io"]["final_review_bytes"] == 0
+    assert appended["io"]["buffered_review_bytes"] == len(new)
+    assert run(source=dict(parts=parts), refresh=True)["progress"] == appended["progress"]
 
 
 def test_orca_restart_banner_without_second_version(poll):

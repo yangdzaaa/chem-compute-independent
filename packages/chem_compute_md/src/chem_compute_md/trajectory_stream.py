@@ -124,7 +124,7 @@ def blocks(
         raise ValueError("trajectory final step differs from requested step")
 
 
-def _rolling(paths, atoms, chunk, interval, target, state, cursor, history):
+def _rolling(paths, atoms, chunk, interval, target, state, cursor, history, terminal_unchanged):
     import mdtraj as md
 
     from chem_compute_md.online import growing_blocks
@@ -134,6 +134,11 @@ def _rolling(paths, atoms, chunk, interval, target, state, cursor, history):
     previous = state.get("cursor", {}).get("time")
     last = state.get("last_step")
     begin = max(0, len(history) - 1)
+    if terminal_unchanged:
+        begin = len(history)
+        cursor.update(state["cursor"])
+        if begin < len(paths) and cursor["pending_bytes"]:
+            raise ValueError("incomplete nonterminal frame")
     for i in range(begin, len(paths)):
         path = str(paths[i])
         offset = count = 0
@@ -205,6 +210,9 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     vectors = options.pop("_vectors")
     validate_bins = options.pop("_bins")
     target = options.pop("expected_last_step", None)
+    interval = options.get("step_interval")
+    if not 1 <= chunk <= 65536 or (interval is not None and interval < 1):
+        raise ValueError("invalid chunk size or step interval")
     if set(options) - {
         "surface",
         "carbon",
@@ -281,12 +289,11 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     stats = dict(state.get("observables", {}))
     if growing:
         total = state.get("total", 0)
+    terminal_unchanged = growing and done > 0 and files[done - 1] == state["files"][-1]
     reader = (
-        _rolling(paths, atoms, chunk, options.get("step_interval"), target, state, cursor, history)
+        _rolling(paths, atoms, chunk, interval, target, state, cursor, history, terminal_unchanged)
         if growing
-        else blocks(
-            paths[done:], atoms, chunk, options.get("step_interval"), target, history, state
-        )
+        else blocks(paths[done:], atoms, chunk, interval, target, history, state)
     )
     for xyz, t, s, box in reader:
         last = int(s[-1])

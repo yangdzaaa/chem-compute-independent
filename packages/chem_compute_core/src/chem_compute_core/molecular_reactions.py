@@ -50,6 +50,12 @@ def _read_energy(row, record, spec, conf, p, shift, engine, summary):
         raise ValueError("invalid_multiplicity")
     if not all(finite(record[k]) for k in ("temperature", "pressure", "freeenergy", "electronic")):
         raise ValueError("nonfinite_thermochemistry")
+    correction = record["freeenergy"] - record["electronic"]
+    if "printed_gibbs_correction_hartree" in record:
+        printed = record["printed_gibbs_correction_hartree"]
+        if not finite(printed) or not math.isclose(printed, correction, rel_tol=0, abs_tol=2e-6):
+            raise ValueError("printed_gibbs_correction_mismatch")
+        row["printed_gibbs_correction_hartree"] = printed
     # A concentration reference requires an equivalent ideal-gas pressure in the source.
     pressure = 1 if p["reference"] == "1atm" else R * record["temperature"] * 1000 / atm
     pressure_tolerance = 0.0001 if p["reference"] == "1atm" else 0.005
@@ -63,26 +69,39 @@ def _read_energy(row, record, spec, conf, p, shift, engine, summary):
     freqs = record["frequencies_cm1"]
     linear = np.linalg.matrix_rank(np.array(xyz) - np.mean(xyz, axis=0), tol=1e-5) == 1
     ts = spec["role"] == "ts"
+    imaginary_modes = [
+        {"mode_index": index, "frequency_cm1": value}
+        for index, value in enumerate(freqs)
+        if finite(value) and value < 0
+    ]
+    expected_mode_count = 3 * n - (5 if linear else 6)
     if (
         spec["role"] not in ("ts", "minimum")
         or n < 2
-        or len(freqs) != 3 * n - (5 if linear else 6)
+        or len(freqs) != expected_mode_count
         or not all(finite(v) and v != 0 for v in freqs)
-        or sum(v < 0 for v in freqs) != int(ts)
+        or len(imaginary_modes) != int(ts)
     ):
         raise ValueError("stationary_point_modes_invalid")
     row.update(
         frequencies_cm1=freqs,
-        imaginary_cm1=[v for v in freqs if v < 0],
+        expected_mode_count=expected_mode_count,
+        imaginary_cm1=[mode["frequency_cm1"] for mode in imaginary_modes],
+        imaginary_modes=imaginary_modes,
         electronic_hartree=record["electronic"],
         printed_g_hartree=record["freeenergy"],
-        thermal_correction_hartree=record["freeenergy"] - record["electronic"],
+        thermal_correction_hartree=correction,
         standard_shift_hartree=shift,
         observed_pressure_atm=record["pressure"],
         observed_temperature_k=record["temperature"],
         route=record["route"],
         state=record["state"],
     )
+    if ts and (minimum := p.get("ts_min_abs_imaginary_cm1")) is not None:
+        if not finite(minimum) or minimum <= 0:
+            raise ValueError("positive_ts_imaginary_frequency_threshold_required")
+        if abs(imaginary_modes[0]["frequency_cm1"]) < minimum:
+            raise ValueError("ts_imaginary_frequency_below_threshold")
     qh = cp = 0.0
     if "qh_cutoff_cm1" in p:
         if record.get("quasi_rrho_printed"):
@@ -339,12 +358,20 @@ def reaction_batch(engine, version, p, source, reader):
                         "ONIOM",
                     ):
                         raise ValueError("explicit_correlated_model_same_environment_required")
-                    rec = reader(path, raw, segment_index=segment, irc_role=kind)
+                    rec = reader(
+                        path,
+                        raw,
+                        segment_index=segment,
+                        irc_role=kind,
+                        summary_level=model["method"],
+                    )
                     _route(rec["route"], model)
-                    energy = reader(path, raw, segment_index=segment, summary_level=model["method"])
-                    if energy["segment"] != rec["segment"]["segment_index"]:
+                    selection = rec["energy_selection"]
+                    if (
+                        selection["segment_index"] != rec["segment"]["segment_index"]
+                        or selection["level"] != model["method"]
+                    ):
                         raise ValueError("single_point_energy_geometry_segment_mismatch")
-                    rec["energy_hartree"] = energy["energy_hartree"]
                 else:
                     rec = reader(path, raw, segment_index=segment, irc_role=kind)
                     _route(rec["route"], p)
@@ -562,6 +589,7 @@ def reaction_batch(engine, version, p, source, reader):
                                     "sha256",
                                     "segment",
                                     "energy_hartree",
+                                    "energy_selection",
                                     "state",
                                     "reader",
                                 )
