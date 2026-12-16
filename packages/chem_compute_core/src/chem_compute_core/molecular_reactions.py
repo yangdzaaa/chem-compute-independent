@@ -169,7 +169,35 @@ def _ensemble(rows, rt):
     }
 
 
+def _check_isotopes(expected, record, mapping):
+    observed = record.get("isotope_masses_amu")
+    if observed is None or len(observed) != len(mapping):
+        raise ValueError("printed_isotope_masses_required")
+    masses = [observed[i] for i in mapping]
+    if any(
+        not finite(value) or abs(value - mass) > 0.01
+        for value, mass in zip(masses, expected, strict=True)
+    ):
+        raise ValueError("mapped_isotope_masses_mismatch")
+    return masses
+
+
 def _reaction(row, reaction, species, ensembles, conformers):
+    check_isotopes = any(
+        "isotope_masses_amu" in species[name]
+        for name in set(reaction["reactants"])
+        | set(reaction["products"])
+        | ({reaction["ts"]} if "ts" in reaction else set())
+    )
+
+    def inventory(spec):
+        if not check_isotopes:
+            return Counter(spec["atomnos"])
+        masses = spec.get("isotope_masses_amu")
+        if masses is None:
+            raise ValueError("isotope_inventory_required_for_all_reaction_species")
+        return Counter(zip(spec["atomnos"], (round(v) for v in masses), strict=True))
+
     def side(coeffs):
         if not coeffs or any(type(v) is not int or v < 1 for v in coeffs.values()):
             raise ValueError("positive_stoichiometry_required")
@@ -180,7 +208,7 @@ def _reaction(row, reaction, species, ensembles, conformers):
             spec = species[name]
             if spec["role"] != "minimum" or not ensembles[name]["used"]:
                 raise ValueError("minimum_ensemble_unavailable:" + name)
-            atoms.update({z: k * count for z, k in Counter(spec["atomnos"]).items()})
+            atoms.update({z: k * count for z, k in inventory(spec).items()})
             charge += count * spec["charge"]
             energy.append(count * ensembles[name]["g_hartree"])
         return atoms, charge, math.fsum(energy)
@@ -198,7 +226,7 @@ def _reaction(row, reaction, species, ensembles, conformers):
             species[ts]["role"] != "ts"
             or not ensembles[ts]["used"]
             or species[ts]["charge"] != charge
-            or Counter(species[ts]["atomnos"]) != atoms
+            or inventory(species[ts]) != atoms
         ):
             raise ValueError("ts_unavailable_or_unbalanced")
         for r in conformers:
@@ -415,6 +443,26 @@ def reaction_batch(engine, version, p, source, reader):
                 if type(row["degeneracy"]) is not int or row["degeneracy"] < 1:
                     raise ValueError("positive_integer_degeneracy_required")
                 record = read(conf, "stationary")
+                expected_masses = spec.get("isotope_masses_amu")
+                if expected_masses is not None:
+                    if len(expected_masses) != len(spec["atomnos"]) or any(
+                        not finite(mass) or mass <= 0 for mass in expected_masses
+                    ):
+                        raise ValueError("invalid_isotope_mass_inventory")
+                    n = len(spec["atomnos"])
+                    mapping = conf.get("atom_map", list(range(n)))
+                    if any(type(i) is not int for i in mapping) or sorted(mapping) != list(
+                        range(n)
+                    ):
+                        raise ValueError("stationary_atom_map_not_bijective")
+                    row["isotope_masses_amu"] = _check_isotopes(expected_masses, record, mapping)
+                    if "optimization" in conf:
+                        reference = conf["optimization"]
+                        optimized = read(reference, "optimization")
+                        optimization_map = record["optimization"]["atom_map"]
+                        _check_isotopes(
+                            expected_masses, optimized, [optimization_map[i] for i in mapping]
+                        )
                 if "optimization" in record:
                     row["optimization"] = record["optimization"]
                 if "candidate_id" in conf:
@@ -466,6 +514,18 @@ def reaction_batch(engine, version, p, source, reader):
                         for other in geometries
                     ):
                         raise ValueError("duplicate_optimized_geometry")
+                elif "atom_map" in conf:
+                    numbers, positions = record["frames"][-1]
+                    mapping = conf["atom_map"]
+                    if any(type(i) is not int for i in mapping) or sorted(mapping) != list(
+                        range(len(numbers))
+                    ):
+                        raise ValueError("stationary_atom_map_not_bijective")
+                    record["frames"][-1] = (
+                        [numbers[i] for i in mapping],
+                        [positions[i] for i in mapping],
+                    )
+                    row["atom_map"] = mapping
                 row["energy_scope"] = record.get("energy_scope", "molecular")
                 if row["energy_scope"] == "oniom":
                     row["layer_model"] = record["layer_model"]
@@ -568,6 +628,8 @@ def reaction_batch(engine, version, p, source, reader):
                         raise ValueError("single_point_atom_map_not_bijective")
                     z = [source_numbers[i] for i in mapping]
                     xyz = np.asarray([source_xyz[i] for i in mapping], dtype=float)
+                    if expected_masses is not None:
+                        _check_isotopes(expected_masses, point, mapping)
                     if (
                         z != spec["atomnos"]
                         or point["state"] != record["state"]
@@ -612,6 +674,12 @@ def reaction_batch(engine, version, p, source, reader):
                         or [path["charge"], path["multiplicity"]] != record["state"]
                     ):
                         raise ValueError("ts_irc_not_matched")
+                    if expected_masses is not None:
+                        for role in ("forward", "reverse", "reactant", "product"):
+                            direction_record = path["records"][role]
+                            _check_isotopes(
+                                expected_masses, direction_record, direction_record["atom_map"]
+                            )
                     for direction in ("forward", "reverse"):
                         if (
                             _rmsd(

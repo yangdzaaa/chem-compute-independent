@@ -5,6 +5,24 @@ import re
 from .family_evidence import NUMBER, extract_family_evidence, finite_numbers
 
 
+def _printed_masses(segment, numbers):
+    # The frequency thermochemistry table can reflect a ReadIsotopes override.
+    rows = re.findall(
+        rf"(?im)^\s*Atom\s+(\d+)\s+has atomic number\s+(\d+)\s+and mass\s+({NUMBER})",
+        segment,
+    )
+    if rows:
+        if [(int(i), int(z)) for i, z, _ in rows] == list(enumerate(numbers, 1)):
+            return [finite_numbers(mass)[0] for _, _, mass in rows]
+        return None
+    weights = [
+        value
+        for line in re.findall(r"(?m)^[ \t]*AtmWgt=([^\r\n]*)", segment)
+        for value in finite_numbers(line)
+    ]
+    return weights if len(weights) == len(numbers) else None
+
+
 def endpoint_record(segment, role):
     if not re.search(r"(?m)^\s*Normal termination of Gaussian", segment) or re.search(
         r"Error termination|Optimization stopped|Convergence failure", segment, re.I
@@ -34,6 +52,8 @@ def endpoint_record(segment, role):
             raise ValueError(role + "_unfinished_orientation")
         frames.append((nums, xyz))
     record = {"frames": frames, "state": list(map(int, states.pop()))}
+    if frames and (masses := _printed_masses(segment, frames[-1][0])) is not None:
+        record["isotope_masses_amu"] = masses
     evidence = extract_family_evidence(segment)
     route = " ".join(re.findall(r"(?m)^[ \t]*#.*$", segment))
     if role in ("optimization", "frequency"):

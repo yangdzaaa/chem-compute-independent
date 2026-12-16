@@ -8,6 +8,38 @@ from ase.data import atomic_numbers
 from .results import NUMBER, printed_vibrations, without_credits
 
 
+def _printed_masses(segment, numbers):
+    headers = list(
+        re.finditer(r"(?m)^[ \t]*NO\s+LB\s+ZA\s+FRAG\s+MASS\s+X\s+Y\s+Z[ \t]*$", segment)
+    )
+    lines = re.compile(r"[^\r\n]*(?:\r?\n|$)")
+    tables = []
+    for header in headers:
+        table = []
+        first_row = segment.find("\n", header.end()) + 1
+        if not first_row:
+            return None
+        for match in lines.finditer(segment, first_row):
+            line = match[0]
+            if not line.strip():
+                break
+            fields = line.split()
+            if (
+                len(fields) != 8
+                or fields[0] != str(len(table))
+                or atomic_numbers.get(fields[1].capitalize())
+                != (numbers[len(table)] if len(table) < len(numbers) else None)
+            ):
+                return None
+            if not re.fullmatch(NUMBER, fields[4]):
+                return None
+            table.append(float(re.sub(r"[dD]", "E", fields[4])))
+        if len(table) != len(numbers):
+            return None
+        tables.append(table)
+    return tables[0] if tables and all(table == tables[0] for table in tables) else None
+
+
 def endpoint_record(segment, role):
     segment = without_credits(segment)
     if not re.search(r"\*+\s*ORCA TERMINATED NORMALLY\s*\*+", segment) or re.search(
@@ -37,6 +69,8 @@ def endpoint_record(segment, role):
             raise ValueError(role + "_empty_cartesian_frame")
         frames.append((nums, xyz))
     record = {"frames": frames, "state": state}
+    if frames and (masses := _printed_masses(segment, frames[-1][0])) is not None:
+        record["isotope_masses_amu"] = masses
     route = " ".join(re.findall(r"(?m)^[ \t]*(?:\|\s*\d+>\s*)?!.*$", segment))
     if role == "single_point":
         if not frames or "THE OPTIMIZATION HAS CONVERGED" in segment:
