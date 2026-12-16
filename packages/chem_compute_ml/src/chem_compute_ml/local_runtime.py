@@ -592,6 +592,7 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
             "model_load_seconds": computed.get("model_load_seconds"),
             "model_loaded": computed.get("model_loaded"),
             "checkpoint_wait_seconds": computed.get("checkpoint_wait_seconds"),
+            "rejected_checkpoint_ids": computed.get("rejected_checkpoint_ids", []),
             "reused_frames": sum(bool(row.get("reused")) for row in rows),
             "new_frames": sum(not bool(row.get("reused")) for row in rows),
             "execution_completed": True,
