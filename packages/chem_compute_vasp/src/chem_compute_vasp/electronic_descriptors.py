@@ -68,17 +68,32 @@ def moments(x, y, window):
     lo, hi = window
     if lo < x[0] or hi > x[-1]:
         return None, None, None
-    knots = np.r_[lo, x[(x > lo) & (x < hi)], hi]
+    left = int(np.searchsorted(x, lo, side="right"))
+    right = int(np.searchsorted(x, hi, side="left"))
+    knots = np.r_[lo, x[left:right], hi]
+    weights_at_knots = np.r_[np.interp(lo, x, y), y[left:right], np.interp(hi, x, y)]
     # Two-point Gauss quadrature integrates cubic polynomials exactly.
-    half = np.diff(knots) / 2
-    mid = knots[:-1] + half
-    nodes = np.concatenate([mid - half / math.sqrt(3), mid + half / math.sqrt(3)])
-    weights = np.tile(half, 2) * np.interp(nodes, x, y)
-    area = float(weights.sum())
+    fraction = (1 - 1 / math.sqrt(3)) / 2
+
+    def quadrature():
+        for start in range(0, len(knots) - 1, 2048):
+            stop = min(start + 2048, len(knots) - 1)
+            lower, upper = knots[start:stop], knots[start + 1 : stop + 1]
+            y_lower, y_upper = weights_at_knots[start:stop], weights_at_knots[start + 1 : stop + 1]
+            width = upper - lower
+            for ratio in (fraction, 1 - fraction):
+                nodes = lower + ratio * width
+                weights = (y_lower + ratio * (y_upper - y_lower)) * width / 2
+                yield nodes, weights
+
+    area = first = 0.0
+    for nodes, weights in quadrature():
+        area += float(weights.sum())
+        first += float(weights @ (nodes - lo))
     if area <= 0:
         return area, None, None
-    center = float(weights @ nodes / area)
-    variance = float(weights @ ((nodes - center) ** 2) / area)
+    center = lo + first / area
+    variance = sum(float(weights @ ((nodes - center) ** 2)) for nodes, weights in quadrature()) / area
     return area, center, math.sqrt(variance) if variance >= 0 else None
 
 
@@ -624,7 +639,7 @@ def dos_batch(root: Path, options: dict, *, reuse=None, cache=None) -> dict[str,
                     )
 
                 info, records = json.loads(
-                    cache.get(["dos.v6", sample, recipe], compute) if cache else compute()
+                    cache.get(["dos.v7", sample, recipe], compute) if cache else compute()
                 )
                 unchanged([verified])
                 if reuse is not None and cache_activity.dos_hit:

@@ -331,6 +331,8 @@ For matched clean and adsorbed surfaces discover the full schema for `electronic
 }
 ```
 
+For side-specific comparisons, `pair.clean_surface` can declare the clean slab cut separately. Use the same oriented normal on both sides of the pair. Set `pair.projection_frames` only when the actual Cartesian axes are known for both runs. Directional orbital and spin differences with incompatible frames remain missing. Scalar complete-shell DOS and spin sums remain available when their source channels are complete. Diagonal orbital populations cannot recover off-diagonal coherences.
+
 Read `paired_changes.records` for clean and adsorbed values, their difference, the unit, and the reason a feature is missing. DOS windows are in eV. `cell_dos_normalization=per_area` applies the a–b cell area to total DOS state counts only. A vacuum-referenced window requires a flat plateau on the chosen side. Conflicting potential definitions invalidate the vacuum-based difference, and an unreported definition remains unknown. A failed plateau on the opposite side can leave the chosen side usable. A magnetic sign change on mapped sites leaves spin-resolved differences unverified. Bond comparisons require the same mapped periodic bond and orbital basis. Directional orbital comparisons also require a common orbital frame.
 
 For collinear PDOS, inspect `projection_error` on the affected spin. One valid spin remains available, and the sum requires both. DOS integration uses the piecewise-linear curve on its original energy knots and interpolates at the requested boundaries. SOC and noncollinear inputs are outside this collinear descriptor model. Explicit atom indices or mapped sites let the reader skip unrelated projections while preserving the original atom order.
@@ -348,13 +350,22 @@ With `chgdiff` and `charge_dipole`, provide an explicit surface orientation, cha
   "parse_only": true,
   "dataset": {
     "components": ["chgdiff"],
-    "charge_dipole": {"cut_density_max_e_per_angstrom3": 0.00001},
+    "charge_dipole": {
+      "cut_density_max_e_per_angstrom3": 0.00001,
+      "side_split_fraction": 0.5
+    },
     "neutrality_tolerance_e": 0.00001,
     "surface": {"origin_c": 0.75, "axis_sign": 1, "clearance_angstrom": 0.1},
     "detail": true
   }
 }
 ```
+
+The split divides the unwrapped fractional coordinate into lower and upper regions. Both side dipoles use the same cut as origin so they sum to the total. Individual side charges can be nonzero, making individual side moments origin-dependent. Compare only equivalent cuts and splits.
+
+For an unlabelled candidate, export a separate pair using the training method and descriptor definitions. Read its nonmissing deltas in `training_handoff.recipe.request_order`. Use that vector with the existing `feature_explanation_v1` candidate input and pin the trained artifact digest. Keep the candidate XML and companion digests with the paired CSV.
+
+Use `bond_labels` in the sample and its clean pair to compare sets of periodic bonds. The reported mean and population standard deviation require each member to pass that column's checks. Match endpoints, periodic images and orbital bases through the atom map. A sign or integral conflict in one spin marks the corresponding statistic unavailable. Restore the matching LOBSTER output and retry.
 
 Each entry of `paired_changes.groups` contains one method, reference and set of available features. Use its `recipe_sha256`, `samples`, `materials` and CSV SHA-256 to track the export. The CSV header carries both XML digests and the feature columns, with units and reference windows in the recipe. Groups are descriptive, including single-material groups and records with incomplete companion evidence. Use `paired_changes.training_handoff` only after its blockers clear and the selected features have independent material groups. Work functions, local potentials and vacuum-referenced DOS require matching reported potential definitions across all training samples. Total DOS may remain usable when PDOS or volumetric files are absent. Keep missing values empty. Recover the matching source for a missing projection, damaged gzip, incompatible reference or stale digest, then rerun and recheck the affected features and group digest.
 

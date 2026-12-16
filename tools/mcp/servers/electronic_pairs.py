@@ -7,7 +7,7 @@ import json
 import math
 from urllib.parse import quote
 
-from servers.electronic_dataset import CHARGE_DIPOLE
+from servers.electronic_dataset import bond_key
 
 PAIR_DUPLICATE_REL_TOL = 1e-10
 PAIR_DUPLICATE_ABS_TOL = 1e-8
@@ -147,6 +147,89 @@ def mapping_analysis(ads, clean, ids, before, shifts, pair, surface):
     }
 
 
+def projection_frame_status(frames, rotated):
+    import numpy as np
+
+    status = {}
+    for name in ("orbital_axes", "spin_axis"):
+        sides = [frame.get(name) for frame in (frames.get("clean", {}), frames.get("adsorbed", {}))]
+        for axes in sides:
+            if axes is None:
+                continue
+            axes = np.asarray(axes, dtype=float)
+            expected = (3, 3) if name == "orbital_axes" else (3,)
+            if axes.shape != expected or not np.isfinite(axes).all():
+                raise ValueError("invalid_projection_frame:" + name)
+            if name == "orbital_axes":
+                valid = np.allclose(axes @ axes.T, np.eye(3), atol=1e-6, rtol=0) and np.linalg.det(axes) > 0
+            else:
+                valid = np.isclose(np.linalg.norm(axes), 1, atol=1e-6, rtol=0)
+            if not valid:
+                raise ValueError("invalid_projection_frame:" + name)
+        if all(axes is None for axes in sides):
+            status[name] = "cell_rotated" if name == "orbital_axes" and rotated else "undeclared"
+        elif any(axes is None for axes in sides):
+            status[name] = "one_side_undeclared"
+        else:
+            status[name] = "matched" if np.allclose(*sides, atol=1e-6, rtol=0) else "mismatch"
+    return status
+
+
+def oriented_normal(source, surface):
+    import numpy as np
+
+    a, b, c = np.asarray(source["lattice_angstrom"], dtype=float)
+    normal = np.cross(a, b)
+    direction = surface["axis_sign"] * (1 if normal @ c > 0 else -1)
+    return normal * direction / np.linalg.norm(normal)
+
+
+def spin_dependent(name, component):
+    tokens = name.split(".")
+    if component in {"dos", "occupied"}:
+        return tokens[-2] in {"up", "down"}
+    if component in {"cohp", "coop"}:
+        return tokens[-2 if tokens[0] == "bond_set" else -1] in {"up", "down"}
+    return component == "moments"
+
+
+def bond_set_basis(members, ids=None, images=None):
+    basis = {}
+    for member in members:
+        indices = member["indices"]
+        image = member["translation"]
+        if ids is not None:
+            a, b = indices
+            indices = [ids[a - 1], ids[b - 1]]
+            image = [t + j - i for t, i, j in zip(image, images[a - 1], images[b - 1], strict=True)]
+        key = bond_key(indices, image)
+        orbitals = member["orbital_pairs"]
+        if key != (*indices, *image):
+            orbitals = sorted("-".join(pair.split("-")[::-1]) for pair in orbitals)
+        basis[key] = orbitals
+    return basis
+
+
+def paired_bond_set(clean, adsorbed, ids, images, geometry, orbital_mismatch):
+    before = clean.get("members", ())
+    previous = bond_set_basis(before, ids, images)
+    current = bond_set_basis(adsorbed.get("members", ()))
+    if not previous or previous.keys() != current.keys():
+        return "bond_set_identity_mismatch", {}
+    ambiguous = geometry["alternatives_by_clean_atom"] if geometry else {}
+    if any(str(atom) in ambiguous for member in before for atom in member["indices"]):
+        return "ambiguous_bond_set_mapping", {}
+    if previous != current:
+        return "bond_set_orbital_basis_mismatch", {}
+    if orbital_mismatch and any(previous.values()):
+        return "bond_set_orbital_frame_rotated", {}
+    return None, {
+        "reference": "lobster_fermi",
+        "member_count": len(previous),
+        "orbital_pairs": sorted(previous.values()),
+    }
+
+
 def one(
     root, batch, config, cache, ads, row, audit, units, components, render, ads_survey, ads_missing
 ):
@@ -217,6 +300,8 @@ def one(
         projection = spec["band_projection"]
         clean_spec["band_projection"] = dict(projection, atom=ids.index(projection["atom"]) + 1)
     options.update(detail=True, files={cid: clean_spec})
+    if "clean_surface" in pair:
+        options["surface"] = pair["clean_surface"]
     attachment = {"structure": pair["structure"]} if "structure" in pair else {}
     result = render(
         root,
@@ -239,6 +324,16 @@ def one(
     )
     areas = cell_geometry(ads, clean, pair.get("allow_rigid_rotation", False))
     rotated = not np.allclose(ads["lattice_angstrom"], clean["lattice_angstrom"], atol=1e-5, rtol=0)
+    frames = pair.get("projection_frames", {})
+    frame_status = projection_frame_status(frames, rotated)
+    orbital_mismatch = frame_status["orbital_axes"] in {"mismatch", "one_side_undeclared", "cell_rotated"}
+    clean_surface, ads_surface = options.get("surface"), config.get("surface")
+    surface_mismatch = bool(clean_surface) != bool(ads_surface) or (
+        clean_surface is not None and ads_surface is not None
+        and not np.allclose(
+            oriented_normal(clean, clean_surface), oriented_normal(ads, ads_surface), atol=1e-6, rtol=0
+        )
+    )
     normalize = config.get("cell_dos_normalization", "per_cell")
     if any(
         s["method_issues"] or not s["electronic_converged"] or not s["ionic_converged"]
@@ -290,7 +385,7 @@ def one(
         if (
             not cell_dos
             and not name.startswith((prefix, "dos." + prefix))
-            and name != CHARGE_DIPOLE
+            and not name.startswith("charge_difference.")
             and kind
             not in (
                 "cohp",
@@ -306,10 +401,13 @@ def one(
         ads_reason = ads_missing.get(name) or audit["issues"].get(kind)
         reason = ads_reason or clean_reason
         feature_reference = {}
-        if name == CHARGE_DIPOLE:
+        if name.startswith("charge_difference."):
             feature_reference = {"reference": "surface_oriented_charge_integration"}
-            if rotated:
-                reason = reason or "dipole_frame_rotated"
+        is_side_quantity = name.startswith(("charge_difference.", "work_function."))
+        if surface_mismatch and is_side_quantity:
+            reason = reason or "pair_surface_normal_mismatch"
+        if name.startswith("charge_difference."):
+            feature_reference["surface_frames"] = [clean_surface, ads_surface]
         if kind in {"dos", "occupied"}:
             orbital = name.split(".")[2]
             feature_reference = {
@@ -322,7 +420,7 @@ def one(
                     else batch["window_ev"]
                 ),
             }
-            if rotated and orbital not in {"total", "s", "p", "d", "f"}:
+            if orbital_mismatch and orbital not in {"total", "s", "p", "d", "f"}:
                 reason = reason or "orbital_frame_rotated"
         if name in data["feature_units"] and data["feature_units"][name] != unit:
             reason = reason or "unit_mismatch"
@@ -352,6 +450,12 @@ def one(
             reason = "surface_orientation_unchecked"
         elif kind == "locpot" and vacuum_conflict:
             reason = "pair_potential_definition_mismatch"
+        elif name.startswith("bond_set."):
+            reason, feature_reference = paired_bond_set(
+                old[kind], audit[kind], ids, images, geometry, orbital_mismatch
+            )
+            if "_window." in name:
+                feature_reference["window_ev"] = config.get("bond_window_ev")
         elif kind in ("cohp", "coop"):
             prev = old[kind]
             current = audit[kind]
@@ -372,7 +476,7 @@ def one(
                 orbitals = sorted("-".join(pair.split("-")[::-1]) for pair in orbitals)
             if not reason and prev["orbital_pairs"] != orbitals:
                 reason = "bond_orbital_basis_mismatch"
-            elif not reason and rotated and prev["orbital_pairs"]:
+            elif not reason and orbital_mismatch and prev["orbital_pairs"]:
                 reason = "bond_orbital_frame_rotated"
             feature_reference = {
                 "reference": "lobster_fermi",
@@ -403,7 +507,8 @@ def one(
         result.get("survey", {}).get("records", {}).get(cid, {}),
         expected=[(s["orbital"], channel) for s in declared for channel in ads["spin_channels"]],
         vacuum_conflict=vacuum_conflict,
-        rotated=rotated,
+        rotated=orbital_mismatch,
+        surface_mismatch=surface_mismatch,
         diagnostics=config.get("dos_window_diagnostics", False),
     ).items():
         changes[name] = change
@@ -417,6 +522,7 @@ def one(
                 expected=[("total", channel) for channel in ads["spin_channels"]],
                 areas=areas if normalize == "per_area" else None,
                 vacuum_conflict=vacuum_conflict,
+                surface_mismatch=surface_mismatch,
                 diagnostics=config.get("dos_window_diagnostics", False),
             )
         )
@@ -425,6 +531,22 @@ def one(
             spin_resolved = ".up." in name or ".down." in name or name.endswith((".up", ".down"))
             if spin_resolved and not change["reason"]:
                 change.update(delta=None, reason="spin_channel_sign_alignment_unverified")
+    for name, change in changes.items():
+        component = change["source_component"]
+        if spin_dependent(name, component):
+            if not change["reason"] and frame_status["spin_axis"] in {"mismatch", "one_side_undeclared"}:
+                change.update(delta=None, reason="spin_axis_incompatible")
+            if frame_status["spin_axis"] == "matched":
+                change["spin_axis"] = frames["clean"]["spin_axis"]
+        if frame_status["orbital_axes"] == "matched":
+            if component in {"dos", "occupied"}:
+                directional = name.split(".")[-3] not in {"total", "s", "p", "d", "f"}
+            else:
+                directional = any(change.get("orbital_pairs", []))
+            if directional:
+                change["orbital_axes"] = frames["clean"]["orbital_axes"]
+        if uses_local_potential(name, change) and not name.endswith(".potential_minus_ef"):
+            change["surface_frames"] = [clean_surface, ads_surface]
     if geometry and not geometry["site_membership_invariant"]:
         site_windows = tuple(f"pdos_window.{i}.{prefix}" for i in range(1, len(config.get("dos_windows", ())) + 1))
         for name, change in changes.items():
@@ -436,7 +558,7 @@ def one(
                 change.update(delta=None, reason="ambiguous_site_membership")
     if geometry and geometry["status"] == "ambiguous" and "up" in ads["spin_channels"]:
         for name, change in changes.items():
-            if not change["reason"] and {"up", "down"}.intersection(name.split(".")):
+            if not change["reason"] and spin_dependent(name, change["source_component"]):
                 change.update(delta=None, reason="ambiguous_spin_mapping")
     clean_structure = data["source_checks"].get(cid, {}).get("structure", {})
     return dict(
@@ -474,6 +596,7 @@ def one(
         sampled_edges=[r.get("sampled_edges") for r in (old, audit)],
         fermi_ev=[clean["fermi_ev"], ads["fermi_ev"]],
         spin_alignment=axis_check,
+        **({"projection_frames": frames, "projection_frame_status": frame_status} if frames else {}),
         potential_definitions=potential_types,
         method_sha256=pair_digest([pair_method(ads), ads["corrections"]]),
     )
@@ -503,7 +626,7 @@ def spin_alignment(clean, adsorbed, mapping, threshold):
 
 def window_changes(
     site, windows, adsorbed, clean, *, expected, vacuum_conflict, areas=None, rotated=False,
-    diagnostics=False,
+    diagnostics=False, surface_mismatch=False,
 ):
     def index(record):
         return {
@@ -533,6 +656,8 @@ def window_changes(
                 reason = "orbital_frame_rotated"
             if not reason and request["reference"] != "fermi" and vacuum_conflict:
                 reason = "pair_potential_definition_mismatch"
+            if not reason and request["reference"] != "fermi" and surface_mismatch:
+                reason = "pair_surface_normal_mismatch"
             metrics = [("states", "states"), ("center_ev", "eV"), ("width_ev", "eV")]
             if diagnostics:
                 metrics.extend((("occupied_states", "states"), ("near_fermi_states", "states")))
@@ -738,7 +863,10 @@ def grouped_exports(records, config, batch):
                     "unit": changes[name]["unit"],
                     **{
                         field: changes[name][field]
-                        for field in ("reference", "window_ev", "orbital_pairs")
+                        for field in (
+                            "reference", "window_ev", "orbital_pairs", "surface_frames",
+                            "member_count", "spin_axis", "orbital_axes",
+                        )
                         if field in changes[name]
                     },
                 }
@@ -751,12 +879,13 @@ def grouped_exports(records, config, batch):
             recipe["vacuum_windows"] = config.get("windows")
         if any(name.endswith((".bader_net", ".bader_basin", ".ddec_net")) for name in features):
             recipe["charge_reference"] = static.get("charge_reference", "unverified")
-        if any(name.startswith(("cohp", "coop", "icohp", "icoop")) for name in features):
+        if any(changes[name]["source_component"] in {"cohp", "coop"} for name in features):
             recipe["bond_window_ev"] = config.get("bond_window_ev")
-        if CHARGE_DIPOLE in features:
+        use_charge_frame = any(name.startswith("charge_difference.") for name in features)
+        if use_charge_frame:
             recipe["charge_dipole"] = config["charge_dipole"]
             recipe["surface"] = config["surface"]
-        if CHARGE_DIPOLE in features or any(name.endswith(".chgdiff") for name in features):
+        if use_charge_frame or any(name.endswith(".chgdiff") for name in features):
             recipe["grid_policy"] = config.get("grid_policy", "exact")
         key = pair_digest(recipe)
         entry = grouped.setdefault(key, {"recipe": recipe, "samples": []})
@@ -849,7 +978,10 @@ def training_handoff(paired, analysis, options, config, batch):
             values.append(delta)
             definitions[name] = {
                 k: change[k]
-                for k in ("unit", "reference", "window_ev", "orbital_pairs", "family", "source_component")
+                for k in (
+                    "unit", "reference", "window_ev", "orbital_pairs", "family",
+                    "source_component", "surface_frames", "member_count", "spin_axis", "orbital_axes",
+                )
                 if k in change
             }
             if name.endswith((".bader_net", ".bader_basin", ".ddec_net")):
