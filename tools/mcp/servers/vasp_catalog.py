@@ -397,6 +397,8 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                                     "temperature_k": {"type":"number","exclusiveMinimum":0},
                                     "defect_modes": {"type":"integer","minimum":1},
                                     "pristine_modes": {"type":"integer","minimum":1},
+                                    "pressure_gpa": {"type": "number"},
+                                    "reservoir_reference_pressure_gpa": {"type": "number"},
                                     "reference_ref": {"type":"string","minLength":1},
                                     "reservoir_adjustments_ev": {"type":"object","additionalProperties":{"type":"number"}},
                                 },

@@ -278,6 +278,10 @@ def test_formation_pair_stdio(tmp_path, route):
     refs["thermal"] = dict(temperature_k=300, defect_modes=1, pristine_modes=1,
                            reservoir_adjustments_ev={"H": .03}, reference_ref="gas:300")
     assert run()["details"]["formation"]["free_energy_ev"] == pytest.approx(1.83)
+    refs["thermal"].update(pressure_gpa=2, reservoir_reference_pressure_gpa=1)
+    assert "defect_reservoir_reference_pressure_mismatch" in run()["blockers"]
+    refs["thermal"]["reservoir_reference_pressure_gpa"] = 2
+    assert run()["details"]["formation"]["pressure_terms"]["delta_pv_ev"] == 0
     refs["thermal"]["pristine_modes"] = 2
     assert "frequency_mode_count_mismatch" in run()["blockers"]
     del refs["thermal"]
