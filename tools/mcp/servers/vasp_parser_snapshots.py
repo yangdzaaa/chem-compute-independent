@@ -212,7 +212,7 @@ def _remote_parser_result(
     return result
 
 
-def live_parser_result(arguments: JsonDict, logical_name: str) -> JsonDict:
+def live_parser_result(arguments: JsonDict, logical_name: str, *, project_receipt: bool = True) -> JsonDict:
     if str(arguments.get("backend", "local")).strip().lower() != "local":
         return {
             "status": "BLOCK", "blockers": ["incremental_requires_local_file"],
@@ -231,6 +231,7 @@ def live_parser_result(arguments: JsonDict, logical_name: str) -> JsonDict:
             parse_timeout_seconds=arguments.get("parse_timeout_seconds"),
             requested_path=Path(raw_path),
             prefix_verification=arguments.get("prefix_verification", "sampled"),
+            repeat_problem_observations=not project_receipt,
         )
     except (OSError, ValueError, RuntimeError) as exc:
         if isinstance(exc, TimeoutError):
@@ -243,12 +244,68 @@ def live_parser_result(arguments: JsonDict, logical_name: str) -> JsonDict:
             "status": "BLOCK", "blockers": [reason], "path": raw_path,
             "scientific_qualification_status": "not_evaluated", "can_promote_to_success": False,
         }
+    if not project_receipt:
+        return dict(data, path=str(path))
     if arguments.get("changes_only") and data.get("not_modified") and data["status"] == "ok":
         return {"status": "ok", "not_modified": True, "observation_version": data["observation_version"],
                 "can_promote_to_success": False}
     return project_local_vasp_parser_result(
         dict(data, path=str(path)), raw_path=raw_path, path=path, logical_name=logical_name
     )
+
+
+def live_observation_page(arguments: JsonDict) -> JsonDict:
+    from mcp_operation_values import ordered_local_reads
+
+    page = arguments["observation_page"]
+    entries = page["entries"]
+    offset = page.get("offset", 0)
+    limit = page.get("limit", 100)
+    workers = page.get("workers", 1)
+    common = {k: v for k, v in arguments.items() if k not in {"observation_page", "if_observation_version"}}
+    token = hashlib.sha256(json.dumps([entries, common], sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    blocker = None
+    if not arguments.get("incremental") or arguments.get("backend", "local") != "local":
+        blocker = "observation_page_requires_local_incremental"
+    elif len({entry["id"] for entry in entries}) != len(entries):
+        blocker = "observation_page_duplicate_ids"
+    elif offset >= len(entries) or (offset and page.get("page_token") != token):
+        blocker = "observation_page_expired_or_invalid_offset"
+    if blocker:
+        return {"status": "BLOCK", "blockers": [blocker], "can_promote_to_success": False}
+
+    def read(entry):
+        result = live_parser_result({
+            **common, "path": entry["path"], "if_observation_version": entry.get("if_observation_version"),
+        }, "OUTCAR", project_receipt=False)
+        return entry["id"], result
+
+    rows, failed = [], []
+    unchanged = source_bytes = cache_bytes = 0
+    for item_id, result in ordered_local_reads(read, entries[offset:offset + limit], workers):
+        source_bytes += result.get("bytes_read", 0)
+        cache_bytes += result.get("checkpoint_bytes_read", 0)
+        if result.get("status") == "ok" and result.get("not_modified") and not result.get("error_markers"):
+            unchanged += 1
+            continue
+        if result.get("status") != "ok":
+            failed.append(item_id)
+        fields = (
+            "status", "path", "observation_version", "source_modified_at_unix_ns", "incar_modified_at_unix_ns",
+            "complete_force_blocks", "max_force_ev_per_ang", "active_max_force_ev_per_ang",
+            "last_electronic_iteration", "electronic_cycles",
+            "last_ionic_iteration", "executed_optimization_settings", "completed", "warnings", "error_markers",
+            "total_energy_ev", "blockers", "pending_bytes", "read_strategy", "source_unchanged",
+        )
+        rows.append({"id": item_id, **{name: result[name] for name in fields if name in result}})
+    stop = min(offset + limit, len(entries))
+    return {
+        "status": "partial" if failed else "ok", "changes": rows, "incomplete_ids": failed,
+        "unchanged_count": unchanged, "total": len(entries), "offset": offset,
+        "next_offset": stop if stop < len(entries) else None, "page_token": token,
+        "source_bytes_read": source_bytes, "checkpoint_bytes_read": cache_bytes,
+        "scientific_qualification_status": "not_evaluated", "can_promote_to_success": False,
+    }
 
 
 def vasp_parse_oszicar(arguments: JsonDict) -> JsonDict:

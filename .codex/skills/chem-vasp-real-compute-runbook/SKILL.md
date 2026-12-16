@@ -37,10 +37,26 @@ Use the active force from the last complete frame. With mixed selective-dynamics
 {"server":"vasp","tool":"vasp_parse_outcar_summary","arguments":{"path":"/path/to/OUTCAR","incremental":true,"persistent_cursor":true,"prefix_verification":"full","changes_only":true}}
 ```
 
+Use `prefix_verification="append_only"` for a trusted local writer when the filesystem reports append-only protection throughout the cursor lifetime. The reader resumes on the same inode without reading the old prefix. Loss of protection blocks this mode. Use full verification for ordinary mutable snapshots.
+If the reader observes protection cleared, it discards the append-only cursor and checkpoint. Re-enabling the flag after that observation starts a complete read. The reader can only observe the flag at read time. Use full verification when an owner or privileged writer may clear and restore protection between reads.
+
+```json mcp=vasp_parse_outcar_summary case=append_only_progress
+{"server":"vasp","tool":"vasp_parse_outcar_summary","arguments":{"path":"/path/to/OUTCAR","incremental":true,"persistent_cursor":true,"prefix_verification":"append_only"}}
+```
+
+For many local OUTCARs use `observation_page` with stable item IDs, exact paths, and the prior `observation_version` per item. Continue with `next_offset` and `page_token` from the same ordered request. Start a new page sequence if entries or previous versions change. `changes` includes changed, incomplete and error-marked items. Use the single-path tool for full evidence. The I/O counters cover source payload and cursor payload separately.
+Each page request carries the ordered manifest. For mostly unchanged polls, use up to 500 items per page to reduce repeated request bytes, or send independent groups with offset zero. Use small pages for the initial poll when every item returns a receipt.
+The change row includes the raw peak force. The active peak is available when the corresponding POSCAR supplies the constraint mask.
+
+```json mcp=vasp_parse_outcar_summary case=progress_page
+{"server":"vasp","tool":"vasp_parse_outcar_summary","arguments":{"incremental":true,"persistent_cursor":true,"observation_page":{"entries":[{"id":"relax-1","path":"/path/to/relax-1/OUTCAR"}],"limit":100,"workers":2}}}
+```
+
 Use `ionic_steps=[]` on `vasp_parse_vasprun` for the last closed ionic frame or list up to 20 one-based frame numbers to retain earlier frames. Forces are in eV/Å and positions are fractional. For a complete local directory, enable `compare_local_outputs` to check the last XML frame against OUTCAR, OSZICAR, POSCAR and CONTCAR. Check `output_crosscheck.issues` for source disagreements. If XML is half-written, its last closed calculation remains available for review while final acceptance stays blocked.
+Supply `force_groups` as named sets of one-based atom indices to read constraint-projected maxima by group. Check `final_electronic_review` separately for SCF agreement, explicit convergence and NELM contact. If a newer OSZICAR cycle is pending or the cell or forces disagree, collect matching files from the same completed attempt and repeat the cross-check.
 
 ```json mcp=vasp_parse_vasprun case=ionic_frames
-{"server":"vasp","tool":"vasp_parse_vasprun","arguments":{"path":"/path/to/vasprun.xml","ionic_steps":[1],"compare_local_outputs":true}}
+{"server":"vasp","tool":"vasp_parse_vasprun","arguments":{"path":"/path/to/vasprun.xml","ionic_steps":[1],"compare_local_outputs":true,"force_groups":{"active_region":[1]}}}
 ```
 
 For a single input check call `vasp_validate_input_set` with `compact=true` and the planned `expected_kpoints` including mesh, centering and shift. Read `input_settings` for INCAR, geometry constraints, observed mesh and POTCAR evidence. The remote check requests only four inputs and uses a POTCAR symbol proxy. Verify actual running parameters separately in OUTCAR.
@@ -150,6 +166,13 @@ Before handing an MLIP candidate to VASP, run `vasp_validate_input_set` on the e
 
 ## Local Modeling Tools
 
+Use `method_readback` to compare explicit reviewed tags to INCAR at preflight and OUTCAR at acceptance. A missing echo remains a blocker for a requested tag. Recover the matching input and output of the specific attempt. Review each restart directory separately if the log contains more than one run.
+In a static defect pair, check the executed settings for both defect and pristine energies before interpreting formation energy. Hubbard arrays, spin axes and other supported method echoes must agree where both logs report them. A charged defect still needs a documented correction and the corresponding band-edge reference.
+
+```json mcp=vasp_task_family_check case=planned_method
+{"server":"vasp","tool":"vasp_task_family_check","arguments":{"workdir":"/path/to/collected-hse","task_family":"hse","method_readback":{"LHFCALC":"T","HFSCREEN":"0.2","AEXX":"0.25"}}}
+```
+
 For a convergence series, discover `vasp_task_family_check` and pass the following example through `chem_compute_call_tool`. Replace the workdir and supply a complete `source_structure` snapshot under `modeling_request`. This EOS example uses cell volumes in Å³ and an energy residual tolerance in eV per cell. Choose study-specific volumes and tolerance.
 
 ```json mcp=vasp_task_family_check case=convergence
@@ -159,6 +182,7 @@ For a convergence series, discover `vasp_task_family_check` and pass the followi
 Preflight returns the planned `points` with each point's `input_bundle_arguments` and structure hash. Supply the remaining method settings from the study when preparing those inputs. For a workdir containing collected outputs, use `mode="acceptance"` with the same request. The static reader uses Pymatgen's corrected XML sigma-to-zero energy and compares the same energy from OUTCAR when present. Check `ready_points` and `retry_points`. A retry row carries its blocker and planned input. Reconcile the affected task, recover its missing or invalid artifacts through the bound task, then repeat acceptance with `reuse_observations=true` to reuse eligible unchanged points. Check the EOS fit residual, bracketed volume and bulk modulus in GPa. For cutoff and mesh scans, review the plateau against the requested observable and its units. Keep the outcome at its reported scientific qualification ceiling.
 
 The public `chem_compute_research_orchestrate` recipe `vasp.convergence-lifecycle.v1` accepts the same modeling and analysis inputs plus execution settings. Use `execute=false` to inspect the generated stage graph. For a bound authorized workflow, reconcile an interrupted stage with its saved receipt before advancing. The final stage requires a plateau or an acceptable EOS fit. If the result calls for more points or reports incomparable settings, retain the analysis receipt and resolve the science or method before proceeding.
+Use `analysis_parameters.expected_settings` for supported fixed settings in a convergence series. If points use different Hubbard formalisms or spin axes, review `differing_settings` and `comparable_point_groups`. Recover or recompute the affected point under the reviewed settings before interpreting the plateau or EOS fit.
 
 Use `expected_settings` in `analysis_parameters` to check fixed settings against the actual readback. Leave the scanned ENCUT or mesh out of that map. For vacuum or layer scans give lengths in Å. Build a layer scan from the repeat unit without vacuum. For cutoff, mesh, vacuum, thickness and supercell scans, the minimum number in `details.refinement` assumes that added values stay within the measured trailing range and the tolerance. `max_additional_values` sets the budget in distinct scan values. Surface and adsorption references can require several calculations per value. The review leaves the choice of refinement values and any execution with the caller.
 
@@ -326,6 +350,12 @@ Read `details.retry_internal_images` and the individual `image_observations` bef
 
 Use minimum-image displacements for paths that cross the cell. For a bent path, check the projections on both segments adjacent to the saddle. The mode vector must be complete and belong to the same frequency OUTCAR used for the barrier review. If the vector is repeated, incomplete or comes from a changed log, recover the complete frequency output. Thermal endpoint comparison requires a common energy convention. For a sigma-to-zero adsorption record, pass its bound TOTEN in `neb_reference` and check reaction-energy closure in eV per cell.
 
+For Dimer, pair the final structure with a frequency calculation in `vib/` using the same declared electronic method, k-point mesh and PAW datasets. Set the expected mode count of the actual active subspace. A changed INCAR method or a spectrum with more than one imaginary mode blocks this check. Recover the matching inputs and output in `vib/` before retrying. Direction still needs a path or downhill review.
+
+```json mcp=vasp_task_family_check case=dimer_frequency
+{"server":"vasp","tool":"vasp_task_family_check","arguments":{"workdir":"/path/to/collected-dimer","task_family":"dimer","expected_frequency_modes":2,"temperature_k":300}}
+```
+
 Use `review_artifacts_by_image` to locate the specific files to inspect or collect for a failed image. Direction review binds the ordered image identities and rejects reuse of a downhill OUTCAR across segments. With `harmonic_correction.temperatures_k`, each NEB temperature row reports the forward and reverse vibrational internal-energy and entropy changes and the corrected activation free energies.
 
 For fixed-cell activation enthalpies, populate this request with the qualified NEB request, three bound frequency POSCARs beside their corresponding OUTCARs, and the mode count for the common vibrational subspace.
@@ -341,6 +371,7 @@ Set `harmonic_correction.reuse_frequency_observations=true` to reuse validated s
 When a frequency OUTCAR is missing or incomplete, use `harmonic_barriers.retry_frequency_states` to identify its role, resolved path and reason. Recover that output through the bound task and repeat the request with frequency reuse enabled. The report lists the other parsed roles in `ready_frequency_states` and defers barrier evaluation until all three spectra are available.
 
 For an incomplete downhill trajectory, read the failed direction's `retry_directory` and `review_artifacts`. Verify the task and segment at that directory before recollecting. A method disagreement may require checking INCAR, KPOINTS, POTCAR and the executed OUTCAR together. The TST response includes the temperature used for both directional rates.
+For each downhill segment, `effective_settings` lists supported INCAR tags echoed in OUTCAR, including SOC, Hubbard U, and hybrid settings when printed. A differing echo for an explicit segment setting blocks the affected direction. Recover that segment's matching inputs and log, then retry with `reuse_observations=true` to retain unchanged segment observations.
 
 ## Monitoring Rule
 

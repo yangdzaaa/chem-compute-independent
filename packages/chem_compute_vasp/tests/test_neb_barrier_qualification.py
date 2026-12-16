@@ -674,6 +674,13 @@ def test_neb_thermal_endpoint_closure_stdio(tmp_path, monkeypatch):
         incar_path.write_text(original_incar)
         (directory/"OUTCAR").write_text("ISIF = 3\n"+original)
         assert review()["downhill"]["reverse"]["reason"] == "downhill_executed_setting_mismatch:ISIF"
+        for side in ("forward", "reverse"):
+            with (Path(runs[side][0]) / "INCAR").open("a") as handle:
+                handle.write("LSORBIT=F\n")
+        (directory/"OUTCAR").write_text("LSORBIT = T\n"+original)
+        mixed_method = review()["downhill"]
+        assert mixed_method["reverse"]["reason"] == "downhill_executed_setting_mismatch:LSORBIT"
+        assert mixed_method["forward"]["segments"][0]["outcar_bytes_read"] == 0
         (directory/"OUTCAR").write_text(original)
         swapped = original.split("Iteration 2")[0].replace("Iteration 1","Iteration 2").replace(
             "-0.05 0 0 0 0 0\n5 5 5 0 0 0", "5 5 5 0 0 0\n-0.05 0 0 0 0 0")
