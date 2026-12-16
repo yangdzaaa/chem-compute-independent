@@ -171,7 +171,7 @@ def _profile_transient(data):
 
         values, source = stream_density(analysis, cfg)
         temperature = analysis["temperature_k"]
-        multi = len(values) > 1
+        multi = len(source["replicas"]) > 1
     else:
         runs, source = checked_runs(analysis)
         md = runs[0]
@@ -264,7 +264,7 @@ def _profile_transient(data):
         selectivity_basis="molar_net_production_of_listed_products",
     )
     n = len(blocks)
-    unit = "replica" if multi or streamed else "block"
+    unit = "replica" if multi or (streamed and not source["paired_blocks"]) else "block"
     independent = source["independent_replicas_ref"] if multi else cfg.independent_blocks_ref
     info = {"status": "insufficient_evidence", unit + "s": n}
     result["uncertainty"] = info
@@ -281,6 +281,8 @@ def _profile_transient(data):
 
     info.update(
         status=f"paired_delete_one_{unit}",
+        marker_order=list(cfg.markers),
+        mean_covariance_mol2_L2=(np.cov(blocks.T) / n).tolist(),
         production_sem=sem("reservoir_production_per_site_s"),
         yield_sem=sem("yield_per_site"),
         all_residuals_within_tolerance=all(
