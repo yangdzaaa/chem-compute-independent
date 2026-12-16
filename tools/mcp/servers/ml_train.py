@@ -112,6 +112,8 @@ def tools() -> list[ToolSpec]:
                 "in an existing output_dir inside CHEM_COMPUTE_EVIDENCE_ROOT. Operations: "
                 "import_aimd, fit (optional same-architecture initial model), validate, score, "
                 "dynamics (optional previous segment), and plan_relabel using a label budget. "
+                "Use feedback_plan and previous_import to accumulate partial returned labels. "
+                "Use previous_plans during selection to avoid submitting the same geometry twice. "
                 "Use file and model SHA-256 values returned by prior calls. Exact repeat calls "
                 "reuse the verified receipt. Compact replies omit arrays and weights. "
                 "Inputs stay in project_root or the explicit evidence artifact read scope. "

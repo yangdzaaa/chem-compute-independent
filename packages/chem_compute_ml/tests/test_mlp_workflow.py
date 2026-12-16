@@ -399,6 +399,69 @@ async def _wire_flow(project, evidence, import_req):
         labels = await call(feedback)
         assert labels["status"] == "partial", labels
         assert labels["missing_frame_ids"] == [manifest["frames"][1]["frame_id"]]
+        no_labels = await call(
+            _import(
+                project,
+                {**manifest, "frames": []},
+                [],
+                filename="pending.json",
+                feedback=plan["receipt"],
+            )
+        )
+        assert no_labels["status"] == "empty" and len(no_labels["missing_frame_ids"]) == 2
+        second_batch = _import(
+            project,
+            {**manifest, "frames": manifest["frames"][1:]},
+            ["train"],
+            filename="feedback-second.json",
+            feedback=plan["receipt"],
+            base_index=52,
+        )
+        combined = await call({**second_batch, "previous_import": labels["receipt"]})
+        assert combined["status"] == "ok" and combined["frames_count"] == 2
+        assert (await call({**second_batch, "previous_import": labels["receipt"]}))["reused"]
+        conflict = _import(
+            project,
+            returned,
+            ["train"],
+            filename="conflicting-feedback.json",
+            feedback=plan["receipt"],
+            base_index=101,
+        )
+        assert (await call({**conflict, "previous_import": combined["receipt"]}))["code"] == (
+            "aimd_previous_label_conflict"
+        )
+        resumed_plan = await call(
+            {
+                "operation": "plan_relabel",
+                "segments": [first["receipt"], continued["receipt"]],
+                "previous_plans": [plan["receipt"]],
+                "budget": {
+                    "max_candidates": 1,
+                    "budget": 1.2,
+                    "cost_per_label": 0.6,
+                    "cost_unit": "fixture",
+                },
+            }
+        )
+        details = await call(
+            {
+                "operation": "inspect",
+                "receipt": resumed_plan["receipt"],
+                "section": "manifest",
+            },
+            inspect=True,
+        )
+        assert details["value"]["frames"][0]["step"] == 3
+        assert (
+            await call(
+                {
+                    **second_batch,
+                    "feedback_plan": resumed_plan["receipt"],
+                    "previous_import": labels["receipt"],
+                }
+            )
+        )["code"] == ("aimd_feedback_label_outside_plan")
         newer_test = await call(
             _import(
                 project,
@@ -416,15 +479,26 @@ async def _wire_flow(project, evidence, import_req):
                 "frames": {
                     "imports": [
                         {**imported["receipt"], "splits": ["train"]},
-                        labels["receipt"],
+                        combined["receipt"],
                         newer_test["receipt"],
                     ]
                 },
             }
         )
         assert round_two["status"] == "ok", round_two
-        assert round_two["training_frames"] == 3
+        assert round_two["training_frames"] == 4
         assert round_two["model_sha256"] != model["model_sha256"]
+        modified_segment = await call(
+            {**_dynamics(model, "nvt"), "previous": first["receipt"], "steps": 4}
+        )
+        assert modified_segment["status"] == "ok" and modified_segment["end_step"] == 9
+        assert modified_segment["receipt"] != continued["receipt"]
+        corrupt_copy = json.loads(Path(first["receipt"]["path"]).read_text())
+        corrupt_copy["result"]["checkpoint"]["rng_state"]["state"] = "0" * 32
+        bad_checkpoint = _source(project / "corrupt-checkpoint.json", corrupt_copy)
+        assert (await call({**_dynamics(model, "nvt"), "previous": bad_checkpoint}))["code"] == (
+            "mlp_receipt_result_digest_mismatch"
+        )
 
         # Verify the source again on a warm request.
         Path(import_req["report"]["path"]).write_text("{")
@@ -514,6 +588,7 @@ def test_recovery_concurrency_and_pinned_scopes(tmp_path, monkeypatch):
         ("wrong_geometry", "aimd_label_geometry_changed"),
         ("wrong_stress_hash", "aimd_stress_source_digest_mismatch"),
         ("wrong_spin", "invalid_charge_multiplicity_for_composition"),
+        ("magnetic_order", "resolved_magnetic_order_unsupported"),
         ("unknown_evidence", "aimd_label_source_unknown"),
     ],
 )
@@ -565,6 +640,8 @@ def test_label_contract_failures(tmp_path, monkeypatch, fault, code):
             }
         case "wrong_spin":
             binding["electronic_state"] = {"charge": 0, "multiplicity": 2}
+        case "magnetic_order":
+            binding["electronic_state"] = {**STATE, "magnetic_state": "antiferromagnetic"}
         case "unknown_evidence":
             label["source_kind"] = "unknown"
     source = _source(project / "invalid-label.json", report)
