@@ -1,9 +1,12 @@
 """Source stdio validation from the CHON producer to explanation readback."""
 
+import json
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
+from time import perf_counter
 
 import pytest
 from chem_compute_ml.feature_explanation_output import read_explanation_export
@@ -185,6 +188,92 @@ def test_chon_stdio_explanation_replay_pages_and_tampering(tmp_path, monkeypatch
             tampered = deepcopy(train)
             tampered["feature_matrix"]["values"][0][0] += 0.5
             assert "receipt" not in ml(dict(opts, regression=tampered))
+            if species == "C":
+                wrong_reference = deepcopy(train)
+                wrong_reference["adsorption_study"]["ml_handoff"]["labels"][0]["reference"] = (
+                    "false-reference"
+                )
+                assert (
+                    "adsorption_evidence_mismatch"
+                    in ml(dict(opts, regression=wrong_reference))["message"]
+                )
+                wrong_target = dict(
+                    train,
+                    target=dict(name="reaction_free_energy_ev", unit="eV/cell", source="thermal"),
+                )
+                assert (
+                    "adsorption_target_mismatch"
+                    in ml(dict(opts, regression=wrong_target))["message"]
+                )
+                alternate = root / "carbon-candidates"
+                alternate.mkdir()
+                candidate_args = inputs(alternate, species)
+                for entry in candidate_args["dos_batch"]["samples"]:
+                    path = alternate / entry["path"]
+                    # Keep the DOS grid and structure, but use a distinct candidate XML and identity.
+                    key = entry["id"]
+                    xml = path.read_bytes().replace(
+                        b"<incar/>", b"<incar><!-- candidate --></incar>"
+                    )
+                    if key == "2":
+                        xml = xml.replace(b">Co<", b">Fe<").replace(b"PAW_PBE Co", b"PAW_PBE Fe")
+                        poscar = alternate / entry["evidence"]["structure"]["path"]
+                        poscar.write_text(poscar.read_text().replace("\nCo C\n", "\nFe C\n"))
+                    path.write_bytes(xml)
+                    entry["source_sha256"] = sha256(path.read_bytes()).hexdigest()
+                    entry.update(id="candidate-" + key, task_id="candidate-task-" + key)
+                    files = candidate_args["dataset"]["files"]
+                    spec = files.pop(key)
+                    spec["adsorption"]["parent_id"] = "candidate-parent-" + key
+                    files[entry["id"]] = spec
+                candidate_args["dataset"].pop("study")
+                source = invoke("electronic-post", "sumo_band_dos_render", candidate_args)
+                target_context = trained["artifact"]["label_context"]
+                pair = dict(left="candidate-1", right="candidate-2")
+                pair_input = dict(
+                    feature_matrices=[source["feature_matrix"]],
+                    datasets=[source["dataset"]],
+                    pairs=[pair],
+                    contexts={
+                        sample: dict(
+                            material_id="new-material-" + sample,
+                            parent_id="candidate-parent-" + sample[-1],
+                            composition="FeC",
+                            species="C",
+                            coverage_ml=0.25,
+                            **target_context,
+                        )
+                        for sample in pair.values()
+                    },
+                )
+                replayed = ml(dict(model, candidate_explanation=pair_input))["receipt"]
+                candidate_pair = replayed["portable_replay"]["candidates"]["pairs"][0]
+                assert (
+                    candidate_pair["training_label_basis"]["basis"]
+                    == "electronic_adsorption_energy"
+                )
+                assert candidate_pair["evidence"]["left"]["source"]["ordered_elements"] == ["C"]
+                assert (
+                    abs(candidate_pair["additivity_residual"])
+                    <= candidate_pair["additivity_tolerance"]
+                )
+                bad_species = deepcopy(pair_input)
+                bad_species["contexts"][pair["left"]]["species"] = "H"
+                assert ":species" in ml(dict(model, candidate_explanation=bad_species))["message"]
+                bad_composition = deepcopy(pair_input)
+                bad_composition["contexts"][pair["left"]]["composition"] = "Fe"
+                assert (
+                    ":composition"
+                    in ml(dict(model, candidate_explanation=bad_composition))["message"]
+                )
+                bad_metadata = deepcopy(pair_input)
+                bad_metadata["datasets"][0]["sample_metadata"][pair["left"]]["parent_id"] = (
+                    "invented-parent"
+                )
+                assert (
+                    "candidate_adsorption_metadata_mismatch"
+                    in ml(dict(model, candidate_explanation=bad_metadata))["message"]
+                )
     finally:
         server.terminate()
         server.wait(timeout=10)
@@ -681,7 +770,7 @@ def test_multibatch_candidate_skill_example_and_restart(tmp_path, monkeypatch):
 
 def test_candidate_ranking_recomputes_top_k_and_reports_no_signal(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).parents[2] / "chem_compute_core" / "tests"))
-    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
 
     features = [
         dict(name=name, unit="1", source="analytic") for name in ("signal", "copy", "constant")
@@ -713,7 +802,7 @@ def test_candidate_ranking_recomputes_top_k_and_reports_no_signal(tmp_path, monk
         row["sample_id"]: dict(
             material_id="m-" + row["sample_id"],
             parent_id="p-" + row["sample_id"],
-            composition="FeO",
+            composition="FeO" if row["sample_id"] != "c8" else "OFe",
             species="O",
             coverage_ml=0.25,
             reference="model-ref",
@@ -744,6 +833,7 @@ def test_candidate_ranking_recomputes_top_k_and_reports_no_signal(tmp_path, monk
             dict(server="ml-train", tool="ml_train_evaluate_predictions", detail="full"),
         )
         assert schema["tools"][0]["local_batch"]
+        assert "feature_families" in str(schema["tools"][0]["inputSchema"])
         common = dict(
             server="ml-train",
             tool="ml_train_evaluate_predictions",
@@ -751,16 +841,18 @@ def test_candidate_ranking_recomputes_top_k_and_reports_no_signal(tmp_path, monk
         )
         trained_args = dict(common, arguments=dict(common["arguments"], request=regression))
         trained = call("chem_compute_call_tool", trained_args)["result"]["receipt"]
-        base = dict(
-            operation="feature_explanation_v1",
-            scope="training",
+        example = skill_example(
+            "chem-ml-real-compute-runbook",
+            "ml_train_evaluate_predictions",
+            case="candidate-ranking",
+        )
+        base = example["request"]
+        documented_ranking = base.pop("candidate_explanation")["ranking"]
+        base.update(
             regression=regression,
             regression_receipt=trained,
             expected_artifact_sha256=trained["artifact_sha256"],
-            replay_model=True,
-            ablate=False,
-            permutation_repeats=0,
-            bootstrap_repeats=80,
+            expected_regression_receipt_sha256=digest(trained),
             candidate_limit=3,
         )
 
@@ -774,7 +866,12 @@ def test_candidate_ranking_recomputes_top_k_and_reports_no_signal(tmp_path, monk
                             candidates=candidates,
                             contexts=contexts,
                             pairs=[dict(left="c1", right="c8")],
-                            ranking=dict(removed_features=removed, k=1, degeneracy=0.0),
+                            ranking=dict(
+                                k=documented_ranking["k"],
+                                degeneracy=documented_ranking["degeneracy"],
+                                direction=documented_ranking["direction"],
+                                **removed,
+                            ),
                         ),
                     )
                 },
@@ -786,9 +883,12 @@ def test_candidate_ranking_recomputes_top_k_and_reports_no_signal(tmp_path, monk
                 common,
                 max_workers=2,
                 batch=[
-                    item("signal", ["signal", "copy"]),
-                    item("constant", ["constant"]),
-                    item("unknown", ["missing"]),
+                    item(
+                        "families",
+                        {"feature_families": {"joint": ["signal", "copy"], "null": ["constant"]}},
+                    ),
+                    item("constant", {"removed_features": ["constant"]}),
+                    item("unknown", {"feature_families": {"bad": ["missing"]}}),
                 ],
             ),
         )
@@ -801,7 +901,7 @@ def test_candidate_ranking_recomputes_top_k_and_reports_no_signal(tmp_path, monk
         pair = signal["pairs"][0]
         assert pair["status"] == "prediction_contrast" and pair["prediction_delta"] > 0
         assert pair["prediction_delta"] == pytest.approx(sum(pair["contributions"].values()))
-        ranking = signal["ranking"]
+        ranking = signal["ranking"]["feature_families"]["joint"]
         cohort = ranking["cohorts"][0]
         assert cohort["top_k_before"] == cohort["top_k_after"] == ["c1"]
         assert cohort["near_degenerate_before"] == ["c1"]
@@ -809,9 +909,272 @@ def test_candidate_ranking_recomputes_top_k_and_reports_no_signal(tmp_path, monk
         assert ranking["material_membership_change"]["fraction_changed"] == pytest.approx(7 / 8)
         assert ranking["material_top_k_membership_change"]["fraction_changed"] == 0
         assert cohort["boundary_tied_after"]
+        assert cohort["near_degenerate_groups_after"] == [
+            dict(
+                first_rank=1,
+                last_rank=8,
+                sample_ids=[f"c{i}" for i in range(1, 9)],
+                span=0,
+            )
+        ]
         assert (
             ranking["material_membership_change"]["interval"]["status"]
             == "descriptive_resampling_range"
         )
         assert constant["ranking"]["material_membership_change"]["fraction_changed"] == 0
+        assert signal["ranking"]["feature_families"]["null"] == constant["ranking"]
         assert signal["page"]["next_offset"] == 3
+        recovery = call(
+            "chem_compute_call_tool",
+            dict(
+                common,
+                batch=[item("unknown", {"removed_features": ["constant"]})],
+            ),
+        )
+        assert recovery["result_status"] == "ok"
+        assert (
+            recovery["result"]["items"][0]["result"]["receipt"]["portable_replay"]["candidates"]
+            == constant
+        )
+        thermal = dict(
+            regression,
+            target=dict(name="reaction_free_energy_ev", unit="eV", source="declared corrections"),
+        )
+        thermal_fit = call(
+            "chem_compute_call_tool",
+            dict(
+                common,
+                arguments=dict(common["arguments"], request=thermal),
+            ),
+        )["result"]["receipt"]
+        thermal_request = item("thermal", {"removed_features": ["constant"]})["arguments"][
+            "request"
+        ]
+        thermal_request.update(
+            regression=thermal,
+            regression_receipt=thermal_fit,
+            expected_artifact_sha256=thermal_fit["artifact_sha256"],
+            expected_regression_receipt_sha256=digest(thermal_fit),
+        )
+        model_only = call(
+            "chem_compute_call_tool",
+            dict(
+                common,
+                arguments=dict(
+                    common["arguments"],
+                    request=thermal_request,
+                ),
+            ),
+        )["result"]["receipt"]["portable_replay"]["candidates"]
+        assert model_only["pairs"][0]["status"] == "model_only_incomparable"
+        assert model_only["pairs"][0]["comparability_reasons"] == [
+            "training_thermal_reference_unverified"
+        ]
+        assert model_only["ranking"]["cohorts"][0]["status"] == "blocked"
+
+
+def test_thousand_candidate_stdio_pages_and_cross_process_retry(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[2] / "chem_compute_core" / "tests"))
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+
+    names = ["signal", *(f"constant_{i}" for i in range(31))]
+    regression = dict(
+        operation="grouped_regression_v1",
+        seed=17,
+        trees=4,
+        folds=2,
+        export_model=True,
+        features=[dict(name=name, unit="1", source="constructed") for name in names],
+        target=dict(name="energy", unit="eV", source="constructed"),
+        rows=[
+            dict(
+                sample_id=f"t{i}",
+                material_id=f"m{i}",
+                parent_id=f"p{i}",
+                values=[float(i), *([1.0] * 31)],
+                label=float(i * i),
+                reference="test-reference",
+                settings_hash="test-settings",
+            )
+            for i in range(12)
+        ],
+    )
+    candidates = [
+        dict(sample_id=f"c{i:04}", values=[float(i % 10 + 1), *([1.0] * 31)]) for i in range(1000)
+    ]
+    contexts = {
+        row["sample_id"]: dict(
+            material_id=f"candidate-material-{i // 20}",
+            parent_id=f"candidate-parent-{i // 20}",
+            composition="FeO",
+            coverage_ml=0.25,
+            species="O",
+            reference="test-reference",
+            settings_hash="test-settings",
+        )
+        for i, row in enumerate(candidates)
+    }
+
+    with ExitStack() as stack:
+
+        def start():
+            environment = dict(
+                CHEM_COMPUTE_PROJECT_ROOT=str(tmp_path), CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path)
+            )
+            server = stack.enter_context(start_mcp_server("compute", env_overrides=environment))
+            stack.callback(server.terminate)
+            initialize_mcp(server)
+            assert (
+                "ml-train"
+                in call_mcp_tool(server, "chem_compute_list_servers", {"compact": True}, 3)[
+                    "servers"
+                ]
+            )
+            catalog = call_mcp_tool(
+                server,
+                "chem_compute_list_tools",
+                dict(server="ml-train", tool="ml_train_evaluate_predictions", detail="full"),
+                4,
+            )
+            assert catalog["tools"][0]["local_batch"]
+            sequence = iter(range(5, 100))
+
+            def call(request=None, *, items=None):
+                args = dict(project_root=str(tmp_path))
+                outer = dict(
+                    server="ml-train", tool="ml_train_evaluate_predictions", arguments=args
+                )
+                if items is not None:
+                    outer.update(
+                        max_workers=2,
+                        batch=[dict(id=key, arguments={"request": item}) for key, item in items],
+                    )
+                else:
+                    args["request"] = request
+                return call_mcp_tool(server, "chem_compute_call_tool", outer, next(sequence))
+
+            return server, call
+
+        server, call = start()
+        trained = call(regression)["result"]["receipt"]
+        request = dict(
+            operation="feature_explanation_v1",
+            scope="training",
+            replay_model=True,
+            regression=regression,
+            regression_receipt=trained,
+            expected_artifact_sha256=trained["artifact_sha256"],
+            expected_regression_receipt_sha256=digest(trained),
+            ablate=False,
+            permutation_repeats=0,
+            bootstrap_repeats=0,
+            show_cache_status=True,
+            candidate_explanation=dict(candidates=candidates, contexts=contexts),
+        )
+
+        def receipt(reply):
+            assert reply["result_status"] == "ok", reply.get("result")
+            return reply["result"]["receipt"]
+
+        start_time = perf_counter()
+        first = receipt(call(request))
+        cold = perf_counter() - start_time
+        assert first["cache_status"] == "miss"
+        pin = dict(request, expected_analysis_sha256=first["analysis_sha256"])
+        start_time = perf_counter()
+        warm = receipt(call(pin))
+        hot = perf_counter() - start_time
+        assert warm["cache_status"] == "hit" and warm["page_sha256"] == first["page_sha256"]
+        original = first["portable_replay"]["candidates"]
+        assert original["page"] == dict(total=1000, offset=0, returned=32, next_offset=32)
+        records = []
+        for offset in range(0, 1000, 128):
+            page = receipt(call(dict(pin, candidate_offset=offset, candidate_limit=128)))
+            part = page["portable_replay"]["candidates"]
+            assert part["records_sha256"] == original["records_sha256"]
+            records.extend(part["records"])
+        assert digest(records) == original["records_sha256"]
+        assert [row["sample_id"] for row in records] == [row["sample_id"] for row in candidates]
+        assert all(
+            abs(row["additivity_residual"]) <= row["additivity_tolerance"] for row in records
+        )
+        failing = dict(pin, expected_page_sha256="f" * 64)
+        batch = call(items=[("failed", failing), ("page", dict(pin, candidate_offset=32))])
+        assert batch["result_status"] == "partial" and batch["result"]["unsuccessful_ids"] == [
+            "failed"
+        ]
+        assert (
+            "explanation_page_digest_mismatch" in batch["result"]["items"][0]["result"]["message"]
+        )
+        export_request = dict(pin, expected_page_sha256=first["page_sha256"], export_format="json")
+        other_server, other = start()
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            futures = [executor.submit(sender, export_request) for sender in (call, other)]
+            exports = [receipt(future.result()) for future in futures]
+        assert [item["cache_status"] for item in exports] == ["hit", "miss"]
+        assert exports[0]["export"] == exports[1]["export"]
+        exported = read_explanation_export(
+            exports[1],
+            expected_sha256=exports[0]["export"]["sha256"],
+            expected_page_sha256=first["page_sha256"],
+        )
+        assert exported["portable_replay"]["candidates"] == original
+        truncated = deepcopy(exports[1])
+        truncated["export"]["content"] = truncated["export"]["content"][:-1]
+        with pytest.raises(ValueError, match="explanation_export_digest_mismatch"):
+            read_explanation_export(
+                truncated,
+                expected_sha256=exports[0]["export"]["sha256"],
+                expected_page_sha256=first["page_sha256"],
+            )
+        changed = deepcopy(pin)
+        changed["candidate_explanation"]["candidates"][-1]["values"][0] = 2.5
+        assert "explanation_analysis_digest_mismatch" in other(changed)["result"]["message"]
+        # Measure the changed input cold in the original process.
+        changed.pop("expected_analysis_sha256")
+        start_time = perf_counter()
+        modified = receipt(call(dict(changed, candidate_offset=999)))
+        edited = perf_counter() - start_time
+        mod_record = modified["portable_replay"]["candidates"]["records"][0]
+        assert mod_record["feature_vector_sha256"] != records[-1]["feature_vector_sha256"]
+        assert modified["analysis_sha256"] != first["analysis_sha256"]
+        changed["candidate_explanation"]["candidates"].reverse()
+        reordered = receipt(other(changed))
+        assert reordered["portable_replay"]["candidates"]["records"][0] == mod_record
+        ranking_request = dict(
+            request,
+            candidate_explanation=dict(
+                request["candidate_explanation"],
+                ranking=dict(
+                    feature_families={"signal": ["signal"], "null": ["constant_0"]},
+                    k=20,
+                    degeneracy=0.01,
+                ),
+            ),
+        )
+        start_time = perf_counter()
+        ranked = receipt(call(ranking_request))
+        ranking_time = perf_counter() - start_time
+        ranked_candidates = ranked["portable_replay"]["candidates"]
+        assert ranked_candidates["records_sha256"] == original["records_sha256"]
+        for family in ranked_candidates["ranking"]["feature_families"].values():
+            (cohort,) = family["cohorts"]
+            assert cohort["count"] == 1000 and len(cohort["top_k_after"]) == 20
+        ranked_next = receipt(
+            call(
+                dict(
+                    ranking_request,
+                    candidate_offset=32,
+                    expected_analysis_sha256=ranked["analysis_sha256"],
+                )
+            )
+        )
+        assert ranked_next["cache_status"] == "hit"
+        for process in (server, other_server):
+            process.terminate()
+            process.wait(timeout=10)
+        print(
+            f"1000 candidates, cold={cold:.4f}s warm={hot:.4f}s edited={edited:.4f}s "
+            f"two families={ranking_time:.4f}s default={len(json.dumps(first).encode())} B "
+            f"ranked={len(json.dumps(ranked).encode())} B export={len(exports[0]['export']['content'].encode())} B"
+        )

@@ -546,6 +546,93 @@ def test_conditional_permutation_has_explicit_coverage_and_distinct_effect():
     )
 
 
+def test_conditional_donors_exclude_whole_group_when_only_target_descriptor_extrapolates():
+    batch = regression()
+    for row in batch["rows"]:
+        row["values"][2] = -1.0 if row["element"] == "Fe" else 1.0
+    # One member can match every training-defined condition bin but is an out-of-range donor.
+    row = next(row for row in batch["rows"] if row["sample_id"] == "test-00-CO")
+    row["values"][0] = 9.0
+    report = explanation.explain_grouped_regression(
+        request(
+            batch,
+            conditional_on=["noise"],
+            detail_fold="test",
+            evaluation_weights={"test-00-CO": 9.0},
+        )
+    )
+    assert report["fold_reports"][0]["conditional_exchange"]["eligible_groups"] == 12
+    regular = effect(report, "permutation", "signal", "collinear")
+    conditional = effect(report, "conditional_permutation", "signal", "collinear")
+    assert regular["rows"] == 24
+    assert conditional["rows"] == 22 and conditional["groups"] == 11
+    assert conditional["cross_fold_consistency"]["interval_directions"]["positive"] == 1
+    (fold,) = conditional["by_fold"]
+    assert fold["donor_support"]["outside_training_support_groups"] == 1
+    assert fold["donor_support"]["realized_orders"] == 10
+
+
+def test_out_of_fold_rejects_label_copy_limited_to_the_held_metal():
+    batch = regression(explicit=False)
+    batch["leave_out_by"] = "element"
+    for row in batch["rows"]:
+        if row["element"] == "Fe":
+            row["values"][2] = row["label"]
+    with pytest.raises(
+        ValueError, match=r"label_copy_in_held_features|label_copy_in_training_features"
+    ):
+        explanation.explain_grouped_regression(
+            dict(
+                request(batch),
+                scope="out_of_fold",
+                comparison_holdouts=["parent_id"],
+            )
+        )
+
+
+def test_metal_and_parent_holdouts_preserve_unsupported_conditional_and_control_folds():
+    batch = regression(explicit=False)
+    for row in batch["rows"]:
+        role_value = 2.0 if row["species"] == "CO" else 7.0
+        marker = float(row["element"] == "Ni")
+        row.update(values=[marker, marker, marker, 1.0], label=role_value)
+    report = explanation.explain_grouped_regression(
+        dict(
+            request(
+                batch,
+                conditional_on=["noise"],
+                negative_control_repeats=5,
+                local_sample_ids=["train-00-CO"],
+                joint_features=[["signal", "collinear"]],
+            ),
+            scope="out_of_fold",
+            comparison_holdouts=["element", "parent_id"],
+            compact=False,
+            include_comparison_effects=True,
+        )
+    )
+    by_metal = report["holdout_comparisons"]["element"]
+    by_parent = report["holdout_comparisons"]["parent_id"]
+    assert {fold["held_out_category"] for fold in by_metal["fold_reports"]} == {"Fe", "Ni"}
+    for fold in by_metal["fold_reports"]:
+        assert fold["conditional_exchange"]["eligible_groups"] == 0
+        assert fold["conditional_exchange"]["excluded_groups"] == {
+            "outside_conditioning_support": 8
+        }
+        assert fold["negative_control"]["status"] == "no_variation_in_shuffled_labels"
+    assert effect(by_metal, "conditional_permutation", "signal", "collinear")["covered_fits"] == 2
+    assert effect(by_parent, "conditional_permutation", "signal")["status"] == "insufficient_groups"
+    assert all(
+        fold["evaluation_ids_sha256"] == digest(fold["evaluation_ids"])
+        for fold in by_parent["fold_reports"]
+    )
+    (local,) = report["local"]
+    assert local["prediction"] == pytest.approx(
+        local["baseline"] + sum(local["contributions"].values())
+    )
+    assert local["holdout_stability"]["parent_id"]["status"] == "compared"
+
+
 def test_negative_control_skips_when_training_blocks_cannot_exchange():
     batch = regression()
     for row in batch["rows"]:
@@ -600,7 +687,8 @@ def test_page_details_export_pin_and_corrupt_cache_recovery():
         assert sha256(export["content"].encode()).hexdigest() == export["sha256"]
         assert "delta_group_mae" in export["content"]
     (key,) = cache._reports
-    cache._reports[key] = (b"truncated", first["report_sha256"])
+    _, checksum, payload_sha = cache._reports[key]
+    cache._reports[key] = (b"truncated", checksum, payload_sha)
     recovered = explanation.explain_grouped_regression(opts, cache=cache)
     assert recovered == first
     assert (
@@ -841,6 +929,21 @@ def test_cache_discard_coalesces_inflight_and_does_not_retain(monkeypatch):
     assert not cache._reports
 
 
+def test_cache_admits_wide_analysis_and_evicts_by_total_payload_bytes(monkeypatch):
+    cache = explanation.FeatureExplanationCache()
+    monkeypatch.setattr(cache, "_MAX_BYTES", 1024)
+    medium = {"value": "q" * 300}
+    large = {"value": "q" * 600}
+    for key in ("first", "second"):
+        assert cache.resolve(key, lambda: medium, "use")[2] == "miss"
+    assert cache.resolve("first", lambda: medium, "use")[2] == "hit"
+    assert cache.resolve("large", lambda: large, "use")[2] == "miss"
+    assert list(cache._reports) == ["first", "large"]
+    assert cache.resolve("large", lambda: large, "use") == (large, digest(large), "hit")
+    assert cache.resolve("oversize", lambda: {"value": "q" * 1024}, "use")[2] == "result_too_large"
+    assert list(cache._reports) == ["first", "large"]
+
+
 def test_no_signal_feature_and_small_stratum_are_explicit():
     batch = regression()
     for row in batch["rows"]:
@@ -854,6 +957,17 @@ def test_no_signal_feature_and_small_stratum_are_explicit():
         "constant",
     }
     assert report["negative_control"]["covered_fits"] == 1
+
+
+def test_candidate_degeneracy_group_width_is_anchored_to_first_rank():
+    from chem_compute_ml.feature_explanation_candidates import _near_degenerate_groups
+
+    scores = {"a": -2.0, "b": -1.75, "c": -1.5, "d": -1.4}
+    groups = _near_degenerate_groups(list(scores), scores, 0.3)
+    assert groups == [
+        dict(first_rank=1, last_rank=2, sample_ids=["a", "b"], span=0.25),
+        dict(first_rank=3, last_rank=4, sample_ids=["c", "d"], span=pytest.approx(0.1)),
+    ]
 
 
 def test_joint_ablation_matched_fold_and_isolated_fit_failure(monkeypatch):

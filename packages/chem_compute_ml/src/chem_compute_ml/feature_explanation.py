@@ -4,6 +4,7 @@ import json
 from collections import OrderedDict, defaultdict
 from concurrent.futures import Future
 from dataclasses import dataclass
+from hashlib import sha256
 from importlib.metadata import PackageNotFoundError, version
 from threading import Lock
 from typing import Annotated, Literal
@@ -35,7 +36,7 @@ from chem_compute_ml.matrix_regression import digest
 from chem_compute_ml.portable_forest import versions
 
 _METHOD = "chem.compute.ml.feature_explanation.v1"
-_REVISION = 7
+_REVISION = 8
 _VIEW_FIELDS = {
     "compact",
     "detail_fold",
@@ -187,6 +188,8 @@ class FeatureExplanation(_Record):
 class FeatureExplanationCache:
     """Process-local cache for immutable serialized analyses (at most 8 MiB)."""
 
+    _MAX_BYTES = 8 * 1024 * 1024
+
     def __init__(self):
         self._reports = OrderedDict()
         self._pending = {}
@@ -199,12 +202,12 @@ class FeatureExplanationCache:
             return result, digest(result), "bypassed"
         saved, pending, owner = self._lookup(key, policy)
         if saved is not None:
-            payload, checksum = saved
+            payload, checksum, payload_sha = saved
             try:
-                analysis = json.loads(payload)
-                if not isinstance(analysis, dict) or digest(analysis) != checksum:
+                if sha256(payload).digest() != payload_sha:
                     raise ValueError("cached_explanation_digest_mismatch")
-            except (ValueError, UnicodeError, TypeError):
+                analysis = json.loads(payload)
+            except (ValueError, TypeError):
                 with self._lock:
                     if self._reports.get(key) is saved:
                         self._reports.pop(key)
@@ -223,10 +226,13 @@ class FeatureExplanationCache:
                 if key in self._discard_pending:
                     self._discard_pending.remove(key)
                     status = "discarded"
-                elif len(payload) <= 2 * 1024 * 1024:
-                    self._reports[key] = (payload, checksum)
+                elif len(payload) <= self._MAX_BYTES:
+                    self._reports[key] = (payload, checksum, sha256(payload).digest())
                     self._reports.move_to_end(key)
-                    if len(self._reports) > 4:
+                    while (
+                        len(self._reports) > 4
+                        or sum(len(saved[0]) for saved in self._reports.values()) > self._MAX_BYTES
+                    ):
                         self._reports.popitem(last=False)
                 else:
                     self._reports.pop(key, None)
@@ -270,6 +276,7 @@ class Effect:
     selected: bool
     fold: int | str = "all"
     failure: str | None = None
+    donor_support: dict | None = None
 
 
 def explain_grouped_regression(raw, *, cache=None):
@@ -360,11 +367,12 @@ def _work_budget(batch, request, plans, count, columns):
         )
         estimated += count * batch.trees * 4
         if candidate.ranking:
-            estimated += (
+            alternatives = len(candidate.ranking.feature_families or {"": None})
+            estimated += alternatives * (
                 batch.trees * (len(plans[0].train) * columns + count)
                 + request.bootstrap_repeats * count
             )
-            fits += 1
+            fits += alternatives
     return dict(
         estimated_work=estimated, max_work=request.max_work, max_fit_count=len(plans) * fits
     )
@@ -512,7 +520,7 @@ def _evaluate(request, plans, inputs, *, leave_out_by, matrix):
         model, selected = fit_forest(
             batch, values[plan.train], targets[plan.train], range(len(names))
         )
-        if request.scope == "independent_test":
+        if request.scope != "training":
             check_held_labels(values, targets, groups, plan.held)
         held_x, held_y = values[plan.held], targets[plan.held]
         held_rows = [rows[i] for i in plan.held]
@@ -574,6 +582,7 @@ def _evaluate(request, plans, inputs, *, leave_out_by, matrix):
             baseline,
             conditional_exchange,
             set(condition_indices),
+            outside[plan.held],
         )
         control = None
         if request.negative_control_repeats:
@@ -633,18 +642,24 @@ def _evaluate(request, plans, inputs, *, leave_out_by, matrix):
         if request.replay_model:
 
             def ranking_fit(ranking, vectors, train_indices=plan.train, training_median=baseline):
-                removed = set(ranking.removed_features)
-                if len(removed) != len(ranking.removed_features) or removed - set(names):
+                families = ranking.feature_families or {"": ranking.removed_features}
+                if any(set(columns) - set(names) for columns in families.values()):
                     raise ValueError("invalid_candidate_ranking_removed_features")
-                kept = [index for index, name in enumerate(names) if name not in removed]
-                if kept:
-                    reduced, selected_kept = fit_forest(
-                        batch, values[train_indices], targets[train_indices], kept
-                    )
-                    alternate = reduced.predict(np.array(list(vectors.values()))[:, selected_kept])
-                else:
-                    alternate = [training_median] * len(vectors)
-                return dict(zip(vectors, map(float, alternate), strict=True)), (
+                candidate_values = np.asarray(list(vectors.values()))
+                train_values, train_targets = values[train_indices], targets[train_indices]
+                alternates = {}
+                for family, columns in families.items():
+                    removed = set(columns)
+                    kept = [index for index, name in enumerate(names) if name not in removed]
+                    if kept:
+                        reduced, selected_kept = fit_forest(
+                            batch, train_values, train_targets, kept
+                        )
+                        alternate = reduced.predict(candidate_values[:, selected_kept])
+                    else:
+                        alternate = [training_median] * len(vectors)
+                    alternates[family] = dict(zip(vectors, map(float, alternate), strict=True))
+                return alternates, (
                     request.bootstrap_repeats,
                     request.interval_level,
                     batch.seed,
@@ -733,7 +748,7 @@ def _evaluate(request, plans, inputs, *, leave_out_by, matrix):
             correlation="training-only connected absolute Pearson components",
             correlation_threshold=request.correlation_threshold,
             conditional_on=request.conditional_on,
-            conditional_permutation="matched donor roles and training quantile bins; screened training support",
+            conditional_permutation="Matched donor roles and training quantile bins, with complete groups inside training marginal ranges on model-selected and perturbed columns.",
             negative_control="training labels cycled by complete matched groups; scoring uses original held-out labels",
             ablation="refit after removing columns, with training-only selection and median fallback",
             local="mean tree-root prediction plus signed split-path changes in target units",
@@ -807,6 +822,7 @@ def _measure_effects(
     baseline,
     conditional_exchange,
     condition_indices,
+    outside,
 ):
     import numpy as np
 
@@ -814,23 +830,26 @@ def _measure_effects(
     original_model_input = held_x[:, selected]
     model_positions = {column: position for position, column in enumerate(selected)}
     available = set(range(values.shape[1]))
-    permutations = [("permutation", exchange)] if request.permutation_repeats else []
-    if conditional_exchange is not None:
-        permutations.append(("conditional_permutation", conditional_exchange))
-    designs = [
-        (
-            kind,
-            donor.eligible,
-            donor.weighted_orders(request.permutation_repeats, [batch.seed, fold, index]),
-        )
-        for index, (kind, donor) in enumerate(permutations)
-    ]
-    for (_, donor), (_, _, orders) in zip(permutations, designs, strict=True):
-        donor.coverage.update(
+
+    def design(donor, seed):
+        orders = donor.weighted_orders(request.permutation_repeats, [batch.seed, fold, seed])
+        coverage = dict(
             requested_orders=request.permutation_repeats,
             distinct_orders=len(orders),
             realized_orders=sum(weight for _, weight in orders),
         )
+        return donor.eligible, orders, coverage
+
+    base_designs = []
+    if request.permutation_repeats:
+        eligible, orders, coverage = design(exchange, 0)
+        exchange.coverage.update(coverage)
+        base_designs.append(("permutation", eligible, orders, None))
+    conditional_designs = {}
+    if conditional_exchange is not None:
+        _, _, coverage = design(conditional_exchange, 1)
+        conditional_exchange.coverage.update(coverage)
+        selected_outside = outside[:, selected].any(axis=1)
     for contrast in sorted(contrasts):
         affected_columns = [
             (index, model_positions[column])
@@ -839,9 +858,23 @@ def _measure_effects(
         ]
         affected = bool(affected_columns)
         matched = None
-        for kind, eligible, orders in designs:
-            if kind == "conditional_permutation" and condition_indices.intersection(contrast):
-                continue
+        designs = base_designs.copy()
+        if conditional_exchange is not None and not condition_indices.intersection(contrast):
+            supported = ~(selected_outside | outside[:, contrast].any(axis=1))
+            key = supported.tobytes()
+            if key not in conditional_designs:
+                donor = conditional_exchange.within_support(supported)
+                eligible, orders, coverage = design(donor, 1)
+                if len(conditional_designs) == 4:
+                    conditional_designs.pop(next(iter(conditional_designs)))
+                conditional_designs[key] = (
+                    "conditional_permutation",
+                    eligible,
+                    orders,
+                    dict(donor.coverage, **coverage),
+                )
+            designs.append(conditional_designs[key])
+        for kind, eligible, orders, support in designs:
             deltas = np.zeros(len(held_y))
             changed = np.zeros(len(held_y), dtype=bool)
             original = held_x[:, contrast].astype(np.float32)
@@ -861,6 +894,7 @@ def _measure_effects(
                     changed[eligible],
                     affected,
                     plan.name,
+                    donor_support=support,
                 )
             )
             if kind == "permutation" and len(contrast) > 1:
@@ -1050,6 +1084,7 @@ def _fold_stability(pieces, groups, request, seed, weights):
                 interval=interval,
                 interval_status=interval_status,
                 failure=piece.failure,
+                **({"donor_support": piece.donor_support} if piece.donor_support else {}),
             )
         )
     support = sum(signs.values())
@@ -1138,6 +1173,13 @@ def _effect_reports(
                 cross_element_consistency=consistency,
                 cross_fold_consistency=fold_stability,
                 by_fold=fold_details,
+                **(
+                    {
+                        "conditional_support_scope": "Complete exchangeable groups inside training marginal ranges for model-selected and perturbed columns."
+                    }
+                    if kind == "conditional_permutation"
+                    else {}
+                ),
             )
         )
     return reports
