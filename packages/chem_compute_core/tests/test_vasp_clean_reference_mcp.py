@@ -175,6 +175,7 @@ def test_clean_reference_closure(tmp_path, count):
                 continue
             path = tmp_path / point["key"] / "vib"
             path.mkdir()
+            (path / "POSCAR").write_bytes((path.parent / "POSCAR").read_bytes())
             (path / "OUTCAR").write_text(
                 "Iteration 1( 1)\naborting loop because EDIFF is reached\n"
                 "1 f = 3 THz 100 cm-1 12.4 meV\nGeneral timing and accounting informations\n"
@@ -185,6 +186,15 @@ def test_clean_reference_closure(tmp_path, count):
         corrected = call("acceptance")
         assert corrected["status"] == "ok", corrected
         thermal = corrected["free_energy"]
+        reference = next(point for point in plan["points"] if point["value"] == 400 and point["role"] == "reference")
+        vib_poscar = tmp_path / reference["key"] / "vib" / "POSCAR"
+        original_geometry = vib_poscar.read_text()
+        # A structurally altered cell invalidates the binding even if the caller hash is unchanged.
+        lines = original_geometry.splitlines()
+        lines[1] = "2.0"
+        vib_poscar.write_text("\n".join(lines) + "\n")
+        assert "free_energy:frequency_geometry_conflict:reference" in call("acceptance")["blockers"]
+        vib_poscar.write_text(original_geometry)
         f = thermal["states"]["reference"]["frequency_correction_ev"]
         if count:
             assert thermal["reaction_per_cell"]["electrons_consumed"] == count

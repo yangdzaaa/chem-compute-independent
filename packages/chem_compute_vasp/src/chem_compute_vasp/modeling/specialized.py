@@ -631,12 +631,17 @@ def inspect_periodic_workflow(root: Path, request: dict[str, Any], parameters: d
 
 
 def _surface_free_energy(root: Path, result: dict[str, Any], spec: dict[str, Any]) -> dict[str, Any]:
+    import hashlib
+
+    from ase.geometry import find_mic
+    from ase.io.vasp import read_vasp
     from chem_compute_core.electrochemistry import (
         ElectrochemicalReservoirConvention,
         electrochemical_reservoir_corrections,
     )
 
     from chem_compute_vasp.calculation_analysis import outcar_harmonic_thermochemistry
+    from chem_compute_vasp.force_metrics import poscar_mask_text
 
     report = result["details"]
     if report.get("observable") not in {"surface_energy", "adsorption_energy"}:
@@ -655,12 +660,27 @@ def _surface_free_energy(root: Path, result: dict[str, Any], spec: dict[str, Any
         binding = spec["states"][role]
         if binding["structure_sha256"] != point["structure_sha256"]:
             raise ValueError("frequency_structure_mismatch:" + role)
-        path = (root / point["key"] / "vib" / "OUTCAR").resolve()
-        if not path.is_relative_to(root / point["key"]) or not path.is_file():
+        directory = root / point["key"]
+        path = (directory / "vib" / "OUTCAR").resolve()
+        if not path.is_relative_to(directory) or not path.is_file():
             raise ValueError("missing_frequency:" + role)
+        observed = directory / "vib" / "POSCAR"
+        if observed.is_symlink() or not observed.is_file() or not observed.resolve().is_relative_to(directory):
+            raise ValueError("missing_frequency_geometry:" + role)
+        measured = (directory / "POSCAR").read_bytes()
+        if hashlib.sha256(measured).hexdigest() != point["artifact_sha256"]["POSCAR"]:
+            raise ValueError("frequency_parent_geometry_changed:" + role)
+        frequency_bytes = observed.read_bytes()
+        static, frequency = (read_vasp(StringIO(raw.decode("utf-8"))) for raw in (measured, frequency_bytes))
+        if (not np.array_equal(static.numbers, frequency.numbers)
+                or not np.allclose(static.cell, frequency.cell, rtol=0, atol=2e-6)
+                or np.max(find_mic(frequency.positions - static.positions, static.cell)[1]) > 2e-5
+                or poscar_mask_text(measured.decode("utf-8")) != poscar_mask_text(frequency_bytes.decode("utf-8"))):
+            raise ValueError("frequency_geometry_conflict:" + role)
         states[role] = outcar_harmonic_thermochemistry(
             path, temperature=temperature, expected_mode_count=binding["expected_mode_count"]
         )
+        states[role]["frequency_poscar_sha256"] = hashlib.sha256(frequency_bytes).hexdigest()
         corrections[role] = states[role]["frequency_correction_ev"]
     if report["observable"] == "surface_energy":
         if "che" in spec or "solution" in spec or "reference_adjustment_ev_per_molecule" in spec:
@@ -716,7 +736,7 @@ def _surface_free_energy(root: Path, result: dict[str, Any], spec: dict[str, Any
               "frozen_ev_per_molecule": frozen, "molecules_per_cell": n,
               "adsorbates_per_angstrom2": component["adsorbates_per_angstrom2"],
               "scope": "fixed_geometry_harmonic_plus_declared_standard_state_and_reservoir_shifts",
-              "frequency_binding": "caller_declared_structure_hash"}
+              "frequency_binding": "observed_poscar_same_cell_species_order_positions_and_mask"}
     if "relaxed_clean" in corrections:
         cost = component["deformation_ev"] + corrections["clean"] - corrections["relaxed_clean"]
         relaxed = component["relaxed_value"] + (corrections["scan"] - corrections["relaxed_clean"]) / n + common
