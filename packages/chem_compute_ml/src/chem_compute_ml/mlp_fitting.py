@@ -31,6 +31,7 @@ from chem_compute_ml.mlp_fitting_data import (
     geometry_key,
     label_lineage,
     labeled_frames_from_extxyz,
+    split_geometry_key,
 )
 
 __all__ = [
@@ -59,6 +60,7 @@ class FitSettings(MlpInput):
     stress_weight: Annotated[FiniteFloat, Field(ge=0, le=1000)] = 0
     min_distance_angstrom: Annotated[FiniteFloat, Field(ge=0.4, lt=4.5)]
     volume_padding_fraction: Annotated[FiniteFloat, Field(ge=0, le=0.5)] = 0.1
+    neighbor_distance_padding_angstrom: Annotated[FiniteFloat, Field(ge=0, le=2)] = 0.35
     # DFT atomic reference energies in eV. Optional when the raw reference is appropriate.
     atomic_reference_ev: dict[str, FiniteFloat] = Field(default_factory=dict, max_length=94)
 
@@ -83,6 +85,12 @@ class PotentialArtifact(MlpInput):
         tuple[Literal["parent", "trajectory", "source", "origin_trajectory"], Name], ...
     ] = Field(max_length=8192)
     seen_geometry_sha256: tuple[SHA256, ...] = Field(max_length=8192)
+    held_out_groups: tuple[tuple[str, Name], ...] = Field(
+        default=(), max_length=8192, exclude_if=lambda value: not value
+    )
+    held_out_geometry_sha256: tuple[SHA256, ...] = Field(
+        default=(), max_length=8192, exclude_if=lambda value: not value
+    )
     evidence_kinds: tuple[Literal["synthetic", "replay", "native"], ...] = Field(
         min_length=1, max_length=3
     )
@@ -90,6 +98,10 @@ class PotentialArtifact(MlpInput):
     volume_per_atom_angstrom3: tuple[FiniteFloat, FiniteFloat]
     min_distance_angstrom: Annotated[FiniteFloat, Field(ge=0.4, lt=4.5)]
     stress_trained: bool
+    # Per-composition bounds on the nearest periodic distance of each observed element pair.
+    neighbor_distance_bounds: dict[str, dict[str, tuple[FiniteFloat, FiniteFloat]]] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     # One contiguous little-endian float32 array, ordered by known model state keys.
     weights_f32le_base64: Annotated[str, Field(min_length=1, max_length=524288)]
 
@@ -192,11 +204,30 @@ def _check_structure(atoms, min_distance_angstrom, payload=None):
         low, high = payload.volume_per_atom_angstrom3
         if not low - 1e-9 <= volume <= high + 1e-9:
             raise MlpError("volume_outside_training_domain")
-    indices, distances = neighbor_list("id", atoms, CUTOFF_ANGSTROM)
+    indices, neighbors, distances = neighbor_list("ijd", atoms, CUTOFF_ANGSTROM)
     if distances.size and distances.min() < min_distance_angstrom:
         raise MlpError("distance_below_support_limit", float(distances.min()))
     if len(set(indices)) != len(atoms):
         raise MlpError("isolated_atom_outside_backend")
+    pairs = {}
+    for i, j, distance in zip(indices, neighbors, distances, strict=True):
+        a, b = sorted((int(numbers[i]), int(numbers[j])))
+        pair = f"{a}-{b}"
+        pairs[pair] = min(pairs.get(pair, float("inf")), float(distance))
+    if payload is not None and payload.neighbor_distance_bounds is not None:
+        bounds = payload.neighbor_distance_bounds.get(digest(composition(atoms)), {})
+        for pair, distance in pairs.items():
+            interval = bounds.get(pair)
+            if interval is None or not interval[0] - 1e-9 <= distance <= interval[1] + 1e-9:
+                raise MlpError(
+                    "neighbor_distance_outside_training_domain",
+                    {
+                        "element_pair_atomic_numbers": pair,
+                        "distance_angstrom": distance,
+                        "support_angstrom": interval,
+                    },
+                )
+    return pairs
 
 
 def _graph(model, atoms):
@@ -308,6 +339,9 @@ def fit_mlp(request, *, initial_artifact=None, initial_sha256=None):
         lineage, groups, keys = check_dataset(spec.frames)
         canonical = [(frame, canonical_labels(frame)) for frame in spec.frames]
         train = [(frame, labels) for frame, labels in canonical if frame.split == "train"]
+        held_out = [(frame, labels) for frame, labels in canonical if frame.split != "train"]
+        holdout_groups = {group for frame, _ in held_out for group in frame_groups(frame)}
+        holdout_keys = {split_geometry_key(labels[0]) for _, labels in held_out}
         references = spec.atomic_reference_ev
         if references and set(references) != {
             symbol for _, (a, *_) in train for symbol in composition(a)
@@ -325,15 +359,27 @@ def fit_mlp(request, *, initial_artifact=None, initial_sha256=None):
             if lineage != _lineage(prior) or references != prior.atomic_reference_ev:
                 raise MlpError("fine_tune_reference_mismatch")
             _check_independence(prior, [frame for frame, _ in canonical if frame.split != "train"])
+            prior_holdout_groups = set(prior.held_out_groups)
+            prior_holdout_keys = set(prior.held_out_geometry_sha256)
+            for frame, labels in train:
+                if any(group in prior_holdout_groups for group in frame_groups(frame)) or (
+                    split_geometry_key(labels[0]) in prior_holdout_keys
+                ):
+                    raise MlpError("fine_tune_overlaps_prior_holdout", frame.frame_id)
             groups.update(prior.seen_groups)
             keys.update(prior.seen_geometry_sha256)
+            holdout_groups.update(prior_holdout_groups)
+            holdout_keys.update(prior_holdout_keys)
             evidence_kinds.update(prior.evidence_kinds)
         else:
             model = _new_model(torch, chgnet, spec.seed)
         prepared, compositions, volumes = [], [], []
+        pair_samples = defaultdict(lambda: defaultdict(list))
         for _, (atoms, energy, forces, stress) in train:
-            _check_structure(atoms, spec.min_distance_angstrom)
+            pairs = _check_structure(atoms, spec.min_distance_angstrom)
             structures = composition(atoms)
+            for pair, distance in pairs.items():
+                pair_samples[digest(structures)][pair].append(distance)
             if structures not in compositions:
                 compositions.append(structures)
             volumes.append(atoms.get_volume() / len(atoms))
@@ -349,6 +395,17 @@ def fit_mlp(request, *, initial_artifact=None, initial_sha256=None):
         losses = _train(spec, model.train(), prepared, torch)
         stage = "reload_evaluate"
         pad = spec.volume_padding_fraction
+        distance_padding = spec.neighbor_distance_padding_angstrom
+        distance_bounds = {
+            key: {
+                pair: (
+                    max(spec.min_distance_angstrom, min(values) - distance_padding),
+                    min(CUTOFF_ANGSTROM, max(values) + distance_padding),
+                )
+                for pair, values in pairs.items()
+            }
+            for key, pairs in pair_samples.items()
+        }
         artifact = PotentialArtifact(
             version=MODEL_VERSION,
             runtime_versions=versions,
@@ -361,18 +418,19 @@ def fit_mlp(request, *, initial_artifact=None, initial_sha256=None):
             atomic_reference_ev=references,
             seen_groups=sorted(groups),
             seen_geometry_sha256=sorted(keys),
+            held_out_groups=sorted(holdout_groups),
+            held_out_geometry_sha256=sorted(holdout_keys),
             evidence_kinds=sorted(evidence_kinds),
             compositions=compositions,
             volume_per_atom_angstrom3=(max(3, min(volumes) * (1 - pad)), max(volumes) * (1 + pad)),
             min_distance_angstrom=spec.min_distance_angstrom,
             stress_trained=bool(spec.stress_weight),
+            neighbor_distance_bounds=distance_bounds,
             weights_f32le_base64=_encode_weights(model),
         ).model_dump(mode="json")
         sha = digest(artifact)
         calculator = load_mlp_calculator(artifact, sha)
-        validation = _evaluate(
-            calculator, [(row, labels) for row, labels in canonical if row.split != "train"]
-        )
+        validation = _evaluate(calculator, held_out)
         return {
             "status": validation["status"],
             "stage": stage,
@@ -398,9 +456,11 @@ def _lineage(payload):
 def _check_independence(payload, frames):
     seen, geometries = set(payload.seen_groups), set(payload.seen_geometry_sha256)
     for frame in frames:
+        atoms = frame.geometry.to_ase()
         if (
             any(group in seen for group in frame_groups(frame))
-            or geometry_key(frame.geometry.to_ase()) in geometries
+            or geometry_key(atoms) in geometries
+            or split_geometry_key(atoms) in geometries
         ):
             raise MlpError("evaluation_overlaps_prior_dataset", frame.frame_id)
 

@@ -16,6 +16,7 @@ from ase import units
 from ase.calculators.singlepoint import SinglePointCalculator
 from ase.io.extxyz import write_extxyz
 from chem_compute_ml.mlp_fitting import (
+    _load,
     fit_mlp,
     frame_from_force_reference,
     frame_from_vasp_ionic_health,
@@ -118,6 +119,9 @@ def test_charge_net_fit_independent_evaluation_and_fine_tune(spec, fitted):
     tune["frames"][-1] = spec["frames"][-1]
     rejected = fit_mlp(tune, initial_artifact=artifact, initial_sha256=sha)
     assert rejected["code"] == "evaluation_overlaps_prior_dataset"
+    tune["frames"] = [{**spec["frames"][-1], "split": "train"}, frame(17, 2.58, "test")]
+    rejected = fit_mlp(tune, initial_artifact=artifact, initial_sha256=sha)
+    assert rejected["code"] == "fine_tune_overlaps_prior_holdout"
 
 
 def test_raw_atom_mapping_units_and_pressure_sign():
@@ -162,12 +166,16 @@ def test_group_leakage_is_rejected(spec, group, field):
     assert fit_mlp(request)["code"] == f"cross_split_{group}_leakage"
 
 
-def test_reordered_periodic_duplicate_is_rejected(spec):
+@pytest.mark.parametrize("translation", [0, 0.345])
+def test_reordered_periodic_duplicate_is_rejected(spec, translation):
     request = deepcopy(spec)
     duplicate = deepcopy(request["frames"][0]["geometry"])
     duplicate["species"].reverse()
     duplicate["positions_angstrom"].reverse()
     duplicate["positions_angstrom"][0][0] += 9
+    for point in duplicate["positions_angstrom"]:
+        point[0] += translation
+        point[1] -= translation
     request["frames"][-1]["geometry"] = duplicate
     assert fit_mlp(request)["code"] == "cross_split_duplicate_geometry"
 
@@ -197,6 +205,25 @@ def test_force_energy_and_stress_finite_differences(fitted):
     assert stress[0] == pytest.approx((energies[0] - energies[1]) / (2 * dd * volume), abs=8e-6)
 
 
+def test_reloaded_calculator_matches_chgnet_ase_adapter(fitted):
+    from chgnet.model.dynamics import CHGNetCalculator
+
+    artifact, sha = fitted["artifact"], fitted["model_sha256"]
+    model, _ = _load(artifact, sha)
+    atoms = MlpLabeledFrame.model_validate(frame(11, 2.61)).geometry.to_ase()
+    atoms.calc = CHGNetCalculator(model=model.eval(), use_device="cpu", on_isolated_atoms="error")
+    expected_energy, expected_forces, expected_stress = (
+        atoms.get_potential_energy(),
+        atoms.get_forces(),
+        atoms.get_stress(),
+    )
+    atoms.calc = load_mlp_calculator(artifact, sha)
+    # The configured Na and Cl atomic references contribute -3 eV per cell.
+    assert atoms.get_potential_energy() == pytest.approx(expected_energy - 3, abs=1e-7)
+    np.testing.assert_allclose(atoms.get_forces(), expected_forces, atol=1e-7)
+    np.testing.assert_allclose(atoms.get_stress(), expected_stress, atol=1e-8)
+
+
 def test_digest_and_payload_tampering_and_domain_rejections(fitted):
     artifact = fitted["artifact"]
     sha = fitted["model_sha256"]
@@ -215,8 +242,9 @@ def test_digest_and_payload_tampering_and_domain_rejections(fitted):
         frame(12, 2.68, species=("Cl", "Cl"))["geometry"],
         frame(13, 0.9)["geometry"],
         frame(14, 2.69)["geometry"],
+        frame(15, 3.8)["geometry"],
     ]
-    rows[-1]["pbc"][2] = False
+    rows[3]["pbc"][2] = False
     result = score_mlp_frames(artifact, sha, rows)
     assert result["status"] == "partial"
     assert [r.get("code") for r in result["records"]] == [
@@ -224,6 +252,7 @@ def test_digest_and_payload_tampering_and_domain_rejections(fitted):
         "composition_outside_training_domain",
         "distance_below_support_limit",
         "full_periodicity_required",
+        "neighbor_distance_outside_training_domain",
     ]
 
 
