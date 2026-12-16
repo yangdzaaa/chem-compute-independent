@@ -24,24 +24,15 @@ def product_values(definition, window):
 def _fractions(values, weights):
     if any(value < 0 for value in values):
         return None, "net_consumption"
-    largest = max(values)
-    if not largest:
+    if not any(values):
         return None, "zero_product_flux"
-    max_weight = max(weight for value, weight in zip(values, weights, strict=True) if value)
-    scaled = [
-        (value / largest) * (weight / max_weight) if value else 0.0
+    terms = [
+        math.log(value) + math.log(weight) if value else -math.inf
         for value, weight in zip(values, weights, strict=True)
     ]
+    largest_log = max(terms)
+    scaled = [math.exp(term - largest_log) for term in terms]
     total = math.fsum(scaled)
-    if not total:
-        # Extreme inverse scales can underflow both normalized factors.
-        terms = [
-            math.log(value) + math.log(weight) if value else -math.inf
-            for value, weight in zip(values, weights, strict=True)
-        ]
-        largest_log = max(terms)
-        scaled = [math.exp(term - largest_log) for term in terms]
-        total = math.fsum(scaled)
     return [value / total for value in scaled], "defined"
 
 
@@ -52,7 +43,8 @@ def _mean(rows):
 def selectivity_report(definition, windows):
     matrices = [product_values(definition, window) for window in windows]
     weights = list(definition.products.values())
-    fractions, status = _fractions(_mean(matrices), weights)
+    means = _mean(matrices)
+    fractions, status = _fractions(means, weights)
     uncertainty = None
     if fractions is not None and len(matrices) > 1:
         leave_one = [
@@ -74,6 +66,7 @@ def selectivity_report(definition, windows):
             {
                 "reservoir": name,
                 "weight": weight,
+                "mean_flux_molecules_per_s": means[index],
                 "fraction": fractions[index] if fractions is not None else None,
                 "standard_error": uncertainty[index] if uncertainty is not None else None,
             }
