@@ -186,6 +186,10 @@ class Settings(Input):
     bootstrap_method: Literal["parametric", "condition_groups"] = "parametric"
     interval_level: float = Field(default=0.95, gt=0, lt=1)
     profiles: list[Profile] = Field(default_factory=list, max_length=32)
+    holdout_intervals: bool = Field(
+        default=False,
+        description="Estimate pointwise parameter and future observation intervals from the training Jacobian.",
+    )
 
 
 class Output(Input):
