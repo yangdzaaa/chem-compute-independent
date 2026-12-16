@@ -106,6 +106,8 @@ def projected(run, selection, spin):
         raise ValueError("projection_missing")
     values = []
     for i in ids:
+        if (i, "spin 1" if int(spin) == 1 else "spin 2") in getattr(run, "bad_projection_axes", ()):
+            raise ValueError("projection_energy_grid_mismatch")
         channels = [
             v
             for k, v in run.pdos[i - 1].items()
@@ -141,8 +143,12 @@ def sample_rows(root, sample, options, *, verified=None):
     params = run.parameters
     if params.get("LSORBIT") or params.get("LNONCOLLINEAR"):
         raise ValueError("noncollinear_not_supported")
-    if getattr(run, "dos_has_errors", False) or run.tdos is None:
+    if getattr(run, "total_grid_conflict", False):
+        raise ValueError("spin_energy_grid_mismatch")
+    if getattr(run, "dos_has_errors", False):
         raise ValueError("invalid_dos")
+    if getattr(run, "tdos", None) is None:
+        raise ValueError("total_dos_missing")
     spins = sorted(run.tdos.densities, key=int, reverse=True)
     if list(map(int, spins)) != ([1, -1] if params.get("ISPIN") == 2 else [1]):
         raise ValueError("spin_mismatch")
@@ -578,7 +584,7 @@ def dos_batch(root: Path, options: dict, *, reuse=None, cache=None) -> dict[str,
                     )
 
                 info, records = json.loads(
-                    cache.get(["dos", sample, recipe], compute) if cache else compute()
+                    cache.get(["dos.v2", sample, recipe], compute) if cache else compute()
                 )
                 unchanged([verified])
                 if reuse is not None and cache_activity.dos_hit:

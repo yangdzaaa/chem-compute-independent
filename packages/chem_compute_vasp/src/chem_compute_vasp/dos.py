@@ -89,11 +89,36 @@ def vaspkit_projected_dos_sum(path: Path, orbitals: Sequence[str]) -> dict[str, 
     }
 
 
-def _load_vasprun(path: Path) -> Any:
-    # Optional existing modeling extra; never search for proprietary POTCARs.
+def dos_reader():
+    """Validate the XML energy columns before pymatgen discards projected axes."""
+    import numpy as np
     from pymatgen.io.vasp.outputs import Vasprun
 
-    return Vasprun(
+    class CheckedDos(Vasprun):
+        def _parse_dos(self, elem):
+            def axis(group):
+                return np.fromiter((float(r.text.split()[0]) for r in group.findall("r")), float)
+
+            totals = elem.findall("total/array/set/set")
+            self.bad_projection_axes = set()
+            self.total_grid_conflict = False
+            if totals:
+                grid = axis(totals[0])
+                self.total_grid_conflict = any(
+                    not np.array_equal(grid, axis(g)) for g in totals[1:]
+                )
+                for index, ion in enumerate(elem.findall("partial/array/set/set"), 1):
+                    for group in ion.findall("set"):
+                        if not np.array_equal(grid, axis(group)):
+                            self.bad_projection_axes.add((index, group.get("comment")))
+            return super()._parse_dos(elem)
+
+    return CheckedDos
+
+
+def _load_vasprun(path: Path) -> Any:
+    # Optional existing modeling extra; never search for proprietary POTCARs.
+    return dos_reader()(
         path,
         parse_dos=True,
         parse_eigen=False,
@@ -140,7 +165,9 @@ def parse_vasp_dos(
     parameters = run.parameters
     if parameters.get("LNONCOLLINEAR") or parameters.get("LSORBIT"):
         raise ValueError("vasp_dos_noncollinear_not_supported")
-    if run.tdos is None:
+    if getattr(run, "total_grid_conflict", False):
+        raise ValueError("vasp_dos_spin_energy_grid_mismatch")
+    if getattr(run, "tdos", None) is None:
         raise ValueError("vasp_dos_data_missing")
     if run.efermi is None or not math.isfinite(float(run.efermi)):
         raise ValueError("vasp_dos_fermi_missing_or_nonfinite")
@@ -154,6 +181,9 @@ def parse_vasp_dos(
         raise ValueError("vasp_dos_energy_grid_invalid")
     selected = [("Total", run.tdos)]
     if projection != "total":
+        for i, _ in getattr(run, "bad_projection_axes", ()):
+            if projection == "spd" or run.atomic_symbols[i - 1] in elements:
+                raise ValueError("vasp_dos_projection_energy_grid_mismatch")
         if not run.complete_dos.pdos:
             raise ValueError("vasp_dos_projection_missing")
         try:
