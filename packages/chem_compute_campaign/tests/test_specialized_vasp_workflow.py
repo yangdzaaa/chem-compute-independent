@@ -181,7 +181,8 @@ def test_final_step_observation_uses_real_pymatgen_and_explicit_units(tmp_path, 
     assert observed["structure_sha256"] == entry["structure"]["content_sha256"]
 
 
-@pytest.mark.parametrize("damage", ["forces", "stress", "partial", "unit", "geometry", "order", "incomplete"])
+@pytest.mark.parametrize("damage", ["forces", "stress", "partial", "unit", "geometry", "order",
+                                    "incomplete", "asymmetric_stress", "constraint"])
 def test_missing_or_mismatched_final_output_never_borrows_prior_step(tmp_path, damage):
     inputs = inputs_for(tmp_path, "phonon")
     entry = build_specialized_series("phonon", inputs["modeling_request"], inputs["analysis_parameters"])[0]
@@ -197,6 +198,14 @@ def test_missing_or_mismatched_final_output_never_borrows_prior_step(tmp_path, d
         (tmp_path / "vasprun.xml").write_text(xml_for(entry).replace("<c>Si</c>", "<c>C</c>", 1))
     elif damage == "incomplete":
         (tmp_path / "OUTCAR").write_text("vasp.6.test\n")
+    elif damage == "asymmetric_stress":
+        (tmp_path / "vasprun.xml").write_text(xml_for(entry).replace("<v>10 4 5</v>", "<v>10 0 5</v>"))
+    elif damage == "constraint":
+        lines = (tmp_path / "CONTCAR").read_text().splitlines()
+        index = next(i for i, line in enumerate(lines) if line.strip().lower() == "direct")
+        lines[index + 1:] = [line.rstrip() + " F T T" for line in lines[index + 1:]]
+        lines.insert(index, "Selective dynamics")
+        (tmp_path / "CONTCAR").write_text("\n".join(lines) + "\n")
     with pytest.raises((ValueError, ParseError)):
         read_specialized_observation(str(tmp_path), entry)
 
@@ -467,14 +476,24 @@ def test_eos_volume_series_via_router_with_cache_and_mixed_settings(tmp_path, mo
         assert cold["details"]["fit"]["volume_angstrom3"] == pytest.approx(160)
         assert cold["details"]["fit"]["bulk_modulus_gpa"] == pytest.approx(80.1088)
         assert cold["details"]["fit"]["max_abs_residual_ev"] < 1e-7
+        assert cold["replay"]["artifact_hash_bytes_read"] >= sum(
+            (Path(args["workdir"]) / entry["key"] / "vasprun.xml").stat().st_size for entry in entries)
         hot = review("acceptance", reuse_observations=True, workers=1)
         assert hot["details"] == cold["details"]
         assert hot["replay"]["hits"] == len(volumes)
+        assert hot["replay"]["artifact_hash_bytes_read"] == 0
+        assert hot["points"] == cold["points"]
         changed = Path(args["workdir"]) / entries[3]["key"] / "vasprun.xml"
+        before = changed.stat()
         changed.write_text(changed.read_text().replace('ENCUT">400', 'ENCUT">450'))
+        import os
+
+        os.utime(changed, ns=(before.st_atime_ns, before.st_mtime_ns))
         mixed = review("acceptance", reuse_observations=True, workers=4)
         assert mixed["details"]["status"] == "incomparable_settings"
         assert mixed["replay"]["hits"] == len(volumes) - 1
+        assert mixed["replay"]["artifact_hash_bytes_read"] == sum(
+            path.stat().st_size for path in changed.parent.iterdir())
         changed.write_text("<modeling>")
         missing = review("acceptance", reuse_observations=True)
         assert missing["status"] == "needs_attention"

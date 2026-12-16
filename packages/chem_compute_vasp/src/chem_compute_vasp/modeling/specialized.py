@@ -537,37 +537,55 @@ def inspect_convergence(root: Path, request: dict[str, Any], parameters: dict[st
                  "structure_sha256": entry["structure"]["content_sha256"]}
         if preflight:
             point["input_bundle_arguments"] = {"poscar_content": entry["poscar"], **point_input(entry)}
-            return point, None, False, None
+            return point, None, False, None, 0
+        hashed_bytes = 0
         try:
             directory = root / key
-            digests = {}
             stamps = {}
+            devices = {}
             for name in ("POSCAR", "CONTCAR", "OUTCAR", "vasprun.xml", "INCAR", "KPOINTS"):
                 path = directory / name
                 if not path.resolve().is_relative_to(root) or not path.is_file() or not path.stat().st_size:
                     raise ValueError("missing_or_invalid:" + name)
-                with path.open("rb") as stream:
-                    stat = os.fstat(stream.fileno())
-                    stamps[name] = stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
-                    digests[name] = hashlib.file_digest(stream, "sha256").hexdigest()
-            observed, hit = replay_observation(
-                directory, [entry, digests, parameters], cache, stamps,
-                lambda: read_specialized_observation(str(directory), entry),
+                stat = path.stat()
+                stamps[name] = stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+                devices[name] = stat.st_dev
+
+            def measure():
+                nonlocal hashed_bytes
+                digests = {}
+                for name, stamp in stamps.items():
+                    with (directory / name).open("rb") as stream:
+                        opened = os.fstat(stream.fileno())
+                        if (opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns
+                                ) != (devices[name], *stamp):
+                            raise ValueError("changed_during_point_review:" + name)
+                        digests[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+                        hashed_bytes += stamp[1]
+                return {
+                    "artifact_sha256": digests,
+                    "observation": read_specialized_observation(str(directory), entry),
+                }
+
+            record, hit = replay_observation(
+                directory, [str(directory), entry, parameters, devices, stamps], cache, stamps, measure,
             )
-            point.update(artifact_sha256=digests, energy_ev=observed["energy_ev"],
+            observed = record["observation"]
+            point.update(artifact_sha256=record["artifact_sha256"], energy_ev=observed["energy_ev"],
                          fixed_settings=observed["fixed_settings"])
-            return point, observed, hit, None
+            return point, observed, hit, None, hashed_bytes
         except (OSError, ValueError, KeyError, TypeError, IndexError, ParseError) as exc:
-            return point, None, False, f"{key}:{exc}"
+            return point, None, False, f"{key}:{exc}", hashed_bytes
     if workers > 1 and not preflight:
         with ThreadPoolExecutor(max_workers=workers) as pool:
             results = list(pool.map(evaluate, series))
     else:
         results = list(map(evaluate, series))
-    hits = 0
-    for point, observation, hit, error in results:
+    hits = hashed_bytes = 0
+    for point, observation, hit, error, point_bytes in results:
         points.append(point)
         hits += int(hit)
+        hashed_bytes += point_bytes
         if error:
             blockers.append(error)
         if observation:
@@ -577,7 +595,8 @@ def inspect_convergence(root: Path, request: dict[str, Any], parameters: dict[st
         report = convergence_report(observations, parameters, series)
         if report["status"] not in {"plateau", "review"}:
             blockers.append(report["status"])
-    replay = {"replay": {"enabled": cache is not None, "hits": hits, "workers": workers}} if reuse else {}
+    replay = {"replay": {"enabled": cache is not None, "hits": hits, "workers": workers,
+                         "artifact_hash_bytes_read": hashed_bytes}} if reuse else {}
     return {**replay, "task_family": "convergence", "workdir": str(root), "points": points,
             "details": report, "status": "needs_attention" if blockers else "ok",
             "blockers": blockers, "scientific_qualification_status": "not_evaluated",
@@ -940,6 +959,8 @@ def read_specialized_observation(directory: str, entry: dict[str, Any]) -> dict[
     from pymatgen.io.vasp.inputs import Poscar
     from pymatgen.io.vasp.outputs import Vasprun
 
+    from chem_compute_vasp.force_metrics import poscar_mask_text
+
     root = Path(directory)
     expected = LocalStructureSnapshot.model_validate(entry["structure"])
     from chem_compute_vasp.text_output import stream_outcar_summary
@@ -967,6 +988,9 @@ def read_specialized_observation(directory: str, entry: dict[str, Any]) -> dict[
     if expected_mesh and list(run.kpoints.kpts[0]) != expected_mesh:
         raise ValueError("convergence_actual_mesh_mismatch")
     contcar = Poscar.from_file(root / "CONTCAR", check_for_potcar=False).structure
+    mask = poscar_mask_text(entry["poscar"])
+    if any(poscar_mask_text((root / filename).read_text()) != mask for filename in ("POSCAR", "CONTCAR")):
+        raise ValueError("specialized_output_constraint_mismatch")
     for structure in (poscar, contcar, run.initial_structure, last.get("structure"), run.final_structure):
         if structure is None or [str(site.specie) for site in structure] != list(expected.species):
             raise ValueError("specialized_output_atom_order_mismatch")
@@ -982,24 +1006,19 @@ def read_specialized_observation(directory: str, entry: dict[str, Any]) -> dict[
         raise ValueError("specialized_final_forces_missing_or_invalid")
     if stress.shape != (3, 3) or not np.isfinite(stress).all():
         raise ValueError("specialized_final_stress_missing_or_invalid")
+    if not np.allclose(stress, stress.T, rtol=0, atol=1e-5):
+        raise ValueError("specialized_final_stress_tensor_not_symmetric")
     if energy is None or not np.isfinite(energy):
         raise ValueError("specialized_final_sigma0_energy_missing_or_invalid")
     evidence = {}
-    if "reference_coefficient" in metadata:
-        from chem_compute_vasp.force_metrics import poscar_mask_text
-
-        mask = poscar_mask_text(entry["poscar"])
-        for filename in ("POSCAR", "CONTCAR"):
-            if poscar_mask_text((root / filename).read_text()) != mask:
-                raise ValueError("surface_output_constraint_mismatch")
-        if metadata["role"] == "relaxed_clean":
-            active = forces[np.asarray(mask).any(axis=1)]
-            if not len(active):
-                raise ValueError("clean_reference_no_active_atoms")
-            maximum = float(np.linalg.norm(active, axis=1).max())
-            if maximum >= metadata["force_threshold"]:
-                raise ValueError("relaxed_clean_residual_force_too_large")
-            evidence["active_max_force_ev_per_ang"] = maximum
+    if metadata["role"] == "relaxed_clean":
+        if not any(any(flags) for flags in mask):
+            raise ValueError("clean_reference_no_active_atoms")
+        # Mixed constraints here are axis-aligned, as checked by poscar_mask_text.
+        maximum = float(np.linalg.norm(np.where(mask, forces, 0.0), axis=1).max())
+        if maximum >= metadata["force_threshold"]:
+            raise ValueError("relaxed_clean_residual_force_too_large")
+        evidence["active_max_force_ev_per_ang"] = maximum
     if "axis" in metadata:
         fixed = {key: run.parameters.get(key, run.incar.get(key)) for key in (
             "ENCUT", "PREC", "ISMEAR", "SIGMA", "EDIFF", "ISPIN", "GGA", "METAGGA",
