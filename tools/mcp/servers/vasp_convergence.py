@@ -107,6 +107,8 @@ def vasp_parse_vasprun(arguments: JsonDict) -> JsonDict:
     sibling_inputs = tuple(path.parent / name for name in ("OUTCAR", "OSZICAR", "POSCAR", "CONTCAR")) if compare else ()
     before = {item: _xml_source_stamp(item) for item in (path, *sibling_inputs)} if compare else {}
     payload = stream_vasprun_summary(path, int(arguments.get("max_bytes") or 2_000_000), ionic_steps=steps)
+    if steps is not None:
+        _xml_thermodynamic_evidence(payload)
     if compare:
         crosscheck = _compare_xml_outputs(path.parent, payload, arguments.get("force_groups", {}))
         changed = [item.name for item, stamp in before.items() if _xml_source_stamp(item) != stamp]
@@ -120,6 +122,43 @@ def vasp_parse_vasprun(arguments: JsonDict) -> JsonDict:
         path=path,
         logical_name="vasprun.xml",
     )
+
+
+def _xml_thermodynamic_evidence(payload: JsonDict) -> None:
+    import math
+
+    if payload["status"] != "ok" or not payload["last_complete_ionic_frame"]:
+        return
+    settings = payload["executed_ionic_settings"]
+    sigma = settings.get("SIGMA")
+    if settings.get("ISMEAR") == -1 and sigma is not None and sigma > 0:
+        from scipy.constants import Boltzmann, electron_volt
+
+        temperature = sigma / (Boltzmann / electron_volt)
+        if math.isfinite(temperature):
+            payload["electronic_smearing"] = {"scheme": "fermi_dirac", "sigma_ev": sigma,
+                                              "electronic_temperature_k": temperature}
+    if not settings.get("LEPSILON"):
+        return
+    import numpy as np
+
+    frame = payload["last_complete_ionic_frame"]
+    result = {"status": "unavailable", "source_sha256": payload["source_sha256"], "unit": "relative_permittivity"}
+    payload["dfpt_dielectric"] = result
+    electronic = np.asarray(frame.get("epsilon"))
+    ionic = np.asarray(frame.get("epsilon_ion", np.zeros((3, 3))))
+    if any(tensor.shape != (3, 3) or not np.allclose(tensor, tensor.T, atol=1e-6, rtol=0)
+           for tensor in (electronic, ionic)):
+        result["reason"] = "missing_or_nonsymmetric_dfpt_dielectric_tensor"
+        return
+    effective = electronic + ionic
+    if (not np.isfinite(effective).all() or np.linalg.eigvalsh(effective).min() <= 0
+            or np.linalg.eigvalsh(electronic).min() <= 0):
+        result["reason"] = "nonpositive_dfpt_dielectric_tensor"
+        return
+    result.update(status="review", electronic_tensor=electronic.tolist(), scope="ion_clamped")
+    if "epsilon_ion" in frame:
+        result.update(ionic_tensor=ionic.tolist(), static_tensor=effective.tolist(), scope="electronic_plus_ionic")
 
 
 def _xml_source_stamp(path: Path) -> tuple[int, ...] | None:

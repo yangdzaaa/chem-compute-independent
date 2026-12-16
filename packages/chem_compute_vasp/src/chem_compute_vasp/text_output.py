@@ -578,7 +578,7 @@ def stream_vasprun_summary(
                 frame["electronic_steps"] += 1
             if name == "varray":
                 key = attributes.get("name")
-                if (key == "forces" and stack[2:] == ["varray"]) or (
+                if (key in {"forces", "epsilon", "epsilon_ion"} and stack[2:] == ["varray"]) or (
                     key == "positions" and stack[2:] == ["structure", "varray"]
                 ) or (key == "basis" and stack[2:] == ["structure", "crystal", "varray"]):
                     if key in arrays:
@@ -592,7 +592,7 @@ def stream_vasprun_summary(
                 read_vector = True
         if ionic_steps is not None and name == "i" and stack[:2] == ["modeling", "parameters"]:
             key = attributes.get("name")
-            if key in {"NELM", "NSW", "IBRION", "ISIF", "EDIFFG"}:
+            if key in {"NELM", "NSW", "IBRION", "ISIF", "EDIFFG", "ISMEAR", "SIGMA", "LEPSILON"}:
                 setting_key = key
                 setting_parts.clear()
         if ionic_steps is not None:
@@ -636,6 +636,7 @@ def stream_vasprun_summary(
                 magnitudes = [math.hypot(*row) for row in spectrum]
                 peak = max(magnitudes, default=None)
                 final_frame = {**frame, **calculation_energies, "forces_ev_per_angstrom": spectrum,
+                               **{key: arrays[key] for key in ("epsilon", "epsilon_ion") if key in arrays},
                                "max_force_ev_per_ang": peak,
                                "max_force_atom_1based": magnitudes.index(peak) + 1 if magnitudes else None,
                                "cell_angstrom": arrays.get("basis"), "fractional_positions": arrays.get("positions")}
@@ -654,7 +655,11 @@ def stream_vasprun_summary(
             result["generator_version"] = "".join(version_parts).strip()
             reading_version = False
         if name == "i" and setting_key is not None:
-            executed_settings[setting_key] = _finite_outcar_energy_number("".join(setting_parts).strip())
+            setting = "".join(setting_parts).strip()
+            executed_settings[setting_key] = (
+                {"T": True, "TRUE": True, "F": False, "FALSE": False}.get(setting.strip(".").upper())
+                if setting_key == "LEPSILON" else _finite_outcar_energy_number(setting)
+            )
             setting_key = None
         stack.pop()
 

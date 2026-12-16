@@ -401,8 +401,8 @@ def parse_doscar(path: Path) -> JsonDict:
     }
 
 
-def parse_eigenval(path: Path, *, occupancy_cutoff: float | None = None) -> JsonDict:
-    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+def parse_eigenval(path: Path, *, occupancy_cutoff: float | None = None, contents: bytes | None = None) -> JsonDict:
+    lines = (path.read_bytes() if contents is None else contents).decode("utf-8", errors="replace").splitlines()
     counts = parse_floats(lines[5]) if len(lines) > 5 else []
     electron_count = int(counts[0]) if len(counts) >= 3 else None
     kpoint_count = int(counts[1]) if len(counts) >= 3 else None

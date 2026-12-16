@@ -675,8 +675,11 @@ def test_saddle_uses_lattice_direction_for_skew_cell(tmp_path, public_vasp_route
     assert "imaginary_mode_moves_fixed_dof" in public_vasp_route(example)["details"]["saddle"]["blockers"]
 
 
-def test_charge_envelope_stdio(tmp_path, route):
+def test_charge_envelope_stdio(tmp_path, route, public_vasp_route):
+    import hashlib
     import shutil
+
+    from _mcp_test_helpers import skill_example
 
     seed = tmp_path / "plus"
     test_formation_pair_stdio(seed, route)
@@ -702,6 +705,33 @@ def test_charge_envelope_stdio(tmp_path, route):
     bound = run()["charge_envelope"]
     assert bound["lines"][0]["chemical_range_at_vbm_ev"] == pytest.approx([.3,1.3])
     assert bound["stable_intervals"][0]["above_vbm_ev"] == pytest.approx([0,.7])
+    example = skill_example("chem-vasp-real-compute-runbook", "vasp_task_family_check", case="defect_band_edges")
+    eigenval = "header\n" * 5 + "3 1 2\n\n0 0 0 1\n1 0.1 2\n2 2.1 0\n"
+    for directory in (seed, zero):
+        (directory / "bulk/EIGENVAL").write_text(eigenval)
+    evidence = {
+        **example["arguments"]["charge_scan"]["band_edge_evidence"],
+        "eigenval_sha256": hashlib.sha256(eigenval.encode()).hexdigest(),
+        "pristine_outcar_sha256": hashlib.sha256((seed / "bulk/OUTCAR").read_bytes()).hexdigest(),
+    }
+    scan["band_edge_evidence"] = evidence
+
+    def verified():
+        return public_vasp_route(example, formation=refs, charge_scan=scan, series_directories=["plus", "neutral"])
+
+    checked = verified()
+    assert "charge_envelope" in checked, checked
+    review = checked["charge_envelope"]
+    assert review["band_edge_evidence_status"] == "matched_pristine_eigenval"
+    assert not review["correction_verified"]
+    (zero / "bulk/EIGENVAL").write_text(eigenval.replace("2.1", "1.9"))
+    assert verified()["blockers"] == ["defect_pristine_eigenval_mismatch:neutral"]
+    (zero / "bulk/EIGENVAL").write_text(eigenval)
+    scan["band_gap_ev"] = 2.1
+    assert verified()["blockers"] == ["defect_pristine_band_edges_mismatch:plus"]
+    scan["band_gap_ev"] = 2
+    assert verified()["charge_envelope"] == review
+    del scan["band_edge_evidence"]
     del scan["phase_constraints"]
     scan["chemical_bounds_ev"]["H"] = [-1,0]
     assert "chemical_potential_outside_bounds" in run()["blockers"]

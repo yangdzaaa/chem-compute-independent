@@ -817,6 +817,22 @@ def test_xml_ionic_frames_and_sibling_disagreement_stdio(tmp_path):
         oscillation = read(compare_local_outputs=False)["process_health"]["recent_raw_force_trend"]
         assert oscillation["window_steps"] == 20
         assert oscillation["current_max_ev_per_ang"] == pytest.approx((.01**2 + .5**2)**.5)
+        setup = '<i name="LEPSILON" type="logical">T</i><i name="SIGMA">0.025</i><i name="ISMEAR">-1</i>'
+        tensors = ('<varray name="epsilon"><v>4 0 0</v><v>0 5 0</v><v>0 0 6</v></varray>'
+                   '<varray name="epsilon_ion"><v>1 0 0</v><v>0 2 0</v><v>0 0 3</v></varray>')
+        dielectric = ("<modeling>" + settings.replace("</separator>", setup + "</separator>")
+                      + frames[-1].replace("</calculation>", tensors + "</calculation>") + "</modeling>")
+        xml.write_text(dielectric)
+        response = read(compare_local_outputs=False, ionic_steps=[])
+        assert response["dfpt_dielectric"]["static_tensor"] == [[5, 0, 0], [0, 7, 0], [0, 0, 9]]
+        assert response["electronic_smearing"]["electronic_temperature_k"] == pytest.approx(290.11295)
+        xml.write_text(dielectric.replace("<v>1 0 0</v>", "<v>1 1 0</v>").replace(">-1</i>", ">0</i>"))
+        invalid = read(compare_local_outputs=False, ionic_steps=[])
+        assert invalid["dfpt_dielectric"]["reason"] == "missing_or_nonsymmetric_dfpt_dielectric_tensor"
+        assert "electronic_smearing" not in invalid
+        xml.write_text(dielectric.replace(tensors, tensors.split('<varray name="epsilon_ion">')[0]))
+        recovered = read(compare_local_outputs=False, ionic_steps=[])["dfpt_dielectric"]
+        assert recovered["scope"] == "ion_clamped" and "static_tensor" not in recovered
     finally:
         process.kill()
         process.wait()

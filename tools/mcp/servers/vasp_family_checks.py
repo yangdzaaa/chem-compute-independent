@@ -202,6 +202,9 @@ def _charge_envelope(rows, scan, refs):
                           chemical_range_at_vbm_ev=[intercept+sum(map(fn,shifts)) for fn in (min,max)]))
     if len(lines) < 2:
         raise ValueError("two_distinct_charge_states_required")
+    evidence = scan.get("band_edge_evidence")
+    if evidence:
+        _check_defect_band_edges(rows, evidence, refs["pristine_directory"], gap, refs["valence_band_max_ev"])
     hull = []
     for line in sorted(lines, key=lambda r: -r["q"]):
         while hull:
@@ -245,7 +248,37 @@ def _charge_envelope(rows, scan, refs):
                 stable_intervals=stable, phase_constraints=phases,
                 thermal_reference=refs.get("thermal"),
                 bounds_scope="declared_phase_region" if phases else "independent_intervals_no_phase_diagram",
+                band_edge_evidence_status="matched_pristine_eigenval" if evidence else "declared_reference",
+                correction_evidence_status="declared_external_terms",
                 correction_verified=False)
+
+
+def _check_defect_band_edges(rows, evidence, pristine_directory, gap, vbm):
+    import hashlib
+
+    from servers.vasp_output_routes import parse_eigenval
+
+    for row in rows:
+        formation = row["details"]["formation"]
+        pristine = formation["sources"]["pristine"]
+        root = Path(row["workdir"])
+        directory = (root / pristine_directory).resolve()
+        path = directory / "EIGENVAL"
+        if (not directory.is_relative_to(root) or path.is_symlink() or not path.is_file()
+                or pristine["outcar_sha256"] != evidence["pristine_outcar_sha256"]):
+            raise ValueError("defect_pristine_band_source_unverified:" + row["label"])
+        # Read and hash the same bytes that enter the band-edge calculation.
+        with path.open("rb") as stream:
+            data = stream.read(32 * 1024 * 1024 + 1)
+        if len(data) > 32 * 1024 * 1024 or hashlib.sha256(data).hexdigest() != evidence["eigenval_sha256"]:
+            raise ValueError("defect_pristine_eigenval_mismatch:" + row["label"])
+        band = parse_eigenval(path, occupancy_cutoff=evidence["occupancy_cutoff"], contents=data)
+        observed_gap = band["fundamental_band_gap"]
+        tolerance = evidence["tolerance_ev"]
+        if (not band["band_table_complete"] or band["electron_count"] != pristine["nelect"]
+                or observed_gap is None or observed_gap <= 0 or not math.isclose(observed_gap, gap, abs_tol=tolerance, rel_tol=0)
+                or not math.isclose(band["vbm"], vbm, abs_tol=tolerance, rel_tol=0)):
+            raise ValueError("defect_pristine_band_edges_mismatch:" + row["label"])
 
 
 def _static_comparison(rows, axes=None):

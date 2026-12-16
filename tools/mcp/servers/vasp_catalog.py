@@ -309,7 +309,7 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                     "ionic_steps": {
                         "type": "array", "maxItems": 20, "uniqueItems": True,
                         "items": {"type": "integer", "minimum": 1},
-                        "description": "Read final ionic frame and these one-based closed calculation elements. Use [] for final frame only.",
+                        "description": "Read final ionic frame and these one-based closed calculation elements. Use [] for final frame, DFPT dielectric tensors and Fermi-Dirac smearing evidence where available.",
                     },
                     "compare_local_outputs": {
                         "type": "boolean",
@@ -437,6 +437,17 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                         "properties": {
                             "band_gap_ev": {"type": "number", "exclusiveMinimum": 0},
                             "band_edge_ref": {"type": "string", "minLength": 1},
+                            "band_edge_evidence": {
+                                "type": "object", "additionalProperties": False,
+                                "description": "Compare the reported VBM and fundamental gap with a reviewed pristine EIGENVAL and the linked pristine OUTCAR digest.",
+                                "properties": {
+                                    "eigenval_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+                                    "pristine_outcar_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+                                    "occupancy_cutoff": {"type": "number", "exclusiveMinimum": 0, "maximum": 2},
+                                    "tolerance_ev": {"type": "number", "exclusiveMinimum": 0},
+                                },
+                                "required": ["eigenval_sha256", "pristine_outcar_sha256", "occupancy_cutoff", "tolerance_ev"],
+                            },
                             "phase_constraints": {
                                 "type": "array", "minItems": 1, "maxItems": 128,
                                 "description": "Each competing phase requires sum(coefficients * chemical potentials) <= upper_ev.",
