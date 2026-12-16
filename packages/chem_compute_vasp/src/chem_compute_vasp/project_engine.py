@@ -194,7 +194,7 @@ def _electronic_inputs(contents: dict[str, bytes], arguments: Any, incar: Any, s
     return observed
 
 
-def _native_method_observation(family: str, prepared: dict[str, Any], summary: dict[str, Any],
+def _native_method_observation(workdir: Path, family: str, prepared: dict[str, Any], summary: dict[str, Any],
                                contents: dict[str, bytes]) -> dict[str, Any]:
     """Report evidence for a single run without assigning series or scientific qualification."""
     blockers = []
@@ -237,13 +237,11 @@ def _native_method_observation(family: str, prepared: dict[str, Any], summary: d
         elif imaginary_count and family != "ts_frequency":
             blockers.append("imaginary_modes_require_stability_review")
     if family == "aimd" and contents.get("OUTCAR"):
-        records = summary["aimd_temperature_history"]
-        result.update(timestep_fs=incar.get("POTIM"), temperature_observations=len(records),
-                      temperature_first_k=records[0]["temperature_k"] if records else None,
-                      temperature_last_k=records[-1]["temperature_k"] if records else None,
-                      ensemble_equilibration_verified=False)
-        if not records or not contents.get("XDATCAR"):
-            blockers.append("collected_trajectory_or_temperature_history_unavailable")
+        from chem_compute_vasp.aimd_trajectory import analyze_collected_aimd
+
+        trajectory = analyze_collected_aimd(workdir, incar, contents, summary)
+        result["trajectory"] = trajectory
+        blockers.extend(trajectory["blockers"])
     result["status"] = "partial" if blockers else "observed"
     return result
 
@@ -499,7 +497,7 @@ class VaspProjectEngine(NativeProjectEngine):
         if family not in {"static", "band", "dos", "charge_post", "bader", "elf", "locpot"}:
             prepared = (arguments.get("_project_preparation_plan") or {}).get("check", {})
             analysis["specialized_observation"] = _native_method_observation(
-                family, prepared, summary, contents)
+                workdir, family, prepared, summary, contents)
         geometry = workdir / "CONTCAR"
         structures = ([{"role": "observed", "format": "vasp", "source_name": "CONTCAR",
                         "data": contents["CONTCAR"].decode("utf-8") if "CONTCAR" in contents else geometry.read_text(encoding="utf-8")}]

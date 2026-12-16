@@ -1,6 +1,8 @@
 import hashlib
 from pathlib import Path
 
+import pytest
+
 POSCAR = "H\n1\n4 0 0\n0 4 0\n0 0 4\nH\n1\nDirect\n0 0 0\n"
 POTCAR = "TITEL = PAW_PBE H\nVRHFIN =H:\nEnd of Dataset\n"
 KPOINTS = "Gamma\n0\nGamma\n1 1 1\n0 0 0\n"
@@ -109,16 +111,19 @@ def test_native_static_artifacts_feed_band_preparation(tmp_path, monkeypatch):
         invalid = prepare("dfpt-invalid", source / "dfpt", task_family="dfpt")
         assert "frequency_requires_ionic_step_and_selected_vibrational_method" in invalid["blockers"]
 
-        dfpt = project_root / "03_计算" / "dfpt_01"
-        def analyze_dfpt():
+        def collect_and_analyze(task, artifact_names):
             collected = call_mcp_tool(process, "chem_compute_project_collect", {
-                **project, "task_id": "dfpt", "artifact_names": ["OUTCAR", "OSZICAR"], "execute": True,
+                **project, "task_id": task, "artifact_names": artifact_names, "execute": True,
             })
             assert collected["status"] == "collected", collected.get("blockers")
             analysis = call_mcp_tool(process, "chem_compute_project_analyze", {
-                **project, "task_id": "dfpt", "execute": True, "receipt_detail": "full",
+                **project, "task_id": task, "execute": True, "receipt_detail": "full",
             })
             return analysis["analysis_result"]["specialized_observation"]
+
+        dfpt = project_root / "03_计算" / "dfpt_01"
+        def analyze_dfpt():
+            return collect_and_analyze("dfpt", ["OUTCAR", "OSZICAR"])
 
         text = ("vasp.6.4.0\nIteration 1( 1)\naborting loop because EDIFF is reached\n"
                 "free energy TOTEN = -1.0 eV\n"
@@ -135,6 +140,26 @@ def test_native_static_artifacts_feed_band_preparation(tmp_path, monkeypatch):
         observation = analyze_dfpt()
         assert observation["mode_count"] == 3 and observation["status"] == "observed"
         assert observation["qualification_ceiling"] == "not_qualified"
+
+        aimd = project_root / "03_计算" / "aimd_01"
+        xdat = POSCAR.removesuffix("Direct\n0 0 0\n") + "".join(
+            f"Direct configuration= {i}\n0 0 0\n" for i in range(1, 6))
+        (aimd / "OSZICAR").write_text("".join(
+            f"{i} T= {300+i} E= {-3+.001*i} F= -3.1 mag= 1\n" for i in range(1, 6)))
+        md_out = "".join(
+            f"Iteration {i}( 1)\naborting loop because EDIFF is reached\n"
+            f"temperature T= {300+i} K\nfree energy TOTEN = -3.1 eV\n" for i in range(1, 6))
+        (aimd / "OUTCAR").write_text(md_out + footer)
+        artifacts = ["OUTCAR", "OSZICAR", "XDATCAR"]
+        (aimd / "XDATCAR").write_text(xdat.replace("configuration= 4", "configuration= 3"))
+        trajectory = collect_and_analyze("aimd", artifacts)["trajectory"]
+        assert "incomplete_trajectory" in trajectory["blockers"]
+        (aimd / "XDATCAR").write_text(xdat)
+        trajectory = collect_and_analyze("aimd", artifacts)["trajectory"]
+        assert trajectory["status"] == "ok"
+        assert trajectory["segments"][0]["energy_slope_ev_ps"] == pytest.approx(1)
+        assert trajectory["temperature_crosscheck"]["status"] == "consistent"
+        assert not trajectory["ensemble_equilibration_verified"]
     finally:
         process.kill()
         process.wait()
