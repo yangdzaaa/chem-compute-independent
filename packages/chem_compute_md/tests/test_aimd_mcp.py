@@ -1455,6 +1455,7 @@ def test_aimd_async_watermark_and_sparse_output_cadence(tmp_path, engine):
                 out.write("2,2,1000\n3,3,2000\n")
             advanced = _ok(await submit())
             assert advanced["frame_count"] == 4 and advanced["open_segment"]
+            assert advanced["normalized_source_frames_read"] == 2
             assert advanced["source_bytes_hashed"] == pressure.stat().st_size
             no_velocity = _ok(await _call(client, project, "frame", store_path="async.db", step=2))
             assert "velocities_angstrom_per_fs" not in no_velocity
@@ -1463,6 +1464,7 @@ def test_aimd_async_watermark_and_sparse_output_cadence(tmp_path, engine):
             spec["allow_partial_tail"] = False
             sealed = _ok(await submit())
             assert not sealed["open_segment"] and sealed["frame_count"] == 4
+            assert sealed["normalized_source_frames_read"] == 4
             assert sealed["source_bytes_hashed"] == velocity.stat().st_size
             frame = _ok(await _call(client, project, "frame", store_path="async.db", step=2))
             assert frame["velocities_angstrom_per_fs"] == [[0.2, 0, 0]]
@@ -1534,6 +1536,169 @@ def test_aimd_corrected_uncommitted_sidecar_resumes_at_verified_watermark(tmp_pa
             left = _ok(await _call(client, project, "analyze", store_path="async.db"))
             right = _ok(await _call(client, project, "analyze", store_path="full.db"))
             assert left == dict(right, store_path=left["store_path"])
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("engine", ["cp2k", "vasp"])
+def test_aimd_native_sidecar_watermark_resumes_once_across_processes(tmp_path, engine):
+    from ase import units
+    from packages.chem_compute_core.tests._mcp_test_helpers import skill_example
+
+    project = tmp_path.resolve()
+    args = skill_example("chem-md-real-compute-runbook", TOOL, case="multi-stream-watermark")
+    args["project_root"] = str(project)
+    spec = args["request"]["segments"][0]
+    if engine == "cp2k":
+        _cp2k(project / spec["path"], range(4))
+        energy_header = "# Step Time[fs] Kin.[a.u.] Temp[K] Pot.[a.u.] Cons UsedTime[s]\n"
+        energy_rows = [f"{i} {i} 0.1 300 -2 -1.9 0.1\n" for i in range(4)]
+        (project / spec["cell_path"]).write_text(
+            "# Step Time [fs] Ax [angstrom] Ay Az Bx By Bz Cx Cy Cz Volume\n"
+            + "".join(f"{i} {i} {8 + i} 0 0 0 8 0 0 0 8 {(8 + i) * 64}\n" for i in range(4))
+        )
+    else:
+        spec.pop("cell_path")
+        spec.update(format="vasp_xdatcar", path="XDATCAR", vasp_force_unit="eV/angstrom")
+        _xdatcar(project / spec["path"], [(i, 8 + i) for i in range(4)])
+        energy_header = ""
+        energy_rows = [f"{i} T= 300 E= -1.9 F= -2 E0= -2 EK= 0.1\n" for i in range(4)]
+    energy = project / spec["thermo_path"]
+    energy.write_text(energy_header + energy_rows[0] + "".join(energy_rows[2:]))
+    force = project / spec["force_path"]
+    force_rows = [f"1\ni={i}, time={i}\nH {i} 0 0\n" for i in range(4)]
+    force.write_text("".join(force_rows[:2]) + force_rows[2].rstrip())
+    velocity = project / spec["velocity_path"]
+    velocity.write_text("".join(f"1\ni={i}, time={i}\nH 200 0 0\n" for i in range(4)))
+    stress = project / spec["stress_path"]
+    stress.write_text(
+        "step,time_fs,xx,yy,zz,yz,xz,xy\n" + "".join(f"{i},{i},10,20,30,4,5,6\n" for i in range(3))
+    )
+
+    async def submit(client):
+        return (
+            await client.call_tool(
+                "chem_compute_call_tool", dict(server="md-analysis", tool=TOOL, arguments=args)
+            )
+        ).structuredContent
+
+    async def run():
+        async with _router(project) as left, _router(project) as right:
+            servers = await left.call_tool("chem_compute_list_servers", {"compact": True})
+            assert "md-analysis" in servers.structuredContent["servers"]
+            schema = await left.call_tool(
+                "chem_compute_list_tools", dict(server="md-analysis", tool=TOOL, detail="full")
+            )
+            assert (
+                "thermo_path"
+                in schema.structuredContent["tools"][0]["inputSchema"]["$defs"]["Segment"][
+                    "properties"
+                ]
+            )
+            first = await submit(left)
+            assert first["status"] == "partial"
+            pending = first["result"]["complete_frame_watermark"]
+            assert (
+                pending["native_step"],
+                pending["pending_native_step"],
+                pending["waiting_on"],
+            ) == (0, 1, str(energy))
+            energy.write_text(energy_header + "".join(energy_rows))
+            partial = await submit(left)
+            assert partial["status"] == "partial"
+            assert partial["result"]["normalized_source_frames_read"] == 1
+            assert partial["result"]["complete_frame_watermark"]["waiting_on"] == str(force)
+            force.write_text(
+                "".join(force_rows[:2]) + force_rows[2].replace("H 2", "H 2.5") + force_rows[3]
+            )
+            later = await submit(left)
+            assert later["status"] == "partial"
+            assert later["result"]["normalized_source_frames_read"] == 1
+            assert later["result"]["complete_frame_watermark"]["waiting_on"] == str(stress)
+            with stress.open("a") as stream:
+                stream.write("3,3,10,20,30,4,5,6\n")
+            spec["allow_partial_tail"] = False
+            if engine == "cp2k":
+                # Exit a task-created writer after its first INSERT, before the transaction commits.
+                resolved = {
+                    key: str(project / value) if key == "path" or key.endswith("_path") else value
+                    for key, value in spec.items()
+                }
+                action = """
+import json
+import os
+import sys
+from chem_compute_md import aimd_trajectory
+
+original = aimd_trajectory._insert
+def crash(*args, **kwargs):
+    original(*args, **kwargs)
+    print("inserted", flush=True)
+    sys.stdin.readline()
+    os._exit(73)
+
+aimd_trajectory._insert = crash
+aimd_trajectory.ingest_aimd_trajectory(sys.argv[1], [json.loads(sys.argv[2])])
+"""
+                child = await asyncio.create_subprocess_exec(
+                    sys.executable,
+                    "-c",
+                    action,
+                    str(project / "multi.db"),
+                    json.dumps(resolved),
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                )
+                try:
+                    assert (
+                        await asyncio.wait_for(child.stdout.readline(), timeout=10) == b"inserted\n"
+                    )
+                    during_write = await _call(
+                        right,
+                        project,
+                        "inspect",
+                        store_path="multi.db",
+                        report_stale_segments=True,
+                        check_integrity=True,
+                    )
+                    assert during_write["status"] == "partial"
+                    snapshot = during_write["result"]
+                    assert snapshot["integrity"] == "ok" and snapshot["last_step"] == 2
+                    assert snapshot["stale_segment_indices"] == [0]
+                    assert not snapshot["frames_available_for_analysis"]
+                finally:
+                    child.stdin.close()
+                    await child.wait()
+                assert child.returncode == 73
+                with sqlite3.connect(project / "multi.db") as db:
+                    assert db.execute("SELECT MAX(step) FROM frames").fetchone()[0] == 2
+            sealed = [_ok(value) for value in await asyncio.gather(submit(left), submit(right))]
+            assert sorted(item["normalized_source_frames_read"] for item in sealed) == [0, 1]
+            assert sorted(item["source_bytes_hashed"] for item in sealed) == [
+                0,
+                stress.stat().st_size,
+            ]
+            assert all(item["frame_count"] == 4 and not item["open_segment"] for item in sealed)
+            frame = _ok(await _call(left, project, "frame", store_path="multi.db", step=3))
+            assert frame["cell_angstrom"][0][0] == 11
+            assert frame["scf"] == "unknown"
+            assert frame["velocities_angstrom_per_fs"] == [[0.2, 0, 0]]
+            scale = units.Hartree / units.Bohr if engine == "cp2k" else 1
+            assert frame["forces_ev_per_angstrom"][0] == pytest.approx([3 * scale, 0, 0])
+            reread = _ok(await _call(left, project, "frame", store_path="multi.db", step=2))
+            assert reread["forces_ev_per_angstrom"][0] == pytest.approx([2.5 * scale, 0, 0])
+            assert frame["stress_ev_per_angstrom3"] == pytest.approx(
+                [-value * 0.1 * units.GPa for value in [10, 20, 30, 4, 5, 6]]
+            )
+            _ok(
+                await _call(
+                    right, project, "ingest", execute=True, store_path="fresh.db", segments=[spec]
+                )
+            )
+            fresh = _ok(await _call(right, project, "frame", store_path="fresh.db", step=3))
+            fresh.pop("store_path")
+            frame.pop("store_path")
+            assert fresh == frame
 
     asyncio.run(run())
 

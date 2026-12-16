@@ -217,7 +217,7 @@ VASP `force_path` accepts a step-indexed force XYZ with `i=`, `time=` in fs, ord
 }
 ```
 
-For different output cadences, put only intentionally sparse streams in `sparse_companions`. Their absent rows remain unknown. A truncated mandatory stream pauses an open segment at `complete_frame_watermark`, which records the pending native step and the file to recover. Inspect per-stream parsed and matched counts under the segment's `companions.stream_watermarks`. Repeat the request when the matching file advances, then seal with the expected final step. `source_bytes_hashed` counts artifact bytes hashed for that ingest. The local writer can reuse digests for files with unchanged filesystem fingerprints. Analysis reads still check SHA-256. Append-only CP2K XYZ and VASP XDATCAR with mandatory indexed velocity or CSV companions resume parsing at the last committed frame after verifying each changed file's old byte prefix. Other inputs, including sparse streams that can backfill old frames, replay the open segment and check previously committed frame data.
+For different output cadences, put only intentionally sparse streams in `sparse_companions`. Their absent rows remain unknown. A truncated mandatory stream pauses an open segment at `complete_frame_watermark`, which records the pending native step and the file to recover. Inspect per-stream parsed and matched counts under the segment's `companions.stream_watermarks`. Repeat the request when the matching file advances, then seal with the expected final step. `source_bytes_hashed` counts artifact bytes hashed for that ingest. The local writer can reuse digests for files with unchanged filesystem fingerprints. Analysis reads still check SHA-256. Append-only CP2K XYZ and VASP XDATCAR with seekable companions resume after verifying each changed file's committed byte prefix. A sparse row arriving at or before the committed step triggers a replay to backfill evidence while checking the committed frames. XML and log-backed segments also replay.
 
 ```json mcp=md_analysis_aimd case=asynchronous-watermark
 {
@@ -238,6 +238,25 @@ For different output cadences, put only intentionally sparse streams in `sparse_
 ```
 
 With `pause_on_companion_conflict` on an open segment, a mandatory missing row or timestamp disagreement commits the validated prefix. Use the exact native step and companion path in `complete_frame_watermark` to repair the source. For seekable mandatory streams, correcting only the uncommitted remainder resumes at the verified prefix. Other replacements replay the open segment to compare previously committed evidence. A sealed update still rolls back on a conflict.
+
+CP2K force XYZ, energy and cell tables and VASP force XYZ and OSZICAR can also resume from committed offsets. Keep the native step and time on each companion row. For a CP2K trajectory with asynchronous writes, the following request waits for the matching cell, energy, force, velocity and stress evidence. Repeat it after the producer finishes the pending row. Set `allow_partial_tail=false` once the final step is present in every mandatory stream.
+
+```json mcp=md_analysis_aimd case=multi-stream-watermark
+{
+  "project_root": "/absolute/project", "execute": true,
+  "request": {
+    "operation": "ingest", "store_path": "multi.db",
+    "segments": [{
+      "format": "cp2k_xyz", "path": "multi-pos.xyz", "force_path": "multi-frc.xyz",
+      "cell_path": "multi.cell", "thermo_path": "multi.ener",
+      "velocity_path": "multi-vel.xyz", "velocity_unit": "angstrom/ps",
+      "stress_path": "multi-stress.csv", "stress_unit": "kbar", "stress_sign": "pressure_positive",
+      "first_native_step": 0, "expected_last_step": 3, "allow_partial_tail": true,
+      "pause_on_companion_conflict": true, "trajectory_id": "async-example"
+    }]
+  }
+}
+```
 
 Use `velocity_path` for either engine when an ordered XYZ series provides the native step via `i=` and the physical time via `time=` in fs. Declare the source velocity units and use aligned positions, species and timestamps from the same run. Here the input is a three-frame CP2K segment with a thermodynamic pressure side table.
 

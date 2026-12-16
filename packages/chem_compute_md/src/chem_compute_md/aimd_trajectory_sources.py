@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import math
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -13,7 +14,7 @@ from xml.etree import ElementTree as ET
 from xml.parsers import expat
 
 import numpy as np
-from ase import Atoms, units
+from ase import units
 from ase.data import atomic_numbers
 from ase.geometry import find_mic
 from ase.io.vasp import (
@@ -48,7 +49,7 @@ class SourceFrame:
 
 def _number(text: str) -> float:
     value = float(text.replace("D", "E").replace("d", "e"))
-    if not np.isfinite(value):
+    if not math.isfinite(value):
         raise ValueError("nonfinite number in source")
     return value
 
@@ -329,6 +330,7 @@ _PRESSURE_FACTORS = {
 _VASP_STEP = re.compile(r"^\s*Direct configuration\s*=\s*(\d+)\s*$", flags=re.I)
 _VASP_THERMO = re.compile(r"^\s*(\d+)\s+T\s*=")
 _VASP_FIELDS = re.compile(r"\b(T|E|F|E0|EK|SP|SK)\s*=\s*(\S+)")
+SPARSE_BACKFILL = "sparse_companion_backfill"
 
 
 def _required_line(handle, *, growing: bool = False) -> str:
@@ -383,7 +385,7 @@ def _xdatcar(segment: Segment, cursor=None) -> Iterator[SourceFrame]:
             index += 1
 
 
-def _vasp_thermo(path: Path, *, growing: bool = False):
+def _vasp_thermo(path: Path, *, growing: bool = False, cursor=None):
     mapping = dict(
         T="temperature_k",
         E="vasp_oszicar_e_ev",
@@ -394,11 +396,15 @@ def _vasp_thermo(path: Path, *, growing: bool = False):
         SK="thermostat_kinetic_ev",
     )
     with path.open() as handle:
-        for line in handle:
+        if cursor and "offset" in cursor:
+            handle.seek(cursor["offset"])
+        for line in iter(handle.readline, ""):
             match = _VASP_THERMO.match(line)
             if match:
                 if growing and not line.endswith("\n"):
                     raise EOFError("OSZICAR thermo row is incomplete")
+                if cursor is not None:
+                    cursor["offset"] = handle.tell()
                 yield (
                     int(match[1]),
                     {mapping[key]: _number(value) for key, value in _VASP_FIELDS.findall(line)},
@@ -438,13 +444,19 @@ def _cp2k_xyz(path: Path, *, growing: bool = False, cursor=None):
             index += 1
 
 
-def _cp2k_table(path: Path, *, cell: bool, growing: bool = False):
+def _cp2k_table(path: Path, *, cell: bool, growing: bool = False, cursor=None):
     with path.open() as handle:
-        header = next((line for line in handle if line.strip()), "")
+        if cursor and "offset" in cursor:
+            handle.seek(cursor["offset"])
+            header = cursor["header"]
+        else:
+            header = next((line for line in iter(handle.readline, "") if line.strip()), "")
         expected = ("[fs]", "[angstrom]", "Ax", "Cz") if cell else ("[fs]", "[a.u.]", "[K]", "Cons")
+        if cursor is not None:
+            cursor["header"] = header
         if not header.lstrip().startswith("#") or not all(token in header for token in expected):
             raise ValueError(f"unrecognized CP2K {'cell' if cell else 'energy'} header in {path}")
-        for line in handle:
+        for line in iter(handle.readline, ""):
             if not line.strip() or line.lstrip().startswith("#"):
                 continue
             if growing and not line.endswith("\n"):
@@ -453,6 +465,8 @@ def _cp2k_table(path: Path, *, cell: bool, growing: bool = False):
             if len(values) != (11 if cell else 6):
                 raise ValueError(f"incomplete CP2K table record in {path} at step {step}")
             row = [_number(value) for value in values]
+            if cursor is not None:
+                cursor["offset"] = handle.tell()
             if cell:
                 yield int(step), (row[0], np.asarray(row[1:10]).reshape(3, 3))
             else:
@@ -482,8 +496,14 @@ class _Companion:
         self.skipped = 0
         self.matched = 0
         self.consumed = True
+        self.cursor = None
+        self.before_current = {}
+        self.before_step = -1
 
     def advance(self):
+        if self.cursor is not None:
+            self.before_current = self.cursor.copy()
+            self.before_step = self.previous
         try:
             self.current = next(self.rows, None)
         except EOFError as exc:
@@ -515,6 +535,14 @@ class _Companion:
             self.consumed = True
             return row
         return None
+
+    def checkpoint(self, cursor):
+        lookahead = self.current is not None and not self.consumed
+        return (self.before_current if lookahead else cursor) | dict(
+            matched=self.matched,
+            skipped=self.skipped,
+            last_consumed_step=self.before_step if lookahead else self.previous,
+        )
 
     def frame_at(self, step, growing):
         try:
@@ -569,13 +597,17 @@ def _cp2k_frames(segment: Segment, companions, cursor=None) -> Iterator[SourceFr
             time = _check_time(time, cell_time, companions["cell"].path, step)
         else:
             cell = np.asarray(segment.fixed_cell_angstrom, dtype=float)
-        energy_row = _companion_at(companions, segment, "thermo", step)
+        energy_row = _companion_at(
+            companions, segment, "thermo", step, required=segment.pause_on_companion_conflict
+        )
         if energy_row is not None:
             energy_time, terms = energy_row
             time = _check_time(time, energy_time, companions["thermo"].path, step)
             _check_energy(thermo.get("potential_ev"), terms["potential_ev"], 3e-6)
             thermo.update(terms)
-        force_row = _companion_at(companions, segment, "force", step)
+        force_row = _companion_at(
+            companions, segment, "force", step, required=segment.pause_on_companion_conflict
+        )
         forces = None
         if force_row is not None:
             _, force_symbols, components, force_metadata = force_row
@@ -700,9 +732,17 @@ def read_frames(segment: Segment, audit: dict, *, resume=None) -> Iterator[Sourc
     track = (
         (segment.allow_partial_tail or resume is not None)
         and segment.format in {"cp2k_xyz", "vasp_xdatcar"}
-        and not segment.sparse_companions
         and segment.paths().keys()
-        <= {"path", "time_path", "stress_path", "pressure_path", "velocity_path"}
+        <= {
+            "path",
+            "time_path",
+            "stress_path",
+            "pressure_path",
+            "velocity_path",
+            "force_path",
+            "cell_path",
+            "thermo_path",
+        }
     )
     previous = resume["last_native_step"] if resume else None
     cursors = {role.removesuffix("_path"): {} for role in segment.paths()} if track else {}
@@ -731,24 +771,24 @@ def read_frames(segment: Segment, audit: dict, *, resume=None) -> Iterator[Sourc
                 companions[role] = _Companion(
                     _indexed_csv(path, columns, growing=growing, cursor=cursors.get(role)), path
                 )
-        if resume:
-            for name, companion in companions.items():
-                state = resume["streams"][name]
-                companion.previous = previous
-                companion.matched = state["matched"]
-                companion.skipped = state["skipped"]
         if segment.format == "cp2k_xyz":
             for name, path in segment.paths().items():
                 if name == "cell_path":
                     companions["cell"] = _Companion(
-                        _cp2k_table(path, cell=True, growing=growing), path
+                        _cp2k_table(path, cell=True, growing=growing, cursor=cursors.get("cell")),
+                        path,
                     )
                 if name == "thermo_path":
                     companions["thermo"] = _Companion(
-                        _cp2k_table(path, cell=False, growing=growing), path
+                        _cp2k_table(
+                            path, cell=False, growing=growing, cursor=cursors.get("thermo")
+                        ),
+                        path,
                     )
                 if name == "force_path":
-                    companions["force"] = _Companion(_cp2k_xyz(path, growing=growing), path)
+                    companions["force"] = _Companion(
+                        _cp2k_xyz(path, growing=growing, cursor=cursors.get("force")), path
+                    )
                 if name == "log_path":
                     companions["log"] = _Companion(
                         cp2k_log(path, segment.first_native_step or 0), path
@@ -757,11 +797,15 @@ def read_frames(segment: Segment, audit: dict, *, resume=None) -> Iterator[Sourc
         else:
             if segment.force_path is not None:
                 companions["force"] = _Companion(
-                    _cp2k_xyz(segment.force_path, growing=growing), segment.force_path
+                    _cp2k_xyz(segment.force_path, growing=growing, cursor=cursors.get("force")),
+                    segment.force_path,
                 )
             if segment.thermo_path is not None:
                 companions["thermo"] = _Companion(
-                    _vasp_thermo(segment.thermo_path, growing=growing), segment.thermo_path
+                    _vasp_thermo(
+                        segment.thermo_path, growing=growing, cursor=cursors.get("thermo")
+                    ),
+                    segment.thermo_path,
                 )
             if segment.log_path is not None:
                 companions["log"] = _Companion(vasp_log(segment.log_path), segment.log_path)
@@ -770,6 +814,28 @@ def read_frames(segment: Segment, audit: dict, *, resume=None) -> Iterator[Sourc
                 if segment.format == "vasprun_xml"
                 else _xdatcar(segment, cursors.get("path"))
             )
+        for name, companion in companions.items():
+            companion.cursor = cursors.get(name)
+        if resume:
+            for name, companion in companions.items():
+                state = resume["streams"][name]
+                companion.previous = state["last_consumed_step"]
+                companion.matched = state["matched"]
+                companion.skipped = state["skipped"]
+                if name in segment.sparse_companions:
+                    companion.consumed = False
+                    try:
+                        companion.advance()
+                    except TrajectorySourceError as exc:
+                        if not growing or exc.code != "incomplete_companion_tail":
+                            raise
+                    if companion.current is not None and companion.current[0] <= previous:
+                        raise TrajectorySourceError(
+                            SPARSE_BACKFILL,
+                            "late sparse companion row falls within the committed frame range",
+                            path=companion.path,
+                            step=companion.current[0],
+                        )
         for frame in frames:
             step = frame.native_step
             if step < 0 or (previous is not None and step <= previous):
@@ -780,7 +846,13 @@ def read_frames(segment: Segment, audit: dict, *, resume=None) -> Iterator[Sourc
                     step=step,
                 )
             if segment.format != "cp2k_xyz" and "thermo" in companions:
-                row = _companion_at(companions, segment, "thermo", step)
+                row = _companion_at(
+                    companions,
+                    segment,
+                    "thermo",
+                    step,
+                    required=segment.pause_on_companion_conflict,
+                )
                 if row:
                     if segment.format == "vasprun_xml":
                         # OSZICAR F is rounded, and its pressure convention need not match XML.
@@ -834,23 +906,27 @@ def read_frames(segment: Segment, audit: dict, *, resume=None) -> Iterator[Sourc
                 frame.time_fs += segment.time_offset_fs
             if not frame.symbols or any(s not in atomic_numbers or s == "X" for s in frame.symbols):
                 raise ValueError("frame has an invalid element label")
-            atoms = Atoms(
-                frame.symbols, positions=frame.positions, cell=frame.cell, pbc=segment.pbc
-            )
-            if not (np.isfinite(atoms.positions).all() and np.isfinite(atoms.cell.array).all()):
+            atom_shape = (len(frame.symbols), 3)
+            if frame.positions.shape != atom_shape or frame.cell.shape != (3, 3):
+                raise ValueError("geometry does not match the atom order or cell dimensions")
+            if not (np.isfinite(frame.positions).all() and np.isfinite(frame.cell).all()):
                 raise ValueError("nonfinite geometry")
-            if frame.forces is not None and not np.isfinite(frame.forces).all():
-                raise ValueError("nonfinite forces")
-            if np.linalg.det(atoms.cell.array) <= 1e-8:
+            if frame.forces is not None and (
+                frame.forces.shape != atom_shape or not np.isfinite(frame.forces).all()
+            ):
+                raise ValueError("invalid force array for the atom order")
+            if frame.velocities is not None and (
+                frame.velocities.shape != atom_shape or not np.isfinite(frame.velocities).all()
+            ):
+                raise ValueError("invalid velocity array for the atom order")
+            determinant = np.linalg.det(frame.cell)
+            if not math.isfinite(determinant) or determinant <= 1e-8:
                 raise ValueError("expected right-handed, nonsingular cell in Å")
             previous = step
             if track:
                 streams = {"path": cursors["path"].copy()}
                 streams.update(
-                    {
-                        name: cursors[name] | {"matched": item.matched, "skipped": item.skipped}
-                        for name, item in companions.items()
-                    }
+                    {name: item.checkpoint(cursors[name]) for name, item in companions.items()}
                 )
                 audit["_resume_cursor"] = dict(last_native_step=step, streams=streams)
             yield frame

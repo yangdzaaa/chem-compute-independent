@@ -16,9 +16,10 @@ import numpy as np
 from ase.geometry import find_mic
 
 from .aimd_models import Segment, TrajectorySourceError
-from .aimd_trajectory_sources import SourceFrame, read_frames
+from .aimd_trajectory_sources import SPARSE_BACKFILL, SourceFrame, read_frames
 
 SCHEMA = "chem.compute.md.aimd-trajectory.v1"
+RESUME_CURSOR_VERSION = 2
 APPLICATION_ID = 0x41494D44
 TAIL_ERRORS = {"truncated_frame", "truncated_xml_tail", "incomplete_companion_tail"}
 UNITS = dict(
@@ -45,30 +46,57 @@ def _fingerprint(path: Path) -> tuple:
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
-def _receipt(path: Path) -> tuple[dict, tuple]:
+def _receipt(path: Path, *, prefix=None) -> tuple[dict, tuple, bool]:
     stamp = _fingerprint(path)
+    matched = False
     with path.open("rb") as handle:
-        digest = hashlib.file_digest(handle, "sha256").hexdigest()
+        if prefix is not None and stamp[2] >= prefix["bytes"]:
+            digest = hashlib.sha256()
+            remaining = prefix["bytes"]
+            while remaining and (chunk := handle.read(min(remaining, 1 << 20))):
+                digest.update(chunk)
+                remaining -= len(chunk)
+            matched = not remaining and digest.hexdigest() == prefix["sha256"]
+            digest = hashlib.file_digest(handle, lambda: digest).hexdigest()
+        else:
+            digest = hashlib.file_digest(handle, "sha256").hexdigest()
     if _fingerprint(path) != stamp:
         raise TrajectorySourceError("source_changed", "source changed while hashing", path=path)
-    return {"path": str(path), "sha256": digest, "bytes": stamp[2]}, stamp
+    return {"path": str(path), "sha256": digest, "bytes": stamp[2]}, stamp, matched
 
 
-def _segment_receipts(segment, previous, *, check_path=None):
+def _segment_receipts(segment, previous, *, check_path=None, verify_resume=False):
     stored = json.loads(previous["receipts"]) if previous else {}
-    fingerprints = json.loads(previous["audit"]).get("_file_fingerprints", {}) if previous else {}
+    audit = json.loads(previous["audit"]) if previous else {}
+    fingerprints = audit.get("_file_fingerprints", {})
+    can_resume = (
+        verify_resume
+        and bool(audit.get("_resume_cursor"))
+        and audit.get("_resume_cursor_version") == RESUME_CURSOR_VERSION
+        and audit["added_frames"] > 0
+        and audit["parser_version"] == SCHEMA
+        and audit["ase_version"] == ase.__version__
+    )
     receipts, stamps = {}, {}
     hashed_bytes = 0
     for role, path in segment.paths().items():
         if check_path is not None:
             path = check_path(path)
         stamp = _fingerprint(path)
-        if stored.get(role, {}).get("path") == str(path) and fingerprints.get(role) == list(stamp):
+        old = stored.get(role)
+        same_path = old is not None and old["path"] == str(path)
+        if same_path and fingerprints.get(role) == list(stamp):
             receipts[role], stamps[role] = stored[role], stamp
         else:
-            receipts[role], stamps[role] = _receipt(path)
+            prefix = None
+            if can_resume and same_path:
+                prefix = audit.get("_resume_prefixes", {}).get(role)
+                if prefix is None and stamp[2] > old["bytes"]:
+                    prefix = old
+            receipts[role], stamps[role], prefix_matches = _receipt(path, prefix=prefix)
+            can_resume = can_resume and (prefix_matches or receipts[role] == old)
             hashed_bytes += stamps[role][2]
-    return receipts, stamps, hashed_bytes
+    return receipts, stamps, hashed_bytes, can_resume
 
 
 def _connect(path: Path, *, read_only: bool = False) -> sqlite3.Connection:
@@ -137,7 +165,7 @@ def verify_aimd_sources(connection, check_path: Callable[[Path], Path], *, repor
             try:
                 path = check_path(raw_path)
                 if path not in verified:
-                    verified[path], _ = _receipt(path)
+                    verified[path], _, _ = _receipt(path)
                 if verified[path] != receipts[role]:
                     raise TrajectorySourceError(
                         "committed_source_changed", "cached source bytes have changed", path=path
@@ -166,7 +194,7 @@ def trajectory_snapshot(store_path: str | Path, *, check_source=None):
         yield connection
 
 
-def trajectory_metadata(connection: sqlite3.Connection) -> dict:
+def trajectory_metadata(connection: sqlite3.Connection, *, extent: bool = True) -> dict:
     identity = connection.execute("SELECT symbols, pbc FROM atom_identity WHERE id=1").fetchone()
     segments = [
         dict(
@@ -181,16 +209,9 @@ def trajectory_metadata(connection: sqlite3.Connection) -> dict:
         )
         for row in connection.execute("SELECT * FROM segments ORDER BY idx")
     ]
-    n, first, last, gaps = connection.execute(
-        "SELECT COUNT(*), MIN(step), MAX(step), SUM(gap_before) FROM frames"
-    ).fetchone()
-    return dict(
+    metadata = dict(
         schema_version=SCHEMA,
         units=UNITS,
-        frame_count=n,
-        first_step=first,
-        last_step=last,
-        discontinuities=gaps or 0,
         variable_cell=any(segment["cell_changed"] for segment in segments) if segments else None,
         symbols=json.loads(identity["symbols"]) if identity else [],
         pbc=json.loads(identity["pbc"]) if identity else None,
@@ -199,6 +220,21 @@ def trajectory_metadata(connection: sqlite3.Connection) -> dict:
         segments=segments,
         scientific_qualification="not_evaluated",
     )
+    if extent:
+        first, last = connection.execute(
+            "SELECT (SELECT step FROM frames ORDER BY step LIMIT 1), "
+            "(SELECT step FROM frames ORDER BY step DESC LIMIT 1)"
+        ).fetchone()
+        repaired = any(segment["recovered_frames"] for segment in segments)
+        if repaired:
+            gaps = connection.execute("SELECT COUNT(*) FROM frames WHERE gap_before=1").fetchone()[
+                0
+            ]
+        else:
+            gaps = sum(segment["gaps"] for segment in segments)
+        n = sum(segment["added_frames"] + segment["recovered_frames"] for segment in segments)
+        metadata.update(frame_count=n, first_step=first, last_step=last, discontinuities=gaps)
+    return metadata
 
 
 def decode_frame(row: sqlite3.Row, natoms: int) -> dict:
@@ -587,38 +623,9 @@ def _append(connection, index: int, segment: Segment, *, prior_audit=None, meter
         ),
         parser_version=SCHEMA,
         ase_version=ase.__version__,
+        _resume_cursor_version=RESUME_CURSOR_VERSION if resume_cursor else None,
         _resume_cursor=resume_cursor if segment.allow_partial_tail else None,
     )
-
-
-def _can_resume_append(segment, previous, receipts, old_audit):
-    if (
-        not old_audit.get("_resume_cursor")
-        or not old_audit["added_frames"]
-        or old_audit["parser_version"] != SCHEMA
-        or old_audit["ase_version"] != ase.__version__
-    ):
-        return False, 0
-    old_receipts = json.loads(previous["receipts"])
-    hashed_bytes = 0
-    for role, path in segment.paths().items():
-        old = old_receipts[role]
-        current = receipts[role]
-        if current == old:
-            continue
-        if current["path"] != old["path"]:
-            return False, hashed_bytes
-        prefix = old_audit.get("_resume_prefixes", {}).get(role)
-        if prefix is None and current["bytes"] <= old["bytes"]:
-            return False, hashed_bytes
-        prefix = prefix or old
-        if current["bytes"] < prefix["bytes"]:
-            return False, hashed_bytes
-        digest, consumed = _hash_prefix(path, prefix["bytes"])
-        hashed_bytes += consumed
-        if consumed != prefix["bytes"] or digest != prefix["sha256"]:
-            return False, hashed_bytes
-    return True, hashed_bytes
 
 
 def _hash_prefix(path, length):
@@ -637,7 +644,8 @@ def _record_conflicted_prefix(segment, audit, receipts, meter):
     if (
         not cursor
         or not conflict
-        or conflict["code"] not in {"companion_missing_step", "companion_time_conflict"}
+        or conflict["code"]
+        not in TAIL_ERRORS | {"companion_missing_step", "companion_time_conflict"}
     ):
         return
     for role, path in segment.paths().items():
@@ -645,6 +653,9 @@ def _record_conflicted_prefix(segment, audit, receipts, meter):
             continue
         offset = cursor["streams"][role.removesuffix("_path")].get("offset")
         if offset is None or not 0 < offset <= receipts[role]["bytes"]:
+            continue
+        if offset == receipts[role]["bytes"]:
+            audit.setdefault("_resume_prefixes", {})[role] = receipts[role]
             continue
         digest, consumed = _hash_prefix(path, offset)
         meter["source_bytes_hashed"] += consumed
@@ -735,7 +746,7 @@ def _replay_changed_suffix(connection, sources, start, check_source, meter):
             if source.allow_partial_tail:
                 raise ValueError("suffix replacement cannot skip an open segment")
             try:
-                receipts, stamps, hashed = _segment_receipts(
+                receipts, stamps, hashed, _ = _segment_receipts(
                     source, previous, check_path=check_source
                 )
             except (OSError, ValueError) as exc:
@@ -748,7 +759,7 @@ def _replay_changed_suffix(connection, sources, start, check_source, meter):
         first_changed = None
         for index, source in enumerate(sources, start):
             previous = recorded.get(index)
-            evidence, first_stamps, hashed = _segment_receipts(source, previous)
+            evidence, first_stamps, hashed, _ = _segment_receipts(source, previous)
             meter["source_bytes_hashed"] += hashed
             receipts = _json(evidence)
             if (
@@ -799,7 +810,7 @@ def _replay_changed_suffix(connection, sources, start, check_source, meter):
             if index == first_changed:
                 receipts, stamps = evidence, first_stamps
             else:
-                receipts, stamps, hashed = _segment_receipts(source, recorded.get(index))
+                receipts, stamps, hashed, _ = _segment_receipts(source, recorded.get(index))
                 meter["source_bytes_hashed"] += hashed
             audit = _append(connection, index, source, meter=meter)
             audit["_file_fingerprints"] = stamps
@@ -911,7 +922,9 @@ def ingest_aimd_trajectory(
                     previous = connection.execute(
                         "SELECT spec, receipts, audit FROM segments WHERE idx=?", (index,)
                     ).fetchone()
-                    receipts, stamps, hashed = _segment_receipts(segment, previous)
+                    receipts, stamps, hashed, resume = _segment_receipts(
+                        segment, previous, verify_resume=True
+                    )
                     meter["source_bytes_hashed"] += hashed
                     receipts_json = _json(receipts)
                     if previous is not None:
@@ -949,14 +962,18 @@ def ingest_aimd_trajectory(
                         audit = _append(connection, index, segment, meter=meter)
                     else:
                         old_audit = json.loads(previous["audit"])
-                        resume, hashed = _can_resume_append(segment, previous, receipts, old_audit)
-                        meter["source_bytes_hashed"] += hashed
                         if resume:
-                            audit = _append(
-                                connection, index, segment, prior_audit=old_audit, meter=meter
-                            )
-                            reused_frames = old_audit["source_frames"]
-                        else:
+                            try:
+                                audit = _append(
+                                    connection, index, segment, prior_audit=old_audit, meter=meter
+                                )
+                            except TrajectorySourceError as exc:
+                                if exc.code != SPARSE_BACKFILL:
+                                    raise
+                                resume = False
+                            else:
+                                reused_frames = old_audit["source_frames"]
+                        if not resume:
                             audit = _replace_open_segment(connection, index, segment, meter=meter)
                     audit["_file_fingerprints"] = stamps
                     _record_conflicted_prefix(segment, audit, receipts, meter)
