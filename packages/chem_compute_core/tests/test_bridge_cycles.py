@@ -39,6 +39,44 @@ def test_closure():
     )
 
 
+def test_enthalpy_components_and_closed_cycle():
+    data = case()
+    run = data["molecular"]["runs"][0]
+    data["enthalpy_evidence"] = {
+        row["sha256"]: {
+            "0": dict(
+                kind="standard_enthalpy",
+                temperature_k=300.0,
+                reference_state="1atm",
+                source_sha256=row["sha256"],
+                evidence_ref=row["species"],
+                unit="hartree",
+                components=dict(
+                    electronic=row["electronic_hartree"],
+                    zero_point=0.003,
+                    thermal_enthalpy_excluding_zpe=0.001,
+                ),
+            )
+        }
+        for row in run["conformers"]
+    }
+    result = plan(data, "microkinetics")["required_followups"][0]
+    audit = result["cycle"]
+    assert audit["enthalpy_closure_residuals_kj_mol"] == [0]
+    assert audit["reaction_enthalpies_kj_mol"]["b"] == -audit["reaction_enthalpies_kj_mol"]["f"]
+    assert result["rates"][0]["reaction_enthalpy_kj_mol"] == pytest.approx(
+        audit["reaction_enthalpies_kj_mol"]["f"]
+    )
+    source = data["enthalpy_evidence"]["0" * 64]["0"]
+    source["components"]["electronic"] += 0.1
+    assert plan(data, "microkinetics")["caveats"] == ["enthalpy_electronic_reference_mismatch"]
+    source["components"]["electronic"] -= 0.1
+    source["components"]["thermal_enthalpy_including_zpe"] = 0.004
+    assert plan(data, "microkinetics")["caveats"] == [
+        "enthalpy_requires_distinct_electronic_zpe_and_thermal_terms"
+    ]
+
+
 @pytest.mark.parametrize("change", ["stoich", "energy", "id", "repeat"])
 def test_block(change):
     data = case()
@@ -146,6 +184,19 @@ def test_periodic_frequency_receipt_to_directional_rates_stdio(tmp_path, monkeyp
         assert report["gate"]["status"] == "pass", report
         assert report["endpoint_comparison"]["tst"]["mode_direction_verified"] is True
         data = network(report)
+        binding = data["steps"][-1]["neb"]
+        binding["enthalpy_evidence"] = {
+            name: dict(
+                kind="standard_enthalpy",
+                value=value,
+                unit="eV",
+                temperature_k=300,
+                reference_state=binding["reference_state"],
+                evidence_ref=f"fixture-{name}-H",
+                source_sha256=report["harmonic_barriers"]["states"][name]["outcar_sha256"],
+            )
+            for name, value in (("initial", -10.0), ("transition", -9.0), ("final", -9.7))
+        }
         call = dict(
             task=dict(
                 task_id="hydrogen-hop",
@@ -158,6 +209,11 @@ def test_periodic_frequency_receipt_to_directional_rates_stdio(tmp_path, monkeyp
         assert reply["status"] == "ok", reply
         step = reply["required_followups"][0]["rates"][-1]
         assert step["neb_evidence"]["qualification_id"] == report["qualification_id"]
+        enthalpy = step["neb_evidence"]["enthalpy"]
+        assert enthalpy["reaction_enthalpy_kj_mol"] == pytest.approx(0.3 * 96.48533212)
+        assert enthalpy["forward_activation_enthalpy_kj_mol"] == pytest.approx(
+            enthalpy["reverse_activation_enthalpy_kj_mol"] + enthalpy["reaction_enthalpy_kj_mol"]
+        )
         assert step["forward_barrier_ev"] - step["reverse_barrier_ev"] == pytest.approx(0.2)
         thermal = Boltzmann * 300
         for direction in ("forward", "reverse"):
@@ -171,6 +227,11 @@ def test_periodic_frequency_receipt_to_directional_rates_stdio(tmp_path, monkeyp
         data["species"]["H_bridge"]["g_ev"] += 0.02
         assert call_mcp_tool(process, campaign, call, 6)["caveats"] == [
             "network_neb_free_energy_mismatch"
+        ]
+        data["species"]["H_bridge"]["g_ev"] -= 0.02
+        binding["enthalpy_evidence"]["final"]["reference_state"] = "other"
+        assert call_mcp_tool(process, campaign, call, 7)["caveats"] == [
+            "enthalpy_source_temperature_or_standard_state_mismatch"
         ]
     finally:
         process.terminate()
@@ -297,6 +358,34 @@ def test_source_isotopic_rotor_and_composite_rates(tmp_path, monkeypatch):
         assert rates["isotope_evidence"] == "mapped_stationary_and_bidirectional_irc"
         assert rates["reaction_enthalpy_kj_mol"] is None
         assert rates["reaction_enthalpy_status"] == "independent_enthalpy_evidence_unavailable"
+        state_h = {"reactant": (-45, -41), "product": (-49,), "ts": (-30,)}
+        indices = dict.fromkeys(state_h, 0)
+        supplied = {}
+        for row in report["conformers"]:
+            species = row["species"]
+            supplied.setdefault(row["sha256"], {})[str(row["segment_index"])] = dict(
+                kind="standard_enthalpy",
+                unit="kJ/mol",
+                temperature_k=params["temperature_k"],
+                reference_state="1M",
+                evidence_ref="fixture-H-" + species,
+                source_sha256=row["sha256"],
+                value=state_h[species][indices[species]],
+            )
+            indices[species] += 1
+        transient["enthalpy_evidence"] = supplied
+        thermal_reply = call_mcp_tool(process, campaign, request, 11)
+        assert thermal_reply["status"] == "ok", thermal_reply
+        thermal_rates = thermal_reply["required_followups"][0]["rates"][0]
+        assert thermal_rates["reaction_enthalpy_kj_mol"] == pytest.approx(-7)
+        assert thermal_rates["forward_activation_enthalpy_kj_mol"] == pytest.approx(12)
+        assert thermal_rates["reverse_activation_enthalpy_kj_mol"] == pytest.approx(19)
+        source_h = next(iter(next(iter(supplied.values())).values()))
+        source_h["components"] = dict(electronic=-1, zero_point=0, thermal_enthalpy_excluding_zpe=0)
+        assert call_mcp_tool(process, campaign, request, 12)["caveats"] == [
+            "choose_total_or_component_enthalpy"
+        ]
+        transient.pop("enthalpy_evidence")
         t = params["temperature_k"]
         eh = physical_constants["Hartree energy"][0]
         rt = Boltzmann * t
