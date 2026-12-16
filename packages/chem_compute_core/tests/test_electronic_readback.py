@@ -96,6 +96,26 @@ def test_nonuniform_cross_fermi():
         )
 
 
+@pytest.mark.parametrize("stream", [True, False])
+def test_duplicate_spins(tmp_path, stream):
+    args = joined_inputs(tmp_path)
+    if stream:
+        args["dataset"]["spectra"] = {"limit": 10}
+    for sample, section in zip(args["dos_batch"]["samples"][:2], ("total", "partial"), strict=True):
+        path = tmp_path / sample["path"]
+        xml = path.read_text()
+        start = xml.index('<set comment="spin 1">', xml.index(f"<{section}>"))
+        end = xml.index("</set>", start) + len("</set>")
+        path.write_text(xml[:end] + xml[start:end].replace("0 1", "0 9") + xml[end:])
+        sample["source_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    result = load_mcp_module("servers.electronic_post").sumo_band_dos_render(args)
+    assert result["errors"][0]["reason"] == "duplicate_total_spin"
+    row = next(r for r in result["rows"] if r["id"] == "2" and r["site"] == "metal")
+    assert row["missing"] == ["duplicate_projection_spin"]
+    assert result["dataset"]["rows"][1]["dos.cell.total.unpolarized.states"] > 0
+    assert not result["dataset"]["csv"]
+
+
 def test_spin_grid(tmp_path):
     args = joined_inputs(tmp_path)
     sample = args["dos_batch"]["samples"][0]

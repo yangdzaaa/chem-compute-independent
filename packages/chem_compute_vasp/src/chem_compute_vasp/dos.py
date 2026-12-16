@@ -99,7 +99,12 @@ def dos_reader():
             def axis(group):
                 return np.fromiter((float(r.text.split()[0]) for r in group.findall("r")), float)
 
+            def duplicate_spin(groups):
+                return len({g.get("comment") for g in groups}) != len(groups)
+
             totals = elem.findall("total/array/set/set")
+            self.duplicate_total_spin = duplicate_spin(totals)
+            self.duplicate_projection_spins = set()
             self.bad_projection_axes = set()
             self.total_grid_conflict = False
             if totals:
@@ -108,7 +113,10 @@ def dos_reader():
                     not np.array_equal(grid, axis(g)) for g in totals[1:]
                 )
                 for index, ion in enumerate(elem.findall("partial/array/set/set"), 1):
-                    for group in ion.findall("set"):
+                    groups = ion.findall("set")
+                    if duplicate_spin(groups):
+                        self.duplicate_projection_spins.add(index)
+                    for group in groups:
                         if not np.array_equal(grid, axis(group)):
                             self.bad_projection_axes.add((index, group.get("comment")))
             return super()._parse_dos(elem)
@@ -165,6 +173,8 @@ def parse_vasp_dos(
     parameters = run.parameters
     if parameters.get("LNONCOLLINEAR") or parameters.get("LSORBIT"):
         raise ValueError("vasp_dos_noncollinear_not_supported")
+    if getattr(run, "duplicate_total_spin", False):
+        raise ValueError("vasp_dos_duplicate_total_spin")
     if getattr(run, "total_grid_conflict", False):
         raise ValueError("vasp_dos_spin_energy_grid_mismatch")
     if getattr(run, "tdos", None) is None:
@@ -181,6 +191,9 @@ def parse_vasp_dos(
         raise ValueError("vasp_dos_energy_grid_invalid")
     selected = [("Total", run.tdos)]
     if projection != "total":
+        for i in getattr(run, "duplicate_projection_spins", ()):
+            if projection == "spd" or run.atomic_symbols[i - 1] in elements:
+                raise ValueError("vasp_dos_duplicate_projection_spin")
         for i, _ in getattr(run, "bad_projection_axes", ()):
             if projection == "spd" or run.atomic_symbols[i - 1] in elements:
                 raise ValueError("vasp_dos_projection_energy_grid_mismatch")
