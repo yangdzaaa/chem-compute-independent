@@ -187,6 +187,26 @@ def test_router(tmp_path):
             event_retry = await stream(event_args | dict(resume_state=events["resume_state"]))
             assert event_retry["residence_event_page"] == events["residence_event_page"]
             assert event_retry["recovery"]["decoded_frames"] == 0
+            msd_args = {
+                key: value
+                for key, value in online_example.items()
+                if key
+                not in (
+                    "sampling_tick_ps",
+                    "max_interval_ps",
+                    "joint_blocks",
+                    "stream_joint_residence",
+                    "hbonds",
+                    "species",
+                    "shell",
+                    "molecules",
+                )
+            } | dict(msd_block_max_lag_frames=1, block_frames=3)
+            prefix_msd = await stream(msd_args | dict(paths=msd_args["paths"][:1]))
+            tail_msd = await stream(msd_args | dict(resume_state=prefix_msd["resume_state"]))
+            assert tail_msd["block_msd"] == (await stream(msd_args))["block_msd"]
+            assert tail_msd["block_msd"]["completed_blocks"] == 2
+            assert tail_msd["block_msd"]["diffusion_status"] == "unassessed"
             live_path = tmp_path / "open.xtc"
             live_path.write_bytes(Path(online_example["paths"][1]).read_bytes()[:-8])
             live_args = online_example | dict(paths=[str(live_path)], growing=True, extract=[2])

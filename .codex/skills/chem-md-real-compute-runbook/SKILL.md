@@ -129,6 +129,8 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
 
 首轮分析即声明 `residence_events={"kind":"hydrogen","index":0}`、`joint` 或 `shell`，随后可加 `residence_event_page={"offset":0,"limit":64}` 读取记录。更换记录对象时从原文件重建状态。结果保留观测起止 ps、首帧和末帧删失，以及 `next_offset`。事件最多记录 4096 个，超出部分的数量写在 `omitted_closed_events`，占有时间和生存曲线仍统计全部事件。不同副本和不同时间网格分别分页。
 
+等间隔密度轨迹可用 `msd_block_max_lag_frames=1` 生成 `block_msd`。省略不均匀时间网格参数，声明 `block_frames` 大于所需滞后。每块内的时间原点单独统计，跨段保留尚未凑满的块。实验室 MSD 含变盒仿射运动，去仿射 MSD 累积到达晶胞中的最短镜像位移。误差依赖块独立假设，单块留空。扩散状态为未评估，采样间隔须足以分辨周期镜像。
+
 密度模式在 `conditioned_species` 返回条件取向、驻留和删失，在 `hydrogen_residence` 返回逐供氢体–氢–受体三元组的占据和驻留。`shell_residence` 使用和整读一样的全分子壳层定义，需提供完整的分子划分。`stream_joint_residence` 将 C/N 同时占据的驻留写入 `joint_elapsed.joint_residence`。续读保存未结束事件的进入时间，末帧右删失随新增观测更新。跨源区间以前一观测加权，短暂离开仍受保存间隔限制。不同长度副本各自报告随访截断时间。若需滞后相关、等时长桥接块或校验坐标，使用完整分析。增长轨迹须保留原始前缀，前缀或闭段修改后核对来源再重建相应状态。
 
 完整分析同时指定 `charge_profile`、`joint_blocks` 和时间格时，`joint_blocks.elapsed.blocks` 带同一时间窗的电荷密度与累计面电荷。每块还记录从该块进入的完整与右删失联合驻留事件数，以及完整事件时长之和。事件可跨块并随访至离开或轨迹终点。桥接读取同窗 C/N 及全轨联合驻留，新增逐块电荷和驻留字段可随结果保留供独立复核。

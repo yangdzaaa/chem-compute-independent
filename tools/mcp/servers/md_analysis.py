@@ -125,6 +125,10 @@ def tools() -> list[ToolSpec]:
                         "type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "number"},
                         "description": "Density with explicit sampling grid. Return left-held moments clipped to these observed start/end times in ps.",
                     },
+                    "msd_block_max_lag_frames": {
+                        "type": "integer", "minimum": 1, "maximum": 64,
+                        "description": "Density with uniformly spaced frames. Compute laboratory and nonaffine MSD for within-block origins and lags below block_frames.",
+                    },
                     "residence_events": {
                         "type": "object",
                         "properties": {

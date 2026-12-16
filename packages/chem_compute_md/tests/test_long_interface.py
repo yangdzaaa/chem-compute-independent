@@ -241,6 +241,51 @@ def test_elapsed_window_reuses_middle_integral_and_clips_nonuniform_ends(series)
     assert window["charge_profile"]["cumulative_e_nm2"] == pytest.approx([0, fraction / 4, 0])
 
 
+@pytest.mark.parametrize("random_walk", [False, True])
+def test_block_msd_matches_independent_displacements(series, tmp_path, random_walk):
+    md = pytest.importorskip("mdtraj")
+    args, _ = series
+    width, frames = 5, 20
+    box = np.tile(np.eye(3) * 3, (frames, 1, 1))
+    box[:, 0, 0] += np.linspace(0, 1, frames)
+    frac = np.tile([[0, 0, 0], [0.7, 0, 0.08], [0.8, 0, 0.13], [0.1, 0.2, 0.25]], (frames, 1, 1))
+    if random_walk:
+        frac[:, 1:3] += np.random.default_rng(62).normal(0, 0.08, (frames, 2, 3)).cumsum(axis=0)
+    coords = (frac % 1) @ box
+    paths = []
+    for i, sl in enumerate((slice(0, 7), slice(6, None))):
+        path = str(tmp_path / f"block-msd-{i}.trr")
+        ids = np.arange(frames, dtype=np.int32)[sl]
+        with md.open(path, "w") as stream:
+            stream.write(coords[sl], time=ids * 0.5, step=ids, box=box[sl])
+        paths.append(path)
+    settings = args | dict(detail="density", block_frames=width, msd_block_max_lag_frames=2)
+    prefix = analyze_segments(paths[:1], **settings)
+    online = analyze_segments(paths, resume_state=prefix["resume_state"], **settings)["block_msd"]
+    np.testing.assert_allclose(online["lag_ps"], [0.5, 1])
+    for name, values in (
+        ("lab", frac[:, 1:3] @ box),
+        (
+            "nonaffine",
+            np.concatenate(
+                (np.zeros((1, 2, 3)), (np.diff(frac[:, 1:3], axis=0) @ box[1:]).cumsum(axis=0))
+            ),
+        ),
+    ):
+        blocks = values.reshape(-1, width, 2, 3)
+        expected = np.asarray(
+            [
+                np.mean(np.sum((blocks[:, lag:] - blocks[:, :-lag]) ** 2, axis=-1), axis=(1, 2))
+                for lag in range(1, 3)
+            ]
+        )
+        assert online[f"{name}_msd_nm2"] == pytest.approx(expected.mean(axis=1), abs=1e-7)
+        assert online[f"{name}_block_sem_nm2"] == pytest.approx(
+            expected.std(axis=1, ddof=1) / np.sqrt(len(blocks)), abs=1e-7
+        )
+    assert online["diffusion_status"] == "unassessed"
+
+
 def test_triclinic_replica_residence_at_nonuniform_times(series, tmp_path):
     from pathlib import Path
 

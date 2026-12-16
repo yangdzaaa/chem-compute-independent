@@ -553,6 +553,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
 
     vectors = options.pop("_vectors")
     validate_bins = options.pop("_bins")
+    unwrap = options.pop("_unwrap")
     target = options.pop("expected_last_step", None)
     interval = options.get("step_interval")
     if not 1 <= chunk <= 65536 or (interval is not None and interval < 1):
@@ -577,6 +578,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         "shell",
         "_shell_groups",
         "residence_events",
+        "msd_block_max_lag_frames",
     }:
         raise ValueError("density detail accepts selections and sampling only")
     tick = options.get("sampling_tick_ps")
@@ -669,6 +671,13 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         raise ValueError("invalid density selections")
     width = options["block_frames"]
     edges = options["edges_nm"]
+    lag = options.get("msd_block_max_lag_frames")
+    if lag is not None and (
+        tick or not 1 <= lag <= min(64, width - 1) or width * (len(c) + len(n)) > 16384
+    ):
+        raise ValueError(
+            "block MSD requires uniform sampling, lag < block_frames (max 64), and at most 16384 block atom positions"
+        )
     if width < 1 or len(edges) < 2:
         raise ValueError("invalid block or grid")
     if joint or charge_spec is not None:
@@ -745,6 +754,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     total = sum(row[2] for row in history)
     cursor = {}
     stats = dict(state.get("observables", {}))
+    msd_state = dict(state.get("block_msd", {}))
     elapsed = dict(state.get("elapsed", {}))
     joint_state = dict(state.get("joint", {}))
     joint_spell_state = deepcopy(state.get("joint_residence", {}))
@@ -787,6 +797,8 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         )
         if tick:
             summary["elapsed"] = elapsed
+        if lag is not None:
+            summary["block_msd"] = msd_state
         if joint:
             summary["joint"] = joint_state
         if joint_residence:
@@ -903,6 +915,12 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
                 project,
                 vectors,
                 validate_bins,
+            )
+        if lag is not None:
+            from chem_compute_md.online import observe_msd
+
+            observe_msd(
+                msd_state, xyz[take][:, c + n].astype(float), cell, t[take], width, lag, unwrap
             )
         # Sum inverse-area weights, not raw counts, for fluctuating cells.
         bins = np.searchsorted(e, mobile, side="right") - 1
@@ -1094,4 +1112,8 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
                 charge_page, summary, partial(describe_charge, charge_spec, charges, edges)
             )
     report(stats, options, result)
+    if lag is not None:
+        from chem_compute_md.online import report_msd
+
+        result["block_msd"] = report_msd(msd_state, width, lag)
     return result

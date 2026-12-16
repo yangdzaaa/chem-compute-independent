@@ -179,3 +179,76 @@ def report(stats, options, result):
             coordination=(hist.cumsum() / (result["frames"] * nc)).tolist(),
             normalization="full cell ideal gas",
         )
+
+
+def observe_msd(state, coords, cell, time, width, lag_count, unwrap):
+    """Use only origin pairs inside a complete frame block."""
+    checked_time = np.r_[state["last_time"], time] if "last_time" in state else time
+    spacing = np.diff(checked_time)
+    if len(spacing):
+        dt = state.setdefault("dt", float(spacing[0]))
+        tolerance = max(1e-7, 2 * float(np.spacing(np.float32(np.abs(checked_time).max()))))
+        if (
+            dt <= tolerance
+            or np.any(spacing <= 0)
+            or not np.allclose(spacing, dt, rtol=1e-5, atol=tolerance)
+        ):
+            raise ValueError("block MSD requires uniformly spaced selected frames")
+    state["last_time"] = float(time[-1])
+    if state.get("pending_time"):
+        coords = np.concatenate((state["pending_xyz"], coords))
+        cell = np.concatenate((state["pending_cell"], cell))
+        time = np.r_[state["pending_time"], time]
+    else:
+        coords, cell, time = np.asarray(coords), np.asarray(cell), np.asarray(time)
+    complete = len(time) // width
+    mean = np.asarray(state.get("mean", np.zeros((2, lag_count))))
+    m2 = np.asarray(state.get("m2", np.zeros_like(mean)))
+    block_count = state.get("blocks", 0)
+    for block in range(complete):
+        block_slice = slice(block * width, (block + 1) * width)
+        nonaffine, lab = unwrap(coords[block_slice], cell[block_slice])
+        values = np.asarray(
+            [
+                [
+                    np.mean(np.sum((series[lag:] - series[:-lag]) ** 2, axis=2))
+                    for lag in range(1, lag_count + 1)
+                ]
+                for series in (lab, nonaffine)
+            ]
+        )
+        block_count += 1
+        change = values - mean
+        mean += change / block_count
+        m2 += change * (values - mean)
+    remaining = slice(complete * width, None)
+    state.update(
+        mean=mean.tolist(),
+        m2=m2.tolist(),
+        blocks=block_count,
+        pending_xyz=coords[remaining].tolist(),
+        pending_cell=cell[remaining].tolist(),
+        pending_time=time[remaining].tolist(),
+    )
+
+
+def report_msd(state, width, lag_count):
+    mean = np.asarray(state["mean"])
+    count = state["blocks"]
+    sem = (
+        np.sqrt(np.maximum(np.asarray(state["m2"]), 0) / (count * (count - 1)))
+        if count > 1
+        else None
+    )
+    lags = np.arange(1, lag_count + 1)
+    return dict(
+        lag_ps=(lags * state["dt"]).tolist(),
+        origins_per_block=(width - lags).tolist(),
+        lab_msd_nm2=mean[0].tolist(),
+        nonaffine_msd_nm2=mean[1].tolist(),
+        lab_block_sem_nm2=sem[0].tolist() if sem is not None else None,
+        nonaffine_block_sem_nm2=sem[1].tolist() if sem is not None else None,
+        completed_blocks=count,
+        diffusion_status="unassessed",
+        uncertainty="SEM across complete disjoint origin blocks, conditional on block independence",
+    )
