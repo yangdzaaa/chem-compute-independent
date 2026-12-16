@@ -1,0 +1,528 @@
+"""Local CHGNet energy/force fitting, independent evaluation and data-only reload."""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import importlib.metadata
+import math
+from collections import defaultdict
+from time import perf_counter
+from typing import Annotated, ClassVar, Literal
+
+from pydantic import Field, FiniteFloat, ValidationError
+
+from chem_compute_ml.mlp_fitting_data import (
+    SHA256,
+    MlpError,
+    MlpGeometry,
+    MlpInput,
+    MlpLabeledFrame,
+    Name,
+    canonical_labels,
+    check_dataset,
+    composition,
+    digest,
+    frame_from_force_reference,
+    frame_from_vasp_ionic_health,
+    geometry_key,
+    labeled_frames_from_extxyz,
+)
+
+__all__ = [
+    "FitRequest",
+    "PotentialArtifact",
+    "fit_mlp",
+    "frame_from_force_reference",
+    "frame_from_vasp_ionic_health",
+    "labeled_frames_from_extxyz",
+    "load_mlp_calculator",
+    "score_mlp_frames",
+    "validate_mlp",
+]
+
+MODEL_VERSION = "chem_compute_mlp.chgnet_small.v1"
+CUTOFF_ANGSTROM = 4.5
+STRESS_GPA_PER_EV_ANGSTROM3 = 160.21766208  # CHGNet 0.4.2 internal factor
+
+
+class FitRequest(MlpInput):
+    frames: tuple[MlpLabeledFrame, ...] = Field(min_length=2, max_length=128)
+    seed: Annotated[int, Field(strict=True, ge=0, le=2**32 - 1)]
+    epochs: Annotated[int, Field(strict=True, ge=1, le=100)]
+    learning_rate: Annotated[FiniteFloat, Field(gt=0, le=0.1)]
+    force_weight: Annotated[FiniteFloat, Field(gt=0, le=1000)]
+    stress_weight: Annotated[FiniteFloat, Field(ge=0, le=1000)] = 0
+    min_distance_angstrom: Annotated[FiniteFloat, Field(ge=0.4, lt=4.5)]
+    volume_padding_fraction: Annotated[FiniteFloat, Field(ge=0, le=0.5)] = 0.1
+    # DFT atomic reference energies in eV. Optional when the raw reference is appropriate.
+    atomic_reference_ev: dict[str, FiniteFloat] = Field(default_factory=dict, max_length=94)
+
+
+class PotentialArtifact(MlpInput):
+    version: Literal["chem_compute_mlp.chgnet_small.v1"]
+    runtime_versions: dict[str, str] = Field(max_length=4)
+    dataset_sha256: SHA256
+    previous_model_sha256: SHA256 | None = None
+    method_ref: Name
+    energy_reference: Name
+    energy_kind: Literal["total_energy", "free_energy", "sigma_zero_energy"]
+    atomic_reference_ev: dict[str, FiniteFloat] = Field(max_length=94)
+    seen_groups: tuple[tuple[Literal["parent", "trajectory", "source"], Name], ...] = Field(
+        max_length=8192
+    )
+    seen_geometry_sha256: tuple[SHA256, ...] = Field(max_length=8192)
+    evidence_kinds: tuple[Literal["synthetic", "replay", "native"], ...] = Field(
+        min_length=1, max_length=3
+    )
+    compositions: tuple[dict[str, int], ...] = Field(min_length=1, max_length=128)
+    volume_per_atom_angstrom3: tuple[FiniteFloat, FiniteFloat]
+    min_distance_angstrom: Annotated[FiniteFloat, Field(ge=0.4, lt=4.5)]
+    stress_trained: bool
+    # One contiguous little-endian float32 array, ordered by known model state keys.
+    weights_f32le_base64: Annotated[str, Field(min_length=1, max_length=524288)]
+
+
+def _backend():
+    import torch
+    from chgnet.model.model import CHGNet
+
+    versions = {
+        name: importlib.metadata.version(name) for name in ("chgnet", "torch", "ase", "numpy")
+    }
+    if versions["chgnet"] != "0.4.2":
+        raise MlpError("chgnet_version_unsupported", versions["chgnet"])
+    return torch, CHGNet, versions
+
+
+def _new_model(torch, chgnet, seed):
+    # CHGNet uses Torch's global CPU RNG during layer initialization. Restore it afterward.
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(seed)
+        model = chgnet(
+            atom_fea_dim=12,
+            bond_fea_dim=12,
+            angle_fea_dim=8,
+            n_conv=2,
+            atom_conv_hidden_dim=12,
+            mlp_hidden_dims=(12,),
+            mlp_out_bias=True,
+            composition_model=None,
+            num_radial=8,
+            num_angular=5,
+            atom_graph_cutoff=CUTOFF_ANGSTROM,
+            bond_graph_cutoff=3.0,
+            update_bond=False,
+            update_angle=False,
+            is_intensive=True,
+            graph_converter_algorithm="legacy",
+            learnable_rbf=False,
+            gMLP_norm=None,
+            readout_norm=None,
+        ).float()
+    model.graph_converter.set_isolated_atom_response("error")
+    return model
+
+
+def _encode_weights(model):
+    arrays = [
+        tensor.detach().cpu().numpy().astype("<f4", copy=False).tobytes()
+        for _, tensor in sorted(model.state_dict().items())
+    ]
+    return base64.b64encode(b"".join(arrays)).decode("ascii")
+
+
+def _load(artifact, expected_sha256):
+    import numpy as np
+
+    payload = PotentialArtifact.model_validate(artifact)
+    if digest(payload.model_dump(mode="json")) != expected_sha256:
+        raise MlpError("model_digest_mismatch")
+    torch, chgnet, versions = _backend()
+    if payload.runtime_versions != versions:
+        raise MlpError("model_runtime_version_mismatch", versions)
+    low, high = payload.volume_per_atom_angstrom3
+    if not 3 <= low <= high:
+        raise MlpError("invalid_model_volume_range")
+    model = _new_model(torch, chgnet, 0)
+    try:
+        raw = base64.b64decode(payload.weights_f32le_base64, validate=True)
+    except binascii.Error as exc:
+        raise MlpError("invalid_weight_encoding") from exc
+    state = sorted(model.state_dict().items())
+    if len(raw) != sum(tensor.numel() * 4 for _, tensor in state):
+        raise MlpError("weight_size_mismatch")
+    values = np.frombuffer(raw, dtype="<f4").astype(np.float32, copy=True)
+    if not np.isfinite(values).all():
+        raise MlpError("nonfinite_weights")
+    offset = 0
+    restored = {}
+    for key, tensor in state:
+        end = offset + tensor.numel()
+        restored[key] = torch.from_numpy(values[offset:end].reshape(tensor.shape))
+        offset = end
+    model.load_state_dict(restored, strict=True)
+    return model, payload
+
+
+def _check_structure(atoms, min_distance_angstrom, payload=None):
+    import numpy as np
+    from ase.neighborlist import neighbor_list
+
+    numbers = atoms.numbers
+    volume = atoms.get_volume() / len(atoms)
+    if numbers.min() < 1 or numbers.max() > 94:
+        raise MlpError("element_outside_backend")
+    if volume < 3 or np.linalg.svd(atoms.cell.array, compute_uv=False).min() < 2:
+        raise MlpError("cell_too_dense_for_backend")
+    if payload:
+        if composition(atoms) not in payload.compositions:
+            raise MlpError("composition_outside_training_domain")
+        low, high = payload.volume_per_atom_angstrom3
+        if not low - 1e-9 <= volume <= high + 1e-9:
+            raise MlpError("volume_outside_training_domain")
+    indices, distances = neighbor_list("id", atoms, CUTOFF_ANGSTROM)
+    if distances.size and distances.min() < min_distance_angstrom:
+        raise MlpError("distance_below_support_limit", float(distances.min()))
+    if len(set(indices)) != len(atoms):
+        raise MlpError("isolated_atom_outside_backend")
+
+
+def _graph(model, atoms):
+    from pymatgen.io.ase import AseAtomsAdaptor
+
+    wrapped = atoms.copy()
+    wrapped.wrap(eps=0)
+    return model.graph_converter(AseAtomsAdaptor.get_structure(wrapped))
+
+
+def _reference_energy(atoms, references):
+    return math.fsum(references.get(symbol, 0) for symbol in atoms.get_chemical_symbols())
+
+
+def load_mlp_calculator(artifact, expected_sha256):
+    """Return a hot, energy-conserving ASE calculator from digest-bound numeric data."""
+    import numpy as np
+    import torch
+    from ase.calculators.calculator import Calculator, all_changes
+    from ase.stress import full_3x3_to_voigt_6_stress
+
+    model, payload = _load(artifact, expected_sha256)
+    model.eval()
+
+    class FittedChgnetCalculator(Calculator):
+        implemented_properties: ClassVar[list[str]] = ["energy", "forces", "stress"]
+
+        def calculate(self, atoms=None, properties=None, system_changes=all_changes):
+            super().calculate(atoms, properties, system_changes)
+            try:
+                clean = MlpGeometry.from_ase(self.atoms).to_ase()
+                _check_structure(clean, payload.min_distance_angstrom, payload)
+                # Runtime requires derivatives even during inference.
+                with torch.enable_grad():
+                    prediction = model.predict_graph(_graph(model, clean), task="efs")
+                results = {
+                    "energy": float(prediction["e"]) * len(clean)
+                    + _reference_energy(clean, payload.atomic_reference_ev),
+                    "forces": np.asarray(prediction["f"], dtype=float),
+                    "stress": full_3x3_to_voigt_6_stress(np.asarray(prediction["s"], dtype=float))
+                    / STRESS_GPA_PER_EV_ANGSTROM3,
+                }
+                if not all(np.isfinite(value).all() for value in results.values()):
+                    raise MlpError("nonfinite_prediction")
+                self.results = results
+            except Exception:
+                # ASE must never reuse the previous geometry's results after a failure.
+                self.reset()
+                raise
+
+    return FittedChgnetCalculator()
+
+
+def _failure(exc, stage):
+    if isinstance(exc, ValidationError):
+        return {
+            "status": "blocked",
+            "stage": stage,
+            "code": "invalid_input",
+            "detail": exc.errors(include_input=False, include_url=False, include_context=False),
+        }
+    if isinstance(exc, MlpError):
+        return {"status": "blocked", "stage": stage, "code": exc.code, "detail": exc.detail}
+    return {
+        "status": "failed",
+        "stage": stage,
+        "code": "backend_failure",
+        "detail": f"{type(exc).__name__}: {exc}",
+    }
+
+
+def _train(request, model, prepared, torch):
+    import numpy as np
+
+    optimizer = torch.optim.Adam(model.parameters(), lr=request.learning_rate)
+    rng = np.random.default_rng(request.seed)
+    steps = []
+    for _ in range(request.epochs):
+        loss_sum = 0.0
+        for index in rng.permutation(len(prepared)):
+            graph, target_e, forces, stress = prepared[index]
+            optimizer.zero_grad(set_to_none=True)
+            predicted = model([graph], task="efs" if request.stress_weight else "ef")
+            loss = (predicted["e"][0] - target_e).square()
+            loss = loss + request.force_weight * ((predicted["f"][0] - forces).square().mean())
+            if request.stress_weight:
+                predicted_stress = predicted["s"][0] / STRESS_GPA_PER_EV_ANGSTROM3
+                loss = loss + request.stress_weight * (predicted_stress - stress).square().mean()
+            if not torch.isfinite(loss):
+                raise MlpError("nonfinite_training_loss")
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(
+                model.parameters(), max_norm=100.0, error_if_nonfinite=True
+            )
+            optimizer.step()
+            loss_sum += float(loss.detach())
+        steps.append(loss_sum / len(prepared))
+    return steps
+
+
+def fit_mlp(request, *, initial_artifact=None, initial_sha256=None):
+    """Fit the versioned small CPU CHGNet or fine-tune an artifact of this architecture."""
+    started = perf_counter()
+    stage = "validate_input"
+    try:
+        spec = FitRequest.model_validate(request)
+        lineage, groups, keys = check_dataset(spec.frames)
+        canonical = [(frame, canonical_labels(frame)) for frame in spec.frames]
+        train = [(frame, labels) for frame, labels in canonical if frame.split == "train"]
+        references = spec.atomic_reference_ev
+        if references and set(references) != {
+            symbol for _, (a, *_) in train for symbol in composition(a)
+        }:
+            raise MlpError("atomic_reference_elements_must_match_training")
+        if spec.stress_weight and any(labels[3] is None for _, labels in train):
+            raise MlpError("stress_labels_required_for_all_training_frames")
+        if (initial_artifact is None) != (initial_sha256 is None):
+            raise MlpError("initial_artifact_and_sha256_required_together")
+        stage = "prepare_training"
+        torch, chgnet, versions = _backend()
+        evidence_kinds = {frame.source.evidence_kind for frame in spec.frames}
+        if initial_artifact is not None:
+            model, prior = _load(initial_artifact, initial_sha256)
+            if lineage != _lineage(prior) or references != prior.atomic_reference_ev:
+                raise MlpError("fine_tune_reference_mismatch")
+            _check_independence(prior, [frame for frame, _ in canonical if frame.split != "train"])
+            groups.update(prior.seen_groups)
+            keys.update(prior.seen_geometry_sha256)
+            evidence_kinds.update(prior.evidence_kinds)
+        else:
+            model = _new_model(torch, chgnet, spec.seed)
+        prepared, compositions, volumes = [], [], []
+        for _, (atoms, energy, forces, stress) in train:
+            _check_structure(atoms, spec.min_distance_angstrom)
+            structures = composition(atoms)
+            if structures not in compositions:
+                compositions.append(structures)
+            volumes.append(atoms.get_volume() / len(atoms))
+            prepared.append(
+                (
+                    _graph(model, atoms),
+                    (energy - _reference_energy(atoms, references)) / len(atoms),
+                    torch.tensor(forces, dtype=torch.float32),
+                    None if stress is None else torch.tensor(stress, dtype=torch.float32),
+                )
+            )
+        stage = "train"
+        losses = _train(spec, model.train(), prepared, torch)
+        stage = "reload_evaluate"
+        pad = spec.volume_padding_fraction
+        artifact = PotentialArtifact(
+            version=MODEL_VERSION,
+            runtime_versions=versions,
+            dataset_sha256=digest(spec.model_dump(mode="json")),
+            previous_model_sha256=initial_sha256,
+            method_ref=lineage[0],
+            energy_reference=lineage[1],
+            energy_kind=lineage[2],
+            atomic_reference_ev=references,
+            seen_groups=sorted(groups),
+            seen_geometry_sha256=sorted(keys),
+            evidence_kinds=sorted(evidence_kinds),
+            compositions=compositions,
+            volume_per_atom_angstrom3=(max(3, min(volumes) * (1 - pad)), max(volumes) * (1 + pad)),
+            min_distance_angstrom=spec.min_distance_angstrom,
+            stress_trained=bool(spec.stress_weight),
+            weights_f32le_base64=_encode_weights(model),
+        ).model_dump(mode="json")
+        sha = digest(artifact)
+        calculator = load_mlp_calculator(artifact, sha)
+        validation = _evaluate(
+            calculator, [(row, labels) for row, labels in canonical if row.split != "train"]
+        )
+        return {
+            "status": validation["status"],
+            "stage": stage,
+            "artifact": artifact,
+            "training_completed": True,
+            "model_sha256": sha,
+            "epochs": spec.epochs,
+            "epoch_weighted_mse": losses,
+            "training_frames": len(train),
+            "validation": validation,
+            "evidence_kinds": sorted(evidence_kinds),
+            "scientific_qualification": "not_assessed",
+            "wall_seconds": perf_counter() - started,
+        }
+    except (ValueError, RuntimeError, OverflowError, ImportError) as exc:
+        return _failure(exc, stage)
+
+
+def _lineage(payload):
+    return payload.method_ref, payload.energy_reference, payload.energy_kind
+
+
+def _check_independence(payload, frames):
+    seen, geometries = set(payload.seen_groups), set(payload.seen_geometry_sha256)
+    for frame in frames:
+        if (
+            ("parent", frame.parent_id) in seen
+            or ("trajectory", frame.trajectory_id) in seen
+            or ("source", frame.source.source_sha256) in seen
+            or geometry_key(frame.geometry.to_ase()) in geometries
+        ):
+            raise MlpError("evaluation_overlaps_prior_dataset", frame.frame_id)
+
+
+def validate_mlp(artifact, expected_sha256, frames):
+    """Evaluate a saved model against separately provided independent labeled frames."""
+    try:
+        if not 1 <= len(frames) <= 128:
+            raise MlpError("validation_frame_count_out_of_range")
+        rows = [MlpLabeledFrame.model_validate(frame) for frame in frames]
+        if any(row.split == "train" for row in rows):
+            raise MlpError("validation_must_exclude_training_split")
+        lineage, _, _ = check_dataset(rows, require_train=False)
+        payload = PotentialArtifact.model_validate(artifact)
+        if lineage != _lineage(payload):
+            raise MlpError("evaluation_reference_mismatch")
+        _check_independence(payload, rows)
+        calculator = load_mlp_calculator(artifact, expected_sha256)
+        result = _evaluate(calculator, [(row, canonical_labels(row)) for row in rows])
+        return {
+            **result,
+            "model_sha256": expected_sha256,
+            "evaluation_sha256": digest([row.model_dump(mode="json") for row in rows]),
+        }
+    except (ValueError, RuntimeError, OverflowError, ImportError) as exc:
+        return _failure(exc, "independent_evaluation")
+
+
+def _prediction(atoms, calculator):
+    atoms.calc = calculator
+    return {
+        "energy_ev": float(atoms.get_potential_energy()),
+        "forces_ev_per_angstrom": atoms.get_forces(apply_constraint=False).tolist(),
+        "stress_ev_per_angstrom3": atoms.get_stress(
+            voigt=True, apply_constraint=False, include_ideal_gas=False
+        ).tolist(),
+    }
+
+
+def _evaluate(calculator, rows):
+    import numpy as np
+    from ase.stress import full_3x3_to_voigt_6_stress
+
+    errors = defaultdict(lambda: defaultdict(list))
+    records = []
+    for row, (atoms, energy, forces, stress) in rows:
+        record = {
+            "frame_id": row.frame_id,
+            "split": row.split,
+            "parent_id": row.parent_id,
+            "evidence_kind": row.source.evidence_kind,
+        }
+        try:
+            pred = _prediction(atoms, calculator)
+        except (ValueError, RuntimeError) as exc:
+            records.append({**record, **_failure(exc, "predict")})
+            continue
+        e = (pred["energy_ev"] - energy) / len(atoms)
+        f = np.asarray(pred["forces_ev_per_angstrom"]) - forces
+        s = (
+            None
+            if stress is None
+            else (np.asarray(pred["stress_ev_per_angstrom3"]) - full_3x3_to_voigt_6_stress(stress))
+        )
+        values = (e, f.ravel(), s)
+        errors[row.split][None].append(values)
+        errors[row.split][row.parent_id].append(values)
+        records.append({**record, **pred, "status": "ok", "energy_error_ev_per_atom": e})
+    summaries = {}
+    for split, groups in errors.items():
+        summaries[split] = {
+            "overall": _metrics(groups[None]),
+            "by_parent": {
+                parent: _metrics(group) for parent, group in groups.items() if parent is not None
+            },
+        }
+    successful = sum(row["status"] == "ok" for row in records)
+    return {
+        "status": "ok" if successful == len(records) else "partial" if successful else "blocked",
+        "metrics": summaries,
+        "records": records,
+        "scientific_qualification": "not_assessed",
+        "uncertainty": "not_estimated",
+    }
+
+
+def _metrics(group):
+    import numpy as np
+
+    def rmse(values):
+        return float(np.sqrt(np.mean(np.square(values)))) if len(values) else None
+
+    energy, forces, stress = zip(*group, strict=True)
+    stress_values = [value for value in stress if value is not None]
+    return {
+        "frames": len(group),
+        "stress_label_frames": len(stress_values),
+        "energy_rmse_ev_per_atom": rmse(energy),
+        "force_component_rmse_ev_per_angstrom": rmse(np.concatenate(forces)),
+        "stress_component_rmse_ev_per_angstrom3": rmse(stress_values),
+    }
+
+
+def score_mlp_frames(artifact, expected_sha256, geometries):
+    """Reload once and score geometries in input order with per-frame diagnostics."""
+    started = perf_counter()
+    try:
+        if not 1 <= len(geometries) <= 128:
+            raise MlpError("score_frame_count_out_of_range")
+        calculator = load_mlp_calculator(artifact, expected_sha256)
+    except (ValueError, RuntimeError, OverflowError, ImportError) as exc:
+        return _failure(exc, "load")
+    loaded = perf_counter()
+    records = []
+    for index, geometry in enumerate(geometries):
+        try:
+            atoms = MlpGeometry.model_validate(geometry).to_ase()
+            row = {
+                "status": "ok",
+                "geometry_sha256": geometry_key(atoms),
+                **_prediction(atoms, calculator),
+            }
+        except (ValueError, RuntimeError, OverflowError) as exc:
+            row = _failure(exc, "predict")
+        records.append({"index": index, **row})
+    elapsed = perf_counter() - loaded
+    successful = sum(row["status"] == "ok" for row in records)
+    return {
+        "status": "ok" if successful == len(records) else "partial" if successful else "blocked",
+        "model_sha256": expected_sha256,
+        "records": records,
+        "loads": 1,
+        "load_seconds": loaded - started,
+        "score_seconds": elapsed,
+        "successful_frames_per_second": successful / elapsed if elapsed > 0 else None,
+        "scientific_qualification": "not_assessed",
+    }

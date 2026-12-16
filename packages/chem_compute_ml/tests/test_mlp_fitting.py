@@ -1,0 +1,381 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import io
+import json
+import os
+import sys
+from copy import deepcopy
+from hashlib import sha256
+from pathlib import Path
+
+import numpy as np
+import pytest
+from ase import units
+from ase.calculators.singlepoint import SinglePointCalculator
+from ase.io.extxyz import write_extxyz
+from chem_compute_ml.mlp_fitting import (
+    fit_mlp,
+    frame_from_force_reference,
+    frame_from_vasp_ionic_health,
+    labeled_frames_from_extxyz,
+    load_mlp_calculator,
+    score_mlp_frames,
+    validate_mlp,
+)
+from chem_compute_ml.mlp_fitting_data import (
+    MlpError,
+    MlpLabeledFrame,
+    canonical_labels,
+    digest,
+)
+
+
+def frame(i, distance, split="train", *, species=("Na", "Cl")):
+    force = 0.6 * (distance - 2.6)
+    return {
+        "frame_id": f"frame-{i}",
+        "parent_id": f"parent-{i}",
+        "trajectory_id": f"traj-{i}",
+        "split": split,
+        "source": {
+            "evidence_kind": "synthetic",
+            "source_ref": f"fixture:pair:{i}",
+            "source_sha256": digest(["harmonic-source", i]),
+            "source_frame_index": 0,
+            "source_version": "harmonic.v1",
+            "method_ref": "analytic-harmonic",
+            "energy_reference": "analytic-equilibrium",
+            "energy_kind": "total_energy",
+            "electronic_converged": True,
+        },
+        "geometry": {
+            "species": list(species),
+            "positions_angstrom": [[0, 0, 0], [distance, 0, 0]],
+            "cell_angstrom": [[9, 0, 0], [0, 9, 0], [0, 0, 9]],
+            "pbc": [True] * 3,
+        },
+        "energy": -3 + 0.3 * (distance - 2.6) ** 2,
+        "energy_unit": "eV",
+        "forces": [[force, 0, 0], [-force, 0, 0]],
+        "force_unit": "eV/angstrom",
+        "force_basis": "raw",
+        "stress": [force * distance / 729, 0, 0, 0, 0, 0],
+        "stress_unit": "eV/angstrom^3",
+        "stress_sign": "tensile_positive",
+    }
+
+
+@pytest.fixture(scope="module")
+def spec():
+    return {
+        "frames": [frame(i, r) for i, r in enumerate((2.25, 2.48, 2.67, 2.92))]
+        + [frame(8, 2.75, "validation"), frame(9, 2.55, "test")],
+        "seed": 17,
+        "epochs": 14,
+        "learning_rate": 0.01,
+        "force_weight": 2,
+        "stress_weight": 10,
+        "min_distance_angstrom": 1.5,
+        "atomic_reference_ev": {"Na": -1.5, "Cl": -1.5},
+    }
+
+
+@pytest.fixture(scope="module")
+def fitted(spec):
+    pytest.importorskip("chgnet")
+    result = fit_mlp(spec)
+    assert result["status"] == "ok", result
+    return result
+
+
+def test_charge_net_fit_independent_evaluation_and_fine_tune(spec, fitted):
+    assert fitted["epoch_weighted_mse"][-1] < fitted["epoch_weighted_mse"][0]
+    assert fitted["validation"]["metrics"]["test"]["overall"]["stress_label_frames"] == 1
+    assert fitted["scientific_qualification"] == "not_assessed"
+    assert fitted["evidence_kinds"] == ["synthetic"]
+    repeated = fit_mlp(spec)
+    assert repeated["model_sha256"] == fitted["model_sha256"]
+    artifact = json.loads(json.dumps(fitted["artifact"], allow_nan=False))
+    sha = fitted["model_sha256"]
+    assert (
+        validate_mlp(artifact, sha, [spec["frames"][-1]])["code"]
+        == "evaluation_overlaps_prior_dataset"
+    )
+    held_out = validate_mlp(artifact, sha, [frame(12, 2.81, "test")])
+    assert held_out["status"] == "ok", held_out
+    tune = {
+        **spec,
+        "epochs": 2,
+        "learning_rate": 0.004,
+        "frames": [frame(15, 2.79), frame(16, 2.59, "test")],
+    }
+    updated = fit_mlp(tune, initial_artifact=artifact, initial_sha256=sha)
+    assert updated["status"] == "ok", updated
+    assert updated["artifact"]["previous_model_sha256"] == sha
+    assert updated["artifact"]["weights_f32le_base64"] != artifact["weights_f32le_base64"]
+    tune["frames"][-1] = spec["frames"][-1]
+    rejected = fit_mlp(tune, initial_artifact=artifact, initial_sha256=sha)
+    assert rejected["code"] == "evaluation_overlaps_prior_dataset"
+
+
+def test_raw_atom_mapping_units_and_pressure_sign():
+    sample = frame(1, 2.7)
+    sample.update(
+        label_to_geometry=[1, 0],
+        force_species=["Cl", "Na"],
+        energy=1,
+        energy_unit="Ha",
+        forces=[[2, 3, 4], [5, 6, 7]],
+        force_unit="Ha/bohr",
+        stress=[10, 0, 0, 0, 4, 0],
+        stress_unit="kbar",
+        stress_sign="pressure_positive",
+    )
+    _, energy, force, stress = canonical_labels(MlpLabeledFrame.model_validate(sample))
+    assert energy == units.Hartree
+    np.testing.assert_allclose(force, np.array([[5, 6, 7], [2, 3, 4]]) * units.Hartree / units.Bohr)
+    assert stress[0, 0] == pytest.approx(-units.GPa)
+    assert stress[0, 2] == pytest.approx(-0.4 * units.GPa)
+    sample["force_species"] = ["Na", "Cl"]
+    with pytest.raises(MlpError, match="force_species_mismatch"):
+        canonical_labels(MlpLabeledFrame.model_validate(sample))
+
+
+@pytest.mark.parametrize(
+    "group,field",
+    [
+        ("parent", "parent_id"),
+        ("trajectory", "trajectory_id"),
+        ("source", "source_sha256"),
+    ],
+)
+def test_group_leakage_is_rejected(spec, group, field):
+    request = deepcopy(spec)
+    first, last = request["frames"][0], request["frames"][-1]
+    if group == "source":
+        last["source"][field] = first["source"][field]
+        last["source"]["source_frame_index"] = 1
+    else:
+        last[field] = first[field]
+    assert fit_mlp(request)["code"] == f"cross_split_{group}_leakage"
+
+
+def test_reordered_periodic_duplicate_is_rejected(spec):
+    request = deepcopy(spec)
+    duplicate = deepcopy(request["frames"][0]["geometry"])
+    duplicate["species"].reverse()
+    duplicate["positions_angstrom"].reverse()
+    duplicate["positions_angstrom"][0][0] += 9
+    request["frames"][-1]["geometry"] = duplicate
+    assert fit_mlp(request)["code"] == "cross_split_duplicate_geometry"
+
+
+def test_force_energy_and_stress_finite_differences(fitted):
+    row = MlpLabeledFrame.model_validate(frame(15, 2.51))
+    atoms = row.geometry.to_ase()
+    atoms.calc = load_mlp_calculator(fitted["artifact"], fitted["model_sha256"])
+    forces = atoms.get_forces()
+    dd = 0.003
+    origin = atoms.positions.copy()
+    atoms.positions[1, 0] += dd
+    plus = atoms.get_potential_energy()
+    atoms.positions[1, 0] -= 2 * dd
+    minus = atoms.get_potential_energy()
+    assert forces[1, 0] == pytest.approx(-(plus - minus) / (2 * dd), abs=8e-5)
+    atoms.positions[:] = origin
+    stress = atoms.get_stress()
+    cell, volume = atoms.cell.copy(), atoms.get_volume()
+    dd = 0.0003
+    energies = []
+    for sign in (1, -1):
+        stretched = cell.copy()
+        stretched[0, 0] *= 1 + sign * dd
+        atoms.set_cell(stretched, scale_atoms=True)
+        energies.append(atoms.get_potential_energy())
+    assert stress[0] == pytest.approx((energies[0] - energies[1]) / (2 * dd * volume), abs=8e-6)
+
+
+def test_digest_and_payload_tampering_and_domain_rejections(fitted):
+    artifact = fitted["artifact"]
+    sha = fitted["model_sha256"]
+    broken = {**artifact, "weights_f32le_base64": base64.b64encode(b"pickle").decode()}
+    with pytest.raises(MlpError, match="model_digest_mismatch"):
+        load_mlp_calculator(broken, sha)
+    with pytest.raises(MlpError, match="weight_size_mismatch"):
+        load_mlp_calculator(broken, digest(broken))
+    blob = bytearray(base64.b64decode(artifact["weights_f32le_base64"]))
+    blob[:4] = np.array([np.nan], dtype="<f4").tobytes()
+    broken["weights_f32le_base64"] = base64.b64encode(blob).decode()
+    with pytest.raises(MlpError, match="nonfinite_weights"):
+        load_mlp_calculator(broken, digest(broken))
+    rows = [
+        frame(11, 2.69)["geometry"],
+        frame(12, 2.68, species=("Cl", "Cl"))["geometry"],
+        frame(13, 0.9)["geometry"],
+        frame(14, 2.69)["geometry"],
+    ]
+    rows[-1]["pbc"][2] = False
+    result = score_mlp_frames(artifact, sha, rows)
+    assert result["status"] == "partial"
+    assert [r.get("code") for r in result["records"]] == [
+        None,
+        "composition_outside_training_domain",
+        "distance_below_support_limit",
+        "full_periodicity_required",
+    ]
+
+
+def test_upstream_force_receipt_contract():
+    sample = frame(0, 2.64)
+    raw = {
+        "geometry": sample["geometry"],
+        "force_basis": "raw",
+        "forces_ev_per_angstrom": sample["forces"],
+        "active_mask": [[False] * 3, [True] * 3],
+    }
+    args = {
+        key: sample[key] for key in ("source", "frame_id", "parent_id", "trajectory_id", "split")
+    }
+    result = frame_from_force_reference(raw, energy_ev=sample["energy"], **args)
+    assert result["forces"] == sample["forces"]
+    assert result["geometry"] == sample["geometry"]
+    with pytest.raises(MlpError, match="raw_force_reference_required"):
+        frame_from_force_reference({**raw, "force_basis": "projected"}, energy_ev=0, **args)
+
+
+async def _source_router_vasp_health(workdir):
+    from mcp.client.stdio import stdio_client
+
+    from mcp import ClientSession, StdioServerParameters
+
+    root = Path(__file__).resolve().parents[3]
+    server = StdioServerParameters(
+        command=sys.executable,
+        args=[str(root / "tools/mcp/chem_mcp_server.py")],
+        cwd=root,
+        env={
+            "PYTHONPATH": os.pathsep.join(map(str, sorted((root / "packages").glob("*/src")))),
+            "CHEM_COMPUTE_REPO_ROOT": str(root),
+            "CHEM_COMPUTE_PROJECT_ROOT": str(workdir),
+            "CHEM_COMPUTE_EVIDENCE_ROOT": str(workdir),
+            "CHEM_COMPUTE_AUTHORITY_DB": "",
+            "OPENBLAS_NUM_THREADS": "1",
+            "OMP_NUM_THREADS": "1",
+        },
+    )
+    async with stdio_client(server) as (reader, writer), ClientSession(reader, writer) as client:
+        await client.initialize()
+        servers = (
+            await client.call_tool("chem_compute_list_servers", {"compact": True})
+        ).structuredContent
+        assert "vasp" in servers["servers"]
+        tool = "vasp_diagnose_convergence"
+        discovery = await client.call_tool(
+            "chem_compute_list_tools", {"server": "vasp", "tool": tool, "detail": "full"}
+        )
+        assert (
+            "include_force_reference"
+            in discovery.structuredContent["tools"][0]["inputSchema"]["properties"]
+        )
+        receipt = await client.call_tool(
+            "chem_compute_call_tool",
+            {
+                "server": "vasp",
+                "tool": tool,
+                "arguments": {
+                    "workdir": str(workdir),
+                    "include_force_reference": True,
+                },
+            },
+        )
+        assert not receipt.isError, receipt
+        return receipt.structuredContent["result"]["trajectory_health"]
+
+
+def test_vasp_parser_same_step_free_energy_and_raw_force(tmp_path):
+    (tmp_path / "POSCAR").write_text(
+        "NaCl\n1\n9 0 0\n0 9 0\n0 0 9\nNa Cl\n1 1\n"
+        "Selective dynamics\nCartesian\n0 0 0 F F F\n2.5 0 0 T T T\n"
+    )
+    outcar = tmp_path / "OUTCAR"
+    records = [
+        "VRHFIN =Na: s\n VRHFIN =Cl: p\n ions per type = 1 1\n"
+        "direct lattice vectors     reciprocal lattice vectors\n"
+        "9 0 0 .111 0 0\n0 9 0 0 .111 0\n0 0 9 0 0 .111\n"
+    ]
+    for step, distance, force, energy in ((1, 2.5, -0.25, -3.7), (2, 2.55, -0.15, -4.0)):
+        records.append(
+            f"Iteration {step}( 1)\n free energy TOTEN = {energy} eV\n"
+            " aborting loop because EDIFF is reached\n POSITION    TOTAL-FORCE\n ----\n"
+            f" 0 0 0 {force} 0 0\n {distance} 0 0 {-force} 0 0\n ----\n"
+            f" free energy TOTEN = {energy} eV\n LOOP+: cpu time 1.0: real time 2.0\n"
+        )
+    outcar.write_text("".join(records))
+    health = asyncio.run(_source_router_vasp_health(tmp_path))
+    args = {
+        "source": {
+            **frame(2, 2.5)["source"],
+            "source_sha256": sha256(outcar.read_bytes()).hexdigest(),
+            "source_version": "vasp.ionic-health.v1",
+            "energy_kind": "free_energy",
+            "method_ref": "fixture:synthetic-vasp",
+            "energy_reference": "simulated-TOTEN",
+        },
+        "frame_id": "fixture:first",
+        "parent_id": "fixture:parent",
+        "trajectory_id": "fixture:run",
+        "split": "train",
+    }
+    actual = frame_from_vasp_ionic_health(health, **args)
+    assert actual["energy"] == -3.7
+    assert actual["forces"][0] == [-0.25, 0, 0]  # retained on the fixed site
+    assert actual["geometry"]["positions_angstrom"][1] == [2.5, 0, 0]
+    health["segments"][0]["frames"][0]["free_energy_ev"] = None
+    with pytest.raises(MlpError, match="same_frame_vasp_energy_or_forces_missing"):
+        frame_from_vasp_ionic_health(health, **args)
+
+
+def test_labeled_extxyz_roundtrip_and_fail_closed():
+    rows = [frame(3, 2.5), frame(4, 2.6)]
+    binding_fields = ("frame_id", "source", "split", "trajectory_id", "parent_id")
+    binding = [{key: row[key] for key in binding_fields} for row in rows]
+    stream = io.StringIO()
+    for row in rows:
+        atoms, energy, forces, stress = canonical_labels(MlpLabeledFrame.model_validate(row))
+        atoms.calc = SinglePointCalculator(atoms, energy=energy, forces=forces, stress=stress)
+        write_extxyz(stream, atoms)
+    text = stream.getvalue()
+    checksum = sha256(text.encode()).hexdigest()
+    for index, item in enumerate(binding):
+        item["source"].update(source_sha256=checksum, source_frame_index=index)
+    loaded = labeled_frames_from_extxyz(text, checksum, binding)
+    assert len(loaded) == len(rows)
+    for actual, expected in zip(loaded, rows, strict=True):
+        np.testing.assert_allclose(actual["forces"], expected["forces"])
+        np.testing.assert_allclose(actual["stress"], expected["stress"])
+        assert actual["energy"] == expected["energy"]
+    with pytest.raises(MlpError, match="extxyz_digest_mismatch"):
+        labeled_frames_from_extxyz(text + " ", checksum, binding)
+    with pytest.raises(MlpError, match="extxyz_atom_count_out_of_range"):
+        malformed = "1000000000\n"
+        labeled_frames_from_extxyz(malformed, sha256(malformed.encode()).hexdigest(), binding)
+    binding[1]["split"] = "test"
+    with pytest.raises(MlpError, match="cross_split_source_leakage"):
+        labeled_frames_from_extxyz(text, checksum, binding)
+
+
+def test_leave_one_parent_out_refits(spec, fitted):
+    pool = [frame(100 + index, distance) for index, distance in enumerate((2.4, 2.55, 2.65, 2.8))]
+    folds = []
+    for i in range(len(pool)):
+        test = {**pool[i], "split": "test"}
+        fold = fit_mlp({**spec, "epochs": 4, "frames": [test, *pool[:i], *pool[i + 1 :]]})
+        assert fold["status"] == "ok", fold
+        metrics = fold["validation"]["metrics"]["test"]
+        assert list(metrics["by_parent"]) == [test["parent_id"]]
+        assert metrics["overall"]["frames"] == 1
+        assert np.isfinite(metrics["overall"]["force_component_rmse_ev_per_angstrom"])
+        folds.append(fold["model_sha256"])
+    assert len(set(folds)) == len(pool)
