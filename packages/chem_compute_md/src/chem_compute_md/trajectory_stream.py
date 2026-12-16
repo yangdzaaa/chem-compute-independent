@@ -547,6 +547,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     charge_page = options.pop("charge_segment_page", None)
     extract = options.pop("extract", None)
     window = options.pop("elapsed_window_ps", None)
+    event_page = options.pop("residence_event_page", None)
     from chem_compute_md.online import observe, report
     from chem_compute_md.time_statistics import tick_indices
 
@@ -575,6 +576,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         "hbonds",
         "shell",
         "_shell_groups",
+        "residence_events",
     }:
         raise ValueError("density detail accepts selections and sampling only")
     tick = options.get("sampling_tick_ps")
@@ -595,6 +597,20 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     species = options.get("species") or []
     hbonds = options.get("hbonds")
     shell = options.get("shell")
+    event_selection = options.get("residence_events")
+    if event_page is not None and event_selection is None:
+        raise ValueError("residence_event_page requires residence_events")
+    if event_page is not None and (event_page["offset"] < 0 or not 1 <= event_page["limit"] <= 128):
+        raise ValueError("residence_event_page requires offset >= 0 and limit 1-128")
+    if event_selection is not None:
+        kind, index = (event_selection[key] for key in ("kind", "index"))
+        available = {
+            "joint": len(options["edges_nm"]) - 1 if joint_residence else 0,
+            "hydrogen": len(hbonds["triples"]) if hbonds else 0,
+            "shell": len(options["_shell_groups"]) if shell else 0,
+        }
+        if not 0 <= index < available.get(kind, 0):
+            raise ValueError("residence_events index is outside the enabled observable")
     solvent = bool(species or hbonds or shell)
     if solvent:
         from chem_compute_md.stream_residence import observe_shell, observe_solvent, report_solvent
@@ -732,6 +748,8 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     elapsed = dict(state.get("elapsed", {}))
     joint_state = dict(state.get("joint", {}))
     joint_spell_state = deepcopy(state.get("joint_residence", {}))
+    if event_selection and kind == "joint":
+        joint_spell_state["record_index"] = index
     charge_state = dict(state.get("charge", {}))
     solvent_state = deepcopy(state.get("solvent", {}))
     if charge_spec is not None:
@@ -996,6 +1014,16 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         result["recovery"].update(index_counters)
     if queried is not None:
         result["elapsed_window"] = queried
+    if event_page is not None:
+        from chem_compute_md.stream_residence import read_event_page
+
+        traces = {"joint": joint_spell_state, "shell": solvent_state.get("shell")}
+        if kind == "hydrogen":
+            key = ",".join(map(str, hbonds["triples"][index]))
+            traces[kind] = solvent_state["hydrogen"][key]
+        result["residence_event_page"] = read_event_page(
+            traces[kind], event_selection, **event_page
+        )
     for i, key in enumerate(("C", "N")):
         result[key] = dict(
             mol_L=mean[i].tolist(),

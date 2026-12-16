@@ -173,6 +173,20 @@ def test_router(tmp_path):
             assert elapsed["decoded_frames"] == 0 and elapsed["replayed_segments"] == []
             assert elapsed["joint_occupied_time_fraction"] == [1]
             assert elapsed["charge_profile"]["cumulative_e_nm2"] == [0, 0]
+            event_args = online_example | dict(
+                residence_events={"kind": "hydrogen", "index": 0},
+                residence_event_page={"offset": 0, "limit": 1},
+            )
+            await stream(
+                event_args | dict(resume_state=continued["resume_state"]), expected="error"
+            )
+            events = await stream(event_args)
+            assert events["residence_event_page"]["events"][0]["observed_span_ps"] > 0
+            assert events["residence_event_page"]["next_offset"] is None
+            assert events["residence_event_page"]["omitted_closed_events"] == 0
+            event_retry = await stream(event_args | dict(resume_state=events["resume_state"]))
+            assert event_retry["residence_event_page"] == events["residence_event_page"]
+            assert event_retry["recovery"]["decoded_frames"] == 0
             live_path = tmp_path / "open.xtc"
             live_path.write_bytes(Path(online_example["paths"][1]).read_bytes()[:-8])
             live_args = online_example | dict(paths=[str(live_path)], growing=True, extract=[2])

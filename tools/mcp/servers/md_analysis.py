@@ -125,6 +125,22 @@ def tools() -> list[ToolSpec]:
                         "type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "number"},
                         "description": "Density with explicit sampling grid. Return left-held moments clipped to these observed start/end times in ps.",
                     },
+                    "residence_events": {
+                        "type": "object",
+                        "properties": {
+                            "kind": {"enum": ["joint", "hydrogen", "shell"]},
+                            "index": {"type": "integer", "minimum": 0},
+                        },
+                        "required": ["kind", "index"],
+                        "description": "Density residence transition selection. Hydrogen index follows hbonds.triples, shell index follows molecules, and joint index follows spatial bins.",
+                    },
+                    "residence_event_page": object_schema(
+                        {
+                            "offset": {"type": "integer", "minimum": 0},
+                            "limit": {"type": "integer", "minimum": 1, "maximum": 128},
+                        },
+                        required=["offset", "limit"],
+                    ),
                     "response_detail":{"enum":["auto","compact","full"],"description":"Auto compacts full runs over 1024 frames unless snapshots were requested. For bridge replay request full."},
                     "molecules":{"type":"array","description":"Disjoint connected bond graphs or atom_index for monatomic ions. Provide masses in ascending atom index order for whole-molecule COM trajectories.","items":object_schema({"atom_index":{"type":"integer","minimum":0},"bonds":{"type":"array","minItems":1,"items":{**indices,"minItems":2,"maxItems":2}},"masses_da":{"type":"array","items":{"type":"number","exclusiveMinimum":0}}},required=["masses_da"])},
                     "orientation": {

@@ -642,6 +642,10 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         raise ValueError("charge_segment_page requires density detail")
     if options.get("detail", "full") != "density" and "elapsed_window_ps" in options:
         raise ValueError("elapsed_window_ps requires density detail")
+    if options.get("detail", "full") != "density" and (
+        "residence_events" in options or "residence_event_page" in options
+    ):
+        raise ValueError("residence event paging requires density detail")
     isolate = options.pop("isolate_failures", False)
     workers = options.pop("replica_workers", 1)
     if workers < 1 or workers > 4 or (workers > 1 and options.get("detail") != "density"):
