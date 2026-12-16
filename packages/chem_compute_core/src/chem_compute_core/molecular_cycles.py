@@ -67,9 +67,10 @@ def close_cycle(cycle, labels, temperature):
     return result
 
 
-def evaluate(p, source, readers):
+def evaluate(p, source, readers, *, cached_parse=None):
     snapshots = {}
     parsed = {}
+    reused_sources = 0
 
     def read(path):
         if path not in snapshots:
@@ -77,11 +78,16 @@ def evaluate(p, source, readers):
         return snapshots[path]
 
     def read_engine(engine, version, reader, path, raw, **options):
+        nonlocal reused_sources
         # Each case still validates its own requested model and temperature.
         key = (engine, version, path, snapshots[path][1], tuple(sorted(options.items())))
         if key not in parsed:
             try:
-                parsed[key] = reader(path, raw, **options)
+                if cached_parse is None:
+                    parsed[key] = reader(path, raw, **options)
+                else:
+                    parsed[key], reused = cached_parse(identity(key), partial(reader, path, raw, **options))
+                    reused_sources += int(reused)
             except ERRORS as error:
                 parsed[key] = str(error)
         result = parsed[key]
@@ -189,6 +195,7 @@ def evaluate(p, source, readers):
         runs=runs,
         comparisons=comparisons,
         parsed_sources=len(parsed),
+        reused_sources=reused_sources,
         analysis_id=identity([p, [r.get("analysis_id") for r in runs]]),
         scientifically_qualified=False,
     )

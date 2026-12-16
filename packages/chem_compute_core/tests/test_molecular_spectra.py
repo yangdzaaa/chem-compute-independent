@@ -594,6 +594,7 @@ def test_weighted_spectrum_skill_through_source_stdio(tmp_path):
                 receipt = call(cycle_args, 10)
                 cycles = call({key: value for key, value in cycle_args.items() if key != "output_path"}, 15)["result"]
                 assert cycles["parsed_sources"] == 6
+                assert receipt["reused_sources"] == 0 and cycles["reused_sources"] == 6
                 low, high, replica = cycles["runs"]
                 assert low["ensembles"] == replica["ensembles"]
                 assert high["ensembles"]["reactant"]["h_hartree"] == pytest.approx(-112.42)
@@ -608,6 +609,29 @@ def test_weighted_spectrum_skill_through_source_stdio(tmp_path):
                 assert selected["temperature_k"] == 350
                 ratio = 3 * math.exp(-0.001 * physical_constants["Hartree energy"][0] / (Boltzmann * 350))
                 assert selected["members"][1]["weight"] == pytest.approx(ratio / (1 + ratio))
+                changed = project / "warm-second.out"
+                before = changed.read_text()
+                changed.write_text(before.replace("-112.459", "-112.458"))
+                revised = call({**cycle_args, "output_path": "single-change.json"}, 21)
+                assert revised["reused_sources"] == 5
+                binding.update(reaction_path="single-change.json", reaction_sha256=revised["sha256"])
+                updated_spectrum = call(temp, 22)["result"]
+                assert updated_spectrum["reused_spectra"] == 2
+                ratio = 3 * math.exp(-0.002 * physical_constants["Hartree energy"][0] / (Boltzmann * 350))
+                assert updated_spectrum["weighted"][0]["members"][1]["weight"] == pytest.approx(ratio / (1 + ratio))
+                exported = call(dict(project_root=str(project), operation="export_data", format="xlsx",
+                                     output_path="weighted-350.xlsx", document=updated_spectrum), 23)
+                assert exported["status"] == "exported"
+                book = load_workbook(project / "weighted-350.xlsx", read_only=True)
+                x, y = updated_spectrum["weighted"][0]["points"][13].values()
+                assert list(book["Weighted curves"].values)[14] == pytest.approx((0, x, y))
+                book.close()
+                changed.write_text(before)
+                binding.update(reaction_path="temperatures.json", reaction_sha256=receipt["sha256"])
+                cache = sorted((tmp_path / "evidence").rglob("molecular-thermochemistry/*/*.json"))
+                cache[0].write_text("{broken")
+                rebuilt = call({**cycle_args, "output_path": "rebuilt-temperatures.json"}, 24)
+                assert rebuilt["reused_sources"] == 5 and rebuilt["sha256"] == receipt["sha256"]
                 binding["case_id"] = "ambient"
                 assert call(temp, 12)["result"]["reused_spectra"] == 2
                 other["species"]["reactant"]["conformers"][1]["degeneracy"] = 2
@@ -638,10 +662,13 @@ def test_weighted_spectrum_skill_through_source_stdio(tmp_path):
 
 @pytest.mark.parametrize("engine", ["gaussian", "orca"])
 def test_molecular_cycle_handoff_from_printed_enthalpies(tmp_path, engine):
+    import math
+
     from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
     from jsonschema import validate
+    from openpyxl import load_workbook
     from packages.chem_compute_ops.tests.test_molecular_reactions import batch
-    from scipy.constants import Avogadro, physical_constants
+    from scipy.constants import Avogadro, Boltzmann, Planck, R, physical_constants
 
     project = tmp_path / "project"
     project.mkdir()
@@ -701,6 +728,29 @@ def test_molecular_cycle_handoff_from_printed_enthalpies(tmp_path, engine):
         assert rates["forward_activation_enthalpy_kj_mol"] == pytest.approx((-112.38 - h) * factor)
         assert rates["reverse_activation_enthalpy_kj_mol"] == pytest.approx(0.03 * factor)
         assert followup["cycle"]["enthalpy_closure_residuals_kj_mol"] == pytest.approx([0])
+        for prefix in ("forward", "reverse"):
+            barrier = run["reactions"][0][prefix + "_barrier_kj_mol"]
+            t = parameters["temperature_k"]
+            assert rates[prefix + "_s_inv"] == pytest.approx(
+                Boltzmann * t / Planck * math.exp(-barrier * 1000 / (R * t))
+            )
+        export = dict(project_root=str(project), operation="export_data", format="xlsx",
+                      output_path="rates.xlsx", document=followup)
+        validate(export, schemas[tool])
+        saved = call_mcp_tool(process, "chem_compute_call_tool",
+                              dict(server="visualization", tool=tool, arguments=export), 11)
+        assert saved["result"]["status"] == "exported"
+        book = load_workbook(project / "rates.xlsx", read_only=True)
+        header, values = book["Rates"].values
+        assert values[header.index("forward_s_inv")] == pytest.approx(rates["forward_s_inv"])
+        assert values[header.index("reverse_activation_enthalpy_kj_mol")] == pytest.approx(
+            rates["reverse_activation_enthalpy_kj_mol"]
+        )
+        header, values = book["Rate conditions"].values
+        assert values[header.index("case_id")] == "ambient"
+        assert values[header.index("temperature_k")] == parameters["temperature_k"]
+        assert values[header.index("cycle_analysis_id")] == report["analysis_id"]
+        book.close()
 
         for number, (name, old, new) in enumerate((
             ("second.out", "TERMINATED NORMALLY" if engine == "orca" else "Normal termination", "stopped"),
@@ -711,6 +761,7 @@ def test_molecular_cycle_handoff_from_printed_enthalpies(tmp_path, engine):
             assert old in original
             path.write_text(original.replace(old, new))
             handoff["molecular"] = cycle(number * 2)
+            assert handoff["molecular"]["reused_sources"] > 0
             assert handoff["molecular"]["runs"][0]["status"] != "complete"
             refused = call_mcp_tool(process, campaign, args_bridge, number * 2 + 1)
             assert refused["caveats"] == ["one_complete_molecular_case_required"], refused

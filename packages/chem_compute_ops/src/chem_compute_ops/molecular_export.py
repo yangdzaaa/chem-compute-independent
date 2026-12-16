@@ -6,6 +6,18 @@ from openpyxl.styles import Font, PatternFill
 from openpyxl.utils import get_column_letter
 
 
+def is_molecular_rate_prediction(document):
+    rates = document.get("rates")
+    return (
+        document.get("kind") == "prediction"
+        and isinstance(document.get("conditions"), dict)
+        and isinstance(rates, list)
+        and bool(rates)
+        and all(isinstance(row, dict) and {"reactant", "product", "ts", "forward_s_inv", "reverse_s_inv"} <= row.keys()
+                for row in rates)
+    )
+
+
 def molecular_sheets(book, document):
     def table(name, columns, rows):
         sheet = book.create_sheet(name)
@@ -30,6 +42,32 @@ def molecular_sheets(book, document):
                 elif isinstance(cell.value, float):
                     cell.number_format = "0.00000000"
         sheet.auto_filter.ref = sheet.dimensions
+
+    if is_molecular_rate_prediction(document):
+        cycle = document.get("cycle", {})
+        table(
+            "Rate conditions",
+            ["analysis_id", "cycle_analysis_id", "case_id", "temperature_k", "method", "basis",
+             "environment", "reference", "target", "time_s", "residual_s_inv"],
+            [dict(
+                document["conditions"], analysis_id=document.get("analysis_id"),
+                cycle_analysis_id=cycle.get("analysis_id"), case_id=cycle.get("case_id"),
+                time_s=document.get("time_s"), residual_s_inv=document.get("residual_s_inv"),
+            )],
+        )
+        table(
+            "Rates",
+            ["reactant", "product", "ts", "forward_barrier_ev", "reverse_barrier_ev", "reaction_ev",
+             "forward_s_inv", "reverse_s_inv", "reaction_enthalpy_kj_mol",
+             "forward_activation_enthalpy_kj_mol", "reverse_activation_enthalpy_kj_mol",
+             "reaction_enthalpy_status", "isotope_evidence"],
+            document["rates"],
+        )
+        for row in book["Rates"].iter_rows(min_row=2, min_col=7, max_col=8):
+            for cell in row:
+                cell.number_format = "0.00000000E+00"
+        book.active = book["Rates"]
+        return
 
     if document.get("schema_version") == "molecular.cycles.v1":
         runs = document["runs"]

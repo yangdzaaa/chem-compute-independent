@@ -67,6 +67,8 @@ Multiwfn 先用 `operation="capabilities"` 核对后端。小样例使用 `opera
 
 `evidence.thermochemistry` 保留当段打印的 K、atm 及 Eh。温度、压力、焓或 Gibbs 自由能缺项时检查 `partial`。出现多套热化学块或同一字段有冲突时检查 `ambiguous_printed_thermochemistry`。扫描只在进度中显示已收敛点，整段 FINAL 仍需独立能量的证据。
 
+多温度批次沿用[分子构象布居与缓存](../chem-gaussian-real-compute-runbook/SKILL.md#scans-and-fragment-spins)的 `cases`，每案填 `engine="orca"`。使用 `reused_sources` 核对未变来源的解析复用。
+
 LEAN-SCF 遇 cclib 异常时对照兼容读取结果和原始 FINAL 能量。EPR 的 `experimental` 数组每项给来源、数值、mT 单位、微波频率和与模拟一致的主轴方向。各向同性时省略方向。`residual` 为计算值减参照值。
 
 在 `reaction_free_energies` 确认 `rrho_confirmed=true` 后可替换一个正频率模式。构象的 `rotor` 指定 `stationary_sha256`、`segment_index`、`temperature_k`、零基 `mode_index`、`frequency_cm1`、`scan_path`、`scan_sha256` 和 `method`。CSV 表头为 `degree,kj_mol`，首点对应该驻点，角度递增并覆盖整圈。外部修正填 `replacement_minus_rrho_kj_mol`。从势能曲线积分则填 `model="classical_1d_v1"`、同级别的 `basis` 和 `environment`、`moment_amu_angstrom2`、`symmetry_number` 及 `separate_conformer_wells=false`。最大步长 30°，闭合偏差和首点相对最低点均须在 0.5 kJ/mol 内。核对转子模态和惯量来源，避免把同一势阱同时计入构象配分。模型采用经典一维转子，并替换含零点能的谐振子贡献。准谐修正与转子修正互斥。

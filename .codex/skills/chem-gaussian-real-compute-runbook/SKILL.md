@@ -246,6 +246,8 @@ Multiwfn 先用 `operation="capabilities"` 核对后端。小样例使用 `opera
 
 多温度时用 `reaction_free_energies` 的 `cases` 保存一份报告，每案使用该温度的完整频率输出。在 `weighted` 的每项填写 `case_id` 选布居，`spectral_case_id` 选谱线来源。复用要求同一引擎和电子模型，以及逐构象一致的打印坐标、频率、电子态、简并度和已有同位素证据。未打印质量时保留同位素未知。`temperature_k` 表示布居温度。Raman 强度的 `options.temperature_k` 须与目标布居温度一致。温度或构象证据变化时核对目标案，再按新报告摘要重试。
 
+`cases` 重跑会核对来源摘要并复用未变更的解析项。`reused_sources` 给出本次复用数量，冷热解析保存的科学报告摘要可直接比较。恢复损坏的缓存时重算受影响项。用新报告摘要重算目标温度的布居并导出光谱，原谱线可继续复用。交给动力学时选择已完成的 `case_id`，焓证据取自对应的 run。将返回的单项预测交给 `export_data`，Rates 页给出正逆速率 s⁻¹、势垒 eV 和有证据的焓 kJ/mol。Rate conditions 页保留温度、标准态和原分析标识。
+
 绝对储库需要给 `reference.experimental_source`。缺失时保留 `cycle_delta_g_ev`，pKa 或电位留空。`cycles` 可指定 `scope="absolute_reservoir"`，检查分子计量和有效电子、质子化学势是否同时抵消。结果只核对给定循环的一致性。需要把 H 与 G 交给动力学时，给 `include_enthalpy_evidence=true`，将完整的 `enthalpy_evidence` 和同一份分子报告一起交接。缺任一构象焓时证据映射留空。
 
 ```json mcp=visualization_molecular_analysis case=ensemble_ir
