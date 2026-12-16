@@ -46,6 +46,7 @@ def carry_fit_condition_evidence(prediction, source):
     for key in (
         "md_source",
         "periodic_state",
+        "aimd_evidence",
         "molecular_thermal",
         "local_activity",
         "joint_exposure_observation",
@@ -71,7 +72,10 @@ def carry_fit_condition_evidence(prediction, source):
 def bind_fit(child, parent_item, fit, *, products=()):
     binding = child["fit_from_task"]
     keys = {"task_id", "condition_id", "max_validation_weighted_rmse"}
-    if not keys <= binding.keys() or binding.keys() - keys - {"propagate_bootstrap"}:
+    if not keys <= binding.keys() or binding.keys() - keys - {
+        "propagate_bootstrap",
+        "bootstrap_index",
+    }:
         raise ValueError("fit_replay_requires_condition_and_validation_limit")
     propagate = binding.get("propagate_bootstrap", False)
     if type(propagate) is not bool:
@@ -103,8 +107,20 @@ def bind_fit(child, parent_item, fit, *, products=()):
         raise ValueError("fit_replay_problem_digest_mismatch")
     prepared = prepare(spec)[binding["condition_id"]]
     values = fit["parameter_values_ev"]
-    network = _fitted_network(prepared, spec.parameters, values, handoff)
     uncertainty = fit.get("uncertainty") or {}
+    index = binding.get("bootstrap_index")
+    if "bootstrap_index" in binding:
+        members = [
+            row
+            for row in uncertainty.get("replicates", [])
+            if row["index"] == index and row["estimate"]["status"] == "converged"
+        ]
+        if type(index) is not int or index < 0 or propagate or len(members) != 1:
+            raise ValueError("fit_replay_requires_one_converged_bootstrap_index")
+        values = dict(
+            zip((p.id for p in spec.parameters), members[0]["estimate"]["values_ev"], strict=True)
+        )
+    network = _fitted_network(prepared, spec.parameters, values, handoff)
     evidence = dict(
         task_id=binding["task_id"],
         condition_id=binding["condition_id"],
@@ -115,6 +131,8 @@ def bind_fit(child, parent_item, fit, *, products=()):
         che=prepared.che_evidence,
         parameter_uncertainty={k: v for k, v in uncertainty.items() if k != "replicates"},
     )
+    if index is not None:
+        evidence["bootstrap_index"] = index
     if propagate:
         evidence["forward_uncertainty"] = _propagate(
             prepared, spec.parameters, handoff, uncertainty, products

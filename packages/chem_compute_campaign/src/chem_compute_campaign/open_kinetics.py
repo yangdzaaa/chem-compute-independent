@@ -531,6 +531,28 @@ def _profile_transient(data):
         "assessment_ref": independent,
     }
     result["uncertainty"] = info
+    if elapsed is not None:
+        fields = ["C_marker_count", "N_marker_count", "volume_nm3", "joint_occupied_fraction"]
+        geometric = [
+            np.column_stack((run.elapsed_geometry(bins[0]), moments[:, 3]))
+            for run, moments in zip(runs, elapsed, strict=True)
+        ]
+        molecule_counts = [run.elapsed_molecules(bins[0]) for run in runs]
+        if all(row is not None for row in molecule_counts):
+            fields.extend(("C_bearing_molecule_count", "N_bearing_molecule_count"))
+            geometric = [
+                np.column_stack((row, counts))
+                for row, counts in zip(geometric, molecule_counts, strict=True)
+            ]
+        geometry = np.asarray([rows.mean(0) for rows in geometric]) if multi else geometric[0]
+        if groups is not None:
+            geometry = _group_means(geometry, groups)
+        info["paired_observations"] = dict(
+            fields=fields,
+            means=geometry.mean(0).tolist(),
+            observed_ranges=np.stack((geometry.min(0), geometry.max(0)), axis=-1).tolist(),
+            covariance=None,
+        )
     if elapsed is not None and not multi and runs[0].elapsed_blocks_share_samples:
         info["reason"] = "elapsed_blocks_share_samples"
         return result
@@ -546,6 +568,25 @@ def _profile_transient(data):
         return dict(zip(cfg.products, (values.std(0) * np.sqrt(n - 1)).tolist(), strict=True))
 
     production = samples("reservoir_production_per_site_s")
+    if elapsed is not None:
+        markers = [cfg.markers[label] for label in cfg.markers]
+        activities = np.asarray(
+            [[value["reservoir_activities"][key] for key in markers] for value in estimates]
+        )
+        omitted = (geometry.sum(0) - geometry) / (n - 1)
+        fields = [
+            *info["paired_observations"]["fields"],
+            *(f"activity:{name}" for name in markers),
+            *(f"net_production_per_site_s:{name}" for name in cfg.products),
+        ]
+        paired = np.column_stack((omitted, activities, production))
+        if result["selectivity"] and all(value["selectivity"] for value in estimates):
+            fields.extend(f"selectivity:{name}" for name in cfg.products)
+            paired = np.column_stack((paired, samples("selectivity")))
+        info["paired_observations"].update(
+            covariance_fields=fields,
+            covariance=(np.cov(paired.T, ddof=0) * (n - 1)).tolist(),
+        )
 
     info.update(
         status=f"paired_delete_one_{unit}",
