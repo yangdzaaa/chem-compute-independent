@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -43,38 +44,43 @@ def image_review_cache(reuse: bool) -> tuple[Path, str] | None:
         folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     except OSError:
         return None
-    return None if folder.is_symlink() else (folder, "neb-image-review.v2")
+    return None if folder.is_symlink() else (folder, "neb-image-review.v3")
 
 
 def review_image(directory: Path, *, cache: tuple[Path, str] | None) -> dict[str, Any]:
     """Report measured termination, last-frame identity and individually reusable files."""
     required = ("POSCAR", "OUTCAR")
-    for name in (*required, "CONTCAR"):
-        path = directory / name
-        if path.is_symlink() or (name in required and not path.is_file()):
-            return {"status": "needs_attention", "blockers": ["missing_or_invalid:" + name]}
     try:
-        stamps = {}
-        hashes = {}
-        for name in (*required, "CONTCAR"):
-            path = directory / name
-            if not path.is_file():
-                continue
-            with path.open("rb") as stream:
-                stat = os.fstat(stream.fileno())
-                stamps[name] = (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
-                if name != "OUTCAR" or cache is not None:
-                    hashes[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+        def snapshot():
+            result = {}
+            for name in (*required, "CONTCAR"):
+                try:
+                    observed = (directory / name).lstat()
+                except FileNotFoundError:
+                    if name in required:
+                        raise ValueError("missing_or_invalid:" + name) from None
+                    continue
+                if not stat.S_ISREG(observed.st_mode):
+                    raise ValueError("missing_or_invalid:" + name)
+                result[name] = (observed.st_dev, observed.st_ino, observed.st_size,
+                                observed.st_mtime_ns, observed.st_ctime_ns)
+            return result
+
+        before = snapshot()
+        # Local file identity invalidates on in-place writes, replacement and
+        # restored mtime. The cold scan still records a content hash.
+        key = [str(directory.resolve(strict=True)), before]
         result, reused = replay_observation(
-            directory, hashes, cache, stamps, lambda: _measure_image(directory, hashes))
-        if "CONTCAR" not in stamps and (directory / "CONTCAR").exists():
+            directory, key, cache, {name: stamp[1:] for name, stamp in before.items()},
+            lambda: _measure_image(directory, has_contcar="CONTCAR" in before))
+        if snapshot() != before:
             raise ValueError("image_artifacts_changed_during_read")
-        return {**result, "reused": reused}
+        return {**result, "reused": reused, "outcar_bytes_read": 0 if reused else result["outcar_size_bytes"]}
     except (OSError, ValueError, TypeError, IndexError, RuntimeError) as exc:
         return {"status": "needs_attention", "blockers": [str(exc) or "image_evidence_unreadable"]}
 
 
-def _measure_image(directory: Path, hashes: dict[str, str]) -> dict[str, Any]:
+def _measure_image(directory: Path, *, has_contcar: bool) -> dict[str, Any]:
     # Stream only the last force frame and the event order for the most recent ionic step.
     poscar = directory / "POSCAR"
     consume_outcar, take_summary = outcar_collector(poscar, capture_relaxation_step=True, history_limit=1)
@@ -102,8 +108,7 @@ def _measure_image(directory: Path, hashes: dict[str, str]) -> dict[str, Any]:
                 terminal = line_number
 
     source = scan_text_log(directory / "OUTCAR", consume)
-    if (not source["source_unchanged"] or source["truncated"]
-            or hashes.get("OUTCAR", source["source_sha256"]) != source["source_sha256"]):
+    if not source["source_unchanged"] or source["truncated"]:
         raise ValueError("outcar_source_changed_or_truncated")
     summary = take_summary()
     step = summary["final_ionic_step"]
@@ -118,21 +123,23 @@ def _measure_image(directory: Path, hashes: dict[str, str]) -> dict[str, Any]:
         blockers.append("final_ionic_force_frame_unavailable")
     if not step.get("ionic_accuracy_reached") or not summary["ionic_stop"]["final_accuracy"]:
         blockers.append("ionic_accuracy_unverified")
-    geometry_verified = False
-    if "CONTCAR" not in hashes:
+    verified_contcar = None
+    if not has_contcar:
         blockers.append("missing_or_invalid:CONTCAR")
     elif "final_ionic_force_frame_unavailable" not in blockers:
         initial = poscar.read_text(encoding="utf-8")
-        final = (directory / "CONTCAR").read_text(encoding="utf-8")
-        geometry = _check_image_geometry(initial, final, dict(step))
+        final = (directory / "CONTCAR").read_bytes()
+        geometry = _check_image_geometry(initial, final.decode("utf-8"), dict(step))
         blockers.extend(geometry)
-        geometry_verified = not geometry
+        if not geometry:
+            verified_contcar = hashlib.sha256(final).hexdigest()
     return {
         "status": "needs_attention" if blockers else "ok", "blockers": blockers,
         "outcar_sha256": source["source_sha256"], "final_ionic_step": step.get("ionic_iteration"),
         "final_toten_ev": summary["total_energy_ev"] if cycle_start < last_toten else None,
         "max_force_ev_per_ang": summary["max_force_ev_per_ang"] if step.get("force_table_is_final") else None,
-        "verified_contcar_sha256": hashes.get("CONTCAR") if geometry_verified else None,
+        "verified_contcar_sha256": verified_contcar,
+        "outcar_size_bytes": source["consumed_bytes"],
         "effective_settings": settings,
     }
 

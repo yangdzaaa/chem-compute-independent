@@ -338,7 +338,7 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                         },
                         "required": ["min_overlap", "force_limit_ev_ang"],
                     },
-                    "reuse_observations": {"type":"boolean","description":"Reuse convergence points and successful flat local family directories under CHEM_COMPUTE_EVIDENCE_ROOT. Rehash files on replay. Nested and large electronic artifacts bypass family caching."},
+                    "reuse_observations": {"type":"boolean","description":"Reuse eligible local observations under CHEM_COMPUTE_EVIDENCE_ROOT. Complete NEB images use pathname and filesystem identity, with a content hash from the original scan. Other family and convergence caches rehash inputs."},
                     "interface_readback": {
                         "type": "object", "additionalProperties": False,
                         "description": "Read executed solvent, field and dipole settings from OUTCAR. For constant potential, compare raw final Fermi energy and echoed EFERMI_REF with the supplied eV tolerance.",

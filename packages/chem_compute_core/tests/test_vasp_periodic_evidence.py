@@ -338,6 +338,8 @@ def test_md_segments_stdio(tmp_path, route):
 
 
 def test_neb_indexed_recovery_and_cache_stdio(tmp_path, route):
+    import os
+
     write_minimal_vasp_input_set(tmp_path)
     (tmp_path / "INCAR").write_text("IMAGES=2\nIBRION=3\nLCLIMB=T\n")
     for label in ("00", "01", "02", "03"):
@@ -358,9 +360,22 @@ def test_neb_indexed_recovery_and_cache_stdio(tmp_path, route):
     cold = details()
     assert cold["converged_internal_images"] == ["01", "02"]
     assert not any(row["reused"] for row in cold["image_observations"].values())
-    assert all(row["reused"] for row in details()["image_observations"].values())
+    assert all(row["outcar_bytes_read"] > 0 for row in cold["image_observations"].values())
+    assert all(row["reused"] and row["outcar_bytes_read"] == 0
+               for row in details()["image_observations"].values())
     outcar = tmp_path / "01/OUTCAR"
     good = outcar.read_text()
+    before = outcar.stat()
+    outcar.write_text(good.replace("TOTEN = -4.9", "TOTEN = -4.7"))
+    os.utime(outcar, ns=(before.st_atime_ns, before.st_mtime_ns))
+    changed = details()["image_observations"]
+    assert changed["01"]["final_toten_ev"] == pytest.approx(-4.7)
+    assert changed["01"]["outcar_bytes_read"] == before.st_size
+    assert changed["02"]["outcar_bytes_read"] == 0
+    caches = sorted((tmp_path / "mcp-evidence" / "vasp-neb-image-observations").glob("*.json"))
+    for entry in caches:
+        entry.write_text("{")
+    assert not any(row["reused"] for row in details()["image_observations"].values())
     outcar.write_text(good + "Iteration 2( 1)\n")
     damaged = details()
     assert damaged["retry_internal_images"] == ["01"]
