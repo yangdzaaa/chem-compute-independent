@@ -48,7 +48,12 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
 
             if arguments.get("result_rows") or "dft_rows" in arguments:
                 raise ValueError("ambiguous_reference_paths")
-            aligned, mapped, refs, normalized = align(arguments["aligned_frames"])
+            aligned, mapped, refs, normalized = align(
+                arguments["aligned_frames"],
+                allow_pending_references=arguments.get("pair_plan", {}).get(
+                    "allow_pending_references"
+                ) is True,
+            )
             arguments = dict(arguments, aligned_frames=normalized, result_rows=mapped, dft_rows=refs)
             audits["aligned"] = aligned
         if "screens" in arguments:

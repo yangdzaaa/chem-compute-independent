@@ -374,6 +374,22 @@ def test_two_weights_disagree_on_unverified_reference(call):
     assert not call(args)["aligned"]["summary"]["height_comparisons"]
 
 
+def test_skew_cell_active_force_projects_onto_allowed_displacement(call):
+    args = batch()
+    row = args["aligned_frames"][0]
+    args["aligned_frames"] = [row]
+    row.update(mask_basis="direct", normal=[0, 1, 0])
+    row["ml"]["active_mask"] = [[0, 0, 0], [0, 0, 0], [0, 1, 0]]
+    row["dft"]["active_mask"] = [[0, 0, 0], [0, 1, 0], [0, 0, 0]]
+    row["ml"]["forces_ev_per_angstrom"] = [[0, 0, 0], [0, 0, 0], [3, -1, 0]]
+    row["dft"]["forces_ev_per_angstrom"] = [[0, 0, 0], [1, 3, 0], [0, 0, 0]]
+    frame = call(args)["aligned"]["frames"][0]
+    # The only free direction is the second lattice vector, (1, 3, 0).
+    assert frame["groups"]["first"]["active"]["ml_net_normal"] == pytest.approx(0)
+    assert frame["groups"]["first"]["active"]["dft_net_normal"] == pytest.approx(3)
+    assert frame["groups"]["first"]["active"]["net_normal_sign_correct"] is None
+
+
 def test_projected_decision_and_conflicting_basis(call):
     req = batch()
     for row in req["aligned_frames"]:
@@ -425,13 +441,42 @@ def test_paired_export(call):
     plan = result["aligned"]["paired"]
     assert len(plan["origins"]) == 3 and len(plan["runs"]) == 6
     assert all(len(r["evidence_sha256"]) == 64 and "accepted" not in r for r in plan["runs"])
-    assert plan["runs"][0]["false_elimination_rate"] == pytest.approx(2 / 3)
+    assert [r["false_elimination_rate"] for r in plan["runs"] if r["arm"] == "B"] == [0, 1, 1]
+    assert plan["runs"][0]["pool_false_elimination_rate"] == pytest.approx(2 / 3)
+    assert plan["closed"] is False
     matrix = load_mcp_module("mcp_campaign_tools").chem_compute_campaign_evidence_matrix(
         {"paired": plan, "validation": {}, "efficiency": {}}
     )
     assert len(matrix["paired"]["missing"]) == 3
     args["aligned_frames"][0]["ml"]["magnetic_state"] = "uncontrolled"
     assert not call(args)["aligned"]["paired"]["runs"]
+
+
+def test_paired_retains_unsampled_reject_and_replays_design(call):
+    args = paired_case()
+    args["pair_plan"].update(allow_pending_references=True, dft_settings_hash="pbe", arms={"B": "m1"})
+    pending = [r for r in args["aligned_frames"] if r["candidate_id"] == "2"]
+    references = [r.pop("dft") for r in pending]
+    for row in pending:
+        row["reference_pending"] = True
+    out = call(args)["aligned"]
+    audit = out["screening"][0]
+    assert out["summary"]["qualification"]["comparable"] == 2
+    assert out["summary"]["qualification"]["strata"][0]["parents"] == 2
+    assert audit["total"] == 3 and audit["validated"] == 2
+    assert audit["top_k_recall"] is None
+    assert audit["false_elimination_bounds"]["lower"] == 0.5
+    assert audit["false_elimination_bounds"]["upper"] == pytest.approx(2 / 3)
+    assert len(out["paired"]["origins"]) == 3
+    assert all(row["false_elimination_rate"] is None for row in out["paired"]["runs"])
+    args["pair_plan"]["expected_design_sha256"] = {
+        audit["comparison_group"]: {"B": audit["design_sha256"]}
+    }
+    for row, dft in zip(pending, references, strict=True):
+        row["dft"] = dft
+    reread = call(args)["aligned"]["screening"][0]
+    assert reread["design_pinned"] and reread["status"] == "census"
+    assert reread["false_elimination_rate"] == pytest.approx(2 / 3)
 
 
 def test_paired_sampling_hash_binds_geometry_and_weights(call):

@@ -127,16 +127,16 @@ def compare_frame(row):
     if ads and set(ads).intersection(row.get("surface_indices", [])):
         raise ValueError("adsorbate_surface_overlap")
 
-    def project(f):
-        if partial and row["mask_basis"] == "direct":
-            from ase.cell import Cell
-
-            lattice = Cell(cell)
-            return lattice.scaled_positions(lattice.cartesian_positions(f) * mask)
-        return f * mask
-
     mapped = a[order]
-    active_ml, active_dft = project(mapped), project(b)
+    if ml["force_basis"] == "active":
+        active_ml, active_dft = mapped, b
+        result["active_projection"] = "provided_active_vectors"
+    elif partial and row["mask_basis"] == "direct":
+        active_ml, active_dft = _project_direct(mask, cell, mapped, b)
+        result["active_projection"] = "orthogonal_cartesian_displacement_subspace"
+    else:
+        active_ml, active_dft = mapped * mask, b * mask
+        result["active_projection"] = "cartesian_mask"
     for key, indices in groups.items():
         result["groups"][key] = _group_metrics(mapped[indices], b[indices], normal, threshold)
         result["groups"][key]["active"] = _group_metrics(
@@ -177,6 +177,25 @@ def compare_frame(row):
     return result
 
 
+def _project_direct(mask, cell, *forces):
+    projected = [np.zeros_like(vectors) for vectors in forces]
+    for flags in np.unique(mask.astype(bool), axis=0):
+        selected = np.all(mask == flags, axis=1)
+        if not flags.any():
+            continue
+        if flags.all():
+            projector = np.eye(3)
+        else:
+            allowed = cell[flags].T
+            if np.linalg.matrix_rank(allowed) != sum(flags):
+                raise ValueError("rank_deficient_direct_constraints")
+            basis, _ = np.linalg.qr(allowed)
+            projector = basis @ basis.T
+        for target, vectors in zip(projected, forces, strict=True):
+            target[selected] = vectors[selected] @ projector
+    return projected
+
+
 def _group_metrics(x, y, normal, threshold):
     def cancellation(values):
         total = float(abs(values).sum())
@@ -204,6 +223,8 @@ def _group_metrics(x, y, normal, threshold):
         "max_vector_error": float(np.linalg.norm(err, axis=1).max()),
         "mean_cosine": float(cos.mean()) if cos.size else None,
         "near_zero_count": int((~valid).sum()),
+        "direction_comparable_n": int(valid.sum()),
+        "normal_near_zero_count": int((~usable).sum()),
         "normal_sign_n": int(usable.sum()),
         "normal_sign_accuracy": float(np.mean((fx[usable] * fy[usable]) > 0))
         if usable.any()
@@ -243,6 +264,51 @@ def _finite_interval(totals):
         upper=d / (d + a) if d else 0.0,
         confidence=0.95,
         method="Bonferroni hypergeometric inversion under stratified SRSWOR; conditional on at least one valid candidate",
+    )
+
+
+def _partial_recall_bounds(rows, k, tolerance):
+    known = sorted(
+        [
+            row
+            for row in rows
+            if row.get("valid") is True
+            and row.get("dft_ev") is not None
+            and isfinite(row["dft_ev"])
+        ],
+        key=lambda row: row["dft_ev"],
+    )
+    uncertain = [
+        row
+        for row in rows
+        if row.get("valid") is not False
+        and (
+            row.get("valid") is not True or row.get("dft_ev") is None or not isfinite(row["dft_ev"])
+        )
+    ]
+    if not uncertain or len(known) + len(uncertain) < k:
+        return None
+    certain_k = k - len(uncertain)
+    guaranteed = (
+        [row for row in known if row["dft_ev"] <= known[certain_k - 1]["dft_ev"] + tolerance]
+        if certain_k > 0 and len(known) >= certain_k
+        else []
+    )
+    possible = uncertain + (
+        [row for row in known if row["dft_ev"] <= known[k - 1]["dft_ev"] + tolerance]
+        if len(known) >= k
+        else known
+    )
+    kept_min = sum(row["kept"] for row in guaranteed)
+    rejected_min = len(guaranteed) - kept_min
+    kept_max = sum(row["kept"] for row in possible)
+    rejected_max = len(possible) - kept_max
+    return dict(
+        lower=kept_min / (kept_min + rejected_max) if kept_min + rejected_max else 1.0,
+        upper=kept_max / (kept_max + rejected_min) if kept_max + rejected_min else 0.0,
+        guaranteed_targets=len(guaranteed),
+        possible_targets=len(possible),
+        scope="Finite-pool bounds conditional on at least k valid candidates with finite reference energies.",
     )
 
 
@@ -318,8 +384,10 @@ def screening(data):
         "sampling_evidence": (
             "complete_candidate_pool"
             if complete
-            else "replayed_seeded_draw" if "draw" in data
-            else "declared_inclusion_probabilities" if data.get("sampling") == "stratified_srswor"
+            else "replayed_seeded_draw"
+            if "draw" in data
+            else "declared_inclusion_probabilities"
+            if data.get("sampling") == "stratified_srswor"
             else "selection_mechanism_unverified"
         ),
         "design_pinned": "expected_design_sha256" in data,
@@ -335,6 +403,20 @@ def screening(data):
         "generalization_verified": False,
         "unvalidated_ids": [r["candidate_id"] for r in rows if type(r.get("valid")) is not bool],
     }
+    if bounds := _partial_recall_bounds(rows, k, tol):
+        result["top_k_recall_bounds"] = bounds
+    unknown_kept = sum(r["kept"] and type(r.get("valid")) is not bool for r in rows)
+    unknown_rejected = len(rows) - result["validated"] - unknown_kept
+    known_kept = sum(r["kept"] for r in valid)
+    known_rejected = len(valid) - known_kept
+    if not complete and (known_kept + known_rejected + unknown_kept + unknown_rejected):
+        low_count = known_kept + unknown_kept + known_rejected
+        high_count = known_kept + known_rejected + unknown_rejected
+        result["false_elimination_bounds"] = dict(
+            lower=known_rejected / low_count if low_count else 1.0,
+            upper=(known_rejected + unknown_rejected) / high_count if high_count else 0.0,
+            scope="Worst-case finite-pool bounds conditional on at least one valid candidate.",
+        )
     if not complete:
         result["limitations"].append("partial_references_top_k_unavailable")
         if not any(not r["kept"] and type(r.get("valid")) is bool for r in rows):

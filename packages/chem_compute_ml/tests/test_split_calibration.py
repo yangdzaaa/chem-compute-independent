@@ -62,6 +62,27 @@ def test_quantile(monkeypatch):
         )
     ]
     assert report["tested"] == 2
+    ci = report["group_coverage_interval"]
+    assert ci["covered"] == 1 and ci["groups"] == 2
+    assert ci["lower"] == pytest.approx(0.01257911709)
+    assert ci["upper"] == pytest.approx(0.98742088291)
+
+
+def test_facet_holdout_and_source_leakage(monkeypatch):
+    p = plan()
+    p["holdout_by"] = ["element", "facet", "species"]
+    for row in p["rows"]:
+        row["element"] = "Ag"
+        row["facet"] = "100" if row["split"] == "test" else "111"
+    report = call(monkeypatch, dict(calibration=p))["calibration"]["models"][0]
+    assert report["facet_strata"][0]["facet"] == "100"
+    p["rows"][-1]["facet"] = "111"
+    assert (
+        "calibration_holdout_category_leakage" in call(monkeypatch, dict(calibration=p))["blockers"]
+    )
+    p["rows"][-1]["facet"] = "100"
+    p["rows"][-1]["source_sha256"] = p["rows"][0]["source_sha256"] = "1" * 64
+    assert call(monkeypatch, dict(calibration=p))["status"] == "blocked"
 
 
 @pytest.mark.parametrize("field", ["material_id", "parent_id", "rotation_group"])
