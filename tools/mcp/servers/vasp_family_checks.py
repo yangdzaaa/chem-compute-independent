@@ -173,7 +173,7 @@ def vasp_acceptance_check(arguments: JsonDict) -> JsonDict:
     }
 
 
-def _charge_envelope(rows, scan, refs):
+def _charge_envelope(rows, scan, refs, root: Path):
     gap = scan["band_gap_ev"]
     if (not 0 < gap < math.inf or not scan["band_edge_ref"].strip()
             or not 0 <= refs["fermi_level_ev"] <= gap):
@@ -202,6 +202,10 @@ def _charge_envelope(rows, scan, refs):
                           chemical_range_at_vbm_ev=[intercept+sum(map(fn,shifts)) for fn in (min,max)]))
     if len(lines) < 2:
         raise ValueError("two_distinct_charge_states_required")
+    evidence = scan.get("band_edge_evidence")
+    if evidence:
+        _check_defect_band_edges(rows, evidence, refs["pristine_directory"], gap, refs["valence_band_max_ev"])
+    dielectric = _defect_dielectric_reference(root, scan["dielectric_reference"]) if "dielectric_reference" in scan else None
     hull = []
     for line in sorted(lines, key=lambda r: -r["q"]):
         while hull:
@@ -245,16 +249,73 @@ def _charge_envelope(rows, scan, refs):
                 stable_intervals=stable, phase_constraints=phases,
                 thermal_reference=refs.get("thermal"),
                 bounds_scope="declared_phase_region" if phases else "independent_intervals_no_phase_diagram",
+                band_edge_evidence_status="matched_pristine_eigenval" if evidence else "declared_reference",
+                correction_evidence_status="declared_external_terms",
+                **({"dielectric_reference": dielectric} if dielectric is not None else {}),
                 correction_verified=False)
+
+
+def _defect_dielectric_reference(root: Path, spec: JsonDict) -> JsonDict:
+    import numpy as np
+
+    from servers.vasp_convergence import vasp_parse_vasprun
+
+    relative = Path(spec["path"])
+    path = (root / relative).resolve()
+    if relative.is_absolute() or not path.is_relative_to(root) or not path.is_file():
+        raise ValueError("defect_dielectric_xml_required_under_workdir")
+    parsed = vasp_parse_vasprun({"path": str(path), "ionic_steps": []})
+    report = parsed.get("dfpt_dielectric", {})
+    if report.get("source_sha256") != spec["source_sha256"] or report.get("status") != "review":
+        raise ValueError("defect_dielectric_response_unverified")
+    field = {"ion_clamped": "electronic_tensor", "electronic_plus_ionic": "static_tensor"}[spec["response"]]
+    if field not in report:
+        raise ValueError("defect_dielectric_response_component_missing")
+    tensor = np.asarray(spec["tensor_used"])
+    if tensor.shape != (3, 3) or not np.allclose(tensor, report[field], atol=spec["absolute_tolerance"], rtol=0):
+        raise ValueError("defect_dielectric_tensor_mismatch")
+    return {"path": str(path), "source_sha256": spec["source_sha256"], "response": spec["response"],
+            "tensor": report[field], "unit": report["unit"], "status": "matches_declared_tensor"}
+
+
+def _check_defect_band_edges(rows, evidence, pristine_directory, gap, vbm):
+    import hashlib
+
+    from servers.vasp_output_routes import parse_eigenval
+
+    for row in rows:
+        formation = row["details"]["formation"]
+        pristine = formation["sources"]["pristine"]
+        root = Path(row["workdir"])
+        directory = (root / pristine_directory).resolve()
+        path = directory / "EIGENVAL"
+        if (not directory.is_relative_to(root) or path.is_symlink() or not path.is_file()
+                or pristine["outcar_sha256"] != evidence["pristine_outcar_sha256"]):
+            raise ValueError("defect_pristine_band_source_unverified:" + row["label"])
+        # Read and hash the same bytes that enter the band-edge calculation.
+        with path.open("rb") as stream:
+            data = stream.read(32 * 1024 * 1024 + 1)
+        if len(data) > 32 * 1024 * 1024 or hashlib.sha256(data).hexdigest() != evidence["eigenval_sha256"]:
+            raise ValueError("defect_pristine_eigenval_mismatch:" + row["label"])
+        band = parse_eigenval(path, occupancy_cutoff=evidence["occupancy_cutoff"], contents=data)
+        observed_gap = band["fundamental_band_gap"]
+        tolerance = evidence["tolerance_ev"]
+        if (not band["band_table_complete"] or band["electron_count"] != pristine["nelect"]
+                or observed_gap is None or observed_gap <= 0 or not math.isclose(observed_gap, gap, abs_tol=tolerance, rel_tol=0)
+                or not math.isclose(band["vbm"], vbm, abs_tol=tolerance, rel_tol=0)):
+            raise ValueError("defect_pristine_band_edges_mismatch:" + row["label"])
 
 
 def _static_comparison(rows, axes=None):
     import hashlib
 
+    from chem_compute_vasp.magnetic_observation import review_spinor_axis, soc_energy_resolution
+
     from servers.vasp_output_routes import truthy
 
     reference = None
     energies = {}
+    resolutions = {}
     magnetic_rows = {}
     axis_vectors = []
     for row in rows:
@@ -281,21 +342,17 @@ def _static_comparison(rows, axes=None):
                 raise ValueError("duplicate_mae_spin_axis")
             axis_vectors.append(vector)
             if row["mode"] != "preflight":
+                if ((observed.get("NSW") is not None and float(observed["NSW"]) != 0)
+                        or ("LNONCOLLINEAR" in observed and not truthy(observed["LNONCOLLINEAR"]))):
+                    raise ValueError("mae_executed_static_spinor_required:" + row["label"])
                 if "SAXIS" not in observed:
                     raise ValueError("mae_executed_spin_axis_unavailable:" + row["label"])
-                observed.pop("SAXIS")
-                moment = details["final_magnetization"]
-                values = moment["spinor_moment_mu_b"]
-                norm = math.hypot(*values)
-                if norm < axes["minimum_moment_mu_b"]:
-                    raise ValueError("mae_final_moment_too_small:" + row["label"])
-                angle = math.degrees(math.atan2(math.hypot(*values[:2]), abs(values[2])))
-                if angle > axes["maximum_axis_deviation_deg"]:
-                    raise ValueError("mae_final_moment_off_requested_axis:" + row["label"])
-                magnetic_rows[row["label"]] = {
-                    **moment, "requested_axis_cartesian": vector.tolist(),
-                    "moment_magnitude_mu_b": norm, "axis_deviation_deg": angle,
-                }
+                executed = np.asarray([float(v) for v in observed.pop("SAXIS").split()])
+                length = np.linalg.norm(executed)
+                if (executed.shape != (3,) or not 0 < length < math.inf
+                        or not np.allclose(executed / length, vector, atol=1e-5, rtol=0)):
+                    raise ValueError("mae_executed_spin_axis_mismatch:" + row["label"])
+                magnetic_rows[row["label"]] = review_spinor_axis(details["final_magnetization"], vector, axes, row["label"])
         hashes = [hashlib.sha256((root / name).read_bytes()).hexdigest()
                   for name in ("POSCAR", "KPOINTS", "POTCAR")]
         signature = tags, hashes, observed, seed if axes else None
@@ -309,6 +366,7 @@ def _static_comparison(rows, axes=None):
             raise ValueError("static_readback_incomplete:" + row["label"])
         details["magmom_seed"] = seed
         energies[row["label"]] = details["energy_ev"]
+        resolutions[row["label"]] = details.get("toten_print_resolution_ev")
     if len(rows) < 2:
         raise ValueError("two_static_runs_required")
     if not energies:
@@ -320,7 +378,8 @@ def _static_comparison(rows, axes=None):
     minimum = min(energies.values())
     return dict(status="review", energy_kind="TOTEN", final_spin_identity_verified=False,
                 relative_mev_per_cell={k: (e-minimum)*1000 for k,e in energies.items()},
-                **({"magnetic_axis_review": magnetic_rows, "scope": "net moment axis and magnitude only"} if axes else {}))
+                **({"magnetic_axis_review": magnetic_rows, "scope": "projected moment axis and magnitude only",
+                    **soc_energy_resolution(energies, resolutions)} if axes else {}))
 
 
 def _family_cache(request):
@@ -441,7 +500,7 @@ def vasp_task_family_check(arguments: JsonDict) -> JsonDict:
             batch["reused_labels"] = [row["label"] for row,hit in evaluated if hit]
         if scan and not retry and shared.get("mode", "acceptance") == "acceptance":
             try:
-                batch["charge_envelope"] = _charge_envelope(rows, scan, shared["formation"])
+                batch["charge_envelope"] = _charge_envelope(rows, scan, shared["formation"], base)
             except (KeyError, ValueError, TypeError) as exc:
                 batch.update(status="needs_attention", blockers=[str(exc)])
         if (compare or axes) and not retry:
@@ -565,9 +624,16 @@ def vasp_family_result(
         or bool(options and "method_readback" in options)
     )
     effective_settings: dict[str, str] = {}
+    consume_moment = finish_moment = None
+    if review_method and family == "soc_magnetism" and options and options.get("compare_magnetic_axes"):
+        from chem_compute_vasp.magnetic_observation import spinor_moment_collector
+
+        consume_moment, finish_moment = spinor_moment_collector()
 
     def collect_method(block: str) -> None:
         collect_outcar_method(block.splitlines(), effective_settings)
+        if consume_moment is not None:
+            consume_moment(block)
 
     incar = parse_incar(workdir / "INCAR")
     diagnosis = vasp_diagnose_convergence(
@@ -596,11 +662,12 @@ def vasp_family_result(
     if mode != "preflight" and family in {
         "hybrid", "soc_magnetism", "defect", "phonon", "aimd", "elastic_eos"
     }:
-        out = workdir / "OUTCAR"
         summary = observed_outcar
         details = result["details"]
         details["electronic_cycles"] = summary.get("electronic_cycles")
         details["energy_ev"] = summary.get("total_energy_ev")
+        if family == "soc_magnetism":
+            details["toten_print_resolution_ev"] = summary.get("toten_print_resolution_ev")
         if not summary.get("completed") or summary.get("error_markers") or summary.get("nelm_reached"):
             result["blockers"].append("execution_evidence_incomplete")
         elif not summary["electronic_cycles"]["all_cycles_converged"]:
@@ -641,14 +708,13 @@ def vasp_family_result(
                     result["blockers"].extend(report["blockers"])
                 except (KeyError, OSError, ValueError) as exc:
                     result["blockers"].append(str(exc) or "interface_readback_unavailable")
-        if family == "soc_magnetism" and options and options.get("compare_magnetic_axes"):
-            from chem_compute_vasp.magnetic_observation import final_spinor_moment
-
+        if finish_moment is not None:
             try:
-                result["details"]["final_magnetization"] = final_spinor_moment(
-                    out, ions=summary["nions"] or 0, expected_sha256=summary["source_sha256"])
+                result["details"]["final_magnetization"] = finish_moment(summary)
             except ValueError as exc:
                 result["blockers"].append(str(exc))
+            if not summary.get("source_unchanged") or summary.get("run_header_count", 0) > 1:
+                result["blockers"].append("soc_output_changed_or_restarted")
         if family == "defect":
             details["outcar_sha256"] = summary["source_sha256"]
             details["correction_verified"] = False

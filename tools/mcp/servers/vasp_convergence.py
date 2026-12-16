@@ -107,6 +107,8 @@ def vasp_parse_vasprun(arguments: JsonDict) -> JsonDict:
     sibling_inputs = tuple(path.parent / name for name in ("OUTCAR", "OSZICAR", "POSCAR", "CONTCAR")) if compare else ()
     before = {item: _xml_source_stamp(item) for item in (path, *sibling_inputs)} if compare else {}
     payload = stream_vasprun_summary(path, int(arguments.get("max_bytes") or 2_000_000), ionic_steps=steps)
+    if steps is not None:
+        _xml_thermodynamic_evidence(payload)
     if compare:
         crosscheck = _compare_xml_outputs(path.parent, payload, arguments.get("force_groups", {}))
         changed = [item.name for item, stamp in before.items() if _xml_source_stamp(item) != stamp]
@@ -120,6 +122,43 @@ def vasp_parse_vasprun(arguments: JsonDict) -> JsonDict:
         path=path,
         logical_name="vasprun.xml",
     )
+
+
+def _xml_thermodynamic_evidence(payload: JsonDict) -> None:
+    import math
+
+    if payload["status"] != "ok" or not payload["last_complete_ionic_frame"]:
+        return
+    settings = payload["executed_ionic_settings"]
+    sigma = settings.get("SIGMA")
+    if settings.get("ISMEAR") == -1 and sigma is not None and sigma > 0:
+        from scipy.constants import Boltzmann, electron_volt
+
+        temperature = sigma / (Boltzmann / electron_volt)
+        if math.isfinite(temperature):
+            payload["electronic_smearing"] = {"scheme": "fermi_dirac", "sigma_ev": sigma,
+                                              "electronic_temperature_k": temperature}
+    if not settings.get("LEPSILON"):
+        return
+    import numpy as np
+
+    frame = payload["last_complete_ionic_frame"]
+    result = {"status": "unavailable", "source_sha256": payload["source_sha256"], "unit": "relative_permittivity"}
+    payload["dfpt_dielectric"] = result
+    electronic = np.asarray(frame.get("epsilon"))
+    ionic = np.asarray(frame.get("epsilon_ion", np.zeros((3, 3))))
+    if any(tensor.shape != (3, 3) or not np.allclose(tensor, tensor.T, atol=1e-6, rtol=0)
+           for tensor in (electronic, ionic)):
+        result["reason"] = "missing_or_nonsymmetric_dfpt_dielectric_tensor"
+        return
+    effective = electronic + ionic
+    if (not np.isfinite(effective).all() or np.linalg.eigvalsh(effective).min() <= 0
+            or np.linalg.eigvalsh(electronic).min() <= 0):
+        result["reason"] = "nonpositive_dfpt_dielectric_tensor"
+        return
+    result.update(status="review", electronic_tensor=electronic.tolist(), scope="ion_clamped")
+    if "epsilon_ion" in frame:
+        result.update(ionic_tensor=ionic.tolist(), static_tensor=effective.tolist(), scope="electronic_plus_ionic")
 
 
 def _xml_source_stamp(path: Path) -> tuple[int, ...] | None:
@@ -145,6 +184,7 @@ def _compare_xml_outputs(directory: Path, xml: JsonDict, groups: JsonDict) -> Js
         return {"status": "incomplete", "issues": ["xml_final_frame_unverified"]}
     issues, digests = [], {"vasprun.xml": xml["source_sha256"]}
     settings = xml["executed_ionic_settings"]
+    ediffg = settings.get("EDIFFG")
     oszicar_steps = None
     active_force = None
     force_groups = {}
@@ -155,6 +195,8 @@ def _compare_xml_outputs(directory: Path, xml: JsonDict, groups: JsonDict) -> Js
         step = source["final_ionic_step"]
         if not source["source_unchanged"] or not source["completed"] or not step.get("force_table_is_final"):
             issues.append("outcar_final_force_frame_unverified")
+        if source["error_markers"]:
+            issues.append("outcar_runtime_error")
         if step.get("ionic_iteration") != frame["step"] or source["run_header_count"] > 1:
             issues.append("xml_outcar_ionic_step_mismatch")
         if source["last_electronic_iteration"] != frame["electronic_steps"]:
@@ -195,12 +237,27 @@ def _compare_xml_outputs(directory: Path, xml: JsonDict, groups: JsonDict) -> Js
             issues.append("oszicar_newer_electronic_cycle_pending")
         if oszicar_steps and oszicar_steps != frame["electronic_steps"]:
             issues.append("xml_oszicar_electronic_step_mismatch")
+        elif not oszicar_steps:
+            issues.append("oszicar_final_electronic_steps_unknown")
         if not identity["source_unchanged"] or not rows or rows[-1]["step"] != frame["step"]:
             issues.append("xml_oszicar_ionic_step_mismatch")
         elif rows[-1]["free_energy"] is None or frame["free_energy_ev"] is None:
             issues.append("xml_oszicar_final_toten_missing")
         elif not math.isclose(rows[-1]["free_energy"], frame["free_energy_ev"], abs_tol=5e-5, rel_tol=5e-8):
             issues.append("xml_oszicar_final_toten_mismatch")
+        if settings.get("IBRION") != 0 and ediffg is not None and ediffg > 0:
+            adjacent = xml["recent_ionic_free_energies_ev"]
+            previous = rows[-2] if len(rows) >= 2 else {}
+            if (len(adjacent) != 2 or any(energy is None for energy in adjacent)
+                    or previous.get("step") != frame["step"] - 1 or previous.get("free_energy") is None):
+                issues.append("adjacent_xml_oszicar_energy_unverified")
+            elif not math.isclose(previous["free_energy"], adjacent[0], abs_tol=5e-5, rel_tol=5e-8):
+                issues.append("xml_oszicar_previous_toten_mismatch")
+            else:
+                outcar_delta = (source.get("ionic_stop") or {}).get("absolute_energy_change_ev")
+                if outcar_delta is None or not math.isclose(outcar_delta, abs(adjacent[1] - adjacent[0]),
+                                                           abs_tol=4e-5, rel_tol=0):
+                    issues.append("xml_outcar_adjacent_energy_change_mismatch")
     except (OSError, ValueError):
         issues.append("oszicar_unavailable")
     try:
@@ -233,6 +290,10 @@ def _compare_xml_outputs(directory: Path, xml: JsonDict, groups: JsonDict) -> Js
         elif executed_cell is not None and not np.allclose(executed_cell, cell, atol=2e-5, rtol=0):
             issues.append("outcar_contcar_final_cell_mismatch")
         mask = np.asarray(poscar_free_mask(directory / "CONTCAR", project_lattice=True))
+        relative_displacement = final.frac_coords - initial.frac_coords
+        fixed_delta = relative_displacement[~mask]
+        if np.any(np.abs(fixed_delta - np.rint(fixed_delta)) > 2e-5):
+            issues.append("fixed_fractional_coordinate_moved")
         forces = np.asarray(frame["forces_ev_per_angstrom"])
         if forces.shape == (len(final), 3) and np.isfinite(forces).all():
             active_force = max_mobile_force(forces, mask, cell) if mask.any() else None
@@ -248,7 +309,6 @@ def _compare_xml_outputs(directory: Path, xml: JsonDict, groups: JsonDict) -> Js
         issues.append("poscar_or_contcar_unavailable")
     if issues:
         active_force, force_groups = None, {}
-    ediffg = settings.get("EDIFFG")
     ionic = None
     if settings.get("IBRION") == 0:
         ionic = {"criterion": "not_applicable_md"}

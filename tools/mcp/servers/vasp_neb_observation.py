@@ -778,12 +778,25 @@ def _direction(request, result, corrections):
     geometries = []
     masks = []
     image_bindings = []
+    retry = {}
+    image_ids = [image.image_id for image in request.observation.images]
+    if len(spec["image_structures"]) != len(image_ids):
+        return {"status": "blocked", "reason": "direction_requires_one_geometry_per_image",
+                "expected_image_ids": image_ids}
     for image, name in zip(request.observation.images, spec["image_structures"], strict=True):
-        text = Path(name).read_text()
+        path = Path(name)
+        try:
+            if path.is_symlink() or not path.is_file():
+                raise ValueError("direction_geometry_missing_or_invalid")
+            text = path.read_text()
+        except (OSError, ValueError) as exc:
+            retry[image.image_id] = {"geometry": name, "reason": str(exc)}
+            continue
         if image.structure is None or parse_neb_structure_fingerprint(
             text, source_file=image.structure.source_file
         ) != image.structure:
-            raise ValueError("direction_structure_mismatch:" + image.image_id)
+            retry[image.image_id] = {"geometry": name, "reason": "direction_structure_mismatch"}
+            continue
         atoms = read_vasp(StringIO(text))
         masks.append(poscar_mask_text(text, project_lattice=True))
         if masks[-1] != masks[0]:
@@ -794,6 +807,10 @@ def _direction(request, result, corrections):
         geometries.append(atoms)
         image_bindings.append({"image_id": image.image_id,
                                "structure_representation_sha256": image.structure.structure_representation_sha256})
+    if retry:
+        first = next(iter(retry))
+        return {"status": "blocked", "reason": retry[first]["reason"] + ":" + first,
+                "retry_images": retry, "expected_image_ids": image_ids}
     for left, right in pairwise(geometries):
         assert_periodic_atom_mapping(left.positions, right.positions, left.cell, left.numbers)
     peak = [im.image_id for im in request.observation.images].index(result["transition_image_id"])
@@ -1195,7 +1212,8 @@ def _compare_endpoints(request: VaspNebBarrierQualificationRequest, result: Json
         tst[direction + "_s_inv"] = math.exp(log_rate)
     return {"status": "review", "closure_error_ev": residual, "reaction_free_energy_ev": delta, "tst": tst,
             "scientific_plot": figure.model_dump(mode="json"), "relative_energies_ev": levels,
-            "binding": "caller_supplied_endpoint_records", "constant_potential_barrier": False}
+            "binding": "caller_supplied_endpoint_records", "constant_potential_barrier": False,
+            "conditions": initial["conditions"]}
 
 
 def prepare_neb_ts_frequency(

@@ -464,6 +464,20 @@ def test_neb_thermal_endpoint_closure_stdio(tmp_path, monkeypatch):
             return reply["result"]
         report = run()
         assert report["endpoint_comparison"]["closure_error_ev"] == pytest.approx(0)
+        binding["initial"]["conditions"] = {"temperature_k": 300, "che": {"electrons_consumed": 1}}
+        binding["final"]["conditions"] = {"temperature_k": 300, "che": {"electrons_consumed": 0}}
+        assert run()["endpoint_comparison"]["blockers"] == ["endpoint_mismatch:conditions"]
+        binding["final"]["conditions"]["che"]["electrons_consumed"] = 1
+        assert run()["endpoint_comparison"]["conditions"] == binding["initial"]["conditions"]
+        direction_paths = correction["direction"]["image_structures"]
+        correction["direction"]["image_structures"] = direction_paths[:2]
+        assert run()["harmonic_barriers"]["direction"]["expected_image_ids"] == ["00", "01", "02"]
+        correction["direction"]["image_structures"] = [str(tmp_path / "missing"), direction_paths[1], direction_paths[0]]
+        blocked = run()
+        assert set(blocked["harmonic_barriers"]["direction"]["retry_images"]) == {"00", "02"}
+        assert blocked["endpoint_comparison"]["status"] == "blocked"
+        correction["direction"]["image_structures"] = direction_paths
+        assert run()["endpoint_comparison"]["status"] == "review"
         assert report["harmonic_barriers"]["state_frequency_binding"] == "observed_frequency_poscar"
         binding["initial"]["frequency_poscar_sha256"] = hashlib.sha256(Path(structures[0]).read_bytes()).hexdigest()
         assert run()["endpoint_comparison"]["status"] == "review"

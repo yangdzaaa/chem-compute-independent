@@ -67,7 +67,12 @@ def _mapped_clean(frozen: LocalStructureSnapshot, spec: dict[str, Any], key: str
 
 
 def _review_parameters(axis: str, parameters: dict[str, Any]) -> set[str]:
-    optional = {"expected_settings", "max_additional_values"} & parameters.keys()
+    optional = {"expected_settings", "max_additional_values", "maximum_reciprocal_spacing_inv_angstrom"} & parameters.keys()
+    if "maximum_reciprocal_spacing_inv_angstrom" in optional:
+        limits = parameters["maximum_reciprocal_spacing_inv_angstrom"]
+        if (not isinstance(limits, list) or len(limits) != 3 or all(value is None for value in limits)
+                or any(value is not None and not _positive(value) for value in limits)):
+            raise ValueError("invalid_convergence_reciprocal_spacing_limit")
     if "max_additional_values" in optional:
         budget = parameters["max_additional_values"]
         if axis == "volume" or type(budget) is not int or not 0 <= budget <= 32:
@@ -575,6 +580,22 @@ def convergence_report(observations: list[dict[str, Any]], tolerance: float | di
                        series: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """Require two refinements and bound the entire remaining energy range."""
     parameters = tolerance if isinstance(tolerance, dict) else {}
+    if limits := parameters.get("maximum_reciprocal_spacing_inv_angstrom"):
+        misses = {}
+        for row in observations:
+            if row["metadata"]["role"] == "reference":
+                continue
+            observed = row.get("reciprocal_mesh_spacing_inv_angstrom")
+            failures = [axis for axis, limit in enumerate(limits, start=1) if limit is not None and
+                        (observed is None or not np.isfinite(observed[axis - 1]) or observed[axis - 1] > limit)]
+            if failures:
+                misses[row["key"]] = failures
+        if misses:
+            return {
+                "status": "incomparable_settings", "recommended_value": None,
+                "maximum_reciprocal_spacing_inv_angstrom": limits,
+                "reciprocal_spacing_mismatches": misses,
+            }
     if expected := parameters.get("expected_settings"):
         mismatches = {}
         for row in observations:
@@ -878,8 +899,9 @@ def inspect_periodic_workflow(root: Path, request: dict[str, Any], parameters: d
                 params.pop("expected_settings", None)
             key = next(k for k in params if k.startswith("tolerance_ev_per_"))
             params[key] = spec["tolerance"]
-            if "max_additional_values" in spec:
-                params["max_additional_values"] = spec["max_additional_values"]
+            for option in ("max_additional_values", "maximum_reciprocal_spacing_inv_angstrom"):
+                if option in spec:
+                    params[option] = spec[option]
             if "relaxed_clean_references" in params:
                 params["relaxed_clean_references"] = spec["relaxed_clean_references"]
             scan = inspect_convergence(directory, model, params, preflight, workers=workers, reuse=reuse,

@@ -27,6 +27,12 @@ For static SOC comparisons, provide a common parent and subdirectories with the 
 {"server":"vasp","tool":"vasp_soc_magnetism_check","arguments":{"workdir":"/path/to/soc","anisotropy_directories":["z","x"]}}
 ```
 
+For a final-moment comparison, provide explicit tolerances for projected moment magnitude, angular deviation and relative magnitude difference. The shared SOC acceptance reads the final x/y/z spinor tables from the same OUTCAR scan as TOTEN, reports the Cartesian projected moment using the executed SAXIS and flags a moment antiparallel to the requested axis. Check `relative_resolution` for pairs unresolved by printed TOTEN precision. This bound covers rounding only. Physical anisotropy needs independent cutoff, k-mesh, smearing and SCF convergence checks. If any table precedes a newer electronic iteration or a log contains multiple runs, recover a single complete OUTCAR with final tables for that direction.
+
+```json mcp=vasp_soc_magnetism_check case=verified_axes
+{"server":"vasp","tool":"vasp_soc_magnetism_check","arguments":{"workdir":"/path/to/soc","anisotropy_directories":["x","z"],"compare_magnetic_axes":{"minimum_moment_mu_b":0.5,"maximum_axis_deviation_deg":5,"maximum_relative_moment_difference":0.1}}}
+```
+
 For monitoring a growing local OUTCAR or OSZICAR, use `vasp_parse_outcar_summary` or `vasp_parse_oszicar` with `incremental=true`. Check `read_strategy`, pending lines and the latest complete frame. Prefix checks are sampled on growth and history is bounded to 12 steps. Use full verified parsing for qualification. To collect a new snapshot via `remote_transfer_get`, set `incremental=true` and optionally pass `previous_local_path` under the allowed local root. Use a new destination with the same filename. Check `snapshot_current` and source changes before interpreting the result.
 
 ```json mcp=vasp_parse_outcar_summary case=local_progress
@@ -58,8 +64,24 @@ The change row includes the raw peak force. The active peak is available when th
 {"server":"vasp","tool":"vasp_parse_outcar_summary","arguments":{"incremental":true,"persistent_cursor":true,"observation_page":{"entries":[{"id":"relax-1","path":"/path/to/relax-1/OUTCAR"}],"limit":100,"workers":2}}}
 ```
 
+For recurring polls, split the local list into pages of at most 500 items and set `retain=true` when sending each page for the first time. Poll again using only the returned `page_ref`, the same parser options and a limit that covers the page. A complete healthy item with matching OUTCAR, POSCAR and INCAR identities skips both the log and full parser checkpoint. Changed and unhealthy items still run the incremental parser. Store the latest reference for each page. If a reference is missing or damaged, resend the original entries for that page. The result remains a progress observation.
+
+```json mcp=vasp_parse_outcar_summary case=retained_progress_page
+{"server":"vasp","tool":"vasp_parse_outcar_summary","arguments":{"incremental":true,"persistent_cursor":true,"observation_page":{"entries":[{"id":"relax-1","path":"/path/to/relax-1/OUTCAR"}],"limit":500,"workers":2,"retain":true}}}
+```
+
 Use `ionic_steps=[]` on `vasp_parse_vasprun` for the last closed ionic frame or list up to 20 one-based frame numbers to retain earlier frames. Forces are in eV/Å and positions are fractional. For a complete local directory, enable `compare_local_outputs` to check the last XML frame against OUTCAR, OSZICAR, POSCAR and CONTCAR. Check `output_crosscheck.issues` for source disagreements. If XML is half-written, its last closed calculation remains available for review while final acceptance stays blocked.
 Supply `force_groups` as named sets of one-based atom indices to read constraint-projected maxima by group. Check `final_electronic_review` separately for SCF agreement, explicit convergence and NELM contact. If a newer OSZICAR cycle is pending or the cell or forces disagree, collect matching files from the same completed attempt and repeat the cross-check.
+Positive EDIFFG requires the final adjacent energy pair to agree across the three logs. The structural check also compares fixed fractional coordinates in POSCAR and CONTCAR. Inspect the recent raw-force trend alongside the first windows to review oscillation independently of the stop test.
+With `ionic_steps=[]`, review `dfpt_dielectric` for the dimensionless ion-clamped tensor and the electronic plus ionic tensor when both are present. Recover the complete `LEPSILON` output if a tensor is missing or invalid. `electronic_smearing` reports `SIGMA/k_B` only for executed Fermi–Dirac occupations (`ISMEAR=-1`). The phonon temperature and configurational populations each require their own inputs.
+
+Use a weighted phonopy `mesh.yaml` and explicit `mesh_temperatures_k` to calculate fixed-volume vibrational quantities per primitive cell. Recover the complete mesh if q-point multiplicities, mode coverage or units fail validation. If you supply `pressure_gpa`, the output includes both `F+pV` and vibrational `U+pV` at that volume. Each result omits the static electronic energy.
+
+Use `configuration_statistics` for distinct configurations of the same cell with reviewed free energies referenced at the same temperature and standard state. Supply each degeneracy once. Results include each state's population, the ensemble free energy and entropy from mixing those configurations. Correct the references or duplicate state IDs and repeat the analysis if the state set is invalid.
+
+```json mcp=vasp_parse_phonon case=configuration_statistics
+{"server":"vasp","tool":"vasp_parse_phonon","arguments":{"workdir":"/path/to/collected-phonons","mesh_temperatures_k":[0,300],"configuration_statistics":{"temperature_k":300,"reference_ref":"reviewed-same-cell-300K","states":[{"id":"a","source_ref":"a:free-energy","free_energy_ev_per_cell":0,"degeneracy":1},{"id":"b","source_ref":"b:free-energy","free_energy_ev_per_cell":0,"degeneracy":3}]}}}
+```
 
 ```json mcp=vasp_parse_vasprun case=ionic_frames
 {"server":"vasp","tool":"vasp_parse_vasprun","arguments":{"path":"/path/to/vasprun.xml","ionic_steps":[1],"compare_local_outputs":true,"force_groups":{"active_region":[1]}}}
@@ -175,6 +197,12 @@ Before handing an MLIP candidate to VASP, run `vasp_validate_input_set` on the e
 Use `method_readback` to compare explicit reviewed tags to INCAR at preflight and OUTCAR at acceptance. A missing echo remains a blocker for a requested tag. Recover the matching input and output of the specific attempt. Review each restart directory separately if the log contains more than one run.
 In a static defect pair, check the executed settings for both defect and pristine energies before interpreting formation energy. Hubbard arrays, spin axes and other supported method echoes must agree where both logs report them. A charged defect still needs a documented correction and the corresponding band-edge reference.
 
+For a charge-state envelope, bind the pristine EIGENVAL and OUTCAR to the collected reference with `charge_scan.band_edge_evidence`. Use the occupancy convention for the actual calculation and compare the fundamental gap and VBM in eV. Replace the digests in the example with those from the reviewed reference. A mismatch identifies the charge-state directory whose reference files need recovery. With `dielectric_reference`, the tool compares the tensor declared for the external correction to the reviewed DFPT tensor in the requested response convention. A tensor mismatch requires checking the correction input and the collected DFPT run. The formation energies carry the externally supplied correction terms. Their numerical validity still requires the correction calculation and its reference evidence.
+
+```json mcp=vasp_task_family_check case=defect_band_edges
+{"server":"vasp","tool":"vasp_task_family_check","arguments":{"workdir":"/path/to/defect-series","task_family":"defect","series_directories":["neutral","plus"],"formation":{"pristine_directory":"bulk","chemical_potentials_ev":{"H":-2},"chemical_potential_set_ref":"reservoir","reference_state_refs":["H2"],"charge_state":0,"fermi_level_ev":0.5,"valence_band_max_ev":0.1},"charge_scan":{"band_gap_ev":2,"band_edge_ref":"bulk:band-edges","chemical_bounds_ev":{"H":[-3,-1]},"states":{"neutral":{"charge_state":0},"plus":{"charge_state":1,"correction_terms_ev":[0.2],"correction_evidence_refs":["reviewed-correction"]}},"band_edge_evidence":{"eigenval_sha256":"0000000000000000000000000000000000000000000000000000000000000000","pristine_outcar_sha256":"0000000000000000000000000000000000000000000000000000000000000000","occupancy_cutoff":1,"tolerance_ev":0.001},"dielectric_reference":{"path":"vasprun.xml","source_sha256":"0000000000000000000000000000000000000000000000000000000000000000","response":"electronic_plus_ionic","tensor_used":[[5,0,0],[0,7,0],[0,0,9]],"absolute_tolerance":0.00001}}}}
+```
+
 ```json mcp=vasp_task_family_check case=planned_method
 {"server":"vasp","tool":"vasp_task_family_check","arguments":{"workdir":"/path/to/collected-hse","task_family":"hse","method_readback":{"LHFCALC":"T","HFSCREEN":"0.2","AEXX":"0.25"}}}
 ```
@@ -189,6 +217,7 @@ Preflight returns the planned `points` with each point's `input_bundle_arguments
 
 The public `chem_compute_research_orchestrate` recipe `vasp.convergence-lifecycle.v1` accepts the same modeling and analysis inputs plus execution settings. Use `execute=false` to inspect the generated stage graph. For a bound authorized workflow, reconcile an interrupted stage with its saved receipt before advancing. The final stage requires a plateau or an acceptable EOS fit. If the result calls for more points or reports incomparable settings, retain the analysis receipt and resolve the science or method before proceeding.
 Use `analysis_parameters.expected_settings` for supported fixed settings in a convergence series. If points use different Hubbard formalisms or spin axes, review `differing_settings` and `comparable_point_groups`. Recover or recompute the affected point under the reviewed settings before interpreting the plateau or EOS fit.
+Use `maximum_reciprocal_spacing_inv_angstrom` when comparing cells with different size at a declared reciprocal-space resolution. Supply three bounds for `|b_i|/N_i` in Å⁻¹, using null for an unrestricted direction. The reciprocal basis includes 2π. Bounds apply to scan structures and same-cell clean references. A separately sampled bulk or gas reference keeps its own mesh. Review `reciprocal_spacing_mismatches` before reusing a selected point.
 
 Use `expected_settings` in `analysis_parameters` to check fixed settings against the actual readback. Leave the scanned ENCUT or mesh out of that map. For vacuum or layer scans give lengths in Å. Build a layer scan from the repeat unit without vacuum. For cutoff, mesh, vacuum, thickness and supercell scans, the minimum number in `details.refinement` assumes that added values stay within the measured trailing range and the tolerance. `max_additional_values` sets the budget in distinct scan values. Surface and adsorption references can require several calculations per value. The review leaves the choice of refinement values and any execution with the caller.
 
@@ -363,6 +392,7 @@ For Dimer, pair the final structure with a frequency calculation in `vib/` using
 ```
 
 Use `review_artifacts_by_image` to locate the specific files to inspect or collect for a failed image. Direction review binds the ordered image identities and rejects reuse of a downhill OUTCAR across segments. With `harmonic_correction.temperatures_k`, each NEB temperature row reports the forward and reverse vibrational internal-energy and entropy changes and the corrected activation free energies.
+Pass one geometry path for every observed image ID. A length mismatch returns `expected_image_ids`. A missing or mismatched geometry returns `retry_images` keyed by image ID. A blocked direction withholds endpoint rates. Once recovered, check that the endpoint comparison returns the common CHE conditions for that temperature.
 
 For fixed-cell activation enthalpies, populate this request with the qualified NEB request, three bound frequency POSCARs beside their corresponding OUTCARs, and the mode count for the common vibrational subspace.
 

@@ -401,8 +401,8 @@ def parse_doscar(path: Path) -> JsonDict:
     }
 
 
-def parse_eigenval(path: Path, *, occupancy_cutoff: float | None = None) -> JsonDict:
-    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+def parse_eigenval(path: Path, *, occupancy_cutoff: float | None = None, contents: bytes | None = None) -> JsonDict:
+    lines = (path.read_bytes() if contents is None else contents).decode("utf-8", errors="replace").splitlines()
     counts = parse_floats(lines[5]) if len(lines) > 5 else []
     electron_count = int(counts[0]) if len(counts) >= 3 else None
     kpoint_count = int(counts[1]) if len(counts) >= 3 else None
@@ -595,7 +595,7 @@ def _mesh_thermal(path: Path, temperatures: list[float], options: JsonDict) -> J
         raise ValueError("invalid_mesh_dimensions")
     weights, bands, positions = [], [], set()
     for point in points:
-        q = tuple(round(float(x) % 1, 10) for x in point["q-position"])
+        q = tuple(round(float(x) % 1, 10) % 1 for x in point["q-position"])
         weight = point["weight"]
         modes = [float(b["frequency"]) for b in point["band"]]
         if (len(q) != 3 or not all(map(math.isfinite, q)) or q in positions
@@ -677,9 +677,11 @@ def _mesh_thermal(path: Path, temperatures: list[float], options: JsonDict) -> J
                          internal_energy_ev=internal, heat_capacity_ev_k=cv))
         if pressure_fields:
             enthalpic_free_energy = free + pressure_fields["pv_ev"]
-            if not math.isfinite(enthalpic_free_energy):
+            enthalpy = internal + pressure_fields["pv_ev"]
+            if not all(map(math.isfinite, (enthalpic_free_energy, enthalpy))):
                 raise ValueError("free_energy_plus_pressure_term_outside_numeric_range")
             rows[-1]["helmholtz_plus_pv_ev"] = enthalpic_free_energy
+            rows[-1]["vibrational_internal_energy_plus_pv_ev"] = enthalpy
     series = sorted(rows, key=lambda r: r["temperature_k"])
     axis = [r["temperature_k"] for r in series]
     free_values = [r["helmholtz_ev"] for r in series]
@@ -713,11 +715,50 @@ def _mesh_thermal(path: Path, temperatures: list[float], options: JsonDict) -> J
                 interpolation=interpolation)
 
 
+def _configuration_statistics(spec: JsonDict) -> JsonDict:
+    import numpy as np
+    from scipy.constants import Boltzmann, electron_volt
+    from scipy.special import logsumexp
+
+    temperature = spec["temperature_k"]
+    reference = spec["reference_ref"]
+    states = spec["states"]
+    energies = np.asarray([row["free_energy_ev_per_cell"] for row in states])
+    if (not reference.strip() or not all(row["source_ref"].strip() for row in states)
+            or len({row["id"] for row in states}) != len(states) or not np.isfinite(energies).all()):
+        raise ValueError("invalid_configurational_state_or_reference")
+    kt = (Boltzmann / electron_volt) * temperature
+    if not 0 < kt < math.inf:
+        raise ValueError("invalid_configurational_temperature")
+    zero = float(energies.min())
+    terms = np.log([row["degeneracy"] for row in states]) - (energies - zero) / kt
+    partition = float(logsumexp(terms))
+    weights = np.exp(terms - partition)
+    free_energy = zero - kt * partition
+    mean_state_free_energy = float(weights @ energies)
+    if not all(map(math.isfinite, (free_energy, mean_state_free_energy))):
+        raise ValueError("configurational_terms_outside_numeric_range")
+    return {
+        "status": "review", "temperature_k": temperature, "reference_ref": reference,
+        "scope": "declared_discrete_configurations_of_one_cell",
+        "free_energy_ev_per_cell": free_energy,
+        "mean_state_free_energy_ev_per_cell": mean_state_free_energy,
+        "configurational_entropy_ev_per_cell_k": (mean_state_free_energy - free_energy) / temperature,
+        "populations": [dict(row, population=float(probability)) for row, probability in zip(states, weights, strict=True)],
+    }
+
+
 def vasp_parse_phonon(arguments: JsonDict) -> JsonDict:
     from servers.vasp_compute_audit import find_frequency_outcar, observe_frequency_outcar
 
     workdir = Path(arguments["workdir"]).resolve()
     result = parse_phonon_result(workdir)
+    if spec := arguments.get("configuration_statistics"):
+        try:
+            result["configuration_statistics"] = _configuration_statistics(spec)
+        except (ValueError, ArithmeticError) as exc:
+            result["configuration_statistics"] = {"status": "unavailable", "reason": str(exc)}
+            result["status"] = "partial"
     if temperatures := arguments.get("mesh_temperatures_k"):
         try:
             result["mesh_review"] = _mesh_thermal(workdir / "mesh.yaml", temperatures, arguments)
