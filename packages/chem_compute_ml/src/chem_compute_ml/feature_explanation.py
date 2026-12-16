@@ -2,6 +2,7 @@
 
 import json
 from collections import OrderedDict, defaultdict
+from concurrent.futures import Future
 from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, version
 from threading import Lock
@@ -31,7 +32,7 @@ from chem_compute_ml.matrix_regression import digest
 from chem_compute_ml.portable_forest import versions
 
 _METHOD = "chem.compute.ml.feature_explanation.v1"
-_REVISION = 2
+_REVISION = 3
 _VIEW_FIELDS = {
     "compact",
     "detail_fold",
@@ -101,7 +102,12 @@ class FeatureExplanation(_Record):
         default=None, description="Read the folds and effects for this requested comparison."
     )
     effect_offset: int = Field(default=0, ge=0, le=1024)
-    effect_limit: int | None = Field(default=None, ge=1, le=512)
+    effect_limit: int | None = Field(
+        default=32,
+        ge=1,
+        le=512,
+        description="Effects per section. Null returns all effects within the output byte budget.",
+    )
     include_comparison_effects: bool = False
     export_format: Literal["json", "csv"] | None = Field(
         default=None,
@@ -149,34 +155,64 @@ class FeatureExplanationCache:
 
     def __init__(self):
         self._reports = OrderedDict()
+        self._pending = {}
         self._lock = Lock()
 
-    def _get(self, key):
-        with self._lock:
-            saved = self._reports.get(key)
-            if saved is not None:
-                payload, checksum = saved
-                try:
-                    analysis = json.loads(payload)
-                    if not isinstance(analysis, dict) or digest(analysis) != checksum:
-                        raise ValueError("cached_explanation_digest_mismatch")
-                except (ValueError, UnicodeError, TypeError):
-                    self._reports.pop(key)
-                    return None
-                self._reports.move_to_end(key)
-                return analysis, checksum
-        return None
+    def resolve(self, key, compute, policy):
+        if policy == "bypass":
+            result = compute()
+            return result, digest(result), "bypassed"
+        saved, pending, owner = self._lookup(key, policy)
+        if saved is not None:
+            payload, checksum = saved
+            try:
+                analysis = json.loads(payload)
+                if not isinstance(analysis, dict) or digest(analysis) != checksum:
+                    raise ValueError("cached_explanation_digest_mismatch")
+            except (ValueError, UnicodeError, TypeError):
+                with self._lock:
+                    if self._reports.get(key) is saved:
+                        self._reports.pop(key)
+                return self.resolve(key, compute, policy)
+            return analysis, checksum, "hit"
+        if not owner:
+            payload, checksum = pending.result()
+            return json.loads(payload), checksum, "coalesced"
 
-    def _put(self, key, result, checksum):
-        data = json.dumps(result, allow_nan=False).encode()
-        if len(data) <= 2 * 1024 * 1024:
+        try:
+            result = compute()
+            checksum = digest(result)
+            payload = json.dumps(result, allow_nan=False).encode()
+            status = "refreshed" if policy == "refresh" else "miss"
             with self._lock:
-                self._reports[key] = (data, checksum)
+                if len(payload) <= 2 * 1024 * 1024:
+                    self._reports[key] = (payload, checksum)
+                    self._reports.move_to_end(key)
+                    if len(self._reports) > 4:
+                        self._reports.popitem(last=False)
+                else:
+                    self._reports.pop(key, None)
+                    status = "result_too_large"
+                pending.set_result((payload, checksum))
+                self._pending.pop(key)
+            return result, checksum, status
+        except BaseException as exc:
+            with self._lock:
+                pending.set_exception(exc)
+                self._pending.pop(key)
+            raise
+
+    def _lookup(self, key, policy):
+        with self._lock:
+            pending = self._pending.get(key)
+            if pending is not None:
+                return None, pending, False
+            saved = self._reports.get(key) if policy == "use" else None
+            if saved is not None:
                 self._reports.move_to_end(key)
-                if len(self._reports) > 4:
-                    self._reports.popitem(last=False)
-            return True
-        return False
+                return saved, None, False
+            pending = self._pending[key] = Future()
+            return None, pending, True
 
 
 _CACHE = FeatureExplanationCache()
@@ -219,18 +255,9 @@ def explain_grouped_regression(raw, *, cache=None):
     )
     cache = _CACHE if cache is None else cache
     key = digest([_METHOD, _REVISION, runtime, analysis_request_sha])
-    if request.cache_policy == "use":
-        saved = cache._get(key)
-        if saved is not None:
-            result, analysis_sha = saved
-            return project_report(result, request, input_sha, analysis_sha, "hit")
-    result = _analyse(request, runtime, analysis_request_sha)
-    analysis_sha = digest(result)
-    cache_status = "bypassed"
-    if request.cache_policy != "bypass":
-        cache_status = "refreshed" if request.cache_policy == "refresh" else "miss"
-        if not cache._put(key, result, analysis_sha):
-            cache_status = "result_too_large"
+    result, analysis_sha, cache_status = cache.resolve(
+        key, lambda: _analyse(request, runtime, analysis_request_sha), request.cache_policy
+    )
     return project_report(result, request, input_sha, analysis_sha, cache_status)
 
 
@@ -271,7 +298,7 @@ def _work_budget(batch, request, plans, count, columns):
     )
     estimated = sum(
         len(plan.train) * (batch.trees * columns * fits + correlation_cost)
-        + len(plan.held) * (batch.trees * predicts + 2 * request.bootstrap_repeats * resamples)
+        + len(plan.held) * (batch.trees * predicts + 3 * request.bootstrap_repeats * resamples)
         for plan in plans
     )
     if request.replay_model:
@@ -300,9 +327,7 @@ def _analyse(request, runtime, input_sha):
         except ValueError as exc:
             blocked[category] = dict(status="blocked", reason=str(exc))
     budget = _work_budget(batch, request, primary, len(contrasts), len(columns))
-    comparison_request = request.model_copy(
-        update={"regression_receipt": None, "local_sample_ids": []}
-    )
+    comparison_request = request.model_copy(update={"regression_receipt": None})
     for category, plans in comparisons.items():
         if category == batch.leave_out_by:
             continue
@@ -316,6 +341,7 @@ def _analyse(request, runtime, input_sha):
 
     inputs = (batch, values, targets, groups, columns, contrasts, condition_indices)
     result = _evaluate(request, primary, inputs, leave_out_by=batch.leave_out_by, matrix=matrix)
+    local_comparisons = {}
     for category, plans in comparisons.items():
         if category == batch.leave_out_by:
             section = result
@@ -328,6 +354,9 @@ def _analyse(request, runtime, input_sha):
         }
         summary.update(status="descriptive", evaluation_scope=request.scope, holdout_by=category)
         blocked[category] = summary
+        if category != batch.leave_out_by:
+            local_comparisons[category] = section["local"]
+    _compare_local(result["local"], local_comparisons, blocked)
     result.update(
         runtime=runtime,
         analysis_request_sha256=input_sha,
@@ -341,6 +370,40 @@ def _analyse(request, runtime, input_sha):
         else "tree-path decomposition; SHAP distribution present"
     )
     return result
+
+
+def _compare_local(locals_, comparisons, holdouts):
+    indexed = {
+        axis: {row["sample_id"]: row for row in records} for axis, records in comparisons.items()
+    }
+    for local in locals_:
+        paths = {}
+        for axis in holdouts:
+            record = indexed.get(axis, {}).get(local["sample_id"])
+            if record is None:
+                status = (
+                    "blocked" if holdouts[axis]["status"] == "blocked" else "same_as_primary_fit"
+                )
+                paths[axis] = dict(status=status)
+                continue
+            left, right = local["contributions"], record["contributions"]
+            tolerance = max(local["additivity_tolerance"], record["additivity_tolerance"])
+            paths[axis] = dict(
+                status="compared",
+                fold=record["fold"],
+                prediction=record["prediction"],
+                prediction_delta=record["prediction"] - local["prediction"],
+                baseline_delta=record["baseline"] - local["baseline"],
+                max_contribution_delta=max(abs(left[name] - right[name]) for name in left),
+                sign_reversals=[
+                    name
+                    for name in left
+                    if (left[name] > tolerance and right[name] < -tolerance)
+                    or (left[name] < -tolerance and right[name] > tolerance)
+                ],
+            )
+        if paths:
+            local["holdout_stability"] = paths
 
 
 def _evaluate(request, plans, inputs, *, leave_out_by, matrix):
@@ -457,6 +520,7 @@ def _evaluate(request, plans, inputs, *, leave_out_by, matrix):
             evaluated=error_summary(losses, groups[plan.held]),
             selected_features=[names[i] for i in selected],
             correlation_sets=[[names[i] for i in group] for group in sorted(automatic)],
+            feature_diagnostics=_feature_diagnostics(values[plan.train], names),
             exchange=exchange.coverage,
         )
         if request.scope == "out_of_fold" and leave_out_by:
@@ -499,6 +563,7 @@ def _evaluate(request, plans, inputs, *, leave_out_by, matrix):
                 (low, high),
                 model.predict(values[:, selected]),
                 expected_pin=request.expected_artifact_sha256,
+                local=local,
             )
 
     elements = np.array([row.element if atomic_numbers.get(row.element) else "" for row in rows])
@@ -585,6 +650,24 @@ def _evaluate(request, plans, inputs, *, leave_out_by, matrix):
         local=sorted(local, key=lambda row: row["sample_id"]),
         portable_replay=portable,
         negative_control=_control_summary(controls, request, groups, evaluated, batch.seed),
+    )
+
+
+def _feature_diagnostics(values, names):
+    import numpy as np
+
+    # Forest thresholds use float32 columns. Signed zero is numerically identical.
+    effective = values.astype(np.float32)
+    effective[effective == 0] = 0
+    constant = np.all(effective == effective[0], axis=0)
+    groups = defaultdict(list)
+    for index, column in enumerate(effective.T):
+        if not constant[index]:
+            groups[column.tobytes()].append(names[index])
+    return dict(
+        constant=[name for name, same in zip(names, constant, strict=True) if same],
+        duplicate_sets=[group for group in groups.values() if len(group) > 1],
+        precision="forest_float32",
     )
 
 
@@ -742,24 +825,41 @@ def _control_summary(controls, request, groups, evaluated, seed):
     return result
 
 
-def _fold_stability(pieces, groups):
+def _fold_stability(pieces, groups, request, seed):
+    import numpy as np
+
     signs = {"positive": 0, "negative": 0, "zero": 0}
     by_fold = []
     single_group = 0
-    for piece in pieces:
+    supported_scores = []
+    for fold_index, piece in enumerate(pieces):
         values = group_means(piece.deltas, groups[piece.indices])
         score = None
+        interval = None
+        interval_status = "insufficient_groups"
         if not len(values):
             status = "no_eligible_groups"
         elif piece.changed is not None and not piece.changed.any():
             status = "no_perturbation_variation"
+            interval_status = status
         elif len(values) == 1:
             status = "single_group_descriptive"
             score = float(values[0])
             single_group += 1
         else:
             status = "descriptive"
-            score = float(values.mean())
+            summary = paired_effect(
+                piece.deltas,
+                groups[piece.indices],
+                request.bootstrap_repeats,
+                request.interval_level,
+                [*seed, fold_index],
+                request.scope,
+            )
+            score = summary["delta_group_mae"]
+            interval = summary["interval"]
+            interval_status = summary["interval_status"]
+            supported_scores.append(score)
             signs["positive" if score > 0 else "negative" if score < 0 else "zero"] += 1
         by_fold.append(
             dict(
@@ -769,6 +869,8 @@ def _fold_stability(pieces, groups):
                 delta_group_mae=score,
                 status=status,
                 selected=piece.selected,
+                interval=interval,
+                interval_status=interval_status,
             )
         )
     support = sum(signs.values())
@@ -779,7 +881,13 @@ def _fold_stability(pieces, groups):
     else:
         agreement = "mixed"
     return dict(
-        status=agreement, supported_fits=support, single_group_fits=single_group, **signs
+        status=agreement,
+        supported_fits=support,
+        single_group_fits=single_group,
+        min_delta_group_mae=min(supported_scores, default=None),
+        max_delta_group_mae=max(supported_scores, default=None),
+        descriptive_fold_sd=float(np.std(supported_scores, ddof=1)) if support >= 2 else None,
+        **signs,
     ), by_fold
 
 
@@ -822,7 +930,7 @@ def _effect_reports(effects, groups, elements, names, unit, request, evaluated, 
         _check_perturbation(report, changed)
         if report["status"] == "no_perturbation_variation":
             consistency = "no_perturbation_variation"
-        fold_stability, fold_details = _fold_stability(pieces, groups)
+        fold_stability, fold_details = _fold_stability(pieces, groups, request, [seed, index, 763])
         reports.append(
             dict(
                 kind=kind,
