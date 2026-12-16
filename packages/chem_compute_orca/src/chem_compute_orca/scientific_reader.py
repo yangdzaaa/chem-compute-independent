@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 from pathlib import Path
 from typing import Any
 
 from chem_compute_orca.hess_reader import parse_hess
 from chem_compute_orca.results import (
+    NUMBER,
     _cclib,
     current_segment,
     printed_electronic,
@@ -15,7 +17,40 @@ from chem_compute_orca.results import (
     without_credits,
 )
 
-VERSION = "orca.scientific-reader.v13"
+VERSION = "orca.scientific-reader.v14"
+
+THERMAL_FIELDS = {
+    "temperature_kelvin": ("Temperature", "K"),
+    "pressure_atm": ("Pressure", "atm"),
+    "sum_electronic_thermal_enthalpy_hartree": ("Total Enthalpy", "Eh"),
+    "sum_electronic_thermal_gibbs_hartree": ("Final Gibbs free energy", "Eh"),
+}
+THERMAL_LINE = re.compile(
+    rf"(?im)^[ \t]*({'|'.join(label for label, _ in THERMAL_FIELDS.values())})"
+    rf"[ \t]+\.+[ \t]+({NUMBER})[ \t]+(\S+)[ \t\r]*$"
+)
+
+
+def _summary_thermochemistry(segment):
+    if len(re.findall(r"(?im)^[ \t]*THERMOCHEMISTRY\s+AT\b", segment)) > 1:
+        return dict(status="unavailable", reason="ambiguous_printed_thermochemistry")
+    printed = {}
+    for label, value, unit in THERMAL_LINE.findall(segment):
+        number = float(re.sub("[Dd]", "E", value))
+        printed.setdefault(label.casefold(), set()).add((number, unit.casefold()))
+    values = {}
+    for key, (label, expected_unit) in THERMAL_FIELDS.items():
+        matches = printed.get(label.casefold(), set())
+        if len(matches) > 1:
+            return dict(status="unavailable", reason="ambiguous_printed_thermochemistry")
+        if matches:
+            number, unit = next(iter(matches))
+            if unit == expected_unit.casefold() and math.isfinite(number):
+                values[key] = number
+    return dict(
+        status="available" if values.keys() == THERMAL_FIELDS.keys() else "partial" if values else "unavailable",
+        **values,
+    )
 
 
 def _candidate_title(segment):
@@ -23,7 +58,7 @@ def _candidate_title(segment):
     return tags.pop() if len(tags) == 1 else None
 
 
-def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, irc_role=None, fragment_energy=False, summary_level=None, progress_state=None, spectral=False, summary_evidence=False) -> dict[str, Any]:
+def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, irc_role=None, fragment_energy=False, summary_level=None, progress_state=None, spectral=False, summary_evidence=False, scoped_segment=False) -> dict[str, Any]:
     if progress_state is not None:
         from .log_progress import advance
 
@@ -33,7 +68,10 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
         if fragment_energy or summary_level is not None:
             raise ValueError("orca_single_point_output_required")
         return {"data": parse_hess(text), "source": {"segment_index": 0, "format": "hess"}, "parser_version": VERSION}
-    segment,source=current_segment(text,segment_index)
+    if scoped_segment:
+        segment, source = text, {"segment_index": 0, "segment_count": 1, "start_line": 1}
+    else:
+        segment, source = current_segment(text, segment_index)
     if spectral:
         if "ORCA TERMINATED NORMALLY" not in segment or re.search(r"error termination|SCF NOT CONVERGED",segment,re.I):
             raise ValueError("complete_orca_output_required")
@@ -41,6 +79,7 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
     if summary_level is not None:
         from .results import single_point_reference
 
+        original_segment = segment
         route = " ".join(re.findall(r"(?m)^[ \t]*(?:\|\s*\d+>\s*)?!([^\n]*)",segment))
         if summary_level not in ("MP2","RI-MP2","CCSD(T)","DLPNO-CCSD(T)","DLPNO-CCSD(T1)","FINAL"):
             raise ValueError("unsupported_orca_total")
@@ -80,7 +119,11 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
 
             from .irc import endpoint_record
 
-            result["evidence"] = printed_summary(segment, source, "orca", printed_vibrations(segment), endpoint_record)
+            evidence = printed_summary(
+                original_segment, source, "orca", printed_vibrations(segment), endpoint_record,
+            )
+            evidence["thermochemistry"] = _summary_thermochemistry(segment)
+            result["evidence"] = evidence
         return result
     if fragment_energy:
         from .results import single_point_reference

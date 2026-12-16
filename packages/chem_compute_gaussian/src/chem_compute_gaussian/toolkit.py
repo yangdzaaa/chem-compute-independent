@@ -14,7 +14,6 @@ from chem_compute_core.log_stream import scan_text_log
 from chem_compute_gaussian.electronic_summary import ElectronicSummary
 from chem_compute_gaussian.family_evidence import (
     FamilyEvidenceScanner,
-    extract_family_evidence,
     family_blockers,
 )
 from chem_compute_gaussian.geometry_convergence import GaussianGeometryScanner
@@ -24,7 +23,6 @@ from chem_compute_gaussian.log_metadata import (
     finite_number,
     frequency_observations,
     frequency_values,
-    parse_log_metadata,
 )
 from chem_compute_gaussian.log_segments import GaussianLogBoundary
 
@@ -429,9 +427,7 @@ def _parse_gaussian_segment(text: str, *, source: str | None = None) -> JsonDict
         "failure_class": errors["failure_class"],
         "spin_diagnostics": spin_diagnostics,
         "job_type": infer_gaussian_job_type(lower),
-        **parse_log_metadata(text),
         "wavefunction_stability": parse_wavefunction_stability(lower),
-        "family_evidence": extract_family_evidence(text),
         **failure_context,
     }
     return parsed
@@ -493,17 +489,17 @@ class GaussianLogScanner:
 
     def consume(self, text: str) -> None:
         # Shared file reader supplies complete lines, including the last partial line.
-        block: list[str] = []
+        start = offset = 0
         self._start_line = self.boundary.start_line
         for line in text.splitlines(keepends=True):
             if self.boundary.consume_line(line):
-                self._consume_part("".join(block))
-                block = []
+                self._consume_part(text[start:offset])
+                start = offset
                 self._archive(end_line=self.boundary.line_number - 1)
                 self._start_line = self.boundary.start_line
             self.electronic.consume(line)
-            block.append(line)
-        self._consume_part("".join(block))
+            offset += len(line)
+        self._consume_part(text[start:])
 
     def _consume_part(self, text: str) -> None:
         if not text:

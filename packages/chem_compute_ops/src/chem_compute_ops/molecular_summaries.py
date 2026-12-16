@@ -9,6 +9,7 @@ from chem_compute_ops.molecular_polling import snapshot
 EVIDENCE_ARRAYS = {
     "atomnos", "coordinates_angstrom", "isotope_masses_amu",
     "mode_indices", "frequencies_cm1", "ir_intensities_km_mol",
+    "tables",
 }
 
 
@@ -100,6 +101,14 @@ def summaries(service, request):
         for row in rows:
             if "evidence" in row:
                 row["evidence"] = compact_evidence(row["evidence"])
+            if "last_confirmed_scan_point" in row.get("progress", {}):
+                point = row["progress"]["last_confirmed_scan_point"]
+                row["progress"] = {
+                    **row["progress"],
+                    "last_confirmed_scan_point": {
+                        key: value for key, value in point.items() if key not in ("coordinates", "coordinate_labels")
+                    },
+                }
     return {
         "schema_version": "molecular.summary.v1",
         "rows": rows,

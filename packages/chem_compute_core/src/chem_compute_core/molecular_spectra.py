@@ -307,6 +307,8 @@ def select_sample(text, segment, s, kind):
         "nmr": r"Isotropic\s*=" if gaussian else "CHEMICAL SHIELDING SUMMARY",
         "epr": r"g_iso\s*=" if gaussian else r"g\(tot\)",
     }
+    if not re.search(markers[kind], text, re.I):
+        raise ValueError("spectral_sample_unavailable")
     bounds = sorted({0, *(m.start() for m in re.finditer(step, text, re.M)), len(text)})
     samples = [(a, b) for a, b in pairwise(bounds) if re.search(markers[kind], text[a:b], re.I)]
     selected = s.get("sample_index", len(samples) - 1)

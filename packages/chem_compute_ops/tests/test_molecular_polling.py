@@ -224,6 +224,34 @@ def test_same_size_early_rewrite_cold_parity_without_a_second_prefix_read(poll):
     assert current["progress"]["energy_trend_hartree"] == [-2.0]
 
 
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_long_complete_segment_fits_review_budget(poll, engine):
+    path, run, _ = poll
+    energy, end = {
+        "gaussian": (b"SCF Done: E(RHF) = -1.25\n", b"Normal termination of Gaussian\n"),
+        "orca": (b"FINAL SINGLE POINT ENERGY -1.25\n", b"****ORCA TERMINATED NORMALLY****\n"),
+    }[engine]
+    initial = b" log filler\n" * 365000 + energy
+    path.write_bytes(initial)
+    size = len(initial) + len(end)
+    source = dict(read_budget_bytes=size, include_evidence=True)
+    assert run(engine, source=source)["reason"] == "normal_termination_pending"
+    with path.open("ab") as stream:
+        stream.write(end)
+    appended = run(engine, source=source)
+    assert appended["io"]["mode"] == "append"
+    assert appended["io"]["progress_chunks"] == 1
+    assert appended["io"]["review_passes"] == 1
+    assert appended["io"]["read_bytes"] == size
+    assert appended["io"]["final_review_bytes"] == 0
+    cold = run(engine, source=source, refresh=True)
+    assert cold["io"]["read_bytes"] == size
+    assert cold["io"]["review_scanned_bytes"] == size
+    assert cold["status"] == "available" and cold["energy_hartree"] == -1.25
+    for field in ("progress", "reviewed_segment", "evidence", "sha256"):
+        assert appended[field] == cold[field]
+
+
 def test_cold_read_keeps_recent_review_bytes_for_a_short_restart(poll, monkeypatch):
     import hashlib
 
@@ -255,6 +283,17 @@ def test_orca_restart_banner_without_second_version(poll):
         f.write("FINAL SINGLE POINT ENERGY -1.0\n****ORCA TERMINATED NORMALLY****\n")
     assert run("orca")["energy_hartree"] == -1
     assert run("orca", segment_index=0)["energy_hartree"] == -2
+
+
+def test_orca_rejects_unmarked_restart_after_normal_termination(poll):
+    path, run, _ = poll
+    path.write_text("FINAL SINGLE POINT ENERGY -2.0\n****ORCA TERMINATED NORMALLY****\n")
+    assert run("orca")["energy_hartree"] == -2
+    with path.open("a") as stream:
+        stream.write("FINAL SINGLE POINT ENERGY -3.0\n")
+    row = run("orca")
+    assert row["reason"] == "ambiguous_restart_after_termination"
+    assert "energy_hartree" not in row
 
 
 def test_orca_scan_exposes_confirmed_points_and_resets_after_restart(poll):
