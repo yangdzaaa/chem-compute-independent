@@ -11,6 +11,7 @@ from math import pi, sin
 from pathlib import Path
 
 import pytest
+from ase.io import read
 from mcp.client.stdio import stdio_client
 
 from mcp import ClientSession, StdioServerParameters
@@ -377,6 +378,18 @@ def test_aimd_tool_selection_to_mlp_and_project_scope(tmp_path):
                 )
             )
             successful, failed = second["frames"]
+            wrong_method = _vasp(project, name="wrong-method")
+            wrong_method["method_ref"] = "vasp-other-method"
+            _ok(
+                await _call(
+                    client,
+                    project,
+                    "ingest",
+                    store_path="wrong-method.db",
+                    segments=[wrong_method],
+                    execute=True,
+                )
+            )
             second_bind = await _call(
                 client,
                 project,
@@ -390,7 +403,13 @@ def test_aimd_tool_selection_to_mlp_and_project_scope(tmp_path):
                 ),
                 labels=[
                     dict(loc, frame_id=successful["frame_id"], source_to_label_atom_index=[0]),
-                    dict(loc, frame_id=failed["frame_id"], source_to_label_atom_index=[1]),
+                    dict(
+                        loc,
+                        frame_id=failed["frame_id"],
+                        source_to_label_atom_index=[0],
+                        label_store_path="wrong-method.db",
+                        expected_artifact_sha256=None,
+                    ),
                 ],
                 mlp_backfill=dict(
                     split="train",
@@ -405,6 +424,7 @@ def test_aimd_tool_selection_to_mlp_and_project_scope(tmp_path):
             second_training = second_bind["result"]
             assert second_training["accepted_count"] == 1
             assert second_training["rejected"][0]["frame_id"] == failed["frame_id"]
+            assert "method or energy convention" in second_training["rejected"][0]["reason"]
             assert not (project / "training-2" / failed["filename"]).exists()
             third = _ok(
                 await _call(
@@ -426,6 +446,14 @@ def test_aimd_tool_selection_to_mlp_and_project_scope(tmp_path):
                 )
             )
             assert third["feedback"]["selected_retry_steps"] == [failed["step"]]
+            assert third["feedback"]["retry_evidence"] == [
+                dict(
+                    step=failed["step"],
+                    frame_id=failed["frame_id"],
+                    status="rejected",
+                    reason=second_training["rejected"][0]["reason"],
+                )
+            ]
             third_bind = await _call(
                 client,
                 project,
@@ -757,7 +785,7 @@ def test_aimd_long_mcp_reply_and_warm_hash_check(tmp_path):
                 )
             )
             assert sealed["frame_count"] == 100_003 and sealed["committed_segments_updated"] == 1
-            assert sealed["recomputed_source_frames"] == 4
+            assert sealed["recomputed_source_frames"] == 1
             result = _ok(await _call(client, project, "analyze", store_path="long.db"))
             assert result["frames"] == 100_003
             assert result["observables"]["reported_thermodynamic_pressure_gpa"] == dict(
@@ -980,6 +1008,8 @@ def test_aimd_skill_spectrum_and_hydrogen_bond_source(tmp_path):
             assert "velocity_contcar_path" in definitions["Segment"]["properties"]
             assert "replace_changed_suffix" in definitions["Ingest"]["properties"]
             assert "VibrationOptions" in definitions and "InterfaceEvent" in definitions
+            assert "sparse_companions" in definitions["Segment"]["properties"]
+            assert "event_clip_max_frames" in definitions["SelectionOptions"]["properties"]
 
             async def invoke(current):
                 reply = await client.call_tool(
@@ -1042,6 +1072,8 @@ def test_aimd_skill_spectrum_and_hydrogen_bond_source(tmp_path):
                     assert spectrum["frequencies_thz"]["items"][density.index(max(density))] == 62.5
                     assert sum(density) * spectrum["frequency_bin_width_thz"] == pytest.approx(1)
                     assert result["samples"][0]["source_frames"][0]["step"] == 0
+                    assert spectrum["groups"]["items"][0]["label"] == "H"
+                    assert spectrum["groups"]["items"][0]["density_per_thz"]["items"] == density
                     rejected_options = args["request"]["options"] | {"sampling_interval_fs": 0.5}
                     other = _ok(
                         await invoke(
@@ -1059,6 +1091,116 @@ def test_aimd_skill_spectrum_and_hydrogen_bond_source(tmp_path):
                     assert event["confirmation_source"]["native_step"] == 2
                     assert event["confirmation_source"]["segment"] == 1
                     assert event["selected_source"]["native_step"] == 3
+                    assert result["event_clips"] == [
+                        dict(event_step=4, filename="event-4.extxyz", frame_count=4)
+                    ]
+                    manifest = json.loads((project / "hbond-clips/manifest.json").read_bytes())
+                    clip = project / "hbond-clips/event-4.extxyz"
+                    assert (
+                        manifest["file_sha256"][clip.name]
+                        == hashlib.sha256(clip.read_bytes()).hexdigest()
+                    )
+                    observed = read(clip, index=":")
+                    for atoms, origin in zip(
+                        observed, manifest["event_clips"][0]["frames"], strict=True
+                    ):
+                        source_frame = _ok(
+                            await _call(
+                                client, project, "frame", store_path=store, step=origin["step"]
+                            )
+                        )
+                        assert atoms.info["aimd_step"] == source_frame["step"]
+                        assert origin["source"] == {
+                            key: source_frame[key]
+                            for key in ("segment", "native_step", "source_frame")
+                        }
+                        assert (
+                            manifest["source_segments"][origin["source"]["segment"]]["artifacts"]
+                            == source_frame["artifacts"]
+                        )
+                        assert atoms.positions.flatten().tolist() == pytest.approx(
+                            [value for row in source_frame["positions_angstrom"] for value in row]
+                        )
+                        assert atoms.cell.array.tolist() == source_frame["cell_angstrom"]
+                        assert all(atoms.pbc)
+                    too_small = args["request"] | {"destination": "clip-too-small"}
+                    too_small["options"] = too_small["options"] | {"event_clip_max_frames": 2}
+                    rejected = await invoke(args | {"request": too_small})
+                    assert rejected["status"] != "ok"
+                    assert "event_clip_geometry_budget_exceeded" in rejected["result"]["message"]
+                    assert not (project / "clip-too-small").exists()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("engine", ["cp2k", "vasp"])
+def test_aimd_async_watermark_and_sparse_output_cadence(tmp_path, engine):
+    from packages.chem_compute_core.tests._mcp_test_helpers import skill_example
+
+    project = tmp_path.resolve()
+    pressure = project / "async-pressure.csv"
+    velocity = project / "async-vel.xyz"
+    pressure.write_text("step,time_fs,pressure\n")
+    velocity.write_text("1\ni=0, time=0\nH 0.1 0 0\n1\ni=2, time=2\nH 0.2 0 0")
+    args = skill_example("chem-md-real-compute-runbook", TOOL, case="asynchronous-watermark")
+    args["project_root"] = str(project)
+    spec = args["request"]["segments"][0]
+    if engine == "cp2k":
+        _cp2k(project / spec["path"], range(4))
+    else:
+        xdat = project / "XDATCAR"
+        _xdatcar(xdat, [(i, 6) for i in range(4)])
+        spec.pop("fixed_cell_angstrom")
+        spec.update(format="vasp_xdatcar", path=xdat.name, timestep_fs=1)
+
+    async def run():
+        async with _router(project) as client:
+
+            async def submit():
+                return (
+                    await client.call_tool(
+                        "chem_compute_call_tool",
+                        dict(server="md-analysis", tool=TOOL, arguments=args),
+                    )
+                ).structuredContent
+
+            first = await submit()
+            assert first["status"] == "partial", first
+            assert first["result"]["frame_count"] == 0
+            assert first["result"]["complete_frame_watermark"]["pending_native_step"] == 0
+            pressure.write_text("step,time_fs,pressure\n0,0,1000\n1,1,1000\n")
+            partial = await submit()
+            assert partial["status"] == "partial"
+            assert partial["result"]["complete_frame_watermark"] == dict(
+                native_step=1, step=1, pending_native_step=2, waiting_on=str(pressure)
+            )
+            assert partial["result"]["source_bytes_hashed"] == pressure.stat().st_size
+            paused = await submit()
+            assert paused["status"] == "partial"
+            assert (
+                paused["result"]["recomputed_source_frames"]
+                == paused["result"]["source_bytes_hashed"]
+                == 0
+            )
+            with pressure.open("a") as out:
+                out.write("2,2,1000\n3,3,2000\n")
+            advanced = _ok(await submit())
+            assert advanced["frame_count"] == 4 and advanced["open_segment"]
+            no_velocity = _ok(await _call(client, project, "frame", store_path="async.db", step=2))
+            assert "velocities_angstrom_per_fs" not in no_velocity
+            with velocity.open("a") as out:
+                out.write("\n")
+            spec["allow_partial_tail"] = False
+            sealed = _ok(await submit())
+            assert not sealed["open_segment"] and sealed["frame_count"] == 4
+            assert sealed["source_bytes_hashed"] == velocity.stat().st_size
+            frame = _ok(await _call(client, project, "frame", store_path="async.db", step=2))
+            assert frame["velocities_angstrom_per_fs"] == [[0.2, 0, 0]]
+            inspected = _ok(await _call(client, project, "inspect", store_path="async.db"))
+            evidence = inspected["segments"]["items"][0]["companions"]["stream_watermarks"]
+            assert evidence["velocity"] == dict(
+                last_parsed_native_step=2, matched_rows=2, sparse=True
+            )
 
     asyncio.run(run())
 

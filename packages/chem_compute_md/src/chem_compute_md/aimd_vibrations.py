@@ -15,7 +15,7 @@ from scipy.fft import irfft, next_fast_len, rfft
 from scipy.signal import periodogram
 
 from .aimd_models import VibrationOptions
-from .aimd_sampling_interface import _indices
+from .aimd_sampling_interface import _distances, _indices
 from .aimd_trajectory import trajectory_metadata, trajectory_snapshot
 
 
@@ -49,7 +49,56 @@ def _interval_velocity(left, right, pbc, bound, affine, check_cell):
     return raw / (right[1] - left[1]), None
 
 
-def _velocities(rows, options, indices, pbc, excluded):
+def _spectral_groups(request, indices, symbols, pbc):
+    if request.grouping == "all":
+        return [], None
+    if request.grouping == "interface_layer":
+        surface = _indices(request.interface_surface_atoms, symbols)
+        if np.intersect1d(indices, surface).size:
+            raise ValueError("interface surface atoms must be excluded from active velocity atoms")
+
+        def memberships(frame):
+            return np.fromiter(
+                (
+                    int(min(distances) > request.interface_layer_cutoff_angstrom)
+                    for _, distances in _distances(
+                        np.asarray(frame["positions_angstrom"]),
+                        frame["cell_angstrom"],
+                        pbc,
+                        indices,
+                        surface,
+                    )
+                ),
+                dtype=np.int16,
+                count=len(indices),
+            )
+
+        return ["interface", "outside", "crossing"], memberships
+    if request.grouping == "element":
+        labels = sorted({symbols[index] for index in indices})
+        membership = np.array([labels.index(symbols[index]) for index in indices])
+        return labels, lambda _: membership
+
+    labels = sorted(request.molecule_groups)
+    membership = np.full(len(indices), -1)
+    active = {atom: index for index, atom in enumerate(indices)}
+    for group, label in enumerate(labels):
+        atoms = _indices(request.molecule_groups[label], symbols)
+        if not label.strip() or len(label) > 80 or not len(atoms):
+            raise ValueError("molecule groups require bounded names and nonempty atom sets")
+        for atom in atoms:
+            if atom not in active:
+                continue
+            offset = active[atom]
+            if membership[offset] != -1:
+                raise ValueError("molecule groups overlap on an active atom")
+            membership[offset] = group
+    if np.any(membership < 0):
+        raise ValueError("molecule groups must cover every active velocity atom")
+    return labels, lambda _: membership
+
+
+def _velocities(rows, options, indices, pbc, excluded, memberships):
     stencil = deque(maxlen=3)
     previous_slope = None
     block = 0
@@ -91,6 +140,7 @@ def _velocities(rows, options, indices, pbc, excluded):
                 block,
                 [row_ref],
                 frame.get("velocity_source"),
+                memberships(frame) if memberships else None,
             )
             continue
         stencil.append(
@@ -100,6 +150,7 @@ def _velocities(rows, options, indices, pbc, excluded):
                 np.asarray(frame["positions_angstrom"])[indices],
                 np.asarray(frame["cell_angstrom"]),
                 row_ref,
+                memberships(frame) if memberships else None,
             )
         )
         if len(stencil) < 2:
@@ -124,23 +175,34 @@ def _velocities(rows, options, indices, pbc, excluded):
             before = stencil[0]
             dt_left, dt_right = left[1] - before[1], right[1] - left[1]
             velocity = (dt_right * previous_slope + dt_left * slope) / (dt_left + dt_right)
-            yield left[4], velocity, block, [point[4] for point in stencil], "centered_coordinates"
+            yield (
+                left[4],
+                velocity,
+                block,
+                [point[4] for point in stencil],
+                "centered_coordinates",
+                left[5],
+            )
         previous_slope = slope
 
 
 class _SpectralBlocks:
-    def __init__(self, options, atom_count):
+    def __init__(self, options, atom_count, labels):
         self.options = options
         self.dt = options.sampling_interval_fs
         n = options.block_frames
         if self.dt is not None and n * atom_count > 1_000_000:
             raise ValueError("spectral block exceeds one million atom samples")
         self.pending = []
+        self.pending_groups = []
+        self.labels = labels
+        self.group_psd = np.zeros((len(labels), n // 2 + 1))
+        self.group_counts = np.zeros(len(labels), dtype=np.int64)
         self.previous_time = self.previous_block = None
         self.spectra = self.correlation = self.frequencies = None
         self.blocks = self.discarded = self.breaks = 0
 
-    def add(self, time, block, velocity):
+    def add(self, time, block, velocity, groups):
         if self.dt is None:
             return
         if self.previous_time is not None and (
@@ -149,9 +211,12 @@ class _SpectralBlocks:
         ):
             self.discarded += len(self.pending)
             self.pending.clear()
+            self.pending_groups.clear()
             self.breaks += 1
         self.previous_time, self.previous_block = time, block
         self.pending.append(velocity)
+        if groups is not None:
+            self.pending_groups.append(groups)
         if len(self.pending) != self.options.block_frames:
             return
         array = np.asarray(self.pending)
@@ -166,6 +231,17 @@ class _SpectralBlocks:
         power = np.abs(rfft(array, n=fft_size, axis=0)) ** 2
         vacf = irfft(power.sum(axis=(1, 2)), n=fft_size)[:n] / np.arange(n, 0, -1)
         spectrum = psd.sum(axis=(1, 2))
+        if self.labels:
+            assignments = self.pending_groups[0]
+            if self.options.grouping == "interface_layer":
+                moved = np.any(np.asarray(self.pending_groups) != assignments, axis=0)
+                assignments = np.where(moved, 2, assignments)
+            self.pending_groups.clear()
+            per_atom = psd.sum(axis=2)
+            for group in np.unique(assignments):
+                matches = assignments == group
+                self.group_psd[group] += per_atom[:, matches].sum(axis=1)
+                self.group_counts[group] += np.count_nonzero(matches)
         if self.blocks:
             self.spectra += spectrum
             self.correlation += vacf
@@ -202,6 +278,19 @@ class _SpectralBlocks:
             normalized_vacf=(self.correlation / self.correlation[0]).tolist()
             if self.correlation[0] > 0
             else None,
+            groups=[
+                dict(
+                    label=label,
+                    atom_blocks=int(count),
+                    fraction_of_total_power=float(power.sum() * df / integral)
+                    if integral > 0
+                    else None,
+                    density_per_thz=(power / integral).tolist() if integral > 0 else None,
+                )
+                for label, count, power in zip(
+                    self.labels, self.group_counts, self.group_psd, strict=True
+                )
+            ],
         )
 
 
@@ -236,22 +325,23 @@ def analyze_aimd_vibrations(store_path: str | Path, options: dict, *, check_sour
         if dof is not None and dof > 3 * len(indices):
             raise ValueError("kinetic degrees of freedom exceed 3N active")
         weights = np.sqrt(masses[:, None]) if request.mass_weighted else 1
+        labels, memberships = _spectral_groups(request, indices, symbols, meta["pbc"])
         rows = connection.execute(
             "SELECT step, time_fs, segment, native_step, structure, scf, gap_before FROM frames "
             "WHERE step BETWEEN ? AND ? ORDER BY step",
             request.sql_args(),
         )
         excluded, samples, segments_seen = Counter(), [], set()
-        blocks = _SpectralBlocks(request, len(indices))
+        blocks = _SpectralBlocks(request, len(indices), labels)
         count, energy_sum = 0, 0.0
-        for (step, time, _, _), velocity, block, refs, source in _velocities(
-            rows, request, indices, meta["pbc"], excluded
+        for (step, time, _, _), velocity, block, refs, source, groups in _velocities(
+            rows, request, indices, meta["pbc"], excluded, memberships
         ):
             count += 1
             segments_seen.update(ref[2] for ref in refs)
             kinetic = float(np.dot(masses, np.square(velocity).sum(axis=1)) / (2 * units.fs**2))
             energy_sum += kinetic
-            blocks.add(time, block, velocity * weights)
+            blocks.add(time, block, velocity * weights, groups)
             if len(samples) < request.sample_limit:
                 samples.append(
                     dict(
@@ -259,6 +349,9 @@ def analyze_aimd_vibrations(store_path: str | Path, options: dict, *, check_sour
                         time_fs=time,
                         velocities_angstrom_per_fs=velocity.tolist(),
                         velocity_source=source,
+                        spectral_groups=[labels[group] for group in groups]
+                        if groups is not None
+                        else None,
                         source_frames=[
                             dict(step=s, time_fs=t, segment=g, native_step=n) for s, t, g, n in refs
                         ],
@@ -278,6 +371,7 @@ def analyze_aimd_vibrations(store_path: str | Path, options: dict, *, check_sour
             if count and dof
             else None,
             window=request.window,
+            grouping=request.grouping,
             mean_removed=request.remove_mean,
             mass_weighted=request.mass_weighted,
             scipy_version=scipy.__version__,

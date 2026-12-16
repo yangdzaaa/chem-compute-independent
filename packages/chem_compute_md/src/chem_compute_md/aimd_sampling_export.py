@@ -8,7 +8,7 @@ import os
 import random
 import re
 from bisect import bisect_left
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from pathlib import Path
 from typing import Literal
 
@@ -82,6 +82,25 @@ def _feedback_state(connection, metadata, feedback):
         raise ValueError("retry_steps must be unique previous proposals without accepted labels")
     if len(accepted | history.keys()) > 10000:
         raise ValueError("feedback exceeds the trajectory history window")
+    current_proposals = {item["step"]: item["frame_id"] for item in selection.get("frames", [])}
+    rejection_by_id = {item["frame_id"]: item["reason"] for item in training.get("rejected", [])}
+    missing = set(training.get("missing_frame_ids", []))
+    retry_evidence = []
+    for step in sorted(retries):
+        frame_id = current_proposals.get(step)
+        if frame_id in rejection_by_id:
+            retry_evidence.append(
+                dict(
+                    step=step,
+                    frame_id=frame_id,
+                    status="rejected",
+                    reason=rejection_by_id[frame_id],
+                )
+            )
+        elif frame_id in missing:
+            retry_evidence.append(dict(step=step, frame_id=frame_id, status="missing_label"))
+        else:
+            retry_evidence.append(dict(step=step, frame_id=frame_id, status="unknown"))
     unavailable = []
     anchors = []
     for step in sorted(accepted | retries):
@@ -104,6 +123,7 @@ def _feedback_state(connection, metadata, feedback):
         retries=retries,
         unavailable=unavailable,
         anchors=anchors,
+        retry_evidence=retry_evidence,
     )
 
 
@@ -442,6 +462,71 @@ def _write_new_bundle(destination: Path, files, manifest, *, max_bytes=None) -> 
     return str(path)
 
 
+def _event_clips(connection, request, entries, natoms, atom_budget):
+    settings = request.pair_event or request.interface_event
+    key = "pair_event" if request.pair_event else "interface_event"
+    events = {item[key]["step"]: item[key]["time_fs"] for item in entries}
+    clips, files, omitted = [], [], []
+    seen = set()
+    for event_step, time in sorted(events.items()):
+        params = (*request.sql_args(), time - settings.before_fs, time + settings.after_fs)
+        rows = connection.execute(
+            "SELECT step, time_fs, gap_before, scf FROM frames "
+            "WHERE step BETWEEN ? AND ? AND time_fs BETWEEN ? AND ? ORDER BY step",
+            params,
+        )
+        limit = request.event_clip_max_frames
+        steps = deque(maxlen=limit + 1)
+        found = False
+        for row in rows:
+            acceptable = row["scf"] == "converged" or (
+                row["scf"] == "unknown" and not request.converged_only
+            )
+            if row["gap_before"] or not acceptable:
+                if found:
+                    break
+                steps.clear()
+            if acceptable:
+                steps.append(row["step"])
+            found = found or row["step"] == event_step
+            if found and len(steps) > limit:
+                raise ValueError("event_clip_geometry_budget_exceeded_narrow_the_window")
+        if not found or not (steps[0] < event_step < steps[-1]):
+            omitted.append(
+                dict(event_step=event_step, reason="event_not_bracketed_by_trusted_frames")
+            )
+            continue
+        if seen.intersection(steps):
+            omitted.append(dict(event_step=event_step, reason="overlap_with_exported_clip"))
+            continue
+        if len(seen) + len(steps) > request.event_clip_max_frames or (
+            atom_budget is not None
+            and (len(seen) + len(steps) + len(entries)) * natoms > atom_budget
+        ):
+            raise ValueError("event_clip_geometry_budget_exceeded_narrow_the_window")
+        seen.update(steps)
+        name = f"event-{event_step}.extxyz"
+        frames, origins = [], []
+        for step in steps:
+            frame = read_aimd_frame(connection, step)
+            identity = selection_frame_identity(frame)
+            atoms = _atoms(identity["geometry"], identity["frame_id"])
+            atoms.info.update(aimd_step=step, aimd_time_fs=frame["time_fs"])
+            frames.append(atoms)
+            origins.append(
+                dict(
+                    step=step,
+                    time_fs=frame["time_fs"],
+                    scf=frame["scf"],
+                    frame_id=identity["frame_id"],
+                    source={key: frame[key] for key in ("segment", "native_step", "source_frame")},
+                )
+            )
+        clips.append(dict(event_step=event_step, filename=name, frames=origins))
+        files.append((name, frames))
+    return clips, files, omitted
+
+
 def export_aimd_frames(
     store_path: str | Path,
     options: dict,
@@ -453,6 +538,9 @@ def export_aimd_frames(
 ) -> dict:
     """Select frames under one read snapshot and optionally export a re-label bundle."""
     request = SelectionOptions.model_validate(options)
+    if request.event_clip_max_frames is not None and destination is None:
+        raise ValueError("event clip export requires a new destination")
+    clip_files = []
     with trajectory_snapshot(store_path, check_source=check_source) as connection:
         metadata = trajectory_metadata(connection)
         previous = _feedback_state(connection, metadata, feedback)
@@ -475,6 +563,11 @@ def export_aimd_frames(
         for target in entries:
             frame = read_aimd_frame(connection, target["step"])
             manifest["frames"].append({**selection_frame_identity(frame), **target})
+        if request.event_clip_max_frames is not None:
+            clips, clip_files, omitted = _event_clips(
+                connection, request, entries, len(metadata["symbols"]), max_selection_atoms
+            )
+            manifest.update(event_clips=clips, omitted_event_clips=omitted)
         history = dict(previous["history"]) if previous else {}
         history.update({item["step"]: item["geometry_sha256"] for item in manifest["frames"]})
         manifest["proposal_geometry_by_step"] = {
@@ -488,17 +581,21 @@ def export_aimd_frames(
                 accepted_count=len(previous["accepted"]),
                 requested_retry_steps=sorted(previous["retries"]),
                 unavailable_steps=previous["unavailable"],
+                retry_evidence=previous["retry_evidence"],
                 selected_retry_steps=sorted(
                     previous["retries"] & {item["step"] for item in manifest["frames"]}
                 ),
             )
     if destination is not None and manifest["frames"]:
-        files = (
+        files = [
             (frame["filename"], _atoms(frame["geometry"], frame["frame_id"]))
             for frame in manifest["frames"]
-        )
+        ]
         manifest["manifest_path"] = _write_new_bundle(
-            Path(destination).resolve(), files, manifest, max_bytes=request.max_export_bytes
+            Path(destination).resolve(),
+            [*files, *clip_files],
+            manifest,
+            max_bytes=request.max_export_bytes,
         )
     return manifest
 

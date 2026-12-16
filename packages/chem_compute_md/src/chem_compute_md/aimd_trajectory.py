@@ -54,6 +54,23 @@ def _receipt(path: Path) -> tuple[dict, tuple]:
     return {"path": str(path), "sha256": digest, "bytes": stamp[2]}, stamp
 
 
+def _segment_receipts(segment, previous, *, check_path=None):
+    stored = json.loads(previous["receipts"]) if previous else {}
+    fingerprints = json.loads(previous["audit"]).get("_file_fingerprints", {}) if previous else {}
+    receipts, stamps = {}, {}
+    hashed_bytes = 0
+    for role, path in segment.paths().items():
+        if check_path is not None:
+            path = check_path(path)
+        stamp = _fingerprint(path)
+        if stored.get(role, {}).get("path") == str(path) and fingerprints.get(role) == list(stamp):
+            receipts[role], stamps[role] = stored[role], stamp
+        else:
+            receipts[role], stamps[role] = _receipt(path)
+            hashed_bytes += stamps[role][2]
+    return receipts, stamps, hashed_bytes
+
+
 def _connect(path: Path, *, read_only: bool = False) -> sqlite3.Connection:
     mode = "ro" if read_only else "rw"
     connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode={mode}", uri=True, timeout=30)
@@ -107,13 +124,10 @@ def _create_store_exclusively(path: Path) -> None:
         staging.unlink()
 
 
-def verify_aimd_sources(connection, check_path: Callable[[Path], Path], *, report=False, stop=None):
+def verify_aimd_sources(connection, check_path: Callable[[Path], Path], *, report=False):
     verified = {}
     result = []
-    for row in connection.execute(
-        "SELECT idx, spec, receipts FROM segments WHERE idx<? ORDER BY idx",
-        (stop if stop is not None else 2**63 - 1,),
-    ):
+    for row in connection.execute("SELECT idx, spec, receipts FROM segments ORDER BY idx"):
         sources = Segment.model_validate_json(row["spec"]).paths()
         receipts = json.loads(row["receipts"])
         if sources.keys() != receipts.keys():
@@ -159,7 +173,11 @@ def trajectory_metadata(connection: sqlite3.Connection) -> dict:
             index=row["idx"],
             source=json.loads(row["spec"]),
             artifacts=json.loads(row["receipts"]),
-            **json.loads(row["audit"]),
+            **{
+                name: value
+                for name, value in json.loads(row["audit"]).items()
+                if not name.startswith("_")
+            },
         )
         for row in connection.execute("SELECT * FROM segments ORDER BY idx")
     ]
@@ -335,16 +353,16 @@ def _fill_missing(connection, index, step, frame, segment, anchor):
     return right["step"]
 
 
-def _segment_frames(segment, companions):
+def _segment_frames(segment, companions, *, resume=None):
     try:
-        yield from read_frames(segment, companions)
+        yield from read_frames(segment, companions, resume=resume)
     except TrajectorySourceError as exc:
         if not segment.allow_partial_tail or exc.code not in TAIL_ERRORS:
             raise
         companions["pending_tail"] = exc.as_dict()
 
 
-def _append(connection, index: int, segment: Segment) -> dict:
+def _append(connection, index: int, segment: Segment, *, prior_audit=None) -> dict:
     previous = connection.execute(
         "SELECT step, time_fs, segment, structure FROM frames ORDER BY step DESC LIMIT 1"
     ).fetchone()
@@ -382,7 +400,19 @@ def _append(connection, index: int, segment: Segment) -> dict:
     recovered = 0
     observed_modes = set()
     repair_left, pending_right = None, None
-    for frame in _segment_frames(segment, companions):
+    resume = None
+    if prior_audit is not None:
+        rows = prior_audit["source_frames"]
+        added = prior_audit["added_frames"]
+        overlaps = prior_audit["overlap_frames"]
+        gaps = prior_audit["gaps"]
+        cell_changed = prior_audit["cell_changed"]
+        missing_boundary_overlap = prior_audit["missing_boundary_overlap"]
+        observed_last = prior_audit["last_native_step_observed"]
+        observed_modes.add(prior_audit["calculation_mode"])
+        resume = prior_audit["_resume_cursor"]
+        companions["_resume_cursor"] = resume
+    for frame in _segment_frames(segment, companions, resume=resume):
         rows += 1
         observed_modes.add(frame.calculation_mode)
         observed_last = frame.native_step
@@ -492,10 +522,15 @@ def _append(connection, index: int, segment: Segment) -> dict:
             step=observed_last,
         )
     expected_end = segment.expected_last_step
-    if not rows or (
+    pending = companions.pop("pending_tail", None)
+    resume_cursor = companions.pop("_resume_cursor", None)
+    if (not rows and pending is None) or (
         expected_end is not None
         and expected_end != observed_last
-        and (not segment.allow_partial_tail or observed_last > expected_end)
+        and (
+            not segment.allow_partial_tail
+            or (observed_last is not None and observed_last > expected_end)
+        )
     ):
         raise TrajectorySourceError(
             "incomplete_segment",
@@ -514,7 +549,13 @@ def _append(connection, index: int, segment: Segment) -> dict:
         companions=companions,
         expected_end_verified=expected_end is not None and observed_last == expected_end,
         last_native_step_observed=observed_last,
-        pending_tail=companions.pop("pending_tail", None),
+        pending_tail=pending,
+        complete_frame_watermark=dict(
+            native_step=observed_last,
+            step=observed_last + segment.step_offset if observed_last is not None else None,
+            pending_native_step=pending["native_step"] if pending else None,
+            waiting_on=pending["path"] if pending else None,
+        ),
         open_segment=segment.allow_partial_tail,
         overlap_policy="earliest_frame_retained_after_comparing_geometry_and_common_evidence",
         missing_boundary_overlap=missing_boundary_overlap,
@@ -539,7 +580,37 @@ def _append(connection, index: int, segment: Segment) -> dict:
         ),
         parser_version=SCHEMA,
         ase_version=ase.__version__,
+        _resume_cursor=resume_cursor if segment.allow_partial_tail else None,
     )
+
+
+def _can_resume_append(segment, previous, receipts, old_audit):
+    if (
+        not old_audit.get("_resume_cursor")
+        or not old_audit["added_frames"]
+        or old_audit["parser_version"] != SCHEMA
+        or old_audit["ase_version"] != ase.__version__
+    ):
+        return False, 0
+    old_receipts = json.loads(previous["receipts"])
+    hashed_bytes = 0
+    for role, path in segment.paths().items():
+        old = old_receipts[role]
+        current = receipts[role]
+        if current == old:
+            continue
+        if current["path"] != old["path"] or current["bytes"] <= old["bytes"]:
+            return False, hashed_bytes
+        digest = hashlib.sha256()
+        remaining = old["bytes"]
+        with path.open("rb") as handle:
+            while remaining and (chunk := handle.read(min(remaining, 1 << 20))):
+                digest.update(chunk)
+                remaining -= len(chunk)
+                hashed_bytes += len(chunk)
+        if remaining or digest.hexdigest() != old["sha256"]:
+            return False, hashed_bytes
+    return True, hashed_bytes
 
 
 def _replace_open_segment(connection, index, segment):
@@ -550,7 +621,8 @@ def _replace_open_segment(connection, index, segment):
     connection.execute("CREATE UNIQUE INDEX temp.prior_tail_step ON prior_tail(step)")
     connection.execute("DELETE FROM frames WHERE segment=?", (index,))
     audit = _append(connection, index, segment)
-    natoms = len(json.loads(connection.execute("SELECT symbols FROM atom_identity").fetchone()[0]))
+    identity = connection.execute("SELECT symbols FROM atom_identity").fetchone()
+    natoms = len(json.loads(identity[0])) if identity else 0
     for old in connection.execute("SELECT * FROM prior_tail ORDER BY step"):
         new = connection.execute(
             "SELECT * FROM frames WHERE step=? AND segment=?", (old["step"], index)
@@ -609,27 +681,38 @@ def _replay_changed_suffix(connection, sources, start, check_source):
     """Replace a changed suffix as one transaction while keeping readers on a complete snapshot."""
     with connection:
         connection.execute("BEGIN IMMEDIATE")
-        existing = connection.execute("SELECT COUNT(*) FROM segments").fetchone()[0]
+        recorded = {
+            row["idx"]: row for row in connection.execute("SELECT * FROM segments ORDER BY idx")
+        }
+        existing = len(recorded)
         if start > existing or start + len(sources) < existing:
             raise ValueError(
                 "suffix replacement requires every committed segment from start_segment"
             )
-        if start:
-            (preceding_spec,) = connection.execute(
-                "SELECT spec FROM segments WHERE idx=?", (start - 1,)
-            ).fetchone()
-            if Segment.model_validate_json(preceding_spec).allow_partial_tail:
+        hashed_bytes = 0
+        prefix_stamps = {}
+        for index in range(start):
+            previous = recorded[index]
+            source = Segment.model_validate_json(previous["spec"])
+            if source.allow_partial_tail:
                 raise ValueError("suffix replacement cannot skip an open segment")
-        verified_prefix = verify_aimd_sources(connection, check_source, report=True, stop=start)
-        if any(not item["verified"] for item in verified_prefix):
-            raise ValueError("earlier source is stale; begin replacement at its segment")
+            try:
+                receipts, stamps, hashed = _segment_receipts(
+                    source, previous, check_path=check_source
+                )
+            except (OSError, ValueError) as exc:
+                raise ValueError(f"cannot verify earlier source at segment {index}: {exc}") from exc
+            hashed_bytes += hashed
+            if _json(receipts) != previous["receipts"]:
+                raise ValueError(f"earlier source is stale; begin replacement at segment {index}")
+            prefix_stamps.update({path: stamps[role] for role, path in source.paths().items()})
         cached = 0
         first_changed = None
         for index, source in enumerate(sources, start):
-            previous = connection.execute(
-                "SELECT spec, receipts FROM segments WHERE idx=?", (index,)
-            ).fetchone()
-            receipts = _json({role: _receipt(path)[0] for role, path in source.paths().items()})
+            previous = recorded.get(index)
+            evidence, first_stamps, hashed = _segment_receipts(source, previous)
+            hashed_bytes += hashed
+            receipts = _json(evidence)
             if (
                 previous is None
                 or source != Segment.model_validate_json(previous["spec"])
@@ -637,6 +720,9 @@ def _replay_changed_suffix(connection, sources, start, check_source):
             ):
                 first_changed = index
                 break
+            prefix_stamps.update(
+                {path: first_stamps[role] for role, path in source.paths().items()}
+            )
             cached += 1
         if first_changed is None:
             return trajectory_metadata(connection) | dict(
@@ -644,19 +730,18 @@ def _replay_changed_suffix(connection, sources, start, check_source):
                 committed_segments_added=0,
                 committed_segments_updated=0,
                 recomputed_source_frames=0,
+                source_bytes_hashed=hashed_bytes,
             )
         suffix = sources[first_changed - start :]
         if any(source.expected_last_step is None for source in suffix):
             raise ValueError(
                 "sealed suffix replacement requires expected_last_step for each replayed segment"
             )
-        historical_repairs = connection.execute(
-            "SELECT spec FROM segments WHERE idx>=?", (first_changed,)
-        )
         if first_changed and (
             any(source.fill_missing_steps for source in suffix)
             or any(
-                Segment.model_validate_json(row[0]).fill_missing_steps for row in historical_repairs
+                Segment.model_validate_json(recorded[index]["spec"]).fill_missing_steps
+                for index in range(first_changed, existing)
             )
         ):
             raise ValueError(
@@ -669,10 +754,13 @@ def _replay_changed_suffix(connection, sources, start, check_source):
         recomputed = 0
         for index, source in enumerate(suffix, first_changed):
             spec = _json(source.model_dump(mode="json"))
-            receipts, stamps = {}, {}
-            for role, path in source.paths().items():
-                receipts[role], stamps[role] = _receipt(path)
+            if index == first_changed:
+                receipts, stamps = evidence, first_stamps
+            else:
+                receipts, stamps, hashed = _segment_receipts(source, recorded.get(index))
+                hashed_bytes += hashed
             audit = _append(connection, index, source)
+            audit["_file_fingerprints"] = stamps
             if any(_fingerprint(path) != stamps[role] for role, path in source.paths().items()):
                 raise TrajectorySourceError(
                     "source_changed", "source changed during ingest", path=source.path
@@ -682,12 +770,15 @@ def _replay_changed_suffix(connection, sources, start, check_source):
                 (index, spec, _json(receipts), _json(audit)),
             )
             recomputed += audit["source_frames"]
+        if any(_fingerprint(path) != stamp for path, stamp in prefix_stamps.items()):
+            raise ValueError("earlier source changed during suffix replacement")
         return trajectory_metadata(connection) | dict(
             cached_segments=cached,
             committed_segments_added=max(0, start + len(sources) - existing),
             committed_segments_updated=max(0, existing - first_changed),
             recomputed_source_frames=recomputed,
             first_recomputed_segment=first_changed,
+            source_bytes_hashed=hashed_bytes,
         )
 
 
@@ -756,18 +847,18 @@ def ingest_aimd_trajectory(
         added = 0
         updated = 0
         recomputed = 0
+        hashed_bytes = 0
         for index, segment in enumerate(sources, start_segment):
             previous = None
             try:
                 with connection:
                     connection.execute("BEGIN IMMEDIATE")
                     spec = _json(segment.model_dump(mode="json"))
-                    receipts, stamps = {}, {}
-                    for role, path in segment.paths().items():
-                        receipts[role], stamps[role] = _receipt(path)
                     previous = connection.execute(
-                        "SELECT spec, receipts FROM segments WHERE idx=?", (index,)
+                        "SELECT spec, receipts, audit FROM segments WHERE idx=?", (index,)
                     ).fetchone()
+                    receipts, stamps, hashed = _segment_receipts(segment, previous)
+                    hashed_bytes += hashed
                     receipts_json = _json(receipts)
                     if previous is not None:
                         if receipts_json == previous[
@@ -799,11 +890,19 @@ def ingest_aimd_trajectory(
                                 "manifest or bytes differ from the committed segment",
                                 path=segment.path,
                             )
-                    audit = (
-                        _replace_open_segment(connection, index, segment)
-                        if previous is not None
-                        else _append(connection, index, segment)
-                    )
+                    reused_frames = 0
+                    if previous is None:
+                        audit = _append(connection, index, segment)
+                    else:
+                        old_audit = json.loads(previous["audit"])
+                        resume, hashed = _can_resume_append(segment, previous, receipts, old_audit)
+                        hashed_bytes += hashed
+                        if resume:
+                            audit = _append(connection, index, segment, prior_audit=old_audit)
+                            reused_frames = old_audit["source_frames"]
+                        else:
+                            audit = _replace_open_segment(connection, index, segment)
+                    audit["_file_fingerprints"] = stamps
                     if any(
                         _fingerprint(path) != stamps[role] for role, path in segment.paths().items()
                     ):
@@ -818,7 +917,7 @@ def ingest_aimd_trajectory(
                     )
                 added += previous is None
                 updated += previous is not None
-                recomputed += audit["source_frames"]
+                recomputed += audit["source_frames"] - reused_frames
             except (OSError, TrajectorySourceError) as exc:
                 error = (
                     exc.as_dict()
@@ -832,6 +931,7 @@ def ingest_aimd_trajectory(
                     committed_segments_added=added,
                     committed_segments_updated=updated,
                     recomputed_source_frames=recomputed,
+                    source_bytes_hashed=hashed_bytes,
                     error=error,
                     store_path=str(store_path),
                     **trajectory_metadata(connection),
@@ -848,6 +948,8 @@ def ingest_aimd_trajectory(
             committed_segments_added=added,
             committed_segments_updated=updated,
             recomputed_source_frames=recomputed,
+            source_bytes_hashed=hashed_bytes,
+            complete_frame_watermark=tail.get("complete_frame_watermark"),
             pending_tail=tail.get("pending_tail"),
             open_segment=bool(tail.get("open_segment")),
             first_requested_segment=start_segment,

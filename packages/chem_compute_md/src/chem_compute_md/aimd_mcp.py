@@ -93,6 +93,8 @@ class Vibrations(Request):
     options: VibrationOptions
     bin_offset: int = Field(default=0, ge=0, le=8191)
     bin_limit: int = Field(default=512, ge=1, le=2048)
+    group_offset: int = Field(default=0, ge=0)
+    group_limit: int = Field(default=4, ge=1, le=8)
     detail: WireDetail = "full"
 
 
@@ -291,7 +293,10 @@ def _bind(paths, store, request, destination):
             expected = selection_frame_identity(read_aimd_frame(connection, item["step"]))
             if any(item.get(key) != value for key, value in expected.items()):
                 raise ValueError("selection_manifest_frame_does_not_match_store")
-        manifest["source_segments"] = trajectory_metadata(connection)["segments"]
+        segments = trajectory_metadata(connection)["segments"]
+        manifest["source_segments"] = segments
+        if manifest.get("trajectory_id") != segments[0]["source"].get("trajectory_id"):
+            raise ValueError("selection_manifest_mother_trajectory_does_not_match_store")
     groups = defaultdict(list)
     for label in request.labels:
         groups[paths.store(label.label_store_path)].append(label)
@@ -377,6 +382,15 @@ def _response_summary(request, result):
             for item in frames[:128]
         ]
         summary["frames_shown"] = len(summary["frames"])
+        if "event_clips" in summary:
+            summary["event_clips"] = [
+                dict(
+                    event_step=clip["event_step"],
+                    filename=clip["filename"],
+                    frame_count=len(clip["frames"]),
+                )
+                for clip in summary["event_clips"]
+            ]
     if isinstance(request, Label):
         for key in (
             "positions_angstrom",
@@ -576,6 +590,13 @@ def _execute(operation, paths, store):
         for key in ("frequencies_thz", "density_per_thz", "lags_fs", "normalized_vacf"):
             if spectrum.get(key) is not None:
                 spectrum[key] = _window(spectrum[key], operation.bin_offset, operation.bin_limit)
+        if groups := spectrum.get("groups"):
+            spectrum["groups"] = _window(groups, operation.group_offset, operation.group_limit)
+            for group in spectrum["groups"]["items"]:
+                if group["density_per_thz"] is not None:
+                    group["density_per_thz"] = _window(
+                        group["density_per_thz"], operation.bin_offset, operation.bin_limit
+                    )
         return result
     if isinstance(operation, Select):
         feedback = None

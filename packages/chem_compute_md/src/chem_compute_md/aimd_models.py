@@ -78,6 +78,11 @@ class Segment(BaseModel):
     allow_partial_tail: bool = Field(
         default=False, description="Accept the complete prefix of the final, still-open segment."
     )
+    sparse_companions: list[Literal["velocity", "pressure", "stress", "force", "thermo"]] = Field(
+        default_factory=list,
+        max_length=5,
+        description="Declared slower streams. A missing row contributes unknown evidence.",
+    )
     fill_missing_steps: bool = Field(
         default=False,
         description="Fill previously missing steps bracketed by verified observations.",
@@ -126,6 +131,10 @@ class Segment(BaseModel):
             raise ValueError("configuration-marker mapping is only for XDATCAR")
         if self.fill_missing_steps and self.allow_partial_tail:
             raise ValueError("historical gap repair requires a closed segment")
+        if len(set(self.sparse_companions)) != len(self.sparse_companions) or any(
+            getattr(self, f"{role}_path") is None for role in self.sparse_companions
+        ):
+            raise ValueError("sparse companions must name unique supplied streams")
         return self
 
     def paths(self) -> dict[str, Path]:
@@ -256,6 +265,10 @@ class VibrationOptions(SamplingWindow):
     kinetic_degrees_of_freedom: int | None = Field(default=None, ge=1)
     converged_only: bool = False
     sample_limit: int = Field(default=0, ge=0, le=32)
+    grouping: Literal["all", "element", "molecule", "interface_layer"] = "all"
+    molecule_groups: dict[str, list[int]] = Field(default_factory=dict, max_length=128)
+    interface_surface_atoms: list[int] = Field(default_factory=list, max_length=2048)
+    interface_layer_cutoff_angstrom: float | None = Field(default=None, gt=0)
 
     @model_validator(mode="after")
     def check_velocity_source(self) -> VibrationOptions:
@@ -266,6 +279,14 @@ class VibrationOptions(SamplingWindow):
             raise ValueError(
                 "coordinate frame and displacement bound apply to coordinate differences"
             )
+        if bool(self.molecule_groups) != (self.grouping == "molecule"):
+            raise ValueError("molecule grouping requires explicit molecule_groups")
+        layer_settings = (
+            bool(self.interface_surface_atoms),
+            self.interface_layer_cutoff_angstrom is not None,
+        )
+        if layer_settings != (self.grouping == "interface_layer",) * 2:
+            raise ValueError("interface layer grouping requires both surface atoms and a cutoff")
         return self
 
 
@@ -352,11 +373,23 @@ class SelectionOptions(SamplingWindow):
     converged_only: bool = False
     pair_event: PairEvent | None = None
     interface_event: InterfaceEvent | None = None
+    event_clip_max_frames: int | None = Field(
+        default=None,
+        ge=2,
+        le=512,
+        description="Export contiguous geometry clips for selected events within this total frame budget.",
+    )
 
     @model_validator(mode="after")
     def check_bins(self) -> SelectionOptions:
         if self.pair_event is not None and self.interface_event is not None:
             raise ValueError("choose one pair or interface event filter")
+        if (
+            self.event_clip_max_frames is not None
+            and self.pair_event is None
+            and self.interface_event is None
+        ):
+            raise ValueError("event clips require a pair or interface event filter")
         if (
             self.interface_event is not None
             and self.interface_event.kind == "proton_transfer"
