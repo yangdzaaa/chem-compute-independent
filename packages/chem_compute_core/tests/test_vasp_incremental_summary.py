@@ -436,11 +436,12 @@ def test_observation_page_reports_only_changes_and_errors_stdio(tmp_path, record
 
     example = skill_example("chem-vasp-real-compute-runbook", "vasp_parse_outcar_summary", case="progress_page")
     entries = []
+    small = " NIONS=1\nIteration 1( 1)\n EDIFF is reached\nTOTAL-FORCE\n-----\n0 0 0 0 0 2\n-----\n"
     for index in range(1000):
         directory = tmp_path / str(index)
         directory.mkdir()
         path = directory / "OUTCAR"
-        path.write_text("free energy TOTEN = -1 eV\n" + (" filler\n" * 500_000 if index == 0 else ""))
+        path.write_text(small + (" filler\n" * 500_000 if index == 0 else ""))
         entries.append({"id": str(index), "path": str(path)})
     env = {"CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "cache")}
     process = start_mcp_server("compute", env_overrides=env)
@@ -485,6 +486,7 @@ def test_observation_page_reports_only_changes_and_errors_stdio(tmp_path, record
 
         cold, unchanged, _ = scan("page_cold")
         assert [row["id"] for row in cold] == [entry["id"] for entry in entries] and unchanged == 0
+        assert all(row["complete_force_blocks"] == 1 for row in cold)
         for row, entry in zip(cold, entries, strict=True):
             entry["if_observation_version"] = row["observation_version"]
         process.kill()
@@ -496,12 +498,13 @@ def test_observation_page_reports_only_changes_and_errors_stdio(tmp_path, record
         from pathlib import Path
 
         with Path(entries[0]["path"]).open("a") as handle:
-            handle.write("free energy TOTEN = -3 eV\n")
+            handle.write("Iteration 2( 1)\nTOTAL-FORCE\n-----\n0 0 0 0 0 1.25\n-----\n EDIFF is reached\n")
         Path(entries[700]["path"]).unlink()
         changed, unchanged, _ = scan("page_changed", limit=500)
         assert unchanged == 998 and [row["id"] for row in changed] == ["0", "700"]
         assert changed[0]["read_strategy"] == "append"
-        assert changed[0]["total_energy_ev"] == -3
+        assert changed[0]["max_force_ev_per_ang"] == 1.25
+        assert changed[0]["active_max_force_ev_per_ang"] is None
         assert changed[1]["blockers"] == ["incremental_source_missing"]
         serial, unchanged, _ = scan("page_serial", workers=1)
         assert unchanged == 998
@@ -511,7 +514,7 @@ def test_observation_page_reports_only_changes_and_errors_stdio(tmp_path, record
         full = call_mcp_tool(process, "chem_compute_call_tool", {
             **example, "arguments": {"path": entries[0]["path"], "incremental": True},
         })["result"]
-        assert full["total_energy_ev"] == changed[0]["total_energy_ev"]
+        assert full["max_force_ev_per_ang"] == changed[0]["max_force_ev_per_ang"]
         entries.reverse()
         assert read(offset=100, page_token=prior_token)[0]["result"]["blockers"] == [
             "observation_page_expired_or_invalid_offset"

@@ -292,7 +292,8 @@ def live_observation_page(arguments: JsonDict) -> JsonDict:
             failed.append(item_id)
         fields = (
             "status", "path", "observation_version", "source_modified_at_unix_ns", "incar_modified_at_unix_ns",
-            "complete_force_blocks", "active_max_force_ev_per_ang", "last_electronic_iteration", "electronic_cycles",
+            "complete_force_blocks", "max_force_ev_per_ang", "active_max_force_ev_per_ang",
+            "last_electronic_iteration", "electronic_cycles",
             "last_ionic_iteration", "executed_optimization_settings", "completed", "warnings", "error_markers",
             "total_energy_ev", "blockers", "pending_bytes", "read_strategy", "source_unchanged",
         )

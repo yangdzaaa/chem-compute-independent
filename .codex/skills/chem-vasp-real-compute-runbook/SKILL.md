@@ -46,6 +46,7 @@ If the reader observes protection cleared, it discards the append-only cursor an
 
 For many local OUTCARs use `observation_page` with stable item IDs, exact paths, and the prior `observation_version` per item. Continue with `next_offset` and `page_token` from the same ordered request. Start a new page sequence if entries or previous versions change. `changes` includes changed, incomplete and error-marked items. Use the single-path tool for full evidence. The I/O counters cover source payload and cursor payload separately.
 Each page request carries the ordered manifest. For mostly unchanged polls, use up to 500 items per page to reduce repeated request bytes, or send independent groups with offset zero. Use small pages for the initial poll when every item returns a receipt.
+The change row includes the raw peak force. The active peak is available when the corresponding POSCAR supplies the constraint mask.
 
 ```json mcp=vasp_parse_outcar_summary case=progress_page
 {"server":"vasp","tool":"vasp_parse_outcar_summary","arguments":{"incremental":true,"persistent_cursor":true,"observation_page":{"entries":[{"id":"relax-1","path":"/path/to/relax-1/OUTCAR"}],"limit":100,"workers":2}}}
