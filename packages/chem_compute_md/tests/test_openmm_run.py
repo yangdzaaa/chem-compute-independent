@@ -327,6 +327,26 @@ def test_packed_water_mixed_salt_checkpoint(tmp_path):
             assert resumed["status"] == "ok", resumed
             a, b = [row["interface_inputs"] for row in resumed["replicas"]]
             assert [r["reused_segments"] for r in resumed["replicas"]] == [2, 2]
+            current_checkpoint = Path(resumed["replicas"][0]["segments"][-1]["checkpoint_path"])
+            saved_checkpoint = current_checkpoint.read_bytes()
+            current_checkpoint.write_bytes(saved_checkpoint[: len(saved_checkpoint) // 2])
+            incomplete = await call("md-engine", "md_engine_openmm_run", run)
+            assert incomplete["status"] == "partial"
+            assert "identity changed" in incomplete["replicas"][0]["error"]
+            assert incomplete["replicas"][1]["new_segments"] == 0
+            current_checkpoint.write_bytes(saved_checkpoint)
+            original_topology = top.read_text()
+            top.write_text(original_topology.replace("1 2 1 0.1\n", "1 2 1 0.101\n"))
+            changed_constraint = await call("md-engine", "md_engine_openmm_run", run)
+            assert changed_constraint["status"] == "partial"
+            assert all(
+                "identity or step mismatch" in row["error"]
+                for row in changed_constraint["replicas"]
+            )
+            top.write_text(original_topology)
+            recovered = await call("md-engine", "md_engine_openmm_run", run)
+            assert recovered["status"] == "ok"
+            assert [row["new_segments"] for row in recovered["replicas"]] == [0, 0]
             atoms = checked["openmm"]["atom_blocks"]
             sites = {row["name"]: row["start_index"] for row in atoms}
             from openmm import NonbondedForce, app, unit
