@@ -338,7 +338,7 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                         },
                         "required": ["min_overlap", "force_limit_ev_ang"],
                     },
-                    "reuse_observations": {"type":"boolean","description":"Reuse eligible local observations under CHEM_COMPUTE_EVIDENCE_ROOT. Complete NEB images use pathname and filesystem identity, with a content hash from the original scan. Other family and convergence caches rehash inputs."},
+                    "reuse_observations": {"type":"boolean","description":"Reuse eligible local observations under CHEM_COMPUTE_EVIDENCE_ROOT. Complete NEB images and convergence points use pathname and filesystem identity with content hashes from their original reads. Other family caches rehash inputs."},
                     "interface_readback": {
                         "type": "object", "additionalProperties": False,
                         "description": "Read executed solvent, field and dipole settings from OUTCAR. For constant potential, compare raw final Fermi energy and echoed EFERMI_REF with the supplied eV tolerance.",
@@ -434,7 +434,7 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                     },
                     "modeling_request": {
                         "type": "object",
-                        "description": "For task_family=convergence, supply source_structure, increasing values and axis encut, kpoints, vacuum, layers (repeat unit without vacuum, add vacuum_angstrom), supercell, or volume (five or more cell volumes in angstrom^3 for EOS). Preflight previews bundles. Acceptance reads point-000 onward under workdir.",
+                        "description": "For task_family=convergence, supply source_structure, increasing values and axis encut, kpoints, vacuum, layers (repeat unit without vacuum, add vacuum_angstrom), supercell, or volume (five or more cell volumes in angstrom^3 for EOS). Preflight previews bundles. Acceptance reads each generated directory under workdir, compares collected INCAR and automatic KPOINTS against vasprun.xml, and reports ready_points and retry_points. Failed rows retain planned input_bundle_arguments.",
                     },
                     "analysis_parameters": {
                         "type": "object",

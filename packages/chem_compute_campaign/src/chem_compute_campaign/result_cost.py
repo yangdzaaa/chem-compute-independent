@@ -434,12 +434,32 @@ def _workflow_cost(spec, rows, reuse):
     final_cpu_hours = (
         None if not window_complete or missing or cpu_hours["unknown"] else cpu_hours["sum"]
     )
+    bounds = {"elapsed_s": [span, elapsed], "fee": [fees["sum"] or 0, total],
+              "dft_core_hours": [cpu_hours["sum"] or 0, final_cpu_hours]}
+    caps = spec.get("upper_bounds", {})
+    if not isinstance(caps, dict) or caps.keys() - bounds.keys():
+        raise ValueError("invalid_workflow_upper_bounds")
+    caps_used = {}
+    for metric, cap in caps.items():
+        value, evidence = cap["value"], cap["source_ref"]
+        observed, exact = bounds[metric]
+        if (
+            set(cap) != {"value", "source_ref"}
+            or type(value) not in (int, float) or not isfinite(value)
+            or value < (exact if exact is not None else observed)
+            or not isinstance(evidence, str) or not evidence.strip()
+        ):
+            raise ValueError(f"invalid_workflow_upper_bound:{metric}")
+        if exact is None:
+            bounds[metric][1] = value
+            caps_used[metric] = evidence
     return dict(id=spec["id"], incomplete=missing, window_complete=window_complete,
                 reused=reused, retries=retries,
                 elapsed_s=elapsed, currency=currency, observed_fees=fees,
-                elapsed_s_bounds=[span, elapsed], fee_bounds=[fees["sum"] or 0, total],
+                elapsed_s_bounds=bounds["elapsed_s"], fee_bounds=bounds["fee"],
                 total_fee=total, observed_dft_core_hours=cpu_hours,
-                dft_core_hours_bounds=[cpu_hours["sum"] or 0, final_cpu_hours])
+                dft_core_hours_bounds=bounds["dft_core_hours"],
+                upper_bound_sources=caps_used)
 
 
 def evaluate_efficiency(tasks, options):

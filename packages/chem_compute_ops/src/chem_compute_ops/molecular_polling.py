@@ -101,7 +101,7 @@ def snapshot(files, cache, reader, version, spec, refresh):
             spec["level"],
             spec.get("segment_index"),
             "parts" if "parts" in spec else "file",
-            "poll.v3",
+            "poll.v4",
         ]
     )
     target = cache / (key + ".json")
@@ -159,15 +159,17 @@ def snapshot(files, cache, reader, version, spec, refresh):
                         h = hashlib.sha256()
                         stream.seek(0)
             pending = bytes.fromhex(state.pop("partial", ""))
-            buffer_start = stream.tell()
-            review_buffer = bytearray() if size - buffer_start <= REVIEW_BUFFER_LIMIT else None
+            # A short final segment can follow a long completed job in the same read.
+            buffer_start = max(stream.tell(), size - REVIEW_BUFFER_LIMIT)
+            review_buffer = bytearray()
             while stream.tell() < size:
-                block = stream.read(min(size - stream.tell(), 262144))
+                offset = stream.tell()
+                block = stream.read(min(size - offset, 262144))
                 if not block:
                     raise ValueError("source_changed_during_analysis_read")
                 h.update(block)
-                if review_buffer is not None:
-                    review_buffer.extend(block)
+                if stream.tell() > buffer_start:
+                    review_buffer.extend(block[max(0, buffer_start - offset) :])
                 io["read_bytes"] += len(block)
                 data = pending + block
                 cut = data.rfind(b"\n") + 1
@@ -222,7 +224,7 @@ def snapshot(files, cache, reader, version, spec, refresh):
                     io["review_reused"] = True
                 else:
                     start = window[0]
-                    if review_buffer is not None and start >= buffer_start:
+                    if start >= buffer_start:
                         raw = bytes(review_buffer[start - buffer_start : stop - buffer_start])
                         io["buffered_review_bytes"] = len(raw)
                     else:
@@ -231,8 +233,17 @@ def snapshot(files, cache, reader, version, spec, refresh):
                         io["final_review_bytes"] = len(raw)
                     result = reader(path, raw, summary_level=spec["level"])
                     result["segment"] = p["segment"] if selected is None else selected
+                    result["reviewed_segment"] = {
+                        "start_byte": start,
+                        "end_byte_exclusive": stop,
+                        "sha256": hashlib.sha256(raw).hexdigest(),
+                    }
                     state.update(review_window=window, review=result)
                 row.update(result, status="available")
+                row["reviewed_segment"] = {
+                    **result["reviewed_segment"],
+                    "historical": selected is not None,
+                }
             except (ValueError, IndexError, OverflowError) as exc:
                 row["reason"] = str(exc)
         with opened(files, spec) as current:

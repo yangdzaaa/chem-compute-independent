@@ -92,6 +92,26 @@ def test_irregular_join(series):
         analyze_segments(paths, **(args | dict(max_interval_ps=0.4)))
 
 
+def test_transport_blocks_follow_elapsed_time(series):
+    args, write = series
+    path = write("dense-start.trr", [0, 1, 2, 3, 4, 8, 12, 16])
+    result = analyze_segments(
+        [path],
+        **(
+            args
+            | dict(
+                sampling_tick_ps=0.25,
+                max_interval_ps=1.0,
+                block_frames=4,
+                transport_fit_ps=[0, 0.5],
+            )
+        ),
+    )
+    assert result["transport"]["block_basis"] == "observed_time_ps"
+    assert result["transport"]["block_frame_counts"] == [5, 3]
+    assert result["transport"]["C"][0]["residence_survival"]["entry_events"] > 0
+
+
 @pytest.mark.parametrize("growing", [False, True])
 def test_irregular_density_resume_uses_elapsed_intervals(series, growing):
     args, write = series

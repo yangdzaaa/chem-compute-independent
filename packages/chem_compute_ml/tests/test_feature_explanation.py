@@ -793,3 +793,57 @@ def test_no_signal_feature_and_small_stratum_are_explicit():
         "constant",
     }
     assert report["negative_control"]["covered_fits"] == 1
+
+
+def test_evaluation_weights_keep_groups_equal_and_do_not_change_prediction():
+    from chem_compute_ml.feature_explanation_statistics import group_means
+
+    values = np.array([0.0, 10.0, 20.0])
+    groups = np.array([0, 0, 1])
+    weights = np.array([1.0, 3.0, 100.0])
+    assert group_means(values, groups, weights).tolist() == [7.5, 20.0]
+    assert (
+        paired_effect(values, groups, 0, 0.95, 3, "independent_test", weights=weights)[
+            "delta_group_mae"
+        ]
+        == 13.75
+    )
+
+    sample = "test-00-CO"
+    opts = request(local_sample_ids=[sample], replay_model=True, negative_control_repeats=3)
+    baseline = explanation.explain_grouped_regression(opts)
+    changed = explanation.explain_grouped_regression(dict(opts, evaluation_weights={sample: 9.0}))
+    assert changed["local"] == baseline["local"]
+    assert changed["metrics"]["model"]["row_mae"] == baseline["metrics"]["model"]["row_mae"]
+    assert changed["metrics"]["model"]["group_mae"] != baseline["metrics"]["model"]["group_mae"]
+    assert changed["analysis_sha256"] != baseline["analysis_sha256"]
+    with pytest.raises(ValueError, match="evaluation_weights_out_of_scope"):
+        explanation.explain_grouped_regression(dict(opts, evaluation_weights={"train-00-CO": 9.0}))
+
+
+def test_csv_empty_pages_and_truncation_are_bound():
+    from hashlib import sha256
+
+    opts = request(export_format="csv", effect_limit=2)
+    report = explanation.explain_grouped_regression(opts)
+    empty = explanation.explain_grouped_regression(dict(opts, effect_offset=100))
+    other = explanation.explain_grouped_regression(dict(opts, effect_offset=101))
+    assert empty["export"]["sha256"] != other["export"]["sha256"]
+    assert (
+        read_explanation_export(
+            empty,
+            expected_sha256=empty["export"]["sha256"],
+            expected_page_sha256=empty["page_sha256"],
+        )
+        == []
+    )
+    report["export"]["content"] = (
+        "\r\n".join(report["export"]["content"].splitlines()[:-1]) + "\r\n"
+    )
+    report["export"]["sha256"] = sha256(report["export"]["content"].encode()).hexdigest()
+    with pytest.raises(ValueError, match="explanation_export_row_count_mismatch"):
+        read_explanation_export(
+            report,
+            expected_sha256=report["export"]["sha256"],
+            expected_page_sha256=report["page_sha256"],
+        )

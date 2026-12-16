@@ -53,3 +53,26 @@ def test_lateral_images_and_area():
     assert thin["coordination"][0] == [1, 1]
     with pytest.raises(ValueError):
         analyze_frames(**args, layer_rdf_edges_nm=[0, 1.2])
+
+
+def test_elapsed_coordination_uses_pair_and_center_exposure():
+    cells = np.array([[[2, 0, 0], [0.4, b, 0], [0.7, 0, 2]] for b in [2, 2, 3, 3]])
+    x = np.tile([[0.0, 0, 0], [1.95, 0, 0.1], [0.75, 0, 2.15]], (4, 1, 1))
+    x[1, 2, 0] += 0.5
+    result = analyze_frames(
+        xyz_nm=x,
+        boxes_nm=cells,
+        times_ps=[0, 1, 4, 5],
+        surface=[0],
+        carbon=[1],
+        nitrogen=[2],
+        edges_nm=[0, 0.3, 0.6],
+        block_frames=2,
+        sampling_tick_ps=1,
+        max_interval_ps=3,
+        layer_rdf_edges_nm=[0, 0.2],
+    )["layer_CN"]
+    assert result["coordination"] == [[0.75], [None]]
+    assert result["time_coordination"] == [[0.4], [None]]
+    assert result["time_center_exposure_ps"] == [5, 0]
+    assert result["time_rdf"][0] == pytest.approx([2 / ((4 / 4 + 1 / 6) * np.pi * 0.04)])

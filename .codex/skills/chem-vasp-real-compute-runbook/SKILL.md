@@ -130,7 +130,15 @@ Before handing an MLIP candidate to VASP, run `vasp_validate_input_set` on the e
 
 ## Local Modeling Tools
 
-For a convergence series, discover `chem_compute_research_orchestrate` and check `recipe_id="vasp.convergence-lifecycle.v1"` against the live schema. Preview the series before running. Hold other settings fixed and compare the chosen observable in its declared units against the study tolerance. If a member lacks verified outputs, recover that member before recommending a setting.
+For a convergence series, discover `vasp_task_family_check` and pass the following example through `chem_compute_call_tool`. Replace the workdir and supply a complete `source_structure` snapshot under `modeling_request`. This EOS example uses cell volumes in Å³ and an energy residual tolerance in eV per cell. Choose study-specific volumes and tolerance.
+
+```json mcp=vasp_task_family_check case=convergence
+{"server":"vasp","tool":"vasp_task_family_check","arguments":{"backend":"local","workdir":"/path/to/collected-series","task_family":"convergence","mode":"preflight","modeling_request":{"request_id":"series-test","axis":"volume","values":[140,145,150,160,170,175,180]},"analysis_parameters":{"policy":"static-specialized-series.v1","eos_model":"birchmurnaghan","max_fit_residual_ev":0.00001}}}
+```
+
+Preflight returns the planned `points` with each point's `input_bundle_arguments` and structure hash. Supply the remaining method settings from the study when preparing those inputs. For a workdir containing collected outputs, use `mode="acceptance"` with the same request. The static reader uses Pymatgen's corrected XML sigma-to-zero energy and compares the same energy from OUTCAR when present. Check `ready_points` and `retry_points`. A retry row carries its blocker and planned input. Reconcile the affected task, recover its missing or invalid artifacts through the bound task, then repeat acceptance with `reuse_observations=true` to reuse eligible unchanged points. Check the EOS fit residual, bracketed volume and bulk modulus in GPa. For cutoff and mesh scans, review the plateau against the requested observable and its units. Keep the outcome at its reported scientific qualification ceiling.
+
+The public `chem_compute_research_orchestrate` recipe `vasp.convergence-lifecycle.v1` accepts the same modeling and analysis inputs plus execution settings. Use `execute=false` to inspect the generated stage graph. For a bound authorized workflow, reconcile an interrupted stage with its saved receipt before advancing. The final stage requires a plateau or an acceptable EOS fit. If the result calls for more points or reports incomparable settings, retain the analysis receipt and resolve the science or method before proceeding.
 
 For a slab with vacuum along the third lattice vector, check the live `vasp_kpoints_plan` schema and pass these arguments to `chem_compute_call_tool` to preview an explicit Gamma-centered grid.
 
@@ -248,6 +256,14 @@ For NEB, require these before submit:
 
 The registered `vasp_neb_input_consistency_gate` checks endpoint parseability, atom count, element order/count, and an `IMAGES` mismatch when both values are supplied. These mismatches block. Non-`ISIF=2`, missing `LCLIMB`, and `IBRION=3` without `IOPT` are warnings, not blockers; review them explicitly and do not describe the tool as enforcing those settings.
 
+For a collected fixed-cell CI-NEB path, discover `vasp_task_family_check` and pass these arguments to `chem_compute_call_tool`. Replace the directory and use the expected mode count and force threshold for the actual active subspace. The one-mode example is an isolated parser fixture.
+
+```json mcp=vasp_task_family_check case=neb_saddle
+{"server":"vasp","tool":"vasp_task_family_check","arguments":{"backend":"local","workdir":"/path/to/collected-neb","task_family":"ci_neb","expected_frequency_modes":1,"saddle_review":{"min_overlap":0.9,"force_limit_ev_ang":0.03},"reuse_observations":true}}
+```
+
+Read `details.retry_internal_images` and the individual `image_observations` before reviewing the saddle. Match image indices, executed cells, constraints and complete ionic frames. The force threshold is in eV/Å and uses the projection onto the allowed lattice directions. Inspect both signed neighbor projections and the forward and reverse electronic barriers before requesting thermal corrections. For kinetics, use `vasp_neb_qualify_barrier` with bound frequency geometries and ordered downhill segments on both sides. Check `observed_lattice_count` in each downhill segment. A value of zero leaves the executed cell unverified by lattice records. Review the first failed segment and use its saved task identity to reconcile or recover the evidence. Missing output can be collected again for that image or segment while unchanged local observations are reused.
+
 ## Monitoring Rule
 
 Report scheduler state directly for an ordinary status request. Use bounded file evidence when diagnosing scientific progress, checkpoint freshness or convergence. For live Slurm step usage, `remote_scheduler` accepts `scheduler_command="sstat"` with one job or step ID and returns per-step AllocCPUS, MaxRSS, AveRSS and AveCPU. Check `usage_status` and `missing_metrics`; unavailable values are not zero and step metrics are not node capacity. Scientific progress diagnosis can use:
@@ -275,7 +291,22 @@ Do not report `scientifically_successful` unless product evidence and claim gate
 
 For campaign snapshots, read the effective `NSW` even after a semicolon. Ignore commented assignments. A zero value can identify a static calculation in an otherwise unclassified directory. Verify the final electronic and termination evidence separately. For a constrained relaxation, compare the allowed displacement subspace in the actual lattice with the force projection before interpreting the maximum. For NEB require matching images, constraints, endpoints and frequency references before promoting a saddle. Do not infer a constant potential from a fixed-charge run.
 
-For matched clean and adsorbed surfaces use `electronic-post` → `sumo_band_dos_render` with `parse_only=true`. Bind each clean reference and atom map through the dataset, use a common energy reference and declare DOS windows in eV. Read `paired_changes.records` and inspect missing-feature reasons. Total DOS can be usable when site projections or charge grids are missing. Keep those features unknown. Use `paired_changes.training_handoff` only with compatible methods and independent material groups. On source changes recheck the affected pair and its export digest before training.
+For matched clean and adsorbed surfaces discover the full schema for `electronic-post` → `sumo_band_dos_render`. Use the options below with your local `workdir`, `dos_batch` and `dataset.files`. Supply the two XML paths and SHA-256 values, the facet and a one-based clean-to-adsorbed atom map. Add `dataset.components` for the companion files you want to compare. Set `detail=false` to read group membership and blockers before requesting CSVs.
+
+```json mcp=sumo_band_dos_render
+{
+  "parse_only": true,
+  "dataset": {
+    "paired_groups": true,
+    "detail": true,
+    "dos_windows": [{"reference": "fermi", "window_ev": [-0.5, 0.5]}]
+  }
+}
+```
+
+Read `paired_changes.records` for clean and adsorbed values, their difference, the unit, and the reason a feature is missing. DOS windows are in eV. `cell_dos_normalization=per_area` applies the a–b cell area to total DOS state counts only. A vacuum-referenced window requires a flat plateau on the chosen side. Conflicting potential definitions invalidate the vacuum-based difference, and an unreported definition remains unknown. A failed plateau on the opposite side can leave the chosen side usable. A magnetic sign change on mapped sites leaves spin-resolved differences unverified. Bond comparisons require the same mapped periodic bond and orbital basis. Directional orbital comparisons also require a common orbital frame.
+
+Each entry of `paired_changes.groups` contains one method, reference and set of available features. Use its `recipe_sha256`, `samples`, `materials` and CSV SHA-256 to track the export. The CSV header carries both XML digests and the feature columns, with units and reference windows in the recipe. Groups are descriptive, including single-material groups and records with incomplete companion evidence. Use `paired_changes.training_handoff` only after its blockers clear and the selected features have independent material groups. Work functions, local potentials and vacuum-referenced DOS require matching reported potential definitions across all training samples. Total DOS may remain usable when PDOS or volumetric files are absent. Keep missing values empty. Recover the matching source for a missing projection, damaged gzip, incompatible reference or stale digest, then rerun and recheck the affected features and group digest.
 
 For a Gamma-centered grid pass the explicit mesh and shift through preparation. Compare the generated and staged KPOINTS and inspect `trajectory_health.kpoints` in OUTCAR. When analyzing a relaxation use `receipt_detail="full"`, one-based `adsorbate_indices_1based` and an outward `surface_normal`. Request `include_force_reference=true` only for a same-frame comparison. A null reference leaves the comparison unresolved. Never substitute a later step. The mask uses VASP direct-coordinate flags. The force vectors are raw Cartesian eV/Å.
 

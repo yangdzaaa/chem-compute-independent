@@ -261,6 +261,12 @@ def test_compressed_pair_grid_provenance_and_local_recovery(tmp_path):
         damaged["records"]["1"]["changes"]["metal.bader_net"] == pair["changes"]["metal.bader_net"]
     )
     assert damaged["records"]["2"] == cold["paired_changes"]["records"]["2"]
+    path.write_bytes(original[:-8])
+    truncated = render(args)["paired_changes"]
+    assert (
+        truncated["records"]["1"]["changes"]["metal.chgdiff"]["reason"]
+        == "compressed_grid_corrupt_or_truncated"
+    )
     path.write_bytes(original)
     assert render(args)["paired_changes"] == cold["paired_changes"]
 
@@ -361,12 +367,14 @@ def test_pair_training_and_explanation_through_mcp(tmp_path):
     import csv
     import io
     import json
+    from xml.etree import ElementTree as ET
 
     from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
 
     args = paired_inputs(tmp_path)
     signal = "metal.bader_net"
     config = args["dataset"]
+    vacuum_feature = "pdos_window.2.metal.s.unpolarized.states"
     config["components"].remove("bands")
     config.update(
         dos_windows=[
@@ -383,6 +391,22 @@ def test_pair_training_and_explanation_through_mcp(tmp_path):
         workers=3,
     )
     args["dos_batch"]["persistent_cache"] = True
+
+    def set_potential(ref, tag):
+        path = tmp_path / ref["path"]
+        root = ET.parse(path).getroot()
+        params = root.find(".//parameters")
+        for item in list(params):
+            if item.get("name") in {"LVTOT", "LVHAR"}:
+                params.remove(item)
+        if tag:
+            ET.SubElement(params, "i", {"name": tag, "type": "logical"}).text = "T"
+        path.write_bytes(ET.tostring(root))
+        ref["source_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+
+    for ref in args["dos_batch"]["samples"]:
+        set_potential(ref, "LVHAR")
+        set_potential(config["files"][ref["id"]]["energy"]["clean"], "LVHAR")
     for key, spec in config["files"].items():
         folder = tmp_path / spec["pair"]["directory"]
         symbol = spec["energy"]["material_id"]
@@ -484,6 +508,31 @@ def test_pair_training_and_explanation_through_mcp(tmp_path):
         altered = copy.deepcopy(request)
         altered["features"][0]["unit"] = "eV"
         assert "receipt" not in ml(dict(explain, regression=altered))
+
+        config["paired_training"]["features"] = [signal, vacuum_feature]
+        compatible = run()["paired_changes"]["training_handoff"]
+        assert compatible["status"] == "ready", compatible
+        refs = (args["dos_batch"]["samples"][0], config["files"]["1"]["energy"]["clean"])
+        originals = [(ref["source_sha256"], (tmp_path / ref["path"]).read_bytes()) for ref in refs]
+        for tag in ("LVTOT", None):
+            for ref in refs:
+                set_potential(ref, tag)
+            changed = run()["paired_changes"]
+            assert changed["records"]["1"]["changes"][vacuum_feature]["delta"] is not None
+            rejected = changed["training_handoff"]
+            assert rejected["regression"] is None
+            unknown = any(
+                "potential_definition_unverified" in reason for reason in rejected["blockers"]
+            )
+            assert unknown == (tag is None)
+            if tag:
+                assert any(
+                    "paired_feature_convention_mismatch" in reason for reason in rejected["blockers"]
+                )
+        for ref, (digest, contents) in zip(refs, originals, strict=True):
+            (tmp_path / ref["path"]).write_bytes(contents)
+            ref["source_sha256"] = digest
+        config["paired_training"]["features"] = [signal, "work_function.upper"]
     finally:
         server.kill()
         server.wait()
@@ -503,6 +552,139 @@ def test_pair_training_and_explanation_through_mcp(tmp_path):
         assert bad["records"]["1"] == paired["records"]["1"]
         poscar.write_bytes(original)
         assert run()["paired_changes"] == paired
+    finally:
+        server.kill()
+        server.wait()
+
+
+def test_pair_group_skill_example_stdio(tmp_path):
+    import csv
+    import io
+    from xml.etree import ElementTree as ET
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    args = paired_inputs(tmp_path)
+    config = args["dataset"]
+    config.pop("study")
+    config["components"] = ["locpot", "bader"]
+    example = skill_example("chem-vasp-real-compute-runbook", "sumo_band_dos_render")
+    args["parse_only"] = example["parse_only"]
+    config.update(example["dataset"])
+    config["dos_windows"].append({"reference": "vacuum_upper", "window_ev": [-5.8, -5.2]})
+    # Sample 3 retains its upper plateau when only the lower one is nonflat.
+    potential = tmp_path / "3" / "LOCPOT"
+    original_potential = potential.read_text()
+    potential.write_text(original_potential.replace("5 5 4 4 4", "5 5 4 4.5 4"))
+    # Both sides of sample 4 have different VASP definitions for the same file name.
+    for ref, tag in (
+        (args["dos_batch"]["samples"][3], "LVTOT"),
+        (config["files"]["4"]["energy"]["clean"], "LVHAR"),
+    ):
+        path = tmp_path / ref["path"]
+        root = ET.parse(path).getroot()
+        ET.SubElement(root.find(".//parameters"), "i", {"name": tag, "type": "logical"}).text = "T"
+        path.write_bytes(ET.tostring(root))
+        ref["source_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    server = start_mcp_server("compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path)})
+    try:
+        initialize_mcp(server)
+        assert (
+            "electronic-post"
+            in call_mcp_tool(server, "chem_compute_list_servers", {"compact": True}, 2)["servers"]
+        )
+        schemas = call_mcp_tool(
+            server,
+            "chem_compute_list_tools",
+            {
+                "server": "electronic-post",
+                "tool": "sumo_band_dos_render",
+                "detail": "full",
+            },
+            3,
+        )
+        assert (
+            schemas["tools"][0]["inputSchema"]["properties"]["dataset"]["properties"][
+                "paired_groups"
+            ]["type"]
+            == "boolean"
+        )
+
+        def run(request_id):
+            response = call_mcp_tool(
+                server,
+                "chem_compute_call_tool",
+                {
+                    "server": "electronic-post",
+                    "tool": "sumo_band_dos_render",
+                    "arguments": args,
+                },
+                request_id,
+            )
+            assert response["handler_executed"], repr(response.get("error"))
+            return response["result"]
+
+        full = run(4)
+        pairs = full["paired_changes"]
+        assert not pairs["errors"], pairs["errors"]
+        groups = pairs["groups"]
+        assert groups[0]["samples"][:2] == ["1", "2"]
+        vacuum = "pdos_window.2.metal.s.unpolarized.states"
+        sample3 = pairs["records"]["3"]["changes"]
+        assert sample3["work_function.lower"]["reason"] == "nonflat_vacuum_window"
+        assert sample3["work_function.upper"]["delta"] == pytest.approx(-1)
+        assert sample3[vacuum]["delta"] == pytest.approx(-0.6)
+        assert (
+            pairs["records"]["4"]["changes"][vacuum]["reason"]
+            == "pair_potential_definition_mismatch"
+        )
+        assert pairs["records"]["4"]["changes"]["work_function.upper"]["delta"] is None
+        assert (
+            pairs["records"]["4"]["changes"]["dos.cell.total.unpolarized.states"]["delta"]
+            is not None
+        )
+        assert "training_handoff" not in pairs
+        for group in groups:
+            features = [f["name"] for f in group["recipe"]["features"]]
+            assert hashlib.sha256(group["csv"].encode()).hexdigest() == group["sha256"]
+            for row in csv.DictReader(io.StringIO(group["csv"])):
+                record = pairs["records"][row["sample_id"]]
+                assert row["clean_sha256"] == record["clean_sha256"]
+                assert [float(row[name]) for name in features] == [
+                    record["changes"][name]["delta"] for name in features
+                ]
+        loose = tmp_path / "2" / "ACF.dat"
+        original = loose.read_bytes()
+        loose.write_bytes(b"invalid output\n")
+        failed = run(5)["paired_changes"]
+        assert failed["records"]["1"] == pairs["records"]["1"]
+        assert failed["records"]["2"]["changes"]["metal.bader_net"]["delta"] is None
+        assert failed["groups"][0]["samples"] != groups[0]["samples"]
+        loose.write_bytes(original)
+        assert run(6)["paired_changes"] == pairs
+        config["detail"] = False
+        summary = run(7)
+        assert "paired_changes" not in summary
+        assert (
+            summary["dataset_summary"]["pairs"]["groups"][0]["recipe_sha256"]
+            == groups[0]["recipe_sha256"]
+        )
+        # Identical feature availability does not merge different cutoffs.
+        for ref in (
+            args["dos_batch"]["samples"][1],
+            config["files"]["2"]["energy"]["clean"],
+        ):
+            path = tmp_path / ref["path"]
+            root = ET.parse(path).getroot()
+            root.find(".//parameters/i[@name='ENMAX']").text = "500"
+            path.write_bytes(ET.tostring(root))
+            ref["source_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        config["detail"] = True
+        changed = run(8)["paired_changes"]
+        by_sample = {sample: group for group in changed["groups"] for sample in group["samples"]}
+        assert by_sample["2"]["recipe"]["features"] == by_sample["1"]["recipe"]["features"]
+        assert by_sample["2"]["recipe_sha256"] != by_sample["1"]["recipe_sha256"]
+        assert by_sample["2"]["samples"] == ["2"]
     finally:
         server.kill()
         server.wait()

@@ -53,9 +53,31 @@ For model-quality claims, assess leakage, independent validation, uncertainty, s
 
 ## Compare against a DFT reference
 
-Use a full local score record and `trajectory_health.first_force_reference` from a matching project analysis. Supply them as `validation.frames[].ml` and `.dft` to `chem_compute_campaign_evidence_matrix`. Map each DFT atom to its zero-based ML index, specify groups in DFT order and declare position and near-zero force tolerances with units. Require matching cells, periodicity, masks and force basis. Keep near-zero vectors separate. Opposing net forces warrant retaining alternatives.
+Call `mlip_compare_model_agreement` with `result_rows=[]` and `aligned_frames`. Use full MLIP score records and forces from a matching DFT frame, such as `trajectory_health.first_force_reference`. Supply the DFT convergence, charge, magnetic state, method and energy convention separately from the force array. Map each DFT atom to its zero-based ML index in `atom_map`. Give groups in DFT order and match the cells, periodicity, constraint masks and force basis. Position tolerances use Å, force and near-zero thresholds use eV/Å, energies and torques use eV. Review raw and active rigid-force components separately. Unverified electronic states limit the result to geometry and force observations.
 
-For validation of discarded candidates, fix the candidate pool, validity rule, k and degeneracy tolerance first. Under `sampling="stratified_srswor"`, request `draw` with an integer seed and rejected_per_stratum. Save the selected IDs and probabilities before seeing DFT outcomes. Preserve failed runs. Missing rejected labels prevent a census claim. Keep parent rotations together across splits. Any group-specific reduction of decision weight needs held-out independent DFT labels and a declared error criterion.
+Run the example with the fixture's aligned frames and original A/B/C plan. Replace the example model and settings with the values in your receipts. Set `pair_plan.abc_structures_sha256` to the earlier `abc.structures_sha256` and replay `abc_plan` in the same call. The branch, mother structure, geometry, mask and weight are checked before branch review flags augment the energy-based retained set. Use full scored scan records, recovered from the verified details file if the score receipt was compact.
+
+```json mcp=mlip_compare_model_agreement
+{
+  "server": "mlip",
+  "tool": "mlip_compare_model_agreement",
+  "arguments": {
+    "result_rows": [],
+    "top_k": 1,
+    "tie_tolerance_ev": 0.001,
+    "compact": true,
+    "pair_plan": {
+      "arms": {"C": "m2"},
+      "holdout_metals": ["Cu"],
+      "validity_rule": "intact",
+      "allow_pending_references": true,
+      "dft_settings_hash": "pbe"
+    }
+  }
+}
+```
+
+Freeze the pool, validity rule and near-degeneracy tolerance before reading DFT labels. With `sampling="stratified_srswor"`, preserve the seeded draw, candidate IDs, inclusion probabilities and `design_sha256`. Linked branches default to metal, facet and adsorbate strata unless rows declare `stratum`. Pass the design hash back as `expected_design_sha256[group][arm]` when the labels arrive. Keep missing and failed labels in the pool with no validity value. Inspect `missing_planned_validation_ids` and finite-pool bounds when DFT coverage is incomplete. Use the weighted rate and sampling interval only when the stated sampling design and denominator are supported. Inspect group counts and missing evidence by metal, facet, species and parent before interpreting differences. Refined scan grids can reuse previously scored geometries with `checkpoint=true`. Send the paired digest and observed task attempts to `chem_compute_campaign_evidence_matrix` for costs and outcomes. Opposing forces and changed endpoints justify reviewing alternatives. Accuracy and cost gains require independent DFT evidence.
 
 ## Preoptimization Handoff
 
@@ -93,9 +115,49 @@ freezing its bond. Early identity stopping is used only when requested/configure
 
 ## Local batches and paired screening
 
-- For AIMD feedback, pass the verified label receipt to `ml_train_mlp` with `operation="import_aimd"`. Bind the feedback plan and keep the original trajectory split. Use `fit` with independent holdouts, then `validate` on unseen trajectories. Keep the receipt and model SHA-256 together across generations. If `fine_tune_overlaps_prior_holdout` occurs, remove overlapping training sources and rebuild the split. Renaming a file does not establish independence.
-- Use `plan_relabel` to select only unlabelled candidates within the remaining budget. Inspect the receipt via `mlp_read_receipt` and follow `next_offset` until null. Reuse an intact receipt after interruption. A completed fit alone cannot establish transferability to a new material, charge or spin state.
-- Use `ml_train_evaluate_predictions` with `request.operation="feature_explanation_v1"` for grouped interpretation. Bind the original regression and its receipt digest. Prefer held-out comparisons and inspect distinct permutation orders before interpreting effects. Supply unique batch IDs only for this operation when discovery advertises `local_batch`. Keep successful items, inspect `unsuccessful_ids`, and retry only corrected requests. Pin the analysis and page hashes for export. A hash mismatch requires a fresh read from the matching model and data.
+- For AIMD feedback, call `ml-train/ml_train_mlp` through `chem_compute_call_tool`. Use `import_aimd` with the label report path and SHA-256, the matching frame bindings and an explicit energy reference. Keep the original parent and trajectory split. Pass `feedback_plan` and `previous_import` for cumulative results, and check the missing and rejected frame IDs before fitting. Use `fit` on the desired splits and `validate` on unseen trajectories. Keep each fit receipt and model SHA-256 together. Pass independent validation receipts in `independent_holdouts` during fine-tuning. For `fine_tune_overlaps_prior_holdout`, remove overlapping training sources and rebuild the split.
+- Inspect `energy_rmse_ev_per_atom`, `force_component_rmse_ev_per_angstrom` and `stress_component_rmse_ev_per_angstrom3` on the independent split. Use the same reference convention and atomic energy offsets across generations. Require an explicit pressure-positive or tensile-positive sign for supplied stress labels. The local CHGNet workflow checks composition, training volume, nearest element-pair distances and the declared charge and spin state. Explicit magnetic order is unsupported. Geometry support checks and synthetic tests leave real DFT accuracy unassessed.
+- Resume `dynamics` with `previous` and the same model and settings. After an interrupted call, replay the identical request in the same output directory and check `reused` and the receipt digest. If a segment stopped, inspect the stop code and the last accepted step. For a support violation, revert to a supported geometry or obtain new labels and validate a new model before starting a new trajectory. Use `plan_relabel` with the remaining budget, prior plans and known labels. Supply `protected_models` to exclude their holdout parents, trajectories and geometries before selecting DFT candidates. Inspect the receipt via `mlp_read_receipt` and follow `next_offset` until null.
+- To recompute a saved MD frame, use `score` with `trajectory_frame` in the existing output directory. Replace the placeholders with your project, evidence and receipts. Set the fitted electronic state and select a saved step or the segment's last accepted step. Read `trajectory_frame.energy_delta_ev` against the saved potential energy, and read `records` from the scoring receipt for force and stress. A matching energy verifies replay with the same model, geometry and electronic state. An unsaved step requires a trajectory segment that records that step.
+
+```json mcp=ml_train_mlp
+{
+  "project_root": "<project root>",
+  "artifact_read_root": "<evidence directory>",
+  "output_dir": "<evidence directory>",
+  "request": {
+    "operation": "score",
+    "model": {
+      "receipt": {"path": "<fit receipt>", "sha256": "<fit receipt SHA-256>"},
+      "model_sha256": "<model SHA-256>"
+    },
+    "electronic_state": {"charge": 0, "multiplicity": 1},
+    "trajectory_frame": {
+      "receipt": {"path": "<segment receipt>", "sha256": "<segment receipt SHA-256>"},
+      "step": 5
+    }
+  }
+}
+```
+
+- Use `ml-train/ml_train_evaluate_predictions` with `request.operation="feature_explanation_v1"` for grouped interpretation. Pass the original grouped or matrix regression, its receipt and the independently retained `expected_regression_receipt_sha256`. Use `out_of_fold` for grouped validation. Use `independent_test` only with the original distinct `train`, `calibration` and `test` groups. The example uses the out-of-fold scope. Replace `project_root`, `regression`, `regression_receipt` and its digest with values from your run.
+
+```json mcp=ml_train_evaluate_predictions
+{
+  "project_root": "<project_root>",
+  "request": {
+    "operation": "feature_explanation_v1",
+    "regression": {},
+    "regression_receipt": {},
+    "expected_regression_receipt_sha256": "<receipt_sha256>",
+    "scope": "out_of_fold",
+    "effect_limit": 2
+  }
+}
+```
+
+- Check `delta_group_mae` in target units alongside eligible groups, `distinct_orders`, and `cross_fold_consistency.interval_directions`. Positive permutation deltas indicate greater held-out error after the perturbation. `evaluation_weights` sets relative weights within each evaluated group, with weight one for unspecified rows. Groups retain equal weight. Use `permutation_donors="within_element"` to keep donors in the same metal and `conditional_on` for training-defined feature bins. Leave sparse or nonexchangeable strata unresolved. Set `negative_control_repeats` to refit with grouped training-label shuffles and score against original held-out labels. `negative_control_donors` can set the training-label donor restriction independently. These are predictive diagnostics for the stated split and reference, with scientific qualification unevaluated.
+- When discovery advertises `local_batch`, submit explanation requests with unique IDs through `chem_compute_call_tool`. Keep successful receipts, correct the items identified by `unsuccessful_ids`, and submit those items again. Use `effect_page.next_offset` to continue, pin `expected_analysis_sha256` across pages, and pin `expected_page_sha256` when rereading or exporting a selected page. Retain `export.sha256` alongside the JSON or CSV content. Recover digest mismatches from the trusted inputs and receipt. `cache_policy="discard"` evicts the matching analysis and returns a fresh page without retaining it.
 
 Check the live schema for each operation. A source checkout can support options absent from the installed router.
 

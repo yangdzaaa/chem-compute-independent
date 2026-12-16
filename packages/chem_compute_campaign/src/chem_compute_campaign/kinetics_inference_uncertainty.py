@@ -3,10 +3,11 @@
 import math
 
 import numpy as np
-from scipy.stats import norm
+from scipy.linalg import cholesky, solve_triangular
+from scipy.stats import chi2, norm
 
 
-def parameter_uncertainty(diagnostics, best, nearby, n_rows, n_parameters):
+def parameter_uncertainty(diagnostics, best, nearby, n_rows, n_parameters, profiles=()):
     degrees = n_rows - n_parameters
     result = {
         "status": "available",
@@ -16,6 +17,8 @@ def parameter_uncertainty(diagnostics, best, nearby, n_rows, n_parameters):
     }
     if best["status"] != "converged":
         result["status"] = "fit_unresolved"
+    elif any(profile["status"] == "lower_objective_found" for profile in profiles):
+        result["status"] = "profile_found_lower_objective"
     elif diagnostics.get("rank") != n_parameters:
         result["status"] = "rank_deficient_or_unavailable"
     elif degrees <= 0:
@@ -49,6 +52,36 @@ def parameter_uncertainty(diagnostics, best, nearby, n_rows, n_parameters):
         covariance_ev2=covariance.tolist(),
         correlation=np.clip(correlation, -1, 1).tolist(),
         standard_error_ev=dict(zip(diagnostics["parameter_order"], sd.tolist(), strict=True)),
+    )
+
+
+def joint_prediction_check(
+    standardized_residuals, standardized_gradients, covariance, noise, level
+):
+    """Check one complete held-out error block in the declared error spaces."""
+    with np.errstate(over="ignore", invalid="ignore"):
+        predictive_covariance = (
+            noise + standardized_gradients @ covariance @ standardized_gradients.T
+        )
+    if not np.isfinite(predictive_covariance).all():
+        return dict(status="numerically_unresolved")
+    try:
+        factor = cholesky(predictive_covariance, lower=True)
+        whitened = solve_triangular(factor, standardized_residuals, lower=True)
+    except (ValueError, np.linalg.LinAlgError):
+        return dict(status="numerically_unresolved")
+    with np.errstate(over="ignore", invalid="ignore"):
+        distance_sq = float(whitened @ whitened)
+    if not math.isfinite(distance_sq):
+        return dict(status="numerically_unresolved")
+    dimensions = len(whitened)
+    threshold = float(chi2.isf(1 - level, dimensions))
+    return dict(
+        status="estimated",
+        n_observations=dimensions,
+        mahalanobis_squared=distance_sq,
+        nominal_threshold=threshold,
+        within_nominal_region=distance_sq <= threshold,
     )
 
 

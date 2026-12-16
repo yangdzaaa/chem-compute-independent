@@ -465,10 +465,10 @@ def screening(data):
             raise ValueError("invalid_rejected_sample_design")
         rng = Random(plan["seed"])
         result["draw"] = []
-        ready = True
+        missing_planned = []
         for (kept, stratum), group in sorted(strata.items(), key=lambda item: repr(item[0])):
             if kept:
-                ready &= all(type(r.get("valid")) is bool for r in group)
+                missing_planned.extend(r["candidate_id"] for r in group if type(r.get("valid")) is not bool)
                 continue
             n = min(size, len(group))
             sample = rng.sample(sorted(group, key=lambda r: repr(r["candidate_id"])), n)
@@ -481,7 +481,7 @@ def screening(data):
                 )
                 for r in sample
             )
-            ready &= all(type(r.get("valid")) is bool for r in sample)
+            missing_planned.extend(r["candidate_id"] for r in sample if type(r.get("valid")) is not bool)
             for r in sample:
                 if r.get("inclusion_probability", probability) != probability:
                     raise ValueError("draw_probability_mismatch")
@@ -489,7 +489,8 @@ def screening(data):
                 dict(r, inclusion_probability=probability) if r in sample else dict(r, valid=None)
                 for r in group
             ]
-        if not complete and not ready:
+        result["missing_planned_validation_ids"] = sorted(missing_planned)
+        if not complete and missing_planned:
             result["limitations"].append("missing_planned_validation")
             return result
     if complete and valid:

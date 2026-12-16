@@ -264,6 +264,7 @@ def plan_branches(plan):
                 frame,
                 status="proposal",
                 structure_sha256=digest(frame),
+                weights_sha256=r.get("weights_sha256"),
                 identity="dissociated"
                 if r.get("dissociated")
                 else identity,
@@ -368,6 +369,7 @@ def plan_branches(plan):
         paired=paired,
         paired_sha256=digest(paired),
         structures=structures,
+        structures_sha256=digest(structures),
         from_tasks=bool(attempts),
         tasks=attempts,
         tasks_sha256=digest(attempts),
@@ -818,7 +820,52 @@ def summarize(aligned, rows, compact):
         ]
 
 
-def paired_export(args, comparisons, aligned):
+def _branch_index(abc, pin, holdout_metals):
+    if abc is None or abc["structures_sha256"] != pin:
+        raise ValueError("paired_abc_structure_digest_mismatch")
+    if set(abc["paired"]["holdout_metals"]) != set(holdout_metals):
+        raise ValueError("paired_abc_holdout_mismatch")
+    origins = {row["pair_id"]: row for row in abc["paired"]["origins"]}
+    structures = defaultdict(list)
+    for branch in abc["structures"]:
+        if branch["status"] == "proposal":
+            key = (branch["pair_id"], branch["arm"], branch["structure_sha256"], branch.get("weight_ref"))
+            structures[key].append(branch)
+    return origins, structures
+
+
+def _paired_branch(index, row, arm, settings):
+    origins, structures = index
+    origin = origins.get(row["pair_id"])
+    if origin is None or origin["dft_settings_hash"] != settings or any(
+        row.get(field) != origin[field]
+        for field in ("initial_hash", "parent_id", "metal", "facet", "adsorbate",
+                      "acceptance_rule", "environment")
+    ):
+        raise ValueError("paired_abc_origin_mismatch")
+    ml = row["ml"]
+    signature = digest(dict(geometry=ml["geometry"], active_mask=ml["active_mask"]))
+    matches = structures.get((row["pair_id"], arm, signature, ml["weight_ref"]), [])
+    if len(matches) != 1:
+        raise ValueError("paired_abc_branch_missing_or_ambiguous")
+    branch = matches[0]
+    fingerprint = branch.get("weights_sha256")
+    if fingerprint is None or fingerprint != ml.get("weights_sha256"):
+        raise ValueError("paired_abc_weight_mismatch")
+    reasons = []
+    scan = branch.get("screening", {})
+    if scan and abs(ml["energy_ev"] - scan["energy_ev"]) > 1e-8:
+        raise ValueError("paired_abc_scan_energy_mismatch")
+    if scan.get("retain_for_review"):
+        reasons.append("scan_extremum_or_model_disagreement")
+    if branch.get("endpoint_evidence", {}).get("retain_as_alternative"):
+        reasons.append("endpoint_identity_or_coordination_review")
+    return dict(structure_sha256=signature, weights_sha256=fingerprint,
+                branch_sha256=digest(branch), retain_reasons=reasons,
+                endpoint_identity=branch.get("identity"))
+
+
+def paired_export(args, comparisons, aligned, abc=None):
     """Attach screening observations only. The downstream evaluator owns arm outcomes."""
     import re
 
@@ -842,6 +889,10 @@ def paired_export(args, comparisons, aligned):
         )
     ):
         raise ValueError("invalid_arm_or_holdout_plan")
+    branch_index = (
+        _branch_index(abc, plan["abc_structures_sha256"], held)
+        if "abc_structures_sha256" in plan else None
+    )
     origins = {}
     paired_ids = {}
     splits = {}
@@ -886,6 +937,11 @@ def paired_export(args, comparisons, aligned):
                     "top_k_candidate_ids_including_boundary_ties"
                 ]
             )
+            links = {
+                row["candidate_id"]: _paired_branch(branch_index, row, arm, settings)
+                for row in rows
+            } if branch_index is not None else {}
+            kept.update(key for key, link in links.items() if link["retain_reasons"])
             candidates = []
             for r in rows:
                 dft = r.get("dft") or {}
@@ -897,10 +953,15 @@ def paired_export(args, comparisons, aligned):
                         valid=dft.get("valid"),
                         dft_ev=dft.get("energy_ev"),
                         ml_ev=r["ml"]["energy_ev"],
-                        stratum=r.get("stratum"),
+                        stratum=r.get("stratum") if r.get("stratum") is not None else (
+                            "/".join(r[field] for field in ("metal", "facet", "adsorbate"))
+                            if branch_index is not None and plan.get("sampling") == "stratified_srswor"
+                            else None
+                        ),
                         source_sha256=digest([
                             r["initial_hash"], r.get("source_sha256"), r["ml"]["geometry"],
                             r["ml"]["active_mask"], r["ml"].get("weights_sha256"),
+                            *([links[key]["branch_sha256"]] if key in links else []),
                         ]),
                         **(
                             {"inclusion_probability": r["inclusion_probability"]}
@@ -951,6 +1012,8 @@ def paired_export(args, comparisons, aligned):
                 )
                 for (metal, facet, adsorbate, parent), observations in sorted(parents.items())
             ]
+            if links:
+                audit["branch_links"] = links
             screens.append(audit)
             for row in rows:
                 origin = {
@@ -1004,6 +1067,8 @@ def paired_export(args, comparisons, aligned):
                         if field in audit
                     },
                 )
+                if candidate in links:
+                    run["branch_evidence"] = links[candidate]
                 runs.append(dict(run, evidence_sha256=digest(run)))
     if checked_designs != {(group, arm) for group, values in expected.items() for arm in values}:
         raise ValueError("expected_screening_group_or_arm_missing")

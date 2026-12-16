@@ -192,10 +192,16 @@ class LocalActivity(Input):
     markers: dict[Literal["C", "N"], Name] = Field(min_length=2)
     identity_ref: Name
     independent_blocks_ref: Name | None = None
+    replica_groups: list[list[int]] | None = None
+    independent_groups_ref: Name | None = None
     weighting: Literal["sampled_frames", "elapsed_time"] = "sampled_frames"
     products: list[Name] = Field(min_length=2)
 
     def checked(self):
+        if self.independent_groups_ref and self.replica_groups is None:
+            raise ValueError("independent_groups_ref_requires_replica_groups")
+        if self.replica_groups is not None and (self.exposure or self.independent_blocks_ref):
+            raise ValueError("choose_one_sampling_group_definition")
         if self.model == "ideal_dilute":
             if self.activity_coefficients is not None:
                 raise ValueError("ideal_activity_cannot_supply_coefficients")
@@ -227,7 +233,27 @@ class LocalActivity(Input):
         return gamma * concentration / self.standard_mol_L
 
 
-def _joint_exposure_uncertainty(source, cfg, layer, elapsed=None):
+def _replica_groups(source, cfg, multi):
+    if cfg.replica_groups is None:
+        return None
+    if not multi or source.get("independent_replicas_ref"):
+        raise ValueError("grouped_MD_requires_independence_at_group_level_only")
+    seeds = [replica["seed"] for replica in source["replicas"]]
+    groups = cfg.replica_groups
+    if (
+        not groups
+        or not all(groups)
+        or sorted(seed for group in groups for seed in group) != sorted(seeds)
+    ):
+        raise ValueError("replica_groups_must_partition_seeds")
+    return [[seeds.index(seed) for seed in group] for group in groups]
+
+
+def _group_means(samples, groups):
+    return np.asarray([samples[group].mean(0) for group in groups])
+
+
+def _joint_exposure_uncertainty(source, cfg, layer, elapsed=None, groups=None):
     replicas = source["joint_blocks"]
     multi = len(replicas) > 1
     independent = source.get("independent_replicas_ref") if multi else cfg.independent_blocks_ref
@@ -250,6 +276,10 @@ def _joint_exposure_uncertainty(source, cfg, layer, elapsed=None):
             else [vector([row]) for row in replicas[0]["moments"]]
         )
     samples = np.asarray(rows)
+    if groups is not None:
+        samples = _group_means(samples, groups)
+        unit = "group"
+        independent = cfg.independent_groups_ref
     size = len(samples)
     if elapsed is not None and not multi and replicas[0]["elapsed_blocks_share_samples"]:
         return dict(
@@ -301,6 +331,9 @@ def _profile_transient(data):
         md = runs[0]
         temperature = md.temperature_k
         multi = len(runs) > 1
+    if streamed and cfg.replica_groups is not None:
+        raise ValueError("replica_groups_require_full_MD_analysis")
+    groups = _replica_groups(source, cfg, multi)
     raw = {
         k: v
         for k, v in data.items()
@@ -344,6 +377,8 @@ def _profile_transient(data):
                 cfg.check_range(label, row.min(), row.max())
         columns.append([row.mean() for row in samples] if multi else samples[0])
     blocks = np.column_stack(columns)
+    if groups is not None:
+        blocks = _group_means(blocks, groups)
     if set(cfg.products) & set(cfg.markers.values()) or any(
         net.species[k].sites for k in cfg.products
     ):
@@ -424,17 +459,36 @@ def _profile_transient(data):
             )
         result["joint_exposure_observation"] = dict(
             bin_nm=cfg.bin_nm,
-            weighting="equal_replica",
+            weighting="equal_group" if groups is not None else "equal_replica",
             replicas=pairs,
-            occupied_fraction=math.fsum(row["occupied_fraction"] for row in pairs) / len(pairs),
+            occupied_fraction=float(
+                (
+                    np.mean(
+                        [
+                            np.mean([pairs[i]["occupied_fraction"] for i in group])
+                            for group in groups
+                        ]
+                    )
+                )
+                if groups is not None
+                else np.mean([row["occupied_fraction"] for row in pairs])
+            ),
             activity_basis="mean_marginal_concentrations",
             temporal_weighting=cfg.weighting,
-            uncertainty=_joint_exposure_uncertainty(source, cfg, layer, elapsed),
+            uncertainty=_joint_exposure_uncertainty(source, cfg, layer, elapsed, groups),
         )
     n = len(blocks)
     unit = "replica" if multi or (streamed and not source["paired_blocks"]) else "block"
     independent = source["independent_replicas_ref"] if multi else cfg.independent_blocks_ref
-    info = {"status": "insufficient_evidence", unit + "s": n, "temporal_weighting": cfg.weighting}
+    if groups is not None:
+        unit, independent = "group", cfg.independent_groups_ref
+    info = {
+        "status": "insufficient_evidence",
+        unit + "s": n,
+        "temporal_weighting": cfg.weighting,
+        "sampling_unit": unit,
+        "assessment_ref": independent,
+    }
     result["uncertainty"] = info
     if elapsed is not None and not multi and runs[0].elapsed_blocks_share_samples:
         info["reason"] = "elapsed_blocks_share_samples"
@@ -444,24 +498,30 @@ def _profile_transient(data):
         return result
     estimates = [evaluate((blocks.sum(0) - row) / (n - 1)) for row in blocks]
 
-    def sem(field):
-        return {
-            k: float(np.std([x[field][k] for x in estimates]) * np.sqrt(n - 1))
-            for k in cfg.products
-        }
+    def samples(field):
+        return np.asarray([[x[field][k] for k in cfg.products] for x in estimates])
+
+    def sem(values):
+        return dict(zip(cfg.products, (values.std(0) * np.sqrt(n - 1)).tolist(), strict=True))
+
+    production = samples("reservoir_production_per_site_s")
 
     info.update(
         status=f"paired_delete_one_{unit}",
         marker_order=list(cfg.markers),
         mean_covariance_mol2_L2=(np.cov(blocks.T) / n).tolist(),
-        production_sem=sem("reservoir_production_per_site_s"),
-        yield_sem=sem("yield_per_site"),
+        products=list(cfg.products),
+        production_sem=sem(production),
+        production_covariance_per_site_s_squared=(np.cov(production.T, ddof=0) * (n - 1)).tolist(),
+        yield_sem=sem(samples("yield_per_site")),
         all_residuals_within_tolerance=all(
             x["residual_within_tolerance"] for x in [result, *estimates]
         ),
     )
     if result["selectivity"] and all(x["selectivity"] for x in estimates):
-        info["selectivity_sem"] = sem("selectivity")
+        selectivity = samples("selectivity")
+        info["selectivity_sem"] = sem(selectivity)
+        info["selectivity_covariance"] = (np.cov(selectivity.T, ddof=0) * (n - 1)).tolist()
     windows = []
     for index, row in enumerate(result["history"]):
         start = row["time_s"]

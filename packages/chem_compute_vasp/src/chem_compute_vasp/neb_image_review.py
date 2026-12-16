@@ -44,7 +44,7 @@ def image_review_cache(reuse: bool) -> tuple[Path, str] | None:
         folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     except OSError:
         return None
-    return None if folder.is_symlink() else (folder, "neb-image-review.v4")
+    return None if folder.is_symlink() else (folder, "neb-image-review.v5")
 
 
 def review_image(directory: Path, *, cache: tuple[Path, str] | None) -> dict[str, Any]:
@@ -83,7 +83,9 @@ def review_image(directory: Path, *, cache: tuple[Path, str] | None) -> dict[str
 def _measure_image(directory: Path, *, has_contcar: bool) -> dict[str, Any]:
     # Stream only the last force frame and the event order for the most recent ionic step.
     poscar = directory / "POSCAR"
-    consume_outcar, take_summary = outcar_collector(poscar, capture_relaxation_step=True, history_limit=1)
+    consume_outcar, take_summary = outcar_collector(
+        poscar, capture_relaxation_step=True, project_lattice_forces=True, history_limit=1,
+    )
     line_number = cycle_start = last_toten = terminal = 0
     settings = {}
 
@@ -121,6 +123,8 @@ def _measure_image(directory: Path, *, has_contcar: bool) -> dict[str, Any]:
         blockers.append("final_ionic_energy_or_termination_unverified")
     if not step.get("force_table_complete") or not step.get("force_table_is_final"):
         blockers.append("final_ionic_force_frame_unavailable")
+    if summary.get("force_mask_warning"):
+        blockers.append(summary["force_mask_warning"])
     if not step.get("ionic_accuracy_reached") or not summary["ionic_stop"]["final_accuracy"]:
         blockers.append("ionic_accuracy_unverified")
     verified_contcar = None
@@ -153,11 +157,12 @@ def _check_image_geometry(initial: str, final: str, step: dict[str, Any]) -> lis
     from ase.io.vasp import read_vasp
 
     start, end = (read_vasp(StringIO(text)) for text in (initial, final))
+    mask = poscar_mask_text(initial, project_lattice=True)
     if (not np.array_equal(start.numbers, end.numbers)
             or not np.allclose(start.cell, end.cell, atol=2e-5, rtol=0)
-            or poscar_mask_text(initial) != poscar_mask_text(final)):
+            or mask != poscar_mask_text(final, project_lattice=True)):
         return ["image_contcar_cell_species_or_constraints_mismatch"]
-    active = np.asarray(poscar_mask_text(initial), dtype=bool)
+    active = np.asarray(mask, dtype=bool)
     fixed_change = (end.get_scaled_positions(wrap=False) - start.get_scaled_positions(wrap=False))[~active]
     if np.any(abs(fixed_change - np.rint(fixed_change)) > 2e-6):
         return ["image_contcar_fixed_coordinates_changed"]

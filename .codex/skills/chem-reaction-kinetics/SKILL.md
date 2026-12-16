@@ -22,7 +22,8 @@ Discover `chem_compute_campaign_plan_followups` on `compute`. Call it directly w
         "rules": [{"id":"adsorb","roles":[{"site_type":"A","before":"*","after":"C"}],
                    "rate":{"mode":"supplied","forward_s_inv":2.0,"reverse_s_inv":1.0,"unit":"s^-1",
                            "source":"test","evidence_kind":"synthetic","reservoir_change":{"C(g)":-1}}}],
-        "seeds": [1,3], "equilibration_s": 0.0, "end_time_s": 5.0
+        "seeds": [1,3], "equilibration_s": 0.0, "end_time_s": 5.0,
+        "production_blocks": 4, "track_exposure": ["adsorb"]
       },
       "options": {"event_budget":1}
     }
@@ -32,15 +33,55 @@ Discover `chem_compute_campaign_plan_followups` on `compute`. Call it directly w
 
 Expect `partial` after one event per replica. Withhold dependent predictions. Copy `required_followups[0].checkpoint` into `task.handoff.checkpoint`, keep the document and seeds unchanged and use `options.event_budget=1000` for the next call on this fixture. On `BLOCK`, inspect `caveats` and recover the matching document and checkpoint. Incompatible versions require a fresh run from the original inputs within the authorized budget. Never edit a digest or version to resume.
 
-After `ok`, check the prediction's `status`, production window, exposure and replica uncertainty. Here `complete` covers only the requested five seconds. Scientific qualification remains `not_evaluated`. A longer stationary window, independent sampling and physically justified rates are needed to infer catalytic performance.
+After `ok`, check `windows.production.event_exposure`. The example observes adsorption in both replicas after continuation. For a tracked rule, `window_event_probability` estimates the probability of at least one forward or reverse event during the same physical window under the declared initialization. The 95% Clopper–Pearson interval uses independent replicas, including replicas with zero events. With positive exposure and zero hits, report the upper bound. When all replicas have zero exposure, the interval is withheld and the row reports `no_exposure`. The probability interval applies to the window and its preparation. Use `mean_integrated_propensity_events_per_replica` to inspect kinetic exposure and `absorbed_at_window_start_count` to identify replicas already in an absorbing state. Scientific qualification remains `not_evaluated`.
 
-For selectivity supply `handoff.options.selectivity` with named reservoir products, weights, basis and source. Confirm that each reservoir occurs in the network. Only interpret `windows.production.selectivity` on a complete window. Check the chosen gross or net flux definition, denominator, duration and independent replicas.
+For selectivity supply `handoff.options.selectivity` with named reservoir products and positive weights in `products`, a `basis` of `gross_production` or `net_production`, and the `source` of the weighting. Inspect `mean_flux_molecules_per_s`, the weight and the fraction for each product in `windows.production.selectivity`. The ratio uses ensemble fluxes. Use gross production when reporting all formation events, and net production for signed reservoir exchange with nonnegative production for every selected species. Zero total product flux or net consumption leaves fractions undefined. Inspect the defined block count and lag-1 correlation before using block errors.
+
+For size sensitivity, set `options.size_study.larger` to successively larger periodic shapes with disjoint replica seeds and `size_study.tolerance` to the physical tolerances for coverage, pair probability and TOF. Inspect `finite_size.adjacent_comparisons`. Each observable family reports the largest point difference and separate uncertainty evidence from approximate Welch intervals with a Bonferroni adjustment within that family. Sparse replicas, zero estimated variance and intervals crossing the tolerance boundary can leave the comparison unresolved. Adjacent comparisons share ensembles. Resume a partial size study by passing the entire returned checkpoint and the same study definition. The event budget applies to each replica on each call, and `stop_time_s` is an absolute time. Once any replica has passed a proposed stop time, use a later stop time.
 
 ## Fit and replay kinetic conditions
 
-Use the same direct tool with `task_family="microkinetics"` and `schema="fit_kinetics"` to discover the fit document. Set `handoff.model="fit_kinetics"` and budget forward solves. Keep validation conditions independent of training. Supply `observation_correlation` in the exact observation order for correlated errors within a condition, in the declared linear or log space. Require a symmetric positive definite matrix with unit diagonal. Check the observed units and source ordering if rejected.
+Discover the fit document by calling `chem_compute_campaign_plan_followups` directly with `{"task":{"task_family":"microkinetics","schema":"fit_kinetics"}}`. The following synthetic example fits one transition-state shift using two transient coverages with specified correlated errors. It uses a 1 bar standard state, a unit reservoir activity and one site per reference site. The supplied observation times are in seconds and the energy inputs are in eV.
 
-Resume paused fits with the returned checkpoint and unchanged physics. Inspect local rank, parameter bounds, alternative optima and held-out error before using a fitted condition in a forward run. A converged optimizer can leave parameters unidentified. If the model or data changed, refit and repeat validation.
+```json mcp=chem_compute_campaign_plan_followups case=correlated_adsorption
+{
+  "task": {
+    "task_id": "synthetic-adsorption-fit", "task_family": "microkinetics", "gate_status": "PASS",
+    "handoff": {
+      "model": "fit_kinetics", "max_forward_solves": 1,
+      "document": {
+        "parameters": [{"id":"barrier","kind":"transition_state_shift","targets":["ads"],"lower_ev":-0.04,"upper_ev":0.04,"initial_ev":0.01}],
+        "conditions": [{
+          "id":"unit-activity","group":"unit-activity","partition":"training",
+          "source":{"kind":"synthetic","ref":"two-state analytical adsorption"},
+          "network":{
+            "model":"open","pools":{"M":1.0},"initial":{"*":1.0,"X*":0.0},"time_s":1.0,"residual_tolerance_s_inv":1e-8,
+            "species":{
+              "*":{"formula":"","sites":{"M":1},"charge":0,"g_ev":0.0,"evidence":"synthetic vacancy","unit":"eV","temperature_k":300.0,"method_profile":"synthetic-TST","reference_state":"1 bar"},
+              "X*":{"formula":"CO","sites":{"M":1},"charge":0,"g_ev":0.0,"evidence":"synthetic adsorbate","unit":"eV","temperature_k":300.0,"method_profile":"synthetic-TST","reference_state":"1 bar"},
+              "CO":{"formula":"CO","sites":{},"activity":1.0,"charge":0,"g_ev":0.0,"evidence":"synthetic reservoir","unit":"eV","temperature_k":300.0,"method_profile":"synthetic-TST","reference_state":"1 bar"}
+            },
+            "steps":[{"ts":"ads","reactants":{"CO":1,"*":1},"products":{"X*":1},"forward_barrier_ev":0.77,"imaginary_modes":1,"connectivity_evidence":"synthetic channel","unit":"eV","temperature_k":300.0,"method_profile":"synthetic-TST","reference_state":"1 bar"}]
+          },
+          "observation_correlation":[[1.0,0.5],[0.5,1.0]],
+          "observations":[
+            {"id":"early","observable":{"kind":"coverage","species":"X*","unit":"amount_per_reference_site"},"time":{"mode":"instantaneous","end_s":0.25},"value":0.15208507929498472,"noise":{"model":"gaussian","sigma":0.005}},
+            {"id":"late","observable":{"kind":"coverage","species":"X*","unit":"amount_per_reference_site"},"time":{"mode":"instantaneous","end_s":1.0},"value":0.3827852665421718,"noise":{"model":"gaussian","sigma":0.005}}
+          ]
+        }],
+        "settings":{"starts":1,"holdout_intervals":true},
+        "output":{"detail":"full","include_checkpoint":true}
+      }
+    }
+  }
+}
+```
+
+On `partial`, resume using `required_followups[0].checkpoint` as `task.handoff.checkpoint` and a sufficient forward-solve budget for the next call. Keep the document and runtime identity matched. A completed checkpoint can be reopened with a different `output.detail`. On `BLOCK`, inspect `caveats` for invalid or missing input. A changed model, observation or incompatible checkpoint calls for a fresh fit and validation.
+
+For research provide independently sourced holdout groups, a consistent network and energy standard state, each condition's temperature and reservoir activity or pressure standard, and both potential references and pH for CHE. Keep the exact observation order in a symmetric positive definite `observation_correlation` with a unit diagonal. The matrix describes standardized errors in the declared linear or natural-log spaces within a condition. State the TOF denominator and sampling window. Check provenance, `independent_validation`, `sensitivity`, parameter bounds, and `profiles`. A lower objective found in a profile requires reconsidering the main fit before replay. Read pointwise coverage and complete-condition joint checks under `holdout_interval_check` as diagnostics under the declared error model. A training-only example leaves independent validation absent and scientific qualification `not_assessed`.
+
+For forward replay use a `bridge_batch` with the fit as a dependency and the child `fit_from_task` binding the exact fit task, condition and validation error limit. Check the returned condition identity, forward and reverse rates, and site balance. Spatial kMC inference additionally requires a supported site mapping, event rules and a sampling assessment.
 
 For an MD interface handoff, preserve the source selection and time grid. Check `temporal_weighting` when using `occupied_fraction`. If `elapsed_blocks_share_samples` is reported, retain the point estimate and withhold independent error bars. Do not convert exposure to activity without an explicit physical model.
 
@@ -70,15 +111,9 @@ Report time evolution, forward/reverse/net rates, coverage, steady-state residua
 
 Spatial kMC needs lattice/site identities and adjacency, state-dependent event eligibility, diffusion/adsorption/desorption/reaction events, rate units and physical time mapping. Generic well-mixed SSA is not a surface lattice model. Record RNG seed, replicas, equilibration, observation length, finite-size effects and uncertainties. Preserve failed/absorbing states. MD/DFT/MLP-derived barriers need source and method identity; a formal multiscale link does not validate the rates.
 
-Use `lattice_kmc_schema`, `lattice_kmc_run` and `lattice_kmc_export` for the shared rejection-free spatial solver. The model binds explicit sites and undirected edges, one- to three-site event rules, reservoir changes, and rate sources. Supply periodic adjacency explicitly for manual graphs. The solver evaluates local neighbor corrections from current occupations and records coverage, gross event rates, net product TOF, per-site residence and involvement, and independent replica uncertainty. The site-normalized flux and positive net product selectivity use the declared reservoir stoichiometry. Review the graph and each rate source before interpreting reaction hotspots or estimates of catalytic performance. The analysis operation and analytic validation are documented in `repo:docs/lattice-kmc.md`.
+The spatial MCP route accepts explicit site graphs or generated periodic repeats, one- to three-site event rules, signed reservoir changes and sourced rates per matching assignment. Verify [surface atoms, periodic images and coordination](references/slab-periodic-neighbors.md) when constructing a graph from a slab. Bind the site mapping and rate evidence to the actual source structure. Check the declared composition, rate conventions and reservoir activities before interpreting the model.
 
-For three roles specify `motif="open_chain"` (second role central, ends nonadjacent) or `"triangle"`. Check [per-assignment rates and degeneracy](references/kmc-three-site-degeneracy.md), the mapping of inverse roles, spectator counts and the periodic span. Increase slab repeats if a three-edge cycle winds around the cell. Choose `rate_update="local_tree"` to refresh propensities affected by changed occupations, including spectator contributions. Compare counts, residence times and physical time against the default full update. Different floating-point summation orders can change individual trajectories.
-
-For an actual slab use `lattice_kmc_slab_schema` and `lattice_kmc_slab` with a task, file or structure reference. Verify [surface atoms, periodic images and coordination](references/slab-periodic-neighbors.md). Require both in-plane directions to connect. Review each site family separately and retain its source atoms. Use `lattice_kmc_slab_run_schema` for the parameters of `lattice_kmc_run`, supplying `parameters.slab`, top-level `expected_source_sha256` from the preview and kinetic terms in `document`. Bind the preview digest of each larger size in `parameters.larger_slabs`. The native kinetics workspace also supports a single tracer at a supplied uniform rate. Do not infer occupancy, stacking or barriers from geometry.
-
-Use `parameters.table="replicas"` when exporting per-replica window coverage, observed counts and product TOF. The observation window uses occupancy residence times. Standard errors and nominal 95% Student t intervals are based on independent replicas, with pointwise intervals for sampled time traces. An interval requires at least two replicas, positive measured variance and distinct finite limits. Coverage plot error bars show standard errors. Check stationarity, finite-size and rate-model sensitivity separately.
-
-For a finite-size comparison, add up to seven explicit `larger_lattices` to the `lattice_kmc_run` document. Supply each lattice's source, sites, edges and a distinct seed. Keep the joint initial site-type and state fractions fixed, use strictly increasing site counts and check periodic connectivity and preparation across sizes. The top-level plot and replica statistics refer to the base lattice. Inspect `finite_size.cases` or export `parameters.table="finite_size"` for window means, absorbed replica counts and changes from the preceding size. Adjacent differences share one ensemble. Report uncertainty, observation limits and the physical tolerance before drawing conclusions about size convergence. See the periodic-ring reference in `repo:docs/lattice-kmc.md`.
+For three roles specify `motif="open_chain"` with the central site second, or `"triangle"`. Check [per-assignment rates and degeneracy](references/kmc-three-site-degeneracy.md), spectator contributions and the periodic span. Declare directed edges and use `orientation="along"` or `"against"` for directed chains. Choose `options.rate_update="full"` as a reference for the default `"local"` updates. Inspect `options.detail="replicas"` for residence-time coverage, adjacent probabilities, event counts and production blocks. Treat window stability, dimension sensitivity and uncertainty as separate evidence checks before drawing a scientific conclusion.
 
 ## Searchable method references
 

@@ -7,20 +7,39 @@ from .family_evidence import NUMBER, extract_family_evidence, finite_numbers
 
 def _printed_masses(segment, numbers):
     # The frequency thermochemistry table can reflect a ReadIsotopes override.
-    rows = re.findall(
-        rf"(?im)^\s*Atom\s+(\d+)\s+has atomic number\s+(\d+)\s+and mass\s+({NUMBER})",
-        segment,
-    )
+    rows = re.findall(r"(?im)^[ \t]*Atom[ \t]+\d+[ \t]+has atomic number\b[^\r\n]*", segment)
+    tables = []
     if rows:
-        if [(int(i), int(z)) for i, z, _ in rows] == list(enumerate(numbers, 1)):
-            return [finite_numbers(mass)[0] for _, _, mass in rows]
-        return None
-    weights = [
-        value
-        for line in re.findall(r"(?m)^[ \t]*AtmWgt=([^\r\n]*)", segment)
-        for value in finite_numbers(line)
-    ]
-    return weights if len(weights) == len(numbers) else None
+        if len(rows) % len(numbers):
+            return None
+        expected = list(enumerate(numbers, 1))
+        for start in range(0, len(rows), len(numbers)):
+            table = []
+            for row, (index, number) in zip(rows[start : start + len(numbers)], expected, strict=True):
+                match = re.fullmatch(
+                    rf"\s*Atom\s+(\d+)\s+has atomic number\s+(\d+)\s+and mass\s+({NUMBER})\.?\s*",
+                    row,
+                    re.I,
+                )
+                if not match or (int(match[1]), int(match[2])) != (index, number):
+                    return None
+                table.extend(finite_numbers(match[3]))
+            tables.append(table)
+    else:
+        tokens = [
+            token
+            for line in re.findall(r"(?m)^[ \t]*AtmWgt=([^\r\n]*)", segment)
+            for token in line.split()
+        ]
+        if any(not re.fullmatch(NUMBER, token) for token in tokens):
+            return None
+        weights = finite_numbers(" ".join(tokens))
+        if len(weights) != len(tokens):
+            return None
+        tables = [weights[i : i + len(numbers)] for i in range(0, len(weights), len(numbers))]
+    if tables and len(tables[0]) == len(numbers) and all(table == tables[0] for table in tables):
+        return tables[0]
+    return None
 
 
 def endpoint_record(segment, role):
@@ -52,7 +71,7 @@ def endpoint_record(segment, role):
             raise ValueError(role + "_unfinished_orientation")
         frames.append((nums, xyz))
     record = {"frames": frames, "state": list(map(int, states.pop()))}
-    if frames and (masses := _printed_masses(segment, frames[-1][0])) is not None:
+    if frames and frames[-1][0] and (masses := _printed_masses(segment, frames[-1][0])) is not None:
         record["isotope_masses_amu"] = masses
     evidence = extract_family_evidence(segment)
     route = " ".join(re.findall(r"(?m)^[ \t]*#.*$", segment))

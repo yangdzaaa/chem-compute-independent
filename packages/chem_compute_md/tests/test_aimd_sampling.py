@@ -17,7 +17,7 @@ from chem_compute_md.aimd_trajectory import ingest_aimd_trajectory
 CELL = [[5, 0, 0], [2.4, 3, 0], [0.1, 0.3, 9]]
 
 
-def _store(tmp_path, geometries, *, energies=None, steps=None):
+def _store(tmp_path, geometries, *, energies=None, steps=None, trajectory_id=None):
     source = tmp_path / "run-pos-1.xyz"
     log = tmp_path / "run-1.ener"
     count = len(geometries)
@@ -42,10 +42,59 @@ def _store(tmp_path, geometries, *, energies=None, steps=None):
         source_kind="synthetic",
         task_ref="task.aimd-1",
         method_ref="method.aimd-1",
+        trajectory_id=trajectory_id,
     )
     receipt = ingest_aimd_trajectory(store, [spec])
     assert receipt["frame_count"] == count, receipt
     return store
+
+
+def test_feedback_excludes_accepted_environments_and_reports_missing_retry(tmp_path):
+    def geometry(distance):
+        return [("O", [0, 0, 0]), ("H", [0, 0, distance])]
+
+    distances = {0: 0.8, 1: 1.1, 2: 0.81, 3: 1.4, 4: 1.8}
+    old_dir, new_dir = tmp_path / "old", tmp_path / "new"
+    old_dir.mkdir()
+    new_dir.mkdir()
+    old = _store(
+        old_dir,
+        [geometry(distances[i]) for i in (0, 1)],
+        steps=[0, 1],
+        trajectory_id="mother",
+    )
+    new = _store(
+        new_dir,
+        [geometry(distances[i]) for i in (0, 2, 3, 4)],
+        steps=[0, 2, 3, 4],
+        trajectory_id="mother",
+    )
+    first = export_aimd_frames(old, {"minimum_spacing_fs": 1, "per_stratum": 2})
+    digest = first["proposal_geometry_by_step"]["0"]
+    training = dict(
+        feedback_trajectory_id="mother",
+        feedback_split="train",
+        mlp_lineage=dict(
+            trajectory_splits={"mother": "train"},
+            trajectory_steps={"mother": [0]},
+            geometry_splits={digest: "train"},
+        ),
+    )
+    result = export_aimd_frames(
+        new,
+        dict(
+            minimum_spacing_fs=1,
+            per_stratum=2,
+            max_frames=2,
+            local_environment=dict(centers=[0], neighbors=[1], cutoff_angstrom=2),
+            minimum_environment_distance_angstrom=0.2,
+        ),
+        feedback=(first, training, "train", [1]),
+    )
+    assert result["feedback"]["unavailable_steps"] == [1]
+    assert result["omitted"]["feedback_environment_similarity"] == 1
+    assert [frame["step"] for frame in result["frames"]] == [3, 4]
+    assert set(result["proposal_geometry_by_step"]) == {"0", "1", "3", "4"}
 
 
 def test_ensemble_specific_drift_and_temperature_limits(tmp_path):

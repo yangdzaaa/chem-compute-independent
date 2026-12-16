@@ -20,6 +20,8 @@
 
 可直接把示例参数写在 Skill 的 `json mcp=工具名` 围栏中，用现有 [skill_example](packages/chem_compute_core/tests/_mcp_test_helpers.py) 读入。测试显式选择允许的操作，避免从文档自动执行任意命令。参见 [VASP 域调用](packages/chem_compute_core/tests/test_mcp_lightweight_reads.py) 和 [kMC 直接调用与续算](packages/chem_compute_core/tests/test_kmc_router.py)。复用现有测试夹具提供项目路径和动态回执，不复制完整 schema 或另建任务规范。
 
+同一工具有多个示例时，保留真实工具名，用 `json mcp=工具名 case=示例名` 区分，在测试中传入对应的 `case`。示例名只供测试定位，调用时不传给 MCP。
+
 ## 本机验证
 
 使用仓库外的 Python 3.12 环境。以下以日常项目流程为例，按实际改动替换测试路径。

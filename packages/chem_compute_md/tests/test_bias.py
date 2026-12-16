@@ -134,6 +134,50 @@ def test_wham_uses_connected_support_when_neighbor_is_missing():
         profile(**args, windows=windows, min_overlap=0.1)
 
 
+def test_replicate_wham_uses_common_reference_and_equal_replica_weights():
+    import math
+
+    rt = 300 * 0.00831446261815324
+    k = 2 * rt * math.log(2)
+    windows = [
+        dict(center=0.5, k=k, samples=[0.5] * 6 + [1.5]),
+        dict(center=1.5, k=k, samples=[0.5] * 3 + [1.5] * 2),
+        dict(center=0.5, k=k, samples=([0.5] * 2 + [1.5] * 3) * 5),
+        dict(center=1.5, k=k, samples=([0.5] + [1.5] * 6) * 10),
+    ]
+    # The second replica has more samples and the opposite PMF.
+    result = profile([0, 1, 2], 300, windows=windows, reference_bin=0)
+    delta = rt * math.log(3)
+    replicas = result["replica_uncertainty"]
+    assert replicas["relative_mean_kj_mol"] == pytest.approx([0, 0], abs=1e-8)
+    assert replicas["relative_sem_kj_mol"] == pytest.approx([0, delta])
+    assert replicas["relative_ci95_kj_mol"][1] == pytest.approx(
+        [-12.706204736 * delta, 12.706204736 * delta]
+    )
+    assert result["probability_mass"] != pytest.approx([0.5, 0.5])
+    with pytest.raises(ValueError, match="same ordered centers"):
+        profile([0, 1, 2], 300, windows=windows[:-1], reference_bin=0)
+
+
+def test_periodic_replicate_wham_reports_partial_bin_support():
+    first = dict(center=-135, k=0.0001, samples=[225, -45, 45, 135])
+    second = dict(center=135, k=0.0001, samples=[-225, 45, -135])
+    reduced = dict(first, samples=[-135, 45, 135])
+    args = dict(
+        edges=[-180, -90, 0, 90, 180],
+        temperature_k=300,
+        period=360,
+        cv_unit="deg",
+        windows=[first, second, reduced, second],
+    )
+    result = profile(**args, reference_bin=0)
+    assert result["replica_uncertainty"]["contributing_replicas"] == [2, 1, 2, 2]
+    assert result["pmf_kj_mol"][1] is not None
+    assert result["replica_uncertainty"]["relative_ci95_kj_mol"][1] is None
+    with pytest.raises(ValueError, match="replicate 2: reference"):
+        profile(**args, reference_bin=1)
+
+
 def test_colvar_effective_samples_for_wrapped_correlated_trace(tmp_path):
     import math
 

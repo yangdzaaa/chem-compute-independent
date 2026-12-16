@@ -115,6 +115,7 @@ def slab(path, source, options, sites=None):
             "planes": len(points),
             "span_ev": span,
             "vacuum_ev": vacuum,
+            "plateau_flat": span <= options["max_range_ev"],
         }
         values["work_function." + side] = (
             vacuum - source["fermi_ev"] if span <= options["max_range_ev"] else None
@@ -881,7 +882,7 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                     )
 
                 values, extra = json.loads(
-                    cache.get(["companion.v8", component, before, context], compute)
+                    cache.get(["companion.v9", component, before, context], compute)
                     if cache
                     else compute()
                 )
@@ -1036,7 +1037,7 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
         summary["survey"] = survey["summary"]
         extra["survey"] = survey
     if pairing:
-        from servers.electronic_pairs import compare
+        from servers.electronic_pairs import compare, grouped_exports
 
         paired = compare(
             root,
@@ -1056,6 +1057,14 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
             },
         )
         summary["pairs"] = paired["summary"]
+        if config.get("paired_groups"):
+            groups, excluded = grouped_exports(paired["records"], config, batch)
+            paired["groups"] = groups
+            summary["pairs"]["groups"] = [
+                {key: group[key] for key in ("recipe_sha256", "samples", "materials")}
+                for group in groups
+            ]
+            summary["pairs"]["excluded"] = paired["errors"] | excluded
         summary["disk_hits"] = cache.hits if cache else 0
         extra["paired_changes"] = paired
         if paired["summary"]["incomplete"] and status == "ok":

@@ -80,9 +80,21 @@ class Analyze(Request):
     detail: WireDetail = "summary"
 
 
+class SelectionFeedback(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    selection_manifest_path: PathText
+    selection_manifest_sha256: Digest
+    training_manifest_path: PathText
+    training_manifest_sha256: Digest
+    split: Literal["train", "validation", "test"]
+    retry_steps: list[Step] = Field(default_factory=list, max_length=128)
+
+
 class Select(Request):
     operation: Literal["select"]
     options: SelectionOptions
+    feedback: SelectionFeedback | None = None
     destination: PathText | None = Field(
         default=None, description="New project-local bundle directory."
     )
@@ -310,6 +322,7 @@ def _bind(paths, store, request, destination):
         mlp_split=backfill.split if backfill is not None else None,
         mlp_energy_reference=backfill.energy_reference if backfill is not None else None,
         previous_mlp_lineage=previous,
+        selection_manifest_sha256=request.selection_manifest_sha256,
     )
 
 
@@ -325,6 +338,8 @@ def _response_summary(request, result):
             if key not in {"residences", "transfer_candidates"}
         }
     if isinstance(request, Select):
+        history = summary.pop("proposal_geometry_by_step", {})
+        summary["proposal_history_count"] = len(history)
         frames = summary.pop("frames")
         summary["selected_frame_count"] = len(frames)
         summary["frames"] = [
@@ -501,12 +516,25 @@ def _execute(operation, paths, store):
             store, operation.options.model_dump(), check_source=paths.file
         )
     if isinstance(operation, Select):
+        feedback = None
+        if operation.feedback is not None:
+            spec = operation.feedback
+            selection = _load_pinned_manifest(
+                paths, spec.selection_manifest_path, spec.selection_manifest_sha256, "selection"
+            )
+            training = _load_pinned_manifest(
+                paths, spec.training_manifest_path, spec.training_manifest_sha256, "MLP"
+            )
+            if training.get("selection_manifest_sha256") != spec.selection_manifest_sha256:
+                raise ValueError("training feedback must come from the pinned selection")
+            feedback = (selection, training, spec.split, spec.retry_steps)
         return export_aimd_frames(
             store,
             operation.options.model_dump(),
             paths.destination(operation.destination),
             check_source=paths.file,
             max_selection_atoms=MAX_SELECTION_ATOMS,
+            feedback=feedback,
         )
     if isinstance(operation, Label):
         return aimd_dft_label_from_store(

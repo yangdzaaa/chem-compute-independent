@@ -200,6 +200,28 @@ The lifecycle is a developer/operator coordination view, not product TaskCenter/
 
 For bounded developer validation, distinguish read-only environment/path discovery, real execution in the authorized isolated test directory, MCP or public CLI acceptance, and scientific qualification. For user calculations, record whether execution used MCP or SSH/shell and keep that evidence distinct from product MCP acceptance. In either case, SSH/shell proves only the actions and outputs directly observed; it does not prove scientific qualification. Record the actual command/tool, target path, job ID and scheduler state when applicable, exit code, concise stdout/stderr result, artifact paths and hashes, and cleanup outcome in `CHEM_COMPUTE_EVIDENCE_ROOT` outside the repository.
 
+Use `chem_compute_campaign_plan_followups` with a passing source gate to evaluate a local handoff. A `periodic_review` accepts a complete electronic-energy observation in eV with its artifact digest. Keep `can_promote_to_success` and the scientific qualification flags when passing results downstream.
+
+```json mcp=chem_compute_campaign_plan_followups
+{
+  "task": {
+    "task_id": "static-observation",
+    "task_family": "periodic_review",
+    "gate_status": "PASS",
+    "handoff": {
+      "energy_kind": "e_0_energy",
+      "energy_unit": "eV",
+      "energy_ev": -1.0,
+      "artifact_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  }
+}
+```
+
+This synthetic example tests observation intake. For a real source preserve the artifact digest and the task's evidence. In a `bridge_batch`, declare `depends_on`, use the same `system_ref` on the batch and its items when binding one system, and inspect `details` for the requested item IDs. For persistent replay, submit a baseline and send later deltas with its `snapshot_token`. Use `retry_ids` for selected blocked items under the same baseline. Unchanged blocked items outside that selection keep their recorded status. Use `resume_ids` for checkpointed solvers and retain the original problem and matching parents.
+
+For nonuniform MD frames, request joint blocks with the declared time grid and supply the full coordinates. Set `local_activity.weighting` to `elapsed_time` for per-replica time integration. When some replicas share a source, give a partition of the seeds in `replica_groups`. The model weights groups equally after averaging replicas within each group. Supply `independent_groups_ref` only when independence between groups is established. The bridge propagates paired concentration changes to net product rates and selectivity. Shared samples or absent independence evidence can leave the uncertainty unresolved. On snapshot version changes, keep the original evidence and send the full batch once to establish the new baseline.
+
 ## Preferred MCP Pattern
 
 Start from the research question, current evidence and authorized scope. Discover the live tools and use the shortest supported route, including new or combined operations. The stages below describe outcomes to check. Skip work already proven by matching receipts and reuse complete outputs. Continue through interpretation, export and the next authorized step without asking again. On partial results, identify missing evidence and recover only the affected work. Reconcile uncertain writes before retrying. Ask only when a new permission, missing input or scientific decision actually blocks progress.
@@ -321,6 +343,36 @@ Do not keep a fixed list of supposedly missing tools in this skill. Recheck the 
 When a worker exits, check its heartbeat, the recorded job and the scheduler separately. Resume monitoring through the existing monitor. Reconcile unknown dispatches against the recorded work directory, input hashes and job ID before dispatching any remaining batch items. Preserve accepted receipts on local record failures and never replay uncertain mutations.
 
 Use `chem_compute_campaign_evidence_matrix` for read-only evaluation. Supply matching project and allocation receipts, one row per attempt, with distinct result IDs for physically distinct accepted results. Report pending outcomes and bounds. Keep ML CPU, GPU, DFT, queuing, transfer and delivery times separate. To test an intervention, match A/B/C runs by original geometry, method, acceptance rule and environment, reserve metals and parent groups, and retain failures. Check recall, false exclusions and identity before interpreting cost per accepted result.
+
+Declare `window_complete=false` for an incomplete workflow accounting window. Each bound is a pair of an observed lower bound and a supported upper bound. A null upper value indicates missing evidence. Supply `upper_bounds` inside the workflow only for documented ceilings that cover the full accounting scope. Give `value` and `source_ref` for each supported unit, `elapsed_s`, `fee` in the workflow currency or `dft_core_hours`. A cap below known observations blocks the request. For an open window a cap does not populate the exact total.
+
+```json mcp=chem_compute_campaign_evidence_matrix
+{
+  "tasks": [
+    {
+      "system_id": "static",
+      "attempt": 1,
+      "state": "RUNNING",
+      "prepared_s": 10,
+      "observed_s": 14,
+      "dft_core_hours": 1
+    }
+  ],
+  "efficiency": {
+    "workflows": [
+      {
+        "id": "static-review",
+        "stages": ["static"],
+        "currency": "CNY",
+        "window_complete": false,
+        "upper_bounds": {
+          "dft_core_hours": {"value": 3, "source_ref": "synthetic-allocation-ceiling"}
+        }
+      }
+    ]
+  }
+}
+```
 
 ## Output Standard
 

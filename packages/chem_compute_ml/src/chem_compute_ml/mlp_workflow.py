@@ -11,7 +11,7 @@ from typing import Annotated, Literal
 
 from chem_compute_core.engine_worker import worker_artifact_read_root, worker_local_input
 from chem_compute_core.file_output import PinnedOutputDirectory, publish_new_bytes
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 
 from chem_compute_ml.mlp_aimd import (
     AimdFrameBinding,
@@ -44,11 +44,12 @@ from chem_compute_ml.mlp_fitting_data import (
     MlpLabeledFrame,
     Name,
     digest,
+    geometry_key,
     json_bytes,
 )
 
 VERSION = "chem.compute.ml.mlp-workflow.v1"
-OPERATION_REVISION = 3
+OPERATION_REVISION = 4
 MAX_ARTIFACT_BYTES = 24_000_000
 
 
@@ -104,9 +105,21 @@ class EvaluateOperation(MlpInput):
 
 class ScoreOperation(MlpInput):
     operation: Literal["score"]
-    geometries: tuple[MlpGeometry, ...] = Field(min_length=1, max_length=128)
+    geometries: tuple[MlpGeometry, ...] = Field(default=(), max_length=128)
     model: ModelRef
     electronic_state: MlpElectronicState | None = None
+    trajectory_frame: TrajectoryFrameRef | None = None
+
+    @model_validator(mode="after")
+    def _validate_source(self):
+        if bool(self.geometries) == (self.trajectory_frame is not None):
+            raise ValueError("provide either geometries or trajectory_frame")
+        return self
+
+
+class TrajectoryFrameRef(MlpInput):
+    receipt: FileRef
+    step: Annotated[int, Field(strict=True, ge=0, le=2000)]
 
 
 class DynamicsOperation(MlpInput):
@@ -123,6 +136,7 @@ class PlanOperation(MlpInput):
     budget: RelabelBudget
     previous_plans: tuple[FileRef, ...] = Field(default=(), max_length=8)
     known_labels: tuple[FileRef, ...] = Field(default=(), max_length=8)
+    protected_models: tuple[ModelRef, ...] = Field(default=(), max_length=8)
 
 
 class AimdOperation(MlpInput):
@@ -241,6 +255,10 @@ def _source_refs(operation):
     yield from getattr(operation, "previous_plans", ())
     yield from getattr(operation, "independent_holdouts", ())
     yield from getattr(operation, "known_labels", ())
+    yield from (model.receipt for model in getattr(operation, "protected_models", ()))
+    trajectory_frame = getattr(operation, "trajectory_frame", None)
+    if trajectory_frame is not None:
+        yield trajectory_frame.receipt
 
 
 def _model(source, receipts):
@@ -268,6 +286,35 @@ def _frames(source, receipts):
     if not 1 <= len(frames) <= 128:
         raise MlpError("mlp_frame_budget_exceeded")
     return list(frames.values())
+
+
+def _score_trajectory_frame(reference, receipts, artifact, model_sha, electronic_state):
+    segment = _result_envelope(receipts[reference.receipt], "dynamics")
+    declared_state = segment["electronic_state"]
+    state = None if declared_state is None else MlpElectronicState.model_validate(declared_state)
+    if segment["model_sha256"] != model_sha or state != electronic_state:
+        raise MlpError("mlp_trajectory_model_or_state_mismatch")
+    frame = next(
+        (row for row in segment["frames"] if row["step"] == reference.step),
+        segment["last_good"] if segment["end_step"] == reference.step else None,
+    )
+    if frame is None:
+        raise MlpError("mlp_trajectory_step_not_saved", reference.step)
+    geometry = MlpGeometry.model_validate(frame["geometry"])
+    if geometry_key(geometry.to_ase()) != frame["geometry_sha256"]:
+        raise MlpError("mlp_trajectory_frame_digest_mismatch")
+    scored = score_mlp_frames(artifact, model_sha, [geometry])
+    record = next(iter(scored.get("records", ())), {})
+    scored["trajectory_frame"] = {
+        "step": reference.step,
+        "geometry_sha256": frame["geometry_sha256"],
+        "run_sha256": segment["run_sha256"],
+        "saved_potential_energy_ev": frame["potential_energy_ev"],
+        "energy_delta_ev": record["energy_ev"] - frame["potential_energy_ev"]
+        if record.get("status") == "ok"
+        else None,
+    }
+    return scored
 
 
 def _perform(operation, receipts):
@@ -325,6 +372,14 @@ def _perform(operation, receipts):
                 != PotentialArtifact.model_validate(artifact).electronic_state
             ):
                 raise MlpError("score_electronic_state_mismatch")
+            if operation.trajectory_frame is not None:
+                return _score_trajectory_frame(
+                    operation.trajectory_frame,
+                    receipts,
+                    artifact,
+                    sha,
+                    operation.electronic_state,
+                )
             return score_mlp_frames(artifact, sha, operation.geometries)
         case DynamicsOperation():
             previous, previous_sha = None, None
@@ -339,6 +394,13 @@ def _perform(operation, receipts):
                 checkpoint_sha256=previous_sha,
             )
         case PlanOperation():
+            protected = []
+            for ref in operation.protected_models:
+                artifact, sha = _model(ref, receipts)
+                model = PotentialArtifact.model_validate(artifact)
+                if digest(model.model_dump(mode="json")) != sha:
+                    raise MlpError("mlp_model_provenance_mismatch")
+                protected.append(model)
             manifest = plan_relabel_candidates(
                 [_result_envelope(receipts[ref], "dynamics") for ref in operation.segments],
                 operation.budget,
@@ -351,6 +413,7 @@ def _perform(operation, receipts):
                     for ref in operation.known_labels
                     for row in _result_envelope(receipts[ref], "import_aimd")["frames"]
                 ],
+                protected,
             )
             return {"status": manifest["status"], "manifest": manifest}
     raise MlpError("unsupported_mlp_operation")

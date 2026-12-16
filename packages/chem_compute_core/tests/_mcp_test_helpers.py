@@ -15,15 +15,19 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[3]
 
 
-def skill_example(skill: str, example: str) -> dict[str, Any]:
+def skill_example(skill: str, example: str, *, case: str | None = None) -> dict[str, Any]:
     """Read only the named JSON arguments. The test chooses the allowed MCP operation."""
     path = ROOT / ".codex" / "skills" / skill / "SKILL.md"
     marker = f"```json mcp={example}"
+    if case is not None:
+        marker += f" case={case}"
     lines = path.read_text(encoding="utf-8").splitlines()
     assert lines.count(marker) == 1, f"{path} needs exactly one {marker} example"
     start = lines.index(marker) + 1
     arguments = json.loads("\n".join(lines[start:lines.index("```", start)]))
     assert isinstance(arguments, dict)
+    if "server" in arguments and "tool" in arguments:
+        assert arguments["tool"] == example, f"{path} tool does not match {marker}"
     return arguments
 
 

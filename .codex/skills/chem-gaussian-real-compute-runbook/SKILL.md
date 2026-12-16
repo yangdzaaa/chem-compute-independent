@@ -216,7 +216,13 @@ Multiwfn 先用 `operation="capabilities"` 核对后端。小样例使用 `opera
 
 用 `visualization_molecular_analysis` 的 `output_summaries`，传 `parameters={"sources":[{"engine":"gaussian","path":"water.log","level":"SCF"}]}`。批量时追加 sources。末段失败可在单项加 `segment_index=0` 回查首段，历史成功不代表重启成功。文件替换后可在 parameters 加 `refresh=true` 强制复核。
 
-在 `spectra_batch` 按 `sample_index` 选步，检查起止行。NMR 的 experimental 数组每项给 source、value、unit=ppm、零基 atom_index、element、reference_name。核对 Sticks 中主值均值和各向同性屏蔽值。QST2/3 的 coordinates 给反应物，sections 给产物及可选猜测，atom_maps 每段按目标顺序列出零基源行。xTB 的 export_molden=true 绑定 CREST 前的 xtbopt.xyz。 residual 为计算值减参照值。
+在 `spectra_batch` 按 `sample_index` 选步，检查起止行。下例读取已正常终止的首个计算段，随后核对 `historical_segment` 和振动强度单位。若重启段仍在写入，省略 `segment_index` 会返回 `blocked`，待当前段正常终止后重试。回查旧段时保留原文件摘要。
+
+```json mcp=visualization_molecular_analysis
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"spectra_batch","parameters":{"sources":[{"engine":"gaussian","path":"run.log","segment_index":0,"method":"HF","basis":"STO-3G","kind":"ir","fwhm":10}]}}}
+```
+
+NMR 的 `experimental` 数组每项给来源、数值、ppm 单位、零基原子索引、元素和参考物名称。核对 Sticks 中主值均值和各向同性屏蔽值。`residual` 为计算值减参照值。QST2/3 的 `coordinates` 给反应物，`sections` 给产物及可选猜测，`atom_maps` 每段按目标顺序列出零基源行。xTB 的 `export_molden=true` 绑定 CREST 前的 `xtbopt.xyz`。
 
 在 `reaction_free_energies` 确认 `rrho_confirmed=true` 后可替换一个正频率模式。构象的 `rotor` 指定 `stationary_sha256`、`segment_index`、`temperature_k`、零基 `mode_index`、`frequency_cm1`、`scan_path`、`scan_sha256` 和 `method`。CSV 表头为 `degree,kj_mol`，首点对应该驻点，角度递增并覆盖整圈。外部修正填 `replacement_minus_rrho_kj_mol`。从势能曲线积分则填 `model="classical_1d_v1"`、同级别的 `basis` 和 `environment`、`moment_amu_angstrom2`、`symmetry_number` 及 `separate_conformer_wells=false`。最大步长 30°，闭合偏差和首点相对最低点均须在 0.5 kJ/mol 内。核对转子模态和惯量来源，避免把同一势阱同时计入构象配分。模型采用经典一维转子，并替换含零点能的谐振子贡献。准谐修正与转子修正互斥。
 
@@ -225,6 +231,8 @@ Multiwfn 先用 `operation="capabilities"` 核对后端。小样例使用 `opera
 用 `conformer_inputs` 传候选 XYZ 和已定立体构型的 SMILES。若要保留批次中正常构象，设 `parameters.skip_invalid_frames=true`，逐帧读 `reason`、`duplicate_of` 与输入文件摘要。UV-Vis 如需每纳米振子强度密度，设 `spectra_batch` 单项的 `options={"axis":"nm","wavelength_density":true}`。比较时核对 XLSX 的 `wavelength_view` 和 `y_unit`。展宽仍在 eV 域。
 
 Multiwfn ELF 可用 `family="grid"`、`native_operation="generate"` 和 `parameters={"function":{"route":"main5","function":9},"grid":{"mode":"dimensions","dimensions":[20,20,20]}}`。读取返回的 `ELF.cub` 并核对摘要。使用附件时给项目相对 `project_path`，可带 `sourceRevision` 核对期望摘要。
+
+将已有 Multiwfn 结果作为谱线归属的附加证据时，在 `spectra_batch` 单项给 `wavefunction_path`、`wavefunction_sha256` 和 `assignment_evidence`，在 `native_assignments` 各项给 `result_path`、`result_sha256` 和谱线 `index`。文件替换导致摘要不符时，先复核波函数与报告的来源，再更新归属项。
 
 构象精修后可用独立频率输出做热化学。`reaction_free_energies` 中构象的 `path` 和 `segment_index` 指向频率段，`optimization={"path":"opt.log","segment_index":0,"max_rmsd_angstrom":0.001}` 指向完成的优化段。同一文件可选不同计算段。必要时在 `optimization.atom_map` 按频率原子顺序列出零基优化源行。高精度 `single_point.atom_map` 同样按目标原子顺序列出零基单点源行。`candidate_id` 对照频率或合并日志所印标题。`reference="1M"` 要求来源输出的压力与该温度下理想气体等效压力一致。若输出为 1 atm，设 `reference="1atm"` 并按目标标准态换算。
 

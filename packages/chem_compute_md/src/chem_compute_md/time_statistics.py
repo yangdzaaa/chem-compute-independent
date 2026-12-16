@@ -27,6 +27,44 @@ def residence_bounds(times, entries, exits):
     ]
 
 
+def residence_survival(times, starts, stops):
+    """Kaplan-Meier estimate for observed entries, with administrative right censoring."""
+    from scipy.stats import CensoredData, ecdf
+
+    observed = starts > 0
+    start, stop = starts[observed], stops[observed]
+    exited = stop < len(times)
+    follow_up = times[np.minimum(stop, len(times) - 1)] - times[start]
+    result = dict(
+        entry_events=len(start),
+        exits_observed=int(exited.sum()),
+        known_entry_right_censored=int((~exited).sum()),
+        horizon_ps=None,
+        restricted_mean_ps=None,
+        survival_at_horizon=None,
+        status="no_positive_follow_up",
+    )
+    if not len(follow_up) or follow_up.max() <= 0:
+        return result
+    horizon = float(follow_up.max())
+    # The empirical survival curve stays at one if every known entry is censored.
+    result.update(
+        horizon_ps=horizon,
+        restricted_mean_ps=horizon,
+        survival_at_horizon=1.0,
+        status="no_observed_exits",
+    )
+    if exited.any():
+        survival = ecdf(CensoredData.right_censored(follow_up, ~exited)).sf
+        intervals = np.diff(survival.quantiles, prepend=0)
+        result.update(
+            restricted_mean_ps=float(intervals @ np.r_[1.0, survival.probabilities[:-1]]),
+            survival_at_horizon=float(survival.probabilities[-1]),
+            status="estimated",
+        )
+    return result
+
+
 def residence_error(times, starts, durations, width, elapsed=False):
     """Delete one entry block at a time without splitting dwell events."""
     count = (len(times) + width - 1) // width

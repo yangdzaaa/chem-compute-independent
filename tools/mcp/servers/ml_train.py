@@ -116,6 +116,8 @@ def tools() -> list[ToolSpec]:
                 "Pass validation receipts in independent_holdouts when fine-tuning to protect "
                 "their groups and geometries in descendant models. "
                 "Use previous_plans and known_labels during selection to avoid duplicate geometry. "
+                "Use protected_models to exclude held-out groups and geometries from relabel selection. "
+                "Score a saved step with trajectory_frame and the matching segment model and state. "
                 "Use file and model SHA-256 values returned by prior calls. Exact repeat calls "
                 "reuse the verified receipt. Compact replies omit arrays and weights. "
                 "Inputs stay in project_root or the explicit evidence artifact read scope. "
