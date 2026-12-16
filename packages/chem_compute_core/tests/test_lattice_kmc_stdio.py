@@ -1,5 +1,6 @@
 import json
 
+import pytest
 from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
 from test_kmc_router import _task
 
@@ -35,7 +36,9 @@ def test_lattice_kmc_blocks_restart_between_stdio_processes():
         initialize_mcp(second)
         handoff["options"].pop("stop_time_s")
         handoff["options"].update(detail="replicas", include_checkpoint=True)
-        handoff["checkpoint"] = dict(checkpoint, contract_version="chem.compute.lattice-kmc-checkpoint.v2")
+        handoff["checkpoint"] = dict(
+            checkpoint, contract_version="chem.compute.lattice-kmc-checkpoint.v2"
+        )
         obsolete = call_mcp_tool(second, tool, {"task": task}, 10)
         assert obsolete["status"] == "BLOCK" and not obsolete["required_followups"]
         assert obsolete["caveats"] == [
@@ -149,6 +152,51 @@ def test_mkm_network_to_lattice_via_mcp_mass_and_rate_provenance():
         blocked = call_mcp_tool(process, "chem_compute_campaign_plan_followups", {"task": batch}, 2)
         assert blocked["details"]["space"]["status"] == "BLOCK"
         assert "stoichiometry_mismatch" in blocked["details"]["space"]["caveats"][0]
+    finally:
+        process.kill()
+        process.wait()
+
+
+def test_spatial_selectivity_is_reproducible_across_transport_and_event_budgets():
+    task = _task()
+    handoff = task["handoff"]
+    document = handoff["document"]
+    document["production_blocks"] = 4
+    document["rules"][0]["rate"]["reverse_s_inv"] = 0.0
+    for name, rate in (("p1", 2.0), ("p2", 3.0)):
+        rule = json.loads(json.dumps(document["rules"][0]))
+        rule["id"] = name
+        rule["roles"][0].update(before="C", after="*")
+        rule["rate"].update(forward_s_inv=rate, reservoir_change={name: 1})
+        document["rules"].append(rule)
+    handoff["options"]["selectivity"] = {
+        "products": {"p1": 1.0, "p2": 1.0},
+        "basis": "gross_production",
+        "source": "synthetic product definition",
+    }
+    process = start_mcp_server("compute")
+    tool = "chem_compute_campaign_plan_followups"
+    try:
+        initialize_mcp(process)
+        first = call_mcp_tool(process, tool, {"task": task}, 1)
+        assert first["status"] == "partial"
+        payload = first["required_followups"][0]
+        assert payload["windows"]["production"]["selectivity"]["status"] == "incomplete"
+
+        handoff["checkpoint"] = payload["checkpoint"]
+        handoff["options"]["event_budget"] = 1000
+        resumed = call_mcp_tool(process, tool, {"task": task}, 2)["required_followups"][0]
+        handoff.pop("checkpoint")
+        direct = call_mcp_tool(process, tool, {"task": task}, 3)["required_followups"][0]
+        assert resumed["windows"] == direct["windows"]
+        window = direct["windows"]["production"]
+        assert window["duration_s"] == 5.0 and window["end_s"] == 5.0
+        fractions = window["selectivity"]["products"]
+        assert sum(row["fraction"] for row in fractions) == pytest.approx(1.0)
+        handoff["options"]["selectivity"]["products"]["absent"] = 1.0
+        bad = call_mcp_tool(process, tool, {"task": task}, 4)
+        assert bad["status"] == "BLOCK"
+        assert "lattice_selectivity_unknown_reservoirs:absent" in bad["caveats"][0]
     finally:
         process.kill()
         process.wait()
