@@ -286,6 +286,43 @@ def test_nonuniform_cross_fermi():
     )
 
 
+def test_concurrent_incremental_hash_checks_revision_once(tmp_path, monkeypatch):
+    import hashlib
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from chem_compute_vasp.electronic_descriptors import verified_file
+
+    source = tmp_path / "projection.xml"
+    source.write_bytes(b"old")
+    first = source.stat()
+    sample = {"path": source.name, "source_sha256": hashlib.sha256(b"old").hexdigest()}
+    checks = []
+    original = hashlib.file_digest
+
+    def hash_file(stream, algorithm):
+        checks.append(stream.name)
+        return original(stream, algorithm)
+
+    monkeypatch.setattr(hashlib, "file_digest", hash_file)
+    barrier = Barrier(4)
+
+    def read():
+        barrier.wait(timeout=5)
+        return verified_file(tmp_path, sample, incremental=True)
+
+    with ThreadPoolExecutor(4) as workers:
+        observations = [workers.submit(read) for _ in range(4)]
+        assert len({job.result(timeout=10) for job in observations}) == 1
+    assert checks == [str(source)]
+    source.write_bytes(b"new")
+    os.utime(source, ns=(first.st_atime_ns, first.st_mtime_ns))
+    with pytest.raises(ValueError, match="source_hash_mismatch"):
+        verified_file(tmp_path, sample, incremental=True)
+    assert checks == [str(source)] * 2
+
+
 def test_partial_collinear_projection_and_soc_through_mcp(tmp_path):
     from xml.etree import ElementTree as ET
 

@@ -96,6 +96,13 @@ def test_streamed_voxels_cross_blocks_and_reject_truncation(tmp_path):
     )
     assert result["accumulation"] == pytest.approx(np.maximum(reference, 0).mean())
     assert result["depletion"] == pytest.approx(np.minimum(reference, 0).mean())
+    with parent_path.open("rb") as parent, part_path.open("rb") as part:
+        read_grid_header(parent)
+        read_grid_header(part)
+        selected = reduce_grid([parent, part], shape, [coords[1]], difference=True, planar=False)
+    assert selected["profile"] is None
+    assert selected["sites"] == pytest.approx(result["sites"][1:])
+    assert selected["difference_integral"] == pytest.approx(reference.mean(), abs=1e-9)
     part_path.write_bytes(part_path.read_bytes()[:-140])
     with part_path.open("rb") as part:
         read_grid_header(part)
@@ -457,6 +464,57 @@ def test_spectral_export(tmp_path):
     failed = render(args)
     assert failed["spectra"]["issues"]["1"]["optics"]
     assert failed["dataset"]["csv"] == full["dataset"]["csv"]
+
+
+def test_selected_pdos_skill_example_through_mcp(tmp_path):
+    import csv
+    import io
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    args = optical_inputs(tmp_path)
+    config = args["dataset"]
+    example = skill_example(
+        "chem-vasp-real-compute-runbook", "sumo_band_dos_render", case="selected_pdos",
+    )
+    server = start_mcp_server("compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path)})
+    try:
+        initialize_mcp(server)
+        routes = call_mcp_tool(server, "chem_compute_list_servers", {"compact": True}, 2)
+        assert "electronic-post" in routes["servers"]
+        schema = call_mcp_tool(server, "chem_compute_list_tools", {
+            "server": "electronic-post", "tool": "sumo_band_dos_render", "detail": "full",
+        }, 3)
+        assert "atoms_1based" in str(schema["tools"][0]["inputSchema"])
+
+        def read(request_id):
+            reply = call_mcp_tool(server, "chem_compute_call_tool", {
+                "server": "electronic-post", "tool": "sumo_band_dos_render", "arguments": args,
+            }, request_id)
+            assert reply["handler_executed"], reply.get("error")
+            return reply["result"]
+
+        full = read(4)
+        original = list(csv.DictReader(io.StringIO(full["spectra"]["csv"])))
+        args["parse_only"] = example["parse_only"]
+        config.update(example["dataset"])
+        filtered = read(5)
+        all_selected = [
+            row for row in original if row["quantity"] == "dos" and row["orbital"] == "s"
+            and row["atoms_1based"] == "[1]" and -0.5 <= float(row["energy_ev"]) <= 0.5
+        ]
+        assert len(all_selected) == 4
+        assert list(csv.DictReader(io.StringIO(filtered["spectra"]["csv"]))) == all_selected
+        assert filtered["dataset"]["csv"] == full["dataset"]["csv"]
+        assert filtered["feature_matrix"] == full["feature_matrix"]
+        selection = config["spectra"]["selection"]
+        selection["reference"] = "photon"
+        assert read(6)["reason"] == "spectral_quantity_reference_mismatch"
+        selection["reference"] = "E-E_F"
+        assert read(7)["spectra"] == filtered["spectra"]
+    finally:
+        server.kill()
+        server.wait()
 
 
 def test_fragment_name_isolation(tmp_path):

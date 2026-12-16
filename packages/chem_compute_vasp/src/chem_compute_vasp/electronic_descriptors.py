@@ -5,7 +5,7 @@ import json
 import math
 from functools import lru_cache
 from pathlib import Path
-from threading import local
+from threading import Lock, local
 from typing import Any
 
 from chem_compute_vasp.electronic_compatibility import compare_methods, method_evidence
@@ -35,6 +35,15 @@ def digest_at(path, stamp):
     return result
 
 
+_DIGEST_LOCKS = tuple(Lock() for _ in range(64))
+
+
+def incremental_digest(path, stamp):
+    """Serialize cold hashes of the same file revision within one process."""
+    with _DIGEST_LOCKS[hash((path, stamp)) % len(_DIGEST_LOCKS)]:
+        return digest_at(path, stamp)
+
+
 def ordered_map(func, items, workers, chunk_size=None):
     if workers == 1:
         yield from map(func, items)
@@ -54,7 +63,7 @@ def verified_file(root, sample, limit=128_000_000, *, incremental=False):
     stamp = file_stamp(path)
     if not 0 < stamp[2] <= limit:
         raise ValueError("missing_or_oversized_local_file")
-    reader = digest_at if incremental else digest_at.__wrapped__
+    reader = incremental_digest if incremental else digest_at.__wrapped__
     if reader(path, stamp) != sample["source_sha256"].lower():
         raise ValueError("source_hash_mismatch")
     unchanged([(path, stamp)])

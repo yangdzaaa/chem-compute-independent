@@ -79,6 +79,13 @@ def test_reordered_equivalent_sites():
     assert pair.mapping_analysis(stretched, flat_clean, [3, 1], [1, 2], moved, choice, None)[
         "site_membership_invariant"
     ]
+    before = dict(clean, fractional=[[0, 0, 0.2], [0.5, 0.5, 0.7]])
+    after = dict(ads, fractional=[[0.5, 0.5, 0.7], [0, 0, 0.3], [0, 0, 1.2]])
+    frame = {"origin_c": 0, "axis_sign": 1}
+    images = [[0, 0, -1], [0, 0, 0]]
+    assert pair.surface_pair_reason(before, after, frame, frame, [3, 1], images) is None
+    moved_cut = dict(frame, origin_c=0.5)
+    assert pair.surface_pair_reason(before, after, frame, moved_cut, [3, 1], images) == "pair_surface_branch_mismatch"
     mirrored = dict(ads, lattice_angstrom=np.asarray(lattice) @ np.diag([-1, 1, 1]))
     with pytest.raises(ValueError, match="improper_cell_rotation"):
         pair.mapping(mirrored, clean, [2], choice)
