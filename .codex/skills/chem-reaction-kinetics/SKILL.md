@@ -362,6 +362,26 @@ For paired source estimates, set `local_activity.retain_paired_replays=true` on 
 
 Set `local_activity.verify_marker_molecules=true` when each marker must represent one chemically assigned molecule. Supply the upstream molecule partition, complete checked coordinates and signed atom charges for ionic markers. The bridge checks one marker per mapped molecule, elemental composition and mapped charge against the kinetic reservoir. This identifies composition and charge at the supplied topology, with molecular connectivity and isomer assignment still tied to the producer evidence. Correct the upstream molecule or species mapping on a mismatch.
 
+For time-evolving site-cylinder exposures whose reporting boundaries fall between saved frames, set `exposure.max_sample_gap_ps` to a justified maximum interval. The solver integrates each intersecting left-held sample in physical seconds and continues the surface state across reporting boundaries. Use complete coordinates. A gap larger than the limit or a boundary outside trajectory support blocks the result. On irregular grids the frame-index correlation has no reported effective spacing. With `paired_covariance=true`, each window reports the covariance of the named concentrations, activities, co-occupancy, net reaction fluxes and production estimates. Inspect `selectivity_evidence` for unresolved total net production relative to the numerical resolution accumulated over the integrations. Selectivity enters the covariance only when each paired omission has a resolved denominator. At least three independently justified groups are required. The `solution-1M` standard state requires `standard_mol_L=1`. Gas standard states require separate activity evidence. For cross-source comparisons, bind the same verified marker identity reference across both conditions.
+
+Adjacent spans with identical activities share an integration inside each reporting window. `solver_integrations` counts the integrations across all sites, replicas and windows. The gap check and time weights still use the original saved frames.
+
+```json mcp=chem_compute_campaign_plan_followups case=local-exposure-gaps
+{
+  "task": {
+    "handoff": {
+      "local_activity": {
+        "exposure": {
+          "site_particle_ids": [1], "radius_nm": 1.5, "boundaries_ps": [1.5, 3.5, 6.5],
+          "interpolation": "left_hold", "sampling_ref": "isolated irregular trajectory example",
+          "max_sample_gap_ps": 2.0, "paired_covariance": true
+        }
+      }
+    }
+  }
+}
+```
+
 ```json mcp=chem_compute_campaign_plan_followups case=verify-marker-molecules
 {"task": {"handoff": {"local_activity": {"verify_marker_molecules": true}}}}
 ```

@@ -355,6 +355,7 @@ def compare_md_conditions(item, results, items):
                         "model",
                         "activity_coefficients",
                         "standard_mol_L",
+                        "identity_ref",
                         "reference_state",
                         "bin_nm",
                         "markers",

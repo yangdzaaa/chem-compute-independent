@@ -779,6 +779,23 @@ def test_common_window_classical_md_and_delayed_aimd(tmp_path, monkeypatch):
         assert same["details"]["compare"]["caveats"] == [
             "MD_comparison_requires_distinct_source_evidence"
         ]
+        mismatched_identity = deepcopy(members[1])
+        mismatched_identity["handoff"]["local_activity"]["identity_ref"] = (
+            "different marker mapping"
+        )
+        mismatch = call_mcp_tool(
+            process,
+            call,
+            dict(
+                task=dict(
+                    envelope, since_token=baseline["snapshot_token"], changes=[mismatched_identity]
+                )
+            ),
+            14,
+        )
+        assert mismatch["details"]["compare"]["caveats"] == [
+            "MD_comparison_window_activity_model_or_network_mismatch"
+        ]
         changed = deepcopy(members[1])
         changed["handoff"]["local_activity"]["support_window"]["time_ps"] = [1, 3]
         bad = call_mcp_tool(
