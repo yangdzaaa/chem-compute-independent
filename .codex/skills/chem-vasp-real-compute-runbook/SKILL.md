@@ -75,6 +75,14 @@ Supply `force_groups` as named sets of one-based atom indices to read constraint
 Positive EDIFFG requires the final adjacent energy pair to agree across the three logs. The structural check also compares fixed fractional coordinates in POSCAR and CONTCAR. Inspect the recent raw-force trend alongside the first windows to review oscillation independently of the stop test.
 With `ionic_steps=[]`, review `dfpt_dielectric` for the dimensionless ion-clamped tensor and the electronic plus ionic tensor when both are present. Recover the complete `LEPSILON` output if a tensor is missing or invalid. `electronic_smearing` reports `SIGMA/k_B` only for executed Fermi–Dirac occupations (`ISMEAR=-1`). The phonon temperature and configurational populations each require their own inputs.
 
+Use a weighted phonopy `mesh.yaml` and explicit `mesh_temperatures_k` to calculate fixed-volume vibrational quantities per primitive cell. Recover the complete mesh if q-point multiplicities, mode coverage or units fail validation. If you supply `pressure_gpa`, the output includes both `F+pV` and vibrational `U+pV` at that volume. Each result omits the static electronic energy.
+
+Use `configuration_statistics` for distinct configurations of the same cell with reviewed free energies referenced at the same temperature and standard state. Supply each degeneracy once. Results include each state's population, the ensemble free energy and entropy from mixing those configurations. Correct the references or duplicate state IDs and repeat the analysis if the state set is invalid.
+
+```json mcp=vasp_parse_phonon case=configuration_statistics
+{"server":"vasp","tool":"vasp_parse_phonon","arguments":{"workdir":"/path/to/collected-phonons","mesh_temperatures_k":[0,300],"configuration_statistics":{"temperature_k":300,"reference_ref":"reviewed-same-cell-300K","states":[{"id":"a","source_ref":"a:free-energy","free_energy_ev_per_cell":0,"degeneracy":1},{"id":"b","source_ref":"b:free-energy","free_energy_ev_per_cell":0,"degeneracy":3}]}}}
+```
+
 ```json mcp=vasp_parse_vasprun case=ionic_frames
 {"server":"vasp","tool":"vasp_parse_vasprun","arguments":{"path":"/path/to/vasprun.xml","ionic_steps":[1],"compare_local_outputs":true,"force_groups":{"active_region":[1]}}}
 ```
@@ -209,6 +217,7 @@ Preflight returns the planned `points` with each point's `input_bundle_arguments
 
 The public `chem_compute_research_orchestrate` recipe `vasp.convergence-lifecycle.v1` accepts the same modeling and analysis inputs plus execution settings. Use `execute=false` to inspect the generated stage graph. For a bound authorized workflow, reconcile an interrupted stage with its saved receipt before advancing. The final stage requires a plateau or an acceptable EOS fit. If the result calls for more points or reports incomparable settings, retain the analysis receipt and resolve the science or method before proceeding.
 Use `analysis_parameters.expected_settings` for supported fixed settings in a convergence series. If points use different Hubbard formalisms or spin axes, review `differing_settings` and `comparable_point_groups`. Recover or recompute the affected point under the reviewed settings before interpreting the plateau or EOS fit.
+Use `maximum_reciprocal_spacing_inv_angstrom` when comparing cells with different size at a declared reciprocal-space resolution. Supply three bounds for `|b_i|/N_i` in Å⁻¹, using null for an unrestricted direction. The reciprocal basis includes 2π. Bounds apply to scan structures and same-cell clean references. A separately sampled bulk or gas reference keeps its own mesh. Review `reciprocal_spacing_mismatches` before reusing a selected point.
 
 Use `expected_settings` in `analysis_parameters` to check fixed settings against the actual readback. Leave the scanned ENCUT or mesh out of that map. For vacuum or layer scans give lengths in Å. Build a layer scan from the repeat unit without vacuum. For cutoff, mesh, vacuum, thickness and supercell scans, the minimum number in `details.refinement` assumes that added values stay within the measured trailing range and the tolerance. `max_additional_values` sets the budget in distinct scan values. Surface and adsorption references can require several calculations per value. The review leaves the choice of refinement values and any execution with the caller.
 
@@ -383,6 +392,7 @@ For Dimer, pair the final structure with a frequency calculation in `vib/` using
 ```
 
 Use `review_artifacts_by_image` to locate the specific files to inspect or collect for a failed image. Direction review binds the ordered image identities and rejects reuse of a downhill OUTCAR across segments. With `harmonic_correction.temperatures_k`, each NEB temperature row reports the forward and reverse vibrational internal-energy and entropy changes and the corrected activation free energies.
+Pass one geometry path for every observed image ID. A length mismatch returns `expected_image_ids`. A missing or mismatched geometry returns `retry_images` keyed by image ID. A blocked direction withholds endpoint rates. Once recovered, check that the endpoint comparison returns the common CHE conditions for that temperature.
 
 For fixed-cell activation enthalpies, populate this request with the qualified NEB request, three bound frequency POSCARs beside their corresponding OUTCARs, and the mode count for the common vibrational subspace.
 

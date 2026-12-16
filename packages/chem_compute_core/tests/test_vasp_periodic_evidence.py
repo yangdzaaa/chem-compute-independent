@@ -268,6 +268,8 @@ def test_mesh_thermal_stdio(tmp_path, route):
     assert pressure["pv_ev"] == pytest.approx(128 / 160.2176634)
     assert pressure["thermal_rows"][1]["helmholtz_plus_pv_ev"] == pytest.approx(
         hot["helmholtz_ev"] + pressure["pv_ev"])
+    assert pressure["thermal_rows"][1]["vibrational_internal_energy_plus_pv_ev"] == pytest.approx(
+        hot["internal_energy_ev"] + pressure["pv_ev"])
     assert pressure["pressure_scope"] == "fixed_volume_no_volume_minimization"
     path.write_text(sample)
     thermal = route("vasp_parse_phonon", tmp_path, mesh_temperatures_k=[0,300],
@@ -293,6 +295,48 @@ def test_mesh_thermal_stdio(tmp_path, route):
     assert run()["imaginary_projections"][0]["atom_weights"] == [1.0]
     path.write_text(sample.replace("weight: 2", "weight: 1"))
     assert "thermal_rows" not in run()
+
+
+def test_configurational_free_energy_stdio(tmp_path):
+    import math
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+    from scipy.constants import Boltzmann, electron_volt
+
+    example = skill_example("chem-vasp-real-compute-runbook", "vasp_parse_phonon", case="configuration_statistics")
+    arguments = example["arguments"]
+    arguments["workdir"] = str(tmp_path)
+    (tmp_path / "mesh.yaml").write_text(
+        "mesh: [1,1,1]\nnqpoint: 1\nnatom: 1\nphonon:\n"
+        "- q-position: [0,0,0]\n  weight: 1\n  band: [{frequency: 1}, {frequency: 2}, {frequency: 3}]\n"
+    )
+    process = start_mcp_server("compute", env_overrides={"CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence")})
+    try:
+        initialize_mcp(process)
+        assert "vasp" in call_mcp_tool(process, "chem_compute_list_servers", {})["servers"]
+        schema = call_mcp_tool(process, "chem_compute_list_tools", {"server": "vasp", "tool": example["tool"],
+                                                                   "detail": "full"})
+        assert "configuration_statistics" in schema["tools"][0]["inputSchema"]["properties"]
+
+        def run():
+            reply = call_mcp_tool(process, "chem_compute_call_tool", example)
+            assert reply["call_status"] == "ok", reply
+            return reply["result"]
+
+        first = run()
+        assert first["mesh_review"]["status"] == "review"
+        statistics = first["configuration_statistics"]
+        assert [row["population"] for row in statistics["populations"]] == pytest.approx([.25, .75])
+        assert statistics["free_energy_ev_per_cell"] == pytest.approx(-300 * Boltzmann / electron_volt * math.log(4))
+        assert statistics["configurational_entropy_ev_per_cell_k"] == pytest.approx(Boltzmann / electron_volt * math.log(4))
+        rows = arguments["configuration_statistics"]["states"]
+        rows[1]["id"] = rows[0]["id"]
+        assert run()["configuration_statistics"]["reason"] == "invalid_configurational_state_or_reference"
+        rows[1]["id"] = "b"
+        assert run()["configuration_statistics"] == statistics
+    finally:
+        process.kill()
+        process.wait()
 
 
 def test_elastic_tensor_stdio(tmp_path, route):

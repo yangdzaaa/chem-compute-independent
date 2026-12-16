@@ -571,6 +571,8 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                             "Optional expected_settings locks executed ENCUT, ISPIN, ISMEAR, SIGMA, LSOL, EFIELD, "
                             "mesh, scheme or shift; omit the scanned setting. For plateau scans, max_additional_values "
                             "bounds the budget in distinct values. Read details.refinement for the conditional minimum. "
+                            "Optional maximum_reciprocal_spacing_inv_angstrom sets three reciprocal spacing bounds for non-reference observations. "
+                            "Use null to leave a direction unrestricted. "
                             "For encut_kpoints add interaction_tolerance_ev_per_atom and use both tolerances. "
                             "Read executed_scan_settings on each successful point and differing_settings when methods split. "
                             "Optional surface_terminations identifies the two faces; give surface_reference_in_plane_matrix "
@@ -782,7 +784,7 @@ def neb_tools(_handlers) -> list[ToolSpec]:
                             "direction": {
                                 "type": "object", "additionalProperties": False,
                                 "properties": {
-                                    "image_structures": {"type":"array","items":{"type":"string"},"minItems":3},
+                                    "image_structures": {"type":"array","items":{"type":"string","minLength":1},"minItems":1},
                                     "min_overlap": {"type":"number","exclusiveMinimum":0,"maximum":1},
                                     "displacement_angstrom": {"type":"number","exclusiveMinimum":0},
                                     "downhill": {
@@ -800,7 +802,7 @@ def neb_tools(_handlers) -> list[ToolSpec]:
                                     },
                                 },
                                 "required": ["image_structures","min_overlap","displacement_angstrom"],
-                                "description": "Ordered observed geometry files. Orient the Cartesian imaginary mode toward the final image.",
+                                "description": "One local geometry file per ordered image. Orient the imaginary mode toward the final image. Missing or mismatched files return retry_images.",
                             },
                             "final_outcar": {"type": "string"},
                             "frequency_structures": {
@@ -1248,6 +1250,28 @@ def output_tools(_handlers) -> list[ToolSpec]:
                         "type": "array", "minItems": 1, "maxItems": 128, "uniqueItems": True,
                         "items": {"type": "number", "minimum": 0},
                         "description": "Weighted phonopy mesh.yaml (THz), harmonic quantities per primitive cell.",
+                    },
+                    "configuration_statistics": {
+                        "type": "object", "additionalProperties": False,
+                        "description": "Boltzmann populations of declared configurations of the same cell and reference at one temperature. Include each state's full free energy and degeneracy.",
+                        "required": ["temperature_k", "reference_ref", "states"],
+                        "properties": {
+                            "temperature_k": {"type": "number", "exclusiveMinimum": 0},
+                            "reference_ref": {"type": "string", "minLength": 1},
+                            "states": {
+                                "type": "array", "minItems": 2, "maxItems": 128,
+                                "items": {
+                                    "type": "object", "additionalProperties": False,
+                                    "required": ["id", "source_ref", "free_energy_ev_per_cell", "degeneracy"],
+                                    "properties": {
+                                        "id": {"type": "string", "minLength": 1},
+                                        "source_ref": {"type": "string", "minLength": 1},
+                                        "free_energy_ev_per_cell": {"type": "number"},
+                                        "degeneracy": {"type": "integer", "minimum": 1, "maximum": 1000000000},
+                                    },
+                                },
+                            },
+                        },
                     },
                     "frequency_outcar": {
                         "type": "string",
