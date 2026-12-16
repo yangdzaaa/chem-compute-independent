@@ -1,0 +1,607 @@
+import pytest
+from _mcp_test_helpers import import_vasp_server, write_minimal_vasp_input_set
+
+
+def check(root, family, **options):
+    return import_vasp_server().vasp_task_family_check(
+        {"workdir": str(root), "task_family": family, **options}
+    )
+
+
+def test_equation_of_state_and_charged_defect_stdio(tmp_path):
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+
+    for v in range(8, 13):
+        d = tmp_path / f"vol-{v}"
+        write_minimal_vasp_input_set(d)
+        (d / "OUTCAR").write_text(
+            "Iteration 1( 1)\naborting loop because EDIFF is reached\n"
+            f"volume of cell : {v}\nfree energy TOTEN = {-5 + .05 * (v - 10)**2} eV\n"
+            "General timing and accounting informations\n"
+        )
+    process = start_mcp_server("vasp")
+    try:
+        initialize_mcp(process)
+        def fit():
+            return call_mcp_tool(process, "vasp_parse_elastic_eos", {"workdir": str(tmp_path), "fit": "p3"})
+        result = fit()
+        assert result["fit"]["volume_angstrom3"] == pytest.approx(10)
+        assert result["fit"]["energy_rmse_ev"] < 1e-9
+        assert result["fit"]["bulk_modulus_gpa"] == pytest.approx(160.21766)
+        (tmp_path / "vol-9" / "OUTCAR").write_text("incomplete")
+        assert fit()["retry_labels"] == ["vol-9"]
+        defect = call_mcp_tool(process, "vasp_modeling_defect_formation_energy", dict(
+            request_id="test", defect_candidate_ref="vacancy", defect_total_energy_ev=-7,
+            pristine_total_energy_ev=-10, atom_count_deltas={"Cu": -1},
+            chemical_potentials_ev={"Cu": -2}, chemical_potential_set_ref="bulk",
+            reference_state_refs=["Cu"], charge_state=1, fermi_level_ev=.5,
+            valence_band_max_ev=.1, correction_terms_ev=[.2], correction_evidence_refs=["fnv:1"],
+        ))
+        assert defect["formation_energy_ev"] == pytest.approx(1.8)
+        assert defect["components_ev"]["charge"] == pytest.approx(.6)
+    finally:
+        process.kill()
+        process.wait()
+
+
+@pytest.mark.parametrize(("family", "tags"), [
+    ("cell_relax", "ISIF=3; IBRION=2; NSW=50"),
+    ("dimer", "IBRION=44; NSW=40"),
+    ("dft_u", "LDAU=T; LDAUL=2; LDAUU=4; LDAUJ=0"),
+    ("hse", "LHFCALC=T; HFSCREEN=0.2"),
+    ("implicit_solvent", "LSOL=T"),
+    ("constant_potential", "LSOL=T; EFERMI_REF=-4.6"),
+    ("electric_field", "IDIPOL=3; EFIELD=-0.1"),
+    ("optics", "LOPTICS=T"),
+    ("wannier90", "LWANNIER90=T"),
+    ("gw", "ALGO=GW0"),
+    ("bse", "ALGO=BSE"),
+])
+def test_method_requires_inputs_and_outputs(tmp_path, family, tags):
+    write_minimal_vasp_input_set(tmp_path)
+    assert check(tmp_path, family, mode="preflight")["blockers"]
+    (tmp_path / "INCAR").write_text("ENCUT=400\nEDIFF=1E-5\n" + tags + "\n")
+    assert not check(tmp_path, family, mode="preflight")["blockers"]
+    assert "method_outcar_missing" in check(tmp_path, family)["blockers"]
+
+
+def test_ts_handoff(tmp_path):
+    write_minimal_vasp_input_set(tmp_path)
+    (tmp_path / "INCAR").write_text("ENCUT=400\nEDIFF=1E-5\nIBRION=5\nNSW=1\n")
+    (tmp_path / "OUTCAR").write_text(
+        "Iteration 1( 1)\naborting loop because EDIFF is reached\n"
+        "1 f/i= 2 THz 66.7 cm-1 8.3 meV\n2 f = 3 THz 100 cm-1 12.4 meV\n"
+        "General timing and accounting informations for this job:\n"
+    )
+    options = dict(expected_frequency_modes=2, temperature_k=300)
+    result = check(tmp_path, "ts_frequency", **options)
+    assert not result["blockers"]
+    assert result["details"]["thermochemistry"]["excluded_imaginary_mode_indices"] == [1]
+    assert "unexpected_imaginary_mode_count" in check(tmp_path, "frequency", **options)["blockers"]
+    assert check(tmp_path, "ts_frequency", expected_frequency_modes=1)["blockers"]
+    out = tmp_path / "OUTCAR"
+    out.write_text(out.read_text().replace("EDIFF is reached", "unknown reason"))
+    assert "electronic_cycles_unverified" in check(tmp_path, "ts_frequency", **options)["blockers"]
+
+
+@pytest.mark.parametrize("family", ["soc_magnetism", "phonon", "hybrid", "defect", "elastic_eos", "aimd"])
+def test_empty_artifacts_do_not_prove_execution(tmp_path, family):
+    write_minimal_vasp_input_set(tmp_path)
+    for name in ("OUTCAR", "vasprun.xml", "OSZICAR"):
+        (tmp_path / name).touch()
+    assert "execution_evidence_incomplete" in check(tmp_path, family)["blockers"]
+
+
+def test_explicit_water_candidate(tmp_path):
+    write_minimal_vasp_input_set(tmp_path)
+    assert "no_water_geometry_candidates" in check(tmp_path, "explicit_water", mode="preflight")["blockers"]
+    poscar = tmp_path / "POSCAR"
+    poscar.write_text(poscar.read_text().replace("H\n1\n", "O H\n1 2\n") + "\n0.96 0 0\n0 0.96 0\n")
+    water = check(tmp_path, "explicit_water", mode="preflight")
+    assert water["details"]["water_candidate_oxygen_indices_1based"] == [1]
+
+
+def test_ci_neb_and_aimd(tmp_path):
+    write_minimal_vasp_input_set(tmp_path)
+    (tmp_path / "INCAR").write_text("IMAGES=2\nIBRION=3\nPOTIM=-1\nNSW=-5\n")
+    for name in ("00", "01", "02"):
+        write_minimal_vasp_input_set(tmp_path / name)
+    blockers = check(tmp_path, "ci_neb")["blockers"]
+    assert {"ci_neb_requires_lclimb", "neb_image_count_or_sequence_mismatch",
+            "neb_image_incomplete_or_unconverged:01"}.issubset(blockers)
+    assert {"aimd_requires_ibrion_zero", "aimd_requires_positive_potim",
+            "aimd_requires_positive_nsw"}.issubset(check(tmp_path, "aimd")["blockers"])
+
+
+def test_barrier_requires_three_complete_frequency_runs(tmp_path):
+    from chem_compute_vasp.modeling.electrochemistry import ElectrochemicalCorrection
+
+    server = import_vasp_server()
+    settings = {"temperature_k": 300, "expected_mode_count": 2}
+    result = {"forward_barrier_ev": 0.7, "reverse_barrier_ev": 0.3,
+              "qualification_ceiling": "internal_review_candidate"}
+    for state in ("initial", "transition", "final"):
+        path = tmp_path / state
+        settings[state + "_outcar"] = str(path)
+        mode = "f/i" if state == "transition" else "f"
+        path.write_text(
+            "Iteration 1( 1)\naborting loop because EDIFF is reached\n"
+            f"1 {mode} = 2 THz 66.7 cm-1 8.3 meV\n2 f = 3 THz 100 cm-1 12.4 meV\n"
+            "General timing and accounting informations\n"
+        )
+    barriers = server._neb_harmonic_barriers(result, settings)
+    assert barriers["forward"]["zero_point_corrected_barrier_ev"] == pytest.approx(0.7 - 0.0083 / 2)
+    (tmp_path / "final").write_text(path.read_text().split("General timing")[0])
+    with pytest.raises(ValueError, match="incomplete"):
+        server._neb_harmonic_barriers(result, settings)
+    state = barriers["states"]["initial"]
+    term = ElectrochemicalCorrection.model_validate(state["correction_term"])
+    assert term.energy_ev == state["frequency_correction_ev"]
+    assert state["outcar_sha256"] in term.evidence_ref
+
+
+@pytest.fixture
+def route():
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+
+    process = start_mcp_server("vasp")
+    try:
+        initialize_mcp(process)
+        yield lambda name, root, **kw: call_mcp_tool(process, name, {"workdir": str(root), **kw})
+    finally:
+        process.kill()
+        process.wait()
+
+
+def test_neb_restart_and_stress_stdio(tmp_path, route):
+    write_minimal_vasp_input_set(tmp_path)
+    (tmp_path / "INCAR").write_text("IMAGES=1\nIBRION=3\n")
+    for label in ("00", "01", "02"):
+        write_minimal_vasp_input_set(tmp_path / label)
+    image = tmp_path / "01" / "OUTCAR"
+    complete = ("Iteration 1( 1)\naborting loop because EDIFF is reached\n"
+                "free energy TOTEN = -5 eV\nreached required accuracy\n"
+                "General timing and accounting informations\n")
+    image.write_text(complete + "vasp.6.4\nIteration 1( 1)\n")
+    def inspect():
+        return route("vasp_task_family_check", tmp_path, task_family="neb")
+    assert "neb_image_incomplete_or_unconverged:01" in inspect()["blockers"]
+    image.write_text(complete)
+    assert inspect()["details"]["converged_internal_images"] == ["01"]
+    image.write_text(complete.replace("reached required accuracy", "in kB 10 20 30 40 50 60"))
+    stress = route("vasp_parse_elastic_eos", tmp_path)["rows"][0]
+    assert stress["stress_tensor_gpa_tension_positive"] == [[-1,-4,-6],[-4,-2,-5],[-6,-5,-3]]
+    assert stress["stress_review"] == "review"
+
+
+def test_mesh_thermal_stdio(tmp_path, route):
+    path = tmp_path / "mesh.yaml"
+    sample = ("mesh: [3,1,1]\nnqpoint: 2\nnatom: 1\nphonon:\n"
+              "- q-position: [0,0,0]\n  weight: 1\n  band: [{frequency: 0}, {frequency: 0}, {frequency: 0}]\n"
+              "- q-position: [0.33333333,0,0]\n  weight: 2\n  band: [{frequency: 3}, {frequency: 3}, {frequency: 3}]\n")
+    def run():
+        return route("vasp_parse_phonon", tmp_path, mesh_temperatures_k=[0, 300])["mesh_review"]
+    path.write_text(sample)
+    data = run()
+    zero, hot = data["thermal_rows"]
+    assert zero["helmholtz_ev"] == pytest.approx(3 * 0.0041356677, rel=1e-5)
+    assert hot["helmholtz_ev"] < zero["helmholtz_ev"]
+    assert hot["internal_energy_ev"] == pytest.approx(hot["helmholtz_ev"] + 300 * hot["entropy_ev_k"])
+    thermal = route("vasp_parse_phonon", tmp_path, mesh_temperatures_k=[0,300],
+                    interpolate_k=[150,400])["mesh_review"]
+    mid, outside = thermal["interpolation"]
+    assert mid["helmholtz_ev"] == pytest.approx((zero["helmholtz_ev"]+hot["helmholtz_ev"])/2)
+    assert outside["status"] == "outside_range"
+    limited = route("vasp_parse_phonon", tmp_path, mesh_temperatures_k=[0,300,600],
+                    interpolate_k=[150,450], phase_boundaries_k=[200], max_interpolation_error_ev=1e-10)
+    trapped, inaccurate = limited["mesh_review"]["interpolation"]
+    assert trapped["status"] == "crosses_phase_boundary"
+    assert "helmholtz_ev" not in trapped
+    assert inaccurate["status"] == "interpolation_error_exceeded"
+    assert limited["status"] == "partial"
+    path.write_text("frequency_unit: meV\n"+sample)
+    assert run()["blockers"] == ["mesh_requires_thz"]
+    path.write_text(sample.replace("frequency: 3", "frequency: 0.01"))
+    soft = route("vasp_parse_phonon", tmp_path, mesh_temperatures_k=[300], soft_mode_threshold_thz=.02)
+    assert soft["mesh_review"]["blockers"] == ["soft_modes_require_anharmonic_review"]
+    path.write_text(sample.replace("frequency: 3", "frequency: -3"))
+    assert run()["blockers"] == ["imaginary_modes_on_mesh"]
+    path.write_text(path.read_text().replace("frequency: -3", "frequency: -3, eigenvector: [[[0,1],[0,0],[0,0]]]"))
+    assert run()["imaginary_projections"][0]["atom_weights"] == [1.0]
+    path.write_text(sample.replace("weight: 2", "weight: 1"))
+    assert "thermal_rows" not in run()
+
+
+def test_elastic_tensor_stdio(tmp_path, route):
+    out = tmp_path / "OUTCAR"
+    axes = ["XX", "YY", "ZZ", "XY", "YZ", "ZX"]
+    header = ("Iteration 1( 1)\naborting loop because EDIFF is reached\n"
+              " TOTAL ELASTIC MODULI (kBar)\n Direction XX YY ZZ XY YZ ZX\n -------\n")
+    rows = "".join(axis + " " + " ".join(str(v if i == j else 0) for j in range(6)) + "\n"
+                   for i, (axis, v) in enumerate(zip(axes, [1500,1500,1500,400,500,600], strict=True)))
+    end = "General timing and accounting informations\n"
+    def run():
+        return route("vasp_parse_elastic_eos", tmp_path)["rows"][0]["elastic_tensor"]
+    out.write_text(header + rows + end)
+    assert run()["stiffness_gpa"][3][3] == 50
+    assert run()["bulk_voigt_gpa"] == pytest.approx(50)
+    out.write_text(header + rows.replace(" 400", " -400") + end)
+    assert run()["blockers"] == ["non_positive_stiffness"]
+    out.write_text(header + rows + header + rows[:30] + end)
+    assert "stiffness_gpa" not in run()
+
+
+def test_formation_pair_stdio(tmp_path, route):
+    for path, n, energy in [(tmp_path, 2, -7), (tmp_path / "bulk", 3, -10)]:
+        write_minimal_vasp_input_set(path)
+        (path / "POSCAR").write_text("H\n1\n5 0 0\n0 5 0\n0 0 5\nH\n" + str(n)
+                                   + "\nDirect\n" + "".join(f"{i / n} 0 0\n" for i in range(n)))
+        (path / "POTCAR").write_text("TITEL = PAW_PBE H 01Jan2000\nVRHFIN =H: s1\nZVAL = 1.0\nEnd of Dataset\n")
+        (path / "OUTCAR").write_text(
+            f"NELECT = {1 if n == 2 else 3}\nIteration 1( 1)\naborting loop because EDIFF is reached\n"
+            f"free energy TOTEN = {energy} eV\nGeneral timing and accounting informations\n")
+    (tmp_path / "INCAR").write_text("ENCUT=400;EDIFF=1E-5;NELECT=1")
+    (tmp_path / "defect.json").write_text("{}")
+    refs = dict(pristine_directory="bulk", chemical_potentials_ev={"H": -2},
+                chemical_potential_set_ref="gas", reference_state_refs=["H2"], charge_state=1,
+                fermi_level_ev=.5, valence_band_max_ev=.1, correction_terms_ev=[.2],
+                correction_evidence_refs=["fnv:1"])
+    def run():
+        return route("vasp_task_family_check", tmp_path, task_family="defect", formation=refs)
+    report = run()
+    assert not report["blockers"]
+    assert report["details"]["formation"]["formation_energy_ev"] == pytest.approx(1.8)
+    for state in (tmp_path,path):
+        vib = state / "vib"
+        vib.mkdir()
+        for name in ("POSCAR","POTCAR","KPOINTS"):
+            (vib / name).write_bytes((state / name).read_bytes())
+        (vib / "INCAR").write_text((state / "INCAR").read_text()+"\nIBRION=5\n")
+        (vib / "OUTCAR").write_text("Iteration 1( 1)\naborting loop because EDIFF is reached\n"
+            "1 f = 3 THz 100 cm-1 12.4 meV\nGeneral timing and accounting informations\n")
+    refs["thermal"] = dict(temperature_k=300, defect_modes=1, pristine_modes=1,
+                           reservoir_adjustments_ev={"H": .03}, reference_ref="gas:300")
+    assert run()["details"]["formation"]["free_energy_ev"] == pytest.approx(1.83)
+    refs["thermal"]["pristine_modes"] = 2
+    assert "frequency_mode_count_mismatch" in run()["blockers"]
+    del refs["thermal"]
+    refs["charge_state"] = 0
+    assert "charge_state_nelect_mismatch" in run()["blockers"]
+    refs["charge_state"] = 1
+    (path / "KPOINTS").write_text("Gamma\n0\nGamma\n2 2 2\n0 0 0\n")
+    assert "defect_reference_settings_mismatch" in run()["blockers"]
+
+
+def test_md_segments_stdio(tmp_path, route):
+    write_minimal_vasp_input_set(tmp_path)
+    (tmp_path / "INCAR").write_text("IBRION=0;POTIM=2;NSW=6;TEBEG=300;SMASS=-3")
+    header = (tmp_path / "POSCAR").read_text().split("Cartesian")[0]
+    (tmp_path / "XDATCAR").write_text(header + "".join(
+        f"Direct configuration= {i}\n0 0 0\n" for i in range(1, 7)))
+    log = tmp_path / "OSZICAR"
+    def trajectory(offset):
+        return "".join(f"{i} T= {300+i} E= {offset+.002*i} F= -7 mag= {i}\n" for i in range(1, 4))
+    log.write_text(trajectory(0) + trajectory(10))
+    def run():
+        return route("vasp_parse_aimd", tmp_path, drift_window_steps=3)
+    report = run()
+    assert report["energy_drift"] is None
+    outcar = tmp_path / "OUTCAR"
+    outcar.write_text("".join(f"temperature T= {300+i} K\n" for i in [1,2,3,1,2,3]))
+    assert run()["temperature_crosscheck"]["max_difference_k"] == 0
+    outcar.write_text(outcar.read_text().replace("301","305"))
+    assert "temperature_source_conflict" in run()["blockers"]
+    for segment in report["segments"]:
+        assert segment["sample_span_ps"] == pytest.approx(.004)
+        assert segment["magnetization_mean_mu_b"] == pytest.approx(2)
+        assert segment["temperature_sample_sd_k"] == pytest.approx(1)
+        assert segment["energy_slope_ev_ps"] == pytest.approx(1)
+        assert segment["temperature_slope_k_ps"] == pytest.approx(500)
+    log.write_text(trajectory(0).replace("E= 0.004", "E= ***"))
+    assert all("energy_slope_ev_ps" not in s for s in run()["segments"])
+
+
+def test_saddle_path_stdio(tmp_path, route):
+    write_minimal_vasp_input_set(tmp_path)
+    (tmp_path / "INCAR").write_text("IMAGES=1\nIBRION=3\nLCLIMB=T\n")
+    start = "Iteration 1( 1)\naborting loop because EDIFF is reached\n"
+    end = "General timing and accounting informations\n"
+    for name, x, e in [("00", 9.8, -5), ("01", 0, -4), ("02", .2, -4.8)]:
+        d = tmp_path / name
+        write_minimal_vasp_input_set(d)
+        pos = (d / "POSCAR").read_text().replace("Cartesian\n0 0 0", f"Cartesian\n{x} 0 0")
+        for file in ("POSCAR", "CONTCAR"):
+            (d / file).write_text(pos)
+        (d / "OUTCAR").write_text(start + "POSITION TOTAL-FORCE (eV/Angst)\n----------\n"
+            + f"{x} 0 0 0.01 0 0\ntotal drift: 0 0 0\nfree energy TOTEN = {e} eV\n"
+            + "reached required accuracy\n" + end)
+    vib = tmp_path / "01/vib"
+    write_minimal_vasp_input_set(vib)
+    (vib / "INCAR").write_text("IBRION=5\n")
+    mode = start + "1 f/i= 2 THz 66.7 cm-1 8.3 meV\n X Y Z dx dy dz\n0 0 0 -1 0 0\n" + end
+    (vib / "OUTCAR").write_text(mode)
+    def run():
+        return route("vasp_task_family_check", tmp_path, task_family="ci_neb", expected_frequency_modes=1,
+                     saddle_review=dict(min_overlap=.9, force_limit_ev_ang=.03))["details"]["saddle"]
+    result = run()
+    assert result["absolute_overlap"] == pytest.approx(1)
+    assert result["reverse_ev"] == pytest.approx(.8)
+    (vib / "INCAR").write_text("IBRION=5\nLSOL=T\n")
+    assert "saddle_frequency_method_mismatch" in run()["blockers"]
+    (vib / "INCAR").write_text("IBRION=5\n")
+    (tmp_path / "00").rename(tmp_path / "initial")
+    (tmp_path / "02").rename(tmp_path / "final")
+    for name in ("CONTCAR", "OUTCAR", "vib"):
+        (tmp_path / "01" / name).rename(tmp_path / name)
+    (tmp_path / "INCAR").write_text("IBRION=44\nNSW=20\n")
+    dimer = route("vasp_task_family_check", tmp_path, task_family="dimer", expected_frequency_modes=1,
+                  saddle_review=dict(min_overlap=.9, force_limit_ev_ang=.03))
+    assert dimer["details"]["saddle"]["absolute_overlap"] == pytest.approx(1)
+    for name in ("CONTCAR", "OUTCAR", "vib"):
+        (tmp_path / name).rename(tmp_path / "01" / name)
+    (tmp_path / "initial").rename(tmp_path / "00")
+    (tmp_path / "final").rename(tmp_path / "02")
+    (tmp_path / "INCAR").write_text("IMAGES=1\nIBRION=3\nLCLIMB=T\n")
+    (vib / "OUTCAR").write_text(mode.replace("-1 0 0", "0 1 0"))
+    assert "mode_not_aligned" in run()["blockers"]
+    (vib / "OUTCAR").write_text(mode.split(" X Y")[0])
+    assert "frequency_output_incomplete" in run()["blockers"]
+    (tmp_path / "02/OUTCAR").unlink()
+    assert "missing_outcar:02" in run()["blockers"]
+
+
+def test_charge_envelope_stdio(tmp_path, route):
+    import shutil
+
+    seed = tmp_path / "plus"
+    test_formation_pair_stdio(seed, route)
+    (seed / "bulk/KPOINTS").write_bytes((seed / "KPOINTS").read_bytes())
+    zero = tmp_path / "neutral"
+    shutil.copytree(seed, zero)
+    (zero / "INCAR").write_text("EDIFF=1E-5;ENCUT=400")
+    path = zero / "OUTCAR"
+    path.write_text(path.read_text().replace("NELECT = 1", "NELECT = 2").replace("-7 eV", "-6 eV"))
+    refs = dict(pristine_directory="bulk", chemical_potentials_ev={"H": -2},
+                chemical_potential_set_ref="gas", reference_state_refs=["H2"], charge_state=0,
+                fermi_level_ev=.5, valence_band_max_ev=.1)
+    scan = dict(band_gap_ev=2, band_edge_ref="bulk:vbm", chemical_bounds_ev={"H": [-3,-1]},
+                states=dict(plus=dict(charge_state=1, correction_terms_ev=[.2], correction_evidence_refs=["fnv:1"]),
+                            neutral=dict(charge_state=0)))
+    def run():
+        return route("vasp_task_family_check", tmp_path, task_family="defect", formation=refs,
+                     charge_scan=scan, series_directories=["plus","neutral"])
+    result = run()
+    assert result["charge_envelope"]["transitions"][0]["above_vbm_ev"] == pytest.approx(.7)
+    assert result["charge_envelope"]["lines"][0]["chemical_range_at_vbm_ev"] == pytest.approx([.3, 2.3])
+    scan["phase_constraints"] = [dict(coefficients={"H": 2}, upper_ev=-4, reference="H2")]
+    bound = run()["charge_envelope"]
+    assert bound["lines"][0]["chemical_range_at_vbm_ev"] == pytest.approx([.3,1.3])
+    assert bound["stable_intervals"][0]["above_vbm_ev"] == pytest.approx([0,.7])
+    del scan["phase_constraints"]
+    scan["chemical_bounds_ev"]["H"] = [-1,0]
+    assert "chemical_potential_outside_bounds" in run()["blockers"]
+    scan["chemical_bounds_ev"]["H"] = [-3,-1]
+    shutil.copyfile(seed / "OUTCAR", zero / "OUTCAR")
+    scan["states"]["neutral"] = scan["states"]["plus"]
+    assert "duplicate_charge_state" in run()["blockers"]
+
+
+@pytest.mark.parametrize(("family", "tags"), [
+    ("dft_u", "LDAU=T\nLDAUL=2\nLDAUU=4\nLDAUJ=0"),
+    ("hse", "LHFCALC=T\nHFSCREEN=.2\nAEXX=.25"),
+    ("implicit_solvent", "LSOL=T\nEB_K=78.4\nLDIPOL=T\nIDIPOL=3"),
+    ("electric_field", "EFIELD=.1\nLDIPOL=T\nIDIPOL=3"),
+])
+def test_method_compare_stdio(tmp_path, route, family, tags):
+    tags = "ENCUT=400\nEDIFF=1E-5\n" + tags
+    for i in range(2):
+        path = tmp_path / str(i)
+        write_minimal_vasp_input_set(path)
+        (path / "INCAR").write_text(tags + f"\nISPIN=2\nMAGMOM={1-i*2}\n")
+        (path / "OUTCAR").write_text(tags + "\nISPIN=2\nNELECT=1\nIteration 1( 1)\n"
+            f"aborting loop because EDIFF is reached\nfree energy TOTEN = {-5 + i*.01} eV\n"
+            "General timing and accounting informations\n")
+    def run():
+        return route("vasp_task_family_check", tmp_path, task_family=family,
+                     series_directories=["0","1"], compare_static=True)
+    result = run()
+    assert "comparison" in result, [r["blockers"] for r in result["rows"]]
+    assert result["comparison"]["relative_mev_per_cell"]["1"] == pytest.approx(10)
+    out = path / "OUTCAR"
+    out.write_text(out.read_text().replace(tags.splitlines()[-1], tags.splitlines()[-1].split("=")[0]+"=9"))
+    assert run()["retry"] == ["1"]
+
+
+def test_water_final_stdio(tmp_path, route):
+    write_minimal_vasp_input_set(tmp_path)
+    pot = tmp_path / "POTCAR"
+    pot.write_text(pot.read_text().replace(" H ", " O ").replace("=H:", "=O:") + pot.read_text())
+    pos = tmp_path / "POSCAR"
+    pos.write_text(pos.read_text().replace("H\n1\n", "O H\n1 2\n") + "\n0.96 0 0\n0 0.96 0\n")
+    (tmp_path / "INCAR").write_text("IBRION=2\nNSW=10\n")
+    (tmp_path / "OUTCAR").write_text("Iteration 1( 1)\naborting loop because EDIFF is reached\n"
+        "free energy TOTEN = -5 eV\nreached required accuracy\nGeneral timing and accounting informations\n")
+    def run():
+        return route("vasp_task_family_check", tmp_path, task_family="explicit_water")
+    assert "water_final_geometry_missing" in run()["blockers"]
+    (tmp_path / "CONTCAR").write_text(pos.read_text().replace("0.96", "3.0"))
+    assert "water_connectivity_changed" in run()["blockers"]
+    (tmp_path / "CONTCAR").write_text(pos.read_text())
+    result = run()
+    assert not result["blockers"]
+    assert result["details"]["final_water_oxygen_indices_1based"] == [1]
+
+
+def test_family_replay(tmp_path):
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+
+    test_batch_method_readback_isolates_mismatch(tmp_path)
+    def run(**extra):
+        p = start_mcp_server("vasp", env_overrides={"CHEM_COMPUTE_EVIDENCE_ROOT":str(tmp_path/"cache")})
+        try:
+            initialize_mcp(p)
+            return call_mcp_tool(p,"vasp_task_family_check", dict(
+                workdir=str(tmp_path), task_family="hse", series_directories=["2","1","3"], **extra))
+        finally:
+            p.kill()
+            p.wait()
+    baseline = run()
+    for hits in ([],["1"]):
+        data = run(workers=2, reuse_observations=True)
+        assert data.pop("reused_labels") == hits
+        assert data == baseline
+    path = tmp_path / "1/OUTCAR"
+    path.write_text(path.read_text().replace("HFSCREEN = 0.2","HFSCREEN = 0.4"))
+    result = run(reuse_observations=True)
+    assert not result["reused_labels"]
+    assert result["retry"] == ["2","1","3"]
+
+
+def test_vibration_unit_consistency_stdio(tmp_path, route):
+    path = tmp_path / "OUTCAR"
+    def check_mode(mev):
+        path.write_text("Iteration 1( 1)\naborting loop because EDIFF is reached\n"
+                        f"1 f = 3 THz 100 cm-1 {mev} meV\nGeneral timing and accounting informations\n")
+        return route("vasp_parse_phonon", tmp_path, temperature_k=300, expected_mode_count=1)["harmonic_thermochemistry"]
+    result = check_mode(12.4)
+    assert result["zero_point_energy_ev"] == pytest.approx(.0062)
+    assert check_mode(.0124)["status"] == "unavailable"
+    assert check_mode("1E-12")["status"] == "unavailable"
+
+
+def test_output_recovery_stdio(tmp_path, route):
+    write_minimal_vasp_input_set(tmp_path)
+    (tmp_path / "INCAR").write_text("NSW=2\nIBRION=0\nPOTIM=1\nTEBEG=300\n")
+    header = (tmp_path / "POSCAR").read_text().split("Cartesian")[0]
+    frames = header + "Direct configuration= 1\n0 0 0\nDirect configuration= 2\n"
+    (tmp_path / "XDATCAR").write_text(frames)
+    log = tmp_path / "OSZICAR"
+    log.write_text("1 T= 300 E= -5\n1 T= 305 E= -4.9\n")
+    result = route("vasp_parse_aimd", tmp_path)
+    assert {"md_step_discontinuity", "incomplete_trajectory"} <= set(result["blockers"])
+    log.write_text("1 T= 300 E= -5\n2 T= 305 E= -4.9\n")
+    (tmp_path / "XDATCAR").write_text(frames + "0 0 0.1\n")
+    assert route("vasp_parse_aimd", tmp_path)["blockers"] == []
+    (tmp_path / "phonopy.yaml").write_text("natom: 1\n")
+    (tmp_path / "band.yaml").write_text("frequency: -0.5\nfrequency: 1\nfrequency: 2\n")
+    assert route("vasp_parse_phonon", tmp_path)["imaginary_mode_count"] == 1
+    (tmp_path / "OUTCAR").write_text("in kB 10 20 30 40 50 60\nin kB ***\n")
+    assert route("vasp_parse_elastic_eos", tmp_path)["rows"][0]["stress_kb"] is None
+
+
+def test_defect_readback_stdio(tmp_path, route):
+    write_minimal_vasp_input_set(tmp_path)
+    (tmp_path / "INCAR").write_text("NELECT=4\n")
+    (tmp_path / "LOCPOT").write_text("alignment")
+    path = tmp_path / "OUTCAR"
+    data = ("Iteration 1( 1)\naborting loop because EDIFF is reached\n"
+            "free energy TOTEN = -5 eV\nGeneral timing and accounting informations\n")
+    path.write_text(data)
+    def run():
+        return route("vasp_task_family_check", tmp_path, task_family="defect")
+    assert "defect_nelect_unverified" in run()["blockers"]
+    path.write_text("NELECT = 4.0\n" + data)
+    assert run()["details"]["defect_total_energy_ev"] == -5
+
+
+def test_soc_axis_comparison_stdio(tmp_path, route):
+    for label, axis, energy in (("z", "0 0 1", -10), ("x", "1 0 0", -9.998)):
+        path = tmp_path / label
+        write_minimal_vasp_input_set(path)
+        (path / "INCAR").write_text(f"LSORBIT=T\nSAXIS={axis}\nNSW=0\nMAGMOM=0 0 1\n")
+        (path / "OUTCAR").write_text(
+            f"LSORBIT = T\nSAXIS = {axis}\nIteration 1( 1)\naborting loop because EDIFF is reached\n"
+            f"free energy TOTEN = {energy} eV\nGeneral timing and accounting informations\n"
+        )
+
+    def compare():
+        return route("vasp_soc_magnetism_check", tmp_path, anisotropy_directories=["z", "x"])
+
+    assert compare()["rows"][1]["relative_mev_per_cell"] == pytest.approx(2)
+    original = (path / "OUTCAR").read_text()
+    (path / "OUTCAR").write_text("NELECT = 2\n" + original)
+    assert compare()["retry_labels"] == ["x"]
+    (path / "OUTCAR").write_text(original)
+    (path / "OUTCAR").write_text((path / "OUTCAR").read_text().replace("1 0 0", "0 0 1"))
+    assert compare()["retry_labels"] == ["x"]
+
+
+def test_charge_interpolation_requires_completed_bracketing_runs(tmp_path, route):
+    def vasp_charge_post_check(args):
+        return route("vasp_charge_post_check", tmp_path, fixed_charge_series=args["fixed_charge_series"])
+
+    series = {"vacuum_side": "upper", "reference_energy_ev": 4.5, "target_potential_v": 0.25,
+              "points": [{"outcar": str(i), "charge_e": i} for i in (-1, 0, 1)]}
+    args = {"workdir": str(tmp_path), "fixed_charge_series": series}
+    for i in (-1, 0, 1):
+        (tmp_path / str(i)).write_text(
+            "Iteration 1( 1)\naborting loop because EDIFF is reached\nE-fermi : 0.0\n"
+            f"vacuum level on the upper side and lower side of the slab : {4.5 + i} 4.5\n"
+            "General timing and accounting informations\n"
+        )
+    report = vasp_charge_post_check(args)
+    assert report["target"]["estimated_charge_e"] == pytest.approx(0.25)
+    assert report["target"]["constant_potential_verified"] is False
+    batch = dict(series, target_potentials_v=[-.25, .5, 1.2], electrode="SHE",
+                 reference_ref="test:absolute-SHE", reference_uncertainty_v=.05,
+                 energy_convention="vacuum_minus_fermi", target_tolerance_v=.1)
+    del batch["target_potential_v"]
+    curve = vasp_charge_post_check(dict(args, fixed_charge_series=batch))
+    assert curve["targets"][0]["estimated_charge_e"] == pytest.approx(-.25)
+    assert curve["targets"][1]["charge_interval_e"] == pytest.approx([.45, .55])
+    assert curve["targets"][2]["status"] == "outside_range"
+    for i in (-1, 0, 1):
+        p = tmp_path / str(i)
+        p.write_text(f"NELECT = {10-i}\nLDIPOL = T\nIDIPOL = 3\n" + p.read_text())
+    assert vasp_charge_post_check(args)["neutral_electron_count"] == 10
+    p.write_text(p.read_text().replace("NELECT = 9", "NELECT = 10"))
+    assert vasp_charge_post_check(args)["status"] == "BLOCK"
+    p.write_text(p.read_text().replace("NELECT = 10", "NELECT = 9"))
+    assert curve["constant_potential_verified"] is False
+    batch["energy_convention"] = "grand_potential"
+    assert vasp_charge_post_check(dict(args, fixed_charge_series=batch))["status"] == "error"
+    with (tmp_path / "1").open("a") as handle:
+        handle.write(" LSOL = T\n EFIELD = 0.1\n")
+    assert vasp_charge_post_check(args)["status"] == "BLOCK"
+    path = tmp_path / "1"
+    path.write_text(path.read_text().split(" LSOL")[0])
+    series["target_potential_v"] = 2
+    assert vasp_charge_post_check(args)["status"] == "BLOCK"
+    series["target_potential_v"] = 0
+    path = tmp_path / "1"
+    path.write_text(path.read_text().split("General timing")[0])
+    assert vasp_charge_post_check(args)["status"] == "BLOCK"
+
+
+def test_batch_method_readback_isolates_mismatch(tmp_path):
+    for index in (1, 2):
+        root = tmp_path / str(index)
+        write_minimal_vasp_input_set(root)
+        (root / "INCAR").write_text("ENCUT=400\nEDIFF=1E-5\nLHFCALC=T\nHFSCREEN=0.2\n")
+        (root / "OUTCAR").write_text(
+            f"LHFCALC = T\nHFSCREEN = {index * .2}\nIteration 1( 1)\naborting loop because EDIFF is reached\n"
+            "free energy TOTEN = -1 eV\nGeneral timing and accounting informations\n"
+        )
+    data = check(tmp_path, "hse", series_directories=["1", "2", "3"])
+    assert data["ready"] == ["1"]
+    assert data["retry"] == ["2", "3"]
+    assert "effective_setting_mismatch:HFSCREEN" in data["rows"][1]["blockers"]
+
+
+def test_dimer_followup_binds_geometry_and_modes(tmp_path):
+    write_minimal_vasp_input_set(tmp_path)
+    (tmp_path / "INCAR").write_text("ENCUT=400\nEDIFF=1E-5\nIBRION=44\nNSW=20\n")
+    pos = (tmp_path / "POSCAR").read_text()
+    (tmp_path / "CONTCAR").write_text(pos)
+    scf = "Iteration 1( 1)\naborting loop because EDIFF is reached\n"
+    end = "General timing and accounting informations\n"
+    (tmp_path / "OUTCAR").write_text(scf + "reached required accuracy\n" + end)
+    options = dict(expected_frequency_modes=2, temperature_k=300)
+    assert "dimer_ts_frequency_missing" in check(tmp_path, "dimer", **options)["blockers"]
+    vib = tmp_path / "vib"
+    write_minimal_vasp_input_set(vib)
+    (vib / "INCAR").write_text("ENCUT=400\nEDIFF=1E-5\nIBRION=5\nNSW=1\n")
+    (vib / "OUTCAR").write_text(scf + "1 f/i= 2 THz 66.7 cm-1 8.3 meV\n2 f = 3 THz 100 cm-1 12.4 meV\n" + end)
+    assert check(tmp_path, "dimer", **options)["status"] == "ok"
+    (vib / "POSCAR").write_text(pos.replace("0 0 0", "1 0 0"))
+    assert "dimer_ts_geometry_mismatch" in check(tmp_path, "dimer", **options)["blockers"]

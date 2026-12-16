@@ -110,6 +110,10 @@ class GaussianProjectEngine(NativeProjectEngine):
         observed = read_xyz_structure(self.engine_id, "final.xyz", geometry.encode("utf-8"))
         if observed["blockers"] or observed["symbols"] != original["symbols"]:
             raise ValueError("gaussian_final_geometry_site_mapping_mismatch")
+        for key, field in (("charge", "charge"), ("mult", "multiplicity")):
+            value = parsed["cclib"].get(key)
+            if value is not None and value != original["metadata"][field]:
+                raise ValueError("gaussian_final_geometry_" + field + "_mismatch")
         # cclib's complete XYZ is used here. The summary's last_atomcoords is
         # intentionally unsuitable because it contains at most twenty atoms.
         observed["site_ids"] = original["site_ids"]

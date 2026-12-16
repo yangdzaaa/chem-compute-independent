@@ -111,6 +111,43 @@ def test_scan_curvature_contact_and_budget():
     assert evaluate_scan(rows, scan)["minima_count"] == 0
 
 
+def test_scan_plateau_and_alternatives():
+    from chem_compute_ml.adsorption_scan import evaluate_scan
+
+    scan = dict(
+        offsets_A=[-1, 0, 1, 2, 3],
+        budget=6,
+        plateau=dict(points=2, spread_eV=0.01, max_force_eV_A=0.05),
+        perturbations=[dict(z_A=0, angle_deg=20)],
+    )
+    rows = []
+    for i, (energy, normal) in enumerate([(1, 2), (0, 0), (1, -2), (2, 0), (2, 0), (-0.1, 0)]):
+        g = describe(sample(), policy)
+        if i in (3, 4):
+            g.update(contacts=[], coordination=0)
+        rows.append(
+            dict(
+                candidate_id=str(i),
+                energy_ev=energy,
+                adsorption=g,
+                force_metrics=dict(raw=dict(normal=normal, parallel=[0] * 3, torque_eV=[0] * 3)),
+            )
+        )
+    result = evaluate_scan(rows, scan)
+    assert result["plateau"]["status"] == "supported"
+    assert result["local_minima"][0]["well_depth_eV"] == 2
+    assert result["retain_alternatives"] == ["5"]
+    for r in rows:
+        r["force_metrics"]["normal"] = [0, 0, 1]
+        r["force_metrics"]["raw"]["torque_eV"] = [0, 0, 0.1 / np.deg2rad(20)]
+    alternative = evaluate_scan(rows, scan)["perturbations"][0]
+    assert alternative["delta_plus_trapezoid_work_eV"] == pytest.approx(0)
+    assert alternative["connectivity_changed"] is False
+    rows[4]["force_metrics"]["raw"]["parallel"] = [1, 0, 0]
+    assert evaluate_scan(rows, scan)["local_minima"][0]["well_depth_eV"] is None
+    assert evaluate_scan(rows[:3], scan)["status"] == "incomplete_window"
+
+
 def test_model_disagreement():
     from chem_compute_ml.mlip_comparison import mlip_compare_model_agreement
 
@@ -171,6 +208,16 @@ def test_single_frame_model_comparison_keeps_opposing_net_normal():
         "net_normal_eV_A"
         not in mlip_compare_model_agreement({"result_rows": rows})["physical_agreement"][0]
     )
+
+
+def test_rigid_moments_against_direct_sum():
+    atoms = sample()
+    forces = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [1.0, 0.0, 2.0], [-1.0, 0.0, -2.0]])
+    metrics = force_metrics(atoms, policy, forces)["raw"]
+    assert metrics["torque_eV"] == pytest.approx([0, -2.4, 0])
+    assert np.array(metrics["rotation"]) + np.array(metrics["translation"]) + np.array(
+        metrics["internal"]
+    ) == pytest.approx(forces[2:])
 
 
 def test_incompatible_material(monkeypatch):
@@ -270,6 +317,35 @@ def test_adaptive_scan_only_visits_unscored_interior_midpoints():
     assert len(rows) == 6
     assert len(set(payload["sampled_offsets"].values())) == 6
     assert min(r["energy_ev"] for r in rows) < 0.01
+
+
+def test_surface_refinement_preserves_rigid_geometry():
+    from chem_compute_ml.adsorption_scan import scan_positions
+    from chem_compute_ml.local_worker import _candidates
+
+    a = sample()
+    scan = dict(
+        offsets_A=[-1, 0, 1],
+        adaptive=True,
+        budget=8,
+        surface_steps=3,
+        perturbations=[dict(z_A=0, angle_deg=90), dict(z_A=0, lateral_A=[1, 0, 0])],
+    )
+    payload = dict(
+        adaptive_scan=scan,
+        rigid=dict(indices=[2, 3], normal=[0, 0, 1], masses=a.get_masses()[2:].tolist()),
+        candidates=[dict(positions=x) for x in scan_positions(a, policy, scan)],
+    )
+    rows = []
+    for c in _candidates(payload, rows):
+        x = np.array(c["positions"])
+        assert np.linalg.norm(x[2] - x[3]) == pytest.approx(1.2)
+        rows.append(dict(energy_ev=float(x[2, 0])))
+    assert len(rows) == 8
+    assert payload["refined"][0]["angle_deg"] == 45
+    assert payload["refined"][1]["lateral_A"] == [0.5, 0, 0]
+    with pytest.raises(ValueError, match="surface"):
+        scan_positions(a, policy, dict(scan, surface_steps=4))
 
 
 def test_fragment_clearance_and_fit_split():

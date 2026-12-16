@@ -11,6 +11,7 @@ from typing import Any
 from chem_compute_core.file_output import write_new_text
 from chem_compute_core.log_stream import scan_text_log
 
+from chem_compute_gaussian.electronic_summary import ElectronicSummary
 from chem_compute_gaussian.family_evidence import (
     FamilyEvidenceScanner,
     extract_family_evidence,
@@ -175,6 +176,16 @@ def render_gaussian_input(kind: str, arguments: JsonDict) -> RenderedInput:
         header.append(f"%nprocshared={int(nproc)}")
 
     sections = [str(section).strip() for section in arguments.get("sections") or []]
+    if kind in {"qst2","qst3"}:
+        from .qst import mapped_sections
+        blocks=mapped_sections(kind,coordinates,sections,arguments.get("atom_maps"),charge,multiplicity,route)
+        lines=[*header,route,""]
+        for name,block in zip([title,"Product","Transition state guess"],blocks,strict=False):
+            lines.extend([name,"",f"{charge} {multiplicity}",block,""])
+        for key in ("basis_block","ecp_block"):
+            if arguments.get(key):
+                lines.extend([str(arguments[key]).strip(),""])
+        return RenderedInput(text="\n".join(lines)+"\n",route=route,title=title)
     if sections:
         body = "\n--Link1--\n".join(section + "\n" for section in sections)
         return RenderedInput(
@@ -378,6 +389,7 @@ class GaussianLogScanner:
         self.parsed = _parse_gaussian_segment("", source=self.source)
         self.metadata = GaussianMetadataScanner()
         self.family = FamilyEvidenceScanner()
+        self.electronic = ElectronicSummary()
         self.geometry = GaussianGeometryScanner(start_line=self.boundary.start_line)
 
     def _archive(self, *, end_line: int) -> None:
@@ -424,6 +436,7 @@ class GaussianLogScanner:
                 block = []
                 self._archive(end_line=self.boundary.line_number - 1)
                 self._start_line = self.boundary.start_line
+            self.electronic.consume(line)
             block.append(line)
         self._consume_part("".join(block))
 
@@ -479,6 +492,7 @@ class GaussianLogScanner:
         current = dict(self.parsed)
         current.update(self.metadata.result())
         current["family_evidence"] = self.family.result()
+        current["printed_electronic"] = self.electronic.result()
         current["geometry_convergence"] = self.geometry.result()
         if current["normal_termination"] and not current["error_termination"]:
             current.update(failure_class="none", error_markers=[])
@@ -616,7 +630,7 @@ try:
         # Only explicit full-array requests need MO coefficients, displacements,
         # and every optimization frame in the subprocess JSON transport.
         compact = sys.argv[5] == "compact"
-        names = ("vibfreqs", "vibirs", "homos", "atomnos", "atomcoords",
+        names = ("charge", "mult", "vibfreqs", "vibirs", "homos", "atomnos", "atomcoords",
                  "scfenergies", "moenergies") if compact else data.getattributes()
         counts = {}
         for name in names:
@@ -696,7 +710,7 @@ def summarize_cclib_data(data: JsonDict) -> JsonDict:
     summary["vibrations"] = {
         name: data[name] for name in ("vibfreqs", "vibirs") if name in data
     }
-    for name in ("geometry_xyz", "geometry_diagnostic"):
+    for name in ("charge", "mult", "geometry_xyz", "geometry_diagnostic"):
         if name in data:
             summary[name] = data[name]
     if data.get("scfenergies"):
@@ -742,6 +756,8 @@ def gate_gaussian_result(gate_kind: str, arguments: JsonDict) -> JsonDict:
     if gate_kind not in GATE_EXPECTATIONS:
         blockers.append("unknown_gate_kind")
     blockers.extend(family_blockers(gate_kind, parsed, arguments))
+    if gate_kind == "irc" and not blockers:
+        blockers.append("irc_endpoint_identity_requires_irc_endpoints")
     if parsed.get("error_termination"):
         blockers.append("gaussian_error_termination")
     if parsed.get("truncated"):

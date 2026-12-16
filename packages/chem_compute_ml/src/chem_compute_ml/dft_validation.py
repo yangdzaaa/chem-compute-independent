@@ -45,6 +45,8 @@ def compare_frame(row):
         or len(mg["species"]) != n
         or [mg["species"][i] for i in order] != dg["species"]
         or len(pbc) != 3
+        or any(type(v) is not bool for v in (*pbc, *mg["pbc"]))
+        or np.linalg.matrix_rank(cell[np.asarray(pbc)], tol=1e-12) != sum(pbc)
         or pbc != mg["pbc"]
         or not np.allclose(cell, _array(mg["cell_angstrom"], (3, 3)), rtol=0, atol=tol)
     ):
@@ -75,7 +77,7 @@ def compare_frame(row):
             result[key + "_error"] = (
                 ml[key] - dft[key] if None not in (ml.get(key), dft.get(key)) else None
             )
-        for key in ("site", "dissociated"):
+        for key in ("site", "dissociated", "coordination", "identity"):
             result[key + "_correct"] = (
                 ml[key] == dft[key]
                 if dft.get("independent_label") is True and None not in (ml.get(key), dft.get(key))
@@ -108,33 +110,140 @@ def compare_frame(row):
     a, b = [_array(f["forces_ev_per_angstrom"], (n, 3)) for f in (ml, dft)]
     result["force_basis"] = ml["force_basis"]
     result["groups"] = {}
+    ads = row.get("adsorbate_indices")
+    result["height_review"] = "unspecified_adsorbate" if ads is None else "no_adsorbate"
+    if row.get("surface_indices"):
+        groups["surface_local"] = _indices(row["surface_indices"], n)
+    if ads:
+        groups["adsorbate"] = _indices(ads, n)
+    mask = masks[1]
+    partial = np.any(mask != mask[:, :1])
+    if partial and row.get("mask_basis") not in ("cartesian", "direct"):
+        raise ValueError("partial_mask_requires_explicit_basis")
+    if partial and any(
+        f.get("mask_basis", row["mask_basis"]) != row["mask_basis"] for f in (ml, dft)
+    ):
+        raise ValueError("constraint_basis_conflict")
+    if ads and set(ads).intersection(row.get("surface_indices", [])):
+        raise ValueError("adsorbate_surface_overlap")
+
+    def project(f):
+        if partial and row["mask_basis"] == "direct":
+            from ase.cell import Cell
+
+            lattice = Cell(cell)
+            return lattice.scaled_positions(lattice.cartesian_positions(f) * mask)
+        return f * mask
+
+    mapped = a[order]
+    active_ml, active_dft = project(mapped), project(b)
     for key, indices in groups.items():
-        x, y = a[order[indices]], b[indices]
-        err = x - y
-        u, v = np.linalg.norm(x, axis=1), np.linalg.norm(y, axis=1)
-        valid = (u > threshold) & (v > threshold)
-        dots = (x * y).sum(axis=1)
-        cos = np.clip(dots[valid] / (u[valid] * v[valid]), -1, 1)
-        fx, fy = x @ normal, y @ normal
-        usable = (abs(fx) > threshold) & (abs(fy) > threshold)
-        result["groups"][key] = {
-            "ml_net_normal": float(fx.sum()),
-            "dft_net_normal": float(fy.sum()),
-            "n": len(indices),
-            "component_mae": float(abs(err).mean()),
-            "component_rmse": float(np.sqrt(np.mean(err**2))),
-            "max_vector_error": float(np.linalg.norm(err, axis=1).max()),
-            "mean_cosine": float(cos.mean()) if cos.size else None,
-            "near_zero_count": int((~valid).sum()),
-            "normal_sign_n": int(usable.sum()),
-            "normal_sign_accuracy": float(np.mean((fx[usable] * fy[usable]) > 0))
-            if usable.any()
-            else None,
-            "net_normal_sign_correct": bool(fx.sum() * fy.sum() > 0)
-            if min(abs(fx.sum()), abs(fy.sum())) > threshold
-            else None,
-        }
+        result["groups"][key] = _group_metrics(mapped[indices], b[indices], normal, threshold)
+        result["groups"][key]["active"] = _group_metrics(
+            active_ml[indices], active_dft[indices], normal, threshold
+        )
+    if ads:
+        from ase import Atoms
+
+        from chem_compute_ml.adsorption import force_metrics
+
+        atoms = Atoms(dg["species"], positions=dg["positions_angstrom"], cell=cell, pbc=pbc)
+        policy = dict(adsorbate_indices=ads, normal=normal)
+        if row.get("surface_indices"):
+            policy["surface_indices"] = row["surface_indices"]
+        result["rigid"] = {}
+        for basis, x, y in (("raw", mapped, b), ("active", active_ml, active_dft)):
+            lhs, rhs = [force_metrics(atoms, policy, f)["raw"] for f in (x, y)]
+            result["rigid"][basis] = dict(
+                torque_error_ev=float(
+                    np.linalg.norm(np.subtract(lhs["torque_eV"], rhs["torque_eV"]))
+                ),
+                lateral_error_ev_A=float(
+                    np.linalg.norm(np.subtract(lhs["parallel"], rhs["parallel"]))
+                ),
+                internal_max_error_ev_A=float(
+                    np.linalg.norm(np.subtract(lhs["internal"], rhs["internal"]), axis=1).max()
+                ),
+            )
+        part = result["groups"]["adsorbate"]
+        signs = [v["net_normal_sign_correct"] for v in (part, part["active"])]
+        result["height_review"] = (
+            "retain_alternatives"
+            if False in signs
+            else "near_zero_or_constrained"
+            if None in signs
+            else "scan_required"
+        )
     return result
+
+
+def _group_metrics(x, y, normal, threshold):
+    def cancellation(values):
+        total = float(abs(values).sum())
+        return 1 - abs(float(values.sum())) / total if total > threshold else None
+
+    err = x - y
+    u, v = np.linalg.norm(x, axis=1), np.linalg.norm(y, axis=1)
+    valid = (u > threshold) & (v > threshold)
+    dots = (x * y).sum(axis=1)
+    cos = np.clip(dots[valid] / (u[valid] * v[valid]), -1, 1)
+    fx, fy = x @ normal, y @ normal
+    usable = (abs(fx) > threshold) & (abs(fy) > threshold)
+    return {
+        "net_normal_error": float(fx.sum() - fy.sum()),
+        "net_vector_error": float(np.linalg.norm(err.sum(axis=0))),
+        "ml_cancellation": cancellation(fx),
+        "dft_cancellation": cancellation(fy),
+        "ml_net_normal": float(fx.sum()),
+        "dft_net_normal": float(fy.sum()),
+        "n": len(x),
+        "component_mae": float(abs(err).mean()),
+        "vector_mae": float(np.linalg.norm(err, axis=1).mean()),
+        "vector_rmse": float(np.sqrt(np.mean(np.sum(err**2, axis=1)))),
+        "component_rmse": float(np.sqrt(np.mean(err**2))),
+        "max_vector_error": float(np.linalg.norm(err, axis=1).max()),
+        "mean_cosine": float(cos.mean()) if cos.size else None,
+        "near_zero_count": int((~valid).sum()),
+        "normal_sign_n": int(usable.sum()),
+        "normal_sign_accuracy": float(np.mean((fx[usable] * fy[usable]) > 0))
+        if usable.any()
+        else None,
+        "net_normal_sign_correct": bool(fx.sum() * fy.sum() > 0)
+        if min(abs(fx.sum()), abs(fy.sum())) > threshold
+        else None,
+    }
+
+
+def _finite_interval(totals):
+    """Invert equal-tail hypergeometric tests with simultaneous Bonferroni bounds."""
+    from scipy.stats import hypergeom
+
+    tail = 0.025 / sum(len(x) < N for _, N, x in totals)
+    bounds = [[0, 0], [0, 0]]
+    for rejected, N, x in totals:
+        n = len(x)
+
+        def lower(successes, N=N, n=n):
+            lo, hi = successes, N - n + successes
+            while lo < hi:
+                mid = (lo + hi) // 2
+                if hypergeom.sf(successes - 1, N, mid, n) >= tail:
+                    hi = mid
+                else:
+                    lo = mid + 1
+            return lo
+
+        bounds[rejected][0] += lower(sum(x))
+        bounds[rejected][1] += N - lower(n - sum(x))
+    (a, b), (c, d) = bounds
+    if not b + d:
+        return None
+    return dict(
+        lower=c / (c + b) if b else 1.0,
+        upper=d / (d + a) if d else 0.0,
+        confidence=0.95,
+        method="Bonferroni hypergeometric inversion under stratified SRSWOR; conditional on at least one valid candidate",
+    )
 
 
 def screening(data):
@@ -166,19 +275,60 @@ def screening(data):
             raise ValueError("incomparable_screening_rows")
         strata[(r["kept"], r.get("stratum"))].append(r)
     valid = [r for r in rows if r.get("valid") is True]
+    import hashlib
+    import json
+
+    design = {
+        k: data.get(k)
+        for k in (
+            "composition",
+            "model_version",
+            "dft_settings_hash",
+            "validity_rule",
+            "k",
+            "degeneracy_ev",
+            "sampling",
+            "draw",
+        )
+    }
+    design["pool"] = sorted(
+        [
+            {k: r.get(k) for k in ("candidate_id", "source_sha256", "kept", "stratum", "ml_ev")}
+            for r in rows
+        ],
+        key=lambda r: str(r["candidate_id"]),
+    )
+    binding = hashlib.sha256(
+        json.dumps(design, sort_keys=True, allow_nan=False).encode()
+    ).hexdigest()
+    if data.get("expected_design_sha256", binding) != binding:
+        raise ValueError("screening_design_drift")
     complete = all(type(r.get("valid")) is bool for r in rows)
     result = {
         "validated": sum(type(r.get("valid")) is bool for r in rows),
+        "design_sha256": binding,
         "total": len(rows),
         "validity_rule": data["validity_rule"],
         "k": k,
         "degeneracy_ev": tol,
         "false_elimination_rate": None,
+        "false_elimination_interval": None,
         "top_k_recall": None,
         "spearman": None,
         "status": "insufficient_evidence",
         "standard_error": None,
+        "limitations": [],
+        "generalization_verified": False,
+        "unvalidated_ids": [r["candidate_id"] for r in rows if type(r.get("valid")) is not bool],
     }
+    if not complete:
+        result["limitations"].append("partial_references_top_k_unavailable")
+        if not any(not r["kept"] and type(r.get("valid")) is bool for r in rows):
+            result["limitations"].append("kept_only_no_rejected_validation")
+    elif not valid:
+        result["limitations"].append("no_valid_reference")
+    elif len(valid) < k or any(r.get("dft_ev") is None for r in valid):
+        result["limitations"].append("insufficient_dft_top_k_references")
     if "draw" in data:
         plan = data["draw"]
         size = plan["rejected_per_stratum"]
@@ -216,6 +366,7 @@ def screening(data):
                 for r in group
             ]
         if not complete and not ready:
+            result["limitations"].append("missing_planned_validation")
             return result
     if complete and valid:
         result.update(
@@ -227,6 +378,7 @@ def screening(data):
                 target = [r for r in valid if r["dft_ev"] <= bound]
                 result.update(
                     target_ids=[r["candidate_id"] for r in target],
+                    missed_ids=[r["candidate_id"] for r in target if not r["kept"]],
                     top_k_recall=sum(r["kept"] for r in target) / len(target),
                 )
             if all(r.get("ml_ev") is not None and isfinite(r["ml_ev"]) for r in valid):
@@ -235,7 +387,8 @@ def screening(data):
                     result["spearman"] = float(spearmanr(x, y).statistic)
     elif not complete and data.get("sampling") == "stratified_srswor":
         totals = []
-        for (kept, _), group in strata.items():
+        result["strata"] = []
+        for (kept, stratum), group in strata.items():
             sample = [r for r in group if type(r.get("valid")) is bool]
             n, N = len(sample), len(group)
             if n == 0 or (
@@ -243,15 +396,32 @@ def screening(data):
                 and (
                     n < 2
                     or any(
-                        not isfinite(r["inclusion_probability"])
+                        r.get("inclusion_probability") is None
+                        or not isfinite(r["inclusion_probability"])
                         or abs(r["inclusion_probability"] - n / N) > 1e-10
                         for r in sample
                     )
                 )
             ):
+                result["limitations"].append("insufficient_stratum_or_invalid_probability")
                 return result
-            totals.append((int(not kept), N, [int(r["valid"]) for r in sample]))
+            outcomes = [int(r["valid"]) for r in sample]
+            se = sqrt((1 - n / N) * variance(outcomes) / n) if n < N else 0.0
+            result["strata"].append(
+                dict(
+                    kept=kept,
+                    stratum=stratum,
+                    population=N,
+                    sampled=n,
+                    weight=N / n,
+                    estimated_valid=N * sum(r["valid"] for r in sample) / n,
+                    valid_fraction_se=se if n == N or se > 0 else None,
+                    uncertainty="census" if n == N else "estimated" if se > 0 else "unresolved",
+                )
+            )
+            totals.append((int(not kept), N, outcomes))
         denom = sum(N * sum(x) / len(x) for _, N, x in totals)
+        result["false_elimination_interval"] = _finite_interval(totals)
         if denom:
             ratio = sum(d * N * sum(x) / len(x) for d, N, x in totals) / denom
             var = (
@@ -291,6 +461,7 @@ def _calibration(rows, frames, plan):
         raise ValueError("invalid_group_error_rule")
     splits = {}
     bins = defaultdict(lambda: defaultdict(list))
+    unverified = set()
     for row, result in zip(rows, frames, strict=True):
         test = row["metal"] in held
         parent = row["parent_id"]
@@ -316,11 +487,22 @@ def _calibration(rows, frames, plan):
             int(np.searchsorted(edges, spread, side="right")),
         )
         bins[key][parent].append(result["groups"][plan["group"]]["component_rmse"])
+        if "ml" in row and any(
+            row["ml"].get(field) in (None, "", "unknown", "uncontrolled")
+            or row["ml"].get(field) != row["dft"].get(field)
+            for field in ("charge", "magnetic_state")
+        ):
+            unverified.add(key)
     records = []
     for (model, metal, facet, ads, index), parents in bins.items():
         errors = [float(np.mean(v)) for v in parents.values()]
         advice = None
-        if limit is not None and len(errors) >= minimum and min(errors) > limit:
+        if (
+            (model, metal, facet, ads, index) not in unverified
+            and limit is not None
+            and len(errors) >= minimum
+            and min(errors) > limit
+        ):
             advice = dict(
                 action="reduce_group_weight_and_retain_alternatives",
                 rule_id=plan["rule_id"],

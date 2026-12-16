@@ -1,0 +1,741 @@
+"""Map Cartesian MLIP vectors to DFT order before comparing finite candidate pools."""
+
+import hashlib
+import json
+from collections import defaultdict
+from math import isfinite
+
+from chem_compute_ml.dft_validation import compare_frame, screening
+
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
+def plan_branches(plan):
+    """Retain every proposed structure. Do not fabricate task outcomes."""
+    import numpy as np
+    from ase import Atoms
+
+    from chem_compute_ml.adsorption_scan import scan_positions
+
+    origins = []
+    structures = []
+    ids = set()
+    partitions = {}
+    held = plan["holdout_metals"]
+    if not plan["origins"] or not isinstance(held, list):
+        raise ValueError("invalid_origins_or_holdouts")
+    for item in plan["origins"]:
+        origin = {
+            k: item[k]
+            for k in (
+                "pair_id",
+                "parent_id",
+                "metal",
+                "facet",
+                "adsorbate",
+                "dft_settings_hash",
+                "acceptance_rule",
+                "environment",
+            )
+        }
+        pid = origin["pair_id"]
+        if "source_sha256" in item:
+            import re
+
+            if not re.fullmatch("[0-9a-f]{64}", item["source_sha256"]):
+                raise ValueError("invalid_origin_source")
+            origin["source_sha256"] = item["source_sha256"]
+        if pid in ids or not all(origin.values()):
+            raise ValueError("invalid_or_duplicate_origin")
+        ids.add(pid)
+        initial = item["initial"]
+        geo = initial["geometry"]
+        mask = initial["active_mask"]
+        start = digest(dict(geometry=geo, active_mask=mask))
+        if item.get("initial_hash", start) != start:
+            raise ValueError("origin_hash_mismatch")
+        for field, key in (("geometry", digest(geo)), ("parent", origin["parent_id"])):
+            test = origin["metal"] in held
+            if partitions.setdefault((field, key), test) != test:
+                raise ValueError("parent_or_geometry_leakage")
+        origins.append(dict(origin, initial_hash=start))
+        atoms = Atoms(
+            geo["species"],
+            positions=geo["positions_angstrom"],
+            cell=geo["cell_angstrom"],
+            pbc=geo["pbc"],
+        )
+        if not len(atoms) or np.shape(mask) != (len(atoms), 3) or not np.isin(mask, [0, 1]).all():
+            raise ValueError("invalid_initial_mask")
+        frozen = ~np.asarray(mask, dtype=bool)
+        partial = (frozen.any(axis=1) & ~frozen.all(axis=1)).any()
+        if partial and initial.get("mask_basis") != "direct":
+            raise ValueError("partial_mask_requires_direct_basis")
+
+        def conflicts(positions, atoms=atoms, frozen=frozen):
+            delta = atoms.cell.scaled_positions(np.asarray(positions, float) - atoms.positions)
+            delta[:, atoms.pbc] -= np.rint(delta[:, atoms.pbc])
+            return bool(np.any(np.abs(delta[frozen]) > 1e-8))
+
+        base = dict(pair_id=pid, initial_hash=start)
+        if partial:
+            base["mask_basis"] = "direct"
+        structures.append(
+            dict(
+                base,
+                arm="A",
+                status="original",
+                geometry=geo,
+                active_mask=mask,
+                structure_sha256=start,
+            )
+        )
+        try:
+            positions = scan_positions(atoms, item["adsorption"], item["height_scan"])
+            for i, pos in enumerate(positions):
+                frame = dict(geometry=dict(geo, positions_angstrom=pos), active_mask=mask)
+                if conflicts(pos):
+                    structures.append(
+                        dict(
+                            base,
+                            arm="B",
+                            index=i,
+                            status="incompatible",
+                            reason="constraint_conflict",
+                        )
+                    )
+                    continue
+                structures.append(
+                    dict(
+                        base,
+                        arm="B",
+                        index=i,
+                        status="proposal",
+                        **frame,
+                        structure_sha256=digest(frame),
+                    )
+                )
+        except (KeyError, ValueError, IndexError, TypeError) as exc:
+            structures.append(dict(base, arm="B", status="failed", reason=str(exc)))
+        if not item.get("relaxed"):
+            structures.append(dict(base, arm="C", status="pending"))
+        for i, r in enumerate(item.get("relaxed", [])):
+            out = dict(base, arm="C", index=i, weight_ref=r.get("weight_ref"))
+            structures.append(out)
+            if r.get("status", "ok") != "ok":
+                out.update(status="failed", reason=r.get("reason") or r["status"])
+                continue
+            if r.get("initial_hash") != start:
+                out.update(status="unmatched", observed_hash=r.get("initial_hash"))
+                continue
+            end = r.get("geometry", {})
+            if (
+                any(end.get(k) != geo[k] for k in ("species", "cell_angstrom", "pbc"))
+                or r.get("active_mask") != mask
+                or (partial and r.get("mask_basis") != "direct")
+                or np.shape(end.get("positions_angstrom")) != (len(atoms), 3)
+            ):
+                out.update(status="incompatible")
+                continue
+            if conflicts(end["positions_angstrom"]):
+                out.update(status="incompatible", reason="constraint_conflict")
+                continue
+            frame = dict(geometry=end, active_mask=mask)
+            out.update(
+                frame,
+                status="proposal",
+                structure_sha256=digest(frame),
+                identity="dissociated"
+                if r.get("dissociated")
+                else r.get("trajectory", {}).get("identity", "unknown"),
+            )
+    paired = dict(origins=origins, holdout_metals=held, runs=[])
+    from collections import Counter
+
+    attempts = []
+    history = defaultdict(list)
+    lookup = {o["pair_id"]: o for o in origins}
+    systems = {}
+    failed_states = {"FAILED", "CANCELLED", "CANCELED", "TIMEOUT", "OUT_OF_MEMORY"}
+    for event in plan.get("attempts", []):
+        pid, arm = event["pair_id"], event["arm"]
+        if (
+            pid not in lookup
+            or arm not in ("A", "B", "C")
+            or type(event["attempt"]) is not int
+            or event["attempt"] < 1
+        ):
+            raise ValueError("invalid_pair_attempt")
+        origin = lookup[pid]
+        if event.get("initial_hash") != origin["initial_hash"] or any(
+            event.get(k, v) != v for k, v in origin.items()
+        ):
+            raise ValueError("attempt_origin_mismatch")
+        system = event["system_id"]
+        if not system or systems.setdefault(system, (pid, arm)) != (pid, arm):
+            raise ValueError("conflicting_attempt_system")
+        state = event["state"].upper()
+        if event.get("preview") or any(
+            event.get(k) is not None and type(event[k]) is not bool
+            for k in ("accepted", "identity_retained", "intact_target")
+        ):
+            raise ValueError("invalid_attempt_observation")
+        if (
+            event.get("accepted") is not None
+            and state != "COMPLETED"
+            and state not in failed_states
+        ) or (
+            event.get("accepted") is True
+            and (
+                state in failed_states
+                or (event.get("identity_retained") is False and event.get("intact_target"))
+            )
+        ):
+            raise ValueError("contradictory_attempt_acceptance")
+        history[pid, arm].append(dict(origin, **event))
+    pending = []
+    for pid in lookup:
+        for arm in "ABC":
+            events = sorted(history[pid, arm], key=lambda e: e["attempt"])
+            for i, event in enumerate(events, 1):
+                if event["attempt"] != i or any(
+                    event.get(k) != events[0].get(k) for k in ("system_id", "hardware")
+                ):
+                    raise ValueError("unmatched_or_incomplete_attempt_history")
+                if (
+                    i < len(events)
+                    and event["state"].upper() not in failed_states
+                    and event.get("accepted") is not False
+                ):
+                    raise ValueError("retry_requires_resolved_failure")
+                attempts.append(event)
+            if not events:
+                pending.append(dict(pair_id=pid, arm=arm, reason="missing_attempt"))
+            elif (
+                events[-1]["state"].upper() not in failed_states
+                and type(events[-1].get("accepted")) is not bool
+            ):
+                state = events[-1]["state"].upper()
+                reason = (
+                    "in_progress"
+                    if state in {"RUNNING", "PENDING", "SUBMITTED", "QUEUED", "CONFIGURING"}
+                    else "missing_label"
+                )
+                pending.append(dict(pair_id=pid, arm=arm, reason=reason))
+
+    return dict(
+        paired=paired,
+        paired_sha256=digest(paired),
+        structures=structures,
+        from_tasks=bool(attempts),
+        tasks=attempts,
+        tasks_sha256=digest(attempts),
+        pending=pending,
+        closed=False,
+        status_counts={
+            arm: dict(Counter(r["status"] for r in structures if r["arm"] == arm)) for arm in "ABC"
+        },
+        endpoint_counts=dict(Counter(r["identity"] for r in structures if "identity" in r)),
+        generalization_verified=False,
+    )
+
+
+def _state(ml, dft):
+    if dft.get("converged") is not True or not dft.get("settings_hash"):
+        raise ValueError("unconfirmed_dft_settings_or_convergence")
+    if (
+        ml.get("status", "ok") not in ("ok", "executed")
+        or ml.get("dft_settings_hash", dft["settings_hash"]) != dft["settings_hash"]
+    ):
+        raise ValueError("failed_model_or_settings_conflict")
+    missing = []
+    for field in ("charge", "magnetic_state"):
+        if any(f.get(field) in (None, "", "unknown", "uncontrolled") for f in (ml, dft)):
+            missing.append(field)
+            continue
+        if ml[field] != dft[field]:
+            raise ValueError("mismatched_" + field)
+    if missing:
+        raise ValueError("unverified_" + missing[0])
+    if any(type(f["charge"]) not in (int, float) or not isfinite(f["charge"]) for f in (ml, dft)):
+        raise ValueError("invalid_charge")
+
+
+def align(rows):
+    reports = []
+    grouped = defaultdict(list)
+    references = {}
+    failed = set()
+    seen = set()
+    fingerprints = {}
+    aliases = {}
+    for row in rows:
+        name = row.get("comparison_group")
+        key = row.get("candidate_id")
+        model = row["ml"].get("weight_ref") if isinstance(row.get("ml"), dict) else None
+        report = dict(comparison_group=name, candidate_id=key, weight_ref=model)
+        reports.append(report)
+        try:
+            if not all(isinstance(v, str) and v.strip() for v in (name, key, model)):
+                raise ValueError("missing_comparison_identity")
+            ml, dft = row["ml"], row["dft"]
+            sha = ml.get("weights_sha256")
+            if sha is not None:
+                if (
+                    not isinstance(sha, str)
+                    or len(sha) != 64
+                    or any(c not in "0123456789abcdef" for c in sha)
+                ):
+                    raise ValueError("invalid_weights_sha256")
+                if fingerprints.setdefault((name, model), sha) != sha:
+                    raise ValueError("weight_fingerprint_drift")
+                if aliases.setdefault((name, sha), model) != model:
+                    raise ValueError("duplicate_weight_alias")
+            if not isinstance(dft, dict):
+                raise ValueError("missing_dft_frame")
+            for field in ("parent_id", "metal", "facet", "adsorbate"):
+                if len({v[field] for v in (row, ml, dft) if field in v}) > 1:
+                    raise ValueError("conflicting_" + field)
+            if (
+                row.get("endpoint")
+                and [ml["active_mask"][i] for i in row["atom_map"]] != dft["active_mask"]
+            ):
+                raise ValueError("endpoint_constraint_mismatch")
+            report["input_sha256"] = digest(row)
+            metrics = compare_frame(row)
+            report["geometry_checked"] = not row.get("endpoint")
+            try:
+                _state(ml, dft)
+            except ValueError as exc:
+                if str(exc) not in ("unverified_magnetic_state", "unverified_charge"):
+                    raise
+                report.update(metrics, status="geometry_only", reason=str(exc))
+                failed.add(name)
+                continue
+            if row.get("endpoint"):
+                report.update(metrics, status="endpoint_only")
+                continue
+            if (name, key, model) in seen:
+                raise ValueError("duplicate_mapped_frame")
+            seen.add((name, key, model))
+            if any(
+                type(f.get("energy_ev")) not in (int, float) or not isfinite(f["energy_ev"])
+                for f in (ml, dft)
+            ):
+                raise ValueError("missing_finite_energy")
+            if ml["force_basis"] != "raw":
+                raise ValueError("ranking_requires_raw_vectors")
+            common = dict(
+                comparison_group=name,
+                candidate_id=key,
+                status="ok",
+                geometry=dft["geometry"],
+                geometry_sha256=digest(dft["geometry"]),
+                constraints_sha256=digest(dft["active_mask"]),
+                force_basis="raw",
+            )
+            metadata = {k: row[k] for k in ("parent_id", "metal", "adsorbate", "facet") if k in row}
+            ref = {**dft, **common, **metadata}
+            if references.setdefault((name, key), ref) != ref:
+                raise ValueError("inconsistent_reference_across_weights")
+            grouped[name].append(
+                dict(
+                    **common,
+                    model=model,
+                    weight_ref=model,
+                    energy_ev=ml["energy_ev"],
+                    forces_ev_per_angstrom=[
+                        ml["forces_ev_per_angstrom"][i] for i in row["atom_map"]
+                    ],
+                )
+            )
+            report.update(metrics, status="aligned")
+        except (KeyError, ValueError, TypeError, IndexError, OverflowError) as exc:
+            report.update(status="not_evaluated", reason=str(exc))
+            failed.add(str(name))
+    accepted = []
+    refs = []
+    for name, items in grouped.items():
+        pool = [v for (group, _), v in references.items() if group == name]
+        if len({(v["charge"], digest(v["magnetic_state"]), v["settings_hash"]) for v in pool}) != 1:
+            failed.add(name)
+        if name not in failed:
+            accepted.extend(items)
+            refs.extend(pool)
+    for report in reports:
+        if report["status"] == "geometry_only" and report.get("rigid"):
+            report["height_review"] = "state_unverified"
+    return (
+        dict(
+            frames=reports,
+            excluded_groups=sorted(map(str, failed)),
+            unit="eV/angstrom",
+            batch_sha256=digest(rows),
+        ),
+        accepted,
+        refs,
+    )
+
+
+def _qualification(rows, reports, excluded):
+    from collections import Counter
+    from datetime import datetime
+
+    def before_reference(row):
+        try:
+            start = datetime.fromisoformat(row["ml"]["predicted_at"])
+            end = datetime.fromisoformat(row["dft"]["reference_available_at"])
+            return bool(start.tzinfo and end.tzinfo and start < end)
+        except (TypeError, KeyError, ValueError):
+            return False
+
+    pool = defaultdict(list)
+    panels = defaultdict(set)
+    compositions = defaultdict(set)
+    unidentified = 0
+    for row, report in zip(rows, reports, strict=True):
+        if row.get("endpoint"):
+            continue
+        key = report["comparison_group"], report["candidate_id"]
+        if all(isinstance(v, str) and v.strip() for v in key):
+            pool[key].append((row, report))
+            if isinstance(report["weight_ref"], str):
+                panels[key[0]].add(report["weight_ref"])
+            if report["status"] == "aligned":
+                compositions[key[0]].add(tuple(sorted(row["dft"]["geometry"]["species"])))
+        else:
+            unidentified += 1
+    elements = defaultdict(Counter)
+    parents = defaultdict(set)
+    labels, reasons, decisions, labelled = Counter(), Counter(), Counter(), Counter()
+    comparable = prospective = geometry = 0
+    for (group, _), items in pool.items():
+        issues = {r["reason"] for _, r in items if "reason" in r}
+        if len(compositions[group]) > 1:
+            issues.add("mixed_composition")
+        if len(items) != len(panels[group]):
+            issues.add("incomplete_weight_panel")
+        aligned = (
+            not issues and group not in excluded and all(r["status"] == "aligned" for _, r in items)
+        )
+        geometry += all(r.get("geometry_checked") for _, r in items)
+        comparable += aligned
+        if group in excluded:
+            issues.add("excluded_group")
+        refs = [row["dft"] if isinstance(row.get("dft"), dict) else {} for row, _ in items]
+        models = [row["ml"] if isinstance(row.get("ml"), dict) else {} for row, _ in items]
+        for field in ("charge", "magnetic_state"):
+            if any(v.get(field) in (None, "", "unknown", "uncontrolled") for v in refs + models):
+                issues.add("unverified_" + field)
+        if not all(m.get("weights_sha256") for m in models):
+            issues.add("missing_weight_fingerprint")
+        if not all(before_reference(row) for row, _ in items):
+            issues.add("prediction_precedence_unproven")
+        decision = "unknown"
+        if all(row.get("kept") is True for row, _ in items):
+            decision = "kept"
+        elif all(row.get("kept") is False for row, _ in items):
+            decision = "rejected"
+        decisions[decision] += 1
+        label = "unknown"
+        if all(ref.get("valid") is True for ref in refs):
+            label = "valid"
+        elif all(ref.get("valid") is False for ref in refs):
+            label = "invalid"
+        labels[label] += 1
+        if label == "unknown":
+            issues.add("missing_or_conflicting_validity")
+        elif aligned:
+            labelled[decision] += 1
+        if decision == "unknown":
+            issues.add("unknown_or_conflicting_selection")
+        prospective += aligned and not issues
+        reasons.update(issues)
+        species = set()
+        for frame in refs + models:
+            geo = frame.get("geometry")
+            if isinstance(geo, dict) and isinstance(geo.get("species"), list):
+                species.update(s for s in geo["species"] if isinstance(s, str))
+        for symbol in species:
+            elements[symbol]["candidates"] += 1
+            elements[symbol]["comparable"] += aligned
+            parent = items[0][0].get("parent_id")
+            if aligned and isinstance(parent, str) and parent.strip():
+                parents[symbol].add(parent)
+    return dict(
+        candidates=len(pool),
+        unidentified_rows=unidentified,
+        geometry_checked=geometry,
+        comparable=comparable,
+        prospective=prospective,
+        labels=dict(labels),
+        selection=dict(decisions),
+        comparable_labels=dict(labelled),
+        kept_only_labels=bool(
+            labelled["kept"] and not labelled["rejected"] and not labelled["unknown"]
+        ),
+        reasons=dict(reasons),
+        elements={s: dict(elements[s], parents=len(parents[s])) for s in sorted(elements)},
+        scope="Supplied non-endpoint candidates only. Declared timestamps do not prove independence or pool completeness.",
+    )
+
+
+def summarize(aligned, rows, compact):
+    from collections import Counter
+
+    reports = aligned["frames"]
+    heights = defaultdict(list)
+    strata = defaultdict(set)
+    conflicts = []
+    for row, r in zip(rows, reports, strict=True):
+        if r.get("rigid") and r.get("force_basis") == "raw":
+            heights[(r["comparison_group"], r["candidate_id"])].append((row, r))
+        if (
+            r["status"] == "aligned"
+            and r["comparison_group"] not in aligned["excluded_groups"]
+            and row.get("parent_id")
+        ):
+            strata[(row.get("metal"), row.get("adsorbate"), r["weight_ref"])].add(row["parent_id"])
+        for label, part in r.get("groups", {}).items():
+            for basis, v in (("raw", part), ("active", part["active"])):
+                if v["net_normal_sign_correct"] is False:
+                    conflicts.append(
+                        dict(
+                            candidate_id=r["candidate_id"],
+                            comparison_group=r["comparison_group"],
+                            weight_ref=r["weight_ref"],
+                            group=label,
+                            basis=basis,
+                            atomic_agreement=v["normal_sign_accuracy"],
+                            net_error=v["net_normal_error"],
+                        )
+                    )
+    comparisons = []
+    for (group, key), items in heights.items():
+        signatures = {
+            digest(
+                [
+                    row["dft"],
+                    row["normal"],
+                    row["adsorbate_indices"],
+                    row.get("mask_basis"),
+                    row["near_zero_ev_per_angstrom"],
+                ]
+            )
+            for row, _ in items
+        }
+        if (
+            len(signatures) != 1
+            or len(items) < 2
+            or len({r["weight_ref"] for _, r in items}) != len(items)
+        ):
+            continue
+        floor = items[0][0]["near_zero_ev_per_angstrom"]
+        for basis in ("raw", "active"):
+            parts = [r["groups"]["adsorbate"] for _, r in items]
+            if basis == "active":
+                parts = [p["active"] for p in parts]
+            values = [p["ml_net_normal"] for p in parts]
+            reverse = min(values) < -floor and max(values) > floor
+            ref = parts[0]["dft_net_normal"]
+            eligible = group not in aligned["excluded_groups"] and all(
+                r["status"] == "aligned" for _, r in items
+            )
+            comparisons.append(
+                dict(
+                    comparison_group=group,
+                    candidate_id=key,
+                    basis=basis,
+                    normal_by_weight={
+                        r["weight_ref"]: v for (_, r), v in zip(items, values, strict=True)
+                    },
+                    reference_normal=ref,
+                    normal_span=max(values) - min(values),
+                    near_zero_weights=[
+                        r["weight_ref"]
+                        for (_, r), v in zip(items, values, strict=True)
+                        if abs(v) <= floor
+                    ],
+                    reference_near_zero=abs(ref) <= floor,
+                    reference_eligible=eligible,
+                    opposite_signs=reverse,
+                    near_zero_ev_per_angstrom=floor,
+                    action="retain_alternatives"
+                    if reverse
+                    or not eligible
+                    or any(p["net_normal_sign_correct"] is not True for p in parts)
+                    else "scan_required",
+                )
+            )
+    aligned["summary"] = dict(
+        retain_candidates=[
+            dict(comparison_group=g, candidate_id=k)
+            for g, k in sorted(
+                {
+                    (c["comparison_group"], c["candidate_id"])
+                    for c in comparisons
+                    if c["action"] == "retain_alternatives"
+                }
+                | {
+                    (r["comparison_group"], r["candidate_id"])
+                    for r in reports
+                    if r.get("height_review")
+                    in ("state_unverified", "retain_alternatives", "near_zero_or_constrained")
+                }
+            )
+        ],
+        uncertainty_scope="Force spans describe the supplied weights only. No calibrated coverage or reliability probability.",
+        height_comparisons=comparisons,
+        counts=dict(Counter(r["status"] for r in reports)),
+        qualification=_qualification(rows, reports, set(aligned["excluded_groups"])),
+        height_review=dict(Counter(r.get("height_review", "unavailable") for r in reports)),
+        net_reversals=conflicts,
+        decision_weight=None,
+        reliability_probability=None,
+        eligible_for_calibration=False,
+        strata=[
+            dict(metal=m, adsorbate=a, weight_ref=w, parents=len(p))
+            for (m, a, w), p in strata.items()
+        ],
+        scope="Whole-system cancellation does not establish stability. Only explicit adsorbate groups support height review.",
+    )
+    if compact:
+        aligned["frames"] = [
+            {k: v for k, v in r.items() if k not in ("groups", "atom_map", "rigid")}
+            for r in reports
+        ]
+
+
+def paired_export(args, comparisons, aligned):
+    """Attach screening observations only. The downstream evaluator owns arm outcomes."""
+    import re
+
+    plan = args["pair_plan"]
+    arms = plan["arms"]
+    held = plan["holdout_metals"]
+    if (
+        not isinstance(arms, dict)
+        or not arms
+        or not set(arms) <= {"B", "C"}
+        or not isinstance(held, list)
+    ):
+        raise ValueError("invalid_arm_or_holdout_plan")
+    origins = {}
+    paired_ids = {}
+    splits = {}
+    runs = []
+    screens = []
+    indexed = defaultdict(list)
+    for row in args["aligned_frames"]:
+        if not row.get("endpoint"):
+            indexed[row["comparison_group"]].append(row)
+    for comparison in comparisons:
+        group = comparison["comparison_group"]
+        check = comparison.get("dft_check", {})
+        if check.get("status") != "compared":
+            continue
+        for arm, model in arms.items():
+            rows = [r for r in indexed[group] if r["ml"]["weight_ref"] == model]
+            if not rows:
+                raise ValueError("missing_arm_weight")
+            kept = set(
+                comparison["model_comparisons"][model][
+                    "top_k_candidate_ids_including_boundary_ties"
+                ]
+            )
+            candidates = []
+            for r in rows:
+                dft = r["dft"]
+                key = r["candidate_id"]
+                candidates.append(
+                    dict(
+                        candidate_id=key,
+                        kept=key in kept,
+                        valid=dft.get("valid"),
+                        dft_ev=dft["energy_ev"],
+                        ml_ev=r["ml"]["energy_ev"],
+                        stratum=r.get("stratum"),
+                        **(
+                            {"inclusion_probability": r["inclusion_probability"]}
+                            if "inclusion_probability" in r
+                            else {}
+                        ),
+                    )
+                )
+            audit = screening(
+                dict(
+                    candidates=candidates,
+                    validity_rule=plan["validity_rule"],
+                    k=min(comparison["top_k"], len(rows)),
+                    degeneracy_ev=args.get("tie_tolerance_ev", 1e-6),
+                    composition=sorted(rows[0]["dft"]["geometry"]["species"]),
+                    model_version=model,
+                    dft_settings_hash=check["settings_hash"],
+                    **{k: plan[k] for k in ("sampling", "draw") if k in plan},
+                )
+            )
+            audit.update(
+                missed_ids=sorted(set(audit["target_ids"]) - kept)
+                if "target_ids" in audit
+                else None,
+                retained_count=len(kept),
+                rejected_count=len(rows) - len(kept),
+                requested_k=comparison["top_k"],
+                comparison_group=group,
+                arm=arm,
+                weight_ref=model,
+                parent_count=len({r["parent_id"] for r in rows}),
+            )
+            screens.append(audit)
+            for row in rows:
+                origin = {
+                    field: row[field]
+                    for field in (
+                        "pair_id",
+                        "initial_hash",
+                        "parent_id",
+                        "metal",
+                        "facet",
+                        "adsorbate",
+                        "acceptance_rule",
+                        "environment",
+                    )
+                }
+                if not all(
+                    isinstance(v, str) and v.strip() for v in origin.values()
+                ) or not re.fullmatch("[0-9a-f]{64}", origin["initial_hash"]):
+                    raise ValueError("invalid_pair_identity")
+                origin["dft_settings_hash"] = check["settings_hash"]
+                pid = origin["pair_id"]
+                if paired_ids.setdefault((group, row["candidate_id"]), pid) != pid:
+                    raise ValueError("conflicting_pair_id")
+                if origins.setdefault(pid, origin) != origin:
+                    raise ValueError("unmatched_pair")
+                for field in ("parent_id", "initial_hash"):
+                    test = origin["metal"] in held
+                    if splits.setdefault((field, origin[field]), test) != test:
+                        raise ValueError("pair_holdout_leakage")
+                run = dict(
+                    origin,
+                    arm=arm,
+                    weight_ref=model,
+                    frame_sha256=digest(row),
+                    screen_sha256=digest(audit),
+                    batch_sha256=aligned["batch_sha256"],
+                    top_k_recall=audit["top_k_recall"],
+                    false_elimination_rate=audit["false_elimination_rate"],
+                    screening_standard_error=audit["standard_error"],
+                    false_elimination_interval=audit["false_elimination_interval"],
+                    screening_status=audit["status"],
+                )
+                runs.append(dict(run, evidence_sha256=digest(run)))
+    if len({(r["pair_id"], r["arm"]) for r in runs}) != len(runs):
+        raise ValueError("duplicate_pair_arm")
+    aligned["screening"] = screens
+    aligned["paired"] = dict(origins=list(origins.values()), holdout_metals=held, runs=runs)
+    aligned["paired_sha256"] = digest(aligned["paired"])
+    aligned["scope"] = (
+        "Screening observations only. Direct DFT arm, independent acceptance and measured costs are not inferred."
+    )

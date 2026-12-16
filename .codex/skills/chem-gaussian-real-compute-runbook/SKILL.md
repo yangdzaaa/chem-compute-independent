@@ -191,3 +191,27 @@ Report the requested operation and useful result, applicable technical checks, a
 | Cleaning scratch directly | Require explicit cleanup authorization |
 | Restarting from checkpoint after method changes | Treat as new method/modeling decision or manual reproduction |
 | Only checking `squeue` | Tail log and parse progress |
+
+## 本地分子轮询与恢复
+
+先查 `chem_compute_list_tools(server="visualization", tool="visualization_molecular_analysis", detail="full")`。在 `chem_compute_call_tool` 使用同一 server 和 tool，将项目绝对路径填入下列 arguments。
+
+```json
+{"project_root":"/path/to/project","operation":"output_summaries","parameters":{"sources":[{"engine":"gaussian","path":"run.log","level":"SCF"}]}}
+```
+
+批量时向 `sources` 追加对象，设 `parameters.workers=2`、`detail="compact"`。逐行看 `progress`、`delta`、`status`、`reason`，从 `io` 核对实际读取量。SCF 只取自洽场能。相关能、分层和基组重叠校正按实际来源选 MP2、CCSD(T)、ONIOM 或 CP。扫描失败先核对最后完整点和重启段。 观察量不能代替科学验收。
+
+普通增长文件自动复核前缀。已经分别保存且核对过的分片可在单个 source 加 `parts=[{"path":"run.log","sha256":"首片完整摘要"},{"path":"next.part","sha256":"次片完整摘要"}]`，按顺序追加，首片与 path 一致。摘要不符时先核对来源。读取期间变化则重试该项，必要时用 `parameters.refresh=true` 冷读复验。
+
+同文件两向 IRC 在 `irc_endpoints` 的 `parameters.sources.forward` 和 `reverse` 填同一路径及各自零基 `segment_index`、`atom_map`。另给反应物和产物极小值、预期键、电荷、自旋、键长倍率和 RMSD 容差。把同一参数对象传给 `reaction_free_energies` 的 TS 构象 `irc`，复核一个虚频及路径起点。
+
+Multiwfn 先用 `operation="capabilities"` 核对后端。小样例使用 `operation="multiwfn"`、`source_path`、`resources={"threads":1,"memoryBudgetBytes":536870912}`。规范闭壳层 FCHK 用 `family="reactivity"`、`native_operation="run"`，确认 condensed 可用后再引用冻结轨道 Hirshfeld 指标。ESP 用 `surface/analyze` 与 `parameters={"function":"esp","isovalue":0.001,"quantitativeGrid":{"mode":"spacing","spacingBohr":0.5}}`。RDG 用 `interaction/generate` 与 `parameters={"method":"rdg","fragments":[],"quality":{"mode":"dimensions","dimensions":[20,20,20]}}`。网格仅供试跑。将返回的分析对象作为 `export_data` 的 document，指定 `format="xlsx"` 和新 output_path，三维场保留原 Cube 和 SHA-256。
+
+### 末段失败与逐步复核
+
+用 `visualization_molecular_analysis` 的 `output_summaries`，传 `parameters={"sources":[{"engine":"gaussian","path":"water.log","level":"SCF"}]}`。批量时追加 sources。末段失败可在单项加 `segment_index=0` 回查首段，历史成功不代表重启成功。文件替换后可在 parameters 加 `refresh=true` 强制复核。
+
+在 `spectra_batch` 按 `sample_index` 选步，检查起止行。NMR 的 experimental 数组每项给 source、value、unit=ppm、零基 atom_index、element、reference_name。核对 Sticks 中主值均值和各向同性屏蔽值。QST2/3 的 coordinates 给反应物，sections 给产物及可选猜测，atom_maps 每段按目标顺序列出零基源行。xTB 的 export_molden=true 绑定 CREST 前的 xtbopt.xyz。 residual 为计算值减参照值。
+
+在 `reaction_free_energies` 使用外部受阻转子修正需确认 `rrho_confirmed=true`，禁与准谐叠加。构象 rotor 给 stationary_sha256、segment_index、temperature_k、零基 mode_index、frequency_cm1、scan_path、scan_sha256、method、replacement_minus_rrho_kj_mol。扫描 CSV 表头为 `degree,kj_mol`，角度递增且含整圈两端。检查最大步长及闭合差，程序不代做积分。

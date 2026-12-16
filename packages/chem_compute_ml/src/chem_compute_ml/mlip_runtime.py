@@ -79,6 +79,15 @@ MODEL_PYTHONS = {
 }
 
 
+def _calibration_schema():
+    from chem_compute_ml.split_calibration import Calibration
+
+    schema = Calibration.model_json_schema()
+    schema["properties"]["rows"]["items"] = schema.pop("$defs")["DeltaRow"]
+    schema["description"] = "Within-method energy changes for matching endpoints in eV. Supply one weight/head per model_ref, common settings_hash, domain_ref and global material, parent and rotation group IDs. Historical rows are descriptive only."
+    return schema
+
+
 def tools() -> list[ToolSpec]:
     specifications = [
         ToolSpec(
@@ -307,10 +316,39 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="mlip_compare_model_agreement",
-            description="Compare per-model relative energies, tie-aware ranks, consensus ranks and Top-K unions. Each result row must carry comparison_group identifying a shared substrate/composition/intermediate comparison.",
+            description="Compare within-model relative energies and tie-aware ranks for equal-composition comparison_group sets including polymorphs. Optional result_rows supported_elements checks declared coverage. For DFT supply model_ref (including head), geometry.species, ordered geometry_sha256 and constraints_sha256 on model rows; optional raw forces_ev_per_angstrom with force_basis=raw on both sides.",
             input_schema=object_schema(
                 {
                     "result_rows": {"type": "array", "items": {"type": "object"}},
+                    "abc_plan":{"type":"object","required":["origins","holdout_metals"],"description":"Plan A originals, B rigid scans and C relaxed endpoints. Each origin needs matching pair fields, initial geometry and active_mask, adsorption, height_scan, optional relaxed list. Optional attempts include pair_id, initial_hash, arm, system_id, attempt (from 1), state and observed outcomes. Pass abc and abc.tasks separately to paired screening. Missing labels remain pending."},
+                    "compact":{"type":"boolean","description":"Omit detailed atom maps and per-group force metrics from aligned_frames. Use adsorbate_indices=[] for clean systems, otherwise supply adsorbate_indices and surface_indices in DFT order. Partial masks require mask_basis=cartesian or direct."},
+                    "aligned_frames":{"type":"array","minItems":1,"items":{"type":"object"},
+                        "description":"Set result_rows=[] for mapped batches. Each row needs comparison_group, candidate_id, ml with weight_ref, dft with settings_hash and converged, atom_map (DFT to ML zero-based), geometry_tolerance_angstrom, normal, near_zero_ev_per_angstrom and optional groups. Both frames need charge, magnetic_state, geometry (species, cell_angstrom, positions_angstrom, pbc), active_mask, force_basis=raw, forces_ev_per_angstrom and energy_ev. For endpoint=true give stable_substrate indices."},
+                    "calibration": _calibration_schema(),
+                    "pair_plan":{"type":"object","required":["arms","validity_rule","holdout_metals"],
+                        "description":"For aligned_frames map arms B (scan) and/or C (preoptimization) to exact weight_ref. Include pair_id, initial_hash (sha256), parent_id, metal, facet, adsorbate, acceptance_rule and environment on each frame. Supply dft.valid for full screening census. Add direct DFT and measured outcomes downstream."},
+                    "screens": {
+                        "type": "array", "minItems": 1, "items": {"type": "object"},
+                        "description": "Use result_rows=[] for standalone audits. Supply composition, model_version, dft_settings_hash, validity_rule, k, degeneracy_ev, candidates with candidate_id, kept, valid (null if unknown), optional dft_ev. For sampling=stratified_srswor include stratum and inclusion_probability or draw={seed,rejected_per_stratum}.",
+                    },
+                    "dft_rows": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "type": "object",
+                            "required": [
+                                "comparison_group",
+                                "candidate_id",
+                                "geometry_sha256",
+                                "constraints_sha256",
+                                "energy_ev",
+                                "settings_hash",
+                                "converged",
+                                "status",
+                            ],
+                        },
+                        "description": "One converged=true, status=ok or executed DFT energy per candidate. Use a common settings_hash per group. Include metal, species_label and parent_id for parent-balanced descriptive errors. Caller-supplied references only.",
+                    },
                     "height_tolerance_A": {"type": "number", "minimum": 0},
                     "force_floor_eV_A": {"type": "number", "minimum": 0},
                     "tie_tolerance_ev": {"type": "number", "minimum": 0, "maximum": 1},
@@ -339,9 +377,10 @@ def tools() -> list[ToolSpec]:
                 "compact": {"type":"boolean","description":"Local compact receipts include details_path and details_sha256. With adsorption, read records[].adsorption_summary for geometry, raw and active forces, advice and relaxation identity changes."},
             })
         if specification.name == "mlip_score_structure":
+            specification.input_schema["properties"]["max_new_frames"]={"type":"integer","minimum":0,"maximum":128,"description":"Local checkpoint only. Maximum fresh frames per weight per call. Resume partial batches before ranking."}
             specification.input_schema["properties"]["height_scan"] = {
                 "type":"object","required":["offsets_A","budget"],
-                "description":"Local rigid adsorption offsets along normal (increasing Å), budget <=128, optional adaptive=true, perturbations [{z_A,lateral_A,angle_deg}], plateau {points,spread_eV,max_force_eV_A}.",
+                "description":"Local rigid adsorption offsets along normal (increasing Å), total budget <=128, optional adaptive=true, perturbations [{z_A,lateral_A,angle_deg}], surface_steps reserves adaptive bisections from sampled heights to perturbations before height refinement, plateau {points,spread_eV,max_force_eV_A}.",
             }
     return specifications
 
@@ -406,7 +445,7 @@ def mlip_score_structure(arguments: JsonDict) -> JsonDict:
         from chem_compute_ml.local_runtime import local_inference
 
         return local_inference(arguments)
-    if {"adsorption","threads","checkpoint","compact","height_scan"} & arguments.keys():
+    if {"adsorption","threads","checkpoint","compact","height_scan","max_new_frames"} & arguments.keys():
         return {"status":"blocked","blockers":["local_options_require_execution_site_local"]}
     selection = mlip_select_model_weight(arguments)
     if selection["status"] != "ok":

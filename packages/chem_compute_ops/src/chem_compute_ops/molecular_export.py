@@ -1,0 +1,530 @@
+"""Tabular views over a molecular reaction result, preserving the source quantities."""
+
+import json
+
+from openpyxl.styles import Font, PatternFill
+from openpyxl.utils import get_column_letter
+
+
+def molecular_sheets(book, document):
+    def table(name, columns, rows):
+        sheet = book.create_sheet(name)
+        sheet.append(columns)
+        sheet.freeze_panes = "B2"
+        for i, key in enumerate(columns, 1):
+            cell = sheet.cell(1, i)
+            cell.font = Font(bold=True, color="FFFFFF")
+            cell.fill = PatternFill("solid", fgColor="174761")
+            sheet.column_dimensions[get_column_letter(i)].width = max(len(key) + 4, 19)
+        for row in rows:
+            values = []
+            for key in columns:
+                value = row.get(key)
+                if isinstance(value, (dict, list)):
+                    value = json.dumps(value, ensure_ascii=False)
+                values.append(value)
+            sheet.append(values)
+            for cell in sheet[sheet.max_row]:
+                if isinstance(cell.value, str):
+                    cell.data_type = "s"
+                elif isinstance(cell.value, float):
+                    cell.number_format = "0.00000000"
+        sheet.auto_filter.ref = sheet.dimensions
+
+    if document.get("schema_version") == "molecular.cycles.v1":
+        runs = document["runs"]
+        table("Conditions", ["id", "engine", "status", "reason", "conditions", "analysis_id"], runs)
+        table(
+            "Cycles",
+            [
+                "id",
+                "label",
+                "status",
+                "reason",
+                "stoichiometry",
+                "cycle_energy_kj_mol",
+                "species_sigma_kj_mol",
+                "pka",
+                "species_sigma_pka",
+                "reduction_potential_v",
+                "species_sigma_v",
+                "reference",
+                "reference_label",
+                "reference_value",
+                "analysis_ids",
+            ],
+            ({"id": run["id"], **r} for run in runs for r in run.get("reactions", [])),
+        )
+        table(
+            "Closure",
+            ["id", "terms", "residual_kj_mol"],
+            ({"id": run["id"], **r} for run in runs for r in run.get("closures", [])),
+        )
+        table(
+            "Comparisons",
+            ["left", "right", "status", "reason", "right_minus_left_kj_mol"],
+            document["comparisons"],
+        )
+        return
+    if document.get("schema_version") == "molecular.crosscheck.v1":
+        rows = document["rows"]
+        table(
+            "Sources",
+            ["case", "path", "sha256", "status", "reason", "parameters"],
+            ({**r, "parameters": document["parameters"]["sources"][r["case"]]} for r in rows),
+        )
+        table(
+            "Checks",
+            [
+                "case",
+                "family",
+                "status",
+                "reason",
+                "method",
+                "total_e",
+                "norms",
+                "grid_points",
+                "mapping",
+                "unit",
+                "analysis_id",
+                "artifacts",
+            ],
+            ({"case": r["case"], **c} for r in rows for c in r.get("checks", [])),
+        )
+        table(
+            "Charges",
+            ["case", "sourceIndex", "element", "value_e"],
+            (
+                {"case": r["case"], **a, "value_e": a["value"]}
+                for r in rows
+                for c in r.get("checks", [])
+                for a in c.get("atoms", [])
+            ),
+        )
+        return
+    if document.get("schema_version") == "molecular.spectra.v1":
+        rows = document["rows"]
+        table(
+            "Spectra",
+            [
+                "case",
+                "kind",
+                "status",
+                "reason",
+                "engine",
+                "path",
+                "sha256",
+                "segment",
+                "route",
+                "reader",
+                "historical_segment",
+                "sample_index",
+                "sample_count",
+                "sample_start_line",
+                "sample_end_line",
+                "x_unit",
+                "y_unit",
+                "fwhm_unit",
+                "normalization_divisor",
+                "parameters",
+                "request",
+                "omitted",
+                "processing_id",
+            ],
+            rows,
+        )
+        for title, key, cols in [
+            (
+                "Sticks",
+                "sticks",
+                [
+                    "index",
+                    "x",
+                    "weight",
+                    "mode_index",
+                    "frequency_cm1",
+                    "root",
+                    "energy_ev",
+                    "wavelength_nm",
+                    "symmetry",
+                    "configuration",
+                    "previous_candidate_root",
+                    "previous_case",
+                    "atom_index",
+                    "element",
+                    "shielding_ppm",
+                    "shielding_principal_ppm",
+                    "experimental",
+                    "residual",
+                    "reference_ppm",
+                    "g_iso",
+                    "native_links",
+                    "g_principal",
+                    "direction",
+                    "g_effective",
+                    "microwave_ghz",
+                    "model",
+                ],
+            ),
+            ("Curves", "points", ["x", "y"]),
+        ]:
+            table(
+                title,
+                ["case", *cols],
+                ({"case": r["case"], **v} for r in rows for v in r.get(key, [])),
+            )
+        return
+    if document.get("schema_version") == "molecular.native.v1":
+        data = document["result"]
+        table(
+            "Native",
+            [
+                "family",
+                "source_sha256",
+                "analysis_id",
+                "binary_sha256",
+                "settings_sha256",
+                "scientific_qualification_passed",
+            ],
+            [document],
+        )
+        table("Artifacts", ["path", "sha256", "bytes"], document.get("artifacts", []))
+        if document["family"] == "wavefunction" and "bonds" in data:
+            table(
+                "Bonds",
+                ["sourceIndex1", "sourceIndex2", "value", "unit", "method"],
+                ({**b, "unit": data["unit"], "method": data["method"]} for b in data["bonds"]),
+            )
+        elif document["family"] == "wavefunction" and "atoms" in data:
+            table(
+                "Charges",
+                ["sourceIndex", "element", "value", "unit", "method"],
+                ({**a, "unit": data["unit"], "method": data["method"]} for a in data["atoms"]),
+            )
+        elif document["family"] == "orbitals":
+            table(
+                "Orbitals",
+                ["id", "spin", "occupation", "energyHartree", "grid"],
+                ({**o["orbital"], "grid": o["grid"]} for o in data),
+            )
+        elif document["family"] == "reactivity":
+            table(
+                "Fukui",
+                ["sourceIndex", "element", "fPlus", "fMinus", "fZero", "dual"],
+                data["atoms"],
+            )
+            table(
+                "Approximation", ["approximation", "partition", "capabilities", "notices"], [data]
+            )
+        elif document["family"] == "surface":
+            table(
+                "Extrema",
+                [
+                    "function",
+                    "regionId",
+                    "type",
+                    "value",
+                    "valueUnit",
+                    "x",
+                    "y",
+                    "z",
+                    "coordinateUnit",
+                ],
+                (
+                    {**r, **dict(zip(("x", "y", "z"), r["position"], strict=True))}
+                    for r in data["extrema"]
+                ),
+            )
+        elif document["family"] == "interaction":
+            table("Fields", ["method", "quality", "fragments", "integrals"], [data])
+        return
+    if "points" in document and "processing_id" in document:
+        table("Spectrum", ["x", "y"], document["points"])
+        table("Sticks", ["index", "x", "weight", "frequency_cm1", "energy_ev"], document["sticks"])
+        table(
+            "Processing",
+            ["key", "value"],
+            (
+                {"key": k, "value": document[k]}
+                for k in (
+                    "x_unit",
+                    "y_unit",
+                    "fwhm_unit",
+                    "parameters",
+                    "processing_id",
+                    "analysis_id",
+                )
+                if k in document
+            ),
+        )
+        return
+    if document.get("schema_version") == "molecular.summary.v1":
+        table(
+            "Outputs",
+            [
+                "engine",
+                "path",
+                "candidate_id",
+                "segment",
+                "level",
+                "energy_hartree",
+                "status",
+                "reason",
+                "sha256",
+                "reader",
+                "manifest_sha256",
+            ],
+            document["rows"],
+        )
+        table(
+            "Progress",
+            [
+                "path",
+                "segment",
+                "termination",
+                "reason",
+                "energy_count",
+                "energy_trend_hartree",
+                "frequency_count",
+                "imaginary_count",
+                "scan_energy_count",
+                "scan_point",
+                "scan_failure",
+                "scan_expected",
+                "scan_completed_count",
+                "irc_forward_point",
+                "irc_reverse_point",
+                "irc_point",
+                "latest_complete_step",
+                "max_force_ratio_trend",
+                "max_gradient_ratio_trend",
+                "delta",
+                "partial_bytes",
+                "scientifically_qualified",
+                "io",
+            ],
+            ({**row, **row.get("progress", {})} for row in document["rows"]),
+        )
+        pairs = []
+        for row in document["rows"]:
+            data = row.get("printed_electronic", {})
+            for method, records in [
+                ("Mayer", data.get("mayer", {}).get("pairs", [])),
+                ("Wiberg", data.get("wiberg", [])),
+                ("NPA", data.get("npa", [])),
+            ]:
+                pairs.extend({"path": row["path"], "method": method, **value} for value in records)
+        if pairs:
+            table(
+                "Population",
+                ["path", "method", "atoms", "order", "atom_index", "element", "charge_e"],
+                pairs,
+            )
+        book.active = book["Outputs"]
+        return
+    if "channels" in document:
+        table(
+            "Orbitals",
+            ["spin", "index", "energy_ev", "occupation", "occupied", "analysis_id"],
+            (
+                dict(
+                    **orbital,
+                    energy_ev=orbital["energy"],
+                    spin=channel["spin"],
+                    analysis_id=document["analysis_id"],
+                )
+                for channel in document["channels"]
+                for orbital in channel.get("orbitals", [])
+            ),
+        )
+        return
+    if "excited_states" in document:
+        if document["excited_states"]:
+            table(
+                "Excitations",
+                ["root", "energy_cm1", "energy_ev", "wavelength_nm", "etoscs", "etsyms"],
+                document["excited_states"],
+            )
+        if document.get("chemical_shifts"):
+            table(
+                "NMR",
+                ["atom_index", "element", "reference_ppm", "shielding_ppm", "shift_ppm"],
+                document["chemical_shifts"],
+            )
+        modes = document.get("vibrations", {})
+        if modes.get("vibfreqs"):
+            table(
+                "Modes",
+                ["index", "frequency_cm1", "ir_km_mol", "raman_A4_amu"],
+                (
+                    {
+                        "index": i,
+                        "frequency_cm1": value,
+                        **{
+                            label: modes[field][i]
+                            for field, label in [
+                                ("vibirs", "ir_km_mol"),
+                                ("vibramans", "raman_A4_amu"),
+                            ]
+                            if i < len(modes.get(field, []))
+                        },
+                    }
+                    for i, value in enumerate(modes["vibfreqs"])
+                ),
+            )
+        return
+    table(
+        "Reactions",
+        [
+            "label",
+            "status",
+            "reactants",
+            "products",
+            "ts",
+            "delta_g_kj_mol",
+            "forward_barrier_kj_mol",
+            "reverse_barrier_kj_mol",
+            "kind",
+            "participants",
+            "pka",
+            "reduction_potential_v",
+            "reference_label",
+            "reference_value",
+            "ph",
+            "reference_ph",
+            "delta_delta_g_ev",
+            "reference_mode",
+            "reference",
+            "cycle_delta_g_ev",
+            "electrons",
+            "protons",
+            "analysis_ids",
+            "reason",
+        ],
+        document["reactions"],
+    )
+    table(
+        "Ensembles",
+        [
+            "species",
+            "status",
+            "used",
+            "requested",
+            "g_hartree",
+            "minimum_hartree",
+            "relative_partition",
+            "missing_weight_upper",
+            "free_energy_bias_upper_kj_mol",
+        ],
+        ({"species": key, **row} for key, row in document["ensembles"].items()),
+    )
+    rows = document["conformers"]
+    table(
+        "Conformers",
+        [
+            "species",
+            "index",
+            "status",
+            "reason",
+            "weight",
+            "degeneracy",
+            "g_hartree",
+            "electronic_hartree",
+            "printed_g_hartree",
+            "thermal_correction_hartree",
+            "standard_shift_hartree",
+            "qh_shift_hartree",
+            "external_rotor",
+            "scan_max_step_deg",
+            "scan_closure_kj_mol",
+            "bsse_hartree",
+            "imaginary_cm1",
+            "spin_check",
+            "lower_bound_kj_mol",
+            "smiles",
+            "atom_map",
+            "optimized_id",
+            "energy_scope",
+            "layer_model",
+            "single_point",
+            "single_point_rmsd_angstrom",
+            "electronic_shift_hartree",
+            "path",
+            "segment_index",
+            "sha256",
+            "route",
+            "state",
+        ],
+        rows,
+    )
+    table(
+        "Conditions",
+        ["key", "value"],
+        (
+            {"key": k, "value": v}
+            for k, v in {
+                **document["conditions"],
+                **{
+                    k: document[k]
+                    for k in (
+                        "status",
+                        "engine",
+                        "reader",
+                        "analysis_id",
+                        "scientifically_qualified",
+                    )
+                },
+            }.items()
+        ),
+    )
+    paths = []
+    fragments = []
+    for row in rows:
+        key = {"species": row["species"], "index": row["index"]}
+        irc = row.get("irc", {})
+        for role, rec in irc.get("records", {}).items():
+            paths.append(
+                {
+                    **key,
+                    "role": role,
+                    "match": irc.get("assignment", {}).get(role),
+                    "status": irc["status"],
+                    "blockers": irc["blockers"],
+                    **rec,
+                }
+            )
+        report = row.get("fragments", {})
+        for quantity in (
+            "interaction_raw",
+            "interaction_cp",
+            "deformation",
+            "binding_raw",
+            "binding_cp",
+            "bsse",
+        ):
+            if quantity in report:
+                fragments.append({**key, "quantity": quantity, **report[quantity]})
+    if paths:
+        table(
+            "IRC",
+            [
+                "species",
+                "index",
+                "role",
+                "status",
+                "match",
+                "blockers",
+                "path",
+                "sha256",
+                "atom_map",
+                "rmsd_angstrom",
+            ],
+            paths,
+        )
+    if fragments:
+        table(
+            "Fragments",
+            ["species", "index", "quantity", "hartree", "kj_mol", "kcal_mol", "eV"],
+            fragments,
+        )
+    book.active = book["Reactions"]

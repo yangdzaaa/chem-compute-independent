@@ -26,7 +26,114 @@ MAIN_PYTHON = str(B_DRIVE_MAIN_PYTHON)
 
 
 def tools() -> list[ToolSpec]:
+    indices = {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 1}
+    edges = {"type": "array", "items": {"type": "number"}, "minItems": 2}
+    refs={k:{"type":"string"} for k in ("topology_ref","force_field_ref","method_profile_ref","sampling_ref")}
+    samples={**edges,"minItems":1}
+    limits={**edges,"minItems":3,"maxItems":3,"description":"Mean minimum, mean maximum, max absolute half-window drift"}
+    thermo=object_schema({"time_ps":edges,"temperature_k":edges,"pressure_bar":edges,"potential_kj_mol":edges,"potential_limits":limits,"temperature_limits":limits,"pressure_limits":limits},required=["time_ps","temperature_k","pressure_bar","temperature_limits","pressure_limits"])
     return [
+        ToolSpec(
+            name="md_analysis_bias",
+            description="1D PMF from equilibrated samples. Supply ordered harmonic umbrella windows (k in kJ/mol/CV²) for binned WHAM or Metadynamics with rbias=V-c(t) in kJ/mol. Use consistent CV units.",
+            input_schema=object_schema({
+                **refs,"edges":edges,"temperature_k":{"type":"number","exclusiveMinimum":0},
+                "period":{"type":"number","exclusiveMinimum":0,"description":"Wrap samples into one full period. Use shortest harmonic distances and check overlap across seam."},
+                "cv_unit":{"type":"string","minLength":1},
+                "topology":{"type":"string"},"distance_pair":{**indices,"minItems":2,"maxItems":2},
+                "time_range_ps":{**edges,"maxItems":2,"description":"Inclusive analysis interval after equilibration."},
+                "min_overlap":{"type":"number","minimum":0,"maximum":1},
+                "trajectory_windows":{"type":"array","minItems":2,"maxItems":128,"description":"One XTC/TRR path per harmonic center (nm), k in kJ/mol/nm². Supply common topology, zero-based distance_pair and time_range_ps.","items":object_schema({"path":{"type":"string"},"continuations":{"type":"array","maxItems":31,"items":{"type":"string"}},"step_interval":{"type":"integer","minimum":1},"expected_last_step":{"type":"integer"},"temperature_k":{"type":"number","exclusiveMinimum":0},"cv_unit":{"type":"string"},"center":{"type":"number"},"k":{"type":"number"}},required=["path","center","k"])},
+                "colvar":object_schema({"path":{"type":"string"},"continuations":{"type":"array","maxItems":31,"items":{"type":"string"},"description":"Ordered restart files with matching time, CV and rbias over any overlap."},"cv":{"type":"string"},"cv_unit":{"type":"string"},"bias":{"type":"string","description":"PLUMED rbias column"},"energy_unit":{"enum":["kJ/mol","kcal/mol"]},"time_unit":{"enum":["fs","ps","ns"]}},required=["path","cv","cv_unit","bias","energy_unit","time_unit"]),
+                "blocks":{"type":"integer","minimum":2,"maximum":32,"description":"Equal contiguous blocks per series. SEM assumes independent blocks."},
+                "reference_bin":{"type":"integer","minimum":0,"description":"Required with blocks. Estimate SEM of each PMF difference to this zero-based bin."},
+                "windows":{"type":"array","items":object_schema({"temperature_k":{"type":"number","exclusiveMinimum":0},"cv_unit":{"type":"string"},"center":{"type":"number"},"k":{"type":"number"},"samples":samples},required=["center","k","samples"])},
+                "metadynamics":object_schema({"samples":samples,"rbias_kj_mol":samples},required=["samples","rbias_kj_mol"]),
+            },required=["edges","temperature_k"]),
+            handler=md_analysis_bias,
+        ),
+        ToolSpec(
+            name="md_analysis_interface",
+            description="Read ordered local XTC/TRR segments with MDTraj. Right-handed triclinic or changing cell, one surface layer, normal a cross b. Zero-based indices and frames. Atomic C/N density, SEM, survival, laboratory and nonaffine MSD, optional RDF, orientation, fit and H bonds. discard_ps is absolute start time.",
+            input_schema=object_schema(
+                {
+                    "paths": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+                    "seed": {"type":"integer","minimum":1,"description":"First replica seed, required with replicas."},
+                    "thermo":thermo,
+                    "shell":object_schema({"center":{"type":"integer","minimum":0,"description":"Surface atom index. Requires complete molecules, stride=1. Any atom within radius includes the whole molecule."},"radius_nm":{"type":"number","exclusiveMinimum":0}},required=["center","radius_nm"]),
+                    "replicas": {"type":"array","maxItems":63,"description":"Additional independent repeats with common topology and selections. Each paths array contains consecutive segments only.","items":object_schema({"paths":{"type":"array","items":{"type":"string"},"minItems":1},"seed":{"type":"integer","minimum":1},"thermo":thermo},required=["paths","seed"])},
+                    "max_lag_frames":{"type":"integer","minimum":1,"description":"All-origin continuous survival within the edges and lateral MSD of all selected atoms, lag measured after subsampling."},
+                    "topology": {"type": "string"},
+                    "discard_ps": {"type": "number"},
+                    "stride": {"type": "integer", "minimum": 1},
+                    "isolate_failures":{"type":"boolean","description":"Retain valid per-seed results after input errors. Incomplete ensembles have no aggregate."},
+                    "native":object_schema({"check_header":{"type":"boolean","description":"Check DCD header frame spacing against dt times step_interval."},"engine":{"enum":["openmm","lammps_real","lammps_metal"]},"dt":{"type":"number","exclusiveMinimum":0,"description":"Integrator timestep in ps for OpenMM DCD or LAMMPS metal, fs for LAMMPS real."},"topology_symbols":{"type":"array","items":{"type":"string"},"description":"LAMMPS only. Explicit element sequence in topology order when GRO names are ambiguous."},"type_symbols":{"type":"array","items":{"type":"string"},"description":"LAMMPS elements in type order starting with type 1."},"step_interval":{"type":"integer","minimum":1},"first_step":{"type":"integer"}},required=["engine","dt","step_interval","first_step"]),
+                    "sampling_diagnostics":{"type":"boolean","description":"Full mode only. Estimate per-bin autocorrelation, effective samples, correlated SEM and block-size sensitivity."},
+                    "aimd":object_schema({"frame_interval_fs":{"type":"number","exclusiveMinimum":0,"description":"One ASE periodic extxyz or XDATCAR per replica, embedded topology, Angstrom. Declare physical frame spacing."},"step_interval":{"type":"integer","minimum":1},"first_step":{"type":"integer"},"first_time_ps":{"type":"number"}},required=["frame_interval_fs","first_step","step_interval"]),
+                    "growing":{"type":"boolean","description":"For density, append ordered XTC/TRR segments per replica. Only the last may grow. Its consumed prefix is verified by SHA-256. Omit missing state to rebuild."},
+                    "precision":object_schema({"min_blocks":{"type":"integer","minimum":2},"max_sem_mol_L":{"type":"number","minimum":0},"max_half_drift_mol_L":{"type":"number","minimum":0}},required=["min_blocks","max_sem_mol_L","max_half_drift_mol_L"]),
+                    "transport_fit_ps":{**edges,"maxItems":2,"description":"Start/end lag ps for per-bin continuous residence and survivor-conditioned lateral diffusion. Uses saved frames before stride and complete blocks."},
+                    "detail":{"type":"string","enum":["full","density"],"description":"Default full. Density streams only C/N profiles with complete-block SEM, pending counts and resume_state."},
+                    "resume_state":{"type":"object","description":"For density only, pass the previous state with unchanged closed paths followed by new segments, in seed order for replicas."},
+                    "chunk_frames": {"type":"integer","minimum":1,"maximum":65536,"description":"Maximum raw XTC/TRR frames per read, default 256."},
+                    "step_interval": {"type":"integer","minimum":1,"description":"Validate saved integrator step spacing including restart overlaps."},
+                    "expected_last_step": {"type":"integer","description":"Reject an incomplete production trajectory."},
+                    "block_frames": {"type": "integer", "minimum": 1},
+                    "surface": indices,
+                    "carbon": indices,
+                    "species":{"type":"array","minItems":1,"description":"Full, stride 1. One site per ion or molecule. Optional paired tips give oxygen to H midpoint direction. Also report simultaneous C and N presence per layer.","items":object_schema({"name":{"type":"string"},"sites":indices,"tips":{"type":"array","items":{**indices,"minItems":2,"maxItems":2}}},required=["name","sites"])},
+                    "nitrogen": indices,
+                    "alignment": indices,
+                    "extract": indices,
+                    "rebuild_changed":{"type":"boolean","description":"Recompute changed closed density replicas. Requires unchanged analysis settings."},
+                    "response_detail":{"enum":["auto","compact","full"],"description":"Auto compacts full runs over 1024 frames unless snapshots were requested. For bridge replay request full."},
+                    "molecules":{"type":"array","description":"Disjoint connected bond graphs or atom_index for monatomic ions. Provide masses in ascending atom index order for whole-molecule COM trajectories.","items":object_schema({"atom_index":{"type":"integer","minimum":0},"bonds":{"type":"array","minItems":1,"items":{**indices,"minItems":2,"maxItems":2}},"masses_da":{"type":"array","items":{"type":"number","exclusiveMinimum":0}}},required=["masses_da"])},
+                    "orientation": {
+                        "type": "array",
+                        "items": {**indices, "minItems": 2, "maxItems": 2},
+                    },
+                    "edges_nm": edges,
+                    "rdf_edges_nm": edges,
+                    "layer_geometry":{"enum":["lateral","slab"],"description":"Default lateral. Slab uses 3D distances and clips shells at both layer boundaries."},
+                    "sampling_tick_ps": {"type":"number","exclusiveMinimum":0,"description":"Optional irregular time grid tick. Requires max_interval_ps and stride 1. H-bond lag counts then refer to ticks. Frame summaries remain observation-weighted."},
+                    "max_interval_ps": {"type":"number","exclusiveMinimum":0,"description":"Maximum admissible time gap on the declared tick grid."},
+                    "layer_rdf_edges_nm": {**edges, "description":"Full detail only. Same-layer lateral C-N annuli from zero, nm. Includes intramolecular pairs."},
+                    "hbonds": object_schema(
+                        {
+                            "triples": {
+                                "type": "array",
+                                "items": {**indices, "minItems": 3, "maxItems": 3},
+                            },
+                            "max_da_nm": {"type": "number", "exclusiveMinimum": 0},
+                            "min_angle_deg": {"type": "number", "minimum": 0, "maximum": 180},
+                            "dynamics_max_lag_frames": {"type":"integer","minimum":1,"description":"Opt in to per-triple continuous survival, intermittent correlation and complete residence times. Lags use saved frames after discard and before stride. Occupancy and network retain stride."},
+                        },
+                        required=["triples", "max_da_nm", "min_angle_deg"],
+                    ),
+                    **{
+                        k: {"type": "string"}
+                        for k in (
+                            "topology_ref",
+                            "force_field_ref",
+                            "method_profile_ref",
+                            "sampling_ref",
+                        )
+                    },
+                },
+                required=[
+                    "paths",
+                    "topology",
+                    "discard_ps",
+                    "stride",
+                    "block_frames",
+                    "surface",
+                    "carbon",
+                    "nitrogen",
+                    "edges_nm",
+                ],
+            ),
+            handler=md_analysis_interface,
+        ),
         ToolSpec(
             name="md_analysis_profile",
             description="Return available MD analysis libraries and fallback lightweight analyzers.",
@@ -43,12 +150,15 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="md_analysis_energy_table",
-            description="Summarize a small CSV/whitespace energy table column.",
+            description="Summarize a table column. For local LAMMPS text logs set lammps_final_step to check and summarize separate thermo runs in native units.",
             input_schema=object_schema(
                 {
                     "path": {"type": "string"},
                     "column": {"type": "string"},
                     "delimiter": {"type": "string"},
+                    "lammps_final_step": {"type": "integer", "minimum": 0},
+                    "lammps_units": {"enum":["real","metal"],"description":"Convert common energy columns to kJ/mol, Press to bar, Time to ps, Temp to K. Assumes declared units and preserves native extensive or per-atom basis."},
+                    "continuous_restart":{"type":"boolean","description":"Require equal step and matching selected value at each adjacent thermo boundary."},
                     "topology_ref": {"type": "string"},
                     "force_field_ref": {"type": "string"},
                     "method_profile_ref": {"type": "string"},
@@ -107,6 +217,53 @@ def tools() -> list[ToolSpec]:
     ]
 
 
+def md_analysis_bias(arguments: JsonDict) -> JsonDict:
+    readiness = md_analysis_readiness_gate(arguments)
+    if readiness["blockers"]:
+        return md_analysis_blocked_payload(readiness)
+    from chem_compute_md.bias import profile
+
+    result = profile(**{k: v for k, v in arguments.items() if not k.endswith("_ref")})
+    return md_boundary_payload({"status": "ok", "readiness": readiness, **result})
+
+
+def md_analysis_interface(arguments: JsonDict) -> JsonDict:
+    readiness = md_analysis_readiness_gate(arguments)
+    if readiness["blockers"]:
+        return md_analysis_blocked_payload(readiness)
+    from chem_compute_md.interface import analyze_segments
+
+    options={k: v for k, v in arguments.items() if not k.endswith("_ref")}
+    response=options.pop("response_detail","auto")
+    result = analyze_segments(**options)
+    for run in result.get("replicas",[result]):
+        if "time_ps" not in run or response=="full" or (
+            response=="auto" and (run["frames"]<=1024 or run.get("snapshots"))
+        ):
+            continue
+        run["response_detail"]="compact"
+        run["time_range_ps"]=[run["time_ps"][0],run["time_ps"][-1]]
+        for key in ("time_ps","area_nm2","normals","height_nm","bin_volumes_nm3","lag_ps",
+                    "mobile_msd_nm2","lab_msd_nm2","nonaffine_msd_nm2"):
+            run.pop(key,None)
+        for label in ("C","N"):
+            for key in ("continuous_survival","block_means_mol_L"):
+                run[label].pop(key,None)
+        for molecule in run.get("molecules",[]):
+            for key in ("com_nm","lab_msd_nm2","nonaffine_msd_nm2"):
+                molecule.pop(key,None)
+        for species in run.get("species",[]):
+            for key in ("continuous_survival","block_means_mol_L"):
+                species["profile"].pop(key,None)
+        for section,keys in (("aligned",["rmsd_nm"]),("shell",["coordination","joint_counts"]),
+                             ("hydrogen_network",["edges_per_frame","largest_component"])):
+            for key in keys:
+                run.get(section,{}).pop(key,None)
+        if not options.get("extract"):
+            run.pop("snapshots",None)
+    return md_boundary_payload({"status": "ok", "readiness": readiness, **result})
+
+
 def md_analysis_profile(_arguments: JsonDict) -> JsonDict:
     return md_boundary_payload(
         {
@@ -159,6 +316,14 @@ def md_analysis_energy_table(arguments: JsonDict) -> JsonDict:
         return md_analysis_blocked_payload(readiness)
     path = Path(str(arguments["path"])).resolve()
     column = str(arguments["column"])
+    if "lammps_final_step" in arguments:
+        from chem_compute_md.thermo_log import thermo_runs
+
+        runs = thermo_runs(path, column, arguments["lammps_final_step"],arguments.get("lammps_units"),arguments.get("continuous_restart",False))
+        return md_boundary_payload({
+            "status": "ok", "readiness": readiness, "column": column,
+            "runs": runs, "declared_units":arguments.get("lammps_units"), "units_validated": False, "scientific_qualification_passed": False,
+        })
     if path.suffix.lower() == ".xvg":
         from chem_compute_core.contracts import ArtifactBundle, ArtifactReceipt
         from chem_compute_md.local_output import parse_md_artifacts

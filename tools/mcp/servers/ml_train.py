@@ -19,10 +19,13 @@ from chem_compute_ml.candidate_predictions import (
     MlCandidatePredictionRequest,
     import_ml_candidate_predictions,
 )
+from chem_compute_ml.grouped_regression import GroupedRegression, grouped_regression
 from chem_compute_ml.input_objects import (
     MlInputObjectPreviewRequest,
     prepare_ml_input_object_preview,
 )
+from chem_compute_ml.matrix_regression import MatrixRegression, StudyRegression, convert
+from chem_compute_ml.portable_forest import PredictGrouped, predict
 from chem_compute_ml.prediction_evaluation import (
     MlPredictionEvaluationRequest,
     build_ml_interval_calibration_evidence,
@@ -128,10 +131,28 @@ def tools() -> list[ToolSpec]:
                 " Optional interval_spec selects v2 interval rows and recomputes full holdout "
                 "coverage/widths under explicit nominal level, tolerance, method and unit. "
                 "Returned calibration evidence binds these counts, without certifying uncertainty."
+                " Alternatively request.operation=grouped_regression_v1 fits a local in-memory "
+                "random forest on inline values in features order. Supply source and unit per "
+                "column, global material and parent IDs. Returns grouped CV and candidate predictions."
+                " Set leave_out_by=element or material_class and omit folds for leave-one-category-out CV."
+                " Supply that field, rotation_group and source_sha256 per row. Require at least two training"
+                " categories with two independent groups each. Categories cannot cross explicit splits."
+                " For independent intervals set coverage and specify split=train/calibration/test,"
+                " rotation_group, element and species per row. verify_reload checks local skops roundtrip."
+                " matrix_regression_v1 accepts DOS feature_matrix and labels joined by sample_id and source_sha256."
+                " Supply adsorption_study alongside the electronic dataset to verify energy differences and infer target and labels from ml_handoff."
+                " Element handoff defaults to element holdout. predict_grouped_v1 accepts optional grid_rows from electronic grid_check to replay coarser DOS moments."
+                " Both regressions support leave_out_by=parent_id, material_id, element or material_class, optional select_k by training-fold absolute Pearson correlation and permutation_repeats (0-100) on equal-size held-out groups. Reload domain reports marginal training ranges only."
+                " Optional dataset accepts vasp.electronic.dataset.v1 alongside its feature_matrix and task-bound labels."
+                " Supply additional_batches of the same columns before splitting. For replay use matching datasets and feature_matrices."
+                " export_model returns a data-only JSON artifact. Use predict_grouped_v1 with artifact,"
+                " independently retained expected_sha256 and matching feature_matrix or features and candidates."
+                " For energy screening supply task_id, settings_hash and reference per training label."
+                " Reuse the artifact with feature_matrices and screen.rows matching each new candidate."
+                " Lower eV is better within each comparison_group. Optional screen.draw samples rejects."
+                " compact=true omits individual predictions in screening summaries."
             ),
-            input_schema=_artifact_scope_schema(
-                _dataset_schema("request", MlPredictionEvaluationRequest)
-            ),
+            input_schema=_evaluation_schema(),
             handler=ml_train_evaluate_predictions,
             annotations=_preview_annotations(),
         ),
@@ -261,6 +282,18 @@ def _preview_schema(*, evaluation: bool) -> JsonDict:
             "description": "Omitted mode inherits the active project route.",
         }
     return _artifact_scope_schema(schema) if evaluation else schema
+
+
+def _evaluation_schema() -> JsonDict:
+    schema = _artifact_scope_schema(_dataset_schema("request", MlPredictionEvaluationRequest))
+    props = schema["properties"]
+    variants = [props["request"]]
+    for model in (GroupedRegression, MatrixRegression, StudyRegression, PredictGrouped):
+        regression = _dataset_schema("request", model)
+        schema["$defs"].update(regression["$defs"])
+        variants.append(regression["properties"]["request"])
+    props["request"] = {"oneOf": variants}
+    return schema
 
 
 def _artifact_scope_schema(schema: JsonDict) -> JsonDict:
@@ -442,6 +475,48 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
         project = resolve_project_root(arguments["project_root"])
         scope = _artifact_read_scope(arguments)
         raw = arguments["request"]
+        if isinstance(raw, dict) and raw.get("operation") in (
+            "grouped_regression_v1",
+            "matrix_regression_v1",
+            "predict_grouped_v1",
+        ):
+            if scope is not None:
+                raise ValueError("inline_regression_does_not_read_artifacts")
+            try:
+                operation = raw["operation"]
+                if operation == "predict_grouped_v1":
+                    return _preview_result(
+                        operation,
+                        mode,
+                        receipt=predict(raw),
+                        prediction_executed=True,
+                        independent_validation=False,
+                    )
+                if operation == "matrix_regression_v1":
+                    batch, matrix = convert(raw)
+                    receipt = dict(
+                        grouped_regression(batch, matrix_spec=matrix["spec"]), matrix=matrix
+                    )
+                else:
+                    receipt = grouped_regression(raw)
+            except ImportError as exc:
+                return _preview_result(
+                    operation,
+                    mode,
+                    status="BLOCK",
+                    blockers=["regression_dependency_missing"],
+                    message=str(exc),
+                )
+            return _preview_result(
+                operation,
+                mode,
+                receipt=receipt,
+                training_executed=True,
+                training_backend_available=True,
+                evaluation_executed=True,
+                metric_origin="grouped_out_of_fold",
+                independent_validation=False,
+            )
         _check_prediction_evaluation_paths(project, raw, artifact_read_root=scope)
         receipt = evaluate_ml_prediction_artifact(
             MlPredictionEvaluationRequest.model_validate_json(json.dumps(raw, allow_nan=False))

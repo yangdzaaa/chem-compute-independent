@@ -10,6 +10,27 @@ from chem_compute_ops.project_file_store import ProjectFileError, ProjectFileSto
 pytest_plugins = ("packages.chem_compute_ops.tests.test_project_application",)
 
 
+def test_single_frame_export_for_orca_and_contact_review(application):
+    from ase.io import read
+
+    app, _, root, evidence = application
+    service = ProjectAnalysisService(ProjectFileStore(root, evidence, durable_store=app.durable_store))
+    document = result_document({"atomnos": [1, 1],
+        "atomcoords": [[[0, 0, 0], [0, 0, 3]], [[0, 0, 0], [0, 0, 2]]]},
+        engine="orca", source={"segment_index": 0})
+    request = {"operation": "export_data", "format": "xyz", "document": document,
+               "output_path": "selected.xyz", "parameters": {"frame_index": 1}}
+    service.execute(request)
+    frames = read(root / "selected.xyz", index=":")
+    assert len(frames) == 1 and frames[0].get_distance(0, 1) == 2
+    analysis = service.execute({"operation":"trajectory", "document":document,
+        "parameters":{"contact_groups":[[0],[1]], "contact_cutoff_angstrom":2.5}})["result"]
+    assert analysis["frames"][0]["contacts"] == []
+    assert analysis["frames"][1]["contacts"] == [{"atoms":[0,1], "distance_angstrom":2.0}]
+    with pytest.raises(ValueError, match="frame_index"):
+        service.execute({**request, "parameters":{"frame_index":-1}})
+
+
 def test_shared_analysis_parser_reuse_edit_handoff_revisions_and_export(application):
     app, _, root, evidence = application
     files = ProjectFileStore(root, evidence, durable_store=app.durable_store)
@@ -76,9 +97,13 @@ def test_native_analysis_reuses_content_and_backend_identity(application, monkey
         return {"status": "analyzed", "analysis_id": "analysis.mock", "result": {"value": 1}}
     monkeypatch.setattr(multiwfn_backend, "run", run)
     request = {"operation": "multiwfn", "source_path": "source.fchk", "family": "wavefunction", "parameters": {"method": "mulliken"}}
-    service.execute(request)
+    first = service.execute(request)
     repeated = service.execute(request)
     assert len(calls) == 1 and repeated["analysis_reused"]
+    assert first["status"] == repeated["status"] == "ok"
+    assert repeated["result"] == {**first["result"], "analysis_reused": True}
+    service.execute({**request, "output_path": "reused.json"})
+    assert json.loads((root / "reused.json").read_text()) == repeated["result"]
     backend["binary_sha256"] = "changed"
     service.execute(request)
     assert len(calls) == 2

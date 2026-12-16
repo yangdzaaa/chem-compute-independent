@@ -1,0 +1,487 @@
+from copy import deepcopy
+from pathlib import Path
+
+import pytest
+from chem_compute_ml.aligned_validation import digest
+
+
+def batch():
+    frames = []
+    for i in range(3):
+        geo = dict(
+            species=["Cu", "N", "O"],
+            cell_angstrom=[[3, 0, 0], [1, 3, 0], [0, 0, 10]],
+            pbc=[True, True, False],
+            positions_angstrom=[[0, 0, 0], [1, 0, 2], [2, 0, 2]],
+        )
+        dft = dict(
+            geometry=geo,
+            active_mask=[[0] * 3, [1] * 3, [1] * 3],
+            force_basis="raw",
+            forces_ev_per_angstrom=[[0] * 3, [0, 0, 1], [0] * 3],
+            charge=0,
+            magnetic_state="nonmagnetic",
+            settings_hash="pbe",
+            energy_ev=i,
+            converged=True,
+            valid=True,
+        )
+        for model in ("m1", "m2"):
+            ml = dict(
+                dft,
+                geometry=dict(
+                    geo,
+                    species=["O", "Cu", "N"],
+                    positions_angstrom=[[3, 3, 2], [0, 0, 0], [1, 0, 2]],
+                ),
+                active_mask=[[1] * 3, [0] * 3, [1] * 3],
+                forces_ev_per_angstrom=[[0] * 3, [0] * 3, [0, 0, -1]],
+                weight_ref=model,
+                energy_ev=i if model == "m1" else 100 - i,
+            )
+            frames.append(
+                dict(
+                    candidate_id=str(i),
+                    comparison_group="CuNO",
+                    ml=ml,
+                    dft=deepcopy(dft),
+                    atom_map=[1, 2, 0],
+                    groups=dict(first=[1], second=[2], coadsorbates=[1, 2]),
+                    normal=[0, 0, 1],
+                    geometry_tolerance_angstrom=1e-6,
+                    near_zero_ev_per_angstrom=1e-5,
+                    parent_id="p" + str(i),
+                    metal="Cu",
+                    facet="111",
+                    adsorbate="N+O",
+                )
+            )
+    return dict(result_rows=[], aligned_frames=frames, top_k=1)
+
+
+@pytest.fixture
+def call(monkeypatch):
+    monkeypatch.syspath_prepend(
+        str(Path(__file__).resolve().parents[2] / "chem_compute_core/tests")
+    )
+    from _mcp_router_helpers import load_chem_mcp_server
+
+    def run(args):
+        out = load_chem_mcp_server().chem_compute_call_tool(
+            dict(
+                server="mlip",
+                tool="mlip_compare_model_agreement",
+                arguments=args,
+                execution_mode="assist",
+            )
+        )
+        assert out.get("result"), out
+        return out["result"]
+
+    return run
+
+
+def test_candidate_support(call):
+    args = batch()
+    for row in args["aligned_frames"]:
+        row["kept"] = row["candidate_id"] != "2"
+        row["ml"]["weights_sha256"] = digest(row["ml"]["weight_ref"])
+        if not row["kept"]:
+            row["dft"].pop("valid")
+    q = call(args)["aligned"]["summary"]["qualification"]
+    assert q["candidates"] == q["comparable"] == 3
+    assert q["elements"]["Cu"]["parents"] == 3
+    assert q["labels"] == {"valid": 2, "unknown": 1}
+    assert q["kept_only_labels"] and q["prospective"] == 0
+    args["aligned_frames"][0]["ml"]["weights_sha256"] = "a" * 64
+    out = call(args)["aligned"]
+    assert out["excluded_groups"] == ["CuNO"]
+    assert out["summary"]["qualification"]["comparable"] == 0
+
+
+def test_time_order_and_panel(call):
+    args = batch()
+    for row in args["aligned_frames"]:
+        row["kept"] = False
+        row["ml"].update(
+            weights_sha256=digest(row["ml"]["weight_ref"]), predicted_at="2026-01-01T01:00:00+01:00"
+        )
+        row["dft"]["reference_available_at"] = "2026-01-01T00:00:01Z"
+
+    def audit():
+        return call(args)["aligned"]["summary"]["qualification"]
+
+    assert audit()["prospective"] == 3
+    args["aligned_frames"][0]["ml"]["predicted_at"] = "2026-01-01T00:00:02Z"
+    args["aligned_frames"].pop()
+    q = audit()
+    assert q["prospective"] == 1
+    assert q["reasons"]["incomplete_weight_panel"] == 1
+    args["aligned_frames"][1]["ml"]["weights_sha256"] = digest("m1")
+    assert audit()["reasons"]["duplicate_weight_alias"] == 1
+
+
+def plan():
+    initial = batch()["aligned_frames"][0]["dft"]
+    original = {k: initial[k] for k in ("geometry", "active_mask")}
+    origin = dict(
+        pair_id="one",
+        parent_id="p",
+        metal="Cu",
+        facet="111",
+        adsorbate="NO",
+        dft_settings_hash="same",
+        acceptance_rule="stable",
+        environment="cpu",
+        initial=original,
+        adsorption=dict(adsorbate_indices=[1, 2]),
+        height_scan=dict(offsets_A=[-0.1, 0, 0.1], budget=3),
+        relaxed=[
+            dict(
+                **original,
+                initial_hash=digest(original),
+                trajectory=dict(identity="changed"),
+                dissociated=True,
+            )
+        ],
+    )
+    return dict(result_rows=[], abc_plan=dict(origins=[origin], holdout_metals=["Cu"]))
+
+
+def test_all_arms(call):
+    req = plan()
+    other = deepcopy(req["abc_plan"]["origins"][0])
+    other.update(pair_id="two", relaxed=[dict(status="failed", reason="model")])
+    req["abc_plan"]["origins"].append(other)
+    out = call(req)["abc"]
+    assert len(out["paired"]["origins"]) == 2 and not out["paired"]["runs"]
+    assert digest(out["paired"]) == out["paired_sha256"]
+    rows = out["structures"]
+    assert [r["arm"] for r in rows[:5]] == list("ABBBC")
+    assert len({r["initial_hash"] for r in rows}) == 1
+    assert rows[4]["identity"] == "dissociated"
+    assert out["endpoint_counts"] == {"dissociated": 1}
+    assert out["status_counts"]["C"] == {"proposal": 1, "failed": 1}
+    assert rows[-1]["status"] == "failed"
+    assert rows[1]["geometry"]["positions_angstrom"][1][2] == 1.9
+
+
+def test_attempt_history(call):
+    req = plan()
+    start = call(req)["abc"]["paired"]["origins"][0]["initial_hash"]
+    failed = dict(
+        pair_id="one", initial_hash=start, arm="B", system_id="b", attempt=1, state="FAILED"
+    )
+    retry = dict(failed, attempt=2, state="COMPLETED")
+    req["abc_plan"]["attempts"] = [retry, failed]
+    out = call(req)["abc"]
+    assert [r["attempt"] for r in out["tasks"]] == [1, 2]
+    assert digest(out["tasks"]) == out["tasks_sha256"]
+    assert out["pending"][1]["reason"] == "missing_label"
+    assert out["from_tasks"] and not out["closed"]
+    failed["state"] = "RUNNING"
+    assert call(req)["status"] == "blocked"
+
+
+def test_running_and_drift(call):
+    args = plan()
+    origin = call(args)["abc"]["paired"]["origins"][0]
+    event = dict(
+        origin, system_id="A1", arm="A", attempt=1, state="RUNNING", source_sha256="a" * 64
+    )
+    args["abc_plan"]["origins"][0]["source_sha256"] = "a" * 64
+    args["abc_plan"]["attempts"] = [event]
+    assert call(args)["abc"]["pending"][0]["reason"] == "in_progress"
+    event["source_sha256"] = "b" * 64
+    assert call(args)["status"] == "blocked"
+
+
+def test_unequal_strata(call):
+    rows = [
+        dict(
+            candidate_id=str(i),
+            kept=i == 0,
+            valid=True if i == 0 else None,
+            stratum="a" if i < 5 else "b",
+        )
+        for i in range(13)
+    ]
+    screen = dict(
+        composition="AgNH",
+        model_version="m1",
+        dft_settings_hash="v1",
+        validity_rule="intact",
+        k=1,
+        degeneracy_ev=0.0,
+        sampling="stratified_srswor",
+        draw=dict(seed=7, rejected_per_stratum=2),
+        candidates=rows,
+    )
+    req = dict(result_rows=[], screens=[screen])
+    draw = call(req)["screens"][0]["draw"]
+    for i, item in enumerate(draw):
+        rows[int(item["candidate_id"])]["valid"] = bool(i % 2)
+    report = call(req)["screens"][0]
+    assert {r["inclusion_probability"] for r in draw} == {0.5, 0.25}
+    assert report["false_elimination_rate"] == pytest.approx(6 / 7)
+    # One success per two draws leaves 1..3 and 1..7 possible successes.
+    assert report["false_elimination_interval"]["lower"] == pytest.approx(2 / 3)
+    assert report["false_elimination_interval"]["upper"] == pytest.approx(10 / 11)
+    assert report["top_k_recall"] is None
+    screen["expected_design_sha256"] = report["design_sha256"]
+    rows[2]["stratum"] = "b"
+    assert call(req)["status"] == "blocked"
+
+
+def test_wrong_start(call):
+    req = plan()
+    req["abc_plan"]["origins"][0]["relaxed"][0]["initial_hash"] = "different"
+    assert call(req)["abc"]["structures"][-1]["status"] == "unmatched"
+
+
+def test_frozen_displacements_and_failed_relaxation(call):
+    req = plan()
+    item = req["abc_plan"]["origins"][0]
+    item["initial"]["active_mask"][1] = [0] * 3
+    item["relaxed"][0]["initial_hash"] = digest(item["initial"])
+    item["relaxed"][0]["geometry"] = deepcopy(item["initial"]["geometry"])
+    item["relaxed"][0]["geometry"]["positions_angstrom"][1][2] += 0.3
+    item["relaxed"].append(dict(status="blocked", reason="unsupported"))
+    rows = call(req)["abc"]["structures"]
+    assert [r["status"] for r in rows] == [
+        "original",
+        "incompatible",
+        "proposal",
+        "incompatible",
+        "incompatible",
+        "failed",
+    ]
+    assert rows[-2]["reason"] == "constraint_conflict"
+    assert rows[-1]["reason"] == "unsupported"
+
+
+def test_alignment(call):
+    result = call(batch())
+    g = result["aligned"]["frames"][0]["groups"]["coadsorbates"]
+    assert g["component_mae"] == pytest.approx(1 / 3)
+    assert g["vector_rmse"] == pytest.approx(2**0.5)
+    assert g["near_zero_count"] == 1 and g["mean_cosine"] == -1
+    assert not g["net_normal_sign_correct"]
+    assert result["comparisons"][0]["dft_check"]["models"]["m2"]["top_k_recall"] == 0
+
+
+def test_cancellation_and_projection(call):
+    row = batch()["aligned_frames"][0]
+    row["ml"]["forces_ev_per_angstrom"] = [[0, 0, -2], [0, 0, 1], [0, 0, 1]]
+    row["dft"]["forces_ev_per_angstrom"] = [[0, 0, -1], [0, 0, 2], [0, 0, -1]]
+    row["ml"]["magnetic_state"] = "uncontrolled"
+    row["adsorbate_indices"] = []
+    result = call(dict(result_rows=[], aligned_frames=[row]))["aligned"]
+    f = result["frames"][0]
+    assert f["groups"]["all"]["net_normal_sign_correct"] is None
+    active = f["groups"]["all"]["active"]
+    assert active["net_normal_sign_correct"] is False
+    assert active["normal_sign_accuracy"] == 1 and active["net_normal_error"] == -2
+    assert active["ml_cancellation"] == pytest.approx(2 / 3)
+    assert f["height_review"] == "no_adsorbate"
+    assert result["summary"]["decision_weight"] is None
+    assert not result["summary"]["eligible_for_calibration"]
+
+
+def test_two_weights_disagree_on_unverified_reference(call):
+    args = batch()
+    args["aligned_frames"] = args["aligned_frames"][:2]
+    for row in args["aligned_frames"]:
+        row.update(adsorbate_indices=[1, 2], near_zero_ev_per_angstrom=0.01)
+        row["ml"].pop("charge")
+        row["dft"]["forces_ev_per_angstrom"][1][2] = 0.002
+    args["aligned_frames"][1]["ml"]["forces_ev_per_angstrom"][2][2] = 0.12
+    item = call(dict(args, compact=True))["aligned"]["summary"]["height_comparisons"][0]
+    assert item["opposite_signs"] and item["reference_near_zero"]
+    assert item["action"] == "retain_alternatives" and not item["reference_eligible"]
+    args["aligned_frames"][1]["normal"] = [0, 0, -1]
+    assert not call(args)["aligned"]["summary"]["height_comparisons"]
+
+
+def test_projected_decision_and_conflicting_basis(call):
+    req = batch()
+    for row in req["aligned_frames"]:
+        row.update(adsorbate_indices=[1, 2], mask_basis="direct")
+        row["ml"]["active_mask"][2] = [1, 1, 0]
+        row["dft"]["active_mask"][1] = [1, 1, 0]
+        if row["ml"]["weight_ref"] == "m2":
+            row["ml"]["forces_ev_per_angstrom"][2][2] = 0.5
+    out = call(req)["aligned"]["summary"]
+    assert len(out["retain_candidates"]) == 3
+    raw, active = out["height_comparisons"][:2]
+    assert raw["normal_span"] == 1.5 and active["normal_span"] == 0
+    assert active["near_zero_weights"] == ["m1", "m2"]
+    req["aligned_frames"][0]["ml"]["mask_basis"] = "cartesian"
+    assert call(req)["aligned"]["frames"][0]["reason"] == "constraint_basis_conflict"
+
+
+def test_rigid_group(call):
+    args = batch()
+    for row in args["aligned_frames"]:
+        row.update(adsorbate_indices=[1, 2], surface_indices=[0])
+    result = call(args)["aligned"]
+    f = result["frames"][0]
+    assert f["rigid"]["raw"]["torque_error_ev"] > 0
+    assert f["groups"]["surface_local"]["active"]["net_normal_sign_correct"] is None
+    assert f["height_review"] == "retain_alternatives"
+
+
+def paired_case():
+    args = batch()
+    args["pair_plan"] = dict(
+        holdout_metals=["Cu"], validity_rule="intact", arms={"B": "m1", "C": "m2"}
+    )
+    for row in args["aligned_frames"]:
+        row.update(
+            pair_id=row["candidate_id"],
+            initial_hash=str(row["candidate_id"]) * 64,
+            environment="cpu",
+            acceptance_rule="relaxed",
+        )
+    return args
+
+
+def test_paired_export(call):
+    from _mcp_router_helpers import load_mcp_module
+
+    args = paired_case()
+    result = call(args)
+    plan = result["aligned"]["paired"]
+    assert len(plan["origins"]) == 3 and len(plan["runs"]) == 6
+    assert all(len(r["evidence_sha256"]) == 64 and "accepted" not in r for r in plan["runs"])
+    assert plan["runs"][0]["false_elimination_rate"] == pytest.approx(2 / 3)
+    matrix = load_mcp_module("mcp_campaign_tools").chem_compute_campaign_evidence_matrix(
+        {"paired": plan, "validation": {}, "efficiency": {}}
+    )
+    assert len(matrix["paired"]["missing"]) == 3
+    args["aligned_frames"][0]["ml"]["magnetic_state"] = "uncontrolled"
+    assert not call(args)["aligned"]["paired"]["runs"]
+
+
+def test_compact_and_sampled(call):
+    args = paired_case()
+    args["tie_tolerance_ev"] = 0.01
+    for row in args["aligned_frames"]:
+        if row["candidate_id"] == "1":
+            row["dft"]["energy_ev"] = 0.005
+    full = call(args)["aligned"]
+    short = call(dict(args, compact=True))["aligned"]
+    assert full["paired_sha256"] == short["paired_sha256"]
+    assert short["summary"] == full["summary"]
+    assert "groups" not in short["frames"][0]
+    assert full["screening"][0]["missed_ids"] == ["1"]
+    args["pair_plan"].update(
+        arms={"B": "m1"}, sampling="stratified_srswor", draw=dict(seed=2, rejected_per_stratum=2)
+    )
+    for i in range(3, 6):
+        row = deepcopy(args["aligned_frames"][0])
+        row.update(candidate_id=str(i), pair_id=str(i), parent_id=str(i), initial_hash=str(i) * 64)
+        row["ml"]["energy_ev"] = i
+        row["dft"]["energy_ev"] = i
+        args["aligned_frames"].append(row)
+    args["aligned_frames"] = [r for r in args["aligned_frames"] if r["ml"]["weight_ref"] == "m1"]
+    for row in args["aligned_frames"][1:]:
+        row["dft"].pop("valid")
+    pending = call(args)["aligned"]["screening"][0]
+    assert "missing_planned_validation" in pending["limitations"]
+    for i, item in enumerate(pending["draw"]):
+        assert item["inclusion_probability"] == 0.4
+        args["aligned_frames"][int(item["candidate_id"])]["dft"]["valid"] = bool(i)
+    audit = call(args)["aligned"]["screening"][0]
+    assert next(s for s in audit["strata"] if not s["kept"])["valid_fraction_se"] == pytest.approx(
+        (0.6 * 0.5 / 2) ** 0.5
+    )
+    assert audit["standard_error"] > 0 and audit["top_k_recall"] is None
+    assert audit["false_elimination_interval"]["lower"] == 0.5
+    assert audit["false_elimination_interval"]["upper"] == 0.8
+
+
+def test_unknown_state_does_not_weight():
+    from chem_compute_ml.dft_validation import _calibration
+
+    rows = [
+        dict(
+            metal="Cu",
+            model_version="m",
+            adsorbate="O",
+            parent_id=str(i),
+            force_spread=0.2,
+            ml=dict(charge=0, magnetic_state="uncontrolled"),
+            dft=dict(charge=0, magnetic_state="ISPIN=1", independent_label=True),
+        )
+        for i in range(2)
+    ]
+    report = _calibration(
+        rows,
+        [dict(groups=dict(all=dict(component_rmse=1)))] * 2,
+        dict(
+            edges=[0.1],
+            holdout_metals=["Cu"],
+            group="all",
+            max_component_rmse=0.1,
+            min_parents=2,
+            rule_id="test",
+        ),
+    )
+    assert report["records"][0]["advice"] is None and report["reliability_probability"] is None
+
+
+def test_endpoint_is_not_force_or_acceptance(call):
+    args = batch()
+    row = args["aligned_frames"][0]
+    row.update(endpoint=True, stable_substrate=[0])
+    row["dft"].update(independent_label=True, site="bridge", dissociated=False)
+    row["ml"].update(site="top", dissociated=True)
+    result = call(dict(result_rows=[], aligned_frames=[row]))["aligned"]["frames"][0]
+    assert result["status"] == "endpoint_only"
+    assert not result["dissociated_correct"] and not result["site_correct"]
+    assert "groups" not in result
+
+
+def test_partial_references_and_missing_arm(call):
+    args = paired_case()
+    for row in args["aligned_frames"]:
+        if row["candidate_id"] == "1":
+            row["dft"].pop("valid")
+    audit = call(args)["aligned"]["screening"][0]
+    assert audit["top_k_recall"] is None and audit["false_elimination_rate"] is None
+    args["pair_plan"]["arms"]["C"] = "absent"
+    result = call(args)
+    assert result["status"] == "partial" and "paired" not in result["aligned"]
+
+
+@pytest.mark.parametrize(
+    "key", ["order", "mask", "charge", "spin", "cell", "position", "mixed", "missing"]
+)
+def test_bad_frame(call, key):
+    args = batch()
+    row = args["aligned_frames"][0]
+    ml = row["ml"]
+    if key == "order":
+        row["atom_map"] = [0, 1, 2]
+    if key == "mask":
+        ml["active_mask"][0][0] = 0
+    if key == "charge":
+        ml["charge"] = 1
+    if key == "spin":
+        ml["magnetic_state"] = "AFM"
+    if key == "cell":
+        ml["geometry"]["cell_angstrom"] = [[4, 0, 0], [1, 3, 0], [0, 0, 10]]
+    if key == "position":
+        ml["geometry"]["positions_angstrom"][0][2] += 1
+    if key == "mixed":
+        for r in args["aligned_frames"][:2]:
+            r["ml"]["geometry"]["species"][0] = "H"
+            r["dft"]["geometry"]["species"][2] = "H"
+    if key == "missing":
+        args["aligned_frames"].pop()
+    result = call(args)
+    assert result["status"] != "ok"
+    assert not any(
+        c.get("dft_check", {}).get("status") == "compared" for c in result["comparisons"]
+    )

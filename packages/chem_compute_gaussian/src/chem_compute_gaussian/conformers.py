@@ -29,6 +29,10 @@ def tools() -> Any:
                     "charge": {"type": "integer"},
                     "multiplicity": {"type": "integer", "minimum": 1},
                     "search": {"type": "boolean"},
+                    "export_molden": {
+                        "type": "boolean",
+                        "description": "Write GFN2-xTB Molden for the initial optimized geometry, before CREST.",
+                    },
                     "dry_run": {"type": "boolean"},
                     "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 1800},
                     "top_k": {"type": "integer", "minimum": 1, "maximum": 32},
@@ -106,6 +110,8 @@ def _prepare_conformers(arguments: Any) -> Any:
         "--parallel",
         "2",
     ]
+    if arguments.get("export_molden"):
+        xtb_command.append("--molden")
     crest_command = [
         native["crest"]["launcher"],
         "input.xyz",
@@ -137,9 +143,11 @@ def _prepare_conformers(arguments: Any) -> Any:
         "resource_limits": {"cpu_threads": 2, "timeout_per_stage_seconds": timeout},
         "publication_ready": False,
         "stages": [],
-        "source_mode": "preview", "backend": "local",
+        "source_mode": "preview",
+        "backend": "local",
         "execution_requested": not arguments.get("dry_run", True),
-        "execution_performed": False, "process_started": False,
+        "execution_performed": False,
+        "process_started": False,
     }
     if arguments.get("dry_run", True):
         return result
@@ -176,6 +184,35 @@ def _prepare_conformers(arguments: Any) -> Any:
     if "GEOMETRY OPTIMIZATION CONVERGED" not in xtb_stdout.upper():
         raise ValueError("xtb_optimization_not_converged")
     best = xtb_dir / "xtbopt.xyz"
+    if arguments.get("export_molden"):
+        wave = xtb_dir / "molden.input"
+        if not wave.is_file() or not wave.stat().st_size:
+            raise ValueError("xtb_molden_missing")
+        from ase.units import Bohr
+        from chem_compute_core.multiwfn_backend import inspect_wavefunction
+
+        meta = inspect_wavefunction(wave)
+        optimized = read(best)
+        if [a["atomicNumber"] for a in meta["atoms"]] != optimized.numbers.tolist():
+            raise ValueError("xtb_molden_atom_order_mismatch")
+        distances = [
+            math.dist([v * Bohr for v in a["positionBohr"]], xyz)
+            for a, xyz in zip(meta["atoms"], optimized.positions, strict=True)
+        ]
+        if any(not math.isfinite(d) or d > 1e-5 for d in distances):
+            raise ValueError("xtb_molden_geometry_mismatch")
+        occupations = [o["occupation"] for o in meta["orbitals"]]
+        result["wavefunction"] = {
+            "max_coordinate_error_angstrom": max(distances),
+            "occupation_sum": math.fsum(occupations),
+            "fractional_occupations": any(abs(v-round(v)) > 1e-7 for v in occupations),
+            "format": "molden",
+            "path": str(wave),
+            "sha256": _digest(wave),
+            "geometry_sha256": _digest(best),
+            "scope": "xtb_before_crest",
+            "method": "GFN2-xTB",
+        }
     if search:
         crest_dir = workdir / "crest"
         crest_dir.mkdir()
@@ -230,7 +267,9 @@ def _prepare_conformers(arguments: Any) -> Any:
             "ranking_source": "native_search_order",
             "gaussian_inputs": gaussian_inputs,
             "next_step": "mlip_score_structure with execution_site=local, all_frames=true, structure=output",
-            "execution_completed": True, "output_parsed": True, "integrity_passed": True,
+            "execution_completed": True,
+            "output_parsed": True,
+            "integrity_passed": True,
         }
     )
     return result

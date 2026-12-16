@@ -91,6 +91,16 @@ them only from a requested intact-state branch, not from unrelated reaction stud
 or valid nonequilibrium training data. Do not force a target identity by silently
 freezing its bond. Early identity stopping is used only when requested/configured.
 
+## Local batches and paired screening
+
+Check the live schema for each operation. A source checkout can support options absent from the installed router.
+
+- For electronic descriptors use `ml-train/ml_train_evaluate_predictions` with `request.operation=matrix_regression_v1`. Supply `feature_matrix`, `labels` and the corresponding component `dataset` when available. Put further batches with the same columns, units, method and reference in `additional_batches`. Match each sample ID, source hash, task and parent. Inspect `matrix.trainable_samples` and resolve missing feature reasons upstream. Preserve blocked exports and missing values.
+- Keep parents and rotations together. For metal extrapolation use `leave_out_by=element` with element labels. For a separate calibration experiment assign disjoint groups to `train`, `calibration` and `test`. Report support and baseline by fold. With `export_model=true` store the JSON artifact and trusted digest separately. Reload with `predict_grouped_v1`, `artifact`, `expected_sha256`, and ordered `feature_matrices` with corresponding `datasets`. Replaying training rows checks serialization only.
+- Use local `mlip_score_structure` with explicit `weight_refs`, `threads`, `all_frames` and `checkpoint` as applicable. Check each model's `model_loaded`, `reused_frames` and failures after resuming. For `mlip_compare_model_agreement` use `result_rows=[]` and `aligned_frames` with raw forces, DFT-to-model atom map, periodic geometry, masks, charge, magnetic state and converged reference settings. Limit unverified states to observations. Compare relative energies within the same composition and weights.
+- To plan before seeing outcomes, pass `abc_plan` with `holdout_metals` and `origins` to the same comparison tool. Include pair_id, parent_id, metal, facet, adsorbate, dft_settings_hash, acceptance_rule and environment. Use the original score record as `initial` with geometry and active_mask. Partial constraints require direct coordinates. Add `adsorption`, `height_scan` and optional `relaxed` records from `mlip_relax_short` on the identical input. Preserve the original numeric representation for hashing.
+- Review `abc.structures` in input order. A is the original, B enumerates scan points and C keeps supplied endpoints. Track failed, incompatible, unmatched and changed identities separately. Pass the intact `abc` export with its paired hash to paired screening. Empty runs mean pending evidence. Compare outcomes only after independent matched observations exist.
+
 ## Controlled Work Only
 
 Before controlled execution, require a durable authority readback containing:

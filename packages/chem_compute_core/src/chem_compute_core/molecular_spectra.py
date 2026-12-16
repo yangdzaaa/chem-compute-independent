@@ -1,0 +1,455 @@
+"""Source-bound printed spectra. Track configurations only as candidate assignments."""
+
+import math
+import re
+from itertools import pairwise
+
+from scipy.constants import h, physical_constants
+
+from .molecular_analysis import EV_NM, WAVENUMBER_EV, finite, identity, result_document, spectrum
+
+N = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[EeDd][+-]?\d+)?"
+
+
+def num(s):
+    value = float(s.replace("D", "E").replace("d", "e"))
+    if not finite(value):
+        raise ValueError("nonfinite_spectral_quantity")
+    return value
+
+
+def magnetic(text, s, gaussian):
+    if s["kind"] == "epr":
+        freq = s["microwave_ghz"]
+        matches = re.findall(rf"(?im)^\s*(?:g_iso\s*=|g\(tot\)[^\n]*?\biso\s*=)\s*({N})", text)
+        if len(matches) != 1 or not finite(freq) or freq <= 0 or num(matches[0]) <= 0:
+            raise ValueError("single_printed_g_iso_and_positive_microwave_ghz_required")
+        g = num(matches[0])
+        if "directions" in s:
+            pattern = rf"(?im)^[ \t]*(?:g\(tot\)|g principal values\s*[:=])\s+({N})\s+({N})\s+({N})"
+            tensors = re.findall(pattern, text)
+            if len(tensors) != 1:
+                raise ValueError("unique_principal_g_values_required")
+            principal = list(map(num, tensors[0]))
+            if min(principal) <= 0 or abs(sum(principal) / 3 - g) > 0.0005:
+                raise ValueError("principal_g_trace_mismatch")
+            lines = []
+            for d in s["directions"]:
+                if (
+                    len(d) != 3
+                    or not all(finite(v) for v in d)
+                    or not math.isclose(math.hypot(*d), 1, abs_tol=1e-6)
+                ):
+                    raise ValueError("unit_direction_in_principal_frame_required")
+                geff = math.hypot(*(a * b for a, b in zip(principal, d, strict=True)))
+                lines.append(
+                    dict(
+                        g_iso=g,
+                        g_principal=principal,
+                        direction=d,
+                        g_effective=geff,
+                        microwave_ghz=freq,
+                        x=h * freq * 1e12 / (physical_constants["Bohr magneton"][0] * geff),
+                        model="principal frame, Zeeman only",
+                    )
+                )
+            return lines
+        return [
+            dict(
+                g_iso=g,
+                microwave_ghz=freq,
+                x=h * freq * 1e12 / (physical_constants["Bohr magneton"][0] * g),
+                model="isotropic resonance without hyperfine",
+            )
+        ]
+    if (
+        not s["reference_name"].strip()
+        or not finite(s["reference_ppm"])
+        or any(s["reference_" + k].casefold() != s[k].casefold() for k in ("method", "basis"))
+    ):
+        raise ValueError("incompatible_nmr_reference")
+    if gaussian:
+        records = re.findall(rf"(?m)^\s*(\d+)\s+([A-Z][a-z]?)\s+Isotropic\s*=\s*({N})", text)
+    else:
+        summary = re.split(r"CHEMICAL SHIELDING SUMMARY\s*\(ppm\)", text, flags=re.I)
+        if len(summary) != 2:
+            raise ValueError("single_orca_shielding_summary_required")
+        records = re.findall(
+            rf"(?m)^[ \t]*(\d+)\s+([A-Z][a-z]?)\s+({N})\s+{N}[ \t]*$",
+            summary[1].strip().split("\n\n")[0],
+        )
+    lines = [
+        dict(
+            element=el,
+            atom_index=int(i) - int(gaussian),
+            shielding_ppm=num(v),
+            reference_ppm=s["reference_ppm"],
+            x=s["reference_ppm"] - num(v),
+        )
+        for i, el, v in records
+        if el == s["element"]
+    ]
+    if not lines or len({r["atom_index"] for r in lines}) != len(lines):
+        raise ValueError("missing_or_repeated_shielding_sites")
+    if gaussian:
+        sites = {line["atom_index"]: line for line in lines}
+        for block in re.split(r"(?m)(?=^[ \t]*\d+[ \t]+[A-Z][a-z]?[ \t]+Isotropic\s*=)", text):
+            match = re.match(r"\s*(\d+)\s+[A-Z][a-z]?\s+Isotropic", block)
+            if not match or (site := sites.get(int(match[1]) - 1)) is None:
+                continue
+            tensor = re.search(
+                rf"(?m)^[ \t]*Eigenvalues:\s*({N})\s+({N})\s+({N})[ \t]*$",
+                "\n".join(block.splitlines()[:6]),
+            )
+            if tensor:
+                values = list(map(num, tensor.groups()))
+                if not math.isclose(sum(values) / 3, site["shielding_ppm"], abs_tol=0.001):
+                    raise ValueError("shielding_trace_mismatch")
+                site["shielding_principal_ppm"] = values
+    return lines
+
+
+def compare_magnetic(lines, s):
+    nmr = s["kind"] == "nmr"
+    if not s["experimental"]:
+        raise ValueError("experimental_data_required")
+    for ref in s["experimental"]:
+        if (
+            ref["unit"] != ("ppm" if nmr else "mT")
+            or not finite(ref["value"])
+            or not ref["source"].strip()
+        ):
+            raise ValueError("invalid_experimental_reference")
+        if nmr:
+            matches = [
+                v
+                for v in lines
+                if v["atom_index"] == ref["atom_index"]
+                and v["element"] == ref["element"]
+                and ref["reference_name"] == s["reference_name"]
+            ]
+        else:
+            matches = [
+                v
+                for v in lines
+                if v.get("direction") == ref.get("direction")
+                and ref["microwave_ghz"] == v["microwave_ghz"]
+            ]
+        if len(matches) != 1 or "experimental" in matches[0]:
+            raise ValueError("experimental_assignment_mismatch")
+        line = matches[0]
+        line.update(experimental=ref, residual=line["x"] - ref["value"])
+
+
+def transitions(text, gaussian):
+    rows = []
+    if gaussian:
+        pattern = rf"(?m)^\s*Excited State\s+(\d+):\s+(\S+)\s+({N})\s+eV\s+({N})\s+nm\s+f=\s*({N})"
+        for hit in re.finditer(pattern, text):
+            root, sym, e, nm, f = hit.groups()
+            configs = []
+            for line in text[hit.end() :].splitlines()[1:]:
+                m = re.match(rf"\s*(\d+[AB]?)\s*->\s*(\d+[AB]?)\s+({N})", line)
+                if not m:
+                    break
+                configs.append((abs(num(m[3])), m[1] + "->" + m[2]))
+            configs.sort(reverse=True)
+            dominant = (
+                configs[0][1]
+                if configs and (len(configs) == 1 or configs[0][0] > configs[1][0])
+                else None
+            )
+            rows.append(
+                dict(
+                    root=int(root),
+                    symmetry=sym,
+                    configuration=dominant,
+                    energy_ev=num(e),
+                    wavelength_nm=num(nm),
+                    f=num(f),
+                )
+            )
+    else:
+        parts = text.split("ABSORPTION SPECTRUM VIA TRANSITION ELECTRIC DIPOLE MOMENTS")
+        if len(parts) != 2:
+            raise ValueError("single_electric_dipole_table_required")
+        block = parts[1].strip().split("\n\n")[0]
+        if "fosc" not in block or "nm" not in block or "cm-1" not in block:
+            raise ValueError("unverified_absorption_columns")
+        for line in block.splitlines():
+            m = re.match(rf"\s*(\d+)\s+({N})\s+({N})\s+({N})\s", line)
+            if m:
+                rows.append(
+                    dict(
+                        root=int(m[1]),
+                        energy_ev=num(m[2]) * WAVENUMBER_EV,
+                        wavelength_nm=num(m[3]),
+                        f=num(m[4]),
+                    )
+                )
+                continue
+            m = re.match(rf"\s*\S+\s*->\s*(\d+)(\S+)\s+({N})\s+({N})\s+({N})\s+({N})\s", line)
+            if m and "eV" in block and abs(num(m[3]) - num(m[4]) * WAVENUMBER_EV) < 0.002:
+                rows.append(
+                    dict(
+                        root=int(m[1]),
+                        symmetry=m[2],
+                        energy_ev=num(m[3]),
+                        wavelength_nm=num(m[5]),
+                        f=num(m[6]),
+                    )
+                )
+    if len({r["root"] for r in rows}) != len(rows) or any(
+        r["energy_ev"] <= 0 or abs(EV_NM / r["energy_ev"] - r["wavelength_nm"]) > 0.6 for r in rows
+    ):
+        raise ValueError("ambiguous_roots_or_inconsistent_wavelength")
+    return rows
+
+
+def vibrational(text, printed, kind, gaussian):
+    key = "vibirs" if kind == "ir" else "vibramans"
+    if gaussian:
+        freqs, values = [], []
+        for group in re.split(r"(?m)^[ \t]*Frequencies\s+--[ \t]*", text)[1:]:
+            fs = list(map(num, group.splitlines()[0].split()))
+            label = r"IR Inten" if kind == "ir" else r"Raman Activ"
+            line = re.search(rf"(?m)^[ \t]*{label}\s+--[ \t]*(.+)$", group)
+            vals = list(map(num, line[1].split())) if line else []
+            if len(vals) != len(fs):
+                raise ValueError("incomplete_mode_intensities")
+            freqs.extend(fs)
+            values.extend(vals)
+        return {"vibfreqs": freqs, key: values}
+    if kind == "ir":
+        return printed
+    block = text.rsplit("RAMAN SPECTRUM", 1)[-1].strip().split("\n\n")[0]
+    if "Activity" not in block or "cm" not in block:
+        raise ValueError("raman_activity_columns_missing")
+    modes = {r["mode_index"]: r["frequency_cm1"] for r in printed["modes"]}
+    ids = []
+    values = []
+    for i, v, a in re.findall(rf"(?m)^\s*(\d+):\s*({N})\s+({N})", block):
+        if int(i) in ids or abs(modes[int(i)] - num(v)) > 0.1:
+            raise ValueError("raman_mode_mismatch")
+        ids.append(int(i))
+        values.append(num(a))
+    return {"mode_indices": ids, "vibfreqs": [modes[i] for i in ids], key: values}
+
+
+def select_sample(text, segment, s, kind):
+    gaussian = s["engine"] == "gaussian"
+    step = r"^[ \t]*SCF Done:" if gaussian else r"^[ \t]*FINAL SINGLE POINT ENERGY"
+    markers = {
+        "ir": r"Frequencies\s+--" if gaussian else "VIBRATIONAL FREQUENCIES",
+        "raman": r"Frequencies\s+--" if gaussian else "VIBRATIONAL FREQUENCIES",
+        "uv_vis": r"Excited State\s+\d+:"
+        if gaussian
+        else "ABSORPTION SPECTRUM VIA TRANSITION ELECTRIC DIPOLE MOMENTS",
+        "nmr": r"Isotropic\s*=" if gaussian else "CHEMICAL SHIELDING SUMMARY",
+        "epr": r"g_iso\s*=" if gaussian else r"g\(tot\)",
+    }
+    bounds = sorted({0, *(m.start() for m in re.finditer(step, text, re.M)), len(text)})
+    samples = [(a, b) for a, b in pairwise(bounds) if re.search(markers[kind], text[a:b], re.I)]
+    selected = s.get("sample_index", len(samples) - 1)
+    if type(selected) is not int or not 0 <= selected < len(samples):
+        raise ValueError("spectral_sample_unavailable")
+    a, b = samples[selected]
+    first = segment.get("start_line", 1) + text.count("\n", 0, a)
+    return text[a:b], dict(
+        sample_index=selected,
+        sample_count=len(samples),
+        sample_start_line=first,
+        sample_end_line=first + len(text[a:b].splitlines()) - 1,
+        historical_segment=segment["segment_index"] + 1 < segment["segment_count"],
+    )
+
+
+def batch(p, source, readers):
+    cache = {}
+    snapshots = {}
+    projections = {}
+    rows = []
+    tracks = {}
+    for i, s in enumerate(p["sources"]):
+        row = dict(case=i, status="blocked", request=s)
+        rows.append(row)
+        try:
+            engine, path, kind = s["engine"], s["path"], s["kind"]
+            key = engine, path, s.get("segment_index")
+            if key not in cache:
+                version, reader = readers[engine]
+                if path not in snapshots:
+                    snapshots[path] = source(path)
+                raw, digest = snapshots[path]
+                cache[key] = (
+                    *reader(path, raw, segment_index=key[2], spectral=True),
+                    digest,
+                    version,
+                )
+            text, segment, printed, digest, version = cache[key]
+            gaussian = engine == "gaussian"
+            route = " ".join(
+                re.findall(
+                    r"(?m)^[ \t]*#.*$" if gaussian else r"(?m)^[ \t]*(?:\|\s*\d+>\s*)?!.*$", text
+                )
+            )
+            row.update(
+                path=path,
+                sha256=digest,
+                engine=engine,
+                reader=version,
+                segment=segment["segment_index"],
+                route=route,
+                kind=kind,
+            )
+            for field in ("method", "basis"):
+                if not s[field].strip() or not re.search(
+                    r"(?<![\w+-])" + re.escape(s[field]) + r"(?![\w+-])", route, re.I
+                ):
+                    raise ValueError("method_or_basis_not_confirmed")
+            sampled, scope = select_sample(text, segment, s, kind)
+            row.update(scope)
+            if not gaussian and kind in ("ir", "raman") and scope["sample_count"] != 1:
+                raise ValueError("ambiguous_orca_vibration_blocks")
+            text = sampled
+            if kind in ("epr", "nmr"):
+                data = dict(magnetic_lines=magnetic(text, s, gaussian))
+                if "experimental" in s:
+                    compare_magnetic(data["magnetic_lines"], s)
+            elif kind == "uv_vis":
+                roots = transitions(text, gaussian)
+                data = dict(
+                    etenergies=[r["energy_ev"] / WAVENUMBER_EV for r in roots],
+                    etoscs=[r["f"] for r in roots],
+                    roots=roots,
+                )
+            elif kind in ("ir", "raman"):
+                data = vibrational(text, printed, kind, gaussian)
+            else:
+                raise ValueError("unsupported_spectrum")
+            doc = result_document(
+                data,
+                engine=engine,
+                source={
+                    k: row[k]
+                    for k in ("path", "sha256", "reader", "segment", "route", "sample_index")
+                },
+            )
+            processing = identity([doc["analysis_id"], kind, s["fwhm"], s.get("options", {})])
+            if processing not in projections:
+                projections[processing] = spectrum(
+                    doc, kind=kind, fwhm=s["fwhm"], **s.get("options", {})
+                )
+            result = dict(projections[processing])
+            if result["status"] != "available":
+                raise ValueError(result["reason"])
+            result["sticks"] = [dict(v) for v in result["sticks"]]
+            if "native_assignments" in s:
+                assignments = s["native_assignments"]
+                if not assignments or not s["assignment_evidence"].strip():
+                    raise ValueError("assignment_evidence_required")
+                wave_path = s["wavefunction_path"]
+                if wave_path not in snapshots:
+                    snapshots[wave_path] = source(wave_path)
+                digest_wave = snapshots[wave_path][1]
+                for assignment in assignments:
+                    import json
+
+                    native_path = assignment["result_path"]
+                    if native_path not in snapshots:
+                        snapshots[native_path] = source(native_path)
+                    raw_native, native_hash = snapshots[native_path]
+                    native = json.loads(raw_native)
+                    if (
+                        native["schema_version"] != "molecular.native.v1"
+                        or native["source_sha256"] != digest_wave
+                        or native["status"] != "analyzed"
+                    ):
+                        raise ValueError("native_assignment_source_mismatch")
+                    lines = [r for r in result["sticks"] if r["index"] == assignment["index"]]
+                    if len(lines) != 1:
+                        raise ValueError("unknown_spectral_index")
+                    line = lines[0]
+                    link = dict(
+                        native_sha256=native_hash,
+                        wavefunction_sha256=digest_wave,
+                        analysis_id=native["analysis_id"],
+                        family=native["family"],
+                        basis="user_assignment",
+                    )
+                    if native["family"] == "reactivity":
+                        site = assignment["source_index"]
+                        atoms = [a for a in native["result"]["atoms"] if a["sourceIndex"] == site]
+                        if len(atoms) != 1 or (
+                            kind == "nmr"
+                            and (
+                                line["atom_index"] + 1 != site
+                                or atoms[0]["element"] != line["element"]
+                            )
+                        ):
+                            raise ValueError("native_assignment_atom_mismatch")
+                        link.update(atoms[0])
+                    elif native["family"] == "surface":
+                        link["extremum"] = next(
+                            (
+                                e
+                                for e in native["result"]["extrema"]
+                                if e["id"] == assignment["extremum"]
+                            ),
+                            None,
+                        )
+                        if link["extremum"] is None:
+                            raise ValueError("unknown_surface_extremum")
+                    elif native["family"] == "interaction":
+                        link["field"] = native["result"]["fields"][assignment["field"]]["id"]
+                    else:
+                        raise ValueError("unsupported_assignment_family")
+                    line.setdefault("native_links", []).append(link)
+            for stick in result["sticks"]:
+                j = stick["index"]
+                if "mode_indices" in data:
+                    stick["mode_index"] = data["mode_indices"][j]
+                if kind == "uv_vis":
+                    stick.update(roots[j])
+                    config = stick.get("configuration")
+                    if config and s.get("series"):
+                        k = (
+                            engine,
+                            s["method"],
+                            s["basis"],
+                            s["series"],
+                            stick["symmetry"],
+                            config,
+                        )
+                        if (
+                            sum(
+                                r.get("configuration") == config
+                                and r.get("symmetry") == stick["symmetry"]
+                                for r in roots
+                            )
+                            == 1
+                        ):
+                            previous = tracks.get(k)
+                            if previous and previous[0] != doc["analysis_id"]:
+                                stick["previous_candidate_root"] = previous[1]
+                                stick["previous_case"] = previous[2]
+                            tracks[k] = doc["analysis_id"], stick["root"], i
+            row.update(result)
+        except (
+            ValueError,
+            TypeError,
+            IndexError,
+            KeyError,
+            OSError,
+            OverflowError,
+            AttributeError,
+        ) as exc:
+            row["reason"] = str(exc)
+    return dict(
+        schema_version="molecular.spectra.v1",
+        parsed_segments=len(cache),
+        processed_spectra=len(projections),
+        rows=rows,
+        scientifically_qualified=False,
+        analysis_id=identity(rows),
+    )

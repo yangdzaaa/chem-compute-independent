@@ -152,11 +152,13 @@ def local_score_many(arguments: dict[str, Any]) -> dict[str, Any]:
                 except (OSError, ValueError) as exc:
                     # Preserve parsed scores if saving the optional detail file failed.
                     model["compact_error"] = str(exc)
-    failures = [m["weight_ref"] for m in models if m["status"] != expected]
+    pending = [m["weight_ref"] for m in models if m["status"] == "partial"]
+    failures = [m["weight_ref"] for m in models if m["status"] not in (expected, "partial")]
     started = any(m.get("process_started") for m in models)
-    complete = not failures and not preview
+    complete = not failures and not pending and not preview
     partial = (
         failures
+        or pending
         or any("compact_error" in m for m in models)
         or (complete and agreement["status"] != "ok")
     )
@@ -182,6 +184,7 @@ def local_score_many(arguments: dict[str, Any]) -> dict[str, Any]:
         "files_written": any(m.get("files_written") for m in models),
         "models": models,
         "failed_weight_refs": failures,
+        "pending_weight_refs": pending,
         "agreement": agreement,
         "publication_ready": False,
         "can_promote_to_success": False,
@@ -203,6 +206,11 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
         frames = [frames]
     policy = arguments.get("adsorption")
     scan = arguments.get("height_scan")
+    limit = arguments.get("max_new_frames")
+    if limit is not None and (
+        relax or not arguments.get("checkpoint") or type(limit) is not int or not 0 <= limit <= 128
+    ):
+        raise ValueError("max_new_frames_requires_checkpointed_score")
     if scan is not None:
         from chem_compute_ml.adsorption_scan import scan_positions
 
@@ -313,12 +321,28 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
             for index in range(len(frames))
         ],
     }
+    if scan and scan.get("surface_steps"):
+        from chem_compute_ml.adsorption import groups
+
+        ids, _, _, normal = groups(frames[0], policy)
+        payload["rigid"] = dict(
+            indices=ids, normal=normal.tolist(), masses=frames[0].get_masses()[ids].tolist()
+        )
     if arguments.get("checkpoint"):
+        if arguments.get("all_frames"):
+            from ase.io.jsonio import encode
+
+            for candidate, frame in zip(payload["candidates"], frames, strict=True):
+                candidate["frame_sha256"] = hashlib.sha256(encode(frame).encode()).hexdigest()
         key = hashlib.sha256(
             json.dumps(
                 [
-                    source_hash,
-                    payload,
+                    "ase_frames_v1" if arguments.get("all_frames") else source_hash,
+                    {
+                        k: v
+                        for k, v in payload.items()
+                        if k not in ("candidates", "adaptive_scan", "rigid")
+                    },
                     hashlib.sha256(
                         Path(__file__).with_name("local_worker.py").read_bytes()
                     ).hexdigest(),
@@ -331,6 +355,8 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
             raise ValueError("checkpoint_outside_evidence_root")
         checkpoint.mkdir(exist_ok=True, parents=True)
         payload["checkpoint_dir"] = str(checkpoint)
+        if limit is not None:
+            payload["max_new_frames"] = limit
         result["checkpoint_dir"] = str(checkpoint)
     completed = run_local_process(
         [recipe["python"], "-I", str(Path(__file__).with_name("local_worker.py"))],
@@ -352,14 +378,27 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
         computed = json.loads(completed.stdout)
     except ValueError as exc:
         raise ValueError("local_worker_invalid_json:" + completed.stderr[-1000:]) from exc
-    if completed.returncode or computed.get("status") != "ok":
-        return {**result, "status": "failed", "worker_error": computed}
     if source_hash != hashlib.sha256(source.read_bytes()).hexdigest() or identity != verify_recipe(
         recipe
     ):
         raise ValueError("local_inference_inputs_changed")
+    if computed.get("status") == "budget_exhausted" and not completed.returncode:
+        return {
+            **result,
+            **computed,
+            "status": "partial",
+            "blockers": ["new_frame_budget_exhausted"],
+            "files_written": bool(computed["new_frames"]),
+            "resume": "Repeat with the same input and checkpoint=true. Rankings require all frames.",
+        }
+    if completed.returncode or computed.get("status") != "ok":
+        return {**result, "status": "failed", "worker_error": computed}
     rows = computed["records"]
     if scan and scan.get("adaptive"):
+        scan = {
+            **scan,
+            "perturbations": [*scan.get("perturbations", []), *computed.get("refined", [])],
+        }
         offsets = {int(i): float(z) for i, z in computed["sampled_offsets"].items()}
         if len(rows) > scan["budget"] or len(rows) != len(offsets) + len(
             scan.get("perturbations", [])
@@ -386,8 +425,11 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
         if geometry["species"] != symbols or geometry["pbc"] != pbc:
             raise ValueError("local_worker_changed_composition_or_boundary")
         initial = atoms.copy()
+        if scan and not relax:
+            initial.positions[:] = geometry["positions_angstrom"]
         row["constraints_sha256"] = hashlib.sha256(constraints(atoms).encode()).hexdigest()
         row["weight_ref"] = recipe["weight_ref"]
+        row["weights_sha256"] = identity["weights_sha256"]
         row["model"] = recipe["model_id"]
         row["status"] = "ok"
         cast(Any, atoms.set_positions)(geometry["positions_angstrom"], apply_constraint=False)
@@ -407,6 +449,15 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
                 ):
                     row["initial_force_metrics"] = force_metrics(initial, policy, first["raw_forces"])
                 health = trajectory(initial, atoms, policy, snapshots)
+                changes={c for event in health["events"] for c in event["changes"]}
+                health["review"]=dict(
+                    action="retain_changed_endpoint_separately" if not health["retain_original_label"]
+                    else "retain_initial_and_migrated_sites" if changes.intersection({"site_migration","anchor_switch","contact_loss_check_desorption"})
+                    else "retain_pending_independent_dft",
+                    changes=sorted(changes),
+                    force_actions=row["force_metrics"]["advice"],
+                    model_agreement="not_evaluated",
+                    stability_verified=False)
                 row["trajectory"] = health
                 row["dissociated"] = (
                     any("dissociation" in event["changes"] for event in health["events"])
@@ -430,7 +481,21 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
                 mask[constraint.get_indices()] &= ~constraint.mask
         # VASP flags use direct coordinates. Other ASE constraints need an explicit mapping.
         if all(isinstance(c, (FixAtoms, FixScaled)) for c in atoms.constraints):
+            from chem_compute_ml.aligned_validation import digest
+
             row["active_mask"] = mask.tolist()
+            row["mask_basis"] = "direct"
+            row["initial_hash"] = digest(
+                dict(
+                    geometry=dict(
+                        species=symbols,
+                        cell_angstrom=initial.cell.tolist(),
+                        positions_angstrom=initial.positions.tolist(),
+                        pbc=pbc,
+                    ),
+                    active_mask=row["active_mask"],
+                )
+            )
         row["active_force_max_ev_per_angstrom"] = float(np.linalg.norm(active_forces, axis=1).max())
         row["force_max_scope"] = "all_atoms_raw"
         row["geometry_sha256"] = hashlib.sha256(
@@ -478,6 +543,7 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
             "ranking": sorted(eligible, key=lambda i: energies[i]),
             "model_load_seconds": computed.get("model_load_seconds"),
             "model_loaded": computed.get("model_loaded"),
+            "checkpoint_wait_seconds": computed.get("checkpoint_wait_seconds"),
             "reused_frames": sum(bool(row.get("reused")) for row in rows),
             "execution_completed": True,
             "output_collected": True,
@@ -535,6 +601,7 @@ def _adsorption_summary(row):
                 key: health[key]
                 for key in (
                     "identity",
+                    "review",
                     "retain_original_label",
                     "needs_dft",
                     "height_change_A",

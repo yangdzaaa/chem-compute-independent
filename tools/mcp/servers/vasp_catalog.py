@@ -321,7 +321,7 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="vasp_task_family_check",
-            description="Run task-family-specific VASP preflight/acceptance checks for NEB, DOS/band, phonon, AIMD, SOC, charge post, defect, hybrid, elastic/EOS, or restart tasks.",
+            description="VASP preflight or acceptance evidence including cell_relax, ci_neb, dimer, frequency, ts_frequency, aimd, dft_u, hse, optics, wannier90, gw, bse and interfaces. Frequency acceptance requires expected_frequency_modes. Supply temperature_k for harmonic corrections.",
             input_schema=object_schema(
                 {
                     "backend": {"type": "string"},
@@ -329,6 +329,113 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                     "workdir": {"type": "string"},
                     "task_family": {"type": "string"},
                     "mode": {"type": "string"},
+                    "saddle_review": {
+                        "type": "object", "additionalProperties": False,
+                        "description": "Indexed Cartesian path and vib/OUTCAR at the saddle. Dimer uses initial/ and final/ endpoints. Same atom order required.",
+                        "properties": {
+                            "min_overlap": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
+                            "force_limit_ev_ang": {"type": "number", "exclusiveMinimum": 0},
+                        },
+                        "required": ["min_overlap", "force_limit_ev_ang"],
+                    },
+                    "reuse_observations": {"type":"boolean","description":"Reuse convergence points and successful flat local family directories under CHEM_COMPUTE_EVIDENCE_ROOT. Rehash files on replay. Nested and large electronic artifacts bypass family caching."},
+                    "workers": {"type":"integer","minimum":1,"maximum":4,"description":"Bound local series or convergence point parallelism. Defaults to serial."},
+                    "compare_static": {
+                        "type": "boolean",
+                        "description": "Review static series at identical geometry and settings except MAGMOM seeds. Require matching electron counts and method echoes.",
+                    },
+                    "charge_scan": {
+                        "type": "object", "additionalProperties": False,
+                        "description": "Defect batch. Shared formation references, per-directory charge_state and optional correction_terms_ev/correction_evidence_refs. Chemical bounds [minimum,maximum] per species.",
+                        "properties": {
+                            "band_gap_ev": {"type": "number", "exclusiveMinimum": 0},
+                            "band_edge_ref": {"type": "string", "minLength": 1},
+                            "phase_constraints": {
+                                "type": "array", "minItems": 1, "maxItems": 128,
+                                "description": "Each competing phase requires sum(coefficients * chemical potentials) <= upper_ev.",
+                                "items": {"type":"object","additionalProperties":False,
+                                          "properties":{"coefficients":{"type":"object","additionalProperties":{"type":"number"}},
+                                                        "upper_ev":{"type":"number"}, "reference":{"type":"string","minLength":1}},
+                                          "required":["coefficients","upper_ev","reference"]},
+                            },
+                            "chemical_bounds_ev": {"type": "object", "additionalProperties": {
+                                "type": "array", "minItems": 2, "maxItems": 2, "items": {"type":"number"}}},
+                            "states": {"type": "object", "additionalProperties": {
+                                "type": "object", "additionalProperties": False,
+                                "properties": {
+                                    "charge_state": {"type": "integer"},
+                                    "correction_terms_ev": {"type": "array", "items": {"type": "number"}},
+                                    "correction_evidence_refs": {"type": "array", "items": {"type": "string"}},
+                                }, "required": ["charge_state"]}},
+                        },
+                        "required": ["band_gap_ev", "band_edge_ref", "chemical_bounds_ev", "states"],
+                    },
+                    "formation": {
+                        "type": "object", "additionalProperties": False,
+                        "description": "Static defect and pristine subdirectory, same cell and settings. E_F relative to VBM. Corrections in eV.",
+                        "properties": {
+                            "pristine_directory": {"type": "string", "minLength": 1},
+                            "thermal": {
+                                "type": "object", "additionalProperties": False,
+                                "description": "Use matching defect and pristine vib/ files. Supply per-atom chemical potential adjustments at this temperature for all exchanged species.",
+                                "properties": {
+                                    "temperature_k": {"type":"number","exclusiveMinimum":0},
+                                    "defect_modes": {"type":"integer","minimum":1},
+                                    "pristine_modes": {"type":"integer","minimum":1},
+                                    "reference_ref": {"type":"string","minLength":1},
+                                    "reservoir_adjustments_ev": {"type":"object","additionalProperties":{"type":"number"}},
+                                },
+                                "required":["temperature_k","defect_modes","pristine_modes","reference_ref","reservoir_adjustments_ev"],
+                            },
+                            "chemical_potentials_ev": {"type": "object", "additionalProperties": {"type": "number"}},
+                            "chemical_potential_set_ref": {"type": "string", "minLength": 1},
+                            "reference_state_refs": {"type": "array", "items": {"type": "string"}},
+                            "charge_state": {"type": "integer"},
+                            "fermi_level_ev": {"type": "number"},
+                            "valence_band_max_ev": {"type": "number"},
+                            "correction_terms_ev": {"type": "array", "items": {"type": "number"}},
+                            "correction_evidence_refs": {"type": "array", "items": {"type": "string"}},
+                        },
+                        "required": ["pristine_directory", "chemical_potentials_ev", "chemical_potential_set_ref",
+                                     "reference_state_refs", "charge_state"],
+                    },
+                    "expected_frequency_modes": {"type": "integer", "minimum": 1,
+                        "description": "For dimer, check vib/ against CONTCAR and require one imaginary mode."},
+                    "temperature_k": {"type": "number", "exclusiveMinimum": 0},
+                    "series_directories": {
+                        "type": "array", "minItems": 1, "maxItems": 128, "uniqueItems": True,
+                        "items": {"type": "string"},
+                        "description": "Independent local child directories under workdir. Returns ready and retry lists.",
+                    },
+                    "axis_checks": {
+                        "type": "object",
+                        "description": "Other independent scans under workdir/<axis>/point-*. Each requires values and tolerance in the primary observable unit. Supply vacuum_angstrom for layers and matching relaxed_clean_references for paired scans.",
+                    },
+                    "free_energy": {
+                        "type": "object",
+                        "description": "Selected point replay. Each states role needs structure_sha256 and expected_mode_count for vib/OUTCAR. Supply temperature_k and reference_ref. For surfaces add reference_adjustment_ev_per_bulk_cell. For adsorption add reference_adjustment_ev_per_molecule and che (convention, potential_v, potential_reference_v, ph, ph_reference, electrons_consumed and protons_consumed per molecule).",
+                    },
+                    "modeling_request": {
+                        "type": "object",
+                        "description": "For task_family=convergence, supply source_structure, increasing values and axis encut, kpoints, vacuum, layers (repeat unit without vacuum, add vacuum_angstrom), or supercell. Preflight previews bundles. Acceptance reads point-000 onward under workdir.",
+                    },
+                    "analysis_parameters": {
+                        "type": "object",
+                        "description": (
+                            "Use policy=static-specialized-series.v1 and tolerance_ev_per_atom. For a surface "
+                            "observable replace that tolerance and supply reference_structure and reference_kpoints. "
+                            "Excess species require reservoirs with anchor element, reference_ref, chemical_potentials_ev, bounds_ev "
+                            "and integer 2x2 in_plane_matrix mapping bulk to source. Thermal review needs reservoir_ref and reservoir_temperature_k. "
+                            "surface_energy requires bulk reference, surface_faces=symmetric or asymmetric_average "
+                            "and tolerance_ev_per_angstrom2. adsorption_energy requires molecular reference, "
+                            "adsorbate_indices_1based and tolerance_ev_per_adsorbate. Optional adsorbed_faces "
+                            "(1 or 2) sets the area for molecule density. clean_reference defaults to frozen. "
+                            "To compare both, supply relaxed_force_threshold_ev_per_ang and relaxed_clean_references "
+                            "in scan order, each with structure, relaxation_ref and indices_in_clean_order_1based "
+                            "(relaxed indices in generated clean POSCAR order). Set clean_reference=relaxed "
+                            "to select by relaxed values. Static energies are recomputed for all geometries."
+                        ),
+                    },
                     "remote_root": {"type": "string"},
                     "remote_fixture_mode": {"type": "string"},
                     "remote_max_file_bytes": {"type": "integer"},
@@ -498,7 +605,40 @@ def neb_tools(_handlers) -> list[ToolSpec]:
                             "expected_mode_count": {"type": "integer", "minimum": 2},
                             "initial_outcar": {"type": "string"},
                             "transition_outcar": {"type": "string"},
+                            "direction": {
+                                "type": "object", "additionalProperties": False,
+                                "properties": {
+                                    "image_structures": {"type":"array","items":{"type":"string"},"minItems":3},
+                                    "min_overlap": {"type":"number","exclusiveMinimum":0,"maximum":1},
+                                    "displacement_angstrom": {"type":"number","exclusiveMinimum":0},
+                                    "downhill": {
+                                        "type":"object", "additionalProperties":False,
+                                        "description":"Ordered local relaxation segments per direction. Compare absolute TOTEN to the same NEB energy zero.",
+                                        "properties":{
+                                            "forward":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"string"}},
+                                            "reverse":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"string"}},
+                                            "energy_kind":{"enum":["TOTEN"]},
+                                            "reuse_observations":{"type":"boolean"},
+                                            "distance_tolerance_angstrom":{"type":"number","exclusiveMinimum":0},
+                                            "energy_tolerance_ev":{"type":"number","exclusiveMinimum":0},
+                                        },
+                                        "required":["forward","reverse","energy_kind","distance_tolerance_angstrom","energy_tolerance_ev"],
+                                    },
+                                },
+                                "required": ["image_structures","min_overlap","displacement_angstrom"],
+                                "description": "Ordered observed geometry files. Orient the Cartesian imaginary mode toward the final image.",
+                            },
                             "final_outcar": {"type": "string"},
+                            "endpoint_comparison": {
+                                "type": "object",
+                                "description": "Compare initial and final free_energy.path_endpoint records at identical coverage and reservoir conditions. Supply tolerance_ev per cell.",
+                                "properties": {
+                                    "initial": {"type": "object"}, "final": {"type": "object"},
+                                    "tolerance_ev": {"type": "number", "exclusiveMinimum": 0},
+                                },
+                                "required": ["initial", "final", "tolerance_ev"],
+                                "additionalProperties": False,
+                            },
                         },
                         "required": [
                             "temperature_k",
@@ -573,6 +713,11 @@ def family_gate_tools(_handlers) -> list[ToolSpec]:
                 {
                     "workdir": {"type": "string"},
                     "include_site_moments": {"type": "boolean"},
+                    "anisotropy_directories": {
+                        "type": "array", "minItems": 2, "uniqueItems": True,
+                        "items": {"type": "string", "minLength": 1},
+                        "description": "Static SOC subdirectories differing only in SAXIS. Compare TOTEN in meV/cell.",
+                    },
                     "spin_comparison": {
                         "type": "object",
                         "description": "Compare static collinear MAGMOM seeds at fixed geometry, retaining every solution.",
@@ -618,6 +763,19 @@ def family_gate_tools(_handlers) -> list[ToolSpec]:
                         "properties": {
                             "vacuum_side": {"type": "string", "enum": ["upper", "lower", "mean"]},
                             "reference_energy_ev": {"type": "number"},
+                            "target_potentials_v": {"type": "array", "items": {"type": "number"},
+                                                    "minItems": 1, "maxItems": 256},
+                            "electrode": {"enum": ["SHE", "RHE", "custom"]},
+                            "reference_ref": {"type": "string", "minLength": 1},
+                            "energy_convention": {"enum": ["vacuum_minus_fermi"]},
+                            "reference_uncertainty_v": {"type": "number", "minimum": 0},
+                            "target_tolerance_v": {"type": "number", "exclusiveMinimum": 0},
+                            "ph": {"type": "number"},
+                            "temperature_k": {"type": "number", "exclusiveMinimum": 0},
+                            "target_potential_v": {
+                                "type": "number",
+                                "description": "Interpolate a trial charge only within the observed monotone potential range.",
+                            },
                             "locpot_windows": {
                                 "type": "object",
                                 "additionalProperties": False,
@@ -865,6 +1023,10 @@ def output_tools(_handlers) -> list[ToolSpec]:
             input_schema=object_schema(
                 {
                     "workdir": {"type": "string"},
+                    "drift_window_steps": {
+                        "type": "integer", "minimum": 2,
+                        "description": "Fit disjoint OSZICAR windows in ps using INCAR POTIM in fs. Split at step resets and gaps.",
+                    },
                     "slow_growth": {
                         "type": "object",
                         "properties": {
@@ -889,6 +1051,19 @@ def output_tools(_handlers) -> list[ToolSpec]:
                     "temperature_k": {"type": "number", "exclusiveMinimum": 0},
                     "expected_mode_count": {"type": "integer", "minimum": 1},
                     "transition_state": {"type": "boolean"},
+                    "phase_boundaries_k": {"type":"array", "items":{"type":"number","minimum":0}},
+                    "soft_mode_threshold_thz": {"type":"number","minimum":0},
+                    "max_interpolation_error_ev": {"type":"number","minimum":0},
+                    "interpolate_k": {
+                        "type": "array", "minItems": 1, "maxItems": 128, "uniqueItems": True,
+                        "items": {"type": "number", "minimum": 0},
+                        "description": "Interpolate Helmholtz energies inside mesh_temperatures_k and report error against direct evaluation.",
+                    },
+                    "mesh_temperatures_k": {
+                        "type": "array", "minItems": 1, "maxItems": 128, "uniqueItems": True,
+                        "items": {"type": "number", "minimum": 0},
+                        "description": "Weighted phonopy mesh.yaml (THz), harmonic quantities per primitive cell.",
+                    },
                     "frequency_outcar": {
                         "type": "string",
                         "description": "Frequency OUTCAR under workdir. Defaults to vib/OUTCAR or OUTCAR, with legacy names also accepted.",
@@ -909,9 +1084,10 @@ def output_tools(_handlers) -> list[ToolSpec]:
         ToolSpec(
             name="vasp_parse_elastic_eos",
             description="Parse elastic/EOS directory series for volume, energy, stress hints, and fitting input rows.",
-            input_schema=object_schema({"workdir": {"type": "string"}}, required=["workdir"]),
+            input_schema=object_schema({"workdir": {"type": "string"},
+                                        "fit": {"enum": ["p3", "birchmurnaghan", "vinet"]}}, required=["workdir"]),
             handler=lambda arguments: _handlers["parse_elastic_eos_result"](
-                Path(str(arguments["workdir"])).resolve()
+                Path(str(arguments["workdir"])).resolve(), fit=arguments.get("fit")
             ),
         ),
     ]

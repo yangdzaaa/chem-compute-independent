@@ -407,7 +407,7 @@ def renderer_and_parser_tools() -> list[ToolSpec]:
         ToolSpec(
             name=name,
             description=f"Render Gaussian {kind} input through the shared Gaussian renderer.",
-            input_schema=render_schema(),
+            input_schema=render_schema({"atom_maps":{"type":"array","items":{"type":"array","items":{"type":"integer","minimum":0}}}} if kind in ("qst2","qst3") else None),
             handler=render_handler(kind),
         )
         for name, kind in RENDER_TOOLS.items()

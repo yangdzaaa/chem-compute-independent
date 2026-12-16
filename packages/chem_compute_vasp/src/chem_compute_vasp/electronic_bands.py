@@ -1,0 +1,636 @@
+"""Read-only VASP band observations and follow-up input previews."""
+
+import json
+import math
+from functools import lru_cache
+from xml.etree import ElementTree as ET
+from xml.sax.saxutils import escape, quoteattr
+
+from chem_compute_vasp.electronic_descriptors import unchanged, verified_file
+
+
+def unknown(reason):
+    return {"type": "unknown", "gap_ev": None, "reason": reason}
+
+
+def edges(table, kpoints, fermi):
+    """Edges of a sampled XML band table. Occupations are fractions."""
+    import numpy as np
+
+    t = np.asarray(table, float)
+    k = np.asarray(kpoints, float)
+    if (
+        fermi is None
+        or not math.isfinite(fermi)
+        or t.ndim != 3
+        or t.shape[2] != 2
+        or k.shape != (len(t), 3)
+        or not np.isfinite(t).all()
+        or not np.isfinite(k).all()
+        or len(t) < 2
+    ):
+        return unknown("incomplete_sampling_or_reference")
+    e = t[:, :, 0] - fermi
+    occ = t[:, :, 1]
+    if np.any((e.min(axis=0) < -1e-5) & (e.max(axis=0) > 1e-5)):
+        return {"type": "metal", "gap_ev": 0.0, "reason": "sampled_band_crosses_fermi"}
+    full = np.abs(occ - 1) < 1e-4
+    empty = np.abs(occ) < 1e-4
+    if not (full | empty).all() or not full.any(axis=1).all() or not empty.any(axis=1).all():
+        return unknown("partial_occupations_or_edges_missing")
+    val = np.where(full, e, -np.inf).max(axis=1)
+    cond = np.where(empty, e, np.inf).min(axis=1)
+    v = float(val.max())
+    c = float(cond.min())
+    if c <= v or v > 1e-5 or c < -1e-5:
+        return unknown("ambiguous_reference_or_overlap")
+    vi = np.flatnonzero(np.isclose(val, v, atol=1e-5, rtol=0))
+    ci = np.flatnonzero(np.isclose(cond, c, atol=1e-5, rtol=0))
+    points = {tuple(np.round(np.mod(k[i], 1), 7)) for i in vi}
+    direct = any(tuple(np.round(np.mod(k[i], 1), 7)) in points for i in ci)
+    return {
+        "type": "direct" if direct else "indirect",
+        "gap_ev": c - v,
+        "minimum_direct_ev": float((cond - val).min()),
+        "vbm_ev": v,
+        "cbm_ev": c,
+        "vbm_k_1based": (vi + 1).tolist(),
+        "cbm_k_1based": (ci + 1).tolist(),
+    }
+
+
+class BandStream:
+    """Feed pymatgen bounded XML chunks, collecting a selected projection in the same pass."""
+
+    omitted = ("partial", "projected", "dielectricfunction")
+
+    def __init__(self, stream, request):
+        self.stream = stream
+        self.parser = ET.XMLParser(target=self)
+        self.parts = []
+        self.skip = None
+        self.request = request
+        self.selected = {}
+        self.counts = set()
+        self.error = None
+
+    def read(self, size):
+        while self.parser and not self.parts:
+            block = self.stream.read(size)
+            if block:
+                self.parser.feed(block)
+            else:
+                self.parser.close()
+                self.parser = None
+        data = "".join(self.parts).encode()
+        self.parts.clear()
+        return data
+
+    def start(self, tag, attrs):
+        if self.skip is None and tag in self.omitted:
+            self.skip = tag
+            if tag == "projected" and self.request:
+                self.selected = {}
+                self.counts = set()
+                self.error = None
+                self.fields = []
+                self.stack = []
+        if self.skip is None:
+            self.parts.append(
+                "<" + tag + "".join(f" {k}={quoteattr(v)}" for k, v in attrs.items()) + ">"
+            )
+        elif self.skip == "projected" and self.request:
+            comment = attrs.get("comment", "")
+            if comment.startswith("band"):
+                self.ions = 0
+                self.values = []
+            if tag == "r" and self.stack[-1][1].startswith("band"):
+                self.ions += 1
+            self.stack.append((tag, comment))
+            self.text = []
+
+    def data(self, text):
+        if self.skip is None:
+            self.parts.append(escape(text))
+        elif (
+            self.skip == "projected"
+            and self.request
+            and (
+                self.stack[-1][0] == "field"
+                or (self.stack[-1][0] == "r" and getattr(self, "ions", 0) == self.request["atom"])
+            )
+        ):
+            self.text.append(text)
+
+    def end(self, tag):
+        if self.skip is None:
+            self.parts.append(f"</{tag}>")
+        elif self.skip == "projected" and self.request:
+            if not self.error:
+                try:
+                    self.collect(tag)
+                except (ValueError, IndexError) as exc:
+                    self.error = str(exc)
+                    self.selected.clear()
+            self.stack.pop()
+        if tag == self.skip:
+            self.skip = None
+
+    def collect(self, tag):
+        if tag == "field" and self.stack[-3][0] == "projected":
+            self.fields.append("".join(self.text).strip())
+        elif tag == "r" and self.stack[-2][1].startswith("band") and self.text:
+            self.values = "".join(self.text).split()
+        elif tag == "set" and self.stack[-1][1].startswith("band"):
+            key = tuple(int(c.split()[-1].replace("spin", "")) for _, c in self.stack[-3:])
+            orbital = self.request["orbital"]
+            if self.fields.count(orbital) != 1 or not self.values:
+                raise ValueError("missing_projection_or_atom")
+            if (
+                len(self.values) != len(self.fields)
+                or key in self.selected
+                or len(self.selected) >= 1000000
+            ):
+                raise ValueError("invalid_projection_table")
+            self.counts.add(self.ions)
+            value = float(self.values[self.fields.index(orbital)])
+            if not math.isfinite(value):
+                raise ValueError("invalid_projection_table")
+            self.selected[key] = value
+
+
+def preview(run, request):
+    from pymatgen.io.vasp.inputs import Incar, Kpoints, Poscar
+
+    limits = []
+    params = run.parameters
+    if not run.converged_electronic or (params.get("NSW", 0) > 0 and not run.converged_ionic):
+        limits.append("unconverged_parent")
+    target = request["target"]
+    if target != "scf" and (params.get("NSW", 0) > 0 or params.get("ICHARG", 0) >= 10):
+        limits.append("require_static_scf_parent")
+    if target == "bands" and (params.get("LHFCALC") or params.get("LMETAGGA")):
+        limits.append("specialized_band_workflow_required")
+    incar = Incar(dict(run.incar))
+    for key in (
+        "EDIFFG",
+        "POTIM",
+        "ISIF",
+        "KSPACING",
+        "KGAMMA",
+        "IMAGES",
+        "LCLIMB",
+        "IOPT",
+        "ISTART",
+        "ICHARG",
+    ):
+        incar.pop(key, None)
+    incar.update(
+        NSW=0, IBRION=-1, ISTART=0, ICHARG=11 if target == "bands" else 2, LCHARG=target == "scf"
+    )
+    if target == "bands":
+        kp = Kpoints.from_str(request["kpath"])
+        if (
+            kp.style.name != "Line_mode"
+            or kp.num_kpts < 2
+            or len(kp.kpts) % 2
+            or len(kp.kpts) < 2
+            or not str(kp.coord_type).lower().startswith("r")
+        ):
+            raise ValueError("reciprocal_line_mode_pairs_required")
+        if any(a == b for a, b in zip(kp.kpts[::2], kp.kpts[1::2], strict=True)):
+            raise ValueError("zero_length_segment")
+        incar.update(ISMEAR=0, LORBIT=11)
+    else:
+        kp = Kpoints.gamma_automatic(request["mesh"])
+        if target == "dos":
+            incar.update(LORBIT=11, NEDOS=request["nedos"])
+    return {
+        "target": target,
+        "blockers": limits,
+        "requires_matching_chgcar": target == "bands",
+        "required_artifacts": ["POSCAR", "INCAR", "KPOINTS"]
+        + (["CHGCAR"] if target == "bands" else []),
+        "parent_parameters": {
+            k: params.get(k)
+            for k in ("ISPIN", "LSORBIT", "LNONCOLLINEAR", "NELECT", "ENMAX", "LDAU", "LMAXMIX")
+        },
+        "write_policy": "preview_only_existing_directory_unchanged",
+        "inputs": None
+        if limits
+        else {
+            "POSCAR": Poscar(run.final_structure).get_str(),
+            "KPOINTS": str(kp),
+            "INCAR": str(incar),
+        },
+        "submitted": False,
+        "mode": "preview",
+        "policy": "static.gamma.v1",
+    }
+
+
+class DosStream(BandStream):
+    """Retain empty ion sets for unrequested sites so pymatgen keeps VASP index order."""
+
+    omitted = ("projected", "dielectricfunction", "eigenvalues")
+
+    def __init__(self, stream, ions):
+        super().__init__(stream, None)
+        self.ions = ions
+        self.partial = False
+        self.suppress = False
+
+    def start(self, tag, attrs):
+        if tag == "partial" and self.skip is None:
+            self.partial = True
+            self.depth = self.index = 0
+        if self.partial and tag == "set":
+            self.depth += 1
+            if self.depth == 2:
+                self.index += 1
+                if self.ions is not None and self.index not in self.ions:
+                    self.parts.append("<set/>")
+                    self.suppress = True
+        if not self.suppress:
+            super().start(tag, attrs)
+
+    def data(self, text):
+        if not self.suppress:
+            super().data(text)
+
+    def end(self, tag):
+        if not self.suppress:
+            super().end(tag)
+        if self.partial and tag == "set":
+            self.depth -= 1
+            if self.depth == 1:
+                self.suppress = False
+        if tag == "partial":
+            self.partial = False
+
+
+def read_site_dos(path, sample, selections):
+    from chem_compute_vasp.dos import dos_reader
+
+    ions = set()
+    for selection in selections:
+        if selection["orbital"] == "total":
+            continue
+        if selection.get("mapped"):
+            ions.update(sample.get("site_atoms", {}).get(selection["site"], []))
+        elif "atoms" in selection:
+            ions.update(selection["atoms"])
+        else:
+            ions = None
+            break
+
+    class SelectedDos(dos_reader()):
+        def _parse(self, stream, **kwargs):
+            super()._parse(DosStream(stream, ions), **kwargs)
+
+    return SelectedDos(
+        path,
+        parse_potcar_file=False,
+        parse_dos=True,
+        parse_eigen=False,
+        parse_projected_eigen=False,
+    )
+
+
+def read_band_run(path, request=None):
+    from pymatgen.io.vasp.outputs import Vasprun
+
+    class BandRun(Vasprun):
+        def _parse(self, stream, **kwargs):
+            filtered = BandStream(stream, request)
+            super()._parse(filtered, **kwargs)
+            self.weights = filtered.selected
+            self.projection_error = filtered.error
+            if filtered.counts and filtered.counts != {len(self.atomic_symbols)}:
+                self.projection_error = "missing_projection_or_atom"
+
+    return BandRun(path, parse_potcar_file=False, parse_projected_eigen=False, parse_dos=True)
+
+
+def scf_reference(run, ref):
+    from pathlib import Path
+
+    import numpy as np
+
+    parent = read_band_run(Path(ref["path"]))
+    p = parent.parameters
+    if (
+        not parent.converged_electronic
+        or p.get("NSW") != 0
+        or p.get("ICHARG", 11) >= 10
+        or parent.efermi is None
+        or not math.isfinite(parent.efermi)
+    ):
+        raise ValueError("static_scf_reference_required")
+    keys = [
+        "ISPIN",
+        "LSORBIT",
+        "LNONCOLLINEAR",
+        "ENMAX",
+        "GGA",
+        "NELECT",
+        "LDAU",
+        "LHFCALC",
+        "LMETAGGA",
+    ]
+    if p.get("LDAU"):
+        keys += ["LDAUTYPE", "LDAUU", "LDAUJ", "LDAUL"]
+    if p.get("LHFCALC"):
+        keys += ["AEXX", "HFSCREEN"]
+    if p.get("LMETAGGA"):
+        keys.append("METAGGA")
+    if (
+        not parent.potcar_symbols
+        or parent.potcar_symbols != run.potcar_symbols
+        or any(p.get(k) is None or p[k] != run.parameters.get(k) for k in keys)
+    ):
+        raise ValueError("scf_method_mismatch")
+    a, b = parent.final_structure, run.final_structure
+    if (
+        a.species != b.species
+        or not np.allclose(a.lattice.matrix, b.lattice.matrix, rtol=0, atol=1e-5)
+        or any(
+            a.lattice.get_distance_and_image(x, y)[0] > 1e-5
+            for x, y in zip(a.frac_coords, b.frac_coords, strict=True)
+        )
+    ):
+        raise ValueError("scf_geometry_mismatch")
+    return float(parent.efermi)
+
+
+def degenerate_states(channel, tolerance):
+    if not math.isfinite(tolerance) or tolerance < 0:
+        raise ValueError("invalid_degeneracy_tolerance")
+    groups = []
+    for k, energies in enumerate(channel["energy_ev"]):
+        order = sorted(range(len(energies)), key=energies.__getitem__)
+        start = 0
+        while start < len(order):
+            end = start + 1
+            while end < len(order) and energies[order[end]] - energies[order[start]] <= tolerance:
+                end += 1
+            if end - start > 1:
+                bands = order[start:end]
+                groups.append(
+                    dict(
+                        k_1based=k + 1,
+                        bands_1based=[i + 1 for i in bands],
+                        range_ev=[energies[bands[0]], energies[bands[-1]]],
+                        projection_sum=math.fsum(channel["projection"][k][i] for i in bands)
+                        if "projection" in channel
+                        else None,
+                    )
+                )
+            start = end
+    return groups
+
+
+def bands(path, item):
+    import numpy as np
+
+    run = read_band_run(path, item["projection"]) if item.get("projection") else read_band_run(path)
+    params = run.parameters
+    spinor = bool(params.get("LSORBIT") or params.get("LNONCOLLINEAR"))
+    spin_count = 1 if spinor else params.get("ISPIN")
+    ef = scf_reference(run, item["scf"]) if "scf" in item else run.efermi
+    result = {
+        "version": run.vasp_version,
+        "spinor": spinor,
+        "ispin": params.get("ISPIN"),
+        "soc": params.get("LSORBIT"),
+        "electronic_converged": bool(run.converged_electronic),
+        "ionic_converged": bool(run.converged_ionic),
+        "fermi_ev": ef,
+        "scope": "sampled XML kpoints only",
+        "reference": "E-E_F of matched SCF" if "scf" in item else "E-E_F",
+        "channels": {},
+    }
+    if "next" in item:
+        try:
+            result["preview"] = preview(run, item["next"])
+        except (KeyError, ValueError, IndexError, TypeError) as exc:
+            result["preview"] = {"inputs": None, "blockers": ["invalid_followup:" + str(exc)[:100]]}
+    kp = np.asarray(run.actual_kpoints, float)
+    if not run.eigenvalues or len(run.eigenvalues) != spin_count or ef is None:
+        result["edges"] = unknown("missing_bands_spin_or_fermi")
+        return result
+    count = params["NBANDS"]
+    if params.get("ICHARG", 0) >= 10 and "scf" not in item:
+        result["reference_warning"] = "fixed_density_fermi_not_verified_against_scf"
+    if item.get("kpath"):
+        from pymatgen.io.vasp.inputs import Kpoints
+
+        path_spec = Kpoints.from_str(item["kpath"])
+        if (
+            path_spec.style.name != "Line_mode"
+            or not str(path_spec.coord_type).lower().startswith("r")
+            or len(path_spec.kpts) % 2
+            or path_spec.num_kpts < 2
+        ):
+            raise ValueError("reciprocal_line_mode_required")
+        if path_spec.num_kpts * len(path_spec.kpts) // 2 != len(kp):
+            raise ValueError("path_length_mismatch")
+        expected = np.vstack(
+            [
+                np.linspace(a, b, path_spec.num_kpts)
+                for a, b in zip(path_spec.kpts[::2], path_spec.kpts[1::2], strict=True)
+            ]
+        )
+        if not np.allclose(kp - expected, np.rint(kp - expected), atol=1e-6, rtol=0):
+            raise ValueError("path_coordinates_mismatch")
+        result["path_verified"] = True
+        lengths = np.linalg.norm(
+            np.diff(
+                run.final_structure.lattice.reciprocal_lattice.get_cartesian_coords(expected),
+                axis=0,
+            ),
+            axis=1,
+        )
+        lengths[path_spec.num_kpts - 1 :: path_spec.num_kpts] = 0
+        result["path_distance_inverse_angstrom"] = np.r_[0, np.cumsum(lengths)].tolist()
+        result["segment_starts_1based"] = list(range(1, len(kp) + 1, path_spec.num_kpts))
+    if len(kp) * count * spin_count > 250000:
+        raise ValueError("band_table_limit")
+    result.update(
+        kpoints_fractional=kp.tolist(), weights=list(run.actual_kpoints_weights), nbands=count
+    )
+    request = item.get("projection")
+    weights = {}
+    if request:
+        try:
+            if run.projection_error:
+                raise ValueError(run.projection_error)
+            weights = run.weights
+            if any(
+                not (
+                    1 <= s <= (4 if spinor else spin_count)
+                    and 1 <= k <= len(kp)
+                    and 1 <= b <= count
+                )
+                for s, k, b in weights
+            ):
+                raise ValueError("invalid_projection_index")
+            if len(weights) != count * len(kp) * spin_count * (4 if spinor else 1):
+                raise ValueError("incomplete_projection")
+            result["projection"] = {
+                **request,
+                "element": run.atomic_symbols[request["atom"] - 1],
+                "component": "scalar",
+            }
+        except (ValueError, IndexError) as exc:
+            weights = {}
+            result["projection_error"] = str(exc)
+    tables = []
+    for spin, data in sorted(run.eigenvalues.items(), key=lambda pair: -int(pair[0])):
+        if data.shape != (len(kp), count, 2) or not np.isfinite(data).all():
+            raise ValueError("incomplete_band_table")
+        tables.append(data)
+        label = (
+            ("spinor" if spinor else "unpolarized")
+            if spin_count == 1
+            else ("up" if int(spin) == 1 else "down")
+        )
+        channel = {
+            "edges": edges(data, kp, ef)
+            if run.converged_electronic
+            else unknown("scf_not_converged")
+        }
+        if weights:
+            channel["projection"] = [
+                [weights[len(tables), i + 1, j + 1] for j in range(count)] for i in range(len(kp))
+            ]
+        channel.update(energy_ev=(data[:, :, 0] - ef).tolist(), occupation=data[:, :, 1].tolist())
+        if "degeneracy_ev" in item:
+            channel["degenerate"] = degenerate_states(channel, item["degeneracy_ev"])
+            channel["degenerate_groups"] = len(channel["degenerate"])
+        result["channels"][label] = channel
+    result["edges"] = (
+        edges(np.concatenate(tables, axis=1), kp, ef)
+        if run.converged_electronic
+        else unknown("scf_not_converged")
+    )
+    if "reference_warning" in result:
+        for entry in [result, *result["channels"].values()]:
+            entry["edges"] = unknown(result["reference_warning"])
+    elif spin_count == 2:
+        kinds = {v["edges"]["type"] for v in result["channels"].values()}
+        if "metal" in kinds and kinds.intersection({"direct", "indirect"}):
+            result["spin_character"] = "sampled_half_metal"
+    return result
+
+
+@lru_cache(maxsize=8)
+def parsed(path, digest, recipe, stamps):
+    from chem_compute_vasp.electronic_spectra import gw, optics, wannier
+
+    item = json.loads(recipe)
+    reader = {"bands": bands, "optics": optics, "gw": gw, "wannier_eig": wannier}[
+        item.get("kind", "bands")
+    ]
+    data = reader(path, item)
+    unchanged(stamps)
+    return json.dumps(data, allow_nan=False, separators=(",", ":"))
+
+
+def batch(root, options, *, cache=None):
+    records = []
+    errors = []
+    hits = 0
+    ids = set()
+    for item in options["samples"]:
+        key = item["id"]
+        if key in ids:
+            raise ValueError("duplicate_sample")
+        ids.add(key)
+        try:
+            stamps = (
+                verified_file(
+                    root, item, 512_000_000, incremental=options.get("incremental", False)
+                ),
+            )
+            path = stamps[0][0]
+            if "scf" in item:
+                stamps += (verified_file(root, item["scf"], 512_000_000),)
+                parent = stamps[1][0]
+                item = {**item, "scf": {**item["scf"], "path": str(parent)}}
+            before = parsed.cache_info().hits
+            recipe = json.dumps(
+                {k: v for k, v in item.items() if k not in ("id", "source_sha256", "path")},
+                sort_keys=True,
+            )
+
+            def compute(path=path, item=item, recipe=recipe, stamps=stamps):
+                return parsed(path, item["source_sha256"], recipe, stamps)
+
+            raw = (
+                cache.get(["analysis.v3", item["source_sha256"], recipe], compute)
+                if cache
+                else compute()
+            )
+            unchanged(stamps)
+            hits += int(parsed.cache_info().hits > before)
+            data = json.loads(raw)
+            if not options.get("detail"):
+                for channel in data.get("channels", {}).values():
+                    for name in ("energy_ev", "occupation", "projection", "degenerate"):
+                        channel.pop(name, None)
+                data.pop("kpoints_fractional", None)
+                data.pop("weights", None)
+                data.pop("path_distance_inverse_angstrom", None)
+                for field in (
+                    "quasiparticles",
+                    "photon_ev",
+                    "real",
+                    "imag",
+                    "epsilon_real",
+                    "epsilon_imag",
+                    "absorption_cm_inverse",
+                    "eigenvalues_ev",
+                ):
+                    data.pop(field, None)
+            if item.get("kind", "bands") == "bands":
+                actions = []
+                if data.get("reference_warning"):
+                    actions.append("supply_matching_static_scf")
+                if data.get("projection_error"):
+                    actions.append("check_atom_and_orbital_or_recompute_projected_bands")
+                if data["edges"]["type"] == "unknown" and not data.get("reference_warning"):
+                    actions.append("check_sampling_occupations_and_convergence")
+                data["recovery"] = actions
+            records.append({**item, **data})
+        except Exception as exc:
+            errors.append(
+                {
+                    "id": key,
+                    "reason": str(exc)[:160],
+                    "source_sha256": item["source_sha256"],
+                    "recovery": "check_reciprocal_path"
+                    if "path_" in str(exc)
+                    else "check_response_or_recompute_dielectric"
+                    if "dielectric" in str(exc)
+                    else "verify_source_and_recipe",
+                }
+            )
+    return {
+        "status": "blocked"
+        if not records
+        else "partial"
+        if errors
+        or any(
+            r.get("projection_error")
+            or r.get("preview", {}).get("blockers")
+            or r.get("edges", {}).get("type") == "unknown"
+            for r in records
+        )
+        else "ok",
+        "records": records,
+        "errors": errors,
+        "reused": hits,
+        "disk_hits": cache.hits if cache else 0,
+        "scientifically_qualified": False,
+    }

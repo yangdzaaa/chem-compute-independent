@@ -45,6 +45,8 @@ class ElasticAnalysisRequest(ModelingRequestBase):
         strain_voigt: list[tuple[float, ...]] = []
         for strain, stress in zip(self.strain_matrices, self.stress_tensors, strict=True):
             strain_array = _validate_tensor(strain, "strain")
+            if not np.allclose(strain_array, strain_array.T, atol=self.symmetry_tolerance, rtol=0):
+                raise ValueError("strain tensors must be symmetric")
             stress_array = _validate_tensor(stress, "stress")
             if not np.allclose(stress_array, stress_array.T, atol=self.symmetry_tolerance):
                 raise ValueError("stress tensors must be symmetric within symmetry_tolerance")
@@ -63,6 +65,10 @@ class ElasticAnalysisResult(ModelingRequestBase):
     shear_modulus_gpa: float
     young_modulus_gpa: float
     fit_rmse_gpa: float = Field(ge=0)
+    strain_condition_number: float
+    minimum_stiffness_eigenvalue_gpa: float
+    max_stiffness_asymmetry_gpa: float
+    stability_review: str
     input_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     algorithm_id: str = "pymatgen.ElasticTensor.from_pseudoinverse"
     algorithm_version: str = Field(min_length=1)
@@ -97,6 +103,10 @@ def analyze_elastic_stress_strain(
         ) from exc
     payload = request.model_dump(mode="json", exclude={"decision_context"})
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    design = np.array([_voigt_strain(x) for x in strains])
+    design[:, 3:] *= 2
+    asymmetry = float(np.max(np.abs(voigt-voigt.T)))
+    minimum = float(np.linalg.eigvalsh((voigt+voigt.T)/2).min())
     return ElasticAnalysisResult(
         request_id=request.request_id,
         decision_context=request.decision_context,
@@ -108,6 +118,11 @@ def analyze_elastic_stress_strain(
         shear_modulus_gpa=shear,
         young_modulus_gpa=young,
         fit_rmse_gpa=fit_rmse,
+        strain_condition_number=float(np.linalg.cond(design)),
+        minimum_stiffness_eigenvalue_gpa=minimum,
+        max_stiffness_asymmetry_gpa=asymmetry,
+        stability_review=("asymmetric" if asymmetry > request.symmetry_tolerance
+                          else "positive_definite" if minimum > 0 else "non_positive_stiffness"),
         input_sha256=hashlib.sha256(encoded).hexdigest(),
         algorithm_version=dependency_version("pymatgen"),
     )

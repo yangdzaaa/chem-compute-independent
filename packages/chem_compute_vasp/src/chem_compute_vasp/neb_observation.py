@@ -8,6 +8,7 @@ import math
 import re
 from datetime import datetime
 from enum import StrEnum
+from functools import lru_cache
 from pathlib import PurePosixPath
 from typing import Literal
 
@@ -326,7 +327,7 @@ def parse_vasp_neb_observation(request: VaspNebObservationRequest) -> VaspNebObs
                 )
             ),
         )
-    images = tuple(_parse_image(image) for image in request.images)
+    images = tuple(_cached_image(image) for image in request.images)
     if request.snapshot_runtime_fatal_markers:
         images = tuple(
             image
@@ -378,21 +379,30 @@ def parse_vasp_neb_observation(request: VaspNebObservationRequest) -> VaspNebObs
     )
 
 
+@lru_cache(maxsize=32)
+def _cached_image(image: VaspNebImageInput) -> VaspNebImageObservation:
+    """Reuse only immutable file observations. Snapshot failures are applied separately."""
+    return _parse_image(image)
+
+
 def _parse_image(image: VaspNebImageInput) -> VaspNebImageObservation:
     files: dict[str, VaspNebParserFile] = {item.logical_name: item for item in image.files}
     oszicar = files.get("OSZICAR")
     outcar = files.get("OUTCAR")
     oszicar_text = oszicar.text if oszicar is not None and oszicar.exists else ""
     outcar_text = outcar.text if outcar is not None and outcar.exists else ""
+    # Old runs and prior ionic cycles cannot supply a restarted image's final forces.
+    boundaries = list(re.finditer(r"(?im)^\s*vasp\.\d|Iteration\s+\d+\(\s*1\)", outcar_text))
+    final_cycle = outcar_text[boundaries[-1].start():] if boundaries else outcar_text
     ionic_step, oszicar_energy = _parse_latest_oszicar(oszicar_text)
-    outcar_energy = _parse_latest_toten(outcar_text)
+    outcar_energy = _parse_latest_toten(final_cycle)
     final_energy = oszicar_energy if oszicar_energy is not None else outcar_energy
     structure = _select_structure(files)
     max_force = _parse_last_complete_force(
-        outcar_text,
+        final_cycle,
         expected_atom_count=structure.atom_count if structure is not None else None,
     )
-    required_accuracy = _required_accuracy(outcar)
+    required_accuracy = _required_accuracy(outcar, final_cycle)
     fatal_markers, fatal_status = _runtime_fatals(outcar)
     local_moments, local_moments_status = _parse_local_moments(
         outcar,
@@ -407,6 +417,17 @@ def _parse_image(image: VaspNebImageInput) -> VaspNebImageObservation:
         blockers.append("outcar_tail_has_no_complete_force_block")
     if required_accuracy == "unknown":
         blockers.append("outcar_truncated_before_required_accuracy_evidence")
+    elif image.role == "internal" and required_accuracy != "reached":
+        blockers.append("internal_image_accuracy_not_reached")
+    if boundaries and outcar_energy is None:
+        blockers.append("latest_cycle_energy_missing")
+    sigma = re.findall(rf"energy\(sigma->0\)\s*=\s*({_FLOAT})", final_cycle)
+    candidates = [outcar_energy, _finite_float(sigma[-1]) if sigma else None]
+    if outcar_energy is not None and oszicar_energy is not None and not any(
+        value is not None and math.isclose(value, oszicar_energy, abs_tol=1e-5, rel_tol=1e-7)
+        for value in candidates
+    ):
+        blockers.append("oszicar_outcar_energy_mismatch")
     if fatal_status == "unknown":
         blockers.append("outcar_truncated_before_runtime_fatal_evidence")
     if fatal_markers:
@@ -478,10 +499,10 @@ def _parse_last_complete_force(
     return None
 
 
-def _required_accuracy(outcar: VaspNebParserFile | None) -> RequiredAccuracyState:
+def _required_accuracy(outcar: VaspNebParserFile | None, final_cycle: str) -> RequiredAccuracyState:
     if outcar is None or not outcar.exists:
         return "unknown"
-    if "reached required accuracy" in outcar.text.casefold():
+    if "reached required accuracy" in final_cycle.casefold():
         return "reached"
     return "unknown" if outcar.truncated else "not_reached"
 

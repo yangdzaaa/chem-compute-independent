@@ -42,18 +42,41 @@ def scan_positions(a, p, scan):
         or len(z) + len(scan.get("perturbations", [])) > budget
     ):
         raise ValueError("invalid_scan_budget")
+    steps = scan.get("surface_steps", 0)
+    points = scan.get("perturbations", [])
+    if (
+        type(steps) is not int
+        or not 0 <= steps <= budget - len(z) - len(points)
+        or (
+            steps
+            and (
+                scan.get("adaptive") is not True
+                or not points
+                or any(
+                    p["z_A"] not in z or not (p.get("angle_deg") or np.any(p.get("lateral_A", 0)))
+                    for p in points
+                )
+            )
+        )
+    ):
+        raise ValueError("invalid_surface_refinement_budget_or_anchor")
     xyz = unwrap(a, ads)
     center = np.average(xyz, axis=0, weights=a.get_masses()[ads])
     samples = [{"z_A": float(s)} for s in z]
     result = []
     for item in samples + scan.get("perturbations", []):
+        if (
+            set(item) - {"z_A", "angle_deg", "lateral_A"}
+            or not np.isfinite([item["z_A"], item.get("angle_deg", 0)]).all()
+        ):
+            raise ValueError("invalid_scan_coordinate_or_unit")
         shifted = xyz + item["z_A"] * n
         if "angle_deg" in item:
             rotation = Rotation.from_rotvec(n * item["angle_deg"], degrees=True)
             shifted += rotation.apply(xyz - center) - (xyz - center)
         if "lateral_A" in item:
             delta = np.asarray(item["lateral_A"], float)
-            if delta.shape != (3,) or not np.isclose(delta @ n, 0):
+            if delta.shape != (3,) or not np.isfinite(delta).all() or not np.isclose(delta @ n, 0):
                 raise ValueError("lateral_A_must_be_tangential")
             shifted += delta
         positions = a.positions.copy()
@@ -64,6 +87,16 @@ def scan_positions(a, p, scan):
 
 def evaluate_scan(rows, scan):
     z = np.array(scan["offsets_A"], float)
+    expected = len(z) + len(scan.get("perturbations", []))
+    if len(rows) != expected or len(z) < 3:
+        return dict(
+            status="incomplete_window",
+            expected=expected,
+            observed=len(rows),
+            local_minima=[],
+            zero_crossings_A=[],
+            plateau=dict(status="unknown"),
+        )
     samples = rows[: len(z)]
     energies = np.array([r["energy_ev"] for r in samples])
     force = np.array([r["force_metrics"]["raw"]["normal"] for r in samples])
@@ -85,6 +118,8 @@ def evaluate_scan(rows, scan):
                 "force_plus_gradient_eV_A": float(force[i] + gradient[i]),
                 "parallel_eV_A": raw["parallel"],
                 "torque_eV": raw["torque_eV"],
+                "internal_max_eV_A": raw.get("internal_max"),
+                "review_actions": row["force_metrics"].get("advice", []),
                 "min_distance_A": g["min_distance_A"],
                 "contacts": g["contacts"],
                 "bonds": g["bonds"],
@@ -111,6 +146,10 @@ def evaluate_scan(rows, scan):
             }
             valid = bool(
                 bracket
+                and not any(
+                    action.get("quantity") in ("internal", "parallel", "torque_eV")
+                    for action in row["force_metrics"].get("advice", [])
+                )
                 and all(r["within_limit"] is not False for r in limits.values())
                 and g["contacts"]
                 and not {"bonds", "contacts"}.intersection(g["incomplete"])
@@ -131,19 +170,34 @@ def evaluate_scan(rows, scan):
                 }
             )
             proposed.extend([(z[i - 1] + z[i]) / 2, (z[i] + z[i + 1]) / 2])
+    plateau = dict(status="not_requested")
     if "plateau" in scan:
         policy = scan["plateau"]
         k = policy["points"]
         if not 2 <= k < len(z):
             raise ValueError("invalid_platform_size")
-        if (
-            np.ptp(energies[-k:]) <= policy["spread_eV"]
-            and max(abs(force[-k:])) <= policy["max_force_eV_A"]
-            and all(
-                r["adsorption"]["coordination"] == 0 and not r["adsorption"]["short"]
-                for r in samples[-k:]
-            )
-        ):
+        peak = max(
+            float(np.hypot(f, np.linalg.norm(r["force_metrics"]["raw"]["parallel"])))
+            for f, r in zip(force[-k:], samples[-k:], strict=True)
+        )
+        checks = dict(
+            flat=bool(np.ptp(energies[-k:]) <= policy["spread_eV"]),
+            weak_net_force=peak <= policy["max_force_eV_A"],
+            separated=all(
+                g["coordination"] == 0
+                and not g["short"]
+                and not {"contacts", "bonds"}.intersection(g["incomplete"])
+                and g["bonds"] == samples[0]["adsorption"]["bonds"]
+                for g in [r["adsorption"] for r in samples[-k:]]
+            ),
+        )
+        plateau = dict(
+            status="supported" if all(checks.values()) else "unsupported",
+            checks=checks,
+            max_net_force_eV_A=peak,
+            spread_eV=float(np.ptp(energies[-k:])),
+        )
+        if all(checks.values()):
             for item in minima:
                 i = item["index"]
                 if (
@@ -156,8 +210,42 @@ def evaluate_scan(rows, scan):
     perturbations = []
     for point, row in zip(scan.get("perturbations", []), rows[len(z) :], strict=True):
         i = np.where(z == point["z_A"])[0]
+        delta = float(row["energy_ev"] - energies[i[0]]) if len(i) else None
+        g = row["adsorption"]
+        changed = not len(i) or any(
+            g[key] != samples[i[0]]["adsorption"][key] for key in ("contacts", "bonds")
+        )
+        work = None
+        if len(i) and "normal" in row["force_metrics"]:
+            direction = np.array(row["force_metrics"]["normal"])
+
+            def drive(sample, point=point, direction=direction):
+                raw = sample["force_metrics"]["raw"]
+                return np.dot(raw["parallel"], point.get("lateral_A", [0, 0, 0])) + np.dot(
+                    raw["torque_eV"], direction
+                ) * np.deg2rad(point.get("angle_deg", 0))
+
+            work = float(delta + 0.5 * (drive(samples[i[0]]) + drive(row)))
         perturbations.append(
-            {**point, "delta_eV": float(row["energy_ev"] - energies[i[0]]) if len(i) else None}
+            dict(
+                **point,
+                candidate_id=row.get("candidate_id"),
+                delta_eV=delta,
+                delta_plus_trapezoid_work_eV=work,
+                connectivity_changed=changed if len(i) else None,
+                normal_eV_A=row["force_metrics"]["raw"]["normal"],
+                torque_eV=row["force_metrics"]["raw"]["torque_eV"],
+                parallel_eV_A=row["force_metrics"]["raw"]["parallel"],
+                review_actions=row["force_metrics"].get("advice", []),
+                retain_for_review=bool(
+                    changed
+                    or delta is None
+                    or delta < 0
+                    or g["short"]
+                    or g["incomplete"]
+                    or row["force_metrics"].get("advice")
+                ),
+            )
         )
 
     def crossings(level):
@@ -170,6 +258,9 @@ def evaluate_scan(rows, scan):
     repulsion = scan.get("repulsion_eV_A")
     return {
         "points": points,
+        "status": "evaluated",
+        "plateau": plateau,
+        "retain_alternatives": [p["candidate_id"] for p in perturbations if p["retain_for_review"]],
         "local_minima": minima,
         "minima_count": len(minima),
         "zero_crossings_A": crossings(0),
@@ -179,5 +270,5 @@ def evaluate_scan(rows, scan):
         "boundary_minimum": int(np.argmin(energies)) in (0, len(z) - 1),
         "remaining_budget": budget,
         "suggested_refinement_offsets_A": sorted(set(proposed))[:budget],
-        "scope": "rigid MLIP scan; check force residuals, contacts and lateral stability before DFT",
+        "scope": "Rigid MLIP proposals only. Work residual uses endpoint forces and torques along a straight translation and normal-axis rotation. Check finite steps and connectivity before DFT.",
     }

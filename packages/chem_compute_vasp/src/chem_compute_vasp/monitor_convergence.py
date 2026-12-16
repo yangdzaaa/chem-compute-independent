@@ -14,7 +14,12 @@ from typing import Any
 
 from chem_compute_vasp.calculation_analysis import compare_geometry_text, incar_values
 from chem_compute_vasp.force_metrics import ForceMetrics, poscar_mask_text
-from chem_compute_vasp.text_output import OUTCAR_ERROR_PATTERNS, ElectronicCycleTracker
+from chem_compute_vasp.text_output import (
+    OUTCAR_ERROR_PATTERNS,
+    ElectronicCycleTracker,
+    IonicStopTracker,
+    ionic_stop_check,
+)
 
 EVIDENCE_SCHEMA = "chem.compute.vasp.monitor-convergence.v1"
 
@@ -55,6 +60,7 @@ def _read_convergence(workdir: str, patterns: list[Any]) -> dict[str, Any]:
         mask = poscar_mask_text(texts["POSCAR"])
         forces = ForceMetrics(mask)
         cycles = ElectronicCycleTracker()
+        ionic_stop = IonicStopTracker()
         digest = hashlib.sha256()
         compiled = [(name, re.compile(pattern, flags)) for name, pattern, flags in patterns]
         errors: set[str] = set()
@@ -72,6 +78,7 @@ def _read_convergence(workdir: str, patterns: list[Any]) -> dict[str, Any]:
                 line = raw.decode("utf-8", errors="replace")
                 cycles.consume_line(line)
                 forces.consume_line(line)
+                ionic_stop.consume_line(line, forces)
                 # Monitoring needs the final force block, not an unbounded history.
                 forces.history[:] = forces.history[-1:]
                 accuracy |= "reached required accuracy" in line
@@ -81,6 +88,7 @@ def _read_convergence(workdir: str, patterns: list[Any]) -> dict[str, Any]:
             raise ValueError("convergence_evidence_changed_during_read")
         result.update(
             status="observed", electronic=cycles.result(), forces=forces.result(),
+            ionic_stop=ionic_stop.result(),
             timezone_offset_seconds=time.localtime().tm_gmtoff,
             reached_required_accuracy=accuracy, normal_termination=completed, error_markers=sorted(errors),
             outcar_sha256=digest.hexdigest(), outcar_size=before[2], outcar_mtime=before[3] / 1e9,
@@ -120,7 +128,7 @@ def remote_convergence_program() -> str:
             return node
 
     source = "\n".join(inspect.getsource(parser) for parser in (
-        ElectronicCycleTracker, ForceMetrics, poscar_mask_text, _read_convergence,
+        ElectronicCycleTracker, IonicStopTracker, ForceMetrics, poscar_mask_text, _read_convergence,
     ))
     source = ast.unparse(ast.fix_missing_locations(ClusterSource().visit(ast.parse(source))))
     patterns = [(name, pattern.pattern, pattern.flags) for name, pattern in OUTCAR_ERROR_PATTERNS]
@@ -181,20 +189,16 @@ def assess_monitor_convergence(evidence: dict[str, Any], *, identity: dict[str, 
             result["normal_termination"] = evidence.get("normal_termination", False)
         else:
             ediffg = float(values.get("EDIFFG", "0"))
-            if not math.isfinite(ediffg) or ediffg >= 0:
-                raise ValueError("explicit_force_ediffg_required")
+            if not math.isfinite(ediffg) or ediffg == 0:
+                raise ValueError("explicit_nonzero_ediffg_required")
             mask = poscar_mask_text(texts["POSCAR"])
             if not any(any(row) for row in mask):
                 blockers.append("no_active_degrees_of_freedom")
-            forces = evidence["forces"]
-            force = forces.get("active_max_force_ev_per_ang")
-            if not forces.get("latest_force_block_complete") or force is None or not math.isfinite(force) or force > -ediffg:
-                blockers.append("active_force_not_converged")
-            if not evidence.get("reached_required_accuracy"):
-                blockers.append("ionic_accuracy_marker_missing")
+            check = ionic_stop_check(ediffg, evidence.get("ionic_stop", {}), evidence["forces"])
+            blockers.extend(check.pop("blockers"))
             geometry = compare_geometry_text(texts["POSCAR"], texts["CONTCAR"], {})
             blockers.extend(geometry["blockers"])
-            result.update(active_max_force_ev_per_ang=force, force_threshold_ev_per_ang=-ediffg)
+            result.update(check)
         if require_identity and (identity or {}).get("status") != "intact_observed":
             blockers.append("scientific_identity_not_confirmed")
         result["status"] = "converged" if not blockers else "not_converged"

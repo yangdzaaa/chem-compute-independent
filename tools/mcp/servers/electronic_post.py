@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -23,6 +24,416 @@ MAIN_PYTHON = str(B_DRIVE_MAIN_PYTHON)
 MAIN_SCRIPTS = B_DRIVE_MAIN_SCRIPTS
 PYPROCAR_PYTHON = str(B_DRIVE_PYPROCAR_PYTHON)
 PYPROCAR_SCRIPTS = B_DRIVE_PYPROCAR_SCRIPTS
+
+
+def source_schema():
+    return object_schema(
+        {
+            "id": {"type": "string", "minLength": 1},
+            "path": {"type": "string"},
+            "source_sha256": {"type": "string", "pattern": "^[0-9a-fA-F]{64}$"},
+        },
+        ["id", "path", "source_sha256"],
+    )
+
+
+def dos_schema():
+    sample = source_schema()
+    digest = {"type": "string", "pattern": "^[a-fA-F0-9]{64}$"}
+    attachment = object_schema(
+        {"path": {"type": "string", "minLength": 1}, "sha256": digest}, ["path"]
+    )
+    sample["properties"].update(
+        evidence=object_schema(
+            {
+                "structure": {
+                    **attachment,
+                    "description": "Ordered POSCAR or CONTCAR matching XML final geometry.",
+                },
+                "receipt": {
+                    **attachment,
+                    "description": "Local ExecutionAttemptRecord or ArtifactReceiptModel JSON with metadata.task_id.",
+                },
+                "potcar_sha256": {
+                    **digest,
+                    "description": "Declared digest only. No POTCAR content.",
+                },
+            }
+        ),
+        task_id={
+            "type": "string",
+            "minLength": 1,
+            "description": "Caller-supplied upstream task identifier.",
+        },
+        site_atoms={
+            "type": "object",
+            "additionalProperties": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": True,
+                "items": {"type": "integer", "minimum": 1},
+            },
+        },
+    )
+    selection = object_schema(
+        {
+            "mapped": {
+                "type": "boolean",
+                "description": "Require this site's one-based atom list in each sample.site_atoms. Do not combine with atoms.",
+            },
+            "site": {"type": "string", "minLength": 1},
+            "element": {"type": "string"},
+            "atoms": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": True,
+                "items": {"type": "integer", "minimum": 1},
+            },
+            "orbital": {
+                "type": "string",
+                "description": "total, ldos (all available on-site projectors), s/p/d/f or pymatgen orbital name such as px, dz2, dx2",
+            },
+        },
+        ["site", "orbital"],
+    )
+    return object_schema(
+        {
+            "samples": {"type": "array", "minItems": 1, "maxItems": 32, "items": sample},
+            "selections": {"type": "array", "minItems": 1, "maxItems": 32, "items": selection},
+            "window_ev": {
+                "type": "array",
+                "minItems": 2,
+                "maxItems": 2,
+                "items": {"type": "number"},
+            },
+            "near_fermi_ev": {"type": "number", "exclusiveMinimum": 0},
+            "persistent_cache": {
+                "type": "boolean",
+                "description": "Reuse verified observations under CHEM_COMPUTE_EVIDENCE_ROOT.",
+            },
+            "curves": {"type": "boolean"},
+            "grid_check": {
+                "type": "boolean",
+                "description": "Compare full and half-resolution DOS integrals; this only tests sensitivity to grid thinning.",
+            },
+            "matrix_spin": {
+                "type": "string",
+                "enum": ["resolved", "combined"],
+                "description": "Combined uses unpolarized DOS or up+down before computing moments. Default resolved.",
+            },
+            "comparable_subsets": {
+                "type": "boolean",
+                "description": "Return separate strict DOS matrices and feature CSVs by compatible method, reference, available selections and atom counts. Never concatenate groups. For dataset use detail=true.",
+            },
+            "feature_matrix": {
+                "type": "boolean",
+                "description": "Return ordered JSON, method compatibility, missing reasons and feature-only CSV for complete compatible batches. Labels and group splits remain separate.",
+            },
+        },
+        ["samples", "selections", "window_ev", "near_fermi_ev"],
+    )
+
+
+def analysis_schema():
+    sample = source_schema()
+    sample["properties"].update(
+        scf=source_schema(),
+        kind={
+            "type": "string",
+            "enum": ["bands", "optics", "gw", "wannier_eig"],
+            "description": "Default bands. XML for bands/optics, OUTCAR for GW and .eig for Wannier.",
+        },
+        response={
+            "type": "string",
+            "description": "Exact dielectricfunction comment for multiple spectra.",
+        },
+        polarization={
+            "type": "array",
+            "items": {"type": "number"},
+            "minItems": 3,
+            "maxItems": 3,
+            "description": "Required Cartesian direction for optics.",
+        },
+        kpath={
+            "type": "string",
+            "description": "Optional reciprocal line-mode KPOINTS text to verify against XML.",
+        },
+        degeneracy_ev={
+            "type": "number",
+            "minimum": 0,
+            "description": "Group states at the same k-point by maximum energy spread and sum scalar projection weights.",
+        },
+        projection=object_schema(
+            {"atom": {"type": "integer", "minimum": 1}, "orbital": {"type": "string"}},
+            ["atom", "orbital"],
+        ),
+        next=object_schema(
+            {
+                "target": {"type": "string", "enum": ["scf", "bands", "dos"]},
+                "mesh": {
+                    "type": "array",
+                    "items": {"type": "integer", "minimum": 1},
+                    "minItems": 3,
+                    "maxItems": 3,
+                },
+                "kpath": {"type": "string", "description": "Reciprocal line-mode KPOINTS text."},
+                "nedos": {"type": "integer", "minimum": 2},
+                "directory": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "New directory for local compiler preview only.",
+                },
+                "charge": object_schema(
+                    {
+                        "path": {"type": "string"},
+                        "source_sha256": {"type": "string", "pattern": "^[a-fA-F0-9]{64}$"},
+                    },
+                    ["path", "source_sha256"],
+                ),
+            },
+            ["target"],
+        ),
+    )
+    return object_schema(
+        {
+            "persistent_cache": {
+                "type": "boolean",
+                "description": "Reuse verified observations under CHEM_COMPUTE_EVIDENCE_ROOT.",
+            },
+            "samples": {"type": "array", "minItems": 1, "maxItems": 16, "items": sample},
+            "detail": {"type": "boolean"},
+        },
+        ["samples"],
+    )
+
+
+def dataset_schema():
+    identity = {"type": "string", "minLength": 1}
+    energy = object_schema(
+        {
+            "clean": source_schema(),
+            "isolated": source_schema(),
+            "material_id": identity,
+            "configuration_id": identity,
+            "rotation_group": identity,
+            "coverage_ml": {"type": "number", "exclusiveMinimum": 0},
+        },
+        ["clean", "isolated", "material_id", "configuration_id", "rotation_group", "coverage_ml"],
+    )
+    window = {
+        "type": "array",
+        "items": {"type": "number", "minimum": 0, "maximum": 1},
+        "minItems": 2,
+        "maxItems": 2,
+    }
+    files = object_schema(
+        {
+            "directory": {"type": "string"},
+            "valence_e": {"type": "array", "items": {"type": "number"}},
+            "sha256": {
+                "type": "object",
+                "additionalProperties": {"type": "string", "pattern": "^[a-fA-F0-9]{64}$"},
+            },
+            "bond_label": {"type": "string"},
+            "density_parts":{"type":"array","minItems":2,"maxItems":16,"items":object_schema({
+                "file":{"type":"string","pattern":"^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$"},
+                "atoms":{"type":"array","uniqueItems":True,"minItems":1,"items":{"type":"integer","minimum":1}}},["file","atoms"]),"description":"Subtract mapped frozen CHGCAR fragments from CHGCAR in this directory. Atoms are one-based in the combined structure."},
+            "context": object_schema(
+                {"material_id": identity, "facet": identity, "magnetic_state": identity},
+                ["material_id", "facet", "magnetic_state"],
+            ),
+            "pair": object_schema(
+                {
+                    "directory": identity,
+                    "facet": identity,
+                    "site": identity,
+                    "clean_to_adsorbed": {
+                        "type": "array",
+                        "items": {"type": "integer", "minimum": 1},
+                        "uniqueItems": True,
+                        "minItems": 1,
+                    },
+                    "max_shift_angstrom": {"type": "number", "minimum": 0},
+                    "charge_tolerance_e": {"type": "number", "minimum": 0},
+                    "valence_e": {"type": "array", "items": {"type": "number"}},
+                    "bond_label": identity,
+                    "sha256": {
+                        "type": "object",
+                        "additionalProperties": {"type": "string", "pattern": "^[a-fA-F0-9]{64}$"},
+                    },
+                },
+                [
+                    "directory",
+                    "facet",
+                    "site",
+                    "clean_to_adsorbed",
+                    "max_shift_angstrom",
+                    "charge_tolerance_e",
+                ],
+            ),
+            "band_projection": object_schema(
+                {"atom": {"type": "integer", "minimum": 1}, "orbital": identity},
+                ["atom", "orbital"],
+            ),
+            "energy": {
+                **energy,
+                "description": "For dataset.study, provide hash-bound clean slab and one isolated CHON adsorbate vasprun.xml relative to workdir. Use the dos_batch XML for the adsorbed cell. IDs and monolayer coverage are declared.",
+            },
+            "adsorption": object_schema(
+                {
+                    "parent_id": {"type": "string", "minLength": 1},
+                    "substrate_id": {"type": "string", "minLength": 1},
+                    "site_label": {"type": "string", "minLength": 1},
+                    "atoms": {
+                        "type": "array",
+                        "minItems": 1,
+                        "uniqueItems": True,
+                        "items": {"type": "integer", "minimum": 1},
+                    },
+                    "species": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {"type": "string", "enum": ["C", "H", "O", "N"]},
+                    },
+                },
+                ["parent_id", "substrate_id", "site_label", "atoms", "species"],
+            ),
+        },
+        ["directory"],
+    )
+    return object_schema(
+        {
+            "components": {
+                "type": "array",
+                "uniqueItems": True,
+                "items": {
+                    "type": "string",
+                    "enum": [
+                        "locpot",
+                        "bader",
+                        "ddec",
+                        "moments",
+                        "cohp",
+                        "coop",
+                        "elf",
+                        "chgdiff",
+                        "occupied",
+                        "bands",
+                    ],
+                },
+            },
+            "windows": object_schema({"lower": window, "upper": window}, ["lower", "upper"]),
+            "dos_windows": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 12,
+                "uniqueItems": True,
+                "items": object_schema(
+                    {
+                        "reference": {
+                            "type": "string",
+                            "enum": ["fermi", "vacuum_lower", "vacuum_upper"],
+                        },
+                        "window_ev": {
+                            "type": "array",
+                            "items": {"type": "number"},
+                            "minItems": 2,
+                            "maxItems": 2,
+                        },
+                    },
+                    ["reference", "window_ev"],
+                ),
+            },
+            "surface": object_schema(
+                {
+                    "origin_c": {"type": "number", "minimum": 0, "maximum": 1},
+                    "axis_sign": {"type": "integer", "enum": [-1, 1]},
+                    "clearance_angstrom": {"type": "number", "exclusiveMinimum": 0},
+                },
+                ["origin_c", "axis_sign", "clearance_angstrom"],
+            ),
+            "neutrality_tolerance_e": {
+                "type": "number",
+                "minimum": 0,
+                "description": "Reject CHGDIFF values above the absolute integrated charge residual in electrons.",
+            },
+            "study": object_schema(
+                {
+                    "metal_site": identity,
+                    "near_degenerate_ev": {"type": "number", "minimum": 0},
+                    "features": {
+                        "type": "array",
+                        "items": identity,
+                        "uniqueItems": True,
+                        "minItems": 1,
+                        "maxItems": 32,
+                        "description": "Dataset column names for descriptive associations with electronic adsorption energy per cell. Use detail=true for evidence and exports.",
+                    },
+                },
+                ["features"],
+            ),
+            "max_range_ev": {"type": "number", "minimum": 0},
+            "spectra": object_schema(
+                {
+                    "polarization": {
+                        "type": "array",
+                        "minItems": 3,
+                        "maxItems": 3,
+                        "items": {"type": "number"},
+                    },
+                    "response": identity,
+                    "offset": {"type": "integer", "minimum": 0},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 20000},
+                }
+            ),
+            "grid_policy": {"type": "string", "enum": ["exact", "periodic_fourier"]},
+            "local_potential": {
+                "type": "boolean",
+                "description": "Include trilinear mean LOCPOT minus XML Fermi at each projected site.",
+            },
+            "charge_tolerance_e": {
+                "type": "number",
+                "minimum": 0,
+                "description": "Check Bader basin plus vacuum versus NELECT, and DDEC sum for neutral cells.",
+            },
+            "moment_threshold_mu_b": {
+                "type": "number",
+                "minimum": 0,
+                "description": "Minimum absolute local moment to count as ordered in the collinear site pattern.",
+            },
+            "workers": {"type": "integer", "minimum": 1, "maximum": 4},
+            "chunk_size": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 32,
+                "description": "Upper bound on queued sample parses in each phase. Does not change matrix order.",
+            },
+            "incremental": {
+                "type": "boolean",
+                "description": "Reuse same-process local file checks by device, inode, size, mtime and ctime. Disable to rehash all inputs.",
+            },
+            "bond_window_ev": {
+                "type": "array",
+                "minItems": 2,
+                "maxItems": 2,
+                "items": {"type": "number"},
+                "description": "Integrate both spin channels separately relative to LOBSTER Fermi.",
+            },
+            "integral_tolerance": {
+                "type": "number",
+                "minimum": 0,
+                "description": "Absolute tolerance on cumulative and list comparisons in raw integrated units.",
+            },
+            "max_spilling_percent": {"type": "number", "minimum": 0},
+            "detail": {"type": "boolean"},
+            "files": {
+                "type": "object",
+                "description": "Sample ID to companion directory under workdir. Optional SHA256 by basename, Bader valences in atom order and LOBSTER bond label.",
+                "additionalProperties": files,
+            },
+        },
+        ["components", "files"],
+    )
 
 
 def tools() -> list[ToolSpec]:
@@ -50,9 +461,14 @@ def tools() -> list[ToolSpec]:
                     "args": {"type": "array", "items": {"type": "string"}},
                     "stdin_text": {"type": "string"},
                     "mulliken_fragments": {
-                        "type": "object", "description": "Multiwfn spin populations by 1-based atom IDs",
-                        "additionalProperties": {"type": "array", "minItems": 1, "uniqueItems": True,
-                                                 "items": {"type": "integer", "minimum": 1}},
+                        "type": "object",
+                        "description": "Multiwfn spin populations by 1-based atom IDs",
+                        "additionalProperties": {
+                            "type": "array",
+                            "minItems": 1,
+                            "uniqueItems": True,
+                            "items": {"type": "integer", "minimum": 1},
+                        },
                     },
                     "workdir": {"type": "string"},
                     "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 600},
@@ -78,9 +494,26 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="critic2_run_and_parse",
-            description="Run or parse critic2 output for critical-point summaries.",
+            description="Run critic2 or use parse_only observation for DDEC6_even_tempered_net_atomic_charges.xyz, CHGDIFF, ELFCAR or LOCPOT. Supply Fermi level and half-open fractional c vacuum window for work function.",
             input_schema=object_schema(
                 {
+                    "observation": object_schema(
+                        {
+                            "source": source_schema(),
+                            "fermi_ev": {"type": "number"},
+                            "component": {
+                                "type": "string",
+                                "enum": ["total", "spin_up", "spin_down"],
+                            },
+                            "vacuum_fraction": {
+                                "type": "array",
+                                "items": {"type": "number"},
+                                "minItems": 2,
+                                "maxItems": 2,
+                            },
+                        },
+                        ["source"],
+                    ),
                     "workdir": {"type": "string"},
                     "parse_only": {"type": "boolean"},
                     "timeout_seconds": {"type": "integer"},
@@ -96,6 +529,7 @@ def tools() -> list[ToolSpec]:
                 {
                     "workdir": {"type": "string"},
                     "parse_only": {"type": "boolean"},
+                    "coop_label": {"type": "string", "description": "COOPCAR.lobster curve label"},
                     "cohp_label": {
                         "type": "string",
                         "description": "Optional COHPCAR.lobster curve label, such as average or 1.",
@@ -121,9 +555,20 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="sumo_band_dos_render",
-            description="Run or plan/parse sumo band/DOS rendering inputs and lightweight artifacts.",
+            description=(
+                "Use parse_only with analysis_batch for XML bands, spin, projections, input previews, optics, GW or Wannier .eig. "
+                "For DOS use dos_batch with one-based atoms, window_ev relative to each Fermi level and a positive near_fermi_ev radius. "
+                "Set dataset.detail=true and provide evidence.structure per sample for verified CSV. "
+                "For example, dataset.dos_windows=[{\"reference\":\"vacuum_upper\",\"window_ev\":[-6,-4]}] requires locpot, "
+                "lower/upper fractional c windows, max_range_ev and surface orientation. "
+                "Keep feature_matrix, dataset and adsorption_study together for ML. Check blockers and use dataset_subsets separately. "
+                "Use dos_batch.persistent_cache for hash-bound cross-process reuse. Correct missing or mismatched files before retrying."
+            ),
             input_schema=object_schema(
                 {
+                    "analysis_batch": analysis_schema(),
+                    "dataset": dataset_schema(),
+                    "dos_batch": dos_schema(),
                     "workdir": {"type": "string"},
                     "parse_only": {"type": "boolean"},
                     "timeout_seconds": {"type": "integer"},
@@ -134,9 +579,18 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="pyprocar_band_dos_render",
-            description="Run or plan/parse pyprocar band/DOS rendering inputs and PROCAR summary.",
+            description="Plan pyprocar rendering or use parse_only observation for collinear PROCAR bands, one-based atom and exact orbital header.",
             input_schema=object_schema(
                 {
+                    "observation": object_schema(
+                        {
+                            "source": source_schema(),
+                            "atom": {"type": "integer", "minimum": 1},
+                            "orbital": {"type": "string"},
+                            "fermi_ev": {"type": "number"},
+                        },
+                        ["source", "atom", "orbital", "fermi_ev"],
+                    ),
                     "workdir": {"type": "string"},
                     "parse_only": {"type": "boolean"},
                     "timeout_seconds": {"type": "integer"},
@@ -324,7 +778,13 @@ def bader_run_and_parse(arguments: JsonDict) -> JsonDict:
         except (ImportError, OSError, ValueError) as exc:
             summary["valence_deltas"] = {"status": "unavailable", "reason": str(exc)}
     return {
-        "status": "ok" if summary["exists"] else "missing_output",
+        "status": "missing_output"
+        if not summary["exists"]
+        else "partial"
+        if not summary["atom_count"]
+        or summary.get("valence_deltas", {}).get("status") == "unavailable"
+        else "ok",
+        "scientifically_qualified": False,
         "workdir": str(workdir),
         "run_result": run_result,
         "summary": summary,
@@ -333,6 +793,8 @@ def bader_run_and_parse(arguments: JsonDict) -> JsonDict:
 
 def critic2_run_and_parse(arguments: JsonDict) -> JsonDict:
     workdir = Path(str(arguments["workdir"])).resolve()
+    if "observation" in arguments:
+        return local_observation(arguments, workdir, bands=False)
     run_result = None
     if not bool(arguments.get("parse_only")):
         run_result = electronic_run_tool(
@@ -367,13 +829,28 @@ def lobster_run_and_parse(arguments: JsonDict) -> JsonDict:
             }
         )
     summary = parse_lobster_output(workdir / "lobsterout")
-    if label := arguments.get("cohp_label"):
+    for kind in ("cohp", "coop"):
+        label = arguments.get(kind + "_label")
+        if not label:
+            continue
         try:
-            summary["cohp"] = parse_lobster_cohp(workdir, label)
-        except (ImportError, OSError, ValueError, KeyError, IndexError) as exc:
-            summary["cohp"] = {"status": "unavailable", "reason": str(exc)}
+            summary[kind] = parse_lobster_cohp(workdir, label, kind)
+        except (
+            ImportError,
+            OSError,
+            ValueError,
+            KeyError,
+            IndexError,
+            RuntimeError,
+            TypeError,
+        ) as exc:
+            summary[kind] = {"status": "unavailable", "reason": str(exc)}
+    partial = not summary["finished"] or any(
+        summary.get(k, {}).get("status") == "unavailable" for k in ("cohp", "coop")
+    )
     return {
-        "status": "ok" if summary["exists"] else "missing_output",
+        "status": "missing_output" if not summary["exists"] else "partial" if partial else "ok",
+        "scientifically_qualified": False,
         "workdir": str(workdir),
         "run_result": run_result,
         "summary": summary,
@@ -403,8 +880,181 @@ def phonopy_run_and_parse(arguments: JsonDict) -> JsonDict:
     }
 
 
+def prepare_followup(root, record):
+    import numpy as np
+    from chem_compute_vasp.electronic_descriptors import checked_path
+    from pymatgen.io.vasp.inputs import Incar, Poscar
+    from pymatgen.io.vasp.outputs import Chgcar
+
+    from servers.vasp_input_compiler import vasp_input_bundle_compile
+
+    request = record["next"]
+    preview = record["preview"]
+    dest = root / request["directory"]
+    blockers = list(preview["blockers"])
+    result = {
+        "blockers": blockers,
+        "written": False,
+        "compiler_status": "not_called",
+        "tool": "vasp_input_bundle_compile",
+    }
+    if dest.is_symlink() or dest.exists() or not dest.resolve().is_relative_to(root):
+        blockers.append("destination_exists" if dest.exists() else "invalid_destination")
+    if blockers:
+        return result
+    files = preview["inputs"]
+    params = preview["parent_parameters"]
+    incar = Incar.from_str(files["INCAR"])
+    if params["ENMAX"] is not None:
+        incar["ENCUT"] = params["ENMAX"]
+    band = request["target"] == "bands"
+    if band:
+        if "charge" not in request:
+            blockers.append("matching_chgcar_missing")
+            return result
+        ref = request["charge"]
+        path = checked_path(root, ref, 512_000_000)
+        charge = Chgcar.from_file(str(path))
+        checked_path(root, ref, 512_000_000)
+        a = Poscar.from_str(files["POSCAR"]).structure
+        b = charge.structure
+        if (
+            a.species != b.species
+            or not np.allclose(a.lattice.matrix, b.lattice.matrix, atol=1e-5, rtol=0)
+            or any(
+                a.lattice.get_distance_and_image(x, y)[0] > 1e-5
+                for x, y in zip(a.frac_coords, b.frac_coords, strict=True)
+            )
+        ):
+            blockers.append("charge_geometry_mismatch")
+        grids = 4 if params["LSORBIT"] or params["LNONCOLLINEAR"] else params["ISPIN"]
+        if len(charge.data) != grids or not all(np.isfinite(v).all() for v in charge.data.values()):
+            blockers.append("charge_spin_grid_mismatch")
+        if (
+            params["NELECT"] is None
+            or abs(float(charge.data["total"].mean()) - params["NELECT"]) > 1e-3
+        ):
+            blockers.append("charge_electron_mismatch")
+        if params["LDAU"] and (params["LMAXMIX"] or 0) < 4:
+            blockers.append("charge_lmaxmix_insufficient")
+        result["charge"] = {**ref, "same_run_verified": False}
+        if blockers:
+            return result
+    args = dict(
+        workdir=str(dest),
+        task_family="dos_band" if band else "static",
+        poscar_content=files["POSCAR"],
+        prefer_vaspkit=False,
+        write=False,
+        defer_potcar=True,
+        incar_overrides={k: str(v) for k, v in incar.items()},
+    )
+    if band:
+        lines = []
+        for i, s in enumerate(files["KPOINTS"].splitlines()[4:]):
+            if not s.strip():
+                lines.append("")
+                continue
+            coords, _, label = s.partition("!")
+            lines.append(f"{label.strip() or 'K' + str(i)} {coords.strip()}")
+        args.update(
+            kpoints_strategy="line",
+            points_per_segment=int(files["KPOINTS"].splitlines()[1]),
+            line_path=lines,
+        )
+    else:
+        args.update(kpoints_strategy="gamma", kpoints=request["mesh"])
+    compiled = vasp_input_bundle_compile(args)
+    result.update(
+        arguments=args,
+        compiler_status=compiled["status"],
+        deferred=["POTCAR"] + (["CHGCAR"] if band else []),
+    )
+    blockers.extend(compiled.get("blockers", []))
+    if compiled["status"] == "preview":
+        from pymatgen.io.vasp.inputs import Kpoints
+
+        generated = compiled["files"]
+        actual = Incar.from_str(generated["INCAR"]["content"])
+        result["parameter_differences"] = [k for k in incar if str(actual.get(k)) != str(incar[k])]
+        if result["parameter_differences"]:
+            blockers.append("compiled_incar_mismatch")
+        expected = Kpoints.from_str(files["KPOINTS"])
+        try:
+            observed = Kpoints.from_str(generated["KPOINTS"]["content"])
+            same = (
+                expected.style == observed.style
+                and expected.num_kpts == observed.num_kpts
+                and np.allclose(expected.kpts, observed.kpts)
+            )
+        except (ValueError, TypeError, IndexError):
+            same = False
+        if not same and band:
+            # The shared line planner emits label-first points. Only translate
+            # when the planner preserved every requested endpoint.
+            text = generated["KPOINTS"]["content"].splitlines()
+            if [s.strip() for s in text[4:] if s.strip()] == [
+                s.strip() for s in lines if s.strip()
+            ] and int(text[1]) == expected.num_kpts:
+                result["kpoints_source"] = "verified_coordinate_first_preview"
+                result["KPOINTS"] = files["KPOINTS"]
+                same = True
+        if not same:
+            blockers.append("compiled_kpoints_mismatch_use_preview_kpoints")
+        result["kpoints_verified"] = bool(same)
+    return result
+
+
 def sumo_band_dos_render(arguments: JsonDict) -> JsonDict:
     workdir = Path(str(arguments["workdir"])).resolve()
+    cache = None
+    if arguments.get("parse_only") and any(
+        arguments.get(k, {}).get("persistent_cache") for k in ("analysis_batch", "dos_batch")
+    ):
+        from servers.electronic_cache import ElectronicCache
+
+        try:
+            cache = ElectronicCache()
+        except (OSError, ValueError) as exc:
+            return {"status": "blocked", "reason": str(exc)}
+    if "analysis_batch" in arguments:
+        from chem_compute_vasp.electronic_bands import batch
+
+        if not arguments.get("parse_only") or "dataset" in arguments or "dos_batch" in arguments:
+            return {"status": "blocked", "reason": "exclusive_parse_only_required"}
+        try:
+            response = batch(workdir, arguments["analysis_batch"], cache=cache)
+            for record in response["records"]:
+                if "directory" in record.get("next", {}):
+                    try:
+                        record["preparation"] = prepare_followup(workdir, record)
+                    except Exception as exc:
+                        record["preparation"] = {"blockers": [str(exc)[:140]], "written": False}
+                    if record["preparation"]["blockers"]:
+                        response["status"] = "partial"
+            return response
+        except ValueError as exc:
+            return {"status": "blocked", "reason": str(exc)}
+    if "dataset" in arguments and "dos_batch" not in arguments:
+        return {"status": "blocked", "reason": "dos_batch_required"}
+    if "dos_batch" in arguments:
+        from chem_compute_vasp.electronic_descriptors import dos_batch
+
+        if not arguments.get("parse_only"):
+            return {"status": "blocked", "reason": "parse_only_required"}
+        try:
+            if "dataset" in arguments:
+                from servers.electronic_dataset import material_dataset
+
+                return material_dataset(
+                    workdir, arguments["dos_batch"], arguments["dataset"], cache=cache
+                )
+            result = dos_batch(workdir, arguments["dos_batch"], cache=cache)
+            if cache:
+                result["disk_hits"] = cache.hits
+            return result
+        except ValueError as exc:
+            return {"status": "blocked", "reason": str(exc)}
     run_result = None
     if not bool(arguments.get("parse_only")):
         run_result = electronic_run_tool(
@@ -429,8 +1079,18 @@ def sumo_band_dos_render(arguments: JsonDict) -> JsonDict:
     }
 
 
+def local_observation(arguments, workdir, *, bands):
+    from chem_compute_vasp.electronic_descriptors import observation
+
+    if not arguments.get("parse_only"):
+        return {"status": "blocked", "reason": "parse_only_required"}
+    return observation(workdir, arguments["observation"], bands=bands)
+
+
 def pyprocar_band_dos_render(arguments: JsonDict) -> JsonDict:
     workdir = Path(str(arguments["workdir"])).resolve()
+    if "observation" in arguments:
+        return local_observation(arguments, workdir, bands=True)
     run_result = None
     if not bool(arguments.get("parse_only")):
         run_result = electronic_run_tool(
@@ -481,11 +1141,32 @@ def parse_bader_acf(path: Path) -> JsonDict:
     if not path.exists():
         return {"exists": False, "path": str(path), "atom_count": 0, "total_charge": None}
     charges = []
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+    xyz = []
+    raw = path.read_bytes()
+    vacuum = None
+    for line in raw.decode("utf-8", errors="replace").splitlines():
         values = parse_floats(line)
-        if len(values) >= 5 and line.strip() and line.split()[0].isdigit():
+        if "VACUUM CHARGE:" in line.upper() and len(values) == 1:
+            vacuum = values[0]
+        if line.strip() and line.split()[0].isdigit():
+            if (
+                len(values) < 5
+                or values[0] != len(charges) + 1
+                or not all(map(math.isfinite, values))
+            ):
+                return {
+                    "exists": True,
+                    "path": str(path),
+                    "atom_count": 0,
+                    "reason": "invalid_acf_row",
+                }
             charges.append(values[4])
+            xyz.append(values[1:4])
     return {
+        "source_sha256": hashlib.sha256(raw).hexdigest(),
+        "vacuum_e": vacuum,
+        "basin_electrons": charges,
+        "xyz_angstrom": xyz,
         "exists": True,
         "path": str(path),
         "atom_count": len(charges),
@@ -502,7 +1183,8 @@ def bader_valence_deltas(workdir: Path, summary: JsonDict) -> JsonDict:
     potentials = Potcar.from_file(workdir / "POTCAR")
     charges = summary.get("charges") or []
     if (
-        not charges or len(charges) != len(poscar.structure)
+        not charges
+        or len(charges) != len(poscar.structure)
         or poscar.site_symbols != [potential.element for potential in potentials]
     ):
         raise ValueError("bader_poscar_potcar_atom_order_or_count_mismatch")
@@ -516,7 +1198,14 @@ def bader_valence_deltas(workdir: Path, summary: JsonDict) -> JsonDict:
         "convention": "bader_population_minus_paw_valence",
         "index_base": 1,
         "atoms": [
-            {"atom_index": i, "bader_e": charge, "zval_e": zval, "delta_e": charge - zval}
+            {
+                "atom_index": i,
+                "bader_e": charge,
+                "zval_e": zval,
+                "delta_e": charge - zval,
+                "net_charge_e": zval - charge,
+                "electron_gain_e": charge - zval,
+            }
             for i, (charge, zval) in enumerate(zip(charges, reference, strict=True), 1)
         ],
     }
@@ -555,35 +1244,105 @@ def parse_lobster_output(path: Path) -> JsonDict:
     return {
         "exists": True,
         "path": str(path),
-        "finished": "finished" in text.lower(),
+        "finished": bool(
+            re.search(r"^\s*(?:LOBSTER\s+)?finished\b(?!\s+with errors)", text, re.I | re.M)
+        ),
+        "spilling_by_occurrence_percent": [
+            float(v) for v in re.findall(r"total spilling:\s*([+-]?\d+(?:\.\d+)?)\s*%", text, re.I)
+        ],
+        "source_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
         "total_spilling_percent": spilling,
     }
 
 
-def parse_lobster_cohp(workdir: Path, label: str) -> JsonDict:
-    from pymatgen.io.lobster import Cohpcar
+def parse_lobster_cohp(workdir: Path, label: str, kind="cohp") -> JsonDict:
+    from pymatgen.io.lobster import Cohpcar, Icohplist
 
-    path = (workdir / "COHPCAR.lobster").resolve()
+    path = (workdir / (kind.upper() + "CAR.lobster")).resolve()
     if not path.is_relative_to(workdir) or not path.is_file() or path.stat().st_size > 32_000_000:
         raise ValueError("bounded_cohpcar_required_under_workdir")
-    source = Cohpcar(filename=str(path))
+    source = Cohpcar(filename=str(path), are_coops=kind == "coop")
+    if not math.isfinite(source.efermi):
+        raise ValueError("invalid_lobster_fermi")
+    with path.open() as stream:
+        next(stream)
+        count = int(next(stream).split()[0]) - 1
+        next(stream)
+        headers = [next(stream) for _ in range(count)]
+    orbital_count = sum("[" in h for h in headers)
+    if orbital_count != sum(len(v) for v in (source.orb_res_cohp or {}).values()):
+        raise ValueError("duplicate_or_unsupported_orbital_projection")
     energies = source.energies.tolist()
     if not 0 < len(energies) <= 10_000 or not all(map(math.isfinite, energies)):
         raise ValueError("cohp_energy_grid_invalid")
-    data = source.cohp_data[label]["COHP"]
+    if label not in source.cohp_data or source.cohp_data[label].get("COHP") is None:
+        raise ValueError("bond_not_projected")
+    bond = source.cohp_data[label]
+    data = bond["COHP"]
+    sites = [int(i) + 1 for i in bond.get("sites", [])]
+    record = None
+    companion = (workdir / ("I" + kind.upper() + "LIST.lobster")).resolve()
+    if (
+        sites
+        and companion.is_relative_to(workdir)
+        and companion.is_file()
+        and companion.stat().st_size <= 32_000_000
+    ):
+        entry = Icohplist(filename=str(companion), are_coops=kind == "coop").icohplist[label]
+        entries = [
+            line.split()
+            for line in companion.read_text().splitlines()
+            if line.split() and line.split()[0] == label and "_" not in line.split()[1]
+        ]
+        if not entries or len(entries) != (
+            2 if source.is_spin_polarized and len(entries[0]) != 9 else 1
+        ):
+            raise ValueError("ambiguous_periodic_bond")
+        fields = entries[0]
+        if len(entries) > 1 and entries[1][1:7] != fields[1:7]:
+            raise ValueError("spin_image_mismatch")
+        if (
+            [int(re.search(r"\d+$", a)[0]) for a in fields[1:3]] != sites
+            or abs(entry["length"] - bond["length"]) > 0.001
+            or set(data) != set(entry["icohp"])
+        ):
+            raise ValueError("bond_list_mismatch")
+        record = {
+            "endpoints": fields[1:3],
+            "translation": list(entry["translation"]) if len(fields) >= 8 else None,
+            "source_sha256": hashlib.sha256(companion.read_bytes()).hexdigest(),
+            "same_run_verified": False,
+        }
     channels = {}
     for spin, values in data.items():
-        minus_cohp = (-values).tolist()
+        minus_cohp = (-values if kind == "cohp" else values).tolist()
+        integrated = bond["ICOHP"][spin].tolist()
+        if len(integrated) != len(energies) or not all(map(math.isfinite, integrated)):
+            raise ValueError("integrated_curve_invalid")
         if len(minus_cohp) != len(energies) or not all(map(math.isfinite, minus_cohp)):
             raise ValueError("cohp_curve_invalid")
         channels["up" if int(spin) == 1 else "down"] = {
+            "integrated_raw": integrated,
+            "raw": values.tolist(),
+            "list_value_raw": entry["icohp"][spin] if record else None,
             "bonding": [max(0.0, value) for value in minus_cohp],
             "antibonding": [min(0.0, value) for value in minus_cohp],
         }
     return {
-        "status": "parsed", "source": str(path), "label": label,
-        "energy_ev": energies, "energy_reference": "as_stored",
-        "convention": "minus_cohp", "channels": channels,
+        "status": "parsed",
+        "source": str(path),
+        "label": label,
+        "energy_ev": energies,
+        "energy_reference": "as_stored",
+        "fermi_ev": float(source.efermi),
+        "orbital_pairs": sorted((source.orb_res_cohp or {}).get(label, {})),
+        "convention": "minus_cohp" if kind == "cohp" else "coop",
+        "channels": channels,
+        "sites_1based": sites,
+        "length_angstrom": bond.get("length"),
+        "list_record": record,
+        "spin_polarized": source.is_spin_polarized,
+        "source_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
     }
 
 
@@ -634,8 +1393,13 @@ def parse_wannier_summary(win: Path, wout: Path) -> JsonDict:
             num_wann = int(match.group(1))
     total_spread = None
     if wout.exists():
-        values = parse_floats(wout.read_text(encoding="utf-8", errors="replace"))
-        total_spread = values[-1] if values else None
+        text = wout.read_text(encoding="utf-8", errors="replace")
+        values = re.findall(
+            r"(?im)^\s*(?:Total spread|Omega Total|Total Spread \(Ang\^2\))\s*[:=]?\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[EeDd][+-]?\d+)?)\s*$",
+            text,
+        )
+        if values:
+            total_spread = float(values[-1].upper().replace("D", "E"))
     return {
         "num_wann": num_wann,
         "total_spread": total_spread,

@@ -9,6 +9,17 @@ INPUT = b"! HF STO-3G Opt Freq\n%pal nprocs 2 end\n%maxcore 256\n* xyz 0 1\nH 0 
 RESOURCES = {"nodes": 1, "ntasks": 2, "mem": "1GB", "partition": "test", "walltime": "00:05:00"}
 
 
+def test_embedding_and_hessian_are_required_input_dependencies():
+    inp = b'%pointcharges "env.pc"\n%geom InHess Read InHessName "old.hess" end\n' + INPUT.replace(
+        b" Opt", b" CPCM(water) OptTS"
+    )
+    checked = OrcaProjectEngine(None).check({"h2.inp": inp}, {"resources": RESOURCES})
+    assert not checked["can_submit"]
+    assert checked["input_audit"]["solvent_requests"] == [{"model": "CPCM", "solvent": "water"}]
+    for name in ("env.pc", "old.hess"):
+        assert "orca_input_dependency_missing:" + name in checked["blockers"]
+
+
 def test_native_orca_resources_and_launch_contract():
     engine = OrcaProjectEngine(None)
     arguments = {
@@ -97,6 +108,27 @@ def test_external_final_geometry_recovery_updates_xyz_and_preserves_input(monkey
     assert recovered["h2.inp"] == original["h2.inp"]
     geometry = module.OrcaWorkbenchAdapter().read_structure("h2.xyz", recovered["h2.xyz"])
     assert geometry["positions"][1][2] == 0.75
+
+
+def test_restart_rejects_wrong_state_and_missing_or_empty_dependencies(monkeypatch, tmp_path):
+    import chem_compute_orca.project_engine as module
+
+    engine = OrcaProjectEngine(None)
+    data = {"charge": 1, "mult": 2, "atomnos": [1, 1], "atomcoords": [[[0, 0, 0], [0, 0, 0.8]]]}
+    monkeypatch.setattr(
+        module,
+        "parse_output",
+        lambda path: {"source_unchanged": True, "cclib": {"status": "ok", "data": data}},
+    )
+    with pytest.raises(ValueError, match="charge_input_mismatch"):
+        engine.final_geometry_inputs(
+            {"h2.inp": INPUT}, tmp_path / "h2.out", {"input_file": "h2.inp"}
+        )
+    bundle = {"h2.inp": b'! MOREAD\n%moinp "prior.gbw"\n' + INPUT, "prior.gbw": b""}
+    assert not engine.check(bundle, {"resources": RESOURCES})["can_submit"]
+    assert not engine.check({"h2.inp": b"! MOREAD\n" + INPUT}, {"resources": RESOURCES})[
+        "can_submit"
+    ]
 
 
 def test_progress_observes_the_current_output_tail_without_inventing_percentage():

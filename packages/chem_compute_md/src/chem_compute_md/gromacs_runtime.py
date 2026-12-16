@@ -132,7 +132,7 @@ def tools() -> list[ToolSpec]:
             name="md_system_preflight",
             description=(
                 "Check whether MD system/topology/force-field/backend references are declared. "
-                "Does not validate referenced files or system runnability; not required before GROMACS submit."
+                "Optionally plan packing, check local GRO/TOP with OpenMM or render a GROMACS chain."
             ),
             input_schema=object_schema(
                 {
@@ -143,7 +143,12 @@ def tools() -> list[ToolSpec]:
                     "box_ref": {"type": "string"},
                     "backend_profile_ref": {"type": "string"},
                     "trajectory_ref": {"type": "string"},
-                    "parameters": {"type": "object"},
+                    "parameters": {"type": "object", "properties": {
+                        "openmm_check":{"type":"boolean","description":"Read local GRO/TOP paths and construct a neutral OpenMM system without running dynamics."},
+                        "packmol":{"type":"object","description":"Neutral mixture. Supply box_nm [x,y,z], seed, tolerance_angstrom and components with name, charge_e and count or target_mol_L (ties up). Optional z_nm slab [lo,hi] sets target volume. fixed=true preserves one electrode PDB. Uses name.pdb in topology order."},
+                        "cutoff_nm":{"type":"number","exclusiveMinimum":0,"description":"Check against half the shortest GRO cell height via OpenMM."},
+                        "gromacs_pipeline": {"type":"object","description":"Render Bash for local .gro and .top basenames in an isolated directory. Supply mdp texts keyed em/nvt/npt/production, distinct integer seeds (NVT gen-vel=yes without gen-seed), optional resume=nvt/npt/production or mapping from seed strings to individual stages (omitted seeds start fresh) using original TPR/CPT and generated sha256 file. Optional equilibration maps nvt/npt to Temperature (K), Pressure (bar) or Density (kg/m3) with [min_mean, max_mean, max_abs_half_drift, even_tail_count]."}
+                    }},
                     "resources": {"type": "object"},
                     "task_id": {"type": "string"},
                 }
@@ -285,12 +290,34 @@ def md_system_preflight(arguments: JsonDict) -> JsonDict:
     refs = {field: optional_string(arguments.get(field)) for field in required_refs}
     missing = [field for field, value in refs.items() if not value]
     blockers = ["md_system_readiness_refs_missing"] if missing else []
+    details = {}
+    parameters = arguments.get("parameters") or {}
+    if not missing and ("packmol" in parameters or parameters.get("openmm_check") or "cutoff_nm" in parameters):
+        from chem_compute_md.solution import packing, topology_check
+
+        try:
+            if "packmol" in parameters:
+                details["packing"] = packing(parameters["packmol"], refs["coordinate_ref"])
+            if parameters.get("openmm_check") or "cutoff_nm" in parameters:
+                details["openmm"] = topology_check(refs["coordinate_ref"], refs["topology_ref"],parameters.get("packmol"),parameters.get("cutoff_nm"))
+        except (ImportError, OSError, ValueError, TypeError, KeyError, IndexError, RuntimeError) as exc:
+            blockers.append("md_solution_check_failed")
+            details["solution_diagnostic"] = str(exc)
+    if not missing and "gromacs_pipeline" in parameters:
+        from chem_compute_md.stage_chain import stage_plan
+
+        try:
+            details["pipeline"] = stage_plan(parameters["gromacs_pipeline"], refs["coordinate_ref"], refs["topology_ref"])
+        except ValueError as exc:
+            blockers.append("invalid_gromacs_pipeline")
+            details["diagnostic"] = str(exc)
     trajectory_ref = optional_string(arguments.get("trajectory_ref"))
     trajectory_blockers = [] if trajectory_ref else ["trajectory_not_produced"]
     return md_engine_boundary_payload(
         {
             "status": "PASS" if not blockers else "BLOCK",
-            "references_declared": not blockers,
+            "references_declared": not missing,
+            **details,
             "references_validated": False,
             "runnable_system_verified": False,
             **refs,
@@ -305,7 +332,7 @@ def md_system_preflight(arguments: JsonDict) -> JsonDict:
                 ),
             },
             "qualification_boundary": (
-                "Checks reference presence only; does not read referenced files, verify a runnable system, "
+                "Only explicit openmm_check reads local inputs. Does not verify a runnable system, "
                 "run MD, validate force-field science, or release claim evidence"
             ),
         },

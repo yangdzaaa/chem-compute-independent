@@ -29,11 +29,21 @@ FAMILIES = {
 
 def capabilities(executable: str | None = None) -> dict[str, Any]:
     executable = executable or os.environ.get("CHEM_COMPUTE_MULTIWFN_EXECUTABLE")
+    candidate = shutil.which("Multiwfn") or shutil.which("multiwfn")
     path = Path(executable).expanduser() if executable else None
-    return {"backend": "Multiwfn", "adapter_version": "ester-studio.multiwfn.v2.2.3",
-        "configured": bool(path and path.is_file()), "executable": str(path) if path else None,
+    if path and path.name == str(executable):
+        located = shutil.which(str(executable))
+        path = Path(located) if located else None
+    available = bool(path and path.is_file() and os.access(path, os.X_OK))
+    reason = None if available else (
+        "multiwfn_executable_not_configured" if not executable else
+        "multiwfn_executable_missing" if not path or not path.is_file() else
+        "multiwfn_executable_not_executable")
+    return {"backend": "Multiwfn", "adapter_version": "ester-studio.multiwfn.v2.2.3", "result_schema": "molecular.native.v1",
+        "configured": available, "executable": str(path.absolute()) if path else None,
+        "path_candidate": candidate, "configuration_error": reason,
         "configuration_variable": "CHEM_COMPUTE_MULTIWFN_EXECUTABLE", "families": FAMILIES,
-        "execution_available": bool(path and path.is_file()),
+        "execution_available": available,
         "native_numeric_validation": "requires configured native executable"}
 
 
@@ -50,7 +60,10 @@ def backend_identity(executable: str | None = None) -> dict[str, Any]:
     path = Path(configured["executable"])
     with path.open("rb") as stream:
         configured["binary_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
-    settings = path.parent / "settings.ini"
+    settings = path.resolve().parent / "settings.ini"
+    directory = os.environ.get("Multiwfnpath")  # noqa: SIM112 - native case-sensitive name
+    if not settings.exists() and directory:
+        settings = Path(directory) / "settings.ini"
     configured["settings_sha256"] = hashlib.sha256(settings.read_bytes()).hexdigest() if settings.is_file() else None
     return configured
 
@@ -76,7 +89,7 @@ def _jsonable(value):
 def run(request: dict[str, Any], *, workspace: Path, executable: str | None = None) -> dict[str, Any]:
     configured = request.get("_backend_identity") or backend_identity(executable)
     if not configured["configured"]:
-        return {"status": "blocked", "blockers": ["multiwfn_executable_not_configured"], "backend": configured}
+        return {"status": "blocked", "blockers": [configured.get("configuration_error") or "multiwfn_executable_not_configured"], "backend": configured}
     family = request["family"]
     operation = request.get("operation", "run")
     if family not in FAMILIES:
@@ -160,7 +173,8 @@ def run(request: dict[str, Any], *, workspace: Path, executable: str | None = No
         closed = getattr(importlib.import_module("chem_compute_core._ester." + module_name), name)(str(workspace))
         try:
             closed.handle({**opened, **request.get("companions", {}), "command": "open"})
-            result = closed.handle({"command": "run", "request": {**parameters, "stamp": stamp}})
+            payload = {**parameters, "stamp": stamp}
+            result = closed.handle({**(payload if family=="reactivity" else {"request": payload}), "command": "run"})
             result = _jsonable(result)
             retain_outputs()
         finally:
@@ -187,6 +201,7 @@ def run(request: dict[str, Any], *, workspace: Path, executable: str | None = No
             closed.close()
         closed = None
     return {"status": "analyzed", "analysis_id": analysis_id, "backend": configured,
+        "schema_version": "molecular.native.v1", "family":family, "source_sha256":source.get("sourceRevision"),
         "result": _jsonable(result), "native_artifact_paths": [str(path) for path in artifact_paths],
         "binary_sha256": binary_sha256, "settings_sha256": settings_sha256,
         "scientific_qualification_passed": False}

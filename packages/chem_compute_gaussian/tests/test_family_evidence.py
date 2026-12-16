@@ -23,11 +23,55 @@ def test_specialized_gate_requires_actual_family_data(kind, tmp_path):
         "parsed"
     ]
     result = gate_gaussian_result(kind, {"parsed": parsed, "spin_tolerance": 0.05})
-    assert result["status"] == "PASS", result["blockers"]
+    if kind == "irc":
+        assert result["status"] == "BLOCK"
+        assert result["blockers"] == ["irc_endpoint_identity_requires_irc_endpoints"]
+    else:
+        assert result["status"] == "PASS", result["blockers"]
     assert not result["can_promote_to_claim_evidence"]
     assert (
         gate_gaussian_result(kind, {"log_text": END, "spin_tolerance": 0.05})["status"] == "BLOCK"
     )
+
+
+def test_irc_distinct_points_and_completion_after_last_requested_direction():
+    forward, reverse = EVIDENCE["irc"].split("Reaction path calculation complete.", 1)
+    repeated = forward.replace("Number 2", "Number 1") + "Reaction path calculation complete."
+    assert (
+        gate_gaussian_result("irc", {"log_text": repeated + END, "irc_directions": ["forward"]})[
+            "status"
+        ]
+        == "BLOCK"
+    )
+    partial = forward + "Reaction path calculation complete." + reverse.split("Reaction")[0] + END
+    assert gate_gaussian_result("irc", {"log_text": partial})["status"] == "BLOCK"
+    assert gate_gaussian_result("irc", {"log_text": partial, "irc_directions": ["forward"]})[
+        "blockers"
+    ] == ["irc_endpoint_identity_requires_irc_endpoints"]
+
+
+def test_repeated_oniom_gridpoint_does_not_supply_missing_layers():
+    log = (EVIDENCE["oniom"].splitlines()[0] + "\n") * 3 + "ONIOM: extrapolated energy = -6.0"
+    assert gate_gaussian_result("oniom", {"log_text": log + END})["status"] == "BLOCK"
+
+
+def test_oniom_rejects_wrong_layer_roles_and_unfinished_cycle():
+    for log in (
+        EVIDENCE["oniom"].replace("high", "low"),
+        EVIDENCE["oniom"].replace("= -6.0", "= -5.9"),
+        EVIDENCE["oniom"] + "\n" + EVIDENCE["oniom"].splitlines()[0],
+    ):
+        assert gate_gaussian_result("oniom", {"log_text": log + END})["status"] == "BLOCK"
+
+
+def test_counterpoise_interaction_and_incomplete_last_summary(tmp_path):
+    log = EVIDENCE["counterpoise"] + "\n sum of fragments = -1.19\n"
+    path = tmp_path / "cp.log"
+    path.write_text(log + END)
+    parsed = parse_gaussian_file({"path": str(path), "use_cclib": False})["parsed"]
+    assert parsed["family_evidence"]["cp_interaction_energy_hartree"] == pytest.approx(-0.01)
+    log += "Counterpoise corrected energy = -1.3"
+    assert gate_gaussian_result("counterpoise", {"log_text": log + END})["status"] == "BLOCK"
 
 
 def test_hidden_middle_error_is_not_lost(tmp_path):

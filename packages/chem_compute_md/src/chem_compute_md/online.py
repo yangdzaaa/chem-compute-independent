@@ -1,0 +1,147 @@
+"""Growing XDR input and mergeable observables."""
+
+import hashlib
+from pathlib import Path
+
+import numpy as np
+
+
+def validate_header(raw, pos, suffix, remaining):
+    """Validate the XDR magic while allowing an unfinished trailing word."""
+    magic = {".xtc": 1995, ".trr": 1993}[suffix].to_bytes(4, "big")
+    raw.seek(pos)
+    header = raw.read(min(remaining, 4))
+    if not magic.startswith(header):
+        raise ValueError(f"invalid {suffix} frame header at byte {pos}")
+
+
+def growing_blocks(path, atoms, chunk, interval, target, state, cursor, overlap=0):
+    from MDAnalysis.lib.formats.libmdaxdr import TRRFile, XTCFile
+
+    p = Path(path)
+    cls = {".xtc": XTCFile, ".trr": TRRFile}.get(p.suffix.lower())
+    if cls is None:
+        raise ValueError("require XTC/TRR")
+    old = state.get("cursor", {})
+    pos = old.get("bytes", 0)
+    limit = p.stat().st_size
+    if pos > limit or pos < 0:
+        raise ValueError("trajectory prefix truncated")
+    digest = hashlib.sha256()
+    previous, dt, last = old.get("time"), state.get("interval"), state.get("last_step")
+    with p.open("rb") as raw, p.open("rb") as headers:
+
+        def advance(stop):
+            while raw.tell() < stop:
+                part = raw.read(min(1048576, stop - raw.tell()))
+                if not part:
+                    raise ValueError("trajectory prefix shortened")
+                digest.update(part)
+
+        advance(pos)
+        if old and digest.hexdigest() != old["sha256"]:
+            raise ValueError("trajectory prefix changed")
+        with cls(str(p)) as stream:
+            if stream.n_atoms != atoms:
+                raise ValueError("atom count mismatch")
+            stream._bytes_seek(pos)
+            for _ in range(overlap):
+                validate_header(headers, pos, p.suffix.lower(), limit - pos)
+                stream.read()
+                pos = stream._bytes_tell()
+            frames = []
+            while pos < limit:
+                validate_header(headers, pos, p.suffix.lower(), limit - pos)
+                try:
+                    frame = stream.read()
+                except (EOFError, StopIteration, OSError):
+                    break
+                end = stream._bytes_tell()
+                if end > limit:
+                    break
+                if end <= pos or not getattr(frame, "hasx", True) or not np.isfinite(frame.time):
+                    raise ValueError("invalid XDR frame")
+                if previous is not None:
+                    delta = frame.time - previous
+                    if dt is None:
+                        dt = delta
+                    if delta <= 0 or not np.isclose(
+                        delta,
+                        dt,
+                        atol=max(1e-7, 2 * float(np.spacing(np.float32(abs(frame.time))))),
+                    ):
+                        raise ValueError("time gap in growing trajectory")
+                    if interval and frame.step - last != interval:
+                        raise ValueError("step gap in growing trajectory")
+                previous, last, pos = frame.time, frame.step, end
+                frames.append((frame.x, frame.time, frame.step, frame.box))
+                if len(frames) >= min(chunk, max(1, 500000 // atoms)):
+                    yield tuple(map(np.asarray, zip(*frames, strict=True)))
+                    frames = []
+            if frames:
+                yield tuple(map(np.asarray, zip(*frames, strict=True)))
+        advance(pos)
+    if target is not None and (last != target or pos != limit):
+        raise ValueError("incomplete production or pending tail")
+    cursor.update(bytes=pos, time=previous, sha256=digest.hexdigest(), pending_bytes=limit - pos)
+
+
+def pair_counts(xyz, cell, carbon, nitrogen, edges, vectors):
+    """Group frame pairs in bounded tiles, using the same MIC for both readers."""
+    hist = np.zeros(len(edges) - 1, dtype=np.int64)
+    pairs = len(carbon) * len(nitrogen)
+    batch = max(1, 32768 // pairs)
+    c, n = np.asarray(carbon), np.asarray(nitrogen)
+    for start in range(0, len(xyz), batch):
+        sl = slice(start, start + batch)
+        for first in range(0, pairs, 32768):
+            ids = np.arange(first, min(first + 32768, pairs))
+            diffs = xyz[sl, n[ids % len(n)]] - xyz[sl, c[ids // len(n)]]
+            distances = np.linalg.norm(vectors(diffs, cell[sl]), axis=-1)
+            hist += np.histogram(distances, edges)[0]
+    return hist
+
+
+def observe(stats, options, xyz, cell, edges, project, vectors, bins):
+    pairs = options.get("orientation")
+    if pairs:
+        a, b = zip(*pairs, strict=True)
+        z, _, _, normal, _, _ = project(xyz, cell, options["surface"], edges)
+        v = vectors(xyz[:, b] - xyz[:, a], cell)
+        lengths = np.linalg.norm(v, axis=2)
+        if np.any(lengths == 0):
+            raise ValueError("zero orientation vector")
+        cos = np.einsum("faj,fj->fa", v, normal) / lengths
+        for name, weights in (("count", None), ("sum", cos)):
+            stats[name] = (
+                np.asarray(stats.get(name, 0)) + np.histogram(z[:, a], edges, weights=weights)[0]
+            ).tolist()
+    if "rdf_edges_nm" in options:
+        r = bins(options["rdf_edges_nm"], 0.5 / np.linalg.norm(np.linalg.inv(cell), axis=1).max())
+        if r[0] != 0:
+            raise ValueError("RDF must start at zero")
+        hist = pair_counts(xyz, cell, options["carbon"], options["nitrogen"], r, vectors)
+        stats["hist"] = (np.asarray(stats.get("hist", 0)) + hist).tolist()
+        stats["inverse_volume"] = stats.get("inverse_volume", 0) + float(
+            np.sum(1 / np.linalg.det(cell))
+        )
+
+
+def report(stats, options, result):
+    if "count" in stats:
+        result["orientation_cos_normal"] = [
+            s / n if n else None for s, n in zip(stats["sum"], stats["count"], strict=True)
+        ]
+    if "hist" in stats:
+        r = np.asarray(options["rdf_edges_nm"])
+        hist = np.asarray(stats["hist"])
+        nc = len(options["carbon"])
+        ideal = (
+            4 * np.pi / 3 * np.diff(r**3) * nc * len(options["nitrogen"]) * stats["inverse_volume"]
+        )
+        result["CN"] = dict(
+            edges_nm=r.tolist(),
+            rdf=(hist / ideal).tolist(),
+            coordination=(hist.cumsum() / (result["frames"] * nc)).tolist(),
+            normalization="full cell ideal gas",
+        )

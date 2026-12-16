@@ -1,0 +1,391 @@
+"""Bounded raw XTC/TRR blocks with validated temporal joins."""
+
+from pathlib import Path
+
+import numpy as np
+
+
+def _read(stream, count, atoms):
+    xyz, t, s, box = stream.read(n_frames=count)[:4]
+    if len(t) != count or xyz.shape[1] != atoms or box is None or not np.isfinite(t).all():
+        raise ValueError("incomplete frames, invalid periodic cell or atom count mismatch")
+    return xyz, t.astype(float), s.astype(np.int64), box
+
+
+def _overlap(md, prior, current, t, atoms, chunk, step_interval):
+    # Re-read just the overlapping suffix. Avoid keeping all previous coordinates.
+    matched = 0
+    for path, offset, count, first, last in prior:
+        if t > last:
+            continue
+        with md.open(path, "r") as previous:
+            lo, hi = offset, offset + count
+            if t > first:
+                while lo < hi:
+                    mid = (lo + hi) // 2
+                    previous.seek(mid)
+                    if _read(previous, 1, atoms)[1][0] < t:
+                        lo = mid + 1
+                    else:
+                        hi = mid
+            previous.seek(lo)
+            for i in range(lo, offset + count, chunk):
+                size = min(chunk, offset + count - i)
+                if matched + size > len(current):
+                    raise ValueError("conflicting overlap or truncated restart")
+                a = _read(previous, size, atoms)
+                b = _read(current, size, atoms)
+                if any(
+                    not np.array_equal(a[k], b[k])
+                    for k in ((0, 1, 2, 3) if step_interval else (0, 1, 3))
+                ):
+                    raise ValueError("conflicting overlap")
+                matched += size
+    return matched
+
+
+def _check_tail(path, offset):
+    """An XDR index can silently stop at a damaged frame before EOF."""
+    try:
+        from MDAnalysis.lib.formats.libmdaxdr import TRRFile, XTCFile
+    except ImportError:
+        return
+    source = Path(path)
+    cls = XTCFile if source.suffix.lower() == ".xtc" else TRRFile
+    with cls(path) as stream:
+        stream._bytes_seek(int(offset))
+        try:
+            stream.read()
+        except (OSError, EOFError, StopIteration) as exc:
+            raise ValueError(f"incomplete final frame in {source.name}") from exc
+        if stream._bytes_tell() != source.stat().st_size:
+            raise ValueError(f"unread bytes after last indexed frame in {source.name}")
+
+
+def blocks(
+    paths,
+    atoms,
+    chunk_frames,
+    step_interval,
+    expected_last_step,
+    history,
+    prior=None,
+    max_interval_ps=None,
+):
+    import mdtraj as md
+
+    if not 1 <= chunk_frames <= 65536 or (step_interval is not None and step_interval < 1):
+        raise ValueError("invalid chunk size or step interval")
+    chunk = min(chunk_frames, max(1, 500000 // atoms))
+    previous = last_step = dt = None
+    if prior:
+        previous = history[-1][-1]
+        last_step = prior["last_step"]
+        dt = prior["interval"]
+    for path in map(str, paths):
+        if Path(path).suffix.lower() not in {".xtc", ".trr"}:
+            raise ValueError("supply ordered XTC/TRR files")
+        with md.open(path, "r") as f:
+            count = len(f)
+            if not count:
+                raise ValueError("empty segment")
+            _check_tail(path, f.offsets[-1])
+            first = _read(f, 1, atoms)[1][0]
+            f.seek(0)
+            overlap = 0
+            if previous is not None and first <= previous:
+                overlap = _overlap(md, history, f, first, atoms, chunk, step_interval)
+            if overlap >= count:
+                raise ValueError("segment contributes no new frames")
+            for i in range(overlap, count, chunk):
+                xyz, t, s, box = _read(f, min(chunk, count - i), atoms)
+                if i == overlap:
+                    first = t[0]
+                times = t if previous is None else np.r_[previous, t]
+                steps = s if last_step is None else np.r_[last_step, s]
+                delta = np.diff(times)
+                if len(delta):
+                    if dt is None:
+                        dt = delta[0]
+                    tol = max(1e-7, 2 * float(np.spacing(np.float32(abs(times).max()))))
+                    valid = (
+                        np.all(delta <= max_interval_ps + tol)
+                        if max_interval_ps is not None
+                        else np.allclose(delta, dt, atol=tol, rtol=1e-5)
+                    )
+                    if np.any(delta <= 0) or not valid:
+                        raise ValueError("time reset or missing saved frame")
+                    if step_interval and np.any(np.diff(steps) != step_interval):
+                        raise ValueError("missing or inconsistent integrator step")
+                previous, last_step = t[-1], s[-1]
+                yield xyz, t, s, box
+            history.append((path, overlap, count - overlap, float(first), float(previous)))
+    if expected_last_step is not None and last_step != expected_last_step:
+        raise ValueError("trajectory final step differs from requested step")
+
+
+def _rolling(paths, atoms, chunk, interval, target, state, cursor, history):
+    import mdtraj as md
+
+    from chem_compute_md.online import growing_blocks
+
+    prior = state
+    dt = state.get("interval")
+    previous = state.get("cursor", {}).get("time")
+    last = state.get("last_step")
+    begin = max(0, len(history) - 1)
+    for i in range(begin, len(paths)):
+        path = str(paths[i])
+        offset = count = 0
+        first = None
+        if i < len(history):
+            _, offset, count, first, _ = history.pop()
+            skip = 0
+        else:
+            skip = 0
+            if history:
+                with md.open(path, "r") as stream:
+                    start = _read(stream, 1, atoms)[1][0]
+                    if start <= previous:
+                        stream.seek(0)
+                        skip = _overlap(md, history, stream, start, atoms, chunk, interval)
+                        offset = skip
+            prior = {"interval": dt, "last_step": last}
+        cursor.clear()
+        for batch in growing_blocks(path, atoms, chunk, interval, None, prior, cursor, skip):
+            times = batch[1]
+            if first is None:
+                first = float(times[0])
+            if previous is not None:
+                if dt is None:
+                    dt = float(times[0]) - previous
+                if dt <= 0 or not np.isclose(
+                    times[0] - previous,
+                    dt,
+                    atol=max(1e-7, 2 * float(np.spacing(np.float32(abs(times[0]))))),
+                ):
+                    raise ValueError("time gap in growing segments")
+                if interval and batch[2][0] - last != interval:
+                    raise ValueError("step gap in growing segments")
+            if dt is None and len(times) > 1:
+                dt = float(times[1] - times[0])
+            last = int(batch[2][-1])
+            previous = float(times[-1])
+            count += len(times)
+            yield batch
+        if not count or (cursor["pending_bytes"] and i < len(paths) - 1):
+            raise ValueError("empty segment or incomplete nonterminal frame")
+        history.append((path, offset, count, first, previous))
+    if target is not None and (last != target or cursor["pending_bytes"]):
+        raise ValueError("incomplete production or pending tail")
+
+
+def _identity(path):
+    p = Path(path).resolve()
+    stat = p.stat()
+    return [
+        str(p),
+        stat.st_size,
+        str(stat.st_mtime_ns),
+        str(stat.st_ctime_ns),
+        str(stat.st_dev),
+        str(stat.st_ino),
+    ]
+
+
+def density(paths, topology, atoms, discard, stride, seed, state, options, project):
+    """Resume over closed segments. Welford moments require storage only per bin."""
+    import hashlib
+    import json
+
+    chunk = options.pop("chunk_frames", 256)
+    rebuild_changed = options.pop("rebuild_changed", False)
+    from chem_compute_md.online import observe, report
+
+    vectors = options.pop("_vectors")
+    validate_bins = options.pop("_bins")
+    target = options.pop("expected_last_step", None)
+    if set(options) - {
+        "surface",
+        "carbon",
+        "nitrogen",
+        "edges_nm",
+        "block_frames",
+        "step_interval",
+        "growing",
+        "orientation",
+        "rdf_edges_nm",
+    }:
+        raise ValueError("density detail accepts selections and sampling only")
+    surface, c, n = [options[key] for key in ("surface", "carbon", "nitrogen")]
+    ids = surface + c + n
+    if not all((surface, c, n)) or len(set(ids)) != len(ids) or min(ids) < 0 or max(ids) >= atoms:
+        raise ValueError("invalid density selections")
+    width = options["block_frames"]
+    edges = options["edges_nm"]
+    if width < 1 or len(edges) < 2:
+        raise ValueError("invalid block or grid")
+    config = hashlib.sha256(
+        json.dumps([_identity(topology), discard, stride, seed, options], sort_keys=True).encode()
+    ).hexdigest()
+    files = [_identity(p) for p in paths]
+    state = dict(state or {})
+    rebuilt = False
+    if state:
+        expected = state.pop("state_sha256", None)
+        if expected != hashlib.sha256(json.dumps(state, sort_keys=True).encode()).hexdigest():
+            state = {}
+            rebuilt = True
+    done = len(state.get("files", []))
+    growing = options.get("growing", False)
+    changed = False
+    if (
+        rebuild_changed
+        and done
+        and not growing
+        and state.get("config") == config
+        and files[:done] != state["files"]
+    ):
+        state = {}
+        done = 0
+        changed = True
+    if (
+        growing
+        and done
+        and (
+            done > len(files)
+            or files[: done - 1] != state["files"][:-1]
+            or files[done - 1][0] != state["files"][-1][0]
+        )
+    ):
+        raise ValueError("resume state differs from prior sources")
+    if state and (
+        state.get("config") != config or (not growing and files[:done] != state["files"])
+    ):
+        raise ValueError("resume state does not match closed segments or settings")
+    history = [(str(paths[i]), *row) for i, row in enumerate(state.get("segments", []))]
+    if not growing and len(history) != done:
+        raise ValueError("invalid state segment count")
+    shape = (2, len(edges) - 1)
+    mean, m2, pending = [
+        np.array(state.get(k, np.zeros(shape)), float) for k in ("mean", "m2", "pending")
+    ]
+    raw = state.get("raw", 0)
+    selected = state.get("selected", 0)
+    initial = selected
+    last = state.get("last_step")
+    first = state.get("first_time")
+    dt = state.get("interval")
+    total = sum(row[2] for row in history)
+    cursor = {}
+    stats = dict(state.get("observables", {}))
+    if growing:
+        total = state.get("total", 0)
+    reader = (
+        _rolling(paths, atoms, chunk, options.get("step_interval"), target, state, cursor, history)
+        if growing
+        else blocks(
+            paths[done:], atoms, chunk, options.get("step_interval"), target, history, state
+        )
+    )
+    for xyz, t, s, box in reader:
+        last = int(s[-1])
+        if first is None:
+            first = float(t[0])
+        total += len(t)
+        if total > 1:
+            dt = (float(t[-1]) - first) / (total - 1)
+        skip = int(np.searchsorted(t, discard))
+        take = slice(skip + (-raw) % stride, None, stride)
+        raw += len(t) - skip
+        if not len(t[take]):
+            continue
+        cell = box[take].astype(float)
+        coords = xyz[take][:, ids].astype(float, copy=False)
+        if (
+            not np.isfinite(coords).all()
+            or not np.isfinite(cell).all()
+            or np.any(np.linalg.det(cell) <= 0)
+        ):
+            raise ValueError("invalid trajectory or cell")
+        z, e, area, *_ = project(coords, cell, list(range(len(surface))), edges)
+        if options.get("orientation") or "rdf_edges_nm" in options:
+            observe(
+                stats,
+                options,
+                xyz[take].astype(float, copy=False),
+                cell,
+                edges,
+                project,
+                vectors,
+                validate_bins,
+            )
+        # Sum inverse-area weights, not raw counts, for fluctuating cells.
+        mobile = z[:, len(surface) :]
+        bins = np.searchsorted(e, mobile, side="right") - 1
+        bins[mobile == e[-1]] = len(e) - 2
+        offset = 0
+        while offset < len(area):
+            stop = min(len(area), offset + width - selected % width)
+            for group, columns in enumerate((slice(None, len(c)), slice(len(c), None))):
+                b = bins[offset:stop, columns]
+                rows, cols = np.where((b >= 0) & (b < len(e) - 1))
+                pending[group] += np.bincount(
+                    b[rows, cols], weights=1 / area[offset + rows], minlength=len(e) - 1
+                ) / (np.diff(e) * 0.602214076)
+            selected += stop - offset
+            offset = stop
+            if selected % width == 0:
+                sample = pending / width
+                delta = sample - mean
+                mean += delta / (selected // width)
+                m2 += delta * (sample - mean)
+                pending.fill(0)
+    if files != [_identity(p) for p in paths]:
+        raise ValueError("segments changed during read")
+    count = selected // width
+    if not count:
+        raise ValueError("at least one complete density block required")
+    summary = dict(
+        cursor=cursor,
+        total=total,
+        observables=stats,
+        config=config,
+        files=files,
+        segments=[row[1:] for row in history],
+        raw=raw,
+        selected=selected,
+        first_time=first,
+        last_step=last,
+        interval=dt,
+        mean=mean.tolist(),
+        m2=m2.tolist(),
+        pending=pending.tolist(),
+    )
+    summary["state_sha256"] = hashlib.sha256(
+        json.dumps(summary, sort_keys=True).encode()
+    ).hexdigest()
+    result = dict(
+        rebuilt_corrupt_state=rebuilt,
+        rebuilt_changed_segments=changed,
+        frames=selected,
+        new_frames=selected - initial,
+        blocks=count,
+        pending_frames=selected % width,
+        edges_nm=edges,
+        seed=seed,
+        duplicates_removed=sum(r[1] for r in history),
+        resume_state=summary,
+        scientific_qualification_passed=False,
+        limitations="Concentrations use complete blocks. RDF and orientation include pending frames. SEM assumes independent blocks.",
+    )
+    for i, key in enumerate(("C", "N")):
+        result[key] = dict(
+            mol_L=mean[i].tolist(),
+            number_nm3=(mean[i] * 0.602214076).tolist(),
+            block_sem_mol_L=np.sqrt(m2[i] / (count * (count - 1))).tolist() if count > 1 else None,
+        )
+    if growing:
+        result["pending_bytes"] = cursor["pending_bytes"]
+    report(stats, options, result)
+    return result

@@ -1,0 +1,151 @@
+import pytest
+from test_campaign_handoffs import plan
+from test_md_profile_handoff import coupled
+from test_md_replica_handoff import multi as multi
+
+
+def example(multi):
+    data = coupled(multi)
+    for step in data["steps"]:
+        step["forward_barrier_ev"] = 0.08
+    data["time_s"] = 3e-12
+    data["local_activity"].update(
+        max_mol_L=2.0,
+        exposure=dict(
+            site_particle_ids=[91],
+            radius_nm=1.5,
+            boundaries_ps=[0.0, 1.0, 3.0],
+            interpolation="left_hold",
+            sampling_ref="common-clock",
+        ),
+    )
+    return data
+
+
+def test_joint(multi):
+    out = plan(example(multi), "microkinetics")
+    assert out["status"] == "ok", out
+    r = out["required_followups"][0]
+    assert len(r["strata"]) == 2
+    row = r["strata"][1]
+    assert row["joint_fraction"] == pytest.approx(2 / 3)
+    assert row["selectivity_sem"]["COout"] > 0
+    assert row["flux_sem_per_site_s"]["tsC"] > 0
+    assert sum(row["selectivity"].values()) == pytest.approx(1)
+    assert row["duration_s"] == pytest.approx(2e-12, abs=1e-22)
+    assert row["concentration_sem_mol_L"]["C"] > 0
+    assert row["uncertainty"] == "paired_delete_one_group"
+
+
+def test_cluster(multi):
+    data = example(multi)
+    del multi["independent_replicas_ref"]
+    data["local_activity"]["exposure"].update(groups=[[1, 2], [3]], independent_groups_ref="design")
+    row = plan(data, "microkinetics")["required_followups"][0]["strata"][0]
+    assert row["uncertainty"] == "insufficient_evidence" and "selectivity_sem" not in row
+    assert row["joint_fraction"] == pytest.approx(0.75)
+
+
+@pytest.mark.parametrize("field", ["clock", "range", "missing", "sites", "groups", "standard"])
+def test_block(multi, field):
+    data = example(multi)
+    cfg = data["local_activity"]
+    if field == "clock":
+        cfg["exposure"]["boundaries_ps"][-1] = 4.0
+    if field == "range":
+        cfg["max_mol_L"] = 0.5
+    if field == "missing":
+        del data["steps"][0]["forward_barrier_ev"]
+    if field == "sites":
+        cfg["exposure"]["site_particle_ids"] = [2]
+    if field == "groups":
+        cfg["exposure"]["groups"] = [[1, 2], [2, 3]]
+    if field == "standard":
+        cfg["standard_mol_L"] = 2.0
+    assert plan(data, "microkinetics")["status"] == "BLOCK"
+
+
+def chain(md):
+    from test_campaign_periodic_handoff import linked, rendered, request
+    from test_periodic_neb_handoff import receipt
+
+    data = linked(md, rendered(request(md)))
+    simple = example(md)
+    data["time_s"] = simple["time_s"]
+    data["local_activity"].update(max_mol_L=2.0, exposure=simple["local_activity"]["exposure"])
+    for step in data["steps"]:
+        step["forward_barrier_ev"] = 0.08
+    data["species"]["C_bridge"] = dict(data["species"]["C*"], g_ev=0.21)
+    data["initial"]["C_bridge"] = 0.0
+    step = dict(
+        data["steps"][0],
+        reactants={"C*": 1},
+        products={"C_bridge": 1},
+        ts="C_diffusion",
+        connectivity_evidence="neb",
+    )
+    del step["forward_barrier_ev"]
+    step["neb"] = dict(
+        report=receipt(),
+        method_version="1",
+        reference_state="solution-1M",
+        tolerance_ev=1e-5,
+        initial="C*",
+        final="C_bridge",
+    )
+    data["steps"].append(step)
+    return data
+
+
+def test_join(multi):
+    data = chain(multi)
+    r = plan(data, "microkinetics")
+    assert r["status"] == "ok", r
+    out = r["required_followups"][0]
+    assert out["rates"][-1]["neb_evidence"]["status"] == "review"
+    assert out["periodic_state"]["free_energy"]["rows"][0]["delta_g_ev"] == 0.01
+    assert out["rates"][-1]["horizon_over_forward_time"] < 1e-10
+    assert out["strata"][1]["flux_per_site_s"]["C_diffusion"] > 0
+    data["steps"][-1]["neb"]["report"]["endpoint_comparison"]["status"] = "blocked"
+    assert plan(data, "microkinetics")["status"] == "BLOCK"
+
+
+def test_partition(multi):
+    data = example(multi)
+    rows = plan(data, "microkinetics")["required_followups"][0]["strata"]
+    data["local_activity"]["exposure"]["boundaries_ps"] = [0.0, 3.0]
+    full = plan(data, "microkinetics")["required_followups"][0]["strata"][0]
+    assert full["coverage"] == pytest.approx(rows[-1]["coverage"])
+    for k, y in full["yield_per_site"].items():
+        assert y == pytest.approx(sum(r["yield_per_site"][k] for r in rows))
+
+
+def test_clock_and_dependence():
+    from test_md_profile_handoff import profile
+
+    md = profile.__wrapped__()
+    data = example(md)
+    data["local_activity"]["exposure"]["boundaries_ps"] = [0.0, 7.0]
+    data["time_s"] = 7e-12
+    r = plan(data, "microkinetics")["required_followups"][0]
+    assert r["clocks"][0]["correlation"]["joint"]["effective_spacing_s"] >= 1e-12
+    assert r["strata"][0]["uncertainty"] == "insufficient_evidence"
+    assert r["strata"][0]["joint_fraction"] == pytest.approx(5 / 7)
+
+
+def test_sites_and_periodic_images():
+    from test_md_profile_handoff import profile
+
+    md = profile.__wrapped__()
+    md["particle_ids"].append(92)
+    md["symbols"].append("Pt")
+    md["surface"].append(3)
+    for f in md["result"]["snapshots"]:
+        f["xyz_nm"].append([2.0, 2.0, 0.0])
+        f["xyz_nm"][1][0] = 3.99
+    data = example(md)
+    data["local_activity"]["exposure"]["site_particle_ids"] = [91, 92]
+    rows = plan(data, "microkinetics")["required_followups"][0]["strata"]
+    assert [r["site_particle_id"] for r in rows] == [91, 91, 92, 92]
+    assert rows[0]["joint_fraction"] == 1.0
+    assert rows[-1]["joint_fraction"] == 0.0 and rows[-1]["selectivity"] is None

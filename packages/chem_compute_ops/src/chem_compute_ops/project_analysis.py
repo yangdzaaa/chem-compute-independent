@@ -38,6 +38,23 @@ class ProjectAnalysisService:
         self._cancelled.set()
         return {"status": "cancellation_requested"}
 
+    def conformer_inputs(self,request,writers):
+        from chem_compute_core.molecular_candidates import candidates
+
+        raw,digest=self._source(request["source_path"])
+        params=request["parameters"]
+        engine=request["engine"]
+        suffix={"gaussian":"gjf","orca":"inp"}[engine]
+        rows=list(candidates(raw,params))
+        for row in rows:
+            if "duplicate_of" not in row:
+                text=writers[engine](row,params)
+                stem=request["output_stem"]+"-"+row["candidate_id"][:16]
+                row["artifact"]=self._binary(stem+"."+suffix,text.encode())
+                del row["coordinates"]
+        return {"status":"ok","result":{"engine":engine,"source_sha256":digest,
+                "source_path":request["source_path"],"candidates":rows,"scientifically_qualified":False}}
+
     def _load(self, path):
         with self.files.open_binary(path) as stream:
             return json.loads(stream.read())
@@ -76,7 +93,9 @@ class ProjectAnalysisService:
         if operation == "capabilities":
             import inspect
 
-            functions = {"uv_vis": molecular.spectrum, "raman": molecular.spectrum,
+            from chem_compute_core.molecular_fragments import Components
+
+            functions = {"tables": molecular.tables, "uv_vis": molecular.spectrum, "raman": molecular.spectrum,
                 "vibration": molecular.vibration_frames, "trajectory": molecular.trajectory,
                 "profile": scalar_analysis.profile, "slice": scalar_analysis.slice_grid,
                 "integrate": scalar_analysis.integrate, "combine": scalar_analysis.combine,
@@ -85,7 +104,52 @@ class ProjectAnalysisService:
                 "engines": sorted(self.readers), "multiwfn": multiwfn_backend.capabilities(),
                 "parameter_signatures": {name: str(inspect.signature(function)) for name, function in functions.items()},
                 "scene_schema": MolecularScene.model_json_schema(),
+                "fragment_energies_schema": Components.model_json_schema(),
                 "source_index_base": 0, "frontend_framework_required": False}
+        if operation=="spectra_batch":
+            from chem_compute_core.molecular_spectra import batch
+            return self._finish(request,batch(request["parameters"],self._source,self.readers))
+        if operation == "output_summaries":
+            from chem_compute_ops.molecular_summaries import summaries
+
+            return self._finish(request, summaries(self,request))
+        if operation == "reaction_free_energies":
+            if "cases" in request["parameters"]:
+                from chem_compute_core.molecular_cycles import evaluate
+                return self._finish(request,evaluate(request["parameters"],self._source,self.readers))
+            from chem_compute_core.molecular_reactions import reaction_batch
+
+            engine = request["engine"]
+            version, reader = self.readers[engine]
+            return self._finish(request, reaction_batch(engine,version,request["parameters"],self._source,reader))
+        if operation == "fragment_energies":
+            from chem_compute_core.molecular_fragments import analyze_fragments
+
+            engine = request["engine"]
+            version, reader = self.readers[engine]
+            evidence = None
+            if request.get("source_path"):
+                path = request["source_path"]
+                raw, digest = self._source(path)
+                evidence = reader(path, raw, segment_index=request.get("segment_index"), fragment_energy=True)
+                evidence.update(path=path, sha256=digest, reader=version)
+            return self._finish(request, analyze_fragments(engine,request["parameters"],evidence))
+        if operation == "irc_endpoints":
+            from chem_compute_core.molecular_irc import assess_paths
+
+            engine = request["engine"]
+            version, reader = self.readers[engine]
+
+            snapshots = {}
+            def read(spec, role):
+                if spec["path"] not in snapshots:
+                    snapshots[spec["path"]] = self._source(spec["path"])
+                raw, digest = snapshots[spec["path"]]
+                record = reader(spec["path"], raw, segment_index=spec.get("segment_index"), irc_role=role)
+                return {**record, "path": spec["path"], "sha256": digest, "reader": version}
+
+            result = assess_paths(request.get("parameters") or {}, read)
+            return self._finish(request, {**result, "engine": engine})
         if operation == "from_task":
             record = self.read_task(request["task_id"]) if self.read_task else None
             if not record:
@@ -94,6 +158,11 @@ class ProjectAnalysisService:
             parsed = result.get("analysis_result") or (result.get("result") or {}).get("parsed") or {}
             cclib = parsed.get("cclib") or {}
             data = cclib.get("data", cclib)
+            family = parsed.get("family_evidence") or {}
+            if family.get("counterpoise_detected") or "oniom_gridpoints" in family or parsed.get("energy_scope")=="qmmm":
+                data = {**data, "energy_scope":"fragment_or_layer"}
+            if parsed.get("printed_electronic"):
+                data = {**data, "printed_electronic": parsed["printed_electronic"]}
             if not data.get("atomcoords"):
                 raise ValueError("task_complete_scientific_arrays_unavailable_reanalyze_or_import_output")
             document = molecular.result_document(data, engine=(record.get("context") or {}).get("engine", request.get("engine", "unknown")),
@@ -151,6 +220,9 @@ class ProjectAnalysisService:
             return self._finish(request, result)
         if operation == "convert_wavefunction":
             return self._convert_wavefunction(request)
+        if operation=="multiwfn" and request.get("family")=="crosscheck":
+            from chem_compute_ops.molecular_native_batch import batch
+            return self._finish(request,batch(self,request))
         if operation in {"wavefunction", "multiwfn"}:
             return self._wavefunction(request)
         document = request.get("document") or self._load(request["path"])
@@ -194,7 +266,7 @@ class ProjectAnalysisService:
             animation = molecular.vibration_frames(document, **parameters)
             result = MolecularScene(scene_id=document["analysis_id"] + ".mode." + str(parameters["mode_index"]),
                 atomnos=animation["atomnos"], frames=animation["frames"], source={**animation, "frames": None}).model_dump(mode="json")
-        elif operation in {"uv_vis", "raman"}:
+        elif operation in {"uv_vis", "raman","ir"}:
             result = molecular.spectrum(document, kind=operation, **parameters)
             if request.get("plot_path") and result["status"] == "available":
                 plot = ScientificPlot(figure_id=result["processing_id"], title=operation,
@@ -204,7 +276,7 @@ class ProjectAnalysisService:
                         points=[PlotPoint(**point) for point in result["points"]], x_unit=result["x_unit"], y_unit=result["y_unit"],
                         source=PlotSource(engine=document["engine"], analysis_id=document["analysis_id"], parser_contract=molecular.VERSION),
                         sticks=[PlotPoint(x=point["x"], y=point["weight"], point_id=str(point["index"])) for point in result["sticks"]],
-                        stick_unit="f" if operation == "uv_vis" else "relative Stokes intensity")])
+                        stick_unit={"uv_vis":"f","ir":"km/mol","raman":"relative Stokes intensity"}[operation])])
                 result["plot"] = ProjectPlotService(self.files).save(request["plot_path"], plot, base_sha256=request.get("plot_base_sha256"))
         elif operation == "orbitals":
             result = molecular.frontier_orbitals(document)
@@ -329,9 +401,16 @@ class ProjectAnalysisService:
                 stable_material(source_descriptor), backend])
             cached = cache_root / (cache_key + ".json")
             if cached.is_file():
-                saved = json.loads(cached.read_text())
-                if all(self.files.get(item["path"], content=False).get("hash") == item["sha256"] for item in saved.get("artifacts", [])):
-                    return {**saved, "analysis_reused": True}
+                try:
+                    entry = json.loads(cached.read_text())
+                    saved=entry["outcome"]
+                    valid=(entry["checksum"]==molecular.identity([cache_key,saved]) and all(
+                        self.files.get(item["path"],content=False).get("hash")==item["sha256"] for item in saved.get("artifacts",[])))
+                except (OSError,ValueError,KeyError,TypeError):
+                    valid=False
+                if valid:
+                    response = self._finish(request, {**saved, "analysis_reused": True})
+                    return {**response, "analysis_reused": True}
             outcome = multiwfn_backend.run({**request, "operation": request.get("native_operation", "run"),
                 "source": source_descriptor, "companions": companions, "parameters": parameters,
                 "_backend_identity": backend}, workspace=work / "native")
@@ -353,7 +432,7 @@ class ProjectAnalysisService:
             if outcome["status"] != "blocked":
                 from chem_compute_ops.project_field_store import ProjectFieldStore
 
-                ProjectFieldStore._write_cache(cached, outcome)
+                ProjectFieldStore._write_cache(cached, {"outcome":outcome,"checksum":molecular.identity([cache_key,outcome])})
                 outcome["analysis_reused"] = False
             return self._finish(request, outcome) if outcome["status"] != "blocked" else outcome
 
@@ -368,6 +447,13 @@ class ProjectAnalysisService:
             data = document.get("data", document)
             stream = io.StringIO()
             frames = data.get("atomcoords", data.get("frames"))
+            parameters = request.get("parameters") or {}
+            if "frame_index" in parameters:
+                index = parameters["frame_index"]
+                if type(index) is not int or not frames or not 0 <= index < len(frames):
+                    raise ValueError("xyz_frame_index_out_of_range")
+                frames = [frames[index]]
+            frames = [frame["coordinates"] if isinstance(frame, dict) else frame for frame in frames]
             write(stream, [Atoms(numbers=data["atomnos"], positions=frame) for frame in frames], format="extxyz")
             return self._binary(request["output_path"], stream.getvalue().encode())
         if format == "cube":
@@ -402,6 +488,10 @@ class ProjectAnalysisService:
             book = openpyxl.Workbook()
             sheet = book.active
             sheet.title = "Scientific data"
+            if document.get("schema_version") in ("molecular.cycles.v1","molecular.crosscheck.v1","molecular.spectra.v1","molecular.native.v1","molecular.reaction.v1","molecular.summary.v1") or "channels" in document or "excited_states" in document or ("points" in document and "processing_id" in document):
+                from chem_compute_ops.molecular_export import molecular_sheets
+
+                molecular_sheets(book,document)
             sheet.append(["Quantity", "Value", "Unit", "Analysis reference"])
             for key, value in document.get("data", document).items():
                 text = json.dumps(value, ensure_ascii=False)

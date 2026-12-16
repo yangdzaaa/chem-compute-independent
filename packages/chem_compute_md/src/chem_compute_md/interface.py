@@ -1,0 +1,786 @@
+"""Planar electrode observables for right-handed row-vector cells, nm and ps."""
+
+from pathlib import Path
+
+import numpy as np
+
+
+def _mic(d, box):
+    return d - box * np.rint(d / box)
+
+
+def _vectors(d, cell):
+    from ase.geometry import find_mic
+
+    if cell.ndim == 3:
+        if len(d) == len(cell) and not np.any(cell[:, ~np.eye(3, dtype=bool)]):
+            lengths = cell.diagonal(axis1=1, axis2=2)
+            return _mic(d, lengths.reshape((len(d),) + (1,) * (d.ndim - 2) + (3,)))
+        return np.stack([_vectors(v, c) for v, c in zip(d, cell, strict=True)])
+    if np.array_equal(cell, np.diag(cell.diagonal())):
+        return _mic(d, cell.diagonal())
+    return find_mic(d.reshape(-1, 3), cell)[0].reshape(d.shape)
+
+
+def _unwrap(x, cell):
+    """Integrate nearest-image fractional increments in the arrival cell."""
+    inverse = np.linalg.inv(cell)
+    frac = x @ inverse
+    steps = _vectors(np.diff(frac, axis=0) @ cell[1:], cell[1:])
+    disp = np.concatenate([np.zeros_like(x[:1]), steps.cumsum(axis=0)])
+    unfolded = np.concatenate([frac[:1], frac[:1] + (steps @ inverse[1:]).cumsum(axis=0)]) @ cell
+    return disp, unfolded
+
+
+def _bins(edges, limit):
+    e = np.asarray(edges, float)
+    if (
+        e.ndim != 1
+        or len(e) < 2
+        or not np.isfinite(e).all()
+        or np.any(np.diff(e) <= 0)
+        or np.abs(e).max() > limit
+    ):
+        raise ValueError("require increasing finite edges within half the shortest periodic length")
+    return e
+
+
+def _projection(x, box, surface, edges_nm):
+    area_vector = np.cross(box[:, 0], box[:, 1])
+    area = np.linalg.norm(area_vector, axis=1)
+    normal = area_vector / area[:, None]
+    volume = np.linalg.det(box)
+    period = (volume / area)[:, None]
+    edges = _bins(edges_nm, period.min() / 2)
+    projected = np.einsum("faj,fj->fa", x, normal)
+    anchor = projected[:, surface[:1]]
+    plane = _mic(projected[:, surface] - anchor, period)
+    if np.any(np.ptp(plane, axis=1) >= period[:, 0] / 2):
+        raise ValueError("select one compact surface layer")
+    z = _mic(projected - anchor - plane.mean(axis=1, keepdims=True), period)
+    return z, edges, area, normal, period, volume
+
+
+def _profile(z, edges, area, block, times=None):
+    counts = np.array([np.histogram(row, edges)[0] for row in z])
+    density = counts / (area[:, None] * np.diff(edges))
+    blocks = density.reshape(-1, block, len(edges) - 1).mean(axis=1) / 0.602214076
+    inside = (z >= edges[0]) & (z <= edges[-1])
+    alive = np.logical_and.accumulate(inside, axis=0).sum(axis=1)
+    extra = {}
+    if times is not None:
+        import hashlib
+
+        from chem_compute_md.sampling_diagnostics import sampling_diagnostics
+
+        series = np.column_stack((times, density / 0.602214076))
+        diag = sampling_diagnostics(
+            series.tolist(),
+            sample_count=len(times),
+            source_sha256=hashlib.sha256(series.astype("<f8").tobytes()).hexdigest(),
+            metadata={"xaxis": "Time (ps)", "yaxis": "Concentration (mol/L)"},
+            legends={i: f"bin_{i}" for i in range(len(edges) - 1)},
+        )
+        diag["profile_id"] = "md.interface.concentration.v1"
+        diag["digest_scope"] = "derived time and molarity matrix, little-endian float64"
+        extra["sampling"] = diag
+    return dict(
+        **extra,
+        number_nm3=density.mean(axis=0).tolist(),
+        mol_L=blocks.mean(axis=0).tolist(),
+        block_sem_mol_L=(blocks.std(axis=0, ddof=1) / np.sqrt(len(blocks))).tolist(),
+        block_means_mol_L=blocks.tolist(),
+        half_drift_mol_L=(
+            blocks[-(len(blocks) // 2) :].mean(axis=0) - blocks[: len(blocks) // 2].mean(axis=0)
+        ).tolist(),
+        continuous_survival=(alive / alive[0]).tolist() if alive[0] else None,
+    )
+
+
+def _molecules(specs, x, cell, unfolded, stride):
+    import networkx as nx
+
+    whole = unfolded.copy()
+    used = set()
+    results = []
+    for spec in specs:
+        graph = nx.Graph()
+        if ("atom_index" in spec) == ("bonds" in spec):
+            raise ValueError("provide bonds or one monatomic atom_index")
+        if "atom_index" in spec:
+            graph.add_node(spec["atom_index"])
+        else:
+            graph.add_edges_from(spec["bonds"])
+        ids = sorted(graph)
+        masses = np.asarray(spec["masses_da"], float)
+        if (
+            not ids
+            or ids[0] < 0
+            or ids[-1] >= x.shape[1]
+            or used.intersection(ids)
+            or not nx.is_connected(graph)
+            or nx.number_of_selfloops(graph)
+            or masses.shape != (len(ids),)
+            or not np.isfinite(masses).all()
+            or np.any(masses <= 0)
+        ):
+            raise ValueError(
+                "require disjoint connected molecules with positive masses in sorted index order"
+            )
+        used.update(ids)
+        for a, b in nx.bfs_edges(graph, ids[0]):
+            whole[:, b] = whole[:, a] + _vectors(x[:, b] - x[:, a], cell)
+        for a, b in graph.edges:
+            if not np.allclose(
+                whole[:, b] - whole[:, a], _vectors(x[:, b] - x[:, a], cell), atol=1e-6
+            ):
+                raise ValueError("inconsistent periodic bond cycle")
+        com = np.average(whole[:, ids], axis=1, weights=masses)
+        disp, lab = _unwrap(com[:, None], cell)
+        results.append(
+            dict(
+                atom_indices=ids,
+                com_nm=lab[::stride, 0].tolist(),
+                nonaffine_msd_nm2=(disp[::stride, 0] ** 2).sum(axis=1).tolist(),
+                lab_msd_nm2=((lab[::stride, 0] - lab[0, 0]) ** 2).sum(axis=1).tolist(),
+            )
+        )
+    return results, whole[::stride]
+
+
+def analyze_frames(
+    *,
+    times_ps,
+    boxes_nm,
+    xyz_nm,
+    surface,
+    carbon,
+    nitrogen,
+    edges_nm,
+    block_frames,
+    orientation=None,
+    species=None,
+    rdf_edges_nm=None,
+    layer_rdf_edges_nm=None,
+    layer_geometry="lateral",
+    alignment=None,
+    hbonds=None,
+    extract=None,
+    max_lag_frames=None,
+    stride=1,
+    molecules=None,
+    transport_fit_ps=None,
+    sampling_diagnostics=False,
+    shell=None,
+    thermo=None,
+    sampling_tick_ps=None,
+    max_interval_ps=None,
+):
+    t, box, x = [np.asarray(a, float) for a in (times_ps, boxes_nm, xyz_nm)]
+    n = len(t)
+    if box.shape == (n, 3):
+        if np.any(box <= 0):
+            raise ValueError("positive box lengths required")
+        box = box[:, :, None] * np.eye(3)
+    if (
+        t.shape != (n,)
+        or x.ndim != 3
+        or x.shape[0] != n
+        or x.shape[2] != 3
+        or box.shape != (n, 3, 3)
+        or not all(np.isfinite(a).all() for a in (x, t, box))
+        or np.any(np.linalg.det(box) <= 0)
+    ):
+        raise ValueError("invalid trajectory shapes, values or cell")
+    if stride < 1 or n < 2:
+        raise ValueError("require positive stride and multiple frames")
+    tick = sampling_tick_ps
+    if tick is not None or max_interval_ps is not None:
+        if (
+            not tick
+            or not max_interval_ps
+            or not np.isfinite([tick, max_interval_ps]).all()
+            or not 0 < tick <= max_interval_ps
+            or stride != 1
+            or max_lag_frames is not None
+            or sampling_diagnostics
+        ):
+            raise ValueError(
+                "irregular sampling needs positive tick and gap bound, stride=1, no frame lags or uniform diagnostics"
+            )
+        tol = max(1e-7, 2 * float(np.spacing(np.float32(abs(t).max()))))
+        ticks = np.rint((t - t[0]) / tick)
+        if (
+            tol >= tick / 2
+            or np.any(np.diff(ticks) <= 0)
+            or np.any(np.diff(t) > max_interval_ps + tol)
+            or not np.allclose(t - t[0], ticks * tick, rtol=0, atol=tol)
+        ):
+            raise ValueError("time outside declared tick grid or gap bound")
+    elif np.any(np.diff(t) <= 0) or not np.allclose(
+        t - t[0],
+        np.arange(n) * (t[-1] - t[0]) / (n - 1),
+        rtol=0,
+        atol=max(1e-7, 2 * float(np.spacing(np.float32(abs(t).max())))),
+    ):
+        raise ValueError("require uniformly increasing frame times")
+    fixed = np.array_equal(box, np.broadcast_to(box[0], box.shape))
+    if thermo:
+        from chem_compute_md.solvent_shell import equilibrium
+
+        balance = equilibrium(thermo, t)
+    disp, unfolded = _unwrap(x, box)
+    if transport_fit_ps is not None:
+        raw_t, raw_x, raw_box, raw_disp = t, x, box, disp
+    molecular, continuous = (
+        _molecules(molecules, x, box, unfolded, stride) if molecules else ([], unfolded[::stride])
+    )
+    disp, unfolded = disp[::stride], unfolded[::stride]
+    hlag = (hbonds or {}).get("dynamics_max_lag_frames")
+    if hlag is not None:
+        if (
+            type(hlag) is not int
+            or not 1 <= hlag <= (ticks[-1] if tick else n - 1)
+            or n * len(hbonds["triples"]) * (hlag + 1) > 100_000_000
+        ):
+            raise ValueError(
+                "require a positive hydrogen bond lag below saved frame count and at most 100 million origin comparisons"
+            )
+        ht, hbox, hx = t, box, x
+    t, box, x = t[::stride], box[::stride], x[::stride]
+    n = len(t)
+    if block_frames < 1 or n < 2 * block_frames or n % block_frames:
+        raise ValueError("need at least two complete equal blocks")
+
+    def indices(ids):
+        if (
+            not ids
+            or any(type(i) is not int or not 0 <= i < x.shape[1] for i in ids)
+            or len(set(ids)) != len(ids)
+        ):
+            raise ValueError("expected unique zero-based atom indices")
+        return ids
+
+    mobile = indices(indices(carbon) + indices(nitrogen))
+    indices(indices(surface) + mobile)
+    z, edges, area, normal, period, volume = _projection(x, box, surface, edges_nm)
+    result = dict(
+        frames=n,
+        molecules=molecular,
+        normals=normal.tolist(),
+        area_nm2=area.tolist(),
+        height_nm=period.ravel().tolist(),
+        bin_volumes_nm3=(area[:, None] * np.diff(edges)).tolist(),
+        lab_msd_nm2=((unfolded[:, mobile] - unfolded[0, mobile]) ** 2)
+        .sum(axis=2)
+        .mean(axis=1)
+        .tolist(),
+        nonaffine_msd_nm2=(disp[:, mobile] ** 2).sum(axis=2).mean(axis=1).tolist(),
+        time_ps=t.tolist(),
+        lag_ps=(t - t[0]).tolist(),
+        edges_nm=edges.tolist(),
+        blocks=n // block_frames,
+        C=_profile(z[:, carbon], edges, area, block_frames, t if sampling_diagnostics else None),
+        N=_profile(z[:, nitrogen], edges, area, block_frames, t if sampling_diagnostics else None),
+        scientific_qualification_passed=False,
+        limitations=[
+            "Atomic molarity along a cross b. Laboratory MSD includes cell motion; nonaffine MSD integrates minimum-image increments after mapping the preceding frame into the current cell. Assumes continuous lattice basis.",
+            "Block SEM assumes independent blocks. continuous_survival and mobile_msd_nm2 use first origin",
+            "Unwrapping assumes sub-half-box displacements. Check drift and sampling before diffusion fits",
+        ],
+    )
+    if tick:
+        result["sampling_tick_ps"] = tick
+        result["limitations"].append(
+            "Frame summaries weight observations equally. time_mean_mol_L integrates left-held samples. Lag pairs require observed endpoints; continuity between samples is unknown."
+        )
+        for label, ids in (("C", carbon), ("N", nitrogen)):
+            counts = np.array([np.histogram(row, edges)[0] for row in z[:-1, ids]])
+            result[label]["time_mean_mol_L"] = np.average(
+                counts / (area[:-1, None] * np.diff(edges) * 0.602214076),
+                axis=0,
+                weights=np.diff(t),
+            ).tolist()
+    if transport_fit_ps is not None:
+        from chem_compute_md.region_transport import transport
+
+        rz, _, _, rn, _, _ = _projection(raw_x, raw_box, surface, edges_nm)
+        if len(raw_t) % (block_frames * stride):
+            raise ValueError("transport requires complete pre-stride blocks")
+        result["transport"] = transport(
+            rz,
+            edges,
+            raw_t,
+            raw_disp,
+            rn,
+            {"C": carbon, "N": nitrogen},
+            transport_fit_ps,
+            block_frames * stride,
+            tick,
+        )
+    if fixed:
+        result["mobile_msd_nm2"] = (disp[:, mobile] ** 2).sum(axis=2).mean(axis=1).tolist()
+    else:
+        result["limitations"].append(
+            "Variable box: lateral MSD uses nonaffine displacement relative to the origin plane. No diffusion qualification."
+        )
+    if max_lag_frames is not None:
+        if not 1 <= max_lag_frames < n or n * len(mobile) * max_lag_frames > 100_000_000:
+            raise ValueError("invalid lag or excessive origin count")
+        result["origin_lags_ps"] = result["lag_ps"][: max_lag_frames + 1]
+        for label, ids in (("C", carbon), ("N", nitrogen)):
+            inside = (z[:, ids] >= edges[0]) & (z[:, ids] <= edges[-1])
+            alive = inside.copy()
+            survival = []
+            origins = []
+            msd = []
+            xy = disp[:, ids]
+            for lag in range(max_lag_frames + 1):
+                if lag:
+                    alive = alive[:-1] & inside[lag:]
+                count = int(inside[: n - lag].sum())
+                origins.append(count)
+                survival.append(float(alive.sum() / count) if count else None)
+                delta = xy[lag:] - xy[: n - lag]
+                msd.append(
+                    float((np.cross(delta, normal[: n - lag, None]) ** 2).sum(axis=2).mean())
+                )
+            result[label].update(survival_all_origins=survival, occupied_origins=origins)
+            result[label]["lateral_msd_nm2"] = msd
+    if species:
+        from chem_compute_md.double_layer import observables
+
+        if stride != 1:
+            raise ValueError("species residence requires stride=1")
+        result.update(
+            observables(
+                species,
+                x,
+                box,
+                t,
+                z,
+                edges,
+                area,
+                normal,
+                carbon,
+                nitrogen,
+                block_frames,
+                sampling_diagnostics,
+                indices,
+                _vectors,
+                _profile,
+            )
+        )
+    if orientation:
+        a, b = zip(*(indices(pair) for pair in orientation), strict=True)
+        v = _vectors(x[:, b] - x[:, a], box)
+        norms = np.linalg.norm(v, axis=2)
+        if np.any(norms == 0):
+            raise ValueError("zero orientation vector")
+        counts = np.histogram(z[:, a], edges)[0]
+        sums = np.histogram(z[:, a], edges, weights=np.einsum("faj,fj->fa", v, normal) / norms)[0]
+        result["orientation_cos_normal"] = [
+            float(s / c) if c else None for s, c in zip(sums, counts, strict=True)
+        ]
+        block_cos = []
+        cos = np.einsum("faj,fj->fa", v, normal) / norms
+        for i in range(0, n, block_frames):
+            sl = slice(i, i + block_frames)
+            count = np.histogram(z[sl, a], edges)[0]
+            weighted = np.histogram(z[sl, a], edges, weights=cos[sl])[0]
+            block_cos.append(
+                np.divide(weighted, count, out=np.full(len(count), np.nan), where=count > 0)
+            )
+        sem = np.std(block_cos, axis=0, ddof=1) / np.sqrt(len(block_cos))
+        result["orientation_block_sem"] = [float(v) if np.isfinite(v) else None for v in sem]
+        if np.allclose(normal, [0, 0, 1]):
+            result["orientation_cos_z"] = result["orientation_cos_normal"]
+    if layer_geometry not in ("lateral", "slab") or (
+        layer_geometry == "slab" and layer_rdf_edges_nm is None
+    ):
+        raise ValueError("supply layer_rdf_edges_nm and lateral or slab geometry")
+    if layer_rdf_edges_nm is not None:
+        from chem_compute_md.layer_pairs import layers
+
+        limit = (area / np.linalg.norm(box[:, :2], axis=2).max(axis=1)).min() / 2
+        r = _bins(layer_rdf_edges_nm, limit)
+        result["layer_CN"] = layers(
+            x, box, z, edges, area, normal, carbon, nitrogen, r, block_frames, layer_geometry
+        )
+    if rdf_edges_nm is not None:
+        r = _bins(rdf_edges_nm, 0.5 / np.linalg.norm(np.linalg.inv(box), axis=1).max())
+        if r[0] != 0:
+            raise ValueError("RDF must start at zero")
+        from chem_compute_md.online import pair_counts
+
+        histograms = np.zeros((n // block_frames, len(r) - 1))
+        for k in range(len(histograms)):
+            sl = slice(k * block_frames, (k + 1) * block_frames)
+            histograms[k] = pair_counts(x[sl], box[sl], carbon, nitrogen, r, _vectors)
+        hist = histograms.sum(axis=0)
+        denom = (
+            4
+            * np.pi
+            / 3
+            * np.diff(r**3)
+            * len(carbon)
+            * len(nitrogen)
+            * (1 / volume).reshape(-1, block_frames).sum(axis=1)[:, None]
+        )
+        coordination = histograms.cumsum(axis=1) / (block_frames * len(carbon))
+        ideal = 4 * np.pi / 3 * np.diff(r**3) * len(carbon) * len(nitrogen) * np.sum(1 / volume)
+        result["CN"] = dict(
+            edges_nm=r.tolist(),
+            rdf=(hist / ideal).tolist(),
+            rdf_block_sem=(
+                (histograms / denom).std(axis=0, ddof=1) / np.sqrt(len(histograms))
+            ).tolist(),
+            coordination_block_sem=(
+                coordination.std(axis=0, ddof=1) / np.sqrt(len(histograms))
+            ).tolist(),
+            coordination=(hist.cumsum() / (n * len(carbon))).tolist(),
+            normalization="all pairs, full cell ideal gas, no slab/exclusion correction",
+        )
+    if alignment:
+        from scipy.spatial.transform import Rotation
+
+        ids = indices(alignment)
+        whole = _vectors(x[:, ids] - x[:, ids[:1]], box)
+        centered = whole - whole.mean(axis=1, keepdims=True)
+        if np.any(np.linalg.matrix_rank(centered) < 2):
+            raise ValueError("alignment needs noncollinear atoms")
+        fitted = np.array(
+            [Rotation.align_vectors(centered[0], row)[0].apply(row) for row in centered]
+        )
+        result["aligned"] = dict(
+            indices=ids,
+            rmsd_nm=np.sqrt(((fitted - fitted[0]) ** 2).sum(axis=2).mean(axis=1)).tolist(),
+            rmsf_nm=np.sqrt(fitted.var(axis=0).sum(axis=1)).tolist(),
+        )
+    if hbonds:
+        import networkx as nx
+
+        contacts = {}
+        if hlag is None:
+            hx, hbox = x, box
+        else:
+            from chem_compute_md.hbond_dynamics import dynamics
+
+            result["hydrogen_dynamics"] = dict(
+                lag_ps=(np.arange(hlag + 1) * tick if tick else ht[: hlag + 1] - ht[0]).tolist(),
+                saved_frame_interval_ps=None if tick else float((ht[-1] - ht[0]) / (len(ht) - 1)),
+                frames=len(ht),
+                definition="All post-discard saved frames before stride. Conditional on an occupied origin with observed endpoint. Continuous requires all intervening frames; intermittent permits rebindings. Residence uses first occupied to first absent time for complete events only. Censored events excluded; short events may be unresolved.",
+            )
+        result["hydrogen_bonds"] = []
+        for donor, h, acceptor in map(indices, hbonds["triples"]):
+            dh = _vectors(hx[:, donor] - hx[:, h], hbox)
+            ah = _vectors(hx[:, acceptor] - hx[:, h], hbox)
+            scale = np.linalg.norm(dh, axis=1) * np.linalg.norm(ah, axis=1)
+            if np.any(scale == 0):
+                raise ValueError("zero bond length")
+            cosine = (dh * ah).sum(axis=1) / scale
+            present = (cosine <= np.cos(np.deg2rad(hbonds["min_angle_deg"]))) & (
+                np.linalg.norm(_vectors(hx[:, donor] - hx[:, acceptor], hbox), axis=1)
+                <= hbonds["max_da_nm"]
+            )
+            edge = tuple(sorted((donor, acceptor)))
+            details = {}
+            if hlag is not None:
+                details["dynamics"] = dynamics(present, ht, hlag, tick)
+                present = present[::stride]
+            contacts[edge] = contacts.get(edge, False) | present
+            occupancy_blocks = present.reshape(-1, block_frames).mean(axis=1)
+            details["occupancy_block_sem"] = float(
+                occupancy_blocks.std(ddof=1) / np.sqrt(len(occupancy_blocks))
+            )
+            result["hydrogen_bonds"].append(
+                dict(
+                    donor=donor,
+                    hydrogen=h,
+                    acceptor=acceptor,
+                    occupancy=float(present.mean()),
+                    **details,
+                )
+            )
+        largest = []
+        edge_counts = []
+        for i in range(n):
+            graph = nx.Graph()
+            graph.add_edges_from(edge for edge, mask in contacts.items() if mask[i])
+            largest.append(max(map(len, nx.connected_components(graph)), default=0))
+            edge_counts.append(graph.number_of_edges())
+        result["hydrogen_network"] = dict(
+            largest_component=largest,
+            edges_per_frame=edge_counts,
+            definition="Undirected donor-acceptor atom graph over supplied triples; excludes isolated atoms",
+        )
+    if thermo:
+        result["equilibration"] = balance
+    if shell:
+        from chem_compute_md.solvent_shell import shell_summary
+
+        if stride != 1:
+            raise ValueError("shell residence requires stride=1 to preserve continuous events")
+        result["shell"] = shell_summary(
+            shell,
+            x,
+            box,
+            t,
+            continuous,
+            molecular,
+            surface,
+            carbon,
+            nitrogen,
+            _vectors,
+            not thermo or balance["within_limits"],
+            block_frames,
+        )
+        if extract is None and n * x.shape[1] <= 50000:
+            extract = list(range(n))
+    if extract:
+        if any(not 0 <= i < n for i in extract) or len(extract) * x.shape[1] > 50000:
+            raise ValueError("invalid frame index or extract exceeds 50000 atom positions")
+        result["snapshots"] = [
+            dict(
+                frame=i,
+                time_ps=float(t[i]),
+                xyz_nm=x[i].tolist(),
+                cell_nm=box[i].tolist(),
+                box_nm=np.linalg.norm(box[i], axis=1).tolist(),
+                whole_xyz_nm=continuous[i].tolist(),
+                normal=normal[i].tolist(),
+                atom_indices=list(range(x.shape[1])),
+                nm_to_angstrom=10,
+                concentration_block_sem_mol_L={
+                    label: result[label]["block_sem_mol_L"] for label in ("C", "N")
+                },
+                edges_nm=edges.tolist(),
+            )
+            for i in extract
+        ]
+    return result
+
+
+def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=None, **options):
+    import mdtraj as md
+
+    isolate = options.pop("isolate_failures", False)
+    if replicas:
+        groups = [dict(paths=paths, seed=seed, thermo=options.pop("thermo", None)), *replicas]
+        if any(g.get("thermo") for g in groups) and not all(g.get("thermo") for g in groups):
+            raise ValueError("provide a separate thermodynamic trace for each seed")
+        seeds = [g["seed"] for g in groups]
+        if any(type(s) is not int or s <= 0 for s in seeds) or len(set(seeds)) != len(groups):
+            raise ValueError("declare distinct positive seeds for independent replicas")
+        files = [Path(p).resolve() for g in groups for p in g["paths"]]
+        identities = {
+            (s.st_dev, s.st_ino) for path in files if path.is_file() for s in (path.stat(),)
+        }
+        if len(set(files)) != len(files) or len(identities) != sum(
+            path.is_file() for path in files
+        ):
+            raise ValueError("trajectory reused between replicas")
+        states = options.pop("resume_state", {}) or {}
+        runs = []
+        failures = []
+        for g in groups:
+            try:
+                run = analyze_segments(
+                    g["paths"],
+                    topology,
+                    discard_ps,
+                    stride,
+                    seed=g["seed"],
+                    resume_state=states.get(str(g["seed"])),
+                    **(options | ({"thermo": g["thermo"]} if g.get("thermo") else {})),
+                )
+            except (OSError, ValueError, EOFError, RuntimeError) as error:
+                if not isolate:
+                    raise
+                failures.append(dict(seed=g["seed"], error=str(error)))
+            else:
+                runs.append(run)
+        if failures:
+            partial_state = {
+                str(run["seed"]): run.pop("resume_state") for run in runs if "resume_state" in run
+            }
+            return dict(
+                **({"resume_state": partial_state} if partial_state else {}),
+                status="partial" if runs else "failed",
+                replicas=runs,
+                failed_replicas=failures,
+                blockers=["incomplete_replicas"],
+                scientific_qualification_passed=False,
+            )
+        ensemble = {}
+        for label in ("C", "N"):
+            means = np.array([r[label]["mol_L"] for r in runs])
+            ensemble[label] = dict(
+                mol_L=means.mean(axis=0).tolist(),
+                replica_sem_mol_L=(means.std(axis=0, ddof=1) / np.sqrt(len(runs))).tolist(),
+            )
+        for run in runs:
+            for frame in run.get("snapshots", []):
+                frame["concentration_replica_sem_mol_L"] = {
+                    key: value["replica_sem_mol_L"] for key, value in ensemble.items()
+                }
+        extra = {}
+        from chem_compute_md.layer_pairs import combine as combine_values
+
+        if "species" in runs[0]:
+            from chem_compute_md.double_layer import ensemble as combine_species
+
+            extra.update(combine_species(runs))
+
+        for field in ("layer_CN", "CN"):
+            if field in runs[0]:
+                extra[field] = {
+                    key: combine_values([run[field][key] for run in runs])
+                    for key in ("rdf", "coordination")
+                }
+        if "orientation_cos_normal" in runs[0]:
+            extra["orientation_cos_normal"] = combine_values(
+                [run["orientation_cos_normal"] for run in runs]
+            )
+        if "shell" in runs[0]:
+            from chem_compute_md.solvent_shell import combine_shells
+
+            extra["shell"] = combine_shells(runs)
+        if "precision" in runs[0]:
+            extra["precision"] = {}
+            for label in ("C", "N"):
+                flags = [r["precision"][label]["within_limits"] for r in runs]
+                extra["precision"][label] = {
+                    "within_limits": (
+                        np.all(flags, axis=0)
+                        & (
+                            np.array(ensemble[label]["replica_sem_mol_L"])
+                            <= options["precision"]["max_sem_mol_L"]
+                        )
+                    ).tolist()
+                }
+        if "transport" in runs[0]:
+            from chem_compute_md.region_transport import ensemble as combine_transport
+
+            extra["transport"] = combine_transport(runs)
+        if "resume_state" in runs[0]:
+            extra["resume_state"] = {str(r["seed"]): r.pop("resume_state") for r in runs}
+        if "hydrogen_dynamics" in runs[0]:
+            from chem_compute_md.hbond_dynamics import combine
+
+            extra["hydrogen_dynamics"] = combine(runs)
+        return dict(
+            **extra,
+            replicas=runs,
+            ensemble=ensemble,
+            edges_nm=runs[0]["edges_nm"],
+            weighting="equal per replica; independent seeds declared, independence not verified",
+            scientific_qualification_passed=False,
+        )
+    if not paths or stride < 1:
+        raise ValueError("require trajectories and positive stride")
+    if "native" in options:
+        from chem_compute_md.trajectory_sources import native_frames
+
+        if (
+            len(paths) != 1
+            or options.pop("detail", "full") != "full"
+            or options.pop("resume_state", None)
+        ):
+            raise ValueError("one full native file per replica required")
+        return native_frames(
+            paths[0],
+            topology,
+            options.pop("native"),
+            discard_ps,
+            stride,
+            seed,
+            options,
+            analyze_frames,
+        )
+    if "aimd" in options:
+        from chem_compute_md.trajectory_sources import aimd_frames
+
+        if (
+            len(paths) != 1
+            or options.pop("detail", "full") != "full"
+            or options.pop("resume_state", None)
+        ):
+            raise ValueError("one full AIMD file per replica required")
+        return aimd_frames(
+            paths[0], options.pop("aimd"), discard_ps, stride, seed, options, analyze_frames
+        )
+    top = md.load_topology(str(topology))
+    from chem_compute_md.trajectory_stream import blocks
+
+    detail = options.pop("detail", "full")
+    state = options.pop("resume_state", None)
+    if detail == "density":
+        options.update(_vectors=_vectors, _bins=_bins)
+        from chem_compute_md.trajectory_stream import density
+
+        return density(
+            paths, topology, top.n_atoms, discard_ps, stride, seed, state, options, _projection
+        )
+    if options.pop("growing", False):
+        raise ValueError("growing requires density detail")
+    if state:
+        raise ValueError("resume_state requires density detail")
+    history = []
+    reader = blocks(
+        paths,
+        top.n_atoms,
+        options.pop("chunk_frames", 256),
+        options.pop("step_interval", None),
+        options.pop("expected_last_step", None),
+        history,
+        max_interval_ps=options.get("max_interval_ps"),
+    )
+    parts = []
+    start = total = 0
+    for batch in reader:
+        skip = int(np.searchsorted(batch[1], discard_ps))
+        start += skip
+        if skip == len(batch[1]):
+            continue
+        total += (len(batch[1]) - skip) * top.n_atoms
+        if total > 5000000:
+            raise ValueError("use density summary for more than 5 million retained atom positions")
+        parts.append(tuple(v[skip:] for v in batch))
+    if not parts:
+        raise ValueError("no frames after discard")
+    xyz, times, steps, cells = [np.concatenate(v) for v in zip(*parts, strict=True)]
+    parts.clear()
+    removed = sum(row[1] for row in history)
+    precision = options.pop("precision", None)
+    result = analyze_frames(times_ps=times, boxes_nm=cells, xyz_nm=xyz, stride=stride, **options)
+    if precision:
+        result["precision"] = {}
+        for label in ("C", "N"):
+            row = result[label]
+            ok = (
+                (result["blocks"] >= precision["min_blocks"])
+                & (np.array(row["block_sem_mol_L"]) <= precision["max_sem_mol_L"])
+                & (np.abs(row["half_drift_mol_L"]) <= precision["max_half_drift_mol_L"])
+                & (np.array(row["mol_L"]) > 0)
+            )
+            result["precision"][label] = {"within_limits": ok.tolist(), "limits": precision}
+    crop = result.get("shell", {}).get("representative")
+    for snapshot in [*result.get("snapshots", []), *([crop] if crop else [])]:
+        index = start + snapshot["frame"] * stride
+        local = index
+        for path, overlap, length, _, _ in history:
+            if local < length:
+                snapshot.update(source_path=path, source_frame=local + overlap)
+                break
+            local -= length
+        snapshot.update(
+            joined_frame=index,
+            step=int(steps[index - start]),
+            topology=str(topology),
+            atom_serials=[top.atom(i).serial for i in snapshot["atom_indices"]],
+            atom_names=[top.atom(i).name for i in snapshot["atom_indices"]],
+            seed=seed,
+        )
+    return dict(duplicates_removed=removed, seed=seed, **result)

@@ -7,30 +7,73 @@ from pathlib import Path
 from typing import Any
 
 from chem_compute_orca.hess_reader import parse_hess
-from chem_compute_orca.results import _cclib, current_segment, printed_vibrations
+from chem_compute_orca.results import (
+    _cclib,
+    current_segment,
+    printed_electronic,
+    printed_vibrations,
+    without_credits,
+)
 
-VERSION = "orca.scientific-reader.v1"
+VERSION = "orca.scientific-reader.v9"
 
 
-def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None) -> dict[str, Any]:
+def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, irc_role=None, fragment_energy=False, summary_level=None, progress_state=None, spectral=False) -> dict[str, Any]:
+    if progress_state is not None:
+        from .log_progress import advance
+
+        return advance(progress_state, raw)
     text = raw.decode("utf-8", errors="replace")
     if Path(path).suffix.lower() == ".hess":
+        if fragment_energy or summary_level is not None:
+            raise ValueError("orca_single_point_output_required")
         return {"data": parse_hess(text), "source": {"segment_index": 0, "format": "hess"}, "parser_version": VERSION}
-    segment, source = current_segment(text)
-    if segment_index is not None:
-        starts = [match.start() for match in re.finditer(r"^[ \t]*Program Version\s+\S+", text, re.M)]
-        jobs = [match.start() for match in re.finditer(r"^[ \t]*\*?[ \t]*JOB NUMBER\s+(?:[2-9]|[1-9]\d+)\b", text, re.M)]
-        boundaries = sorted({0, *starts[1:], *jobs, len(text)})
-        if type(segment_index) is not int or not 0 <= segment_index < len(boundaries) - 1:
-            raise ValueError("orca_segment_index_out_of_range")
-        start, end = boundaries[segment_index:segment_index + 2]
-        segment = text[start:end]
-        source = {"segment_index": segment_index, "segment_count": len(boundaries) - 1,
-            "start_line": text.count("\n", 0, start) + 1, "end_line": text.count("\n", 0, end)}
+    segment,source=current_segment(text,segment_index)
+    if spectral:
+        if "ORCA TERMINATED NORMALLY" not in segment or re.search(r"error termination|SCF NOT CONVERGED",segment,re.I):
+            raise ValueError("complete_orca_output_required")
+        return segment, source, printed_vibrations(segment)
+    if summary_level is not None:
+        from .results import single_point_reference
+
+        route = " ".join(re.findall(r"(?m)^[ \t]*(?:\|\s*\d+>\s*)?!([^\n]*)",segment))
+        if summary_level not in ("MP2","RI-MP2","CCSD(T)","DLPNO-CCSD(T)","DLPNO-CCSD(T1)","FINAL"):
+            raise ValueError("unsupported_orca_total")
+        if summary_level!="FINAL" and summary_level not in route.upper().split():
+            raise ValueError("orca_method_not_confirmed")
+        segment = without_credits(segment)
+        stationary = "FINAL ENERGY EVALUATION AT THE STATIONARY POINT"
+        converged = "THE OPTIMIZATION HAS CONVERGED"
+        done = "OPTIMIZATION RUN DONE"
+        reference = segment
+        if stationary in segment or converged in segment or done in segment:
+            if (any(segment.count(marker) != 1 for marker in (stationary, converged, done))
+                    or not segment.index(converged) < segment.index(stationary) < segment.index(done)
+                    or re.search(r"BSSE|COUNTERPOISE|QM/?MM|SCF NOT CONVERGED|ERROR TERMINATION|RELAXED SURFACE SCAN", segment, re.I)):
+                raise ValueError("orca_unambiguous_optimization_required")
+            reference = segment.split(stationary)[1]
+            if "FINAL SINGLE POINT ENERGY" not in reference.split(done)[0]:
+                raise ValueError("orca_stationary_energy_missing")
+        energy=single_point_reference(reference)["complex_energy_hartree"]
+        tags = set(re.findall(r"(?m)^[ \t]*(?:\|[ \t]*\d+>[ \t]*)?#[ \t]*([a-f0-9]{64})[ \t\r]*$", segment))
+        return {"echoed_candidate_id": tags.pop() if len(tags) == 1 else None,
+                "energy_hartree":energy,"segment":source["segment_index"],"route":route,"printed_electronic":printed_electronic(segment)}
+    if fragment_energy:
+        from .results import single_point_reference
+
+        return {**single_point_reference(segment), "segment_index":source["segment_index"]}
+    if irc_role:
+        from .irc import endpoint_record
+
+        return {**endpoint_record(segment, irc_role), "segment": source,
+                "s2": printed_electronic(segment).get("s2")}
     read = _cclib(segment)
     if read["status"] != "ok":
         raise ValueError("orca_scientific_data_unavailable:" + str(read.get("reason")))
     data = read["data"]
+    if re.search(r"\bQM/?MM\b",without_credits(segment),re.I):
+        data["energy_scope"] = "qmmm"
+    data["printed_electronic"] = printed_electronic(segment)
     # Printed IR mode identities override no other scientific quantity.
     vibrations = printed_vibrations(segment)
     if vibrations.get("vibfreqs"):

@@ -30,7 +30,10 @@ def inputs_for(tmp_path, kind):
     ).model_dump(mode="json")
     modeling = {"request_id": "series-test", "source_structure": source}
     parameters = {"policy": "static-specialized-series.v1"}
-    if kind == "phonon":
+    if kind == "convergence":
+        modeling.update(axis="encut", values=[400, 500, 600])
+        parameters.update(tolerance_ev_per_atom=0.001)
+    elif kind == "phonon":
         modeling.update(supercell_matrix=np.eye(3, dtype=int).tolist(), displacement_distance_angstrom=0.01)
         parameters.update(mesh=[1, 1, 1], temperatures_k=[0, 300], cutoff_frequency_cm1=1e-4)
     elif kind == "elastic":
@@ -81,10 +84,77 @@ def xml_for(entry, *, final_damage=None):
     elif final_damage == "partial":
         last = last[:-10]
     return ('<modeling><generator><i name="version" type="string">6.test</i></generator>'
-            '<incar/><parameters><i name="NSW" type="int">0</i><i name="IBRION" type="int">-1</i>'
+            '<incar/><kpoints><generation param="Gamma"><v name="divisions" type="int">1 1 1</v>'
+            '<v name="usershift">0 0 0</v></generation><varray name="kpointlist"><v>0 0 0</v></varray>'
+            '<varray name="weights"><v>1</v></varray></kpoints>'
+            '<parameters><i name="NSW" type="int">0</i><i name="IBRION" type="int">-1</i>'
             '<i name="NELM" type="int">60</i></parameters>'
             f'<atominfo><array name="atoms"><set>{atoms}</set></array></atominfo>'
             + structure("initialpos") + step + last + structure("finalpos") + '</modeling>')
+
+
+@pytest.mark.parametrize(("axis", "values", "size"), [
+    ("layers", [1, 2, 3], 6), ("vacuum", [12, 15, 18], 2),
+    ("supercell", [[1, 1, 1], [2, 2, 1], [3, 3, 1]], 18),
+    ("kpoints", [[1, 1, 1], [3, 3, 1], [5, 5, 1]], 2),
+])
+def test_scan_geometry_and_oscillating_energy(tmp_path, axis, values, size):
+    from chem_compute_vasp.modeling.specialized import convergence_report
+
+    inputs = inputs_for(tmp_path, "convergence")
+    request = inputs["modeling_request"]
+    request.update(axis=axis, values=values)
+    if axis == "layers":
+        request.update(vacuum_angstrom=15)
+    series = build_specialized_series("convergence", request, inputs["analysis_parameters"])
+    assert len(series[-1]["structure"]["species"]) == size
+    if axis in ("vacuum", "layers"):
+        for item in series:
+            cell = item["structure"]
+            gap = (1 - np.ptp(np.array(cell["fractional_coordinates"])[:, 2])) * cell["lattice_angstrom"][2][2]
+            assert gap == pytest.approx(15 if axis == "layers" else item["metadata"]["value"])
+    rows = [dict(item, forces=[[0, 0, 0]], energy_ev=e)
+            for item, e in zip(series, [-1, -1.0001, -1.1], strict=True)]
+    assert convergence_report(rows, 0.001)["status"] == "extend_series"
+    rows[1]["fixed_settings"] = {"ISPIN": 2}
+    assert convergence_report(rows, 0.001)["status"] == "incomparable_settings"
+    with pytest.raises(ValueError, match="increase"):
+        build_specialized_series("convergence", dict(request, values=values[::-1]), inputs["analysis_parameters"])
+
+
+@pytest.mark.parametrize("observable", ["surface_energy", "adsorption_energy"])
+def test_surface_observables(tmp_path, observable):
+    from chem_compute_vasp.modeling.specialized import convergence_report
+
+    inputs = inputs_for(tmp_path, "convergence")
+    request = inputs["modeling_request"]
+    reference = LocalStructureSnapshot.from_payload(
+        structure_id="si-ref", species=["Si"], lattice_angstrom=(np.eye(3) * 6).tolist(),
+        fractional_coordinates=[[0, 0, 0]],
+    ).model_dump(mode="json")
+    parameters = dict(policy="static-specialized-series.v1", observable=observable,
+                      reference_structure=reference, reference_kpoints=[1, 1, 1])
+    if observable == "surface_energy":
+        parameters.update(surface_faces="asymmetric_average", tolerance_ev_per_angstrom2=0.001)
+    else:
+        parameters.update(adsorbate_indices_1based=[2], tolerance_ev_per_adsorbate=0.02)
+    entries = build_specialized_series("convergence", request, parameters)
+    rows = []
+    for entry in entries:
+        meta = entry["metadata"]
+        energy = {"scan": -10, "clean": -6, "reference": -5.5}[meta["role"]]
+        rows.append(dict(entry, energy_ev=energy, fixed_settings={"ENCUT": meta["value"]}))
+    report = convergence_report(rows, parameters, entries)
+    expected = 1 / (2 * 5.43**2) if observable == "surface_energy" else 1.5
+    assert report["observable_values"] == pytest.approx([expected] * 3)
+    assert report["recommended_value"] == 400
+    rows[-1]["energy_ev"] += 1
+    assert convergence_report(rows, parameters, entries)["status"] == "extend_series"
+    rows[-1]["fixed_settings"]["ENCUT"] = 610
+    assert convergence_report(rows, parameters, entries)["status"] == "incomparable_settings"
+    if observable == "surface_energy":
+        with pytest.raises(ValueError, match="faces"):
+            build_specialized_series("convergence", request, dict(parameters, surface_faces="single"))
 
 
 def write_outputs(directory, entry, damage=None):
@@ -93,6 +163,9 @@ def write_outputs(directory, entry, damage=None):
     (directory / "CONTCAR").write_text(entry["poscar"])
     (directory / "OUTCAR").write_text("vasp.6.test\nGeneral timing and accounting informations\n")
     (directory / "vasprun.xml").write_text(xml_for(entry, final_damage=damage))
+    if entry["metadata"].get("axis") == "encut":
+        tag = f'<i name="ENCUT">{entry["metadata"]["value"]}</i>'
+        (directory / "vasprun.xml").write_text(xml_for(entry).replace("</parameters>", tag + "</parameters>"))
 
 
 @pytest.mark.parametrize("kind", ["phonon", "elastic", "defect"])
@@ -128,7 +201,7 @@ def test_missing_or_mismatched_final_output_never_borrows_prior_step(tmp_path, d
         read_specialized_observation(str(tmp_path), entry)
 
 
-@pytest.mark.parametrize("kind", ["phonon", "elastic", "defect"])
+@pytest.mark.parametrize("kind", ["phonon", "elastic", "defect", "convergence"])
 @pytest.mark.parametrize("terminal", ["completed", "failed", "cancelled", "unknown"])
 def test_finite_series_real_generators_to_analysis_with_wait_and_resume(tmp_path, kind, terminal):
     from chem_compute_vasp.modeling import (
@@ -161,6 +234,8 @@ def test_finite_series_real_generators_to_analysis_with_wait_and_resume(tmp_path
             return {"status": "ok", **analyze(model.model_validate(args["arguments"])).model_dump(mode="json")}
         key = Path(args.get("remote_workdir", "")).name
         if tool == "chem_compute_project_prepare":
+            if kind == "convergence":
+                assert args["input_bundle_arguments"]["incar_overrides"]["ENCUT"] == by_key[key]["metadata"]["value"]
             return {"status": "planned", "execution_performed": True, "blockers": [],
                     "prepare_stages": {"readback_verified": True, "input_identity": {
                         "POSCAR": {"sha256": hashlib.sha256(by_key[key]["poscar"].encode()).hexdigest()},
@@ -218,6 +293,21 @@ def test_finite_series_real_generators_to_analysis_with_wait_and_resume(tmp_path
     assert not any(receipt.scientific_qualification_passed for receipt in result.stage_receipts)
     record = tmp_path / ".chem-compute" / "specialized" / result.plan_id / "analyze.json"
     assert json.loads(record.read_text())["claim_release"] is False
+    if kind == "convergence":
+        assert json.loads(record.read_text())["results"][0]["recommended_value"] == 400
+        from chem_compute_vasp.modeling.specialized import inspect_convergence
+
+        root = Path(inputs["execution"]["local_dir"])
+        args = (root, inputs["modeling_request"], inputs["analysis_parameters"])
+        plan = inspect_convergence(*args, preflight=True)
+        assert len(plan["points"]) == 3
+        replay = inspect_convergence(*args, preflight=False)
+        assert replay["status"] == "ok", replay
+        assert replay["details"]["recommended_input"]["incar_overrides"] == {"ENCUT": 400}
+        (root / "point-001" / "OUTCAR").write_text("truncated")
+        blocked = inspect_convergence(*args, preflight=False)
+        assert blocked["status"] == "needs_attention"
+        assert "recommended_input" not in blocked["details"]
 
 
 @pytest.mark.parametrize("kind", ["phonon", "elastic", "defect"])

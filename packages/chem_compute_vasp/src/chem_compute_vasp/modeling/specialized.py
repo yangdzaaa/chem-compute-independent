@@ -23,10 +23,673 @@ from chem_compute_vasp.modeling.structures import LocalStructureSnapshot
 SPECIALIZED_POLICY = "static-specialized-series.v1"
 
 
+def _positive(value: Any) -> bool:
+    return type(value) in (int, float) and np.isfinite(value) and value > 0
+
+
+def _snapshot_with_constraints(atoms: Any, key: str) -> LocalStructureSnapshot:
+    from chem_compute_vasp.modeling.adapters import snapshot_from_ase
+
+    fixed = tuple(sorted(int(i) for constraint in atoms.constraints for i in constraint.get_indices()))
+    return snapshot_from_ase(atoms, structure_id=key, constraints=(fixed,) if fixed else ())
+
+
+def _mapped_clean(frozen: LocalStructureSnapshot, spec: dict[str, Any], key: str) -> LocalStructureSnapshot:
+    if not isinstance(spec.get("relaxation_ref"), str) or not spec["relaxation_ref"].strip():
+        raise ValueError("clean_relaxation_source_required")
+    relaxed = LocalStructureSnapshot.model_validate(spec["structure"])
+    order = spec["indices_in_clean_order_1based"]
+    if (len(relaxed.species) != len(frozen.species) or not isinstance(order, list)
+            or any(type(i) is not int for i in order) or sorted(order) != list(range(1, len(frozen.species) + 1))):
+        raise ValueError("clean_atom_mapping_invalid")
+    if relaxed.pbc != frozen.pbc or not np.allclose(
+        relaxed.lattice_angstrom, frozen.lattice_angstrom, atol=2e-6, rtol=0
+    ):
+        raise ValueError("clean_cell_mismatch")
+    mapped = _snapshot_with_constraints(snapshot_to_ase(relaxed)[np.asarray(order) - 1], key)
+    if mapped.species != frozen.species:
+        raise ValueError("clean_atom_species_mismatch")
+    if mapped.constraints != frozen.constraints:
+        raise ValueError("clean_constraint_mismatch")
+    delta = np.asarray(mapped.fractional_coordinates) - frozen.fractional_coordinates
+    for group in frozen.constraints:
+        fixed = delta[list(group)]
+        if not np.allclose((fixed - np.rint(fixed)) @ frozen.lattice_angstrom, 0, atol=2e-6):
+            raise ValueError("clean_fixed_atom_moved")
+    return mapped
+
+
+def _convergence_series(request: dict[str, Any], parameters: dict[str, Any]) -> list[dict[str, Any]]:
+    from math import prod
+
+    axis, values = request["axis"], request["values"]
+    if axis not in ("encut", "kpoints", "vacuum", "layers", "supercell"):
+        raise ValueError("unsupported_convergence_axis")
+    allowed = {"request_id", "source_structure", "axis", "values"}
+    if axis == "layers":
+        allowed.add("vacuum_angstrom")
+        if not _positive(request.get("vacuum_angstrom")):
+            raise ValueError("layers_require_fixed_vacuum_angstrom")
+    observable = parameters.get("observable")
+    required = {"policy"}
+    tolerance_key = "tolerance_ev_per_atom"
+    if observable in ("surface_energy", "adsorption_energy"):
+        if "relaxed_clean_references" in parameters:
+            required.update({"relaxed_clean_references", "relaxed_force_threshold_ev_per_ang"})
+            refs = parameters["relaxed_clean_references"]
+            if not isinstance(refs, list) or len(refs) != len(values) or not all(isinstance(r, dict) for r in refs):
+                raise ValueError("one_relaxed_clean_reference_per_point_required")
+            if not _positive(parameters.get("relaxed_force_threshold_ev_per_ang")):
+                raise ValueError("relaxed_force_threshold_required")
+        if "clean_reference" in parameters:
+            required.add("clean_reference")
+            if parameters["clean_reference"] not in {"frozen", "relaxed"} or (
+                parameters["clean_reference"] == "relaxed" and "relaxed_clean_references" not in parameters
+            ):
+                raise ValueError("invalid_clean_reference")
+        required.update({"observable", "reference_structure", "reference_kpoints"})
+        mesh = parameters.get("reference_kpoints")
+        if not isinstance(mesh, list) or len(mesh) != 3 or not all(type(n) is int and n > 0 for n in mesh):
+            raise ValueError("explicit_reference_mesh_required")
+        if axis == "supercell" and isinstance(values, list) and any(
+            not isinstance(v, list) or len(v) != 3 or v[2] != 1 for v in values
+        ):
+            raise ValueError("surface_supercell_requires_in_plane_repeats")
+        if observable == "surface_energy":
+            required.add("surface_faces")
+            if "reservoirs" in parameters:
+                required.add("reservoirs")
+            if parameters.get("surface_faces") not in ("symmetric", "asymmetric_average"):
+                raise ValueError("surface_faces_require_symmetric_or_asymmetric_average")
+            tolerance_key = "tolerance_ev_per_angstrom2"
+        else:
+            if axis == "layers":
+                raise ValueError("cannot_repeat_adsorbate_inside_slab")
+            required.add("adsorbate_indices_1based")
+            if "adsorbed_faces" in parameters:
+                required.add("adsorbed_faces")
+                if type(parameters["adsorbed_faces"]) is not int or parameters["adsorbed_faces"] not in (1, 2):
+                    raise ValueError("adsorbed_faces_must_be_one_or_two")
+            tolerance_key = "tolerance_ev_per_adsorbate"
+    if set(request) - allowed or set(parameters) != required | {tolerance_key}:
+        raise ValueError("unexpected_convergence_inputs")
+    if not _positive(parameters[tolerance_key]):
+        raise ValueError("positive_energy_tolerance_required")
+    if not isinstance(values, list) or not 3 <= len(values) <= 32:
+        raise ValueError("convergence_requires_3_to_32_points")
+    source = LocalStructureSnapshot.model_validate(request["source_structure"])
+    if not all(source.pbc) or not source.species:
+        raise ValueError("periodic_source_required")
+    if observable:
+        reference = LocalStructureSnapshot.model_validate(parameters["reference_structure"])
+        if not all(reference.pbc) or not reference.species:
+            raise ValueError("periodic_reference_cell_required")
+        indices = parameters.get("adsorbate_indices_1based", [])
+        if observable == "adsorption_energy" and (
+            not isinstance(indices, list) or not indices or len(indices) >= len(source.species)
+            or any(type(n) is not int or not 1 <= n <= len(source.species) for n in indices)
+            or len(set(indices)) != len(indices)
+        ):
+            raise ValueError("invalid_adsorbate_indices")
+    series = []
+    previous = None
+    for index, value in enumerate(values):
+        if axis in ("kpoints", "supercell"):
+            if not isinstance(value, list) or len(value) != 3 or any(type(n) is not int or n < 1 for n in value):
+                raise ValueError("positive_integer_triplet_required")
+            point = value
+        else:
+            if not _positive(value) or (axis == "layers" and type(value) is not int):
+                raise ValueError("invalid_convergence_value")
+            point = [value]
+        if previous is not None and (point == previous or any(a < b for a, b in zip(point, previous, strict=True))):
+            raise ValueError("convergence_values_must_increase")
+        previous = point
+        key = f"point-{index:03d}"
+        snapshot = source
+        if axis in ("vacuum", "layers", "supercell") or observable:
+            atoms = snapshot_to_ase(source)
+            if observable:
+                atoms.set_tags([int(i + 1 in indices) for i in range(len(atoms))])
+            repeat = value if axis == "supercell" else (1, 1, value if axis == "layers" else 1)
+            if prod(repeat) * len(atoms) > 10000:
+                raise ValueError("convergence_structure_too_large")
+            atoms = atoms.repeat(repeat)
+            if axis in ("layers", "vacuum"):
+                gap = value if axis == "vacuum" else request["vacuum_angstrom"]
+                atoms.center(vacuum=gap / 2, axis=2)
+            atoms = atoms[sorted(range(len(atoms)), key=lambda i: source.species.index(atoms[i].symbol))]
+            snapshot = _snapshot_with_constraints(atoms, key)
+        meta = {"role": "scan", "axis": axis, "value": value}
+        if observable:
+            area = float(np.linalg.norm(np.cross(*atoms.cell.array[:2])))
+            if not np.isfinite(area) or area <= 0:
+                raise ValueError("invalid_surface_area")
+            counted = atoms if observable == "surface_energy" else atoms[atoms.get_tags() == 1]
+            coefficient = len(counted) / len(reference.species)
+            if "reservoirs" in parameters:
+                spec = parameters["reservoirs"]
+                bulk = Counter(reference.species)
+                slab = Counter(counted.get_chemical_symbols())
+                anchor = spec["anchor"]
+                if not bulk[anchor] or not slab[anchor] or not spec["reference_ref"].strip():
+                    raise ValueError("invalid_bulk_anchor_or_reference")
+                coefficient = slab[anchor] / bulk[anchor]
+                excess = {s: slab[s] - coefficient*bulk[s] for s in sorted(set(bulk) | set(slab))
+                          if slab[s]*bulk[anchor] != slab[anchor]*bulk[s]}
+                mu, bounds = spec["chemical_potentials_ev"], spec["bounds_ev"]
+                if not excess or set(excess) != set(mu) or set(bounds) != set(mu) or any(
+                    len(bounds[s]) != 2 or not -np.inf < bounds[s][0] <= mu[s] <= bounds[s][1] < np.inf
+                    for s in mu
+                ):
+                    raise ValueError("excess_species_and_finite_bounds_required")
+                matrix = np.asarray(spec["in_plane_matrix"])
+                if (matrix.shape != (2,2) or matrix.dtype.kind not in "iu" or np.linalg.det(matrix) <= 0
+                        or not np.allclose(matrix @ np.asarray(reference.lattice_angstrom)[:2],
+                                           np.asarray(source.lattice_angstrom)[:2], atol=2e-6, rtol=0)):
+                    raise ValueError("surface_reference_strain_mismatch")
+                meta["excess_atoms"] = excess
+            elif any(n * len(reference.species) != Counter(reference.species)[symbol] * len(counted)
+                   for symbol, n in Counter(counted.get_chemical_symbols()).items()):
+                raise ValueError("reference_stoichiometry_mismatch")
+            if observable == "adsorption_energy" and not coefficient.is_integer():
+                raise ValueError("whole_adsorbate_references_required")
+            if coefficient < parameters.get("adsorbed_faces", 0):
+                raise ValueError("adsorbed_faces_exceed_molecule_count")
+            meta.update(area_angstrom2=area, reference_coefficient=coefficient)
+        series.append(_entry(key, snapshot, meta))
+        if observable == "adsorption_energy":
+            clean = _snapshot_with_constraints(atoms[atoms.get_tags() == 0], key + "-clean")
+            series.append(_entry(key + "-clean", clean, dict(meta, role="clean")))
+        if "relaxed_clean_references" in parameters:
+            spec = parameters["relaxed_clean_references"][index]
+            relaxed = _mapped_clean(snapshot if observable == "surface_energy" else clean, spec, key + "-relaxed")
+            series.append(_entry(key + "-relaxed", relaxed, dict(
+                meta, role="relaxed_clean", relaxation_ref=spec["relaxation_ref"],
+                mapping=spec["indices_in_clean_order_1based"],
+                force_threshold=parameters["relaxed_force_threshold_ev_per_ang"])))
+        if observable:
+            series.append(_entry(key + "-reference", reference, dict(
+                meta, role="reference", reference_kpoints=parameters["reference_kpoints"])))
+    return series
+
+
+def point_input(entry: dict[str, Any]) -> dict[str, Any]:
+    axis = entry["metadata"]["axis"]
+    value = entry["metadata"]["value"]
+    if entry["metadata"]["role"] == "reference":
+        args = {"kpoints": entry["metadata"]["reference_kpoints"]}
+        if axis == "encut":
+            args["incar_overrides"] = {"ENCUT": value}
+        return args
+    if axis == "encut":
+        return {"incar_overrides": {"ENCUT": value}}
+    if axis == "kpoints":
+        return {"kpoints": value}
+    return {"poscar_content": entry["poscar"]}
+
+
+def _surface_report(rows: list[dict[str, Any]], parameters: dict[str, Any],
+                    series: list[dict[str, Any]]) -> dict[str, Any]:
+    surface = parameters["observable"] == "surface_energy"
+    paired = "relaxed_clean_references" in parameters
+    selected_reference = parameters.get("clean_reference", "frozen")
+    width = (2 if surface else 3) + int(paired)
+    unit = "ev_per_angstrom2" if surface else "ev_per_adsorbate"
+    tolerance = parameters["tolerance_" + unit]
+    values, numbers, components = [], [], []
+    baseline = {}
+    for index in range(0, len(rows), width):
+        group = rows[index:index + width]
+        meta = group[0]["metadata"]
+        common = None
+        potentials = {}
+        for row in group:
+            role = row["metadata"]["role"]
+            fixed = dict(row["fixed_settings"])
+            stable = dict(fixed)
+            if meta["axis"] == "encut":
+                stable.pop("ENCUT", None)
+            if meta["axis"] == "kpoints" and role != "reference":
+                stable.pop("mesh", None)
+            if baseline.setdefault(role, stable) != stable:
+                return {"status": "incomparable_settings", "recommended_value": None}
+            for title in fixed.pop("potcar", []):
+                parts = title.split()
+                element = parts[1].split("_")[0] if len(parts) > 1 else title
+                if potentials.setdefault(element, title) != title:
+                    return {"status": "incomparable_settings", "recommended_value": None}
+            if role == "reference":
+                for name in ("mesh", "scheme", "shift"):
+                    fixed.pop(name, None)
+                    common.pop(name, None)
+            if common is None:
+                common = fixed
+            elif common != fixed:
+                return {"status": "incomparable_settings", "recommended_value": None}
+        coefficient = meta["reference_coefficient"]
+        difference = group[0]["energy_ev"] - coefficient * group[-1]["energy_ev"]
+        if "excess_atoms" in meta:
+            spec = parameters["reservoirs"]
+            mu = spec["chemical_potentials_ev"]
+            difference -= sum(n * mu[s] for s,n in meta["excess_atoms"].items())
+        if not surface:
+            difference -= group[1]["energy_ev"]
+        denominator = 2 * meta["area_angstrom2"] if surface else coefficient
+        frozen_value = difference / denominator
+        component = {"frozen_value": frozen_value, "denominator": denominator,
+                     "denominator_unit": "angstrom2" if surface else "molecules"}
+        if not surface:
+            faces = parameters.get("adsorbed_faces")
+            component.update(adsorbed_faces=faces, molecules_per_cell=int(coefficient),
+                             molecules_per_projected_angstrom2=coefficient / meta["area_angstrom2"],
+                             adsorbates_per_angstrom2=coefficient / (faces * meta["area_angstrom2"]) if faces else None)
+        if paired:
+            relaxed_row = group[-2]
+            cost = group[0 if surface else 1]["energy_ev"] - relaxed_row["energy_ev"]
+            component.update(deformation_ev=cost, deformation_normalized=cost / denominator,
+                             relaxed_value=frozen_value + (-cost if surface else cost) / denominator,
+                             relaxation_ref=relaxed_row["metadata"]["relaxation_ref"],
+                             mapping=relaxed_row["metadata"]["mapping"],
+                             active_max_force_ev_per_ang=relaxed_row["active_max_force_ev_per_ang"])
+        numbers.append(component[selected_reference + "_value"])
+        if "excess_atoms" in meta:
+            shifts = [[-n*(x-mu[s])/denominator for x in spec["bounds_ev"][s]]
+                      for s,n in meta["excess_atoms"].items()]
+            component.update(excess_atoms=meta["excess_atoms"],
+                             reservoir_range=[numbers[-1]+sum(map(fn,shifts)) for fn in (min,max)])
+        values.append(meta["value"])
+        components.append({**component, "energies_ev": {item["key"]: item["energy_ev"] for item in group},
+                           "reference_coefficient": coefficient, "area_angstrom2": meta["area_angstrom2"]})
+    spans = [max(numbers[i:]) - min(numbers[i:]) for i in range(len(numbers))]
+    if "reservoirs" in parameters:
+        from itertools import permutations
+
+        slopes = [{s: -n/c["denominator"] for s,n in c["excess_atoms"].items()} for c in components]
+        for i in range(len(numbers)-1):
+            spans[i] = max(numbers[j]-numbers[k]+sum(
+                max((slopes[j][s]-slopes[k][s])*(v-mu[s]) for v in spec["bounds_ev"][s])
+                for s in mu) for j,k in permutations(range(i,len(numbers)),2))
+    selected = next((i for i, span in enumerate(spans[:-2]) if span <= tolerance), None)
+    result = {"observable": parameters["observable"], "unit": unit, "observable_values": numbers,
+              "components": components, "remaining_range": spans, "tolerance": tolerance,
+              "axis": rows[0]["metadata"]["axis"], "values": values,
+              "status": "extend_series", "recommended_value": None,
+              "scope": "mean_over_two_exposed_faces" if surface else "frozen_slab_per_reference_molecule"}
+    if surface:
+        result["surface_faces"] = parameters["surface_faces"]
+    elif selected_reference == "relaxed":
+        result["scope"] = "relaxed_slab_per_reference_molecule"
+    result["clean_reference"] = selected_reference
+    result["definition"] = ("(E_clean - n_bulk E_bulk) / (2 A)" if surface else
+                            "(E_covered - E_clean - N E_molecule) / N")
+    if paired:
+        result["deformation_definition"] = "E_clean_frozen - E_clean_relaxed"
+        result["relaxation_evidence"] = "supplied_geometry_with_static_residual_force_check"
+        result["reference_ranges"] = {}
+        for name in ("frozen", "relaxed"):
+            data = [component[name + "_value"] for component in components]
+            result["reference_ranges"][name] = [max(data[i:]) - min(data[i:]) for i in range(len(data))]
+    if "reservoirs" in parameters:
+        result.update(reservoirs=parameters["reservoirs"], definition="(E_slab - n E_bulk - sum(excess * mu)) / (2 A)",
+                      convergence_scope="worst_case_over_independent_chemical_bounds")
+    if selected is not None:
+        entry = series[selected * width]
+        if paired:
+            relaxed = series[selected * width + width - 2]
+            result["relaxed_clean_key"] = relaxed["key"]
+            if surface and selected_reference == "relaxed":
+                entry = relaxed
+        result.update(status="plateau", recommended_value=values[selected], selected_key=entry["key"],
+                      recommended_input=point_input(entry), selected_structure_sha256=entry["structure"]["content_sha256"])
+    return result
+
+
+def convergence_report(observations: list[dict[str, Any]], tolerance: float | dict[str, Any],
+                       series: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """Require two refinements and bound the entire remaining energy range."""
+    if isinstance(tolerance, dict):
+        if tolerance.get("observable") and series:
+            return _surface_report(observations, tolerance, series)
+        tolerance = float(tolerance["tolerance_ev_per_atom"])
+    if any(row.get("fixed_settings") != observations[0].get("fixed_settings") for row in observations):
+        return {"status": "incomparable_settings", "recommended_value": None,
+                "fixed_settings": [row.get("fixed_settings") for row in observations]}
+    energies = [item["energy_ev"] / len(item["forces"]) for item in observations]
+    spans = [max(energies[i:]) - min(energies[i:]) for i in range(len(energies))]
+    values = [item["metadata"]["value"] for item in observations]
+    selected = next((value for value, span in zip(values[:-2], spans[:-2], strict=True)
+                     if span <= tolerance), None)
+    handoff = {}
+    if series and selected is not None:
+        entry = series[values.index(selected)]
+        handoff = {"recommended_input": point_input(entry), "selected_key": entry["key"],
+                   "selected_structure_sha256": entry["structure"]["content_sha256"]}
+    return {**handoff, "axis": observations[0]["metadata"]["axis"], "values": values,
+            "energy_ev_per_atom": energies, "remaining_range_ev_per_atom": spans,
+            "tolerance_ev_per_atom": tolerance, "recommended_value": selected,
+            "status": "plateau" if selected is not None else "extend_series",
+            "scope": "static energy per atom only, no inference for surface or adsorption energies"}
+
+
+def replay_observation(directory, identity_parts, cache, stamps, compute):
+    import hashlib
+    import json
+    from tempfile import NamedTemporaryFile
+
+    def verify_files():
+        for name, stamp in stamps.items():
+            stat = (directory / name).stat()
+            if (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns) != stamp:
+                raise ValueError("changed_during_point_review:" + name)
+
+    if cache is None:
+        data = compute()
+        verify_files()
+        return data, False
+    folder, version = cache
+    identity = json.dumps([version, identity_parts], sort_keys=True).encode()
+    key = hashlib.sha256(identity).hexdigest()
+    target = folder / (key + ".json")
+    try:
+        record = json.loads(target.read_bytes())
+        body = record["data"]
+        if hashlib.sha256(key.encode() + body.encode()).hexdigest() == record["digest"]:
+            data = json.loads(body)
+            verify_files()
+            return data, True
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        pass
+    data = compute()
+    verify_files()
+    if data.get("status", "ok") != "ok":
+        return data, False
+    temp = None
+    try:
+        body = json.dumps(data, allow_nan=False)
+        digest = hashlib.sha256(key.encode() + body.encode()).hexdigest()
+        with NamedTemporaryFile(mode="w", dir=folder, delete=False) as stream:
+            temp = Path(stream.name)
+            json.dump(dict(data=body, digest=digest), stream)
+        temp.replace(target)
+    except (OSError, TypeError, ValueError):
+        pass
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
+    return data, False
+
+
+def inspect_convergence(root: Path, request: dict[str, Any], parameters: dict[str, Any],
+                        preflight: bool, *, workers: int = 1, reuse: bool = False) -> dict[str, Any]:
+    import hashlib
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+    from importlib.metadata import version
+    from xml.etree.ElementTree import ParseError
+
+    try:
+        series = build_specialized_series("convergence", request, parameters)
+    except (ValueError, TypeError, KeyError, IndexError) as exc:
+        return {"task_family": "convergence", "status": "needs_attention", "blockers": [str(exc)],
+                "details": {}, "points": [], "can_promote_to_success": False,
+                "scientific_qualification_status": "not_evaluated"}
+    points = []
+    blockers = []
+    observations = []
+    cache = None
+    if reuse and not preflight and os.getenv("CHEM_COMPUTE_EVIDENCE_ROOT"):
+        folder = Path(os.environ["CHEM_COMPUTE_EVIDENCE_ROOT"]).resolve() / "vasp-convergence-v1"
+        try:
+            folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if not folder.is_symlink():
+                from chem_compute_vasp import force_metrics, input_validation, parse
+
+                digest = hashlib.sha256()
+                for source in (__file__, input_validation.__file__, force_metrics.__file__, parse.__file__):
+                    digest.update(Path(source).read_bytes())
+                cache = (folder, (digest.hexdigest(),
+                                  version("pymatgen"), version("ase"), np.__version__))
+        except (OSError, ImportError):
+            cache = None
+
+    def evaluate(entry):
+        key = entry["key"]
+        point = {"key": key, "value": entry["metadata"]["value"], "role": entry["metadata"]["role"],
+                 "structure_sha256": entry["structure"]["content_sha256"]}
+        if preflight:
+            point["input_bundle_arguments"] = {"poscar_content": entry["poscar"], **point_input(entry)}
+            return point, None, False, None
+        try:
+            directory = root / key
+            digests = {}
+            stamps = {}
+            for name in ("POSCAR", "CONTCAR", "OUTCAR", "vasprun.xml", "INCAR", "KPOINTS"):
+                path = directory / name
+                if not path.resolve().is_relative_to(root) or not path.is_file() or not path.stat().st_size:
+                    raise ValueError("missing_or_invalid:" + name)
+                with path.open("rb") as stream:
+                    stat = os.fstat(stream.fileno())
+                    stamps[name] = stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+                    digests[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+            observed, hit = replay_observation(
+                directory, [entry, digests, parameters], cache, stamps,
+                lambda: read_specialized_observation(str(directory), entry),
+            )
+            point.update(artifact_sha256=digests, energy_ev=observed["energy_ev"],
+                         fixed_settings=observed["fixed_settings"])
+            return point, observed, hit, None
+        except (OSError, ValueError, KeyError, TypeError, IndexError, ParseError) as exc:
+            return point, None, False, f"{key}:{exc}"
+    if workers > 1 and not preflight:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(evaluate, series))
+    else:
+        results = list(map(evaluate, series))
+    hits = 0
+    for point, observation, hit, error in results:
+        points.append(point)
+        hits += int(hit)
+        if error:
+            blockers.append(error)
+        if observation:
+            observations.append(observation)
+    report = {}
+    if not blockers and not preflight:
+        report = convergence_report(observations, parameters, series)
+        if report["status"] != "plateau":
+            blockers.append(report["status"])
+    replay = {"replay": {"enabled": cache is not None, "hits": hits, "workers": workers}} if reuse else {}
+    return {**replay, "task_family": "convergence", "workdir": str(root), "points": points,
+            "details": report, "status": "needs_attention" if blockers else "ok",
+            "blockers": blockers, "scientific_qualification_status": "not_evaluated",
+            "can_promote_to_success": False}
+
+
+def inspect_periodic_workflow(root: Path, request: dict[str, Any], parameters: dict[str, Any],
+                              preflight: bool, checks: dict[str, Any],
+                              thermal: dict[str, Any] | None, *, workers: int = 1, reuse: bool = False) -> dict[str, Any]:
+    """Replay independent scans without silently combining their settings."""
+    result = inspect_convergence(root, request, parameters, preflight, workers=workers, reuse=reuse)
+    if not checks and thermal is None:
+        return result
+    missing = [] if result["status"] == "ok" else [request.get("axis", "primary")]
+    result["axis_checks"] = {}
+    result["missing_steps"] = missing
+    for axis, spec in checks.items():
+        try:
+            if axis == request["axis"] or axis not in {"encut", "kpoints", "supercell", "layers", "vacuum"}:
+                raise ValueError("invalid_or_duplicate_axis")
+            directory = (root / axis).resolve()
+            if not directory.is_relative_to(root) or directory == root:
+                raise ValueError("invalid_axis_directory")
+            model = dict(request, axis=axis, values=spec["values"])
+            model.pop("vacuum_angstrom", None)
+            if axis == "layers":
+                model["vacuum_angstrom"] = spec["vacuum_angstrom"]
+            params = dict(parameters)
+            key = next(k for k in params if k.startswith("tolerance_ev_per_"))
+            params[key] = spec["tolerance"]
+            if "relaxed_clean_references" in params:
+                params["relaxed_clean_references"] = spec["relaxed_clean_references"]
+            scan = inspect_convergence(directory, model, params, preflight, workers=workers, reuse=reuse)
+        except (ValueError, KeyError, TypeError, StopIteration) as exc:
+            scan = {"status": "needs_attention", "blockers": [str(exc)]}
+        result["axis_checks"][axis] = scan
+        if scan["status"] != "ok":
+            missing.append(axis)
+            result["blockers"].append("axis_incomplete:" + axis)
+    if thermal is not None and not preflight:
+        try:
+            if missing:
+                raise ValueError("complete_requested_scans_first")
+            result["free_energy"] = _surface_free_energy(root, result, thermal)
+        except (OSError, KeyError, TypeError, ValueError, IndexError) as exc:
+            missing.append("free_energy")
+            result["blockers"].append("free_energy:" + str(exc))
+    if missing:
+        result["status"] = "needs_attention"
+    return result
+
+
+def _surface_free_energy(root: Path, result: dict[str, Any], spec: dict[str, Any]) -> dict[str, Any]:
+    from chem_compute_core.electrochemistry import (
+        ElectrochemicalReservoirConvention,
+        electrochemical_reservoir_corrections,
+    )
+
+    from chem_compute_vasp.calculation_analysis import outcar_harmonic_thermochemistry
+
+    report = result["details"]
+    if report.get("observable") not in {"surface_energy", "adsorption_energy"}:
+        raise ValueError("requires_surface_or_adsorption_energy_scan")
+    i = report["values"].index(report["recommended_value"])
+    component = report["components"][i]
+    temperature = spec["temperature_k"]
+    if not isinstance(spec["reference_ref"], str) or not spec["reference_ref"].strip():
+        raise ValueError("explicit_standard_state_reference_required")
+    states = {}
+    corrections = {}
+    for point in result["points"]:
+        if point["value"] != report["recommended_value"]:
+            continue
+        role = point["role"]
+        binding = spec["states"][role]
+        if binding["structure_sha256"] != point["structure_sha256"]:
+            raise ValueError("frequency_structure_mismatch:" + role)
+        path = (root / point["key"] / "vib" / "OUTCAR").resolve()
+        if not path.is_relative_to(root / point["key"]) or not path.is_file():
+            raise ValueError("missing_frequency:" + role)
+        states[role] = outcar_harmonic_thermochemistry(
+            path, temperature=temperature, expected_mode_count=binding["expected_mode_count"]
+        )
+        corrections[role] = states[role]["frequency_correction_ev"]
+    if report["observable"] == "surface_energy":
+        if "che" in spec or "solution" in spec or "reference_adjustment_ev_per_molecule" in spec:
+            raise ValueError("bulk_reference_requires_cell_normalization")
+        adjustment = spec["reference_adjustment_ev_per_bulk_cell"]
+        if not np.isfinite(adjustment):
+            raise ValueError("nonfinite_bulk_reference")
+        bulk = component["reference_coefficient"] * (corrections["reference"] + adjustment)
+        area = component["denominator"]
+        surface = {"states": states, "temperature_k": temperature, "reference_ref": spec["reference_ref"],
+                   "reference_adjustment_ev_per_bulk_cell": adjustment, "exposed_area_angstrom2": area,
+                   "surface_faces": report["surface_faces"], "scope": "fixed_geometry_harmonic_surface_mean",
+                   "frozen_ev_per_angstrom2": component["frozen_value"] + (corrections["scan"] - bulk) / area}
+        if "relaxed_clean" in corrections:
+            surface["relaxed_ev_per_angstrom2"] = component["relaxed_value"] + (
+                corrections["relaxed_clean"] - bulk) / area
+            surface["deformation_free_energy_ev"] = (
+                component["deformation_ev"] + corrections["scan"] - corrections["relaxed_clean"])
+        surface["selected_ev_per_angstrom2"] = surface[report["clean_reference"] + "_ev_per_angstrom2"]
+        if "reservoirs" in report:
+            if spec.get("reservoir_temperature_k") != temperature or spec.get("reservoir_ref") != report["reservoirs"]["reference_ref"]:
+                raise ValueError("reservoir_free_energy_temperature_or_reference_mismatch")
+            shift = surface["selected_ev_per_angstrom2"] - component[report["clean_reference"]+"_value"]
+            surface.update(reservoirs=report["reservoirs"], reservoir_range_ev_per_angstrom2=[
+                x+shift for x in component["reservoir_range"]])
+        return surface
+    n = component["molecules_per_cell"]
+    adjustment = spec["reference_adjustment_ev_per_molecule"]
+    if not np.isfinite(adjustment):
+        raise ValueError("nonfinite_molecular_reference")
+    che = dict(spec["che"])
+    convention = ElectrochemicalReservoirConvention.model_validate(che.pop("convention"))
+    electron, proton = electrochemical_reservoir_corrections(
+        convention=convention, temperature_k=temperature, **che
+    )
+    molecular = corrections["reference"] + adjustment
+    solution_shift = 0.0
+    if "solution" in spec:
+        from scipy.constants import Boltzmann, electron_volt
+
+        solution = spec["solution"]
+        if (solution["temperature_k"] != temperature or solution["reference_ref"] != spec["reference_ref"]
+                or not _positive(solution["activity"]) or not _positive(solution["reference_activity"])):
+            raise ValueError("invalid_solution_activity_or_standard_state")
+        solution_shift = float(Boltzmann/electron_volt * temperature * (
+            np.log(solution["activity"]) - np.log(solution["reference_activity"])))
+        molecular += solution_shift
+    common = -molecular + electron + proton
+    frozen = component["frozen_value"] + (corrections["scan"] - corrections["clean"]) / n + common
+    output = {"temperature_k": temperature, "che": spec["che"], "reference_ref": spec["reference_ref"],
+              "reference_adjustment_ev_per_molecule": adjustment, "states": states,
+              "electron_shift_ev_per_molecule": electron, "proton_shift_ev_per_molecule": proton,
+              "frozen_ev_per_molecule": frozen, "molecules_per_cell": n,
+              "adsorbates_per_angstrom2": component["adsorbates_per_angstrom2"],
+              "scope": "fixed_geometry_harmonic_plus_declared_standard_state_and_reservoir_shifts",
+              "frequency_binding": "caller_declared_structure_hash"}
+    if "relaxed_clean" in corrections:
+        cost = component["deformation_ev"] + corrections["clean"] - corrections["relaxed_clean"]
+        relaxed = component["relaxed_value"] + (corrections["scan"] - corrections["relaxed_clean"]) / n + common
+        output.update(relaxed_ev_per_molecule=relaxed, deformation_free_energy_ev=cost,
+                      closure_error_ev=(relaxed - frozen) * n - cost)
+    output["selected_ev_per_molecule"] = output[report["clean_reference"] + "_ev_per_molecule"]
+    output["solution_shift_ev_per_molecule"] = -solution_shift
+    output["reaction_per_cell"] = {
+        "molecules": n, "electrons_consumed": n * che["electrons_consumed"],
+        "protons_consumed": n * che["protons_consumed"],
+        "reservoir_shift_ev": n * (electron + proton),
+        "delta_g_ev": n * output["selected_ev_per_molecule"],
+        "constant_potential_verified": False,
+    }
+    from chem_compute_vasp.neb_observation import parse_neb_structure_fingerprint
+
+    points = {p["role"]: p for p in result["points"] if p["value"] == report["recommended_value"]}
+    covered = points["scan"]
+    clean_role = "clean" if report["clean_reference"] == "frozen" else "relaxed_clean"
+    fingerprint = parse_neb_structure_fingerprint(
+        (root / covered["key"] / "POSCAR").read_text(), source_file="POSCAR"
+    )
+    if fingerprint is None:
+        raise ValueError("endpoint_structure_missing")
+    output["path_endpoint"] = {
+        "structure_representation_sha256": fingerprint.structure_representation_sha256,
+        "frequency_sha256": states["scan"]["outcar_sha256"],
+        "energy_ev": covered["energy_ev"],
+        "adsorption_free_energy_ev_per_cell": output["selected_ev_per_molecule"] * n,
+        "conditions": {key: output[key] for key in (
+            "temperature_k", "che", "reference_ref", "reference_adjustment_ev_per_molecule",
+            "molecules_per_cell", "adsorbates_per_angstrom2",
+        )},
+        "fixed_settings": covered["fixed_settings"], "clean_reference": clean_role,
+        "reference_states": {
+            role: {"poscar_sha256": points[role]["artifact_sha256"]["POSCAR"],
+                   "energy_ev": points[role]["energy_ev"], "correction_ev": corrections[role]}
+            for role in (clean_role, "reference")
+        },
+    }
+    if "solution" in spec:
+        output["path_endpoint"]["conditions"]["solution"] = spec["solution"]
+    return output
+
+
 def build_specialized_series(kind: str, request: dict[str, Any], parameters: dict[str, Any]) -> list[dict[str, Any]]:
     """Derive a bounded, ordered series. Inputs cannot supply their own task graph."""
     if parameters.get("policy") != SPECIALIZED_POLICY:
         raise ValueError("specialized_policy_must_be_explicit_static-specialized-series.v1")
+    if kind == "convergence":
+        return _convergence_series(request, parameters)
     allowed = {
         "phonon": {"policy", "mesh", "temperatures_k", "cutoff_frequency_cm1", "pretend_real",
                    "force_constant_calculator", "imaginary_frequency_tolerance_cm1"},
@@ -170,6 +833,14 @@ def read_specialized_observation(directory: str, entry: dict[str, Any]) -> dict[
     if int(run.parameters.get("NSW", -1)) != 0 or int(run.parameters.get("IBRION", 0)) != -1:
         raise ValueError("specialized_v1_requires_static_NSW0_IBRIONminus1")
     last = run.ionic_steps[-1]
+    metadata = entry["metadata"]
+    if metadata.get("axis") == "encut" and run.parameters.get("ENCUT") != metadata["value"]:
+        raise ValueError("convergence_actual_encut_mismatch")
+    if "axis" in metadata and not getattr(run, "kpoints", None):
+        raise ValueError("convergence_actual_mesh_missing")
+    expected_mesh = metadata.get("reference_kpoints", metadata.get("value") if metadata.get("axis") == "kpoints" else None)
+    if expected_mesh and list(run.kpoints.kpts[0]) != expected_mesh:
+        raise ValueError("convergence_actual_mesh_mismatch")
     contcar = Poscar.from_file(root / "CONTCAR", check_for_potcar=False).structure
     for structure in (poscar, contcar, run.initial_structure, last.get("structure"), run.final_structure):
         if structure is None or [str(site.specie) for site in structure] != list(expected.species):
@@ -188,7 +859,39 @@ def read_specialized_observation(directory: str, entry: dict[str, Any]) -> dict[
         raise ValueError("specialized_final_stress_missing_or_invalid")
     if energy is None or not np.isfinite(energy):
         raise ValueError("specialized_final_sigma0_energy_missing_or_invalid")
-    return {"key": entry["key"], "structure_sha256": expected.content_sha256,
+    evidence = {}
+    if "reference_coefficient" in metadata:
+        from chem_compute_vasp.force_metrics import poscar_mask_text
+
+        mask = poscar_mask_text(entry["poscar"])
+        for filename in ("POSCAR", "CONTCAR"):
+            if poscar_mask_text((root / filename).read_text()) != mask:
+                raise ValueError("surface_output_constraint_mismatch")
+        if metadata["role"] == "relaxed_clean":
+            active = forces[np.asarray(mask).any(axis=1)]
+            if not len(active):
+                raise ValueError("clean_reference_no_active_atoms")
+            maximum = float(np.linalg.norm(active, axis=1).max())
+            if maximum >= metadata["force_threshold"]:
+                raise ValueError("relaxed_clean_residual_force_too_large")
+            evidence["active_max_force_ev_per_ang"] = maximum
+    if "axis" in metadata:
+        fixed = {key: run.parameters.get(key, run.incar.get(key)) for key in (
+            "ENCUT", "PREC", "ISMEAR", "SIGMA", "EDIFF", "ISPIN", "GGA", "METAGGA",
+            "LHFCALC", "HFSCREEN", "LSOL", "LDAU", "LDAUL", "LDAUU", "LDAUJ", "IVDW",
+            "LASPH", "LREAL", "AEXX", "LDIPOL", "IDIPOL", "EFIELD", "LSORBIT",
+            "LNONCOLLINEAR", "EB_K", "TAU", "LAMBDA_D_K", "DIPOL", "ISOL", "EFERMI_REF",
+        )}
+        fixed["potcar"] = list(run.potcar_symbols or [])
+        if metadata["axis"] == "encut" and "reference_coefficient" not in metadata:
+            fixed.pop("ENCUT")
+        if run.kpoints is not None:
+            fixed["scheme"] = str(run.kpoints.style)
+            fixed["shift"] = list(run.kpoints.kpts_shift)
+            if metadata["axis"] != "kpoints" or "reference_coefficient" in metadata:
+                fixed["mesh"] = list(run.kpoints.kpts[0])
+        evidence["fixed_settings"] = fixed
+    return {**evidence, "key": entry["key"], "structure_sha256": expected.content_sha256,
             "metadata": entry["metadata"], "final_step_index": len(run.ionic_steps) - 1,
             "forces": forces.tolist(), "force_unit": "eV/angstrom",
             "stress": (-0.1 * stress).tolist(), "stress_unit": "GPa",

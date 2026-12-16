@@ -1,0 +1,240 @@
+"""Generate stand-alone Bash for an isolated GROMACS replica. Never execute it here."""
+
+import math
+import re
+import shlex
+
+STAGES = ("em", "nvt", "npt", "production")
+
+
+def _settings(name, text):
+    if not isinstance(text, str) or "\0" in text:
+        raise ValueError(f"{name}: expected MDP text")
+    kv = {}
+    for line in text.splitlines():
+        entry = line.partition(";")[0].strip()
+        if not entry:
+            continue
+        key, sep, value = entry.partition("=")
+        key = key.strip().lower().replace("_", "-")
+        if not sep or key in kv or not value.strip():
+            raise ValueError(f"{name}: invalid or duplicate {key}")
+        kv[key] = value.strip().lower()
+    if int(kv.get("nsteps", "0")) <= 0:
+        raise ValueError(f"{name}: positive nsteps required")
+    if name == "em":
+        limit = float(kv.get("emtol", "0"))
+        if (
+            kv.get("integrator") not in ("steep", "cg", "l-bfgs")
+            or not math.isfinite(limit)
+            or limit <= 0
+        ):
+            raise ValueError("em: minimizer and finite positive emtol required")
+        return kv
+    dt = float(kv.get("dt", "0"))
+    if (
+        kv.get("integrator") != "md"
+        or not math.isfinite(dt)
+        or dt <= 0
+        or kv.get("tcoupl", "no") == "no"
+    ):
+        raise ValueError(f"{name}: require md, dt and temperature coupling")
+    if name == "nvt":
+        if (
+            kv.get("pcoupl", "no") != "no"
+            or kv.get("gen-vel") != "yes"
+            or "gen-seed" in kv
+            or kv.get("continuation", "no") != "no"
+        ):
+            raise ValueError("nvt: generate velocities with replica seeds and disable barostat")
+    elif kv.get("continuation") != "yes" or kv.get("gen-vel", "no") != "no":
+        raise ValueError(f"{name}: continue velocities from checkpoint")
+    if name == "npt" and kv.get("pcoupl", "no") == "no":
+        raise ValueError("npt: pressure coupling required")
+    if name == "production" and not any(
+        0 < int(kv.get(key, "0")) <= int(kv["nsteps"]) for key in ("nstxout", "nstxout-compressed")
+    ):
+        raise ValueError("production: enable coordinate output within nsteps")
+    return kv
+
+
+def _checks(base, checks):
+    for term, bounds in checks.items():
+        if (
+            term not in ("Density", "Pressure", "Temperature")
+            or not isinstance(bounds, list)
+            or len(bounds) != 4
+        ):
+            raise ValueError(
+                "expected Temperature, Pressure or Density and [low, high, max_half_drift, tail_count]"
+            )
+        low, high, drift, count = bounds
+        if (
+            not all(type(v) in (float, int) and math.isfinite(v) for v in bounds)
+            or low >= high
+            or drift < 0
+            or type(count) is not int
+            or count < 4
+            or count % 2
+        ):
+            raise ValueError("invalid equilibrium bounds or even tail count required")
+        output = f"{base}.{term}.xvg"
+        yield f"printf '{term}\\n0\\n' | gmx energy -f {base}.edr -xvg none -o {output}"
+        yield (
+            f"tail -n {count} {output} | awk -v n={count} -v lo={low} -v hi={high} -v tol={drift} "
+            r"""'NF!=2 || $2 !~ /^[-+]?[0-9]+([.][0-9]*)?([Ee][-+]?[0-9]+)?$/ {bad=1}
+            {if (NR<=n/2) a+=$2; else b+=$2}
+            END {m=(a+b)/n; d=2*(a-b)/n; print "mean",m,"half drift",-d;
+            exit (bad || NR!=n || m<lo || m>hi || d>tol || d< -tol)}' """
+            + f"|| {{ echo {base}_{term}_UNSTABLE >&2; exit 70; }}"
+        )
+
+
+def stage_plan(options, coordinate, topology):
+    if not isinstance(options, dict) or set(options) - {"mdp", "resume", "seeds", "equilibration"}:
+        raise ValueError("expected mdp, seeds and optional resume")
+    mdp = options.get("mdp")
+    seeds = options.get("seeds")
+    resume = options.get("resume")
+    checks = options.get("equilibration", {})
+    if (
+        not isinstance(checks, dict)
+        or set(checks) - {"nvt", "npt"}
+        or not all(isinstance(v, dict) and v for v in checks.values())
+    ):
+        raise ValueError("equilibration requires nvt or npt metrics")
+    if not isinstance(mdp, dict) or set(mdp) != set(STAGES):
+        raise ValueError("supply em, nvt, npt, production MDP texts")
+    if (
+        not isinstance(seeds, list)
+        or not 1 <= len(seeds) <= 64
+        or any(type(s) is not int or not 0 < s < 2**31 for s in seeds)
+        or len(set(seeds)) != len(seeds)
+    ):
+        raise ValueError("require 1-64 distinct positive int32 seeds")
+    if isinstance(resume, dict):
+        if (
+            not resume
+            or set(resume) - set(map(str, seeds))
+            or any(v not in STAGES[1:] for v in resume.values())
+        ):
+            raise ValueError("resume maps declared seed strings to dynamics stages")
+    elif resume is not None and resume not in STAGES[1:]:
+        raise ValueError("resume requires a dynamics stage")
+    for filename, suffix in [(coordinate, ".gro"), (topology, ".top")]:
+        if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", filename) or not filename.endswith(
+            suffix
+        ):
+            raise ValueError(f"expected local {suffix} basename")
+    settings = {name: _settings(name, mdp[name]) for name in STAGES}
+    replicas = []
+    for seed in seeds:
+        restart = resume.get(str(seed)) if isinstance(resume, dict) else resume
+        prefix = f"r{seed}_"
+        lines = ["#!/usr/bin/env bash", "set -euo pipefail", f"test -s {topology}"]
+        previous = coordinate
+        for i, name in enumerate(STAGES):
+            base = prefix + name
+            run = f"gmx mdrun -s {base}.tpr -deffnm {base}"
+            source = mdp[name].rstrip() + "\n"
+            if name == "nvt":
+                source += f"gen-seed = {seed}\n"
+            if restart and i < STAGES.index(restart):
+                lines.append(f"printf '%s' {shlex.quote(source)} | cmp - {base}.mdp")
+                lines.append(f"sha256sum -c {base}.sha256")
+                continue
+            if name == restart:
+                lines.extend([f"test -s {base}.{ext}" for ext in ("cpt", "tpr", "log")])
+                lines.append(f"sha256sum -c {base}.sha256")
+                lines.append(
+                    f"if test -s {base}.restart.sha256; then sha256sum -c {base}.restart.sha256 && mv {base}.restart.sha256 {base}.prior.sha256 || exit 67; fi"
+                )
+                lines.append(f"printf '%s' {shlex.quote(source)} | cmp - {base}.mdp")
+                run += f" -cpi {base}.cpt -append"
+            else:
+                state = f" -t {previous}.cpt" if i >= 2 else ""
+                if state:
+                    lines.append(f"test -s {previous}.cpt")
+                gro = previous + ".gro" if i else previous
+                lines.extend(
+                    [
+                        f"test -s {gro}",
+                        f"if compgen -G '{base}.*' >/dev/null; then echo '{base}: output exists' >&2; exit 66; fi",
+                        f"printf '%s' {shlex.quote(source)} > {base}.mdp",
+                        f"gmx grompp -f {base}.mdp -c {gro} -r {gro} -p {topology}{state} -po {base}.processed.mdp -pp {base}.processed.top -o {base}.tpr",
+                        f"sha256sum {base}.tpr {base}.mdp {topology} {gro} {base}.processed.top > {base}.sha256",
+                    ]
+                )
+            lines.extend(
+                [
+                    f"echo {name}:running >> {prefix}stages.log",
+                    run,
+                    *(
+                        [f"sha256sum {base}.cpt {base}.log {base}.tpr > {base}.restart.sha256"]
+                        if i
+                        else []
+                    ),
+                    f"test -s {base}.gro",
+                    f"grep -q 'Finished mdrun' {base}.log",
+                    f"if grep -Ei 'LINCS WARNING|Fatal error|constraint error|non-finite' {base}.log; then exit 68; fi",
+                ]
+            )
+            if not i:
+                lines.append(
+                    "awk -v limit="
+                    + str(float(settings[name]["emtol"]))
+                    + r""" '/Maximum force[[:space:]]*=/ {v=$4} END {exit !(v ~ /^[0-9]+([.][0-9]*)?([Ee][+-]?[0-9]+)?$/ && v+0 < limit)}' """
+                    + base
+                    + ".log"
+                )
+            else:
+                lines.append(f"test -s {base}.cpt")
+                target = int(settings[name].get("init-step", 0)) + int(settings[name]["nsteps"])
+                end_time = float(settings[name].get("tinit", 0)) + target * float(
+                    settings[name]["dt"]
+                )
+                if not math.isfinite(end_time):
+                    raise ValueError("invalid stage final time")
+                lines.append(
+                    f"awk -v target={target} -v end_ps={end_time} "
+                    r"""'$1=="Step" && $2=="Time" {getline; last=$1; ps=$2} END {exit !(last ~ /^[0-9]+$/ && last+0==target && ps ~ /^[-+]?[0-9]+([.][0-9]*)?([Ee][+-]?[0-9]+)?$/ && (ps-end_ps)^2<=1e-10)}' """
+                    + base
+                    + ".log || { echo INCOMPLETE_STAGE >&2; exit 69; }"
+                )
+                lines.extend(_checks(base, checks.get(name, {})))
+            lines.append(f"echo {name}:checks_passed >> {prefix}stages.log")
+            previous = base
+        compressed = int(settings["production"].get("nstxout-compressed", "0"))
+        ext = "xtc" if 0 < compressed <= int(settings["production"]["nsteps"]) else "trr"
+        lines.append(f"test -s {previous}.{ext}")
+        replicas.append(dict(seed=seed, bash="\n".join(lines) + "\n", production_prefix=previous))
+    production = settings["production"]
+    interval = int(production.get("nstxout-compressed", "0"))
+    suffix = "xtc"
+    if not 0 < interval <= int(production["nsteps"]):
+        interval = int(production["nstxout"])
+        suffix = "trr"
+    final = int(production.get("init-step", "0")) + int(production["nsteps"])
+    groups = [dict(paths=[r["production_prefix"] + "." + suffix], seed=r["seed"]) for r in replicas]
+    inputs = dict(
+        **groups[0],
+        topology=coordinate,
+        step_interval=interval,
+        expected_last_step=final - final % interval,
+    )
+    if len(groups) > 1:
+        inputs["replicas"] = groups[1:]
+    return dict(
+        interface_inputs=inputs,
+        frame_interval_ps=interval * float(production["dt"]),
+        replicas=replicas,
+        resume=resume,
+        equilibration_checks=checks,
+        execution_performed=False,
+        scientific_qualification_passed=False,
+        review_required=[
+            "Check processed topology, force field, atom order and charge",
+            "Verify checkpoint identity, final steps, temperature, pressure and density stability before analysis",
+            "Remove equilibration and compare independent replicas",
+        ],
+    )

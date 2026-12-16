@@ -1,0 +1,289 @@
+"""Invoke the source router, including overlap removal and replica handoff."""
+
+import asyncio
+import os
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+
+def test_router(tmp_path):
+    md = pytest.importorskip("mdtraj")
+    from mcp.client.stdio import stdio_client
+
+    from mcp import ClientSession, StdioServerParameters
+
+    root = Path(__file__).resolve().parents[3]
+    top = tmp_path / "top.gro"
+    top.write_text(
+        "sample\n3\n    1ELE     AU    1   0.000   0.000   0.000\n    2MOL      C    2   0.100   0.100   0.100\n    2MOL      N    3   0.200   0.100   0.100\n 2 2 2\n"
+    )
+    t = np.arange(6, dtype=np.float32)
+    xyz = np.array(
+        [
+            [[0, 0, 0], [(1.9 + 0.1 * i) % 2, -0.2, 0], [(0.1 + 0.1 * i) % 2, -0.2, 0]]
+            for i in range(6)
+        ],
+        dtype=np.float32,
+    )
+    cells = np.array(
+        [[[2, 0, 0], [0.4, 0, 2], [0.1, -2 - 0.1 * i, 0]] for i in range(6)], dtype=np.float32
+    )
+    paths = []
+    for i, s in enumerate([slice(0, 4), slice(2, 6), slice(0, 6)]):
+        ext = "trr" if i == 2 else "xtc"
+        paths.append(str(tmp_path / f"run{i}.{ext}"))
+        with md.open(paths[-1], "w") as f:
+            f.write(
+                xyz[s] + (0.02 if i == 2 else 0),
+                time=t[s],
+                step=(t[s] * 100).astype(np.int32),
+                box=cells[s],
+            )
+    request = dict(
+        paths=paths[:2],
+        seed=23,
+        replicas=[dict(seed=34, paths=paths[2:])],
+        topology=str(top),
+        surface=[0],
+        carbon=[1],
+        nitrogen=[2],
+        discard_ps=1,
+        stride=2,
+        block_frames=1,
+        edges_nm=[0, 0.5],
+        extract=[0, 1, 2],
+        hbonds=dict(
+            triples=[[0, 1, 2]], max_da_nm=0.58, min_angle_deg=0, dynamics_max_lag_frames=3
+        ),
+        molecules=[dict(bonds=[[1, 2]], masses_da=[12, 14])],
+    )
+
+    async def invoke():
+        server = StdioServerParameters(
+            command=sys.executable,
+            args=[str(root / "tools/mcp/chem_mcp_server.py")],
+            env={
+                "PYTHONPATH": os.pathsep.join(str(p) for p in (root / "packages").glob("*/src")),
+                "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path),
+            },
+        )
+        async with stdio_client(server) as streams, ClientSession(*streams) as session:
+            await session.initialize()
+            schema = await session.call_tool(
+                "chem_compute_list_tools",
+                dict(server="md-analysis", detail="full", tool="md_analysis_interface"),
+            )
+            response = await session.call_tool(
+                "chem_compute_call_tool",
+                dict(server="md-analysis", tool="md_analysis_interface", arguments=request),
+            )
+            density = {
+                k: v for k, v in request.items() if k not in ("hbonds", "extract", "molecules")
+            }
+            density.update(detail="density", chunk_frames=1, step_interval=100)
+
+            async def stream(args, expected="ok"):
+                answer = await session.call_tool(
+                    "chem_compute_call_tool",
+                    dict(server="md-analysis", tool="md_analysis_interface", arguments=args),
+                )
+                assert answer.structuredContent["status"] == expected, str(
+                    answer.structuredContent
+                )[:900]
+                return answer.structuredContent["result"]
+
+            thermo = dict(
+                time_ps=[1, 2, 3, 4, 5],
+                temperature_k=[300] * 5,
+                pressure_bar=[1] * 5,
+                temperature_limits=[290, 310, 5],
+                pressure_limits=[0, 2, 1],
+            )
+            layered = await stream(
+                request
+                | dict(
+                    stride=1,
+                    extract=list(range(5)),
+                    layer_rdf_edges_nm=[0, 0.35, 0.5],
+                    layer_geometry="slab",
+                    species=[dict(name="tracer", sites=[1])],
+                    rdf_edges_nm=[0, 0.35, 0.5],
+                    alignment=[0, 1, 2],
+                    orientation=[[1, 2]],
+                    shell=dict(center=0, radius_nm=0.65),
+                    thermo=thermo,
+                    replicas=[dict(seed=34, paths=paths[2:], thermo=thermo)],
+                )
+            )
+            assert layered["layer_CN"]["coordination"]["mean"] == [[1, 1]]
+            assert layered["joint_exposure"]["mean"] == [1]
+            assert layered["species"][0]["mol_L"]["mean"] == layered["ensemble"]["C"]["mol_L"]
+            assert layered["CN"]["coordination"]["mean"] == [1, 1]
+            assert len(layered["replicas"][0]["aligned"]["rmsf_nm"]) == 3
+            assert layered["orientation_cos_normal"]["replica_sem"] == [0]
+            ticks = await stream(request | dict(stride=1, sampling_tick_ps=0.5, max_interval_ps=1))
+            assert ticks["replicas"][0]["hydrogen_bonds"][0]["dynamics"]["occupied_origins"] == [
+                4,
+                0,
+                4,
+                0,
+            ]
+            for run in layered["replicas"]:
+                assert run["shell"]["representative"]["atom_indices"] == [0, 1, 2]
+            partial = await stream(
+                expected="partial",
+                args=request
+                | dict(
+                    isolate_failures=True,
+                    replicas=[dict(seed=34, paths=[str(tmp_path / "absent.xtc")])],
+                ),
+            )
+            assert partial["failed_replicas"][0]["seed"] == 34 and "ensemble" not in partial
+            initial = await stream(density | {"paths": paths[:1]})
+            compact = await stream(request | dict(response_detail="compact"))
+            assert compact["ensemble"] == response.structuredContent["result"]["ensemble"]
+            assert "time_ps" not in compact["replicas"][0]
+            assert compact["replicas"][0]["snapshots"][2]["step"] == 500
+            resumed = await stream(
+                density | {"resume_state": initial["resume_state"], "expected_last_step": 500}
+            )
+            assert resumed["replicas"][0]["new_frames"] == 1
+            assert resumed["replicas"][1]["new_frames"] == 0
+            assert resumed["ensemble"] == response.structuredContent["result"]["ensemble"]
+            single = {k: v for k, v in density.items() if k != "replicas"}
+            online = await stream(
+                single
+                | dict(
+                    paths=paths[2:], growing=True, rdf_edges_nm=[0, 0.3, 0.5], orientation=[[1, 2]]
+                )
+            )
+            assert online["pending_bytes"] == 0
+            assert online["CN"]["coordination"] == [1, 1]
+            rolling = await stream(density | dict(growing=True))
+            assert rolling["ensemble"] == resumed["ensemble"]
+            paired = dict(
+                temperature_k=300,
+                topology=str(top),
+                distance_pair=[1, 2],
+                time_range_ps=[0, 3],
+                edges=[0, 0.3, 0.6],
+                trajectory_windows=[
+                    dict(
+                        path=paths[0],
+                        continuations=[paths[1]],
+                        step_interval=100,
+                        expected_last_step=500,
+                        center=0.2,
+                        k=10,
+                    ),
+                    dict(path=paths[2], center=0.3, k=10),
+                ],
+            )
+            for duplicate in [False, True]:
+                if duplicate:
+                    paired["trajectory_windows"][1]["path"] = paths[0]
+                wham = await session.call_tool(
+                    "chem_compute_call_tool",
+                    dict(server="md-analysis", tool="md_analysis_bias", arguments=paired),
+                )
+                if duplicate:
+                    assert "reused umbrella trajectory" in str(wham.structuredContent)
+                else:
+                    assert wham.structuredContent["result"]["probability_mass"] == [1.0, 0.0]
+                    assert wham.structuredContent["result"]["sources"][0]["duplicates_removed"] == 2
+            colvar = tmp_path / "COLVAR"
+            colvar.write_text("#! FIELDS time d metad.rbias\n0 .5 1\n1 1.5 3\n")
+            restart = tmp_path / "restart"
+            restart.write_text("#! FIELDS time d metad.rbias\n1 1.5 3\n2 2.5 1\n3 1.5 3\n")
+            bias = await session.call_tool(
+                "chem_compute_call_tool",
+                dict(
+                    server="md-analysis",
+                    tool="md_analysis_bias",
+                    arguments=dict(
+                        edges=[0, 1, 2],
+                        blocks=2,
+                        reference_bin=0,
+                        period=2,
+                        temperature_k=300,
+                        colvar=dict(
+                            path=str(colvar),
+                            continuations=[str(restart)],
+                            cv="d",
+                            cv_unit="nm",
+                            time_unit="ps",
+                            energy_unit="kJ/mol",
+                            bias="metad.rbias",
+                        ),
+                    ),
+                ),
+            )
+            assert bias.structuredContent["result"]["pmf_kj_mol"] == pytest.approx([2, 0])
+            assert bias.structuredContent["result"]["source"]["duplicates_removed"] == 1
+            assert bias.structuredContent["result"]["relative_ci95_kj_mol"][1] == pytest.approx(
+                [-2, -2]
+            )
+            log = tmp_path / "log.lammps"
+            head = "Per MPI rank memory allocation (min/avg/max) = 1 | 1 | 1\nStep Press Temp\n"
+            end = "Loop time of 1 on 1 procs for 10 steps with 2 atoms\n"
+            log.write_text(
+                "units real\n"
+                + head
+                + "0 1 300\n10 2 300\n"
+                + end
+                + head
+                + "10 2 300\n20 1 300\n"
+                + end
+            )
+            for style in ("real", "metal"):
+                energy = await session.call_tool(
+                    "chem_compute_call_tool",
+                    dict(
+                        server="md-analysis",
+                        tool="md_analysis_energy_table",
+                        arguments=dict(
+                            path=str(log),
+                            column="Press",
+                            lammps_final_step=20,
+                            lammps_units=style,
+                            continuous_restart=True,
+                        ),
+                    ),
+                )
+                if style == "real":
+                    runs = energy.structuredContent["result"]["runs"]
+                    assert runs[1]["converted"]["last"] == pytest.approx(1.01325)
+                else:
+                    assert "unit declaration conflicts" in str(energy.structuredContent)
+            return schema.structuredContent, response.structuredContent
+
+    schema, reply = asyncio.run(invoke())
+    assert schema["tool_count"] == 1
+    assert reply["status"] == "ok", str(reply)[:1600]
+    result = reply["result"]
+    assert result["ensemble"]["C"]["replica_sem_mol_L"] == [0]
+    first = result["replicas"][0]
+    assert first["hydrogen_dynamics"]["lag_ps"] == [0, 1, 2, 3]
+    assert first["hydrogen_bonds"][0]["dynamics"]["events"] == 1
+    assert first["hydrogen_bonds"][0]["dynamics"]["left_censored"]
+    assert first["hydrogen_bonds"][0]["dynamics"]["longest_observed_span_ps"] == 3
+    assert first["hydrogen_bonds"][0]["dynamics"]["occupied_origins"] == [4, 4, 3, 2]
+    assert (
+        result["hydrogen_dynamics"]["triples"][0]["continuous_survival"][0]["contributing_replicas"]
+        == 2
+    )
+    assert first["duplicates_removed"] == 2
+    assert first["C"]["mol_L"] == pytest.approx([0.5 / 0.602214076])
+    initial, snap, resumed = first["snapshots"]
+    assert resumed["source_frame"] == 3 and resumed["source_path"] == paths[1]
+    assert resumed["joined_frame"] == 5 and resumed["step"] == 500
+    assert initial["concentration_replica_sem_mol_L"]["C"] == [0]
+    assert snap["source_frame"] == 3 and snap["step"] == 300
+    assert snap["atom_indices"] == [0, 1, 2]
+    assert snap["cell_nm"][2] == pytest.approx([0.1, -2.3, 0])
+    assert snap["whole_xyz_nm"][2][0] - snap["whole_xyz_nm"][1][0] == pytest.approx(0.2)
+    assert snap["nm_to_angstrom"] == 10
+    assert first["molecules"][0]["lab_msd_nm2"] == pytest.approx([0, 0.04, 0.16], abs=1e-6)

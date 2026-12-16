@@ -1,0 +1,253 @@
+import pytest
+from _mcp_router_helpers import load_mcp_module
+
+
+def test_band_evidence():
+    from chem_compute_vasp.electronic_bands import edges
+
+    k = [[0, 0, 0], [0.5, 0, 0]]
+    a = [[[-1, 1], [2, 0]], [[-2, 1], [1, 0]]]
+    result = edges(a, k, 0)
+    assert result["type"] == "indirect" and result["gap_ev"] == 2
+    assert result["minimum_direct_ev"] == 3
+    assert edges(a, [[0, 0, 0], [1, 0, 0]], 0)["type"] == "direct"
+    a[1][0][1] = 0.6
+    assert edges(a, k, 0)["gap_ev"] is None
+    a[1][0] = [0.3, 0]
+    assert edges(a, k, 0)["type"] == "metal"
+    assert edges(a, k, None)["type"] == "unknown"
+
+
+def test_followup_preserves_spin_and_path():
+    from types import SimpleNamespace
+
+    from chem_compute_vasp.electronic_bands import preview
+    from pymatgen.core import Lattice, Structure
+
+    run = SimpleNamespace(
+        incar={"ISPIN": 2, "LSORBIT": True, "EDIFFG": -0.02},
+        parameters={"NSW": 0, "ICHARG": 2},
+        converged_ionic=True,
+        converged_electronic=True,
+        final_structure=Structure(Lattice.cubic(3), ["Fe"], [[0, 0, 0]]),
+    )
+    path = "line\n10\nLine-mode\nReciprocal\n0 0 0 ! G\n0.5 0 0 ! X\n"
+    result = preview(run, dict(target="bands", kpath=path))
+    assert "LSORBIT = True" in result["inputs"]["INCAR"]
+    assert "ICHARG = 11" in result["inputs"]["INCAR"]
+    assert "EDIFFG" not in result["inputs"]["INCAR"]
+    run.converged_electronic = False
+    assert preview(run, dict(target="dos", mesh=[4, 4, 1], nedos=500))["inputs"] is None
+
+
+def test_preparation_bridge(tmp_path):
+    from types import SimpleNamespace
+
+    from chem_compute_vasp.electronic_bands import preview
+    from pymatgen.core import Lattice, Structure
+
+    prepare_followup = load_mcp_module("servers.electronic_post").prepare_followup
+
+    run = SimpleNamespace(
+        incar={"ISPIN": 1, "ENCUT": 450, "ISMEAR": 0},
+        parameters={"NSW": 0, "ICHARG": 2, "ISPIN": 1, "ENMAX": 450, "NELECT": 1},
+        converged_ionic=True,
+        converged_electronic=True,
+        final_structure=Structure(Lattice.cubic(3), ["H"], [[0, 0, 0]]),
+    )
+    path = "line\n10\nLine-mode\nReciprocal\n0 0 0 ! G\n0.5 0 0 ! X\n"
+    request = dict(target="bands", kpath=path, directory="new")
+    record = {"next": request, "preview": preview(run, request)}
+    assert "matching_chgcar_missing" in prepare_followup(tmp_path, record)["blockers"]
+    import hashlib
+
+    charge = tmp_path / "CHGCAR"
+    charge.write_text("H\n1\n3 0 0\n0 3 0\n0 0 3\nH\n1\nDirect\n0 0 0\n\n1 1 2\n1 1\n")
+    request["charge"] = {
+        "path": "CHGCAR",
+        "source_sha256": hashlib.sha256(charge.read_bytes()).hexdigest(),
+    }
+    ready = prepare_followup(tmp_path, record)
+    assert ready["compiler_status"] == "preview", ready
+    assert ready["kpoints_verified"] and not ready["blockers"]
+    assert ready["arguments"]["write"] is False
+    assert not (tmp_path / "new").exists()
+    (tmp_path / "new").mkdir()
+    assert "destination_exists" in prepare_followup(tmp_path, record)["blockers"]
+
+
+def test_fixed_density_needs_matching_scf(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    import numpy as np
+    from pymatgen.core import Lattice, Structure
+
+    from chem_compute_vasp import electronic_bands as bands
+
+    params = dict(
+        ICHARG=11,
+        NSW=0,
+        ISPIN=1,
+        NBANDS=2,
+        LSORBIT=False,
+        LNONCOLLINEAR=False,
+        GGA="PE",
+        ENMAX=400,
+        LDAU=False,
+        NELECT=2,
+        LHFCALC=False,
+        LMETAGGA=False,
+    )
+    run = SimpleNamespace(
+        parameters=params,
+        efermi=7,
+        actual_kpoints=[[0, 0, 0], [0.5, 0, 0]],
+        actual_kpoints_weights=[0.5, 0.5],
+        eigenvalues={1: np.array([[[1.0, 1], [3, 0]], [[0, 1], [4, 0]]])},
+        converged_electronic=True,
+        converged_ionic=True,
+        vasp_version="6.2.1",
+        potcar_symbols=["PAW_PBE Fe"],
+        final_structure=Structure(Lattice.cubic(3), ["Fe"], [[0, 0, 0]]),
+    )
+    scf = SimpleNamespace(**{**vars(run), "parameters": dict(params, ICHARG=2), "efermi": 2})
+    monkeypatch.setattr(bands, "read_band_run", lambda path: scf if path.name == "scf.xml" else run)
+    path = tmp_path / "bands.xml"
+    assert bands.bands(path, {})["edges"]["type"] == "unknown"
+    item = {"scf": {"path": str(tmp_path / "scf.xml")}}
+    assert bands.bands(path, item)["edges"]["gap_ev"] == 2
+    _verify_scf_cache(tmp_path, scf)
+    scf.parameters["ENMAX"] = 500
+    with pytest.raises(ValueError, match="scf_method"):
+        bands.bands(path, item)
+
+
+def _verify_scf_cache(tmp_path, scf):
+    import hashlib
+    import os
+
+    from _mcp_router_helpers import load_chem_mcp_server
+
+    def source(name, content):
+        (tmp_path / name).write_bytes(content)
+        return dict(id=name, path=name, source_sha256=hashlib.sha256(content).hexdigest())
+
+    sample = source("bands.xml", b"bands")
+    sample["scf"] = source("scf.xml", b"2.0")
+    router = load_chem_mcp_server()
+
+    def query():
+        response = router.chem_compute_call_tool(
+            dict(
+                server="electronic-post",
+                tool="sumo_band_dos_render",
+                arguments=dict(
+                    workdir=str(tmp_path), parse_only=True, analysis_batch=dict(samples=[sample])
+                ),
+                execution_mode="assist",
+            )
+        )
+        return response["result"]
+
+    cold = query()
+    assert cold["records"][0]["fermi_ev"] == 2
+    warm = query()
+    assert warm["reused"] == 1 and warm["records"] == cold["records"]
+    # Only the SCF reference changes, with identical file size and mtime.
+    path = tmp_path / "scf.xml"
+    original = path.stat()
+    refreshed = source("scf.xml", b"1.5")
+    os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+    scf.efermi = 1.5
+    stale = query()
+    assert not stale["records"] and stale["errors"][0]["reason"] == "source_hash_mismatch"
+    sample["scf"] = refreshed
+    fresh = query()
+    assert fresh["reused"] == 0 and fresh["records"][0]["fermi_ev"] == 1.5
+
+
+def test_disk_reuse(tmp_path, monkeypatch):
+    import hashlib
+
+    from chem_compute_vasp.electronic_bands import parsed
+
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "evidence"))
+    module = load_mcp_module("servers.electronic_post")
+    path = tmp_path / "a.eig"
+    path.write_text("1 1 1.0\n")
+    item = dict(
+        id="one",
+        kind="wannier_eig",
+        path=path.name,
+        source_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+    )
+    args = dict(
+        workdir=str(tmp_path),
+        parse_only=True,
+        analysis_batch=dict(samples=[item], detail=True, persistent_cache=True),
+    )
+    first = module.sumo_band_dos_render(args)
+    parsed.cache_clear()
+    second = module.sumo_band_dos_render(args)
+    assert first["records"] == second["records"]
+    assert second["disk_hits"] == 1
+    path.write_text("1 1 2.0\n")
+    assert module.sumo_band_dos_render(args)["status"] == "blocked"
+    item["source_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    changed = module.sumo_band_dos_render(args)
+    assert changed["disk_hits"] == 0
+    assert changed["records"][0]["eigenvalues_ev"] == [[2.0]]
+
+
+def test_spectroscopy_batch(tmp_path):
+    import hashlib
+
+    module = load_mcp_module("servers.electronic_post")
+    samples = []
+
+    def add(name, kind, content, **extra):
+        path = tmp_path / name
+        path.write_text(content)
+        samples.append(
+            dict(
+                id=name,
+                path=name,
+                kind=kind,
+                source_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+                **extra,
+            )
+        )
+
+    rows = "<array><set><r>0 1 1 1 0 0 0</r><r>2 3 1 1 0 0 0</r></set></array>"
+    xml = f'<modeling><i name="ALGO">BSE</i><dielectricfunction comment="density"><real>{rows}</real><imag>{rows.replace("2 3", "2 4")}</imag></dielectricfunction></modeling>'
+    add("spec.xml", "optics", xml, polarization=[1, 0, 0])
+    add("bad.xml", "optics", xml.replace("2 4", "3 4"), polarization=[1, 0, 0])
+    add(
+        "OUTCAR",
+        "gw",
+        " k-point  1 : 0.0 0.0 0.0\n band No. KS-energies QP-energies sigma(KS) V_xc(KS) V^pw_x(r,r') Z occupation\n 1 -2 -2.2 -5 -4 -3 0.8 2.0\n\n",
+    )
+    add("w.eig", "wannier_eig", "1 1 -1\n2 1 2\n1 2 0\n2 2 4\n")
+    args = dict(
+        workdir=str(tmp_path), parse_only=True, analysis_batch=dict(samples=samples, detail=True)
+    )
+    result = module.sumo_band_dos_render(args)
+    assert result["status"] == "partial", result
+    assert result["errors"][0]["id"] == "bad.xml"
+    spec, gw, eig = result["records"]
+    assert spec["absorption_cm_inverse"][1] == pytest.approx(202709.23, rel=1e-5)
+    assert spec["algorithm"] == "BSE"
+    assert gw["quasiparticles"][0]["correction_ev"] == pytest.approx(-0.2)
+    assert eig["eigenvalues_ev"] == [[-1, 2], [0, 4]]
+    assert module.sumo_band_dos_render(args)["reused"] == 3
+    (tmp_path / "w.eig").write_text("1 1 -3\n")
+    assert len(module.sumo_band_dos_render(args)["errors"]) == 2
+
+
+def test_wannier_timing_is_not_spread(tmp_path):
+    module = load_mcp_module("servers.electronic_post")
+    (tmp_path / "wannier90.win").write_text("num_wann = 2")
+    (tmp_path / "wannier90.wout").write_text("Omega Total = 3.5\nTotal time 999.2\n")
+    assert module.wannier90_postprocess_check(dict(workdir=str(tmp_path)))["summary"][
+        "total_spread"
+    ] == pytest.approx(3.5)

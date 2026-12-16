@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -24,6 +25,14 @@ class DefectFormationEnergyRequest(ModelingRequestBase):
 
     @model_validator(mode="after")
     def validate_inputs(self) -> DefectFormationEnergyRequest:
+        if any(not ref.strip() for ref in (*self.reference_state_refs, *self.correction_evidence_refs)):
+            raise ValueError("nonempty_defect_evidence_refs_required")
+        if not all(math.isfinite(value) for value in (
+            self.defect_total_energy_ev, self.pristine_total_energy_ev, *self.atom_count_deltas.values(),
+            *self.chemical_potentials_ev.values(), *self.correction_terms_ev,
+            self.fermi_level_ev or 0, self.valence_band_max_ev or 0,
+        )):
+            raise ValueError("nonfinite_defect_energy")
         if set(self.atom_count_deltas) != set(self.chemical_potentials_ev):
             raise ValueError(
                 "atom_count_deltas and chemical_potentials_ev must have matching species"
@@ -46,6 +55,7 @@ class DefectFormationEnergyResult(BaseModel):
 
     defect_candidate_ref: str
     formation_energy_ev: float
+    components_ev: dict[str, float]
     chemical_potential_set_ref: str
     reference_state_refs: tuple[str, ...]
     correction_evidence_refs: tuple[str, ...]
@@ -82,6 +92,8 @@ def calculate_defect_formation_energy(
     return DefectFormationEnergyResult(
         defect_candidate_ref=request.defect_candidate_ref,
         formation_energy_ev=formation_energy,
+        components_ev={"defect_minus_pristine": request.defect_total_energy_ev - request.pristine_total_energy_ev,
+                       "chemical": -chemical_term, "charge": charge_term, "correction": correction_term},
         chemical_potential_set_ref=request.chemical_potential_set_ref,
         reference_state_refs=request.reference_state_refs,
         correction_evidence_refs=request.correction_evidence_refs,

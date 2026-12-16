@@ -1,0 +1,406 @@
+import numpy as np
+import pytest
+from chem_compute_md.interface import analyze_segments
+
+
+@pytest.fixture
+def series(tmp_path):
+    md = pytest.importorskip("mdtraj")
+    top = tmp_path / "top.gro"
+    top.write_text(
+        "system\n4\n    1ELE     AU    1   0.000   0.000   0.000\n    2MOL      C    2   0.100   0.100   0.100\n    2MOL      N    3   0.200   0.100   0.100\n    3SOL      O    4   0.200   0.500   0.500\n 2 2 2\n"
+    )
+
+    def write(name, idx, bad=False):
+        path = str(tmp_path / name)
+        ids = np.array(idx)
+        xyz = np.array(
+            [
+                [
+                    [0, 0, 0],
+                    [0.1 * i, 0, 0.2 if i % 4 else 0.55],
+                    [0.1 * i + 0.1, 0, 0.4],
+                    [1, 1, 1],
+                ]
+                for i in idx
+            ],
+            np.float32,
+        )
+        steps = ids * 20
+        if bad:
+            steps[-1] += 20
+        with md.open(path, "w") as stream:
+            stream.write(
+                xyz,
+                time=ids * 0.25,
+                step=steps.astype(np.int32),
+                box=np.tile(2 * np.eye(3), (len(ids), 1, 1)),
+            )
+        return path
+
+    args = dict(
+        topology=str(top),
+        surface=[0],
+        carbon=[1],
+        nitrogen=[2],
+        edges_nm=[0, 0.3, 0.6],
+        discard_ps=0,
+        stride=1,
+        block_frames=2,
+    )
+    return args, write
+
+
+def test_closed_segment_replaced(series):
+    import os
+    from pathlib import Path
+
+    args, write = series
+    paths = [write("first.trr", range(6)), write("second.trr", range(6, 12))]
+    state = analyze_segments(paths, detail="density", **args)["resume_state"]
+    old = Path(paths[0]).stat()
+    os.replace(write("replace.trr", range(1, 7)), paths[0])
+    os.utime(paths[0], ns=(old.st_atime_ns, old.st_mtime_ns))
+    with pytest.raises(ValueError, match="closed segments"):
+        analyze_segments(paths, detail="density", resume_state=state, **args)
+
+
+def test_irregular_join(series):
+    args, write = series
+    paths = [write("a.trr", [0, 1, 3, 4]), write("b.xtc", [3, 4, 6, 7, 9, 10])]
+    with pytest.raises(ValueError, match="missing"):
+        analyze_segments(paths, **args)
+    args.update(
+        block_frames=4,
+        sampling_tick_ps=0.25,
+        max_interval_ps=0.5,
+        transport_fit_ps=[0, 0.75],
+        edges_nm=[0, 0.6],
+        hbonds=dict(
+            triples=[[0, 1, 2]], max_da_nm=0.75, min_angle_deg=0, dynamics_max_lag_frames=3
+        ),
+    )
+    run = analyze_segments(paths, **args)
+    assert run["duplicates_removed"] == 2
+    assert run["transport"]["C"][0]["surviving_origins"] == [8, 4, 3, 6]
+    assert run["transport"]["C"][0]["lateral_msd_nm2"] == pytest.approx(
+        [0, 0.01, 0.04, 0.09], abs=1e-6
+    )
+    assert run["hydrogen_dynamics"]["lag_ps"] == [0, 0.25, 0.5, 0.75]
+    assert run["C"]["time_mean_mol_L"] == pytest.approx(run["C"]["mol_L"])
+    with pytest.raises(ValueError, match="missing"):
+        analyze_segments(paths, **(args | dict(max_interval_ps=0.4)))
+
+
+def test_stream_resume(series):
+    args, write = series
+    full = write("whole.trr", range(12))
+    left = write("left.xtc", range(7))
+    right = write("right.trr", range(5, 12))
+    opts = dict(**args, detail="density", chunk_frames=2, step_interval=20)
+    a = analyze_segments([full], **args)
+    first = analyze_segments([left], **opts)
+    assert first["pending_frames"] == 1 and "time_ps" not in first
+    resumed = analyze_segments([left, right], resume_state=first["resume_state"], **opts)
+    assert resumed["new_frames"] == 5
+    check = analyze_segments(
+        [full], **args, precision=dict(min_blocks=4, max_sem_mol_L=0.001, max_half_drift_mol_L=0.01)
+    )
+    assert check["precision"]["C"]["within_limits"] == [False, False]
+    for k in ["C", "N"]:
+        for field in ["mol_L", "block_sem_mol_L"]:
+            assert resumed[k][field] == pytest.approx(a[k][field])
+    with pytest.raises(ValueError, match="state"):
+        analyze_segments(
+            [left, right], resume_state=first["resume_state"], **(opts | dict(stride=2))
+        )
+
+
+def test_residence_diffusion(series):
+    args, write = series
+    first = write("one.xtc", range(24))
+    second = write("two.trr", range(24))
+    result = analyze_segments(
+        [first],
+        seed=1,
+        replicas=[dict(seed=2, paths=[second])],
+        transport_fit_ps=[0, 0.5],
+        hbonds=dict(triples=[[0, 1, 2]], min_angle_deg=0, max_da_nm=0.8),
+        **(args | dict(block_frames=8)),
+    )
+    c = result["replicas"][0]["transport"]["C"][0]
+    assert c["complete_events"] == 5
+    assert c["mean_complete_residence_ps"] == 0.75
+    assert c["lateral_msd_nm2"] == pytest.approx([0, 0.01, 0.04], abs=1e-6)
+    assert c["candidate_diffusion_cm2_s"] == pytest.approx(0.02e-2, rel=1e-5)
+    assert result["transport"]["C"][0]["candidate_diffusion_cm2_s"]["sem"] < 1e-10
+    assert "occupancy_block_sem" in result["replicas"][0]["hydrogen_bonds"][0]
+
+
+@pytest.mark.parametrize("suffix", ["xtc", "trr"])
+def test_growth(series, tmp_path, suffix):
+    args, write = series
+    path = tmp_path / ("grow." + suffix)
+    data = tmp_path / ("source." + suffix)
+    write(data.name, range(12))
+    raw = data.read_bytes()
+    path.write_bytes(raw[: len(raw) // 2 + 12])
+    opts = args | dict(
+        detail="density", growing=True, orientation=[[1, 2]], rdf_edges_nm=[0, 0.3, 0.6]
+    )
+    a = analyze_segments([str(path)], **opts)
+    assert a["frames"] == 6 and a["pending_bytes"] == 12
+    with path.open("ab") as f:
+        f.write(raw[path.stat().st_size :])
+    b = analyze_segments([str(path)], resume_state=a["resume_state"], **opts)
+    assert b["new_frames"] == 6
+    expected = analyze_segments([str(data)], **(opts | dict(detail="full", growing=False)))
+    assert b["CN"]["rdf"] == pytest.approx(expected["CN"]["rdf"])
+    assert b["orientation_cos_normal"] == pytest.approx(expected["orientation_cos_normal"])
+    path.write_bytes(b"oops" + raw[4:])
+    with pytest.raises(ValueError, match="prefix"):
+        analyze_segments([str(path)], resume_state=a["resume_state"], **opts)
+
+
+@pytest.mark.parametrize("ext", ["xtc", "trr"])
+def test_new_process_resume(series, tmp_path, ext):
+    import json
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    args, write = series
+    path = Path(write("live." + ext, range(512)))
+    data = path.read_bytes()
+    path.write_bytes(data[: len(data) // 2 + 15])
+    options = dict(**args, paths=[str(path)], growing=True, detail="density", chunk_frames=17)
+    root = Path(__file__).resolve().parents[3]
+    env = dict(
+        os.environ,
+        PYTHONPATH=os.pathsep.join(
+            [str(root / "tools/mcp"), *map(str, (root / "packages").glob("*/src"))]
+        ),
+        CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path),
+    )
+
+    def invoke(payload):
+        script = "import json,sys; from servers.md_analysis import md_analysis_interface; print(json.dumps(md_analysis_interface(json.load(sys.stdin)),allow_nan=False))"
+        return json.loads(
+            subprocess.check_output(
+                [sys.executable, "-c", script],
+                input=json.dumps(payload),
+                text=True,
+                env=env,
+                cwd=tmp_path,
+            )
+        )
+
+    start = invoke(options)
+    assert start["pending_bytes"] == 15
+    with path.open("ab") as out:
+        out.write(data[path.stat().st_size :])
+    second = invoke(options | dict(resume_state=start["resume_state"]))
+    assert second["new_frames"] == 256
+    assert second["C"]["mol_L"] == pytest.approx(
+        analyze_segments([str(path)], **args)["C"]["mol_L"]
+    )
+
+
+@pytest.mark.parametrize("suffix", ["xtc", "trr"])
+def test_bad_frame_header(series, tmp_path, suffix):
+    args, write = series
+    path = tmp_path / ("corrupt." + suffix)
+    write(path.name, range(16))
+    raw = path.read_bytes()
+    k = len(raw) // 2
+    path.write_bytes(raw[:k] + b"fail" + raw[k + 4 :])
+    with pytest.raises(ValueError, match="frame header"):
+        analyze_segments([str(path)], detail="density", growing=True, **args)
+    with pytest.raises((ValueError, RuntimeError)):
+        analyze_segments([str(path)], **args)
+    path.write_bytes(raw)
+    assert analyze_segments([str(path)], detail="density", growing=True, **args)["frames"] == 16
+
+
+def test_correlated_trace(series):
+    args, write = series
+    data = analyze_segments([write("trace.trr", range(128))], sampling_diagnostics=True, **args)
+    assert data["C"]["sampling"]["series"][0]["effective_sample_count"] <= 128
+    assert data["N"]["sampling"]["series"][0]["reason"] == "constant_series"
+
+
+def test_rolling(series):
+    args, write = series
+    a, b = write("a.xtc", range(8)), write("b.trr", range(6, 16))
+    c, d = write("c.trr", range(8)), write("d.xtc", range(6, 16))
+    opts = args | dict(detail="density", growing=True, seed=17, step_interval=20)
+    start = analyze_segments([a], replicas=[dict(seed=19, paths=[c])], **opts)
+    config = opts | dict(replicas=[dict(seed=19, paths=[c, d])])
+    resumed = analyze_segments([a, b], resume_state=start["resume_state"], **config)
+    rebuilt = analyze_segments([a, b], **config)
+    assert resumed["ensemble"] == rebuilt["ensemble"]
+    assert resumed["replicas"][1]["duplicates_removed"] == 2
+    assert resumed["replicas"][0]["new_frames"] == 8
+    assert (
+        analyze_segments([a, b], resume_state=resumed["resume_state"], **config)["replicas"][0][
+            "new_frames"
+        ]
+        == 0
+    )
+
+
+def test_window_pairs(series):
+    from chem_compute_md.bias import profile
+
+    args, write = series
+    windows = [
+        dict(path=write(name, range(64)), center=center, k=10)
+        for name, center in [("a.xtc", 0.1), ("b.trr", 0.3)]
+    ]
+    data = dict(
+        trajectory_windows=windows,
+        topology=args["topology"],
+        distance_pair=[1, 2],
+        time_range_ps=[2, 15.75],
+        min_overlap=0.5,
+        temperature_k=300,
+        edges=[0, 0.2, 0.4],
+        blocks=2,
+        reference_bin=0,
+    )
+    result = profile(**data)
+    assert result["sources"][0]["samples"] == 56
+    with pytest.raises(ValueError, match="requested time range"):
+        profile(**(data | dict(time_range_ps=[2, 16.25])))
+    assert sum(result["probability_mass"]) == pytest.approx(1)
+    assert result["relative_ci95_kj_mol"][0] == [0, 0]
+    split = windows[0] | dict(
+        path=write("u1.xtc", range(36)), continuations=[write("u2.trr", range(32, 64))]
+    )
+    replay = profile(**(data | dict(trajectory_windows=[split, windows[1]])))
+    assert replay["sources"][0]["duplicates_removed"] == 4
+    assert replay["probability_mass"] == pytest.approx(result["probability_mass"])
+    with pytest.raises(ValueError, match="reused"):
+        profile(
+            **(
+                data
+                | dict(
+                    trajectory_windows=[
+                        split,
+                        windows[1] | dict(continuations=split["continuations"]),
+                    ]
+                )
+            )
+        )
+    with pytest.raises(ValueError, match="reused"):
+        profile(**(data | dict(trajectory_windows=[windows[0], windows[0]])))
+
+
+def test_engine_units(series, tmp_path):
+    import mdtraj as md
+
+    args, write = series
+    path = write("test.xtc", range(8))
+    tr = md.load(path, top=args["topology"])
+    dcd = str(tmp_path / "openmm.dcd")
+    tr.save(dcd)
+    dump = tmp_path / "dump"
+    with dump.open("w") as out:
+        for i, positions in enumerate(tr.xyz):
+            out.write(
+                f"ITEM: TIMESTEP\n{i * 20}\nITEM: NUMBER OF ATOMS\n4\nITEM: BOX BOUNDS pp pp pp\n0 20\n0 20\n0 20\nITEM: ATOMS id element x y z\n"
+            )
+            for j in reversed(range(4)):
+                out.write(
+                    f"{j + 1} {['Au', 'C', 'N', 'O'][j]} "
+                    + " ".join(map(str, 10 * positions[j]))
+                    + "\n"
+                )
+    reference = analyze_segments([path], **args)
+    for source, engine, dt in [
+        (dcd, "openmm", 0.0125),
+        (str(dump), "lammps_real", 12.5),
+        (str(dump), "lammps_metal", 0.0125),
+    ]:
+        obs = analyze_segments(
+            [source], native=dict(engine=engine, dt=dt, first_step=0, step_interval=20), **args
+        )
+        assert obs["time_ps"] == reference["time_ps"]
+        assert obs["mobile_msd_nm2"] == pytest.approx(reference["mobile_msd_nm2"], abs=1e-6)
+        assert obs["C"]["mol_L"] == pytest.approx(reference["C"]["mol_L"])
+    dump.write_text(
+        dump.read_text()
+        .replace("id element", "id type")
+        .replace(" Au ", " 1 ")
+        .replace(" C ", " 2 ")
+        .replace(" N ", " 3 ")
+        .replace(" O ", " 4 ")
+    )
+    native = dict(
+        engine="lammps_real",
+        dt=12.5,
+        step_interval=20,
+        first_step=0,
+        type_symbols=["Au", "C", "N", "O"],
+    )
+    typed = analyze_segments([str(dump)], native=native, **args)
+    assert typed["time_ps"] == reference["time_ps"]
+    dump.write_text(dump.read_text().replace("4 4 ", "9 4 ", 1))
+    with pytest.raises(ValueError, match="atom ID"):
+        analyze_segments([str(dump)], native=native, **args)
+
+
+def test_linked_replica(series, tmp_path):
+    args, write = series
+    path = write("rep.xtc", range(8))
+    alias = tmp_path / "linked.xtc"
+    alias.hardlink_to(path)
+    with pytest.raises(ValueError, match="reused"):
+        analyze_segments([path], seed=11, replicas=[dict(paths=[str(alias)], seed=12)], **args)
+
+
+def test_corrupt_and_partial(series, tmp_path):
+    args, write = series
+    path = write("a.xtc", range(8))
+    other = write("b.trr", range(8))
+    config = args | dict(detail="density", seed=3, replicas=[dict(seed=5, paths=[other])])
+    initial = analyze_segments([path], **config)
+    state = initial["resume_state"]
+    state["3"]["mean"][0][0] += 1
+    recovered = analyze_segments([path], resume_state=state, **config)
+    assert recovered["ensemble"] == initial["ensemble"]
+    assert [r["new_frames"] for r in recovered["replicas"]] == [8, 0]
+    (tmp_path / "b.trr").unlink()
+    partial = analyze_segments([path], isolate_failures=True, **config)
+    assert partial["status"] == "partial" and "ensemble" not in partial
+    assert partial["failed_replicas"][0]["seed"] == 5
+    write("b.trr", range(10))
+    retry = analyze_segments([path], resume_state=partial["resume_state"], **config)
+    assert [r["new_frames"] for r in retry["replicas"]] == [0, 10]
+    write("b.trr", range(12))
+    changed = analyze_segments(
+        [path], resume_state=retry["resume_state"], rebuild_changed=True, **config
+    )
+    assert [r["new_frames"] for r in changed["replicas"]] == [0, 12]
+    assert changed["ensemble"] == analyze_segments([path], **config)["ensemble"]
+
+
+def test_chunks(series):
+    args, write = series
+    full = write("whole.xtc", range(12))
+    left = write("left.xtc", range(8))
+    right = write("right.trr", range(5, 12))
+    a = analyze_segments([full], **args)
+    b = analyze_segments(
+        [left, right], chunk_frames=2, step_interval=20, expected_last_step=220, **args
+    )
+    for key in ("C", "N", "time_ps", "mobile_msd_nm2"):
+        assert a[key] == b[key]
+    assert b["duplicates_removed"] == 3
+    with pytest.raises(ValueError, match="step"):
+        analyze_segments([left], expected_last_step=220, **args)
+    with pytest.raises(ValueError, match="step"):
+        analyze_segments([write("bad.trr", range(12), True)], step_interval=20, **args)
+    with pytest.raises(ValueError, match="time"):
+        analyze_segments([left, write("gap.xtc", range(9, 13))], **args)

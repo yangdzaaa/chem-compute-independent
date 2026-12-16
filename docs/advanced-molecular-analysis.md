@@ -11,6 +11,116 @@
 `tables` 返回已有的原子属性、偶极、NMR/耦合张量、激发态、收敛与热化学。
 缺失字段保持缺失，模式不从 Hessian 重算，HESS 不证明作业收敛。
 
+在 `visualization_molecular_analysis` 选择 `operation="tables"`，传入导入所得的
+`document`。返回的 `electronic_energies_ev` 保留 SCF、MP 和 CC 各自的序列，扫描
+数组在 `scan`。下列选项放在 `parameters` 内。
+
+- `shielding_references_ppm={"H":31.0,"C":185.0}` 按元素计算参比屏蔽减样品
+  各向同性屏蔽。数字仅演示参数格式，须与计算方法、溶剂和参比物匹配。
+- `qh_cutoff_cm1=100, rrho_confirmed=true` 对全正频率极小值采用熵项截频。
+  先确认原始 G 来自未修正 RRHO，避免对 ORCA 已修正的熵重复处理。
+  仅替换低频振动熵，焓和零点能不变，结果单列在 `thermochemistry.quasi_harmonic`。
+- `exchange` 是相对热力学循环对象。当前文档为目标初态，另传三个完整文档
+  `final`、`reference_initial`、`reference_final` 和 `reference_label`、
+  `reference_value`、`solvent`、`standard_state`。程序检查温度、元素和电荷变化，
+  使用四份原始 G，按目标反应减参比反应计算 ΔΔG。溶剂、标准态及方法一致性由调用者核对。
+  `kind="pka"` 两组均按解离方向，`protons=-1`，参比值为 pKa。
+  `kind="reduction"` 用正整数 `electrons` 表示得到的电子数，参比值为 V。
+  `kind="pcet"` 还要求正整数 `protons`、`reference_ph` 和 `ph`，
+  每升高一个 pH 单位，电位降低 (质子数/电子数) RT ln(10)/F。
+
+ORCA 项目解析按输入核对 OptTS 优化收敛，联合频率任务要求一个虚频，反应模式及
+IRC 端点仍需复核。单坐标等距松弛扫描逐点检查编号、优化和能量，其他网格保留为未核验。
+NMR 和 TDDFT 分别检查屏蔽张量和激发能数量，缺失时查看 cclib 读取状态。
+
+`trajectory` 的 `parameters` 可传 `contact_groups=[[0,1],[2,3]]` 和
+`contact_cutoff_angstrom=3.5`，逐帧输出两组间阈值内的原子对及距离。几何接触
+只能用于筛选。ORCA 原文提供的自旋期望值和带打印阈值的 Mayer 键级见
+`tables.printed_electronic`。导出单个候选构型时使用 `export_data`、
+`format="xyz"` 和 `parameters={"frame_index":1}`（从 0 编号），可供 ORCA
+`xyzfile` 读取。省略帧号时导出所有帧。
+
+`irc_endpoints` 用同一引擎的两份单向路径输出与两份独立的优化频率输出核对端点。
+传入 `engine`，并在 `parameters` 内提供以下字段。
+
+- `sources` 按 `forward`、`reverse`、`reactant`、`product` 分别提供项目相对
+  `path`、从公共原子序号到该输出行号的零基排列 `atom_map` 和可选 `segment_index`。
+- `atomnos`、`charge`、`multiplicity` 指定公共原子序数序列和电子态。
+  `expected_bonds` 的 `reactant` 和 `product` 分别列出全部成键原子对。
+- `bond_scale` 乘以 ASE 共价半径之和作为连通阈值。`max_rmsd_angstrom` 限制
+  两路起点之间及末帧与相应极小值之间刚体对齐后的 RMSD。
+
+仅接受可定位单向点号、末帧和完成标记的输出。相同元素标记的同构图不作区分，
+构象异构和立体异构需另行复核。`result.status=matched` 仅表示上述检查通过。
+核查映射、模式及势能面后再用于机理解释。单份路径门检保留点号诊断，无法单独验收端点。
+
+`fragment_energies` 使用 `capabilities` 返回的 `fragment_energies_schema`。
+指定 `complex_energy_kind="uncorrected_electronic"`，`complex` 填未校正总能。
+`fragments` 为至少两个带唯一 label 的片段。每个片段的 `frozen` 为复合物构型下
+自身基组的单体，`ghost` 在其余原子位置借用基函数，`relaxed` 为独立优化的单体。
+每个能量项给出唯一来源、方法、基组、环境、电荷、多重度、能量和单位。实原子
+`atom_indices` 为复合物零基编号，`atomnos` 和 `xyz_angstrom` 按同一顺序排列，
+固定构型使用同一坐标系。`ghost_indices` 必须是其余全部原子的编号。
+
+相互作用能等于复合物能量减各冻结单体能量之和。CP 校正量为各冻结单体自身基组
+能量减 ghost 基组能量的总和。形变能为冻结单体与弛豫单体的能量差之和，结合能
+为相互作用能加形变能。缺少全部弛豫单体时仅返回相互作用能。
+可选 `source_path` 指向 Gaussian CP 输出，按摘要核对校正总能、BSSE 和已打印
+的片段和，已有 ghost 能量时只作交叉核对。ORCA 仅核对独立复合物单点总能，
+ghost 项须显式给出。组分身份为调用者声明，能量均为电子能。
+
+### 从构象到输出归集
+
+`conformer_inputs` 读取 `source_path` 的单帧或多帧 XYZ / extxyz。
+可先用 `structure_conformer_search` 选择 RDKit 种子，再通过
+`gaussian_prepare_conformers` 的 xTB/CREST 结果取得 candidates.extxyz。
+指定 `output_stem`、`engine` 和 `parameters` 中的 `smiles`、`charge`、
+`multiplicity`、`rmsd_angstrom`。Gaussian 另传 route、memory、nprocshared，
+ORCA 另传 keywords、maxcore_mb、nprocs。保持 RDKit 加氢后的原子顺序。
+核对三维立体化学，固定原子对应去重，保留原始帧号、候选 ID 和文件摘要。
+几何去重次数不能直接作为热力学简并度。
+
+`output_summaries` 使用 `parameters.sources` 数组。每项填写 engine、path、level，
+可选 segment_index 和 candidate_id。Gaussian 的 SCF、MP2、CCSD、CCSD(T)、
+ONIOM、CP 分别取对应输出字段。ORCA 的 FINAL 仅取唯一单点总能，选择
+MP2、RI-MP2、CCSD(T)、DLPNO-CCSD(T) 或 DLPNO-CCSD(T1) 还要匹配回显。
+workers 可取 1 至 4。相同内容与解析参数复用缓存，文件改变后重新解析。
+失败项保留原因，修复后重跑原请求即可。通过 export_data 导出 XLSX 时保留各项来源。
+
+### 构象与反应自由能
+
+在 `visualization_molecular_analysis` 指定 `operation="reaction_free_energies"`，
+每批选择一个 `engine`。将以下内容放入 `parameters`。
+
+- `method`、`basis`、`environment` 和 `temperature_k` 必填。环境写 `gas`
+  或输出回显中的完整溶剂关键词（如 `CPCM(water)`）。`reference` 和 `target`
+  分别指定原始 G 与目标标准态，可用 `1atm`、`1M`。仅支持打印压力为 1 atm
+  的单个热化学块。只有确认原始值已经作浓度换算时才把 reference 设为 1M。
+- `species` 以物种名为键。每个物种提供 `atomnos`、`charge`、`multiplicity`、
+  `role`（minimum 或 ts）和 `conformers`。每个构象需有项目相对 `path` 与
+  正整数 `degeneracy`，可选 `segment_index`。用简并度表达重复构象。同一输出段
+  需含优化收敛、完整频率、电子能和 G。Gaussian 使用 SCF 与热自由能总和，
+  ORCA 使用 FINAL SINGLE POINT ENERGY 和 Final Gibbs free energy。
+- 每个 TS 构象还需提供 `irc`，内容同上文 irc_endpoints 的 parameters。
+  TS 要有一个虚频，双向起点与 TS 对齐，两个极小值需与反应两侧所用的构象
+  文件摘要及段号一致。需另行复核虚频振动方向及方法细节。
+- 可选的 `qh_cutoff_cm1` 和 `rrho_confirmed=true` 仅作用于正频率。
+  在构象内填 `fragments` 时使用上文 fragment_energies 的参数格式。
+  Gaussian 可加 `counterpoise={"path":"cp.log"}`；ORCA 需显式 ghost 项。
+  仅给原始 G 加一次 BSSE。形变能单列用于解释结合能，避免再次计入 G。
+- `reactions` 为数组，每项如
+  `{"label":"R1","reactants":{"A":1},"products":{"B":1},"ts":"TS1"}`。
+  可省略 ts 来单算反应自由能。活化自由能以 IRC 核实的两侧极小值为参照。
+
+按简并度加权计算构象配分和，输出逐项权重及系综 G。缺失或失败的构象保留原因，
+`partial` 仅表示可用子集估算。缺少 TS 证据时保留可算的反应自由能，势垒留空。
+使用 `export_data`、`format="xlsx"` 并传入返回的 result 作为 document，
+可导出反应、系综、构象、条件、路径和片段数据。所有反应与势垒数值以 kJ/mol 计。
+
+在 reactions 中也可用 label 和 exchange 指定参比反应，initial、final、
+reference_initial、reference_final 均填写已定义的物种名。其余电子、质子和
+pH 参数与 tables 一致。使用同批溶剂及 1M 目标标准态，计算四个系综的相对值。
+
 | 操作 | 语义 |
 |---|---|
 | orbitals | 分 restricted/alpha/beta 能级、占据和 HOMO/LUMO；轨道能隙不作光学带隙 |
@@ -63,7 +173,9 @@ Molden/FCHK，再通过项目文件服务保存；未配置不会尝试猜测程
 `native_operation`、parameters 与 source_descriptor 遵循上游相应 session 的数值请求。
 输入/伴随文件使用项目相对路径，后端在本次独占快照目录执行，产物再通过文件服务写回项目。
 参数、源内容、可执行文件和 settings 均进入身份。未配置时明确返回
-`multiwfn_executable_not_configured`。
+`multiwfn_executable_not_configured`。可用 `capabilities.multiwfn.path_candidate`
+查看 PATH 命中的候选入口。只有显式配置的路径或命令名用于执行。配置失效时分别返回
+`multiwfn_executable_missing` 或 `multiwfn_executable_not_executable`。
 
 17 个上游数值模块的固定来源、hash 和修改范围在 `chem_compute_core/_ester/SOURCE.json`，
 许可随包保留；这是非官方接入。协议替身证明封装和产物交接，不是原生科学数值验收。

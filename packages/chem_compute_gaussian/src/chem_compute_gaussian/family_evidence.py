@@ -25,8 +25,6 @@ def _extract_chunk_evidence(text: str) -> dict[str, Any]:
     tensor_components = re.findall(rf"\b(?:XX|YX|ZX|XY|YY|ZY|XZ|YZ|ZZ)\s*=\s*({NUMBER})", text)
     multiplicity = re.findall(r"Multiplicity\s*=\s*(\d+)", text, re.I)
     return {
-        "irc_forward_points": len(re.findall(r"Point Number\s+\d+\s+in\s+FORWARD", text, re.I)),
-        "irc_reverse_points": len(re.findall(r"Point Number\s+\d+\s+in\s+REVERSE", text, re.I)),
         "irc_completion_count": len(re.findall(r"reaction path calculation complete", lower)),
         "excited_state_count": len(excited),
         "invalid_excited_state_count": sum(
@@ -97,6 +95,14 @@ class FamilyEvidenceScanner:
         self._tensor: set[str] | None = None
         self._tensor_invalid = False
         self._incomplete_tensors = 0
+        self._layers: dict[int, dict[str, Any]] = {}
+        self._layer_error = False
+        self._extrapolated = None
+        self._irc_points: dict[str, set[int]] = {"forward": set(), "reverse": set()}
+        self._irc_pending: set[str] = set()
+        self._cp_energy: float | None = None
+        self._bsse: float | None = None
+        self._fragment_sum: float | None = None
 
     def consume(self, text: str) -> None:
         lines = (self._tail + text).splitlines(keepends=True)
@@ -107,6 +113,47 @@ class FamilyEvidenceScanner:
         part = _extract_chunk_evidence(text)
         for line in text.splitlines():
             lower = line.lower()
+            if "point number" in lower:
+                match = re.search(r"point number\s+(\d+)\s+in\s+(forward|reverse)\b", lower)
+                if match:
+                    self._irc_points[match[2]].add(int(match[1]))
+                    self._irc_pending.add(match[2])
+            if "reaction path calculation complete" in lower:
+                self._irc_pending.clear()
+            if "oniom:" in lower:
+                point = re.search(r"oniom:\s*gridpoint\s+(\d+)", lower)
+                if point:
+                    index = int(point[1])
+                    self._extrapolated = None
+                    self.evidence["oniom_gridpoints"] = []
+                    roles = re.search(r"method:\s*(\w+)\s+system:\s*(\w+)", lower)
+                    energy = _last_value(line, rf"energy:\s*({NUMBER})")
+                    if energy is None or not roles or index in self._layers:
+                        self._layer_error = True
+                    else:
+                        self._layers[index] = {
+                            "index": index,
+                            "method": roles[1],
+                            "system": roles[2],
+                            "energy_hartree": energy,
+                        }
+                elif "extrapolated energy" in lower:
+                    self._extrapolated = _last_value(line, rf"extrapolated energy\s*=\s*({NUMBER})")
+                    self.evidence["oniom_gridpoints"] = list(self._layers.values())
+                    self.evidence["oniom_grid_error"] = self._layer_error
+                    self._layers.clear()
+                    self._layer_error = False
+            if "counterpoise:" in lower or "counterpoise corrected energy" in lower:
+                self.evidence["counterpoise_detected"] = True
+                if "doing" in lower:
+                    self._cp_energy = self._bsse = self._fragment_sum = None
+            if "counterpoise corrected energy" in lower:
+                self._cp_energy = _last_value(line, rf"corrected energy\s*=\s*({NUMBER})")
+                self._bsse = self._fragment_sum = None
+            if "bsse energy" in lower:
+                self._bsse = _last_value(line, rf"BSSE energy\s*=\s*({NUMBER})")
+            if "sum of fragments" in lower:
+                self._fragment_sum = _last_value(line, rf"sum of fragments\s*=\s*({NUMBER})")
             self._scan_line(lower.strip())
             if "isotropic" in lower and "=" in line:
                 self._finish_tensor()
@@ -228,6 +275,50 @@ class FamilyEvidenceScanner:
             self._consume_lines(self._tail)
             self._tail = ""
         result = dict(self.evidence)
+        result["oniom_extrapolated_energy_hartree"] = self._extrapolated
+        if "oniom_gridpoints" in result:
+            rows = result["oniom_gridpoints"]
+            roles = {(r["method"], r["system"]) for r in rows}
+            two = {("low", "real"), ("low", "model"), ("high", "model")}
+            three = {
+                ("low", "real"),
+                ("low", "intermediate"),
+                ("medium", "intermediate"),
+                ("medium", "model"),
+                ("high", "model"),
+            }
+            result["oniom_layers_complete"] = bool(
+                not result.get("oniom_grid_error")
+                and len(roles) == len(rows)
+                and roles in (two, three)
+                and sorted(r["index"] for r in rows) == list(range(1, len(rows) + 1))
+                and self._extrapolated is not None
+            )
+            if result["oniom_layers_complete"]:
+                subtract = (
+                    {("low", "model")}
+                    if roles == two
+                    else {("low", "intermediate"), ("medium", "model")}
+                )
+                reconstructed = sum(
+                    (-1 if (r["method"], r["system"]) in subtract else 1) * r["energy_hartree"]
+                    for r in rows
+                )
+                result["oniom_reconstructed_hartree"] = reconstructed
+                result["oniom_residual_hartree"] = self._extrapolated - reconstructed
+                result["oniom_tolerance_hartree"] = 3e-6
+                result["oniom_layers_complete"] = (
+                    abs(result["oniom_residual_hartree"]) <= result["oniom_tolerance_hartree"]
+                )
+        for direction, points in self._irc_points.items():
+            result[f"irc_{direction}_points"] = len(points)
+            result[f"irc_{direction}_point_numbers"] = sorted(points)
+        result["irc_unfinished_directions"] = sorted(self._irc_pending)
+        result["counterpoise_corrected_energy_hartree"] = self._cp_energy
+        result["bsse_energy_hartree"] = self._bsse
+        if self._cp_energy is not None and self._fragment_sum is not None:
+            result["fragment_sum_hartree"] = self._fragment_sum
+            result["cp_interaction_energy_hartree"] = self._cp_energy - self._fragment_sum
         energies = []
         for table in self._segments:
             rows = table["points"]
@@ -277,6 +368,8 @@ def family_blockers(kind: str, parsed: dict[str, Any], arguments: dict[str, Any]
         for direction in directions:
             if evidence.get(f"irc_{direction}_points", 0) < 2:
                 blockers.append(f"irc_{direction}_path_points_missing")
+            if direction in evidence.get("irc_unfinished_directions", []):
+                blockers.append(f"irc_{direction}_completion_missing")
         if evidence.get("irc_completion_count", 0) < 1:
             blockers.append("irc_path_completion_missing")
     elif kind == "scan":
@@ -323,9 +416,8 @@ def family_blockers(kind: str, parsed: dict[str, Any], arguments: dict[str, Any]
         ):
             blockers.append("counterpoise_corrected_energy_or_bsse_missing")
     elif kind == "oniom":
-        if (
-            evidence.get("oniom_extrapolated_energy_hartree") is None
-            or evidence.get("oniom_layer_energy_count", 0) < 3
+        if evidence.get("oniom_extrapolated_energy_hartree") is None or not evidence.get(
+            "oniom_layers_complete"
         ):
             blockers.append("oniom_layer_or_extrapolated_energy_missing")
     elif kind == "open_shell":

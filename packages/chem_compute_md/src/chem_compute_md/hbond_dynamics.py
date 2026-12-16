@@ -1,0 +1,88 @@
+"""Discrete, conditional time correlations for individual D-H-A triples."""
+
+import numpy as np
+
+
+def observed_pairs(mask, times, tick, limit):
+    """Only exact lag endpoints. All saved observations in between must survive."""
+    ticks = np.rint((times - times[0]) / tick).astype(np.int64)
+    absent = np.cumsum(~mask, axis=0)
+    for lag in range(limit + 1):
+        end = np.searchsorted(ticks, ticks + lag)
+        start = np.flatnonzero(end < len(times))
+        start = start[ticks[end[start]] == ticks[start] + lag]
+        stop = end[start]
+        yield start, stop, mask[start] & (absent[start] == absent[stop])
+
+
+def dynamics(mask, times, limit, tick=None):
+    transitions = np.diff(mask.astype(np.int8), prepend=0, append=0)
+    starts = np.flatnonzero(transitions == 1)
+    ends = np.flatnonzero(transitions == -1)
+    complete = (starts > 0) & (ends < len(mask))
+    lengths = times[ends[complete]] - times[starts[complete]]
+    origins = []
+    survival = []
+    intermittent = []
+    alive = mask
+    if tick is not None:
+        for start, end, survived in observed_pairs(mask, times, tick, limit):
+            count = int(mask[start].sum())
+            origins.append(count)
+            survival.append(int(survived.sum()) / count if count else None)
+            intermittent.append(int((mask[start] & mask[end]).sum()) / count if count else None)
+    for lag in range(limit + 1 if tick is None else 0):
+        source = mask[: len(mask) - lag]
+        if lag:
+            alive = alive[:-1] & mask[lag:]
+        count = int(source.sum())
+        origins.append(count)
+        survival.append(int(alive.sum()) / count if count else None)
+        intermittent.append(int((source & mask[lag:]).sum()) / count if count else None)
+    return dict(
+        events=len(starts),
+        rebindings=max(0, len(starts) - 1),
+        left_censored=bool(mask[0]),
+        right_censored=bool(mask[-1]),
+        complete_events=len(lengths),
+        mean_complete_residence_ps=float(lengths.mean()) if len(lengths) else None,
+        longest_observed_span_ps=float((times[ends - 1] - times[starts]).max())
+        if len(starts)
+        else None,
+        occupied_origins=origins,
+        continuous_survival=survival,
+        intermittent_correlation=intermittent,
+    )
+
+
+def _summary(values):
+    valid = [v for v in values if v is not None]
+    return dict(
+        contributing_replicas=len(valid),
+        mean=float(np.mean(valid)) if valid else None,
+        sem=float(np.std(valid, ddof=1) / np.sqrt(len(valid))) if len(valid) > 1 else None,
+    )
+
+
+def combine(runs):
+    lag = runs[0]["hydrogen_dynamics"]["lag_ps"]
+    if any(
+        not np.allclose(lag, r["hydrogen_dynamics"]["lag_ps"], rtol=1e-5, atol=1e-9)
+        for r in runs[1:]
+    ):
+        return dict(status="incompatible_lag_grids", per_replica_only=True)
+    triples = []
+    for rows in zip(*(r["hydrogen_bonds"] for r in runs), strict=True):
+        stats = [row["dynamics"] for row in rows]
+        summary = {k: rows[0][k] for k in ("donor", "hydrogen", "acceptor")}
+        summary["mean_complete_residence_ps"] = _summary(
+            [s["mean_complete_residence_ps"] for s in stats]
+        )
+        for key in ("continuous_survival", "intermittent_correlation"):
+            summary[key] = [_summary(v) for v in zip(*(s[key] for s in stats), strict=True)]
+        triples.append(summary)
+    return dict(
+        lag_ps=lag,
+        triples=triples,
+        weighting="equal per contributing replica at each lag; no events joined across replicas",
+    )

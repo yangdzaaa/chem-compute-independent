@@ -59,7 +59,7 @@ def tools() -> list[ToolSpec]:
                 "formats": {"type": "array", "items": {"type": "string", "enum": ["png", "pdf", "svg"]}},
                 "dpi": {"type": "integer", "minimum": 72, "maximum": 1200},
                 "format": {"type": "string", "enum": ["json", "xlsx", "xyz", "cube", "obj", "ply"]},
-                "family": {"type": "string", "enum": ["orbitals", "wavefunction", "surface", "grid", "interaction", "hirshfeld", "excitation", "reactivity"]},
+                "family": {"type": "string", "enum": ["orbitals", "wavefunction", "surface", "grid", "interaction", "hirshfeld", "excitation", "reactivity","crosscheck"]},
                 "native_operation": {"type": "string"}, "resources": {"type": "object"},
                 "source_descriptor": {"type": "object"}, "companions": {"type": "object"},
                 "analysis_parameters": {"type": "object"},
@@ -138,6 +138,15 @@ def visualization_molecular_analysis(arguments: JsonDict) -> JsonDict:
             service = ProjectAnalysisService(files, readers=build_analysis_readers(),
                 field_registry=build_project_field_registry(), read_task=application.task)
             _ANALYSIS_SERVICES[key] = service
+        if arguments.get("operation")=="conformer_inputs":
+            from chem_compute_gaussian.toolkit import render_gaussian_input
+            from chem_compute_orca.inputs import conformer_input
+
+            def gaussian(candidate,settings):
+                return render_gaussian_input("opt",{**candidate,"title":candidate["candidate_id"],
+                    "route":settings["route"],"nprocshared":settings["nprocshared"],"memory":settings["memory"]}).text
+
+            return service.conformer_inputs(arguments,{"orca":conformer_input,"gaussian":gaussian})
         return service.execute(arguments)
     except (ValueError, OSError, KeyError, TypeError, IndexError) as exc:
         return {"status": "blocked", "blockers": [str(exc)], "error_code": getattr(exc, "code", type(exc).__name__)}

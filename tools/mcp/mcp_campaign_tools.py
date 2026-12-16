@@ -284,6 +284,70 @@ def chem_compute_campaign_plan_followups(arguments: JsonDict) -> JsonDict:
     status = str(gate.get("status") or task.get("gate_status") or "PENDING").upper()
     followups: list[JsonDict] = []
     caveats: list[str] = []
+    if family in {"md_interface", "microkinetics", "periodic_review", "bridge_batch"}:
+        try:
+            if family == "bridge_batch":
+                from chem_compute_campaign.handoff_batch import replay
+
+                return replay(task, chem_compute_campaign_plan_followups)
+            if status != "PASS" or gate.get("warnings") or not task.get("task_id"):
+                raise ValueError("passing_source_task_required")
+            if not task.get("handoff"):
+                raise ValueError("handoff_required")
+            if family == "periodic_review":
+                from chem_compute_campaign.periodic_handoff import review_periodic
+
+                followups.append(review_periodic(task["handoff"]))
+                caveats.append("historical_observation_only")
+            elif family == "md_interface":
+                from chem_compute_campaign.interface_handoff import select_snapshot
+
+                data = dict(task["handoff"])
+                settings = data.pop("vasp", None)
+                observation = data.pop("vasp_result", None)
+                selected = select_snapshot(data)
+                if settings is not None or observation is not None:
+                    from chem_compute_campaign.periodic_handoff import periodic_plan
+                    from servers.vasp_modeling_tools import vasp_input_render
+
+                    selected["vasp"] = periodic_plan(
+                        selected, settings, observation, vasp_input_render
+                    )
+                followups.append(selected)
+                caveats.append("sample_mode_only_not_sampling_convergence")
+            elif isinstance(task["handoff"], dict) and task["handoff"].get("model") == "open":
+                from chem_compute_campaign.open_kinetics import open_transient
+
+                data = task["handoff"]
+                mapped = None
+                if "periodic_state" in data:
+                    from chem_compute_campaign.periodic_handoff import bind_periodic_state
+                    from project_vasp import _ProjectVaspActions
+                    from servers.vasp_modeling_tools import vasp_input_render
+
+                    data, mapped = bind_periodic_state(
+                        data, vasp_input_render, _ProjectVaspActions(None).free_energy
+                    )
+                prediction = open_transient(data)
+                if mapped:
+                    prediction["periodic_state"] = mapped
+                followups.append(prediction)
+                caveats.append("endpoint_residual_only_check_time_and_initial_state_sensitivity")
+            elif isinstance(task["handoff"], dict) and "molecular" in task["handoff"]:
+                from chem_compute_campaign.molecular_kinetics import molecular_transient
+
+                followups.append(molecular_transient(task["handoff"]))
+                caveats.append("unimolecular_eyring_prediction_only")
+            else:
+                from chem_compute_campaign.kinetic_handoff import kinetic_transient
+
+                followups.append(kinetic_transient(task["handoff"]))
+                caveats.append("closed_network_transient_only_no_steady_state_or_tof_claim")
+        except (ValueError, TypeError, KeyError, ArithmeticError, IndexError, AttributeError, OSError) as exc:
+            return {
+                "status": "BLOCK", "gate_status": "BLOCK", "task_id": task.get("task_id"),
+                "required_followups": [], "caveats": [str(exc)], "can_promote_to_success": False,
+            }
     if status == "PASS" and family in {"ts", "transition_state"}:
         status = "PASS_WITH_CAVEAT"
         caveats.append("ts_requires_irc_and_endpoint_followup")
@@ -457,7 +521,11 @@ def chem_compute_campaign_evidence_matrix(arguments: JsonDict) -> JsonDict:
         if "paired" in arguments:
             from chem_compute_campaign.paired_screening import evaluate_pairs
 
-            result["paired"] = evaluate_pairs(arguments["paired"])
+            paired = dict(arguments["paired"])
+            if paired.get("from_tasks") and "efficiency" in arguments:
+                closed = arguments["efficiency"].get("closed") is True
+                paired["closed"] = closed and paired.get("closed", True) is True
+            result["paired"] = evaluate_pairs(paired, arguments.get("tasks", []))
         if "validation" in arguments:
             from chem_compute_ml.dft_validation import validate_predictions
 

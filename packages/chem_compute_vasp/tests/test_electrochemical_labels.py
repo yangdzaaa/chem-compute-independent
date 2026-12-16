@@ -103,6 +103,17 @@ def test_reaction_edge_label_combines_energy_corrections_and_che_terms() -> None
     assert "gate.structure.state.product" in label.as_dataset_row()["evidence_refs"]
 
 
+def test_harmonic_term_temperature_and_zpe_accounting():
+    term = ElectrochemicalCorrection(correction_kind="thermal", energy_ev=0.12,
+                                      evidence_ref="vasp-harmonic:" + "a" * 64 + ":298.15K")
+    extra = ElectrochemicalCorrection(correction_kind="zpe", energy_ev=0.03, evidence_ref="zpe")
+    assert derive_electrochemical_reaction_label(_request(correction_terms=(term,))).edge_correction_ev == 0.12
+    with pytest.raises(ValueError, match="temperature"):
+        _request(correction_terms=(term,), temperature_k=310)
+    with pytest.raises(ValueError, match="double_count"):
+        _request(correction_terms=(term, extra))
+
+
 def test_reaction_edge_label_hash_is_deterministic() -> None:
     first = derive_electrochemical_reaction_label(_request())
     second = derive_electrochemical_reaction_label(_request())

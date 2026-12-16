@@ -1,0 +1,110 @@
+import subprocess
+
+import pytest
+from chem_compute_md.gromacs_runtime import md_system_preflight
+
+
+def plan(**options):
+    mdp = "integrator=md\nnsteps=100\ndt=.002\ntcoupl=v-rescale\n"
+    pressure = mdp + "pcoupl=C-rescale\ncontinuation=yes\ngen-vel=no\n"
+    params = dict(
+        em="integrator=steep\nemtol=100\nnsteps=500",
+        nvt=mdp + "gen-vel=yes\npcoupl=no",
+        npt=pressure,
+        production=pressure + "nstxout-compressed=10\n",
+    )
+    refs = dict(
+        system_asset_ref="cell",
+        topology_ref="system.top",
+        coordinate_ref="input.gro",
+        force_field_ref="ff",
+        backend_profile_ref="gmx",
+        box_ref="box",
+    )
+    return md_system_preflight(
+        dict(**refs, parameters={"gromacs_pipeline": {"mdp": params, "seeds": [7, 11], **options}})
+    )
+
+
+def test_independent_resume():
+    pipeline = plan(resume={"7": "production", "11": "npt"})["pipeline"]
+    first, second = pipeline["replicas"]
+    assert "-cpi r7_production.cpt" in first["bash"]
+    assert "-cpi r11_npt.cpt" in second["bash"]
+    assert "r7_nvt.mdp" in first["bash"]
+    assert plan(resume={"999": "npt"})["status"] == "BLOCK"
+
+
+def test_pipeline(tmp_path):
+    checks = {"npt": {"Density": [990, 1010, 5, 4]}}
+    result = plan(equilibration=checks)["pipeline"]
+    analysis = result["interface_inputs"]
+    assert analysis["step_interval"] == 10 and analysis["expected_last_step"] == 100
+    assert analysis["replicas"] == [dict(seed=11, paths=["r11_production.xtc"])]
+    script = result["replicas"][0]["bash"]
+    assert "-t r7_nvt.cpt" in script and "-t r7_npt.cpt" in script
+    assert "gen-seed = 11" in result["replicas"][1]["bash"]
+    stub = """gmx() {
+      local cmd=$1
+      shift
+      while (( $# )); do
+        case "$1" in
+          -o) if [[ $cmd == energy ]]; then
+                printf '0 1000\\n1 1000\\n2 %s\\n3 %s\\n' "$density" "$density" > "$2"
+              else echo bin > "$2"; fi ;;
+          -pp) echo resolved > "$2" ;;
+          -deffnm)
+            echo gro > "$2.gro"
+            echo cpt > "$2.cpt"
+            echo 'Finished mdrun' > "$2.log"
+            echo "Maximum force = $force" >> "$2.log"
+            echo 'Step Time' >> "$2.log"
+            echo "$step ${time_ps:-0.2}" >> "$2.log"
+            echo traj > "$2.xtc" ;;
+        esac
+        shift
+      done
+    }
+    """
+    for force, step in ((101, 100), (99, 100), (98, 90), (97, 100), (96, 100)):
+        work = tmp_path / str(force)
+        work.mkdir()
+        for name in ("input.gro", "system.top"):
+            (work / name).write_text("fixture")
+        status = subprocess.run(
+            [
+                "bash",
+                "-c",
+                stub
+                + f"time_ps={0.4 if force == 96 else 0.2}\n"
+                + f"force={force}\nstep={step}\ndensity={1010 if force == 97 else 1000}\n"
+                + script,
+            ],
+            cwd=work,
+        )
+        assert (status.returncode == 0) == (force == 99)
+        assert (work / "r7_production.xtc").exists() == (force == 99)
+        if force == 97:
+            resume = plan(resume="npt", equilibration=checks)["pipeline"]["replicas"][0]["bash"]
+            cmd = ["bash", "-c", stub + "force=97\nstep=100\ndensity=1000\n" + resume]
+            tpr = work / "r7_npt.tpr"
+            tpr.write_text("swapped")
+            assert subprocess.run(cmd, cwd=work).returncode != 0
+            tpr.write_text("bin\n")
+            cpt = work / "r7_npt.cpt"
+            cpt.write_text("swapped")
+            assert subprocess.run(cmd, cwd=work).returncode != 0
+            cpt.write_text("cpt\n")
+            assert subprocess.run(cmd, cwd=work).returncode == 0
+
+
+def test_resume(tmp_path):
+    script = plan(resume="npt")["pipeline"]["replicas"][0]["bash"]
+    assert "-cpi r7_npt.cpt -append" in script
+    assert "-o r7_npt.tpr" not in script
+    assert subprocess.run(["bash", "-c", script], cwd=tmp_path).returncode != 0
+
+
+@pytest.mark.parametrize("options", [{"seeds": [1, 1]}, {"resume": "em"}, {"mdp": {}}])
+def test_invalid(options):
+    assert plan(**options)["status"] == "BLOCK"

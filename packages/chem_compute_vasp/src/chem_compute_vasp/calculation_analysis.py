@@ -17,6 +17,7 @@ from chem_compute_vasp.force_metrics import poscar_free_mask, poscar_mask_text
 from chem_compute_vasp.text_output import (
     ElectronicCycleTracker,
     _finite_outcar_energy_number,
+    ionic_stop_check,
     stream_outcar_summary,
     stream_vasprun_summary,
 )
@@ -74,6 +75,8 @@ def harmonic_frequency_correction(energies: list[float], temperature: float) -> 
     thermo = HarmonicThermo(vib_energies=energies, potentialenergy=0, ignore_imag_modes=False)
     return {
         "zero_point_energy_ev": float(thermo.get_ZPE_correction()),
+        "vibrational_entropy_ev_per_k": float(thermo.get_entropy(temperature, verbose=False)),
+        "vibrational_internal_energy_ev": float(thermo.get_internal_energy(temperature, verbose=False)),
         "frequency_correction_ev": float(thermo.get_helmholtz_energy(temperature, verbose=False)),
     }
 
@@ -83,25 +86,49 @@ def outcar_harmonic_thermochemistry(
 ) -> dict[str, Any]:
     if not math.isfinite(temperature) or temperature <= 0:
         raise ValueError("temperature_must_be_positive")
-    modes = electronic_and_modes(outcar)["modes"]
-    if not modes or len(modes) != expected_mode_count:
+    parsed = electronic_and_modes(outcar)
+    summary = stream_outcar_summary(outcar)
+    digest = parsed["source"]["source_sha256"]
+    if (not summary["completed"] or summary["error_markers"] or summary["nelm_reached"]
+            or summary["truncated"] or parsed["source"]["truncated"]
+            or summary["source_sha256"] != digest or not parsed["all_cycles_converged"]):
+        raise ValueError("frequency_outcar_incomplete_changed_or_unconverged")
+    modes = parsed["modes"]
+    if not modes or [m["index"] for m in modes] != list(range(1, expected_mode_count + 1)):
         raise ValueError("frequency_mode_count_mismatch")
     if any(not math.isfinite(mode["energy_ev"]) or mode["energy_ev"] <= 0 for mode in modes):
         raise ValueError("nonpositive_or_nonfinite_frequency_energy")
+    from scipy.constants import c, electron_volt, h
+
+    # Compare the two printed columns, allowing rounded one-decimal meV output.
+    for mode in modes:
+        converted = abs(mode["cm1"]) * 100 * c * h / electron_volt
+        if not math.isclose(converted, mode["energy_ev"], abs_tol=0.00005, rel_tol=1e-5):
+            raise ValueError("frequency_wavenumber_and_mev_disagree")
     imaginary = [mode for mode in modes if mode["imaginary"]]
     if len(imaginary) != int(transition_state):
         raise ValueError("unexpected_imaginary_mode_count")
     energies = [mode["energy_ev"] for mode in modes if not mode["imaginary"]]
     if not energies:
         raise ValueError("positive_frequency_modes_required")
+    thermal = harmonic_frequency_correction(energies, temperature)
+    if not all(map(math.isfinite, thermal.values())):
+        raise ValueError("nonfinite_harmonic_terms")
     return {
         "status": "computed",
         "model": "ASE.HarmonicThermo.fixed_geometry.v1",
         "temperature_k": temperature,
         "outcar": str(outcar),
+        "outcar_sha256": digest,
+        "correction_term": {
+            "correction_kind": "thermal",
+            "energy_ev": thermal["frequency_correction_ev"],
+            "evidence_ref": f"vasp-harmonic:{digest}:{temperature}K",
+        },
+        "includes_zero_point_energy": True,
         "modes": modes,
         "excluded_imaginary_mode_indices": [mode["index"] for mode in imaginary],
-        **harmonic_frequency_correction(energies, temperature),
+        **thermal,
     }
 
 
@@ -409,7 +436,7 @@ def electronic_and_modes(path: Path) -> dict[str, Any]:
                     raise ValueError("duplicate_frequency_mode_index")
                 modes[index] = {
                     "index": index,
-                    "imaginary": mode[2] == "f/i",
+                    "imaginary": mode[2] == "f/i" or float(mode[3]) < 0,
                     "cm1": float(mode[3]),
                     "energy_ev": float(mode[4]) / 1000,
                 }
@@ -587,6 +614,9 @@ def assess_directory(
         blockers.append("final_static_energy_missing_or_nonfinite")
     if stage == "relax":
         threshold = float(spec["force_threshold_ev_per_ang"])
+        if "EDIFFG" in values:
+            stop = ionic_stop_check(float(values["EDIFFG"]), summary["ionic_stop"], summary)
+            blockers.extend(stop["blockers"])
         if not math.isfinite(threshold) or threshold <= 0:
             raise ValueError("force_threshold_invalid")
         force = summary["active_max_force_ev_per_ang"]
@@ -665,10 +695,15 @@ def assess_directory(
                 blockers.append("zero_frequency_requires_explicit_method")
             energies.append(energy)
         if not blockers:
+            thermal = harmonic_frequency_correction(energies, temperature)
             thermochemistry = {
-                "frequency_correction_ev": harmonic_frequency_correction(
-                    energies, temperature
-                )["frequency_correction_ev"],
+                **thermal,
+                "includes_zero_point_energy": True,
+                "correction_term": {
+                    "correction_kind": "thermal",
+                    "energy_ev": thermal["frequency_correction_ev"],
+                    "evidence_ref": f"vasp-harmonic:{electronic['source']['source_sha256']}:{temperature}K",
+                },
                 "temperature_k": temperature,
                 "imaginary_corrections": corrections,
                 "model": "ASE.HarmonicThermo.adsorbate",

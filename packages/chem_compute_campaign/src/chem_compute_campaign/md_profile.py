@@ -1,0 +1,463 @@
+"""Consume a single md_analysis_interface run without importing an MD engine."""
+
+import hashlib
+import json
+from pathlib import Path
+from typing import Annotated, Literal
+
+import numpy as np
+from ase.data import atomic_numbers
+from pydantic import ConfigDict, Field, PrivateAttr
+from scipy.signal import correlate
+
+from .kinetic_handoff import Input, Name
+
+Vector = Annotated[list[float], Field(min_length=3, max_length=3)]
+Indices = Annotated[list[int], Field(min_length=1)]
+
+
+class Snapshot(Input):
+    time_ps: float
+    box_nm: Vector
+    xyz_nm: list[Vector]
+
+    def cell(self):
+        return np.diag(self.box_nm)
+
+
+class CellSnapshot(Snapshot):
+    frame: int
+    cell_nm: list[Vector] = Field(min_length=3, max_length=3)
+    whole_xyz_nm: list[Vector]
+    normal: Vector
+    atom_indices: Indices
+    nm_to_angstrom: Literal[10]
+    edges_nm: list[float]
+    concentration_block_sem_mol_L: dict[str, list[float]]
+    concentration_replica_sem_mol_L: dict[str, list[float]] | None = None
+
+    def cell(self):
+        return np.array(self.cell_nm)
+
+
+class SegmentSnapshot(CellSnapshot):
+    source_path: Name
+    source_frame: int = Field(ge=0)
+    joined_frame: int = Field(ge=0)
+    step: int
+    topology: Name
+    atom_serials: list[int | None]
+    atom_names: list[Name]
+    seed: int | None
+
+
+class Profile(Input):
+    model_config = ConfigDict(extra="ignore")
+    number_nm3: list[float]
+    mol_L: list[float]
+    block_means_mol_L: list[list[float]]
+    block_sem_mol_L: list[float]
+
+
+class Molecule(Input):
+    model_config = ConfigDict(extra="ignore")
+    atom_indices: Indices
+
+
+def _correlation(series):
+    """Positive-lag truncation diagnostic, never proof of independent blocks."""
+    x = series - series.mean()
+    n = len(x)
+    if n < 4 or np.ptp(series) == 0:
+        return {"effective_frames": None, "reason": "constant_or_short_trace"}
+    c = correlate(x, x, mode="full", method="auto")[n - 1 :]
+    rho = c[1:] / c[0]
+    positive = np.flatnonzero(rho <= 0)
+    stop = int(positive[0]) if len(positive) else len(rho)
+    g = 1 + 2 * float(rho[:stop].sum())
+    return {"effective_frames": n / g, "lag_one": float(rho[0]), "statistical_inefficiency": g}
+
+
+class Result(Input):
+    model_config = ConfigDict(extra="ignore")
+    status: Literal["ok"]
+    frames: int = Field(ge=2)
+    time_ps: list[float]
+    edges_nm: list[float] = Field(min_length=2)
+    blocks: int = Field(ge=2)
+    snapshots: list[SegmentSnapshot | CellSnapshot | Snapshot] = Field(default_factory=list)
+    seed: int | None = None
+    normals: list[Vector] | None = None
+    area_nm2: list[float] | None = None
+    height_nm: list[float] | None = None
+    bin_volumes_nm3: list[list[float]] | None = None
+    C: Profile
+    N: Profile
+    readiness: dict = Field(default_factory=dict)
+    blockers: list = Field(default_factory=list)
+    molecules: list[Molecule] = Field(default_factory=list)
+    precision: dict = Field(default_factory=dict)
+    shell: dict | None = None
+    equilibration: dict | None = None
+    duplicates_removed: int = Field(default=0, ge=0)
+
+
+class Analysis(Input):
+    _correlation: dict = PrivateAttr(default_factory=dict)
+    result: Result
+    paths: list[Name] = Field(min_length=1)
+    topology: Name
+    sampling_ref: Name
+    temperature_k: float = Field(gt=0)
+    symbols: list[Name]
+    particle_ids: Indices
+    surface: Indices
+    carbon: Indices
+    nitrogen: Indices
+
+    def checked(self):
+        r = self.result
+        ids = self.particle_ids
+        selected = self.surface + self.carbon + self.nitrogen
+        if (
+            len(ids) != len(self.symbols)
+            or len(set(ids)) != len(ids)
+            or len(set(selected)) != len(selected)
+            or min(selected) < 0
+            or max(selected) >= len(ids)
+            or any(not atomic_numbers.get(s) for s in self.symbols)
+            or any(self.symbols[i] != "C" for i in self.carbon)
+            or any(self.symbols[i] != "N" for i in self.nitrogen)
+        ):
+            raise ValueError("topology_selection_mismatch")
+        t = np.array(r.time_ps)
+        edges = np.array(r.edges_nm)
+        if (
+            r.blockers
+            or (r.equilibration is not None and r.equilibration.get("within_limits") is not True)
+            or r.readiness.get("blockers")
+            or len(t) != r.frames
+            or r.frames % r.blocks
+            or np.any(np.diff(t) <= 0)
+            or not np.allclose(
+                t - t[0],
+                np.linspace(0, t[-1] - t[0], len(t)),
+                rtol=0,
+                atol=max(1e-7, 2 * float(np.spacing(np.float32(abs(t).max())))),
+            )
+            or np.any(np.diff(edges) <= 0)
+        ):
+            raise ValueError("invalid_sampling_or_bins")
+        for p in (r.C, r.N):
+            b = np.asarray(p.block_means_mol_L)
+            if b.shape != (r.blocks, len(edges) - 1) or b.min() < 0:
+                raise ValueError("invalid_block_shape_or_sign")
+            for actual, expected in (
+                (p.mol_L, b.mean(0)),
+                (p.number_nm3, b.mean(0) * 0.602214076),
+                (p.block_sem_mol_L, b.std(0, ddof=1) / np.sqrt(r.blocks)),
+            ):
+                if len(actual) != len(edges) - 1 or not np.allclose(
+                    actual, expected, rtol=1e-8, atol=1e-12
+                ):
+                    raise ValueError("inconsistent_atomic_density_or_sem")
+        if r.snapshots:
+            self._verify_frames(edges)
+        return self
+
+    def _verify_metadata(self, f, i, cell, normal):
+        r = self.result
+        first = r.snapshots[0]
+        if (
+            f.frame != i
+            or f.atom_indices != list(range(len(self.symbols)))
+            or f.edges_nm != r.edges_nm
+            or not np.allclose(f.normal, normal, rtol=1e-8, atol=1e-10)
+            or f.concentration_block_sem_mol_L
+            != {k: getattr(r, k).block_sem_mol_L for k in ("C", "N")}
+        ):
+            raise ValueError("inconsistent_frame_metadata")
+        replica = f.concentration_replica_sem_mol_L
+        if replica != first.concentration_replica_sem_mol_L or (
+            replica is not None
+            and (
+                set(replica) != {"C", "N"}
+                or any(len(v) != len(r.edges_nm) - 1 or min(v) < 0 for v in replica.values())
+            )
+        ):
+            raise ValueError("inconsistent_replica_sem")
+        if len(f.whole_xyz_nm) != len(f.xyz_nm):
+            raise ValueError("incomplete_whole_coordinates")
+        shift = (np.array(f.whole_xyz_nm) - f.xyz_nm) @ np.linalg.inv(cell)
+        if not np.allclose(shift, np.rint(shift), rtol=0, atol=1e-6):
+            raise ValueError("whole_coordinates_not_periodic_images")
+        if isinstance(f, SegmentSnapshot):
+            if (
+                f.topology != self.topology
+                or f.source_path not in self.paths
+                or f.seed != r.seed
+                or len(f.atom_names) != len(self.symbols)
+                or len(f.atom_serials) != len(self.symbols)
+                or f.atom_names != first.atom_names
+                or f.atom_serials != first.atom_serials
+            ):
+                raise ValueError("inconsistent_source_or_atom_order")
+            if i:
+                prev = r.snapshots[i - 1]
+                stride = f.joined_frame - prev.joined_frame
+                if (
+                    stride <= 0
+                    or stride != r.snapshots[1].joined_frame - first.joined_frame
+                    or self.paths.index(f.source_path) < self.paths.index(prev.source_path)
+                    or (
+                        f.source_path == prev.source_path
+                        and f.source_frame - prev.source_frame != stride
+                    )
+                ):
+                    raise ValueError("inconsistent_source_frames")
+
+    def _verify_frames(self, edges):
+        r = self.result
+        if [s.time_ps for s in r.snapshots] != r.time_ps:
+            raise ValueError("complete_ordered_extract_required")
+        if len({type(s) for s in r.snapshots}) != 1:
+            raise ValueError("mixed_snapshot_formats")
+        cells = np.array([s.cell() for s in r.snapshots])
+        vectors = np.cross(cells[:, 0], cells[:, 1])
+        areas = np.linalg.norm(vectors, axis=1)
+        volumes = np.linalg.det(cells)
+        if not np.all(np.isfinite(volumes) & (volumes > 0) & (areas > 0)):
+            raise ValueError("invalid_right_handed_cell")
+        normals = vectors / areas[:, None]
+        heights = volumes / areas
+        bins = areas[:, None] * np.diff(edges)
+        for actual, expected in (
+            (r.normals, normals),
+            (r.area_nm2, areas),
+            (r.height_nm, heights),
+            (r.bin_volumes_nm3, bins),
+        ):
+            if actual is not None and (
+                not isinstance(r.snapshots[0], CellSnapshot)
+                or np.shape(actual) != expected.shape
+                or not np.allclose(actual, expected, rtol=1e-8, atol=1e-12)
+            ):
+                raise ValueError("inconsistent_cell_observables")
+        densities = []
+        for i, f in enumerate(r.snapshots):
+            h = heights[i]
+            if (
+                min(f.box_nm) <= 0
+                or abs(edges).max() > h / 2
+                or len(f.xyz_nm) != len(self.symbols)
+                or not np.allclose(
+                    np.linalg.norm(cells[i], axis=1), f.box_nm, rtol=1e-8, atol=1e-12
+                )
+            ):
+                raise ValueError("snapshot_cell_or_topology_mismatch")
+            if isinstance(f, CellSnapshot):
+                self._verify_metadata(f, i, cells[i], normals[i])
+            z = np.einsum("aj,j->a", f.xyz_nm, normals[i])
+            z -= z[self.surface[0]]
+            plane = z[self.surface] - h * np.rint(z[self.surface] / h)
+            if np.ptp(plane) >= h / 2:
+                raise ValueError("noncompact_surface")
+            z -= plane.mean()
+            z -= h * np.rint(z / h)
+            densities.append(
+                [np.histogram(z[idx], edges)[0] / bins[i] for idx in (self.carbon, self.nitrogen)]
+            )
+        blocks = np.array(densities).reshape(r.blocks, -1, 2, len(edges) - 1).mean(1) / 0.602214076
+        for i, p in enumerate((r.C, r.N)):
+            self._correlation[("C", "N")[i]] = [
+                _correlation(x) for x in np.asarray(densities)[:, i, :].T
+            ]
+            if not np.allclose(blocks[:, i], p.block_means_mol_L, rtol=1e-8, atol=1e-12):
+                raise ValueError("snapshot_density_mismatch")
+
+    def provenance(self):
+        r = self.result
+        digest = hashlib.sha256(json.dumps(r.model_dump(), sort_keys=True).encode()).hexdigest()
+        return {
+            **self.model_dump(exclude={"result"}),
+            "profile_sha256": digest,
+            "edges_nm": r.edges_nm,
+            "frames": r.frames,
+            "blocks": r.blocks,
+            "time_range_ps": [r.time_ps[0], r.time_ps[-1]],
+            "weighting": "uniform_frames",
+            "snapshot_checked": bool(r.snapshots),
+            "correlation": self._correlation,
+            "precision": r.precision,
+        }
+
+
+def checked_runs(data):
+    request = dict(data)
+    expected = request.pop("input_sha256", None)
+    runs, source = _checked_runs(request)
+    source["input_identity_checked"] = False
+    if expected is not None:
+        paths = [runs[0].topology, *(p for run in runs for p in run.paths)]
+        if (
+            not isinstance(expected, dict)
+            or len(paths) != len(expected)
+            or set(paths) != set(expected)
+        ):
+            raise ValueError("incomplete_input_sha256")
+        seen = set()
+        for name in paths:
+            try:
+                path = Path(name)
+                if not path.is_file():
+                    raise ValueError("missing_md_input")
+                with path.open("rb") as stream:
+                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            except OSError as exc:
+                raise ValueError("unreadable_md_input") from exc
+            if digest != expected[name] or digest in seen:
+                raise ValueError("changed_or_duplicated_md_input")
+            seen.add(digest)
+        source.update(input_identity_checked=True, input_sha256=expected)
+    return runs, source
+
+
+def _checked_runs(data):
+    """Keep the common topology and independent trajectory origins separate."""
+    if (
+        not isinstance(data, dict)
+        or not isinstance(data.get("result"), dict)
+        or "replicas" not in data["result"]
+    ):
+        md = Analysis.model_validate(data).checked()
+        return [md], md.provenance()
+    common = dict(data)
+    result = common.pop("result")
+    runs = result["replicas"]
+    if (
+        result.get("status") != "ok"
+        or result.get("blockers")
+        or not isinstance(result.get("readiness", {}), dict)
+        or result.get("readiness", {}).get("blockers")
+        or not isinstance(runs, list)
+        or not 2 <= len(runs) <= 64
+        or result.get("weighting")
+        != "equal per replica; independent seeds declared, independence not verified"
+    ):
+        raise ValueError("invalid_replica_result")
+    ref = common.pop("independent_replicas_ref", None)
+    if ref is not None and (not isinstance(ref, str) or not ref.strip()):
+        raise ValueError("invalid_replica_evidence")
+    groups = common.pop("replica_paths", None)
+    paths = common.pop("paths", None)
+    if groups is not None and (not isinstance(groups, list) or len(groups) != len(runs)):
+        raise ValueError("replica_paths_mismatch")
+    checked = []
+    seeds = set()
+    seen = set()
+    identities = set()
+    traces = set()
+    for i, raw in enumerate(runs):
+        if (
+            not isinstance(raw, dict)
+            or raw.get("status", "ok") != "ok"
+            or raw.get("edges_nm") != result["edges_nm"]
+        ):
+            raise ValueError("incompatible_replica_profile")
+        if any(key in raw and raw[key] != value for key, value in common.items()):
+            raise ValueError("heterogeneous_replica_context")
+        r = Result.model_validate({"status": "ok", **raw})
+        if not r.seed or r.seed < 1 or r.seed in seeds:
+            raise ValueError("distinct_positive_replica_seeds_required")
+        seeds.add(r.seed)
+        if any(not isinstance(f, SegmentSnapshot) for f in r.snapshots):
+            raise ValueError("replica_snapshot_source_required")
+        files = (
+            groups[i]
+            if groups is not None
+            else list(dict.fromkeys(f.source_path for f in r.snapshots))
+        )
+        md = Analysis(**common, paths=files, result=r).checked()
+        for path in md.paths:
+            try:
+                canonical = Path(path).resolve()
+            except (OSError, RuntimeError) as exc:
+                raise ValueError("unresolvable_replica_path") from exc
+            if canonical in seen:
+                raise ValueError("reused_replica_trajectory")
+            seen.add(canonical)
+        if r.snapshots:
+            first = r.snapshots[0]
+            identities.add((tuple(first.atom_names), tuple(first.atom_serials)))
+            digest = hashlib.sha256(
+                json.dumps([(f.xyz_nm, f.cell_nm) for f in r.snapshots]).encode()
+            ).digest()
+            if digest in traces:
+                raise ValueError("duplicate_replica_coordinates")
+            traces.add(digest)
+        checked.append(md)
+    if len(identities) > 1 or (
+        paths is not None and paths not in (checked[0].paths, [p for m in checked for p in m.paths])
+    ):
+        raise ValueError("inconsistent_replica_identity_or_paths")
+    ensemble = {}
+    for label in ("C", "N"):
+        values = np.asarray([getattr(m.result, label).mol_L for m in checked])
+        mean = values.mean(axis=0)
+        sem = values.std(axis=0, ddof=1) / np.sqrt(len(checked))
+        supplied = result["ensemble"][label]
+        for key, expected in (("mol_L", mean), ("replica_sem_mol_L", sem)):
+            if np.shape(supplied[key]) != expected.shape or not np.allclose(
+                supplied[key], expected, rtol=1e-8, atol=1e-12
+            ):
+                raise ValueError("inconsistent_replica_statistics")
+        for m in checked:
+            if m.result.snapshots:
+                reported = m.result.snapshots[0].concentration_replica_sem_mol_L
+                if reported is not None and not np.allclose(
+                    reported[label], sem, rtol=1e-8, atol=1e-12
+                ):
+                    raise ValueError("inconsistent_snapshot_replica_sem")
+        ensemble[label] = {"mol_L": mean.tolist()}
+        if ref:
+            ensemble[label]["replica_sem_mol_L"] = sem.tolist()
+    return checked, {
+        "weighting": "equal_per_replica",
+        "independent_replicas_ref": ref,
+        "uncertainty": "conditional_on_declared_independence"
+        if ref
+        else "independence_not_established",
+        "ensemble": ensemble,
+        "replicas": [dict(m.provenance(), seed=m.result.seed) for m in checked],
+    }
+
+
+def snapshot_input(data, md):
+    if not md.result.snapshots or data.get("center") not in [
+        md.particle_ids[i] for i in md.surface
+    ]:
+        raise ValueError("surface_center_and_complete_extract_required")
+    args = {k: v for k, v in data.items() if k not in {"md_analysis", "shell_radius_angstrom"}}
+    frames = [
+        dict(
+            time_ps=f.time_ps,
+            positions=f.whole_xyz_nm if isinstance(f, CellSnapshot) else f.xyz_nm,
+            cell=f.cell().tolist(),
+            particle_ids=md.particle_ids,
+            symbols=md.symbols,
+        )
+        for f in md.result.snapshots
+    ]
+    derived = dict(
+        frames=frames,
+        source=md.sampling_ref,
+        topology=md.topology,
+        pbc=[True] * 3,
+        length_unit="nm",
+        equilibrated_after_ps=md.result.time_ps[0],
+        neighbors=[md.particle_ids[i] for i in md.carbon + md.nitrogen],
+        resolve_elements=["C", "N"],
+    )
+    if args.keys() & derived.keys():
+        raise ValueError("ambiguous_snapshot_override")
+    return args | derived

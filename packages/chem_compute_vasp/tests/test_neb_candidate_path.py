@@ -46,6 +46,16 @@ def _request(*, custom_identity: bool = False) -> NebInterpolationRequest:
     )
 
 
+def test_explicit_shortest_periodic_interpolation():
+    req = _request()
+    final = req.final_structure.model_copy(update={"fractional_coordinates": (
+        (.95, .1, .1), (.4, .4, .4), (.84, .8, .8))})
+    data = req.model_dump(mode="python")
+    data.update(final_structure=final, shortest_cartesian=True)
+    images = interpolate_neb_candidates(NebInterpolationRequest.model_validate(data))
+    assert images[0].structure.fractional_coordinates[0][0] == pytest.approx(.05)
+
+
 def _path() -> NebCandidatePath:
     request = _request()
     return build_neb_candidate_path(request, interpolate_neb_candidates(request))

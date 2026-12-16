@@ -1,0 +1,333 @@
+"""Unit-explicit conversion of PLUMED scalar records and periodic ASE frames."""
+
+import hashlib
+from pathlib import Path
+
+import numpy as np
+
+
+def _colvar_segment(spec, path):
+    if path.stat().st_size > 32 * 1024**2:
+        raise ValueError("COLVAR exceeds 32 MiB")
+    data = path.read_bytes()
+    fields = None
+    rows = []
+    for line in data.decode().splitlines():
+        words = line.split()
+        if words[:2] == ["#!", "FIELDS"]:
+            if (fields and fields != words[2:]) or len(set(words[2:])) != len(words[2:]):
+                raise ValueError("invalid or changing COLVAR header")
+            fields = words[2:]
+        elif words and not words[0].startswith("#"):
+            if not fields or len(words) != len(fields):
+                raise ValueError("missing COLVAR header or incomplete record")
+            rows.append(
+                [float(words[fields.index(key)]) for key in ("time", spec["cv"], spec["bias"])]
+            )
+    if not spec["bias"].split(".")[-1] == "rbias":
+        raise ValueError("need rbias = V-c(t), not instantaneous bias")
+    if len(rows) < 2 or not np.isfinite(rows).all():
+        raise ValueError("invalid COLVAR values")
+    t, x, w = np.array(rows).T
+    t *= dict(fs=0.001, ps=1.0, ns=1000.0)[spec["time_unit"]]
+    if np.any(np.diff(t) <= 0) or not np.allclose(np.diff(t), t[1] - t[0]):
+        raise ValueError("time reset or uneven COLVAR sampling")
+    return np.column_stack([t, x, w]), hashlib.sha256(data).hexdigest()
+
+
+def _time_limits(request, first, last, name, dtype):
+    lo, hi = request
+    if not np.isfinite([lo, hi]).all() or lo >= hi:
+        raise ValueError("invalid requested time range")
+    if first > dtype(lo) or last < dtype(hi):
+        raise ValueError(
+            f"{name} covers [{first:g}, {last:g}] ps, outside requested time range "
+            f"[{lo:g}, {hi:g}] ps"
+        )
+
+
+def colvar_data(spec, time_range_ps=None):
+    paths = [Path(spec["path"]), *map(Path, spec.get("continuations", []))]
+    if sum(p.stat().st_size for p in paths) > 32 * 1024**2:
+        raise ValueError("combined COLVAR exceeds 32 MiB")
+    parts = []
+    hashes = []
+    removed = 0
+    for path in paths:
+        segment, digest = _colvar_segment(spec, path)
+        if digest in hashes:
+            raise ValueError("reused COLVAR segment")
+        hashes.append(digest)
+        if parts:
+            prior = np.concatenate(parts)
+            start = np.searchsorted(prior[:, 0], segment[0, 0])
+            overlap = len(prior) - int(start)
+            if overlap >= len(segment) or not np.array_equal(prior[start:], segment[:overlap]):
+                raise ValueError("conflicting or redundant COLVAR restart")
+            segment = segment[overlap:]
+            removed += overlap
+        parts.append(segment)
+    t, x, w = np.concatenate(parts).T
+    if not np.allclose(np.diff(t), t[1] - t[0], atol=0):
+        raise ValueError("gap in COLVAR restart")
+    w *= {"kJ/mol": 1.0, "kcal/mol": 4.184}[spec["energy_unit"]]
+    if time_range_ps is not None:
+        _time_limits(time_range_ps, t[0], t[-1], "COLVAR", float)
+        keep = (t >= time_range_ps[0]) & (t <= time_range_ps[1])
+        if keep.sum() < 2:
+            raise ValueError("insufficient equilibrated samples")
+        t, x, w = t[keep], x[keep], w[keep]
+    return dict(samples=x.tolist(), rbias_kj_mol=w.tolist()), dict(
+        sha256=hashes[0]
+        if len(hashes) == 1
+        else hashlib.sha256("".join(hashes).encode()).hexdigest(),
+        segment_sha256=hashes,
+        duplicates_removed=removed,
+        cv=spec["cv"],
+        cv_unit=spec["cv_unit"],
+        time_range_ps=[float(t[0]), float(t[-1])],
+        samples=len(t),
+    )
+
+
+def distance_windows(specs, topology, pair, time_range):
+    import mdtraj as md
+
+    from chem_compute_md.interface import _vectors
+    from chem_compute_md.sampling_diagnostics import sampling_diagnostics
+    from chem_compute_md.trajectory_stream import blocks
+
+    if (
+        not topology
+        or not pair
+        or len(set(pair)) != 2
+        or not time_range
+        or time_range[0] >= time_range[1]
+    ):
+        raise ValueError("require topology, distance pair and time range in ps")
+    natoms = md.load_topology(topology).n_atoms
+    if min(pair) < 0 or max(pair) >= natoms:
+        raise ValueError("invalid distance pair")
+    sources = []
+    rows = []
+    seen = set()
+    for spec in specs:
+        paths = [Path(v).resolve() for v in [spec["path"], *spec.get("continuations", [])]]
+        hashes = []
+        for path in paths:
+            with path.open("rb") as stream:
+                part = hashlib.file_digest(stream, "sha256").hexdigest()
+            if part in seen:
+                raise ValueError("reused umbrella trajectory")
+            seen.add(part)
+            hashes.append(part)
+        digest = (
+            hashes[0] if len(hashes) == 1 else hashlib.sha256("".join(hashes).encode()).hexdigest()
+        )
+        points = []
+        history = []
+        for xyz, t, _, box in blocks(
+            paths, natoms, 256, spec.get("step_interval"), spec.get("expected_last_step"), history
+        ):
+            keep = (t >= np.float32(time_range[0])) & (t <= np.float32(time_range[1]))
+            if not keep.any():
+                continue
+            disp = xyz[keep, pair[0]] - xyz[keep, pair[1]]
+            distance = np.linalg.norm(_vectors(disp, box[keep]), axis=1)
+            points.extend(np.column_stack([t[keep], distance]).tolist())
+        _time_limits(time_range, history[0][-2], history[-1][-1], paths[0].name, np.float32)
+        if len(points) < 2:
+            raise ValueError("insufficient equilibrated window")
+        diag = sampling_diagnostics(
+            points,
+            sample_count=len(points),
+            source_sha256=digest,
+            metadata={"xaxis": "Time (ps)", "yaxis": "Distance (nm)"},
+            legends={0: "distance"},
+        )
+        stats = (diag["series"] or [{}])[0]
+        rows.append(dict(center=spec["center"], k=spec["k"], samples=[v for _, v in points]))
+        sources.append(
+            dict(
+                **spec,
+                sha256=digest,
+                segment_sha256=hashes,
+                duplicates_removed=sum(row[1] for row in history),
+                samples=len(points),
+                time_range_ps=[points[0][0], points[-1][0]],
+                effective_samples=stats.get("effective_sample_count"),
+                sampling_status=stats.get("reason", diag.get("reason", stats.get("status"))),
+            )
+        )
+    return rows, sources
+
+
+def native_frames(path, topology, spec, discard, stride, seed, options, analyze):
+    import mdtraj as md
+    from ase.io import iread
+
+    engine = spec["engine"]
+    step = spec["step_interval"]
+    first = spec["first_step"]
+    dt = spec["dt"] * (0.001 if engine == "lammps_real" else 1.0)
+    if dt <= 0 or step < 1 or not np.isfinite(dt):
+        raise ValueError("invalid step interval or timestep")
+    top = md.load_topology(topology)
+    if engine == "openmm":
+        if Path(path).suffix.lower() != ".dcd":
+            raise ValueError("OpenMM native input requires a DCD")
+        from MDAnalysis.coordinates.DCD import DCDReader
+
+        x, cells = [], []
+        with DCDReader(str(path)) as reader:
+            if spec.get("check_header") and not np.isclose(
+                reader.dt, dt * step, rtol=1e-5, atol=1e-10
+            ):
+                raise ValueError("DCD frame spacing differs from declared time grid")
+            if len(reader) * top.n_atoms > 5_000_000:
+                raise ValueError("DCD exceeds 5 million atom positions")
+            for frame in reader:
+                if frame.triclinic_dimensions is None or frame.n_atoms != top.n_atoms:
+                    raise ValueError("periodic DCD with matching topology required")
+                x.append(frame.positions * 0.1)
+                cells.append(frame.triclinic_dimensions * 0.1)
+    elif engine in ("lammps_real", "lammps_metal"):
+        x, cells = [], []
+        types = spec.get("type_symbols")
+        identity = None
+        with open(path) as stream:
+            frames = 0
+            for line in stream:
+                if not line.startswith("ITEM: ATOMS"):
+                    continue
+                frames += 1
+                if frames * top.n_atoms > 5_000_000:
+                    raise ValueError("dump exceeds 5 million atom positions")
+                cols = line.split()[2:]
+                if "id" not in cols or ("element" not in cols and not ("type" in cols and types)):
+                    raise ValueError("LAMMPS requires atom IDs and element or type_symbols")
+                ids = []
+                for _ in range(top.n_atoms):
+                    row = stream.readline().split()
+                    if len(row) != len(cols):
+                        raise ValueError("incomplete LAMMPS frame")
+                    ids.append(int(row[cols.index("id")]))
+                    if (
+                        types
+                        and "type" in cols
+                        and not 1 <= int(row[cols.index("type")]) <= len(types)
+                    ):
+                        raise ValueError("LAMMPS type missing from type_symbols")
+                if len(set(ids)) != top.n_atoms or (
+                    identity is not None and sorted(ids) != identity
+                ):
+                    raise ValueError("unstable LAMMPS atom IDs")
+                identity = sorted(ids)
+        for i, frame in enumerate(
+            iread(
+                path,
+                index=":",
+                format="lammps-dump-text",
+                order=True,
+                units=engine.split("_")[1],
+                specorder=types,
+            )
+        ):
+            if frame.info["timestep"] != first + i * step or not frame.pbc.all():
+                raise ValueError("inconsistent LAMMPS steps or missing periodic boundary")
+            expected = (
+                spec.get("topology_symbols")
+                if "topology_symbols" in spec
+                else [
+                    a.name.capitalize()
+                    if a.element is None or a.element.symbol == "VS"
+                    else a.element.symbol
+                    for a in top.atoms
+                ]
+            )
+            if len(expected) != top.n_atoms:
+                raise ValueError("topology_symbols must match atom count")
+            for atom, actual, symbol in zip(
+                top.atoms, frame.get_chemical_symbols(), expected, strict=True
+            ):
+                if actual != symbol:
+                    raise ValueError(
+                        f"element order does not match topology at ID {identity[atom.index]}: {actual} vs {atom.name} ({symbol})"
+                    )
+            x.append(frame.positions * 0.1)
+            cells.append(frame.cell.array * 0.1)
+    else:
+        raise ValueError("unknown engine")
+    target = options.pop("expected_last_step", None)
+    if not x or (target is not None and first + (len(x) - 1) * step != target):
+        raise ValueError("missing native frames or unexpected final step")
+    if options.pop("step_interval", step) != step:
+        raise ValueError("inconsistent native step interval")
+    time = (first + step * np.arange(len(x))) * dt
+    start = int(np.searchsorted(time, discard))
+    result = analyze(
+        times_ps=time[start:], boxes_nm=cells[start:], xyz_nm=x[start:], stride=stride, **options
+    )
+    crop = result.get("shell", {}).get("representative")
+    for snap in [*result.get("snapshots", []), *([crop] if crop else [])]:
+        i = start + snap["frame"] * stride
+        snap.update(
+            source_frame=i,
+            joined_frame=i,
+            source_path=str(path),
+            topology=str(topology),
+            atom_names=[top.atom(j).name for j in snap["atom_indices"]],
+            atom_serials=[top.atom(j).serial for j in snap["atom_indices"]],
+            step=first + i * step,
+            seed=seed,
+        )
+    if engine.startswith("lammps"):
+        result["lammps_ids"] = identity
+        if crop:
+            crop["lammps_ids"] = [identity[j] for j in crop["atom_indices"]]
+    return dict(seed=seed, duplicates_removed=0, declared_time_grid=spec, **result)
+
+
+def aimd_frames(path, spec, discard, stride, seed, options, analyze):
+    from ase.io import iread
+
+    source = Path(path)
+    fmt = "vasp-xdatcar" if source.name.startswith("XDATCAR") else "extxyz"
+    interval = spec["frame_interval_fs"] * 0.001
+    step = spec["step_interval"]
+    first = spec["first_step"]
+    if interval <= 0 or step <= 0 or not np.isfinite(interval):
+        raise ValueError("positive frame and step intervals required")
+    xyz = []
+    cells = []
+    symbols = None
+    for frame in iread(source, index=":", format=fmt):
+        labels = frame.get_chemical_symbols()
+        if not frame.pbc.all() or (symbols and labels != symbols):
+            raise ValueError("need consistent atom order and periodic boundary conditions")
+        symbols = labels
+        if len(symbols) * (len(xyz) + 1) > 5000000:
+            raise ValueError("AIMD frame limit exceeded")
+        xyz.append(frame.positions * 0.1)
+        cells.append(frame.cell.array * 0.1)
+    times = spec.get("first_time_ps", 0) + np.arange(len(xyz)) * interval
+    start = int(np.searchsorted(times, discard))
+    result = analyze(
+        times_ps=times[start:], xyz_nm=xyz[start:], boxes_nm=cells[start:], stride=stride, **options
+    )
+    crop = result.get("shell", {}).get("representative")
+    for snap in [*result.get("snapshots", []), *([crop] if crop else [])]:
+        i = start + snap["frame"] * stride
+        snap.update(
+            source_frame=i,
+            joined_frame=i,
+            source_path=str(path),
+            topology=str(path),
+            atom_names=[symbols[j] for j in snap["atom_indices"]],
+            atom_serials=[None] * len(snap["atom_indices"]),
+            step=first + i * step,
+            seed=seed,
+        )
+    return dict(
+        seed=seed, duplicates_removed=0, source_format=fmt, declared_time_grid=spec, **result
+    )

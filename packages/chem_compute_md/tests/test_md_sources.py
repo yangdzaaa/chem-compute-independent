@@ -1,0 +1,56 @@
+import pytest
+from chem_compute_md.bias import profile
+from chem_compute_md.interface import analyze_segments
+
+
+def test_colvar(tmp_path):
+    path = tmp_path / "COLVAR"
+    path.write_text("#! FIELDS time d metad.rbias\n0 .5 1\n1 1.5 3\n2 .5 1\n3 1.5 3\n")
+    opts = dict(
+        edges=[0, 1, 2],
+        temperature_k=300,
+        blocks=2,
+        reference_bin=0,
+        colvar=dict(
+            path=str(path),
+            cv="d",
+            cv_unit="nm",
+            bias="metad.rbias",
+            energy_unit="kJ/mol",
+            time_unit="ps",
+        ),
+    )
+    value = profile(**opts)
+    assert value["pmf_kj_mol"] == pytest.approx([2, 0])
+    assert value["relative_sem_kj_mol"] == [0, 0]
+    path.write_text(path.read_text() + "0 .5 1\n")
+    with pytest.raises(ValueError, match="time"):
+        profile(**opts)
+
+
+def test_aimd(tmp_path):
+    from ase import Atoms
+    from ase.io import write
+
+    path = tmp_path / "aimd.extxyz"
+    frames = [
+        Atoms("AuCN", positions=[[0, 0, 0], [19 + i, 0, 2], [1 + i, 0, 3]], cell=[20] * 3, pbc=True)
+        for i in range(4)
+    ]
+    write(path, frames)
+    result = analyze_segments(
+        [str(path)],
+        str(path),
+        0,
+        1,
+        aimd=dict(frame_interval_fs=2, first_step=10, step_interval=2),
+        carbon=[1],
+        nitrogen=[2],
+        surface=[0],
+        edges_nm=[0, 0.5],
+        block_frames=2,
+        extract=[2],
+    )
+    assert result["snapshots"][0]["step"] == 14
+    assert result["lag_ps"][-1] == pytest.approx(0.006)
+    assert result["mobile_msd_nm2"][-1] == pytest.approx(0.09)

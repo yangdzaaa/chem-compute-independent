@@ -1,0 +1,66 @@
+"""Inspect completed LAMMPS thermo blocks separately across restarts."""
+
+import numpy as np
+from pymatgen.io.lammps.outputs import parse_lammps_log
+
+
+def _conversion(column, style):
+    if style not in ("real", "metal"):
+        raise ValueError("unsupported LAMMPS unit style")
+    if column in ("TotEng", "PotEng", "KinEng", "E_pair", "E_mol"):
+        return ("kJ/mol", 4.184 if style == "real" else 96.48533212331)
+    if column == "Press":
+        return ("bar", 1.01325 if style == "real" else 1.0)
+    if column == "Temp":
+        return ("K", 1.0)
+    if column == "Time":
+        return ("ps", 0.001 if style == "real" else 1.0)
+    raise ValueError("no unit conversion for this thermo column")
+
+
+def thermo_runs(path, column, expected_step, style=None, continuous=False):
+    if path.stat().st_size > 32 * 1024**2:
+        raise ValueError("LAMMPS log exceeds 32 MiB")
+    with path.open() as stream:
+        for line in stream:
+            words = line.split()
+            if style and words[:1] == ["units"] and words[1:2] != [style]:
+                raise ValueError("LAMMPS unit declaration conflicts with log")
+            if "ERROR" in line or "Lost atoms" in line:
+                raise ValueError("engine error or lost atoms")
+    result = []
+    for table in parse_lammps_log(str(path)):
+        if table.empty or "Step" not in table or column not in table:
+            raise ValueError("missing thermo data")
+        values = table[column].to_numpy(dtype=float)
+        steps = table.Step.to_numpy(dtype=float)
+        if not np.isfinite([steps, values]).all() or np.any(np.diff(steps) <= 0):
+            raise ValueError("nonfinite thermo or non-increasing steps")
+        extra = {}
+        if continuous and result:
+            if steps[0] != result[-1]["end_step"] or not np.isclose(
+                values[0], result[-1]["last"], rtol=1e-7, atol=1e-10
+            ):
+                raise ValueError("inconsistent restart boundary for " + column)
+            extra["shared_boundary"] = True
+        if style:
+            unit, factor = _conversion(column, style)
+            extra["converted"] = dict(
+                unit=unit,
+                mean=float(values.mean() * factor),
+                last=float(values[-1] * factor),
+                factor=factor,
+            )
+        result.append(
+            dict(
+                start_step=float(steps[0]),
+                end_step=float(steps[-1]),
+                rows=len(values),
+                **extra,
+                mean=float(values.mean()),
+                last=float(values[-1]),
+            )
+        )
+    if not result or result[-1]["end_step"] != expected_step:
+        raise ValueError("unexpected final thermo step")
+    return result

@@ -110,6 +110,15 @@ def reaction_profile_energy_table(arguments: JsonDict) -> JsonDict:
             side_effect_level="P0_readonly",
         )
     nodes = normalize_nodes(arguments.get("nodes") or [])
+    if (
+        any(n["energy_source"] == "unresolved" for n in nodes)
+        or len({n["energy_source"] for n in nodes}) > 1
+    ):
+        return boundary(
+            {"blockers": ["incompatible_or_incomplete_energy_sources"], "table": []},
+            status="BLOCK",
+            side_effect_level="P0_readonly",
+        )
     if not nodes:
         return boundary(
             {"blockers": ["nodes_missing"], "table": []},
@@ -319,14 +328,39 @@ def normalize_nodes(raw_nodes: list[object]) -> list[JsonDict]:
         if not isinstance(raw, dict):
             continue
         parsed = raw.get("parsed") if isinstance(raw.get("parsed"), dict) else raw
+        family = parsed.get("family_evidence") or {}
+        oniom = (
+            "oniom_gridpoints" in family
+            or family.get("oniom_extrapolated_energy_hartree") is not None
+        )
+        cp = (
+            family.get("counterpoise_detected")
+            or family.get("counterpoise_corrected_energy_hartree") is not None
+        )
+        source = "standard"
         energy = parsed.get("last_scf_energy_hartree")
-        if energy is None:
+        if oniom or cp or parsed.get("energy_scope") == "qmmm":
+            energy, source = None, "unresolved"
+            if oniom and not cp and family.get("oniom_layers_complete"):
+                energy = family.get("oniom_extrapolated_energy_hartree")
+                source = "oniom_extrapolated"
+            elif cp and not oniom and family.get("bsse_energy_hartree") is not None:
+                energy = family.get("counterpoise_corrected_energy_hartree")
+                source = "counterpoise_corrected"
+            if energy is None or raw.get("scientific_gate_status") == "BLOCK":
+                source = "unresolved"
+        elif totals := (parsed.get("printed_electronic") or {}).get("correlated_total_hartree"):
+            level = raw.get("level")
+            energy = totals.get(level)
+            source = level if energy is not None else "unresolved"
+        elif energy is None:
             energy = raw.get("energy_hartree")
         nodes.append(
             {
                 "label": str(raw.get("label") or raw.get("task_id") or len(nodes)),
                 "energy_hartree": float(energy) if energy is not None else None,
                 "gate_status": raw.get("scientific_gate_status"),
+                "energy_source": source,
             }
         )
     return nodes

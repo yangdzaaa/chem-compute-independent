@@ -638,9 +638,337 @@ def vasp_neb_qualify_barrier(arguments: JsonDict) -> JsonDict:
     if corrections := arguments.get("harmonic_correction"):
         try:
             result["harmonic_barriers"] = _neb_harmonic_barriers(result, corrections)
+            if "direction" in corrections:
+                try:
+                    result["harmonic_barriers"]["direction"] = _direction(request, result, corrections)
+                except (ValueError, KeyError, IndexError, OSError, StopIteration, RuntimeError) as exc:
+                    result["harmonic_barriers"]["direction"] = {"status":"blocked","reason":str(exc)}
+            if "endpoint_comparison" in corrections:
+                result["endpoint_comparison"] = _compare_endpoints(
+                    request, result, corrections["endpoint_comparison"]
+                )
         except (ImportError, OSError, ValueError, KeyError, TypeError) as exc:
             result["harmonic_barriers"] = {"status": "unavailable", "reason": str(exc)}
     return result
+
+
+def _direction(request, result, corrections):
+    from io import StringIO
+
+    import numpy as np
+    from ase.geometry import find_mic
+    from ase.io.vasp import read_vasp
+    from chem_compute_vasp.force_metrics import poscar_mask_text
+
+    spec = corrections["direction"]
+    geometries = []
+    masks = []
+    for image, name in zip(request.observation.images, spec["image_structures"], strict=True):
+        text = Path(name).read_text()
+        if image.structure is None or parse_neb_structure_fingerprint(
+            text, source_file=image.structure.source_file
+        ) != image.structure:
+            raise ValueError("direction_structure_mismatch:" + image.image_id)
+        atoms = read_vasp(StringIO(text))
+        masks.append(poscar_mask_text(text))
+        if masks[-1] != masks[0]:
+            raise ValueError("direction_fixed_dof_mismatch")
+        if geometries and (not np.array_equal(geometries[0].numbers, atoms.numbers)
+                           or not np.allclose(geometries[0].cell, atoms.cell, rtol=0, atol=1e-6)):
+            raise ValueError("direction_cell_or_species_mismatch")
+        geometries.append(atoms)
+    peak = [im.image_id for im in request.observation.images].index(result["transition_image_id"])
+    ts = geometries[peak]
+    path = Path(corrections["transition_outcar"])
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != result["harmonic_barriers"]["states"]["transition"]["outcar_sha256"]:
+        raise ValueError("frequency_file_changed")
+    stream = iter(raw.decode(errors="replace").splitlines())
+    for line in stream:
+        if re.search(r"\bf/i\s*=", line):
+            if next(stream).split()[-3:] != ["dx", "dy", "dz"]:
+                raise ValueError("mode_header_missing")
+            values = np.array([next(stream).split() for _ in ts], dtype=float)
+            break
+    else:
+        raise ValueError("mode_missing")
+    if (values.shape != (len(ts),6) or not np.isfinite(values).all()
+            or max(find_mic(values[:,:3]-ts.positions, ts.cell)[1]) > 1e-4):
+        raise ValueError("mode_position_mismatch")
+    mode = values[:,3:]
+    fixed = ~np.asarray(masks[0])
+    if np.any(np.abs(ts.cell.scaled_positions(mode)[fixed]) > 1e-7):
+        raise ValueError("imaginary_mode_moves_fixed_dof")
+    for atoms in geometries:
+        change = (atoms.get_scaled_positions()-ts.get_scaled_positions())[fixed]
+        if np.any(abs(change-np.rint(change)) > 1e-7):
+            raise ValueError("path_moves_fixed_dof")
+    if not 0 < np.linalg.norm(mode) < math.inf:
+        raise ValueError("invalid_mode_norm")
+    mode /= np.linalg.norm(mode)
+    projections = []
+    for sign in (-1,1):
+        delta = sign*find_mic(geometries[peak+sign].positions-ts.positions, ts.cell)[0]
+        length = np.linalg.norm(delta)
+        if not 0 < length < math.inf:
+            raise ValueError("degenerate_neighbor")
+        projections.append(float(np.sum(delta*mode)/length))
+    if projections[0]*projections[1] <= 0 or min(map(abs,projections)) < spec["min_overlap"]:
+        raise ValueError("imaginary_mode_does_not_connect_neighbors")
+    step = mode * math.copysign(spec["displacement_angstrom"], projections[1])
+    report = dict(status="review", signed_projections=projections, forward_displacement_angstrom=step.tolist(),
+                  reverse_displacement_angstrom=(-step).tolist(), downhill_relaxations_verified=False)
+    if "downhill" in spec:
+        _downhill(report, spec["downhill"], geometries, peak, masks[0], result["absolute_energies_ev"])
+    return report
+
+
+def _parse_relaxation(out, raw, digest, ts, check_frame):
+    import numpy as np
+    from ase.geometry import get_distances
+    from chem_compute_vasp.text_output import stream_outcar_summary
+    from scipy.optimize import linear_sum_assignment
+
+    summary = stream_outcar_summary(out)
+    if (not summary["completed"] or summary["truncated"] or summary["error_markers"]
+            or not summary["electronic_cycles"]["all_cycles_converged"]):
+        raise ValueError("incomplete_relaxation")
+    text = raw.decode(errors="replace")
+    if (digest != summary["source_sha256"]
+            or len(re.findall(r"(?im)^\s*vasp\.\d",text)) > 1
+            or re.search(r"(?im)^\s*vasp\.\d", text[text.find("POSITION"):])):
+        raise ValueError("changed_or_concatenated_outcar")
+    frames = re.split(r"POSITION\s+TOTAL-FORCE[^\n]*\n", text)[1:]
+    if not frames or len(frames) != len(re.findall(r"Iteration\s+\d+\(\s*1\)",text)):
+        raise ValueError("missing_ionic_frame")
+    last = None
+    for j, frame in enumerate(frames):
+        values = np.array([line.split() for line in frame.splitlines()[1:len(ts)+1]],float)
+        if values.shape != (len(ts),6) or not np.isfinite(values).all():
+            raise ValueError("incomplete_force_table")
+        xyz = values[:,:3]
+        if not j:
+            start = xyz.tolist()
+        else:
+            for element in np.unique(ts.numbers):
+                group = ts.numbers == element
+                if group.sum() < 2:
+                    continue
+                _, distances = get_distances(last[group], xyz[group], cell=ts.cell, pbc=True)
+                best = distances[linear_sum_assignment(distances)].sum()
+                if best + 1e-6 < distances.trace():
+                    raise ValueError("ambiguous_atom_mapping")
+        last = xyz
+        check_frame(xyz, xyz)
+        records = re.findall(r"free\s+energy\s+TOTEN\s*=\s*(\S+)",frame)
+        if len(records) != 1 or not math.isfinite(float(records[0])):
+            raise ValueError("invalid_frame_energy")
+        energy = float(records[0])
+        if not j:
+            initial = energy
+    return dict(start=start, end=xyz.tolist(), initial=initial, final=energy,
+                forces=values[:,3:].tolist(), frames=len(frames),
+                converged="reached required accuracy" in frame.lower())
+
+
+def _mobile_force(forces, mask, cell):
+    """Selective dynamics flags refer to lattice vectors even for Cartesian input."""
+    import numpy as np
+
+    projected = np.asarray(forces, dtype=float).copy()
+    flags = np.asarray(mask, dtype=bool)
+    projected[~flags.any(axis=1)] = 0
+    for i in np.flatnonzero(flags.any(axis=1) & ~flags.all(axis=1)):
+        basis = np.linalg.qr(np.asarray(cell)[flags[i]].T)[0]
+        projected[i] = basis @ (basis.T @ projected[i])
+    return float(max(np.linalg.norm(projected, axis=1)))
+
+
+def _downhill(report, spec, images, peak, mask, energies):
+    import os
+    from functools import partial
+
+    import numpy as np
+    from ase.geometry import find_mic
+    from ase.io.vasp import read_vasp
+    from chem_compute_vasp.calculation_analysis import incar_values
+    from chem_compute_vasp.force_metrics import poscar_free_mask
+    from chem_compute_vasp.modeling.specialized import replay_observation
+
+    cache = None
+    root = os.environ.get("CHEM_COMPUTE_EVIDENCE_ROOT")
+    if spec.get("reuse_observations") and root:
+        folder = Path(root)/"neb-relaxations"
+        folder.mkdir(parents=True, exist_ok=True)
+        cache = folder, "downhill-v2"
+
+    ts = images[peak]
+    tol = spec["distance_tolerance_angstrom"]
+    etol = spec["energy_tolerance_ev"]
+    fixed = ~np.asarray(mask)
+    seen = set()
+    signature = None
+
+    def distance(a, b):
+        return float(max(find_mic(a-b, ts.cell)[1]))
+
+    def check_frame(coords, reference):
+        if not np.isfinite(coords).all() or distance(coords, reference) > tol:
+            raise ValueError("geometry_or_index_mismatch")
+        delta = ts.cell.scaled_positions(coords-ts.positions)[fixed]
+        if np.any(abs(delta-np.rint(delta)) > 1e-7):
+            raise ValueError("fixed_coordinate_moved")
+
+    if distance(images[0].positions, images[-1].positions) <= 2*tol:
+        raise ValueError("endpoints_indistinguishable_within_tolerance")
+    results = {}
+    for side, endpoint in (("forward",-1),("reverse",0)):
+        rows = []
+        results[side] = dict(segments=rows, status="blocked")
+        step = np.asarray(report[side+"_displacement_angstrom"])
+        previous = ts.positions+step
+        previous_energy = None
+        try:
+            if distance(previous, ts.positions) <= tol:
+                raise ValueError("perturbation_below_geometry_resolution")
+            for index, name in enumerate(spec[side]):
+                directory = Path(name).resolve()
+                if directory in seen:
+                    raise ValueError("repeated_relaxation_directory")
+                seen.add(directory)
+                tags = incar_values((directory/"INCAR").read_text())
+                if tags.get("IBRION") not in ("1","2","3") or int(tags.get("NSW","0")) <= 0:
+                    raise ValueError("ionic_relaxation_required")
+                threshold = -float(tags.get("EDIFFG","0"))
+                if not 0 < threshold < math.inf:
+                    raise ValueError("negative_force_threshold_required")
+                method = {k:v for k,v in tags.items() if k not in {"SYSTEM","NSW","ISTART","ICHARG"}}
+                current = (method, *(hashlib.sha256((directory/k).read_bytes()).hexdigest()
+                                     for k in ("POTCAR","KPOINTS")))
+                if signature is not None and signature != current:
+                    raise ValueError("relaxation_method_mismatch")
+                signature = current
+                for file in ("POSCAR","CONTCAR"):
+                    atoms = read_vasp(directory/file)
+                    if (not np.array_equal(atoms.numbers, ts.numbers)
+                            or not np.allclose(atoms.cell, ts.cell, rtol=0, atol=1e-6)
+                            or poscar_free_mask(directory/file) != mask):
+                        raise ValueError("cell_species_or_mask_mismatch")
+                    if file == "POSCAR":
+                        check_frame(atoms.positions, previous)
+                out = directory/"OUTCAR"
+                stat = out.stat()
+                stamps = {"OUTCAR": (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)}
+                raw = out.read_bytes()
+                digest = hashlib.sha256(raw).hexdigest()
+                key = [digest, ts.numbers.tolist(), ts.positions.tolist(), ts.cell.array.tolist(), mask]
+                data, reused = replay_observation(
+                    directory, key, cache, stamps,
+                    partial(_parse_relaxation, out, raw, digest, ts, check_frame))
+                check_frame(np.asarray(data["start"]), previous)
+                check_frame(np.asarray(data["end"]), atoms.positions)
+                if index and abs(data["initial"]-previous_energy) > etol:
+                    raise ValueError("restart_energy_mismatch")
+                if not index and data["initial"] > energies[peak]+etol:
+                    raise ValueError("initial_energy_above_saddle")
+                energy = data["final"]
+                previous, previous_energy = atoms.positions, energy
+                force = _mobile_force(data["forces"], mask, ts.cell)
+                rows.append(dict(outcar_sha256=digest, frames=data["frames"], reused=reused,
+                                 final_toten_ev=energy, max_force_ev_ang=force, threshold_ev_ang=threshold))
+            if force >= threshold or not data["converged"]:
+                raise ValueError("final_force_unconverged")
+            check_frame(previous, images[endpoint].positions)
+            if energy >= energies[peak] or abs(energy-energies[endpoint]) > etol:
+                raise ValueError("endpoint_energy_zero_mismatch")
+            results[side].update(status="review", encut_ev=float(tags.get("ENCUT", 0)),
+                                 barrier_ev=energies[peak]-energy,
+                                 residual_ev=energy-energies[endpoint])
+        except (ValueError, OSError, IndexError, StopIteration, RuntimeError) as exc:
+            results[side].update(reason=str(exc) or "missing_frame",
+                                 retry_from_segment=min(len(rows), len(spec[side])-1),
+                                 segment_index_base=0)
+    report["downhill"] = results
+    failed = [side for side,row in results.items() if row["status"] != "review"]
+    if failed:
+        report.update(status="blocked", reason="downhill_failed:"+",".join(failed))
+    else:
+        report["downhill_relaxations_verified"] = True
+
+
+def _compare_endpoints(request: VaspNebBarrierQualificationRequest, result: JsonDict,
+                       comparison: JsonDict) -> JsonDict:
+    """Check same-composition paths. CHE reference shifts must cancel between endpoints."""
+    harmonic = result["harmonic_barriers"]
+    direction_check = harmonic.get("direction")
+    if direction_check and direction_check["status"] != "review":
+        return {"status":"blocked","blockers":[direction_check["reason"]]}
+    initial, final = comparison["initial"], comparison["final"]
+    tolerance = comparison["tolerance_ev"]
+    blockers = []
+    try:
+        if not math.isfinite(tolerance) or tolerance <= 0:
+            raise ValueError("positive_endpoint_tolerance_required")
+        for field in ("conditions", "fixed_settings", "clean_reference", "reference_states"):
+            if not initial[field] or initial[field] != final[field]:
+                blockers.append("endpoint_mismatch:" + field)
+        for name, endpoint, index in (("initial", initial, 0), ("final", final, -1)):
+            if direction_check and direction_check.get("downhill_relaxations_verified"):
+                side = "reverse" if index == 0 else "forward"
+                cutoff = direction_check["downhill"][side]["encut_ev"]
+                if not 0 < cutoff < math.inf or cutoff != float(endpoint["fixed_settings"].get("ENCUT", 0)):
+                    blockers.append("downhill_encut_mismatch:" + name)
+            image = request.observation.images[index]
+            if image.structure is None or image.structure.structure_representation_sha256 != endpoint["structure_representation_sha256"]:
+                blockers.append("endpoint_structure_mismatch:" + name)
+            if endpoint["frequency_sha256"] != harmonic["states"][name]["outcar_sha256"]:
+                blockers.append("endpoint_frequency_mismatch:" + name)
+            if endpoint["conditions"]["temperature_k"] != harmonic["temperature_k"]:
+                blockers.append("endpoint_temperature_mismatch:" + name)
+            if not math.isclose(endpoint["energy_ev"], result["absolute_energies_ev"][index], abs_tol=tolerance, rel_tol=0):
+                blockers.append("endpoint_energy_mismatch:" + name)
+        delta = final["adsorption_free_energy_ev_per_cell"] - initial["adsorption_free_energy_ev_per_cell"]
+        residual = harmonic["reaction_harmonic_free_energy_ev"] - delta
+        if not math.isfinite(residual) or abs(residual) > tolerance:
+            blockers.append("reaction_barriers_do_not_close")
+    except (KeyError, TypeError, IndexError, ValueError) as exc:
+        blockers.append("endpoint_evidence_invalid:" + str(exc))
+    if blockers:
+        return {"status": "blocked", "blockers": blockers}
+    from chem_compute_core.scientific_plot import (
+        PlotAxis,
+        PlotDataset,
+        PlotPoint,
+        PlotStyle,
+        ScientificPlot,
+    )
+
+    levels = [0.0, harmonic["forward"]["harmonic_free_energy_barrier_ev"], delta]
+    figure = ScientificPlot(
+        figure_id="vasp-neb-reaction", title=f"Harmonic profile at {harmonic['temperature_k']:g} K",
+        x_axis=PlotAxis(label="Reaction coordinate", tick_labels={0: "Initial", 1: "TS", 2: "Final"}),
+        y_axis=PlotAxis(label="Relative free energy", unit="eV"),
+        style=PlotStyle(show_legend=False),
+        datasets=[PlotDataset(dataset_id="relative", label="Harmonic", y_unit="eV",
+                              points=[PlotPoint(x=i + offset, y=value) for i, value in enumerate(levels)
+                                      for offset in (-.21, .21)])],
+    )
+    from scipy.constants import Boltzmann, electron_volt, h
+
+    kt = Boltzmann * harmonic["temperature_k"]
+    tst = {"status": "review", "transmission_coefficient": 1.0, "scope": "unimolecular_harmonic",
+           "mode_direction_verified": bool(direction_check), "direction": direction_check}
+    for direction in ("forward", "reverse"):
+        barrier = harmonic[direction]["harmonic_free_energy_barrier_ev"]
+        if barrier < 0 or not math.isfinite(barrier):
+            tst = {"status": "unavailable", "reason": "invalid_or_negative_harmonic_barrier"}
+            break
+        log_rate = math.log(kt/h) - barrier * electron_volt / kt
+        tst[direction + "_log_s_inv"] = log_rate
+        tst[direction + "_s_inv"] = math.exp(log_rate)
+    return {"status": "review", "closure_error_ev": residual, "reaction_free_energy_ev": delta, "tst": tst,
+            "scientific_plot": figure.model_dump(mode="json"), "relative_energies_ev": levels,
+            "binding": "caller_supplied_endpoint_records", "constant_potential_barrier": False}
 
 
 def prepare_neb_ts_frequency(
@@ -726,13 +1054,15 @@ def prepare_neb_ts_frequency(
 
 
 def _neb_harmonic_barriers(result: JsonDict, settings: JsonDict) -> JsonDict:
+    if result.get("qualification_ceiling") != "internal_review_candidate":
+        raise ValueError("neb_barrier_review_required_before_harmonic_correction")
     if result["forward_barrier_ev"] is None or result["reverse_barrier_ev"] is None:
         raise ValueError("electronic_neb_barriers_required")
     paths = {
         state: Path(settings[f"{state}_outcar"]).resolve()
         for state in ("initial", "transition", "final")
     }
-    if len(set(paths.values())) != len(paths):
+    if len({(path.stat().st_dev, path.stat().st_ino) for path in paths.values()}) != len(paths):
         raise ValueError("distinct_state_frequency_outcars_required")
     states = {
         state: outcar_harmonic_thermochemistry(
@@ -746,7 +1076,14 @@ def _neb_harmonic_barriers(result: JsonDict, settings: JsonDict) -> JsonDict:
     barriers = {}
     for direction, endpoint in (("forward", "initial"), ("reverse", "final")):
         electronic = result[f"{direction}_barrier_ev"]
+        du = states["transition"]["vibrational_internal_energy_ev"] - states[endpoint]["vibrational_internal_energy_ev"]
+        ds = states["transition"]["vibrational_entropy_ev_per_k"] - states[endpoint]["vibrational_entropy_ev_per_k"]
+        residual = du - settings["temperature_k"]*ds - (
+            states["transition"]["frequency_correction_ev"] - states[endpoint]["frequency_correction_ev"])
+        if not math.isfinite(residual) or abs(residual) > 1e-9:
+            raise ValueError("thermal_barrier_closure_failed")
         barriers[direction] = {
+            "delta_vibrational_energy_ev": du, "delta_entropy_ev_per_k": ds, "closure_error_ev": residual,
             "electronic_barrier_ev": electronic,
             "zero_point_corrected_barrier_ev": (
                 electronic
@@ -763,6 +1100,11 @@ def _neb_harmonic_barriers(result: JsonDict, settings: JsonDict) -> JsonDict:
         "status": "review",
         "temperature_k": settings["temperature_k"],
         "state_frequency_binding": "caller_supplied",
+        "transition_image_id": result.get("transition_image_id"),
+        "reaction_harmonic_free_energy_ev": (
+            barriers["forward"]["harmonic_free_energy_barrier_ev"]
+            - barriers["reverse"]["harmonic_free_energy_barrier_ev"]
+        ),
         "states": states,
         **barriers,
     }

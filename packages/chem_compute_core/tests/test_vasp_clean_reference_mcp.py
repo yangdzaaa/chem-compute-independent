@@ -1,0 +1,249 @@
+"""Run clean-reference closure checks through the worktree's stdio server."""
+
+import pytest
+from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+from chem_compute_vasp.modeling import LocalStructureSnapshot
+
+
+def snapshot(species, positions, fixed=(), length=5):
+    return LocalStructureSnapshot.from_payload(
+        structure_id="test", species=species, fractional_coordinates=positions,
+        lattice_angstrom=[[length, 0, 0], [1, 4, 0], [0, 0, 15]], constraints=fixed,
+    ).model_dump(mode="json")
+
+
+def write_point(directory, point, energy, encut=None):
+    from pymatgen.io.vasp.inputs import Poscar
+
+    directory.mkdir()
+    encut = encut or point["value"]
+    poscar = point["input_bundle_arguments"]["poscar_content"]
+    structure = Poscar.from_str(poscar).structure
+    for filename in ("POSCAR", "CONTCAR"):
+        (directory / filename).write_text(poscar)
+    (directory / "INCAR").write_text(f"ENCUT={encut}\nNSW=0\nIBRION=-1\n")
+    (directory / "KPOINTS").write_text("Gamma\n0\nGamma\n1 1 1\n0 0 0\n")
+    (directory / "OUTCAR").write_text("vasp.6.test\nGeneral timing and accounting informations\n")
+    atoms = "".join(f"<rc><c>{s}</c><c>1</c></rc>" for s in structure.species)
+    def vectors(array):
+        return "".join("<v>" + " ".join(map(str, row)) + "</v>" for row in array)
+    geom = (f'<crystal><varray name="basis">{vectors(structure.lattice.matrix)}</varray></crystal>'
+            f'<varray name="positions">{vectors(structure.frac_coords)}</varray></structure>')
+    energies = "<energy>" + "".join(f'<i name="{k}">{energy}</i>' for k in
+                                    ("e_0_energy", "e_fr_energy", "e_wo_entrp")) + "</energy>"
+    (directory / "vasprun.xml").write_text(
+        '<modeling><generator><i name="version" type="string">6.test</i></generator>'
+        '<incar/><kpoints><generation param="Gamma"><v name="divisions" type="int">1 1 1</v>'
+        '<v name="usershift">0 0 0</v></generation><varray name="kpointlist"><v>0 0 0</v></varray>'
+        '<varray name="weights"><v>1</v></varray></kpoints>'
+        '<parameters><i name="NSW" type="int">0</i><i name="IBRION" type="int">-1</i>'
+        f'<i name="NELM" type="int">60</i><i name="ENCUT">{encut}</i></parameters>'
+        f'<atominfo><array name="atoms"><set>{atoms}</set></array></atominfo>'
+        f'<structure name="initialpos">{geom}<calculation><scstep>{energies}</scstep>{energies}'
+        f'<structure>{geom}<varray name="forces">' + "<v>0 0 0</v>" * len(structure)
+        + '</varray><varray name="stress">' + "<v>0 0 0</v>" * 3
+        + f'</varray></calculation><structure name="finalpos">{geom}</modeling>'
+    )
+
+
+def test_excess_surface(tmp_path):
+    source = snapshot(["Cu","O","O"], [[0,0,0],[.5,.5,.1],[.25,.25,.2]])
+    bulk = snapshot(["Cu","O"], [[0,0,0],[.5,.5,.1]])
+    params = dict(policy="static-specialized-series.v1", reference_kpoints=[1,1,1],
+                  reference_structure=bulk, observable="surface_energy",
+                  surface_faces="asymmetric_average", tolerance_ev_per_angstrom2=.001,
+                  reservoirs=dict(anchor="Cu", reference_ref="O2", chemical_potentials_ev={"O":-2},
+                                  bounds_ev={"O":[-3,-1]}, in_plane_matrix=[[1,0],[0,1]]))
+    args = dict(workdir=str(tmp_path), task_family="convergence", analysis_parameters=params,
+                modeling_request=dict(axis="encut", values=[400,500,600], source_structure=source))
+    process = start_mcp_server("vasp")
+    try:
+        initialize_mcp(process)
+        def call(mode):
+            return call_mcp_tool(process, "vasp_task_family_check", dict(args, mode=mode))
+        plan = call("preflight")
+        assert plan["status"] == "ok", plan
+        for point in plan["points"]:
+            write_point(tmp_path / point["key"], point, -7 if point["role"] == "scan" else -6)
+        row = call("acceptance")["details"]["components"][0]
+        assert row["frozen_value"] == pytest.approx(.025)
+        assert row["reservoir_range"] == pytest.approx([0,.05])
+        params["reservoirs"]["in_plane_matrix"][0][0] = 2
+        assert "surface_reference_strain_mismatch" in call("preflight")["blockers"]
+    finally:
+        process.kill()
+        process.wait()
+
+
+def test_cached_replay(tmp_path):
+    cache = tmp_path / "evidence"
+    cache.mkdir()
+    args = dict(workdir=str(tmp_path), task_family="convergence",
+                analysis_parameters=dict(policy="static-specialized-series.v1", tolerance_ev_per_atom=.1),
+                modeling_request=dict(axis="encut", values=[400,500,600],
+                                      source_structure=snapshot(["Cu"], [[0,0,0]])))
+    def once(**options):
+        process = start_mcp_server("vasp", env_overrides={"CHEM_COMPUTE_EVIDENCE_ROOT":str(cache)})
+        try:
+            initialize_mcp(process)
+            return call_mcp_tool(process, "vasp_task_family_check", dict(args, **options))
+        finally:
+            process.kill()
+            process.wait()
+    for point in once(mode="preflight")["points"]:
+        write_point(tmp_path / point["key"], point, -1)
+    baseline = once()
+    assert baseline["status"] == "ok"
+    for hits in (0,3):
+        result = once(reuse_observations=True, workers=2)
+        assert result.pop("replay")["hits"] == hits
+        assert result == baseline
+    next(cache.rglob("*.json")).write_text("broken")
+    assert once(reuse_observations=True)["replay"]["hits"] == 2
+    next((cache / "vasp-convergence-v1").glob("*.json")).unlink()
+    recovered = once(reuse_observations=True, workers=2)
+    assert recovered.pop("replay")["hits"] == 2
+    assert recovered == baseline
+    assert once(reuse_observations=True)["replay"]["hits"] == 3
+    args["analysis_parameters"]["tolerance_ev_per_atom"] = .01
+    assert once(reuse_observations=True)["replay"]["hits"] == 0
+    args["analysis_parameters"]["tolerance_ev_per_atom"] = .1
+    path = tmp_path / "point-001/vasprun.xml"
+    path.write_text(path.read_text().replace("-1.0", "-2.0") + "\n")
+    assert once(reuse_observations=True)["replay"]["hits"] == 2
+    path.unlink()
+    failed = once(reuse_observations=True)
+    assert failed["status"] == "needs_attention"
+    assert failed["replay"]["hits"] == 2
+
+
+@pytest.mark.parametrize("count", [0, 1, 2])
+def test_clean_reference_closure(tmp_path, count):
+    base = [[0, 0, 0], [.5, .5, .2]]
+    source = snapshot(["Cu", "Cu"] + ["H"] * count, base + [[.1, .1, .3], [.4, .4, -.1]][:count], [[0]])
+    relaxed = snapshot(["Cu", "Cu"], [[.5, .5, .19], base[0]], [[1]])
+    clean = dict(structure=relaxed, indices_in_clean_order_1based=[2, 1], relaxation_ref="fixture:clean")
+    params = dict(policy="static-specialized-series.v1", reference_kpoints=[1, 1, 1],
+                  relaxed_clean_references=[clean] * 3, clean_reference="relaxed",
+                  relaxed_force_threshold_ev_per_ang=0.03,
+                  reference_structure=snapshot(["H" if count else "Cu"], [[0, 0, 0]]))
+    if count:
+        params.update(observable="adsorption_energy", tolerance_ev_per_adsorbate=.01,
+                      adsorbate_indices_1based=list(range(3, 3 + count)), adsorbed_faces=count)
+    else:
+        params.update(observable="surface_energy", surface_faces="asymmetric_average",
+                      tolerance_ev_per_angstrom2=.001)
+    args = dict(workdir=str(tmp_path), task_family="convergence", analysis_parameters=params,
+                modeling_request=dict(axis="encut", values=[400, 500, 600], source_structure=source))
+    process = start_mcp_server("vasp")
+    try:
+        initialize_mcp(process)
+        def call(mode):
+            return call_mcp_tool(process, "vasp_task_family_check", dict(args, mode=mode))
+        plan = call("preflight")
+        assert plan["status"] == "ok", plan
+        for point in plan["points"]:
+            energy = {"scan": -10 - 4 * count, "clean": -10, "relaxed_clean": -10.4,
+                      "reference": -3 if count else -6}[point["role"]]
+            write_point(tmp_path / point["key"], point, energy)
+        report = call("acceptance")
+        assert report["status"] == "ok", report
+        row = report["details"]["components"][0]
+        assert row["deformation_ev"] == pytest.approx(.4)
+        assert row["relaxed_value"] == pytest.approx(-1 + .4 / count if count else .04)
+        assert row["frozen_value"] == pytest.approx(-1 if count else .05)
+        if count:
+            assert row["adsorbates_per_angstrom2"] == pytest.approx(.05)
+        else:
+            assert report["details"]["selected_key"] == "point-000-relaxed"
+        del params["clean_reference"]
+        assert call("acceptance")["details"]["observable_values"] == pytest.approx([row["frozen_value"]] * 3)
+        params["clean_reference"] = "relaxed"
+        if count == 0:
+            args["free_energy"] = dict(temperature_k=300, reference_ref="fixture:bulk",
+                                       reference_adjustment_ev_per_bulk_cell=.01, states={})
+        else:
+            args["free_energy"] = dict(
+                temperature_k=300, reference_ref="fixture:standard", reference_adjustment_ev_per_molecule=0.0,
+                che=dict(potential_v=.4, potential_reference_v=.1, ph=7, ph_reference=0,
+                         electrons_consumed=1, protons_consumed=1,
+                         convention=dict(potential_scale="RHE", potential_reference_scale="RHE")),
+                states={},
+            )
+        for point in plan["points"]:
+            if point["value"] != 400:
+                continue
+            path = tmp_path / point["key"] / "vib"
+            path.mkdir()
+            (path / "OUTCAR").write_text(
+                "Iteration 1( 1)\naborting loop because EDIFF is reached\n"
+                "1 f = 3 THz 100 cm-1 12.4 meV\nGeneral timing and accounting informations\n"
+            )
+            args["free_energy"]["states"][point["role"]] = dict(
+                structure_sha256=point["structure_sha256"], expected_mode_count=1
+            )
+        corrected = call("acceptance")
+        assert corrected["status"] == "ok", corrected
+        thermal = corrected["free_energy"]
+        f = thermal["states"]["reference"]["frequency_correction_ev"]
+        if count:
+            assert thermal["reaction_per_cell"]["electrons_consumed"] == count
+            assert thermal["reaction_per_cell"]["reservoir_shift_ev"] == pytest.approx(.3 * count)
+            assert thermal["reaction_per_cell"]["delta_g_ev"] == pytest.approx(
+                thermal["path_endpoint"]["adsorption_free_energy_ev_per_cell"])
+            assert thermal["relaxed_ev_per_molecule"] == pytest.approx(-1 + .4 / count - f + .3)
+            assert thermal["deformation_free_energy_ev"] == pytest.approx(.4)
+            assert thermal["closure_error_ev"] == pytest.approx(0)
+            solution = dict(activity=.1, reference_activity=1, temperature_k=300, reference_ref="fixture:standard")
+            args["free_energy"]["solution"] = solution
+            shifted = call("acceptance")["free_energy"]
+            assert shifted["selected_ev_per_molecule"] - thermal["selected_ev_per_molecule"] == pytest.approx(.05952643, abs=1e-6)
+            solution["temperature_k"] = 310
+            assert "free_energy" not in call("acceptance")
+            del args["free_energy"]["solution"]
+            args["free_energy"]["states"]["reference"]["structure_sha256"] = "0" * 64
+            failed = call("acceptance")
+            assert failed["status"] == "needs_attention"
+            assert "free_energy" not in failed
+        else:
+            assert thermal["selected_ev_per_angstrom2"] == pytest.approx(.04 - (f + .02) / 40)
+        del args["free_energy"]
+        args["axis_checks"] = {"vacuum": {"values": [12, 15, 18], "tolerance": .0001}}
+        missing = call("acceptance")
+        assert missing["status"] == "needs_attention"
+        assert missing["details"]["status"] == "plateau"
+        assert "vacuum" in missing["missing_steps"]
+        if count == 0:
+            refs = params.pop("relaxed_clean_references")
+            threshold = params.pop("relaxed_force_threshold_ev_per_ang")
+            params.pop("clean_reference")
+            (tmp_path / "vacuum").mkdir()
+            for pt in call("preflight")["axis_checks"]["vacuum"]["points"]:
+                write_point(tmp_path / "vacuum" / pt["key"], pt,
+                            (-10 + .01 * (pt["value"] == 12)) if pt["role"] == "scan" else -6, 400)
+            assert call("acceptance")["missing_steps"] == ["vacuum"]
+            args["axis_checks"]["vacuum"]["tolerance"] = .0003
+            assert call("acceptance")["missing_steps"] == []
+            params.update(clean_reference="relaxed", relaxed_clean_references=refs,
+                          relaxed_force_threshold_ev_per_ang=threshold)
+        del args["axis_checks"]
+        clean["indices_in_clean_order_1based"] = [1, 1]
+        assert call("preflight")["status"] == "needs_attention"
+        clean["indices_in_clean_order_1based"] = [2, 1]
+        clean["structure"] = snapshot(["Cu", "Cu"], [[.5, .5, .19], base[0]], [[1]], length=6)
+        assert call("preflight")["status"] == "needs_attention"
+        clean["structure"] = snapshot(["Cu", "Cu"], [[.5, .5, .19], base[0]])
+        assert "clean_constraint_mismatch" in call("preflight")["blockers"]
+        clean["structure"] = snapshot(["Cu", "Cu"], [[.5, .5, .19], [.1, 0, 0]], [[1]])
+        assert "clean_fixed_atom_moved" in call("preflight")["blockers"]
+        clean["structure"] = relaxed
+        xml = tmp_path / "point-000-relaxed" / "vasprun.xml"
+        original = xml.read_text()
+        xml.write_text(original.replace('<varray name="forces"><v>0 0 0</v><v>0 0 0</v>',
+                                        '<varray name="forces"><v>0 0 0</v><v>0 0 0.04</v>'))
+        assert "point-000-relaxed:relaxed_clean_residual_force_too_large" in call("acceptance")["blockers"]
+        xml.write_text(original.replace("</parameters>", '<i name="ISPIN" type="int">2</i></parameters>'))
+        assert "incomparable_settings" in call("acceptance")["blockers"]
+    finally:
+        process.kill()
+        process.wait()

@@ -393,6 +393,167 @@ def test_neb_barrier_qualification_source_mcp_protocol(
     assert result["scientific_success"] is False
 
 
+def test_neb_thermal_endpoint_closure_stdio(tmp_path, monkeypatch):
+    import hashlib
+
+    root = Path(__file__).resolve().parents[3]
+    monkeypatch.syspath_prepend(str(root / "packages" / "chem_compute_core" / "tests"))
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+
+    binding = {"tolerance_ev": 1e-5}
+    correction = {"expected_mode_count": 2, "temperature_k": 300, "endpoint_comparison": binding}
+    from chem_compute_vasp.neb_observation import parse_neb_structure_fingerprint
+
+    obs = _observation()
+    images = []
+    structures = []
+    for image, x in zip(obs.images, (9.8,0,.2), strict=True):
+        geom = tmp_path / (image.image_id + ".vasp")
+        geom.write_text(f"H\n1\n10 0 0\n0 10 0\n0 0 10\nH\n2\nCartesian\n{x} 0 0\n5 5 5\n")
+        structures.append(str(geom))
+        fingerprint = parse_neb_structure_fingerprint(geom.read_text(), source_file=image.structure.source_file)
+        images.append(image.model_copy(update={"structure": fingerprint}))
+    req = _request(observation=obs.model_copy(update={"images": tuple(images)}))
+    correction["direction"] = dict(image_structures=structures, min_overlap=.9, displacement_angstrom=.05)
+    for state, image in zip(("initial", "transition", "final"), req.observation.images, strict=True):
+        path = tmp_path / state
+        label = "f/i" if state == "transition" else "f"
+        path.write_text("Iteration 1( 1)\naborting loop because EDIFF is reached\n"
+                        f"1 {label} = 2 THz 66.7 cm-1 8.3 meV\n X Y Z dx dy dz\n"
+                        "0 0 0 -1 0 0\n5 5 5 0 0 0\n2 f = 3 THz 100 cm-1 12.4 meV\n"
+                        "General timing and accounting informations\n")
+        correction[state + "_outcar"] = str(path)
+        if state != "transition":
+            binding[state] = dict(
+                structure_representation_sha256=image.structure.structure_representation_sha256,
+                frequency_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+                energy_ev=image.final_energy_ev, adsorption_free_energy_ev_per_cell=image.final_energy_ev + 9,
+                conditions={"temperature_k": 300}, fixed_settings={"ENCUT": 500},
+                clean_reference="relaxed_clean", reference_states={"clean": "same"},
+            )
+    args = {"request": req.model_dump(mode="json"), "harmonic_correction": correction}
+    process = start_mcp_server("vasp", env_overrides={"CHEM_COMPUTE_EVIDENCE_ROOT":str(tmp_path/"cache")})
+    try:
+        initialize_mcp(process)
+        def run():
+            return call_mcp_tool(process, "vasp_neb_qualify_barrier", args)
+        report = run()
+        assert report["endpoint_comparison"]["closure_error_ev"] == pytest.approx(0)
+        assert report["endpoint_comparison"]["reaction_free_energy_ev"] == pytest.approx(.2)
+        rates = report["endpoint_comparison"]["tst"]
+        assert rates["mode_direction_verified"]
+        assert rates["direction"]["forward_displacement_angstrom"][0] == pytest.approx([.05,0,0])
+        assert report["harmonic_barriers"]["forward"]["closure_error_ev"] == pytest.approx(0)
+        correction["direction"]["image_structures"] = structures[::-1]
+        assert run()["endpoint_comparison"]["status"] == "blocked"
+        correction["direction"]["image_structures"] = structures
+        assert rates["direction"]["downhill_relaxations_verified"] is False
+        runs = {}
+        for side, sign in (("forward", 1), ("reverse", -1)):
+            directory = tmp_path / side
+            directory.mkdir()
+            runs[side] = [str(directory)]
+            for name, x in (("POSCAR", sign*.05), ("CONTCAR", sign*.2)):
+                (directory/name).write_text(Path(structures[1]).read_text().replace(
+                    "Cartesian\n0 0 0", f"Cartesian\n{x%10} 0 0"))
+            (directory/"INCAR").write_text("ENCUT=500\nIBRION=2\nNSW=5\nEDIFFG=-0.02\n")
+            (directory/"POTCAR").write_text("fixture H\n")
+            (directory/"KPOINTS").write_text("Gamma\n0\nGamma\n1 1 1\n0 0 0\n")
+            records = []
+            for i, u in enumerate((sign*.25, sign),1):
+                # Tilted double well with extrema at -1, 0, +1.
+                energy = -9.2 + .7*(u**4-2*u**2) + .05*(5*u**3-3*u**5)
+                records.append(f"Iteration {i}( 1)\naborting loop because EDIFF is reached\n"
+                               "POSITION TOTAL-FORCE (eV/Angst)\n----------\n"
+                               f"{u*.2} 0 0 0 0 0\n5 5 5 0 0 0\ntotal drift: 0 0 0\n"
+                               f"free energy TOTEN = {energy:.8f} eV\n")
+            (directory/"OUTCAR").write_text("".join(records)+"reached required accuracy\nGeneral timing and accounting informations\n")
+        correction["direction"]["downhill"] = dict(**runs, distance_tolerance_angstrom=.001,
+                                                     energy_tolerance_ev=.001, energy_kind="TOTEN")
+        def review():
+            return run()["harmonic_barriers"]["direction"]
+        assert review()["downhill_relaxations_verified"]
+        correction["direction"]["downhill"]["reuse_observations"] = True
+        assert review()["downhill_relaxations_verified"]
+        process.kill()
+        process.wait()
+        process = start_mcp_server("vasp", env_overrides={"CHEM_COMPUTE_EVIDENCE_ROOT":str(tmp_path/"cache")})
+        initialize_mcp(process)
+        assert review()["downhill"]["forward"]["segments"][0]["reused"]
+        next((tmp_path/"cache"/"neb-relaxations").glob("*.json")).unlink()
+        assert sum(row["segments"][0]["reused"] for row in review()["downhill"].values()) == 1
+        original = (directory/"OUTCAR").read_text()
+        (directory/"OUTCAR").write_text(original+"\n")
+        changed = review()["downhill"]
+        assert changed["forward"]["segments"][0]["reused"]
+        assert not changed["reverse"]["segments"][0]["reused"]
+        for endpoint in ("initial","final"):
+            binding[endpoint]["fixed_settings"]["ENCUT"] = 520
+        assert run()["endpoint_comparison"]["status"] == "blocked"
+        for endpoint in ("initial","final"):
+            binding[endpoint]["fixed_settings"]["ENCUT"] = 500
+        for invalid in (original+"vasp.6.4\n", original.replace("-10.00000000 eV","-9.5 eV"),
+                        original.replace("5 5 5 0 0 0\n","")):
+            assert invalid != original
+            (directory/"OUTCAR").write_text(invalid)
+            assert review()["status"] == "blocked"
+        (directory/"OUTCAR").write_text(original)
+        swapped = original.split("Iteration 2")[0].replace("Iteration 1","Iteration 2").replace(
+            "-0.05 0 0 0 0 0\n5 5 5 0 0 0", "5 5 5 0 0 0\n-0.05 0 0 0 0 0")
+        (directory/"OUTCAR").write_text(original.replace("Iteration 2", swapped+"Iteration 3"))
+        assert review()["downhill"]["reverse"]["reason"] == "ambiguous_atom_mapping"
+        (directory/"OUTCAR").write_text(original)
+        final = directory/"CONTCAR"
+        pos = final.read_text()
+        final.write_text(pos.replace("9.8 0 0\n5 5 5", "5 5 5\n9.8 0 0"))
+        assert review()["status"] == "blocked"
+        final.write_text(pos)
+        import shutil
+
+        restart = tmp_path/"reverse-restart"
+        shutil.copytree(directory,restart)
+        first, _ = original.split("Iteration 2")
+        (directory/"OUTCAR").write_text(first+"General timing and accounting informations\n")
+        final.write_bytes((directory/"POSCAR").read_bytes())
+        correction["direction"]["downhill"]["reverse"].append(str(restart))
+        assert review()["downhill_relaxations_verified"]
+        (restart/"OUTCAR").write_text(original.replace("TOTEN = -9.", "TOTEN = -8.",1))
+        broken = review()["downhill"]
+        assert broken["reverse"]["reason"] == "restart_energy_mismatch"
+        assert broken["forward"]["status"] == "review"
+        (restart/"OUTCAR").write_text(original.replace("reached required accuracy",""))
+        assert review()["downhill"]["reverse"]["retry_from_segment"] == 1
+        (restart/"OUTCAR").write_text(original)
+        (restart/"POSCAR").write_text((restart/"POSCAR").read_text().replace(
+            "Cartesian","Selective Dynamics\nCartesian").replace("0 0\n5 5 5","0 0 F T T\n5 5 5 T T T"))
+        assert review()["status"] == "blocked"
+        del correction["direction"]["downhill"]
+        assert rates["forward_s_inv"] / rates["reverse_s_inv"] == pytest.approx(
+            __import__("math").exp(-.2 / (8.617333262145e-5 * 300)))
+        from chem_compute_core.scientific_plot import ScientificPlot
+        from chem_compute_core.scientific_plot_render import render_plot
+
+        diagram = ScientificPlot.model_validate(report["endpoint_comparison"]["scientific_plot"])
+        assert diagram.datasets[0].points[-1].y == pytest.approx(.2)
+        assert render_plot(diagram, format="pdf").startswith(b"%PDF")
+        assert render_plot(diagram, format="png").startswith(b"\x89PNG")
+        binding["final"]["adsorption_free_energy_ev_per_cell"] += .2
+        assert "reaction_barriers_do_not_close" in run()["endpoint_comparison"]["blockers"]
+        (tmp_path / "transition").write_text((tmp_path / "initial").read_text())
+        assert run()["harmonic_barriers"]["status"] == "unavailable"
+    finally:
+        process.kill()
+        process.wait()
+
+
+def test_downhill_force_in_skew_cell(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3]/"tools"/"mcp"))
+    from servers.vasp_neb_observation import _mobile_force
+
+    assert _mobile_force([[0,2,0],[5,5,5]], [[True,False,False],[False]*3],
+                         [[1,1,0],[0,1,0],[0,0,1]]) == pytest.approx(2**.5)
+
+
 def test_neb_barrier_installed_acceptance_reissues_drift_evidence(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

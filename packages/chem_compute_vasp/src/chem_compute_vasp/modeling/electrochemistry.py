@@ -46,9 +46,13 @@ from chem_compute_vasp.modeling.common import ModelingRequestBase
 def fixed_charge_work_function_series(
     sources: list[tuple[float, Path, Path | None]], *, vacuum_side: str, reference_ev: float,
     locpot_windows: dict[str, list[float]] | None = None,
+    target_potential_v: float | None = None,
+    curve: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Read explicit vacuum levels and fit the charge series used in const_pot.py."""
     import numpy as np
+
+    from chem_compute_vasp.text_output import stream_outcar_summary
 
     if not math.isfinite(reference_ev):
         raise ValueError("finite_potential_reference_required")
@@ -60,19 +64,51 @@ def fixed_charge_work_function_series(
     )
     rows = []
     windows = locpot_windows or {}
+    series_context = None
     for start, stop in windows.values():
         if not 0 <= start < stop <= 1:
             raise ValueError("invalid_locpot_fractional_window")
     for charge, path, locpot in sources:
+        summary = stream_outcar_summary(path)
+        if (not summary["completed"] or summary["truncated"] or summary["error_markers"]
+                or summary["nelm_reached"] or not summary["electronic_cycles"]["all_cycles_converged"]):
+            raise ValueError(f"charge_point_incomplete_or_unconverged:{path}")
         if not math.isfinite(charge):
             raise ValueError("finite_charge_required")
         fermi = upper = lower = None
+        context = {}
+        nelect = None
         with path.open(encoding="utf-8", errors="replace") as stream:
             for line in stream:
+                if re.match(r"\s*vasp\.\d", line):
+                    context.clear()
+                    nelect = fermi = upper = lower = None
+                if match := re.search(r"\bNELECT\s*=\s*(\S+)", line):
+                    nelect = float(match[1])
+                if match := re.search(r"\bDIPOL\s*=\s*(\S+\s+\S+\s+\S+)", line):
+                    context["DIPOL"] = list(map(float, match[1].split()))
+                if re.search(r"\bEFERMI_REF\s*=", line):
+                    raise ValueError("constant_potential_control_in_fixed_charge_series")
+                for key, raw in re.findall(
+                    r"\b(ENCUT|ISPIN|LSOL|EB_K|EFIELD|IDIPOL|LDIPOL|ISOL|LAMBDA_D_K|IVDW|NKPTS|NIONS|GGA|LHFCALC|HFSCREEN)\s*=\s*([^\s;]+)", line
+                ):
+                    try:
+                        context[key] = float(raw)
+                    except ValueError:
+                        context[key] = raw.strip(".").upper()
                 if match := fermi_record.search(line):
                     fermi = float(match[1])
                 if match := vacuum_record.search(line):
                     upper, lower = float(match[1]), float(match[2])
+        if context.get("EFIELD", 0) and (
+            context.get("LDIPOL") not in ("T", "TRUE", 1) or context.get("IDIPOL") != 3
+            or vacuum_side == "mean"
+        ):
+            raise ValueError("slab_field_requires_single_side_and_z_dipole_correction")
+        if series_context is None:
+            series_context = context
+        elif context != series_context:
+            raise ValueError("charge_series_inconsistent_settings:" + str(path))
         vacuum_source = "OUTCAR"
         if (upper is None or lower is None) and locpot is not None:
             from pymatgen.io.vasp.outputs import Locpot
@@ -93,11 +129,19 @@ def fixed_charge_work_function_series(
         vacuum = sum(cast(tuple[float, ...], needed_sides)) / len(needed_sides)
         work_function = vacuum - cast(float, fermi)
         rows.append({
-            "charge_e": charge, "source_outcar": str(path), "fermi_energy_ev": fermi,
+            "charge_e": charge, "nelect": nelect, "source_outcar": str(path), "fermi_energy_ev": fermi,
             "upper_vacuum_ev": upper, "lower_vacuum_ev": lower,
-            "vacuum_source": vacuum_source,
+            "vacuum_source": vacuum_source, "outcar_sha256": summary["source_sha256"],
             "work_function_ev": work_function, "potential_v": work_function - reference_ev,
         })
+    neutral = None
+    if any(row["nelect"] is not None for row in rows):
+        if any(row["nelect"] is None for row in rows):
+            raise ValueError("partial_nelect_coverage")
+        counts = [row["nelect"] + row["charge_e"] for row in rows]
+        if not np.isfinite(counts).all() or np.ptp(counts) > 1e-6:
+            raise ValueError("inconsistent_charge_and_nelect")
+        neutral = counts[0]
     charges = np.asarray([row["charge_e"] for row in rows])
     potentials = np.asarray([row["potential_v"] for row in rows])
     if len(set(charges)) < 2 or not np.isfinite(potentials).all() or np.ptp(potentials) < 1e-10:
@@ -105,9 +149,69 @@ def fixed_charge_work_function_series(
     slope, intercept = np.polyfit(potentials, charges, 1)
     residual = np.sum((charges - (slope * potentials + intercept)) ** 2)
     total = np.sum((charges - charges.mean()) ** 2)
+    target = {}
+    if curve is not None:
+        if target_potential_v is not None or curve["energy_convention"] != "vacuum_minus_fermi":
+            raise ValueError("choose_batch_only_with_absolute_vacuum_reference")
+        if (curve["electrode"] not in {"SHE", "RHE", "custom"} or not curve["reference_ref"].strip()
+                or reference_ev <= 0):
+            raise ValueError("explicit_absolute_electrode_reference_required")
+        if curve["electrode"] == "RHE" and (
+            not math.isfinite(curve["ph"]) or not 0 < curve["temperature_k"] < math.inf
+        ):
+            raise ValueError("rhe_requires_ph_and_temperature")
+        uncertainty = curve["reference_uncertainty_v"]
+        tolerance = curve["target_tolerance_v"]
+        if not 0 <= uncertainty < math.inf or not 0 < tolerance < math.inf:
+            raise ValueError("invalid_charge_curve_uncertainty_or_tolerance")
+        order = np.argsort(potentials)
+        v, q = potentials[order], charges[order]
+        if np.any(np.diff(v) < 1e-10) or not (np.all(np.diff(q) > 0) or np.all(np.diff(q) < 0)):
+            raise ValueError("target_requires_monotone_charge_potential_series")
+        targets = []
+        for requested in curve["target_potentials_v"]:
+            if not math.isfinite(requested):
+                raise ValueError("finite_target_potential_required")
+            closest = int(np.argmin(abs(v - requested)))
+            deviation = float(v[closest] - requested)
+            item = {"potential_v": requested, "nearest_charge_e": float(q[closest]),
+                    "observed_minus_target_v": deviation, "within_tolerance": abs(deviation) <= tolerance,
+                    "status": "outside_range"}
+            if v[0] <= requested <= v[-1]:
+                lower, upper = requested - uncertainty, requested + uncertainty
+                interval = None
+                if v[0] <= lower and upper <= v[-1]:
+                    interval = sorted(np.interp([lower, upper], v, q).tolist())
+                item.update(status="interpolated" if interval else "uncertainty_outside_range",
+                            estimated_charge_e=float(np.interp(requested, v, q)), charge_interval_e=interval)
+            targets.append(item)
+        target.update(targets=targets, reference={k: curve[k] for k in (
+            "electrode", "reference_ref", "reference_uncertainty_v", "energy_convention",
+            "target_tolerance_v", "ph", "temperature_k") if k in curve},
+            potential_definition="vacuum_minus_fermi_minus_supplied_absolute_electrode_energy",
+            uncertainty_scope="reference_shift_only_no_extrapolation",
+            charge_curve=[rows[i] for i in order])
+    if target_potential_v is not None:
+        order = np.argsort(potentials)
+        ordered = potentials[order]
+        differences = np.diff(charges[order])
+        if not ordered[0] <= target_potential_v <= ordered[-1]:
+            raise ValueError("target_potential_outside_observed_range")
+        if np.any(np.diff(ordered) < 1e-10) or not (np.all(differences > 0) or np.all(differences < 0)):
+            raise ValueError("target_requires_monotone_charge_potential_series")
+        target["target"] = {
+            "potential_v": target_potential_v,
+            "estimated_charge_e": float(np.interp(target_potential_v, ordered, charges[order])),
+            "method": "piecewise_linear_fixed_charge_interpolation",
+            "constant_potential_verified": False,
+        }
     return {
+        **target,
+        "constant_potential_verified": False, "evidence_kind": "fixed_charge",
         "status": "review", "method": "const_pot.fixed_charge_work_function_series.v1",
         "vacuum_side": vacuum_side, "reference_energy_ev": reference_ev, "points": rows,
+        "observed_settings": series_context, "charge_binding": "caller_supplied",
+        "neutral_electron_count": neutral, "charge_sign": "positive_removes_electrons",
         "locpot_fractional_c_windows": windows,
         "fit": {
             "slope_e_per_v": float(slope), "intercept_e": float(intercept),
@@ -249,6 +353,18 @@ class ElectrochemicalReactionRequest(ModelingRequestBase):
 
     @model_validator(mode="after")
     def validate_state_bindings(self) -> ElectrochemicalReactionRequest:
+        for terms in (self.correction_terms, *(state.correction_terms for state in self.states)):
+            harmonic = [term for term in terms if term.evidence_ref.startswith("vasp-harmonic:")]
+            if not harmonic:
+                continue
+            if len(harmonic) > 1 or any(
+                term.correction_kind.lower() in {"zpe", "zero_point", "zero_point_energy", "thermal"}
+                for term in terms if term is not harmonic[0]
+            ):
+                raise ValueError("harmonic_correction_includes_zpe_double_count")
+            match = re.fullmatch(r"vasp-harmonic:[0-9a-f]{64}:([0-9.eE+-]+)K", harmonic[0].evidence_ref)
+            if not match or float(match[1]) != self.temperature_k:
+                raise ValueError("harmonic_temperature_mismatch")
         state_refs = [state.state_ref for state in self.states]
         if len(set(state_refs)) != len(state_refs):
             raise ValueError("reaction states must have unique state_ref values")

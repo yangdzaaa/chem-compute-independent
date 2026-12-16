@@ -1,0 +1,679 @@
+"""Consume the neutral electronic descriptor matrix without loading an engine."""
+
+import csv
+import hashlib
+import io
+import json
+from typing import Literal
+from urllib.parse import quote
+
+from pydantic import Field, model_validator
+
+from chem_compute_ml.grouped_regression import Column, _Record
+
+
+class MatrixLabel(_Record):
+    reference: str | None = None
+    settings_hash: str | None = None
+    task_id: str | None = None
+    material_class: str | None = None
+    sample_id: str
+    source_sha256: str = Field(pattern="^[a-fA-F0-9]{64}$")
+    label: float
+    material_id: str
+    parent_id: str
+    rotation_group: str
+    split: Literal["train", "calibration", "test"] | None = None
+    species: str | None = None
+    element: str | None = None
+
+
+class DescriptorMatrix(_Record):
+    compatibility: dict | None = None
+    training_ready: bool | None = None
+    ml_export: dict | None = None
+    samples: list[str] = Field(min_length=1)
+    columns: list[dict[str, str]] = Field(min_length=1)
+    values: list[list[float | None]]
+    provenance: list[dict]
+    missing_reasons: list[list[str | None]]
+    reference: Literal["E-E_F per sample"]
+    normalization: Literal["cell or sum of selected atoms"]
+    width: Literal["weighted standard deviation"]
+    window_ev: list[float]
+    near_fermi_ev: list[float]
+    imputed: Literal[False]
+    method_compatibility_verified: bool
+    selections: list[dict]
+
+    @model_validator(mode="before")
+    @classmethod
+    def check_export(cls, raw):
+        # Compare hashes before coercing integer windows or trimming CSV line endings.
+        if isinstance(raw, dict) and {"compatibility", "training_ready", "ml_export"} & raw.keys():
+            try:
+                _validate_export(raw)
+            except (AttributeError, KeyError, TypeError, csv.Error) as exc:
+                raise ValueError("malformed_dos_export") from exc
+        elif isinstance(raw, dict) and (
+            raw.get("method_compatibility_verified") is True
+            or any(
+                isinstance(src, dict)
+                and isinstance(src.get("method"), dict)
+                and "potential_family" in src["method"]
+                for src in raw.get("provenance") or []
+            )
+        ):
+            raise ValueError("missing_dos_export_evidence")
+        return raw
+
+
+class MatrixRegression(_Record):
+    select_k: int | None = Field(default=None, ge=1)
+    permutation_repeats: int = Field(default=0, ge=0, le=100)
+    additional_batches: list[dict] = Field(default_factory=list)
+    dataset: dict | None = None
+    export_model: bool = False
+    operation: Literal["matrix_regression_v1"]
+    feature_matrix: DescriptorMatrix
+    labels: list[MatrixLabel]
+    target: Column
+    seed: int
+    trees: int = 64
+    folds: int | None = None
+    leave_out_by: Literal["element", "material_class", "parent_id", "material_id"] | None = None
+    coverage: float | None = None
+
+
+class StudyRegression(MatrixRegression):
+    adsorption_study: dict
+    labels: list[MatrixLabel] | None = None
+    target: Column | None = None
+
+
+def digest(data):
+    return hashlib.sha256(json.dumps(data, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
+def _validate_export(raw):
+    compatibility = raw.get("compatibility")
+    export = raw.get("ml_export")
+    if (
+        not isinstance(export, dict)
+        or export.get("status") != "features_only"
+        or export.get("blockers") != []
+        or export.get("training_ready") is not False
+        or raw.get("training_ready") is not False
+    ):
+        raise ValueError("blocked_or_incomplete_dos_export")
+    if (
+        not isinstance(compatibility, dict)
+        or compatibility.get("policy") != "vasp.xml.dos.strict.v1"
+        or compatibility.get("status") != "compatible"
+        or compatibility.get("issues") != {}
+        or compatibility.get("mismatches") != {}
+        or compatibility.get("reference") != raw.get("reference")
+        or raw.get("method_compatibility_verified") is not True
+    ):
+        raise ValueError("dos_compatibility_unconfirmed")
+    recipe = {
+        k: raw[k]
+        for k in (
+            "reference",
+            "normalization",
+            "window_ev",
+            "near_fermi_ev",
+            "width",
+            "selections",
+            "columns",
+        )
+    }
+    if export.get("recipe_sha256") != digest(recipe):
+        raise ValueError("dos_recipe_digest_mismatch")
+    names = [
+        "dos."
+        + ".".join(
+            quote(col[k], safe="").replace(".", "%2E")
+            for k in ("site", "orbital", "spin", "metric")
+        )
+        for col in raw["columns"]
+    ]
+    metadata = ["sample_id", "task_id", "source_sha256"]
+    if (
+        export.get("feature_columns") != names
+        or export.get("excluded_columns") != metadata
+        or export.get("feature_units")
+        != {n: c["unit"] for n, c in zip(names, raw["columns"], strict=True)}
+    ):
+        raise ValueError("dos_export_columns_mismatch")
+    content = export.get("csv")
+    if not isinstance(content, str) or hashlib.sha256(content.encode()).hexdigest() != export.get(
+        "sha256"
+    ):
+        raise ValueError("dos_csv_digest_mismatch")
+    reader = csv.reader(io.StringIO(content, newline=""))
+    if next(reader, None) != metadata + names:
+        raise ValueError("dos_csv_header_mismatch")
+    tasks = set()
+    for key, src, values, line in zip(
+        raw["samples"], raw["provenance"], raw["values"], reader, strict=True
+    ):
+        task = src.get("task_id")
+        if (
+            not isinstance(task, str)
+            or task.strip() != task
+            or task.lower() in {"", "unknown", "none", "n/a", "?"}
+            or task in tasks
+            or key != key.strip()
+            or line[:3] != [key, task, src.get("source_sha256")]
+        ):
+            raise ValueError("dos_task_or_source_conflict")
+        tasks.add(task)
+        if [float(v) for v in line[3:]] != values:
+            raise ValueError("dos_csv_values_mismatch")
+        if any(src.get(k) is not True for k in ("ionic_converged", "electronic_converged")):
+            raise ValueError("dos_convergence_unconfirmed")
+        _validate_method(src)
+    if len(tasks) < 2:
+        raise ValueError("dos_compatibility_requires_multiple_samples")
+
+
+def _validate_method(src):
+    method = src.get("method")
+    if not isinstance(method, dict) or method.get("vasp_version") != src.get("version"):
+        raise ValueError("dos_method_or_version_mismatch")
+    if not str(src.get("version")).startswith(("5.", "6.")) or method.get("ISPIN") not in (1, 2):
+        raise ValueError("dos_invalid_version_or_spin")
+    required = set(
+        [
+            "ISPIN",
+            "LSORBIT",
+            "LNONCOLLINEAR",
+            "LORBIT",
+            "GGA",
+            "LMETAGGA",
+            "LHFCALC",
+            "LDAU",
+            "LUSE_VDW",
+            "PREC",
+            "LASPH",
+            "NEDOS",
+            "ICHARG",
+            "EDIFF",
+            "ISMEAR",
+            "SIGMA",
+            "ENCUT",
+            "IVDW",
+            "kpoints",
+            "vasp_version",
+            "potential_family",
+        ]
+    )
+    for flag, fields in (
+        ("LMETAGGA", "METAGGA"),
+        ("LDAU", "LDAUTYPE LDAUU LDAUJ LDAUL species_order"),
+        ("LHFCALC", "AEXX HFSCREEN"),
+    ):
+        if method.get(flag):
+            required.update(fields.split())
+    if method.get("LORBIT") in (0, 1, 2, 5):
+        required.update(("RWIGS", "species_order"))
+    if method.get("LORBIT") == 14:
+        required.update(("EMIN", "EMAX"))
+    for field in required:
+        value = method.get(field)
+        if (
+            value is None
+            or value == []
+            or str(value).strip().lower() in ("", "?", "unknown", "n/a")
+        ):
+            raise ValueError("dos_missing_method:" + field)
+    mesh = method["kpoints"]
+    if (
+        not isinstance(mesh, list)
+        or len(mesh) != 3
+        or mesh[0] not in ("Gamma", "Monkhorst")
+        or any(not isinstance(v, list) or len(v) != 3 for v in mesh[1:])
+        or any(type(n) is not int or n < 1 for n in mesh[1])
+    ):
+        raise ValueError("dos_invalid_kpoints")
+
+
+def unpack(matrix):
+    import re
+
+    names = []
+    if any(len(w) != 2 or w[0] >= w[1] for w in (matrix.window_ev, matrix.near_fermi_ev)):
+        raise ValueError("invalid_dos_window")
+    selected = {(s["site"], s["orbital"]) for s in matrix.selections}
+    for col in matrix.columns:
+        metric = col["metric"]
+        if (
+            metric not in {"states", "center_ev", "width_ev", "near_fermi_states"}
+            or col["unit"] != ("eV" if metric.endswith("_ev") else "states")
+            or col["spin"] not in {"combined", "up", "down", "sum", "unpolarized"}
+            or (col["site"], col["orbital"]) not in selected
+        ):
+            raise ValueError("invalid_descriptor_or_unit")
+        names.append("/".join(col[k] for k in ("site", "orbital", "spin", "metric")))
+    if len(set(names)) != len(names) or len(set(matrix.samples)) != len(matrix.samples):
+        raise ValueError("duplicate_sample_or_descriptor")
+    sources = set()
+    vectors = set()
+    methods = set()
+    combined = all(c["spin"] == "combined" for c in matrix.columns)
+    for key, src, values, reasons in zip(
+        matrix.samples, matrix.provenance, matrix.values, matrix.missing_reasons, strict=True
+    ):
+        sha = src.get("source_sha256")
+        if (
+            src.get("id") != key
+            or src.get("source_verified") is not True
+            or src.get("source_error")
+            or src.get("electronic_converged") is False
+            or src.get("ionic_converged") is False
+            or not isinstance(sha, str)
+            or not re.fullmatch("[a-fA-F0-9]{64}", sha)
+            or sha.lower() in sources
+        ):
+            raise ValueError(f"unverified_misaligned_or_duplicate_source:{key}")
+        sources.add(sha.lower())
+        method = src.get("method")
+        if (
+            not isinstance(method, dict)
+            or not method
+            or type(src.get("fermi_ev")) not in (float, int)
+        ):
+            raise ValueError(f"missing_method_or_fermi:{key}")
+        if src.get("reference", matrix.reference) != matrix.reference:
+            raise ValueError("mixed_energy_reference")
+        channel = src.get("matrix_channel")
+        if combined and channel != {1: "unpolarized", 2: "sum"}.get(method.get("ISPIN")):
+            raise ValueError("matrix_channel_mismatch")
+        if not combined and channel != "resolved":
+            raise ValueError("matrix_channel_mismatch")
+        methods.add(
+            digest(
+                {
+                    k: v
+                    for k, v in method.items()
+                    if not (combined and matrix.ml_export is None and k == "ISPIN")
+                }
+            )
+        )
+        if len(values) != len(names) or len(reasons) != len(names):
+            raise ValueError(f"matrix_width_mismatch:{key}")
+        for name, value, reason in zip(names, values, reasons, strict=True):
+            if value is None or reason is not None:
+                raise ValueError(f"missing_descriptor:{key}:{name}:{reason}")
+        identity = tuple(values)
+        if matrix.ml_export:
+            sites = src.get("resolved_sites")
+            if (
+                not isinstance(sites, list)
+                or {(s["site"], s["orbital"]) for s in sites} != selected
+            ):
+                raise ValueError("dos_missing_resolved_sites")
+            identity = (identity, digest([s["species"] for s in sites]))
+        if identity in vectors:
+            raise ValueError(f"duplicate_feature_vector:{key}")
+        vectors.add(identity)
+    if len(methods) != 1:
+        raise ValueError("mixed_descriptor_methods")
+    spec = matrix.model_dump(
+        exclude={
+            "compatibility",
+            "training_ready",
+            "ml_export",
+            "samples",
+            "provenance",
+            "values",
+            "missing_reasons",
+            "method_compatibility_verified",
+        }
+    )
+    spec["method_sha256"] = methods.pop()
+    if matrix.ml_export:
+        spec["compatibility_policy"] = matrix.compatibility["policy"]
+    features = [
+        dict(name=name, unit=col["unit"], source="DOS:" + digest(spec))
+        for name, col in zip(names, matrix.columns, strict=True)
+    ]
+    return features, spec
+
+
+def electronic_features(matrix, data):
+    features, spec = unpack(matrix)
+    if data is None:
+        return features, spec, matrix.values
+    if (
+        not matrix.ml_export
+        or data["schema_version"] != "vasp.electronic.dataset.v1"
+        or data["samples"] != matrix.samples
+        or data["compatibility"] != matrix.compatibility
+        or data["dos_reference"] != matrix.reference
+        or data["dos_recipe_sha256"] != matrix.ml_export["recipe_sha256"]
+        or data["window_ev"] != matrix.window_ev
+        or data["near_fermi_ev"] != matrix.near_fermi_ev
+    ):
+        raise ValueError("dataset_matrix_mismatch")
+    cols = data["feature_columns"]
+    units = data["feature_units"]
+    dos = matrix.ml_export["feature_columns"]
+    if any(
+        data["feature_source"].get(c) != "dos"
+        or units.get(c) != matrix.ml_export["feature_units"][c]
+        for c in dos
+    ):
+        raise ValueError("dataset_dos_source_or_unit_mismatch")
+    if any(
+        data["feature_source"].get(c)
+        not in {
+            "bands",
+            "occupied",
+            "locpot",
+            "bader",
+            "ddec",
+            "moments",
+            "elf",
+            "chgdiff",
+            "coop",
+            "cohp",
+        }
+        or c.casefold()
+        in {
+            "label",
+            "target",
+            "delta_e_ev",
+            "energy_ev",
+            "terms_ev",
+            "total_ev",
+            "task_id",
+            "sample_id",
+            "parent_id",
+            "material_id",
+            "rotation_group",
+        }
+        for c in cols[len(dos) :]
+    ):
+        raise ValueError("undeclared_or_leaking_descriptor")
+    if len(set(cols)) != len(cols) or set(cols) != set(units) or cols[: len(dos)] != dos:
+        raise ValueError("dataset_columns_mismatch")
+    for k, reasons in zip(matrix.samples, data["missing_reasons"], strict=True):
+        for col, reason in zip(cols, reasons, strict=True):
+            if reason is not None:
+                raise ValueError(f"missing_feature:{k}:{col}:{reason}")
+    for field, sha in (("csv", "sha256"), ("observations_csv", "observations_sha256")):
+        if not data[field] or hashlib.sha256(data[field].encode()).hexdigest() != data[sha]:
+            raise ValueError("missing_or_invalid_dataset_" + field)
+    reader = csv.reader(io.StringIO(data["csv"], newline=""))
+    if next(reader, None) != ["sample_id", "task_id", "source_sha256", *cols]:
+        raise ValueError("dataset_header_mismatch")
+    observations = csv.DictReader(io.StringIO(data["observations_csv"], newline=""))
+    values = []
+    for src, record, line, base in zip(
+        matrix.provenance, data["rows"], reader, matrix.values, strict=True
+    ):
+        key = src["id"]
+        audit = data["sources"][key]
+        if (
+            line[:3] != [key, src["task_id"], src["source_sha256"]]
+            or audit["issues"]
+            or any(
+                src[k] != audit[k]
+                for k in ("source_sha256", "task_id", "fermi_ev", "resolved_sites")
+            )
+            or data["sample_metadata"][key]["task_id"] != src["task_id"]
+            or data["source_checks"][key]["structure"]["status"] != "matched"
+        ):
+            raise ValueError("dataset_unverified_source:" + key)
+        vector = [record[c] for c in cols]
+        if vector[: len(dos)] != base or vector != list(map(float, line[3:])):
+            raise ValueError("dataset_values_mismatch:" + key)
+        for col, v in zip(cols, vector, strict=True):
+            obs = next(observations, None)
+            if (
+                not obs
+                or obs["sample_id"] != key
+                or obs["task_id"] != src["task_id"]
+                or obs["feature"] != col
+                or obs["source"] != data["feature_source"][col]
+                or obs["unit"] != units[col]
+                or obs["missing_reason"]
+                or float(obs["value"]) != v
+                or obs["source_sha256"] not in [src["source_sha256"], *audit["hashes"].values()]
+            ):
+                raise ValueError(f"dataset_observation_mismatch:{key}:{col}")
+        values.append(vector)
+    if next(observations, None):
+        raise ValueError("unexpected_dataset_observations")
+    spec["electronic"] = {
+        k: data[k]
+        for k in (
+            "feature_columns",
+            "feature_units",
+            "feature_source",
+            "max_range_ev",
+            "conventions",
+            "dos_recipe_sha256",
+        )
+    }
+    return (
+        [dict(name=c, unit=units[c], source="electronic:" + digest(spec)) for c in cols],
+        spec,
+        values,
+    )
+
+
+def _study_request(raw):
+    from math import fsum, isclose
+
+    request = dict(raw)
+    study = request.pop("adsorption_study")
+    handoff = study["ml_handoff"]
+    if handoff.get("leave_out_by") == "element" and not request.get("leave_out_by"):
+        request["leave_out_by"] = "element"
+    content = study["observations_csv"]
+    if (
+        study["summary"]["blockers"]
+        or study["summary"].get("ml_blockers")
+        or study.get("convention")
+        != "Vasprun.final_energy: adsorbed - clean - one isolated adsorbate (eV/cell)"
+        or handoff["blockers"]
+        or not study["associations"]
+        or hashlib.sha256(content.encode()).hexdigest() != study["sha256"]
+    ):
+        raise ValueError("blocked_or_invalid_adsorption_study")
+    target = request.setdefault("target", handoff["target"])
+    if target != handoff["target"] or target != dict(
+        name="delta_e_ev", unit="eV/cell", source="vasp.final_energy.v1"
+    ):
+        raise ValueError("adsorption_target_mismatch")
+    stratum = study["associations"][0]["stratum"]
+    if any(a["stratum"] != stratum for a in study["associations"]):
+        raise ValueError("mixed_adsorption_strata")
+    ref = stratum["isolated_sha256"]
+    method = request["feature_matrix"]["provenance"][0]["method"]
+    settings = digest(
+        [
+            method,
+            [
+                ref,
+                stratum["site"],
+                stratum["coverage_ml"],
+                json.dumps(stratum["corrections"], sort_keys=True),
+            ],
+        ]
+    )
+    supplied_labels = request.setdefault("labels", handoff["labels"])
+    labels = {r["sample_id"]: r for r in supplied_labels}
+    lines = list(csv.DictReader(io.StringIO(content)))
+    expected = {r["sample_id"] for r in handoff["labels"]}
+    for field, records in (
+        ("handoff", handoff["labels"]),
+        ("observations", study["observations"]),
+        ("labels", supplied_labels),
+    ):
+        from collections import Counter
+
+        counts = Counter(r["sample_id"] for r in records)
+        if counts.keys() != expected or len(counts) != len(records):
+            raise ValueError(
+                f"adsorption_sample_mismatch {field} missing={sorted(expected - counts.keys())[:5]} "
+                f"extra={sorted(counts.keys() - expected)[:5]} "
+                f"duplicate={[k for k, n in counts.items() if n > 1][:5]}"
+            )
+    if len(lines) != len(expected):
+        raise ValueError(
+            f"adsorption_csv_count_mismatch expected={len(expected)} actual={len(lines)}"
+        )
+    cleaned = {}
+    references = {}
+    for line, obs, label in zip(lines, study["observations"], handoff["labels"], strict=True):
+        key = obs["sample_id"]
+        supplied = labels[key]
+        ads, clean, gas = obs["terms_ev"]
+        sha = obs["clean"]["source_sha256"]
+        metadata = request["dataset"]["sample_metadata"][key] if request.get("dataset") else {}
+        if (
+            obs["reason"]
+            or (
+                "element" in line
+                and (
+                    obs.get("element") != line["element"] or label.get("element") != line["element"]
+                )
+            )
+            or any(
+                k in line and float(line[k]) != v
+                for k, v in zip(
+                    ("adsorbed_ev", "clean_ev", "isolated_ev"), (ads, clean, gas), strict=True
+                )
+            )
+            or any(
+                metadata[k] != obs.get(k)
+                for k in ("parent_id", "species", "site_label", "substrate_id", "task_id")
+                if k in metadata
+            )
+            or references.setdefault(sha, clean) != clean
+            or references.setdefault(ref, gas) != gas
+            or len({sha.lower(), ref, obs["source_sha256"].lower()}) != 3
+            or line["configuration_id"] != obs["configuration_id"]
+            or line["substrate_id"] != obs["substrate_id"]
+            or line["reason"]
+            or obs["coverage_ml"] != stratum["coverage_ml"]
+            or float(line["coverage_ml"]) != obs["coverage_ml"]
+            or obs["site_label"] != stratum["site"]
+            or line["site_label"] != obs["site_label"]
+            or obs["isolated"]["source_sha256"].lower() != ref
+            or line["isolated_sha256"].lower() != ref
+            or label["reference"] != "isolated:" + ref
+            or label["settings_hash"] != settings
+            or line["clean_sha256"] != sha
+            or cleaned.setdefault(sha.lower(), obs["parent_id"]) != obs["parent_id"]
+            or any(
+                obs[k] != label[k] or line[k] != obs[k]
+                for k in (
+                    "sample_id",
+                    "task_id",
+                    "source_sha256",
+                    "material_id",
+                    "parent_id",
+                    "rotation_group",
+                )
+            )
+            or any(supplied[k] != v for k, v in label.items())
+            or not isclose(fsum([ads, -clean, -gas]), label["label"], abs_tol=1e-9, rel_tol=0)
+            or float(line["delta_e_ev"]) != obs["delta_e_ev"]
+            or obs["delta_e_ev"] != label["label"]
+        ):
+            raise ValueError("adsorption_evidence_mismatch:" + key)
+    if len(labels) != len(handoff["labels"]) or set(labels) != {
+        o["sample_id"] for o in study["observations"]
+    }:
+        raise ValueError("adsorption_sample_mismatch")
+    return request
+
+
+def convert(raw):
+    if raw.get("additional_batches"):
+        base = {k: v for k, v in raw.items() if k != "additional_batches"}
+        batch, info = convert(base)
+        info["batch_hashes"] = [info["matrix_sha256"]]
+        if "study_scope" in info:
+            info["study_batches"] = [info.pop("study_scope")]
+        for extra in raw["additional_batches"]:
+            if (
+                not isinstance(extra, dict)
+                or "feature_matrix" not in extra
+                or ("adsorption_study" in extra) != ("adsorption_study" in base)
+                or not ("labels" in extra or "adsorption_study" in extra)
+                or extra.keys() - {"feature_matrix", "labels", "dataset", "adsorption_study"}
+            ):
+                raise ValueError("invalid_matrix_batch")
+            options = {k: v for k, v in base.items() if k not in ("labels", "dataset")}
+            next_batch, next_info = convert({**options, **extra})
+            if info["spec"] != next_info["spec"]:
+                raise ValueError("incompatible_matrix_batch")
+            batch["rows"].extend(next_batch["rows"])
+            info["batch_hashes"].append(next_info["matrix_sha256"])
+            if "study_scope" in next_info:
+                info["study_batches"].append(next_info["study_scope"])
+            info["trainable_samples"].extend(next_info["trainable_samples"])
+            info["provenance"].extend(next_info["provenance"])
+        info["matrix_sha256"] = digest(info["batch_hashes"])
+        info["dataset_sha256"] = digest(
+            [part.get("dataset") for part in [base, *raw["additional_batches"]]]
+        )
+        info["duplicate_feature_values"] = len({tuple(r["values"]) for r in batch["rows"]}) != len(
+            batch["rows"]
+        )
+        return batch, info
+    if "adsorption_study" in raw:
+        study = raw["adsorption_study"]
+        batch, info = convert(_study_request(raw))
+        info["study_scope"] = dict(
+            sha256=study["sha256"],
+            parent_verified=all(o.get("parent_verified") is True for o in study["observations"]),
+            scientifically_qualified=False,
+        )
+        return batch, info
+    request = MatrixRegression.model_validate(raw)
+    matrix = request.feature_matrix
+    features, spec, vectors = electronic_features(matrix, request.dataset)
+    labels = {r.sample_id: r for r in request.labels}
+    if len(labels) != len(request.labels) or set(labels) != set(matrix.samples):
+        raise ValueError("matrix_label_id_mismatch")
+    rows = []
+    for key, src, values in zip(matrix.samples, matrix.provenance, vectors, strict=True):
+        label = labels[key]
+        if request.dataset:
+            meta = request.dataset["sample_metadata"][key]
+            if (
+                meta.get("parent_id", label.parent_id) != label.parent_id
+                or label.task_id != src["task_id"]
+            ):
+                raise ValueError("dataset_parent_or_task_mismatch:" + key)
+        if label.task_id is not None and label.task_id != src.get("task_id"):
+            raise ValueError(f"label_task_mismatch:{key}")
+        if label.source_sha256.lower() != src["source_sha256"].lower():
+            raise ValueError(f"label_source_mismatch:{key}")
+        rows.append(dict(**label.model_dump(), values=values))
+    return dict(
+        request.model_dump(
+            exclude={"feature_matrix", "labels", "operation", "dataset", "additional_batches"}
+        ),
+        operation="grouped_regression_v1",
+        features=features,
+        rows=rows,
+    ), dict(
+        spec=spec,
+        trainable_samples=matrix.samples,
+        dataset_sha256=digest(request.dataset) if request.dataset else None,
+        provenance=matrix.provenance,
+        matrix_sha256=digest(raw["feature_matrix"]),
+        method_compatibility_verified=matrix.ml_export is not None,
+        task_identity_verified=False,
+        potential_bytes_verified=False,
+        duplicate_feature_values=len({tuple(row) for row in matrix.values}) < len(rows),
+        source_files_reread=False,
+    )

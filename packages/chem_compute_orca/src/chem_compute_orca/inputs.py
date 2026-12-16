@@ -15,6 +15,21 @@ ATOM = re.compile(rf"^\s*([A-Za-z]{{1,2}})\s+({NUMBER})\s+({NUMBER})\s+({NUMBER}
 GEOMETRY = re.compile(r"^\s*\*\s*(xyzfile|xyz)\s+(-?\d+)\s+([1-9]\d*)([^\r\n]*)", re.M | re.I)
 
 
+def conformer_input(candidate, settings):
+    cores, memory = settings["nprocs"], settings["maxcore_mb"]
+    if any(type(v) is not int or v < 1 for v in (cores, memory)):
+        raise ValueError("positive_orca_resources_required")
+    text = (
+        f"! {settings['keywords']}\n%pal nprocs {cores} end\n%maxcore {memory}\n"
+        f"# {candidate['candidate_id']}\n* xyz {candidate['charge']} {candidate['multiplicity']}\n"
+        f"{candidate['coordinates']}\n*\n"
+    )
+    audit = audit_input(text)
+    if audit["blockers"]:
+        raise ValueError(",".join(audit["blockers"]))
+    return text
+
+
 def inspect_input(text: str) -> dict[str, Any]:
     if not isinstance(text, str) or "\0" in text:
         raise ValueError("orca_input_text_invalid")
@@ -75,9 +90,30 @@ def inspect_input(text: str) -> dict[str, Any]:
                     offset += len(line)
                 if not atoms:
                     blockers.append("orca_xyz_geometry_empty")
-    for match in re.finditer(r'(?im)^\s*%moinp\s+"([^"\r\n]+)"', visible):
+    for match in re.finditer(r'(?im)^\s*(?:%?moinp|%pointcharges)\s+"([^"\r\n]+)"', visible):
         dependencies.append(match[1])
+    for match in re.finditer(r'(?i)\b(?:InHessName|Hess_Filename)\s+"([^"\r\n]+)"', visible):
+        dependencies.append(match[1])
+    solvents = re.findall(r"(?i)\b(CPCM|SMD)\(([^)]+)\)", words)
+    solvents.extend(("SMD", m[1]) for m in re.finditer(r'(?i)\bSMDsolvent\s+"([^"]+)"', visible))
     task_words = set(words.lower().split())
+    if ("moread" in task_words or re.search(r"(?i)\bguess\s+moread\b", visible)) and not re.search(
+        r'(?im)^\s*%?moinp\s+"[^"\r\n]+"', visible
+    ):
+        blockers.append("orca_moread_requires_explicit_moinp")
+    ts = "optts" in task_words
+    scan = re.search(r"(?is)%geom\b(?:(?!\bend\b).)*?\bscan\b(.*?)\bend\b", visible)
+    grid = (
+        re.fullmatch(
+            rf"\s*[BAD]\s+(?:\d+\s*){{2,4}}=\s*{NUMBER}\s*,\s*{NUMBER}\s*,\s*(\d+)\s*",
+            scan[1],
+            re.I,
+        )
+        if scan
+        else None
+    )
+    td = re.search(r"(?is)%(?:tddft|cis)\b(.*?)\bend\b", visible)
+    roots = re.search(r"(?i)\bnroots\s+(\d+)\b", td[1]) if td else None
     return {
         "text": text,
         "keywords": words,
@@ -93,9 +129,19 @@ def inspect_input(text: str) -> dict[str, Any]:
         "atoms": atoms,
         "atom_rows": rows,
         "dependencies": list(dict.fromkeys(dependencies)),
-        "optimization_requested": bool(
-            task_words & {"opt", "tightopt", "looseopt", "verytightopt", "copt"}
-        ),
+        "solvent_requests": [
+            {"model": model.upper(), "solvent": solvent} for model, solvent in solvents
+        ],
+        "transition_state_requested": ts,
+        "scan_requested": bool(scan),
+        "scan_point_count": int(grid[1]) if grid else None,
+        "irc_requested": "irc" in task_words,
+        "nmr_requested": "nmr" in task_words,
+        "excited_states_requested": bool(td or task_words & {"tddft", "tda", "cis"}),
+        "requested_roots": int(roots[1]) if roots else None,
+        "optimization_requested": ts
+        or bool(scan)
+        or bool(task_words & {"opt", "tightopt", "looseopt", "verytightopt", "copt"}),
         "frequency_requested": bool(task_words & {"freq", "anfreq", "numfreq"}),
         "blockers": list(dict.fromkeys(blockers)),
     }
@@ -127,8 +173,16 @@ def audit_input(text: str) -> dict[str, Any]:
             "charge",
             "multiplicity",
             "dependencies",
+            "solvent_requests",
             "optimization_requested",
             "frequency_requested",
+            "transition_state_requested",
+            "scan_requested",
+            "scan_point_count",
+            "irc_requested",
+            "nmr_requested",
+            "excited_states_requested",
+            "requested_roots",
         )
     } | {
         "blockers": list(dict.fromkeys(blockers)),
