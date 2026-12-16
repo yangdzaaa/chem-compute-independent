@@ -115,6 +115,19 @@ def test_router(tmp_path):
                 == 0
             )
             assert documented["scientific_qualification_passed"] is False
+            assert documented["charge_profile"]["cell_neutral"]
+            assert documented["charge_profile"]["cumulative_e_nm2"] == [0, 0]
+            assert documented["joint_blocks"]["elapsed"]["blocks"][0]["C_mean_count"] == [1]
+            states = documented["species"][0]["conditioned"]["layers"][0]
+            assert [item["coordination"] for item in states] == [1, 1]
+            assert [item["site_time_ps"] for item in states] == [1, 4]
+            assert states[0]["right_censored"] == 1
+            assert states[1]["left_censored"] == 1
+            await stream(example | dict(hbonds=None), expected="error")
+            await stream(
+                example | dict(charge_profile=dict(charges_e=[1], source_ref="wrong order")),
+                expected="error",
+            )
             await stream(example | dict(expected_last_step=600), expected="error")
             online_example = skill_example(
                 "chem-md-real-compute-runbook", "md_analysis_interface", case="joint_density"
@@ -124,6 +137,10 @@ def test_router(tmp_path):
             prefix = await stream(online_example | dict(paths=online_example["paths"][:1]))
             continued = await stream(online_example | dict(resume_state=prefix["resume_state"]))
             assert continued["new_frames"] == continued["duplicates_removed"] == 2
+            assert (
+                continued["charge_profile"]["elapsed"]["density_e_nm3"]
+                == (documented["charge_profile"]["elapsed"]["density_e_nm3"])
+            )
             for field in (
                 "CN_mean_product_mol_L2",
                 "CN_covariance_mol_L2",
@@ -149,6 +166,10 @@ def test_router(tmp_path):
             assert pmf["replica_uncertainty"]["relative_sem_kj_mol"] == [0, 0]
             assert pmf["replica_uncertainty"]["replicas"][0]["time_blocks"]["count"] == 2
             assert pmf["scientific_qualification_passed"] is False
+            assert pmf["path_contrast"]["barrier_kj_mol"] == pytest.approx(0)
+            assert pmf["replica_uncertainty"]["path_contrast"]["difference"]["ci95_kj_mol"] == (
+                pytest.approx([0, 0])
+            )
 
             thermo = dict(
                 time_ps=[1, 2, 3, 4, 5],

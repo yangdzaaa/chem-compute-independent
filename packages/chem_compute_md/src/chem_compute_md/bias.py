@@ -89,7 +89,35 @@ def _row_block(row, index, count):
     }
 
 
-def _replica_wham(windows, edges, rt, period, reference, min_overlap, blocks):
+def _contrast(profile_values, path):
+    values = np.asarray(profile_values, float)[path]
+    start, end = values[[0, -1]]
+    return (
+        float(end - start) if np.isfinite([start, end]).all() else None,
+        float(values.max() - start) if np.isfinite(values).all() else None,
+    )
+
+
+def _contrast_interval(estimates, path):
+    from scipy.stats import t
+
+    result = {}
+    rows = [_contrast(values, path) for values in estimates]
+    for label, values in zip(("difference", "barrier"), zip(*rows, strict=True), strict=True):
+        supported = [value for value in values if value is not None]
+        count = len(supported)
+        summary = dict(contributing_estimates=count, mean_kj_mol=None, ci95_kj_mol=None)
+        if count:
+            summary["mean_kj_mol"] = float(np.mean(supported))
+        if count == len(rows) and count > 1:
+            radius = float(np.std(supported, ddof=1) / np.sqrt(count) * t.ppf(0.975, count - 1))
+            mean = summary["mean_kj_mol"]
+            summary["ci95_kj_mol"] = [mean - radius, mean + radius]
+        result[label] = summary
+    return result
+
+
+def _replica_wham(windows, edges, rt, period, reference, min_overlap, blocks, path):
     """Solve complete, equally weighted replica grids and also pool window counts."""
     first_center = windows[0]["center"]
     starts = [i for i, row in enumerate(windows) if row["center"] == first_center]
@@ -156,6 +184,8 @@ def _replica_wham(windows, edges, rt, period, reference, min_overlap, blocks):
                     for v, w in zip(mean, radius, strict=True)
                 ],
             )
+            if path is not None:
+                summary["time_blocks"]["path_contrast"] = _contrast_interval(estimates, path)
         summaries.append(summary)
     differences = np.array(relative)
     shared = np.isfinite(differences).all(axis=0)
@@ -168,7 +198,7 @@ def _replica_wham(windows, edges, rt, period, reference, min_overlap, blocks):
         dict(group[0], samples=np.concatenate([row["samples"] for row in group]))
         for group in zip(*replicas, strict=True)
     ]
-    return pooled, dict(
+    uncertainty = dict(
         reference_bin=reference,
         weighting="equal independent replicate grids",
         interval_method="Student t across complete replicate grids",
@@ -181,6 +211,9 @@ def _replica_wham(windows, edges, rt, period, reference, min_overlap, blocks):
             for v, w in zip(mean, interval, strict=True)
         ],
     )
+    if path is not None:
+        uncertainty["path_contrast"] = _contrast_interval(relative, path)
+    return pooled, uncertainty
 
 
 def profile(
@@ -199,6 +232,7 @@ def profile(
     period=None,
     cv_unit=None,
     colvar_windows=None,
+    contrast_path_bins=None,
 ):
     if period is not None and (not np.isfinite(period) or period <= 0):
         raise ValueError("period must be finite and positive")
@@ -221,6 +255,7 @@ def profile(
                 blocks=blocks,
                 reference_bin=reference_bin,
                 min_overlap=min_overlap,
+                contrast_path_bins=contrast_path_bins,
             ),
         }
     if trajectory_windows is not None:
@@ -245,6 +280,7 @@ def profile(
                 blocks=blocks,
                 reference_bin=reference_bin,
                 min_overlap=min_overlap,
+                contrast_path_bins=contrast_path_bins,
             ),
         )
     if time_range_ps is not None and colvar is None:
@@ -268,6 +304,7 @@ def profile(
                 cv_unit=source["cv_unit"],
                 blocks=blocks,
                 reference_bin=reference_bin,
+                contrast_path_bins=contrast_path_bins,
             ),
         )
     e = np.asarray(edges, float)
@@ -287,6 +324,20 @@ def profile(
         raise ValueError("period requires CV units and a grid spanning one period")
     if not 0 <= min_overlap <= 1:
         raise ValueError("min_overlap must be a fraction")
+    path = contrast_path_bins
+    if path is not None:
+        if (
+            not 2 <= len(path) <= len(e) - 1
+            or len(set(path)) != len(path)
+            or any(type(index) is not int or not 0 <= index < len(e) - 1 for index in path)
+        ):
+            raise ValueError("contrast path requires distinct in-range zero-based bins")
+        steps = np.diff(path)
+        if period is not None and len(e) > 3:
+            seam = len(e) - 2
+            steps = np.where(np.abs(steps) == seam, -np.sign(steps), steps)
+        if not (np.all(steps == 1) or np.all(steps == -1)):
+            raise ValueError("contrast path must follow contiguous bins in one direction")
     rt = 0.00831446261815324 * temperature_k
     if not np.isfinite(rt) or rt <= 0 or (windows is None) == (metadynamics is None):
         raise ValueError("require positive K and exactly one bias method")
@@ -297,7 +348,7 @@ def profile(
             if type(reference_bin) is not int or not 0 <= reference_bin < len(e) - 1:
                 raise ValueError("replicate WHAM requires a common reference_bin")
             windows, replica_uncertainty = _replica_wham(
-                windows, e, rt, period, reference_bin, min_overlap, blocks
+                windows, e, rt, period, reference_bin, min_overlap, blocks, path
             )
         logp, details = _wham(windows, e, rt, period)
         if min(details["neighbor_overlap"]) < min_overlap:
@@ -316,6 +367,15 @@ def profile(
         )
     f = -rt * (logp - np.log(np.diff(e)))
     f -= np.min(f)
+    if path is not None:
+        difference, barrier = _contrast(f, path)
+        details["path_contrast"] = dict(
+            bins=path,
+            difference_kj_mol=difference,
+            barrier_kj_mol=barrier,
+            empty_path_bins=[index for index in path if not np.isfinite(f[index])],
+            definition="Last minus first PMF and maximum along the specified path minus the first bin",
+        )
     if replica_uncertainty is not None:
         details["replica_uncertainty"] = replica_uncertainty
         details["point_estimate_weighting"] = "pooled samples at matching harmonic windows"
@@ -368,6 +428,8 @@ def profile(
             ],
             interval_method="Student t for independent equal contiguous block differences from reference_bin",
         )
+        if path is not None:
+            details["path_contrast"]["time_blocks"] = _contrast_interval(estimates, path)
     return dict(
         **details,
         sample_origin="Supplied samples; model versus measured provenance and equilibration not independently verified",

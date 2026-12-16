@@ -146,7 +146,7 @@ def test_replicate_wham_uses_common_reference_and_equal_replica_weights():
         dict(center=1.5, k=k, samples=([0.5] + [1.5] * 6) * 10),
     ]
     # The second replica has more samples and the opposite PMF.
-    result = profile([0, 1, 2], 300, windows=windows, reference_bin=0)
+    result = profile([0, 1, 2], 300, windows=windows, reference_bin=0, contrast_path_bins=[0, 1])
     delta = rt * math.log(3)
     replicas = result["replica_uncertainty"]
     assert replicas["relative_mean_kj_mol"] == pytest.approx([0, 0], abs=1e-8)
@@ -154,6 +154,11 @@ def test_replicate_wham_uses_common_reference_and_equal_replica_weights():
     assert replicas["relative_ci95_kj_mol"][1] == pytest.approx(
         [-12.706204736 * delta, 12.706204736 * delta]
     )
+    contrast = replicas["path_contrast"]
+    assert contrast["difference"]["ci95_kj_mol"] == pytest.approx(
+        [-12.706204736 * delta, 12.706204736 * delta]
+    )
+    assert contrast["barrier"]["mean_kj_mol"] == pytest.approx(delta / 2)
     assert result["probability_mass"] != pytest.approx([0.5, 0.5])
     with pytest.raises(ValueError, match="same ordered centers"):
         profile([0, 1, 2], 300, windows=windows[:-1], reference_bin=0)
@@ -194,9 +199,11 @@ def test_periodic_block_wham_matches_exact_two_state_weights_and_diagnoses_block
         cv_unit="deg",
         reference_bin=0,
         blocks=2,
+        contrast_path_bins=[0, 3],
     )
     result = profile(**options, windows=[left, right, left, right])
     assert result["probability_mass"] == pytest.approx([0.75, 0, 0, 0.25])
+    assert result["path_contrast"]["barrier_kj_mol"] == pytest.approx(rt * math.log(3))
     pymbar = pytest.importorskip("pymbar")
     samples = np.array(left["samples"] + right["samples"])
     centers = np.array([-135, 135])[:, None]
@@ -208,6 +215,15 @@ def test_periodic_block_wham_matches_exact_two_state_weights_and_diagnoses_block
     assert result["probability_mass"][0] == pytest.approx(reference_mass)
     first = result["replica_uncertainty"]["replicas"][0]["time_blocks"]
     assert first["relative_ci95_kj_mol"][-1] == pytest.approx([rt * math.log(3)] * 2)
+    assert first["path_contrast"]["barrier"]["ci95_kj_mol"] == pytest.approx([rt * math.log(3)] * 2)
+    empty_path = profile(
+        **(options | dict(contrast_path_bins=[0, 1, 2, 3])), windows=[left, right, left, right]
+    )
+    assert empty_path["path_contrast"]["barrier_kj_mol"] is None
+    assert empty_path["path_contrast"]["difference_kj_mol"] == pytest.approx(rt * math.log(3))
+    assert (
+        empty_path["replica_uncertainty"]["path_contrast"]["barrier"]["contributing_estimates"] == 0
+    )
     left_bad = dict(left, samples=[225] * 7 + [225] * 5 + [135] * 2)
     right_bad = dict(right, samples=[135] * 5 + [-135] * 5)
     with pytest.raises(ValueError, match="replicate 2 block 1: disconnected"):
@@ -231,9 +247,20 @@ def test_colvar_effective_samples_for_wrapped_correlated_trace(tmp_path):
         time_unit="ps",
         energy_unit="kJ/mol",
     )
-    result = profile([-180, 0, 180], 300, colvar=source, period=360)
+    result = profile(
+        [-180, 0, 180],
+        300,
+        colvar=source,
+        period=360,
+        contrast_path_bins=[0, 1],
+        blocks=4,
+        reference_bin=0,
+    )
     assert result["weight_ess"] == pytest.approx(192)
     assert 1 < result["source"]["effective_samples"] < 96
+    assert result["path_contrast"]["time_blocks"]["difference"]["ci95_kj_mol"] == pytest.approx(
+        result["relative_ci95_kj_mol"][1]
+    )
 
 
 def test_meta():
