@@ -89,11 +89,7 @@ def event_at(events, times, time, block, before, after):
         first_at_time = bisect_left(times, times[index - 1], lo, index)
         candidates.append(events[first_at_time])
     return min(
-        (
-            event
-            for event in candidates
-            if time_in_window(time, event["time_fs"], before, after)
-        ),
+        (event for event in candidates if time_in_window(time, event["time_fs"], before, after)),
         key=lambda event: (abs(event["time_fs"] - time), event["step"]),
         default=None,
     )
@@ -127,14 +123,16 @@ def attach_interface_witnesses(primary, observations, settings):
 
 
 def _contact_geometry(structure, event, pbc):
-    if event.kind == "dissociation":
-        departing, *sites = event.atoms
-        pairs = [(departing, site) for site in sites]
+    if event.kind in {"dissociation", "multicenter_binding"}:
+        pairs = event.coordination_pairs
+        if pairs is None:
+            mobile, *sites = event.atoms
+            pairs = [(mobile, site) for site in sites]
         distances, images = zip(
             *(pair_geometry(structure, pair, pbc) for pair in pairs), strict=True
         )
         return (
-            min(distances),
+            min(distances) if event.kind == "dissociation" else max(distances),
             True,
             dict(pair_atoms=pairs, distances_angstrom=distances, images=images),
         )
@@ -197,7 +195,10 @@ def collect_interface_events(rows, conditions, interface, symbols, pbc, converge
 
 class _InterfaceEvents:
     def __init__(self, event, interface, symbols, pbc):
-        if event.atoms is not None and max(event.atoms) >= len(symbols):
+        self.atoms = event.atoms or tuple(
+            dict.fromkeys(atom for pair in event.coordination_pairs or () for atom in pair)
+        )
+        if self.atoms and max(self.atoms) >= len(symbols):
             raise ValueError("event atom index is outside the trajectory")
         if event.kind == "hydrogen_bond" and symbols[event.atoms[1]] != "H":
             raise ValueError("hydrogen bond center must be hydrogen")
@@ -277,7 +278,7 @@ class _InterfaceEvents:
             self.start = self.start or source
             self.count += 1
             if self.count == event.persistence_frames:
-                yield None, event.atoms, self.outside, self.start, geometry
+                yield None, self.atoms, self.outside, self.start, geometry
                 self.outside = None
         else:
             self.start, self.count = None, 0

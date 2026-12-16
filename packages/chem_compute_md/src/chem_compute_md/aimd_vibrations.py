@@ -206,6 +206,33 @@ def _velocities(rows, options, indices, pbc, excluded, memberships):
         previous_slope = slope
 
 
+class _SpectralUncertainty:
+    """Online covariance of the power density and the full-band power."""
+
+    def __init__(self, bins):
+        self.mean = np.zeros(bins)
+        self.m2 = np.zeros(bins)
+        self.cross = np.zeros(bins)
+        self.power = self.power_m2 = 0.0
+
+    def add(self, spectrum, width, count):
+        power = float(spectrum.sum() * width)
+        delta = spectrum - self.mean
+        delta_power = power - self.power
+        self.mean += delta / count
+        self.power += delta_power / count
+        self.m2 += delta * (spectrum - self.mean)
+        self.cross += delta * (power - self.power)
+        self.power_m2 += delta_power * (power - self.power)
+
+    def standard_error(self, count):
+        if count < 3 or self.power <= 0:
+            return None
+        density = self.mean / self.power
+        residual_m2 = self.m2 - 2 * density * self.cross + density**2 * self.power_m2
+        return np.sqrt(np.maximum(residual_m2, 0) / (count * (count - 1))) / self.power
+
+
 class _SpectralBlocks:
     def __init__(self, options, atom_count, labels, group_page=None):
         self.options = options
@@ -228,6 +255,9 @@ class _SpectralBlocks:
         self.blocks = self.discarded = self.breaks = 0
         self.block_sources = []
         self.first_ref = None
+        self.uncertainty = (
+            _SpectralUncertainty(n // 2 + 1) if options.spectral_uncertainty else None
+        )
 
     def add(self, time, block, velocity, groups, ref=None, origin=None):
         if self.dt is None:
@@ -264,6 +294,8 @@ class _SpectralBlocks:
         power = np.abs(rfft(array, n=fft_size, axis=0)) ** 2
         vacf = irfft(power.sum(axis=(1, 2)), n=fft_size)[:n] / np.arange(n, 0, -1)
         spectrum = psd.sum(axis=(1, 2))
+        if self.uncertainty is not None:
+            self.uncertainty.add(spectrum, float(freq[1]), self.blocks + 1)
         if self.labels:
             assignments = self.pending_groups[0]
             if self.options.grouping == "interface_layer":
@@ -319,6 +351,13 @@ class _SpectralBlocks:
                 else None,
             ),
         )
+        if self.uncertainty is not None:
+            result["uncertainty"] = dict(
+                status="insufficient_complete_blocks" if self.blocks < 3 else "zero_power",
+                method="delta_method_for_ratio_of_mean_block_power_to_mean_total_power",
+                complete_blocks=self.blocks,
+                density_standard_error_per_thz=None,
+            )
         if not self.blocks:
             return result
         df = float(self.frequencies[1])
@@ -339,6 +378,14 @@ class _SpectralBlocks:
 
         def bins(values, scale=1):
             return page(values, bin_page, lambda array: (array / scale).tolist())
+
+        if self.uncertainty is not None:
+            error = self.uncertainty.standard_error(self.blocks)
+            if error is not None:
+                result["uncertainty"].update(
+                    status="conditional_on_independent_stationary_block_spectra",
+                    density_standard_error_per_thz=bins(error[:end]),
+                )
 
         def group_results(indices):
             return [

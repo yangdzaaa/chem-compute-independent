@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import random
 import re
@@ -94,9 +95,10 @@ def _feedback_state(connection, metadata, feedback):
     current_proposals = {item["step"]: item["frame_id"] for item in selection.get("frames", [])}
     rejection_by_id = {item["frame_id"]: item["reason"] for item in training.get("rejected", [])}
     missing = set(training.get("missing_frame_ids", []))
+    withdrawn = lineage.get("retracted_label_tasks", {})
     retry_evidence = []
     for step in sorted(retries):
-        frame_id = current_proposals.get(step)
+        frame_id = current_proposals.get(step) or proposal_sources.get(str(step))
         if frame_id in rejection_by_id:
             retry_evidence.append(
                 dict(
@@ -104,6 +106,15 @@ def _feedback_state(connection, metadata, feedback):
                     frame_id=frame_id,
                     status="rejected",
                     reason=rejection_by_id[frame_id],
+                )
+            )
+        elif frame_id in withdrawn:
+            retry_evidence.append(
+                dict(
+                    step=step,
+                    frame_id=frame_id,
+                    status="retracted",
+                    previous_tasks=withdrawn[frame_id],
                 )
             )
         elif frame_id in missing:
@@ -516,6 +527,82 @@ def verify_aimd_event_evidence(manifest, segments):
         raise ValueError("selection event evidence changed; regenerate the selection")
 
 
+def export_aimd_window(store, first, last, destination, *, check_source, max_atoms, max_bytes):
+    """Publish a verified uniform window for the shared MD trajectory reader."""
+    with trajectory_snapshot(store, check_source=check_source) as connection:
+        metadata = trajectory_metadata(connection, extent=False)
+        if not metadata["pbc"] or not all(metadata["pbc"]):
+            raise ValueError("MD interface export requires three periodic axes")
+        query = (
+            "SELECT step,time_fs,gap_before,scf,segment,native_step,source_frame,structure "
+            "FROM frames WHERE step BETWEEN ? AND ? ORDER BY step"
+        )
+        atoms, origins = [], []
+        stride = interval = None
+        previous = None
+        for row in connection.execute(query, (first, last)):
+            step, time = row["step"], row["time_fs"]
+            if time is None or row["scf"] not in {"converged", "unknown"}:
+                raise ValueError(
+                    "MD interface export requires usable SCF and physical time evidence"
+                )
+            if previous is not None:
+                step_delta, dt = step - previous["step"], time - previous["time_fs"]
+                if row["gap_before"] or dt <= 0 or 8 * math.ulp(time) > dt:
+                    raise ValueError("MD interface window crosses a missing or unresolved frame")
+                if interval is None:
+                    stride, interval = step_delta, dt
+                elif step_delta != stride or abs(
+                    time - (origins[0]["time_fs"] + len(atoms) * interval)
+                ) > max(4 * math.ulp(time), interval * 1e-5):
+                    raise ValueError("MD interface window requires uniform step and time intervals")
+            if (len(atoms) + 1) * len(metadata["symbols"]) > max_atoms:
+                raise ValueError("MD interface window exceeds the geometry budget")
+            frame = json.loads(row["structure"])
+            geometry = dict(
+                symbols=metadata["symbols"],
+                pbc=metadata["pbc"],
+                cell_angstrom=frame["cell_angstrom"],
+                positions_angstrom=frame["positions_angstrom"],
+            )
+            ref = {
+                key: row[key]
+                for key in ("step", "time_fs", "segment", "native_step", "source_frame", "scf")
+            }
+            atoms.append(_atoms(geometry, _digest(dict(geometry=geometry, origin=ref))))
+            atoms[-1].info.update(aimd_step=step, aimd_time_fs=time)
+            origins.append(ref)
+            previous = row
+        if len(atoms) < 2 or origins[0]["step"] != first or origins[-1]["step"] != last:
+            raise ValueError("MD interface window requires both endpoints and at least two frames")
+        path = str(destination / "window.extxyz")
+        manifest = dict(
+            schema_version="chem.compute.md.aimd-interface-window.v1",
+            frames=origins,
+            frame_count=len(origins),
+            file_sha256={},
+            source_segments=metadata["segments"],
+            interface_inputs=dict(
+                paths=[path],
+                topology=path,
+                aimd=dict(
+                    frame_interval_fs=interval,
+                    first_step=first,
+                    step_interval=stride,
+                    first_time_ps=origins[0]["time_fs"] / 1000,
+                ),
+            ),
+        )
+        result = _write_new_bundle(
+            destination, [("window.extxyz", atoms)], manifest, max_bytes=max_bytes
+        )
+    return {
+        key: value for key, value in manifest.items() if key not in {"frames", "source_segments"}
+    } | {
+        "manifest_path": result,
+    }
+
+
 def _write_new_bundle(destination: Path, files, manifest, *, max_bytes=None) -> str:
     """Stage all artifacts, then publish the manifest last. Readers use it as commit marker."""
     destination.mkdir()
@@ -693,6 +780,7 @@ def export_aimd_frames(
     feedback=None,
     retry_disagreement=None,
     event_page=None,
+    frame_page=None,
 ) -> dict:
     """Select frames under one read snapshot and optionally export a re-label bundle."""
     request = SelectionOptions.model_validate(options)
@@ -700,6 +788,8 @@ def export_aimd_frames(
         raise ValueError("event clip export requires a new destination")
     if request.static_geometry_format is not None and destination is None:
         raise ValueError("static geometry export requires a new destination")
+    if frame_page is not None and (destination is not None or event_page is not None):
+        raise ValueError("frame_page requires a read-only selection without event_page")
     clip_files = []
     with trajectory_snapshot(store_path, check_source=check_source) as connection:
         metadata = trajectory_metadata(
@@ -712,6 +802,16 @@ def export_aimd_frames(
             previous["disagreement"] = retry_disagreement
         result = _selection(connection, metadata, request, previous, event_page=event_page)
         entries = result.pop("selected", [])
+        if frame_page is not None:
+            offset, limit = frame_page
+            count = len(entries)
+            result["selected_frame_count"] = count
+            result["frame_page"] = dict(
+                count=count,
+                offset=offset,
+                next_offset=offset + limit if offset + limit < count else None,
+            )
+            entries = entries[offset : offset + limit]
         if (
             max_selection_atoms is not None
             and len(entries) * len(metadata["symbols"]) > max_selection_atoms
@@ -845,6 +945,7 @@ class DFTLabel(BaseModel):
     energy_kind: str = Field(min_length=1)
     source_to_label_atom_index: list[int]
     stress_ev_per_angstrom3: list[float] | None = Field(default=None, min_length=6, max_length=6)
+    force_source: str | None = None
 
 
 def aimd_dft_label_from_store(
@@ -888,6 +989,7 @@ def aimd_dft_label_from_frame(frame, frame_id, energy_kind, source_to_label_atom
         energy_kind=energy_kind,
         source_to_label_atom_index=source_to_label_atom_index,
         stress_ev_per_angstrom3=frame.get("stress_ev_per_angstrom3"),
+        force_source=frame.get("force_source"),
     ).model_dump(mode="json")
 
 
@@ -933,6 +1035,7 @@ def bind_aimd_dft_labels(
     selection_manifest_sha256: str | None = None,
     reused_labels: list[dict] | None = None,
     label_stores_read: int | None = None,
+    retracted_labels=(),
 ) -> dict:
     """Join already parsed eV / eV Å⁻¹ single-point results to the original frame order."""
     if manifest.get("schema_version") != EXPORT_SCHEMA or not method_ref or not energy_kind:
@@ -992,6 +1095,10 @@ def bind_aimd_dft_labels(
             feedback_trajectory_id=manifest.get("trajectory_id"),
             feedback_split=mlp_split,
         )
+    replacement_ids = set(retracted_labels) & set(present)
+    failures = [item for item in rejected if item["frame_id"] in replacement_ids]
+    if failures:
+        raise ValueError(f"replacement label rejected before withdrawal: {failures[0]['reason']}")
     result = dict(
         schema_version=EXPORT_SCHEMA,
         selection_manifest_sha256=selection_manifest_sha256,
@@ -1001,6 +1108,7 @@ def bind_aimd_dft_labels(
         rejected=rejected,
         reused_labels=reused,
         label_stores_read=label_stores_read,
+        retracted_frame_ids=sorted(retracted_labels),
         file_sha256={},
         missing_frame_ids=sorted(set(frames) - set(present)),
         scientific_qualification="not_evaluated",
@@ -1047,6 +1155,8 @@ def _mlp_backfill(accepted, rejected, method, energy, split, reference, previous
         for identity, ids in (previous.get("trajectory_frame_ids", {}) if previous else {}).items()
     }
     label_receipts = dict(previous.get("dft_task_receipts", {})) if previous else {}
+    label_tasks = dict(previous.get("frame_label_tasks", {})) if previous else {}
+    withdrawn = previous.get("retracted_label_tasks", {}) if previous else {}
     bindings, retained = {}, []
     for record in accepted:
         frame, label = record["frame"], record["label"]
@@ -1077,6 +1187,8 @@ def _mlp_backfill(accepted, rejected, method, energy, split, reference, previous
             reason = "mother trajectory source task already belongs to a different MLP split"
         elif frame["frame_id"] in frame_ids or frame["step"] in trajectory_steps.get(identity, ()):
             reason = "frame already belongs to a previous MLP iteration"
+        elif label["task_ref"] in withdrawn.get(frame["frame_id"], ()):
+            reason = "DFT task was withdrawn from this MLP lineage"
         elif label_receipts.get(label["task_ref"], label_receipt) != label_receipt:
             reason = "DFT task source artifacts changed since an accepted label"
         elif (
@@ -1107,6 +1219,7 @@ def _mlp_backfill(accepted, rejected, method, energy, split, reference, previous
         trajectory_steps.setdefault(identity, set()).add(frame["step"])
         trajectory_frame_ids.setdefault(identity, {})[str(frame["step"])] = frame["frame_id"]
         label_receipts[label["task_ref"]] = label_receipt
+        label_tasks[frame["frame_id"]] = label["task_ref"]
         retained.append(record)
         bindings[frame["filename"]] = dict(
             frame_id=frame["frame_id"],
@@ -1132,6 +1245,8 @@ def _mlp_backfill(accepted, rejected, method, energy, split, reference, previous
             trajectory_task_splits=task_splits,
             trajectory_frame_ids=trajectory_frame_ids,
             dft_task_receipts=label_receipts,
+            frame_label_tasks=label_tasks,
+            retracted_label_tasks=withdrawn,
             geometry_splits=geometry_splits,
             frame_ids=sorted(frame_ids),
             trajectory_steps={
