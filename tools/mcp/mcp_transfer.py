@@ -126,6 +126,32 @@ def _download_lock(destination: Path) -> Path:
     return destination.parent / f".chem-download-{key}"
 
 
+def _existing_download(destination, digest, snapshot, readback):
+    size, actual, identity = readback(destination, with_identity=True)
+    result = {
+        "local_sha256": actual,
+        "source_sha256": digest,
+        "can_promote_to_success": False,
+    }
+    if digest != actual or (snapshot and size != snapshot["snapshot_size"]):
+        return {
+            **result,
+            "status": "blocked",
+            "blockers": ["local_destination_exists"],
+            "failure_class": "destination_conflict",
+            "artifacts": [],
+        }, identity
+    return {
+        **result,
+        "status": "completed",
+        "transfer_status": "reused",
+        "bytes_received": 0,
+        "bytes_present": size,
+        "local_path": str(destination),
+        "artifacts": [{"path": str(destination), "size": size, "exists": True, "sha256": actual}],
+    }, identity
+
+
 def _publish_verified_file(
     staged,
     destination,
@@ -252,6 +278,7 @@ def _resume_output(
     verified_segments=None,
     require_current=False,
     repair_ranges=None,
+    reuse_only=False,
 ):
     """Serialize transfers to this destination and never resume across source revisions."""
     from chem_compute_ops._file_lock import project_file_lock
@@ -300,19 +327,12 @@ def _resume_output(
         if destination.is_symlink():
             raise ValueError("download_symlink_forbidden")
         if destination.exists():
-            size, actual, destination_stat = readback(destination, with_identity=True)
-            if digest != actual or (snapshot and size != snapshot["snapshot_size"]):
-                return {
-                    "status": "blocked",
-                    "blockers": ["local_destination_exists"],
-                    "failure_class": "destination_conflict",
-                    "local_sha256": actual,
-                    "source_sha256": digest,
-                    "local_hash_reads": local_hash_reads,
-                    "artifacts": [],
-                    "can_promote_to_success": False,
-                }
-            if not directory.is_symlink() and not staged.is_symlink():
+            result, destination_stat = _existing_download(destination, digest, snapshot, readback)
+            if (
+                result["status"] == "completed"
+                and not directory.is_symlink()
+                and not staged.is_symlink()
+            ):
                 with suppress(OSError):
                     stage_stat = staged.lstat()
                     if (stage_stat.st_dev, stage_stat.st_ino) == (
@@ -321,20 +341,9 @@ def _resume_output(
                     ):
                         staged.unlink()
                         directory.rmdir()
-            return {
-                "status": "completed",
-                "transfer_status": "reused",
-                "local_hash_reads": local_hash_reads,
-                "bytes_received": 0,
-                "bytes_present": size,
-                "local_sha256": actual,
-                "source_sha256": digest,
-                "local_path": str(destination),
-                "can_promote_to_success": False,
-                "artifacts": [
-                    {"path": str(destination), "size": size, "exists": True, "sha256": actual}
-                ],
-            }
+            return {**result, "local_hash_reads": local_hash_reads}
+        if reuse_only:
+            return None
         older = next(
             (
                 path
@@ -1408,6 +1417,14 @@ def remote_checksum(arguments: JsonDict, *, process_executor, remote_executor) -
                 requested_remote_path=requested_path,
             )
         timeout_seconds = int(arguments.get("timeout_seconds") or 120)
+        deadline = arguments.get("_deadline")
+
+        def remaining():
+            budget = deadline - time.monotonic()
+            if budget <= 0:
+                raise TimeoutError("checksum_deadline_exceeded")
+            return budget
+
         resolve_result = resolve_remote_transfer_source(
             target,
             requested_path,
@@ -1415,6 +1432,7 @@ def remote_checksum(arguments: JsonDict, *, process_executor, remote_executor) -
             remote_root=checksum_root,
             process_executor=process_executor,
             remote_executor=remote_executor,
+            remaining=remaining if deadline is not None else None,
         )
         if resolve_result.get("status") != "completed" or not resolve_result.get("path"):
             return remote_policy_block(
@@ -1435,13 +1453,19 @@ def remote_checksum(arguments: JsonDict, *, process_executor, remote_executor) -
                 resolved_remote_path=path,
             )
         command = "sha256sum" if algorithm == "sha256" else "md5sum"
-        result = remote_executor(
-            target=target,
-            remote_command=quote_linux_args([command, path]),
-            timeout_seconds=timeout_seconds,
-            expected_outputs=[],
-            tool_id=command,
-            side_effect_level="P3_remote_read",
+
+        def checksum(budget):
+            return remote_executor(
+                target=target,
+                remote_command=quote_linux_args([command, path]),
+                timeout_seconds=budget,
+                expected_outputs=[],
+                tool_id=command,
+                side_effect_level="P3_remote_read",
+            )
+
+        result = (
+            attempt_read(checksum, remaining) if deadline is not None else checksum(timeout_seconds)
         )
         return {
             **result,
