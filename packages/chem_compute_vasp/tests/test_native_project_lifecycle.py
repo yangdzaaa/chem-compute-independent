@@ -81,6 +81,60 @@ def test_native_static_artifacts_feed_band_preparation(tmp_path, monkeypatch):
         ).hexdigest()
         wrong_geometry = prepare("wrong-geometry", band, **options)
         assert "vasp_chgcar_geometry_mismatch" in wrong_geometry["blockers"]
+
+        methods = {
+            "cell_relax": "NSW=5\nIBRION=2\nISIF=3\nEDIFFG=-0.03",
+            "dimer": "NSW=5\nIBRION=44\nISIF=2\nEDIFFG=-0.03",
+            "dfpt": "NSW=1\nIBRION=8\n",
+            "aimd": "NSW=5\nIBRION=0\nISIF=2\nMDALGO=2\nTEBEG=300\nTEEND=300\nPOTIM=1",
+            "defect": "NSW=0\nIBRION=-1\n",
+            "hse": "NSW=0\nLHFCALC=.TRUE.\nHFSCREEN=0.2",
+            "dft_u": "NSW=0\nLDAU=.TRUE.\nLDAUTYPE=2\nLDAUL=0\nLDAUU=2\nLDAUJ=0",
+            "soc": "NSW=0\nLSORBIT=.TRUE.\nMAGMOM=0 0 1\nSAXIS=0 0 1",
+            "elastic": "NSW=0\nISIF=2\n",
+            "constant_potential": "NSW=0\nLSOL=.TRUE.\nEFERMI_REF=-4.44\n",
+        }
+        for family, incar in methods.items():
+            folder = source / family
+            folder.mkdir()
+            structure = POSCAR + "\n1 0 0\n" if family == "dimer" else POSCAR
+            for name, content in {"POSCAR": structure, "KPOINTS": KPOINTS, "POTCAR": POTCAR,
+                                  "INCAR": "ENCUT=400\n" + incar}.items():
+                (folder / name).write_text(content)
+            method = prepare(family, folder, task_family=family,
+                             **({"executable": "vasp_ncl"} if family == "soc" else {}))
+            assert method["status"] == "prepared", (family, method.get("blockers"))
+            assert not method["scientific_qualification_passed"]
+        (source / "dfpt" / "INCAR").write_text("ENCUT=400\nNSW=0\nIBRION=8\n")
+        invalid = prepare("dfpt-invalid", source / "dfpt", task_family="dfpt")
+        assert "frequency_requires_ionic_step_and_selected_vibrational_method" in invalid["blockers"]
+
+        dfpt = project_root / "03_计算" / "dfpt_01"
+        def analyze_dfpt():
+            collected = call_mcp_tool(process, "chem_compute_project_collect", {
+                **project, "task_id": "dfpt", "artifact_names": ["OUTCAR", "OSZICAR"], "execute": True,
+            })
+            assert collected["status"] == "collected", collected.get("blockers")
+            analysis = call_mcp_tool(process, "chem_compute_project_analyze", {
+                **project, "task_id": "dfpt", "execute": True, "receipt_detail": "full",
+            })
+            return analysis["analysis_result"]["specialized_observation"]
+
+        text = ("vasp.6.4.0\nIteration 1( 1)\naborting loop because EDIFF is reached\n"
+                "free energy TOTEN = -1.0 eV\n"
+                " 1 f = 1.0 THz 6.28 2PiTHz 33.35 cm-1 4.14 meV\n")
+        (dfpt / "OSZICAR").write_text(" 1 F= -1.0 E0= -1.0 d E = 0.0\n")
+        (dfpt / "OUTCAR").write_text(text)
+        assert "specialized_output_incomplete" in analyze_dfpt()["blockers"]
+        footer = "General timing and accounting informations\n"
+        (dfpt / "OUTCAR").write_text(text + footer)
+        assert "frequency_mode_count_unverified" in analyze_dfpt()["blockers"]
+        (dfpt / "OUTCAR").write_text(text + "".join(
+            f" {i} f = 1.0 THz 6.28 2PiTHz 33.35 cm-1 4.14 meV\n" for i in (2, 3)
+        ) + footer)
+        observation = analyze_dfpt()
+        assert observation["mode_count"] == 3 and observation["status"] == "observed"
+        assert observation["qualification_ceiling"] == "not_qualified"
     finally:
         process.kill()
         process.wait()
