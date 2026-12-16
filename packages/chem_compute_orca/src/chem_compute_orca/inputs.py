@@ -156,23 +156,27 @@ def inspect_input(text: str) -> dict[str, Any]:
     }
 
 
-def audit_input(text: str) -> dict[str, Any]:
+def geometry_blockers(atoms, charge, multiplicity):
     from ase.data import atomic_numbers
 
+    if any(
+        symbol not in atomic_numbers or not all(math.isfinite(v) for v in xyz)
+        for symbol, xyz in atoms
+    ):
+        return ["orca_unknown_element_or_nonfinite_coordinate"]
+    if atoms and charge is not None and multiplicity is not None:
+        electrons = sum(atomic_numbers[symbol] for symbol, _ in atoms) - charge
+        unpaired = multiplicity - 1
+        if electrons <= 0 or unpaired > electrons or (electrons - unpaired) % 2:
+            return ["orca_electron_multiplicity_parity_mismatch"]
+    return []
+
+
+def audit_input(text: str) -> dict[str, Any]:
     parsed = inspect_input(text)
     blockers = parsed["blockers"].copy()
     atoms = parsed["atoms"]
-    if atoms:
-        if any(
-            symbol not in atomic_numbers or not all(math.isfinite(v) for v in xyz)
-            for symbol, xyz in atoms
-        ):
-            blockers.append("orca_unknown_element_or_nonfinite_coordinate")
-        elif parsed["charge"] is not None:
-            electrons = sum(atomic_numbers[symbol] for symbol, _ in atoms) - parsed["charge"]
-            unpaired = parsed["multiplicity"] - 1
-            if electrons <= 0 or unpaired > electrons or (electrons - unpaired) % 2:
-                blockers.append("orca_electron_multiplicity_parity_mismatch")
+    blockers.extend(geometry_blockers(atoms, parsed["charge"], parsed["multiplicity"]))
     return {
         key: parsed[key]
         for key in (
