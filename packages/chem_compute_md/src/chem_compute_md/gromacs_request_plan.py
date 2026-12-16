@@ -316,7 +316,22 @@ def _gromacs_resources(resources: JsonDict) -> tuple[JsonDict, list[str]]:
     cpus = cpu_values[0] if cpu_values else 1
     if len(set(cpu_values)) > 1:
         blockers.append("gromacs_resource_cpus_conflicting")
-    walltime = str(resources.get("walltime") or "00:10:00")
+    if (
+        "time" in resources
+        and "walltime" in resources
+        and resources["time"] != resources["walltime"]
+    ):
+        blockers.append("gromacs_walltime_conflicting")
+    walltime = str(resources.get("walltime", resources.get("time", "00:10:00")))
+    node = resources.get("nodelist")
+    if node is not None and (
+        not isinstance(node, str) or not re.fullmatch("[A-Za-z0-9][A-Za-z0-9_.-]*", node)
+    ):
+        blockers.append("gromacs_nodelist_invalid")
+        node = None
+    immediate = resources.get("immediate", False)
+    if not isinstance(immediate, bool):
+        blockers.append("gromacs_immediate_invalid")
     seconds = _walltime_seconds(walltime)
     if nodes <= 0:
         blockers.append("gromacs_resource_nodes_invalid")
@@ -346,6 +361,8 @@ def _gromacs_resources(resources: JsonDict) -> tuple[JsonDict, list[str]]:
             "walltime": walltime,
             "walltime_seconds": seconds,
             "partition": partition,
+            **({"nodelist": node} if node else {}),
+            **({"immediate": True} if immediate is True else {}),
             **({"mem": memory} if memory else {}),
         },
         blockers,

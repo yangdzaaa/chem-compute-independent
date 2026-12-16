@@ -39,6 +39,7 @@ def _gromacs_submit_command(plan: JsonDict) -> str:
         "#!/usr/bin/env bash",
         f"#SBATCH --job-name={plan['job_name']}",
         f"#SBATCH --nodes={resources['nodes']}",
+        *([f"#SBATCH --nodelist={resources['nodelist']}"] if resources.get("nodelist") else []),
         f"#SBATCH --cpus-per-task={resources['cpus_per_task']}",
         f"#SBATCH --time={resources['walltime']}",
         f"#SBATCH --output={plan['deffnm']}.slurm.out",
@@ -59,6 +60,7 @@ def _gromacs_submit_command(plan: JsonDict) -> str:
     if resources.get("mem"):
         script_lines.insert(3, f"#SBATCH --mem={resources['mem']}")
     script = "\n".join(script_lines)
+    immediate = " --immediate" if resources.get("immediate") else ""
     return "\n".join(
         [
             "set -euo pipefail",
@@ -80,7 +82,7 @@ def _gromacs_submit_command(plan: JsonDict) -> str:
             script,
             "SBATCH_SCRIPT",
             'sed -i "s/CHEM_TPR_SHA256_PLACEHOLDER/$expected_tpr_sha256/g" "$script_path"',
-            f'job_id=$(sbatch --parsable --chdir={quote_linux(workdir)} "$script_path")',
+            f'job_id=$(sbatch{immediate} --parsable --chdir={quote_linux(workdir)} "$script_path")',
             'printf "%s\\n" "$job_id" > .chem-compute-gromacs-submit.lock/job-id',
             'printf "JOB_ID=%s\\n" "$job_id"',
         ]
