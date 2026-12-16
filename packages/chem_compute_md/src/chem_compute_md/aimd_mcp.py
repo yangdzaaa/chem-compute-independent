@@ -11,7 +11,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, model_validator
 
 from .aimd_models import (
     EXPORT_SCHEMA,
@@ -173,12 +173,16 @@ class MlpBackfill(BaseModel):
 
     split: Literal["train", "validation", "test"]
     energy_reference: Annotated[str, Field(min_length=1, max_length=128)]
+    require_stress_tensor: bool = Field(
+        default=False,
+        description="Require a six-component Cauchy stress tensor on every new or reused label.",
+    )
     previous_manifest_path: PathText | None = None
     previous_manifest_sha256: Digest | None = None
     reuse_frame_ids: list[Digest] = Field(
         default_factory=list,
         max_length=128,
-        description="Reuse accepted EXTXYZ artifacts in the pinned previous bundle without loading their DFT caches.",
+        description="Reuse accepted EXTXYZ artifacts recorded by the pinned previous bundle, including inherited artifacts.",
     )
 
 
@@ -186,7 +190,9 @@ class Bind(Request):
     operation: Literal["bind"]
     selection_manifest_path: PathText
     selection_manifest_sha256: Digest
-    labels: list[BoundLabel] = Field(min_length=1, max_length=128)
+    labels: list[BoundLabel] = Field(
+        max_length=128, description="May be empty when publishing verified reused label artifacts."
+    )
     method_ref: Annotated[str, Field(min_length=1, max_length=256)]
     energy_kind: Energy
     max_export_bytes: int | None = Field(default=None, ge=1)
@@ -195,6 +201,12 @@ class Bind(Request):
         default=None, description="New project-local training bundle directory."
     )
     detail: WireDetail = "summary"
+
+    @model_validator(mode="after")
+    def check_label_batch(self) -> Bind:
+        if not self.labels and not (self.mlp_backfill and self.mlp_backfill.reuse_frame_ids):
+            raise ValueError("bind requires new labels or reusable frame IDs")
+        return self
 
 
 REQUEST = TypeAdapter(
@@ -325,7 +337,7 @@ def _bind(paths, store, request, destination):
             expected = selection_frame_identity(read_aimd_frame(connection, item["step"]))
             if any(item.get(key) != value for key, value in expected.items()):
                 raise ValueError("selection_manifest_frame_does_not_match_store")
-        segments = trajectory_metadata(connection)["segments"]
+        segments = trajectory_metadata(connection, extent=False)["segments"]
         manifest["source_segments"] = segments
         if manifest.get("trajectory_id") != segments[0]["source"].get("trajectory_id"):
             raise ValueError("selection_manifest_mother_trajectory_does_not_match_store")
@@ -355,7 +367,14 @@ def _bind(paths, store, request, destination):
         else:
             for item in entries:
                 try:
-                    labels.append(_bound_label(frame, item, request.energy_kind))
+                    label = _bound_label(frame, item, request.energy_kind)
+                    if (
+                        backfill is not None
+                        and backfill.require_stress_tensor
+                        and label["stress_ev_per_angstrom3"] is None
+                    ):
+                        raise ValueError("MLP label requires tensor stress evidence")
+                    labels.append(label)
                 except ValueError as exc:
                     rejected.append({"frame_id": item.frame_id, "reason": str(exc)})
     return bind_aimd_dft_labels(
@@ -386,7 +405,7 @@ def _reused_bindings(paths, request, selection, previous):
         or ids.intersection(item.frame_id for item in request.labels)
     ):
         raise ValueError("reuse requires distinct frame IDs and a pinned previous MLP bundle")
-    frames = {item["frame_id"]: item["filename"] for item in selection["frames"]}
+    frames = {item["frame_id"]: item for item in selection["frames"]}
     if not ids <= frames.keys():
         raise ValueError("reused frame is absent from the pinned selection")
     mother = selection["trajectory_id"]
@@ -396,31 +415,53 @@ def _reused_bindings(paths, request, selection, previous):
     ):
         raise ValueError("reused label lineage disagrees with the requested mother or split")
     bundle = paths.file(backfill.previous_manifest_path).parent
+    inherited = {item["frame_id"]: item for item in previous.get("reused_labels", [])}
     results = []
     for frame_id in sorted(ids):
-        name = frames[frame_id]
-        binding = previous["mlp_bindings"].get(name)
+        frame = frames[frame_id]
+        name = frame["filename"]
+        if receipt := inherited.get(frame_id):
+            binding = receipt["binding"]
+            artifact = Path(receipt["path"])
+            expected_digest = binding["source"]["source_sha256"]
+            origin_manifest = receipt["manifest_sha256"]
+        else:
+            binding = previous["mlp_bindings"].get(name)
+            artifact = bundle / name
+            expected_digest = previous["file_sha256"].get(name)
+            origin_manifest = backfill.previous_manifest_sha256
         if (
             not binding
             or binding["frame_id"] != frame_id
             or binding["split"] != backfill.split
             or binding["trajectory_id"] != mother
             or binding["parent_id"] != mother
+            or lineage["trajectory_frame_ids"].get(mother, {}).get(str(frame["step"])) != frame_id
+            or lineage["geometry_splits"].get(frame["geometry_sha256"]) != backfill.split
+            or any(
+                binding["source"].get(key) != value for key, value in lineage["contract"].items()
+            )
+            or binding["source"].get("origin_trajectory_ref") != mother
+            or artifact.name != name
         ):
             raise ValueError("reused frame has no accepted binding in the requested split")
-        path = paths.file(bundle / name)
+        path = paths.file(artifact)
         with path.open("rb") as stream:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        if digest != binding["source"]["source_sha256"] or digest != previous["file_sha256"].get(
-            name
-        ):
+        if digest != binding["source"]["source_sha256"] or digest != expected_digest:
             raise ValueError("reused binding artifact hash differs from the previous MLP manifest")
+        if backfill.require_stress_tensor:
+            from ase.io import read
+
+            atoms = read(path, format="extxyz")
+            if atoms.calc is None or "stress" not in atoms.calc.results:
+                raise ValueError("reused label lacks tensor stress evidence")
         results.append(
             dict(
                 frame_id=frame_id,
                 path=str(path),
                 binding=binding,
-                manifest_sha256=backfill.previous_manifest_sha256,
+                manifest_sha256=origin_manifest,
             )
         )
     return results
@@ -479,6 +520,7 @@ def _response_summary(request, result):
                     "filename",
                     "pair_event",
                     "interface_event",
+                    "event_cohort",
                 )
                 if key in item
             }
@@ -719,21 +761,13 @@ def _execute(operation, paths, store):
     if isinstance(operation, Vibrations):
         from .aimd_vibrations import analyze_aimd_vibrations
 
-        result = analyze_aimd_vibrations(
-            store, operation.options.model_dump(), check_source=paths.file
+        return analyze_aimd_vibrations(
+            store,
+            operation.options.model_dump(),
+            check_source=paths.file,
+            bin_page=(operation.bin_offset, operation.bin_limit),
+            group_page=(operation.group_offset, operation.group_limit),
         )
-        spectrum = result["spectrum"]
-        for key in ("frequencies_thz", "density_per_thz", "lags_fs", "normalized_vacf"):
-            if spectrum.get(key) is not None:
-                spectrum[key] = _window(spectrum[key], operation.bin_offset, operation.bin_limit)
-        if groups := spectrum.get("groups"):
-            spectrum["groups"] = _window(groups, operation.group_offset, operation.group_limit)
-            for group in spectrum["groups"]["items"]:
-                if group["density_per_thz"] is not None:
-                    group["density_per_thz"] = _window(
-                        group["density_per_thz"], operation.bin_offset, operation.bin_limit
-                    )
-        return result
     if isinstance(operation, Select):
         page = operation.event_page
         if page is None and operation.expected_evidence_sha256 is not None:

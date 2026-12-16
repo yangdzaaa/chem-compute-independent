@@ -298,6 +298,22 @@ With `analyze`, use the equilibrated window and the ensemble actually run. The f
 
 Velocity-derived temperature uses Cartesian lab-frame velocities and the declared DOF. Provide isotope mass overrides and account for constrained atoms and removed center-of-mass motion in the source velocities and DOF. For NVE, select reported kinetic energy or velocities as a consistent basis. For NVT or NPT, set `extended_energy_applicable` only when the reported extended conserved term matches the integrator and coupling terms. Known failed or ambiguous SCF frames break the statistics. Use `scf_policy="converged_only"` when convergence must be documented. Pressure targets require thermodynamic pressure evidence, and density uses total mass over the periodic cell volume. Effective sample size is conditional on the observed uniform cadence and selected window.
 
+Use `frozen_atoms` with zero-based indices when computing kinetic energy from the remaining atoms. The supplied DOF must fit the active atoms. Velocity-based NVE drift is fitted within contiguous blocks of the same velocity origin. Enable `pressure_tensor_statistics` for the six compression-positive components of minus the Cauchy stress, in GPa. Compare the observation count and `source_counts` with the analyzed frame count to identify missing tensor evidence and mixed sources.
+
+```json mcp=md_analysis_aimd case=nve-pressure-tensor
+{
+  "project_root": "/absolute/project",
+  "request": {
+    "operation": "analyze", "store_path": "thermo.db",
+    "options": {
+      "ensemble": "NVE", "nve_kinetic_source": "velocities", "frozen_atoms": [0],
+      "kinetic_degrees_of_freedom": 3, "pressure_tensor_statistics": true,
+      "max_abs_drift_ev_per_atom_ps": 0.1
+    }
+  }
+}
+```
+
 Use `vibrations` to compare reported and coordinate-derived velocity series in separate calls. A VASP CONTCAR can provide one raw Cartesian snapshot with `velocity_contcar_path`, its native step and segment-local time. Ingest checks cell, positions and atom order. For coordinate differences, declare a physical displacement bound below half the shortest periodic lattice vector. The centered stencil uses actual neighbor times, and `remove_cell_affine` uses fractional differences and the midpoint cell under cell motion. A missing observation, rejected SCF step, unsafe interval or unavailable velocity breaks the series. Compare the reported frame evidence before interpreting derivative amplitudes near Nyquist.
 
 ```json mcp=md_analysis_aimd case=vasp-snapshot-velocity
@@ -333,6 +349,22 @@ Use `vibrations` to compare reported and coordinate-derived velocity series in s
 VACF uses rectangular contiguous blocks and normalizes by the zero lag. The spectrum uses the declared taper and a one-sided periodogram, normalized by the discrete integral over THz. Check the number of completed blocks, discarded samples, Nyquist and frequency-bin width. A different observed cadence starts a fresh block and shorter blocks remain unused. Use the velocity preview to inspect irregular time grids, then choose a verified sampling interval or a contiguous window. Declare frozen atoms, isotope masses and kinetic degrees of freedom where applicable. General constraints and center-of-mass removal require the corresponding source coordinates or velocities and a justified DOF. Spectral assignment and convergence require separate evidence.
 
 Group densities sum bin-by-bin to the total spectrum when all group pages are read. Molecule groups partition the active atoms by explicit zero-based membership and sum atomic power within each molecule. For `interface_layer`, exclude the surface indices from active atoms, and provide `interface_surface_atoms` and the nearest-image distance cutoff. An atom that changes membership within a completed spectral block contributes that block to `crossing`. Compare group power fractions and atom-block counts before assigning modes. Group and frequency pages share the global normalization.
+
+Set `analysis_max_frequency_thz` below Nyquist to return only bins up to that frequency. Normalization stays over the full spectrum, and `fraction_of_power_in_frequency_window` reports how much power the window contains. The sampled trajectory alone leaves aliasing unassessed.
+
+```json mcp=md_analysis_aimd case=velocity-frequency-window
+{
+  "project_root": "/absolute/project",
+  "request": {
+    "operation": "vibrations", "store_path": "thermo.db", "bin_limit": 8, "group_limit": 1,
+    "options": {
+      "velocity_source": "reported", "sampling_interval_fs": 1, "block_frames": 32,
+      "window": "boxcar", "grouping": "element", "mass_weighted": false,
+      "analysis_max_frequency_thz": 100
+    }
+  }
+}
+```
 
 This example previews a second batch after binding the first. Replace the project path and both hashes with the verified artifacts returned by the preceding `select` and `bind` calls.
 
@@ -375,6 +407,30 @@ Use `pair_event` with two zero-based atom indices, entry and exit distance thres
 ```
 
 Use `interface_event` to filter coadsorption, a donor–H–acceptor hydrogen bond or persistent proton reassignment. Coadsorption measures both listed adsorbates against the same site. The hydrogen-bond filter uses the donor–acceptor distance and D–H–A angle in one periodic image arrangement. Transfer detection uses the declared interface oxygen and hydrogen sets. Supply a minimum time between events and inspect the before, entry, confirmation and selected source references.
+
+Use `interface_event_witnesses` when a primary event requires earlier confirmations of other kinds. Each witness shares the requested number of primary atoms, lies inside `lookback_fs`, and comes from the same contiguous observation block. The event carries each matched witness and its periodic images. Set `include_event_background=true` to place frames outside confirmed event windows in separate strata and share the same physical spacing and frame budget. The result describes a geometric sequence. A causal interpretation requires separate evidence.
+
+```json mcp=md_analysis_aimd case=compound-interface-event
+{
+  "project_root": "/absolute/project",
+  "request": {
+    "operation": "select", "store_path": "compound.db", "event_page": {"offset": 0, "limit": 1},
+    "options": {
+      "interface_event": {
+        "kind": "hydrogen_bond", "atoms": [0, 1, 2], "enter_angstrom": 2.4, "leave_angstrom": 2.7,
+        "minimum_event_separation_fs": 3, "before_fs": 1, "after_fs": 1
+      },
+      "interface_event_witnesses": {
+        "lookback_fs": 4, "minimum_shared_atoms": 2,
+        "conditions": [{
+          "kind": "coadsorption", "atoms": [3, 0, 2], "enter_angstrom": 2, "leave_angstrom": 2.4,
+          "minimum_event_separation_fs": 3, "before_fs": 0, "after_fs": 0
+        }]
+      }
+    }
+  }
+}
+```
 
 Use `displacement` for endpoint motion by element or declared molecule. Specify the largest physically admissible displacement and time interval between saves. Each molecule's first atom defines its identity against the nominated surface. Molecular motion is the mass-weighted sum of unwrapped atom increments. Gaps, rejected SCF frames and intervals without a unique image start a fresh block. Use `frame` on the returned steps to read original geometries. This single-origin, per-block endpoint statistic does not estimate a diffusion coefficient or identify molecular bonds.
 
@@ -446,6 +502,29 @@ Compare `replayed_segments` and `first_recomputed_segment` to localize sealed up
 Use `normalized_source_frames_read` to distinguish ingest work from committed frames. On a rejected sealed replay, `ingest_attempt` reports complete frames decoded before the rollback and bytes hashed. The conflicting companion row is identified separately by path and native step.
 
 When one label needs repair in the same selection, submit just that label and list the accepted IDs from the pinned previous bundle in `mlp_backfill.reuse_frame_ids`. The response includes the verified original EXTXYZ paths and bindings under `reused_labels`, while `mlp_bindings` lists the new files. A changed prior artifact or split blocks reuse. Inspect `label_stores_read` to see how many requested label caches were opened.
+
+For subsequent repairs, pin the latest manifest. Its inherited `reused_labels` entries can be carried forward again when their files, frame identity, mother split and training contract still match. Each inherited entry retains the SHA-256 of the manifest that originally accepted the label.
+
+```json mcp=md_analysis_aimd case=carry-forward-labels
+{
+  "project_root": "/absolute/project", "execute": true,
+  "request": {
+    "operation": "bind", "store_path": "run.db", "destination": "carried-labels",
+    "selection_manifest_path": "selected-2/manifest.json",
+    "selection_manifest_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "method_ref": "vasp-pbe-v1", "energy_kind": "electronic_free_energy_ev", "labels": [],
+    "mlp_backfill": {
+      "split": "train", "energy_reference": "vasp-electronic-free-energy",
+      "require_stress_tensor": true,
+      "previous_manifest_path": "single-label-repair/manifest.json",
+      "previous_manifest_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "reuse_frame_ids": ["0000000000000000000000000000000000000000000000000000000000000000"]
+    }
+  }
+}
+```
+
+For a carry-forward operation, replace the previous manifest digest and list the accepted IDs in the pinned selection. An empty `labels` list opens zero DFT caches. Use `require_stress_tensor` when training requires all six stress components. A scalar pressure record leaves tensor stress missing. Read the EXTXYZ at each returned path using its binding and verify the file digest before merging the labels into a training set.
 
 ```json mcp=md_analysis_aimd case=single-label-repair
 {

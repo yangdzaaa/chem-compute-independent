@@ -5,7 +5,9 @@ from math import cos, pi, sin
 import numpy as np
 import pytest
 from ase import units
+from chem_compute_md.aimd_displacement import analyze_aimd_displacement
 from chem_compute_md.aimd_models import VibrationOptions
+from chem_compute_md.aimd_sampling import analyze_aimd_trajectory
 from chem_compute_md.aimd_trajectory import get_aimd_frame, ingest_aimd_trajectory
 from chem_compute_md.aimd_vibrations import _SpectralBlocks, analyze_aimd_vibrations
 
@@ -87,12 +89,21 @@ def test_reported_velocity_origin_changes_break_blocks_without_differencing(tmp_
     second.write_text(head + "Direct configuration= 0\n0.5 0 0\n")
     snapshot.write_text(head + "Direct\n0.5 0 0\n\n0.2 0 0\n")
     vectors.write_text("".join(f"1\ni={i}, time={i}\nH 0.1 0 0\n" for i in range(7)))
+    thermo_before, thermo_after = tmp_path / "OSZICAR.a", tmp_path / "OSZICAR.b"
+    thermo_before.write_text("".join(f"{i} T= 300 F= -5\n" for i in range(7)))
+    thermo_after.write_text("0 T= 300 F= -5\n")
     store = tmp_path / "origins.db"
     shared = dict(format="vasp_xdatcar", timestep_fs=1, trajectory_id="reported")
     result = ingest_aimd_trajectory(
         store,
         [
-            dict(shared, path=first, velocity_path=vectors, velocity_unit="angstrom/fs"),
+            dict(
+                shared,
+                path=first,
+                velocity_path=vectors,
+                velocity_unit="angstrom/fs",
+                thermo_path=thermo_before,
+            ),
             dict(
                 shared,
                 path=second,
@@ -101,6 +112,7 @@ def test_reported_velocity_origin_changes_break_blocks_without_differencing(tmp_
                 velocity_contcar_path=snapshot,
                 velocity_contcar_native_step=0,
                 velocity_contcar_time_fs=0,
+                thermo_path=thermo_after,
             ),
         ],
     )
@@ -112,6 +124,13 @@ def test_reported_velocity_origin_changes_break_blocks_without_differencing(tmp_
     assert report["excluded"]["reported_origin_boundaries"] == 1
     assert report["spectrum"]["complete_blocks"] == 0
     assert report["spectrum"]["discarded_velocity_samples"] == 8
+    health = analyze_aimd_trajectory(
+        store,
+        dict(ensemble="NVE", nve_kinetic_source="velocities", max_abs_drift_ev_per_atom_ps=0.01),
+    )["ensemble_health"]
+    assert health["fitted_drift_blocks"] == 1
+    assert health["worst_block_drift_ev_per_atom_ps"] == pytest.approx(0)
+    assert health["drift_within_limit"] is None
 
 
 def test_irregular_triclinic_cell_velocity_removes_affine_motion_and_respects_gaps(tmp_path):
@@ -162,6 +181,65 @@ def test_irregular_triclinic_cell_velocity_removes_affine_motion_and_respects_ga
     assert cartesian["excluded"] == {"variable_cell_requires_affine_correction": 4}
     reported = analyze_aimd_vibrations(store, dict(velocity_source="reported"))
     assert reported["excluded"] == {"missing_reported_velocity": 6}
+
+
+def test_affine_displacement_and_velocity_across_changed_save_cadence(tmp_path):
+    segments = []
+    for name, step_offset, time_offset, cadence in (
+        ("before", 0, 0, 1),
+        ("after", 5, 5, 0.5),
+    ):
+        positions, cells = tmp_path / f"{name}.xyz", tmp_path / f"{name}.cell"
+        with positions.open("w") as pos, cells.open("w") as cell:
+            cell.write("# Step Time [fs] Ax [angstrom] Ay Az Bx By Bz Cx Cy Cz Volume\n")
+            for native in range(6):
+                local = cadence * native
+                time = local + time_offset
+                length = 8 + 0.2 * time
+                fraction = (0.97 + 0.02 * time) % 1
+                pos.write(f"1\ni={native}, time={local}\nH {fraction * length:.16g} 0 0\n")
+                cell.write(f"{native} {local} {length} 0 0 2 7 0 0 0 6 {length * 42}\n")
+        segments.append(
+            dict(
+                format="cp2k_xyz",
+                path=positions,
+                cell_path=cells,
+                expected_last_step=5,
+                step_offset=step_offset,
+                time_offset_fs=time_offset,
+                trajectory_id="affine-cadence",
+            )
+        )
+    store = tmp_path / "affine.db"
+    assert ingest_aimd_trajectory(store, segments)["frame_count"] == 11
+    options = dict(max_displacement_angstrom=0.3, max_interval_fs=1.1)
+    displacement = analyze_aimd_displacement(
+        store, options | {"coordinate_frame": "remove_cell_affine"}
+    )
+    assert displacement["contiguous_intervals"] == 10
+    assert displacement["block_count"] == 1
+    block = displacement["blocks"][0]
+    expected_motion = 0.02 * (8 * 7.5 + 0.1 * 7.5**2)
+    assert block["elements"]["H"]["mean_squared_angstrom2"] == pytest.approx(expected_motion**2)
+    preview = analyze_aimd_vibrations(
+        store,
+        dict(
+            velocity_source="coordinate_difference",
+            coordinate_frame="remove_cell_affine",
+            displacement_bound_angstrom=0.3,
+            sample_limit=16,
+            sampling_interval_fs=0.5,
+            block_frames=8,
+        ),
+    )
+    assert preview["excluded"]["restart_cadence_boundary_derivatives"] == 1
+    assert [row["step"] for row in preview["samples"]] == [1, 2, 3, 4, 6, 7, 8, 9]
+    for row in preview["samples"]:
+        assert row["velocities_angstrom_per_fs"][0] == pytest.approx(
+            [0.02 * (8 + 0.2 * row["time_fs"]), 0, 0]
+        )
+    assert preview["spectrum"]["complete_blocks"] == 0
+    assert analyze_aimd_displacement(store, options)["contiguous_intervals"] == 0
 
 
 def test_vasp_reported_and_coordinate_spectra_match_oscillator_without_crossing_gap(tmp_path):

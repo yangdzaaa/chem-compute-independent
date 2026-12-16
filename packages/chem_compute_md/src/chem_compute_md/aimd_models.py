@@ -224,6 +224,8 @@ class SamplingOptions(SamplingWindow):
     kinetic_degrees_of_freedom: int | None = Field(default=None, ge=1)
     nve_kinetic_source: Literal["reported", "velocities"] = "reported"
     mass_overrides_amu: dict[int, float] = Field(default_factory=dict)
+    frozen_atoms: list[int] = Field(default_factory=list, max_length=2048)
+    pressure_tensor_statistics: bool = False
     target_pressure_gpa: float | None = None
     pressure_tolerance_gpa: float | None = Field(default=None, ge=0)
     target_density_g_cm3: float | None = Field(default=None, gt=0)
@@ -280,6 +282,7 @@ class VibrationOptions(SamplingWindow):
     sample_offset: int = Field(default=0, ge=0)
     spectral_block_offset: int = Field(default=0, ge=0)
     spectral_block_limit: int = Field(default=0, ge=0, le=32)
+    analysis_max_frequency_thz: float | None = Field(default=None, gt=0)
     grouping: Literal["all", "element", "molecule", "interface_layer"] = "all"
     molecule_groups: dict[str, list[int]] = Field(default_factory=dict, max_length=128)
     interface_surface_atoms: list[int] = Field(default_factory=list, max_length=2048)
@@ -302,6 +305,13 @@ class VibrationOptions(SamplingWindow):
         )
         if layer_settings != (self.grouping == "interface_layer",) * 2:
             raise ValueError("interface layer grouping requires both surface atoms and a cutoff")
+        if self.analysis_max_frequency_thz is not None and (
+            self.sampling_interval_fs is None
+            or self.analysis_max_frequency_thz >= 500 / self.sampling_interval_fs
+        ):
+            raise ValueError(
+                "analysis_max_frequency_thz requires a declared interval and a frequency below Nyquist"
+            )
         return self
 
 
@@ -388,6 +398,14 @@ class InterfaceEvent(BaseModel):
         return self
 
 
+class InterfaceEventWitnesses(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    conditions: list[InterfaceEvent] = Field(min_length=1, max_length=2)
+    lookback_fs: float = Field(gt=0)
+    minimum_shared_atoms: int = Field(default=2, ge=1, le=3)
+
+
 class SelectionOptions(SamplingWindow):
     observable: Literal[
         "temperature_k",
@@ -414,6 +432,8 @@ class SelectionOptions(SamplingWindow):
     converged_only: bool = False
     pair_event: PairEvent | None = None
     interface_event: InterfaceEvent | None = None
+    interface_event_witnesses: InterfaceEventWitnesses | None = None
+    include_event_background: bool = False
     event_clip_max_frames: int | None = Field(
         default=None,
         ge=2,
@@ -425,6 +445,28 @@ class SelectionOptions(SamplingWindow):
     def check_bins(self) -> SelectionOptions:
         if self.pair_event is not None and self.interface_event is not None:
             raise ValueError("choose one pair or interface event filter")
+        witnesses = self.interface_event_witnesses
+        if witnesses is not None:
+            if self.interface_event is None:
+                raise ValueError("interface event witnesses require a primary interface event")
+            kinds = {
+                self.interface_event.kind,
+                *(condition.kind for condition in witnesses.conditions),
+            }
+            if len(kinds) != 1 + len(witnesses.conditions):
+                raise ValueError("primary and witness interface events must have distinct kinds")
+            if "proton_transfer" in kinds and (
+                self.interface is None or not self.interface.hydrogen_atoms
+            ):
+                raise ValueError(
+                    "proton transfer requires interface oxygen and hydrogen selections"
+                )
+        if (
+            self.include_event_background
+            and self.pair_event is None
+            and self.interface_event is None
+        ):
+            raise ValueError("event background requires an event filter")
         if (
             self.event_clip_max_frames is not None
             and self.pair_event is None

@@ -164,7 +164,7 @@ def _measure(rows, request, active, symbols, pbc, molecules, masses, surface):
 def analyze_aimd_displacement(store_path, options, *, check_source=None):
     request = DisplacementOptions.model_validate(options)
     with trajectory_snapshot(store_path, check_source=check_source) as connection:
-        meta = trajectory_metadata(connection)
+        meta = trajectory_metadata(connection, extent=False)
         symbols = meta["symbols"]
         active = _indices(
             request.atoms if request.atoms is not None else range(len(symbols)), symbols
