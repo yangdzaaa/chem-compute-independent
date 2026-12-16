@@ -26,6 +26,94 @@ def test_spectral_grid_rejects_small_absolute_jitter_and_loss_of_timestamp_resol
         assembler.add(1e15, 1, vector, None)
 
 
+def test_restart_cadence_change_excludes_boundary_derivative_and_keeps_comparable_blocks(tmp_path):
+    sources = []
+    for name, offset, time_offset, dt, size in (
+        ("fast", 0, 0, 1, 10),
+        ("slow", 9, 9, 2, 10),
+        ("slow-restart", 18, 27, 2, 10),
+    ):
+        path = tmp_path / f"{name}.xyz"
+        with path.open("w") as output:
+            for step in range(size):
+                time = time_offset + step * dt
+                output.write(f"1\ni={step}, time={step * dt}\nH {1 + time**2 * 0.001} 0 0\n")
+        sources.append(
+            dict(
+                format="cp2k_xyz",
+                path=path,
+                trajectory_id="three-segment",
+                step_offset=offset,
+                time_offset_fs=time_offset,
+                first_native_step=0,
+                expected_last_step=size - 1,
+                fixed_cell_angstrom=[[10, 0, 0], [0, 10, 0], [0, 0, 10]],
+            )
+        )
+    store = tmp_path / "series.db"
+    receipt = ingest_aimd_trajectory(store, sources)
+    assert receipt["frame_count"] == 28, receipt
+    request = dict(
+        velocity_source="coordinate_difference",
+        displacement_bound_angstrom=0.3,
+        block_frames=8,
+        spectral_block_limit=2,
+        sample_limit=32,
+    )
+    fast = analyze_aimd_vibrations(store, request | {"sampling_interval_fs": 1})
+    slow = analyze_aimd_vibrations(store, request | {"sampling_interval_fs": 2})
+    assert fast["excluded"]["restart_cadence_boundary_derivatives"] == 1
+    assert fast["spectrum"]["complete_blocks"] == 1
+    first = fast["spectrum"]["block_page"]["items"][0]
+    assert (first["first_step"], first["last_step"]) == (1, 8)
+    assert slow["spectrum"]["complete_blocks"] == 2
+    second = slow["spectrum"]["block_page"]["items"][1]
+    assert (second["first_segment"], second["last_segment"]) == (1, 2)
+    assert {item["step"] for item in slow["samples"]}.isdisjoint({0, 9, 27})
+    same_grid = next(item for item in slow["samples"] if item["step"] == 18)
+    assert [row["segment"] for row in same_grid["source_frames"]] == [1, 1, 2]
+    for sample in slow["samples"]:
+        assert sample["velocities_angstrom_per_fs"][0][0] == pytest.approx(
+            0.002 * sample["time_fs"]
+        )
+
+
+def test_reported_velocity_origin_changes_break_blocks_without_differencing(tmp_path):
+    head = "AIMD\n1\n20 0 0\n0 20 0\n0 0 20\nH\n1\n"
+    first, second, snapshot, vectors = (
+        tmp_path / name for name in ("XDATCAR.a", "XDATCAR.b", "CONTCAR", "vectors.xyz")
+    )
+    first.write_text(head + "".join(f"Direct configuration= {i}\n0.5 0 0\n" for i in range(7)))
+    second.write_text(head + "Direct configuration= 0\n0.5 0 0\n")
+    snapshot.write_text(head + "Direct\n0.5 0 0\n\n0.2 0 0\n")
+    vectors.write_text("".join(f"1\ni={i}, time={i}\nH 0.1 0 0\n" for i in range(7)))
+    store = tmp_path / "origins.db"
+    shared = dict(format="vasp_xdatcar", timestep_fs=1, trajectory_id="reported")
+    result = ingest_aimd_trajectory(
+        store,
+        [
+            dict(shared, path=first, velocity_path=vectors, velocity_unit="angstrom/fs"),
+            dict(
+                shared,
+                path=second,
+                step_offset=7,
+                time_offset_fs=7,
+                velocity_contcar_path=snapshot,
+                velocity_contcar_native_step=0,
+                velocity_contcar_time_fs=0,
+            ),
+        ],
+    )
+    assert result["frame_count"] == 8
+    report = analyze_aimd_vibrations(
+        store, dict(velocity_source="reported", sampling_interval_fs=1, block_frames=8)
+    )
+    assert report["velocity_sample_origins"] == {"indexed_xyz": 7, "vasp_contcar": 1}
+    assert report["excluded"]["reported_origin_boundaries"] == 1
+    assert report["spectrum"]["complete_blocks"] == 0
+    assert report["spectrum"]["discarded_velocity_samples"] == 8
+
+
 def test_irregular_triclinic_cell_velocity_removes_affine_motion_and_respects_gaps(tmp_path):
     coordinates = tmp_path / "motion.xyz"
     cells = tmp_path / "motion.cell"
