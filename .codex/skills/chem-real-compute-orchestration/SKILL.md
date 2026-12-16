@@ -936,7 +936,7 @@ To retract scientific acceptance on an attempt, set `acceptance_withdrawn=true` 
 {
   "efficiency": {
     "history": {
-      "snapshot_ref": "replace-with-published-snapshot-ref",
+      "snapshot_ref": "<published-snapshot-sha256>",
       "group_limit": 0,
       "detail_ids": ["12"]
     }

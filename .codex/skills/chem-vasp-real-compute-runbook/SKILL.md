@@ -576,6 +576,9 @@ LOBSTER curves use `E-E_F (LOBSTER)` and optical spectra use `photon`. Run separ
     "persistent_cache": true,
     "samples": [{
       "kind": "optics",
+      "id": "optical",
+      "path": "optics.xml.gz",
+      "source_sha256": "<optical-source-sha256>",
       "response": "density",
       "polarization": [1, 1, 0],
       "photon_window_ev": [0.25, 1.5]
@@ -589,7 +592,10 @@ Supply the hash-bound XML source fields and use the dielectric comment and Carte
 ```json mcp=sumo_band_dos_render case=gw_bse_readback
 {
   "parse_only": true,
-  "analysis_batch": {"detail": true, "samples": [{"kind": "bse"}, {"kind": "gw"}]}
+  "analysis_batch": {"detail": true, "samples": [
+    {"kind": "bse", "id": "bse", "path": "bse.xml", "source_sha256": "<bse-source-sha256>"},
+    {"kind": "gw", "id": "gw", "path": "gw.out", "source_sha256": "<gw-source-sha256>"}
+  ]}
 }
 ```
 

@@ -231,7 +231,12 @@ def skill_bindings(snapshot, source_root, installed_root, helpers):
             if "server" in args and "tool" in args:
                 validate(args, snapshot["public"]["chem_compute_call_tool"]["inputSchema"])
                 definition = snapshot["rows"][args["server"]][tool]
-                validate(args["arguments"], definition["inputSchema"])
+                common = args.get("arguments", {})
+                if "batch" in args:
+                    for item in args["batch"]:
+                        validate({**common, **item["arguments"]}, definition["inputSchema"])
+                else:
+                    validate(common, definition["inputSchema"])
             else:
                 validate(args, by_tool[tool]["inputSchema"])
         except Exception as exc:
