@@ -144,7 +144,17 @@ Use `expected_settings` in `analysis_parameters` to check fixed settings against
 
 When a retry row identifies `review_artifacts`, inspect those files for the bound point and use the project's scoped collection request if copies are missing or incomplete. The list can include both sources of a disagreement. Reuse scans validate file identity across processes. A tolerance or budget change can be reviewed using the same observations. Request selected result fields when only the fit, retry list or replay counters are needed.
 
+For a cutoff–mesh interaction check at fixed geometry, supply the structure snapshot and use the following local acceptance example with the same tool. Preflight orders the four corners by cutoff, then mesh. Compare cutoff shifts at both meshes, mesh shifts at both cutoffs, and their mixed difference in eV/atom. A failed corner identifies one required observation. A complete rectangle outside tolerance leaves the number of further refinements unknown. Use separate scans for vacuum, thickness and supercell changes. Compare `reciprocal_mesh_spacing_inv_angstrom` across cells before interpreting the same integer mesh as the same sampling density.
+
+```json mcp=vasp_task_family_check case=cutoff_mesh
+{"server":"vasp","tool":"vasp_task_family_check","arguments":{"backend":"local","workdir":"/path/to/cutoff-mesh","task_family":"convergence","mode":"acceptance","reuse_observations":true,"modeling_request":{"request_id":"cutoff-mesh","axis":"encut_kpoints","values":{"encut":[400,500],"kpoints":[[2,2,1],[4,4,1]]}},"analysis_parameters":{"policy":"static-specialized-series.v1","tolerance_ev_per_atom":0.002,"interaction_tolerance_ev_per_atom":0.001,"max_additional_values":1}}}
+```
+
+Archived local convergence points can use `vasprun.xml.gz` in place of the plain XML. Check the returned artifact name when collecting a damaged archive. Keep OUTCAR plain for live monitoring and final review.
+
 Use the area of the two exposed faces for surface energy and the number of reference molecules for adsorption energy. For paired clean references, carry the ordered atom map and the independently relaxed structure into the review. Use the frozen and relaxed results with their deformation term. Check comparable spin constraints, solvent and field settings before applying thermal or reservoir shifts. The surface and adsorption formulas here use fixed-charge energies. For adsorption CHE, supply the actual temperature, voltage scale, standard-state reference and stoichiometry. The path handoff carries the static sigma-to-zero energy and a separately named TOTEN reference for NEB comparison.
+
+For a labeled two-face slab, give both `surface_terminations` and the integer `surface_reference_in_plane_matrix` that maps the bulk in-plane cell to the source slab. A nonstoichiometric surface uses the matrix in its reservoir specification. A slab with different faces yields their mean surface energy. Adsorption with extra exchanged species can use `adsorption_reservoirs` with the number of molecular references in the source cell and finite chemical potential bounds for each exchanged species. The frozen and relaxed clean references still describe the same substrate composition. For thermal use, bind the reservoir reference and temperature to the calculation.
 
 For a slab with vacuum along the third lattice vector, check the live `vasp_kpoints_plan` schema and pass these arguments to `chem_compute_call_tool` to preview an explicit Gamma-centered grid.
 

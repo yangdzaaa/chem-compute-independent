@@ -69,9 +69,9 @@ def _review_parameters(axis: str, parameters: dict[str, Any]) -> set[str]:
     if "expected_settings" in optional:
         settings = parameters["expected_settings"]
         supported = {"ENCUT", "ISPIN", "ISMEAR", "SIGMA", "LSOL", "EFIELD", "mesh", "scheme", "shift"}
-        scanned = {"encut": "ENCUT", "kpoints": "mesh"}.get(axis)
+        scanned = {"encut": {"ENCUT"}, "kpoints": {"mesh"}, "encut_kpoints": {"ENCUT", "mesh"}}.get(axis, set())
         if (not isinstance(settings, dict) or not settings or settings.keys() - supported
-                or scanned in settings or any(value is None for value in settings.values())):
+                or scanned.intersection(settings) or any(value is None for value in settings.values())):
             raise ValueError("invalid_convergence_expected_settings")
     return optional
 
@@ -82,6 +82,8 @@ def _convergence_series(request: dict[str, Any], parameters: dict[str, Any]) -> 
     axis, values = request["axis"], request["values"]
     if axis == "volume":
         return _volume_series(request, parameters)
+    if axis == "encut_kpoints":
+        return _cutoff_mesh_series(request, parameters)
     if axis not in ("encut", "kpoints", "vacuum", "layers", "supercell"):
         raise ValueError("unsupported_convergence_axis")
     allowed = {"request_id", "source_structure", "axis", "values"}
@@ -116,6 +118,15 @@ def _convergence_series(request: dict[str, Any], parameters: dict[str, Any]) -> 
             raise ValueError("surface_supercell_requires_in_plane_repeats")
         if observable == "surface_energy":
             required.add("surface_faces")
+            if "surface_terminations" in parameters:
+                required.add("surface_terminations")
+                names = parameters["surface_terminations"]
+                if (not isinstance(names, list) or len(names) != 2
+                        or any(not isinstance(name, str) or not name.strip() for name in names)
+                        or (parameters.get("surface_faces") == "symmetric" and names[0] != names[1])):
+                    raise ValueError("inconsistent_surface_terminations")
+                if "reservoirs" not in parameters:
+                    required.add("surface_reference_in_plane_matrix")
             if "reservoirs" in parameters:
                 required.add("reservoirs")
             if parameters.get("surface_faces") not in ("symmetric", "asymmetric_average"):
@@ -125,6 +136,8 @@ def _convergence_series(request: dict[str, Any], parameters: dict[str, Any]) -> 
             if axis == "layers":
                 raise ValueError("cannot_repeat_adsorbate_inside_slab")
             required.add("adsorbate_indices_1based")
+            if "adsorption_reservoirs" in parameters:
+                required.add("adsorption_reservoirs")
             if "adsorbed_faces" in parameters:
                 required.add("adsorbed_faces")
                 if type(parameters["adsorbed_faces"]) is not int or parameters["adsorbed_faces"] not in (1, 2):
@@ -143,6 +156,14 @@ def _convergence_series(request: dict[str, Any], parameters: dict[str, Any]) -> 
         reference = LocalStructureSnapshot.model_validate(parameters["reference_structure"])
         if not all(reference.pbc) or not reference.species:
             raise ValueError("periodic_reference_cell_required")
+        if observable == "surface_energy" and ("surface_terminations" in parameters or "reservoirs" in parameters):
+            matrix = (parameters["reservoirs"]["in_plane_matrix"] if "reservoirs" in parameters
+                      else parameters.get("surface_reference_in_plane_matrix"))
+            matrix = np.asarray(matrix)
+            if (matrix.shape != (2, 2) or matrix.dtype.kind not in "iu" or np.linalg.det(matrix) <= 0
+                    or not np.allclose(matrix @ np.asarray(reference.lattice_angstrom)[:2],
+                                       np.asarray(source.lattice_angstrom)[:2], atol=2e-6, rtol=0)):
+                raise ValueError("surface_reference_strain_mismatch")
         indices = parameters.get("adsorbate_indices_1based", [])
         if observable == "adsorption_energy" and (
             not isinstance(indices, list) or not indices or len(indices) >= len(source.species)
@@ -196,17 +217,20 @@ def _convergence_series(request: dict[str, Any], parameters: dict[str, Any]) -> 
                 coefficient = slab[anchor] / bulk[anchor]
                 excess = {s: slab[s] - coefficient*bulk[s] for s in sorted(set(bulk) | set(slab))
                           if slab[s]*bulk[anchor] != slab[anchor]*bulk[s]}
-                mu, bounds = spec["chemical_potentials_ev"], spec["bounds_ev"]
-                if not excess or set(excess) != set(mu) or set(bounds) != set(mu) or any(
-                    len(bounds[s]) != 2 or not -np.inf < bounds[s][0] <= mu[s] <= bounds[s][1] < np.inf
-                    for s in mu
-                ):
+                if not excess or not _reservoirs_cover(excess, spec):
                     raise ValueError("excess_species_and_finite_bounds_required")
-                matrix = np.asarray(spec["in_plane_matrix"])
-                if (matrix.shape != (2,2) or matrix.dtype.kind not in "iu" or np.linalg.det(matrix) <= 0
-                        or not np.allclose(matrix @ np.asarray(reference.lattice_angstrom)[:2],
-                                           np.asarray(source.lattice_angstrom)[:2], atol=2e-6, rtol=0)):
-                    raise ValueError("surface_reference_strain_mismatch")
+                meta["excess_atoms"] = excess
+            elif "adsorption_reservoirs" in parameters:
+                spec = parameters["adsorption_reservoirs"]
+                count = spec["molecules_in_source"]
+                if type(count) is not int or count < 1:
+                    raise ValueError("positive_adsorption_reservoir_molecule_count_required")
+                coefficient = count * prod(repeat)
+                delta = Counter(counted.get_chemical_symbols())
+                delta.subtract({element: coefficient * n for element, n in Counter(reference.species).items()})
+                excess = {element: n for element, n in delta.items() if n}
+                if not excess or not _reservoirs_cover(excess, spec):
+                    raise ValueError("adsorption_excess_species_and_finite_bounds_required")
                 meta["excess_atoms"] = excess
             elif any(n * len(reference.species) != Counter(reference.species)[symbol] * len(counted)
                    for symbol, n in Counter(counted.get_chemical_symbols()).items()):
@@ -231,6 +255,41 @@ def _convergence_series(request: dict[str, Any], parameters: dict[str, Any]) -> 
             series.append(_entry(key + "-reference", reference, dict(
                 meta, role="reference", reference_kpoints=parameters["reference_kpoints"])))
     return series
+
+
+def _reservoirs_cover(excess, spec):
+    mu, bounds = spec["chemical_potentials_ev"], spec["bounds_ev"]
+    return (bool(spec["reference_ref"].strip()) and set(excess) == set(mu) == set(bounds)
+            and all(len(bounds[s]) == 2 and -np.inf < bounds[s][0] <= mu[s] <= bounds[s][1] < np.inf
+                    for s in mu))
+
+
+def _cutoff_mesh_series(request: dict[str, Any], parameters: dict[str, Any]) -> list[dict[str, Any]]:
+    from itertools import product
+
+    tolerances = {"tolerance_ev_per_atom", "interaction_tolerance_ev_per_atom"}
+    if (set(request) != {"request_id", "source_structure", "axis", "values"}
+            or set(parameters) - _review_parameters("encut_kpoints", parameters) != {"policy", *tolerances}
+            or any(not _positive(parameters[key]) for key in tolerances)):
+        raise ValueError("invalid_cutoff_mesh_review_parameters")
+    values = request["values"]
+    if not isinstance(values, dict) or set(values) != {"encut", "kpoints"}:
+        raise ValueError("cutoff_mesh_requires_two_cutoffs_and_two_meshes")
+    cutoffs, meshes = values["encut"], values["kpoints"]
+    if (not isinstance(cutoffs, list) or len(cutoffs) != 2 or not all(map(_positive, cutoffs))
+            or cutoffs[0] >= cutoffs[1]):
+        raise ValueError("cutoff_mesh_requires_two_increasing_cutoffs")
+    if (not isinstance(meshes, list) or len(meshes) != 2 or any(
+        not isinstance(mesh, list) or len(mesh) != 3 or any(type(n) is not int or n < 1 for n in mesh)
+        for mesh in meshes
+    ) or meshes[0] == meshes[1] or any(a > b for a, b in zip(*meshes, strict=True))):
+        raise ValueError("cutoff_mesh_requires_two_increasing_meshes")
+    source = LocalStructureSnapshot.model_validate(request["source_structure"])
+    if not all(source.pbc) or not source.species:
+        raise ValueError("periodic_source_required")
+    return [_entry(f"point-{index:03d}", source, {
+        "role": "scan", "axis": "encut_kpoints", "value": {"encut": cutoff, "kpoints": mesh},
+    }) for index, (cutoff, mesh) in enumerate(product(cutoffs, meshes))]
 
 
 def _volume_series(request: dict[str, Any], parameters: dict[str, Any]) -> list[dict[str, Any]]:
@@ -318,6 +377,8 @@ def point_input(entry: dict[str, Any]) -> dict[str, Any]:
         return {"incar_overrides": {"ENCUT": value}}
     if axis == "kpoints":
         return {"kpoints": value}
+    if axis == "encut_kpoints":
+        return {"incar_overrides": {"ENCUT": value["encut"]}, "kpoints": value["kpoints"]}
     return {"poscar_content": entry["poscar"]}
 
 
@@ -331,6 +392,7 @@ def _surface_report(rows: list[dict[str, Any]], parameters: dict[str, Any],
     tolerance = parameters["tolerance_" + unit]
     values, numbers, components = [], [], []
     baseline = {}
+    reservoir = parameters.get("reservoirs" if surface else "adsorption_reservoirs")
     for index in range(0, len(rows), width):
         group = rows[index:index + width]
         meta = group[0]["metadata"]
@@ -373,8 +435,7 @@ def _surface_report(rows: list[dict[str, Any]], parameters: dict[str, Any],
         coefficient = meta["reference_coefficient"]
         difference = group[0]["energy_ev"] - coefficient * group[-1]["energy_ev"]
         if "excess_atoms" in meta:
-            spec = parameters["reservoirs"]
-            mu = spec["chemical_potentials_ev"]
+            mu = reservoir["chemical_potentials_ev"]
             difference -= sum(n * mu[s] for s,n in meta["excess_atoms"].items())
         if not surface:
             difference -= group[1]["energy_ev"]
@@ -397,7 +458,7 @@ def _surface_report(rows: list[dict[str, Any]], parameters: dict[str, Any],
                              active_max_force_ev_per_ang=relaxed_row["active_max_force_ev_per_ang"])
         numbers.append(component[selected_reference + "_value"])
         if "excess_atoms" in meta:
-            shifts = [[-n*(x-mu[s])/denominator for x in spec["bounds_ev"][s]]
+            shifts = [[-n*(x-mu[s])/denominator for x in reservoir["bounds_ev"][s]]
                       for s,n in meta["excess_atoms"].items()]
             component.update(excess_atoms=meta["excess_atoms"],
                              reservoir_range=[numbers[-1]+sum(map(fn,shifts)) for fn in (min,max)])
@@ -405,13 +466,13 @@ def _surface_report(rows: list[dict[str, Any]], parameters: dict[str, Any],
         components.append({**component, "energies_ev": {item["key"]: item["energy_ev"] for item in group},
                            "reference_coefficient": coefficient, "area_angstrom2": meta["area_angstrom2"]})
     spans = [max(numbers[i:]) - min(numbers[i:]) for i in range(len(numbers))]
-    if "reservoirs" in parameters:
+    if reservoir:
         from itertools import permutations
 
         slopes = [{s: -n/c["denominator"] for s,n in c["excess_atoms"].items()} for c in components]
         for i in range(len(numbers)-1):
             spans[i] = max(numbers[j]-numbers[k]+sum(
-                max((slopes[j][s]-slopes[k][s])*(v-mu[s]) for v in spec["bounds_ev"][s])
+                max((slopes[j][s]-slopes[k][s])*(v-mu[s]) for v in reservoir["bounds_ev"][s])
                 for s in mu) for j,k in permutations(range(i,len(numbers)),2))
     selected = next((i for i, span in enumerate(spans[:-2]) if span <= tolerance), None)
     result = {"observable": parameters["observable"], "unit": unit, "observable_values": numbers,
@@ -421,6 +482,8 @@ def _surface_report(rows: list[dict[str, Any]], parameters: dict[str, Any],
               "scope": "mean_over_two_exposed_faces" if surface else "frozen_slab_per_reference_molecule"}
     if surface:
         result["surface_faces"] = parameters["surface_faces"]
+        if "surface_terminations" in parameters:
+            result["surface_terminations"] = parameters["surface_terminations"]
     elif selected_reference == "relaxed":
         result["scope"] = "relaxed_slab_per_reference_molecule"
     result["clean_reference"] = selected_reference
@@ -433,8 +496,10 @@ def _surface_report(rows: list[dict[str, Any]], parameters: dict[str, Any],
         for name in ("frozen", "relaxed"):
             data = [component[name + "_value"] for component in components]
             result["reference_ranges"][name] = [max(data[i:]) - min(data[i:]) for i in range(len(data))]
-    if "reservoirs" in parameters:
-        result.update(reservoirs=parameters["reservoirs"], definition="(E_slab - n E_bulk - sum(excess * mu)) / (2 A)",
+    if reservoir:
+        definition = ("(E_slab - n E_bulk - sum(excess * mu)) / (2 A)" if surface else
+                      "(E_covered - E_clean - N E_molecule - sum(excess * mu)) / N")
+        result.update(reservoirs=reservoir, definition=definition,
                       convergence_scope="worst_case_over_independent_chemical_bounds")
     if selected is not None:
         entry = series[selected * width]
@@ -456,6 +521,29 @@ def _refinement(spans: list[float], tolerance: float, parameters: dict[str, Any]
             "max_additional_values": budget, "fits_budget": None if budget is None else minimum <= budget}
 
 
+def _cutoff_mesh_report(rows: list[dict[str, Any]], parameters: dict[str, Any]) -> dict[str, Any]:
+    if not rows[0]["fixed_settings"].get("potcar") or any(
+        row["fixed_settings"] != rows[0]["fixed_settings"] for row in rows
+    ):
+        return {"status": "incomparable_settings", "axis": "encut_kpoints"}
+    e00, e01, e10, e11 = [row["energy_ev"] / len(row["forces"]) for row in rows]
+    cutoff_shifts = [e10 - e00, e11 - e01]
+    mesh_shifts = [e01 - e00, e11 - e10]
+    interaction = cutoff_shifts[1] - cutoff_shifts[0]
+    maximum = max(map(abs, cutoff_shifts + mesh_shifts))
+    tolerance = parameters["tolerance_ev_per_atom"]
+    interaction_tolerance = parameters["interaction_tolerance_ev_per_atom"]
+    accepted = maximum <= tolerance and abs(interaction) <= interaction_tolerance
+    return {
+        "axis": "encut_kpoints", "status": "review" if accepted else "extend_series",
+        "scope": "two_level_cutoff_mesh_interaction_at_fixed_geometry",
+        "cutoff_shifts_ev_per_atom": cutoff_shifts, "mesh_shifts_ev_per_atom": mesh_shifts,
+        "interaction_ev_per_atom": interaction, "tolerance_ev_per_atom": tolerance,
+        "interaction_tolerance_ev_per_atom": interaction_tolerance,
+        "point_keys": [row["key"] for row in rows], "fixed_settings": rows[0]["fixed_settings"],
+    }
+
+
 def convergence_report(observations: list[dict[str, Any]], tolerance: float | dict[str, Any],
                        series: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """Require two refinements and bound the entire remaining energy range."""
@@ -474,6 +562,8 @@ def convergence_report(observations: list[dict[str, Any]], tolerance: float | di
     if isinstance(tolerance, dict):
         if observations[0]["metadata"]["axis"] == "volume":
             return _volume_report(observations, tolerance)
+        if observations[0]["metadata"]["axis"] == "encut_kpoints":
+            return _cutoff_mesh_report(observations, tolerance)
         if tolerance.get("observable") and series:
             result = _surface_report(observations, tolerance, series)
             if "remaining_range" in result:
@@ -551,6 +641,7 @@ def replay_observation(directory, identity_parts, cache, stamps, compute):
 
 def inspect_convergence(root: Path, request: dict[str, Any], parameters: dict[str, Any],
                         preflight: bool, *, workers: int = 1, reuse: bool = False) -> dict[str, Any]:
+    import gzip
     import hashlib
     import os
     from concurrent.futures import ThreadPoolExecutor
@@ -594,11 +685,14 @@ def inspect_convergence(root: Path, request: dict[str, Any], parameters: dict[st
         hashed_bytes = 0
         try:
             directory = root / key
+            if directory.is_symlink():
+                raise ValueError("convergence_point_directory_is_symlink")
+            xml_name = _static_xml_name(directory)
             stamps = {}
             devices = {}
-            for name in ("POSCAR", "CONTCAR", "OUTCAR", "vasprun.xml", "INCAR", "KPOINTS"):
+            for name in ("POSCAR", "CONTCAR", "OUTCAR", xml_name, "INCAR", "KPOINTS"):
                 path = directory / name
-                if not path.resolve().is_relative_to(root) or not path.is_file() or not path.stat().st_size:
+                if path.is_symlink() or not path.resolve().is_relative_to(root) or not path.is_file() or not path.stat().st_size:
                     raise ValueError("missing_or_invalid:" + name)
                 stat = path.stat()
                 stamps[name] = stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
@@ -608,6 +702,8 @@ def inspect_convergence(root: Path, request: dict[str, Any], parameters: dict[st
                 nonlocal hashed_bytes
                 digests = {}
                 for name, stamp in stamps.items():
+                    if name == "OUTCAR":
+                        continue
                     with (directory / name).open("rb") as stream:
                         opened = os.fstat(stream.fileno())
                         if (opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns
@@ -615,10 +711,10 @@ def inspect_convergence(root: Path, request: dict[str, Any], parameters: dict[st
                             raise ValueError("changed_during_point_review:" + name)
                         digests[name] = hashlib.file_digest(stream, "sha256").hexdigest()
                         hashed_bytes += stamp[1]
-                return {
-                    "artifact_sha256": digests,
-                    "observation": read_specialized_observation(str(directory), entry),
-                }
+                hashed_bytes += stamps["OUTCAR"][1]
+                observation = read_specialized_observation(str(directory), entry)
+                digests["OUTCAR"] = observation["outcar_sha256"]
+                return {"artifact_sha256": digests, "observation": observation}
 
             record, hit = replay_observation(
                 directory, [str(directory), entry, devices, stamps], cache, stamps, measure,
@@ -626,20 +722,21 @@ def inspect_convergence(root: Path, request: dict[str, Any], parameters: dict[st
             observed = record["observation"]
             point.update(artifact_sha256=record["artifact_sha256"], energy_ev=observed["energy_ev"],
                          electronic_free_energy_ev=observed["electronic_free_energy_ev"],
+                         reciprocal_mesh_spacing_inv_angstrom=observed["reciprocal_mesh_spacing_inv_angstrom"],
                          fixed_settings=observed["fixed_settings"])
             return point, observed, hit, None, hashed_bytes
-        except (OSError, ValueError, KeyError, TypeError, IndexError, ParseError) as exc:
+        except (OSError, EOFError, ValueError, KeyError, TypeError, IndexError, ParseError) as exc:
             reason = str(exc) or type(exc).__name__
             if reason.startswith(("missing_or_invalid:", "changed_during_point_review:")):
                 review_artifacts = [reason.split(":", 1)[1]]
-            elif isinstance(exc, ParseError):
-                review_artifacts = ["vasprun.xml"]
+            elif isinstance(exc, (ParseError, EOFError, gzip.BadGzipFile)):
+                review_artifacts = [xml_name]
             elif reason in {"specialized_outcar_xml_sigma0_mismatch", "specialized_outcar_xml_toten_mismatch"}:
-                review_artifacts = ["OUTCAR", "vasprun.xml"]
+                review_artifacts = ["OUTCAR", xml_name]
             elif reason.startswith("convergence_collected_kpoints_mismatch"):
-                review_artifacts = ["KPOINTS", "vasprun.xml"]
+                review_artifacts = ["KPOINTS", xml_name]
             elif reason.startswith("convergence_collected_incar_mismatch"):
-                review_artifacts = ["INCAR", "vasprun.xml"]
+                review_artifacts = ["INCAR", xml_name]
             else:
                 review_artifacts = []
             point.update(blocker=reason, review_artifacts=review_artifacts,
@@ -666,6 +763,13 @@ def inspect_convergence(root: Path, request: dict[str, Any], parameters: dict[st
         report = convergence_report(observations, parameters, series)
         if report["status"] not in {"plateau", "review"}:
             blockers.append(report["status"])
+    if request["axis"] == "encut_kpoints" and not preflight:
+        budget = parameters.get("max_additional_values")
+        # A mixed finite difference needs every corner. A complete rectangle
+        # outside tolerance gives no model-independent count for another rectangle.
+        needed = len(retry_points) if retry_points or report.get("status") == "review" else None
+        report["completion"] = {"minimum_missing_observations": needed, "max_additional_values": budget,
+                                "fits_budget": needed <= budget if needed is not None and budget is not None else None}
     replay = {"replay": {"enabled": cache is not None, "hits": hits, "workers": workers,
                          "artifact_hash_bytes_read": hashed_bytes}} if reuse else {}
     return {**replay, "task_family": "convergence", "workdir": str(root), "points": points,
@@ -751,6 +855,7 @@ def _surface_free_energy(root: Path, result: dict[str, Any], spec: dict[str, Any
         raise ValueError("explicit_standard_state_reference_required")
     states = {}
     corrections = {}
+    frequency_files = set()
     for point in result["points"]:
         if point["value"] != report["recommended_value"]:
             continue
@@ -762,6 +867,11 @@ def _surface_free_energy(root: Path, result: dict[str, Any], spec: dict[str, Any
         path = (directory / "vib" / "OUTCAR").resolve()
         if not path.is_relative_to(directory) or not path.is_file():
             raise ValueError("missing_frequency:" + role)
+        stat = path.stat()
+        identity = (stat.st_dev, stat.st_ino)
+        if identity in frequency_files:
+            raise ValueError("repeated_frequency_reference:" + role)
+        frequency_files.add(identity)
         observed = directory / "vib" / "POSCAR"
         if observed.is_symlink() or not observed.is_file() or not observed.resolve().is_relative_to(directory):
             raise ValueError("missing_frequency_geometry:" + role)
@@ -807,6 +917,10 @@ def _surface_free_energy(root: Path, result: dict[str, Any], spec: dict[str, Any
                 x+shift for x in component["reservoir_range"]])
         return surface
     n = component["molecules_per_cell"]
+    if "reservoirs" in report and (
+        spec.get("reservoir_temperature_k") != temperature or spec.get("reservoir_ref") != report["reservoirs"]["reference_ref"]
+    ):
+        raise ValueError("reservoir_free_energy_temperature_or_reference_mismatch")
     adjustment = spec["reference_adjustment_ev_per_molecule"]
     if not np.isfinite(adjustment):
         raise ValueError("nonfinite_molecular_reference")
@@ -881,6 +995,8 @@ def _surface_free_energy(root: Path, result: dict[str, Any], spec: dict[str, Any
     }
     if "solution" in spec:
         output["path_endpoint"]["conditions"]["solution"] = spec["solution"]
+    if "reservoirs" in report:
+        output["path_endpoint"]["conditions"]["extra_species_reservoirs"] = report["reservoirs"]
     return output
 
 
@@ -994,12 +1110,27 @@ def _entry(key: Any, snapshot: Any, metadata: Any) -> Any:
             "poscar": output.getvalue(), "metadata": metadata}
 
 
+def _static_xml_name(root: Path) -> str:
+    plain, archive = root / "vasprun.xml", root / "vasprun.xml.gz"
+    if plain.exists() and archive.exists():
+        raise ValueError("ambiguous_static_xml_plain_and_gzip")
+    return archive.name if archive.exists() else plain.name
+
+
 def _check_final_calculation_xml(path: Path) -> None:
+    import gzip
+
+    opener = gzip.open if path.suffix == ".gz" else open
+    with opener(path, "rb") as stream:
+        _check_final_xml_records(stream)
+
+
+def _check_final_xml_records(stream) -> None:
     """Check XML framing and final-step record cardinality without retaining a tree."""
     stack: list[ElementTree.Element] = []
     calculation: dict[str, list[str | None]] | None = None
     last: dict[str, list[str | None]] | None = None
-    for event, element in ElementTree.iterparse(path, events=("start", "end")):
+    for event, element in ElementTree.iterparse(stream, events=("start", "end")):
         if event == "start":
             stack.append(element)
             if len(stack) == 2 and element.tag == "calculation" and stack[0].tag == "modeling":
@@ -1054,9 +1185,10 @@ def read_specialized_observation(directory: str, entry: dict[str, Any]) -> dict[
     if outcar["nelm_reached"] or (outcar["electronic_cycles"]["cycles"]
                                 and not outcar["electronic_cycles"]["all_cycles_converged"]):
         raise ValueError("specialized_outcar_electronic_unconverged")
-    _check_final_calculation_xml(root / "vasprun.xml")
+    xml_path = root / _static_xml_name(root)
+    _check_final_calculation_xml(xml_path)
     poscar = Poscar.from_file(root / "POSCAR", check_for_potcar=False)
-    run = Vasprun(root / "vasprun.xml", parse_dos=False, parse_eigen=False,
+    run = Vasprun(xml_path, parse_dos=False, parse_eigen=False,
                   parse_projected_eigen=False, parse_potcar_file=False,
                   exception_on_bad_xml=True)
     if not run.ionic_steps or not run.ionic_steps[-1].get("electronic_steps") or not run.converged_electronic:
@@ -1065,11 +1197,16 @@ def read_specialized_observation(directory: str, entry: dict[str, Any]) -> dict[
         raise ValueError("specialized_v1_requires_static_NSW0_IBRIONminus1")
     last = run.ionic_steps[-1]
     metadata = entry["metadata"]
-    if metadata.get("axis") == "encut" and run.parameters.get("ENCUT") != metadata["value"]:
+    axis = metadata.get("axis")
+    value = metadata.get("value")
+    cutoff = value["encut"] if axis == "encut_kpoints" else value if axis == "encut" else None
+    if cutoff is not None and run.parameters.get("ENCUT") != cutoff:
         raise ValueError("convergence_actual_encut_mismatch")
     if "axis" in metadata and not getattr(run, "kpoints", None):
         raise ValueError("convergence_actual_mesh_missing")
     expected_mesh = metadata.get("reference_kpoints", metadata.get("value") if metadata.get("axis") == "kpoints" else None)
+    if axis == "encut_kpoints":
+        expected_mesh = value["kpoints"]
     if expected_mesh and list(run.kpoints.kpts[0]) != expected_mesh:
         raise ValueError("convergence_actual_mesh_mismatch")
     if "axis" in metadata:
@@ -1137,12 +1274,17 @@ def read_specialized_observation(directory: str, entry: dict[str, Any]) -> dict[
             "LNONCOLLINEAR", "EB_K", "TAU", "LAMBDA_D_K", "DIPOL", "ISOL", "EFERMI_REF", "NUPDOWN",
         )}
         fixed["potcar"] = list(run.potcar_symbols or [])
-        if metadata["axis"] == "encut" and "reference_coefficient" not in metadata:
+        if axis in {"encut", "encut_kpoints"} and "reference_coefficient" not in metadata:
             fixed.pop("ENCUT")
         if run.kpoints is not None:
             fixed["scheme"] = str(run.kpoints.style)
             fixed["shift"] = list(run.kpoints.kpts_shift)
-            if metadata["axis"] != "kpoints" or "reference_coefficient" in metadata:
+            mesh = np.asarray(run.kpoints.kpts[0])
+            if mesh.shape != (3,) or not np.isfinite(mesh).all() or np.any(mesh <= 0):
+                raise ValueError("convergence_invalid_mesh_readback")
+            reciprocal = run.final_structure.lattice.reciprocal_lattice.matrix
+            evidence["reciprocal_mesh_spacing_inv_angstrom"] = (np.linalg.norm(reciprocal, axis=1) / mesh).tolist()
+            if axis not in {"kpoints", "encut_kpoints"} or "reference_coefficient" in metadata:
                 fixed["mesh"] = list(run.kpoints.kpts[0])
         if metadata["axis"] == "volume" and (
             not _positive(fixed["ENCUT"]) or not fixed["potcar"] or not fixed.get("mesh")
@@ -1155,6 +1297,7 @@ def read_specialized_observation(directory: str, entry: dict[str, Any]) -> dict[
             "stress": (-0.1 * stress).tolist(), "stress_unit": "GPa",
             "stress_conversion": "vasp_compressive_kbar_to_tensile_GPa:-0.1.v1",
             "energy_ev": energy, "energy_kind": "e_0_energy", "energy_unit": "eV",
+            "outcar_sha256": outcar["source_sha256"],
             "electronic_free_energy_ev": electronic_free_energy}
 
 
