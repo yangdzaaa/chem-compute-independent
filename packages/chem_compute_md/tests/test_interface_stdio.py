@@ -108,6 +108,44 @@ def test_router(tmp_path):
             assert documented["joint_blocks"]["elapsed"]["joint_occupied_time_fraction"] == [1]
             assert documented["layer_CN"]["time_coordination"] == [[1]]
             assert documented["transport"]["block_frame_counts"] == [2, 2, 2]
+            assert documented["transport"]["C"][0]["fit_support"]["same_lag_support"]
+            assert documented["transport"]["C"][0]["diffusion_status"] == "unassessed"
+            sparse_path = str(tmp_path / "sparse-transport.trr")
+            sparse_time = np.array([0, 2, 4, 7, 8, 9, 11, 12], dtype=np.float32)
+            sparse_xyz = np.zeros((len(sparse_time), 3, 3), np.float32)
+            sparse_xyz[:, 1, 0] = 0.02 * sparse_time
+            sparse_xyz[:, 1, 1] = [-0.1, -0.1, -0.1, -0.8, -0.1, -0.8, -0.8, -0.8]
+            sparse_xyz[:, 2, 1] = -0.1
+            with md.open(sparse_path, "w") as sink:
+                sink.write(
+                    sparse_xyz,
+                    time=sparse_time,
+                    step=sparse_time.astype(np.int32),
+                    box=np.repeat(cells[:1], len(sparse_time), axis=0),
+                )
+            sparse = await stream(
+                dict(
+                    paths=[sparse_path],
+                    topology=str(top),
+                    surface=[0],
+                    carbon=[1],
+                    nitrogen=[2],
+                    discard_ps=0,
+                    stride=1,
+                    edges_nm=[0, 0.5],
+                    block_frames=2,
+                    sampling_tick_ps=1,
+                    max_interval_ps=3,
+                    transport_fit_ps=[0, 4],
+                )
+            )
+            fit = sparse["transport"]["C"][0]
+            assert fit["surviving_origins"] == [4, 0, 2, 0, 1]
+            assert fit["fit_support"]["survivor_lag_points"] == 3
+            assert fit["fit_support"]["cohort_lag_points"] == 5
+            assert fit["fit_support"]["paired_difference_status"] == "different_lag_support"
+            assert fit["candidate_diffusion_cm2_s"] == pytest.approx(4e-6, rel=2e-6)
+            assert fit["survivor_minus_cohort_cm2_s"] is None
             assert (
                 documented["joint_blocks"]["elapsed"]["joint_residence"][0]["residence_survival"][
                     "entry_events"
