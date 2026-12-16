@@ -1069,6 +1069,7 @@ def output_tools(_handlers) -> list[ToolSpec]:
                     "transition_state": {"type": "boolean"},
                     "phase_boundaries_k": {"type":"array", "items":{"type":"number","minimum":0}},
                     "soft_mode_threshold_thz": {"type":"number","minimum":0},
+                    "pressure_gpa": {"type": "number", "description": "Report F+pV using the primitive lattice in mesh.yaml at the declared pressure. This is a fixed-volume observation."},
                     "max_interpolation_error_ev": {"type":"number","minimum":0},
                     "interpolate_k": {
                         "type": "array", "minItems": 1, "maxItems": 128, "uniqueItems": True,

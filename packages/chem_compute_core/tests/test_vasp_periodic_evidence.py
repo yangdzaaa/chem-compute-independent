@@ -191,6 +191,18 @@ def test_mesh_thermal_stdio(tmp_path, route):
     assert zero["helmholtz_ev"] == pytest.approx(3 * 0.0041356677, rel=1e-5)
     assert hot["helmholtz_ev"] < zero["helmholtz_ev"]
     assert hot["internal_energy_ev"] == pytest.approx(hot["helmholtz_ev"] + 300 * hot["entropy_ev_k"])
+    def pressured():
+        return route("vasp_parse_phonon", tmp_path, mesh_temperatures_k=[0, 300],
+                     pressure_gpa=2)["mesh_review"]
+    assert pressured()["blockers"] == ["pressure_term_requires_mesh_primitive_lattice"]
+    path.write_text("lattice: [[4,0,0],[0,4,0],[0,0,4]]\n" + sample)
+    pressure = pressured()
+    assert pressure["primitive_volume_angstrom3"] == pytest.approx(64)
+    assert pressure["pv_ev"] == pytest.approx(128 / 160.2176634)
+    assert pressure["thermal_rows"][1]["helmholtz_plus_pv_ev"] == pytest.approx(
+        hot["helmholtz_ev"] + pressure["pv_ev"])
+    assert pressure["pressure_scope"] == "fixed_volume_no_volume_minimization"
+    path.write_text(sample)
     thermal = route("vasp_parse_phonon", tmp_path, mesh_temperatures_k=[0,300],
                     interpolate_k=[150,400])["mesh_review"]
     mid, outside = thermal["interpolation"]
