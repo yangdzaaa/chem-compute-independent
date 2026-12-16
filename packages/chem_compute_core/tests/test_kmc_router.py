@@ -122,3 +122,63 @@ def test_spatial_competition_skill_case_and_checkpoint_recovery():
     finally:
         process.kill()
         process.wait()
+
+
+def test_competing_forward_and_reverse_incidence_for_two_site_counts():
+    from copy import deepcopy
+    from math import expm1
+
+    import pytest
+
+    tool = "chem_compute_campaign_plan_followups"
+    args = skill_example("chem-reaction-kinetics", tool, case="spatial_competition")
+    handoff = args["task"]["handoff"]
+    process = start_mcp_server("compute")
+    try:
+        initialize_mcp(process)
+        assert call_mcp_tool(process, "chem_compute_list_servers", {}, 1)["status"] == "ok"
+        definitions = call_mcp_tool(
+            process,
+            "chem_compute_list_tools",
+            dict(
+                detail="full",
+                server="chem-compute",
+                tool=tool,
+            ),
+            2,
+        )
+        assert definitions["tools"][0]["inputSchema"]
+        schema = call_mcp_tool(
+            process, tool, {"task": {"task_family": "microkinetics", "schema": "lattice_kmc"}}, 3
+        )["schema"]
+        assert "diagnostics" in schema["options"]["properties"]
+        handoff["options"].pop("stop_time_s")
+        handoff["options"].update(event_budget=100, detail="compact")
+        initial = deepcopy(args)
+        results = []
+        for count in (1, 2):
+            payload = deepcopy(initial)
+            settings = payload["task"]["handoff"]["document"]
+            settings.update(seeds=list(range(count * 128, count * 128 + 128)), end_time_s=1)
+            settings["lattice"]["sites"] = [
+                dict(id=f"s{i}", site_type="A", initial="*") for i in range(count)
+            ]
+            reply = call_mcp_tool(process, tool, payload, 3 + count)
+            assert reply["status"] == "ok", reply
+            production = reply["required_followups"][0]["windows"]["production"]
+            report = production["competition"]
+            for j, channel in enumerate(report["channels"]):
+                share = (2 if j == 0 else 1) / 3
+                assert channel["cumulative_incidence"][0]["probability"] == pytest.approx(
+                    share * -expm1(-0.25 * 3 * count), abs=0.13
+                )
+            total = sum(
+                channel["cumulative_incidence"][0]["probability"] for channel in report["channels"]
+            )
+            results.append(total)
+            assert sum(report["outcomes"].values()) == 128
+            assert report["channels"][1]["paths"][0]["direction"] == "reverse"
+        assert results[1] > results[0]
+    finally:
+        process.terminate()
+        process.wait(timeout=10)

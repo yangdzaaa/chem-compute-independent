@@ -265,6 +265,8 @@ Use `summary_limit` to cap the initial or delta reply. Check `matching_row_count
 
 The snapshot index supports summary pages even when some detail records are unavailable. Use `snapshot_page.unavailable_only=true` with the original token to find the inputs needed for recovery. Omit `detail_ids` and `compare_to_token` for this view. Include every unavailable input in `changes` or explicitly remove its ID. The replay verifies and reuses unaffected records, and reevaluates descendants if recovered parent identities change. A missing manifest requires full inputs. Read `snapshot_io` for bytes read and written separately from the solver count.
 
+Snapshots store compressed detail and index shards with separate content hashes. A compact warm replay of an unchanged batch still hashes the stored bytes. It skips decompression and evaluation only when the previous batch passed without mutable inputs. For a small delta, send `changes`, optional `removed_ids` and only the `detail_ids` you need. The bridge loads changed inputs, their dependency closure and any failed, paused or mutable inputs that require rechecks. Unaffected records can be reused without decoding their details. A corrupt index requires the full submitted items to rebuild the baseline. Read `snapshot_io` as stored bytes transferred to or from the filesystem. The compression and index format are versioned, so resend the full batch once after a format upgrade.
+
 ```json mcp=chem_compute_campaign_plan_followups case=unavailable-records
 {
   "task": {
@@ -360,6 +362,8 @@ For an open network bound through a passing MD-to-periodic parent, the bridge ca
 
 Set `handoff.replica_seed` on an MD interface parent when the condition consumes one specific trajectory from a multi-replica receipt. Keep the full source receipt in the request and choose the seed explicitly. Its frame and downstream open-network exposure use that replica only. The ensemble uncertainty and other replicas' evidence are outside that condition. Use a whole-ensemble parent to estimate a replica-level uncertainty. A changed or missing selected trajectory requires a refreshed receipt for its seed before retry.
 
+If `md_analysis_interface` returns `partial` with `incomplete_replicas` after isolating failures, a seed-specific condition can use a surviving complete member with joint source digests. Select the member by its actual seed. A failed seed and an ensemble analysis remain blocked until the trajectory is recovered. Verify the selected member's native path and digest before reusing downstream observations.
+
 ```json mcp=chem_compute_campaign_plan_followups case=select-md-replica
 {
   "task": {
@@ -422,6 +426,32 @@ For molecular enthalpy, pass `enthalpy_evidence` keyed by stationary SHA-256 and
 With a molecular parent, attach independent H/G/S evidence to that parent and reference it through `molecular_from_task_id`. Keep the child's alignment and stationary digest. The bridge transfers the verified H and G onto the same aligned electronic zero and records entropy in eV/K for the mapped molecule. Missing independent H or S remains null in the open-network receipt. Reusing a correction at a different temperature or standard state requires new source evidence.
 
 For a periodic channel, optional `steps[].neb.gibbs_entropy_evidence` contains initial, transition and final pairs alongside the matched H evidence. Supply G in kJ/mol on the network's free-energy zero and S in J/mol/K. Compare the checked activation entropies under `thermal_closure`. A source, temperature, standard-state or H−TS mismatch blocks that channel. Supply new evidence for the same states before retry.
+
+Store the unchanged `vasp_neb_qualify_barrier` result as `handoff.neb_qualification` on a periodic review item. The open-network item lists this dependency in `depends_on` and maps its transition-state label through `neb_from_task_ids`. Give the same explicit `system_ref` to the child and source handoff. In the network, supply the endpoint species and standard-state mapping in the step's `neb` block. Use a distinct qualification for each periodic channel. The bridge imports the report, method version and qualification ID. A changed receipt affects its consumers through that dependency. The report's review ceiling and lack of constant-potential verification still apply.
+
+```json mcp=chem_compute_campaign_plan_followups case=neb-channel-parent
+{
+  "task": {
+    "task_family": "bridge_batch", "project_id": "isolated-example",
+    "source_ref": "fixture-path", "batch_ref": "neb-binding", "changes_only": true,
+    "detail_ids": ["mkm"],
+    "items": [
+      {"task_id": "saddle", "task_family": "periodic_review", "gate_status": "PASS",
+       "handoff": {"system_ref": "same-system", "neb_qualification": {}}},
+      {"task_id": "mkm", "task_family": "microkinetics", "gate_status": "PASS",
+       "system_ref": "same-system", "depends_on": ["saddle"],
+       "neb_from_task_ids": {"diffusion": "saddle"}, "handoff": {"model": "open"}},
+      {"task_id": "control", "task_family": "periodic_review", "gate_status": "PASS",
+       "handoff": {"energy_kind": "e_0_energy", "energy_unit": "eV", "energy_ev": -2,
+                   "artifact_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}
+    ]
+  }
+}
+```
+
+An unmodified molecular analysis or cycle case with `enthalpy_evidence_status=complete` already contains its enthalpy records. Pass it as `molecular` and choose the case when applicable. When mapping a molecular thermal correction, `required_environment` requires the same environment label in the producer conditions. Report the environment and temperature together with the standard state. Keep missing enthalpy visible and resolve conflicting evidence at the source.
+
+For a periodic producer's fixed-cell enthalpy, the bridge reads the three records from `harmonic_barriers.enthalpy_evidence` and retains the pressure, common pV term and energy basis. It checks the absolute state enthalpies and both activation enthalpies at the working temperature and every supplied grid point. Use independently aligned G/S evidence only when the absolute H and kinetic G share a common zero. A distinct caller H record requires resolving the discrepancy before replay.
 
 To pair fit and kMC draws, select a converged draw with `fit_from_task.bootstrap_index` for each forward item and give its spatial item separate replica seeds. A batch item with `spatial_bootstrap=true`, `handoff.model=lattice_kmc` and those spatial items as dependencies groups results by condition. Within each condition, use the same spatial design and at least three eligible draw indices. Inspect conditional simulation variance and between-draw variation before interpreting the estimated parameter contribution. The Fieller interval applies to the ratio of ensemble production rates and can be unbounded near a zero denominator. A paused kMC draw can be resumed through `resume_ids` before repeating aggregation.
 

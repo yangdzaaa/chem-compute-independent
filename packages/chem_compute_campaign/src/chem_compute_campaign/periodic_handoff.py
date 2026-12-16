@@ -278,6 +278,7 @@ def bind_neb(data):
 
     steps = []
     evidence = {}
+    used_qualifications = set()
     shared_enthalpies = {}
     for original in data["steps"]:
         row = dict(original)
@@ -286,6 +287,12 @@ def bind_neb(data):
             continue
         binding = row.pop("neb")
         r = binding["report"]
+        qualification = r["qualification_id"]
+        if not isinstance(qualification, str) or not qualification.strip():
+            raise ValueError("periodic_channel_requires_qualification_id")
+        if qualification in used_qualifications:
+            raise ValueError("periodic_qualification_already_bound_to_channel")
+        used_qualifications.add(qualification)
         if (
             r["gate"]["status"] != "pass"
             or r["qualification_ceiling"] != "internal_review_candidate"
@@ -467,15 +474,22 @@ def bind_neb(data):
         )
         if "temperature_rows" in h:
             evidence[row["ts"]]["thermal_grid"] = _neb_thermal_grid(r, h, states)
+        producer_enthalpy = h.get("enthalpy_evidence")
+        if (
+            producer_enthalpy is not None
+            and "enthalpy_evidence" in binding
+            and producer_enthalpy != binding["enthalpy_evidence"]
+        ):
+            raise ValueError("conflicting_periodic_enthalpy_sources")
         independent = binding.get("gibbs_entropy_evidence")
+        supplied = binding.get("enthalpy_evidence", producer_enthalpy)
         if "gibbs_entropy_evidence" in binding and (
             not isinstance(independent, dict)
             or independent.keys() != states.keys()
-            or "enthalpy_evidence" not in binding
+            or supplied is None
         ):
             raise ValueError("neb_G_and_S_require_same_three_enthalpy_states")
-        if "enthalpy_evidence" in binding:
-            supplied = binding["enthalpy_evidence"]
+        if supplied is not None or "enthalpy_evidence" in binding:
             if not isinstance(supplied, dict) or supplied.keys() != states.keys():
                 raise ValueError("neb_enthalpy_requires_three_matched_states")
             values = {
@@ -496,6 +510,10 @@ def bind_neb(data):
                 state_enthalpies_kj_mol=values,
                 source_refs={name: supplied[name]["evidence_ref"] for name in states},
             )
+            if producer_enthalpy is not None:
+                evidence[row["ts"]]["enthalpy"]["producer_conditions"] = _producer_enthalpy(
+                    r, h, states, binding["reference_state"], values
+                )
             if independent is not None:
                 network_gibbs = dict(
                     initial=species[a]["g_ev"],
@@ -527,6 +545,77 @@ def bind_neb(data):
                     },
                 )
     return dict(data, steps=steps), evidence
+
+
+def _producer_enthalpy(report, harmonic, states, reference, base_values):
+    from .bridge_thermochemistry import EV_TO_KJ_MOL, checked_enthalpy
+
+    conditions = harmonic["fixed_cell_enthalpy_conditions"]
+    pressure, pv = conditions["pressure_gpa"], conditions["pressure_volume_ev"]
+    if (
+        conditions["scope"] != "absolute_neb_toten_plus_vibrational_internal_energy_and_common_pv"
+        or conditions["reference_state"] != reference
+        or any(
+            type(value) not in (int, float) or not 0 <= value < math.inf for value in (pressure, pv)
+        )
+        or (pressure == 0 and pv != 0)
+        or harmonic["state_frequency_binding"] != "observed_frequency_poscar"
+    ):
+        raise ValueError("periodic_producer_enthalpy_conditions_mismatch")
+    energies = report["absolute_energies_ev"]
+    electronic = dict(
+        initial=energies[0],
+        transition=energies[0] + report["forward_barrier_ev"],
+        final=energies[-1],
+    )
+    for i, row in enumerate([harmonic, *harmonic.get("temperature_rows", [])], start=-1):
+        parts = (
+            states
+            if i == -1
+            else {key: state["temperature_rows"][i] for key, state in states.items()}
+        )
+        expected = {
+            key: electronic[key] + part["vibrational_internal_energy_ev"] + pv
+            for key, part in parts.items()
+        }
+        values = (
+            base_values
+            if i == -1
+            else {
+                key: checked_enthalpy(
+                    value,
+                    temperature=row["temperature_k"],
+                    reference=reference,
+                    source=states[key]["outcar_sha256"],
+                )
+                for key, value in row["enthalpy_evidence"].items()
+            }
+        )
+        if (
+            values.keys() != expected.keys()
+            or any(
+                not math.isclose(value / EV_TO_KJ_MOL, expected[key], rel_tol=0, abs_tol=1e-8)
+                for key, value in values.items()
+            )
+            or (
+                i >= 0
+                and row["temperature_k"] == harmonic["temperature_k"]
+                and any(
+                    not math.isclose(value, base_values[key], rel_tol=0, abs_tol=1e-6)
+                    for key, value in values.items()
+                )
+            )
+        ):
+            raise ValueError("periodic_producer_absolute_enthalpy_mismatch")
+        initial, transition, final = (expected[key] for key in ("initial", "transition", "final"))
+        checks = (
+            (transition - initial, row["forward"]["fixed_cell_activation_enthalpy_ev"]),
+            (transition - final, row["reverse"]["fixed_cell_activation_enthalpy_ev"]),
+            (final - initial, row["fixed_cell_reaction_enthalpy_ev"]),
+        )
+        if any(not math.isclose(a, b, rel_tol=0, abs_tol=1e-8) for a, b in checks):
+            raise ValueError("periodic_producer_directional_enthalpy_mismatch")
+    return conditions
 
 
 def _neb_thermal_grid(report, harmonic, states):
@@ -587,6 +676,30 @@ def review_periodic(data):
         raise ValueError("source_blocked:" + str(data["blockers"]))
     if data.get("status") not in (None, "accepted", "ok"):
         raise ValueError("source_not_accepted:" + str(data["status"]))
+    if "neb_qualification" in data:
+        report = data["neb_qualification"]
+        if (
+            set(data) - {"neb_qualification", "system_ref", "status"}
+            or not isinstance(report, dict)
+            or report["gate"]["status"] != "pass"
+            or report["qualification_ceiling"] != "internal_review_candidate"
+            or report["harmonic_barriers"]["status"] != "review"
+            or report["endpoint_comparison"]["status"] != "review"
+            or not isinstance(report["qualification_id"], str)
+            or not report["qualification_id"]
+            or not isinstance(data.get("system_ref"), str)
+            or not data["system_ref"].strip()
+        ):
+            raise ValueError("reviewable_system_bound_NEB_receipt_required")
+        return dict(
+            kind="observation",
+            type="neb_qualification",
+            qualification_id=report["qualification_id"],
+            system_ref=data["system_ref"],
+            method_profile=report["method_profile"],
+            temperature_k=report["harmonic_barriers"]["temperature_k"],
+            scientific_qualification_passed=False,
+        )
     if "scientific_assessment" in data:
         if data.get("task_family") != "static" or data.get("status") != "accepted":
             raise ValueError("unverified_static_family")
