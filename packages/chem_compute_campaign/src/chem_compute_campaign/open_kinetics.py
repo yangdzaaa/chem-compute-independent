@@ -192,6 +192,7 @@ class LocalActivity(Input):
     markers: dict[Literal["C", "N"], Name] = Field(min_length=2)
     identity_ref: Name
     independent_blocks_ref: Name | None = None
+    weighting: Literal["sampled_frames", "elapsed_time"] = "sampled_frames"
     products: list[Name] = Field(min_length=2)
 
     def checked(self):
@@ -226,7 +227,7 @@ class LocalActivity(Input):
         return gamma * concentration / self.standard_mol_L
 
 
-def _joint_exposure_uncertainty(source, cfg, layer):
+def _joint_exposure_uncertainty(source, cfg, layer, elapsed=None):
     replicas = source["joint_blocks"]
     multi = len(replicas) > 1
     independent = source.get("independent_replicas_ref") if multi else cfg.independent_blocks_ref
@@ -240,13 +241,23 @@ def _joint_exposure_uncertainty(source, cfg, layer):
         ]
         return [*moments, sum(row["joint_occupied_frames"][layer] for row in rows) / frames]
 
-    rows = (
-        [vector(run["moments"]) for run in replicas]
-        if multi
-        else [vector([row]) for row in replicas[0]["moments"]]
-    )
+    if elapsed is not None:
+        rows = [values.mean(0) for values in elapsed] if multi else elapsed[0]
+    else:
+        rows = (
+            [vector(run["moments"]) for run in replicas]
+            if multi
+            else [vector([row]) for row in replicas[0]["moments"]]
+        )
     samples = np.asarray(rows)
     size = len(samples)
+    if elapsed is not None and not multi and replicas[0]["elapsed_blocks_share_samples"]:
+        return dict(
+            status="insufficient_evidence",
+            unit=unit,
+            units=size,
+            reason="elapsed_blocks_share_samples",
+        )
     if not independent or size < 3 or np.any((samples[:, :2] > 0).sum(axis=0) < 2):
         return dict(status="insufficient_evidence", unit=unit, units=size)
     c, n, product, _ = samples.T
@@ -276,6 +287,9 @@ def _profile_transient(data):
     cfg = LocalActivity.model_validate(data["local_activity"]).checked()
     analysis = data["md_analysis"]
     streamed = "stream_request" in analysis
+    elapsed = None
+    if cfg.weighting == "elapsed_time" and (streamed or cfg.exposure):
+        raise ValueError("elapsed_profile_requires_full_MD_analysis")
     if streamed:
         from .stream_density import stream_density
 
@@ -299,6 +313,10 @@ def _profile_transient(data):
     bins = [i for i in range(len(edges) - 1) if edges[i : i + 2] == cfg.bin_nm]
     if len(bins) != 1:
         raise ValueError("select_one_exact_md_bin_nm")
+    if cfg.weighting == "elapsed_time":
+        if any(run.elapsed_blocks is None for run in runs):
+            raise ValueError("elapsed_profile_requires_verified_joint_windows")
+        elapsed = [run.elapsed_blocks[:, :, bins[0]] for run in runs]
     columns = []
     for label, key in cfg.markers.items():
         s = net.species[key]
@@ -315,9 +333,12 @@ def _profile_transient(data):
                 cfg.check_range(label, *run["block_bounds_mol_L"][label])
             columns.append(values[:, ("C", "N").index(label)])
             continue
-        samples = [
-            np.asarray(getattr(run.result, label).block_means_mol_L)[:, bins[0]] for run in runs
-        ]
+        if elapsed is not None:
+            samples = [row[:, "CN".index(label)] for row in elapsed]
+        else:
+            samples = [
+                np.asarray(getattr(run.result, label).block_means_mol_L)[:, bins[0]] for run in runs
+            ]
         if not cfg.exposure:
             for row in samples:
                 cfg.check_range(label, row.min(), row.max())
@@ -379,20 +400,23 @@ def _profile_transient(data):
     if source.get("joint_blocks"):
         layer = bins[0]
         pairs = []
-        for replica in source["joint_blocks"]:
+        for i, replica in enumerate(source["joint_blocks"]):
             rows = replica["moments"]
             count = sum(row["frames"] for row in rows)
             averages = {
                 key: math.fsum(row[key][layer] * row["frames"] for row in rows) / count
                 for key in ("C_mean_mol_L", "N_mean_mol_L", "CN_mean_product_mol_L2")
             }
+            occupied = sum(row["joint_occupied_frames"][layer] for row in rows) / count
+            if elapsed is not None:
+                c, n, product, occupied = elapsed[i].mean(0).tolist()
+                averages = dict(C_mean_mol_L=c, N_mean_mol_L=n, CN_mean_product_mol_L2=product)
             pairs.append(
                 dict(
                     seed=replica["seed"],
                     frames=count,
                     coordinates_verified=replica["coordinates_verified"],
-                    occupied_fraction=sum(row["joint_occupied_frames"][layer] for row in rows)
-                    / count,
+                    occupied_fraction=occupied,
                     covariance_mol_L2=averages["CN_mean_product_mol_L2"]
                     - averages["C_mean_mol_L"] * averages["N_mean_mol_L"],
                     **averages,
@@ -404,13 +428,17 @@ def _profile_transient(data):
             replicas=pairs,
             occupied_fraction=math.fsum(row["occupied_fraction"] for row in pairs) / len(pairs),
             activity_basis="mean_marginal_concentrations",
-            uncertainty=_joint_exposure_uncertainty(source, cfg, layer),
+            temporal_weighting=cfg.weighting,
+            uncertainty=_joint_exposure_uncertainty(source, cfg, layer, elapsed),
         )
     n = len(blocks)
     unit = "replica" if multi or (streamed and not source["paired_blocks"]) else "block"
     independent = source["independent_replicas_ref"] if multi else cfg.independent_blocks_ref
-    info = {"status": "insufficient_evidence", unit + "s": n}
+    info = {"status": "insufficient_evidence", unit + "s": n, "temporal_weighting": cfg.weighting}
     result["uncertainty"] = info
+    if elapsed is not None and not multi and runs[0].elapsed_blocks_share_samples:
+        info["reason"] = "elapsed_blocks_share_samples"
+        return result
     if not independent or n < 3 or np.any((blocks > 0).sum(axis=0) < 2):
         info["reason"] = f"need_independence_reference_three_{unit}s_two_occupied_per_marker"
         return result
