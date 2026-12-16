@@ -211,9 +211,17 @@ def observe_msd(state, coords, cell, time, width, lag_count, unwrap):
     mean = np.asarray(state.get("mean", np.zeros((2, lag_count))))
     m2 = np.asarray(state.get("m2", np.zeros_like(mean)))
     block_count = state.get("blocks", 0)
+    adjacent = state.get("adjacent", {})
+    flagged = state.get("flagged_intervals", 0)
+    max_ratio = state.get("max_image_ratio", 0.0)
     for block in range(complete):
         block_slice = slice(block * width, (block + 1) * width)
-        nonaffine, lab = unwrap(coords[block_slice], cell[block_slice])
+        box = cell[block_slice]
+        nonaffine, lab = unwrap(coords[block_slice], box)
+        half_height = 0.5 / np.linalg.norm(np.linalg.inv(box[1:]), axis=1).max(axis=1)
+        ratio = np.linalg.norm(np.diff(nonaffine, axis=0), axis=2) / half_height[:, None]
+        flagged += int(np.any(ratio >= 0.9, axis=1).sum())
+        max_ratio = max(max_ratio, float(ratio.max()))
         values = np.asarray(
             [
                 [
@@ -227,6 +235,7 @@ def observe_msd(state, coords, cell, time, width, lag_count, unwrap):
         change = values - mean
         mean += change / block_count
         m2 += change * (values - mean)
+        _observe_adjacent_msd(adjacent, values[:, -1])
     remaining = slice(complete * width, None)
     state.update(
         mean=mean.tolist(),
@@ -235,7 +244,28 @@ def observe_msd(state, coords, cell, time, width, lag_count, unwrap):
         pending_xyz=coords[remaining].tolist(),
         pending_cell=cell[remaining].tolist(),
         pending_time=time[remaining].tolist(),
+        adjacent=adjacent,
+        flagged_intervals=flagged,
+        max_image_ratio=max_ratio,
     )
+
+
+def _observe_adjacent_msd(state, current):
+    last = state.get("last")
+    if last is not None:
+        pair = np.stack((last, current))
+        mean = np.asarray(state.get("mean", np.zeros_like(pair)))
+        m2 = np.asarray(state.get("m2", np.zeros_like(pair)))
+        covariance = np.asarray(state.get("covariance", np.zeros(2)))
+        count = state.get("count", 0) + 1
+        delta = pair - mean
+        mean += delta / count
+        m2 += delta * (pair - mean)
+        covariance += delta[0] * (pair[1] - mean[1])
+        state.update(
+            count=count, mean=mean.tolist(), m2=m2.tolist(), covariance=covariance.tolist()
+        )
+    state["last"] = current.tolist()
 
 
 def report_msd(state, width, lag_count):
@@ -247,6 +277,15 @@ def report_msd(state, width, lag_count):
         else None
     )
     lags = np.arange(1, lag_count + 1)
+    adjacent = state["adjacent"]
+    pairs = adjacent.get("count", 0)
+    correlation = [None, None]
+    if pairs >= 8:
+        scale = np.sqrt(np.maximum(np.prod(adjacent["m2"], axis=0), 0))
+        correlation = [
+            float(np.clip(cov / sd, -1, 1)) if sd else None
+            for cov, sd in zip(adjacent["covariance"], scale, strict=True)
+        ]
     return dict(
         lag_ps=(lags * state["dt"]).tolist(),
         origins_per_block=(width - lags).tolist(),
@@ -256,5 +295,18 @@ def report_msd(state, width, lag_count):
         nonaffine_block_sem_nm2=sem[1].tolist() if sem is not None else None,
         completed_blocks=count,
         diffusion_status="unassessed",
+        image_sampling=dict(
+            flagged_intervals=state["flagged_intervals"],
+            max_displacement_over_half_min_height=state["max_image_ratio"],
+            threshold=0.9,
+            scope="Within blocks; wrapped coordinates can conceal extra crossings",
+        ),
+        adjacent_block_dependence=dict(
+            lag_ps=float(lag_count * state["dt"]),
+            pairs=pairs,
+            lab=correlation[0],
+            nonaffine=correlation[1],
+            interpretation="Descriptive adjacent-block correlation at the longest lag; null for fewer than eight pairs or a constant series",
+        ),
         uncertainty="SEM across complete disjoint origin blocks, conditional on block independence",
     )

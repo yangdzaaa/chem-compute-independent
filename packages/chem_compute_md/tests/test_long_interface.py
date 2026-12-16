@@ -264,7 +264,7 @@ def test_stream_hydrogen_lags_with_missing_tick_and_rebinding(series):
 def test_block_msd_matches_independent_displacements(series, tmp_path, random_walk):
     md = pytest.importorskip("mdtraj")
     args, _ = series
-    width, frames = 5, 20
+    width, frames = 5, 60
     box = np.tile(np.eye(3) * 3, (frames, 1, 1))
     box[:, 0, 0] += np.linspace(0, 1, frames)
     frac = np.tile([[0, 0, 0], [0.7, 0, 0.08], [0.8, 0, 0.13], [0.1, 0.2, 0.25]], (frames, 1, 1))
@@ -302,6 +302,11 @@ def test_block_msd_matches_independent_displacements(series, tmp_path, random_wa
         assert online[f"{name}_block_sem_nm2"] == pytest.approx(
             expected.std(axis=1, ddof=1) / np.sqrt(len(blocks)), abs=1e-7
         )
+        if random_walk:
+            assert online["adjacent_block_dependence"][name] == pytest.approx(
+                np.corrcoef(expected[-1, :-1], expected[-1, 1:])[0, 1], abs=1e-5
+            )
+    assert online["adjacent_block_dependence"]["pairs"] == 11
     assert online["diffusion_status"] == "unassessed"
 
 

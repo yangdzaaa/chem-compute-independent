@@ -114,6 +114,12 @@ def test_router(tmp_path):
                 ]
                 == 0
             )
+            assert (
+                documented["joint_blocks"]["elapsed"]["joint_residence"][0]["residence_survival"][
+                    "survival_at_horizon_ci95"
+                ]
+                is None
+            )
             assert documented["scientific_qualification_passed"] is False
             assert documented["charge_profile"]["cell_neutral"]
             assert documented["charge_profile"]["cumulative_e_nm2"] == [0, 0]

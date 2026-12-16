@@ -98,3 +98,17 @@ def test_irregular_residence_resolution_and_entry_block_error():
     assert result["residence_jackknife_sem_ps"] > 0
     assert result["left_censored"] and result["right_censored"]
     assert result["time_occupancy"] == pytest.approx(6 / 16)
+
+
+def test_survival_interval_matches_scipy_with_tied_censoring():
+    from chem_compute_md.time_statistics import survival_from_follow_up
+    from scipy.stats import CensoredData, ecdf
+
+    result = survival_from_follow_up([1.0, 3.0], [1.0, 4.0, 5.0], counts=[2, 1])
+    expected = ecdf(CensoredData(uncensored=[1.0, 1.0, 3.0], right=[1.0, 4.0, 5.0]))
+    bounds = expected.sf.confidence_interval(method="log-log")
+    assert result["survival_at_horizon_ci95"] == pytest.approx(
+        [bounds.low.probabilities[-1], bounds.high.probabilities[-1]]
+    )
+    assert survival_from_follow_up([1.0], [])["survival_at_horizon_ci95"] is None
+    assert survival_from_follow_up([], [2.0])["survival_at_horizon_ci95"] is None

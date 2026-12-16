@@ -133,7 +133,7 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
 
 密度模式的 `hbonds.dynamics_max_lag_frames` 按声明的时间刻度累计连续存活及间歇相关，结果见各三元组的 `lag_correlations`。每对端点仅在后端点首次读到时计入，跨检查点保留有限时间尾巴。缺失采样刻度不插值，滞后无占据原点时留空。连续性仅针对中间已保存的观测。声明主副本的时间格后，其他副本可在 `replicas[].time_grid` 单独声明 `sampling_tick_ps` 和 `max_interval_ps`。不同副本分别保留物理滞后轴。
 
-等间隔密度轨迹可用 `msd_block_max_lag_frames=1` 生成 `block_msd`。省略不均匀时间网格参数，声明 `block_frames` 大于所需滞后。每块内的时间原点单独统计，跨段保留尚未凑满的块。实验室 MSD 含变盒仿射运动，去仿射 MSD 累积到达晶胞中的最短镜像位移。误差依赖块独立假设，单块留空。扩散状态为未评估，采样间隔须足以分辨周期镜像。启用 `rdf_edges_nm` 或 `orientation` 后，用 `observable_segment_page={"offset":0,"limit":1}` 从相邻检查点回查该段 RDF、累计配位或取向均值。RDF 使用逐帧逆体积，取向以该层命中次数归一。
+等间隔密度轨迹可用 `msd_block_max_lag_frames=1` 生成 `block_msd`。省略不均匀时间网格参数，声明 `block_frames` 大于所需滞后。每块内的时间原点单独统计，跨段保留尚未凑满的块。实验室 MSD 含变盒仿射运动，去仿射 MSD 累积到达晶胞中的最短镜像位移。查看 `image_sampling` 的近半盒跳跃和 `adjacent_block_dependence` 的相邻块相关。后者少于八对或序列恒定时留空，误差仍依赖块独立假设。扩散状态为未评估。启用 `rdf_edges_nm` 或 `orientation` 后，用 `observable_segment_page={"offset":0,"limit":1}` 从相邻检查点回查该段 RDF、累计配位或取向均值。RDF 使用逐帧逆体积，取向以该层命中次数归一。
 
 密度模式在 `conditioned_species` 返回条件取向、驻留和删失，在 `hydrogen_residence` 返回逐供氢体–氢–受体三元组的占据和驻留。`shell_residence` 使用和整读一样的全分子壳层定义，需提供完整的分子划分。`stream_joint_residence` 将 C/N 同时占据的驻留写入 `joint_elapsed.joint_residence`。续读保存未结束事件的进入时间，末帧右删失随新增观测更新。跨源区间以前一观测加权，短暂离开仍受保存间隔限制。不同长度副本各自报告随访截断时间。等时长桥接块和坐标核验使用完整分析。增长轨迹的前缀或闭段修改后，先核对来源再重建相应状态。
 
@@ -145,7 +145,7 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
 
 先查 `duplicates_removed` 和快照的 `step`。增长段即使还含未完成末帧，仍可验证与前段重叠的完整帧。给定 `step_interval` 时，重复帧步号也须一致。截断输出可用 `expected_last_step` 识别。恢复后保留新的轨迹和来源哈希。对非均匀采样，`transport_fit_ps` 使用实际存在的滞后端点并按等时长区间分块。检查 `block_frame_counts`、各滞后的 `surviving_origins` 和成功拟合块数。`image_sampling` 标记接近晶胞最小半高的跳跃，长间隔的实际跨盒次数仍需更密记录。用 `response_detail=full` 读队列随滞后的变化。`layer_CN.time_coordination` 以观测时长加权配对数和 C 位点暴露量，缺暴露层留空。`time_rdf` 同时按每帧有效几何体积加权参考计数。配位须声明层厚、截断半径和面内或薄层体积归一化。
 
-`residence_survival` 对已观测进入的事件估计驻留。左删失事件排除，右删失随访截止末帧。把 `restricted_mean_ps` 连同 `horizon_ps`、事件数和状态读取。只有共同截断时间才可比较不同副本的受限均值。读取 `initially_occupied_origins`、`reentered_origins` 和 `retained_origin_fraction` 检查离层偏差。两种拟合都有支持时，`survivor_minus_cohort_cm2_s` 给出同块配对差及其区间。记录间的瞬时退出与重入需要更密采样。
+`residence_survival` 对已观测进入的事件估计驻留。左删失事件排除，右删失随访截止末帧。把 `restricted_mean_ps` 连同 `horizon_ps`、事件数和状态读取。只有共同截断时间才可比较不同副本的受限均值。`survival_at_horizon_ci95` 是截断点生存概率的 Greenwood 点区间，条件为事件独立，估计落在 0 或 1 时留空。读取 `initially_occupied_origins`、`reentered_origins` 和 `retained_origin_fraction` 检查离层偏差。两种拟合都有支持时，`survivor_minus_cohort_cm2_s` 给出同块配对差及其区间。记录间的瞬时退出与重入需要更密采样。
 
 双界面按电极分别传 `surface`，保留两侧法向和分箱。NaCl 与 MgCl₂ 分区共用 Cl⁻ 时核对 `packing_regions`、拓扑电荷、约束和生产段步号。声明了时间格的氢键网络提供 `hydrogen_network.elapsed`，多副本按副本等权汇总。块误差以块独立为前提。
 

@@ -216,6 +216,15 @@ def test_periodic_block_wham_matches_exact_two_state_weights_and_diagnoses_block
     first = result["replica_uncertainty"]["replicas"][0]["time_blocks"]
     assert first["relative_ci95_kj_mol"][-1] == pytest.approx([rt * math.log(3)] * 2)
     assert first["path_contrast"]["barrier"]["ci95_kj_mol"] == pytest.approx([rt * math.log(3)] * 2)
+    samples4 = [dict(row, samples=row["samples"] * 2) for row in (left, right)]
+    boot_args = options | dict(blocks=4, contrast_bootstrap={"draws": 32, "seed": 361})
+    resampled = profile(windows=samples4, **boot_args)["path_contrast"]["bootstrap"]
+    assert resampled["failed_draws"] == 0
+    assert resampled["barrier"]["ci95_kj_mol"] == pytest.approx([rt * math.log(3)] * 2)
+    with_gap = profile(windows=samples4, **(boot_args | dict(contrast_path_bins=[0, 1, 2, 3])))
+    gap_contrast = with_gap["path_contrast"]["bootstrap"]
+    assert gap_contrast["barrier"] == {"ci95_kj_mol": None, "contributing_draws": 0}
+    assert gap_contrast["difference"]["ci95_kj_mol"] == pytest.approx([rt * math.log(3)] * 2)
     empty_path = profile(
         **(options | dict(contrast_path_bins=[0, 1, 2, 3])), windows=[left, right, left, right]
     )
