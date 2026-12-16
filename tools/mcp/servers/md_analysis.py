@@ -131,6 +131,13 @@ def tools() -> list[ToolSpec]:
                         "type": "integer", "minimum": 1, "maximum": 64,
                         "description": "Density with uniformly spaced frames. Compute laboratory and nonaffine MSD for within-block origins and lags below block_frames.",
                     },
+                    "observable_segment_page": object_schema(
+                        {
+                            "offset": {"type": "integer", "minimum": 0},
+                            "limit": {"type": "integer", "minimum": 1, "maximum": 32},
+                        },
+                        required=["offset", "limit"],
+                    ) | {"description": "Density with RDF or orientation. Read frame-weighted segment observables from checkpoints."},
                     "residence_events": {
                         "type": "object",
                         "properties": {

@@ -207,6 +207,26 @@ def test_router(tmp_path):
             assert tail_msd["block_msd"] == (await stream(msd_args))["block_msd"]
             assert tail_msd["block_msd"]["completed_blocks"] == 2
             assert tail_msd["block_msd"]["diffusion_status"] == "unassessed"
+            radial = msd_args | dict(
+                rdf_edges_nm=[0, 0.35],
+                orientation=[[1, 2]],
+                observable_segment_page={"offset": 0, "limit": 1},
+            )
+            radial_result = await stream(radial)
+            page = await stream(
+                radial
+                | dict(
+                    resume_state=radial_result["resume_state"],
+                    observable_segment_page={"offset": 1, "limit": 1},
+                )
+            )
+            assert page["recovery"]["decoded_frames"] == 0
+            first_segment = radial_result["observable_segment_page"]["segments"][0]
+            assert (
+                first_segment["CN"]
+                == (await stream(radial | dict(paths=radial["paths"][:1])))["CN"]
+            )
+            assert page["observable_segment_page"]["segments"][0]["frames"] == 2
             live_path = tmp_path / "open.xtc"
             live_path.write_bytes(Path(online_example["paths"][1]).read_bytes()[:-8])
             live_args = online_example | dict(paths=[str(live_path)], growing=True, extract=[2])
@@ -374,6 +394,7 @@ def test_router(tmp_path):
             changed_pmf = (await run_cached(updated_window))["result"]
             assert [s["reused_segments"] for s in changed_pmf["sources"]] == [1, 2]
             assert [s["histograms_reused"] for s in changed_pmf["sources"]] == [0, 1]
+            assert [s["sampling_reused"] for s in changed_pmf["sources"]] == [False, True]
             assert changed_pmf["probability_mass"] != added["probability_mass"]
             uncached = (
                 await run_cached({k: v for k, v in warmed.items() if k != "colvar_segment_state"})
@@ -424,6 +445,7 @@ def test_router(tmp_path):
                 )
             )["result"]
             assert [s["histograms_reused"] for s in rebound["sources"]] == [0, 0, 0]
+            assert all(s["sampling_reused"] for s in rebound["sources"])
             assert pmf["path_contrast"]["barrier_kj_mol"] == pytest.approx(0)
             assert pmf["replica_uncertainty"]["path_contrast"]["difference"]["ci95_kj_mol"] == (
                 pytest.approx([0, 0])

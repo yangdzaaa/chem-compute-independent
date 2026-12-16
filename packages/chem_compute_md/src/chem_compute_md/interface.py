@@ -640,6 +640,8 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         raise ValueError("stream_joint_residence requires density detail")
     if options.get("detail", "full") != "density" and "charge_segment_page" in options:
         raise ValueError("charge_segment_page requires density detail")
+    if options.get("detail", "full") != "density" and "observable_segment_page" in options:
+        raise ValueError("observable_segment_page requires density detail")
     if options.get("detail", "full") != "density" and "elapsed_window_ps" in options:
         raise ValueError("elapsed_window_ps requires density detail")
     if options.get("detail", "full") != "density" and "msd_block_max_lag_frames" in options:

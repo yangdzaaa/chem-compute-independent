@@ -293,7 +293,7 @@ def _integrate_joint(bins, area, widths, split, times, state, residence=None):
     state.update(integral=integral.tolist(), last_time=float(times[-1]), last=values[-1].tolist())
 
 
-def _charge_page(page, state, describe):
+def _segment_page(page, state, summarize):
     """Read frame-weighted moments from adjacent cumulative segment checkpoints."""
     start = page["offset"]
     stop = min(start + page["limit"], len(state["files"]))
@@ -316,10 +316,7 @@ def _charge_page(page, state, describe):
             count = after["selected"] - before["selected"]
             row.update(status="no_selected_frames", frames=count)
             if count:
-                moments = np.asarray(after["charge"]["sum"])
-                if before["selected"]:
-                    moments -= np.asarray(before["charge"]["sum"])
-                row.update(status="ok", profile=describe(moments / count))
+                row.update(status="ok", **summarize(before, after, count))
         rows.append(row)
         before = after
     return dict(
@@ -545,6 +542,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     chunk = options.pop("chunk_frames", 256)
     rebuild_changed = options.pop("rebuild_changed", False)
     charge_page = options.pop("charge_segment_page", None)
+    observable_page = options.pop("observable_segment_page", None)
     extract = options.pop("extract", None)
     window = options.pop("elapsed_window_ps", None)
     event_page = options.pop("residence_event_page", None)
@@ -590,6 +588,12 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     if joint_residence and not joint:
         raise ValueError("stream_joint_residence requires joint_blocks")
     charge_spec = options.get("charge_profile")
+    if observable_page is not None and (
+        not (options.get("orientation") or "rdf_edges_nm" in options)
+        or observable_page["offset"] < 0
+        or not 1 <= observable_page["limit"] <= 32
+    ):
+        raise ValueError("observable_segment_page requires orientation or RDF and a valid page")
     if charge_page is not None and (
         charge_spec is None or charge_page["offset"] < 0 or not 1 <= charge_page["limit"] <= 32
     ):
@@ -822,7 +826,13 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
             or checkpoint_size >= CHECKPOINT_BYTES
         ):
             return
-        saved = json.dumps(snapshot(), separators=(",", ":"))
+        saved_state = snapshot()
+        # Only the currently open file needs byte anchors. Prefix boundaries retain
+        # the cursor digest and can use the ordinary XDR index while they are closed.
+        saved_state["cursor"] = {
+            key: value for key, value in cursor.items() if key != "frame_anchors"
+        }
+        saved = json.dumps(saved_state, separators=(",", ":"))
         if checkpoint_size + len(saved) <= CHECKPOINT_BYTES:
             checkpoints[key] = saved
             checkpoint_size += len(saved)
@@ -1108,10 +1118,30 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
             )
         result["charge_profile"] = profile
         if charge_page is not None:
-            result["charge_segment_page"] = _charge_page(
-                charge_page, summary, partial(describe_charge, charge_spec, charges, edges)
-            )
+
+            def charge_segment(before, after, count):
+                moments = np.asarray(after["charge"]["sum"])
+                if before["selected"]:
+                    moments -= np.asarray(before["charge"]["sum"])
+                return {"profile": describe_charge(charge_spec, charges, edges, moments / count)}
+
+            result["charge_segment_page"] = _segment_page(charge_page, summary, charge_segment)
     report(stats, options, result)
+    if observable_page is not None:
+
+        def observable_segment(before, after, count):
+            start = before.get("observables", {})
+            difference = {
+                key: np.asarray(value) - np.asarray(start.get(key, 0))
+                for key, value in after["observables"].items()
+            }
+            values = {"frames": count}
+            report(difference, options, values)
+            return values
+
+        result["observable_segment_page"] = _segment_page(
+            observable_page, summary, observable_segment
+        )
     if lag is not None:
         from chem_compute_md.online import report_msd
 
