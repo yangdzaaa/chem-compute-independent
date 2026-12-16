@@ -119,6 +119,7 @@ def test_lammps_source_stdio(tmp_path):
             env={
                 "PYTHONPATH": os.pathsep.join(map(str, (root / "packages").glob("*/src"))),
                 "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path),
+                "CHEM_REMOTE_SSH_TARGET": "md-fixture",
             },
         )
         async with stdio_client(server) as streams, ClientSession(*streams) as session:
@@ -137,5 +138,64 @@ def test_lammps_source_stdio(tmp_path):
                 ),
             )
             assert result.structuredContent["result"]["protocol"]["last_step"] == 100
+            schema = await session.call_tool(
+                "chem_compute_list_tools",
+                dict(server="md-engine", detail="full", tool="md_engine_lammps_run"),
+            )
+            assert (
+                "reconcile"
+                in schema.structuredContent["tools"][0]["inputSchema"]["properties"]["operation"][
+                    "enum"
+                ]
+            )
+            args = dict(
+                operation="submit",
+                remote_root=str(tmp_path),
+                remote_workdir=str(tmp_path / "validation"),
+                input_file="input.in",
+                deck=DECK,
+                expected_input_identity={
+                    "input.in": {"sha256": hashlib.sha256(DECK.encode()).hexdigest()},
+                    "input.data": {"sha256": "e" * 64},
+                },
+            )
+            reply = await session.call_tool(
+                "chem_compute_call_tool",
+                dict(server="md-engine", tool="md_engine_lammps_run", arguments=args),
+            )
+            assert reply.structuredContent["result"]["plan"]["lammps"]["last_step"] == 100
+            args["execute"] = True
+            denied = await session.call_tool(
+                "chem_compute_call_tool",
+                dict(server="md-engine", tool="md_engine_lammps_run", arguments=args),
+            )
+            assert denied.structuredContent["result"]["blockers"] == [
+                "lammps_project_lease_or_ticket_required"
+            ]
 
     asyncio.run(invoke())
+
+
+def test_dedicated_lammps_binds_hash_and_renders_script(tmp_path):
+    from chem_compute_md.gromacs_commands import _gromacs_submit_command
+    from chem_compute_md.gromacs_request_plan import lammps_run_plan
+
+    args = dict(
+        operation="submit",
+        remote_root=str(tmp_path),
+        remote_workdir=str(tmp_path / "run"),
+        input_file="input.in",
+        deck=DECK,
+        expected_input_identity={
+            "input.in": {"sha256": hashlib.sha256(DECK.encode()).hexdigest()},
+            "input.data": {"sha256": "a" * 64},
+        },
+    )
+    plan, blockers = lammps_run_plan(args, run_id="test")
+    assert not blockers
+    command = _gromacs_submit_command(plan)
+    assert ".chem-compute-lammps-md.submit" in command
+    assert "srun --ntasks=1" in command
+    assert "PIPELINE_INPUT_CHANGED" in command
+    args["deck"] += "# source changed\n"
+    assert "lammps_invalid_staged_deck" in lammps_run_plan(args, run_id="test")[1]

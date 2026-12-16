@@ -55,7 +55,10 @@ def _pipeline(arguments, operation):
     from chem_compute_md.stage_chain import stage_plan
 
     options = arguments["pipeline"]
-    if operation not in {"preview", "submit", "collect", "status"} or "tpr_path" in arguments:
+    if (
+        operation not in {"preview", "submit", "collect", "status", "reconcile"}
+        or "tpr_path" in arguments
+    ):
         raise ValueError("pipeline is exclusive with tpr_path and single-run analysis")
     if not isinstance(options, dict):
         raise ValueError("pipeline must be an object")
@@ -83,6 +86,8 @@ def _pipeline(arguments, operation):
         coordinate,
         topology,
     )
+    if workflow.get("plumed") and workflow["plumed"]["input_file"] not in digests:
+        raise ValueError("bind the staged PLUMED input SHA-256")
     if sum(len(replica["bash"].encode()) for replica in workflow["replicas"]) > 60_000:
         raise ValueError("pipeline scripts exceed the remote command budget")
     return workflow, digests
@@ -201,6 +206,7 @@ def _gromacs_run_plan(arguments: JsonDict, *, run_id: str) -> tuple[JsonDict, li
         if pipeline:
             suffix = pipeline["interface_inputs"]["paths"][0].rsplit(".", 1)[1]
             artifact_names = [f"{deffnm}.replicas.tsv", pipeline["interface_inputs"]["topology"]]
+            artifact_names.extend(pipeline.get("plumed", {}).get("outputs", []))
             for replica in pipeline["replicas"]:
                 seed = replica["seed"]
                 artifact_names.append(f"r{seed}_stages.log")
@@ -369,6 +375,64 @@ def _gromacs_remote_path(remote_workdir: str, value: str) -> str | None:
     if not (candidate == remote_workdir or candidate.startswith(remote_workdir.rstrip("/") + "/")):
         return None
     return candidate
+
+
+def lammps_run_plan(arguments: JsonDict, *, run_id: str) -> tuple[JsonDict, list[str]]:
+    from chem_compute_md.lammps_project import inspect_deck
+
+    operation = arguments["operation"]
+    # Use the same target, path, module and scheduler resource validation.
+    base = {
+        **arguments,
+        "operation": "preview",
+        "module": arguments.get("module") or "LAMMPS/2Jul2021",
+        "executable": arguments.get("executable") or "lmp",
+    }
+    base.pop("expected_input_identity", None)
+    plan, blockers = _gromacs_run_plan(base, run_id=run_id)
+    plan.pop("tpr_path")
+    plan.pop("expected_tpr_sha256")
+    plan.update(operation=operation, md_engine="lammps")
+    job_id = plan["job_id"]
+    if operation == "status" and (not job_id or not _JOB_ID_RE.fullmatch(job_id)):
+        blockers.append("lammps_job_id_required")
+    if operation in {"status", "reconcile"}:
+        return plan, blockers
+    try:
+        deck, filename = arguments["deck"], arguments["input_file"]
+        artifacts = arguments["expected_input_identity"]
+        if (
+            not isinstance(artifacts, dict)
+            or not 2 <= len(artifacts) <= 256
+            or filename not in artifacts
+        ):
+            raise ValueError("provide input deck and data or checkpoint identities")
+        digests = {}
+        for name, item in artifacts.items():
+            if (
+                not _SAFE_BASENAME_RE.fullmatch(name)
+                or ".." in name
+                or not isinstance(item, dict)
+                or not re.fullmatch(r"[0-9a-f]{64}", str(item.get("sha256", "")))
+            ):
+                raise ValueError("expected_input_identity requires basenames and SHA-256")
+            digests[name] = item["sha256"]
+        protocol = inspect_deck(deck, digests, arguments.get("first_step", 0))
+        if protocol["source"] == filename or protocol["deck_sha256"] != digests[filename]:
+            raise ValueError("input_file digest must match the checked LAMMPS deck")
+        outputs = [name for name in protocol["outputs"] if name not in {"stdout", "stderr"}]
+        outputs.extend(f"{plan['deffnm']}{suffix}" for suffix in (".slurm.out", ".slurm.err"))
+        if set(outputs).intersection(digests):
+            raise ValueError("LAMMPS input and scheduler output paths overlap")
+        plan.update(
+            input_digests=digests,
+            lammps={**protocol, "input_file": filename},
+            artifact_names=outputs,
+        )
+    except (ValueError, TypeError, KeyError) as exc:
+        blockers.append("lammps_invalid_staged_deck")
+        plan["lammps_diagnostic"] = str(exc)
+    return plan, blockers
 
 
 def _gromacs_resources(resources: JsonDict) -> tuple[JsonDict, list[str]]:

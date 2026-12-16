@@ -106,6 +106,7 @@ from chem_compute_md.gromacs_request_plan import (
 from chem_compute_md.gromacs_request_plan import (
     _walltime_seconds as _walltime_seconds,
 )
+from chem_compute_md.gromacs_request_plan import lammps_run_plan
 from chem_compute_md.msd_profile import GromacsMsdParameters, supported_gromacs_msd_version
 from chem_compute_md.rdf_profile import GromacsRdfParameters
 
@@ -203,7 +204,7 @@ def tools() -> list[ToolSpec]:
                 {
                     "operation": {
                         "type": "string",
-                        "enum": ["preview", "submit", "status", "collect", "analyze"],
+                        "enum": ["preview", "submit", "status", "collect", "analyze", "reconcile"],
                     },
                     "target": {"type": "string"},
                     "remote_workdir": {"type": "string"},
@@ -222,9 +223,15 @@ def tools() -> list[ToolSpec]:
                                       "items": {"type": "integer", "minimum": 1, "maximum": 2147483647}},
                             "resume": {"type": ["string", "object"]},
                             "equilibration": {"type": "object"},
+                            "plumed": object_schema(
+                                {"input_file": {"type": "string"}, "outputs": {"type": "array",
+                                 "items": {"enum": ["COLVAR", "HILLS"]}, "minItems": 1, "maxItems": 2}},
+                                required=["input_file", "outputs"],
+                            ),
                         },
                         required=["coordinate", "topology", "mdp", "seeds"],
                     ),
+                    "response_detail": {"enum": ["summary", "full"]},
                     "expected_input_identity": {"type": "object"},
                     "deffnm": {"type": "string"},
                     "job_name": {"type": "string"},
@@ -273,6 +280,39 @@ def tools() -> list[ToolSpec]:
                 required=["deck", "input_names"],
             ),
             handler=md_engine_lammps_protocol_preview,
+        ),
+        ToolSpec(
+            name="md_engine_lammps_run",
+            description="Validate, submit, observe or collect a staged linear LAMMPS job. Submissions use the reviewed deck and staged inputs bound by SHA-256.",
+            input_schema=object_schema(
+                {
+                    "operation": {"enum": ["preview", "submit", "status", "collect", "reconcile"]},
+                    "target": {"type": "string"},
+                    "remote_workdir": {"type": "string"},
+                    "remote_root": {"type": "string"},
+                    "input_file": {"type": "string"},
+                    "deck": {"type": "string", "minLength": 1, "maxLength": 48_000},
+                    "expected_input_identity": {"type": "object"},
+                    "first_step": {"type": "integer", "minimum": 0},
+                    "resources": {"type": "object"},
+                    "module": {"type": "string"},
+                    "executable": {"type": "string"},
+                    "job_name": {"type": "string"},
+                    "job_id": {"type": "string"},
+                    "deffnm": {"type": "string"},
+                    "project_root": {"type": "string"},
+                    "project_lease_path": {"type": "string"},
+                    "project_operation": {"type": "string"},
+                    "lease_id": {"type": "string"},
+                    "authorization_ticket_path": {"type": "string"},
+                    "run_id": {"type": "string"},
+                    "execute": {"type": "boolean"},
+                    "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 120},
+                    "response_detail": {"enum": ["summary", "full"]},
+                },
+                required=["operation", "remote_workdir", "remote_root"],
+            ),
+            handler=md_engine_lammps_run,
         ),
         ToolSpec(
             name="md_engine_cp2k_remote_smoke",
@@ -468,7 +508,7 @@ def _gromacs_project_log_arguments(
     if not lease_path or not operation:
         return None
     remote_paths = [str(plan["remote_workdir"])]
-    if plan.get("pipeline"):
+    if plan.get("input_digests"):
         remote_paths.extend(str(PurePosixPath(plan["remote_workdir"]) / name) for name in plan["input_digests"])
     elif plan.get("operation") != "analyze" or plan.get("analysis_kind") in {"msd", "rdf"}:
         remote_paths.append(str(plan["tpr_path"]))
@@ -521,9 +561,53 @@ def md_engine_gromacs_run(arguments: JsonDict) -> JsonDict:
     or import a local MD runtime and never accepts caller-supplied shell text.
     """
 
-    operation = str(arguments.get("operation") or "").strip().lower()
     run_id = optional_string(arguments.get("run_id")) or f"md-gromacs-{uuid.uuid4().hex[:16]}"
     plan, blockers = _gromacs_run_plan(arguments, run_id=run_id)
+    return _response_detail(_md_remote_run(arguments, plan, blockers), arguments)
+
+
+def md_engine_lammps_run(arguments: JsonDict) -> JsonDict:
+    if arguments.get("project_lease_path"):
+        arguments = {**arguments, "project_operation": arguments["operation"]}
+    run_id = optional_string(arguments.get("run_id")) or f"md-lammps-{uuid.uuid4().hex[:16]}"
+    plan, blockers = lammps_run_plan(arguments, run_id=run_id)
+    if (
+        arguments["operation"] == "submit" and arguments.get("execute") is True
+        and not arguments.get("project_lease_path") and not arguments.get("authorization_ticket_path")
+    ):
+        blockers.append("lammps_project_lease_or_ticket_required")
+    return _response_detail(_md_remote_run(arguments, plan, blockers), arguments)
+
+
+def _response_detail(result, arguments):
+    if arguments.get("response_detail") != "summary":
+        return result
+    compact = {**result}
+    plan = compact.get("plan")
+    if isinstance(plan, dict) and "pipeline" in plan:
+        pipeline = plan["pipeline"]
+        compact["plan"] = {
+            **plan,
+            "pipeline": {
+                **pipeline,
+                "replicas": [
+                    {key: value for key, value in row.items() if key != "bash"}
+                    for row in pipeline["replicas"]
+                ],
+            },
+        }
+    execution = compact.get("execution")
+    if isinstance(execution, dict):
+        compact["execution"] = {key: value for key, value in execution.items() if key != "command_preview"}
+    compact["response_detail"] = "summary"
+    return compact
+
+
+def _md_remote_run(arguments, plan, blockers):
+    run_id = plan["run_id"]
+    operation = plan["operation"]
+    engine = plan.get("md_engine", "gromacs")
+    command_name = f"md_engine_{engine}_run"
     if operation == "submit" and _gromacs_execution_mode(arguments) in {
         ExecutionMode.ASSIST,
         ExecutionMode.REPRODUCIBLE,
@@ -560,6 +644,9 @@ def md_engine_gromacs_run(arguments: JsonDict) -> JsonDict:
 
     if operation == "status":
         return _gromacs_status(arguments, plan=plan, run_id=run_id)
+
+    if operation == "reconcile":
+        return _md_reconcile(plan)
 
     if operation == "analyze":
         return _gromacs_analyze(arguments, plan=plan, run_id=run_id)
@@ -617,7 +704,7 @@ def md_engine_gromacs_run(arguments: JsonDict) -> JsonDict:
     project_record = _gromacs_project_log_arguments(arguments, plan=plan, run_id=run_id)
     record_arguments = {
         "ticket_path": optional_string(arguments.get("authorization_ticket_path")),
-        "command": "md_engine_gromacs_run",
+        "command": command_name,
         "target": plan["target"],
         "run_id": run_id,
     }
@@ -630,7 +717,7 @@ def md_engine_gromacs_run(arguments: JsonDict) -> JsonDict:
             started = record_job_execution(
                 arguments,
                 run_id=run_id,
-                command="md_engine_gromacs_run",
+                command=command_name,
                 target=str(plan["target"]),
                 status="started",
                 execution_mode=mode.value,
@@ -653,7 +740,7 @@ def md_engine_gromacs_run(arguments: JsonDict) -> JsonDict:
         target=plan["target"],
         remote_command=command,
         timeout_seconds=plan["timeout_seconds"],
-        tool_id="md-gromacs-submit",
+        tool_id=f"md-{engine}-submit",
         side_effect_level="P5_remote_scheduler_write",
     )
     job_id = _parse_job_id(str(execution.get("stdout") or ""))
@@ -665,7 +752,7 @@ def md_engine_gromacs_run(arguments: JsonDict) -> JsonDict:
         if project_record is not None:
             record = _record_gromacs_project_event(
                 arguments,
-                plan=plan,
+                plan={**plan, "job_id": job_id},
                 run_id=run_id,
                 event="completed" if status == "submitted" else "failed",
                 status=status,
@@ -675,7 +762,7 @@ def md_engine_gromacs_run(arguments: JsonDict) -> JsonDict:
             record = record_job_execution(
                 arguments,
                 run_id=run_id,
-                command="md_engine_gromacs_run",
+                command=command_name,
                 target=str(plan["target"]),
                 status=status,
                 job_id=job_id,
@@ -703,7 +790,7 @@ def md_engine_gromacs_run(arguments: JsonDict) -> JsonDict:
             "blockers": blockers,
             "scientific_warnings": _gromacs_scientific_warnings(),
         },
-        evidence_ceiling="developer_tool_md_gromacs_scheduler_submit_only",
+        evidence_ceiling=f"developer_tool_md_{engine}_scheduler_submit_only",
     )
 
 
@@ -712,7 +799,7 @@ def _gromacs_assist_submit_blockers(arguments: JsonDict, plan: JsonDict) -> list
 
     blockers: list[str] = []
     tpr_path = arguments.get("tpr_path")
-    if not plan.get("pipeline") and (
+    if not plan.get("input_digests") and (
         not isinstance(tpr_path, str)
         or not tpr_path.strip()
         or Path(tpr_path.strip()).suffix.lower() != ".tpr"
@@ -739,7 +826,7 @@ def _gromacs_assist_submit_blockers(arguments: JsonDict, plan: JsonDict) -> list
 def _gromacs_authorization(arguments: JsonDict, *, plan: JsonDict, operation: str) -> JsonDict:
     mode = _gromacs_execution_mode(arguments)
     remote_paths = [str(plan["remote_workdir"])]
-    if plan.get("pipeline"):
+    if plan.get("input_digests"):
         remote_paths.extend(str(PurePosixPath(plan["remote_workdir"]) / name) for name in plan["input_digests"])
     elif operation != "analyze" or plan.get("analysis_kind") in {"msd", "rdf"}:
         remote_paths.append(str(plan["tpr_path"]))
@@ -749,16 +836,19 @@ def _gromacs_authorization(arguments: JsonDict, *, plan: JsonDict, operation: st
         remote_paths.append(str(plan["analysis_index_path"]))
     if plan.get("analysis_dir"):
         remote_paths.append(str(plan["analysis_dir"]))
-    if arguments.get("project_lease_path") and arguments.get("project_operation"):
+    if arguments.get("project_lease_path") and (
+        arguments.get("project_operation") or plan.get("md_engine") == "lammps"
+    ):
+        requested_operation = operation if plan.get("md_engine") == "lammps" else arguments["project_operation"]
         return validate_project_lease_scope(
             arguments,
             target=str(plan["target"]),
             engine="md",
-            operation=str(arguments["project_operation"]),
+            operation=str(requested_operation),
             remote_paths=remote_paths,
             resources=_gromacs_resource_scope(plan),
         )
-    if mode in {ExecutionMode.ASSIST, ExecutionMode.REPRODUCIBLE} and operation == "submit":
+    if mode in {ExecutionMode.ASSIST, ExecutionMode.REPRODUCIBLE} and operation == "submit" and plan.get("md_engine") != "lammps":
         return {
             "status": "not_required",
             "mode": mode.value,
@@ -779,7 +869,7 @@ def _gromacs_authorization(arguments: JsonDict, *, plan: JsonDict, operation: st
     return validate_authorization_ticket_scope(
         ticket_path=ticket_path,
         command_candidates=[
-            "md_engine_gromacs_run",
+            f"md_engine_{plan.get('md_engine', 'gromacs')}_run",
             operation,
             "gmx" if operation == "analyze" else "",
             str(plan.get("analysis_kind") or "") if operation == "analyze" else "",
@@ -875,6 +965,68 @@ def _gromacs_status(arguments: JsonDict, *, plan: JsonDict, run_id: str) -> Json
             "scientific_warnings": _gromacs_scientific_warnings(),
         },
         evidence_ceiling="developer_tool_md_gromacs_scheduler_observation_only",
+    )
+
+
+def _md_reconcile(plan):
+    engine = plan.get("md_engine", "gromacs")
+    prefix = plan["deffnm"]
+    names = [f".chem-compute-{engine}-{prefix}.submit"]
+    if engine == "gromacs" and not plan.get("pipeline"):
+        names.append(".chem-compute-gromacs-submit.lock")
+    root = quote_linux(plan["remote_root"])
+    workdir = quote_linux(plan["remote_workdir"])
+    lines = [
+        "set -eu",
+        f"resolved_root=$(readlink -f -- {root})",
+        'test -d "$resolved_root"',
+        'printf "ROOT_OWNER=%s\\n" "$(stat -c %U -- "$resolved_root")"',
+        'printf "REMOTE_USER=%s\\n" "$(id -un)"',
+        f"if [ ! -e {workdir} ] && [ ! -L {workdir} ]; then printf 'WORKSPACE_ABSENT\\n'; exit 0; fi",
+        f"resolved_workdir=$(readlink -f -- {workdir})",
+        'case "$resolved_workdir" in "$resolved_root"/*) ;; *) exit 64 ;; esac',
+        f"cd -- {workdir}",
+    ]
+    for name in names:
+        lock = quote_linux(name)
+        receipt = quote_linux(name + "/job-id")
+        lines.append(
+            f"if [ -L {lock} ] || [ -L {receipt} ]; then exit 64; "
+            f"elif [ -f {receipt} ]; then "
+            f"IFS= read -r receipt < {receipt} && printf 'JOB_ID=%s\\n' \"$receipt\"; "
+            f"elif [ -d {lock} ]; then printf 'ATTEMPT_WITHOUT_RECEIPT\\n'; fi"
+        )
+    execution = run_remote_process(
+        target=plan["target"], remote_command="bash -lc " + quote_linux("\n".join(lines)),
+        timeout_seconds=min(plan["timeout_seconds"], 30), tool_id=f"md-{engine}-reconcile",
+        side_effect_level="P3_remote_probe",
+    )
+    stdout = str(execution.get("stdout") or "")
+    observations = {
+        key: match.group(1)
+        for key in ("ROOT_OWNER", "REMOTE_USER")
+        if (match := re.search(rf"^{key}=([A-Za-z0-9_.-]+)$", stdout, re.M))
+    }
+    outcomes = [
+        line for line in stdout.splitlines()
+        if line and not line.startswith(("ROOT_OWNER=", "REMOTE_USER=")) and line != "WORKSPACE_ABSENT"
+    ]
+    job_id = _parse_job_id(stdout) if len(outcomes) == 1 and execution.get("status") == "completed" else None
+    if job_id:
+        state = "receipt_found"
+    elif execution.get("status") != "completed":
+        state = "observation_failed"
+    elif outcomes:
+        state = "attempt_uncertain"
+    else:
+        state = "receipt_absent"
+    return md_engine_boundary_payload(
+        {"status": "ok" if job_id else "BLOCK", "operation": "reconcile", "job_id": job_id,
+         "receipt_status": state, "execution": execution, "retry_permitted": False,
+         "remote_user": observations.get("REMOTE_USER"), "root_owner": observations.get("ROOT_OWNER"),
+         "workspace_present": "WORKSPACE_ABSENT" not in stdout if execution.get("status") == "completed" else None,
+         "submission_performed": False, "blockers": [] if job_id else [f"md_{state}"]},
+        evidence_ceiling=f"developer_tool_md_{engine}_submission_receipt_only",
     )
 
 
