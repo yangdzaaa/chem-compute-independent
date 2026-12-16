@@ -199,7 +199,7 @@ def test_paired_spatial_interval_withholds_near_zero_flux_denominator():
     )
 
 
-def _md_receipt(process, workdir, aimd=False, irregular=False, double=False):
+def _md_receipt(process, workdir, aimd=False, irregular=False, double=False, revised=False):
     top = workdir / "top.gro"
     top.write_text(
         "sample\n3\n    1ELE     PT    1   0.000   0.000   0.000\n"
@@ -245,6 +245,8 @@ def _md_receipt(process, workdir, aimd=False, irregular=False, double=False):
             shifted = coords.copy()
             shifted[:, 1, 2] = [0.1, 0.4, 0.1, 0.1, 0.4, 0.1]
             shifted[:, 2, 2] = [0.1, 0.1, 0.1, 0.4, 0.1, 0.1]
+            if revised:
+                shifted[2, 1, 2] = 0.4
             save(second, shifted, np.array([0, 2, 4, 5, 7, 9], dtype=np.float32))
             source_options["replicas"] = [dict(seed=2, paths=[str(second)])]
     named = dict(server="md-analysis", tool="md_analysis_interface")
@@ -389,6 +391,146 @@ def test_elapsed_joint_profile_matches_left_held_integral(tmp_path, monkeypatch)
     finally:
         process.terminate()
         process.communicate(timeout=10)
+
+
+def test_revised_md_condition_snapshot_inspection_and_cost(tmp_path, monkeypatch):
+    import os
+    from contextlib import contextmanager
+
+    from test_md_profile_handoff import coupled
+
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(tmp_path))
+    lifecycle = "chem_compute_campaign_plan_followups"
+    costs = "chem_compute_campaign_evidence_matrix"
+    envelope = dict(
+        task_family="bridge_batch",
+        changes_only=True,
+        batch_ref="md-inspection",
+        project_id="isolated-example",
+        source_ref="synthetic",
+    )
+
+    @contextmanager
+    def server():
+        process = start_mcp_server("compute")
+        try:
+            initialize_mcp(process)
+            assert call_mcp_tool(process, "chem_compute_list_servers", {}, 1)["status"] == "ok"
+            schema = call_mcp_tool(
+                process,
+                "chem_compute_list_tools",
+                dict(
+                    server="chem-compute",
+                    tools=[lifecycle, costs],
+                    detail="full",
+                ),
+                2,
+            )
+            assert all(row["inputSchema"] for row in schema["tools"])
+            yield process
+        finally:
+            process.terminate()
+            process.communicate(timeout=10)
+
+    def review(key, md):
+        handoff = coupled(md)
+        handoff["local_activity"]["weighting"] = "elapsed_time"
+        return task(key, handoff)
+
+    def send(process, i, **options):
+        return call_mcp_tool(process, lifecycle, dict(task=envelope | options), i)
+
+    home_a, home_b = tmp_path / "a", tmp_path / "b"
+    home_a.mkdir()
+    home_b.mkdir()
+    with server() as process:
+        md_a = _md_receipt(process, home_a, irregular=True, double=True)
+        md_b = _md_receipt(process, home_b, irregular=True)
+        a, b = review("condition-a", md_a), review("condition-b", md_b)
+        dependent = dict(observation("review-a"), depends_on=["condition-a"])
+        initial = send(process, 5, items=[a, b, dependent])
+        assert initial["status"] == "ok" and initial["solver_invocations"] == 3
+    token = initial["snapshot_token"]
+
+    with server() as process:
+        assert send(process, 6, since_token=token, changes=[])["solver_invocations"] == 0
+        inspection = skill_example("chem-real-compute-orchestration", lifecycle, case="md-layer")
+        inspection["task"]["since_token"] = token
+        first = call_mcp_tool(process, lifecycle, inspection, 7)
+        assert first["status"] == "ok", first
+        project = first["md_elapsed"]
+        assert project["rows"][0]["C_mean_mol_L"] > 0
+        assert project["coordinates_verified"] and project["charge"]["status"] == "recomputed"
+        assert project["paired_prediction"]["uncertainty"]["reason"].startswith("need_independence")
+        assert project["next_offset"] == 1
+        layer = inspection["task"]["snapshot_page"]["inspect"]["md_elapsed"]
+        layer["layer_nm"] = [0, 0.125]
+        assert call_mcp_tool(process, lifecycle, inspection, 8)["caveats"] == [
+            "md_elapsed_projection_requires_exact_layer"
+        ]
+        layer.update(layer_nm=[0.25, 0.5], offset=1)
+        other_layer = call_mcp_tool(process, lifecycle, inspection, 9)["md_elapsed"]
+        assert other_layer["paired_prediction"] is None and other_layer["rows"][0]["index"] == 1
+        layer.update(layer_nm=[0, 0.25], offset=1)
+        old_middle = call_mcp_tool(process, lifecycle, inspection, 15)["md_elapsed"]["rows"][0]
+        assert (old_middle["start_ps"], old_middle["end_ps"]) == pytest.approx((3, 6))
+        trajectory = home_a / "second.xtc"
+        previous_stat = trajectory.stat()
+        revised_md = _md_receipt(process, home_a, irregular=True, double=True, revised=True)
+        assert trajectory.stat().st_size == previous_stat.st_size
+        os.utime(trajectory, ns=(previous_stat.st_atime_ns, previous_stat.st_mtime_ns))
+        stale = send(process, 10, since_token=token, changes=[])
+        assert {row["task_id"] for row in stale["rows"]} == {"condition-a", "review-a"}
+        assert stale["failed"] == 2 and stale["solver_invocations"] == 0
+        revision = review("condition-a", revised_md)
+        baseline = stale["snapshot_token"]
+
+    with server() as process:
+        restored = send(
+            process,
+            11,
+            since_token=baseline,
+            changes=[revision],
+            detail_ids=["condition-a", "condition-b"],
+        )
+        assert restored["status"] == "ok" and restored["solver_invocations"] == 2, restored
+        assert restored["reused"] == 1
+        assert {row["task_id"] for row in restored["rows"]} == {"condition-a", "review-a"}
+        old_layer = first["md_elapsed"]
+        inspection["task"]["since_token"] = restored["snapshot_token"]
+        layer.update(layer_nm=[0, 0.25], offset=0)
+        updated_layer = call_mcp_tool(process, lifecycle, inspection, 12)["md_elapsed"]
+        assert updated_layer["profile_sha256"] != old_layer["profile_sha256"]
+        assert updated_layer["rows"][0] == old_layer["rows"][0]
+        assert (
+            updated_layer["paired_prediction"]["activities"]
+            != old_layer["paired_prediction"]["activities"]
+        )
+        layer["offset"] = 1
+        new_middle = call_mcp_tool(process, lifecycle, inspection, 16)["md_elapsed"]["rows"][0]
+        assert new_middle["mean_volume_nm3"] == old_middle["mean_volume_nm3"]
+        assert new_middle["C_mean_mol_L"] < old_middle["C_mean_mol_L"]
+        assert new_middle["N_mean_mol_L"] == old_middle["N_mean_mol_L"]
+        full = send(process, 13, items=[revision, b, dependent])
+        assert restored["snapshot_token"] == full["snapshot_token"]
+        cost_report = call_mcp_tool(
+            process,
+            costs,
+            dict(
+                tasks=[
+                    dict(system_id="condition-a", attempt=1, state="FAILED", mcp_s=2),
+                    dict(system_id="condition-a", attempt=2, state="COLLECTED", mcp_s=3),
+                    dict(system_id="condition-b", attempt=1, state="COLLECTED", mcp_s=9),
+                ],
+                efficiency={"focus_system_ids": [row["task_id"] for row in restored["rows"]]},
+            ),
+            14,
+        )["efficiency"]["focused_attempts"]
+        assert cost_report["condition-a"]["costs"]["mcp_s"]["sum"] == 5
+        assert cost_report["review-a"]["cost_status"] == "missing_receipts"
+        assert cost_report["review-a"]["costs"]["mcp_s"]["sum"] is None
+        assert "condition-b" not in cost_report
 
 
 def test_grouped_irregular_replicas_propagate_correlated_outputs(tmp_path, monkeypatch):

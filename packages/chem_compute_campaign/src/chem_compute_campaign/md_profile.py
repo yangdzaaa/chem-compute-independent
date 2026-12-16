@@ -3,6 +3,8 @@
 import hashlib
 import json
 import math
+import os
+import stat
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -521,14 +523,21 @@ class Analysis(Input):
                     raise ValueError("joint_residence_censoring_mismatch")
         self._elapsed_evidence = dict(
             verification="recomputed",
-            blocks=block_evidence(
-                elapsed,
-                boundaries,
-                bins,
-                geometry=self._elapsed_geometry,
-                moments=blocks,
-                entries=entries,
-            ),
+            blocks=[
+                dict(row, C_mean_mol_L=moments[0].tolist(), N_mean_mol_L=moments[1].tolist())
+                for row, moments in zip(
+                    block_evidence(
+                        elapsed,
+                        boundaries,
+                        bins,
+                        geometry=self._elapsed_geometry,
+                        moments=blocks,
+                        entries=entries,
+                    ),
+                    blocks,
+                    strict=True,
+                )
+            ],
             charge=charge_evidence(
                 result.charge_profile, elapsed, result.edges_nm, self.charge_mapping, charge
             ),
@@ -631,21 +640,46 @@ def checked_runs(data, *, allow_partial_elapsed=False):
             or set(paths) != set(expected)
         ):
             raise ValueError("incomplete_input_sha256")
-        seen = set()
-        for name in paths:
-            try:
-                path = Path(name)
-                if not path.is_file():
-                    raise ValueError("missing_md_input")
-                with path.open("rb") as stream:
-                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
-            except OSError as exc:
-                raise ValueError("unreadable_md_input") from exc
-            if digest != expected[name] or digest in seen:
-                raise ValueError("changed_or_duplicated_md_input")
-            seen.add(digest)
-        source.update(input_identity_checked=True, input_sha256=expected)
+        resolved = verify_md_files(expected)
+        source.update(
+            input_identity_checked=True, input_sha256=expected, input_resolved_paths=resolved
+        )
     return runs, source
+
+
+def verify_md_files(expected):
+    seen, resolved = set(), {}
+    for name, expected_digest in expected.items():
+        try:
+            path = Path(name)
+            if not path.is_file():
+                raise ValueError("missing_md_input")
+            target = path.resolve(strict=True)
+            fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as stream:
+                before = os.fstat(stream.fileno())
+                if not stat.S_ISREG(before.st_mode):
+                    raise ValueError("missing_md_input")
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                after = os.fstat(stream.fileno())
+            current = target.stat()
+            if (
+                path.resolve(strict=True) != target
+                or not os.path.samestat(after, current)
+                or any(
+                    getattr(before, field) != getattr(after, field)
+                    or getattr(after, field) != getattr(current, field)
+                    for field in ("st_size", "st_mtime_ns", "st_ctime_ns")
+                )
+            ):
+                raise ValueError("changed_or_duplicated_md_input")
+        except OSError as exc:
+            raise ValueError("unreadable_md_input") from exc
+        if digest != expected_digest or digest in seen:
+            raise ValueError("changed_or_duplicated_md_input")
+        seen.add(digest)
+        resolved[name] = str(target)
+    return resolved
 
 
 def _replica_observation(values, supplied, mean_key, sem_key, independent, error):

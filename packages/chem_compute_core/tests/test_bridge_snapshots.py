@@ -54,7 +54,7 @@ def test_stdio_delta_scale(size, tmp_path, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     from time import perf_counter
 
-    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
 
     monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
     monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(tmp_path))
@@ -107,9 +107,9 @@ def test_stdio_delta_scale(size, tmp_path, monkeypatch):
                 round(elapsed, 4),
                 len(raw),
                 len(reply),
-                result["snapshot_io"],
-                result["solver_invocations"],
-                result["snapshot_token"][:12],
+                result.get("snapshot_io"),
+                result.get("solver_invocations"),
+                str(result.get("snapshot_token", ""))[:12],
                 flush=True,
             )
             return result, len(raw), len(reply)
@@ -131,7 +131,7 @@ def test_stdio_delta_scale(size, tmp_path, monkeypatch):
     second_page, *_ = call(
         "page-next",
         since_token=baseline,
-        snapshot_page={"limit": 25, "after": first_page["next_after"]},
+        snapshot_page={"limit": 25, "cursor": first_page["next_cursor"]},
     )
     assert [row["task_id"] for row in first_page["rows"] + second_page["rows"]] == (
         sorted(str(i) for i in range(size))[:50]
@@ -194,15 +194,39 @@ def test_stdio_delta_scale(size, tmp_path, monkeypatch):
     rest, *_ = call(
         "changed-page-next",
         since_token=token,
-        snapshot_page={"limit": 2, "after": page["next_after"], "compare_to_token": baseline},
+        snapshot_page={"limit": 2, "cursor": page["next_cursor"], "compare_to_token": baseline},
     )
     assert [row["task_id"] for row in rest["rows"]] == ["2"] and rest["next_after"] is None
     removed, *_ = call(
         "removed-page",
         since_token=lost["snapshot_token"],
-        snapshot_page={"limit": 2, "compare_to_token": token},
+        snapshot_page={"limit": 1, "compare_to_token": token},
     )
     assert removed["removed_ids"] == ["0"] and removed["matching_row_count"] == 2
+    removed_next, *_ = call(
+        "removed-page-next",
+        since_token=lost["snapshot_token"],
+        snapshot_page={"limit": 1, "compare_to_token": token, "cursor": removed["next_cursor"]},
+    )
+    assert removed_next["removed_ids"] == [] and removed_next["next_after"] is None
+    assert [row["task_id"] for row in removed["rows"] + removed_next["rows"]] == ["1", "2"]
+    wrong_cursor, *_ = call(
+        "wrong-snapshot-cursor",
+        since_token=token,
+        snapshot_page={"limit": 2, "cursor": first_page["next_cursor"]},
+    )
+    assert wrong_cursor["caveats"] == ["snapshot_cursor_requires_original_tokens_and_view"]
+    inspection = skill_example("chem-real-compute-orchestration", name, case="inspect-attempt")
+    inspection["task"]["snapshot_page"]["inspect"]["task_id"] = "1"
+    inspected, inspect_request, inspect_reply = call(
+        "inspect-block",
+        since_token=lost["snapshot_token"],
+        snapshot_page=inspection["task"]["snapshot_page"],
+    )
+    assert inspected["row"]["status"] == "BLOCK" and inspected["detail_status"] == "available"
+    assert inspected["input"] == items[1] and inspected["parent_digests"] == {"0": None}
+    assert inspected["caveats"] == ["dependency_failed_or_missing:['0']"]
+    assert inspect_request < cold_request / 50 and inspect_reply < cold_reply / 50
     recovered, *_ = call("reinsert", since_token=lost["snapshot_token"], changes=[new])
     assert recovered["snapshot_token"] == token and recovered["solver_invocations"] == 3
     extra, *_ = call("add", since_token=token, changes=[item("extra", 4.0)])
@@ -212,12 +236,53 @@ def test_stdio_delta_scale(size, tmp_path, monkeypatch):
     assert limited["snapshot_token"] == token
     assert limited["rows_truncated"] and limited["matching_row_count"] == size
     assert limited["snapshot_io"]["written_bytes"] == 0 and limited_reply < cold_reply / 50
+
+    # Compare a truncated change collection against the complete result from both inputs.
+    revisions = [item(str(i), 7.0) for i in range(4, size, 59)]
+    bulk, *_ = call(
+        "bulk-change",
+        since_token=token,
+        changes=revisions,
+        removed_ids=["3"],
+        summary_limit=2,
+    )
+    assert bulk["rows_truncated"] and bulk["solver_invocations"] == len(revisions)
+    bulk_token = bulk["snapshot_token"]
+    reference_inputs = {row["task_id"]: row for row in [new, *items[1:], *revisions]}
+    del reference_inputs["3"]
+    reference, *_ = call("bulk-full-reference", items=list(reference_inputs.values()))
+    assert reference["snapshot_token"] == bulk_token
+    expected = {row["task_id"]: row for row in reference["rows"]}
+    selection = {"limit": 13, "compare_to_token": token}
+    observed, deleted = [], []
+    while True:
+        batch_page, *_ = call("bulk-change-page", since_token=bulk_token, snapshot_page=selection)
+        observed.extend(batch_page["rows"])
+        deleted.extend(batch_page["removed_ids"])
+        if "next_cursor" not in batch_page:
+            break
+        selection["cursor"] = batch_page["next_cursor"]
+    assert observed == [expected[key] for key in sorted(row["task_id"] for row in revisions)]
+    assert deleted == ["3"]
     from hashlib import sha256
 
     shard = sha256(b"0").hexdigest()[0]
     snapshot_root = tmp_path / "bridge-snapshots"
     manifest = json.loads((snapshot_root / f"{token}.json").read_bytes())
     (snapshot_root / "records" / f"{manifest['shards'][shard]}.json").write_bytes(b"{}")
+    inspection["task"]["snapshot_page"]["inspect"]["task_id"] = "0"
+    projection = dict(since_token=token, snapshot_page=inspection["task"]["snapshot_page"])
+    unavailable, *_ = call("inspect-corrupt", **projection)
+    assert (
+        unavailable["row"]["status"] == "ok" and unavailable["detail_status"] == "shard_unavailable"
+    )
+    assert "input" not in unavailable
+    still_indexed, *_ = call(
+        "changed-page-corrupt",
+        since_token=token,
+        snapshot_page={"limit": 2, "compare_to_token": baseline},
+    )
+    assert still_indexed["rows"] == page["rows"]
     replacements = [
         row for row in (new, *items[1:]) if sha256(row["task_id"].encode()).hexdigest()[0] == shard
     ]
@@ -229,11 +294,26 @@ def test_stdio_delta_scale(size, tmp_path, monkeypatch):
     assert {row["task_id"] for row in audit_rows["rows"]} == {
         row["task_id"] for row in replacements
     }
+    first_missing, *_ = call(
+        "unavailable-first", since_token=token, snapshot_page={"limit": 1, "unavailable_only": True}
+    )
     restored, *_ = call("restore-shard", since_token=token, changes=replacements, summary_limit=0)
     assert restored["snapshot_token"] == token and restored["baseline"] == "restored"
     assert restored["solver_invocations"] == len(replacements)
     assert restored["reused"] + len(replacements) == size
     assert restored["snapshot_io"]["written_bytes"] < cold["snapshot_io"]["written_bytes"] / 5
+    stale_view, *_ = call(
+        "unavailable-cursor-after-repair",
+        since_token=token,
+        snapshot_page={
+            "limit": 1,
+            "unavailable_only": True,
+            "cursor": first_missing["next_cursor"],
+        },
+    )
+    assert stale_view["caveats"] == ["snapshot_cursor_requires_original_tokens_and_view"]
+    inspected, *_ = call("inspect-repaired", **projection)
+    assert inspected["detail_status"] == "available" and inspected["input"] == new
     if size == 1079:
         invalid = dict(item("extra"), gate_status="PENDING")
         rejected, *_ = call("failed-added-item", since_token=token, changes=[invalid])

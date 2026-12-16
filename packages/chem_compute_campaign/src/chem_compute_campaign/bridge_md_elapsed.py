@@ -191,3 +191,95 @@ def charge_evidence(profile, elapsed, edges, mapping, observation):
         normal_definition=expected_normal,
         integration_edges_nm=edges,
     )
+
+
+def inspect_md_layer(result, request):
+    """Project one layer without altering recorded quantities or their verification."""
+    if (
+        not isinstance(request, dict)
+        or request.keys() - {"seed", "layer_nm", "offset", "limit", "paired"}
+        or type(request.get("paired", False)) is not bool
+        or ("seed" in request and request["seed"] is not None and type(request["seed"]) is not int)
+    ):
+        raise ValueError("invalid_md_elapsed_projection")
+    layer = request.get("layer_nm")
+    if (
+        not isinstance(layer, list)
+        or len(layer) != 2
+        or any(type(value) not in (float, int) or not math.isfinite(value) for value in layer)
+    ):
+        raise ValueError("md_elapsed_projection_requires_exact_layer")
+    offset, limit = request.get("offset", 0), request.get("limit", 25)
+    if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 100:
+        raise ValueError("invalid_md_elapsed_projection_page")
+    source = result.get("md_source") or {}
+    matches = [row for row in source.get("joint_blocks", []) if row["seed"] == request.get("seed")]
+    if "seed" not in request or len(matches) != 1:
+        raise ValueError("md_elapsed_projection_requires_recorded_seed")
+    replica = matches[0]
+    profiles = source.get("replicas") or [source]
+    identity = next(row for row in profiles if row.get("seed", replica["seed"]) == replica["seed"])
+    edges = identity["edges_nm"]
+    bins = [i for i in range(len(edges) - 1) if edges[i : i + 2] == layer]
+    if len(bins) != 1:
+        raise ValueError("md_elapsed_projection_requires_exact_layer")
+    i = bins[0]
+    elapsed = replica.get("elapsed")
+    reply = dict(
+        seed=replica["seed"],
+        layer_nm=layer,
+        profile_sha256=identity["profile_sha256"],
+        source_sha256={
+            name: digest
+            for name, digest in source.get("input_sha256", {}).items()
+            if name in {identity["topology"], *identity["paths"]}
+        },
+        coordinates_verified=replica["coordinates_verified"],
+    )
+    if elapsed is None:
+        return dict(reply, status="missing_elapsed_evidence", rows=[], next_offset=None)
+    rows = elapsed["blocks"]
+    if offset > len(rows):
+        raise ValueError("md_elapsed_projection_offset_out_of_range")
+    selected = []
+    for j, block in enumerate(rows[offset : offset + limit], offset):
+        values = {
+            name: block[name][i]
+            for name in (
+                "C_mean_count",
+                "N_mean_count",
+                "mean_volume_nm3",
+                "joint_occupied_time_fraction",
+                "CN_covariance_mol_L2",
+                "joint_residence_completed_entries",
+                "joint_residence_censored_entries",
+                "joint_residence_completed_duration_ps",
+            )
+        }
+        if elapsed["charge"]["status"] != "missing":
+            values["charge_density_e_nm3"] = block["charge_density_e_nm3"][i]
+            values["cumulative_charge_e_nm2"] = block["cumulative_charge_e_nm2"][i : i + 2]
+        if elapsed["verification"] == "recomputed":
+            values.update(
+                C_mean_mol_L=block["C_mean_mol_L"][i], N_mean_mol_L=block["N_mean_mol_L"][i]
+            )
+        selected.append(dict(index=j, start_ps=block["start_ps"], end_ps=block["end_ps"], **values))
+    condition = result.get("local_activity") or {}
+    return dict(
+        reply,
+        status=elapsed["verification"],
+        rows=selected,
+        total=len(rows),
+        next_offset=offset + len(selected) if offset + len(selected) < len(rows) else None,
+        charge=elapsed["charge"],
+        residence=replica["residence"][i] if replica["residence"] else None,
+        paired_prediction={
+            "uncertainty": result.get("uncertainty"),
+            "local_activity": condition,
+            "activities": result.get("reservoir_activities"),
+            "product_flux_per_site_s": result.get("reservoir_production_per_site_s"),
+            "selectivity": result.get("selectivity"),
+        }
+        if request.get("paired") and condition.get("bin_nm") == layer
+        else None,
+    )

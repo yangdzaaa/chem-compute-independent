@@ -568,6 +568,30 @@ def evaluate_efficiency(tasks, options):
     buckets = defaultdict(list)
     for r in rows:
         buckets[(r.get("phase", "unknown"), "retry" if r["attempt"] > 1 else "initial")].append(r)
+    selected = {}
+    if "focus_system_ids" in options:
+        ids = options["focus_system_ids"]
+        if (
+            not isinstance(ids, list)
+            or not ids
+            or any(not isinstance(key, str) or not key for key in ids)
+            or len(ids) != len(set(ids))
+        ):
+            raise ValueError("focus_system_ids_requires_unique_nonempty_ids")
+        selected["focused_attempts"] = {
+            key: {
+                "attempts": len(queue.get(key, [])),
+                "cost_status": "observed" if key in queue else "missing_receipts",
+                "costs": {
+                    metric: _stats(queue.get(key, []), metric)
+                    for metric in ("dft_core_hours", "gpu_hours", "mcp_s")
+                },
+                "states": dict(
+                    Counter(row.get("state") or "unknown" for row in queue.get(key, []))
+                ),
+            }
+            for key in ids
+        }
     return {
         "version": "observed-cost.v1",
         "recoveries": recoveries(rows),
@@ -583,6 +607,7 @@ def evaluate_efficiency(tasks, options):
             else {}
         ),
         **summarize(rows, closed),
+        **selected,
         "by": strata,
         "resource_breakdown": [
             {"phase": phase, "kind": kind, "costs": {k: _stats(g, k) for k in COSTS}}
