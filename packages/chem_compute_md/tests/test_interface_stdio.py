@@ -796,8 +796,19 @@ def test_router(tmp_path):
                 assert "disconnected" in str(
                     (await run_cached(edge_gap, expected="error"))["error"]
                 )
+                pooled_bin = mbar_example | dict(
+                    windows=[
+                        dict(center=-170, k=20, samples=[-170] * 8),
+                        dict(center=-100, k=20, samples=[-100] * 8),
+                    ]
+                )
+                assert "numerically disconnected" in str(
+                    (await run_cached(pooled_bin, expected="error"))["error"]
+                )
                 inferred = (await run_cached(mbar_example))["result"]
                 assert inferred["method"] == "unbinned_mbar"
+                assert 0 < inferred["state_overlap"]["spectral_gap"] <= 1
+                assert len(inferred["state_overlap"]["neighbor_overlap"]) == 2
                 assert inferred["probability_mass"] == pytest.approx([0.75, 0, 0, 0.25])
                 assert inferred["path_contrast"]["barrier_kj_mol"] == pytest.approx(
                     300 * 0.00831446261815324 * np.log(3)

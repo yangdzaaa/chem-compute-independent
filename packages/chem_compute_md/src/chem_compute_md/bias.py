@@ -91,6 +91,26 @@ def _harmonic_energy(points, centers, k, rt, period):
     return u
 
 
+def _mbar_state_overlap(weights, size, centers, period):
+    # This symmetric form has the same eigenvalues as PyMBAR's sampled-state
+    # overlap matrix W.T @ W @ diag(N). Exclude the unsampled target state.
+    sampled = weights[:, :-1]
+    scale = np.sqrt(size.ravel())
+    overlap = scale[:, None] * (sampled.T @ sampled) * scale[None, :]
+    gap = 1 - np.linalg.eigvalsh(overlap)[-2]
+    neighbors = np.diag(overlap, k=1)
+    if period is not None:
+        neighbors = np.r_[neighbors, overlap[-1, 0]]
+    if gap <= 8 * len(centers) * np.finfo(float).eps:
+        i = int(neighbors.argmin())
+        pair = centers[[i, (i + 1) % len(centers)]].tolist()
+        raise ValueError(
+            f"MBAR state overlap is numerically disconnected even with shared histogram bins; "
+            f"check the weakest neighboring centers {pair}"
+        )
+    return dict(spectral_gap=float(min(1, gap)), neighbor_overlap=neighbors.tolist())
+
+
 def _unbinned_mbar(windows, e, rt, period, centers, k, size):
     try:
         from pymbar import MBAR
@@ -112,6 +132,7 @@ def _unbinned_mbar(windows, e, rt, period, centers, k, size):
         raise ValueError(f"MBAR solver failed: {exc}") from exc
     if not np.isfinite(weights).all() or not np.allclose(weights.sum(axis=0), 1, atol=1e-6, rtol=0):
         raise ValueError("MBAR failed normalized-state weight check")
+    overlap = _mbar_state_overlap(weights, size, centers, period)
     # Compute in log space so finite log probability survives weight underflow.
     log_weights = -logsumexp(np.log(size) + model.f_k[:-1, None] - u[:-1], axis=0)
     log_weights -= logsumexp(log_weights)
@@ -121,6 +142,7 @@ def _unbinned_mbar(windows, e, rt, period, centers, k, size):
     return logp, dict(
         method="unbinned_mbar",
         weight_ess=float(np.exp(-logsumexp(2 * log_weights))),
+        state_overlap=overlap,
         correlation_treatment="Raw supplied samples; check time correlation separately",
     )
 
