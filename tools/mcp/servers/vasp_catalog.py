@@ -426,7 +426,7 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                     },
                     "axis_checks": {
                         "type": "object",
-                        "description": "Other independent scans under workdir/<axis>/point-*. Each requires values and tolerance in the primary observable unit. Supply vacuum_angstrom for layers and matching relaxed_clean_references for paired scans.",
+                        "description": "Other independent scans under workdir/<axis>/point-*. Each requires values and tolerance in the primary observable unit. Optionally override expected_settings. Supply vacuum_angstrom for layers and matching relaxed_clean_references for paired scans.",
                     },
                     "free_energy": {
                         "type": "object",
@@ -451,7 +451,10 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                             "To compare both, supply relaxed_force_threshold_ev_per_ang and relaxed_clean_references "
                             "in scan order, each with structure, relaxation_ref and indices_in_clean_order_1based "
                             "(relaxed indices in generated clean POSCAR order). Set clean_reference=relaxed "
-                            "to select by relaxed values. Static energies are recomputed for all geometries."
+                            "to select by relaxed values. Static energies are recomputed for all geometries. "
+                            "Optional expected_settings locks executed ENCUT, ISPIN, ISMEAR, SIGMA, LSOL, EFIELD, "
+                            "mesh, scheme or shift; omit the scanned setting. For plateau scans, max_additional_values "
+                            "bounds the budget in distinct values. Read details.refinement for the conditional minimum."
                         ),
                     },
                     "remote_root": {"type": "string"},

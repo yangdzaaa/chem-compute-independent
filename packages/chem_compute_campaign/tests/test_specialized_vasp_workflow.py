@@ -115,7 +115,12 @@ def test_scan_geometry_and_oscillating_energy(tmp_path, axis, values, size):
             assert gap == pytest.approx(15 if axis == "layers" else item["metadata"]["value"])
     rows = [dict(item, forces=[[0, 0, 0]], energy_ev=e)
             for item, e in zip(series, [-1, -1.0001, -1.1], strict=True)]
-    assert convergence_report(rows, 0.001)["status"] == "extend_series"
+    budget = dict(inputs["analysis_parameters"], max_additional_values=1)
+    assert len(build_specialized_series("convergence", request, budget)) == len(series)
+    nonmonotone = convergence_report(rows, budget, series)
+    assert nonmonotone["status"] == "extend_series"
+    assert nonmonotone["refinement"] == {"stable_suffix_points": 1, "minimum_additional_values": 2,
+                                        "max_additional_values": 1, "fits_budget": False}
     rows[1]["fixed_settings"] = {"ISPIN": 2}
     assert convergence_report(rows, 0.001)["status"] == "incomparable_settings"
     with pytest.raises(ValueError, match="increase"):
@@ -199,6 +204,38 @@ def test_final_sigma0_uses_pymatgen_correction_and_cross_checks_outcar(tmp_path)
     outfile.write_text(outcar + "-11.5\n" + footer)
     with pytest.raises(ValueError, match="specialized_outcar_xml_sigma0_mismatch"):
         read_specialized_observation(str(tmp_path), entry)
+
+
+def test_convergence_rejects_xml_changed_during_review(tmp_path, monkeypatch):
+    from chem_compute_vasp.modeling import specialized
+
+    inputs = inputs_for(tmp_path, "convergence")
+    request, parameters = inputs["modeling_request"], inputs["analysis_parameters"]
+    for entry in build_specialized_series("convergence", request, parameters):
+        directory = tmp_path / entry["key"]
+        write_outputs(directory, entry)
+        (directory / "INCAR").write_text(f"ENCUT={entry['metadata']['value']}\n")
+        (directory / "KPOINTS").write_text("Gamma\n0\nGamma\n1 1 1\n0 0 0\n")
+    evidence = tmp_path / "evidence"
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(evidence))
+    original = specialized.read_specialized_observation
+
+    def mutate_after_read(directory, entry):
+        observation = original(directory, entry)
+        if entry["key"] == "point-001":
+            with (Path(directory) / "vasprun.xml").open("a") as handle:
+                handle.write("\n")
+        return observation
+
+    with monkeypatch.context() as patch:
+        patch.setattr(specialized, "read_specialized_observation", mutate_after_read)
+        stale = specialized.inspect_convergence(tmp_path, request, parameters, False, reuse=True, workers=2)
+    assert stale["retry_points"] == ["point-001"]
+    assert stale["points"][1]["blocker"] == "changed_during_point_review:vasprun.xml"
+    recovered = specialized.inspect_convergence(tmp_path, request, parameters, False, reuse=True, workers=2)
+    assert recovered["status"] == "ok"
+    assert recovered["replay"]["hits"] == 2
+    assert specialized.inspect_convergence(tmp_path, request, parameters, False)["details"] == recovered["details"]
 
 
 @pytest.mark.parametrize("damage", ["forces", "stress", "partial", "unit", "geometry", "order",
@@ -471,12 +508,13 @@ def test_eos_volume_series_via_router_with_cache_and_mixed_settings(tmp_path, mo
     assert args["modeling_request"]["values"] == volumes and args["analysis_parameters"] == params
     evidence = tmp_path / "evidence"
     evidence.mkdir()
-    process = start_mcp_server("compute", env_overrides={
+    env = {
         "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path),
         "CHEM_COMPUTE_EVIDENCE_ROOT": str(evidence),
         "CHEM_COMPUTE_AUTHORITY_DB": str(evidence / "authority.sqlite3"),
         "CHEM_COMPUTE_TASK_AUTHORITY_DSN": "",
-    })
+    }
+    process = start_mcp_server("compute", env_overrides=env)
     try:
         initialize_mcp(process)
         servers = call_mcp_tool(process, "chem_compute_list_servers", {})
@@ -486,10 +524,11 @@ def test_eos_volume_series_via_router_with_cache_and_mixed_settings(tmp_path, mo
         })
         assert "volume" in schema["tools"][0]["inputSchema"]["properties"]["modeling_request"]["description"]
 
-        def review(mode, **options):
+        def review(mode, *, fields=None, **options):
             call = call_mcp_tool(process, "chem_compute_call_tool", {
                 **example,
                 "arguments": {**args, "mode": mode, **options},
+                **({"fields": fields} if fields else {}),
             })
             assert call["call_status"] == "ok", call.get("error")
             return call["result"]
@@ -526,6 +565,8 @@ def test_eos_volume_series_via_router_with_cache_and_mixed_settings(tmp_path, mo
             raw = raw.replace("</atominfo>", '<array name="atomtypes"><set><rc>'
                               '<c>2</c><c>Si</c><c>28</c><c>4</c><c>PAW_PBE Si</c>'
                               '</rc></set></array></atominfo>')
+            if volume == 160:
+                raw = raw.replace("</modeling>", "<!--" + "x"*1_000_000 + "--></modeling>")
             (directory / "vasprun.xml").write_text(raw)
 
         cold = review("acceptance", reuse_observations=True, workers=4)
@@ -540,6 +581,25 @@ def test_eos_volume_series_via_router_with_cache_and_mixed_settings(tmp_path, mo
         assert hot["replay"]["hits"] == len(volumes)
         assert hot["replay"]["artifact_hash_bytes_read"] == 0
         assert hot["points"] == cold["points"]
+        process.kill()
+        process.wait()
+        process = start_mcp_server("compute", env_overrides=env)
+        initialize_mcp(process)
+        compact = review("acceptance", reuse_observations=True,
+                         fields=["details.fit", "ready_points", "retry_points", "replay"])
+        assert compact["details"]["fit"] == cold["details"]["fit"]
+        assert compact["replay"]["artifact_hash_bytes_read"] == 0
+        assert len(json.dumps(compact)) < len(json.dumps(hot)) / 2
+        tightened = review("acceptance", reuse_observations=True,
+                           analysis_parameters=dict(params, max_fit_residual_ev=1e-6,
+                                                    expected_settings={"ENCUT": 400, "mesh": [1, 1, 1]}))
+        assert tightened["status"] == "ok" and tightened["replay"]["hits"] == len(volumes)
+        assert tightened["replay"]["artifact_hash_bytes_read"] == 0
+        wrong_settings = review("acceptance", reuse_observations=True,
+                                analysis_parameters=dict(params, expected_settings={"ENCUT": 500}))
+        assert wrong_settings["status"] == "needs_attention"
+        assert wrong_settings["details"]["settings_mismatches"]["point-000"] == ["ENCUT"]
+        assert wrong_settings["replay"]["hits"] == len(volumes)
         outcar = Path(args["workdir"]) / "point-003/OUTCAR"
         original_outcar = outcar.read_text()
         outcar.write_text(original_outcar + "energy without entropy = -11 energy(sigma->0) = -11\n")
@@ -570,17 +630,135 @@ def test_eos_volume_series_via_router_with_cache_and_mixed_settings(tmp_path, mo
         assert mixed["replay"]["artifact_hash_bytes_read"] == sum(
             path.stat().st_size for path in changed.parent.iterdir())
         valid_output = changed.read_text().replace('ENCUT">450', 'ENCUT">400')
-        changed.write_text("<modeling>")
+        changed.write_text(valid_output.removesuffix("</modeling>") + "<calculation>")
         missing = review("acceptance", reuse_observations=True)
         assert missing["status"] == "needs_attention"
         assert missing["blockers"][0].startswith("point-003:")
         assert missing["retry_points"] == ["point-003"]
         assert missing["ready_points"] == [entry["key"] for index, entry in enumerate(entries) if index != 3]
         assert missing["points"][3]["input_bundle_arguments"] == preview["points"][3]["input_bundle_arguments"]
+        assert missing["points"][3]["review_artifacts"] == ["vasprun.xml"]
         changed.write_text(valid_output)
         restored = review("acceptance", reuse_observations=True)
         assert restored["status"] == "ok" and restored["retry_points"] == []
         assert restored["details"] == cold["details"] and restored["replay"]["hits"] == len(volumes) - 1
+
+        axes = {
+            "encut": [400, 500, 600], "kpoints": [[1, 1, 1], [3, 3, 1], [5, 5, 1]],
+            "vacuum": [12, 15, 18], "layers": [1, 2, 3], "supercell": [[1, 1, 1], [2, 1, 1], [3, 1, 1]],
+        }
+        for axis, values in axes.items():
+            axis_request = dict(request, axis=axis, values=values)
+            if axis == "layers":
+                axis_request["vacuum_angstrom"] = 15
+            expected_settings = {"scheme": "Gamma"}
+            if axis != "encut":
+                expected_settings["ENCUT"] = 400
+            if axis != "kpoints":
+                expected_settings["mesh"] = [1, 1, 1]
+            axis_params = dict(policy=params["policy"], tolerance_ev_per_atom=.001,
+                               expected_settings=expected_settings, max_additional_values=1)
+            settings = dict(workdir=str(tmp_path / axis), modeling_request=axis_request,
+                            analysis_parameters=axis_params)
+            plan = review("preflight", **settings)
+            for entry, point in zip(build_specialized_series("convergence", axis_request, axis_params),
+                                    plan["points"], strict=True):
+                directory = tmp_path / axis / entry["key"]
+                assert point["input_bundle_arguments"]["poscar_content"] == entry["poscar"]
+                write_outputs(directory, entry)
+                cutoff = int(point["value"]) if axis == "encut" else 400
+                mesh = point["value"] if axis == "kpoints" else [1, 1, 1]
+                energy = -6 * len(entry["structure"]["species"])
+                fixture = xml_for(entry).replace(">-12<", f">{energy}<").replace(
+                    "</parameters>", f'<i name="ENCUT">{cutoff}</i></parameters>'
+                ).replace('type="int">1 1 1</v>', 'type="int">' + " ".join(map(str, mesh)) + "</v>")
+                (directory / "vasprun.xml").write_text(fixture)
+                (directory / "INCAR").write_text(f"ENCUT={cutoff}; NSW=0; IBRION=-1\n")
+                (directory / "KPOINTS").write_text("Gamma\n0\nGamma\n" + " ".join(map(str, mesh)) + "\n0 0 0\n")
+            accepted = review("acceptance", **settings)
+            assert accepted["status"] == "ok", (axis, accepted["blockers"])
+            assert accepted["details"]["recommended_value"] == values[0]
+            assert accepted["details"]["refinement"]["minimum_additional_values"] == 0
+            axis_request["values"] = values[::-1]
+            assert review("preflight", **settings)["blockers"] == ["convergence_values_must_increase"]
+
+        # Three static states and a separately relaxed clean state per cutoff.
+        reference = LocalStructureSnapshot.from_payload(
+            structure_id="molecule", species=["Si"], lattice_angstrom=(np.eye(3)*10).tolist(),
+            fractional_coordinates=[[0.5, 0.5, 0.5]],
+        ).model_dump(mode="json")
+        base = dict(request, axis="encut", values=[400, 500, 600])
+        paired = dict(policy=params["policy"], observable="adsorption_energy", reference_structure=reference,
+                      reference_kpoints=[1, 1, 1], adsorbate_indices_1based=[2], adsorbed_faces=1,
+                      tolerance_ev_per_adsorbate=.01)
+        clean = build_specialized_series("convergence", base, paired)[1]["structure"]
+        relaxed = LocalStructureSnapshot.from_payload(
+            structure_id="relaxed", species=clean["species"], lattice_angstrom=clean["lattice_angstrom"],
+            fractional_coordinates=[[.02, 0, 0]],
+        ).model_dump(mode="json")
+        paired.update(clean_reference="relaxed", relaxed_force_threshold_ev_per_ang=1,
+                      relaxed_clean_references=[{"relaxation_ref": "synthetic:clean", "structure": relaxed,
+                                                 "indices_in_clean_order_1based": [1]}] * 3)
+        adsorption = dict(workdir=str(tmp_path / "adsorption"), modeling_request=base, analysis_parameters=paired)
+        entries = build_specialized_series("convergence", base, paired)
+        thermal = dict(temperature_k=300, reference_ref="fixture:standard", reference_adjustment_ev_per_molecule=0.1,
+                       che={"convention": {"potential_scale": "RHE", "potential_reference_scale": "RHE"},
+                            "potential_v": .25, "potential_reference_v": 0, "ph": 7, "ph_reference": 0,
+                            "electrons_consumed": 1, "protons_consumed": 1},
+                       solution={"temperature_k": 300, "reference_ref": "fixture:standard",
+                                 "activity": 2, "reference_activity": 1},
+                       states={})
+        for entry in entries:
+            role = entry["metadata"]["role"]
+            cutoff = entry["metadata"]["value"]
+            directory = Path(adsorption["workdir"]) / entry["key"]
+            energy = {"scan": -12, "clean": -6, "relaxed_clean": -6.2, "reference": -5}[role]
+            write_outputs(directory, entry)
+            raw = (directory / "vasprun.xml").read_text().replace(">-12<", f">{energy}<")
+            raw = raw.replace("</parameters>", '<i name="ISPIN" type="int">2</i><i name="LSOL" type="logical">T</i></parameters>')
+            (directory / "vasprun.xml").write_text(raw)
+            (directory / "INCAR").write_text(f"ENCUT={cutoff}; NSW=0; IBRION=-1\n")
+            (directory / "KPOINTS").write_text("Gamma\n0\nGamma\n1 1 1\n0 0 0\n")
+            if cutoff == 400:
+                vib = directory / "vib"
+                vib.mkdir()
+                (vib / "POSCAR").write_text(entry["poscar"])
+                (vib / "OUTCAR").write_text(
+                    "Iteration 1( 1)\naborting loop because EDIFF is reached\n"
+                    "1 f = 3 THz 100 cm-1 12.4 meV\nGeneral timing and accounting informations\n"
+                )
+                thermal["states"][role] = {"structure_sha256": entry["structure"]["content_sha256"],
+                                           "expected_mode_count": 1}
+        report = review("acceptance", **adsorption, free_energy=thermal)
+        assert report["status"] == "ok", report["blockers"]
+        point = report["details"]["components"][0]
+        assert point["deformation_ev"] == pytest.approx(.2)
+        assert point["frozen_value"] == pytest.approx(-1)
+        assert point["relaxed_value"] == pytest.approx(-.8)
+        assert point["adsorbates_per_angstrom2"] == pytest.approx(1 / 5.43**2)
+        free = report["free_energy"]
+        expected_harmonic = .0124/2 + 8.617333262145e-5*300*np.log(-np.expm1(-.0124/(8.617333262145e-5*300)))
+        assert free["selected_ev_per_molecule"] == pytest.approx(
+            -.8 - expected_harmonic - .1 + .25 - 8.617333262145e-5*300*np.log(2))
+        assert free["closure_error_ev"] == pytest.approx(0)
+        assert free["path_endpoint"]["neb_reference"]["energy_ev"] == -12
+        assert free["reaction_per_cell"]["constant_potential_verified"] is False
+        wrong_temp = dict(thermal, solution=dict(thermal["solution"], temperature_k=310))
+        assert "free_energy:invalid_solution_activity_or_standard_state" in review(
+            "acceptance", **adsorption, free_energy=wrong_temp)["blockers"]
+        molecular = Path(adsorption["workdir"]) / "point-000-reference/vasprun.xml"
+        molecule_output = molecular.read_text()
+        for tag, old, new in (("ISPIN", "2", "1"), ("LSOL", "T", "F")):
+            molecular.write_text(molecule_output.replace(f'>{old}</i></parameters>', f'>{new}</i></parameters>')
+                                 if tag == "LSOL" else molecule_output.replace('type="int">2</i>', 'type="int">1</i>'))
+            assert review("acceptance", **adsorption)["details"]["status"] == "incomparable_settings"
+        molecular.write_text(molecule_output)
+        for entry in entries:
+            xml_path = Path(adsorption["workdir"]) / entry["key"] / "vasprun.xml"
+            xml_path.write_text(xml_path.read_text().replace(
+                "</parameters>", '<i name="EFERMI_REF">-4.5</i></parameters>'))
+        potential = review("acceptance", **adsorption)
+        assert potential["details"]["reason"] == "surface_observable_requires_fixed_charge_energies"
     finally:
         process.kill()
         process.wait()
