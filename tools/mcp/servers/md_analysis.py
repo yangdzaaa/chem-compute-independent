@@ -31,6 +31,39 @@ def tools() -> list[ToolSpec]:
     refs={k:{"type":"string"} for k in ("topology_ref","force_field_ref","method_profile_ref","sampling_ref")}
     samples={**edges,"minItems":1}
     limits={**edges,"minItems":3,"maxItems":3,"description":"Mean minimum, mean maximum, max absolute half-window drift"}
+    cv_pair = {**edges, "maxItems": 2}
+    paired_samples = {"type": "array", "items": cv_pair, "minItems": 1, "maxItems": 100000}
+    surface_trace = {
+        "path": {"type": "string"},
+        "continuations": {"type": "array", "items": {"type": "string"}, "maxItems": 31},
+        "time_unit": {"enum": ["fs", "ps", "ns"]},
+    }
+    temperature = {"type": "number", "exclusiveMinimum": 0}
+    surface = object_schema({
+        "axes": {"type": "array", "minItems": 2, "maxItems": 2, "items": object_schema({
+            "name": {"type": "string", "minLength": 1, "description": "CV name or exact COLVAR column."},
+            "unit": {"type": "string", "minLength": 1},
+            "edges": {**edges, "maxItems": 257},
+            "period": {"type": "number", "exclusiveMinimum": 0},
+        }, required=["name", "unit", "edges"])},
+        "windows": {"type": "array", "minItems": 2, "maxItems": 32, "items": object_schema({
+            "center": cv_pair,
+            "k": {**cv_pair, "items": {"type": "number", "exclusiveMinimum": 0}},
+            "temperature_k": temperature,
+            "samples": paired_samples,
+            "colvar": object_schema(surface_trace, required=["path", "time_unit"]),
+        }, required=["center", "k"]) | {"oneOf": [{"required": ["samples"]}, {"required": ["colvar"]}]}},
+        "reweight": object_schema({
+            "samples": paired_samples,
+            "rbias_kj_mol": samples,
+            "temperature_k": temperature,
+            "colvar": object_schema(surface_trace | {
+                "bias": {"type": "string", "description": "PLUMED rbias column containing V-c(t)."},
+                "energy_unit": {"enum": ["kJ/mol", "kcal/mol"]},
+            }, required=["path", "time_unit", "bias", "energy_unit"]),
+        }) | {"oneOf": [{"required": ["samples", "rbias_kj_mol"]}, {"required": ["colvar"]}]},
+        "reference_cell": {**indices, "minItems": 2, "maxItems": 2},
+    }, required=["axes"]) | {"oneOf": [{"required": ["windows"]}, {"required": ["reweight"]}]}
     thermo=object_schema({"time_ps":edges,"temperature_k":edges,"pressure_bar":edges,"potential_kj_mol":edges,"potential_limits":limits,"temperature_limits":limits,"pressure_limits":limits,
         "weighting":{"enum":["saved_frames","elapsed_time"],"description":"Default saved_frames. Elapsed time integrates left-held observations and compares equal-duration halves."},
         "elapsed_blocks":{"type":"integer","minimum":2,"maximum":32,"description":"Optional elapsed-time block count for thermodynamic SEM; assumes block independence."},
@@ -39,9 +72,10 @@ def tools() -> list[ToolSpec]:
         _aimd_tool(),
         ToolSpec(
             name="md_analysis_bias",
-            description="1D PMF from equilibrated samples. Supply harmonic umbrella windows (k in kJ/mol/CV²) for WHAM or MBAR, or Metadynamics with rbias=V-c(t) in kJ/mol. Use consistent CV units.",
+            description="1D PMF or two-CV free-energy surface from equilibrated samples. Use harmonic umbrella windows (k in kJ/mol/CV²) or Metadynamics with rbias=V-c(t) in kJ/mol. Use consistent CV units.",
             input_schema=object_schema({
-                **refs,"edges":edges,"temperature_k":{"type":"number","exclusiveMinimum":0},
+                **refs,"edges":edges,"temperature_k":temperature,
+                "surface": surface | {"description": "Two-axis histogram with separable harmonic MBAR windows or corrected bias per observed CV pair. Optional blocks use a common reference_cell."},
                 "period":{"type":"number","exclusiveMinimum":0,"description":"Wrap samples into one full period. Use shortest harmonic distances and check overlap across seam."},
                 "cv_unit":{"type":"string","minLength":1},
                 "topology":{"type":"string"},"distance_pair":{**indices,"minItems":2,"maxItems":2},
@@ -78,7 +112,7 @@ def tools() -> list[ToolSpec]:
                 ) | {"description": "One harmonic grid and a contrast path. Resample complete contiguous blocks independently in each window; requires 4-32 blocks."},
                 "windows":{"type":"array","items":object_schema({"temperature_k":{"type":"number","exclusiveMinimum":0},"cv_unit":{"type":"string"},"center":{"type":"number"},"k":{"type":"number"},"samples":samples},required=["center","k","samples"])},
                 "metadynamics":object_schema({"samples":samples,"rbias_kj_mol":samples},required=["samples","rbias_kj_mol"]),
-            },required=["edges","temperature_k"]),
+            },required=["temperature_k"]) | {"oneOf": [{"required": ["edges"]}, {"required": ["surface"]}]},
             handler=md_analysis_bias,
         ),
         ToolSpec(
@@ -432,9 +466,17 @@ def md_analysis_bias(arguments: JsonDict) -> JsonDict:
     readiness = md_analysis_readiness_gate(arguments)
     if readiness["blockers"]:
         return md_analysis_blocked_payload(readiness)
-    from chem_compute_md.bias import profile
+    options = {k: v for k, v in arguments.items() if not k.endswith("_ref")}
+    if "surface" in options:
+        from chem_compute_md.bias_surface import surface_profile
 
-    result = profile(**{k: v for k, v in arguments.items() if not k.endswith("_ref")})
+        if options.keys() - {"surface", "temperature_k", "time_range_ps", "blocks", "colvar_segment_state"}:
+            raise ValueError("surface cannot be combined with one-dimensional bias options")
+        result = surface_profile(**options)
+    else:
+        from chem_compute_md.bias import profile
+
+        result = profile(**options)
     return md_boundary_payload({"status": "ok", "readiness": readiness, **result})
 
 

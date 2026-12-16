@@ -102,29 +102,31 @@ def _mbar_state_overlap(weights, size, centers, period):
     if period is not None:
         neighbors = np.r_[neighbors, overlap[-1, 0]]
     if gap <= 8 * len(centers) * np.finfo(float).eps:
-        i = int(neighbors.argmin())
-        pair = centers[[i, (i + 1) % len(centers)]].tolist()
+        if centers.ndim == 1:
+            i = int(neighbors.argmin())
+            pair = centers[[i, (i + 1) % len(centers)]].tolist()
+            guidance = f"check the weakest neighboring centers {pair}"
+        else:
+            guidance = "check joint coverage and bias energies between windows"
         raise ValueError(
             f"MBAR state overlap is numerically disconnected even with shared histogram bins; "
-            f"check the weakest neighboring centers {pair}"
+            f"{guidance}"
         )
+    if centers.ndim > 1:
+        return dict(spectral_gap=float(min(1, gap)), matrix=overlap.tolist())
     return dict(spectral_gap=float(min(1, gap)), neighbor_overlap=neighbors.tolist())
 
 
-def _unbinned_mbar(windows, e, rt, period, centers, k, size):
+def _mbar_log_weights(energies, size, centers, period=None):
     try:
         from pymbar import MBAR
         from pymbar.utils import BoundsError, ConvergenceError, ParameterError
     except ImportError as exc:
         raise ValueError("MBAR requires the existing MD sampling extra with PyMBAR") from exc
 
-    sample_count = int(size.sum())
-    if sample_count * (len(windows) + 1) > 2_000_000:
-        raise ValueError("MBAR exceeds two million reduced-energy entries")
-    x = np.concatenate([_samples(row, e, period) for row in windows])
-    u = np.zeros((len(windows) + 1, len(x)))
-    u[:-1] = _harmonic_energy(x, centers, k, rt, period)
-    counts = np.r_[size.ravel(), 0].astype(int)
+    u = np.vstack((energies, np.zeros(energies.shape[1])))
+    size = size.ravel()
+    counts = np.r_[size, 0].astype(int)
     try:
         model = MBAR(u, counts, maximum_iterations=5000, relative_tolerance=1e-10)
         weights = model.weights()
@@ -134,8 +136,18 @@ def _unbinned_mbar(windows, e, rt, period, centers, k, size):
         raise ValueError("MBAR failed normalized-state weight check")
     overlap = _mbar_state_overlap(weights, size, centers, period)
     # Compute in log space so finite log probability survives weight underflow.
-    log_weights = -logsumexp(np.log(size) + model.f_k[:-1, None] - u[:-1], axis=0)
+    log_weights = -logsumexp((np.log(size) + model.f_k[:-1])[:, None] - u[:-1], axis=0)
     log_weights -= logsumexp(log_weights)
+    return log_weights, overlap
+
+
+def _unbinned_mbar(windows, e, rt, period, centers, k, size):
+    if int(size.sum()) * (len(windows) + 1) > 2_000_000:
+        raise ValueError("MBAR exceeds two million reduced-energy entries")
+    x = np.concatenate([_samples(row, e, period) for row in windows])
+    log_weights, overlap = _mbar_log_weights(
+        _harmonic_energy(x, centers, k, rt, period), size, centers, period
+    )
     bins = np.minimum(np.searchsorted(e, x, side="right") - 1, len(e) - 2)
     logp = np.full(len(e) - 1, -np.inf)
     np.logaddexp.at(logp, bins, log_weights)

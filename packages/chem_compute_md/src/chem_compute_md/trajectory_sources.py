@@ -62,14 +62,18 @@ def colvar_data(spec, time_range_ps=None, period=None, cache=None):
 
 
 def _same_colvar_records(a, b, period):
-    if period is None:
-        return np.array_equal(a, b)
-    distance = a[:, 1] - b[:, 1]
-    distance -= period * np.rint(distance / period)
-    return (
-        np.all(np.abs(distance) <= period * 1e-9)
-        and np.array_equal(a[:, 0], b[:, 0])
-        and np.array_equal(a[:, 2:], b[:, 2:])
+    periods = period if isinstance(period, tuple) else (period,)
+    for column, width in enumerate(periods, 1):
+        if width is None:
+            if not np.array_equal(a[:, column], b[:, column]):
+                return False
+        else:
+            distance = a[:, column] - b[:, column]
+            distance -= width * np.rint(distance / width)
+            if not np.all(np.abs(distance) <= width * 1e-9):
+                return False
+    return np.array_equal(a[:, 0], b[:, 0]) and np.array_equal(
+        a[:, len(periods) + 1 :], b[:, len(periods) + 1 :]
     )
 
 
@@ -135,7 +139,10 @@ def _colvar_series(spec, time_range_ps, bias=None, period=None, cache=None):
     hashes = {}
     removed = 0
     reused = 0
-    columns = ["time", spec["cv"], *([bias] if bias else [])]
+    cvs = spec["cv"] if isinstance(spec["cv"], list) else [spec["cv"]]
+    columns = ["time", *cvs, *([bias] if bias else [])]
+    if len(set(columns)) != len(columns):
+        raise ValueError("COLVAR time, CV and bias columns must be distinct")
     for path, identity in zip(paths, identities, strict=True):
         if cache is None:
             segment, digest = _colvar_segment(spec, path, columns)
@@ -235,6 +242,32 @@ def _attach_colvar_sampling(data, source, period, cache):
     if cache is not None:
         cache["sampling"][key] = diagnostic
     source.update(diagnostic)
+
+
+def colvar_surface(spec, names, time_range_ps, periods, cache, *, reweight=False):
+    """Read both CVs from the same clock, including across restart files."""
+    bias = spec["bias"] if reweight else None
+    if bias and bias.split(".")[-1] != "rbias":
+        raise ValueError("need rbias = V-c(t), not instantaneous bias")
+    data, source = _colvar_series(
+        spec | dict(cv=names), time_range_ps, bias=bias, period=periods, cache=cache
+    )
+    diagnostics = []
+    for index, (name, period) in enumerate(zip(names, periods, strict=True), 1):
+        evidence = source | dict(cv=name)
+        _attach_colvar_sampling(data[:, [0, index]], evidence, period, cache)
+        diagnostics.append(
+            dict(
+                cv=name,
+                **{k: v for k, v in evidence.items() if k.startswith("sampling_")},
+                effective_samples=evidence["effective_samples"],
+            )
+        )
+    source.update(path=spec["path"], cv_diagnostics=diagnostics)
+    if reweight:
+        weight_scale = {"kJ/mol": 1.0, "kcal/mol": 4.184}[spec["energy_unit"]]
+        return dict(samples=data[:, 1:3], rbias_kj_mol=data[:, 3] * weight_scale), source
+    return dict(samples=data[:, 1:3]), source
 
 
 def colvar_segment_cache(state):

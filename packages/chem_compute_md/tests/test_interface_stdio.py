@@ -12,6 +12,133 @@ import pytest
 from packages.chem_compute_core.tests._mcp_test_helpers import skill_example
 
 
+def test_two_cv_surface_stdio(tmp_path):
+    pytest.importorskip("pymbar")
+    from mcp.client.stdio import stdio_client
+    from scipy.optimize import brentq
+
+    from mcp import ClientSession, StdioServerParameters
+
+    request = skill_example(
+        "chem-md-real-compute-runbook", "md_analysis_bias", case="two_cv_surface"
+    )
+    left, right = request["surface"]["windows"]
+    for window in (left, right):
+        window["colvar"]["path"] = str(tmp_path / window["colvar"]["path"])
+
+    def write(spec, occupations, dt):
+        rows = [
+            coord
+            for coord, count in zip(["-120 0.5", "120 1.5"], occupations, strict=True)
+            for _ in range(count)
+        ]
+        Path(spec["colvar"]["path"]).write_text(
+            "#! FIELDS time phi z\n" + "".join(f"{i * dt} {row}\n" for i, row in enumerate(rows))
+        )
+
+    write(left, [12, 1], 0.5)
+    write(right, [3, 4], 1)
+
+    async def invoke():
+        root = Path(__file__).resolve().parents[3]
+        server = StdioServerParameters(
+            command=sys.executable,
+            args=[str(root / "tools/mcp/chem_mcp_server.py")],
+            cwd=str(tmp_path),
+            env={
+                "PYTHONPATH": os.pathsep.join(str(p) for p in (root / "packages").glob("*/src")),
+                "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path),
+            },
+        )
+        async with stdio_client(server) as streams, ClientSession(*streams) as session:
+            await session.initialize()
+            await session.call_tool("chem_compute_list_servers", {})
+            schema = await session.call_tool(
+                "chem_compute_list_tools",
+                dict(server="md-analysis", tool="md_analysis_bias", detail="full"),
+            )
+            assert "surface" in schema.structuredContent["tools"][0]["inputSchema"]["properties"]
+
+            async def call(args, status="ok"):
+                response = await session.call_tool(
+                    "chem_compute_call_tool",
+                    dict(server="md-analysis", tool="md_analysis_bias", arguments=args),
+                )
+                result = response.structuredContent
+                assert result["status"] == status, result
+                return result["result"] if status == "ok" else str(result["error"])
+
+            first = await call(request)
+            np.testing.assert_allclose(first["probability_mass"], [[0.75, 0], [0, 0.25]])
+            assert first["pmf_kj_mol"][0][1] is None
+            assert first["pmf_kj_mol"][1][1] == pytest.approx(300 * 0.00831446261815324 * np.log(3))
+            assert not first["scientific_qualification_passed"]
+            assert first["sources"][0]["cv"] == ["phi", "z"]
+            replay = request | dict(colvar_segment_state=first["colvar_segment_state"])
+            warm = await call(replay)
+            assert [row["reused_segments"] for row in warm["sources"]] == [1, 1]
+            write(right, [2, 5], 1)
+            partial = await call(replay)
+            assert [row["reused_segments"] for row in partial["sources"]] == [1, 0]
+            write(right, [0, 7], 1)
+            write(left, [13, 0], 0.5)
+            assert "disconnected" in await call(replay, "error")
+            write(left, [12, 1], 0.5)
+            write(right, [2, 5], 1)
+            recovered = await call(replay)
+            assert recovered["probability_mass"] == partial["probability_mass"]
+            assert recovered["probability_mass"] == (await call(request))["probability_mass"]
+            # Independent likelihood score for two observable states. The applied
+            # restraint reduces probability of the opposite state by a factor 4.
+            p = brentq(
+                lambda p: 13 * p / (p + (1 - p) / 4) + 7 * (p / 4) / (p / 4 + 1 - p) - 14,
+                1e-8,
+                1 - 1e-8,
+            )
+            assert recovered["probability_mass"][0][0] == pytest.approx(p)
+            right["temperature_k"] = 310
+            assert "temperature mismatch" in await call(request, "error")
+            right.pop("temperature_k")
+
+            series, rest = tmp_path / "cv.colvar", tmp_path / "rest.colvar"
+            header = "#! FIELDS time phi z metad.rbias\n"
+            # Both blocks contain identical data with different weight and cell area.
+            series.write_text(header + "0 180 0.2 0\n1 120 1.5 0.4\n2 -180 0.2 0\n")
+            rest.write_text(header + "2 180 0.2 0\n3 120 1.5 0.4\n")
+            reweight_surface = dict(
+                axes=[request["surface"]["axes"][0], dict(name="z", unit="nm", edges=[0, 0.5, 2])],
+                reference_cell=[0, 0],
+                reweight=dict(
+                    colvar=dict(
+                        path=str(series),
+                        continuations=[str(rest)],
+                        time_unit="ps",
+                        bias="metad.rbias",
+                        energy_unit="kcal/mol",
+                    )
+                ),
+            )
+            options = dict(
+                temperature_k=300, surface=reweight_surface, time_range_ps=[0, 3], blocks=2
+            )
+            weights = await call(options)
+            ratio = np.exp(0.4 * 4.184 / (300 * 0.00831446261815324))
+            assert weights["probability_mass"][1][1] == pytest.approx(ratio / (1 + ratio))
+            assert weights["weight_ess"] == pytest.approx(2 * (1 + ratio) ** 2 / (1 + ratio**2))
+            delta = -300 * 0.00831446261815324 * np.log(ratio / 3)
+            assert weights["block_uncertainty"]["relative_ci95_kj_mol"][1][1] == pytest.approx(
+                [delta] * 2
+            )
+            assert weights["block_uncertainty"]["relative_ci95_kj_mol"][0][1] is None
+            assert weights["sources"][0]["duplicates_removed"] == 1
+            rest.write_text(header + "2 180 0.3 0\n3 120 1.5 0.4\n")
+            assert "conflicting" in await call(options, "error")
+            rest.write_text(header + "2 180 0.2 0\n3 120 1.5 0.4\n")
+            assert (await call(options))["probability_mass"] == weights["probability_mass"]
+
+    asyncio.run(invoke())
+
+
 def test_router(tmp_path):
     md = pytest.importorskip("mdtraj")
     from mcp.client.stdio import stdio_client

@@ -314,6 +314,28 @@ LAMMPS 轨迹含 type 列时，查 `lammps_type_evidence` 的检查帧数和 ID�
 
 `contrast_path_bins` 按顺序列出连续箱，可跨周期缝。输出终箱减起箱的自由能差和路径最大值减起箱的离散势垒。路径含空箱时势垒留空。区间用同一副本或同一时间块内的成对差值计算，按各块独立解释。势垒分辨率受反应坐标和分箱限制。
 
+在同一观测帧上有两个反应坐标时，用 `surface.axes` 声明各自单位、网格和周期。数组外层按第一轴分箱，内层按第二轴分箱。`surface.windows` 支持同温、同一无偏 Hamiltonian 的可分离双轴谐和窗，每个 `k` 对应 kJ/mol/该轴单位²。求解在原始 CV 对上进行，输出两轴联合概率质量及按箱面积归一的 PMF。空格留空。报告 `state_overlap` 的谱隙和窗口矩阵，若窗口失联，按报错的窗编号核对二维覆盖与偏置强度。补窗后使用上次的 `colvar_segment_state` 重用未变的闭合来源，再重解耦合 MBAR 权重；缓存以 `{}` 启用。窗口编号按输入顺序。
+
+下例使用相同的显式平衡后时窗读取两列 COLVAR。续段可用 `continuations`，任一非周期 CV、周期等价值或 `rbias` 在重复时间戳不一致时都须先核对重启源。若已有 `V-c(t)`，可改用 `surface.reweight.colvar` 声明 `bias` 和 `energy_unit`。也可直接输入成对 `samples` 与 `rbias_kj_mol`，时间筛选限于文件来源。`weight_ess` 衡量权重集中，另查每轴时间相关诊断。声明 `blocks` 和 `surface.reference_cell` 可得到成对块区间，仍需验证各块独立、覆盖及平衡性。[PyMBAR FES](https://pymbar.readthedocs.io/en/master/fes_with_pymbar.html)
+
+```json mcp=md_analysis_bias case=two_cv_surface
+{
+  "temperature_k": 300,
+  "time_range_ps": [0, 6],
+  "colvar_segment_state": {},
+  "surface": {
+    "axes": [
+      {"name": "phi", "unit": "deg", "edges": [-180, 0, 180], "period": 360},
+      {"name": "z", "unit": "nm", "edges": [0, 1, 2]}
+    ],
+    "windows": [
+      {"center": [-135, 0.5], "k": [0.0003201747956468878, 3.457887792986388], "colvar": {"path": "left.colvar", "time_unit": "ps"}},
+      {"center": [135, 1.5], "k": [0.0003201747956468878, 3.457887792986388], "colvar": {"path": "right.colvar", "time_unit": "ps"}}
+    ]
+  }
+}
+```
+
 单套谐和窗也可用 `contrast_bootstrap={"draws":64,"seed":17}` 对 PMF 差和势垒做分块重采样。提供 `contrast_path_bins`、`reference_bin` 和至少 4 个完整连续块。各窗独立重抽整块，留住块内时间相关。检查有效样本量和块长敏感性，块间及窗口间独立性需由采样设计支持。少于 90% 的重采样结果支持某项差值时，该项区间留空。
 
 在文件伞窗的首轮请求传 `colvar_segment_state={}` 开启分段复用。闭合文件的新增续段放入各窗的 `continuations`。添加窗口时提交更新后的完整有序中心列表，并沿用前次状态。多副本须为每个副本同时补齐相同窗格。查看每窗的 `reused_segments`、`duplicates_removed` 和 `effective_samples`。延长共同时间区间前核查每窗覆盖。更新后重新评估自相关、窗口重叠并求解 WHAM。状态损坏或超过样本预算时可从源文件重读。
