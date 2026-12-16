@@ -1,6 +1,7 @@
 """Source stdio validation from the CHON producer to explanation readback."""
 
 from copy import deepcopy
+from hashlib import sha256
 from pathlib import Path
 
 from chem_compute_ml.matrix_regression import digest
@@ -58,8 +59,10 @@ def test_chon_stdio_explanation_replay_pages_and_tampering(tmp_path, monkeypatch
             ),
         )
         assert catalog["tool_count"] == 2
-        assert any(t.get("local_batch") and t["name"] == "ml_train_evaluate_predictions"
-                   for t in catalog["tools"])
+        assert any(
+            t.get("local_batch") and t["name"] == "ml_train_evaluate_predictions"
+            for t in catalog["tools"]
+        )
         schema = next(
             tool["inputSchema"]
             for tool in catalog["tools"]
@@ -113,15 +116,23 @@ def test_chon_stdio_explanation_replay_pages_and_tampering(tmp_path, monkeypatch
             assert warm["cache_status"] == "hit"
             assert warm["analysis_sha256"] == cold["analysis_sha256"]
             if species == "C":
-                args = dict(server="ml-train", tool="ml_train_evaluate_predictions",
-                            arguments=dict(project_root=str(root)), max_workers=2)
-                batch = [{"id": str(i), "arguments": {"request": dict(opts, effect_offset=i)}}
-                         for i in range(2)]
+                args = dict(
+                    server="ml-train",
+                    tool="ml_train_evaluate_predictions",
+                    arguments=dict(project_root=str(root)),
+                    max_workers=2,
+                )
+                batch = [
+                    {"id": str(i), "arguments": {"request": dict(opts, effect_offset=i)}}
+                    for i in range(2)
+                ]
                 result = call("chem_compute_call_tool", dict(args, batch=batch))["result"]
                 assert result["unsuccessful_ids"] == []
                 assert [r["id"] for r in result["items"]] == ["0", "1"]
-                assert all(r["result"]["receipt"]["analysis_sha256"] == cold["analysis_sha256"]
-                           for r in result["items"])
+                assert all(
+                    r["result"]["receipt"]["analysis_sha256"] == cold["analysis_sha256"]
+                    for r in result["items"]
+                )
                 batch[1]["arguments"]["request"] = train
                 denied = call("chem_compute_call_tool", dict(args, batch=batch))
                 assert not denied["handler_executed"]
@@ -162,6 +173,8 @@ def test_chon_stdio_explanation_replay_pages_and_tampering(tmp_path, monkeypatch
             )
             local = ml(model)["receipt"]
             assert local["portable_replay"]["independently_pinned"]
+            assert local["portable_replay"]["local_paths_checked"] == 1
+            assert local["local"][0]["portable_replay"]["max_component_difference"] == 0
             assert (
                 abs(local["local"][0]["additivity_residual"])
                 <= local["local"][0]["additivity_tolerance"]
@@ -172,3 +185,226 @@ def test_chon_stdio_explanation_replay_pages_and_tampering(tmp_path, monkeypatch
     finally:
         server.terminate()
         server.wait(timeout=10)
+
+
+def _replicated_metal_inputs(folder, species, inputs, xml):
+    args = inputs(folder, species)
+    dos = args["dos_batch"]
+    config = args["dataset"]
+    config["study"]["metal_site"] = "metal"
+    dos["selections"].append(dict(site="metal", orbital="s", atoms=[1]))
+    partial = '<set><set comment="spin 1"><r>-1 1</r><r>0 1</r><r>1 1</r></set></set>'
+    projectors = f"<partial><array><field>energy</field><field>s</field><set>{partial * 2}</set></array></partial></dos>"
+    for item in tuple(dos["samples"]):
+        key = item["id"]
+        base = config["files"][key]
+        metal = base["energy"]["material_id"]
+        for variant in (0, 1):
+            sample_key = f"{key}-b" if variant else key
+            parent = f"{metal}-b" if variant else metal
+            token = f"0.{4 + variant}"
+            density = float(key) + 0.3 * variant
+            adsorbed_energy = -12 - density
+            clean_energy = -10 + 0.1 * variant
+
+            def source(name, content):
+                (folder / name).write_text(content)
+                return dict(id=name, path=name, source_sha256=sha256(content.encode()).hexdigest())
+
+            adsorbed = xml([metal, species], adsorbed_energy, density).replace("</dos>", projectors)
+            if variant:
+                adsorbed = adsorbed.replace("<v>.5 .5 .5</v>", f"<v>{token} .5 .5</v>")
+            source_binding = source(sample_key + ".xml", adsorbed)
+            pos_name = sample_key + ".pos"
+            position = token if variant else ".5"
+            (folder / pos_name).write_text(
+                f"fixture\n1\n4 0 0\n0 4 0\n0 0 4\n{metal} {species}\n1 1\nDirect\n0 0 0\n{position} .5 .5\n"
+            )
+            sample = dict(
+                **source_binding,
+                task_id="task" + sample_key,
+                evidence={"structure": {"path": pos_name}},
+            )
+            sample["id"] = sample_key
+            if variant:
+                dos["samples"].append(sample)
+                spec = config["files"][sample_key] = deepcopy(base)
+                spec["adsorption"].update(parent_id=parent, substrate_id=parent)
+                spec["energy"].update(
+                    material_id=parent,
+                    configuration_id="top" + sample_key,
+                    rotation_group="rot" + sample_key,
+                )
+                spec["energy"]["clean"] = source(parent + ".xml", xml([metal], clean_energy, 1))
+            else:
+                item.update(sample)
+    return args
+
+
+def test_chon_ordered_batch_isolates_tampering_and_reuses_cold_pages(tmp_path, monkeypatch):
+    from contextlib import ExitStack
+
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[2] / "chem_compute_core" / "tests"))
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+    from test_electronic_adsorption import inputs, xml
+
+    with ExitStack() as stack:
+        server = stack.enter_context(
+            start_mcp_server(
+                "compute",
+                env_overrides={
+                    "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path),
+                    "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path),
+                },
+            )
+        )
+        stack.callback(server.terminate)
+        initialize_mcp(server)
+        sequence = iter(range(3, 120))
+
+        def call(name, args):
+            return call_mcp_tool(server, name, args, next(sequence))
+
+        def domain(route, tool, arguments):
+            return call(
+                "chem_compute_call_tool", dict(server=route, tool=tool, arguments=arguments)
+            )["result"]
+
+        assert "ml-train" in call("chem_compute_list_servers", {"compact": True})["servers"]
+        discovery = call(
+            "chem_compute_list_tools",
+            dict(
+                detail="full",
+                selections={
+                    "electronic-post": ["sumo_band_dos_render"],
+                    "ml-train": ["ml_train_evaluate_predictions"],
+                },
+            ),
+        )
+        assert any(tool.get("local_batch") for tool in discovery["tools"])
+        options = {}
+        for species in "CHON":
+            root = tmp_path / species
+            root.mkdir()
+            parsed = domain(
+                "electronic-post",
+                "sumo_band_dos_render",
+                _replicated_metal_inputs(root, species, inputs, xml),
+            )
+            handoff = parsed["adsorption_study"]["ml_handoff"]
+            assert not handoff["blockers"], handoff
+            assert set(handoff["independent_material_counts"].values()) == {2}
+            training = dict(
+                operation="matrix_regression_v1",
+                seed=18,
+                trees=4,
+                export_model=True,
+                **{
+                    field: parsed[field]
+                    for field in ("feature_matrix", "dataset", "adsorption_study")
+                },
+            )
+            trained = domain(
+                "ml-train",
+                "ml_train_evaluate_predictions",
+                dict(project_root=str(tmp_path), request=training),
+            )
+            assert "receipt" in trained, trained
+            receipt = trained["receipt"]
+            options[species] = dict(
+                operation="feature_explanation_v1",
+                scope="out_of_fold",
+                regression=training,
+                regression_receipt=receipt,
+                expected_regression_receipt_sha256=digest(receipt),
+                source_kind="synthetic",
+                local_sample_ids=["1"],
+                comparison_holdouts=["element", "material_id"],
+                negative_control_repeats=3,
+                permutation_repeats=3,
+                effect_limit=2,
+                show_cache_status=True,
+            )
+        invalid = dict(options["C"], expected_regression_receipt_sha256="f" * 64)
+        forged = deepcopy(options["C"]["regression_receipt"])
+        artifact_pin = forged["artifact_sha256"]
+        forged["artifact"]["trees"][0][0][4] += 0.2
+        forged["artifact_sha256"] = digest(forged["artifact"])
+        invalid_model = dict(
+            options["C"],
+            scope="training",
+            replay_model=True,
+            comparison_holdouts=[],
+            negative_control_repeats=0,
+            regression_receipt=forged,
+            expected_regression_receipt_sha256=digest(forged),
+            expected_artifact_sha256=artifact_pin,
+        )
+        plan = [
+            ("C", options["C"]),
+            ("bad", invalid),
+            ("H", options["H"]),
+            ("bad-model", invalid_model),
+            ("O", options["O"]),
+            ("N", options["N"]),
+            ("C-page", dict(options["C"], effect_offset=2)),
+        ]
+        args = dict(
+            server="ml-train",
+            tool="ml_train_evaluate_predictions",
+            arguments=dict(project_root=str(tmp_path)),
+            max_workers=4,
+        )
+
+        def batch(entries):
+            return call(
+                "chem_compute_call_tool",
+                dict(
+                    args,
+                    batch=[dict(id=key, arguments={"request": value}) for key, value in entries],
+                ),
+            )
+
+        envelope = batch(plan)
+        assert envelope["result_status"] == "partial"
+        reply = envelope["result"]
+        assert reply["unsuccessful_ids"] == ["bad", "bad-model"]
+        failures = {
+            row["id"]: row["result"]["message"]
+            for row in reply["items"]
+            if row["id"] in reply["unsuccessful_ids"]
+        }
+        assert "external_artifact_pin_mismatch" in failures["bad-model"]
+        assert "regression_receipt_digest_mismatch" in failures["bad"]
+        assert [row["id"] for row in reply["items"]] == [key for key, _ in plan]
+        records = {
+            row["id"]: row["result"]["receipt"]
+            for row in reply["items"]
+            if row["id"] not in failures
+        }
+        assert records["C"]["analysis_sha256"] == records["C-page"]["analysis_sha256"]
+        assert records["C-page"]["cache_status"] in {"coalesced", "hit"}
+        for species in "CHON":
+            row = records[species]
+            assert row["scope_evidence"]["reference_prediction_rows_checked"] == 8
+            assert row["negative_control"]["covered_fits"] == 4
+            assert row["holdout_comparisons"]["element"]["fold_count"] == 4
+            assert row["holdout_comparisons"]["material_id"]["fold_count"] == 8
+            assert row["local"][0]["holdout_stability"]["material_id"]["status"] == "compared"
+        warm = batch(
+            [
+                (
+                    species,
+                    dict(
+                        options[species],
+                        export_format="json",
+                        expected_analysis_sha256=records[species]["analysis_sha256"],
+                    ),
+                )
+                for species in "CHON"
+            ]
+        )
+        assert warm["result_status"] == "ok"
+        assert all(
+            row["result"]["receipt"]["cache_status"] == "hit" for row in warm["result"]["items"]
+        )
