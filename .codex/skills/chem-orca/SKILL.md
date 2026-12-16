@@ -53,7 +53,11 @@ description: Use for ORCA-specific molecular input review, geometry optimization
 
 沿用[双向 IRC 身份示例](../chem-gaussian-real-compute-runbook/SKILL.md#scans-and-fragment-spins)，将 `engine` 设为 `orca`，用 `expected_assignment` 锁定端点顺序。约束方向、段不完整或来源摘要变化时查 `failed_source`，准备新路径时保留原输出。
 
-Multiwfn 先用 `operation="capabilities"` 核对后端。小样例使用 `operation="multiwfn"`、`source_path`、`resources={"threads":1,"memoryBudgetBytes":536870912}`。规范闭壳层 FCHK 用 `family="reactivity"`、`native_operation="run"`，确认 condensed 可用后再引用冻结轨道 Hirshfeld 指标。ESP 用 `surface/analyze` 与 `parameters={"function":"esp","isovalue":0.001,"quantitativeGrid":{"mode":"spacing","spacingBohr":0.5}}`。RDG 用 `interaction/generate` 与 `parameters={"method":"rdg","fragments":[],"quality":{"mode":"dimensions","dimensions":[20,20,20]}}`。网格仅供试跑。将返回的分析对象作为 `export_data` 的 document，指定 `format="xlsx"` 和新 output_path，三维场保留原 Cube 和 SHA-256。
+Multiwfn 先用 `operation="capabilities"` 核对后端。若发现程序但 `configured=false`，核对本机 MCP 进程的 `CHEM_COMPUTE_MULTIWFN_EXECUTABLE`。小样例使用 `operation="multiwfn"`、`source_path`、`resources={"threads":1,"memoryBudgetBytes":536870912}`。规范闭壳层 FCHK 用 `family="reactivity"`、`native_operation="run"`，确认 condensed 可用后再引用冻结轨道 Hirshfeld 指标。ESP 用 `surface/analyze` 与 `parameters={"function":"esp","isovalue":0.001,"quantitativeGrid":{"mode":"spacing","spacingBohr":0.5}}`。RDG 用 `interaction/generate` 与 `parameters={"method":"rdg","fragments":[],"quality":{"mode":"dimensions","dimensions":[20,20,20]}}`。程序从私有工作目录按短文件名读取已核验的波函数副本，项目路径或证据根可以较深。网格仅供试跑。将返回的分析对象作为 `export_data` 的 document，指定 `format="xlsx"` 和新 output_path，三维场保留原 Cube 和 SHA-256。
+
+```json mcp=visualization_molecular_analysis case=native_rdg
+{"project_root":"/path/to/project","operation":"multiwfn","family":"interaction","native_operation":"generate","source_path":"water.fchk","resources":{"threads":1,"memoryBudgetBytes":536870912},"parameters":{"method":"rdg","fragments":[],"quality":{"mode":"dimensions","dimensions":[20,20,20]}}}
+```
 
 ### 末段失败与逐步复核
 

@@ -171,7 +171,7 @@ class HirshfeldAnalysisSession:
         self._current(); self.stop_native()
         self.work_count += 1
         work = Path(tempfile.mkdtemp(prefix='hirshfeld-', dir=self.root)); source = work / 'source.xyz'
-        require(len(str(source)) < 240, 'path', f'The owned HS input path is too long (length={len(str(source))}; native profile requires <240).')
+        # NativeSurfaceProcess passes this owned file by basename from work.
         rows = [str(len(self.cluster['atoms'])), 'Ester Studio immutable complete finite cluster; native Hirshfeld weight, no quantum wavefunction']
         rows.extend(atom['element'] + ' ' + ' '.join(format(value, '.17g') for value in atom['position']) for atom in self.cluster['atoms'])
         source.write_text('\n'.join(rows) + '\n', encoding='ascii')
