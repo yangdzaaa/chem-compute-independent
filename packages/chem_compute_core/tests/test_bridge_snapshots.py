@@ -306,6 +306,36 @@ os.replace = publish
         selection["cursor"] = batch_page["next_cursor"]
     assert observed == [expected[key] for key in sorted(row["task_id"] for row in revisions)]
     assert deleted == ["3"]
+    if size == 10000:
+        first, *_ = call(
+            "multipage-start",
+            since_token=bulk_token,
+            snapshot_page={"limit": 13, "compare_to_token": token},
+        )
+        view = {"limit": 13, "compare_to_token": token, "cursor": first["next_cursor"]}
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            writer = pool.submit(
+                call,
+                "withdraw-during-page",
+                since_token=bulk_token,
+                changes=[],
+                removed_ids=[revisions[0]["task_id"]],
+            )
+            readers = [
+                pool.submit(call, "multipage-reader", since_token=bulk_token, snapshot_page=view)
+                for _ in range(2)
+            ]
+            withdrawn, *_ = writer.result()
+            for reader in readers:
+                second, *_ = reader.result()
+                assert second["snapshot_token"] == bulk_token
+                assert second["rows"] == observed[13:26] and not second["removed_ids"]
+        rejected, *_ = call(
+            "multipage-wrong-version",
+            since_token=withdrawn["snapshot_token"],
+            snapshot_page=view,
+        )
+        assert rejected["caveats"] == ["snapshot_cursor_requires_original_tokens_and_view"]
     from hashlib import sha256
 
     shard = sha256(b"0").hexdigest()[0]
@@ -512,6 +542,55 @@ def test_damaged_record_shard_can_be_rebuilt(batch, tmp_path):
     repaired = batch(since_token=token, items=[item("a"), item("b")])
     assert repaired["snapshot_token"] == token and repaired["solver_invocations"] == 2
     assert batch(since_token=token, changes=[])["reused"] == 2
+
+
+@pytest.mark.parametrize("substitute", ["symlink", "fifo", "directory"])
+def test_snapshot_rejects_nonregular_storage_entry(batch, tmp_path, substitute):
+    import os
+
+    items = [item("a"), item("b")]
+    token = batch(items=items)["snapshot_token"]
+    manifest = next(tmp_path.rglob(f"{token}.json"))
+    saved = tmp_path / "saved-manifest"
+    manifest.rename(saved)
+    if substitute == "symlink":
+        manifest.symlink_to(saved)
+    elif substitute == "fifo":
+        os.mkfifo(manifest)
+    else:
+        manifest.mkdir()
+    assert batch(since_token=token, changes=[])["caveats"] == [
+        "baseline_unavailable_resend_full_items"
+    ]
+    if substitute == "directory":
+        manifest.rmdir()
+    else:
+        manifest.unlink()
+    saved.rename(manifest)
+    assert batch(since_token=token, changes=[])["reused"] == 2
+
+
+def test_snapshot_solver_revision_cannot_replay_old_result(batch, tmp_path):
+    import json
+    from hashlib import sha256
+
+    items = [item("a"), item("b")]
+    token = batch(items=items)["snapshot_token"]
+    manifest = next(tmp_path.rglob(f"{token}.json"))
+    old = json.loads(manifest.read_bytes())
+    old["scope"][0] = "bridge.v17"
+    raw = json.dumps(old, separators=(",", ":")).encode()
+    old_token = sha256(raw).hexdigest()
+    old_path = manifest.with_name(old_token + ".json")
+    old_path.write_bytes(raw)
+    old_path.chmod(0o600)
+    assert batch(since_token=old_token, changes=[])["caveats"] == [
+        "baseline_unavailable_resend_full_items"
+    ]
+    rebuilt = batch(since_token=old_token, items=items)
+    assert rebuilt["baseline"] == "unavailable"
+    assert rebuilt["snapshot_token"] == token and rebuilt["solver_invocations"] == 2
+    assert old_path.read_bytes() == raw
 
 
 def test_damaged_index_preserves_unrelated_reads_and_requires_full_repair(batch, tmp_path):

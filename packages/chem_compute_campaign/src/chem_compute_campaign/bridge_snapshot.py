@@ -8,6 +8,7 @@ import stat
 import tempfile
 import zlib
 from collections import defaultdict
+from errno import ELOOP, ENOENT, ENOTDIR
 from pathlib import Path
 
 
@@ -57,7 +58,7 @@ class Snapshot:
         if not all(isinstance(v, str) and v.strip() for v in refs):
             raise ValueError("project_source_and_batch_required")
         project = Path(os.environ.get("CHEM_COMPUTE_PROJECT_ROOT") or Path.cwd()).resolve()
-        self.scope = ["bridge.v17", uid, str(project), *refs, task.get("system_ref")]
+        self.scope = ["bridge.v18", uid, str(project), *refs, task.get("system_ref")]
         self.scope_digest = _digest(_encode(self.scope))
         self.previous = None
         self.unavailable_ids = set()
@@ -230,21 +231,22 @@ class Snapshot:
         if not isinstance(token, str) or not re.fullmatch("[0-9a-f]{64}", token):
             return None
         path = (directory or self.path) / (token + ".json")
-        if not path.is_file() or path.is_symlink():
-            return None
         try:
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        except FileNotFoundError:
-            return None
-        with os.fdopen(fd, "rb") as stream:
-            info = os.fstat(stream.fileno())
-            if (
-                not stat.S_ISREG(info.st_mode)
-                or info.st_uid != self.scope[1]
-                or info.st_mode & 0o077
-            ):
+        except OSError as exc:
+            if exc.errno in (ENOENT, ENOTDIR, ELOOP):
+                return None
+            raise
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                return None
+            if info.st_uid != self.scope[1] or info.st_mode & 0o077:
                 raise ValueError("private_snapshot_file_required")
-            raw = stream.read()
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                raw = stream.read()
+        finally:
+            os.close(fd)
         self.bytes_read += len(raw)
         return raw
 
@@ -292,7 +294,7 @@ class Snapshot:
         return missing
 
     def page(self, token, page, detail_ids):
-        from bisect import bisect_right
+        from bisect import bisect_left
 
         if self.manifest is None:
             raise ValueError("snapshot_page_requires_available_baseline")
@@ -301,7 +303,6 @@ class Snapshot:
                 raise ValueError("snapshot_inspection_requires_one_projection")
             return self._inspect(token, page["inspect"])
         keys_order = self.manifest["task_ids"]
-        task_ids = set(keys_order)
         if not isinstance(page, dict) or page.keys() - {
             "limit",
             "after",
@@ -324,7 +325,11 @@ class Snapshot:
             or any(not isinstance(key, str) for key in detail_ids)
             or len(detail_ids) > limit
             or len(detail_ids) != len(set(detail_ids))
-            or not set(detail_ids) <= task_ids
+            or any(
+                (position := bisect_left(keys_order, key)) == len(keys_order)
+                or keys_order[position] != key
+                for key in detail_ids
+            )
         ):
             raise ValueError("snapshot_page_requires_known_bounded_detail_ids")
         delta = {}
@@ -384,11 +389,17 @@ class Snapshot:
             ):
                 raise ValueError("snapshot_cursor_requires_original_tokens_and_view")
             after = cursor["after"]
-        if after is not None and (not isinstance(after, str) or after not in task_ids):
-            raise ValueError("snapshot_page_cursor_must_match_snapshot")
-        if after is not None and after not in keys:
-            raise ValueError("snapshot_page_cursor_must_match_change_set")
-        start = bisect_right(keys, after) if after is not None else 0
+        start = 0
+        if after is not None:
+            if not isinstance(after, str):
+                raise ValueError("snapshot_page_cursor_must_match_snapshot")
+            start = bisect_left(keys, after)
+            if start == len(keys) or keys[start] != after:
+                position = bisect_left(keys_order, after)
+                if position == len(keys_order) or keys_order[position] != after:
+                    raise ValueError("snapshot_page_cursor_must_match_snapshot")
+                raise ValueError("snapshot_page_cursor_must_match_change_set")
+            start += 1
         selected = keys[start : start + limit]
         next_after = selected[-1] if start + limit < len(keys) else None
         summary = self._read_indices(
@@ -631,10 +642,11 @@ class Snapshot:
         dirty.update(self._shard_id(key) for key in previous.keys() - self.records.keys())
         shards, indices = {}, {}
         if self.untouched:
-            untouched_dirty = {key for key in self.untouched if self._shard_id(key) in dirty}
-            remainder = self._load_records(untouched_dirty)
             inherited = self._read_indices(self.manifest, sorted(dirty))
-            if remainder is None or inherited is None:
+            if inherited is None:
+                raise ValueError("snapshot_changed_during_scoped_delta")
+            remainder = self._load_records(inherited.keys() & self.untouched)
+            if remainder is None:
                 raise ValueError("snapshot_changed_during_scoped_delta")
             for key, record in remainder.items():
                 groups.setdefault(self._shard_id(key), {})[key] = record
