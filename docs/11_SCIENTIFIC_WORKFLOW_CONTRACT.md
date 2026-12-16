@@ -523,10 +523,6 @@ Gates must be explicit for:
 
 ## Redesign control
 
-A scientific redesign requires:
+Follow the [research and reuse policy](23_OPEN_SOURCE_REUSE_POLICY.md). Identify the observable, units, assumptions, applicable software version and source for each changed scientific decision. Compare a representative case and a counterexample with an independent reference where possible. Explain remaining uncertainty.
 
-- updated method profile
-- updated validation gates
-- updated tests or benchmark fixture
-- update to execution registry
-- ADR if it changes cross-engine architecture or default campaign behavior
+Update affected method profiles, validation gates and regression tests together. Document changes to defaults and cross-engine contracts where those choices are defined. For MCP changes, verify the corresponding Skill through the [public interface](../CONTRIBUTING.md#mcp-与-skill-同步验收). Keep development evidence in the existing change, without updating archived execution records.

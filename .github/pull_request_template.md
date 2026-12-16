@@ -1,50 +1,19 @@
-# Codex PR Report
+# Chem Compute 变更说明
 
-Task ID:
+按改动选用以下问题。已有测试或提交能说明的内容可直接引用。
 
-## Summary
+## 用户操作与效果
 
-## Architecture docs read
+解决了什么问题？涉及哪些模块和共享接口？保留或移除了哪些步骤？
 
-- [ ] AGENTS.md
-- [ ] docs/01_TARGET_ARCHITECTURE.md
-- [ ] docs/02_ARCHITECTURE_INVARIANTS.md
-- [ ] relevant ADRs
-- [ ] relevant package AGENTS.md
+## 科学依据与复用
 
-## Files changed
+关键来源、适用版本和条件是什么？对照后为何采用或保留该实现？如涉及第三方依赖或分发，说明许可、声明和部署影响。
 
-## New abstractions
+## 验证与局限
 
-## Existing abstractions reused
+- 对照样本、失败或恢复、运行命令与实际结果。性能优化附同一负载下的对照。
+- 如更改方法或默认值，说明版本、判据与影响。涉及 MCP 时附对应 Skill 示例及真实协议验证。
+- 如涉及真实计算，说明授权范围和脱敏证据，区分执行、解析、科学资格与未验证部分。
 
-## Duplication check
-
-- [ ] No duplicate artifact/provenance/runner/validator/CLI framework added.
-
-## Real compute impact
-
-- [ ] No real compute
-- [ ] Real compute authorized and logged
-
-Authorization ID:
-
-## Scientific default impact
-
-- [ ] None
-- [ ] Method profile/gates/tests updated
-
-## Validation
-
-```bash
-# paste commands and results
-```
-
-## Ledger updates
-
-- [ ] TASK_LOG.md
-- [ ] PR_LEDGER.md
-- [ ] TEST_EVIDENCE.md
-- [ ] registries/ADR updated if needed
-
-## Remaining risks
+[贡献指南](../CONTRIBUTING.md)

@@ -7,6 +7,8 @@ description: Use when coordinating Chem Compute real execution across MCP tools,
 
 ## 科学判断与证据
 
+选择新方法、解释异常或优化流程时，先查当前工具和已有证据。依据不足用[知识检索](../chem-knowledge/SKILL.md)定位原始手册、论文或实操案例，按[科学审阅](../chem-scientific-review/SKILL.md)核对适用条件。确认省略某一步仍能核实输入身份、作业回执和结果完整性后，优先合并查询和复用已验证结果。常规查询沿用已核实流程，无需重复调研。
+
 结构与吸附构型交给[建模](../chem-scientific-modeling/SKILL.md)，分子任务按 Gaussian 或 [ORCA](../chem-orca/SKILL.md) 分流。输出解释参见[科学分析](../chem-scientific-analysis/SKILL.md)，反应比较参见[电催化](../chem-electrocatalysis/SKILL.md)与[动力学](../chem-reaction-kinetics/SKILL.md)，图表和结论分别用[可视化](../chem-scientific-visualization/SKILL.md)与[科学审阅](../chem-scientific-review/SKILL.md)。只查队列时沿用下方轻量入口，快照不全时不推算可用 GPU 数。
 
 先按问题查[判断与复算](references/decisions.md)。JOB01–06 核对任务身份、排队、退出和资源统计，JOB07–11 识别截断、重启与自动修复，JOB12–13 限定下游重算和可交付范围。[审阅笔记索引](references/expert.md)另列入门示例。

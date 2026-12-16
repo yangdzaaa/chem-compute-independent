@@ -1,60 +1,10 @@
-# OSS Reuse Record
+# 科研方法与第三方复用提示（按需选用）
 
-Task ID:
-Feature:
-Date:
-Implementing agent:
-Owner package:
+可在已有提交、测试或变更说明中回答相关问题，无需单独建档。
 
-## Search
+- 哪个原始来源、版本与算例能解释当前问题？适用条件是什么？
+- 保留或改变了什么？为什么该方案更合适？
+- 引入哪些依赖或随产品分发的内容？许可和声明放在哪里？
+- 哪些对照、反例或性能实测支持决定？还缺什么证据？
 
-Search terms:
-
--
-
-Sources checked:
-
--
-
-## Candidate projects
-
-| Project | URL/source | License | Maintained? | Fit | Reuse mode | Decision | Reason |
-|---|---|---|---|---|---|---|---|
-|  |  |  |  |  |  |  |  |
-
-## Selected approach
-
-Selected option:
-Reuse mode:
-Dependency impact:
-Extras group, if optional:
-Architecture boundary:
-
-## License and attribution
-
-License evidence:
-Attribution required:
-NOTICE / THIRD_PARTY_NOTICES update required:
-Copyleft risk:
-Transitive dependency risk:
-
-## Integration notes
-
-Public Chem Compute interface:
-Adapter location:
-Lazy import strategy:
-Fallback behavior if dependency unavailable:
-Provenance/artifact impact:
-Real compute impact:
-
-## Validation
-
-Tests added:
-Commands run:
-Results:
-
-## Decision
-
-Accepted / rejected / deferred:
-Reason:
-Follow-up tasks:
+见[科研经验调研与复用](../23_OPEN_SOURCE_REUSE_POLICY.md)。

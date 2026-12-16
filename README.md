@@ -89,7 +89,7 @@ Gaussian/ORCA 高级分析通过同一 MCP 的 `visualization_molecular_analysis
 
 ## 当前维护范围
 
-功能冻结期间优先解决日常计算中可复现的问题。公开命令行统一为 `chem-compute`。
+项目持续扩展科研能力、修复实际计算问题并优化操作效率。开发遵循[科研经验调研与复用](docs/23_OPEN_SOURCE_REUSE_POLICY.md)，公开命令行统一为 `chem-compute`。
 
 - 日常计算默认使用 `assist`，不要求先建立完整科研决策和审批系统；远端写入复用项目范围，按当前授权核对操作并记录执行。路径、资源、输入、防覆盖和防重复提交保护继续生效。
 - `controlled` 用于需要完整科研治理的工作；计算成功与科学结论通过验证是不同的判断。

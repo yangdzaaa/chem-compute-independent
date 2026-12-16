@@ -5,6 +5,12 @@ description: Use when evaluating a scientific claim, auditing a reference, compa
 
 # 科学审阅
 
+## 将经验用于方法选择和故障处理
+
+核对来源所用的程序版本、体系、数值定义、参考态、单位和样本条件。解释该步骤防止哪种错误，检查在当前输入下能否复现。用一个能区分不同解释的反例检验判断。比如扫描点数正确时仍要核对能量偏置与逐点收敛，遇到错误标记时分别判断诊断、可恢复性和执行权限。
+
+比较现有实现和候选做法时保持输入、判据与预算一致。说明证据支持保留或改变的具体步骤、实际收益与未决条件。共用底层实现的两个入口只能检查一致性。需要独立数值验证时选解析解、独立实现或可信实测。开发中把反例纳入现有回归，更新相关调用指导。证据不足的建议保留适用范围，不写成默认判据。
+
 按需查[实测案例](references/knowledge-protocol.md)或[历史审阅笔记](references/cases.md)。在[项目知识库](../chem-knowledge/SKILL.md)目录用 `python3 -B guide.py --skill chem-scientific-review`定位题号，按记录和版本复核。历史案例不代表当前计算。
 
 实际计算、读取任务和回收均遵循[项目 MCP 流程](../chem-real-compute-orchestration/SKILL.md)。下文及参考中的外部版本接口和 `repo:` 路径仅供方法对照，使用前核对当前工具和完整 schema。

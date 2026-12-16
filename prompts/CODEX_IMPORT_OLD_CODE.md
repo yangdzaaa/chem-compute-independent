@@ -1,62 +1,7 @@
-# Codex Prompt: Reuse Legacy Tools Correctly
+# 从旧工具提取有用经验
 
-Old code is not merely background reading. The legacy repositories contain many tools that should be reused when valuable. However, the old workflow architecture, package graph, import paths, CLIs, and duplicated infrastructure must not be carried forward.
+遵守[根约定](../AGENTS.md)及[已有代码复用规则](../docs/22_LEGACY_TOOL_REUSE_POLICY.md)。只在授权范围内读取相关脚本、样本及故障记录。
 
-Legacy code is a candidate source, not an automatic preference. If a maintained open-source package, official API/SDK, existing Chem Compute abstraction, or narrow new implementation is better for production correctness, maintenance, security, scientific traceability, and architecture fit, choose that path and record why.
-
-Before editing, read:
-
-1. `AGENTS.md`
-2. `docs/ARCHITECTURE_MAP.md`
-3. Relevant package `AGENTS.md`
-4. `CONTRIBUTING.md`
-5. `docs/adr/ADR-0009-legacy-tool-reuse-without-legacy-architecture.md`
-
-Allowed actions:
-
-- inspect legacy repositories
-- inventory reusable tools
-- extract isolated utilities
-- adapt parsers, builders, validators, recovery rules, and fixtures
-- reimplement valuable behavior against new contracts
-- migrate golden tests and known failure cases
-- reject legacy code when a better current implementation path exists
-
-Forbidden actions:
-
-- import legacy packages from production code
-- recreate legacy package trees
-- preserve old CLI names
-- preserve old import paths
-- copy old workflow service architecture
-- copy duplicated CAS, artifact, provenance, runner, validator, approval, or knowledge frameworks
-
-For every candidate, classify it:
-
-- A: direct adoption of isolated utility
-- B: extract and adapt
-- C: reimplement from behavior
-- D: test oracle or fixture only
-- E: reject as legacy architecture or duplicated infrastructure
-
-Before choosing, compare:
-
-- existing Chem Compute abstraction
-- official API/SDK or standard
-- maintained open-source package
-- user-owned legacy implementation/configuration
-- narrow new implementation
-
-Report the reuse decision in the change summary:
-
-```text
-Legacy paths inspected:
-Legacy tools reused:
-Alternatives compared:
-Selected option and reason:
-Reuse classification:
-New target package:
-Old coupling removed:
-Tests or fixtures migrated:
-Rejected duplicate infrastructure:
-```
+- 找出决定结果的输入、步骤、判据与失败处理。确认脚本隐含的单位、站点、版本、参数和文件副作用。过去的提交或取消命令只供分析。
+- 与现有程序及成熟实现对照。可以只借鉴故障处理、把边界案例做成脱敏回归，或在许可允许时迁入独立函数。不要迁入旧包依赖、私有配置、重复 CLI 或旧调度和授权系统。
+- 在归属包验证原操作和反例，按[贡献指南](../CONTRIBUTING.md)交付。用已有变更说明交代采纳的经验、刻意舍弃的假设和实测差异。

@@ -1,36 +1,8 @@
-# Codex Prompt: Open-Source Reuse Check
+# 开发前怎样查证科研做法
 
-Use this prompt when assessing reuse for an in-scope repair.
+按[项目规则](../AGENTS.md)和[科研经验调研与复用](../docs/23_OPEN_SOURCE_REUSE_POLICY.md)处理新增能力、优化或故障。
 
-Read:
-
-1. `AGENTS.md`
-2. `docs/ARCHITECTURE_MAP.md`
-3. `CONTRIBUTING.md`
-4. relevant package `AGENTS.md`
-
-Task:
-
-1. Define the feature precisely.
-2. Search the web for mature open-source implementations, official libraries, and maintained scientific packages.
-3. Check licenses and maintenance status.
-4. Compare options against Chem Compute package boundaries.
-5. If user-owned legacy code exists for the same feature, compare it against official/open-source/current-repo/new implementation options.
-6. Prefer dependency, optional dependency, or adapter reuse over from-scratch implementation when it is the best production path.
-7. Reject options that impose incompatible architecture, unknown license, poor provenance, weak maintenance, unsafe secret handling, or worse scientific traceability than another option.
-8. If adopting a dependency, update the relevant `pyproject.toml` and lockfile.
-9. If copying code, update notices and add an ADR or explicit task authorization.
-
-PR report must include:
-
-```text
-Open-source reuse check performed:
-Search terms:
-Projects considered:
-Legacy alternatives considered:
-Selected option:
-Selected option reason:
-Reuse mode:
-License evidence:
-Reason for from-scratch implementation, if any:
-```
+1. 用用户要得到的结果描述问题，找出当前实现、版本、代表性输入和最易误判的情形。
+2. 选择能回答问题的来源。方法查原文与官方定义，操作查实践脚本、故障案例和对应测试。核对为什么保留每一步，以及省略后会发生什么。
+3. 在同一条件下对比现状与候选。决定保留、调用库、适配引擎、借鉴方法或按许可复用代码，说明影响判断的关键差异。
+4. 用[开发流程](../CONTRIBUTING.md)把决定落到产品和回归验证。简述出处、改进效果及尚未验证的条件。无需另外提交检索报告。

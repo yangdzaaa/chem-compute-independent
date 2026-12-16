@@ -23,19 +23,11 @@ Use Ruff for linting/import sorting. Use mypy for static checks.
 
 ## Dependency admission
 
-Explain any new dependency in the change report and update the owning package metadata and lockfile. Include the following details.
-
-- package
-- purpose
-- license
-- owning package
-- runtime vs optional
-- why core cannot do without it
-- whether it touches real compute, secrets, or storage
+Apply the [research and reuse policy](23_OPEN_SOURCE_REUSE_POLICY.md). For an added dependency explain the capability gap, owning package, deployment and license implications in the existing change summary. Check the supported versions and any effect on real computation, storage or secrets. Update the owning package metadata, workspace lockfile and affected distribution requirements. A method citation alone does not add a dependency.
 
 ## Optional dependencies
 
-Engine-specific heavy dependencies must be optional or package-local. Import them lazily when possible so one engine does not break the whole Research OS.
+Engine-specific heavy dependencies must be optional or package-local. Import them lazily when possible and test that unrelated Chem Compute operations still work when an optional package is absent.
 
 ## Generated code
 
